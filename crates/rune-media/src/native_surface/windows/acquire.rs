@@ -7,7 +7,7 @@ use ::windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use ::windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence};
 use ::windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
-use wgpu::hal::api::Dx12;
+use rune_gpu::hal::api::Dx12;
 
 /// Separates cached acquire and release fences for the same surface so they never evict each other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +37,7 @@ pub(super) fn is_fence_completed(fence: &ID3D12Fence, value: u64) -> Result<bool
 
 /// Opens a shared `ID3D12Fence` from an owned NT `HANDLE` without consuming the caller's handle.
 pub(super) fn open_handle_fence(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     handle: &OwnedHandle,
 ) -> Result<ID3D12Fence, String> {
     // SAFETY: borrows the raw D3D12 device only for `OpenSharedHandle`.
@@ -56,7 +56,7 @@ pub(super) fn open_handle_fence(
 /// Returns `(waited_named_keys, errors)` so callers can mark waited cached named fences for safe
 /// GPU-ordered retirement.
 pub(super) fn issue_queue_waits(
-    queue: Option<&wgpu::Queue>,
+    queue: Option<&rune_gpu::Queue>,
     waits: Vec<PendingWait>,
 ) -> (Vec<(usize, String, ID3D12Fence)>, Vec<(usize, String)>) {
     if waits.is_empty() {

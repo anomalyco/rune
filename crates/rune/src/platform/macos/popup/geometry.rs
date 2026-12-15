@@ -3,7 +3,7 @@
 //!
 //! Kept free of `objc2` imports so unit tests run natively on both Windows/Linux and macOS.
 
-use crate::input::host_events::WheelInput;
+use crate::input::host_events::{CompactOptF32, WheelInput};
 use crate::popup::{PopupAnchorRect, PopupPlacement, sanitize_scale_factor};
 use crate::{GesturePhase, Mods};
 
@@ -338,13 +338,14 @@ pub(crate) fn macos_wheel_input(
 ) -> WheelInput {
     let raw_dx = if dx.is_finite() { dx as f32 } else { 0.0 };
     let raw_dy = if dy.is_finite() { dy as f32 } else { 0.0 };
-    let (scaled_dx, scaled_dy, ticks, notch) = if precise {
-        (raw_dx, raw_dy, None, false)
+    let (scaled_dx, scaled_dy, ticks, ticks_x, notch) = if precise {
+        (raw_dx, raw_dy, CompactOptF32::NONE, CompactOptF32::NONE, false)
     } else {
         (
             raw_dx * MACOS_WHEEL_LINE_POINTS,
             raw_dy * MACOS_WHEEL_LINE_POINTS,
-            Some(clean_zero(raw_dy)),
+            CompactOptF32::some(clean_zero(raw_dy)),
+            CompactOptF32::some(clean_zero(raw_dx)),
             true,
         )
     };
@@ -357,6 +358,7 @@ pub(crate) fn macos_wheel_input(
         dx: clean_zero(final_dx),
         dy: clean_zero(final_dy),
         ticks,
+        ticks_x,
         unrouted_dy,
         page: false,
         mods,

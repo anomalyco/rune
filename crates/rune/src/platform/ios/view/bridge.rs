@@ -5,8 +5,16 @@
 
 use std::path::PathBuf;
 
+#[cfg(feature = "accessibility")]
+use rune_a11y::NodeId;
+#[cfg(feature = "accessibility")]
+use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+#[cfg(feature = "accessibility")]
+use objc2::runtime::Bool;
+#[cfg(feature = "accessibility")]
+use crate::runtime::KeyboardTarget;
 use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
 
 use crate::platform::ios::drag_drop::DropSessionKind;
@@ -419,4 +427,66 @@ pub(in crate::platform::ios) unsafe fn dispatch_edit_action(
         // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
         unsafe { step_view_retained(&view, Event::Wake) };
     }
+}
+
+/// Returns the live `RuneTextInput` subview iff `element_ptr` / `node_id` still identifies the
+/// live, editable, focused accessibility element backing the active text session and its responder
+/// currently holds UIKit first responder.
+///
+/// Drops all `RefCell` borrows (`inner` and `text_host`) before sending `isFirstResponder` so
+/// any reentrant UIKit callback cannot trigger a borrow conflict.
+#[cfg(feature = "accessibility")]
+pub(in crate::platform::ios) unsafe fn active_first_responder_text_input(
+    view: &AnyObject,
+    node_id: NodeId,
+    element_ptr: *const AnyObject,
+) -> Option<Retained<AnyObject>> {
+    // SAFETY: caller guarantees `view` is a live `RuneView` on UIKit's main thread.
+    let cell = unsafe { cell_ptr(view) };
+    if cell.is_null() {
+        return None;
+    }
+    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+    let cell_ref = unsafe { &*cell };
+    if !cell_ref.slot.is_alive() {
+        return None;
+    }
+    let active_session_id = {
+        let mut guard = cell_ref.inner.try_borrow_mut().ok()?;
+        let inner = guard.as_mut()?;
+        if !inner.a11y.is_live_focused_editable_text(node_id, element_ptr) {
+            return None;
+        }
+        let session = inner.text_sessions.active()?;
+        let session_id = session.id;
+        let target_path = match &session.target {
+            KeyboardTarget::Field { path, .. } | KeyboardTarget::App { path, .. } => path.as_str(),
+        };
+        let (rt, _) = inner.app.runtime_core_mut()?;
+        let (rune_id, sub) = crate::a11y::tree::split_id(node_id);
+        if sub != 0 {
+            return None;
+        }
+        let sv = rt.semantic_view();
+        let idx = sv.index_of_id(rune_id)?;
+        if !sv.allowed(idx)
+            || sv.subtree_exiting(idx)
+            || sv.node_disabled(idx)
+            || sv.is_node_read_only(idx)
+        {
+            return None;
+        }
+        if sv.nodes()[idx].path.as_str() != target_path {
+            return None;
+        }
+        session_id
+    };
+    let responder = {
+        let host = cell_ref.text_host.try_borrow().ok()?;
+        host.current_responder_for(active_session_id)?
+    };
+    // SAFETY: both `inner` and `text_host` borrows have dropped; `responder` is a strongly
+    // retained live `RuneTextInput` on the main thread.
+    let is_first: Bool = unsafe { msg_send![&*responder, isFirstResponder] };
+    is_first.as_bool().then_some(responder)
 }

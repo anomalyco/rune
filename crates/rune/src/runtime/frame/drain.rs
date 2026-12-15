@@ -323,6 +323,10 @@ impl RuntimeCore {
                     self.apply_keeps(app);
                     self.finish_deferred_field_menu(app, tx, None);
                     self.finish_deferred_popup_menu(app, tx, None);
+                    let pending_reveals = self.frame.pending.take_cold(|c| &mut c.scroll_to);
+                    if !pending_reveals.is_empty() {
+                        tx.cold_mut().scroll_to.extend(pending_reveals);
+                    }
                     *ran = false;
                 }
                 if split {
@@ -509,8 +513,7 @@ impl RuntimeCore {
             &mut ctx,
             |c| {
                 !c.rt.commit.panic.caught_in_frame()
-                    && (*c.handler_ran
-                        || c.tx.request_poll
+                    && ((c.app.has_poll() && (*c.handler_ran || c.tx.request_poll))
                         || c.tx.cold().is_some_and(|cold| {
                             !cold.keys.is_empty()
                                 || !cold.dispatch_actions.is_empty()
@@ -520,8 +523,9 @@ impl RuntimeCore {
                         || (c.rt.frame.queue.has_input() && !c.rt.files_held()))
             },
             |c, _| {
-                let need_poll = (std::mem::take(c.handler_ran)
-                    || std::mem::take(&mut c.tx.request_poll))
+                let need_poll = c.app.has_poll()
+                    && (std::mem::take(c.handler_ran)
+                        || std::mem::take(&mut c.tx.request_poll))
                     && !c.rt.is_panicked();
                 if need_poll {
                     let mut one = c.rt.transaction(c.app);

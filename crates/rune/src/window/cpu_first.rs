@@ -242,12 +242,25 @@ impl CpuFirst {
         ready_and_due && !matches!(self, Self::Only)
     }
 
-    /// Whether a Linux visible transparent window whose pre-swapchain GPU startup failed may fall
-    /// back to `CpuPainter` (starting with `GpuJob::Failed`, never retrying Vulkan).
+    /// Whether a Linux window may open on `CpuPainter` given its initial visibility and display
+    /// server.
     ///
-    /// - Returns `false` for opaque or hidden windows, under `CpuFirst::Off` (explicit GPU-only
-    ///   opt-out), under `Policy::Pinned` (`WGPU_ADAPTER_NAME` explicitly requested a GPU), or
-    ///   after a swapchain has been configured / on transient device errors.
+    /// Wayland defers `visible(false)` window creation until first `open()` / `show()`, so only
+    /// visible Wayland windows open here. X11 (`!wayland`) creates hidden windows at startup and
+    /// allows them to open on `CpuPainter` while staying `Life::Unopened` with zero redraws.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) const fn linux_can_open_on_cpu(visible: bool, wayland: bool) -> bool {
+        visible || !wayland
+    }
+
+    /// Whether a Linux transparent window eligible for CPU open (`can_open_cpu`, from
+    /// [`Self::linux_can_open_on_cpu`]) whose pre-swapchain GPU startup failed may fall back to
+    /// `CpuPainter` (starting with `GpuJob::Failed`, never retrying Vulkan).
+    ///
+    /// - Returns `false` for opaque windows, displays/states where CPU open is ineligible (such as
+    ///   hidden Wayland), under `CpuFirst::Off` (explicit GPU-only opt-out), under `Policy::Pinned`
+    ///   (`WGPU_ADAPTER_NAME` explicitly requested a GPU), or after a swapchain has been configured
+    ///   / on transient device errors.
     /// - Returns `true` only under `CpuFirst::Auto`, `CpuFirst::Gpu`, or `CpuFirst::Only` with
     ///   `Policy::Automatic` on pre-swapchain failures (`SurfaceCreate`, `DeviceCreate`,
     ///   `SurfaceUnsupported`).
@@ -255,13 +268,13 @@ impl CpuFirst {
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) const fn transparent_gpu_fallback(
         self,
-        visible: bool,
+        can_open_cpu: bool,
         transparent: bool,
         policy: crate::gpu::fallback::Policy,
         failure: crate::gpu::fallback::Failure,
     ) -> bool {
         use crate::gpu::fallback::{Failure, Policy};
-        if !visible || !transparent {
+        if !can_open_cpu || !transparent {
             return false;
         }
         if matches!(self, Self::Off) || matches!(policy, Policy::Pinned) {

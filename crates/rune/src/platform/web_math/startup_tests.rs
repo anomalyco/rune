@@ -798,3 +798,164 @@ fn intersection_observer_batch_reads_latest_entry_for_rapid_hide_reveal() {
         "vendor/winit IntersectionObserverHandle must not read only entries.get(0)"
     );
 }
+
+#[test]
+fn resolve_webgpu_probe_size_tracks_target_css_known_physical_suspended_and_document_band() {
+    use super::{
+        WEBGPU_PROBE_FALLBACK_DIM, WebGpuProbeSizeInput, band_css_for_view,
+        resolve_webgpu_probe_size,
+    };
+
+    let base = WebGpuProbeSizeInput {
+        known_physical: None,
+        hidden_or_detached: false,
+        css: (1600.0, 1000.0),
+        inner: (1600, 1000),
+        spec: (1024.0, 768.0),
+        scale: 1.0,
+        fit_height: false,
+        document_view_css: None,
+        document_skirt: 256.0,
+        max_dim: 8192,
+    };
+
+    // Full-window CSS at 1.0x and 1.5x (including emulated DPR where inner reports CSS pixels).
+    assert_eq!(resolve_webgpu_probe_size(base), (1600, 1000));
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (1200.0, 900.0),
+            inner: (1200, 900),
+            ..base
+        }),
+        (1200, 900),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (1200.0, 900.0),
+            inner: (1200, 900),
+            scale: 1.5,
+            ..base
+        }),
+        (1800, 1350),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (1200.0, 900.0),
+            inner: (1800, 1350),
+            scale: 1.5,
+            ..base
+        }),
+        (1800, 1350),
+    );
+
+    // Live CSS wins over stale known_physical (e.g. live resize during async request_device).
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            known_physical: Some((1600, 1000)),
+            css: (1200.0, 900.0),
+            inner: (1200, 900),
+            ..base
+        }),
+        (1200, 900),
+    );
+    // Connected 0x0 or hidden/detached canvases fall back to 128x128 even with stale known_physical.
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            known_physical: Some((1200, 900)),
+            css: (0.0, 0.0),
+            inner: (0, 0),
+            ..base
+        }),
+        (128, 128),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            known_physical: Some((1200, 900)),
+            css: (0.0, 0.0),
+            inner: (0, 0),
+            document_view_css: Some(900.0),
+            ..base
+        }),
+        (128, 128),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            known_physical: Some((1200, 900)),
+            hidden_or_detached: true,
+            ..base
+        }),
+        (128, 128),
+    );
+
+    // Hidden / detached / 0x0 startup canvases fall back to GOB-aligned 128x128 (clamped to limit).
+    assert_eq!(WEBGPU_PROBE_FALLBACK_DIM, 128);
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput { hidden_or_detached: true, ..base }),
+        (128, 128),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput { css: (0.0, 0.0), inner: (0, 0), ..base }),
+        (128, 128),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            hidden_or_detached: true,
+            max_dim: 64,
+            ..base
+        }),
+        (64, 64),
+    );
+    // fit_height with positive width and initial 0 height probes (width, spec.1) rather than 128x128.
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (800.0, 0.0),
+            inner: (800, 0),
+            spec: (800.0, 480.0),
+            fit_height: true,
+            ..base
+        }),
+        (800, 480),
+    );
+
+    // Document band mode computes the same band height as setup::start_app before DOM mutation.
+    assert_eq!(band_css_for_view(900.0, 1.0, 256.0, 8192), (900.0, 1412.0));
+    assert_eq!(band_css_for_view(900.0, 2.0, 256.0, 2048), (900.0, 1024.0));
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (1200.0, 0.0),
+            inner: (1200, 900),
+            document_view_css: Some(900.0),
+            ..base
+        }),
+        (1200, 1412),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (1200.0, 0.0),
+            inner: (2400, 1800),
+            scale: 2.0,
+            document_view_css: Some(900.0),
+            max_dim: 2048,
+            ..base
+        }),
+        (2048, 2048),
+    );
+    // 0x0 or hidden document canvases fall back to 128x128 before document band sizing.
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (0.0, 0.0),
+            inner: (0, 0),
+            document_view_css: Some(900.0),
+            ..base
+        }),
+        (128, 128),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            hidden_or_detached: true,
+            document_view_css: Some(900.0),
+            ..base
+        }),
+        (128, 128),
+    );
+}

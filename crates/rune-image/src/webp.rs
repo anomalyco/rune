@@ -80,8 +80,8 @@ pub fn encode_webp_lossless(
         validate_webp_lossless_dims(width, height, rgba.len())?;
 
         let mut out = Vec::new();
-        ::image::codecs::webp::WebPEncoder::new_lossless(&mut out)
-            .encode(rgba, width, height, ::image::ExtendedColorType::Rgba8)
+        image_webp::WebPEncoder::new(&mut out)
+            .encode(rgba, width, height, image_webp::ColorType::Rgba8)
             .map_err(|e| ImageError(format!("WebP encode failed: {e}")))?;
         Ok(out)
     }

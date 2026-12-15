@@ -347,7 +347,7 @@ impl RuntimeCore {
 
     /// Whether `n` itself (ignoring ancestors) can take keyboard focus or is an editable text
     /// field that has not opted out (`El::disabled`, `El::focusable(false)`).
-    pub(super) fn locally_focusable(&self, n: &Node) -> bool {
+    pub(in crate::runtime) fn locally_focusable(&self, n: &Node) -> bool {
         !n.focus.disabled
             && !n.focus.opt_out
             && (self.takes_focus(n) || n.input.as_ref().is_some_and(|s| s.access.is_some()))
@@ -453,6 +453,8 @@ impl RuntimeCore {
     /// committed tree.
     pub(super) fn group_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
         for i in ancestor_indices(nodes, nodes.get(j)?.parent()) {
+            #[cfg(test)]
+            FOCUS_GROUP_WALKS.with(|c| c.set(c.get() + 1));
             if nodes[i].focus.group {
                 return Some(i);
             }
@@ -501,6 +503,7 @@ impl RuntimeCore {
 #[cfg(test)]
 thread_local! {
     static RING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FOCUS_GROUP_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -514,4 +517,12 @@ pub(super) fn count_ring_scans<R>(f: impl FnOnce() -> R) -> (R, usize) {
     RING_SCANS.with(|c| c.set(0));
     let out = f();
     (out, RING_SCANS.with(|c| c.get()))
+}
+
+/// Runs `f` with `group_in` ancestor steps counted from zero.
+#[cfg(test)]
+pub(super) fn count_focus_group_walks<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    FOCUS_GROUP_WALKS.with(|c| c.set(0));
+    let out = f();
+    (out, FOCUS_GROUP_WALKS.with(|c| c.get()))
 }

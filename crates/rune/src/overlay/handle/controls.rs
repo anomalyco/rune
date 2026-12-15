@@ -4,7 +4,7 @@ use super::{
     Align, DisplayTarget, KeyRequest, OverlayHandle, OverlayInput, OverlayPlacement, OverlaySupport,
     ScreenEdge, SharedCore, wayland_layer,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::{pointer_inject, requests};
 
 impl SharedCore {
@@ -29,7 +29,7 @@ impl SharedCore {
     fn set_display(&self, display: DisplayTarget) { self.request(|q| q.display = Some(display)); }
     fn request_keys(&self) { self.request(|q| q.keys = Some(KeyRequest::Take)); }
     fn release_keys(&self) { self.request(|q| q.keys = Some(KeyRequest::Release)); }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn activation_token(&self, reply: requests::TokenReply) {
         let rejected = self.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tokens.push(reply);
         if let Some(reply) = rejected {
@@ -106,7 +106,7 @@ impl SharedCore {
     }
     fn set_align(&self, align: Align, inset: f32) { self.request(|q| q.align = Some((align, inset))); }
     fn resize(&self, size: (f32, f32)) { self.request(|q| q.size = Some(size)); }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn send_pointer(&self, event: crate::PointerInput) {
         if self.is_closed() {
             return;
@@ -114,7 +114,7 @@ impl SharedCore {
         let should_wake = self.pointers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(event);
         if should_wake { self.wake(); }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn screen_to_local(&self, screen_px: (i32, i32)) -> Option<(f32, f32)> {
         let transform = *self.screen_transform.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         pointer_inject::screen_to_local(transform, screen_px)
@@ -191,9 +191,9 @@ impl<T: 'static> OverlayHandle<T> {
     /// # }
     /// ```
     pub fn activation_token(&self, reply: impl FnOnce(Option<String>) + Send + 'static) {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         reply(None);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         self.shared.core.activation_token(Box::new(reply));
     }
 
@@ -219,9 +219,9 @@ impl<T: 'static> OverlayHandle<T> {
     /// ```
     #[inline(always)]
     pub fn send_pointer(&self, event: crate::PointerInput) {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let _ = event;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         self.shared.core.send_pointer(event);
     }
 
@@ -239,9 +239,9 @@ impl<T: 'static> OverlayHandle<T> {
     /// ```
     #[inline(always)]
     pub fn screen_to_local(&self, screen_px: (i32, i32)) -> Option<(f32, f32)> {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         { let _ = screen_px; None }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         self.shared.core.screen_to_local(screen_px)
     }
 
@@ -377,10 +377,10 @@ impl<T: 'static> OverlayHandle<T> {
     /// [`WindowBackdrop::Blur`](crate::WindowBackdrop::Blur) attaches a compositor blur region via
     /// `ext_background_effect_v1` (with `org_kde_kwin_blur_manager` fallback). Both report the
     /// OS-confirmed state through [`Cx::window_backdrop`](crate::Cx::window_backdrop). On Windows
-    /// 11, DWM draws Mica, Mica Alt, and Desktop Acrylic only while the overlay is the foreground
-    /// window and shows its own solid neutral fallback when unfocused, so a non-activating overlay
-    /// (`KeyPolicy::None`) never shows the live material even while
-    /// [`Cx::window_backdrop`](crate::Cx::window_backdrop) reports `is_active() == true`. On
+    /// 11, Rune keeps the overlay's non-client frame marked active (`WS_ACTIVECAPTION`) while a
+    /// backdrop is active so DWM draws live Mica, Mica Alt, and Desktop Acrylic on non-activating
+    /// overlays (`KeyPolicy::None`) without stealing focus (system policies such as Battery Saver,
+    /// High Contrast, or disabled Transparency Effects still show Windows' neutral fallback). On
     /// Wayland, neither blur protocol ties blur to focus, so compositors such as KWin blur
     /// non-activating layer-shell overlays subject to compositor policy. Safe to call from any
     /// thread; ignored on unsupported platforms.

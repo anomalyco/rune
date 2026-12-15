@@ -147,6 +147,7 @@ export function watchGpu(device, onError, onLost, terminal) {
     } catch {
         // Ignore loader hook errors so GPU health watching always installs.
     }
+    return dispose;
 }
 
 // Clears any single-slot JS `device.onuncapturederror` handler installed by an embedded renderer
@@ -174,13 +175,18 @@ export function popScopes(device) {
     });
 }
 
-const PROBE_WIDTH = 96;
-const PROBE_HEIGHT = 260;
+const FALLBACK_PROBE_DIM = 128;
 
-// Probes WebGPU swapchain configuration and presentation on fresh detached 96x260 <canvas>
-// elements before locking `sourceCanvas` to `"webgpu"`. The 96x260 geometry deterministically
-// reproduces Vulkan/Dawn SharedImage GOB-layout ImportMemory failures while allocating only
-// ~144 KiB per candidate and releasing it immediately via `unconfigure()`.
+function resolveProbeDim(value, maxDim) {
+    const raw = Number.isFinite(value) && value >= 1 ? Math.floor(value) : FALLBACK_PROBE_DIM;
+    return maxDim ? Math.min(raw, maxDim) : raw;
+}
+
+// Probes WebGPU swapchain configuration and presentation on fresh detached <canvas> elements sized
+// to the host canvas's target physical `(probeWidth, probeHeight)` before locking `sourceCanvas`
+// to `"webgpu"`. Probing at the real target dimensions reproduces size-dependent Vulkan/Dawn
+// SharedImage GOB-alignment failures without rejecting healthy viewports, and falls back to
+// 128x128 (128B-pitch and 128-row GOB-aligned) only on invalid/non-positive dimensions.
 //
 // Tries up to 4 `(format, usage)` candidates inside error scopes:
 //   1. `(preferred, RENDER_ATTACHMENT | COPY_SRC | COPY_DST)`
@@ -188,9 +194,17 @@ const PROBE_HEIGHT = 260;
 //   3. `(preferred, RENDER_ATTACHMENT)`
 //   4. `(alt8BitFormat, RENDER_ATTACHMENT)`
 //
-// Never touches `sourceCanvas.getContext()`, leaving the host canvas unlocked for WebGL2 or
+// Releases each detached probe canvas immediately via `ctx.unconfigure()` and `0x0` sizing, and
+// never touches `sourceCanvas.getContext()`, leaving the host canvas unlocked for WebGL2 or
 // CpuCanvas fallback when every candidate fails.
-export async function probeWebGpuCanvas(device, sourceCanvas, srgbBlend = true, transparent = false) {
+export async function probeWebGpuCanvas(
+    device,
+    sourceCanvas,
+    probeWidth = FALLBACK_PROBE_DIM,
+    probeHeight = FALLBACK_PROBE_DIM,
+    srgbBlend = true,
+    transparent = false,
+) {
     if (
         !device
         || typeof device.pushErrorScope !== 'function'
@@ -206,6 +220,10 @@ export async function probeWebGpuCanvas(device, sourceCanvas, srgbBlend = true, 
             error: 'WebGPU device lacks error-scope or command-submission APIs for swapchain probe',
         };
     }
+    const maxLimit = device.limits?.maxTextureDimension2D;
+    const maxDim = Number.isFinite(maxLimit) && maxLimit >= 1 ? Math.floor(maxLimit) : null;
+    const width = resolveProbeDim(probeWidth, maxDim);
+    const height = resolveProbeDim(probeHeight, maxDim);
     const createCanvas = () => (
         sourceCanvas?.ownerDocument?.createElement?.('canvas')
         ?? globalThis.document?.createElement?.('canvas')
@@ -235,10 +253,12 @@ export async function probeWebGpuCanvas(device, sourceCanvas, srgbBlend = true, 
                 error: 'document cannot create detached <canvas> for WebGPU swapchain probe',
             };
         }
-        probeCanvas.width = PROBE_WIDTH;
-        probeCanvas.height = PROBE_HEIGHT;
+        probeCanvas.width = width;
+        probeCanvas.height = height;
         const ctx = typeof probeCanvas.getContext === 'function' ? probeCanvas.getContext('webgpu') : null;
         if (!ctx || typeof ctx.configure !== 'function' || typeof ctx.getCurrentTexture !== 'function') {
+            probeCanvas.width = 0;
+            probeCanvas.height = 0;
             lastError = 'detached probe canvas has no webgpu context';
             continue;
         }
@@ -289,6 +309,8 @@ export async function probeWebGpuCanvas(device, sourceCanvas, srgbBlend = true, 
         } catch {
             // Ignore unconfigure failures on rejected probe contexts.
         }
+        probeCanvas.width = 0;
+        probeCanvas.height = 0;
         if (!syncErr && !scopeErr) {
             return {
                 ok: true,

@@ -357,7 +357,7 @@ impl crate::runtime::tracks::MotionState {
         &self,
         node_id: NodeId,
         node_parent: Option<usize>,
-        paint: &paint_state::PaintState,
+        paint: &mut paint_state::PaintState,
         pinh: &mut Inh,
         pinh_clips: &mut ([f32; 4], [f32; 4]),
         pcold: &mut InhCold,
@@ -370,22 +370,19 @@ impl crate::runtime::tracks::MotionState {
             [crate::render::NO_CLIP, [0.0; 4], pcold.fade_origin]
         } else {
             pcold.outer.unwrap_or_else(|| {
-                let clip = if pinh.turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch) } else { pinh_clips.0 };
+                let clip = if paint.inh_mod_of(pinh).turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch) } else { pinh_clips.0 };
                 [clip, pcold.fade, pcold.fade_origin]
             })
         };
         pinh.opacity = 1.0;
-        pinh.paint_opacity = 1.0;
-        pinh.hit_opacity = 1.0;
         *pinh_clips = (clip, clip);
-        pinh.scale = scale;
+        paint.update_inh_mod(pinh, |m| { m.paint_opacity = 1.0; m.hit_opacity = 1.0; m.scale = scale; m.turn = 0; });
         pinh.dx = dxy[0];
         pinh.dy = dxy[1];
         pinh.scale_motion = ScaleMotion::Still;
         pinh.set_scale_tracked(false);
         pinh.set_in_cache(false);
         pinh.set_skip_paint(false);
-        pinh.turn = 0;
         pcold.fade = fade;
         pcold.fade_origin = fade_origin;
         pcold.paint_fade = fade;
@@ -410,7 +407,7 @@ impl crate::runtime::tracks::MotionState {
     pub(super) fn flight_inh(
         &mut self,
         nodes: &[Node],
-        paint: &paint_state::PaintState,
+        paint: &mut paint_state::PaintState,
         scene: &Scene,
         commit_gen: u64,
         node_id: NodeId,
@@ -429,8 +426,8 @@ impl crate::runtime::tracks::MotionState {
     ) -> Option<FlightDest> {
         let dxy = [pinh.dx - pcold.cover[0], pinh.dy - pcold.cover[1]];
         if lifted && self.launches().launched(node_id) {
-            let orig_clip_top = if pinh.turn != 0 {
-                screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch)[1]
+            let orig_clip_top = if paint.inh_mod_of(pinh).turn != 0 {
+                screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch)[1]
             } else {
                 pinh_clips.0[1]
             };
@@ -524,7 +521,7 @@ impl crate::runtime::tracks::MotionState {
             self.settle_lifted(node_id, node_parent, paint, pinh, pinh_clips, pcold, scale, dxy, [0.0; 2], [0.0; 2]);
             self.flight_clips_mut().apply(node_id, travel, clip_scale, viewport, live, pinh_clips, pcold);
         } else {
-            pinh.scale = scale;
+            paint.update_inh_mod(pinh, |m| m.scale = scale);
             pinh.dx = dxy[0];
             pinh.dy = dxy[1];
             pinh.scale_motion = ScaleMotion::Still;
@@ -552,7 +549,7 @@ impl crate::runtime::tracks::MotionState {
         node_id: NodeId,
         lnow: f64,
         now: f64,
-        ambient: &mut Option<f32>,
+        ambient: &mut Option<f64>,
     ) {
         if let Some(track) = self.loop_track(node_id).copied() {
             let node_k = scene.store().node_time_scale(node_id) as f64;
@@ -578,7 +575,7 @@ impl crate::runtime::tracks::MotionState {
                 // Single timer wake at the end of the flat `Easing::Piecewise` dwell segment.
             } else if let Some(dt) = track.frame_interval().filter(|_| active) {
                 if wall_clock || running {
-                    *ambient = Some(ambient.map_or(dt as f32, |a| a.min(dt as f32)));
+                    *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
                     let wake = clock + dt;
                     self.arm_loop_wake(wake, now + dt * time_scale as f64);
                 }
@@ -720,6 +717,7 @@ pub(super) fn resolve_screen_scale_at(
 /// its subtree snap and paint in screen units without inheriting an ancestor's settling snap layer.
 #[inline]
 pub(super) fn rebase_screen_box(
+    inh_mods: &mut Vec<inh::InhMod>,
     pinh: &mut Inh,
     pcold: &mut InhCold,
     centre: [f32; 2],
@@ -733,7 +731,9 @@ pub(super) fn rebase_screen_box(
         pinh.dy += shift[1];
         pcold.snap_parent = None;
     }
-    pinh.scale = target_ratio;
+    let mut m = *inh::resolve_inh_mod(pinh, inh_mods);
+    m.scale = target_ratio;
+    pinh.mod_id = inh::store_inh_mod_in(inh_mods, pinh.mod_id, m);
     pinh.set_held_moving(false);
     pcold.snap_layer = 0;
     pcold.has_exact_anchor = false;
@@ -765,7 +765,7 @@ pub(in crate::runtime) fn loop_visible(
     direct_shape_turn: bool,
 ) -> bool {
     let n = &nodes[i];
-    let home = match n.looping.as_ref().map(|l| l.kind) {
+    let (home, swept) = match n.looping.as_ref().map(|l| l.kind) {
         Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
             let mut o = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
             if let Some(p) = counter_parent {
@@ -773,9 +773,13 @@ pub(in crate::runtime) fn loop_visible(
                 o.x += po.x;
                 o.y += po.y;
             }
-            [r[0] - o.x * s, r[1] - o.y * s, r[2] - o.x * s, r[3] - o.y * s]
+            ([r[0] - o.x * s, r[1] - o.y * s, r[2] - o.x * s, r[3] - o.y * s], None)
         }
-        _ => r,
+        Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. }) => {
+            let (b, d) = Turn::swept_rotation(r, n.vis.origin);
+            (b, Some(d))
+        }
+        _ => (r, None),
     };
     match node_turn {
         None => clip[2] > clip[0] && clip[3] > clip[1]
@@ -783,7 +787,7 @@ pub(in crate::runtime) fn loop_visible(
             && home[3] > clip[1].max(vp[1] - filter_margin) && home[1] < clip[3].min(vp[3] + filter_margin),
         Some(t) if !t.is_singular() => {
             let lc = if direct_shape_turn { NO_CLIP } else { intersect(pinh_clip, clip) };
-            let sh = t.bbox(home);
+            let sh = swept.map_or_else(|| t.bbox(home), |(c, rad)| t.disk_bbox(c, rad));
             let oc = t.outer_clip;
             lc[2] > lc[0] && lc[3] > lc[1] && oc[2] > oc[0] && oc[3] > oc[1]
                 && home[2] > lc[0] - filter_margin && home[0] < lc[2] + filter_margin
@@ -794,4 +798,3 @@ pub(in crate::runtime) fn loop_visible(
         Some(_) => false,
     }
 }
-

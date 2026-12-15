@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, AtomicUsi
 use std::sync::atomic::AtomicU32;
 
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2_foundation::NSString;
 use objc2_metal::{MTLArgumentBuffersTier, MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::*;
 
 use super::encode::Zeros;
@@ -42,13 +43,14 @@ pub(super) mod fault {
     pub(crate) const OCCLUSION_BUFFER: u32 = 1 << 15;
     pub(crate) const TIMESTAMP_SCRATCH: u32 = 1 << 16;
     pub(crate) const ARGUMENT_BUFFER: u32 = 1 << 17;
+    #[cfg(feature = "metal-ray-query")]
     pub(crate) const ACCELERATION_STRUCTURE: u32 = 1 << 18;
+    #[cfg(feature = "metal-ray-query")]
     pub(crate) const ACCEL_ENCODER: u32 = 1 << 19;
 }
 
 /// The device, its one queue, the event every command buffer signals on completion, and the
 /// submission state behind it.
-#[derive(Debug)]
 pub(crate) struct Shared {
     pub(super) device: Obj<dyn MTLDevice>,
     pub(super) queue: Obj<dyn MTLCommandQueue>,
@@ -79,14 +81,17 @@ pub(crate) struct Shared {
     /// Active per-device ray-query / acceleration-structure limits clamped to hardware capabilities.
     pub(super) ray_query_limits: crate::ray_query::RayQueryLimits,
     /// Whether this OS and device support `MTLResidencySet` (macOS 15+ / iOS 18+).
+    #[cfg(feature = "metal-ray-query")]
     supports_residency_set: bool,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "metal-ray-query"))]
     force_legacy_residency: AtomicBool,
     /// Hardware counter-sampling points probed from `device`.
     pub(super) counter_caps: super::query::CounterCaps,
     /// Nanoseconds per timestamp counter tick (`83.333` on Intel Macs, `1.0` elsewhere).
     pub(super) timestamp_period: f32,
     pub(super) state: Mutex<State>,
+    /// Bounded steady-frame submission recycling pool (strict leaf lock).
+    pub(super) pool: super::pool::SubmitPool,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
     /// Bind groups, textures, and render pipelines alive, likewise.
@@ -99,7 +104,6 @@ pub(crate) struct Shared {
     /// `MTLBlitCommandEncoder` instances created on this device.
     pub(super) blit_encoders: AtomicU64,
     /// Per-subresource CPU `zero_shared_subresource` invocations on this device (test hook).
-    #[cfg(test)]
     pub(super) shared_texture_zeros: AtomicU64,
     /// Fast path flag indicating `spare_stores` tracks buffer stores with idle spares to trim.
     pub(super) has_spares: AtomicBool,
@@ -112,12 +116,13 @@ pub(crate) struct Shared {
     /// Lazy identity `NagaExternalTextureParams` uniform buffer for direct `TextureView` bindings.
     default_external_texture_params: OnceLock<Arc<super::store::Store>>,
     /// Small shared zero buffer used for acceleration-structure size queries and empty TLAS builds.
+    #[cfg(feature = "metal-ray-query")]
     rt_zero_buffer: OnceLock<Arc<super::resource::BufferRaw>>,
     /// Default depth-stencil state (compare `Always`, writes off, stencil off), bound when
     /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
     default_depth_stencil: OnceLock<Obj<dyn MTLDepthStencilState>>,
     /// Rune's precompiled pipelines, loaded lazily and released on shader-module trim.
-    pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibState<Obj<dyn MTLLibrary>>>,
+    pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibSet<Obj<dyn MTLLibrary>>>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
     pub(super) lost: Mutex<Lost>,
     /// Held while one thread runs the callbacks retired work owes, so they run in order: a
@@ -337,6 +342,7 @@ impl Shared {
 
     /// Monotonically lowers the cached MSL `(major, minor)` version after the compiler accepts
     /// `lang` following a higher-version rejection.
+    #[cfg_attr(not(feature = "metal-wgsl-compiler"), allow(dead_code))]
     pub(super) fn lower_msl_lang(&self, lang: (u8, u8)) {
         let encoded = crate::msl_version::encode_msl_version(lang);
         let prev = self.msl.fetch_min(encoded, Ordering::Relaxed);
@@ -376,6 +382,15 @@ impl Shared {
         super::builtin::drop_library(self)
     }
 
+    /// O(1) driver-reported total bytes currently allocated by this `MTLDevice`
+    /// (`-[MTLDevice currentAllocatedSize]`), or `None` on OS versions without the selector.
+    pub(crate) fn current_allocated_size(&self) -> Option<u64> {
+        let raw: &ProtocolObject<dyn MTLDevice> = &*self.device;
+        (objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
+            && device_class_responds_to(raw, objc2::sel!(currentAllocatedSize)))
+        .then(|| raw.currentAllocatedSize() as u64)
+    }
+
     /// Whether sampled textures on this device use `MTLStorageMode::Shared`.
     pub(super) fn shared_textures(&self) -> bool {
         self.shared_textures.load(Ordering::Relaxed)
@@ -383,23 +398,21 @@ impl Shared {
 
     /// Overrides `shared_textures` in tests so both the Shared (`replaceRegion`) and Private
     /// (staged blit) paths are exercised on every `Apple1`-capable Mac host.
-    #[cfg(test)]
     pub(super) fn set_shared_textures(&self, on: bool) {
         self.shared_textures.store(on, Ordering::Relaxed);
     }
 
     #[inline]
     pub(super) fn note_shared_texture_zero(&self) {
-        #[cfg(test)]
         self.shared_texture_zeros.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn shared_texture_zeros(&self) -> u64 {
         self.shared_texture_zeros.load(Ordering::Relaxed)
     }
 
     /// Whether BLAS residency uses `MTLResidencySet` (macOS 15+ / iOS 18+) vs legacy `useResource`.
+    #[cfg(feature = "metal-ray-query")]
     pub(super) fn use_residency_set(&self) -> bool {
         #[cfg(test)]
         if self.force_legacy_residency.load(Ordering::Relaxed) {
@@ -409,12 +422,13 @@ impl Shared {
     }
 
     /// Forces the macOS 13–14 `useResource` fallback path in tests on macOS 15+ hosts.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "metal-ray-query"))]
     pub(super) fn set_force_legacy_residency(&self, force: bool) {
         self.force_legacy_residency.store(force, Ordering::Relaxed);
     }
 
     /// Lazy 64-byte shared zero buffer for acceleration-structure size queries and empty TLAS builds.
+    #[cfg(feature = "metal-ray-query")]
     pub(super) fn rt_zero_buffer(&self) -> Option<&Arc<super::resource::BufferRaw>> {
         if let Some(buf) = self.rt_zero_buffer.get() {
             return Some(buf);
@@ -441,12 +455,12 @@ impl Shared {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalDevice {
     pub(crate) shared: Arc<Shared>,
     features: wgpu::Features,
     limits: wgpu::Limits,
 }
+super::shader::debug_stub!(Shared, MetalDevice);
 
 fn device_class_responds_to(device: &ProtocolObject<dyn MTLDevice>, sel: Sel) -> bool {
     AnyObject::class(device.as_ref()).responds_to(sel)
@@ -466,6 +480,82 @@ pub(super) fn probe_bc_texture_compression(raw: &ProtocolObject<dyn MTLDevice>) 
         .then(|| raw.supportsBCTextureCompression())
 }
 
+/// Probes whether `obj` (an `MTLDevice` Objective-C object) exposes `MTLBinaryArchive` and a valid
+/// non-empty `-[MTLDevice architecture].name` (macOS 13+ / iOS 16+ / tvOS 16+ / visionOS 1+).
+///
+/// Fails closed (`Some(false)`) whenever the OS is below macOS 13 / iOS 16 / tvOS 16 / visionOS 1,
+/// `newBinaryArchiveWithDescriptor:error:` is unavailable, `-[MTLDevice architecture]` is absent or
+/// returns `nil`, or `-[MTLArchitecture name]` is absent, `nil`, or empty (some Intel and
+/// paravirtualized macOS devices otherwise abort inside
+/// `+[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:]`).
+///
+/// # Safety
+///
+/// `obj` must implement `MTLDevice`-compatible Objective-C getter signatures for any selectors it
+/// responds to:
+/// - `-[obj architecture]` must take no arguments and return an autoreleased Objective-C object
+///   pointer (or `nil`).
+/// - If that returned object responds to `name`, `-[arch name]` must take no arguments and return
+///   an autoreleased `NSString *` (or `nil`).
+pub(super) unsafe fn probe_binary_archive_obj(obj: &AnyObject) -> Option<bool> {
+    let cls = AnyObject::class(obj);
+    if !(objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0)
+        && cls.responds_to(objc2::sel!(newBinaryArchiveWithDescriptor:error:))
+        && cls.responds_to(objc2::sel!(architecture)))
+    {
+        return Some(false);
+    }
+    let has_valid_architecture = objc2::rc::autoreleasepool(|_| {
+        // SAFETY: Caller guarantees `obj` implements `MTLDevice`-compatible `architecture` when
+        // present, and `cls.responds_to(sel!(architecture))` verified the selector exists on
+        // `obj`'s class. `-[MTLDevice architecture]` takes no arguments and returns an autoreleased
+        // `MTLArchitecture *` that may be `nil` at runtime despite SDK nonnull annotations.
+        let arch: Option<objc2::rc::Retained<AnyObject>> =
+            unsafe { objc2::msg_send![obj, architecture] };
+        let Some(arch) = arch else {
+            return false;
+        };
+        if !AnyObject::class(&arch).responds_to(objc2::sel!(name)) {
+            return false;
+        }
+        // SAFETY: Caller guarantees the returned architecture object implements `MTLArchitecture`-
+        // compatible `name` when present, and `AnyObject::class(&arch).responds_to(sel!(name))`
+        // verified `name` exists on `arch`. `-[MTLArchitecture name]` takes no arguments and
+        // returns an autoreleased `NSString *` that may be `nil` or empty on unsupported devices.
+        let name: Option<objc2::rc::Retained<NSString>> =
+            unsafe { objc2::msg_send![&*arch, name] };
+        name.is_some_and(|n| !n.is_empty())
+    });
+    Some(has_valid_architecture)
+}
+
+/// Probes whether `raw` can safely create an `MTLBinaryArchive` (`Features::PIPELINE_CACHE`).
+///
+/// Requires an Apple-family GPU (`MTLGPUFamily::Apple1`, excluding Intel/AMD Macs and Intel macOS
+/// VMs), rejects paravirtualized GPUs (`Apple Paravirtual device` on both Intel and Apple Silicon
+/// VMs), and validates the Objective-C binary-archive and architecture selectors via
+/// [`probe_binary_archive_obj`].
+pub(super) fn probe_binary_archive(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
+    if !raw.supportsFamily(MTLGPUFamily::Apple1) {
+        return Some(false);
+    }
+    let is_paravirtual = objc2::rc::autoreleasepool(|_| {
+        crate::features::is_paravirtual_metal_device_name(&raw.name().to_string())
+    });
+    if is_paravirtual {
+        return Some(false);
+    }
+    // SAFETY: `raw` is a typed `MTLDevice` protocol object, so `-[MTLDevice architecture]` (when
+    // present) returns an autoreleased `MTLArchitecture *` (or `nil`) whose `-[MTLArchitecture name]`
+    // returns an autoreleased `NSString *` (or `nil`).
+    unsafe { probe_binary_archive_obj(raw.as_ref()) }
+}
+
+/// Whether `raw` can safely back a `PipelineCache` with an `MTLBinaryArchive`.
+pub(super) fn supports_binary_archive(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
+    raw.supportsFamily(MTLGPUFamily::Apple1) && matches!(probe_binary_archive(raw), Some(true))
+}
+
 /// Queries whether `-[MTLDevice argumentBuffersSupport]` reports Tier 2 or higher.
 pub(super) fn probe_argument_buffers_tier2(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
     objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
@@ -483,6 +573,7 @@ pub(super) fn probe_raytracing(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
 }
 
 /// Queries whether `MTLResidencySet` is available on this OS and device (macOS 15+ / iOS 18+).
+#[cfg(feature = "metal-ray-query")]
 pub(super) fn probe_residency_set(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
     objc2::available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0)
         && device_class_responds_to(raw, objc2::sel!(newResidencySetWithDescriptor:error:))
@@ -493,6 +584,7 @@ pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::Meta
     let raw = &**device;
     let float32_filtering = probe_float32_filtering(raw);
     let bc_texture_compression = probe_bc_texture_compression(raw);
+    let binary_archive = probe_binary_archive(raw);
     let argument_buffers_tier2 = probe_argument_buffers_tier2(raw);
     let supports_raytracing = probe_raytracing(raw);
     let counter = super::query::probe_counter_caps(raw);
@@ -511,6 +603,7 @@ pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::Meta
         metal3: raw.supportsFamily(MTLGPUFamily::Metal3),
         float32_filtering,
         bc_texture_compression,
+        binary_archive,
         argument_buffers_tier2,
         supports_raytracing,
         msl_version: msl_version(raw).0,
@@ -546,4 +639,50 @@ impl MetalDevice {
     pub(crate) fn drop_builtin_shader_library(&self) -> bool {
         self.shared.drop_builtin_shader_library()
     }
+
+    /// O(1) driver-reported total bytes currently allocated by this `MTLDevice`
+    /// (`-[MTLDevice currentAllocatedSize]`), or `None` on OS versions without the selector.
+    pub(crate) fn current_allocated_size(&self) -> Option<u64> {
+        self.shared.current_allocated_size()
+    }
+}
+
+#[cfg(not(feature = "metal-ray-query"))]
+pub(super) struct InvalidBlas {
+    shared: Weak<Shared>,
+    label: Box<str>,
+}
+
+#[cfg(not(feature = "metal-ray-query"))]
+pub(super) struct InvalidTlas;
+
+#[cfg(not(feature = "metal-ray-query"))]
+super::shader::debug_stub!(InvalidBlas, InvalidTlas);
+
+#[cfg(not(feature = "metal-ray-query"))]
+impl wgpu::custom::BlasInterface for InvalidBlas {
+    fn prepare_compact_async(&self, callback: wgpu::custom::BlasCompactCallback) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                format!("{}: cannot prepare invalid BLAS for compaction", self.label),
+            );
+        }
+        callback(Err(wgpu::BlasAsyncError));
+    }
+
+    fn ready_for_compaction(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(not(feature = "metal-ray-query"))]
+impl wgpu::custom::TlasInterface for InvalidTlas {}
+
+#[cfg(not(feature = "metal-ray-query"))]
+pub(super) fn invalid_blas(shared: &Arc<Shared>, label: &str) -> wgpu::custom::DispatchBlas {
+    wgpu::custom::DispatchBlas::custom(InvalidBlas {
+        shared: Arc::downgrade(shared),
+        label: Box::from(label),
+    })
 }

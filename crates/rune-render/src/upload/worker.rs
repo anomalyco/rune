@@ -13,7 +13,7 @@ mod batch;
 mod encode;
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,170 +27,21 @@ use crate::DeviceKey;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pipelines::cache::DeviceId;
 
-/// Per-thread counters for image GPU work, used by tests to assert zero UI-thread image texture
-/// creation, writes, or clears when images upload off-thread (#6107).
 #[cfg(any(test, feature = "test-hooks"))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ImageUploadThreadCounters {
-    pub textures_created: u64,
-    pub texture_writes: u64,
-    pub textures_adopted: u64,
-    pub gpu_copies: u64,
-    pub upload_pages_visited: u64,
-    pub upload_encoders_submitted: u64,
-    pub ring_rotations: u64,
-    pub ring_catchup_bytes: u64,
-}
-
+mod counters;
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
-    static THREAD_COUNTERS: std::cell::Cell<ImageUploadThreadCounters> =
-        const { std::cell::Cell::new(ImageUploadThreadCounters {
-            textures_created: 0,
-            texture_writes: 0,
-            textures_adopted: 0,
-            gpu_copies: 0,
-            upload_pages_visited: 0,
-            upload_encoders_submitted: 0,
-            ring_rotations: 0,
-            ring_catchup_bytes: 0,
-        }) };
-}
-
-/// Returns and resets the calling thread's image GPU work counters.
+pub use counters::{ImageUploadThreadCounters, take_image_upload_thread_counters};
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+pub use counters::{clear_half_write_hook, install_half_write_hook, upload_encoders_submitted};
 #[cfg(any(test, feature = "test-hooks"))]
-pub fn take_image_upload_thread_counters() -> ImageUploadThreadCounters {
-    THREAD_COUNTERS.with(|c| c.replace(ImageUploadThreadCounters::default()))
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-#[inline]
-pub(crate) fn note_texture_created() {
-    THREAD_COUNTERS.with(|c| {
-        let mut v = c.get();
-        v.textures_created = v.textures_created.saturating_add(1);
-        c.set(v);
-    });
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-#[inline]
-pub(crate) fn note_texture_write() {
-    THREAD_COUNTERS.with(|c| {
-        let mut v = c.get();
-        v.texture_writes = v.texture_writes.saturating_add(1);
-        c.set(v);
-    });
-}
-
+pub(crate) use counters::{
+    note_gpu_copy, note_ring_catchup_bytes, note_ring_rotation, note_texture_created,
+    note_texture_write, note_upload_page_visited,
+};
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-#[inline]
-pub(crate) fn note_texture_adopted() {
-    THREAD_COUNTERS.with(|c| {
-        let mut v = c.get();
-        v.textures_adopted = v.textures_adopted.saturating_add(1);
-        c.set(v);
-    });
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-#[inline]
-pub(crate) fn note_gpu_copy() {
-    THREAD_COUNTERS.with(|c| {
-        let mut v = c.get();
-        v.gpu_copies = v.gpu_copies.saturating_add(1);
-        c.set(v);
-    });
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-#[inline]
-pub(crate) fn note_upload_page_visited() {
-    THREAD_COUNTERS.with(|c| {
-        let mut v = c.get();
-        v.upload_pages_visited = v.upload_pages_visited.saturating_add(1);
-        c.set(v);
-    });
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-#[inline]
-pub(crate) fn note_ring_rotation() {
-    THREAD_COUNTERS.with(|c| {
-        let mut v = c.get();
-        v.ring_rotations = v.ring_rotations.saturating_add(1);
-        c.set(v);
-    });
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-#[inline]
-pub(crate) fn note_ring_catchup_bytes(bytes: u64) {
-    THREAD_COUNTERS.with(|c| {
-        let mut v = c.get();
-        v.ring_catchup_bytes = v.ring_catchup_bytes.saturating_add(bytes);
-        c.set(v);
-    });
-}
-
+pub(crate) use counters::{note_texture_adopted, note_upload_encoder_submitted};
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-static UPLOAD_ENCODERS_SUBMITTED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-#[inline]
-pub(crate) fn note_upload_encoder_submitted() {
-    UPLOAD_ENCODERS_SUBMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    THREAD_COUNTERS.with(|c| {
-        let mut v = c.get();
-        v.upload_encoders_submitted = v.upload_encoders_submitted.saturating_add(1);
-        c.set(v);
-    });
-}
-
-/// Process-wide count of batched off-thread upload encoders submitted by `ImageUploadWorker`.
-#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-pub fn upload_encoders_submitted() -> u64 {
-    UPLOAD_ENCODERS_SUBMITTED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-type HalfWriteHook = Arc<dyn Fn() + Send + Sync>;
-
-#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-static HALF_WRITE_HOOKS: Mutex<Vec<((u64, rune_image::ImageId), HalfWriteHook)>> =
-    Mutex::new(Vec::new());
-
-/// Test hook: pauses the upload worker for `(device_key, image_id)` immediately after writing the
-/// top half of mip 0 so tests can verify no frame ever samples a half-written texture (#6107).
-#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-pub fn install_half_write_hook(
-    device_key: u64,
-    image_id: rune_image::ImageId,
-    hook: Arc<dyn Fn() + Send + Sync>,
-) {
-    let mut list = HALF_WRITE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|&(k, _)| k != (device_key, image_id));
-    list.push(((device_key, image_id), hook));
-}
-
-/// Removes a previously installed half-write pause hook for `(device_key, image_id)`.
-#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-pub fn clear_half_write_hook(device_key: u64, image_id: rune_image::ImageId) {
-    let mut list = HALF_WRITE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|&(k, _)| k != (device_key, image_id));
-}
-
-#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-pub(super) fn lookup_half_write_hook(
-    device_key: u64,
-    image_id: rune_image::ImageId,
-) -> Option<HalfWriteHook> {
-    let list = HALF_WRITE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-    list.iter()
-        .find(|&&(k, _)| k == (device_key, image_id))
-        .map(|(_, h)| Arc::clone(h))
-}
+use counters::lookup_half_write_hook;
 
 /// Completed multi-mip GPU texture published atomically by [`ImageUploadWorker`] into an image's
 /// [`rune_image::GpuResidentSlot`].
@@ -207,10 +58,14 @@ pub(crate) struct UploadedImageTexture {
     pub(crate) is_block_native: bool,
 }
 
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "ios", target_os = "android")))]
+const DEFAULT_MAX_RESIDENT_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "ios", target_os = "android"))))]
+const DEFAULT_MAX_RESIDENT_BYTES: u64 = 96 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_MAX_RESIDENT_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_MAX_RESIDENT_ENTRIES: usize = 128;
 #[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_MAX_RESIDENT_ENTRIES: usize = 512;
+pub(crate) const REST_EVICT_STALE_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_UPLOAD_WORKERS: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
@@ -220,13 +75,101 @@ const MAX_BATCH_JOBS: usize = 16;
 struct ResidentRecord {
     slot: Weak<GpuResidentSlot>,
     bytes: u64,
+    last_used: rune_core::time::Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+trait UploadJob {
+    fn dedup_key(&self) -> (u64, Option<usize>);
+    fn generation(&self) -> u64;
+    fn is_alive(&self) -> bool;
+    fn is_already_published(&self, device_key: u64) -> bool;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl UploadJob for GpuUploadPayload {
+    #[inline]
+    fn dedup_key(&self) -> (u64, Option<usize>) { (self.source_id, self.target_tail_level) }
+    #[inline]
+    fn generation(&self) -> u64 { self.generation }
+    #[inline]
+    fn is_alive(&self) -> bool { GpuUploadPayload::is_alive(self) }
+    #[inline]
+    fn is_already_published(&self, device_key: u64) -> bool {
+        self.target_tail_level.is_some_and(|lv| self.has_live_tail_level(device_key, lv))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct GenEntry { latest: u64, active: usize }
+
+/// LIFO upload queue prioritizing newest viewport requests and keeping generation tracking
+/// strictly O(in_flight_jobs) by pruning entries as each job skips or completes.
+#[cfg(not(target_arch = "wasm32"))]
+struct UploadJobQueue<J> {
+    jobs: VecDeque<J>,
+    tracked: HashMap<(u64, Option<usize>), GenEntry>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<J> Default for UploadJobQueue<J> {
+    fn default() -> Self { Self { jobs: VecDeque::new(), tracked: HashMap::new() } }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<J: UploadJob> UploadJobQueue<J> {
+    fn push(&mut self, job: J) {
+        let (key, generation) = (job.dedup_key(), job.generation());
+        let e = self.tracked.entry(key).or_insert(GenEntry { latest: generation, active: 0 });
+        e.latest = e.latest.max(generation);
+        e.active += 1;
+        self.jobs.push_back(job);
+    }
+
+    fn release_key(&mut self, key: (u64, Option<usize>)) {
+        if let Some(e) = self.tracked.get_mut(&key) {
+            e.active = e.active.saturating_sub(1);
+            if e.active == 0 { self.tracked.remove(&key); }
+        }
+    }
+
+    fn pop_lifo_batch(&mut self, device_key: u64, max_jobs: usize, batch: &mut Vec<J>, skipped: &mut Vec<J>) {
+        while batch.len() < max_jobs {
+            let Some(job) = self.jobs.pop_back() else { break };
+            let (key, generation) = (job.dedup_key(), job.generation());
+            let stale = !job.is_alive()
+                || self.tracked.get(&key).is_some_and(|e| generation < e.latest)
+                || batch.iter().any(|b| b.dedup_key() == key && b.generation() >= generation)
+                || job.is_already_published(device_key);
+            if stale { self.release_key(key); skipped.push(job); } else { batch.push(job); }
+        }
+    }
+
+    fn finish_keys(&mut self, keys: impl IntoIterator<Item = (u64, Option<usize>)>) {
+        for key in keys { self.release_key(key); }
+        let cap = self.tracked.capacity();
+        if cap > 64 && self.tracked.len().saturating_mul(4) < cap {
+            self.tracked.shrink_to(self.tracked.len().saturating_mul(2).max(64));
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool { self.jobs.is_empty() }
+
+    #[cfg(test)]
+    fn tracked_len(&self) -> usize { self.tracked.len() }
+
+    fn take_all(&mut self) -> VecDeque<J> {
+        self.tracked.clear();
+        std::mem::take(&mut self.jobs)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 struct WorkerState {
     closed: bool,
     active_workers: usize,
-    queue: VecDeque<GpuUploadPayload>,
+    queue: UploadJobQueue<GpuUploadPayload>,
     gpu: Option<(wgpu::Device, wgpu::Queue)>,
     lru: VecDeque<ResidentRecord>,
     resident_bytes: u64,
@@ -321,7 +264,7 @@ pub fn set_resident_budget_for_test(device_key: u64, max_entries: usize, max_byt
             let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
             st.max_entries = max_entries;
             st.max_bytes = max_bytes;
-            worker.pop_over_budget_locked(&mut st)
+            worker.pop_over_budget_locked(&mut st, false)
         };
         for slot in evicted {
             if let Some(slot) = slot.upgrade() {
@@ -331,26 +274,75 @@ pub fn set_resident_budget_for_test(device_key: u64, max_entries: usize, max_byt
     }
 }
 
+/// Marks slots currently active in a window as freshly used on `device_key` so multi-window
+/// rest eviction on a shared device never drops textures actively shown by another window.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn touch_active_for_device(
+    device_key: u64,
+    active_slot_ptrs: &std::collections::HashSet<usize>,
+    now: rune_core::time::Instant,
+) {
+    if active_slot_ptrs.is_empty() { return; }
+    let worker = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key));
+    let Some(worker) = worker else { return };
+    let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+    for rec in &mut st.lru {
+        if rec.slot.upgrade().is_some_and(|s| active_slot_ptrs.contains(&(Arc::as_ptr(&s) as usize))) {
+            rec.last_used = now;
+        }
+    }
+}
+
+/// Evicts off-thread standalone GPU textures on `device_key` not present in `keep_slot_ptrs`
+/// whose device-wide `last_used` timestamp is at least `min_age` old (preserving textures shown
+/// in this or any sibling window sharing the device).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn evict_stale_for_device(
+    device_key: u64,
+    keep_slot_ptrs: &std::collections::HashSet<usize>,
+    now: rune_core::time::Instant,
+    min_age: std::time::Duration,
+) -> bool {
+    let worker = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key));
+    let Some(worker) = worker else { return false };
+    let evicted: Vec<Arc<GpuResidentSlot>> = {
+        let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < st.lru.len() {
+            let live = st.lru[i].slot.upgrade();
+            if let Some(ref s) = live && keep_slot_ptrs.contains(&(Arc::as_ptr(s) as usize)) {
+                st.lru[i].last_used = now;
+                i += 1;
+                continue;
+            }
+            if live.is_some() && now.saturating_duration_since(st.lru[i].last_used) < min_age {
+                i += 1;
+                continue;
+            }
+            if let Some(old) = st.lru.remove(i) {
+                st.resident_bytes = st.resident_bytes.saturating_sub(old.bytes);
+                if let Some(s) = live { out.push(s); }
+            }
+        }
+        out
+    };
+    let dropped = !evicted.is_empty();
+    for slot in evicted { slot.evict_device(device_key); }
+    dropped
+}
+
 /// Test hook: evicts every currently resident off-thread GPU texture on `device_key`.
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub fn evict_all_resident(device_key: u64) {
-    let worker = {
-        let reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        reg.iter()
-            .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key))
-    };
-    if let Some(worker) = worker {
-        let slots: Vec<Weak<GpuResidentSlot>> = {
-            let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.resident_bytes = 0;
-            st.lru.drain(..).map(|r| r.slot).collect()
-        };
-        for slot in slots {
-            if let Some(slot) = slot.upgrade() {
-                slot.evict_device(device_key);
-            }
-        }
-    }
+    let _ = evict_stale_for_device(
+        device_key,
+        &std::collections::HashSet::new(),
+        rune_core::time::now(),
+        std::time::Duration::ZERO,
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -370,7 +362,11 @@ impl ImageUploadWorker {
         Arc::downgrade(&self.alive)
     }
 
-    fn pop_over_budget_locked(&self, st: &mut WorkerState) -> Vec<Weak<GpuResidentSlot>> {
+    fn pop_over_budget_locked(
+        &self,
+        st: &mut WorkerState,
+        keep_newest: bool,
+    ) -> Vec<Weak<GpuResidentSlot>> {
         let mut evicted = Vec::new();
         let mut i = 0;
         while i < st.lru.len() {
@@ -382,7 +378,10 @@ impl ImageUploadWorker {
                 i += 1;
             }
         }
-        while st.lru.len() > st.max_entries || st.resident_bytes > st.max_bytes {
+        let min_keep = usize::from(keep_newest);
+        while st.lru.len() > min_keep
+            && (st.lru.len() > st.max_entries || st.resident_bytes > st.max_bytes)
+        {
             let Some(old) = st.lru.pop_front() else { break };
             st.resident_bytes = st.resident_bytes.saturating_sub(old.bytes);
             evicted.push(old.slot);
@@ -434,9 +433,13 @@ impl ImageUploadWorker {
             if st.closed || !self.is_live() {
                 vec![slot]
             } else {
-                st.lru.push_back(ResidentRecord { slot, bytes });
+                st.lru.push_back(ResidentRecord {
+                    slot,
+                    bytes,
+                    last_used: rune_core::time::now(),
+                });
                 st.resident_bytes = st.resident_bytes.saturating_add(bytes);
-                self.pop_over_budget_locked(&mut st)
+                self.pop_over_budget_locked(&mut st, true)
             }
         };
         for old in evicted {
@@ -456,7 +459,7 @@ impl ImageUploadWorker {
             st.closed = true;
             st.resident_bytes = 0;
             (
-                std::mem::take(&mut st.queue),
+                st.queue.take_all(),
                 st.lru.drain(..).map(|r| r.slot).collect::<Vec<_>>(),
             )
         };
@@ -550,7 +553,7 @@ impl GpuImageUploader for ImageUploadWorker {
             if st.closed || st.gpu.is_none() || !self.is_live() {
                 return false;
             }
-            st.queue.push_back(payload);
+            st.queue.push(payload);
             let max_workers = MAX_UPLOAD_WORKERS
                 .min(std::thread::available_parallelism().map_or(1, |n| n.get()))
                 .max(1);
@@ -571,7 +574,7 @@ impl GpuImageUploader for ImageUploadWorker {
                 st.active_workers = st.active_workers.saturating_sub(1);
                 if st.active_workers == 0 {
                     self.done_cvar.notify_all();
-                    std::mem::take(&mut st.queue)
+                    st.queue.take_all()
                 } else {
                     VecDeque::new()
                 }
@@ -652,33 +655,40 @@ fn worker_loop(worker: Arc<ImageUploadWorker>) {
         (device, queue)
     };
     let mut batch: Vec<GpuUploadPayload> = Vec::with_capacity(MAX_BATCH_JOBS);
+    let mut skipped: Vec<GpuUploadPayload> = Vec::new();
+    let device_key = worker.device_key;
     loop {
         batch.clear();
-        {
+        skipped.clear();
+        let should_exit = {
             let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed || !worker.is_live() {
                 active.release_locked(&mut st);
                 return;
             }
-            while batch.len() < MAX_BATCH_JOBS {
-                let Some(job) = st.queue.pop_front() else {
-                    break;
-                };
-                batch.push(job);
-            }
-            if batch.is_empty() {
+            st.queue
+                .pop_lifo_batch(device_key, MAX_BATCH_JOBS, &mut batch, &mut skipped);
+            if batch.is_empty() && st.queue.is_empty() {
                 active.release_locked(&mut st);
-                return;
+                true
+            } else {
+                false
             }
+        };
+        for stale in skipped.drain(..) {
+            stale.cancel(device_key);
         }
-        let device_key = worker.device_key;
+        if should_exit { return; }
+        if batch.is_empty() { continue; }
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             encode::upload_batch(&worker, &device, &queue, &batch);
         }));
+        {
+            let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.queue.finish_keys(batch.iter().map(UploadJob::dedup_key));
+        }
         if res.is_err() {
-            for p in &batch {
-                p.cancel(device_key);
-            }
+            for p in &batch { p.cancel(device_key); }
         }
     }
 }
@@ -716,7 +726,7 @@ impl ImageUploadGuard {
             state: Mutex::new(WorkerState {
                 closed: false,
                 active_workers: 0,
-                queue: VecDeque::new(),
+                queue: UploadJobQueue::default(),
                 gpu: Some((device.clone(), queue.clone())),
                 lru: VecDeque::new(),
                 resident_bytes: 0,
@@ -782,3 +792,7 @@ impl Drop for ImageUploadGuard {
         self.worker.shutdown_and_join();
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "worker_tests.rs"]
+mod tests;

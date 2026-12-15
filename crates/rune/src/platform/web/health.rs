@@ -34,7 +34,12 @@ extern "C" {
     #[wasm_bindgen(js_name = unconfigureWebGpuCanvas)]
     fn unconfigure_webgpu_canvas_js(canvas: &web_sys::HtmlCanvasElement) -> bool;
     #[wasm_bindgen(js_name = watchGpu)]
-    fn watch_gpu(device: &JsValue, on_error: &js_sys::Function, on_lost: &js_sys::Function, terminal: bool);
+    fn watch_gpu(
+        device: &JsValue,
+        on_error: &js_sys::Function,
+        on_lost: &js_sys::Function,
+        terminal: bool,
+    ) -> js_sys::Function;
     #[wasm_bindgen(js_name = restoreGpu)]
     fn restore_gpu(device: &JsValue);
     #[wasm_bindgen(js_name = pushScopes)]
@@ -46,6 +51,8 @@ extern "C" {
     fn probe_webgpu_canvas_js(
         device: &JsValue,
         source_canvas: &web_sys::HtmlCanvasElement,
+        probe_width: u32,
+        probe_height: u32,
         srgb_blend: bool,
         transparent: bool,
     ) -> js_sys::Promise;
@@ -113,11 +120,13 @@ pub(super) fn unconfigure_webgpu_canvas(canvas: &web_sys::HtmlCanvasElement) {
     let _ = unconfigure_webgpu_canvas_js(canvas);
 }
 
-/// Probes WebGPU swapchain presentation on fresh detached `96 × 260` canvases before locking
-/// `source_canvas` to `"webgpu"`, returning the first passing [`super::web_math::WebGpuCanvasProfile`].
+/// Probes WebGPU swapchain presentation on fresh detached canvases sized to `probe_size` before
+/// locking `source_canvas` to `"webgpu"`, returning the first passing
+/// [`super::web_math::WebGpuCanvasProfile`].
 pub(super) async fn probe_webgpu_canvas(
     device: &wgpu::Device,
     source_canvas: &web_sys::HtmlCanvasElement,
+    probe_size: (u32, u32),
     srgb_blend: bool,
     transparent: bool,
 ) -> Result<super::web_math::WebGpuCanvasProfile, String> {
@@ -127,6 +136,8 @@ pub(super) async fn probe_webgpu_canvas(
     let res = wasm_bindgen_futures::JsFuture::from(probe_webgpu_canvas_js(
         js,
         source_canvas,
+        probe_size.0,
+        probe_size.1,
         srgb_blend,
         transparent,
     ))
@@ -315,16 +326,34 @@ fn install_webgl2_callbacks(
     });
 }
 
+struct WebGpuWatch {
+    dispose: js_sys::Function,
+    _on_error: Closure<dyn FnMut(String, String)>,
+    _on_lost: Closure<dyn FnMut(String, String)>,
+}
+
+/// Active per-canvas/island WebGPU `uncapturederror` and `device.lost` watch; disposed on drop.
+pub(super) struct GpuWatch(Option<WebGpuWatch>);
+
+impl Drop for GpuWatch {
+    fn drop(&mut self) {
+        if let Some(watch) = &self.0 {
+            let _ = watch.dispose.call0(&JsValue::NULL);
+        }
+    }
+}
+
 /// Logs `device`'s uncaptured errors, and calls `lost` with why and on what adapter if the
 /// browser loses it. Handles both WebGPU (through `health.js`) and WebGL2 (through `wgpu-core`
-/// callbacks logged to `console.error`), returning the state needed to restore them later.
+/// callbacks logged to `console.error`), returning the state needed to restore them later and an
+/// RAII [`GpuWatch`] that detaches this canvas's JS listeners on drop.
 pub(super) fn watch(
     device: &wgpu::Device,
     gpu_lost: Arc<AtomicBool>,
     error_gen: Arc<AtomicU64>,
     terminal: bool,
     lost: impl FnOnce(String, bool) + 'static,
-) -> WebRestore {
+) -> (WebRestore, GpuWatch) {
     if let Some(js) = js_device(device) {
         let adapter = gpu_summary(js);
         let log = RefCell::new(ErrorLog::default());
@@ -349,23 +378,30 @@ pub(super) fn watch(
                 }
             })
         };
-        let lost_slot = std::panic::AssertUnwindSafe(lost_slot);
-        let on_lost = Closure::once_into_js(move |reason: String, message: String| {
-            let std::panic::AssertUnwindSafe(lost_slot) = lost_slot;
+        let on_lost = Closure::<dyn FnMut(String, String)>::new(move |reason: String, message: String| {
             gpu_lost.store(true, Ordering::Release);
             let taken = lost_slot.borrow_mut().take();
             if let Some(lost) = taken {
                 lost(format!("{reason}: {message}, on {adapter}"), true);
             }
         });
-        watch_gpu(js, on_error.as_ref().unchecked_ref(), on_lost.unchecked_ref(), terminal);
-        on_error.forget();
-        return WebRestore(WebRestoreKind::WebGpu);
+        let dispose = watch_gpu(
+            js,
+            on_error.as_ref().unchecked_ref(),
+            on_lost.as_ref().unchecked_ref(),
+            terminal,
+        );
+        let watch = GpuWatch(Some(WebGpuWatch {
+            dispose,
+            _on_error: on_error,
+            _on_lost: on_lost,
+        }));
+        return (WebRestore(WebRestoreKind::WebGpu), watch);
     }
     let log = Arc::new(Mutex::new(ErrorLog::default()));
     let on_lost: WebGlLostSlot = Arc::new(PageOnly(RefCell::new(Some(Box::new(lost)))));
     install_webgl2_callbacks(device, Arc::clone(&log), Arc::clone(&gpu_lost), Arc::clone(&error_gen), Arc::clone(&on_lost), terminal);
-    WebRestore(WebRestoreKind::WebGl2 { log, gpu_lost, error_gen, on_lost, terminal })
+    (WebRestore(WebRestoreKind::WebGl2 { log, gpu_lost, error_gen, on_lost, terminal }), GpuWatch(None))
 }
 
 /// Active `webglcontextlost` / `webglcontextrestored` DOM listeners on a canvas; removed on drop.

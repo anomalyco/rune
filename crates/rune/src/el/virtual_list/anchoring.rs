@@ -19,6 +19,7 @@ impl VirtualList {
         }
     }
 
+    #[cfg(test)]
     pub fn set_no_anchor(&mut self, key: &str, excluded: bool) {
         if let Some(i) = self.index_of(key) { self.set_row_no_anchor(i, excluded); }
     }

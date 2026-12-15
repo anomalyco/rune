@@ -154,8 +154,8 @@ impl TextSystem {
                 let face = Face::of(&glyph_run, &mut coords);
                 let shift_x = crate::layout::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
                 let baseline = (origin[1] + face.baseline * k).round();
-                let mark_ys = crate::layout::symbol_spacing::run_mark_y_offsets(&glyph_run);
-                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
+                #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
                 if self.glyph_effect.is_none() && crate::fonts::platform_face::is(&face.font) {
                     let mut pre_rel = glyph_run.offset();
                     let mut pre_reqs: Vec<(u32, f32)> = Vec::new();
@@ -171,7 +171,7 @@ impl TextSystem {
                     self.prewarm_platform_glyphs(&face, k, &pre_reqs);
                 }
                 let mut rel = glyph_run.offset();
-                for (run_gi, g) in glyph_run.glyphs().enumerate() {
+                for g in glyph_run.glyphs() {
                     let cluster_byte = if need_bytes {
                         let b = table.get(gi).copied().unwrap_or(0);
                         gi += 1;
@@ -181,7 +181,7 @@ impl TextSystem {
                     };
                     let ink = if self.ink_spans.is_empty() { 0 } else { self.ink_at(cluster_byte, &mut cursor) };
                     let byte = if bytes { cluster_byte } else { 0 };
-                    let gy = mark_ys.as_ref().and_then(|ys| ys.get(run_gi).copied()).unwrap_or(g.y);
+                    let gy = mark_y.next_y(&glyph_run, g);
                     let at = if k == 1.0 {
                         [origin[0] + rel + (g.x + shift_x), baseline + gy]
                     } else {
@@ -274,7 +274,7 @@ impl TextSystem {
         byte: u32,
         out: &mut Vec<GlyphQuad>,
     ) -> Placed {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         if crate::fonts::platform_face::is(&face.font) {
             if let Some(effect) = self.glyph_effect {
                 return self.push_platform_effect_glyph(face, glyph, at, k, ink, byte, effect, out);
@@ -513,7 +513,7 @@ impl TextSystem {
 
     /// Pre-warms uncached browser fallback glyphs in a single batched canvas-strip readback
     /// (`platform_face::rasterize_batch`) so multi-glyph runs pay one `getImageData` instead of N.
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     pub(super) fn prewarm_platform_glyphs(&mut self, face: &Face, k: f32, reqs: &[(u32, f32)]) {
         const MAX_BATCH_GLYPHS: usize = 128;
         const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
@@ -553,7 +553,7 @@ impl TextSystem {
         }
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     fn store_platform_image(
         &mut self,
         key: GlyphKey,
@@ -597,7 +597,7 @@ impl TextSystem {
     /// A glyph of the browser's face (`platform_face`): the unit it carries drawn on the page's
     /// canvas once per size and quarter-pixel phase, into the atlas (text) or as a colour image
     /// (emoji). Asked for again each frame, as the glyph cache's phases are CoreGraphics'.
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     #[allow(clippy::too_many_arguments)]
     fn push_platform_glyph(
         &mut self,

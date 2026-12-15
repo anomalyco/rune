@@ -50,6 +50,7 @@ impl TimelineState {
         };
         let track_id = track.id.clone();
 
+        let mut exterior_hit = None;
         for clip in self.clips.iter().rev() {
             if clip.track_id != track_id {
                 continue;
@@ -61,13 +62,25 @@ impl TimelineState {
             }
             let width_px = (x1 - x0).max(0.0);
             let handle = self.trim_handle_px.min(width_px / 3.0);
-            if width_px >= 6.0 && lane_x <= x0 + handle {
-                return TimelineHit::ClipTrimStart { track_id, clip_id: clip.id.clone(), frame };
+            if lane_x >= x0 && lane_x <= x1 {
+                if width_px >= 6.0 && lane_x - x0 <= handle {
+                    return TimelineHit::ClipTrimStart { track_id, clip_id: clip.id.clone(), frame };
+                }
+                if width_px >= 6.0 && x1 - lane_x <= handle {
+                    return TimelineHit::ClipTrimEnd { track_id, clip_id: clip.id.clone(), frame };
+                }
+                return TimelineHit::ClipBody { track_id, clip_id: clip.id.clone(), frame };
             }
-            if width_px >= 6.0 && lane_x >= x1 - handle {
-                return TimelineHit::ClipTrimEnd { track_id, clip_id: clip.id.clone(), frame };
+            if exterior_hit.is_none() && width_px >= 6.0 {
+                exterior_hit = Some(if lane_x < x0 {
+                    TimelineHit::ClipTrimStart { track_id: track_id.clone(), clip_id: clip.id.clone(), frame }
+                } else {
+                    TimelineHit::ClipTrimEnd { track_id: track_id.clone(), clip_id: clip.id.clone(), frame }
+                });
             }
-            return TimelineHit::ClipBody { track_id, clip_id: clip.id.clone(), frame };
+        }
+        if let Some(hit) = exterior_hit {
+            return hit;
         }
 
         TimelineHit::TrackEmpty { track_id, frame }
@@ -75,6 +88,7 @@ impl TimelineState {
 
     fn hit_clip_id(&self, lane_x: f32, lane_y: f32) -> Option<&ClipId> {
         let track = self.track_at_y(lane_y)?;
+        let mut exterior = None;
         for clip in self.clips.iter().rev() {
             if clip.track_id != track.id {
                 continue;
@@ -84,9 +98,14 @@ impl TimelineState {
             if lane_x < x0 - 2.0 || lane_x > x1 + 2.0 {
                 continue;
             }
-            return Some(&clip.id);
+            if lane_x >= x0 && lane_x <= x1 {
+                return Some(&clip.id);
+            }
+            if exterior.is_none() && (x1 - x0).max(0.0) >= 6.0 {
+                exterior = Some(&clip.id);
+            }
         }
-        None
+        exterior
     }
 
     /// Updates hovered clip state from a lane-local pointer position. Returns `true` if changed.

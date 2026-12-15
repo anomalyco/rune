@@ -14,7 +14,7 @@ use crate::blocks::{BlockFormat, BlockGpuOnlyMeta, BlockMipChain};
 use crate::gpu_upload::PublishedTail;
 use crate::pixels::{FrameData, Pixels};
 use crate::shelf::{PendingData, PendingWrite, SharedTailPageRef, TailPageMeta};
-use crate::slots::Slot;
+use crate::slots::{Slot, SlotExposure};
 use crate::{ColorGamut, Decoded, GpuOnlyImage};
 
 impl ImageAtlas {
@@ -141,7 +141,7 @@ impl ImageAtlas {
         });
         if !matches {
             if let Some(old) = self.remove_indexed_slot(&key) {
-                if old.touched {
+                if old.exposure.is_touched() {
                     self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
                 } else {
                     self.pages[old.page].free_rect(old.x, old.y, old.w);
@@ -165,12 +165,12 @@ impl ImageAtlas {
                     upload_rev,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
-                    shown: false,
-                    touched: mark_drawn,
+                    exposure: SlotExposure::from_touched(mark_drawn),
                     last_frame: self.frame,
                     relocate: false,
                     gamut: tail.gamut,
                     static_rgba: false,
+                    gpu_only_reloadable: false,
                 },
             );
         } else if mark_drawn {
@@ -221,7 +221,7 @@ impl ImageAtlas {
 
     fn drop_existing_tail_slot(&mut self, key: &(u64, usize)) {
         if let Some(old) = self.remove_indexed_slot(key) {
-            if old.touched {
+            if old.exposure.is_touched() {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
@@ -314,12 +314,12 @@ impl ImageAtlas {
                 upload_rev,
                 frame: 0,
                 live: Arc::downgrade(&pixels.inner),
-                shown: false,
-                touched: mark_drawn,
+                exposure: SlotExposure::from_touched(mark_drawn),
                 last_frame: self.frame,
                 relocate: false,
                 gamut,
                 static_rgba: false,
+                gpu_only_reloadable: false,
             },
         );
         let page = &mut self.pages[page_idx];
@@ -446,12 +446,12 @@ impl ImageAtlas {
                 upload_rev,
                 frame: 0,
                 live: Arc::downgrade(&pixels.inner),
-                shown: false,
-                touched: mark_drawn,
+                exposure: SlotExposure::from_touched(mark_drawn),
                 last_frame: self.frame,
                 relocate: false,
                 gamut,
                 static_rgba: false,
+                gpu_only_reloadable: false,
             },
         );
         let page = &mut self.pages[page_idx];

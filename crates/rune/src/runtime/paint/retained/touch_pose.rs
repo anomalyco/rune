@@ -161,9 +161,12 @@ impl RuntimeCore {
         &self,
         armed: &ArmedPoseLayer,
     ) -> Result<(), PoseRejectReason> {
-        let Some(TouchScroll::Coasting { id, horizontal, touch_origin }) = self.pointer.touch_scroll() else {
+        let Some(TouchScroll::Coasting { id, horizontal, touch_origin, curve }) = self.pointer.touch_scroll() else {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         };
+        if curve == crate::runtime::scroll_touch::StretchCurve::HostTrackpad {
+            return Err(PoseRejectReason::UnsupportedSubtree);
+        }
         if id != armed.root_node {
             return Err(PoseRejectReason::ScrollChainHandoff);
         }
@@ -328,11 +331,11 @@ impl RuntimeCore {
             .present
             .as_deref()
             .filter(|b| b.has_base_stream() && b.contents.len() == 1)
-            .and_then(|b| b.armed_pose_layer().copied())
+            .and_then(|b| b.armed_pose_layer().cloned())
         else {
             return Ok(None);
         };
-        let Some(TouchScroll::Coasting { id, horizontal, touch_origin }) = self.pointer.touch_scroll() else {
+        let Some(TouchScroll::Coasting { id, horizontal, touch_origin, .. }) = self.pointer.touch_scroll() else {
             return Ok(None);
         };
         self.can_pose_only_touch_coast(&armed)?;

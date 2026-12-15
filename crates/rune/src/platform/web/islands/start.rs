@@ -3,9 +3,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use wasm_bindgen::JsCast;
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::platform::web::{WindowAttributesExtWebSys, WindowExtWebSys};
-use winit::window::Window;
+use rune_window::event_loop::{ActiveEventLoop, EventLoopProxy};
+use rune_window::platform::web::{WindowAttributesExtWebSys, WindowExtWebSys};
+use rune_window::window::Window;
 
 use crate::Env;
 use crate::time::Instant;
@@ -16,7 +16,7 @@ use super::super::{Running, Wake, error, frame, gpu, input, page, platform, web_
 use super::{IslandManager, IslandSlot, clone_shared_webgpu, share_webgpu_canvas};
 
 impl IslandManager {
-    /// Creates `winit::window::Window`s and kicks off async font/GPU setup for every queued island.
+    /// Creates `rune_window::window::Window`s and kicks off async font/GPU setup for every queued island.
     pub(in crate::platform::web) fn drain_queued(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -60,7 +60,7 @@ impl IslandManager {
                 .with_title(pending.title)
                 .with_prevent_default(false)
                 .with_active(false)
-                .with_canvas(Some(canvas.clone()))
+                .with_html_canvas(Some(canvas.clone()))
                 .with_append(false);
             let window = match event_loop.create_window(attrs) {
                 Ok(w) => Arc::new(w),
@@ -114,9 +114,14 @@ impl IslandManager {
             }
             let adopted_gpu = pending.gpu.is_some();
             let asked = super::super::cpu_first_asked();
+            let (island_cpu_first, island_asked) = if cfg!(feature = "cpu-boot") {
+                (pending.cpu_first, asked.as_deref())
+            } else {
+                (crate::CpuFirst::Off, None)
+            };
             let start = web_math::cpu_canvas::resolve_web_start(
-                pending.cpu_first,
-                asked.as_deref(),
+                island_cpu_first,
+                island_asked,
                 false,
                 true,
                 pending.gpu_loss_policy,
@@ -127,24 +132,112 @@ impl IslandManager {
             if let Some(adopted) = pending.gpu.take() {
                 *pending_gpu.borrow_mut() = Some(gpu::adopt_canvas_gpu(adopted, &canvas));
             } else if start != super::super::Start::CpuOnly {
+                let probe_target = super::super::surface::ProbeTarget::from_window(
+                    &window,
+                    None,
+                    pending.size,
+                    true,
+                    pending.fit_height,
+                    false,
+                    pending.srgb_blend,
+                    pending.transparent,
+                );
                 if let Some(shared_gpu) = shared_webgpu.as_ref()
                     && crate::gpu::experimental::filter(pending.compositor_features).is_empty()
                 {
-                    *pending_gpu.borrow_mut() = Some(share_webgpu_canvas(shared_gpu, &canvas));
+                    let shared_handles = (
+                        shared_gpu.instance.clone(),
+                        shared_gpu.adapter.clone(),
+                        shared_gpu.device.clone(),
+                        shared_gpu.queue.clone(),
+                    );
+                    let (gpu_slot, gpu_proxy, features, shared_core, control) = (
+                        pending_gpu.clone(),
+                        proxy.clone(),
+                        pending.compositor_features,
+                        pending.shared.clone(),
+                        pending.control.clone(),
+                    );
+                    let gpu_canvas = canvas.clone();
                     shared_gpu_device = true;
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let (instance, adapter, device, queue) = shared_handles;
+                        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+                        let probe_size = probe_target.resolve_size(&gpu_canvas, max_dim);
+                        let res = match super::super::health::probe_webgpu_canvas(
+                            &device,
+                            &gpu_canvas,
+                            probe_size,
+                            probe_target.srgb_blend,
+                            probe_target.transparent,
+                        )
+                        .await
+                        {
+                            Ok(profile) => {
+                                if shared_core.quitting.load(std::sync::atomic::Ordering::Acquire)
+                                    || control.unmount_requested()
+                                {
+                                    crate::app::IslandHandle { inner: control }.unmount();
+                                    gpu_proxy.send_event(Wake::Islands).ok();
+                                    return;
+                                }
+                                share_webgpu_canvas(instance, adapter, device, queue, profile, &gpu_canvas)
+                            }
+                            Err(why) => {
+                                let summary = super::super::health::summary(&device);
+                                let webgpu_err = format!(
+                                    "WebGPU canvas swapchain probe failed at {}x{} ({summary}): {why}",
+                                    probe_size.0, probe_size.1
+                                );
+                                #[cfg(feature = "webgl")]
+                                {
+                                    super::super::yield_turn().await;
+                                    if shared_core.quitting.load(std::sync::atomic::Ordering::Acquire)
+                                        || control.unmount_requested()
+                                    {
+                                        crate::app::IslandHandle { inner: control }.unmount();
+                                        gpu_proxy.send_event(Wake::Islands).ok();
+                                        return;
+                                    }
+                                    match gpu::try_webgl2(&gpu_canvas, features, &shared_core.quitting, false).await {
+                                        Ok((gpu, surface)) => {
+                                            if shared_core.quitting.load(std::sync::atomic::Ordering::Acquire)
+                                                || control.unmount_requested()
+                                            {
+                                                gpu.device.destroy();
+                                                crate::app::IslandHandle { inner: control }.unmount();
+                                                gpu_proxy.send_event(Wake::Islands).ok();
+                                                return;
+                                            }
+                                            Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
+                                        }
+                                        Err(gl_err) => Err(format!(
+                                            "WebGPU ({webgpu_err}) and WebGL2 ({gl_err}) unavailable"
+                                        )),
+                                    }
+                                }
+                                #[cfg(not(feature = "webgl"))]
+                                {
+                                    let _ = features;
+                                    Err(webgpu_err)
+                                }
+                            }
+                        };
+                        *gpu_slot.borrow_mut() = Some(res);
+                        gpu_proxy.send_event(Wake::Islands).ok();
+                    });
                 } else {
-                    let (gpu_slot, gpu_proxy, features, srgb_blend, transparent, shared_core, control) = (
+                    let (gpu_slot, gpu_proxy, features, srgb_blend, shared_core, control) = (
                         pending_gpu.clone(),
                         proxy.clone(),
                         pending.compositor_features,
                         pending.srgb_blend,
-                        pending.transparent,
                         pending.shared.clone(),
                         pending.control.clone(),
                     );
                     let gpu_canvas = canvas.clone();
                     wasm_bindgen_futures::spawn_local(async move {
-                        let res = match gpu::gpu(gpu_canvas, features, &shared_core.quitting, false, srgb_blend, transparent).await {
+                        let res = match gpu::gpu(gpu_canvas, features, &shared_core.quitting, false, probe_target).await {
                             Ok((gpu, surface)) => {
                                 let backend = gpu.adapter.get_info().backend;
                                 let renderer = if backend == wgpu::Backend::BrowserWebGpu
@@ -188,6 +281,7 @@ impl IslandManager {
                 pending.shared.clone(),
                 Rc::downgrade(&running),
             );
+            let on_gpu_fallback = pending.on_gpu_fallback.take();
             self.slots.push(IslandSlot {
                 id: pending.id,
                 control: pending.control.clone(),
@@ -204,6 +298,7 @@ impl IslandManager {
                 shared_gpu_device,
                 fonts,
                 pending_gpu,
+                on_gpu_fallback,
                 pending: Some(pending),
                 occluded: false,
                 lost: Rc::default(),
@@ -248,7 +343,7 @@ impl IslandManager {
                 match taken {
                     Some(Ok(ready)) => Some(ready),
                     Some(Err(e)) => {
-                        let on_gpu_fallback = slot.pending.as_mut().and_then(|p| p.on_gpu_fallback.take());
+                        let on_gpu_fallback = slot.on_gpu_fallback.take();
                         slot.fail_gpu_init(&e, on_gpu_fallback);
                         failed_ids.push(slot.id);
                         continue;
@@ -258,11 +353,11 @@ impl IslandManager {
             };
             let (owns_gpu_device, shares_gpu_device) = if let Some(ready) = ready.as_ref() {
                 let is_webgpu = ready.gpu.adapter.get_info().backend == wgpu::Backend::BrowserWebGpu;
-                let shares_device = if slot.adopted_gpu {
+                let shares_device = if slot.adopted_gpu || !is_webgpu {
                     false
                 } else if slot.shared_gpu_device {
                     true
-                } else if is_webgpu && shared_webgpu.is_none() {
+                } else if shared_webgpu.is_none() {
                     *shared_webgpu = clone_shared_webgpu(&ready.gpu);
                     true
                 } else {
@@ -288,7 +383,6 @@ impl IslandManager {
             let window_key = pending.window_key.clone();
             let on_ready = pending.on_ready.take();
             let on_frame_encoded = pending.on_frame_encoded.take();
-            let on_gpu_fallback = pending.on_gpu_fallback.take();
             let late_fonts = std::mem::take(&mut pending.late_font_urls);
             for font in std::mem::take(&mut pending.on_demand_fonts) {
                 crate::text::register_lazy_font_with(font);
@@ -303,9 +397,9 @@ impl IslandManager {
                 ready.gpu.device.limits().max_texture_dimension_2d.max(1)
             });
             let inner = slot.window.inner_size();
-            let css = slot.window.canvas().map_or((0.0, 0.0), |c| (c.client_width().max(0) as f32, c.client_height().max(0) as f32));
+            let css = slot.window.html_canvas().map_or((0.0, 0.0), |c| (c.client_width().max(0) as f32, c.client_height().max(0) as f32));
             let fixed = web_math::fix_canvas_size(css, (inner.width, inner.height), spec_size, scale, fit_height);
-            let mut size = winit::dpi::PhysicalSize::new(fixed.0, fixed.1);
+            let mut size = rune_window::dpi::PhysicalSize::new(fixed.0, fixed.1);
             let dark = web_sys::window().and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten()).is_some_and(|q| q.matches());
             let wake_proxy = proxy.clone();
             let wake: crate::Waker = Arc::new(move || { wake_proxy.send_event(Wake::Islands).ok(); });
@@ -353,7 +447,7 @@ impl IslandManager {
                 };
                 app.rt_mut().set_viewport((w, h), scale);
                 size.height = (h * scale).round().max(1.0) as u32;
-                if let Some(canvas) = slot.window.canvas() {
+                if let Some(canvas) = slot.window.html_canvas() {
                     canvas.style().set_property("height", &format!("{h}px")).ok();
                 }
             }
@@ -373,13 +467,14 @@ impl IslandManager {
             let doc_visible = web_sys::window().and_then(|w| w.document()).is_none_or(|d| !d.hidden());
             slot.shared.set_visible(doc_visible);
             let physical = (size.width.clamp(1, max_dim), size.height.clamp(1, max_dim));
-            let Some(canvas) = slot.window.canvas() else {
+            let Some(canvas) = slot.window.html_canvas() else {
                 if let Some(ready) = ready {
                     drop(ready.renderer);
                     if owns_gpu_device {
                         ready.gpu.device.destroy();
                     }
                 }
+                slot.control.fail("canvas unavailable before mount");
                 failed_ids.push(slot.id);
                 continue;
             };
@@ -409,6 +504,7 @@ impl IslandManager {
                     ) {
                         Ok(side) => side,
                         Err(e) => {
+                            let on_gpu_fallback = slot.on_gpu_fallback.take();
                             slot.fail_gpu_init(&e, on_gpu_fallback);
                             failed_ids.push(slot.id);
                             continue;
@@ -498,9 +594,36 @@ impl IslandManager {
                 _memory,
             };
             run.sync_gpu_panic_state();
+            // Drain pre-mount targeted updates only after canvas, GPU/CPU, and input setup have
+            // all succeeded so a failed mount never executes callbacks against shared state.
+            let is_alive = || !slot.control.is_closed();
+            let (had_targeted, mut should_unmount) = {
+                let _island = run.panic_target.enter();
+                let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
+                let _receiving = run.shortcuts.receiving();
+                let (had, _) = run.app.drain_island_updates_checked(slot.id, &is_alive);
+                if had {
+                    run.app.rt_mut().schedule_pending_wakes();
+                }
+                (had, slot.control.is_closed() || run.take_quit_or_consent())
+            };
+            spawned_sub_islands.extend(run.app.take_queued_web_islands());
+            if had_targeted && !should_unmount && initial_suspended {
+                let _island = run.panic_target.enter();
+                if run.app.covered_wake() || run.app.rt().needs_commit() {
+                    run.note_covered_dirty();
+                }
+                run.commit_requests(&slot.window);
+                run.sync_input(false);
+                should_unmount |= slot.control.is_closed() || run.take_quit_or_consent();
+            }
             run.note_redraw_requested();
             *slot.running.borrow_mut() = Some(run);
-            slot.window.request_redraw();
+            if should_unmount {
+                failed_ids.push(slot.id);
+            } else {
+                slot.window.request_redraw();
+            }
         }
         for id in failed_ids {
             self.unmount_island(id);

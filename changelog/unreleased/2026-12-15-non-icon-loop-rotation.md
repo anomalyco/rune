@@ -1,0 +1,1 @@
+- Make `LoopSpec::rotation` rotate any element (vector shapes, boxes, and containers with children) on top of `El::rotate` via `prop::ROTATION` while keeping icon leaves on the `RotationSlot` fast path.

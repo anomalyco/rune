@@ -251,28 +251,20 @@ impl RuntimeCore {
         one.physical_key = None;
         let read_only = self.focused_input_read_only();
         let key_platform = self.kbd.key_platform;
-        let mac = key_platform == crate::KeyPlatform::Mac;
         let ext_mod = one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta();
         // Inside a list item or code block, Tab (and Shift+Tab in lists) edits the document by default.
-        if !ext_mod
-            && ev.key == crate::edit::Key::Tab
-            && !ev.mods.cmd
-            && !ev.mods.alt
-            && !ev.mods.ctrl
-            && !read_only
-            && self.focused_input().is_some_and(|i| {
-                !i.single_line
-                    && !i.edit.is_secure()
-                    && (i.edit.selection_in_list() || (!ev.mods.shift && i.edit.active_block() == crate::edit::Block::Code))
-            })
-        {
-            let layout = self.focused_layout();
-            if self.with_focused(app, |e| e.key_in_on(ev, layout.as_ref().map(TextLayout::view), key_platform), one) {
-                return Handled;
-            }
+        if !ext_mod && self.try_focused_tab_edit(app, ev, read_only, key_platform, one) {
+            return Handled;
         }
         if !ext_mod {
             match self.focus_key(app, ev, shown, layer_scope, one) {
+                focus::FocusKeyOutcome::Local => {
+                    return if !self.commit.dirty && !one.cold().is_some_and(|c| c.non_reveal_frame_work()) {
+                        input::KeyOutcome::Local
+                    } else {
+                        Handled
+                    };
+                }
                 focus::FocusKeyOutcome::Handled => return Handled,
                 focus::FocusKeyOutcome::FocusExited => return input::KeyOutcome::FocusExited,
                 focus::FocusKeyOutcome::Ignored => {}
@@ -292,59 +284,8 @@ impl RuntimeCore {
             if cmd == 'c' { one.local_only = true; }
             return Handled;
         }
-        let cmd_dispatch = classify_command_dispatch(ev, commands);
-        if cmd_dispatch == CommandDispatch::RunCommands
-            && self.run_focused_edit_commands(app, &commands.cmds, read_only, one)
-        {
+        if self.try_focused_key_edit(app, ev, commands, read_only, key_platform, ext_mod, one) {
             return Handled;
-        }
-        let input_handles = if cmd_dispatch == CommandDispatch::SuppressText
-            || (ext_mod && matches!(&ev.key, crate::edit::Key::Text(_) | crate::edit::Key::Command(_)))
-        {
-            false
-        } else if !ext_mod && ev.control_binding_on(key_platform).is_some() {
-            true
-        } else if !ext_mod
-            && (matches!(&ev.key, crate::edit::Key::Command(_))
-                || (matches!(&ev.key, crate::edit::Key::Text(_)) && ev.edit_command_on(key_platform).is_some()))
-        {
-            match ev.edit_command_on(key_platform) {
-                Some('a') => true,
-                Some('z') => !read_only,
-                Some('y') => !read_only && !mac,
-                Some('b' | 'i' | 'u') => !read_only && self.focused_input().is_some_and(|i| i.edit.format_chord_on(ev, key_platform).is_some()),
-                _ => false,
-            }
-        } else {
-            match &ev.key {
-                crate::edit::Key::Function(_) | crate::edit::Key::ContextMenu | crate::edit::Key::Tab | crate::edit::Key::PageUp | crate::edit::Key::PageDown
-                | crate::edit::Key::Insert | crate::edit::Key::PrintScreen | crate::edit::Key::CapsLock | crate::edit::Key::NumLock | crate::edit::Key::ScrollLock | crate::edit::Key::ModeChange | crate::edit::Key::GroupNext | crate::edit::Key::Pause
-                | crate::edit::Key::Media(_) | crate::edit::Key::BrowserBack | crate::edit::Key::BrowserForward => false,
-                // Alt+Space is the window menu's, so a field leaves it to the shell.
-                _ if ev.is_window_menu_chord_on(key_platform) => false,
-                _ => !ev.is_command_chord_on(key_platform),
-            }
-        };
-        if input_handles && (!read_only || self.focused_input().is_some_and(|i| i.access.is_some())) {
-            if read_only && !read_only_allows_key(ev, key_platform) {
-                one.live_only();
-                return Handled;
-            }
-            let layout = self.focused_layout();
-            if self.with_focused(
-                app,
-                |e| {
-                    let view = layout.as_ref().map(TextLayout::view);
-                    if read_only { e.key_in_read_only_on(ev, view, key_platform) } else { e.key_in_on(ev, view, key_platform) }
-                },
-                one,
-            ) {
-                #[cfg(any(target_os = "linux", test))]
-                if ev.edit_command_on(key_platform) == Some('a') {
-                    self.primary_selection_changed();
-                }
-                return Handled;
-            }
         }
         if self.focused_input().is_none() && self.caret_browse_key(app, ev, one) {
             return Handled;
@@ -404,7 +345,147 @@ impl RuntimeCore {
     /// `None` (or with no hook) builds plain text via `El::pill_copy_text` (when set) or
     /// `TextEdit::selected`, and attaches `TextEdit::selected_html` for rich fields. Cut deletes
     /// the selection and records undo after reading what to copy.
-    pub(in crate::runtime) fn copy_or_cut_focused(&mut self, app: &mut dyn AppDriver, cut: bool, one: &mut Tx) -> bool {
+    pub(in crate::runtime) fn try_focused_tab_edit_impl(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        read_only: bool,
+        key_platform: crate::KeyPlatform,
+        one: &mut Tx,
+    ) -> bool {
+        if ev.key == crate::edit::Key::Tab
+            && !ev.mods.cmd
+            && !ev.mods.alt
+            && !ev.mods.ctrl
+            && !read_only
+            && self.focused_input().is_some_and(|i| {
+                !i.single_line
+                    && !i.edit.is_secure()
+                    && (i.edit.selection_in_list() || (!ev.mods.shift && i.edit.active_block() == crate::edit::Block::Code))
+            })
+        {
+            let layout = self.focused_layout();
+            return self.with_focused(app, |e| e.key_in_on(ev, layout.as_ref().map(TextLayout::view), key_platform), one);
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn try_focused_key_edit_impl(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        commands: &crate::edit::KeyCommands,
+        read_only: bool,
+        key_platform: crate::KeyPlatform,
+        ext_mod: bool,
+        one: &mut Tx,
+    ) -> bool {
+        let mac = key_platform == crate::KeyPlatform::Mac;
+        let cmd_dispatch = classify_command_dispatch(ev, commands);
+        if cmd_dispatch == CommandDispatch::RunCommands
+            && self.run_focused_edit_commands_impl(app, &commands.cmds, read_only, one)
+        {
+            return true;
+        }
+        let input_handles = if cmd_dispatch == CommandDispatch::SuppressText
+            || (ext_mod && matches!(&ev.key, crate::edit::Key::Text(_) | crate::edit::Key::Command(_)))
+        {
+            false
+        } else if !ext_mod && ev.control_binding_on(key_platform).is_some() {
+            true
+        } else if !ext_mod
+            && (matches!(&ev.key, crate::edit::Key::Command(_))
+                || (matches!(&ev.key, crate::edit::Key::Text(_)) && ev.edit_command_on(key_platform).is_some()))
+        {
+            match ev.edit_command_on(key_platform) {
+                Some('a') => true,
+                Some('z') => !read_only,
+                Some('y') => !read_only && !mac,
+                Some('b' | 'i' | 'u') => !read_only && self.focused_input().is_some_and(|i| i.edit.format_chord_on(ev, key_platform).is_some()),
+                _ => false,
+            }
+        } else {
+            match &ev.key {
+                crate::edit::Key::Function(_) | crate::edit::Key::ContextMenu | crate::edit::Key::Tab | crate::edit::Key::PageUp | crate::edit::Key::PageDown
+                | crate::edit::Key::Insert | crate::edit::Key::PrintScreen | crate::edit::Key::CapsLock | crate::edit::Key::NumLock | crate::edit::Key::ScrollLock | crate::edit::Key::ModeChange | crate::edit::Key::GroupNext | crate::edit::Key::Pause
+                | crate::edit::Key::Media(_) | crate::edit::Key::BrowserBack | crate::edit::Key::BrowserForward => false,
+                // Alt+Space is the window menu's, so a field leaves it to the shell.
+                _ if ev.is_window_menu_chord_on(key_platform) => false,
+                _ => !ev.is_command_chord_on(key_platform),
+            }
+        };
+        if input_handles && (!read_only || self.focused_input().is_some_and(|i| i.access.is_some())) {
+            if read_only && !read_only_allows_key(ev, key_platform) {
+                one.live_only();
+                return true;
+            }
+            let layout = self.focused_layout();
+            if self.with_focused(
+                app,
+                |e| {
+                    let view = layout.as_ref().map(TextLayout::view);
+                    if read_only { e.key_in_read_only_on(ev, view, key_platform) } else { e.key_in_on(ev, view, key_platform) }
+                },
+                one,
+            ) {
+                #[cfg(any(target_os = "linux", test))]
+                if ev.edit_command_on(key_platform) == Some('a') {
+                    self.primary_selection_changed();
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(in crate::runtime) fn paste_into_focused_field_impl(
+        &mut self,
+        app: &mut dyn AppDriver,
+        content: &crate::ClipboardContent,
+        commit_content: bool,
+        one: &mut Tx,
+    ) -> (bool, bool) {
+        let hook = self.focused_input().and_then(|i| i.paste.clone());
+        let own_pills = content.has_own_pills();
+        let mut field_accepted = false;
+        let into_field = |mut state: crate::states::States<'_>,
+                          access: &crate::el::EditFn,
+                          tx: &mut Tx| {
+            if commit_content && access(state.reborrow()).is_none_or(|e| e.is_secure()) {
+                return EditOutcome::default();
+            }
+            if hook.is_some_and(|hook| hook(state.reborrow(), content, tx)) {
+                field_accepted = true;
+                return EditOutcome::default();
+            }
+            let Some(edit) = access(state) else {
+                return EditOutcome::default();
+            };
+            // A rich field keeps the paste's formatting. The HTML was sanitised when it
+            // was read, and `from_html` keeps only its own safe subset anyway.
+            if let Some(html) = content.html()
+                && edit.is_rich()
+                && !edit.is_secure()
+            {
+                field_accepted = true;
+                return if own_pills {
+                    edit.paste_html_with_pills(html, content.text())
+                } else {
+                    edit.paste_html(html, content.text())
+                };
+            }
+            if !content.has_plain() {
+                return EditOutcome::default();
+            }
+            field_accepted = true;
+            edit.paste(content.text())
+        };
+        let pasted = !self.focused_input_read_only() && self.with_focused_state(app, into_field, one);
+        (pasted, field_accepted)
+    }
+
+    pub(in crate::runtime) fn copy_or_cut_focused_impl(&mut self, app: &mut dyn AppDriver, cut: bool, one: &mut Tx) -> bool {
         if cut && self.focused_input_read_only() {
             return false;
         }
@@ -427,12 +508,14 @@ impl RuntimeCore {
             if secure || !has_selection {
                 return EditOutcome::default();
             }
+            let before_writes = tx.copy_write_count();
             let custom = copy_hook
                 .as_ref()
                 .and_then(|hook| hook(state.reborrow(), cut, tx));
+            let took_via_tx = tx.copy_write_count() != before_writes && tx.has_pending_copy();
             if let Some(content) = custom {
                 tx.copy_rich(content);
-            } else {
+            } else if !took_via_tx {
                 let Some(edit) = access(state.reborrow()) else { return EditOutcome::default(); };
                 edit.sync_invariants();
                 if focused_secure || edit.is_secure() {
@@ -467,7 +550,7 @@ impl RuntimeCore {
     /// Offer `ev` to the focused text field's `El::on_input_key` handler. If it consumes the key
     /// and changes the field's text or caret, keep the caret in view after the commit, as an
     /// editor-handled edit does.
-    pub(in crate::runtime) fn run_input_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
+    pub(in crate::runtime) fn run_input_key_impl(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
         if self.focused_input_disabled() { return false; }
         let Some((f, access, input_budget)) = self.focused_input().and_then(|input| Some((input.key.clone()?, input.access.clone(), input.input_budget))) else {
             return false;
@@ -534,7 +617,7 @@ impl RuntimeCore {
         ((view_h * 0.9 / line_h).floor() as usize).clamp(1, 200)
     }
 
-    fn run_focused_edit_commands(
+    pub(in crate::runtime) fn run_focused_edit_commands_impl(
         &mut self,
         app: &mut dyn AppDriver,
         cmds: &[crate::edit::EditCmd],
@@ -572,24 +655,25 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn with_focused(&mut self, app: &mut dyn AppDriver, f: impl FnOnce(&mut crate::edit::TextEdit) -> EditOutcome, tx: &mut Tx) -> bool {
         let mut f = Some(f);
-        self.with_focused_state_dyn(app, &mut |state, access, _| access(state).map_or_else(EditOutcome::default, f.take().expect("focused edit runs once")), tx)
+        self.with_focused_state_dyn(app, &mut |state, access, _| access(state).map_or_else(EditOutcome::default, f.take().expect("focused edit runs once")), false, tx)
     }
 
     /// [`Self::with_focused`] for an edit that needs the app state (an app's paste hook).
     #[inline]
     pub(in crate::runtime) fn with_focused_state(&mut self, app: &mut dyn AppDriver, f: impl FnOnce(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> EditOutcome, tx: &mut Tx) -> bool {
         let mut f = Some(f);
-        self.with_focused_state_dyn(app, &mut |state, access, tx| f.take().expect("focused edit runs once")(state, access, tx), tx)
+        self.with_focused_state_dyn(app, &mut |state, access, tx| f.take().expect("focused edit runs once")(state, access, tx), true, tx)
     }
 
-    fn with_focused_state_dyn(
+    pub(in crate::runtime) fn with_focused_state_dyn_impl(
         &mut self,
         app: &mut dyn AppDriver,
         f: &mut dyn FnMut(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> EditOutcome,
+        app_closure: bool,
         tx: &mut Tx,
     ) -> bool {
         if self.focused_input_disabled() { return false; }
-        let Some(path) = self.kbd.focus.owned() else { return false };
+        if self.kbd.focus.path().is_none() { return false; }
         let Some((access, submit, change, selection_change, animate_layout, single_line, secure, revealed_override, line_home_end_override, overrides)) =
             self.focused_input().map(|i| (
                 i.access.clone(),
@@ -607,14 +691,16 @@ impl RuntimeCore {
             return false;
         };
         let Some(access) = access else { return false };
-        let Some((saved_overrides, before, before_sel)) = access(app.states()).map(|edit| {
+        let use_rev_change = !app_closure && !secure;
+        let Some((saved_overrides, before_fp, before_rev, before_sel)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
             let saved = crate::runtime::selection::click::SavedEditOverrides::apply(edit, overrides);
-            let before = change.as_ref().map(|_| zeroize::Zeroizing::new(edit.text.clone()));
-            (saved, before, edit.carets())
+            let before_fp = (change.is_some() && !use_rev_change).then(|| edit.text_fingerprint());
+            let before_rev = edit.content_revision();
+            (saved, before_fp, before_rev, edit.caret_stamp())
         }) else { return false };
         let field_local = self.focused_input_local_only();
         self.edit.input_click.clear_last();
@@ -629,13 +715,19 @@ impl RuntimeCore {
         self.edit.caret_follow = true;
         self.edit.caret_blink.activity();
         if let Some(change) = change
-            && access(app.states()).is_some_and(|e| before.as_ref().map(|s| s.as_str()) != Some(e.text.as_str()))
+            && access(app.states()).is_some_and(|e| {
+                if use_rev_change {
+                    e.content_revision() != before_rev
+                } else {
+                    before_fp != Some(e.text_fingerprint())
+                }
+            })
         {
             change(app.states(), tx);
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
         }
-        let after = access(app.states()).map(|e| (e.carets(), e.has_any_selection()));
-        if let Some((after_sel, _has_sel)) = after && before_sel != after_sel {
+        let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection()));
+        if let Some((after_sel, _has_sel)) = after && !before_sel.same_carets(&after_sel) {
             if let Some(selection_change) = selection_change {
                 selection_change(app.states(), tx);
             }
@@ -658,7 +750,7 @@ impl RuntimeCore {
         if out.submit
             && let Some(sub) = submit
         {
-            log_event!(self, "submit {path}");
+            log_event!(self, "submit {}", self.kbd.focus.path().unwrap_or_default());
             tx.commit = tx.commit.animated();
             sub(app.states(), tx);
         } else if out.submit {

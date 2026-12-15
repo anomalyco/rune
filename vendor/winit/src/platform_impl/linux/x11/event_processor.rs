@@ -135,7 +135,7 @@ impl EventProcessor {
 
         if handled {
             if let Err(err) = Self::window_target(&self.target).xconn.flush_requests() {
-                tracing::warn!("failed to flush X11 IME requests: {err:?}");
+                crate::tracing::warn!("failed to flush X11 IME requests: {err:?}");
             }
         }
 

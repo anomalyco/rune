@@ -89,6 +89,7 @@ pub fn scope_is_tileable(
             && c.shader.is_none()
             && c.mask.is_none()
             && c.motion_blur.is_none()
+            && c.drop_shadow.is_none()
             && c.scroll_fade_blur.is_none()
             && c.opacity == 1.0
             && c.blend == Blend::SourceOver
@@ -111,6 +112,29 @@ fn take_exact_bucket(pool: &mut Vec<Target>, bucket: [u32; 2]) -> Option<Target>
         .iter()
         .position(|t| t.texture.width() == bucket[0] && t.texture.height() == bucket[1])?;
     Some(pool.swap_remove(pos))
+}
+
+pub(super) fn layer_is_plain_tileable(l: &Layer) -> bool {
+    l.blur == 0.0
+        && l.shader.is_none()
+        && l.mask.is_none()
+        && l.motion_blur.is_none()
+        && l.scroll_fade_blur.is_none()
+        && l.drop_shadow.is_none()
+        && l.turn.is_none()
+        && !l.free
+        && l.blend == Blend::SourceOver
+        && l.blend_mode.is_normal()
+}
+
+pub(super) fn has_scroll_fade_blur_ancestor(mut parent: Option<usize>, plan: &[Layer]) -> bool {
+    while let Some(p) = parent {
+        if plan[p].scroll_fade_blur.is_some() {
+            return true;
+        }
+        parent = plan[p].parent;
+    }
+    false
 }
 
 fn has_tiled_ancestor(
@@ -295,17 +319,9 @@ impl Renderer {
             if out.accepted.iter().any(|c| c.node == node) {
                 continue;
             }
-            let plain = l.blur == 0.0
-                && l.shader.is_none()
-                && l.mask.is_none()
-                && l.motion_blur.is_none()
-                && l.scroll_fade_blur.is_none()
-                && l.turn.is_none()
-                && !l.free
-                && l.blend == Blend::SourceOver
-                && l.blend_mode.is_normal();
-            let grid = if plain
+            let grid = if layer_is_plain_tileable(l)
                 && !has_tiled_ancestor(l.parent, &self.layers.plan, &out.accepted)
+                && !has_scroll_fade_blur_ancestor(l.parent, &self.layers.plan)
                 && scope_is_tileable(
                     index,
                     &self.layers.plan,
@@ -503,10 +519,12 @@ impl Renderer {
                 let mut t = if let Some(mut r) = take_exact_bucket(&mut recycled, tp.bucket) {
                     self.layers.slabs.reset_slot(r.slab_slot.index());
                     self.rebind_if_stale(device, &mut r);
+                    crate::build_obs::emit_layer_target_allocated(tp.bucket, r.texture.format(), true);
                     r
                 } else if let Some(mut s) = take_exact_bucket(&mut self.layers.spare, tp.bucket) {
                     self.layers.slabs.reset_slot(s.slab_slot.index());
                     self.rebind_if_stale(device, &mut s);
+                    crate::build_obs::emit_layer_target_allocated(tp.bucket, s.texture.format(), true);
                     s
                 } else {
                     let rest_self = &cur.missing[mi + 1..];

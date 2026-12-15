@@ -208,6 +208,7 @@ pub(super) struct Composite {
 
 impl Composite {
     pub(super) fn try_new(gpu: &Gpu, backdrop: &Path, size: (u32, u32)) -> Result<Composite, String> {
+        crate::gpu::register_metal_wgsl_compiler();
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("desktop"), source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -435,25 +436,57 @@ fn backdrop_error(path: &Path, detail: &dyn std::fmt::Display) -> String {
 /// The backdrop scaled to cover `size` pixels, centred and cropped, as opaque sRGB RGBA.
 #[cfg(feature = "png")]
 pub(super) fn fit_backdrop(path: &Path, (w, h): (u32, u32)) -> Result<Vec<u8>, String> {
-    let fail = |e: ::image::ImageError| backdrop_error(path, &e);
-    let (iw, ih) = ::image::image_dimensions(path).map_err(fail)?;
+    use std::io::{BufReader, Read as _, Seek as _};
+    const HEADER_PROBE_BYTES: u64 = 256 * 1024;
+    if w == 0 || h == 0 {
+        return Err(backdrop_error(path, &"empty backdrop output size"));
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| backdrop_error(path, &e))?;
+    let mut header = Vec::new();
+    file.by_ref()
+        .take(HEADER_PROBE_BYTES)
+        .read_to_end(&mut header)
+        .map_err(|e| backdrop_error(path, &e))?;
+    let probe_limits = crate::image::ImageLimits::new()
+        .with_max_source_side(u32::MAX)
+        .with_max_source_pixels(u64::MAX)
+        .with_max_source_alloc(u64::MAX);
+    let info = crate::image::probe_raster(&header, probe_limits).map_err(|e| backdrop_error(path, &e))?;
+    drop(header);
+    let [iw, ih] = info.encoded_size;
     if iw.max(ih) > MAX_BACKDROP {
         return Err(backdrop_error(path, &format_args!("{iw}x{ih} pixels; a backdrop is at most {MAX_BACKDROP} pixels a side")));
     }
-    let image = ::image::open(path).map_err(fail)?.into_rgba8();
-    let (iw, ih) = image.dimensions();
+    file.rewind().map_err(|e| backdrop_error(path, &e))?;
+    let (iw, ih, rgba) = decode_backdrop_png(BufReader::new(file), iw, ih).map_err(|e| backdrop_error(path, &e))?;
     // The centred part of the source with the output's aspect, then scaled to the output.
     let (cw, ch) = if u64::from(iw) * u64::from(h) > u64::from(ih) * u64::from(w) {
         (((f64::from(ih) * f64::from(w) / f64::from(h)).round() as u32).clamp(1, iw), ih)
     } else {
         (iw, ((f64::from(iw) * f64::from(h) / f64::from(w)).round() as u32).clamp(1, ih))
     };
-    let crop = ::image::imageops::crop_imm(&image, (iw - cw) / 2, (ih - ch) / 2, cw, ch);
-    let image = if (cw, ch) == (w, h) { crop.to_image() } else { ::image::imageops::resize(&*crop, w, h, ::image::imageops::FilterType::CatmullRom) };
+    let cropped = if (cw, ch) == (iw, ih) {
+        rgba
+    } else {
+        let x0 = ((iw - cw) / 2) as usize;
+        let y0 = ((ih - ch) / 2) as usize;
+        let src_stride = (iw as usize) * 4;
+        let row_bytes = (cw as usize) * 4;
+        let mut buf = Vec::with_capacity(row_bytes * (ch as usize));
+        for y in 0..ch as usize {
+            let start = (y0 + y) * src_stride + x0 * 4;
+            buf.extend_from_slice(&rgba[start..start + row_bytes]);
+        }
+        buf
+    };
+    let resized = if (cw, ch) == (w, h) {
+        cropped
+    } else {
+        resize_catmull_rom(&cropped, cw, ch, w, h)
+    };
     let len = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).ok_or_else(|| format!("{w}x{h} pixels is too large"))?;
     let mut out = Vec::with_capacity(len);
-    for p in image.pixels() {
-        let [r, g, b, a] = p.0;
+    for &[r, g, b, a] in resized.as_chunks::<4>().0 {
         if a == 255 {
             out.extend([r, g, b, 255]);
         } else if a == 0 {
@@ -465,6 +498,230 @@ pub(super) fn fit_backdrop(path: &Path, (w, h): (u32, u32)) -> Result<Vec<u8>, S
         }
     }
     Ok(out)
+}
+
+/// Decodes a PNG backdrop up to [`MAX_BACKDROP`] pixels on a side into straight-alpha RGBA8
+/// directly through `png::Decoder`, without capping valid `<= MAX_BACKDROP × MAX_BACKDROP`
+/// bitmaps at `rune_image`'s 256 MiB texture-atlas limit.
+#[cfg(feature = "png")]
+fn decode_backdrop_png(
+    stream: impl std::io::BufRead + std::io::Seek,
+    probed_w: u32,
+    probed_h: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let max_bytes = u64::from(probed_w)
+        .saturating_mul(u64::from(probed_h))
+        .saturating_mul(8)
+        .saturating_add(1024 * 1024);
+    let png_limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut decoder = png::Decoder::new_with_limits(stream, png::Limits { bytes: png_limit });
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let info = decoder.read_header_info().map_err(|e| e.to_string())?;
+    let (w, h) = (info.width, info.height);
+    if w == 0 || h == 0 || w.max(h) > MAX_BACKDROP {
+        return Err(format!("{w}x{h} pixels; a backdrop is at most {MAX_BACKDROP} pixels a side"));
+    }
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let (color_type, bit_depth) = reader.output_color_type();
+    let raw_size = reader.output_buffer_size().ok_or_else(|| "PNG buffer size overflow".to_owned())?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(raw_size).map_err(|_| "PNG exceeds available memory".to_owned())?;
+    raw.resize(raw_size, 0);
+    let frame = reader.next_frame(&mut raw).map_err(|e| e.to_string())?;
+    raw.truncate(frame.buffer_size());
+
+    let round16 = |hi: u8, lo: u8| ((u32::from(u16::from_be_bytes([hi, lo])) + 128) / 257) as u8;
+    let out_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "PNG RGBA size overflow".to_owned())?;
+    let rgba = match (color_type, bit_depth) {
+        (png::ColorType::Rgba, png::BitDepth::Eight) => raw,
+        (png::ColorType::Rgb, png::BitDepth::Eight) => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
+            for &[r, g, b] in raw.as_chunks::<3>().0 {
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            out
+        }
+        (png::ColorType::Grayscale, png::BitDepth::Eight) => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
+            for &g in &raw {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
+            for &[g, a] in raw.as_chunks::<2>().0 {
+                out.extend_from_slice(&[g, g, g, a]);
+            }
+            out
+        }
+        (png::ColorType::Rgba, png::BitDepth::Sixteen) => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
+            for &[rh, rl, gh, gl, bh, bl, ah, al] in raw.as_chunks::<8>().0 {
+                out.extend_from_slice(&[round16(rh, rl), round16(gh, gl), round16(bh, bl), round16(ah, al)]);
+            }
+            out
+        }
+        (png::ColorType::Rgb, png::BitDepth::Sixteen) => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
+            for &[rh, rl, gh, gl, bh, bl] in raw.as_chunks::<6>().0 {
+                out.extend_from_slice(&[round16(rh, rl), round16(gh, gl), round16(bh, bl), 255]);
+            }
+            out
+        }
+        (png::ColorType::Grayscale, png::BitDepth::Sixteen) => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
+            for &[gh, gl] in raw.as_chunks::<2>().0 {
+                let g = round16(gh, gl);
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Sixteen) => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
+            for &[gh, gl, ah, al] in raw.as_chunks::<4>().0 {
+                let g = round16(gh, gl);
+                out.extend_from_slice(&[g, g, g, round16(ah, al)]);
+            }
+            out
+        }
+        _ => return Err(format!("unsupported PNG color format ({color_type:?}, {bit_depth:?})")),
+    };
+    Ok((w, h, rgba))
+}
+
+/// Keys cubic Catmull–Rom kernel (`B = 0, C = 0.5`, support radius `2.0`).
+#[cfg(feature = "png")]
+#[inline]
+fn catmull_rom(x: f32) -> f32 {
+    let x = x.abs();
+    if x < 1.0 {
+        (1.5 * x - 2.5) * x * x + 1.0
+    } else if x < 2.0 {
+        ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// 1D separable Catmull–Rom filter taps for one axis (`src_len -> dst_len`), matching
+/// `image::imageops::FilterType::CatmullRom` (support radius `2.0 * (src_len / dst_len).max(1.0)`).
+#[cfg(feature = "png")]
+fn catmull_rom_taps(src_len: u32, dst_len: u32) -> (Vec<(usize, usize, usize)>, Vec<f32>) {
+    let ratio = src_len as f32 / dst_len as f32;
+    let scale = ratio.max(1.0);
+    let support = 2.0 * scale;
+    let max_idx = (src_len - 1) as f32;
+    let mut spans = Vec::with_capacity(dst_len as usize);
+    let mut weights = Vec::with_capacity(dst_len as usize * (support.ceil() as usize * 2 + 2));
+    for i in 0..dst_len {
+        let center = (i as f32 + 0.5) * ratio - 0.5;
+        let left = (center - support).floor().max(0.0) as usize;
+        let right = (center + support).ceil().min(max_idx) as usize;
+        let start = weights.len();
+        let mut sum = 0.0f32;
+        for s in left..=right {
+            let w = catmull_rom((s as f32 - center) / scale);
+            weights.push(w);
+            sum += w;
+        }
+        if sum.abs() > f32::EPSILON {
+            let inv = 1.0 / sum;
+            for w in &mut weights[start..] {
+                *w *= inv;
+            }
+            spans.push((left, right - left + 1, start));
+        } else {
+            weights.truncate(start);
+            let nearest = center.round().clamp(0.0, max_idx) as usize;
+            weights.push(1.0);
+            spans.push((nearest, 1, start));
+        }
+    }
+    (spans, weights)
+}
+
+/// Separable Catmull–Rom RGBA8 resizer matching `image::imageops::FilterType::CatmullRom`.
+#[cfg(feature = "png")]
+fn resize_catmull_rom(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let src_px = src.as_chunks::<4>().0;
+
+    let horiz: Vec<[u8; 4]> = if sw == dw {
+        src_px.to_vec()
+    } else {
+        let (x_spans, x_weights) = catmull_rom_taps(src_w, dst_w);
+        let mut tmp = vec![[0u8; 4]; dw * sh];
+        for (src_row, dst_row) in src_px.chunks_exact(sw).zip(tmp.chunks_exact_mut(dw)) {
+            for (&(left, count, w_off), dst) in x_spans.iter().zip(dst_row.iter_mut()) {
+                let mut acc = [0.0f32; 4];
+                for (p, &w) in src_row[left..left + count].iter().zip(&x_weights[w_off..w_off + count]) {
+                    acc[0] += f32::from(p[0]) * w;
+                    acc[1] += f32::from(p[1]) * w;
+                    acc[2] += f32::from(p[2]) * w;
+                    acc[3] += f32::from(p[3]) * w;
+                }
+                *dst = [
+                    acc[0].clamp(0.0, 255.0).round() as u8,
+                    acc[1].clamp(0.0, 255.0).round() as u8,
+                    acc[2].clamp(0.0, 255.0).round() as u8,
+                    acc[3].clamp(0.0, 255.0).round() as u8,
+                ];
+            }
+        }
+        tmp
+    };
+
+    let mut out = vec![0u8; dw * dh * 4];
+    if sh == dh {
+        for (p, dst) in horiz.iter().zip(out.as_chunks_mut::<4>().0) {
+            *dst = *p;
+        }
+        return out;
+    }
+    let (y_spans, y_weights) = catmull_rom_taps(src_h, dst_h);
+    let mut row_acc = vec![[0.0f32; 4]; dw];
+    for (&(top, count, w_off), dst_row) in y_spans.iter().zip(out.chunks_exact_mut(dw * 4)) {
+        row_acc.fill([0.0; 4]);
+        for (dy_off, &w) in y_weights[w_off..w_off + count].iter().enumerate() {
+            if w == 0.0 {
+                continue;
+            }
+            let src_row = &horiz[(top + dy_off) * dw..(top + dy_off + 1) * dw];
+            for (acc, p) in row_acc.iter_mut().zip(src_row) {
+                acc[0] += f32::from(p[0]) * w;
+                acc[1] += f32::from(p[1]) * w;
+                acc[2] += f32::from(p[2]) * w;
+                acc[3] += f32::from(p[3]) * w;
+            }
+        }
+        for (acc, dst) in row_acc.iter().zip(dst_row.as_chunks_mut::<4>().0) {
+            *dst = [
+                acc[0].clamp(0.0, 255.0).round() as u8,
+                acc[1].clamp(0.0, 255.0).round() as u8,
+                acc[2].clamp(0.0, 255.0).round() as u8,
+                acc[3].clamp(0.0, 255.0).round() as u8,
+            ];
+        }
+    }
+    out
 }
 
 /// `size` points at `scale` in whole pixels, when a texture of at most `max` a side holds them.

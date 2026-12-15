@@ -11,7 +11,6 @@
 /// abandoned unsubmitted.
 pub struct TrackedEncoder {
     key: u64,
-    #[cfg(not(target_arch = "wasm32"))]
     descriptor_scope: Option<(
         crate::layers::descriptor::TrackedDescriptorTable,
         crate::layers::encode::EncoderKey,
@@ -33,14 +32,12 @@ impl TrackedEncoder {
         let key = rune_staging::OwnedBuffer::register_guarded_encoder(&encoder);
         Self {
             key,
-            #[cfg(not(target_arch = "wasm32"))]
             descriptor_scope: None,
             encoder: Some(encoder),
             settled: false,
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(super) fn from_encoder_for(
         encoder: wgpu::CommandEncoder,
@@ -82,7 +79,6 @@ impl TrackedEncoder {
     #[inline]
     pub(super) fn settle_submitted(mut self) {
         self.settled = true;
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some((table, dk)) = self.descriptor_scope.take() {
             crate::layers::descriptor::confirm_tracked_encoder(&table, &dk);
         }
@@ -114,7 +110,6 @@ impl Drop for TrackedEncoder {
         }
         // Drop any unsubmitted encoder first, then settle its retired resources synchronously.
         drop(self.encoder.take());
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some((table, dk)) = self.descriptor_scope.take() {
             crate::layers::descriptor::drop_tracked_encoder(&table, &dk);
         }

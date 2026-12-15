@@ -1,0 +1,378 @@
+//! Tests for post-callback focus re-validation and in-pass `live_only` focus redirects in
+//! `settle_reads_and_focus` / `sync_requested_focus` (`#7293`).
+
+use std::cell::Cell;
+
+use super::*;
+use crate::{Cx, El, Env, Spring, col, el};
+
+fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+    rt.core()
+        .focused_index()
+        .and_then(|i| rt.core().tree.nodes[i].key.as_deref().map(str::to_owned))
+}
+
+fn btn(key: &'static str) -> El {
+    el().key(key)
+        .role("button")
+        .label(key)
+        .size(96.0, 28.0)
+        .focusable(true)
+}
+
+#[test]
+fn on_focus_change_disabling_or_unmounting_target_revalidates_in_same_commit() {
+    #[derive(Default)]
+    struct S {
+        disable_a: bool,
+        unmount_a: bool,
+        action_on_focus: u8, // 1 = disable, 2 = unmount
+        no_rescue: bool,
+        events: Vec<(&'static str, bool)>,
+    }
+
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        if s.no_rescue {
+            cx.no_focus_rescue();
+        }
+        col().key("root").size(240.0, 160.0)
+            .children((!s.unmount_a).then(|| {
+                btn("a")
+                    .disabled(s.disable_a)
+                    .on_focus_change(|s: &mut S, focused, _| {
+                        s.events.push(("a", focused));
+                        if focused {
+                            match s.action_on_focus {
+                                1 => s.disable_a = true,
+                                2 => s.unmount_a = true,
+                                _ => {}
+                            }
+                        }
+                    })
+            }))
+            .child(btn("b").on_focus_change(|s: &mut S, focused, _| {
+                s.events.push(("b", focused));
+            }))
+    }
+
+    // 1. Disabling newly focused target inside on_focus_change drops focus in the same commit
+    //    under no_focus_rescue (and rescues to sibling "b" when rescue is enabled).
+    for no_rescue in [true, false] {
+        let mut rt = Runtime::new(
+            S { action_on_focus: 1, no_rescue, ..S::default() },
+            view,
+            (240.0, 160.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("a", true));
+        rt.frame(0.0);
+        assert_ne!(
+            focused_key(&rt).as_deref(),
+            Some("a"),
+            "no_rescue={no_rescue}: disabled target must not remain focused after commit"
+        );
+        if no_rescue {
+            assert_eq!(focused_key(&rt), None);
+            assert!(rt.core().kbd.focus.path().is_none(), "disabled target must clear raw focus path");
+        } else {
+            assert_eq!(focused_key(&rt).as_deref(), Some("b"));
+        }
+    }
+
+    // 2. Unmounting newly focused target inside on_focus_change re-validates in the same commit.
+    let mut rt = Runtime::new(
+        S { action_on_focus: 2, no_rescue: true, ..S::default() },
+        view,
+        (240.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("a", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt), None, "unmounted target must not retain stale focus");
+    assert!(rt.core().kbd.focus.path().is_none(), "unmounted target must clear raw focus path");
+}
+
+#[test]
+fn revalidation_preserves_focus_returned_and_pending_focus_step() {
+    // 1. Re-validating after a non-live_only on_focus_change keeps `focus_returned` intact so a
+    //    modal opening in the same commit restores to `focus_before_commit` ("origin") rather than
+    //    the returned-to trigger ("trigger").
+    #[derive(Default)]
+    struct ReturnState {
+        modal_open: bool,
+        noted: usize,
+        redirect_target: Option<&'static str>,
+    }
+    fn return_view(s: &ReturnState, _: &mut Cx<ReturnState>) -> El {
+        col().key("root").size(240.0, 200.0)
+            .child(btn("origin"))
+            .child(btn("other"))
+            .child(
+                btn("trigger").on_focus_change(|s: &mut ReturnState, focused, tx| {
+                    if focused {
+                        s.noted += 1;
+                        if let Some(target) = s.redirect_target {
+                            tx.focus(target, true);
+                        }
+                    }
+                }),
+            )
+            .children(s.modal_open.then(|| {
+                col().key("dialog")
+                    .role("dialog")
+                    .size(180.0, 100.0)
+                    .modal_trap()
+                    .child(btn("inside"))
+            }))
+    }
+
+    let mut rt = Runtime::new(ReturnState::default(), return_view, (240.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("origin", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("origin"));
+
+    // 1a. Return focus to "trigger" (whose non-live_only on_focus_change triggers re-validation)
+    //     in the same commit that opens "dialog". Preserving `focus_returned` makes the dialog
+    //     record "origin" as its restore target.
+    rt.update(|s, tx| {
+        s.modal_open = true;
+        tx.return_focus("trigger", true);
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.noted, 1);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inside"));
+
+    rt.update(|s, _| s.modal_open = false);
+    rt.frame(0.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("origin"),
+        "re-validation must preserve focus_returned for modal restore target"
+    );
+
+    // 1b. When re-validation receives an explicit redirect to "other", `focus_returned` clears
+    //     so the newly opened dialog records "other" (not "origin") as its restore target.
+    rt.update(|s, tx| {
+        s.redirect_target = Some("other");
+        s.modal_open = true;
+        tx.return_focus("trigger", true);
+    });
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inside"));
+
+    rt.update(|s, _| {
+        s.redirect_target = None;
+        s.modal_open = false;
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("other"),
+        "re-validation redirect must clear focus_returned"
+    );
+
+    // 1c. Even an UNRESOLVED explicit request (`tx.focus("missing", true)`) during re-validation
+    //     must clear `focus_returned` rather than falling through as if no request arrived.
+    rt.update(|_, tx| tx.focus("origin", true));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.redirect_target = Some("missing");
+        s.modal_open = true;
+        tx.return_focus("trigger", true);
+    });
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inside"));
+
+    rt.update(|s, _| {
+        s.redirect_target = None;
+        s.modal_open = false;
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("trigger"),
+        "unresolved explicit tx.focus during re-validation must still clear focus_returned"
+    );
+
+    // 2. Re-validating after a non-live_only on_focus_change(false) must preserve
+    //    `pending_focus_step` (`Tx::focus_next_in`) so `sync_focus_step` advances inside the scope.
+    #[derive(Default)]
+    struct StepState {
+        hide_a: bool,
+        blur_notes: usize,
+    }
+    fn step_view(s: &StepState, _: &mut Cx<StepState>) -> El {
+        col().key("root").size(240.0, 200.0)
+            .child(btn("outside"))
+            .child(
+                col().key("panel").size(200.0, 140.0)
+                    .children((!s.hide_a).then(|| {
+                        btn("a").on_focus_change(|s: &mut StepState, focused, _| {
+                            if !focused {
+                                s.blur_notes += 1;
+                            }
+                        })
+                    }))
+                    .child(btn("b"))
+                    .child(btn("c")),
+            )
+    }
+
+    let mut srt = Runtime::new(StepState::default(), step_view, (240.0, 200.0), Env::new(true, 1.0));
+    srt.frame(0.0);
+    srt.update(|_, tx| tx.focus("a", true));
+    srt.frame(0.0);
+    assert_eq!(focused_key(&srt).as_deref(), Some("a"));
+
+    // Unmount "a" (so its non-live_only on_focus_change(false) forces re-validation) while asking
+    // `tx.focus_next_in("panel", true)`. `pending_focus_step` must survive re-validation and land
+    // on "b" instead of being overwritten with `None`.
+    srt.update(|s, tx| {
+        s.hide_a = true;
+        tx.focus_next_in("panel", true);
+    });
+    srt.frame(0.0);
+    assert_eq!(srt.state.blur_notes, 1);
+    assert_eq!(
+        focused_key(&srt).as_deref(),
+        Some("b"),
+        "pending_focus_step must survive post-callback re-validation"
+    );
+}
+
+#[test]
+fn live_only_focus_redirect_and_blur_settle_in_pass_without_remeasure_or_instant_snap() {
+    #[derive(Default)]
+    struct RedirectState {
+        shifted: bool,
+        blur_instead: bool,
+        builds: Cell<usize>,
+        a_focused: usize,
+        c_focused: usize,
+    }
+
+    fn view(s: &RedirectState, _: &mut Cx<RedirectState>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        col().key("root").size(240.0, 220.0)
+            .child(
+                el().key("spring_box")
+                    .mt(if s.shifted { 80.0 } else { 0.0 })
+                    .size(40.0, 20.0)
+                    .motion(Spring::new(0.4, 0.0)),
+            )
+            .child(btn("a").on_focus_change(|s: &mut RedirectState, focused, tx| {
+                tx.live_only();
+                if focused {
+                    s.a_focused += 1;
+                    if s.blur_instead {
+                        tx.blur();
+                    } else {
+                        tx.focus("c", true);
+                    }
+                }
+            }))
+            .child(btn("c").on_focus_change(|s: &mut RedirectState, focused, tx| {
+                tx.live_only();
+                if focused {
+                    s.c_focused += 1;
+                }
+            }))
+    }
+
+    for blur_instead in [false, true] {
+        let mut rt = Runtime::new(
+            RedirectState { blur_instead, ..RedirectState::default() },
+            view,
+            (240.0, 220.0),
+            Env::new(true, 1.0),
+        );
+        rt.check_live_only(false);
+        rt.frame(0.0);
+
+        let y0 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+        let builds0 = rt.state.builds.get();
+        let commits0 = rt.stats.commits;
+
+        rt.update(|s, tx| {
+            s.shifted = true;
+            tx.animated();
+            tx.focus("a", true);
+        });
+        let animating = rt.frame(1.0 / 60.0);
+        let y1 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+
+        let expected = if blur_instead { None } else { Some("c") };
+        assert_eq!(focused_key(&rt).as_deref(), expected, "blur_instead={blur_instead}");
+        assert_eq!(rt.state.a_focused, 1);
+        assert_eq!(rt.state.c_focused, usize::from(!blur_instead));
+        assert_eq!(
+            rt.state.builds.get(),
+            builds0 + 1,
+            "blur_instead={blur_instead}: live_only focus redirect/blur must do 0 extra view re-measures"
+        );
+        assert_eq!(
+            rt.stats.commits,
+            commits0 + 1,
+            "blur_instead={blur_instead}: must settle in a single commit without focus_follow_up"
+        );
+        assert!(
+            animating && y1 < y0 + 79.0,
+            "blur_instead={blur_instead}: must not snap concurrent spring via Commit::Instant (y0={y0}, y1={y1})"
+        );
+    }
+}
+#[test]
+fn focus_next_in_ignores_exiting_tail_node_for_lost_from() {
+    #[derive(Default)]
+    struct State {
+        remove_first: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .key("root")
+            .size(240.0, 160.0)
+            .child(
+                col()
+                    .key("scope")
+                    .size(220.0, 140.0)
+                    .children((!s.remove_first).then(|| {
+                        btn("first").transition(rune_motion::Transition::opacity())
+                    }))
+                    .child(btn("second"))
+                    .child(btn("third")),
+            )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (240.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("first", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("first"));
+
+    // Unmount "first" with an active exit transition while stepping forward inside "scope".
+    // The exiting tail node sits after live stops in `tree.nodes`, so `lost_from` must ignore it
+    // instead of placing `tab_sort_key` past "second" and "third".
+    rt.update(|s, tx| {
+        s.remove_first = true;
+        tx.animated();
+        tx.focus_next_in("scope", true);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.key.as_deref() == Some("first")),
+        "unmounted button must remain in the exiting tail during its exit transition"
+    );
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("second"),
+        "focus_next_in must land on the first live stop instead of failing past exiting tail nodes"
+    );
+}

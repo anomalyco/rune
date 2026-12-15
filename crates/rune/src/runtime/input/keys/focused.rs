@@ -46,9 +46,9 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn focused_layout(&mut self) -> Option<TextLayout> {
-        let path = self.kbd.focus.owned()?;
+        let path = self.kbd.focus.path()?;
         let s = self.env.scale;
-        let n = self.node(&path)?;
+        let n = self.node(path)?;
         // The field shows its edit's display text: the layout it drew is that text's. A secret
         // draws its mask, so the keys move through a layout of what it holds.
         if let Some(l) = n.text_layout().cloned().filter(|_| n.text().is_some_and(|t| !t.redacted)) {
@@ -413,9 +413,44 @@ impl RuntimeCore {
         }
     }
 
+    /// Whether the currently focused field or node is secure (`TextEdit::is_secure`, inside an
+    /// [`El::secure`](crate::El::secure) subtree, or carrying inherited `El::secure` ancestry on
+    /// an offscreen virtual input).
+    #[inline]
+    fn focused_ime_is_secure(&self) -> bool {
+        self.focused_input()
+            .is_some_and(|i| i.edit.is_secure() || i.secure)
+            || self
+                .focused_index()
+                .is_some_and(|idx| self.tree.node_is_secure(idx))
+    }
+
+    /// The active input method's cursor or preedit area in view points (`[x, y, width, height]`),
+    /// or `None` when no editable text field (or [`El::ime_cursor`](crate::El::ime_cursor)) owns
+    /// the input method, or when the focused field is secure or inside an
+    /// [`El::secure`](crate::El::secure) subtree.
+    #[inline]
+    pub(crate) fn ime_area(&self) -> Option<[f32; 4]> {
+        if self.focused_ime_is_secure() {
+            return None;
+        }
+        self.ime_area
+    }
+
+    /// The active input method's cursor or preedit area in window points
+    /// (`[x, y, width, height]`), converted via [`RuntimeCore::to_window`].
+    #[inline]
+    pub(crate) fn window_ime_area(&self) -> Option<[f32; 4]> {
+        self.ime_area().map(|a| self.to_window(a))
+    }
+
     /// The focused field's text around its selection, for the platform's input method.
     pub(crate) fn ime_text(&self) -> Option<crate::edit::ImeText> {
+        if self.focused_ime_is_secure() {
+            return None;
+        }
         self.editable_focused_input()
+            .filter(|i| !i.edit.is_secure() && !i.secure)
             .and_then(|i| i.edit.ime_text())
     }
 
@@ -426,16 +461,24 @@ impl RuntimeCore {
         &self,
         prev_start: Option<usize>,
     ) -> Option<crate::edit::ImeText> {
-        self.editable_focused_input().and_then(|i| {
-            i.edit
-                .ime_text_window(prev_start, crate::edit::IME_WINDOW_BYTES)
-        })
+        if self.focused_ime_is_secure() {
+            return None;
+        }
+        self.editable_focused_input()
+            .filter(|i| !i.edit.is_secure() && !i.secure)
+            .and_then(|i| {
+                i.edit
+                    .ime_text_window(prev_start, crate::edit::IME_WINDOW_BYTES)
+            })
     }
 
     /// The focused field's open composition and its cursor range, for a script's tree.
     pub(crate) fn focused_preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
+        if self.focused_ime_is_secure() {
+            return None;
+        }
         self.focused_input()
-            .filter(|i| !i.edit.is_secure())
+            .filter(|i| !i.edit.is_secure() && !i.secure)
             .and_then(|i| i.edit.preedit())
     }
 

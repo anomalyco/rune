@@ -547,9 +547,20 @@ fn resizes_content_keyboard_open_and_shrink_request_caret_follow_and_reveal_fiel
     assert!(!opened.has_visual_band);
     rt.frame(1.0 / 60.0);
     let y_after_open = rt.scroll_offset_f64("vp").unwrap().1;
+    let caret_open = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("lower"))
+        .and_then(|e| e.caret)
+        .expect("focused lower field caret rect after keyboard open");
+    assert!(caret_open[3] >= 14.0, "caret height must be non-trivial, got {caret_open:?}");
     assert!(
-        y_after_open > 80.0,
-        "focused lower field must scroll into view above 460 pt viewport, got y={y_after_open}"
+        caret_open[1] >= 0.0 && caret_open[1] + caret_open[3] <= 460.5,
+        "focused lower field caret {caret_open:?} must sit strictly inside 460 pt viewport above keyboard (y={y_after_open})"
+    );
+    assert!(
+        y_after_open >= f64::from(500.0 + caret_open[3] - 460.0) - 0.5,
+        "focused lower field caret must scroll to reveal its bottom above 460 pt viewport, got y={y_after_open} for caret={caret_open:?}"
     );
 
     // Emoji panel grows the `resizes-content` keyboard further (460 -> 410): must follow caret again.
@@ -562,6 +573,16 @@ fn resizes_content_keyboard_open_and_shrink_request_caret_follow_and_reveal_fiel
     assert!(emoji.caret_follow, "further resizes-content shrink must request caret_follow");
     rt.frame(1.0 / 60.0);
     let y_after_emoji = rt.scroll_offset_f64("vp").unwrap().1;
+    let caret_emoji = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("lower"))
+        .and_then(|e| e.caret)
+        .expect("focused lower field caret rect after emoji shrink");
+    assert!(
+        caret_emoji[1] >= 0.0 && caret_emoji[1] + caret_emoji[3] <= 410.5,
+        "focused lower field caret {caret_emoji:?} must sit strictly inside 410 pt viewport after emoji shrink (y={y_after_emoji})"
+    );
     assert!(
         y_after_emoji > y_after_open + 30.0,
         "emoji panel shrink must scroll caret further into view: {y_after_open} -> {y_after_emoji}"
@@ -766,5 +787,38 @@ fn closed_keyboard_stuck_pan_marks_displaced_with_zero_inset_and_excludes_open_a
     assert_eq!(
         parse_web_visual_viewport(&serde_json::json!([200.0, 381.0, 699.0, 2.0])),
         Some(WebVisualViewport { band: [0.0, 362.0, 699.0], zoomed: true, displaced: false })
+    );
+}
+
+#[test]
+fn pinch_scale_parser_coexists_with_mobile_keyboard_and_pure_zoom_pan() {
+    let mut kb = WebViewportKeyboard::default();
+
+    // Unpinched 3-element payload and null/invalid payloads default to pinch_scale 1.0.
+    assert_eq!(parse_web_pinch_scale(&serde_json::json!(null)), 1.0);
+    assert_eq!(parse_web_pinch_scale(&serde_json::json!([0.0, 699.0, 699.0])), 1.0);
+    assert_eq!(parse_web_pinch_scale(&serde_json::json!([0.0, 699.0, 699.0, 1.01])), 1.0);
+    assert_eq!(parse_web_pinch_scale(&serde_json::json!([0.0, 699.0, 699.0, -2.0])), 1.0);
+
+    // Pure pinch-zoom (2x) returns `None` from visual-band parsing (not a keyboard) while
+    // `parse_web_pinch_scale` still extracts 2.0 for crisp backing-store upscaling.
+    let pure_zoom_json = serde_json::json!([120.0, 469.5, 699.0, 2.0]);
+    assert_eq!(parse_web_visual_viewport(&pure_zoom_json), None);
+    assert_eq!(parse_web_pinch_scale(&pure_zoom_json), 2.0);
+    let pure_res = kb.step(sample(390.0, 699.0, 844.0, None, true, true));
+    assert_eq!(pure_res.keyboard_inset, 0.0);
+
+    // Pinch-zoom (2x) with an open mobile overlay keyboard reports BOTH keyboard_inset AND pinch scale.
+    let zoomed_kb_json = serde_json::json!([180.0, 361.0, 699.0, 2.0]);
+    let parsed_kb = parse_web_visual_viewport(&zoomed_kb_json).expect("zoomed keyboard band");
+    assert_eq!(parsed_kb, WebVisualViewport { band: [0.0, 362.0, 699.0], zoomed: true, displaced: false });
+    assert_eq!(parse_web_pinch_scale(&zoomed_kb_json), 2.0);
+    let kb_res = kb.step(sample(390.0, 699.0, 844.0, Some(parsed_kb.band), true, true));
+    assert!((kb_res.keyboard_inset - 337.0).abs() < 0.01);
+
+    // Extreme scale clamps at MAX_PINCH_ZOOM while preserving finite math.
+    assert_eq!(
+        parse_web_pinch_scale(&serde_json::json!([0.0, 100.0, 699.0, 25.0])),
+        MAX_PINCH_ZOOM,
     );
 }

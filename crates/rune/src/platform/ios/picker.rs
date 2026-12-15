@@ -74,7 +74,7 @@ pub(crate) fn build_request(
     IosPickRequest {
         id,
         kind,
-        multiple: multiple && kind == FileDialogKind::Open,
+        multiple: multiple && matches!(kind, FileDialogKind::Open | FileDialogKind::Folder),
         handles,
         content_types,
         suggested_name,
@@ -363,7 +363,7 @@ pub(crate) fn error_outcome(message: impl Into<String>) -> DialogOutcome {
 }
 
 /// Bounded FIFO registry holding active security-scoped resource guards for path-based file
-/// dialogs (`open_file`, `open_files`, `open_folder`, `save_file`).
+/// dialogs (`open_file`, `open_files`, `open_folder`, `open_folders`, `save_file`).
 ///
 /// - Deduplicates repeated picks of the same path by moving the existing entry to the back and
 ///   dropping the redundant new guard (so `startAccessingSecurityScopedResource` and

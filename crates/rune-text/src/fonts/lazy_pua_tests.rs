@@ -30,7 +30,7 @@ fn static_pua_font() -> &'static [u8] {
 fn static_pua_subsets() -> (&'static [u8], &'static [u8]) {
     static PAIR: OnceLock<(&'static [u8], &'static [u8])> = OnceLock::new();
     *PAIR.get_or_init(|| {
-        let a = make_test_font("Lazy Multi Subset Icons", &['\u{E0A0}'], false);
+        let a = make_test_font("Lazy Multi Subset Icons", &['\u{E700}'], false);
         let b = make_test_font("Lazy Multi Subset Icons", &['\u{F120}'], false);
         (Box::leak(a.into_boxed_slice()), Box::leak(b.into_boxed_slice()))
     })
@@ -236,7 +236,7 @@ fn lazy_pua_font_stays_unloaded_for_non_pua_and_materializes_on_first_pua_with_z
     let style = TextStyle::new(14.0, 400.0);
 
     // Before any PUA glyph is shaped, the deferred PUA font must remain completely unloaded.
-    assert!(ts.font_cx.collection.family_id("Lazy PUA Test Icons").is_none());
+    assert!(ts.fonts.family_id("Lazy PUA Test Icons").is_none());
 
     // Shaping ASCII, CJK, and emoji text must NOT materialize the lazy PUA font.
     for sample in [
@@ -246,7 +246,7 @@ fn lazy_pua_font_stays_unloaded_for_non_pua_and_materializes_on_first_pua_with_z
     ] {
         let _ = ts.layout_rich(sample, &[], style, 1.0, None);
         assert!(
-            ts.font_cx.collection.family_id("Lazy PUA Test Icons").is_none(),
+            ts.fonts.family_id("Lazy PUA Test Icons").is_none(),
             "lazy PUA font must remain unloaded after shaping non-PUA text {sample:?}",
         );
     }
@@ -254,8 +254,7 @@ fn lazy_pua_font_stays_unloaded_for_non_pua_and_materializes_on_first_pua_with_z
     // Frame 1 containing PUA glyphs materializes synchronously BEFORE shaping: zero `.notdef`!
     let runs = layout_glyph_runs(&mut ts, "git \u{F120} \u{E0A0} \u{F0001}", style);
     let pua_id = ts
-        .font_cx
-        .collection
+        .fonts
         .family_id("Lazy PUA Test Icons")
         .expect("lazy PUA font must materialize on first PUA glyph");
     assert!(
@@ -285,14 +284,13 @@ fn lazy_pua_multi_subset_faces_register_additively_without_erasing_earlier_subse
     );
     let style = TextStyle::new(14.0, 400.0);
 
-    let runs = layout_glyph_runs(&mut ts, "\u{E0A0}\u{F120}", style);
+    let runs = layout_glyph_runs(&mut ts, "\u{E700}\u{F120}", style);
     let fam_id = ts
-        .font_cx
-        .collection
+        .fonts
         .family_id("Lazy Multi Subset Icons")
         .expect("subset family registered");
     assert_eq!(
-        ts.font_cx.collection.family(fam_id).unwrap().fonts().len(),
+        ts.fonts.family(fam_id).unwrap().fonts().len(),
         2,
         "both deferred subsets sharing family/weight/style must remain registered additively",
     );
@@ -317,10 +315,10 @@ fn lazy_pua_font_resolves_when_named_in_mono_stack_and_zero_copy_preserves_stati
     let mono = TextStyle::new(13.0, 400.0).family(Family::Mono);
 
     let _ = ts.layout_rich("let code = 123;", &[], mono, 1.0, None);
-    assert!(ts.font_cx.collection.family_id("Lazy PUA Test Icons").is_none());
+    assert!(ts.fonts.family_id("Lazy PUA Test Icons").is_none());
 
     let runs = layout_glyph_runs(&mut ts, "term \u{F120}", mono);
-    assert!(ts.font_cx.collection.family_id("Lazy PUA Test Icons").is_some());
+    assert!(ts.fonts.family_id("Lazy PUA Test Icons").is_some());
     assert!(
         runs.iter().all(|(ids, _)| ids.iter().all(|&gid| gid != 0)),
         "mono stack naming the lazy PUA family must render frame 1 without .notdef: {runs:?}",

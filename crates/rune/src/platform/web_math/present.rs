@@ -240,9 +240,239 @@ pub(crate) fn decide_web_frame_path_with_loop(
     }
 }
 
+/// Host and runtime inputs evaluated at `WebFrameHost::gate` to decide whether a web GPU frame
+/// may take `Gate::QuietTimer` (stepping before acquiring a canvas texture).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebQuietGate {
+    pub(crate) draw: WebDrawKind,
+    pub(crate) touch: WebFrameTouch,
+    pub(crate) pose_only: bool,
+    pub(crate) has_valid_presented: bool,
+    pub(crate) has_shown_presented: bool,
+    pub(crate) text_fill_only_animating: bool,
+    pub(crate) frame_cap_urgent: bool,
+    pub(crate) checking_gpu: bool,
+    pub(crate) compositor_draws_own: bool,
+    pub(crate) compositor_animating: bool,
+    pub(crate) in_canvas_dirty: bool,
+    pub(crate) in_canvas_visible: bool,
+    pub(crate) has_pending_native_view_focus: bool,
+    pub(crate) srgb_matches: bool,
+    pub(crate) has_busy_retained: bool,
+    pub(crate) wants_pending_pose_arm: bool,
+    pub(crate) has_pending_input: bool,
+    pub(crate) keys_queued: bool,
+    pub(crate) drag_ends_pending: bool,
+    pub(crate) live_pending: bool,
+    pub(crate) urgent_frame: bool,
+    pub(crate) families_behind: bool,
+    pub(crate) async_fallbacks_ready: bool,
+    pub(crate) stale: bool,
+    pub(crate) has_window_frame: bool,
+    pub(crate) has_window_opacity: bool,
+    pub(crate) has_pending_captures: bool,
+    pub(crate) has_pending_after_presented: bool,
+}
+
+/// Whether `WebFrameHost::gate` may route a web GPU frame through `Gate::QuietTimer`:
+/// either the surface already rests on a valid snapshot, or it has a shown snapshot while
+/// deferred offscreen text shaping (`AnimSource::TEXT_FILL`) is the sole active motion on an
+/// untouched frame with zero pending host or runtime side effects.
+#[inline]
+pub(crate) fn web_quiet_candidate(gate: WebQuietGate) -> bool {
+    if gate.draw != WebDrawKind::Gpu
+        || gate.pose_only
+        || gate.checking_gpu
+        || gate.compositor_draws_own
+        || gate.has_busy_retained
+        || gate.has_pending_captures
+        || gate.has_pending_after_presented
+        || gate.in_canvas_dirty
+        || gate.has_pending_native_view_focus
+        || !gate.srgb_matches
+    {
+        return false;
+    }
+    if gate.has_valid_presented && !gate.touch.is_scroll_only() {
+        return true;
+    }
+    gate.has_shown_presented
+        && gate.text_fill_only_animating
+        && gate.touch.is_untouched()
+        && !gate.frame_cap_urgent
+        && !gate.compositor_animating
+        && !gate.in_canvas_visible
+        && !gate.wants_pending_pose_arm
+        && !gate.has_pending_input
+        && !gate.keys_queued
+        && !gate.drag_ends_pending
+        && !gate.live_pending
+        && !gate.urgent_frame
+        && !gate.families_behind
+        && !gate.async_fallbacks_ready
+        && !gate.stale
+        && !gate.has_window_frame
+        && !gate.has_window_opacity
+}
+
+/// Host and step inputs evaluated in `WebFrameHost::is_unchanged` after `step_quiet()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebUnchangedInput {
+    pub(crate) looped: bool,
+    pub(crate) pose_only: bool,
+    pub(crate) touch: WebFrameTouch,
+    pub(crate) animating: bool,
+    pub(crate) in_canvas_animating: bool,
+    pub(crate) in_canvas_visible: bool,
+    pub(crate) in_canvas_dirty: bool,
+    pub(crate) checking_gpu: bool,
+    pub(crate) compositor_draws_own: bool,
+    pub(crate) compositor_animating: bool,
+    pub(crate) srgb_matches: bool,
+    pub(crate) urgent_frame: bool,
+    pub(crate) has_pending_native_view_focus: bool,
+}
+
+/// Whether a web `Gate::QuietTimer` frame produced identical pixels and may skip acquiring and
+/// presenting a canvas texture.
+///
+/// Resting frames (`!animating`, valid snapshot) use `Presented::unchanged_core`. Active
+/// offscreen text-fill ticks (`text_fill_only_animating`) and the completion tick where text fill
+/// just ended (`!animating`, `shown = true, valid = false`) require an untouched frame with zero
+/// pending host/runtime side effects and pass `Presented::unchanged_tick_core` (full 128-bit
+/// instance digest, surface metadata, and clean glyph/image atlases).
+pub(crate) fn web_frame_unchanged(
+    presented: Option<&crate::window::Presented>,
+    rt: &crate::runtime::RuntimeCore,
+    config: &wgpu::SurfaceConfiguration,
+    input: WebUnchangedInput,
+) -> bool {
+    let Some(presented) = presented else {
+        return false;
+    };
+    if input.looped
+        || input.pose_only
+        || input.checking_gpu
+        || input.compositor_draws_own
+        || input.compositor_animating
+        || input.in_canvas_dirty
+        || input.in_canvas_animating
+        || !input.srgb_matches
+        || input.urgent_frame
+        || input.has_pending_native_view_focus
+        || rt.has_busy_retained_layers()
+        || rt.host.urgent_frame
+        || rt.stale()
+        || rt.text.families_behind()
+    {
+        return false;
+    }
+    if !input.animating {
+        if presented.unchanged_core(rt, config, false, None) {
+            return true;
+        }
+        return input.touch.is_untouched()
+            && !input.in_canvas_visible
+            && presented.unchanged_tick_core(rt, config);
+    }
+    input.touch.is_untouched()
+        && !input.in_canvas_visible
+        && rt.text_fill_only_animating()
+        && presented.unchanged_tick_core(rt, config)
+}
+
+/// How `WebFrameHost::settle` updates `Running::last_presented` after presenting a web GPU frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebPresentedRecord {
+    /// Drop any cached snapshot so the next frame always acquires and presents.
+    Clear,
+    /// Record a valid resting snapshot (`valid = true, shown = true`).
+    RecordResting,
+    /// Record only the shown snapshot (`valid = false, shown = true`) while deferred offscreen
+    /// text shaping (`AnimSource::TEXT_FILL`) is the sole active motion.
+    RecordTextFillShown,
+}
+
+/// Inputs evaluated in `WebFrameHost::settle` to classify how `Running::last_presented` updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebPresentedRecordInput {
+    pub(crate) drawn: bool,
+    pub(crate) animating: bool,
+    pub(crate) text_fill_only_animating: bool,
+    pub(crate) in_canvas_animating: bool,
+    pub(crate) in_canvas_visible: bool,
+    pub(crate) in_canvas_dirty: bool,
+    pub(crate) comp_animating: bool,
+    pub(crate) compositor_draws_own: bool,
+    pub(crate) checking_gpu: bool,
+    pub(crate) stale: bool,
+    pub(crate) has_window_frame: bool,
+    pub(crate) has_window_opacity: bool,
+    pub(crate) pose_only: bool,
+    pub(crate) has_busy_retained: bool,
+    pub(crate) has_pending_input: bool,
+    pub(crate) keys_queued: bool,
+    pub(crate) drag_ends_pending: bool,
+    pub(crate) live_pending: bool,
+    pub(crate) families_behind: bool,
+    pub(crate) async_fallbacks_ready: bool,
+    pub(crate) has_pending_captures: bool,
+    pub(crate) has_pending_after_presented: bool,
+    pub(crate) has_pending_native_view_focus: bool,
+    pub(crate) wants_pending_pose_arm: bool,
+}
+
+/// Classifies how `WebFrameHost::settle` updates `Running::last_presented` after a GPU present.
+#[inline]
+pub(crate) fn classify_web_presented_record(input: WebPresentedRecordInput) -> WebPresentedRecord {
+    let resting_moving = input.animating || input.comp_animating || input.checking_gpu;
+    if should_record_presented_with_pose(
+        input.drawn,
+        resting_moving,
+        input.stale,
+        input.has_window_frame,
+        input.pose_only,
+        input.has_busy_retained,
+    ) {
+        return WebPresentedRecord::RecordResting;
+    }
+    if input.drawn
+        && input.animating
+        && input.text_fill_only_animating
+        && !input.in_canvas_animating
+        && !input.in_canvas_visible
+        && !input.in_canvas_dirty
+        && !input.comp_animating
+        && !input.compositor_draws_own
+        && !input.checking_gpu
+        && !input.stale
+        && !input.has_window_frame
+        && !input.has_window_opacity
+        && !input.pose_only
+        && !input.has_busy_retained
+        && !input.has_pending_input
+        && !input.keys_queued
+        && !input.drag_ends_pending
+        && !input.live_pending
+        && !input.families_behind
+        && !input.async_fallbacks_ready
+        && !input.has_pending_captures
+        && !input.has_pending_after_presented
+        && !input.has_pending_native_view_focus
+        && !input.wants_pending_pose_arm
+    {
+        WebPresentedRecord::RecordTextFillShown
+    } else {
+        WebPresentedRecord::Clear
+    }
+}
+
 #[cfg(test)]
 #[path = "present_tests.rs"]
 mod tests;
 #[cfg(test)]
 #[path = "present_loop_tests.rs"]
 mod loop_tests;
+#[cfg(test)]
+#[path = "text_fill_skip_tests.rs"]
+mod text_fill_skip_tests;

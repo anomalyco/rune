@@ -75,14 +75,21 @@ fn stream_view(s: &StreamState, _: &mut Cx<StreamState>) -> El {
     )
 }
 
+fn strip_isolates(s: &str) -> String {
+    s.chars().filter(|c| !('\u{2066}'..='\u{2069}').contains(c)).collect()
+}
+
 fn text_line_starts<S: 'static>(rt: &Runtime<S>, expected_text: &str, line_px: f32) -> (Vec<usize>, f32) {
-    let Some(info) = rt
-        .elements()
-        .into_iter()
-        .find(|e| !e.exiting && e.text.as_deref() == Some(expected_text))
-    else {
+    let expected_plain = strip_isolates(expected_text);
+    let Some(info) = rt.elements().into_iter().find(|e| {
+        !e.exiting
+            && e.text
+                .as_deref()
+                .is_some_and(|t| t == expected_text || strip_isolates(t) == expected_plain)
+    }) else {
         panic!("missing text element for {expected_text:?}");
     };
+    let actual_text = info.text.as_deref().unwrap_or("");
     let n = (info.rect[3] / line_px).round().max(1.0) as usize;
     let mut starts = Vec::with_capacity(n);
     for k in 0..n {
@@ -90,7 +97,8 @@ fn text_line_starts<S: 'static>(rt: &Runtime<S>, expected_text: &str, line_px: f
         let Some(at) = rt.text_offset_at(&info.path, info.rect[0], y) else {
             panic!("missing text_offset_at on line {k} of {:?}", info.path);
         };
-        starts.push(at);
+        let at = actual_text.floor_char_boundary(at.min(actual_text.len()));
+        starts.push(strip_isolates(&actual_text[..at]).len());
     }
     (starts, info.rect[3])
 }
@@ -483,7 +491,10 @@ fn streaming_justify_keeps_atoms_whole_and_nested_tails_stable() {
     let atom_src = "Streamed line keeping `bun run check` and [the docs](https://example.com) whole while words keep arriving";
     let blocks = parse_streaming_with(atom_src, Dialect::default()).0;
     let [Block::Para(inl)] = blocks.as_slice() else { panic!("expected single para: {blocks:?}") };
-    let atoms = super::render::atoms_of(inl);
+    let atoms: Vec<_> = super::render::atoms_of(inl)
+        .into_iter()
+        .map(|r| strip_isolates(&inl.text[..r.start]).len()..strip_isolates(&inl.text[..r.end]).len())
+        .collect();
     assert_eq!(atoms.len(), 2);
 
     for width in [180.0f32, 210.0, 240.0, 270.0] {
@@ -650,8 +661,8 @@ fn streaming_to_settled_preserves_paragraph_breaks_height_and_code_clip_topology
     let before = snapshot(&rt);
     assert!(!before.4.is_empty(), "expected painted code glyphs inside code card");
     assert!(
-        before.4.iter().all(|(_, f)| unpack_clip_radii(f[3]) == [CODE_RADIUS; 4]),
-        "streaming code block must clip glyphs with code_block_radius",
+        before.4.iter().all(|(_, f)| unpack_clip_radii(f[3]) == [(CODE_RADIUS - 1.0).max(0.0); 4]),
+        "streaming code block must clip glyphs with inner code_block_radius (1pt border inset)",
     );
 
     // Flipping streaming(true) -> streaming(false) must keep paragraph line breaks, heights,

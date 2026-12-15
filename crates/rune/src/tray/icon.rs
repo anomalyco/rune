@@ -52,7 +52,7 @@ impl std::fmt::Debug for PointSize {
 /// Largest side accepted by [`TrayIcon::from_png`] and [`TrayIcon::from_png_resized`], matching
 /// `rune-image`'s raster limit so decoded and resized RGBA buffers stay bounded and fit every
 /// platform backend's integer dimensions.
-#[cfg(any(feature = "png", test))]
+#[cfg(feature = "png")]
 pub(super) const MAX_PNG_SIDE: u32 = 8192;
 
 #[cfg(feature = "png")]

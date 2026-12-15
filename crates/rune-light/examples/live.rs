@@ -129,33 +129,33 @@ fn machine(f: &mut Frame) {
 // ---------------------------------------------------------------- GPU
 
 struct Gfx {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: rune_gpu::Device,
+    queue: rune_gpu::Queue,
     rune: Renderer,
     ts: TextSystem,
     light: LightRenderer,
-    base: wgpu::Texture,
-    text: wgpu::Texture,
+    base: rune_gpu::Texture,
+    text: rune_gpu::Texture,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 }
 
-fn layer(device: &wgpu::Device, label: &str, (w, h): (u32, u32)) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
+fn layer(device: &rune_gpu::Device, label: &str, (w, h): (u32, u32)) -> rune_gpu::Texture {
+    device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba16Float,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     })
 }
 
 impl Gfx {
-    fn new(device: wgpu::Device, queue: wgpu::Queue, size: (u32, u32), format: wgpu::TextureFormat) -> Gfx {
-        let rune = Renderer::new(&device, wgpu::TextureFormat::Rgba16Float);
+    fn new(device: rune_gpu::Device, queue: rune_gpu::Queue, size: (u32, u32), format: rune_gpu::TextureFormat) -> Gfx {
+        let rune = Renderer::new(&device, rune_gpu::TextureFormat::Rgba16Float);
         let light = LightRenderer::new(&device, &queue, size.0, size.1, format);
         let base = layer(&device, "ui base", size);
         let text = layer(&device, "ui text", size);
@@ -173,7 +173,7 @@ impl Gfx {
     }
 
     /// Same path as the headless demo: rune draws the UI base and text layers, rune-light lights and composites.
-    fn render(&mut self, frame: Frame, target: &wgpu::TextureView) {
+    fn render(&mut self, frame: Frame, target: &rune_gpu::TextureView) {
         let (prims, base, text, clear, lights, mut s) = frame;
         s.seed = 0.0;
         let bv = self.base.create_view(&Default::default());
@@ -193,20 +193,20 @@ impl Gfx {
     }
 }
 
-fn request_device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
+fn request_device(instance: &rune_gpu::Instance, surface: Option<&rune_gpu::Surface<'_>>) -> (rune_gpu::Adapter, rune_gpu::Device, rune_gpu::Queue) {
+    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions {
+        power_preference: rune_gpu::PowerPreference::HighPerformance,
         force_fallback_adapter: false,
         compatible_surface: surface,
         apply_limit_buckets: false,
     }))
     .expect("adapter");
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
         label: Some("rune-light live"),
-        required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
+        required_features: rune_gpu::Features::empty(),
+        required_limits: rune_gpu::Limits::default(),
         experimental_features: Default::default(),
-        memory_hints: wgpu::MemoryHints::Performance,
+        memory_hints: rune_gpu::MemoryHints::Performance,
         trace: Default::default(),
     }))
     .expect("device");
@@ -510,8 +510,8 @@ fn translate(f: &mut Frame, o: [f32; 2]) {
 
 struct Live {
     window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    surface: rune_gpu::Surface<'static>,
+    config: rune_gpu::SurfaceConfiguration,
     gfx: Gfx,
 }
 
@@ -543,14 +543,14 @@ impl ApplicationHandler for App {
             .with_inner_size(LogicalSize::new(PT_W as f64, PT_H as f64))
             .with_min_inner_size(LogicalSize::new(480.0, 300.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(window.clone()).expect("surface");
         let (adapter, device, queue) = request_device(&instance, Some(&surface));
         let phys = window.inner_size();
         let mut config = surface.get_default_config(&adapter, phys.width.max(1), phys.height.max(1)).expect("surface config");
         let caps = surface.get_capabilities(&adapter);
         config.format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(config.format);
-        config.present_mode = wgpu::PresentMode::AutoVsync;
+        config.present_mode = rune_gpu::PresentMode::AutoVsync;
         config.desired_maximum_frame_latency = 2;
         surface.configure(&device, &config);
         let gfx = Gfx::new(device, queue, (config.width, config.height), config.format);
@@ -609,16 +609,16 @@ impl ApplicationHandler for App {
                 l.gfx.resize((l.config.width, l.config.height));
                 set_scale(l.k());
                 let mut status = l.surface.get_current_texture();
-                if matches!(status, wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) {
+                if matches!(status, rune_gpu::CurrentSurfaceTexture::Outdated | rune_gpu::CurrentSurfaceTexture::Lost) {
                     l.surface.configure(&l.gfx.device, &l.config);
                     status = l.surface.get_current_texture();
                 }
                 let surface_tex = match status {
-                    wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+                    rune_gpu::CurrentSurfaceTexture::Success(f) | rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => f,
                     // Uncovering the window redraws it (below). Redrawing now would spin a core.
-                    wgpu::CurrentSurfaceTexture::Occluded => return,
+                    rune_gpu::CurrentSurfaceTexture::Occluded => return,
                     // A timeout already waited for a drawable; anything else needs a new event.
-                    wgpu::CurrentSurfaceTexture::Timeout => {
+                    rune_gpu::CurrentSurfaceTexture::Timeout => {
                         l.window.request_redraw();
                         return;
                     }
@@ -643,9 +643,9 @@ impl ApplicationHandler for App {
 
 fn snap(path: &str, which: Which, at: Option<[f32; 2]>, rays: bool, click: Option<bool>, after: f64, opts: (Mode, bool, bool)) {
     let (w, h) = (2560u32, 1600u32);
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     let (_, device, queue) = request_device(&instance, None);
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let mut gfx = Gfx::new(device, queue, (w, h), format);
     set_scale(2.0);
     let mut st = State::new(which);
@@ -667,34 +667,34 @@ fn snap(path: &str, which: Which, at: Option<[f32; 2]>, rays: bool, click: Optio
     st.rays = rays;
     (st.mode, st.machined, st.bare) = opts;
     st.fake = Some(after);
-    let out = gfx.device.create_texture(&wgpu::TextureDescriptor {
+    let out = gfx.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("snap"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let (frame, _) = st.frame(&mut gfx.ts);
     gfx.render(frame, &out.create_view(&Default::default()));
-    let buf = gfx.device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = gfx.device.create_buffer(&rune_gpu::BufferDescriptor {
         label: None,
         size: (w * 4 * h) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = gfx.device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: &out, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) } },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        rune_gpu::TexelCopyTextureInfo { texture: &out, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+        rune_gpu::TexelCopyBufferInfo { buffer: &buf, layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) } },
+        rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     gfx.queue.submit([enc.finish()]);
     let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    gfx.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    gfx.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     let px = slice.get_mapped_range().expect("range").to_vec();
     rune::render::write_png(std::path::Path::new(path), w, h, &px).unwrap();
     eprintln!("wrote {path}");

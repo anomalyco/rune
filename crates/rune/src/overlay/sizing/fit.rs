@@ -116,9 +116,14 @@ impl crate::overlay::OverlayCore {
         let cpu_failed = self.cpu_layered_failed;
         #[cfg(not(target_os = "windows"))]
         let cpu_failed = false;
+        let requested = if cfg!(feature = "cpu-boot") {
+            self.requested_renderer
+        } else {
+            crate::RendererKind::Gpu
+        };
         let planned_kind = crate::overlay::cpu::select_overlay_backend(
             crate::overlay::cpu::OverlayTarget::current(),
-            self.requested_renderer,
+            requested,
             app.has_compositor(),
             cpu_failed,
         )

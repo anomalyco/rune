@@ -19,13 +19,13 @@ const H: u32 = 16;
 const ROW_BYTES: u32 = 256;
 
 fn native_adapter() -> wgpu::Adapter {
-    pollster::block_on(instance().request_adapter(&Default::default())).expect("native Metal adapter")
+    rune_core::task::block_on(instance().request_adapter(&Default::default())).expect("native Metal adapter")
 }
 
 fn wgpu_adapter() -> wgpu::Adapter {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::METAL;
-    pollster::block_on(wgpu::Instance::new(desc).request_adapter(&Default::default()))
+    rune_core::task::block_on(wgpu::Instance::new(desc).request_adapter(&Default::default()))
         .expect("wgpu Metal adapter")
 }
 
@@ -43,13 +43,13 @@ fn device_desc(features: F, max_immediate_size: u32) -> wgpu::DeviceDescriptor<'
 fn open_pair(features: F, imm: u32) -> ((wgpu::Device, wgpu::Queue), (wgpu::Device, wgpu::Queue)) {
     let desc = device_desc(features, imm);
     (
-        pollster::block_on(native_adapter().request_device(&desc)).expect("native device"),
-        pollster::block_on(wgpu_adapter().request_device(&desc)).expect("wgpu device"),
+        rune_core::task::block_on(native_adapter().request_device(&desc)).expect("native device"),
+        rune_core::task::block_on(wgpu_adapter().request_device(&desc)).expect("wgpu device"),
     )
 }
 
 fn open_native(features: F, imm: u32) -> (wgpu::Device, wgpu::Queue) {
-    pollster::block_on(native_adapter().request_device(&device_desc(features, imm)))
+    rune_core::task::block_on(native_adapter().request_device(&device_desc(features, imm)))
         .expect("native device")
 }
 
@@ -738,7 +738,7 @@ var<immediate> z_rgb: vec4<f32>;
     let mut no_pipe = device.create_render_bundle_encoder(&rbe_desc);
     no_pipe.draw(0..3, 0..1);
     drop(no_pipe.finish(&Default::default()));
-    assert!(matches!(pollster::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
 }
 
 /// Comprehensive validation error-scope checks for indirect draws and render bundles (zero panics,
@@ -774,7 +774,7 @@ fn indirect_and_render_bundle_validation_reports_errors_without_panicking() {
                 let mut $p = clear_pass(&mut enc, &view);
                 $body;
             }
-            let err = pollster::block_on(scope.pop());
+            let err = rune_core::task::block_on(scope.pop());
             assert!(matches!(err, Some(wgpu::Error::Validation { .. })), "{}: got {err:?}", $label);
         }};
     }
@@ -785,7 +785,7 @@ fn indirect_and_render_bundle_validation_reports_errors_without_panicking() {
             let mut $r = device.create_render_bundle_encoder(&$desc);
             $body;
             drop($r.finish(&Default::default()));
-            let err = pollster::block_on(scope.pop());
+            let err = rune_core::task::block_on(scope.pop());
             assert!(matches!(err, Some(wgpu::Error::Validation { .. })), "{}: got {err:?}", $label);
         }};
     }
@@ -817,7 +817,7 @@ fn indirect_and_render_bundle_validation_reports_errors_without_panicking() {
             let mut cp = enc.begin_compute_pass(&Default::default());
             cp.dispatch_workgroups_indirect(&foreign_indirect, 0);
         }
-        assert!(matches!(pollster::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
     }
 
     // 3. RenderBundleEncoder descriptor validation (never panics).
@@ -832,7 +832,7 @@ fn indirect_and_render_bundle_validation_reports_errors_without_panicking() {
     for (label, d) in bad_descs {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let bad_bundle = device.create_render_bundle_encoder(&d).finish(&Default::default());
-        assert!(matches!(pollster::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })), "{label}");
+        assert!(matches!(rune_core::task::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })), "{label}");
         expect_pass_err!(label, |p| p.execute_bundles([&bad_bundle]));
     }
 
@@ -887,14 +887,14 @@ fn indirect_and_render_bundle_validation_reports_errors_without_panicking() {
             });
             p.execute_bundles([&rw_depth_bundle]);
         }
-        assert!(matches!(pollster::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
     }
 
     // 7. OOM buffer propagates silently without spurious validation errors.
     let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     device.as_custom::<super::MetalDevice>().unwrap().shared.set_faults(fault::BUFFER);
     let oom_buf = buf(&device, 32, B::INDIRECT | B::INDEX | B::VERTEX);
-    assert!(matches!(pollster::block_on(oom_scope.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom_scope.pop()), Some(wgpu::Error::OutOfMemory { .. })));
 
     let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut oom_rbe = device.create_render_bundle_encoder(&rgba_desc);
@@ -913,7 +913,7 @@ fn indirect_and_render_bundle_validation_reports_errors_without_panicking() {
     }
     queue.submit([enc.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    assert!(pollster::block_on(val_scope.pop()).is_none());
+    assert!(rune_core::task::block_on(val_scope.pop()).is_none());
 
     // 8. Queue stays healthy after all captured errors.
     let mut ok_rbe = device.create_render_bundle_encoder(&rgba_desc);

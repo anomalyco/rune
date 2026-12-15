@@ -107,7 +107,7 @@ fn an_opaque_backing_fills_transparent_pixels_and_keeps_opaque_ones() {
     let image = DragImage::rgba(3, 1, &[255, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 128]).unwrap().size(3.0, 1.0).over_element();
     let flat = image.over(Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }).unwrap();
     assert_eq!((flat.points(), flat.placement), (Some((3.0, 1.0)), Placement::Element), "size and placement survive");
-    let rgba = image::load_from_memory(flat.png_data()).unwrap().to_rgba8();
+    let rgba = rune_image::png_rgba8(flat.png_data()).unwrap();
     assert_eq!(rgba.get_pixel(0, 0).0, [255, 0, 0, 255]);
     assert_eq!(rgba.get_pixel(1, 0).0, [0, 0, 255, 255]);
     let half = rgba.get_pixel(2, 0).0;
@@ -125,7 +125,7 @@ fn the_picture_is_the_items_image_else_the_snapshot_over_the_backing() {
     #[cfg(feature = "png")]
     {
         let flat = picture(&DragItem::new().opaque(Color::WHITE), Some(snap)).unwrap();
-        assert_eq!(image::load_from_memory(flat.png_data()).unwrap().to_rgba8().get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(rune_image::png_rgba8(flat.png_data()).unwrap().get_pixel(0, 0).0, [255, 255, 255, 255]);
     }
     #[cfg(not(feature = "png"))]
     {

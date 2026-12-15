@@ -15,7 +15,7 @@ use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
 use sctk::shell::xdg::XdgSurface;
 use sctk::shell::WaylandSurface;
 
-use tracing::warn;
+use crate::tracing::warn;
 
 use crate::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
@@ -438,6 +438,12 @@ impl Window {
     #[inline]
     pub fn content_corner_radius(&self) -> f32 {
         self.window_state.lock().unwrap().content_corner_radius()
+    }
+
+    /// Rune: see `WindowExtWayland::set_content_corner_radius`.
+    #[inline]
+    pub fn set_content_corner_radius(&self, radius: f32) {
+        self.window_state.lock().unwrap().set_content_corner_radius(radius)
     }
 
     /// Rune: see `WindowExtWayland::has_client_side_frame`.

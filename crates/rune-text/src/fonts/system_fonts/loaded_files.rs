@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use parley::fontique::{Blob, Collection, FamilyId};
-use rustc_hash::FxHashMap;
+use crate::fonts::blob::FontBlob;
+use crate::fonts::collection::{FamilyId, FontCollection as Collection};
+use rune_core::fx::FxHashMap;
 
 use super::{blobs, register_blob, system_fonts_enabled};
 use crate::fonts::aliases::FamilyAliases;
@@ -216,7 +217,7 @@ impl LoadedFiles {
         &mut self,
         collection: &mut Collection,
         aliases: &mut FamilyAliases,
-        entries: impl IntoIterator<Item = (PathBuf, Blob<u8>)>,
+        entries: impl IntoIterator<Item = (PathBuf, FontBlob)>,
     ) -> Vec<FamilyId> {
         let mut families: Vec<FamilyId> = Vec::new();
         if !system_fonts_enabled() {

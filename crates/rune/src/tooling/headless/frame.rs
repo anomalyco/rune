@@ -27,7 +27,7 @@ pub(super) use cpu::{
 };
 
 /// Bound on extra zero-dt layout-callback passes `--settle` runs at the capture frame.
-pub(in crate::tooling) const SETTLE_PASSES: usize = 3;
+pub(in crate::tooling) use super::SETTLE_PASSES;
 
 /// Maximum sleep interval between readiness polls when a background worker does not call `wake()`.
 const SETTLE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(2);
@@ -193,6 +193,7 @@ pub(super) struct HeadlessGpu {
 }
 
 impl HeadlessGpu {
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_new_with_policy(
         initial_gpu: Option<Arc<Gpu>>,
@@ -204,7 +205,7 @@ impl HeadlessGpu {
         transparent: bool,
         args: &Args,
         allow_software_gl: bool,
-    ) -> Result<(Self, bool, (u32, u32)), HeadlessGpuInitError> {
+    ) -> Result<(Box<Self>, bool, (u32, u32)), HeadlessGpuInitError> {
         #[cfg(test)]
         super::run_pool::note_headless_gpu_init();
 
@@ -222,12 +223,37 @@ impl HeadlessGpu {
                 (gpu, renderer)
             }
             None => {
-                let (gpu, renderer) = Gpu::for_headless_setup_with_policy(features, allow_software_gl, |gpu| {
-                    Renderer::try_new_classified(&gpu.device, target_format)
-                        .map_err(crate::render::SurfaceSetupError::from_shader)
-                })
-                .map_err(classify_headless_gpu_setup_error)?;
-                (Arc::new(gpu), renderer)
+                #[cfg(not(target_arch = "wasm32"))]
+                let prewarmed = if args.first_pixels {
+                    crate::render::warmup::take_prewarmed_gpu().and_then(|(gpu, mut renderer)| {
+                        if gpu.is_lost() || !gpu.device.features().contains(features) {
+                            return None;
+                        }
+                        if !allow_software_gl
+                            && gpu.backend() == wgpu::Backend::Gl
+                            && crate::gpu::pick::is_software_info(&gpu.adapter.get_info())
+                        {
+                            return None;
+                        }
+                        renderer.try_set_format(&gpu.device, target_format).ok()?;
+                        Some((Arc::new(gpu), renderer))
+                    })
+                } else {
+                    None
+                };
+                #[cfg(target_arch = "wasm32")]
+                let prewarmed: Option<(Arc<Gpu>, Renderer)> = None;
+                match prewarmed {
+                    Some(pair) => pair,
+                    None => {
+                        let (gpu, renderer) = Gpu::for_headless_setup_with_policy(features, allow_software_gl, |gpu| {
+                            Renderer::try_new_classified(&gpu.device, target_format)
+                                .map_err(crate::render::SurfaceSetupError::from_shader)
+                        })
+                        .map_err(classify_headless_gpu_setup_error)?;
+                        (Arc::new(gpu), renderer)
+                    }
+                }
             }
         };
         renderer.attach_gpu(&gpu);
@@ -250,7 +276,7 @@ impl HeadlessGpu {
             None
         };
         Ok((
-            Self {
+            Box::new(Self {
                 gpu,
                 target_format,
                 renderer,
@@ -260,7 +286,7 @@ impl HeadlessGpu {
                 in_flight: crate::tooling::record::InFlight::new(crate::tooling::record::DEPTH),
                 alpha,
                 overlay,
-            },
+            }),
             srgb_blend,
             (wp, hp),
         ))
@@ -311,13 +337,14 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) shutter_accum: super::shutter::ShutterAccumulator,
     pub(super) desktop: &'a crate::desktop::displays::VirtualDesktop,
     pub(super) cpu_first: crate::CpuFirst,
-    pub(super) gpu: Option<HeadlessGpu>,
-    pub(super) cpu: Option<HeadlessCpu>,
+    pub(super) gpu: Option<Box<HeadlessGpu>>,
+    pub(super) cpu: Option<Box<HeadlessCpu>>,
     pub(super) target_rendered_frame: Option<usize>,
     pub(super) gpu_only_frames: usize,
     pub(super) reports: crate::frame::encoded::FrameReports,
-    pub(super) trace: Option<Trace>,
-    pub(super) gate: Option<crate::motion_gate::Sampler>,
+    pub(super) trace: Option<Box<Trace>>,
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    pub(super) gate: Option<Box<crate::motion_gate::Sampler>>,
     pub(super) frame_anim: Option<crate::window::frame::FrameAnim>,
     pub(super) idle: bool,
     pub(super) early_place: Option<crate::windows::PlaceRequest>,
@@ -387,13 +414,14 @@ impl HeadlessLoop<'_> {
         if self.gpu.is_some() || self.cpu.is_some() {
             return Ok(());
         }
-        let cpu_eligible = headless_cpu_eligible(
-            self.has_comp,
-            false,
-            false,
-            self.args.cpu_boot.is_some(),
-            false,
-        );
+        let cpu_eligible = cfg!(feature = "cpu-boot")
+            && headless_cpu_eligible(
+                self.has_comp,
+                false,
+                false,
+                self.args.cpu_boot.is_some(),
+                false,
+            );
         if cpu_eligible && self.cpu_first == crate::CpuFirst::Only {
             let t0 = crate::time::now();
             let (cpu, (wp, hp)) = HeadlessCpu::try_new(self.size, self.scale, self.args)?;
@@ -435,7 +463,7 @@ impl HeadlessLoop<'_> {
         self.target_rendered_frame = None;
         self.ensure_gpu_with_policy(app, None, None, true)
             .map_err(HeadlessGpuInitError::into_message)?;
-        if let Some(g) = self.gpu.as_mut() {
+        if let Some(g) = self.gpu.as_deref_mut() {
             g.renderer.disarm_damage();
         }
         {
@@ -461,12 +489,12 @@ impl HeadlessLoop<'_> {
             if self.gpu.is_none() && self.cpu.is_none() {
                 self.ensure_pixel_backend(win.app.as_mut())?;
             }
-            let blocker = self.cpu.as_mut().and_then(|c| c.prepare_and_check_blocker(win.app.rt_mut()));
+            let blocker = self.cpu.as_deref_mut().and_then(|c| c.prepare_and_check_blocker(win.app.rt_mut()));
             if let Some(hard) = blocker {
                 self.promote_cpu_to_gpu(win.app.as_mut())
                     .map_err(|err| format!("CPU renderer cannot draw {} and GPU promotion failed: {err}", hard.name()))?;
             }
-            if let Some(c) = self.cpu.as_mut() {
+            if let Some(c) = self.cpu.as_deref_mut() {
                 c.paint_runtime(win.app.rt_mut())
                     .map_err(|why| format!("headless CPU renderer could not paint final snapshot ({})", why.name()))?;
                 #[cfg(test)]
@@ -476,7 +504,7 @@ impl HeadlessLoop<'_> {
                 return Ok(c.to_srgb_rgba8(win.app.rt(), real_t, 0.0, self.dark, opacity));
             }
             let (wp, hp, dark, has_comp) = (self.wp, self.hp, self.dark, self.has_comp);
-            let g = self.gpu.as_mut().ok_or_else(|| "internal error: --snap requires GPU or CPU resources".to_owned())?;
+            let g = self.gpu.as_deref_mut().ok_or_else(|| "internal error: --snap requires GPU or CPU resources".to_owned())?;
             crate::frame::host_step::prepare_gpu_resources(&mut g.renderer, &g.gpu, win.app.rt_mut(), (wp, hp), false);
             let mut encoder = g.gpu.device.create_command_encoder(&Default::default());
             let out_view = &g.target.view;
@@ -497,13 +525,13 @@ impl HeadlessLoop<'_> {
                 let opacity = win.app.overlay_opacity();
                 let rt = win.app.rt_mut();
                 let clear = rt.clear_color_for([wp as f32, hp as f32]);
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
                 if opacity < 1.0 - 1e-4 {
                     crate::overlay::headless::draw_ui_faded(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear, opacity);
                 } else {
                     crate::frame::host_step::draw_ui(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear);
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
                 {
                     let _ = opacity;
                     crate::frame::host_step::draw_ui(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear);
@@ -537,11 +565,11 @@ impl HeadlessLoop<'_> {
             g.in_flight.clear();
             return Ok(crate::tooling::record::decode_readback_to_srgb_rgba8(raw, g.target_format, g.alpha.is_none()));
         }
-        if let Some(c) = self.cpu.as_mut() {
+        if let Some(c) = self.cpu.as_deref_mut() {
             let opacity = win.app.overlay_opacity();
             return Ok(c.to_srgb_rgba8(win.app.rt(), real_t, 0.0, self.dark, opacity));
         }
-        let g = self.gpu.as_ref().ok_or_else(|| "internal error: --snap requires GPU or CPU resources".to_owned())?;
+        let g = self.gpu.as_deref().ok_or_else(|| "internal error: --snap requires GPU or CPU resources".to_owned())?;
         let mut encoder = g.gpu.device.create_command_encoder(&Default::default());
         g.target.copy(&mut encoder);
         g.gpu.queue.submit([encoder.finish()]);

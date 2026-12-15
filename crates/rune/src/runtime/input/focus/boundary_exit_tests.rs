@@ -182,9 +182,7 @@ fn open_modal_and_active_key_layer_keep_tab_trapped_under_preserve_host_focus() 
     rt.core_mut().set_preserve_host_focus(true);
     rt.frame(0.0);
 
-    // Modal traps Tab and Shift+Tab even when preserve_host_focus(true).
-    let (used, exit) = send_tab(&mut rt, false);
-    assert!(used && exit.is_none());
+    // Modal autofocuses its first stop on mount and traps Tab / Shift+Tab under preserve_host_focus(true).
     assert_eq!(focused_key(&rt).as_deref(), Some("m1"));
     let (used, exit) = send_tab(&mut rt, false);
     assert!(used && exit.is_none());

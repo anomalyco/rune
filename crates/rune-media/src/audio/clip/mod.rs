@@ -8,7 +8,9 @@
 
 mod bounds;
 mod decode;
+mod gain;
 mod player;
+mod rate;
 mod trim;
 
 pub use bounds::AudioLoopBounds;

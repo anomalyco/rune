@@ -579,16 +579,16 @@ fn run_lookups_off_a_grapheme_start_find_nothing() {
 /// names match Linux's symbol fallback list and resolve before colour emoji.
 #[test]
 fn linux_symbol_fallbacks_include_noto_sans_symbols_2() {
-    use std::sync::Arc;
-    use parley::fontique::{Blob, FontInfoOverride};
+    use crate::fonts::blob::FontBlob as Blob;
+    use crate::fonts::collection::FontInfoOverride;
 
     const FONT: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
 
     let aliases = fonts::aliases::FamilyAliases::default();
     for family in ["Noto Sans Symbols 2", "Noto Sans Symbols2"] {
-        let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
-        collection.register_fonts(Blob::new(Arc::new(FONT)), Some(FontInfoOverride { family_name: Some(family), ..Default::default() }));
-        assert_eq!(system_fonts::present_families(&mut collection, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES), vec![family]);
+        let mut collection = Collection::new();
+        collection.register_fonts(Blob::from_static(FONT), Some(FontInfoOverride { family_name: Some(family.to_owned()), ..Default::default() }));
+        assert_eq!(system_fonts::present_families(&collection, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES), vec![family]);
     }
     let pos = |name: &str| system_fonts::LINUX_SYMBOL_FAMILIES.iter().position(|f| *f == name);
     assert!(pos("Noto Sans Symbols 2") < pos("Noto Color Emoji"));
@@ -599,29 +599,29 @@ fn linux_symbol_fallbacks_include_noto_sans_symbols_2() {
 /// Inter lacks (U+0322, U+0335, U+0336) resolve on Noto-only systems without DejaVu Sans.
 #[test]
 fn linux_symbol_fallbacks_include_noto_sans_after_dejavu() {
-    use std::sync::Arc;
-    use parley::fontique::{Blob, FontInfoOverride};
+    use crate::fonts::blob::FontBlob as Blob;
+    use crate::fonts::collection::FontInfoOverride;
 
     const FONT: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
 
     // Noto-only system (no DejaVu Sans): Noto Sans resolves ahead of symbol and emoji fonts.
-    let mut noto_only = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut noto_only = Collection::new();
     for family in ["Noto Sans", "Noto Sans Symbols 2", "Noto Color Emoji"] {
-        noto_only.register_fonts(Blob::new(Arc::new(FONT)), Some(FontInfoOverride { family_name: Some(family), ..Default::default() }));
+        noto_only.register_fonts(Blob::from_static(FONT), Some(FontInfoOverride { family_name: Some(family.to_owned()), ..Default::default() }));
     }
     let aliases = fonts::aliases::FamilyAliases::default();
     assert_eq!(
-        system_fonts::present_families(&mut noto_only, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
+        system_fonts::present_families(&noto_only, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
         vec!["Noto Sans", "Noto Sans Symbols 2", "Noto Color Emoji"],
     );
 
     // When DejaVu Sans is also installed, it stays ahead of Noto Sans.
-    let mut both = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut both = Collection::new();
     for family in ["Noto Sans", "DejaVu Sans"] {
-        both.register_fonts(Blob::new(Arc::new(FONT)), Some(FontInfoOverride { family_name: Some(family), ..Default::default() }));
+        both.register_fonts(Blob::from_static(FONT), Some(FontInfoOverride { family_name: Some(family.to_owned()), ..Default::default() }));
     }
     assert_eq!(
-        system_fonts::present_families(&mut both, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
+        system_fonts::present_families(&both, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
         vec!["DejaVu Sans", "Noto Sans"],
     );
 
@@ -731,8 +731,6 @@ fn non_emoji_named_color_emoji_stays_last_in_symbol_families() {
 #[test]
 fn generic_emoji_lookup_picks_first_color_font() {
     use std::io::Cursor;
-    use std::sync::Arc;
-    use parley::fontique::{Blob, FontInfoOverride, GenericFamily};
 
     const FONT: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
 
@@ -767,35 +765,36 @@ fn generic_emoji_lookup_picks_first_color_font() {
     assert!(system_fonts::reader_has_color_table(&mut Cursor::new(ttc.as_slice()), None));
     assert!(!system_fonts::reader_has_color_table(&mut Cursor::new(ttc.as_slice()), Some(2)));
 
-    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut collection = Collection::new();
     let dejavu = collection.register_fonts(
-        Blob::new(Arc::new(FONT)),
-        Some(FontInfoOverride { family_name: Some("DejaVu Sans"), ..Default::default() }),
+        crate::fonts::blob::FontBlob::from_static(FONT),
+        Some(crate::fonts::collection::FontInfoOverride { family_name: Some("DejaVu Sans".into()), ..Default::default() }),
     )[0].0;
     let noto_mono = collection.register_fonts(
-        Blob::new(Arc::new(FONT)),
-        Some(FontInfoOverride { family_name: Some("Noto Emoji"), ..Default::default() }),
+        crate::fonts::blob::FontBlob::from_static(FONT),
+        Some(crate::fonts::collection::FontInfoOverride { family_name: Some("Noto Emoji".into()), ..Default::default() }),
     )[0].0;
     let twemoji = collection.register_fonts(
-        Blob::new(Arc::new(colr)),
-        Some(FontInfoOverride { family_name: Some("Twemoji"), ..Default::default() }),
+        crate::fonts::blob::FontBlob::from_vec(colr),
+        Some(crate::fonts::collection::FontInfoOverride { family_name: Some("Twemoji".into()), ..Default::default() }),
     )[0].0;
     let joypixels = collection.register_fonts(
-        Blob::new(Arc::new(cbdt)),
-        Some(FontInfoOverride { family_name: Some("JoyPixels"), ..Default::default() }),
+        crate::fonts::blob::FontBlob::from_vec(cbdt),
+        Some(crate::fonts::collection::FontInfoOverride { family_name: Some("JoyPixels".into()), ..Default::default() }),
     )[0].0;
 
+    let emoji = crate::fonts::locale::GenericFamily::Emoji;
     // Skips monochrome families (DejaVu Sans, Noto Emoji) to find Twemoji.
-    collection.set_generic_families(GenericFamily::Emoji, [dejavu, noto_mono, twemoji, joypixels].into_iter());
-    assert_eq!(system_fonts::first_color_emoji_family(&mut collection), Some((twemoji, "Twemoji".into())));
+    collection.set_generic_families(emoji, [dejavu, noto_mono, twemoji, joypixels]);
+    assert_eq!(system_fonts::first_color_emoji_family(&collection), Some((twemoji, "Twemoji".into())));
 
     // Finds JoyPixels when it is first among colour emoji families.
-    collection.set_generic_families(GenericFamily::Emoji, [joypixels, twemoji].into_iter());
-    assert_eq!(system_fonts::first_color_emoji_family(&mut collection), Some((joypixels, "JoyPixels".into())));
+    collection.set_generic_families(emoji, [joypixels, twemoji]);
+    assert_eq!(system_fonts::first_color_emoji_family(&collection), Some((joypixels, "JoyPixels".into())));
 
     // Returns None when only monochrome families are installed.
-    collection.set_generic_families(GenericFamily::Emoji, [dejavu, noto_mono].into_iter());
-    assert_eq!(system_fonts::first_color_emoji_family(&mut collection), None);
+    collection.set_generic_families(emoji, [dejavu, noto_mono]);
+    assert_eq!(system_fonts::first_color_emoji_family(&collection), None);
 }
 
 /// On Windows, static system fonts use DirectWrite's weight pick for ASCII text too, so adding

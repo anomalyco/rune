@@ -9,21 +9,21 @@ use crate::render::Gpu;
 use crate::tooling::headless_run::WindowFrame;
 use crate::tooling::{Args, Kind, StartError};
 #[cfg(test)]
-use crate::tooling::{Ev, Pos, Trace};
+use crate::tooling::Trace;
 
 mod composite;
 pub(crate) mod displays;
 #[cfg(test)] mod fit_anchor_tests;
 #[cfg(test)] mod frame_spring_tests;
 mod frames;
-#[cfg(not(target_arch = "wasm32"))] mod overlay;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] mod overlay;
 mod shared;
 #[cfg(test)] mod tests;
 mod window;
 
 use composite::Slot;
 pub(crate) use frames::run;
-#[cfg(not(target_arch = "wasm32"))] pub(crate) use overlay::DesktopOverlay;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] pub(crate) use overlay::DesktopOverlay;
 pub(crate) use window::{Changes, Member, Window};
 
 /// Bound on rounds of windows asking things of each other within one frame.

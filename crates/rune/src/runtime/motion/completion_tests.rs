@@ -376,3 +376,221 @@ fn zero_token_animations_incur_zero_events_and_callbacks() {
     assert!(rt.take_motion_events().is_empty());
     assert_eq!(rt.motion.completions.pending_callback_count(), 0);
 }
+
+#[test]
+fn frame_motion_completion_survives_unrelated_commits_mid_flight() {
+    #[derive(Default)]
+    struct App {
+        wide: bool,
+        counter: u32,
+        el_log: Vec<(u64, bool)>,
+        tx_log: Vec<(u64, bool)>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().size(240.0, 120.0)
+            .child(
+                el().key("card")
+                    .size(if s.wide { 160.0 } else { 60.0 }, 40.0)
+                    .frame_motion(Curve::tween(0.24, Easing::LINEAR).completion(22))
+                    .on_anim_complete(|st: &mut App, token, finished, _| {
+                        st.el_log.push((token, finished));
+                    }),
+            )
+            .child(
+                el().key("badge")
+                    .size(40.0, 20.0)
+                    .opacity(if s.counter % 2 == 0 { 1.0 } else { 0.5 }),
+            )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        s.wide = true;
+        tx.on_anim_complete(22, |st: &mut App, finished, _| st.tx_log.push((22, finished)));
+    });
+    assert!(rt.frame(0.05));
+    assert!(rt.frame(0.05));
+    assert!(rt.state.el_log.is_empty());
+    assert!(rt.state.tx_log.is_empty());
+
+    // Unrelated commits while `"card"` is mid-flight toward the same target frame.
+    rt.update(|s, _| s.counter += 1);
+    assert!(rt.frame(0.02));
+    rt.update(|s, _| s.counter += 1);
+    assert!(rt.frame(0.02));
+    assert!(rt.state.el_log.is_empty(), "unrelated commits must not cancel frame_motion: {:?}", rt.state.el_log);
+    assert!(rt.state.tx_log.is_empty(), "unrelated commits must not cancel Tx callback: {:?}", rt.state.tx_log);
+    assert!(rt.motion_events().is_empty());
+
+    run_to_rest(&mut rt, 60);
+    assert_eq!(rt.state.el_log, [(22, true)]);
+    assert_eq!(rt.state.tx_log, [(22, true)]);
+    assert_eq!(rt.motion.completions.pending_callback_count(), 0);
+    let events = rt.take_motion_events();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], MotionEvent::Completed { token: 22, finished: true, .. }));
+}
+
+#[test]
+fn matched_motion_completion_fires_once_at_settle_normal_and_reduced_motion() {
+    #[derive(Default)]
+    struct App {
+        right: bool,
+        instant_mount: bool,
+        split_presence: bool,
+        both_presence_tokenized: bool,
+        el_log: Vec<(u64, bool)>,
+        tx_log: Vec<(u64, bool)>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut hero = el()
+            .key(if s.right { "hero-b" } else { "hero-a" })
+            .matched("hero")
+            .size(40.0, 40.0)
+            .fill(if s.right { Color::WHITE } else { Color::BLACK })
+            .opacity(if s.right { 0.85 } else { 1.0 })
+            .matched_motion(Curve::tween(0.20, Easing::LINEAR).completion(77))
+            .on_anim_complete(|st: &mut App, token, finished, _| {
+                st.el_log.push((token, finished));
+            });
+        if s.instant_mount {
+            hero = hero.transition(Transition::none());
+        } else if s.split_presence || s.both_presence_tokenized {
+            let fx_enter = if s.both_presence_tokenized {
+                Curve::tween(0.14, Easing::LINEAR).completion(77)
+            } else {
+                Curve::tween(0.14, Easing::LINEAR).into()
+            };
+            hero = hero
+                .transition(Transition::opacity())
+                .transition_motion(Curve::tween(0.14, Easing::LINEAR).completion(77), Curve::tween(0.14, Easing::LINEAR))
+                .transition_opacity_motion(fx_enter, Curve::tween(0.14, Easing::LINEAR));
+        }
+        let mut spacer = el().size(200.0, 40.0);
+        if s.instant_mount {
+            spacer = spacer.transition(Transition::none());
+        }
+        let mut root = crate::el::row().size(240.0, 60.0);
+        if s.right {
+            root = root.child(spacer).child(hero);
+        } else {
+            root = root.child(hero).child(spacer);
+        }
+        root
+    }
+
+    // 1. Normal mode: morphing fill + opacity + radius emits zero frame-0 completions and settles once.
+    let mut rt = Runtime::new(App::default(), view, (240.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.right = true;
+        tx.on_anim_complete(77, |st: &mut App, finished, _| st.tx_log.push((77, finished)));
+    });
+    assert!(rt.frame(0.0));
+    assert!(rt.motion_events().is_empty(), "matched flight must emit zero frame-0 completions");
+    assert!(rt.frame(0.08));
+    assert!(rt.state.el_log.is_empty());
+    assert!(rt.state.tx_log.is_empty());
+    run_to_rest(&mut rt, 60);
+    assert_eq!(rt.state.el_log, [(77, true)]);
+    assert_eq!(rt.state.tx_log, [(77, true)]);
+    assert_eq!(rt.motion.completions.pending_callback_count(), 0);
+    let events = rt.take_motion_events();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], MotionEvent::Completed { token: 77, finished: true, .. }));
+
+    // 2. Reduce Motion with default fade-in: attaches to presence fade and fires once at settle.
+    let mut rm = Runtime::new(App::default(), view, (240.0, 60.0), Env::new(true, 1.0));
+    rm.set_system_reduced_motion(true);
+    rm.frame(0.0);
+    rm.update(|s, tx| {
+        s.right = true;
+        tx.on_anim_complete(77, |st: &mut App, finished, _| st.tx_log.push((77, finished)));
+    });
+    assert!(rm.frame(0.0));
+    assert!(rm.motion_events().is_empty(), "Reduce Motion fade must emit zero frame-0 completions");
+    assert!(rm.frame(0.08));
+    assert!(rm.state.el_log.is_empty());
+    assert!(rm.state.tx_log.is_empty());
+    run_to_rest(&mut rm, 60);
+    assert_eq!(rm.state.el_log, [(77, true)]);
+    assert_eq!(rm.state.tx_log, [(77, true)]);
+    assert_eq!(rm.motion.completions.pending_callback_count(), 0);
+    let rm_events = rm.take_motion_events();
+    assert_eq!(rm_events.len(), 1);
+    assert!(matches!(rm_events[0], MotionEvent::Completed { token: 77, finished: true, .. }));
+
+    // 3. Reduce Motion with instant mount (`Transition::none()`): emits via zero-delay `prop::TRAVEL`.
+    let mut inst = Runtime::new(
+        App { instant_mount: true, ..App::default() },
+        view,
+        (240.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    inst.set_system_reduced_motion(true);
+    inst.frame(0.0);
+    inst.update(|s, tx| {
+        s.right = true;
+        tx.on_anim_complete(77, |st: &mut App, finished, _| st.tx_log.push((77, finished)));
+    });
+    assert!(inst.frame(0.0), "instant Reduce Motion matched fallback queues completion");
+    let hero_b = inst.elements().into_iter().find(|e| e.key.as_deref() == Some("hero-b")).expect("hero-b mounted");
+    assert!((hero_b.opacity - 0.85).abs() < 1e-4, "Transition::none() must not fade in under Reduce Motion: {}", hero_b.opacity);
+    assert!(!inst.frame(0.0), "callbacks deliver and rest immediately");
+    assert_eq!(inst.state.el_log, [(77, true)]);
+    assert_eq!(inst.state.tx_log, [(77, true)]);
+    assert_eq!(inst.motion.completions.pending_callback_count(), 0);
+    assert_eq!(inst.take_motion_events().len(), 1);
+
+    // 4. Reduce Motion with split presence tracks where spatial `transition_motion` already owns
+    //    token 77 and `transition_opacity_motion` is untokened: fires `(77, true)` strictly once.
+    let mut split = Runtime::new(
+        App { split_presence: true, ..App::default() },
+        view,
+        (240.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    split.set_system_reduced_motion(true);
+    split.frame(0.0);
+    split.update(|s, tx| {
+        s.right = true;
+        tx.on_anim_complete(77, |st: &mut App, finished, _| st.tx_log.push((77, finished)));
+    });
+    assert!(split.frame(0.0));
+    assert!(split.motion_events().is_empty());
+    assert!(split.frame(0.06));
+    assert!(split.state.el_log.is_empty());
+    run_to_rest(&mut split, 60);
+    assert_eq!(split.state.el_log, [(77, true)]);
+    assert_eq!(split.state.tx_log, [(77, true)]);
+    assert_eq!(split.motion.completions.pending_callback_count(), 0);
+    assert_eq!(split.take_motion_events().len(), 1);
+
+    // 5. Reduce Motion when BOTH `transition_motion` and `transition_opacity_motion` already carry
+    //    token 77: clears the duplicate off the secondary track so `(77, true)` fires exactly once.
+    let mut both = Runtime::new(
+        App { both_presence_tokenized: true, ..App::default() },
+        view,
+        (240.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    both.set_system_reduced_motion(true);
+    both.frame(0.0);
+    both.update(|s, tx| {
+        s.right = true;
+        tx.on_anim_complete(77, |st: &mut App, finished, _| st.tx_log.push((77, finished)));
+    });
+    assert!(both.frame(0.0));
+    assert!(both.motion_events().is_empty());
+    assert!(both.frame(0.06));
+    assert!(both.state.el_log.is_empty());
+    run_to_rest(&mut both, 60);
+    assert_eq!(both.state.el_log, [(77, true)]);
+    assert_eq!(both.state.tx_log, [(77, true)]);
+    assert_eq!(both.motion.completions.pending_callback_count(), 0);
+    assert_eq!(both.take_motion_events().len(), 1);
+}

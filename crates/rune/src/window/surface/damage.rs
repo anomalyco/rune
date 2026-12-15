@@ -29,11 +29,11 @@ mod scroll;
 mod trim;
 
 use diff::{
-    Scratch, add, area_u64, bounds, bounds_from_quad, changed_with_occlude_inline, checked_bounds,
+    Scratch, add, area_u64, bounds_from_quad, changed_with_occlude_inline, checked_bounds,
     clip_bounds, cluster_many, intersect_rect, join,
 };
 #[cfg(test)]
-use diff::{changed, changed_general, changed_with_prefix, middle_union};
+use diff::{bounds, changed, changed_general, changed_with_prefix, middle_union};
 
 /// Above this integer percentage of the window, a frame draws all of it.
 pub(crate) const MOST_PCT: u32 = 60;
@@ -149,6 +149,9 @@ pub(crate) struct Damage {
     scratch: Scratch,
     #[cfg(not(target_arch = "wasm32"))]
     scroll: scroll::ScrollScratch,
+    /// Per-instance scroll-hint continuity preserved across coasting ticks.
+    #[cfg(not(target_arch = "wasm32"))]
+    scroll_continuity: plan::ScrollContinuity,
     /// The last change seen, however much was drawn (frame-profile).
     #[cfg_attr(not(feature = "frame-profile"), allow(dead_code))]
     pub(crate) seen: Option<[u32; 4]>,
@@ -664,8 +667,7 @@ pub(crate) const fn copy_ring_target_with_count_and_pacing(
 }
 
 /// Pure core of [`copy_ring_target`] given an already-queried swap-chain `buffer_count`.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[inline]
 pub(crate) const fn copy_ring_target_with_count(
     buffer_count: Option<u8>,
@@ -768,6 +770,9 @@ mod scroll_horizontal_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "damage/scroll_nested_tests.rs"]
 mod scroll_nested_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "damage/bimodal_slide_tests.rs"]
+mod bimodal_slide_tests;
 #[cfg(test)]
 #[path = "damage_tests.rs"]
 mod tests;

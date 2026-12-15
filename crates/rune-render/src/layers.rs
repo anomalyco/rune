@@ -7,8 +7,9 @@ pub mod bindings;
 pub mod blur_atlas;
 pub mod cutout;
 pub mod descriptor;
-pub mod encode;
 pub mod drop_shadow;
+pub mod encode;
+pub mod hooks;
 pub mod mask;
 pub mod motion_blur;
 pub mod scroll_fade_blur;
@@ -19,6 +20,9 @@ pub mod rest;
 pub mod scan;
 pub mod slab;
 pub mod tiles;
+pub use hooks::register_layer_effects;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use hooks::layer_effects_registered;
 pub use policy::*;
 use scan::PlanGuard;
 use bindings::PageBindings;
@@ -144,7 +148,14 @@ impl Layers {
 
     /// Drops retained `wgpu::ShaderModule` handles held by lazy layer effect pipeline caches
     /// while keeping compiled `RenderPipeline`s and uniform slabs warm.
+    #[inline]
     pub fn drop_effect_shader_modules(&mut self) {
+        if let Some(h) = hooks::get() {
+            (h.drop_effect_shader_modules)(self);
+        }
+    }
+
+    pub(crate) fn drop_effect_shader_modules_impl(&mut self) {
         if let Some(a) = &mut self.affine { a.drop_shader_module(); }
         if let Some(m) = &mut self.mask { m.drop_shader_module(); }
         if let Some(c) = &mut self.cutout { c.drop_shader_module(); }
@@ -657,6 +668,7 @@ impl Renderer {
         let base = slab::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.atlas, &self.image_sampler, proj_binding);
         let composite = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
         self.layers.allocations += 1;
+        crate::build_obs::emit_layer_target_allocated(size, texture.format(), false);
         Target { texture, view, slab_slot, slab_gen,
             identity: self.layers.allocations, composite_parent: None, composite_slab_gen: slab_gen,
             composite_globals: None, composite_globals_state: CompositeGlobalsState::Main,
@@ -684,7 +696,14 @@ impl Renderer {
         l.isolated || scopes_blend || !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
 
+    #[inline]
     pub fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if let Some(h) = layers::hooks::get() {
+            (h.add_layer_format)(self, device, format);
+        }
+    }
+
+    pub(crate) fn add_layer_format_impl(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if self.layers.pipelines.iter().any(|(f, _)| *f == format) { return; }
         // With the standard `"vs"` vertex entry, the layer composite pipeline for `format` is
         // identical to the renderer's own main or `extra` uber pipeline; clone instead of

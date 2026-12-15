@@ -1,7 +1,15 @@
 //! The pointer's shape over an element.
 
+use std::num::NonZeroU64;
+use std::sync::{Arc, LazyLock, Mutex};
+
+use rune_core::fx::FxHashMap;
+
 pub(crate) mod image;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) mod os;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod web;
 
 /// The pointer's shape over an element (CSS `cursor`). Elements without one inherit their
 /// nearest ancestor's; text fields default to [`Cursor::Text`], everything else to the arrow.
@@ -190,16 +198,17 @@ pub enum Cursor {
     /// pointer leaves the element or the window, the element goes away, or the host loses the
     /// pointer: a window losing focus, an overlay hiding.
     Hidden,
-    /// An app's own image (CSS `url()`), such as a pencil over a canvas. The OS draws it, so
-    /// it keeps up with the pointer and shows right to the window's edge. It comes and goes
-    /// like any other cursor. If its PNG doesn't decode, the arrow shows instead, and that's
-    /// logged once.
+    /// An app's own image (CSS `url()`), such as a pencil or dynamic brush over a canvas. The OS
+    /// draws it, so it keeps up with the pointer and shows right to the window's edge. It comes
+    /// and goes like any other cursor. If its PNG doesn't decode or its runtime RGBA buffer was
+    /// evicted, the arrow shows instead, and that's logged once.
     Image(CursorImage),
 }
 
 impl Cursor {
     /// The CSS name of this shape (`default`, `pointer`, `col-resize`, ...), which the tree dump
     /// (`--tree`) writes: `none` for [`Cursor::Hidden`] and `image` for an app's own picture.
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn css_name(self) -> &'static str {
         match self {
             Cursor::Default => "default",
@@ -235,9 +244,8 @@ impl Cursor {
     }
 }
 
-/// The picture for [`Cursor::Image`]: a PNG drawn at 2x, so a 64×64 px PNG makes a
-/// 32×32 pt cursor, and its hot spot (the point that clicks) in points from the top-left,
-/// clamped into the image.
+/// The picture for [`Cursor::Image`]: either a static PNG drawn at 2x ([`CursorImage::png`]) or
+/// straight-alpha RGBA8 pixels created at run time ([`CursorImage::rgba`]).
 ///
 /// ```
 /// # use rune::{Cursor, CursorImage, el};
@@ -249,22 +257,228 @@ impl Cursor {
 /// # ;
 /// ```
 ///
-/// Two images are the same cursor when they have the same bytes and hot spot. Comparing one
+/// Two PNG images are the same cursor when they have the same bytes and hot spot. Comparing one
 /// image with itself checks only the address, so it costs nothing per frame; a `const` may be
-/// copied to another address at each use, which then compares the bytes. Each image is
-/// decoded once and its OS cursor kept, up to 32 of them; a side may be up to 256 px.
+/// copied to another address at each use, which then compares the bytes. Runtime RGBA cursors
+/// deduplicate by 128-bit BLAKE3 content hash inside a bounded process-wide LRU pool (64 entries,
+/// 8 MiB), so rebuilding identical pixels across frames reuses the same handle and OS cursor. Each
+/// image is decoded once and its OS cursor kept, up to 32 of them; a side may be up to 256 px.
 #[derive(Clone, Copy)]
 pub struct CursorImage {
-    bytes: &'static [u8],
-    hot: [f32; 2],
-    /// Resampled to the OS cursor's scale pixel for pixel, for a 1-bit cursor drawn on a grid.
-    crisp: bool,
+    source: CursorSource,
+}
+
+/// Backing payload for [`CursorImage`], kept `Copy` and `<= 32` bytes so [`Cursor`] and
+/// `Option<Cursor>` stay `<= 32` bytes (`Handlers <= 128` bytes, `Cell<Option<Cursor>>` on macOS).
+#[derive(Clone, Copy)]
+pub(crate) enum CursorSource {
+    Png {
+        bytes: &'static [u8],
+        hot_pt: [f32; 2],
+        /// Resampled to the OS cursor's scale pixel for pixel, for a 1-bit cursor drawn on a grid.
+        crisp: bool,
+    },
+    Rgba {
+        id: NonZeroU64,
+        hash: u64,
+        hot_px: [u16; 2],
+        scale_bits: u32,
+    },
+}
+
+const _: () = assert!(std::mem::size_of::<CursorImage>() <= 32);
+const _: () = assert!(std::mem::size_of::<Cursor>() <= 32);
+const _: () = assert!(std::mem::size_of::<Option<Cursor>>() <= 32);
+
+/// The largest side a cursor image may have, in pixels.
+pub(crate) const MAX_SIDE: u32 = 256;
+/// Maximum distinct runtime RGBA cursor buffers retained in the process-wide LRU pool.
+pub(crate) const RGBA_POOL_MAX_ENTRIES: usize = 64;
+/// Maximum combined RGBA bytes retained in the process-wide LRU pool (8 MiB).
+pub(crate) const RGBA_POOL_MAX_BYTES: usize = 8 << 20;
+
+/// Rust-heap breakdown gauge tracking pixel buffers retained in [`RGBA_POOL`].
+pub(crate) static RGBA_POOL_GAUGE: procwatch::Gauge =
+    procwatch::Gauge::heap("rune.input.cursor_rgba");
+
+/// Interned straight-alpha RGBA8 pixel buffer looked up from [`RGBA_POOL`].
+pub(crate) struct RgbaBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+}
+
+struct PoolEntry {
+    content_hash: u128,
+    width: u32,
+    height: u32,
+    rgba: Arc<[u8]>,
+    last_used: u64,
+}
+
+/// Process-wide content-addressed LRU pool backing [`CursorImage::rgba`].
+pub(crate) struct RgbaCursorPool {
+    by_id: FxHashMap<NonZeroU64, PoolEntry>,
+    by_hash: FxHashMap<u128, NonZeroU64>,
+    bytes: usize,
+    next_id: u64,
+    clock: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl RgbaCursorPool {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(RGBA_POOL_MAX_ENTRIES, RGBA_POOL_MAX_BYTES)
+    }
+
+    pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            by_id: FxHashMap::default(),
+            by_hash: FxHashMap::default(),
+            bytes: 0,
+            next_id: 1,
+            clock: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn alloc_id(&mut self) -> NonZeroU64 {
+        let id = NonZeroU64::new(self.next_id).unwrap_or(NonZeroU64::MIN);
+        self.next_id = id.get().wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        id
+    }
+
+    /// Interns `(width, height, rgba)` by its 128-bit BLAKE3 content hash, refreshing LRU recency
+    /// on hit and evicting least-recently-used entries once entry or byte budgets are exceeded.
+    pub(crate) fn intern(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        content_hash: u128,
+    ) -> NonZeroU64 {
+        let now = self.tick();
+        if let Some(&id) = self.by_hash.get(&content_hash)
+            && let Some(entry) = self.by_id.get_mut(&id)
+            && entry.width == width
+            && entry.height == height
+            && entry.rgba.as_ref() == rgba
+        {
+            entry.last_used = now;
+            return id;
+        }
+
+        let id = self.alloc_id();
+        let buf: Arc<[u8]> = Arc::from(rgba);
+        self.bytes += buf.len();
+        self.by_id.insert(
+            id,
+            PoolEntry {
+                content_hash,
+                width,
+                height,
+                rgba: buf,
+                last_used: now,
+            },
+        );
+        self.by_hash.insert(content_hash, id);
+        self.evict_excess(id);
+        id
+    }
+
+    /// Looks up an interned buffer by `id` and refreshes its LRU recency so active cursors stay
+    /// resident while decoded.
+    pub(crate) fn lookup(&mut self, id: NonZeroU64) -> Option<RgbaBuffer> {
+        let now = self.tick();
+        let entry = self.by_id.get_mut(&id)?;
+        entry.last_used = now;
+        Some(RgbaBuffer {
+            width: entry.width,
+            height: entry.height,
+            rgba: Arc::clone(&entry.rgba),
+        })
+    }
+
+    fn evict_excess(&mut self, keep_id: NonZeroU64) {
+        while self.by_id.len() > 1
+            && (self.by_id.len() > self.max_entries || self.bytes > self.max_bytes)
+        {
+            let Some((&victim_id, _)) = self
+                .by_id
+                .iter()
+                .filter(|&(&id, _)| id != keep_id)
+                .min_by_key(|(_, entry)| entry.last_used)
+            else {
+                break;
+            };
+            if let Some(evicted) = self.by_id.remove(&victim_id) {
+                self.bytes -= evicted.rgba.len();
+                if self.by_hash.get(&evicted.content_hash) == Some(&victim_id) {
+                    self.by_hash.remove(&evicted.content_hash);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+static RGBA_POOL: LazyLock<Mutex<RgbaCursorPool>> =
+    LazyLock::new(|| Mutex::new(RgbaCursorPool::new()));
+
+pub(crate) fn hash_rgba_content(width: u32, height: u32, rgba: &[u8]) -> (u128, u64) {
+    let mut hasher = rune_core::blake3::Hasher::new();
+    hasher.update(&width.to_le_bytes());
+    hasher.update(&height.to_le_bytes());
+    hasher.update(rgba);
+    let digest = hasher.finalize();
+    let bytes = digest.as_bytes();
+    let mut h128 = [0u8; 16];
+    h128.copy_from_slice(&bytes[..16]);
+    let mut h64 = [0u8; 8];
+    h64.copy_from_slice(&bytes[..8]);
+    (u128::from_le_bytes(h128), u64::from_le_bytes(h64))
+}
+
+fn intern_rgba(width: u32, height: u32, rgba: &[u8]) -> (NonZeroU64, u64) {
+    let (content_hash, short_hash) = hash_rgba_content(width, height, rgba);
+    let mut pool = crate::sync::lock_unpoisoned(&RGBA_POOL);
+    let id = pool.intern(width, height, rgba, content_hash);
+    RGBA_POOL_GAUGE.set(pool.bytes);
+    (id, short_hash)
+}
+
+pub(crate) fn lookup_rgba(id: NonZeroU64) -> Option<RgbaBuffer> {
+    let mut pool = crate::sync::lock_unpoisoned(&RGBA_POOL);
+    pool.lookup(id)
+}
+
+const fn png_crisp(bytes: &'static [u8], hot_pt: [f32; 2]) -> CursorImage {
+    CursorImage { source: CursorSource::Png { bytes, hot_pt, crisp: true } }
 }
 
 /// [`Cursor::Cell`] where the OS has none: Chromium's Windows `cell` cursor, each pixel of its
 /// 32 px bitmap doubled.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) const CELL: CursorImage = CursorImage { bytes: include_bytes!("cursor/cell.png"), hot: [7.0, 7.0], crisp: true };
+pub(crate) const CELL: CursorImage = png_crisp(include_bytes!("cursor/cell.png"), [7.0, 7.0]);
 
 /// The picture Windows shows for `c` where it has no system cursor of its own: Chromium's Windows
 /// cursors (`ui/resources/cursors/*.cur`), each pixel of their 32 px bitmaps doubled, with their
@@ -274,15 +488,14 @@ pub(crate) const CELL: CursorImage = CursorImage { bytes: include_bytes!("cursor
 /// stay Windows's two-way arrows as Chrome shows them.)
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn windows_image(c: Cursor) -> Option<CursorImage> {
-    let picture = |bytes: &'static [u8], hot: [f32; 2]| CursorImage { bytes, hot, crisp: true };
     match c {
-        Cursor::Alias => Some(picture(include_bytes!("cursor/alias.png"), [7.0, 4.0])),
-        Cursor::Copy => Some(picture(include_bytes!("cursor/copy.png"), [7.0, 4.0])),
+        Cursor::Alias => Some(png_crisp(include_bytes!("cursor/alias.png"), [7.0, 4.0])),
+        Cursor::Copy => Some(png_crisp(include_bytes!("cursor/copy.png"), [7.0, 4.0])),
         Cursor::Cell => Some(CELL),
-        Cursor::Grab => Some(picture(include_bytes!("cursor/grab.png"), [13.0, 13.0])),
-        Cursor::Grabbing => Some(picture(include_bytes!("cursor/grabbing.png"), [13.0, 13.0])),
-        Cursor::ZoomIn => Some(picture(include_bytes!("cursor/zoom_in.png"), [6.0, 6.0])),
-        Cursor::ZoomOut => Some(picture(include_bytes!("cursor/zoom_out.png"), [6.0, 6.0])),
+        Cursor::Grab => Some(png_crisp(include_bytes!("cursor/grab.png"), [13.0, 13.0])),
+        Cursor::Grabbing => Some(png_crisp(include_bytes!("cursor/grabbing.png"), [13.0, 13.0])),
+        Cursor::ZoomIn => Some(png_crisp(include_bytes!("cursor/zoom_in.png"), [6.0, 6.0])),
+        Cursor::ZoomOut => Some(png_crisp(include_bytes!("cursor/zoom_out.png"), [6.0, 6.0])),
         _ => None,
     }
 }
@@ -292,7 +505,7 @@ pub(crate) fn windows_image(c: Cursor) -> Option<CursorImage> {
 /// this does: while it scrolls, an arrow the way it goes; at rest, a mark of the axes
 /// (horizontal, vertical) it can scroll on.
 pub(crate) fn pan(axes: (bool, bool), velocity: (f32, f32)) -> CursorImage {
-    let pan = |bytes: &'static [u8]| CursorImage { bytes, hot: [16.0, 16.0], crisp: true };
+    let pan = |bytes: &'static [u8]| png_crisp(bytes, [16.0, 16.0]);
     let (east, west, south, north) = (velocity.0 > 0.0, velocity.0 < 0.0, velocity.1 > 0.0, velocity.1 < 0.0);
     match (north, south, east, west) {
         (true, _, true, _) => pan(include_bytes!("cursor/pan_north_east.png")),
@@ -314,30 +527,75 @@ pub(crate) fn pan(axes: (bool, bool), velocity: (f32, f32)) -> CursorImage {
 impl CursorImage {
     /// A PNG drawn at 2x, with its hot spot in points from the top-left.
     pub const fn png(bytes: &'static [u8], hot: [f32; 2]) -> Self {
-        CursorImage { bytes, hot, crisp: false }
+        CursorImage { source: CursorSource::Png { bytes, hot_pt: hot, crisp: false } }
     }
 
-    pub(crate) fn bytes(&self) -> &'static [u8] {
-        self.bytes
+    /// Straight-alpha RGBA8 pixels created at run time, with dimensions in pixels (`1..=256`),
+    /// hot spot in pixels from the top-left (clamped into `[0..width, 0..height)`), and the
+    /// bitmap's own `scale` in pixels per point (for example `2.0` for a 2x cursor).
+    ///
+    /// Returns `None` if `width` or `height` is outside `1..=256`, `rgba.len()` does not match
+    /// `width * height * 4`, or `scale` is not finite and positive.
+    ///
+    /// Identical pixel buffers are interned by 128-bit BLAKE3 content hash inside a bounded
+    /// process-wide LRU pool (64 entries, 8 MiB), so repeated shapes across frames reuse the
+    /// same handle and OS cursor without recreating handles.
+    ///
+    /// ```
+    /// # use rune::{Cursor, CursorImage, el};
+    /// let pixels = vec![255u8; 32 * 32 * 4];
+    /// if let Some(brush) = CursorImage::rgba(32, 32, &pixels, [16, 16], 2.0) {
+    ///     let _ = el().size(120.0, 120.0).cursor(Cursor::Image(brush));
+    /// }
+    /// ```
+    pub fn rgba(width: u32, height: u32, rgba: &[u8], hot: [u32; 2], scale: f32) -> Option<Self> {
+        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+            return None;
+        }
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if rgba.len() != expected {
+            return None;
+        }
+        let hot_px = [hot[0].min(width - 1) as u16, hot[1].min(height - 1) as u16];
+        let (id, hash) = intern_rgba(width, height, rgba);
+        Some(CursorImage {
+            source: CursorSource::Rgba { id, hash, hot_px, scale_bits: scale.to_bits() },
+        })
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", feature = "png", test)), allow(dead_code))]
-    pub(crate) fn hot(&self) -> [f32; 2] {
-        self.hot
+    pub(crate) fn source(self) -> CursorSource {
+        self.source
     }
 
-    #[cfg_attr(not(all(not(target_arch = "wasm32"), feature = "png")), allow(dead_code))]
-    pub(crate) fn crisp(&self) -> bool {
-        self.crisp
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn diagnostic_len(self) -> usize {
+        match self.source {
+            CursorSource::Png { bytes, .. } => bytes.len(),
+            CursorSource::Rgba { .. } => 0,
+        }
     }
-
 }
 
 impl PartialEq for CursorImage {
     fn eq(&self, other: &Self) -> bool {
-        self.hot.map(f32::to_bits) == other.hot.map(f32::to_bits)
-            && self.crisp == other.crisp
-            && (std::ptr::eq(self.bytes, other.bytes) || self.bytes == other.bytes)
+        match (self.source, other.source) {
+            (
+                CursorSource::Png { bytes: a, hot_pt: ha, crisp: ca },
+                CursorSource::Png { bytes: b, hot_pt: hb, crisp: cb },
+            ) => {
+                ha.map(f32::to_bits) == hb.map(f32::to_bits)
+                    && ca == cb
+                    && (std::ptr::eq(a, b) || a == b)
+            }
+            (
+                CursorSource::Rgba { id: ia, hash: ha, hot_px: pa, scale_bits: sa },
+                CursorSource::Rgba { id: ib, hash: hb, hot_px: pb, scale_bits: sb },
+            ) => ia == ib && ha == hb && pa == pb && sa == sb,
+            _ => false,
+        }
     }
 }
 
@@ -345,13 +603,34 @@ impl Eq for CursorImage {}
 
 impl std::hash::Hash for CursorImage {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (self.bytes.len(), self.hot.map(f32::to_bits)).hash(state);
+        match self.source {
+            CursorSource::Png { bytes, hot_pt, crisp } => {
+                0u8.hash(state);
+                (bytes.len(), hot_pt.map(f32::to_bits), crisp).hash(state);
+            }
+            CursorSource::Rgba { id, hash, hot_px, scale_bits } => {
+                1u8.hash(state);
+                (id, hash, hot_px, scale_bits).hash(state);
+            }
+        }
     }
 }
 
 impl std::fmt::Debug for CursorImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CursorImage").field("png_bytes", &self.bytes.len()).field("hot", &self.hot).finish()
+        match self.source {
+            CursorSource::Png { bytes, hot_pt, .. } => f
+                .debug_struct("CursorImage")
+                .field("png_bytes", &bytes.len())
+                .field("hot", &hot_pt)
+                .finish(),
+            CursorSource::Rgba { id, hot_px, scale_bits, .. } => f
+                .debug_struct("CursorImage")
+                .field("rgba_id", &id.get())
+                .field("hot_px", &hot_px)
+                .field("scale", &f32::from_bits(scale_bits))
+                .finish(),
+        }
     }
 }
 

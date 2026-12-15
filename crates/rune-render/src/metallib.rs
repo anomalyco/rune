@@ -26,10 +26,10 @@
 
 include!("uber/metallib_hash.rs");
 
-#[cfg(any(any(test, feature = "test-hooks"), target_os = "macos"))]
-pub const UBER_METALLIB: &[u8] = include_bytes!("shaders/uber.metallib");
+#[cfg(any(any(test, feature = "test-hooks"), all(target_os = "macos", feature = "wgpu-metal-fallback")))]
+pub const UBER_METALLIB: &[u8] = super::uber_wgsl::UBER_METALLIB_BYTES;
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-pub const UBER_NATIVE_METALLIB: &[u8] = include_bytes!("shaders/uber_native.metallib");
+pub const UBER_NATIVE_METALLIB: &[u8] = super::uber_wgsl::UBER_NATIVE_METALLIB_BYTES;
 
 pub const UBER_VERTEX_ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
     0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,
@@ -59,8 +59,8 @@ pub fn uber_wgsl() -> &'static str {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-pub fn uber_wgsl_hash(wgsl: &str) -> blake3::Hash {
-    blake3::hash(wgsl.as_bytes())
+pub fn uber_wgsl_hash(wgsl: &str) -> rune_core::blake3::Hash {
+    rune_core::blake3::hash(wgsl.as_bytes())
 }
 
 pub const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
@@ -312,12 +312,24 @@ fn uber_metallib(device: &wgpu::Device) -> &'static [u8] {
     if native(device) { return UBER_NATIVE_METALLIB; }
     #[cfg(not(feature = "metal-backend"))]
     let _ = device;
-    UBER_METALLIB
+    #[cfg(any(any(test, feature = "test-hooks"), feature = "wgpu-metal-fallback"))]
+    { UBER_METALLIB }
+    #[cfg(not(any(any(test, feature = "test-hooks"), feature = "wgpu-metal-fallback")))]
+    { &[] }
 }
 
 /// Whether the libraries were built for this build's uber layout.
 #[cfg(target_os = "macos")]
 const ABI_MATCHES: bool = uber_abi_hash() == UBER_ABI_FNV64;
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "metal-backend", feature = "wgpu-metal-fallback"),
+    rune_require_precompiled_shaders
+))]
+const _: () = assert!(
+    ABI_MATCHES,
+    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and uber.metallib was compiled for another pipeline layout: run scripts/precompile-metal-shaders.sh on a Mac"
+);
 
 #[cfg(target_os = "macos")]
 fn emit_metallib_fallback(message: &str) {
@@ -342,7 +354,7 @@ pub fn try_uber_metallib<T>(
     if !native(device) && !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
         return None;
     }
-    if metallib != uber_metallib(device) || !ABI_MATCHES {
+    if metallib.is_empty() || metallib != uber_metallib(device) || !ABI_MATCHES {
         emit_metallib_fallback("uber.metallib does not match this build's layout; compiling uber shader from WGSL");
         return None;
     }
@@ -383,9 +395,9 @@ pub fn try_uber_metallib<T>(
     #[cfg(feature = "metal-backend")]
     if native(device) && !rune_gpu::metal::module_ready(&shader) {
         let _ = (
-            pollster::block_on(internal_scope.pop()),
-            pollster::block_on(memory_scope.pop()),
-            pollster::block_on(validation_scope.pop()),
+            rune_core::task::block_on(internal_scope.pop()),
+            rune_core::task::block_on(memory_scope.pop()),
+            rune_core::task::block_on(validation_scope.pop()),
         );
         emit_metallib_fallback("uber_native.metallib didn't load; compiling uber shader from WGSL");
         return None;
@@ -393,9 +405,9 @@ pub fn try_uber_metallib<T>(
     // Metal may load the library but reject an entry point or its AIR at pipeline creation.
     // Keep all scopes active through that operation, before retaining the shader for later use.
     let pipeline = make_pipeline(&shader);
-    let internal_err = pollster::block_on(internal_scope.pop());
-    let memory_err = pollster::block_on(memory_scope.pop());
-    let validation_err = pollster::block_on(validation_scope.pop());
+    let internal_err = rune_core::task::block_on(internal_scope.pop());
+    let memory_err = rune_core::task::block_on(memory_scope.pop());
+    let validation_err = rune_core::task::block_on(validation_scope.pop());
     if let Some(error) = internal_err.or(memory_err).or(validation_err) {
         emit_metallib_fallback(&format!(
             "uber.metallib was refused ({error}); compiling uber shader from WGSL"
@@ -560,8 +572,8 @@ pub fn uber_msl_with(wgsl_src: &str, bind_entries: &[wgpu::BindGroupLayoutEntry]
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
-pub fn uber_msl_hash(vs_msl: &str, fs_msl: &str) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new();
+pub fn uber_msl_hash(vs_msl: &str, fs_msl: &str) -> rune_core::blake3::Hash {
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(METAL_COMPILE_FLAGS.as_bytes());
     hasher.update(&[0]);
     hasher.update(vs_msl.as_bytes());
@@ -571,14 +583,19 @@ pub fn uber_msl_hash(vs_msl: &str, fs_msl: &str) -> blake3::Hash {
 }
 
 /// The MSL Rune's Metal backend compiles the uber shader to, which `uber_native.metallib` holds.
-#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos", feature = "metal-backend"))]
+#[cfg(all(
+    any(test, feature = "test-hooks"),
+    target_os = "macos",
+    feature = "metal-backend",
+    feature = "metal-wgsl-compiler",
+))]
 pub fn native_uber_msl(wgsl: &str) -> [String; 2] {
     rune_gpu::metal::render_msl(wgsl, &uber_bind_entries(), NATIVE_MSL_VERSION)
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "macos", feature = "metal-backend"))]
-pub fn native_uber_msl_hash([vs, fs]: &[String; 2]) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new();
+pub fn native_uber_msl_hash([vs, fs]: &[String; 2]) -> rune_core::blake3::Hash {
+    let mut hasher = rune_core::blake3::Hasher::new();
     for part in [NATIVE_METAL_COMPILE_FLAGS, vs, fs] {
         hasher.update(part.as_bytes());
         hasher.update(&[0]);

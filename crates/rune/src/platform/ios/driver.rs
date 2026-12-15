@@ -45,8 +45,9 @@ fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
 
 mod api;
 mod drag;
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 mod inspect;
+mod turn;
 
 pub(super) use api::IosApp;
 
@@ -60,33 +61,33 @@ struct PendingApp<S: 'static> {
 pub(super) struct BoxedApp<S: 'static> {
     pending: Option<PendingApp<S>>,
     pub(super) host: Option<LayerHost<S>>,
-    shared: Arc<Shared<S>>,
+    pub(super) shared: Arc<Shared<S>>,
     pub(super) color_scheme: ColorScheme,
     surface_config: super::host::IosSurfaceConfig,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
-    on_ready: Option<crate::app::OnWindow>,
-    on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
-    on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
-    on_close: Option<fn(&mut S, &mut Tx)>,
-    on_quit: Option<fn(&mut S, &mut Tx)>,
+    pub(super) on_ready: Option<crate::app::OnWindow>,
+    pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(super) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
+    pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
     on_edr_headroom: Option<crate::window::displays::edr::OnEdrHeadroom<S>>,
-    handle: WindowHandle,
+    pub(super) handle: WindowHandle,
     handle_events: Arc<std::sync::Mutex<Vec<crate::window::WakeEvent>>>,
     system_chrome: crate::SystemChrome,
     pending_system_chrome: Option<crate::SystemChrome>,
     #[cfg(feature = "accessibility")]
     root_name: String,
     announced: bool,
-    ready_notified: bool,
-    terminated: bool,
+    pub(super) ready_notified: bool,
+    pub(super) terminated: bool,
     pub(super) system_dark: bool,
     inspect_socket: Option<String>,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     inspect_deny_input: bool,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
-    presented_frames: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+    pub(super) presented_frames: Arc<std::sync::atomic::AtomicU64>,
     accent: SystemAccent,
     reduced_motion: bool,
     increased_contrast: bool,
@@ -104,8 +105,8 @@ pub(super) struct BoxedApp<S: 'static> {
     network_status: Option<crate::NetworkStatus>,
     edr_headroom: crate::EdrHeadroom,
     incoming: Listeners,
-    remote_notifications: RemoteNotificationHost<S>,
-    menus: Option<crate::native_menu::MenuGuard>,
+    pub(super) remote_notifications: RemoteNotificationHost<S>,
+    pub(super) menus: Option<crate::native_menu::MenuGuard>,
 }
 
 impl<S: 'static> BoxedApp<S> {
@@ -127,7 +128,7 @@ impl<S: 'static> BoxedApp<S> {
         let on_edr_headroom = app.on_edr_headroom;
         let window_key = app.primary_window_key().to_owned();
         let inspect_socket = app.inspect_socket.take();
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_deny_input = app.window_options.is_inspect_input_denied();
         let (spec, state, shared, runtime_config) = app.into_parts(None);
         let menus = Some(crate::native_menu::MenuGuard::attach(&shared, false));
@@ -164,9 +165,9 @@ impl<S: 'static> BoxedApp<S> {
             terminated: false,
             system_dark: true,
             inspect_socket,
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             inspect_deny_input,
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             accent: SystemAccent::DEFAULT,
             reduced_motion: false,
@@ -219,7 +220,7 @@ impl<S: 'static> BoxedApp<S> {
         }
     }
 
-    fn drain_handle_events(&mut self) {
+    pub(super) fn drain_handle_events(&mut self) {
         let events = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.handle_events));
         for event in events {
             if let crate::window::WakeEvent::SystemChrome(_, chrome) = event {
@@ -292,6 +293,8 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         let Some(pending) = self.pending.take() else {
             return Err("iOS host has neither a pending app nor a live LayerHost".into());
         };
+        #[cfg(feature = "media")]
+        crate::runtime::hooks::enable_video_playback();
         let eff_dark = effective_dark(self.color_scheme, dark);
         // SAFETY: caller guarantees `layer` is a valid live `CAMetalLayer` pointer.
         let mut host = unsafe {
@@ -432,19 +435,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn trim_memory(&mut self, all: bool, memory_warning: bool) -> bool {
-        let Some(host) = &mut self.host else {
-            return false;
-        };
-        host.trim_memory(all);
-        if let Some(on_rest) = self.on_rest {
-            let _ = host.runtime_mut().update_if(|s, tx| on_rest(s, tx));
-        }
-        if memory_warning
-            && let Some(on_memory_warning) = self.on_memory_warning
-        {
-            let _ = host.runtime_mut().update_if(|s, tx| on_memory_warning(s, tx));
-        }
-        host.runtime().stale()
+        self.trim_memory_impl(all, memory_warning)
     }
 
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
@@ -460,18 +451,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn will_terminate(&mut self) {
-        if self.terminated {
-            return;
-        }
-        self.terminated = true;
-        if let Some(host) = &mut self.host {
-            if let Some(on_close) = self.on_close {
-                host.runtime_mut().update(|s, tx| on_close(s, tx));
-            }
-            if let Some(on_quit) = self.on_quit {
-                host.runtime_mut().update(|s, tx| on_quit(s, tx));
-            }
-        }
+        self.will_terminate_impl();
     }
 
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, telemetry: crate::el::PointerTelemetry) {
@@ -638,39 +618,15 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget) { if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().queue_keyboard_closed(target); } }
 
     fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame> {
-        self.drain_handle_events();
-        let host = self.host.as_mut()?;
-        let _ = host.receive_clipboard();
-        let _ = self.remote_notifications.drain(host.runtime_mut());
-        if let Some(menus) = &mut self.menus {
-            menus.drain();
-        }
-        let _ = self.shared.drain_window(host.runtime_mut(), |_| {});
-        if let Some(menus) = &mut self.menus {
-            menus.drain();
-        }
-        let out = host.frame_at(at);
-        if out.drew {
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
-            self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            if !self.ready_notified {
-                self.ready_notified = true;
-                self.handle.set_ready(true);
-                if let Some(on_ready) = self.on_ready.as_mut() {
-                    on_ready(&self.handle);
-                }
-            }
-        }
-        Some(out)
+        self.frame_at_impl(at)
+    }
+
+    fn background_tick(&mut self) -> (bool, Option<f64>) {
+        self.background_tick_impl()
     }
 
     fn drain_background_remote_notifications(&mut self) {
-        if !self.remote_notifications.has_pending() {
-            return;
-        }
-        if let Some(host) = self.host.as_mut() {
-            let _ = self.remote_notifications.drain(host.runtime_mut());
-        }
+        self.drain_background_remote_notifications_impl();
     }
 
     fn take_haptics(&mut self) -> Vec<Haptic> {
@@ -712,7 +668,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     #[cfg(feature = "accessibility")]
-    fn perform_magic_tap(&mut self, target: Option<accesskit::NodeId>) -> bool {
+    fn perform_magic_tap(&mut self, target: Option<rune_a11y::NodeId>) -> bool {
         let Some(host) = &mut self.host else {
             return false;
         };
@@ -750,19 +706,19 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     fn take_inspect_socket(&mut self) -> Option<String> { self.inspect_socket.take() }
     fn receive_frame_captures(&mut self) -> bool { self.host.as_mut().is_some_and(LayerHost::receive_frame_captures) }
     fn cancel_frame_captures(&mut self, error: crate::CaptureError) { if let Some(h) = &mut self.host { h.cancel_frame_captures(error); } }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_key(&self) -> &str { self.handle.key() }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_input_denied(&self) -> bool { self.inspect_deny_input }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_has_surface(&self) -> bool { self.host.as_ref().is_some_and(LayerHost::has_surface) }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_presented_counter(&self) -> Arc<std::sync::atomic::AtomicU64> { Arc::clone(&self.presented_frames) }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_rt(&self) -> Option<&crate::runtime::RuntimeCore> { self.inspect_rt_inner() }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_with_driver(&mut self, f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver)) { self.inspect_with_driver_inner(f); }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_set_color_scheme(&mut self, scheme: ColorScheme) { self.inspect_set_color_scheme_inner(scheme); }
 
     fn current_system_chrome(&self) -> crate::SystemChrome {

@@ -523,6 +523,34 @@ impl Handlers {
                     || r.gestures.as_ref().is_some_and(|g| g.takes_gestures())
             })
     }
+
+    /// Resets every field back to [`Handlers::EMPTY`], dropping closures and `Cold<HandlersRare>`
+    /// in place (strictly outside any TLS pool borrow).
+    #[inline]
+    pub(crate) fn reset_to_empty(&mut self) {
+        let Self {
+            rare,
+            on_press,
+            on_secondary_press,
+            on_hover,
+            on_hover_change,
+            press_scale,
+            press_offset,
+            cursor,
+            no_disabled_cursor,
+            press_on_down,
+        } = self;
+        *rare = Cold::NONE;
+        *on_press = None;
+        *on_secondary_press = None;
+        *on_hover = None;
+        *on_hover_change = None;
+        *press_scale = None;
+        *press_offset = None;
+        *cursor = None;
+        *no_disabled_cursor = false;
+        *press_on_down = false;
+    }
 }
 
 impl Empty for Handlers {
@@ -538,6 +566,18 @@ impl Empty for Handlers {
         no_disabled_cursor: false,
         press_on_down: false,
     };
+
+    const RECYCLES: bool = true;
+
+    #[inline]
+    fn alloc_cold_rc() -> std::rc::Rc<Self> {
+        crate::el::pool::alloc_handlers_rc()
+    }
+
+    #[inline]
+    fn recycle_cold_rc(rc: std::rc::Rc<Self>) {
+        crate::el::pool::recycle_handlers_rc(rc);
+    }
 }
 
 impl Empty for HandlersRare {

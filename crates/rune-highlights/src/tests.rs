@@ -615,3 +615,37 @@ fn auto_apply_edits_coalesces_cr_and_lf_when_emptying_middle_line() {
     batch.flush();
     assert_auto_session_eq(&mut batch, &mut fresh, "batch_edit_coalesce");
 }
+
+#[test]
+fn standalone_highlight_session_tracks_heap_gauge_and_ungauged_skips_it() {
+    use crate::session::HIGHLIGHTS_GAUGE;
+
+    assert_eq!(HIGHLIGHTS_GAUGE.name(), "rune.highlights");
+    assert_eq!(HIGHLIGHTS_GAUGE.kind(), procwatch::GaugeKind::Heap);
+
+    let mut session = HighlightSession::new(Lang::from_name("rust").unwrap(), "fn main() { let x = 1; }\n");
+    let expected = session.rust_heap_bytes();
+    assert!(expected > 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(session.leased_bytes(), expected);
+        assert!(HIGHLIGHTS_GAUGE.get() >= expected as i64);
+    }
+
+    session.flush();
+    if procwatch::gauges_enabled() {
+        assert_eq!(session.leased_bytes(), session.rust_heap_bytes());
+    }
+
+    session.evict();
+    assert_eq!(session.memory_bytes(), 0);
+    assert_eq!(session.leased_bytes(), 0);
+
+    // Host-wrapped ungauged sessions report 0 on HIGHLIGHTS_GAUGE to avoid double-counting.
+    let ungauged = HighlightSession::with_config_ungauged(
+        Lang::from_name("rust").unwrap(),
+        "let a = 1;\n",
+        SessionConfig::default(),
+    );
+    assert!(ungauged.memory_bytes() > 0);
+    assert_eq!(ungauged.leased_bytes(), 0);
+}

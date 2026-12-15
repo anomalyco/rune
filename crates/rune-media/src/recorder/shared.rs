@@ -286,7 +286,7 @@ impl Shared {
     #[cfg_attr(
         not(any(
             all(target_os = "macos", feature = "macos-media"),
-            target_os = "windows",
+            all(target_os = "windows", feature = "windows-media"),
             target_os = "linux",
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
             test,
@@ -301,7 +301,7 @@ impl Shared {
     #[cfg_attr(
         not(any(
             all(target_os = "macos", feature = "macos-media"),
-            target_os = "windows",
+            all(target_os = "windows", feature = "windows-media"),
             target_os = "linux",
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
             test,
@@ -316,7 +316,7 @@ impl Shared {
     #[cfg_attr(
         not(any(
             all(target_os = "macos", feature = "macos-media"),
-            target_os = "windows",
+            all(target_os = "windows", feature = "windows-media"),
             target_os = "linux",
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
             test,
@@ -387,7 +387,7 @@ impl Shared {
     #[cfg_attr(
         not(any(
             all(target_os = "macos", feature = "macos-media"),
-            target_os = "windows",
+            all(target_os = "windows", feature = "windows-media"),
             target_os = "linux",
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
             test,

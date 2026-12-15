@@ -3,11 +3,11 @@
 //! redraw whenever a dirty image sits inside an `El::cache` or non-in-place layer.
 
 use crate::pixels::DirtyAtlasRect;
-use crate::render::{Instance, Kind};
+use crate::render::{Instance, Kind, LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM};
 
 use super::{
-    Area, RECTS, add, area_u64, bounds, bounds_from_quad, clip_bounds, cluster_many,
-    exceeds_most_pct, intersect_rect, join,
+    Area, RECTS, add, area_u64, bounds_from_quad, clip_bounds, cluster_many, exceeds_most_pct,
+    intersect_rect, join,
 };
 
 /// Result of mapping pending [`DirtyAtlasRect`] writes against the current frame's instances.
@@ -22,13 +22,17 @@ pub(super) enum ImageDamage {
 }
 
 /// Strictly pointwise, non-cached `Kind::Layer` check (no blur, turn, affine, perspective,
-/// shader, mask, motion blur, or `El::cache`).
+/// shader, motion blur, drop shadow, scroll-fade blur, or `El::cache`). Admits plain (`0.0`),
+/// `LAYER_MASK_PARAM` (`4.0`), and `LAYER_FADE_STOPS_PARAM` (`9.0`), matching `rune-render`'s
+/// non-cached `LayerPartialMode::Pointwise` layers.
 fn layer_is_plain_in_place(inst: &Instance) -> bool {
     inst.params[2].is_finite()
         && inst.params[2] <= 0.0
         && inst.border[1].is_finite()
         && inst.border[1] == 0.0
-        && inst.params[3] == 0.0
+        && (inst.params[3] == 0.0
+            || inst.params[3] == LAYER_MASK_PARAM
+            || inst.params[3] == LAYER_FADE_STOPS_PARAM)
         && !inst.is_affine_layer()
         && !inst.is_perspective_layer()
 }
@@ -85,7 +89,14 @@ fn map_dirty_to_screen(
     let wrapped = inst.params[3] >= 1.5;
     let full_slot = dirty.rect == dirty.slot;
     if wrapped || full_slot {
-        return bounds(inst, size);
+        return bounds_from_quad(
+            inst.rect[0],
+            inst.rect[1],
+            inst.rect[0] + inst.rect[2],
+            inst.rect[1] + inst.rect[3],
+            inst.clip,
+            size,
+        );
     }
     let [u0, v0, uw, vh] = inst.uv;
     let [ix0, iy0, ix1, iy1] = overlap;
@@ -100,6 +111,95 @@ fn map_dirty_to_screen(
     bounds_from_quad(rx0, ry0, rx1, ry1, inst.clip, size)
 }
 
+/// Compact page bitset (exact for pages `0..64`, overflow bit for pages `>= 64`) used to skip
+/// unaffected `Kind::Image` instances in O(1) during `collect_image_damage`.
+#[derive(Clone, Copy, Default)]
+struct DirtyPageMask {
+    low: u64,
+    has_high: bool,
+}
+
+impl DirtyPageMask {
+    #[inline]
+    fn insert(&mut self, page: usize) {
+        if page < 64 {
+            self.low |= 1u64 << page;
+        } else {
+            self.has_high = true;
+        }
+    }
+
+    #[inline]
+    const fn may_contain(self, page: usize) -> bool {
+        if page < 64 {
+            (self.low & (1u64 << page)) != 0
+        } else {
+            self.has_high
+        }
+    }
+
+    #[inline]
+    const fn is_empty(self) -> bool {
+        self.low == 0 && !self.has_high
+    }
+}
+
+#[inline]
+const fn dirty_non_empty(d: &DirtyAtlasRect) -> bool {
+    d.rect[2] > 0 && d.rect[3] > 0 && d.slot[2] > 0 && d.slot[3] > 0
+}
+
+#[inline]
+const fn full_slot_covers(outer: &DirtyAtlasRect, inner: &DirtyAtlasRect) -> bool {
+    outer.page == inner.page
+        && outer.rect[0] == outer.slot[0]
+        && outer.rect[1] == outer.slot[1]
+        && outer.rect[2] == outer.slot[2]
+        && outer.rect[3] == outer.slot[3]
+        && outer.rect[0] <= inner.rect[0]
+        && outer.rect[1] <= inner.rect[1]
+        && outer.rect[0].saturating_add(outer.rect[2])
+            >= inner.rect[0].saturating_add(inner.rect[2])
+        && outer.rect[1].saturating_add(outer.rect[3])
+            >= inner.rect[1].saturating_add(inner.rect[3])
+}
+
+/// Builds a [`DirtyPageMask`] and coalesces duplicate or full-page-subsumed [`DirtyAtlasRect`]s
+/// so bursts of newly landed shelf/standalone thumbnails scan each affected page at most once.
+fn coalesce_dirty_images<'a>(
+    dirty_images: &'a [DirtyAtlasRect],
+) -> (DirtyPageMask, std::borrow::Cow<'a, [DirtyAtlasRect]>) {
+    let mut mask = DirtyPageMask::default();
+    match dirty_images {
+        [] => (mask, std::borrow::Cow::Borrowed(&[])),
+        [one] => {
+            if dirty_non_empty(one) {
+                mask.insert(one.page);
+                (mask, std::borrow::Cow::Borrowed(dirty_images))
+            } else {
+                (mask, std::borrow::Cow::Borrowed(&[]))
+            }
+        }
+        many => {
+            let mut out: Vec<DirtyAtlasRect> = Vec::with_capacity(many.len());
+            for &d in many {
+                if !dirty_non_empty(&d) {
+                    continue;
+                }
+                if out.iter().any(|e| *e == d || full_slot_covers(e, &d)) {
+                    continue;
+                }
+                if d.rect == d.slot {
+                    out.retain(|e| !full_slot_covers(&d, e));
+                }
+                mask.insert(d.page);
+                out.push(d);
+            }
+            (mask, std::borrow::Cow::Owned(out))
+        }
+    }
+}
+
 /// Scans `instances` for every `Kind::Image` overlapping any rect in `dirty_images`, enforcing
 /// enclosing layer safety and clipping each rect to the active plain layer clip stack.
 pub(super) fn collect_image_damage(
@@ -108,6 +208,10 @@ pub(super) fn collect_image_damage(
     size: (u32, u32),
     clip_stack: &mut Vec<[u32; 4]>,
 ) -> ImageDamage {
+    let (page_mask, coalesced) = coalesce_dirty_images(dirty_images);
+    if page_mask.is_empty() {
+        return ImageDamage::None;
+    }
     clip_stack.clear();
     let mut unsafe_depth: Option<usize> = None;
     let mut rects: Vec<[u32; 4]> = Vec::new();
@@ -136,7 +240,18 @@ pub(super) fn collect_image_damage(
                 }
             }
             Some(Kind::Image) => {
-                for dirty in dirty_images {
+                let page_f = inst.params[0];
+                if !page_f.is_finite() || page_f < 0.0 || page_f.fract() != 0.0 {
+                    continue;
+                }
+                let page = page_f as usize;
+                if !page_mask.may_contain(page) {
+                    continue;
+                }
+                for dirty in coalesced.iter() {
+                    if dirty.page != page {
+                        continue;
+                    }
                     let Some(overlap_opt) = dirty_texel_overlap(inst, dirty) else {
                         return ImageDamage::Whole;
                     };
@@ -152,9 +267,14 @@ pub(super) fn collect_image_damage(
                             Some(c) => intersect_rect(r, c),
                             None => Some(r),
                         };
-                        if let Some(r) = clipped {
+                        if let Some(r) = clipped
+                            && rects.last() != Some(&r)
+                        {
                             rects.push(r);
                         }
+                    }
+                    if inst.params[3] >= 1.5 || dirty.rect == dirty.slot {
+                        break;
                     }
                 }
             }

@@ -20,6 +20,7 @@ pub(crate) struct PaintCarry<'a> {
     wayland_blur_materials: bool,
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     windows_acrylic_materials: bool,
+    suppress_under_punch: bool,
     materials_len: usize,
     material_fallbacks_len: usize,
     wayland_material_blurs_len: usize,
@@ -29,7 +30,7 @@ pub(crate) struct PaintCarry<'a> {
     native_views_len: usize,
     ca_dot_candidates_len: usize,
     host_dot_cycles_len: usize,
-    dot_cycle_ambient: Option<f32>,
+    dot_cycle_ambient: Option<f64>,
     element_shaders_len: usize,
     layer_masks_len: usize,
     layer_motion_blurs_len: usize,
@@ -53,10 +54,13 @@ pub(crate) struct PaintCarry<'a> {
     icon_anim_wake: Option<f64>,
     inh_clips_len: usize,
     inh_cold_len: usize,
+    inh_mods_len: usize,
+    inh_mods_anim_base: Option<usize>,
     turn_scratch_len: usize,
     offset_snap_now: Vec<Option<([f32; 2], [f32; 2])>>,
     unturned_drawn: Vec<([f32; 4], [f32; 4])>,
     self_origin_delta: Vec<([f32; 2], [f32; 2])>,
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pixel_probes: Vec<Option<crate::runtime::paint_probe::PixelProbe>>,
 }
 
@@ -87,6 +91,7 @@ impl Drop for PaintCarry<'_> {
             paint.windows_acrylic_materials = self.windows_acrylic_materials;
             paint.windows_material_draws.truncate(self.windows_material_draws_len);
         }
+        paint.suppress_under_punch = self.suppress_under_punch;
         paint.materials.truncate(self.materials_len);
         paint.material_fallbacks.truncate(self.material_fallbacks_len);
         paint.wayland_material_blurs.truncate(self.wayland_material_blurs_len);
@@ -121,11 +126,14 @@ impl Drop for PaintCarry<'_> {
         paint.icon_anim_wake = self.icon_anim_wake;
         paint.inh_clips.truncate(self.inh_clips_len);
         paint.inh_cold.truncate(self.inh_cold_len);
+        paint.inh_mods.truncate(self.inh_mods_len);
+        paint.inh_mods_anim_base = self.inh_mods_anim_base;
         paint.turn_scratch.truncate(self.turn_scratch_len);
         paint.offset_snap_now = std::mem::take(&mut self.offset_snap_now);
         paint.unturned_drawn = std::mem::take(&mut self.unturned_drawn);
         paint.self_origin_delta = std::mem::take(&mut self.self_origin_delta);
-        paint.pixel_probes = std::mem::take(&mut self.pixel_probes);
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+        { paint.pixel_probes = std::mem::take(&mut self.pixel_probes); }
         paint.open_sfb_exempt = std::mem::take(&mut self.open_sfb_exempt);
     }
 }
@@ -146,6 +154,7 @@ impl RuntimeCore {
             wayland_blur_materials: std::mem::replace(&mut self.paint.wayland_blur_materials, false),
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: std::mem::replace(&mut self.paint.windows_acrylic_materials, false),
+            suppress_under_punch: std::mem::replace(&mut self.paint.suppress_under_punch, true),
             materials_len: self.paint.materials.len(),
             material_fallbacks_len: self.paint.material_fallbacks.len(),
             wayland_material_blurs_len: self.paint.wayland_material_blurs.len(),
@@ -176,10 +185,13 @@ impl RuntimeCore {
             icon_anim_wake: self.paint.icon_anim_wake,
             inh_clips_len: self.paint.inh_clips.len(),
             inh_cold_len: self.paint.inh_cold.len(),
+            inh_mods_len: self.paint.inh_mods.len(),
+            inh_mods_anim_base: self.paint.inh_mods_anim_base,
             turn_scratch_len: self.paint.turn_scratch.len(),
             offset_snap_now: std::mem::take(&mut self.paint.offset_snap_now),
             unturned_drawn: std::mem::take(&mut self.paint.unturned_drawn),
             self_origin_delta: std::mem::take(&mut self.paint.self_origin_delta),
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             pixel_probes: std::mem::take(&mut self.paint.pixel_probes),
             core: self,
         }

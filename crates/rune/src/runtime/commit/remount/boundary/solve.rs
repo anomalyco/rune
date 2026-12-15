@@ -6,6 +6,29 @@ use crate::el::{Flow, Pin};
 use super::*;
 use super::{EmitBoundary, RemountBoundaryBlocker, RemountBoundaryEnv, validate_interior_subtree};
 
+#[cfg(not(feature = "baseline-taffy"))]
+#[inline(always)]
+fn boxes_clean_since_apply(taffy: &LayoutEngine) -> bool { taffy.boxes_clean_since_apply() }
+#[cfg(feature = "baseline-taffy")]
+#[inline(always)]
+fn boxes_clean_since_apply(_taffy: &LayoutEngine) -> bool { false }
+
+#[cfg(not(feature = "baseline-taffy"))]
+#[inline(always)]
+fn is_box_written(taffy: &LayoutEngine, slot: rune_taffy::SlotId) -> bool { taffy.is_box_written(slot) }
+#[cfg(feature = "baseline-taffy")]
+#[inline(always)]
+fn is_box_written(_taffy: &LayoutEngine, _slot: rune_taffy::SlotId) -> bool { true }
+
+#[cfg(debug_assertions)]
+#[inline]
+fn rect_bits_eq(a: MRect, b: MRect) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+        && a.h.to_bits() == b.h.to_bits()
+}
+
 #[inline]
 pub(super) fn box_layout_bit_exact(a: BoxLayout, b: BoxLayout) -> bool {
     a.x.to_bits() == b.x.to_bits()
@@ -76,7 +99,7 @@ fn pinned_subtree_style(orig: &CompactStyle, bl: BoxLayout) -> CompactStyle {
     pinned.set_margin_x(0.0);
     pinned.set_margin_y(0.0);
     if pinned.position().is_out_of_flow() {
-        pinned.modify_cold(|s| {
+        pinned.modify_cold_preserve_display(|s| {
             s.position = Position::Relative;
             s.inset = Rect::auto();
         });
@@ -167,33 +190,224 @@ fn propagate_spine_first_baseline(taffy: &mut LayoutEngine, nodes: &[Node], new_
     }
 }
 
-fn place_interior_subtree(
+#[inline]
+fn place_interior_node(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
     tables: &mut types::NodeTables,
+    i: usize,
+) {
+    let mut l = taffy.box_layout(nodes[i].taffy);
+    if let Some(p) = nodes[i]
+        .parent()
+        .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
+    {
+        l.x = nodes[p].local.w - l.x - l.w;
+    }
+    if nodes[i].flow() == Flow::Rtl {
+        l.inset.swap(0, 2);
+    }
+    nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
+    let (px, py) = nodes[i]
+        .parent()
+        .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+    let x = px + l.x;
+    let y = py + l.y;
+    nodes[i].target = [x, y, x + l.w, y + l.h];
+    tables.set_node_inset(&mut nodes[i], l.inset);
+}
+
+/// Places `(start + 1)..end`, copying clean reused interior spans verbatim without per-node
+/// `box_layout` or `NodeTables` inset updates and collecting `(span_start, span_end, has_text)`
+/// clean reused text spans in the same single walk so scrollport text layout skips them in O(1).
+#[allow(clippy::too_many_arguments)]
+fn place_interior_subtree(
+    taffy: &LayoutEngine,
+    old_nodes: &[Node],
+    nodes: &mut [Node],
+    tables: &mut types::NodeTables,
+    reused: &[memo_reuse::ReusedSpan],
     start: usize,
     end: usize,
-) {
-    for i in (start + 1)..end {
-        let mut l = taffy.box_layout(nodes[i].taffy);
-        if let Some(p) = nodes[i]
-            .parent()
-            .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
+    text_check: Option<(u64, u32)>,
+) -> (usize, Vec<(usize, usize, bool)>) {
+    let can_fast_span = boxes_clean_since_apply(taffy);
+    let mut clean_text_spans: Vec<(usize, usize, bool)> = Vec::new();
+    let mut cur_clean: Option<(usize, usize, bool)> = None;
+    let mut span_idx = 0usize;
+    let mut placed_count = 0usize;
+    let mut i = start + 1;
+    while i < end {
+        place_interior_node(taffy, nodes, tables, i);
+        placed_count += 1;
+        while span_idx < reused.len()
+            && reused[span_idx].new_start + reused[span_idx].len <= i
         {
-            l.x = nodes[p].local.w - l.x - l.w;
+            span_idx += 1;
         }
-        if nodes[i].flow() == Flow::Rtl {
-            l.inset.swap(0, 2);
+        if can_fast_span
+            && let Some(span) = reused.get(span_idx)
+            && span.new_start == i
+            && span.same_path
+            && span.len > 1
+            && span.old_start + span.len <= old_nodes.len()
+            && span.new_start + span.len <= end
+            && nodes[i].flow() != Flow::Rtl
+            && nodes[i].local.w > 0.0
+            && nodes[i].local.h > 0.0
+            && !nodes[i]
+                .text_spec()
+                .is_some_and(text_layout::needs_inline_placement)
+        {
+            let old_root = &old_nodes[span.old_start];
+            let root_sized_same = nodes[i].id != NodeId(0)
+                && nodes[i].id == old_root.id
+                && nodes[i].taffy == old_root.taffy
+                && nodes[i].local.w.to_bits() == old_root.local.w.to_bits()
+                && nodes[i].local.h.to_bits() == old_root.local.h.to_bits()
+                && nodes[i].same_inset_bits(old_root);
+            if root_sized_same {
+                let same_target =
+                    nodes[i].target.map(f32::to_bits) == old_root.target.map(f32::to_bits);
+                let root_parent_inline = nodes[i].parent().is_some_and(|p| {
+                    nodes[p].text_spec().is_some_and(text_layout::needs_inline_placement)
+                });
+                let root_text_clean = text_check.filter(|_| !root_parent_inline).and_then(|(te, sb)| {
+                    super::text_spans::remount_node_text_clean_in_span(&nodes[i], old_root, te, sb)
+                });
+                let mut interior_text_clean = text_check.is_some();
+                let mut interior_has_text = false;
+                let span_root = i;
+                let mut k = 1usize;
+                while k < span.len {
+                    let ni = span_root + k;
+                    let oi = span.old_start + k;
+                    let old = &old_nodes[oi];
+                    let n = &nodes[ni];
+                    let parent = n.parent();
+                    let can_copy = n.id != NodeId(0)
+                        && n.id == old.id
+                        && n.taffy == old.taffy
+                        && !is_box_written(taffy, n.taffy)
+                        && n.flow() != Flow::Rtl
+                        && parent.is_some_and(|p| {
+                            p >= span_root && p < ni && nodes[p].flow() != Flow::Rtl
+                        })
+                        && !n
+                            .text_spec()
+                            .is_some_and(text_layout::needs_inline_placement);
+                    if !can_copy {
+                        break;
+                    }
+                    let p = parent.unwrap();
+                    nodes[ni].local = old.local;
+                    if same_target {
+                        nodes[ni].target = old.target;
+                    } else {
+                        let x = nodes[p].target[0] + old.local.x;
+                        let y = nodes[p].target[1] + old.local.y;
+                        nodes[ni].target = [x, y, x + old.local.w, y + old.local.h];
+                    }
+                    nodes[ni].copy_inset_from(old);
+                    if interior_text_clean
+                        && let Some((te, sb)) = text_check
+                    {
+                        match super::text_spans::remount_node_text_clean_in_span(&nodes[ni], old, te, sb) {
+                            Some(has_text) => interior_has_text |= has_text,
+                            None => interior_text_clean = false,
+                        }
+                    }
+                    #[cfg(debug_assertions)]
+                    {
+                        let expected = taffy.box_layout(nodes[ni].taffy);
+                        debug_assert!(
+                            rect_bits_eq(
+                                nodes[ni].local,
+                                MRect::new(expected.x, expected.y, expected.w, expected.h)
+                            ),
+                            "remount interior reused span local mismatch at node {ni}"
+                        );
+                        let ex = nodes[p].target[0] + expected.x;
+                        let ey = nodes[p].target[1] + expected.y;
+                        let expected_target = [ex, ey, ex + expected.w, ey + expected.h];
+                        debug_assert_eq!(
+                            nodes[ni].target.map(f32::to_bits),
+                            expected_target.map(f32::to_bits),
+                            "remount interior reused span target mismatch at node {ni}"
+                        );
+                        debug_assert_eq!(
+                            tables.node_inset(&nodes[ni]).map(f32::to_bits),
+                            expected.inset.map(f32::to_bits),
+                            "remount interior reused span inset mismatch at node {ni}"
+                        );
+                    }
+                    k += 1;
+                }
+                let push_range = if interior_text_clean && k > 1 {
+                    match root_text_clean {
+                        Some(rh) => Some((span_root, span_root + k, rh || interior_has_text)),
+                        None => Some((span_root + 1, span_root + k, interior_has_text)),
+                    }
+                } else {
+                    root_text_clean.map(|rh| (span_root, span_root + 1, rh))
+                };
+                if let Some((cs, ce, has_text)) = push_range {
+                    if let Some((rs, re, rh)) = cur_clean.take() {
+                        if re == cs {
+                            cur_clean = Some((rs, ce, rh || has_text));
+                        } else {
+                            clean_text_spans.push((rs, re, rh));
+                            cur_clean = Some((cs, ce, has_text));
+                        }
+                    } else {
+                        cur_clean = Some((cs, ce, has_text));
+                    }
+                } else if let Some(run) = cur_clean.take() {
+                    clean_text_spans.push(run);
+                }
+                i = span_root + k;
+                continue;
+            }
         }
-        nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
-        let (px, py) = nodes[i]
-            .parent()
-            .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-        let x = px + l.x;
-        let y = py + l.y;
-        nodes[i].target = [x, y, x + l.w, y + l.h];
-        tables.set_node_inset(&mut nodes[i], l.inset);
+        let node_clean = text_check.and_then(|(te, sb)| {
+            let n = &nodes[i];
+            if n.cold.text_ref().is_none() {
+                return Some(false);
+            }
+            let span = reused.get(span_idx)?;
+            if !span.same_path || i < span.new_start || i >= span.new_start + span.len {
+                return None;
+            }
+            let old = old_nodes.get(span.old_start + (i - span.new_start))?;
+            if n.local.w.to_bits() != old.local.w.to_bits()
+                || n.local.h.to_bits() != old.local.h.to_bits()
+                || !n.same_inset_bits(old)
+                || n.text_spec().is_some_and(text_layout::needs_inline_placement)
+                || n.parent().is_some_and(|p| nodes[p].text_spec().is_some_and(text_layout::needs_inline_placement))
+            {
+                return None;
+            }
+            super::text_spans::remount_node_text_clean_in_span(n, old, te, sb)
+        });
+        match (cur_clean, node_clean) {
+            (Some((rs, re, rh)), Some(ht)) if re == i => cur_clean = Some((rs, i + 1, rh || ht)),
+            (Some(run), Some(ht)) => {
+                clean_text_spans.push(run);
+                cur_clean = Some((i, i + 1, ht));
+            }
+            (None, Some(ht)) => cur_clean = Some((i, i + 1, ht)),
+            (Some(run), None) => {
+                clean_text_spans.push(run);
+                cur_clean = None;
+            }
+            (None, None) => {}
+        }
+        i += 1;
     }
+    if let Some(run) = cur_clean {
+        clean_text_spans.push(run);
+    }
+    (placed_count, clean_text_spans)
 }
 
 impl Measurement<'_> {
@@ -387,8 +601,19 @@ impl Measurement<'_> {
                 }
             }
         }
-        place_interior_subtree(taffy, nodes, self.tables, new_scroll_idx, new_scroll_end);
-        let placed_count = new_scroll_end.saturating_sub(new_scroll_idx + 1);
+        let text_check = (text.text_epoch() == start_text_epoch
+            && self.reflow_widths.is_none_or(|m| m.is_empty()))
+            .then_some((start_text_epoch, scale.to_bits()));
+        let (placed_count, clean_text_spans) = place_interior_subtree(
+            taffy,
+            self.nodes,
+            nodes,
+            self.tables,
+            reused,
+            new_scroll_idx,
+            new_scroll_end,
+            text_check,
+        );
 
         if let Err(blocker) = emit_boundary.layout_reads.check_list_projections(
             nodes,
@@ -401,22 +626,18 @@ impl Measurement<'_> {
         }
 
         let mut any_kept = emit_boundary.any_kept_exterior_text;
-        let mut text_visited = 0usize;
-        let mut span_idx = 0usize;
-        for i in (new_scroll_idx + 1)..new_scroll_end {
-            if self.layout_remount_text_at(
-                taffy,
-                text,
-                nodes,
-                reused,
-                &mut span_idx,
-                i,
-                scale,
-                &mut any_kept,
-            ) {
-                text_visited += 1;
-            }
-        }
+        let mut text_visited = self.layout_remount_scrollport_text(
+            taffy,
+            text,
+            nodes,
+            reused,
+            &clean_text_spans,
+            new_scroll_idx,
+            new_scroll_end,
+            start_text_epoch,
+            scale,
+            &mut any_kept,
+        );
         let mut ext_span_idx = 0usize;
         for &i in &emit_boundary.exterior_relayout_text {
             if self.layout_remount_text_at(
@@ -519,120 +740,21 @@ impl Measurement<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::commit::remount) fn layout_remount_text_at(
-        &mut self,
-        taffy: &mut LayoutEngine,
-        text: &mut TextSystem,
-        nodes: &mut [Node],
-        reused: &[memo_reuse::ReusedSpan],
-        span_idx: &mut usize,
-        i: usize,
-        scale: f32,
-        any_kept: &mut bool,
-    ) -> bool {
-        let Some(spec) = nodes[i].text_spec() else {
-            return false;
-        };
-        let ins = self.tables.node_inset(&nodes[i]);
-        let w = (taffy.box_layout(nodes[i].taffy).w - ins[0] - ins[2]).max(0.0);
-        let prev_text_epoch = nodes[i].text_epoch();
-        let epoch_stale = prev_text_epoch != text.text_epoch();
-        let mut epoch_bumped = false;
-        while *span_idx < reused.len() && reused[*span_idx].new_start + reused[*span_idx].len <= i {
-            *span_idx += 1;
-        }
-        let reused_old = reused
-            .get(*span_idx)
-            .filter(|s| i >= s.new_start && i < s.new_start + s.len)
-            .and_then(|s| self.nodes.get(s.old_start + (i - s.new_start)));
-        let has_inline = text_layout::needs_inline_placement(spec);
-        let is_live = spec.cold.live.is_some();
-        let reflow = reused_old.and_then(|old| {
-            self.reflow_widths
-                .filter(|m| !m.is_empty())
-                .and_then(|m| m.get(&old.id).copied())
-        });
-        let kept_valid = reused_old.is_some_and(|old| {
-            if is_live {
-                text_layout::can_keep_live_text_layout(
-                    &nodes[i],
-                    spec,
-                    old,
-                    self.tables,
-                    w,
-                    epoch_stale,
-                    reflow,
-                )
-            } else {
-                text_layout::can_keep_reused_text_layout(
-                    &nodes[i],
-                    spec,
-                    old,
-                    self.tables,
-                    w,
-                    scale,
-                    epoch_stale,
-                    reflow,
-                )
-            }
-        });
-        if kept_valid {
-            *any_kept = true;
-            if has_inline {
-                inline::place_inline_children(taffy, text, nodes, self.tables, i, scale);
-            }
-            return true;
-        }
-        let reflow_relaid = reflow.is_some();
-        if is_live {
-            if nodes[i]
-                .cold
-                .get()
-                .is_some_and(|c| c.live_text_seen.is_some())
-            {
-                relayout::lay_out_live_text(text, &mut nodes[i], self.tables, w, scale);
-                nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
-                if has_inline {
-                    inline::place_inline_children(taffy, text, nodes, self.tables, i, scale);
-                    if reflow_relaid {
-                        inline::bump_inline_descendant_epochs(nodes, i);
-                    }
-                }
-                return true;
-            }
-            if reused_old.is_some() {
-                nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
-                epoch_bumped = true;
-            }
-        } else {
-            text_layout::release_non_paragraph_layout(&mut nodes[i]);
-        }
-        relayout::lay_out_text(text, &mut nodes[i], self.tables, w, scale);
-        if !epoch_bumped && (reflow_relaid || nodes[i].text_epoch() != prev_text_epoch) {
-            nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
-        }
-        if has_inline {
-            inline::place_inline_children(taffy, text, nodes, self.tables, i, scale);
-            if reflow_relaid {
-                inline::bump_inline_descendant_epochs(nodes, i);
-            }
-        }
-        true
-    }
 }
 
 #[cfg(test)]
 impl<S: 'static> Runtime<S> {
-    /// Enables or disables `LayoutBoundary` subtree solving on `CommitKind::Remount` for
-    /// independent reference-mode parity testing.
+    /// Enables or disables `LayoutBoundary` subtree solving on `CommitKind::Remount`.
     pub(in crate::runtime) fn set_remount_layout_boundary(&mut self, enabled: bool) {
         self.core_mut().commit.reuse.force_full_remount_solve = !enabled;
     }
 
-    /// Arms a one-shot synchronous `text_epoch` advance during the next speculative
-    /// `LayoutBoundary` subtree solve to test fail-closed post-check fallback deterministically.
+    /// Arms a one-shot synchronous `text_epoch` advance during speculative boundary solving.
     pub(in crate::runtime) fn arm_remount_mid_pass_epoch_bump(&mut self) {
         self.core_mut().commit.reuse.inject_mid_pass_epoch_bump = true;
     }
 }
+
+#[cfg(test)]
+#[path = "solve_tests.rs"]
+mod solve_tests;

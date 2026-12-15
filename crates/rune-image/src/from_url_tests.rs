@@ -109,8 +109,8 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         "rune-image must enable png, icc, and svg by default, got {image_default:?}"
     );
     assert!(
-        image_manifest.contains(r#"png = ["dep:image", "image?/png", "dep:png"]"#),
-        "rune-image png feature must gate optional image/png and png dependencies"
+        image_manifest.contains(r#"png = ["dep:png"]"#),
+        "rune-image png feature must wire directly to dep:png without dep:image"
     );
     assert!(
         image_manifest.contains(r#"icc = ["dep:moxcms"]"#),
@@ -118,11 +118,11 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     );
     assert!(
         image_manifest.contains(r#"image = { workspace = true, optional = true }"#),
-        "rune-image image dependency must be optional"
+        "rune-image image dependency (opt-in exr only) must be optional"
     );
     assert!(
-        image_manifest.contains(r#"moxcms = { workspace = true, optional = true }"#),
-        "rune-image wasm32 moxcms dependency must be optional"
+        image_manifest.lines().any(|l| l.trim_start().starts_with("moxcms = {") && l.contains("optional = true")),
+        "rune-image moxcms dependency must be optional"
     );
     assert!(
         image_manifest.contains(r#"png = { workspace = true, optional = true }"#),
@@ -132,12 +132,16 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     let png_feature = feature_list(&rune_manifest, "png").expect("rune manifest must declare a png feature");
-    for forwarded in ["rune-image/png", "rune-text/png", "dep:image", "dep:png"] {
+    for forwarded in ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"] {
         assert!(
             png_feature.contains(&forwarded),
             "rune png feature must forward {forwarded}, got {png_feature:?}"
         );
     }
+    assert!(
+        !png_feature.contains(&"dep:image"),
+        "rune png feature must not pull in dep:image, got {png_feature:?}"
+    );
     assert!(
         rune_manifest.contains(r#"png = { workspace = true, optional = true }"#),
         "rune wasm32 png dependency must be optional"

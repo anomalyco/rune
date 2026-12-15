@@ -873,9 +873,13 @@ fn create_frame_encoder_caches_backend_and_retires_finished_work() {
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let info = gpu.adapter.get_info();
+    let limits = gpu.device.limits();
     assert_eq!(gpu.backend(), info.backend);
-    assert_eq!(cached_adapter_vendor(&gpu), info.vendor);
-    assert_eq!(cached_adapter_vendor(&gpu), info.vendor);
+    assert_eq!(gpu.vendor(), info.vendor);
+    assert_eq!(gpu.device_type(), info.device_type);
+    assert_eq!(gpu.device_type(), info.device_type);
+    assert_eq!(gpu.max_texture_dimension_2d(), limits.max_texture_dimension_2d);
+    assert_eq!(gpu.max_texture_dimension_2d(), limits.max_texture_dimension_2d);
 
     let enc = create_frame_encoder(&gpu);
     gpu.queue.submit([enc.finish()]);

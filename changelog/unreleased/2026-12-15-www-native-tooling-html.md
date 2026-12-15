@@ -1,0 +1,1 @@
+- **Web (`rune-www`):** Enable `rune/tooling` for native (`not(target_arch = "wasm32")`) builds of `rune-www` so headless `--html` static export in `www/scripts/build.ts` parses Rune CLI flags and runs without opening a window, while keeping the `wasm32` bundle lean (`default-features = false`).

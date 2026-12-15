@@ -13,9 +13,11 @@ use crate::video::thumbnails::{DecodedFrame, ThumbnailPrecision};
 use crate::video::{DEFAULT_FRAME, Kind, MediaSource, Meta, VirtualFrameRequest, VirtualPicture};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
+#[cfg(target_os = "macos")]
+use objc2_av_foundation::AVURLAssetShouldSupportAliasDataReferencesKey;
 use objc2_av_foundation::{
     AVAsset, AVAssetImageGenerator, AVAssetReferenceRestrictions, AVMediaTypeAudio, AVMediaTypeVideo, AVURLAsset,
-    AVURLAssetReferenceRestrictionsKey, AVURLAssetShouldSupportAliasDataReferencesKey,
+    AVURLAssetReferenceRestrictionsKey,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -87,8 +89,11 @@ fn foreign_audio(source: &MediaSource, kind: Kind) -> bool {
 pub(super) fn unsupported_format(source: &MediaSource, kind: Kind) -> Option<String> {
     let ext = raw_extension(source)?;
     (!foreign_audio_ext(&ext, kind) && is_unsupported_ext(&ext)).then(|| {
-        const TAIL: &str =
-            " isn't supported on macOS (AVFoundation can't read it); use mp3, m4a, wav, mp4 or mov";
+        const TAIL: &str = if cfg!(target_os = "ios") {
+            " isn't supported on iOS (AVFoundation can't read it); use mp3, m4a, wav, mp4 or mov"
+        } else {
+            " isn't supported on macOS (AVFoundation can't read it); use mp3, m4a, wav, mp4 or mov"
+        };
         // One allocation: lowercase the extension in place instead of a separate `String`.
         let mut msg = String::with_capacity(1 + ext.len() + TAIL.len());
         msg.push('.');
@@ -136,17 +141,31 @@ fn url(source: &MediaSource) -> Result<Retained<NSURL>, String> {
 /// read other local files.
 fn local_asset(url: &NSURL) -> Retained<AVURLAsset> {
     let restrictions = NSNumber::new_usize(AVAssetReferenceRestrictions::ForbidAll.0);
-    let aliases = NSNumber::new_bool(false);
     let restrictions: &AnyObject = &restrictions;
-    let aliases: &AnyObject = &aliases;
-    // SAFETY: `AVURLAssetReferenceRestrictionsKey` (macOS 10.7+) and
-    // `AVURLAssetShouldSupportAliasDataReferencesKey` (macOS 10.10+) are immutable static
-    // AVFoundation string constants, and the values are live `NSNumber` objects.
-    let options = unsafe {
-        NSDictionary::<NSString, AnyObject>::from_slices(
-            &[AVURLAssetReferenceRestrictionsKey, AVURLAssetShouldSupportAliasDataReferencesKey],
-            &[restrictions, aliases],
-        )
+    #[cfg(target_os = "macos")]
+    let options = {
+        let aliases = NSNumber::new_bool(false);
+        let aliases: &AnyObject = &aliases;
+        // SAFETY: `AVURLAssetReferenceRestrictionsKey` (macOS 10.7+) and
+        // `AVURLAssetShouldSupportAliasDataReferencesKey` (macOS 10.10+) are immutable static
+        // AVFoundation string constants, and the values are live `NSNumber` objects.
+        unsafe {
+            NSDictionary::<NSString, AnyObject>::from_slices(
+                &[AVURLAssetReferenceRestrictionsKey, AVURLAssetShouldSupportAliasDataReferencesKey],
+                &[restrictions, aliases],
+            )
+        }
+    };
+    #[cfg(target_os = "ios")]
+    let options = {
+        // SAFETY: `AVURLAssetReferenceRestrictionsKey` (iOS 5.0+) is an immutable static
+        // AVFoundation string constant, and `restrictions` is a live `NSNumber` object.
+        unsafe {
+            NSDictionary::<NSString, AnyObject>::from_slices(
+                &[AVURLAssetReferenceRestrictionsKey],
+                &[restrictions],
+            )
+        }
     };
     // SAFETY: `url` is a live `NSURL` and `options` is a live `NSDictionary` of AVURLAsset options.
     unsafe { AVURLAsset::URLAssetWithURL_options(url, Some(&options)) }
@@ -572,7 +591,9 @@ impl ThumbnailDecoder {
             let (width, height, rgba) = if w.max(h) > max_size {
                 let (tw, th) = rune_image::scaled_dimensions(w, h, max_size);
                 // Display P3 shares the sRGB transfer curve, so linear-light downsampling is exact.
-                rune_image::downsample_rgba(w, h, bytes, tw, th).map_err(|e| e.to_string())?
+                let out = rune_image::downsample_rgba(w, h, &bytes, tw, th)
+                    .map_err(|e| e.to_string())?;
+                (tw, th, out)
             } else {
                 (w, h, bytes)
             };

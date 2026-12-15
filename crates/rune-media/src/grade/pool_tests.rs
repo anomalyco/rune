@@ -5,7 +5,7 @@ use super::shader::{BuiltInPass, PipelineKey, compose_custom_wgsl, validate_cust
 
 #[test]
 fn ping_pong_pool_reuses_slots_across_frames_with_zero_churn() {
-    let fmt = wgpu::TextureFormat::Rgba16Float;
+    let fmt = rune_gpu::TextureFormat::Rgba16Float;
     let one = target_byte_size(1920, 1080, fmt);
     assert_eq!(one, 1920 * 1080 * 8);
 
@@ -37,7 +37,7 @@ fn ping_pong_pool_reuses_slots_across_frames_with_zero_churn() {
 
 #[test]
 fn pool_enforces_byte_budget_and_resizes_without_invalidating_live_slots() {
-    let fmt = wgpu::TextureFormat::Rgba16Float;
+    let fmt = rune_gpu::TextureFormat::Rgba16Float;
     let sz_a = target_byte_size(64, 64, fmt); // 32 KiB
     let sz_b = target_byte_size(128, 64, fmt); // 64 KiB
 
@@ -78,7 +78,7 @@ fn pool_enforces_byte_budget_and_resizes_without_invalidating_live_slots() {
 
 #[test]
 fn pool_prunes_stale_idle_textures_after_max_idle_frames() {
-    let fmt = wgpu::TextureFormat::Rgba16Float;
+    let fmt = rune_gpu::TextureFormat::Rgba16Float;
     let mut pool: SlotPool<()> = SlotPool::new(1024 * 1024);
     pool.set_max_idle_frames(3);
 
@@ -110,7 +110,7 @@ fn pipeline_key_ignores_uniforms_and_canonicalizes_defines() {
         .with_define("MODE", "2u")
         .with_define("BOOST", "2.0");
 
-    let fmt = wgpu::TextureFormat::Rgba16Float;
+    let fmt = rune_gpu::TextureFormat::Rgba16Float;
     assert_eq!(
         PipelineKey::for_custom(&p1, fmt),
         PipelineKey::for_custom(&p2, fmt),
@@ -123,7 +123,7 @@ fn pipeline_key_ignores_uniforms_and_canonicalizes_defines() {
     );
     assert_ne!(
         PipelineKey::for_custom(&p1, fmt),
-        PipelineKey::for_custom(&p1, wgpu::TextureFormat::Rgba8Unorm),
+        PipelineKey::for_custom(&p1, rune_gpu::TextureFormat::Rgba8Unorm),
         "changing target format must produce a distinct PipelineKey"
     );
 

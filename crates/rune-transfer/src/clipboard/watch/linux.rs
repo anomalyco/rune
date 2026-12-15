@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use wayland_client::globals::{GlobalList, registry_queue_init};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, EventQueue, QueueHandle};

@@ -3,22 +3,22 @@
 //! helpers, an explicit Wayland layer-shell `PendingConfigure` state machine, and `OverlayCore`
 //! pre-show measurement and same-frame resize integration.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::machine::Effects;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::OverlayPlacement;
 
 mod content;
 pub use content::ContentSizing;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod fit;
 
 /// Optional `(min_size, max_size)` logical-point bounds for a content-sized root.
 pub(crate) type SizeLimits = (Option<(f32, f32)>, Option<(f32, f32)>);
 
 /// Configured content-sizing mode and optional logical-point bounds for an overlay.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct SizingConfig {
     pub mode: ContentSizing,
@@ -27,12 +27,12 @@ pub(crate) struct SizingConfig {
 }
 
 /// Default GPU physical texture dimension fallback before a GPU adapter is created.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const DEFAULT_MAX_PHYS_DIM: u32 = 8192;
 
 /// Rounds a logical-point dimension up to a whole number of physical pixels at `scale` so text
 /// and borders never clip on fractional DPI scales (`1.0`, `1.25`, `1.5`, `2.0`, `3.0`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline]
 pub(crate) fn ceil_logical_to_pixels(points: f32, scale: f32) -> f32 {
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
@@ -43,7 +43,7 @@ pub(crate) fn ceil_logical_to_pixels(points: f32, scale: f32) -> f32 {
 /// Computes effective logical-point `(min, max)` bounds from `config`, target `work_area`,
 /// backing `scale`, and physical surface limit `max_phys_dim`. When `min > max`, `min` clamps to
 /// `max`. Always guarantees `1.0 <= min <= max`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn effective_bounds(
     config: SizingConfig,
     work_area: Option<(f32, f32)>,
@@ -72,7 +72,7 @@ pub(crate) fn effective_bounds(
 
 /// Root `(min_size, max_size)` layout constraints passed to Taffy so wrapping text wraps at
 /// effective `max_w` instead of laying out on one unbounded line.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn layout_limits(
     config: SizingConfig,
     work_area: Option<(f32, f32)>,
@@ -93,7 +93,7 @@ pub(crate) fn layout_limits(
 /// - Fitted axes round up to whole physical pixels (`ceil_logical_to_pixels`) and clamp to
 ///   `[min_size.max(1.0), min(max_size, work_area, max_phys_dim / scale)]`. Zero-size content
 ///   clamps to the 1 pt floor so transparent overlays stay live and clear.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_content_size(
     config: SizingConfig,
@@ -124,7 +124,7 @@ pub(crate) fn resolve_content_size(
 
 /// Whether `next` differs materially from `current` at backing `scale` (avoids floating-point
 /// churn at repeating fractional scales such as `1.5`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn size_changed(current: (f32, f32), next: (f32, f32), scale: f32) -> bool {
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let cur_px = ((current.0 * s).round() as i64, (current.1 * s).round() as i64);
@@ -134,7 +134,7 @@ pub(crate) fn size_changed(current: (f32, f32), next: (f32, f32), scale: f32) ->
 
 /// Like `overlay::options::local_rect_with_pointer_policy`, preserving `(x, y)` on
 /// `OverlayPlacement::Rect` while substituting `at.size` on axes fitted by `sizing`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn local_rect_for_pointer_with_policy(
     at: crate::overlay::Placement,
     placement: Option<OverlayPlacement>,
@@ -153,7 +153,7 @@ pub(crate) fn local_rect_for_pointer_with_policy(
 
 /// Like `overlay::options::local_rect_with_pointer`, preserving `(x, y)` on
 /// `OverlayPlacement::Rect` while substituting `at.size` on axes fitted by `sizing`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn local_rect_for_pointer(
     at: crate::overlay::Placement,
     placement: Option<OverlayPlacement>,
@@ -166,7 +166,7 @@ pub(crate) fn local_rect_for_pointer(
 
 /// Like `overlay::options::local_rect`, preserving `(x, y)` on `OverlayPlacement::Rect` while
 /// substituting `at.size` on axes fitted by `sizing`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn local_rect_for(
     at: crate::overlay::Placement,
     placement: Option<OverlayPlacement>,
@@ -179,7 +179,7 @@ pub(crate) fn local_rect_for(
 /// Explicit state machine for Wayland `zwlr_layer_surface_v1` asynchronous content-driven resize
 /// configures: after sending `set_size` + `commit`, holds the previous frame until the compositor
 /// answers with `configure` (including when the compositor clamps or keeps the old size).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WaylandResize {
@@ -188,7 +188,7 @@ pub(crate) enum WaylandResize {
     PendingConfigure { target: (u32, u32) },
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaylandResizeEvent {
@@ -197,7 +197,7 @@ pub(crate) enum WaylandResizeEvent {
     Reset,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaylandResizeEffect {
@@ -205,7 +205,7 @@ pub(crate) enum WaylandResizeEffect {
     ApplyConfigured((u32, u32)),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 impl WaylandResize {
     pub(crate) fn step(&mut self, event: WaylandResizeEvent) -> Effects<WaylandResizeEffect> {
@@ -247,7 +247,7 @@ impl WaylandResize {
 }
 
 /// Outcome of handling a content-driven resize on a Wayland layer-shell overlay.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(
     not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
@@ -265,7 +265,7 @@ pub(crate) enum WaylandContentResize {
 }
 
 /// Resolved outcome of applying a Wayland `zwlr_layer_surface_v1.configure(w, h)` event.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(
     not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
@@ -286,7 +286,7 @@ pub(crate) struct WaylandConfiguredSize {
 /// keeping input bounds accurate for the frame still on screen. When `state` is `Ready` and the
 /// integer layer target already matches `current_size`, returns `WaylandContentResize::Unchanged`
 /// instead of sending a no-op commit that may never elicit a `configure`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(
     not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
@@ -391,7 +391,7 @@ fn apply_wayland_configure_inner(
 /// `OverlayPlacement::Edge`) use `work_area_size` when available (Windows `rcWork`), while
 /// `OverlayPlacement::Rect` and `OverlayPlacement::FullScreen` stay in full `display_size`
 /// coordinates.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub(crate) fn target_area_px_with_policy(
     placement: Option<OverlayPlacement>,

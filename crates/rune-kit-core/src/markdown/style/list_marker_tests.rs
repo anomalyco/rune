@@ -250,7 +250,10 @@ fn ordered_list_column_updates_when_kit_text_scale_changes() {
     rt.frame(0.0);
     assert!((marker_by_text(&rt.elements(), "10.").rect[2] - 32.0).abs() < 0.01);
 
-    rt.update(|s, _| s.scale = 1.6);
+    rt.update(|s, tx| {
+        s.scale = 1.6;
+        tx.instant();
+    });
     rt.frame(1.0 / 60.0);
     let scaled_style = MarkdownStyle::from_kit(&Kit::neutral(true).with_text_scale(1.6)).list_markers_outside(true);
     let els_scaled = rt.elements();
@@ -258,7 +261,10 @@ fn ordered_list_column_updates_when_kit_text_scale_changes() {
     assert!(m10.rect[2] > 48.0, "column should grow when text_scale changes to 1.6, got {:.2}", m10.rect[2]);
     assert_marker_clears_item("memo-1.6x", m10, text_by_content(&els_scaled, "Item 10"), &scaled_style);
 
-    rt.update(|s, _| s.scale = 1.0);
+    rt.update(|s, tx| {
+        s.scale = 1.0;
+        tx.instant();
+    });
     rt.frame(2.0 / 60.0);
     assert!((marker_by_text(&rt.elements(), "10.").rect[2] - 32.0).abs() < 0.01);
 }

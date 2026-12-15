@@ -25,16 +25,16 @@ include!("uber/dxbc_hash.rs");
 include!("uber/dxbc_pinned_hash.rs");
 
 #[cfg(target_os = "windows")]
-pub const VERTEX: &[u8] = include_bytes!("../shaders/dxbc/uber.vs.dxbc");
+pub const VERTEX: &[u8] = super::uber_wgsl::UBER_DXBC_BYTES[0];
 #[cfg(target_os = "windows")]
-pub const FRAGMENT: &[u8] = include_bytes!("../shaders/dxbc/uber.fs.dxbc");
+pub const FRAGMENT: &[u8] = super::uber_wgsl::UBER_DXBC_BYTES[1];
 /// The subpixel variant's stages (render/variant.rs `dual_wgsl`), whose fragment blends by a
 /// second output. FXC takes about a minute for it, so a window drawing subpixel text froze that
 /// long compiling it.
 #[cfg(target_os = "windows")]
-pub const VERTEX_DUAL: &[u8] = include_bytes!("../shaders/dxbc/uber.vs-dual.dxbc");
+pub const VERTEX_DUAL: &[u8] = super::uber_wgsl::UBER_DXBC_BYTES[2];
 #[cfg(target_os = "windows")]
-pub const FRAGMENT_DUAL: &[u8] = include_bytes!("../shaders/dxbc/uber.fs-dual.dxbc");
+pub const FRAGMENT_DUAL: &[u8] = super::uber_wgsl::UBER_DXBC_BYTES[3];
 /// The fragment stage pinned to one kind each (render/variant.rs `DXBC_PINNED`), beside the shared
 /// vertex stage: rects, shadows, Windfoil glyphs, triangles, outline-free atlas glyphs, images,
 /// and isolated layer composites.
@@ -198,7 +198,8 @@ pub(crate) fn create_render_pipeline_pair(
     fragment: &TrackedShader,
     spec: &RenderPipelineSpec<'_>,
 ) -> wgpu::RenderPipeline {
-    crate::pipelines::cache::create_render_pipeline(
+    let precompiled = vertex.precompiled && fragment.precompiled;
+    crate::pipelines::cache::create_render_pipeline_with_meta(
         device,
         &wgpu::RenderPipelineDescriptor {
             label: spec.label,
@@ -224,6 +225,7 @@ pub(crate) fn create_render_pipeline_pair(
             multiview_mask: None,
             cache: spec.cache,
         },
+        precompiled,
     )
 }
 
@@ -237,13 +239,14 @@ pub(crate) fn create_render_pipeline_pair(
 pub struct TrackedShader {
     module: wgpu::ShaderModule,
     ir_guard: Option<std::sync::Arc<ShaderIrGuard>>,
+    precompiled: bool,
 }
 
 impl TrackedShader {
     /// Wraps an already-built `wgpu::ShaderModule` (such as precompiled bytecode or test shaders)
     /// without a Vulkan Naga IR guard.
     pub fn untracked(module: wgpu::ShaderModule) -> Self {
-        Self { module, ir_guard: None }
+        Self { module, ir_guard: None, precompiled: true }
     }
 
     /// Creates a WGSL `wgpu::ShaderModule` and binds any captured Vulkan Naga IR to the lifetime
@@ -255,7 +258,7 @@ impl TrackedShader {
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             })
         });
-        Self { module, ir_guard: ShaderIrGuard::new(releaser) }
+        Self { module, ir_guard: ShaderIrGuard::new(releaser), precompiled: false }
     }
 
     /// Builds a render pipeline using this shader for both vertex and fragment stages without
@@ -270,7 +273,7 @@ impl TrackedShader {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn with_test_guard(module: wgpu::ShaderModule, ir_guard: Option<std::sync::Arc<ShaderIrGuard>>) -> Self {
-        Self { module, ir_guard }
+        Self { module, ir_guard, precompiled: false }
     }
 
     #[cfg(all(test, any(target_os = "android", target_os = "linux")))]
@@ -352,6 +355,11 @@ pub const ABI_MATCHES: bool = super::variant::windfoil_abi_hash() == UBER_DXBC_A
 // A build whose layout isn't the bytecode's warns, as build.rs does for the WGSL.
 #[cfg(target_os = "windows")]
 const _: () = Layout::<ABI_MATCHES>::check();
+#[cfg(all(target_os = "windows", rune_require_precompiled_shaders))]
+const _: () = assert!(
+    ABI_MATCHES,
+    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 uber shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
+);
 
 #[cfg(target_os = "windows")]
 struct Layout<const MATCHES: bool>;
@@ -531,6 +539,7 @@ pub(super) fn load_modules<T>(
     if device.adapter_info().backend != wgpu::Backend::Dx12
         || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
         || !enabled()
+        || blobs.iter().any(|&(blob, _)| blob.is_empty())
     {
         return None;
     }
@@ -563,7 +572,7 @@ pub fn checked<T>(device: &wgpu::Device, what: &str, otherwise: &str, make: impl
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let made = make();
-    let refused = pollster::block_on(internal.pop()).or(pollster::block_on(validation.pop()));
+    let refused = rune_core::task::block_on(internal.pop()).or(rune_core::task::block_on(validation.pop()));
     match refused {
         None => Some(made),
         Some(error) => {

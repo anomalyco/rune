@@ -80,7 +80,7 @@ impl RuntimeCore {
                 .keep
                 .recs
                 .get(i)
-                .is_none_or(|r| r.capture_slot != 0)
+                .is_none_or(|r| r.capture_slot() != 0)
         {
             return false;
         }
@@ -101,13 +101,13 @@ impl RuntimeCore {
     /// `self.instances` in [`crate::el::PassiveShapeMode::Live`], avoiding a second full-tree
     /// `build()`. Validates all dirty nodes before mutating any state so a fallback to
     /// `self.build()` starts cleanly.
-    pub(in crate::runtime::paint::content) fn try_splice_dirty_versioned_shapes(&mut self) -> bool {
+    pub(in crate::runtime) fn try_splice_dirty_versioned_shapes_impl(&mut self) -> bool {
         self.splice_versioned_leaves(SplicePass::PromoteHeldPaint)
     }
 
     /// The splice is this frame's only paint pass. Leave concurrently published active
     /// shapes to their revision-snapshot path and certify uploads against the previous frame.
-    pub(in crate::runtime) fn try_splice_passive_frame(&mut self) -> bool {
+    pub(in crate::runtime) fn try_splice_passive_frame_impl(&mut self) -> bool {
         self.splice_versioned_leaves(SplicePass::PassiveFrame)
     }
 
@@ -317,7 +317,7 @@ impl RuntimeCore {
                         .keep
                         .recs
                         .get(kd.node)
-                        .is_none_or(|r| r.capture_slot != 0)
+                        .is_none_or(|r| r.capture_slot() != 0)
                     {
                         return false;
                     }
@@ -493,7 +493,7 @@ impl RuntimeCore {
                     {
                         let k = &mut self.paint.keep;
                         for kd in &mut k.dot_cycles {
-                            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot != 0) {
+                            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot() != 0) {
                                 continue;
                             }
                             match &mut kd.kind {
@@ -548,23 +548,23 @@ impl RuntimeCore {
                 }
                 if delta != 0 && old_len > 0 {
                     let be = p.base_end as u32;
-                    let recs = &mut self.paint.keep.recs;
-                    for rec in recs.iter_mut() {
-                        if rec.capture_slot != 0 {
+                    let k = &mut self.paint.keep;
+                    for rec in k.recs.iter_mut() {
+                        if rec.capture_slot() != 0 {
                             continue;
                         }
-                        if rec.inst[0] >= be {
-                            rec.inst[0] = shift_u32(rec.inst[0], delta);
-                            rec.inst[1] = shift_u32(rec.inst[1], delta);
+                        if rec.inst_start >= be {
+                            rec.shift_inst(&mut k.rec_extras, delta);
                         }
                     }
                     let mut cur = Some(p.node_idx);
                     while let Some(idx) = cur {
-                        if let Some(rec) = recs.get_mut(idx)
-                            && rec.capture_slot == 0
-                            && rec.inst[1] >= be
+                        if let Some(rec) = k.recs.get_mut(idx)
+                            && rec.capture_slot() == 0
+                            && rec.inst_end(&k.rec_extras) >= be
                         {
-                            rec.inst[1] = shift_u32(rec.inst[1], delta);
+                            let new_end = shift_u32(rec.inst_end(&k.rec_extras), delta);
+                            rec.set_inst_end(&mut k.rec_extras, new_end);
                         }
                         cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
                     }

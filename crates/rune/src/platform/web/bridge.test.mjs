@@ -2758,7 +2758,7 @@ test('syncA11y and focusA11y mirror, patch, and clear aria-autocomplete on mirro
     assert.equal(h.textarea.getAttribute('aria-autocomplete'), 'inline');
 
     // Active descendant focus keeps the field's aria-autocomplete (f.fac) on textarea while option proxy omits it.
-    bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Apple', f: 'Search fruit', fac: 'list' }));
+    bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Apple', f: 'Search fruit', fac: 'list', te: true }));
     proxy = h.focusProxies[h.focusTurn];
     assert.equal(proxy.getAttribute('role'), 'option');
     assert.equal(proxy.getAttribute('aria-autocomplete'), null);
@@ -2828,9 +2828,13 @@ test('focusA11y mirrors read-only caret-browsing selection onto proxy attributes
 test('armed external link forwards wheel scroll and Ctrl+wheel pinch to canvas and disarms when scrolled away', () => {
     const { win, canvas, events, h } = setup();
     const wheels = [];
+    let winitWheelUsed = null;
     // Simulate winit's wheel listener registered before bridge.mount by putting it at the front.
     const canvasWheels = canvas.listeners.get('wheel') ?? [];
-    canvasWheels.unshift(ev => wheels.push({ dx: ev.deltaX, dy: ev.deltaY, mode: ev.deltaMode, ctrl: ev.ctrlKey }));
+    canvasWheels.unshift(ev => {
+        wheels.push({ dx: ev.deltaX, dy: ev.deltaY, mode: ev.deltaMode, ctrl: ev.ctrlKey });
+        if (winitWheelUsed !== null) bridge.syncWheel(h, winitWheelUsed);
+    });
     canvas.listeners.set('wheel', canvasWheels);
     try {
         bridge.syncA11y(h, JSON.stringify([
@@ -2869,7 +2873,7 @@ test('armed external link forwards wheel scroll and Ctrl+wheel pinch to canvas a
         // and prevents default when Rune sets syncWheel(h, true).
         wheels.length = 0;
         prevented = false;
-        bridge.syncWheel(h, false);
+        winitWheelUsed = false;
         h.a11y.dispatchEvent({
             type: 'wheel', target: a, deltaX: 0, deltaY: -12, deltaZ: 0, deltaMode: 0,
             clientX: 80, clientY: 32, ctrlKey: true,
@@ -2880,7 +2884,7 @@ test('armed external link forwards wheel scroll and Ctrl+wheel pinch to canvas a
 
         wheels.length = 0;
         prevented = false;
-        bridge.syncWheel(h, true);
+        winitWheelUsed = true;
         h.a11y.dispatchEvent({
             type: 'wheel', target: a, deltaX: 0, deltaY: -12, deltaZ: 0, deltaMode: 0,
             clientX: 80, clientY: 32, ctrlKey: true,
@@ -2890,13 +2894,25 @@ test('armed external link forwards wheel scroll and Ctrl+wheel pinch to canvas a
 
         wheels.length = 0;
         prevented = false;
-        bridge.syncWheel(h, false);
+        winitWheelUsed = null;
         h.a11y.dispatchEvent({
             type: 'wheel', target: a, deltaX: 0, deltaY: -12, deltaZ: 0, deltaMode: 0,
             clientX: 80, clientY: 32, ctrlKey: true, altKey: true,
             preventDefault() { prevented = true; },
         });
         assert.equal(prevented, true, 'Ctrl+Alt/Option+wheel scrolls Rune instead of leaving to browser zoom');
+
+        // Unclaimed sideways swipe over the armed link (syncWheel(h, false)) stays un-prevented.
+        wheels.length = 0;
+        prevented = false;
+        winitWheelUsed = false;
+        h.a11y.dispatchEvent({
+            type: 'wheel', target: a, deltaX: -24, deltaY: 0, deltaZ: 0, deltaMode: 0,
+            clientX: 80, clientY: 32,
+            preventDefault() { prevented = true; },
+        });
+        assert.equal(prevented, false, 'unclaimed sideways wheel over armed link passes through to browser');
+        winitWheelUsed = null;
 
         // DOM_DELTA_PAGE (deltaMode === 2) also forwards wheel_page through canvas.
         events.length = 0;
@@ -10595,14 +10611,17 @@ test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches
 });
 
 test('focusA11y wraps context-owned proxies in persistent semantic container/row wrappers, hides inactive proxy, and cleans up on destroy', () => {
-    const { canvas, h } = setup();
+    const { body, canvas, h } = setup();
+    let container = null;
     try {
         // 1. 1-level item role (`listitem` -> `list`): sets container role + label, keeps row role="none",
         //    and hides the inactive proxy with aria-hidden="true".
         bridge.focusA11y(h, JSON.stringify({ o: 'listitem', t: 'Row 1', co: 'list', cl: 'Inbox', n: [1, 3] }));
         assert.ok(h.focusContainer && h.focusRow, 'focus wrappers lazily allocated');
-        assert.equal(canvas.children.length, 1, 'canvas owns a single persistent wrapper root');
-        assert.equal(canvas.children[0], h.focusContainer);
+        container = h.focusContainer;
+        assert.equal(canvas.children.length, 0, 'focusContainer lives outside canvas fallback content');
+        assert.equal(h.focusContainer.parentElement, body, 'full-window focusContainer mounts on document.body');
+        assert.equal(canvas.getAttribute('aria-owns'), h.focusContainer.id, 'canvas owns external focusContainer via aria-owns');
         assert.equal(h.focusContainer.getAttribute('data-rune-focus-container'), '');
         assert.equal(h.focusContainer.children[0], h.focusRow);
         assert.equal(h.focusRow.getAttribute('data-rune-focus-row'), '');
@@ -10730,7 +10749,9 @@ test('focusA11y wraps context-owned proxies in persistent semantic container/row
     assert.equal(h.focusContainer, null);
     assert.equal(h.focusRow, null);
     assert.equal(h.focusProxies, null);
-    assert.equal(canvas.children.length, 0, 'destroy removes focusContainer and all proxies from canvas');
+    assert.equal(canvas.children.length, 0, 'canvas remains free of fallback focusContainer');
+    assert.equal(canvas.getAttribute('aria-owns'), null, 'destroy clears canvas aria-owns token');
+    assert.ok(!body.children.includes(container), 'destroy removes external focusContainer from document.body');
 });
 
 test('preserveHostFocus inline canvas supports forward/backward Tab loop, single-press Shift+Tab re-entry, text-input & mirrorField handoff, Escape redirect, and ShadowRoot (#6516)', async () => {
@@ -11950,5 +11971,495 @@ test('adjacent in-place CPU island canvas (data-rune-canvas + data-rune-cpu) is 
         bridge.destroy(h);
         assert.equal(prevIsland.style.transform, 'translate3d(10px, 0, 0)', 'destroy must not clear preceding island transform');
         prevIsland.remove();
+    }
+});
+
+test('canvas wheel uses three-state wheelUsed so unclaimed swipes and page wheels pass through to browser (#7122)', () => {
+    const { doc, body } = installDom({ platform: 'MacIntel' });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    let winitClaim = null;
+    let pageClaim = null;
+    let h;
+    // Register simulated winit bubble listener before bridge.mount (matches real browser order).
+    canvas.addEventListener('wheel', ev => {
+        if (ev.deltaMode !== 2 && winitClaim !== null) bridge.syncWheel(h, winitClaim);
+    });
+    h = bridge.mount(canvas, msg => {
+        const ev = JSON.parse(msg);
+        if (ev.kind === 'wheel_page' && pageClaim !== null) bridge.syncWheel(h, pageClaim);
+    }, false, false, false);
+    try {
+        const dispatchWheel = (extra = {}) => {
+            let prevented = false;
+            canvas.dispatchEvent({
+                type: 'wheel', target: canvas, deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0,
+                clientX: 40, clientY: 40, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false,
+                preventDefault() { prevented = true; },
+                ...extra,
+            });
+            return prevented;
+        };
+
+        // Initial wheelUsed is null: plain wheel defaults to prevented, Ctrl+wheel defaults to un-prevented.
+        assert.equal(h.wheelUsed, null);
+        assert.equal(dispatchWheel({ deltaX: -20, deltaY: 0 }), true);
+        assert.equal(h.wheelUsed, null);
+        assert.equal(dispatchWheel({ deltaY: -12, ctrlKey: true }), false);
+        assert.equal(h.wheelUsed, null);
+
+        // Synchronous winit syncWheel(h, false) leaves an unclaimed sideways swipe un-prevented and resets to null.
+        winitClaim = false;
+        assert.equal(dispatchWheel({ deltaX: -24, deltaY: 0 }), false);
+        assert.equal(h.wheelUsed, null);
+
+        // Stale syncWheel(h, false) arriving before a fresh wheel event is cleared at capture and never leaks.
+        winitClaim = null;
+        bridge.syncWheel(h, false);
+        assert.equal(dispatchWheel({ deltaX: -24, deltaY: 0 }), true);
+        assert.equal(h.wheelUsed, null);
+
+        // Synchronous winit syncWheel(h, true) prevents both normal scroll/swipe and Ctrl+wheel pinch.
+        winitClaim = true;
+        assert.equal(dispatchWheel({ deltaX: -24, deltaY: 0 }), true);
+        assert.equal(dispatchWheel({ deltaY: -12, ctrlKey: true }), true);
+        winitClaim = null;
+
+        // DOM_DELTA_PAGE (deltaMode === 2) respects synchronous syncWheel from wheel_page callback
+        // and ignores any stale pre-event verdict.
+        bridge.syncWheel(h, true);
+        pageClaim = false;
+        assert.equal(dispatchWheel({ deltaX: -1, deltaY: 0, deltaMode: 2 }), false);
+        bridge.syncWheel(h, false);
+        pageClaim = true;
+        assert.equal(dispatchWheel({ deltaX: 0, deltaY: 1, deltaMode: 2 }), true);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separation, function/nav keys, AltGraph, and PWA (#7122)', () => {
+    // 1. Non-macOS (Linux/Windows): canvas (!inField) vs stray proxy (!inField) vs focused field (inField).
+    const lin = setup({ platform: 'Linux x86_64' });
+    try {
+        // Canvas (unfocused text field): browser shortcuts stay un-prevented until syncKey(h, true).
+        for (const ev of [
+            { key: 'BrowserHome', code: 'BrowserHome' },
+            { key: 'BrowserRefresh', code: 'BrowserRefresh' },
+            { key: 'BrowserSearch', code: 'BrowserSearch' },
+            { key: 'BrowserFavorites', code: 'BrowserFavorites' },
+            { key: 'BrowserStop', code: 'BrowserStop' },
+            { key: 'F1', code: 'F1' },
+            { key: 'F6', code: 'F6' },
+            { key: 'F11', code: 'F11' },
+            { key: 'Tab', code: 'Tab', ctrlKey: true },
+            { key: 'Tab', code: 'Tab', ctrlKey: true, shiftKey: true },
+            { key: 'PageUp', code: 'PageUp', ctrlKey: true },
+            { key: 'PageDown', code: 'PageDown', ctrlKey: true },
+            { key: '1', code: 'Digit1', ctrlKey: true },
+            { key: '9', code: 'Digit9', ctrlKey: true },
+            { key: 'p', code: 'KeyP', ctrlKey: true },
+            { key: 's', code: 'KeyS', ctrlKey: true },
+            { key: 'd', code: 'KeyD', ctrlKey: true },
+            { key: 'o', code: 'KeyO', ctrlKey: true },
+            { key: 'j', code: 'KeyJ', ctrlKey: true },
+            { key: 'h', code: 'KeyH', ctrlKey: true },
+            { key: 'B', code: 'KeyB', ctrlKey: true, shiftKey: true },
+            { key: 'O', code: 'KeyO', ctrlKey: true, shiftKey: true },
+            { key: 'J', code: 'KeyJ', ctrlKey: true, shiftKey: true },
+            { key: 'u', code: 'KeyU', ctrlKey: true },
+            { key: 'b', code: 'KeyB', ctrlKey: true },
+            { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true },
+            { key: 'ArrowRight', code: 'ArrowRight', altKey: true },
+            { key: 'Home', code: 'Home', altKey: true },
+            { key: 'd', code: 'KeyD', altKey: true },
+            { key: '3', code: 'Digit3', altKey: true },
+        ]) {
+            assert.equal(dispatchKeydown(lin.canvas, ev), false, `Linux canvas ${JSON.stringify(ev)} must pass to browser`);
+        }
+
+        // AltGraph is never treated as a browser shortcut.
+        assert.equal(
+            dispatchKeydown(lin.canvas, { key: 'l', code: 'KeyL', ctrlKey: true, altKey: true, getModifierState: m => m === 'AltGraph' }),
+            true,
+            'AltGraph must not match browser shortcuts',
+        );
+
+        // App-consumed browser shortcut prevents default via syncKey(h, true).
+        bridge.syncKey(lin.h, true);
+        assert.equal(dispatchKeydown(lin.canvas, { key: 'F11', code: 'F11' }), true);
+        bridge.syncKey(lin.h, true);
+        assert.equal(dispatchKeydown(lin.canvas, { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true }), true);
+        bridge.syncKey(lin.h, true);
+        assert.equal(dispatchKeydown(lin.canvas, { key: 'h', code: 'KeyH', ctrlKey: true }), true);
+
+        // Stray proxy (!inField): forwards non-F5/F12 function keys & nav keys un-prevented while skipping F5/F12.
+        bridge.sync(lin.h, '', '', 0, 0, 0, false);
+        lin.events.length = 0;
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'F11', code: 'F11' }), false);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'BrowserRefresh', code: 'BrowserRefresh' }), false);
+        assert.deepEqual(lin.events.map(e => e.key), ['F11', 'BrowserRefresh']);
+        lin.events.length = 0;
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'F5', code: 'F5' }), false);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'F12', code: 'F12' }), false);
+        assert.deepEqual(lin.events, []);
+
+        // Focused text field (inField): Ctrl+U/B, Alt+D/1..9, and F11 stay prevented, while Alt+Left/Right/Home pass through.
+        bridge.sync(lin.h, 'field', 'hello', 0, 5, 5, false);
+        bridge.activate(lin.h);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'u', code: 'KeyU', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'b', code: 'KeyB', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'F11', code: 'F11' }), true);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true }), false);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'ArrowRight', code: 'ArrowRight', altKey: true }), false);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'Home', code: 'Home', altKey: true }), false);
+    } finally {
+        bridge.destroy(lin.h);
+    }
+
+    // 2. macOS: Cmd shortcuts vs Emacs Ctrl+<letter> separation and standalone PWA guards.
+    const mac = setup({ platform: 'MacIntel' });
+    try {
+        for (const ev of [
+            { key: '[', code: 'BracketLeft', metaKey: true },
+            { key: ']', code: 'BracketRight', metaKey: true },
+            { key: 'y', code: 'KeyY', metaKey: true },
+            { key: 'h', code: 'KeyH', metaKey: true },
+            { key: ',', code: 'Comma', metaKey: true },
+            { key: 'm', code: 'KeyM', metaKey: true },
+            { key: 'q', code: 'KeyQ', metaKey: true },
+            { key: 'p', code: 'KeyP', metaKey: true },
+            { key: 's', code: 'KeyS', metaKey: true },
+            { key: 'd', code: 'KeyD', metaKey: true },
+            { key: 'o', code: 'KeyO', metaKey: true },
+            { key: 'j', code: 'KeyJ', metaKey: true },
+            { key: 'B', code: 'KeyB', metaKey: true, shiftKey: true },
+            { key: 'O', code: 'KeyO', metaKey: true, shiftKey: true },
+            { key: 'J', code: 'KeyJ', metaKey: true, shiftKey: true },
+            { key: '1', code: 'Digit1', metaKey: true },
+            { key: '¬', code: 'KeyL', metaKey: true, altKey: true },
+            { key: 'ArrowLeft', code: 'ArrowLeft', metaKey: true, altKey: true },
+            { key: 'ArrowRight', code: 'ArrowRight', metaKey: true, altKey: true },
+            { key: 'ArrowLeft', code: 'ArrowLeft', metaKey: true },
+            { key: 'ArrowRight', code: 'ArrowRight', metaKey: true },
+            { key: 'Tab', code: 'Tab', ctrlKey: true },
+            { key: 'PageDown', code: 'PageDown', ctrlKey: true },
+        ]) {
+            assert.equal(dispatchKeydown(mac.canvas, ev), false, `macOS canvas ${JSON.stringify(ev)} must pass to browser`);
+        }
+
+        // macOS Emacs Ctrl+<letter> chords and Cmd+Shift+ArrowLeft (selection) stay prevented.
+        for (const ev of [
+            { key: 'f', code: 'KeyF', ctrlKey: true },
+            { key: 'p', code: 'KeyP', ctrlKey: true },
+            { key: 'n', code: 'KeyN', ctrlKey: true },
+            { key: 'd', code: 'KeyD', ctrlKey: true },
+            { key: 'h', code: 'KeyH', ctrlKey: true },
+            { key: 'r', code: 'KeyR', ctrlKey: true },
+            { key: 'l', code: 'KeyL', ctrlKey: true },
+            { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true },
+            { key: 'ArrowLeft', code: 'ArrowLeft', metaKey: true, shiftKey: true },
+        ]) {
+            assert.equal(dispatchKeydown(mac.canvas, ev), true, `macOS non-browser ${JSON.stringify(ev)} must stay prevented`);
+        }
+
+        // Inside a focused macOS text field, Cmd+Left/Right stays prevented for line navigation.
+        bridge.sync(mac.h, 'field', 'hello', 0, 5, 5, false);
+        bridge.activate(mac.h);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'ArrowLeft', code: 'ArrowLeft', metaKey: true }), true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'ArrowRight', code: 'ArrowRight', metaKey: true }), true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'f', code: 'KeyF', ctrlKey: true }), true);
+
+        // Standalone PWA: Cmd+1..9, Ctrl+Tab, and Cmd+Option+Left/Right belong to the app.
+        const origNav = globalThis.navigator;
+        Object.defineProperty(globalThis, 'navigator', {
+            value: { platform: 'MacIntel', standalone: true },
+            configurable: true,
+        });
+        try {
+            bridge.sync(mac.h, '', '', 0, 0, 0, false);
+            assert.equal(dispatchKeydown(mac.canvas, { key: '1', code: 'Digit1', metaKey: true }), true);
+            assert.equal(dispatchKeydown(mac.canvas, { key: 'Tab', code: 'Tab', ctrlKey: true }), true);
+            assert.equal(dispatchKeydown(mac.canvas, { key: 'ArrowLeft', code: 'ArrowLeft', metaKey: true, altKey: true }), true);
+            assert.equal(dispatchKeydown(mac.canvas, { key: 't', code: 'KeyT', metaKey: true }), true);
+            assert.equal(dispatchKeydown(mac.canvas, { key: 'p', code: 'KeyP', metaKey: true }), false);
+        } finally {
+            Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+        }
+    } finally {
+        bridge.destroy(mac.h);
+    }
+});
+
+test('focusA11y mounts external canvas-aligned overlay, syncs embedded box & proxy bounds, and integrates print/tab-exit (#7477)', async () => {
+    // 1. Embedded island: absolute overlay sibling alongside a11y with immediate + resize box sync.
+    {
+        const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+        const host = doc.createElement('div');
+        const canvas = doc.createElement('canvas');
+        canvas.offsetLeft = 24;
+        canvas.offsetTop = 40;
+        canvas.offsetWidth = 320;
+        canvas.offsetHeight = 180;
+        host.append(canvas);
+        body.append(host);
+        const h = bridge.mount(canvas, () => {}, true, false, false, 'data-testid', false, false, true);
+        let container = null;
+        try {
+            bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Run', r: [12.34, 28.66, 96, 32] }));
+            container = h.focusContainer;
+            assert.equal(canvas.children.length, 0, 'embedded canvas must not host fallback focusContainer');
+            assert.equal(container.parentElement, host, 'embedded focusContainer mounts in canvas parent');
+            assert.equal(container.nextElementSibling, h.a11y, 'embedded focusContainer mounts alongside a11y');
+            assert.equal(container.id, `rune-focus-container-${h.instanceId}`);
+            assert.ok(
+                container.style.cssText.startsWith('position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;'),
+                `unexpected embedded overlay cssText: ${container.style.cssText}`,
+            );
+            assert.equal(container.style.left, '24px');
+            assert.equal(container.style.top, '40px');
+            assert.equal(container.style.width, '320px');
+            assert.equal(container.style.height, '180px');
+            assert.equal(h.focusRow.style.cssText, 'position:absolute;inset:0;margin:0;padding:0;border:0;pointer-events:none;');
+
+            const active = h.focusProxies[h.focusTurn];
+            const inactive = h.focusProxies[h.focusTurn ^ 1];
+            assert.equal(
+                active.style.cssText,
+                'position:absolute;left:12.3px;top:28.7px;width:96px;height:32px;margin:0;padding:0;border:0;overflow:hidden;pointer-events:none;color:transparent;',
+            );
+            assert.equal(
+                inactive.style.cssText,
+                'position:absolute;left:0;top:0;width:0;height:0;margin:0;padding:0;border:0;overflow:hidden;pointer-events:none;',
+            );
+
+            // Window resize keeps embedded focusContainer aligned with canvas box.
+            canvas.offsetLeft = 10;
+            canvas.offsetTop = 16;
+            canvas.offsetWidth = 400;
+            canvas.offsetHeight = 220;
+            win.dispatchEvent({ type: 'resize' });
+            assert.equal(container.style.left, '10px');
+            assert.equal(container.style.top, '16px');
+            assert.equal(container.style.width, '400px');
+            assert.equal(container.style.height, '220px');
+
+            // Missing f.r defaults active proxy rect to 0x0 at origin.
+            bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Fallback' }));
+            assert.equal(
+                h.focusProxies[h.focusTurn].style.cssText,
+                'position:absolute;left:0px;top:0px;width:0px;height:0px;margin:0;padding:0;border:0;overflow:hidden;pointer-events:none;color:transparent;',
+            );
+
+            // preserveHostFocus: focusContainer descendants count as bridge-owned (never recorded
+            // as priorHostFocus), and Tab exit suspends focusContainer inert until the next tick.
+            canvas.dispatchEvent({ type: 'focus', relatedTarget: h.focusProxies[h.focusTurn] });
+            assert.equal(h.priorHostFocus, null, 'focusContainer proxy is bridge-owned, not host focus');
+            bridge.syncRuneFocus(h, true);
+            bridge.syncKey(h, false);
+            bridge.syncTabExit(h);
+            bridge.syncRuneFocus(h, false);
+            canvas.dispatchEvent({
+                type: 'keydown',
+                key: 'Tab',
+                code: 'Tab',
+                shiftKey: false,
+                defaultPrevented: false,
+                preventDefault() { this.defaultPrevented = true; },
+            });
+            assert.equal(container.inert, true, 'tab-exit suspends focusContainer subtree');
+            await new Promise(resolve => setTimeout(resolve, 10));
+            assert.equal(container.inert, false, 'tab-exit restores focusContainer inert state');
+        } finally {
+            bridge.destroy(h);
+        }
+        assert.ok(!host.children.includes(container), 'destroy removes embedded focusContainer');
+    }
+
+    // 2. Full-window app: fixed overlay on body + @media print selector includes focusContainer.
+    {
+        const { doc, body, canvas, h } = setup({ embedded: false, page: false });
+        try {
+            bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Play', r: [4, 8, 64, 24] }));
+            assert.equal(canvas.children.length, 0);
+            assert.equal(h.focusContainer.parentElement, body);
+            assert.equal(
+                h.focusContainer.style.cssText,
+                'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;',
+            );
+            const printStyle = doc.head.children.find(n => n.tagName === 'STYLE' && String(n.textContent).includes('@media print'));
+            assert.ok(printStyle, 'full-window mode installs @media print style');
+            assert.ok(
+                printStyle.textContent.includes('[data-rune-focus-container]'),
+                `print style must scale focusContainer: ${printStyle.textContent}`,
+            );
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+});
+
+test('focusA11y enforces WAI-ARIA 1.2 single-owner aria-owns while preserving host canvas tokens (#7477)', () => {
+    const { canvas, h } = setup();
+    canvas.setAttribute('aria-owns', 'host-drawer host-tooltip');
+    try {
+        // 1. Canvas-focused control: canvas adds focusContainer id while keeping host tokens; fields own nothing.
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Save', r: [10, 20, 80, 32] }));
+        const cid = h.focusContainer.id;
+        let active = h.focusProxies[h.focusTurn];
+        assert.equal(canvas.getAttribute('aria-owns'), `host-drawer host-tooltip ${cid}`);
+        assert.equal(canvas.getAttribute('aria-activedescendant'), active.id);
+        assert.equal(h.textarea.getAttribute('aria-owns'), null);
+        assert.equal(h.textarea.getAttribute('aria-activedescendant'), null);
+        assert.equal(h.input.getAttribute('aria-owns'), null);
+        assert.equal(h.input.getAttribute('aria-activedescendant'), null);
+
+        // 2. Named non-editable tree/grid (f.f present, f.te absent): stays owned by canvas, NOT inert textarea,
+        //    and never leaks the tree's label onto the hidden textarea.
+        bridge.focusA11y(h, JSON.stringify({ id: 'tree-1', o: 'treeitem', t: 'src', co: 'tree', f: 'Workspace Files', r: [10, 40, 180, 24] }));
+        active = h.focusProxies[h.focusTurn];
+        assert.equal(canvas.getAttribute('aria-owns'), `host-drawer host-tooltip ${cid}`);
+        assert.equal(canvas.getAttribute('aria-activedescendant'), active.id);
+        assert.equal(h.textarea.getAttribute('aria-owns'), null);
+        assert.equal(h.textarea.getAttribute('aria-activedescendant'), null);
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Text input', 'non-editable tree must not label hidden textarea');
+        assert.equal(h.input.getAttribute('aria-owns'), null);
+        assert.equal(h.input.getAttribute('aria-activedescendant'), null);
+
+        // 3. Labeled editable field labels textarea, then moving to an unlabeled editable combobox/field
+        //    (f.te: true, f.f empty) resets textarea aria-label to the default 'Text input' and keeps ownership on textarea.
+        bridge.focusA11y(h, JSON.stringify({ id: 'opt-0', o: 'option', t: 'Prior', f: 'Prior Filter', te: true, r: [10, 50, 200, 28] }));
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Prior Filter');
+        bridge.focusA11y(h, JSON.stringify({ id: 'opt-1', o: 'option', t: 'Apple', f: '', te: true, r: [10, 56, 200, 28] }));
+        active = h.focusProxies[h.focusTurn];
+        assert.equal(canvas.getAttribute('aria-owns'), 'host-drawer host-tooltip');
+        assert.equal(canvas.getAttribute('aria-activedescendant'), null);
+        assert.equal(h.textarea.getAttribute('aria-owns'), cid);
+        assert.equal(h.textarea.getAttribute('aria-activedescendant'), active.id);
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Text input', 'unlabeled editable field resets stale textarea label');
+        assert.equal(h.input.getAttribute('aria-owns'), null);
+        assert.equal(h.input.getAttribute('aria-activedescendant'), null);
+
+        // 4. Switching active editable field to <input> transfers single ownership from textarea to input.
+        h.field = h.input;
+        bridge.focusA11y(h, JSON.stringify({ id: 'opt-2', o: 'option', t: 'Banana', f: 'Search fruit', te: true, r: [10, 84, 200, 28] }));
+        active = h.focusProxies[h.focusTurn];
+        assert.equal(canvas.getAttribute('aria-owns'), 'host-drawer host-tooltip');
+        assert.equal(canvas.getAttribute('aria-activedescendant'), null);
+        assert.equal(h.textarea.getAttribute('aria-owns'), null);
+        assert.equal(h.textarea.getAttribute('aria-activedescendant'), null);
+        assert.equal(h.input.getAttribute('aria-owns'), cid);
+        assert.equal(h.input.getAttribute('aria-activedescendant'), active.id);
+
+        // 4. Plain textbox clears ownership and aria-activedescendant across all bridge elements.
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Notes', r: [10, 10, 200, 32] }));
+        assert.equal(canvas.getAttribute('aria-owns'), 'host-drawer host-tooltip');
+        assert.equal(canvas.getAttribute('aria-activedescendant'), null);
+        assert.equal(h.textarea.getAttribute('aria-owns'), null);
+        assert.equal(h.textarea.getAttribute('aria-activedescendant'), null);
+        assert.equal(h.input.getAttribute('aria-owns'), null);
+        assert.equal(h.input.getAttribute('aria-activedescendant'), null);
+
+        // 5. Return to canvas control, then blur clears ownership while keeping host tokens.
+        h.field = h.textarea;
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Save', r: [10, 20, 80, 32] }));
+        assert.equal(canvas.getAttribute('aria-owns'), `host-drawer host-tooltip ${cid}`);
+        bridge.focusA11y(h, '');
+        assert.equal(canvas.getAttribute('aria-owns'), 'host-drawer host-tooltip');
+        assert.equal(canvas.getAttribute('aria-activedescendant'), null);
+        assert.equal(h.textarea.getAttribute('aria-owns'), null);
+        assert.equal(h.input.getAttribute('aria-owns'), null);
+
+        // 6. Re-focus before destroy: destroy strips only focusContainer id and preserves host tokens.
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Save', r: [10, 20, 80, 32] }));
+        assert.equal(canvas.getAttribute('aria-owns'), `host-drawer host-tooltip ${cid}`);
+    } finally {
+        bridge.destroy(h);
+    }
+    assert.equal(canvas.getAttribute('aria-owns'), 'host-drawer host-tooltip', 'destroy preserves host canvas aria-owns');
+    assert.equal(canvas.getAttribute('aria-activedescendant'), null);
+    assert.equal(h.textarea.getAttribute('aria-owns'), null);
+    assert.equal(h.input.getAttribute('aria-owns'), null);
+});
+
+test('focusA11y updates geometry-only moves in place without flipping focusTurn or rewriting aria-activedescendant (#7477)', () => {
+    const { canvas, h } = setup();
+    try {
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Save', r: [10, 20, 80, 32] }));
+        const turn0 = h.focusTurn;
+        const proxy0 = h.focusProxies[turn0];
+        assert.equal(canvas.getAttribute('aria-activedescendant'), proxy0.id);
+
+        let adWrites = 0;
+        const origSetAttr = canvas.setAttribute.bind(canvas);
+        canvas.setAttribute = (name, value) => {
+            if (name === 'aria-activedescendant') adWrites++;
+            return origSetAttr(name, value);
+        };
+
+        // Geometry-only scroll / live_offset updates: same semantic signature, only f.r changes.
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Save', r: [10, 52.4, 80, 32] }));
+        assert.equal(h.focusTurn, turn0, 'geometry-only update must not flip focusTurn');
+        assert.equal(adWrites, 0, 'geometry-only update must not rewrite aria-activedescendant');
+        assert.equal(
+            proxy0.style.cssText,
+            'position:absolute;left:10px;top:52.4px;width:80px;height:32px;margin:0;padding:0;border:0;overflow:hidden;pointer-events:none;color:transparent;',
+        );
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Save', r: [15.06, 88, 92.5, 36] }));
+        assert.equal(h.focusTurn, turn0);
+        assert.equal(adWrites, 0);
+        assert.equal(
+            proxy0.style.cssText,
+            'position:absolute;left:15.1px;top:88px;width:92.5px;height:36px;margin:0;padding:0;border:0;overflow:hidden;pointer-events:none;color:transparent;',
+        );
+
+        // Semantic change (label changes) flips focusTurn and updates aria-activedescendant.
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Saved', r: [15.06, 88, 92.5, 36] }));
+        assert.equal(h.focusTurn, turn0 ^ 1, 'semantic change must flip focusTurn');
+        assert.equal(adWrites, 1, 'semantic change must update aria-activedescendant');
+        const proxy1 = h.focusProxies[h.focusTurn];
+        assert.equal(canvas.getAttribute('aria-activedescendant'), proxy1.id);
+        assert.equal(proxy1.getAttribute('aria-label'), 'Saved');
+        assert.equal(
+            proxy1.style.cssText,
+            'position:absolute;left:15.1px;top:88px;width:92.5px;height:36px;margin:0;padding:0;border:0;overflow:hidden;pointer-events:none;color:transparent;',
+        );
+        assert.equal(proxy0.getAttribute('aria-hidden'), 'true');
+        assert.equal(
+            proxy0.style.cssText,
+            'position:absolute;left:0;top:0;width:0;height:0;margin:0;padding:0;border:0;overflow:hidden;pointer-events:none;',
+        );
+
+        // Two distinct controls with identical role, label, and state but different target id MUST flip
+        // focusTurn and update aria-activedescendant (without leaking f.id onto the proxy DOM id).
+        bridge.focusA11y(h, JSON.stringify({ id: '41', o: 'button', t: 'Delete', r: [10, 120, 80, 32] }));
+        const deleteTurn0 = h.focusTurn;
+        const deleteProxy0 = h.focusProxies[deleteTurn0];
+        assert.equal(deleteProxy0.id, `rune-focus-${h.instanceId}-${deleteTurn0}`, 'proxy DOM id stays bridge-owned');
+        const writesBeforeSecondDelete = adWrites;
+
+        // Same id moving in geometry stays in place without flipping.
+        bridge.focusA11y(h, JSON.stringify({ id: '41', o: 'button', t: 'Delete', r: [10, 140, 80, 32] }));
+        assert.equal(h.focusTurn, deleteTurn0, 'same target id geometry move keeps focusTurn stable');
+        assert.equal(adWrites, writesBeforeSecondDelete);
+
+        // Moving focus to a second identical "Delete" button with id '42' flips focusTurn.
+        bridge.focusA11y(h, JSON.stringify({ id: '42', o: 'button', t: 'Delete', r: [10, 180, 80, 32] }));
+        assert.equal(h.focusTurn, deleteTurn0 ^ 1, 'distinct target id with identical label must flip focusTurn');
+        assert.equal(adWrites, writesBeforeSecondDelete + 1, 'distinct target id must update aria-activedescendant');
+        const deleteProxy1 = h.focusProxies[h.focusTurn];
+        assert.equal(deleteProxy1.id, `rune-focus-${h.instanceId}-${h.focusTurn}`);
+        assert.equal(canvas.getAttribute('aria-activedescendant'), deleteProxy1.id);
+
+        // Clearing focus resets focusActive so re-focusing the same item re-activates aria-activedescendant.
+        const writesBeforeClear = adWrites;
+        bridge.focusA11y(h, '');
+        assert.equal(canvas.getAttribute('aria-activedescendant'), null);
+        bridge.focusA11y(h, JSON.stringify({ id: '42', o: 'button', t: 'Delete', r: [10, 180, 80, 32] }));
+        assert.equal(adWrites, writesBeforeClear + 1, 're-focusing after blur must re-activate aria-activedescendant');
+        assert.equal(canvas.getAttribute('aria-activedescendant'), h.focusProxies[h.focusTurn].id);
+    } finally {
+        bridge.destroy(h);
     }
 });

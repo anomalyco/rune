@@ -61,7 +61,6 @@ impl EncoderError {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalRenderBundleEncoder {
     shared: Arc<Shared>,
     label: Option<String>,
@@ -91,11 +90,11 @@ enum BundleState {
     Invalid(String),
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalRenderBundle {
     device_id: usize,
     state: BundleState,
 }
+super::shader::debug_stub!(MetalRenderBundleEncoder, MetalRenderBundle);
 
 impl RenderBundleInterface for MetalRenderBundle {}
 

@@ -36,6 +36,7 @@ use super::text::session::{ActiveSession, SessionEffect, SessionId, SessionManag
 use super::text::undo::UndoGestureState;
 use super::wake_timer::DispatchWakeTimer;
 
+mod bg_task;
 mod bridge;
 mod context_menu;
 mod drag_drop;
@@ -54,6 +55,8 @@ mod tint;
 mod top;
 mod uiview;
 
+#[cfg(feature = "accessibility")]
+pub(super) use bridge::active_first_responder_text_input;
 pub(super) use bridge::{
     deliver_ios_drop, dispatch_drop_enter, dispatch_drop_leave, dispatch_drop_move,
     dispatch_edit_action, dispatch_finish_drag_out, dispatch_large_content_activate,
@@ -80,6 +83,7 @@ pub(super) struct ViewInner {
     waker: Waker,
     display_link: DisplayLink,
     wake_timer: Option<DispatchWakeTimer>,
+    bg_task: bg_task::BackgroundTaskHolder,
     pacer: TargetPacer,
     haptics: HapticEngine,
     pub(super) native_views: crate::native_view::ios::NativeViews,
@@ -332,18 +336,20 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     };
     let initial_chrome = app.current_system_chrome().to_packed_u16();
     let inspect = inspect::IosInspectController::from_launch(app.as_mut(), &waker);
+    let state = State::for_ios_view(bg_task::has_audio_background_mode());
     let cell = Box::into_raw(Box::new(ViewCell {
         slot,
         pump: EventPump::new(),
         system_chrome: std::sync::atomic::AtomicU16::new(initial_chrome),
         inner: RefCell::new(Some(ViewInner {
-            state: State::default(),
+            state,
             app,
             #[cfg(feature = "accessibility")]
             a11y,
             waker,
             display_link: DisplayLink::default(),
             wake_timer: None,
+            bg_task: bg_task::BackgroundTaskHolder::default(),
             pacer: TargetPacer::default(),
             haptics: HapticEngine::default(),
             native_views,

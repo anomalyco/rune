@@ -52,18 +52,18 @@ fn assert_subtree_keys_match_fresh<S: 'static>(
 #[test]
 fn inh_keys_base_ignores_group_rect_fade_origin_and_contain_x_transitions() {
     use crate::render::NO_CLIP;
-    use crate::runtime::paint::inh::{DEFAULT_GROUP_RECT, Inh, InhCold, inh_keys};
+    use crate::runtime::paint::inh::{DEFAULT_GROUP_RECT, Inh, InhCold, InhMod, inh_keys};
 
     let inh = Inh { dy: -48.0, rigid: [0.0, -48.0], ..Inh::default() };
     let clips = (NO_CLIP, NO_CLIP);
 
     for in_scroll in [false, true] {
         let base_cold = InhCold { in_scroll, ..InhCold::DEFAULT };
-        let (full0, base0) = inh_keys(&inh, &base_cold, !in_scroll, clips);
+        let (full0, base0) = inh_keys(&inh, &InhMod::DEFAULT, &base_cold, !in_scroll, clips);
 
         // `group_rect` transitions (including `DEFAULT_GROUP_RECT` <-> finite) keep `inh_base`.
         let hover_cold = InhCold { group_rect: [10.0, 20.0, 140.0, 60.0], ..base_cold };
-        let (hover_full, hover_base) = inh_keys(&inh, &hover_cold, false, clips);
+        let (hover_full, hover_base) = inh_keys(&inh, &InhMod::DEFAULT, &hover_cold, false, clips);
         assert_eq!(hover_base, base0, "in_scroll={in_scroll}: group_rect must not change inh_base");
         assert_ne!(hover_full, full0, "in_scroll={in_scroll}: group_rect must change inh_full");
 
@@ -73,7 +73,7 @@ fn inh_keys_base_ignores_group_rect_fade_origin_and_contain_x_transitions() {
             paint_fade_origin: [0.0, 12.0, 300.0, 400.0],
             ..base_cold
         };
-        let (fade_full, fade_base) = inh_keys(&inh, &fade_cold, false, clips);
+        let (fade_full, fade_base) = inh_keys(&inh, &InhMod::DEFAULT, &fade_cold, false, clips);
         assert_eq!(fade_base, base0, "in_scroll={in_scroll}: fade_origin must not change inh_base");
         assert_ne!(fade_full, full0, "in_scroll={in_scroll}: fade_origin must change inh_full");
 
@@ -83,17 +83,17 @@ fn inh_keys_base_ignores_group_rect_fade_origin_and_contain_x_transitions() {
             snap_contain: [16.0, 0.0],
             ..base_cold
         };
-        let (contain_full, contain_base) = inh_keys(&inh, &contain_cold, false, clips);
+        let (contain_full, contain_base) = inh_keys(&inh, &InhMod::DEFAULT, &contain_cold, false, clips);
         assert_eq!(contain_base, base0, "in_scroll={in_scroll}: contain_x must not change inh_base");
         assert_ne!(contain_full, full0, "in_scroll={in_scroll}: contain_x must change inh_full");
 
         // Moving a rounded clip mask DOES change `inh_base`.
         let r1 = InhCold { rounded: Some(([10.0, 20.0, 110.0, 120.0], [8.0; 4])), ..base_cold };
         let r2 = InhCold { rounded: Some(([10.0, 50.0, 110.0, 150.0], [8.0; 4])), ..base_cold };
-        assert_ne!(inh_keys(&inh, &r1, false, clips).1, base0);
-        assert_ne!(inh_keys(&inh, &r1, false, clips).1, inh_keys(&inh, &r2, false, clips).1);
+        assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &r1, false, clips).1, base0);
+        assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &r1, false, clips).1, inh_keys(&inh, &InhMod::DEFAULT, &r2, false, clips).1);
         assert_eq!(
-            inh_keys(&inh, &InhCold { group_rect: DEFAULT_GROUP_RECT, ..base_cold }, false, clips).1,
+            inh_keys(&inh, &InhMod::DEFAULT, &InhCold { group_rect: DEFAULT_GROUP_RECT, ..base_cold }, false, clips).1,
             base0,
         );
     }
@@ -840,7 +840,7 @@ fn scoped_sticky_hold_allows_unrelated_subtree_shift_and_rejects_held_subtree() 
                             path: hdr_path.clone(),
                             inset: 0.0,
                             just_finished_give: false,
-                            just_finished_shut: false,
+                            just_finished_shut_frames: 0,
                         }),
                         fallbacks: Vec::new(),
                         explicit: false,
@@ -869,7 +869,7 @@ fn scoped_sticky_hold_allows_unrelated_subtree_shift_and_rejects_held_subtree() 
                         path: hdr_path.clone(),
                         inset: 0.0,
                         just_finished_give: false,
-                        just_finished_shut: false,
+                        just_finished_shut_frames: 0,
                     }),
                     fallbacks: Vec::new(),
                     explicit: false,

@@ -3,7 +3,10 @@
 //! background requests, launch marks, app directories, and preferences, with no GPU or windowing
 //! dependencies. Apps normally reach these modules and types through `rune`, which re-exports them.
 
+#[doc(hidden)]
+pub mod android_jni;
 pub mod back_gesture;
+pub mod blake3;
 pub mod blend_mode;
 #[doc(hidden)]
 pub mod cold;
@@ -12,6 +15,7 @@ pub mod color_matrix;
 pub mod diagnostic;
 pub mod dirs;
 pub mod env;
+pub mod fx;
 pub mod gradient;
 pub mod growth;
 pub mod handoff;
@@ -53,6 +57,7 @@ pub use color_matrix::ColorMatrix;
 #[doc(hidden)]
 pub use vector::lottie::deflate;
 pub use diagnostic::{Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, clear_diagnostic_hook, on_diagnostic, tap_diagnostics};
+pub use fx::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 pub use gradient::Gradient;
 pub use gradient::MAX_GRADIENT_STOPS;
 pub use growth::GROWTH;
@@ -90,16 +95,18 @@ pub use tracked::Reads;
 pub use tracked::Tracked;
 pub use tracked::TrackedToken;
 pub use tracked::tracked_reads;
+pub use tracked::shrink_tracked_slab;
+pub use tracked::tracked_slab_bytes;
 pub use vector::{Affine2, DotLottieAnimationInfo, DotLottieArchive, DotLottieLimits, DotLottieManifest, DotLottieVersion, LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits, LottieMarker, LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, MorphPath, ResolvedPaint, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorClip, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp, VectorMatte, VectorMatteMode, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke, is_dotlottie_bytes};
 
 /// Wakes the shell from another thread (new data arrived); a no-op headless.
 pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// Fast non-cryptographic hash map (`FxHashMap`) for runtime node ids and paths.
-pub type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
+pub type HashMap<K, V> = fx::FxHashMap<K, V>;
 
 /// Fast non-cryptographic hash set (`FxHashSet`) for runtime node ids and paths.
-pub type HashSet<T> = rustc_hash::FxHashSet<T>;
+pub type HashSet<T> = fx::FxHashSet<T>;
 
 /// How a scope combines its contents. The completed scope still uses source-over on its parent
 /// unless that parent also requests additive composition.

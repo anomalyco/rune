@@ -22,7 +22,6 @@ hunspell = [
 [dependencies]
 procwatch = { workspace = true }
 rune-core = { workspace = true }
-rustc-hash = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }

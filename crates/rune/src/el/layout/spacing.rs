@@ -157,3 +157,24 @@ impl El {
         [style(set_justify_content)] justify_evenly() => JustifyContent::SPACE_EVENLY;
     }
 }
+
+/// A horizontal flex container laying children out in reverse main-axis order (CSS
+/// `flex-direction: row-reverse`).
+///
+/// In left-to-right flow, children start at the right edge and flow leftward; in right-to-left
+/// flow ([`El::dir`]), layout mirrors so children start at the left edge and flow rightward.
+/// Logical child order and `Tab` focus order remain unchanged.
+#[inline]
+pub fn row_reverse() -> El {
+    crate::el::base(FlexDirection::RowReverse)
+}
+
+/// A vertical flex container laying children out in reverse main-axis order (CSS
+/// `flex-direction: column-reverse`).
+///
+/// Children start at the bottom edge and flow upward. Logical child order and `Tab` focus order
+/// remain unchanged.
+#[inline]
+pub fn col_reverse() -> El {
+    crate::el::base(FlexDirection::ColumnReverse)
+}

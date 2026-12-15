@@ -28,7 +28,7 @@ pub(in crate::window) mod events;
 mod frame_apply;
 pub(in crate::window) mod gpu_loss;
 mod init;
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 pub(in crate::window) mod inspect;
 pub(in crate::window) mod lifecycle;
 mod opacity;
@@ -37,7 +37,7 @@ pub(in crate::window) mod render;
 pub(in crate::window) mod shared;
 pub(in crate::window) mod shell_requests;
 pub(in crate::window) mod stepping;
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 pub(in crate::window) mod window_script;
 
 #[cfg(test)]
@@ -49,6 +49,9 @@ mod frame_move_tests;
 #[cfg(test)]
 #[path = "host/park_gpu_tests.rs"]
 mod park_gpu_tests;
+#[cfg(test)]
+#[path = "host/rest_atlas_reclaim_tests.rs"]
+mod rest_atlas_reclaim_tests;
 #[cfg(test)]
 #[path = "host/rest_tests.rs"]
 mod rest_tests;
@@ -83,6 +86,8 @@ pub(crate) struct Host {
     pub(in crate::window) macos_window: crate::MacWindowOptions,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(in crate::window) windows_window: crate::WindowsWindowOptions,
+    #[cfg_attr(not(x11), allow(dead_code))]
+    pub(in crate::window) linux_window: crate::LinuxWindowOptions,
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub(in crate::window) exclude_from_capture: Option<bool>,
     /// Per-window native color scheme (`App::color_scheme`, `Tx::set_color_scheme`,
@@ -152,6 +157,9 @@ pub(crate) struct Host {
     /// What the window still owes after its first frame (`post_frame`).
     #[cfg(target_os = "windows")]
     pub(in crate::window) chores: super::win32::post_frame::Chores,
+    /// What a macOS window still owes after its first launch frame flushes (`mac_post_frame`).
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) mac_chores: create::MacPostFrameChores,
     /// Its close ends the app (`Windows::window_event`): the last window of a fast-exiting app.
     pub(in crate::window) ends_app: bool,
     /// `on_close` already ran for a non-`keep_running` close (including a last-main-window close
@@ -203,17 +211,17 @@ pub(crate) struct Host {
     pub(in crate::window) app: Box<dyn WindowApp>,
     /// Before `win` and `gpu`: fields drop in order, and the trace waits for the window's last
     /// present times.
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(in crate::window) trace: Option<crate::tooling::Trace>,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(in crate::window) trace_start: Option<Instant>,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(in crate::window) trace_frames: usize,
     /// `--window-script`: the script this window replays (`window_script`).
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(in crate::window) window_script: Option<window_script::WindowScript>,
     /// `--inspect-socket`: per-window synthetic pointer anchor and optional virtual clock.
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,
     pub(in crate::window) meter: SurfaceMeter,
     /// Before `win`: drops and releases the platform hold (including Wayland `zwp_idle_inhibitor_v1`) before `Win` drops.
@@ -447,23 +455,23 @@ impl Host {
 
     #[inline]
     pub(in crate::window) fn is_tracing(&self) -> bool {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         { self.trace.is_some() || self.args.trace.is_some() }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         { false }
     }
 
     #[inline]
     pub(in crate::window) fn has_trace_frames(&self) -> bool {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         { self.trace.is_some() && self.args.frames.is_some() }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         { false }
     }
 
     #[inline]
     pub(in crate::window) fn settle_trace_presents(&mut self) {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         if let Some(trace) = &mut self.trace {
             trace.settle_presents(crate::frame::present_time::SETTLE);
         }
@@ -471,13 +479,13 @@ impl Host {
 
     #[inline]
     pub(in crate::window) fn clear_trace(&mut self) {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         { self.trace = None; }
     }
 
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(unused_variables))]
     pub(in crate::window) fn open_trace_if_needed(&mut self, now: Instant) {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         {
             let Some(path) = &self.args.trace else { return };
             if self.trace.is_some() { return; }
@@ -498,7 +506,7 @@ impl Host {
     }
 
     /// Records one traced frame; returns `true` when `--frames` finished the run.
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(unused_variables))]
     pub(in crate::window) fn record_trace_frame(
         &mut self,
         now: Instant,
@@ -506,7 +514,7 @@ impl Host {
         target: Option<Instant>,
         drawable: Option<u64>,
     ) -> bool {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         {
             let Some(trace) = self.trace.as_mut() else { return false };
             let hz = self.win.as_ref().and_then(draw::display_hz);
@@ -530,71 +538,71 @@ impl Host {
             }
             false
         }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         { false }
     }
 
     #[cfg(target_os = "windows")]
     #[inline]
     pub(in crate::window) fn has_window_script(&self) -> bool {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         { self.window_script.is_some() }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         { false }
     }
 
     #[inline]
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(unused_variables))]
     pub(in crate::window) fn start_window_script(&mut self, now: Instant) {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         if let Some(script) = &mut self.window_script { script.start(now); }
     }
 
     #[inline]
     pub(in crate::window) fn window_script_next_at(&self) -> Option<Instant> {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         { self.window_script.as_ref().and_then(|s| s.next_at()) }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         { None }
     }
 
     #[inline]
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(unused_variables))]
     pub(in crate::window) fn maybe_replay_window_script(&mut self, now: Instant) {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         if self.window_script.is_some() { self.replay_window_script(now); }
     }
 
     #[inline]
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(unused_variables))]
     pub(in crate::window) fn drops_window_script_event(&self, event: &winit::event::WindowEvent) -> bool {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         { window_script::drops(self.window_script.is_some(), event) }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         { false }
     }
 
     #[inline]
     pub(in crate::window) fn virtual_clock_enabled(&self) -> bool {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         { self.inspect.virtual_clock_enabled() }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         { false }
     }
 
     #[inline]
     pub(in crate::window) fn take_virtual_dt(&mut self) -> Option<f64> {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         { self.inspect.take_virtual_dt() }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         { None }
     }
 
     #[inline]
     pub(in crate::window) fn has_pending_virtual_dt(&self) -> bool {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         { self.inspect.has_pending_virtual_dt() }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         { false }
     }
 }

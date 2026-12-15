@@ -54,6 +54,7 @@ pub(super) fn run_shuttered_frame(
             let rt = win.app.rt_mut();
             rt.host.window_resting = state.frame_anim.is_none() && rt.host.window_frame.is_none();
         }
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if is_first_sub && let Some(g) = state.gate.as_mut() {
             win.app.gate_before(g);
         }
@@ -205,13 +206,13 @@ pub(super) fn run_shuttered_frame(
                     let opacity = win.app.overlay_opacity();
                     let rt = win.app.rt_mut();
                     let clear = rt.clear_color_for([wp as f32, hp as f32]);
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
                     if opacity < 1.0 - 1e-4 {
                         crate::overlay::headless::draw_ui_faded(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear, opacity);
                     } else {
                         draw_ui(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear);
                     }
-                    #[cfg(target_arch = "wasm32")]
+                    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
                     {
                         let _ = opacity;
                         draw_ui(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear);
@@ -359,6 +360,7 @@ pub(super) fn run_shuttered_frame(
         win.app.rt_mut().paint.add_video_decode_ms(total_decode_ms);
         tr.frame_timed_core(win.app.rt_mut(), ctx.real_t * 1000.0, ms, FrameTiming::default());
     }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     if let Some(g) = state.gate.as_mut() {
         win.app.gate_frame(g, any_animating);
     }

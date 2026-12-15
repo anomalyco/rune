@@ -57,6 +57,11 @@ const STAT_NEXT_LINE: i32 = 10;
 /// Minimum linear-memory capacity (2 MiB) before automatic arena compaction activates.
 const COMPACT_MIN_BYTES: usize = 2 * 1024 * 1024;
 
+/// Rust-heap breakdown gauge for standalone [`HighlightSession`] instances (sessions wrapped by a
+/// higher-level host such as `rune-kit-core`'s `SyntaxSession` construct via
+/// [`HighlightSession::with_config_ungauged`] so the host's own gauge never double-counts).
+pub(crate) static HIGHLIGHTS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.highlights");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingCursor {
     next_line: usize,
@@ -127,6 +132,7 @@ pub struct HighlightSession {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     web_gen_checked: u64,
     engine: Engine,
+    lease: Option<procwatch::Lease>,
 }
 
 const _: fn() = || {
@@ -157,8 +163,28 @@ impl HighlightSession {
         Self::with_config(lang, src, SessionConfig::default())
     }
 
-    /// Creates a new session with explicit [`SessionConfig`] at revision `0`.
+    /// Creates a new session with explicit [`SessionConfig`] at revision `0`, reporting its owned
+    /// heap bytes on `rune.highlights`.
     pub fn with_config(lang: Lang, src: &str, config: SessionConfig) -> Self {
+        let mut session = Self {
+            lang,
+            config,
+            revision: 0,
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            web_gen_checked: crate::web_ready_generation(),
+            engine: init_engine(lang, src),
+            lease: Some(procwatch::Lease::empty(&HIGHLIGHTS_GAUGE)),
+        };
+        session.sync_gauge();
+        session
+    }
+
+    /// Creates a new session with explicit [`SessionConfig`] without attaching a standalone
+    /// `rune.highlights` gauge lease, for hosts (such as `rune-kit-core`'s `SyntaxSession`) that
+    /// account for `self.memory_bytes()` on their own `procwatch::Gauge::heap` without
+    /// double-counting.
+    #[doc(hidden)]
+    pub fn with_config_ungauged(lang: Lang, src: &str, config: SessionConfig) -> Self {
         Self {
             lang,
             config,
@@ -166,19 +192,38 @@ impl HighlightSession {
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             web_gen_checked: crate::web_ready_generation(),
             engine: init_engine(lang, src),
+            lease: None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn sync_gauge(&mut self) {
+        if self.lease.is_some() {
+            let bytes = self.rust_heap_bytes();
+            if let Some(lease) = &mut self.lease {
+                lease.set(bytes);
+            }
         }
     }
 
     #[cfg(test)]
+    pub(crate) fn leased_bytes(&self) -> usize {
+        self.lease.as_ref().map_or(0, procwatch::Lease::bytes)
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_fallback_auto_for_test(lang: Lang, src: &str) -> Self {
-        Self {
+        let mut session = Self {
             lang,
             config: SessionConfig::default(),
             revision: 0,
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             web_gen_checked: 0,
             engine: Engine::Auto(AutoDoc::new(src)),
-        }
+            lease: Some(procwatch::Lease::empty(&HIGHLIGHTS_GAUGE)),
+        };
+        session.sync_gauge();
+        session
     }
 
     /// Replaces the entire document inside a fresh lexer instance and bumps [`revision`](Self::revision).
@@ -192,6 +237,7 @@ impl HighlightSession {
             self.web_gen_checked = crate::web_ready_generation();
         }
         self.engine = init_engine(self.lang, src);
+        self.sync_gauge();
     }
 
     /// Replaces both language and document inside a single fresh lexer instance, bumping
@@ -204,6 +250,7 @@ impl HighlightSession {
             self.web_gen_checked = crate::web_ready_generation();
         }
         self.engine = init_engine(lang, src);
+        self.sync_gauge();
     }
 
     /// Changes the session's language. When active and `lang` differs from the current language,
@@ -233,6 +280,7 @@ impl HighlightSession {
                 self.engine = init_engine(lang, &current);
             }
         }
+        self.sync_gauge();
     }
 
     pub fn config(&self) -> SessionConfig {
@@ -252,6 +300,7 @@ impl HighlightSession {
         if !matches!(self.engine, Engine::Evicted) {
             self.engine = Engine::Evicted;
             self.revision = self.revision.saturating_add(1);
+            self.sync_gauge();
         }
     }
 
@@ -304,6 +353,7 @@ impl HighlightSession {
             return false;
         }
         self.engine = Engine::Compact(doc);
+        self.sync_gauge();
         true
     }
 
@@ -331,6 +381,7 @@ impl HighlightSession {
         if shrunk {
             self.engine = fresh;
             self.revision = self.revision.saturating_add(1);
+            self.sync_gauge();
         }
         shrunk
     }
@@ -370,6 +421,7 @@ impl HighlightSession {
         if matches!(upgraded, Engine::Live { .. }) {
             self.engine = upgraded;
             self.revision = self.revision.saturating_add(1);
+            self.sync_gauge();
         }
     }
 
@@ -451,12 +503,25 @@ impl HighlightSession {
         }
     }
 
-    /// Heap memory owned by this session in bytes (for bounded host caches and eviction).
+    /// Total memory owned by this session in bytes (for bounded host caches and eviction,
+    /// including browser-owned `WebAssembly.Memory` on `wasm32`).
     pub fn memory_bytes(&self) -> usize {
         match &self.engine {
             Engine::Plain(doc) => doc.memory_bytes(),
             Engine::Auto(doc) => doc.memory_bytes(),
             Engine::Live { wasm, .. } => size_of::<Wasm>() + wasm.memory_bytes(),
+            Engine::Compact(doc) => doc.memory_bytes(),
+            Engine::Evicted | Engine::Faulted => 0,
+        }
+    }
+
+    /// Rust-allocator heap bytes owned by this session (excludes browser-owned `WebAssembly.Memory`
+    /// on `wasm32` so `procwatch::Gauge::heap("rune.highlights")` only reports Rust-heap memory).
+    pub fn rust_heap_bytes(&self) -> usize {
+        match &self.engine {
+            Engine::Plain(doc) => doc.memory_bytes(),
+            Engine::Auto(doc) => doc.memory_bytes(),
+            Engine::Live { wasm, .. } => size_of::<Wasm>() + wasm.rust_heap_bytes(),
             Engine::Compact(doc) => doc.memory_bytes(),
             Engine::Evicted | Engine::Faulted => 0,
         }

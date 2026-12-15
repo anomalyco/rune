@@ -80,6 +80,95 @@ impl RuntimeCore {
             || self.commit.retained.has_pending_live()
     }
 
+    /// Like [`Self::needs_commit`], excluding pending pure instant vertical `scroll_offsets` so
+    /// an armed `PoseOnly` scrollport can pre-verify and route in-certificate `Tx::scroll_to_y`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn needs_commit_excluding_pose_scroll(&self) -> bool {
+        self.commit.dirty
+            || (self.frame.pending.frame_work()
+                && !self.frame.pending.is_only_instant_vertical_scroll_offsets())
+            || self.patch_pending()
+            || self.commit.retained.has_pending_live()
+    }
+
+    /// Attempts to route pending pure instant vertical `Tx::scroll_to_y` requests in
+    /// `self.frame.pending` directly into the armed `PoseOnly` `VirtualWindowCertificate` without
+    /// forcing a full rebuild. Leaves `self.frame.pending` untouched and returns `false`
+    /// (fail-closed) whenever any mutation, stale extent, or out-of-certificate offset is present.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn try_route_pending_pose_scroll(&mut self, app: &mut dyn AppDriver) -> bool {
+        if self.needs_commit_excluding_pose_scroll()
+            || self.commit.relayout
+            || self.has_pending_input()
+            || self.live_pending()
+            || !self.frame.pending.is_only_instant_vertical_scroll_offsets()
+        {
+            return false;
+        }
+        let Some(armed) = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(crate::present::PresentBridge::armed_pose_layer)
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(cert) = &armed.virtual_window else {
+            return false;
+        };
+        if cert.commit_gen != self.commit.commit_gen()
+            || self.commit.virtuals.values().any(|v| v.has_stale_extents())
+        {
+            return false;
+        }
+        let Some(st) = self.scroll.scrolls.get(&armed.root_node) else {
+            return false;
+        };
+        let (sx, mut sim_y, max_y) = (st.x.offset, st.offset, st.max.max(0.0));
+        let Some(cold) = self.frame.pending.cold() else {
+            return false;
+        };
+        for r in &cold.scroll_offsets {
+            let Some(vi) = self.scroll_viewport_on(&r.key, false, true) else {
+                return false;
+            };
+            if self.tree.nodes[vi].id != armed.root_node {
+                return false;
+            }
+            let Some(raw_y) = r.y else { return false };
+            if !raw_y.is_finite() {
+                return false;
+            }
+            sim_y = if r.relative {
+                let n = sim_y + raw_y;
+                if !n.is_finite() {
+                    return false;
+                }
+                n.clamp(0.0, max_y)
+            } else {
+                raw_y.clamp(0.0, max_y)
+            };
+        }
+        if self.verify_armed_virtual_window_live_for_slide(&armed, Some((sx, sim_y))).is_err()
+            || self.commit.eager_scroll_cull.needs_materialize_at(armed.root_node, sim_y as f32)
+            || !self.viewport_allows_pose_only_scroll(armed.root_node)
+            || !armed.painted_coverage.covers_scroll_offset(
+                rune_motion::Vec2::new(sx as f32, sim_y as f32),
+                armed.base_bounds.size(),
+            )
+        {
+            return false;
+        }
+        let reqs = self.frame.pending.take_cold(|cold| &mut cold.scroll_offsets);
+        self.scroll_to_offsets(app, reqs);
+        self.paint
+            .present
+            .as_deref()
+            .is_some_and(|b| b.armed_pose_layer().is_some() && b.has_pending_pose_wheel())
+    }
+
     /// The last frame no longer shows the window: state, its size or queued input changed since.
     pub(crate) fn stale(&self) -> bool {
         self.needs_commit()
@@ -90,6 +179,7 @@ impl RuntimeCore {
 
     /// Whether layout callbacks, a drawn-rect live write, or a pending commit/relayout are
     /// waiting for another pass. Used by headless `--settle` to stop early once layout settles.
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn layout_settle_pending(&self) -> bool {
         self.needs_commit()
             || self.commit.relayout
@@ -118,6 +208,7 @@ impl RuntimeCore {
 
     /// Runs up to `max_passes` zero-dt passes while [`Self::layout_settle_pending`] holds,
     /// returning the passes run and the latest animating flag.
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn settle_layout_passes(
         &mut self,
         app: &mut dyn AppDriver,
@@ -188,13 +279,31 @@ impl RuntimeCore {
             .is_some_and(|reads| reads.has_tracked() && reads.hold())
     }
 
+    /// Invalidates retained text/paint caches alongside commit dirty state so a mid-frame or
+    /// post-paint glyph atlas eviction rebuilds fresh glyph quads on the next frame.
+    pub(crate) fn invalidate_rendered_text(&mut self) {
+        self.paint.keep.cycles.bump_paint();
+        self.paint.keep.invalidate();
+        self.paint.fast.invalidate_idle();
+        self.invalidate();
+    }
+
     /// Invalidates the text atlas for a recreated renderer/surface, also invalidating cached
-    /// runtime instances when GPU-backed outlines had to reset.
+    /// runtime instances and retained paint caches when the atlas or GPU-backed outlines reset.
     pub(crate) fn invalidate_text_atlas(&mut self) {
-        let outlines_before = self.text.atlas.outlines.generation();
+        let before = (
+            self.text.atlas.clock(),
+            self.text.atlas.outlines.generation(),
+            self.text.atlas.resets(),
+        );
         self.text.atlas.invalidate();
-        if self.text.atlas.outlines.generation() != outlines_before {
-            self.invalidate();
+        if (
+            self.text.atlas.clock(),
+            self.text.atlas.outlines.generation(),
+            self.text.atlas.resets(),
+        ) != before
+        {
+            self.invalidate_rendered_text();
         }
     }
 

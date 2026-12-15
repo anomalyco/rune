@@ -49,7 +49,7 @@ impl NodesId {
 }
 
 fn hash(key: &str) -> u64 {
-    rustc_hash::FxBuildHasher.hash_one(key)
+    rune_core::fx::FxBuildHasher.hash_one(key)
 }
 
 /// `selector` and each tail of it after a `/`: the keys a node or highlight it picks can have.
@@ -117,7 +117,7 @@ impl KeyIndex {
         self.marks.clear();
         self.mark_chain.clear();
         for (i, n) in nodes.iter().enumerate().rev() {
-            if let Some(key) = &n.key {
+            if let Some(key) = n.key.as_deref() {
                 self.next_key[i] = self.keys.insert(hash(key), i as u32).unwrap_or(NONE);
             }
             let Some(text) = n.text() else { continue };

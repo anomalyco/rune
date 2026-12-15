@@ -1,0 +1,1 @@
+- Fix rigid pixel-snap glide entry on zero-displacement launch frames, eased horizontal glide layout-shift preview, idle auto-pose virtual scrollport teardown, and bottom-clamped fold-hold target retention while sibling spine motion is still active.

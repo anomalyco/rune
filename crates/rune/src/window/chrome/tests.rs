@@ -281,3 +281,41 @@ fn sync_chrome_core_reads_wm_state_before_caption_and_x11_paint_skips_unconditio
         "paint.rs must not use process-wide titlebar::linux::chosen() (X11 follows PropertyNotify instead)",
     );
 }
+
+#[test]
+fn linux_system_caption_respects_wm_actions_tiled_edges_and_full_screen() {
+    use super::linux_system_caption;
+    use crate::titlebar::CaptionButton::{Close, Maximize, Minimize};
+    use crate::titlebar::linux::{ButtonLayout, SYSTEM_HEADERBAR_HEIGHT, Sides};
+    use crate::{TiledEdges, WindowActions, WindowManagerState};
+
+    let wm = WindowManagerState {
+        tiled_edges: Some(TiledEdges { top: true, left: true, bottom: true, right: false }),
+        actions: WindowActions { minimize: Some(false), maximize: Some(true), ..Default::default() },
+        ..Default::default()
+    };
+    let cap = linux_system_caption(ButtonLayout::default(), false, false, true, wm);
+    assert!(cap.system_bar);
+    assert_eq!(cap.height, SYSTEM_HEADERBAR_HEIGHT);
+    assert_eq!(cap.buttons().to_vec(), [Maximize, Close]);
+    assert_eq!(cap.edges, Sides { right: true, ..Sides::NONE });
+
+    let floating = linux_system_caption(ButtonLayout::default(), false, false, true, WindowManagerState::default());
+    assert_eq!(floating.buttons().to_vec(), [Minimize, Maximize, Close]);
+    assert_eq!(floating.edges, Sides::ALL);
+
+    let full = linux_system_caption(ButtonLayout::default(), false, true, true, WindowManagerState::default());
+    assert!(full.system_bar && full.hidden && full.buttons().is_empty());
+    assert_eq!(full.edges, Sides::NONE);
+}
+
+#[test]
+fn can_maximize_window_requires_both_resizable_and_maximize_button() {
+    use super::can_maximize_window;
+    use winit::window::WindowButtons;
+
+    assert!(can_maximize_window(true, WindowButtons::all()));
+    assert!(!can_maximize_window(false, WindowButtons::all()), "Wayland fixed-size window must not maximize");
+    assert!(!can_maximize_window(true, WindowButtons::all() - WindowButtons::MAXIMIZE));
+    assert!(!can_maximize_window(false, WindowButtons::CLOSE));
+}

@@ -1,6 +1,6 @@
 //! iOS accessibility (`UIAccessibility` for VoiceOver, Switch Control, and Voice Control).
 //!
-//! Pure cross-platform conversion from Rune's `accesskit::TreeUpdate` into UIKit-ready
+//! Pure cross-platform conversion from Rune's `rune_a11y::TreeUpdate` into UIKit-ready
 //! [`IosElement`] descriptors, semantic [`IosTraits`], action-request synthesis, live-region
 //! announcements, and 100 ms scroll-throttled sync (`a11y::android::throttle`). Compiles on
 //! every host target so unit tests verify every role, trait, action, announcement, focus move,
@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use accesskit::{Action, ActionRequest, Affine, AriaCurrent, Node, NodeId, Rect, Role, Toggled};
+use rune_a11y::{Action, ActionRequest, Affine, AriaCurrent, Node, NodeId, Rect, Role, Toggled};
 
 use crate::a11y::AccessibilityLink;
 use crate::a11y::android::throttle::{self, Effect, Event, State};
@@ -57,6 +57,11 @@ impl IosTraits {
     pub(crate) const HEADER: Self = Self(1 << 9);
     pub(crate) const TAB_BAR: Self = Self(1 << 10);
     pub(crate) const ALLOWS_DIRECT_INTERACTION: Self = Self(1 << 11);
+    /// Text-entry field surfaced to UIKit via `RuneTextAccessibilityElement` (`UIKeyInput` /
+    /// `UITextInputTraits`) because UIKit exposes no public text-field trait bit.
+    pub(crate) const TEXT_ENTRY: Self = Self(1 << 12);
+    /// Secure/password text field (`isSecureTextEntry == YES` on `RuneTextAccessibilityElement`).
+    pub(crate) const SECURE_TEXT_FIELD: Self = Self(1 << 13);
 
     #[inline]
     pub(crate) const fn contains(self, other: Self) -> bool {
@@ -154,6 +159,8 @@ pub(crate) struct IosElement {
     pub(crate) activatable: bool,
     /// Whether `accessibilityIncrement` / `accessibilityDecrement` are supported.
     pub(crate) adjustable: bool,
+    /// Whether this element is an active, editable text input (neither disabled nor read-only).
+    pub(crate) editable: bool,
     /// Custom actions exposed to VoiceOver's Actions rotor and Switch Control.
     pub(crate) custom_actions: Vec<IosCustomAction>,
     /// Nearest enclosing scrollable container node, for three-finger `accessibilityScroll:`.
@@ -358,6 +365,11 @@ impl IosAdapter {
     }
 
     #[inline]
+    pub(crate) fn element_by_node(&self, id: NodeId) -> Option<&IosElement> {
+        self.tree.element_by_node(id)
+    }
+
+    #[inline]
     pub(crate) fn has_modal(&self) -> bool {
         self.tree.has_modal()
     }
@@ -416,7 +428,15 @@ pub(crate) fn traits_for_node(node: &Node) -> IosTraits {
         Role::Link => IosTraits::LINK,
         Role::Image | Role::Canvas | Role::SvgRoot | Role::Figure => IosTraits::IMAGE,
         Role::Heading | Role::ColumnHeader | Role::RowHeader => IosTraits::HEADER,
-        Role::SearchInput => IosTraits::SEARCH_FIELD,
+        Role::SearchInput => IosTraits::TEXT_ENTRY.union(IosTraits::SEARCH_FIELD),
+        Role::PasswordInput => IosTraits::TEXT_ENTRY.union(IosTraits::SECURE_TEXT_FIELD),
+        Role::TextInput
+        | Role::MultilineTextInput
+        | Role::EmailInput
+        | Role::NumberInput
+        | Role::PhoneNumberInput
+        | Role::UrlInput
+        | Role::EditableComboBox => IosTraits::TEXT_ENTRY,
         Role::TabList => IosTraits::TAB_BAR,
         Role::ProgressIndicator | Role::Meter | Role::Timer => {
             IosTraits::STATIC_TEXT.union(IosTraits::UPDATES_FREQUENTLY)

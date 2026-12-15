@@ -1,7 +1,8 @@
-//! Pure mapping from Rune's `InputMode`, `single_line`, `secure`, `Autofill`, and `ImePurpose`
-//! to UIKit `UITextInputTraits` integer constants and `UITextContentType` symbols.
+//! Pure mapping from Rune's `InputMode`, `single_line`, `secure`, `return_inserts_newline`,
+//! `EnterKeyHint`, `Autofill`, and `ImePurpose` to UIKit `UITextInputTraits` integer constants
+//! and `UITextContentType` symbols.
 
-use crate::{Autofill, ImePurpose, InputMode};
+use crate::{Autofill, EnterKeyHint, ImePurpose, InputMode};
 
 // UIKit `UIKeyboardType` raw values.
 pub(crate) const UI_KEYBOARD_TYPE_DEFAULT: isize = 0;
@@ -14,7 +15,9 @@ pub(crate) const UI_KEYBOARD_TYPE_DECIMAL_PAD: isize = 8;
 // UIKit `UIReturnKeyType` raw values.
 pub(crate) const UI_RETURN_KEY_DEFAULT: isize = 0;
 pub(crate) const UI_RETURN_KEY_GO: isize = 1;
+pub(crate) const UI_RETURN_KEY_NEXT: isize = 4;
 pub(crate) const UI_RETURN_KEY_SEARCH: isize = 6;
+pub(crate) const UI_RETURN_KEY_SEND: isize = 7;
 pub(crate) const UI_RETURN_KEY_DONE: isize = 9;
 
 // UIKit `UITextAutocorrectionType` raw values.
@@ -57,6 +60,18 @@ pub(crate) const fn ui_text_content_type_symbol(autofill: Autofill) -> Option<&'
     }
 }
 
+/// Maps a Rune [`EnterKeyHint`] to its UIKit `UIReturnKeyType` raw value.
+const fn ui_return_key_type_for_hint(hint: EnterKeyHint) -> isize {
+    match hint {
+        EnterKeyHint::Enter | EnterKeyHint::Previous => UI_RETURN_KEY_DEFAULT,
+        EnterKeyHint::Done => UI_RETURN_KEY_DONE,
+        EnterKeyHint::Go => UI_RETURN_KEY_GO,
+        EnterKeyHint::Next => UI_RETURN_KEY_NEXT,
+        EnterKeyHint::Search => UI_RETURN_KEY_SEARCH,
+        EnterKeyHint::Send => UI_RETURN_KEY_SEND,
+    }
+}
+
 /// UIKit `UITextInputTraits` configuration for one `RuneTextInput` session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TextTraits {
@@ -70,6 +85,7 @@ pub(crate) struct TextTraits {
     pub(crate) smart_insert_delete_type: isize,
     pub(crate) secure_text_entry: bool,
     pub(crate) single_line: bool,
+    pub(crate) return_inserts_newline: bool,
     pub(crate) autofill: Option<Autofill>,
 }
 
@@ -84,17 +100,46 @@ impl TextTraits {
         }
     }
 
-    /// Maps a focused editable `text_input`'s `(InputMode, single_line, secure, autofill)` to
-    /// UIKit `UITextInputTraits`. Returns `None` for `InputMode::None` so no soft keyboard opens.
+    /// Maps a focused editable `text_input`'s traits to UIKit `UITextInputTraits`. Returns
+    /// `None` for `InputMode::None` so no soft keyboard opens.
     pub(crate) const fn from_field(
         mode: InputMode,
         single_line: bool,
         secure: bool,
+        return_inserts_newline: bool,
+        enter_key_hint: Option<EnterKeyHint>,
         autofill: Option<Autofill>,
     ) -> Option<Self> {
         if matches!(mode, InputMode::None) {
             return None;
         }
+        let effective_newline = !single_line && (secure || return_inserts_newline);
+        let return_key_type = match enter_key_hint {
+            Some(hint) => ui_return_key_type_for_hint(hint),
+            None => match mode {
+                InputMode::Search => UI_RETURN_KEY_SEARCH,
+                _ if secure => {
+                    if single_line {
+                        UI_RETURN_KEY_DONE
+                    } else {
+                        UI_RETURN_KEY_DEFAULT
+                    }
+                }
+                _ if effective_newline => UI_RETURN_KEY_DEFAULT,
+                InputMode::Url => UI_RETURN_KEY_GO,
+                InputMode::Text => {
+                    if single_line {
+                        UI_RETURN_KEY_DONE
+                    } else {
+                        UI_RETURN_KEY_SEND
+                    }
+                }
+                InputMode::Email | InputMode::Numeric | InputMode::Decimal | InputMode::Tel => {
+                    UI_RETURN_KEY_DONE
+                }
+                InputMode::None => unreachable!(),
+            },
+        };
         if secure {
             let keyboard_type = match mode {
                 InputMode::Numeric => UI_KEYBOARD_TYPE_NUMBER_PAD,
@@ -104,13 +149,6 @@ impl TextTraits {
                     UI_KEYBOARD_TYPE_DEFAULT
                 }
                 InputMode::None => unreachable!(),
-            };
-            let return_key_type = if matches!(mode, InputMode::Search) {
-                UI_RETURN_KEY_SEARCH
-            } else if single_line {
-                UI_RETURN_KEY_DONE
-            } else {
-                UI_RETURN_KEY_DEFAULT
             };
             return Some(Self {
                 keyboard_type,
@@ -123,18 +161,14 @@ impl TextTraits {
                 smart_insert_delete_type: UI_TEXT_SMART_NO,
                 secure_text_entry: true,
                 single_line,
+                return_inserts_newline: effective_newline,
                 autofill,
             });
         }
 
-        let (keyboard_type, return_key_type, auto_corr, auto_cap, spell, smart) = match mode {
+        let (keyboard_type, auto_corr, auto_cap, spell, smart) = match mode {
             InputMode::Text => (
                 UI_KEYBOARD_TYPE_DEFAULT,
-                if single_line {
-                    UI_RETURN_KEY_DONE
-                } else {
-                    UI_RETURN_KEY_DEFAULT
-                },
                 UI_TEXT_AUTOCORRECTION_DEFAULT,
                 UI_TEXT_AUTOCAPITALIZATION_SENTENCES,
                 UI_TEXT_SPELL_CHECKING_DEFAULT,
@@ -142,11 +176,6 @@ impl TextTraits {
             ),
             InputMode::Email => (
                 UI_KEYBOARD_TYPE_EMAIL_ADDRESS,
-                if single_line {
-                    UI_RETURN_KEY_DONE
-                } else {
-                    UI_RETURN_KEY_DEFAULT
-                },
                 UI_TEXT_AUTOCORRECTION_NO,
                 UI_TEXT_AUTOCAPITALIZATION_NONE,
                 UI_TEXT_SPELL_CHECKING_NO,
@@ -154,11 +183,6 @@ impl TextTraits {
             ),
             InputMode::Url => (
                 UI_KEYBOARD_TYPE_URL,
-                if single_line {
-                    UI_RETURN_KEY_GO
-                } else {
-                    UI_RETURN_KEY_DEFAULT
-                },
                 UI_TEXT_AUTOCORRECTION_NO,
                 UI_TEXT_AUTOCAPITALIZATION_NONE,
                 UI_TEXT_SPELL_CHECKING_NO,
@@ -166,7 +190,6 @@ impl TextTraits {
             ),
             InputMode::Search => (
                 UI_KEYBOARD_TYPE_DEFAULT,
-                UI_RETURN_KEY_SEARCH,
                 UI_TEXT_AUTOCORRECTION_DEFAULT,
                 UI_TEXT_AUTOCAPITALIZATION_NONE,
                 UI_TEXT_SPELL_CHECKING_DEFAULT,
@@ -174,11 +197,6 @@ impl TextTraits {
             ),
             InputMode::Numeric => (
                 UI_KEYBOARD_TYPE_NUMBER_PAD,
-                if single_line {
-                    UI_RETURN_KEY_DONE
-                } else {
-                    UI_RETURN_KEY_DEFAULT
-                },
                 UI_TEXT_AUTOCORRECTION_NO,
                 UI_TEXT_AUTOCAPITALIZATION_NONE,
                 UI_TEXT_SPELL_CHECKING_NO,
@@ -186,11 +204,6 @@ impl TextTraits {
             ),
             InputMode::Decimal => (
                 UI_KEYBOARD_TYPE_DECIMAL_PAD,
-                if single_line {
-                    UI_RETURN_KEY_DONE
-                } else {
-                    UI_RETURN_KEY_DEFAULT
-                },
                 UI_TEXT_AUTOCORRECTION_NO,
                 UI_TEXT_AUTOCAPITALIZATION_NONE,
                 UI_TEXT_SPELL_CHECKING_NO,
@@ -198,11 +211,6 @@ impl TextTraits {
             ),
             InputMode::Tel => (
                 UI_KEYBOARD_TYPE_PHONE_PAD,
-                if single_line {
-                    UI_RETURN_KEY_DONE
-                } else {
-                    UI_RETURN_KEY_DEFAULT
-                },
                 UI_TEXT_AUTOCORRECTION_NO,
                 UI_TEXT_AUTOCAPITALIZATION_NONE,
                 UI_TEXT_SPELL_CHECKING_NO,
@@ -222,6 +230,7 @@ impl TextTraits {
             smart_insert_delete_type: smart,
             secure_text_entry: false,
             single_line,
+            return_inserts_newline: effective_newline,
             autofill,
         })
     }
@@ -240,6 +249,7 @@ impl TextTraits {
                 smart_insert_delete_type: UI_TEXT_SMART_NO,
                 secure_text_entry: true,
                 single_line: false,
+                return_inserts_newline: false,
                 autofill: None,
             },
             ImePurpose::Terminal => Self {
@@ -253,6 +263,7 @@ impl TextTraits {
                 smart_insert_delete_type: UI_TEXT_SMART_NO,
                 secure_text_entry: false,
                 single_line: false,
+                return_inserts_newline: false,
                 autofill: None,
             },
             ImePurpose::Normal => Self {
@@ -266,6 +277,7 @@ impl TextTraits {
                 smart_insert_delete_type: UI_TEXT_SMART_DEFAULT,
                 secure_text_entry: false,
                 single_line: false,
+                return_inserts_newline: false,
                 autofill: None,
             },
         }

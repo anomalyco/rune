@@ -22,6 +22,7 @@
 
 use std::time::Duration;
 
+use super::display_link_machine::{min_tick_lead, tick_is_fresh_for_scroll};
 use crate::machine::Effects;
 use crate::time::Instant;
 
@@ -204,6 +205,156 @@ pub(crate) fn media_tick_age(media_now: f64, media_fired: f64) -> Duration {
         Duration::try_from_secs_f64(media_now - media_fired).unwrap_or(Duration::ZERO)
     } else {
         Duration::ZERO
+    }
+}
+
+#[inline]
+const fn duration_us_u32(d: Duration) -> u32 {
+    let us = d.as_micros();
+    if us > u32::MAX as u128 { u32::MAX } else { us as u32 }
+}
+
+#[inline]
+fn secs_to_i32_us(secs: f64) -> i32 {
+    if !secs.is_finite() {
+        return 0;
+    }
+    (secs * 1_000_000.0)
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+/// Resolved `CADisplayLink` tick snapshot on the `CACurrentMediaTime` clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CaTickResolution {
+    pub(crate) target: Option<Instant>,
+    pub(crate) stale: bool,
+    pub(crate) phase_shifted: bool,
+    pub(crate) tick_age_us: u32,
+    pub(crate) raw_lead_us: i32,
+}
+
+/// Resolves one `CADisplayLink` `(raw_target, raw_fired)` snapshot on the `CACurrentMediaTime`
+/// clock with phase-invariant callback-age freshness and hysteretic VSync-grid target projection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_ca_tick(
+    now: Instant,
+    media_now: f64,
+    raw_target: u64,
+    raw_fired: u64,
+    hw_period: Duration,
+    was_coasting: bool,
+    precise_scroll: bool,
+    phase_shift: &mut bool,
+) -> CaTickResolution {
+    if raw_target == 0 {
+        return CaTickResolution {
+            target: None,
+            stale: false,
+            phase_shifted: false,
+            tick_age_us: 0,
+            raw_lead_us: 0,
+        };
+    }
+    let raw_target_secs = f64::from_bits(raw_target);
+    let media_fired = f64::from_bits(raw_fired);
+    if hw_period.is_zero()
+        || !raw_target_secs.is_finite()
+        || raw_target_secs <= 0.0
+        || !media_now.is_finite()
+    {
+        return CaTickResolution {
+            target: None,
+            stale: true,
+            phase_shifted: false,
+            tick_age_us: 0,
+            raw_lead_us: 0,
+        };
+    }
+    let raw_lead_secs = raw_target_secs - media_now;
+    let raw_lead_us = secs_to_i32_us(raw_lead_secs);
+    let min_lead = min_tick_lead(hw_period);
+
+    if raw_fired == 0 || !media_fired.is_finite() || media_fired <= 0.0 {
+        let target = media_target_time(now, media_now, raw_target_secs);
+        let lead = target.saturating_duration_since(now);
+        let fresh = tick_is_fresh_for_scroll(
+            Duration::ZERO,
+            lead,
+            hw_period,
+            was_coasting,
+            precise_scroll,
+        );
+        return CaTickResolution {
+            target: fresh.then_some(target),
+            stale: !fresh,
+            phase_shifted: false,
+            tick_age_us: 0,
+            raw_lead_us,
+        };
+    }
+
+    let age = media_tick_age(media_now, media_fired);
+    let tick_age_us = duration_us_u32(age);
+    if age > hw_period.saturating_sub(min_lead) {
+        return CaTickResolution {
+            target: None,
+            stale: true,
+            phase_shifted: false,
+            tick_age_us,
+            raw_lead_us,
+        };
+    }
+
+    let hw_secs = hw_period.as_secs_f64();
+    let min_lead_secs = min_lead.as_secs_f64();
+    let exit_lead_secs = (hw_period / 2).as_secs_f64();
+    if raw_lead_secs <= min_lead_secs {
+        *phase_shift = true;
+    } else if raw_lead_secs >= exit_lead_secs {
+        *phase_shift = false;
+    }
+
+    if !*phase_shift {
+        return CaTickResolution {
+            target: Some(media_target_time(now, media_now, raw_target_secs)),
+            stale: false,
+            phase_shifted: false,
+            tick_age_us,
+            raw_lead_us,
+        };
+    }
+
+    let period_eps = ((media_now.abs().max(raw_target_secs.abs()).max(1.0)
+        * (16.0 * f64::EPSILON))
+        / hw_secs)
+        .max(1e-9);
+    let deficit = (media_now + min_lead_secs) - raw_target_secs;
+    let projected_secs = if deficit < 0.0 {
+        raw_target_secs + hw_secs
+    } else if deficit <= hw_secs * (16.0 + period_eps) {
+        let steps = ((deficit / hw_secs) - period_eps).ceil().max(1.0);
+        raw_target_secs + steps * hw_secs
+    } else {
+        let rem = deficit.rem_euclid(hw_secs);
+        let aligned = if rem.is_finite() {
+            let advance = if rem <= hw_secs * period_eps { 0.0 } else { hw_secs - rem };
+            media_now + min_lead_secs + advance
+        } else {
+            f64::NAN
+        };
+        if aligned.is_finite() && aligned > media_now {
+            aligned
+        } else {
+            media_now + hw_secs
+        }
+    };
+    CaTickResolution {
+        target: Some(media_target_time(now, media_now, projected_secs)),
+        stale: false,
+        phase_shifted: true,
+        tick_age_us,
+        raw_lead_us,
     }
 }
 
@@ -557,13 +708,14 @@ impl ProMotionWatchdog {
     /// Records one consumed `CADisplayLink` tick observation and returns `true` when the caller
     /// should rebuild the display link.
     ///
-    /// - Missing/invalid `actual_period` breaks the consecutive slow-tick streak without losing
-    ///   active backoff.
-    /// - Any healthy tick (`actual_period < hw_period * 3 / 2`) resets streak and exponential
-    ///   backoff immediately, even on non-voting ticks.
-    /// - Counting toward a rebuild requires an active `CaDisplayLink`, a ProMotion vote
-    ///   (`preferred > HIGH_REFRESH_THRESHOLD_HZ`), and a measured prior frame CPU duration
-    ///   strictly below `hw_period` (`Some(work) if work < hw_period`).
+    /// - Missing/invalid `actual_period` without `target_lagged` breaks the consecutive streak
+    ///   without losing active backoff.
+    /// - Any healthy tick (`actual_period < hw_period * 3 / 2` and `!target_lagged`) resets
+    ///   streak and exponential backoff immediately, even on non-voting ticks.
+    /// - Counting toward a rebuild requires `is_slow || target_lagged`, an active `CaDisplayLink`,
+    ///   a ProMotion vote (`preferred > HIGH_REFRESH_THRESHOLD_HZ`), and a measured prior frame
+    ///   CPU duration strictly below `hw_period` (`Some(work) if work < hw_period`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe(
         &mut self,
         now: Instant,
@@ -572,19 +724,21 @@ impl ProMotionWatchdog {
         hw_period: Duration,
         actual_period: Option<Duration>,
         cpu_work: Option<Duration>,
+        target_lagged: bool,
     ) -> bool {
         let hw_ns = hw_period.as_nanos();
-        let Some(actual_ns) = actual_period.map(|d| d.as_nanos()).filter(|&ns| ns > 0) else {
-            self.slow_streak = 0;
-            return false;
-        };
         if hw_ns == 0 {
             self.slow_streak = 0;
             return false;
         }
-        let is_slow = actual_ns.saturating_mul(2) >= hw_ns.saturating_mul(3);
-        if !is_slow {
-            self.reset();
+        let actual_ns = actual_period.map(|d| d.as_nanos()).filter(|&ns| ns > 0);
+        let is_slow = actual_ns.is_some_and(|ns| ns.saturating_mul(2) >= hw_ns.saturating_mul(3));
+        if !is_slow && !target_lagged {
+            if actual_ns.is_some() {
+                self.reset();
+            } else {
+                self.slow_streak = 0;
+            }
             return false;
         }
         let voting_high = active_ca
@@ -600,15 +754,26 @@ impl ProMotionWatchdog {
         if self.slow_streak < WATCHDOG_WEDGED_TICKS {
             return false;
         }
-        if self.cooldown_until.is_some_and(|until| now < until) {
+        if self.in_cooldown(now) {
             return false;
         }
+        self.note_rebuild(now);
+        true
+    }
+
+    /// Whether this watchdog is currently inside its exponential rebuild backoff cooldown.
+    pub(crate) fn in_cooldown(&self, now: Instant) -> bool {
+        self.cooldown_until.is_some_and(|until| now < until)
+    }
+
+    /// Advances the shared exponential rebuild backoff clock after a rebuild so neither
+    /// `ProMotionWatchdog` nor the legacy inter-callback watchdog can bypass cooldown.
+    pub(crate) fn note_rebuild(&mut self, now: Instant) {
         self.slow_streak = 0;
         let idx = self.backoff_step.min(WATCHDOG_COOLDOWNS.len() - 1);
         let cooldown = WATCHDOG_COOLDOWNS[idx];
         self.backoff_step = (self.backoff_step + 1).min(WATCHDOG_COOLDOWNS.len() - 1);
         self.cooldown_until = Some(now.checked_add(cooldown).unwrap_or(now));
-        true
     }
 
     #[cfg(test)]

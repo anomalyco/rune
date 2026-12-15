@@ -238,6 +238,10 @@ fn markdown_inline_code_applies_explicit_code_block_features_without_leaking_pro
 
     let mut ts = TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let inter_ss01_3 = glyph_ids_in(&ts.layout_rich("3", &[], ss01_body, 1.0, None), 0..1);
+    let inter_tnum_3 = glyph_ids_in(&ts.layout_rich("3", &[], ss01_table.features("'tnum' 1"), 1.0, None), 0..1);
+    let inter_ss01_tnum_3 =
+        glyph_ids_in(&ts.layout_rich("3", &[], ss01_table.features("'ss01' 1, 'tnum' 1"), 1.0, None), 0..1);
+    assert_ne!(inter_tnum_3, inter_ss01_tnum_3, "Inter '3' must distinguish ss01=1 under tnum=1");
     let plex_plain_a = glyph_ids_in(&ts.layout_rich("a", &[], mono_plain, 1.0, None), 0..1);
     let plex_ss01_a = glyph_ids_in(&ts.layout_rich("a", &[], mono_plain.features("'ss01' 1"), 1.0, None), 0..1);
     let plex_plain_0 = glyph_ids_in(&ts.layout_rich("0", &[], mono_plain, 1.0, None), 0..1);
@@ -256,7 +260,8 @@ fn markdown_inline_code_applies_explicit_code_block_features_without_leaking_pro
         let (shown, layout) = shape_inline(&mut ts, &renderer, inl, font);
         let prose_3 = shown.find(" 3 ").expect("prose ' 3 '") + 1;
         let code_a0 = shown.find("a0").expect("code 'a0'");
-        assert_eq!(glyph_ids_in(&layout, prose_3..prose_3 + 1), inter_ss01_3, "{label} prose '3' keeps ss01=1");
+        let expected_3 = if label.starts_with("table") { &inter_ss01_tnum_3 } else { &inter_ss01_3 };
+        assert_eq!(&glyph_ids_in(&layout, prose_3..prose_3 + 1), expected_3, "{label} prose '3' keeps ss01=1");
         assert_eq!(glyph_ids_in(&layout, code_a0..code_a0 + 1), plex_plain_a, "{label} inline code 'a' must not inherit prose ss01=1");
         assert_eq!(glyph_ids_in(&layout, code_a0 + 1..code_a0 + 2), plex_zero_0, "{label} inline code '0' must apply code_block zero=1");
     }

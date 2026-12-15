@@ -1,5 +1,5 @@
 //! Active spellcheck range resolution and `TextRun` splitting for text fields in the accessibility
-//! tree, exposing misspelled words via `accesskit::Node::set_is_spelling_error` while respecting
+//! tree, exposing misspelled words via `rune_a11y::Node::set_is_spelling_error` while respecting
 //! `El::spellcheck_skip`, atomic `Mark::Pill` chips, typing-pause suppression, and `.secure()`.
 
 use crate::runtime::semantic::SemanticView;
@@ -9,7 +9,7 @@ use super::runs::Line;
 /// Active misspelled UTF-8 byte ranges in `content` (display coordinates) for text field `i`.
 /// Always empty for non-fields, secure fields, read-only fields, non-spellchecked fields, and
 /// fields with an active IME composition.
-pub(super) fn field_display_misspelled(
+pub(crate) fn field_display_misspelled(
     view: SemanticView<'_>,
     i: usize,
     content: &str,
@@ -64,7 +64,7 @@ fn merge_ranges(out: &mut Vec<(usize, usize)>) {
 /// Active misspelled UTF-8 byte ranges in `content` (display coordinates) intersecting any
 /// display byte band `(band_a, band_b)` in `bands`, for windowed long fields (`> 64 KiB`)
 /// so off-screen megabytes are never scanned.
-pub(super) fn field_display_misspelled_in_bands(
+pub(crate) fn field_display_misspelled_in_bands(
     view: SemanticView<'_>,
     i: usize,
     content: &str,
@@ -165,7 +165,7 @@ struct Segment {
 /// Splits laid-out accessibility [`Line`] runs at misspelled byte boundaries in `content`, setting
 /// [`Line::spelling_error`] on misspelled segments and linking sibling segments on the same visual
 /// line via [`Line::continues_line`] while staying within `max_runs`.
-pub(super) fn split_lines_for_spelling(
+pub(crate) fn split_lines_for_spelling(
     content: &str,
     lines: Vec<Line>,
     misspelled: &[(usize, usize)],
@@ -177,7 +177,7 @@ pub(super) fn split_lines_for_spelling(
 /// Like [`split_lines_for_spelling`], letting callers specify whether RTL character positions
 /// are measured from the run's right edge (`true` for BiDi `TextRun`s, `false` for left-origin
 /// long-field visual lines) and omit `content` when `word_starts` are not emitted.
-pub(super) fn split_lines_for_spelling_with(
+pub(crate) fn split_lines_for_spelling_with(
     content: Option<&str>,
     lines: Vec<Line>,
     misspelled: &[(usize, usize)],

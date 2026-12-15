@@ -5,20 +5,24 @@ fn rest_evicts_previous_commit_layouts_while_active_keeps_within_stale_budget() 
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
-    // Commit 0: shape 70 distinct paragraphs (~300 KiB, fits inside STALE_BYTES on every target).
-    for i in 0..70 {
+    // Commit 0: shape distinct paragraphs fitting inside PROB_STALE_BYTES on every target.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    let count = 70usize;
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    let count = 50usize;
+    for i in 0..count {
         let s = format!("Paragraph {i}: verifying active stale LRU retention and rest eviction.");
         let _ = text.layout_rich(&s, &[], style, 1.0, Some(600.0));
     }
     text.end_commit();
-    assert_eq!(text.cached_layout_count(), 70);
+    assert_eq!(text.cached_layout_count(), count);
 
     // Commit 1: replace with one small label (start page).
     let _ = text.layout_rich("Open a Markdown file", &[], style, 1.0, Some(600.0));
     text.end_commit();
 
-    // While active (no rest), entries within STALE_BYTES stay warm across tab switches.
-    assert_eq!(text.cached_layout_count(), 71, "previous view fits inside STALE_BYTES before rest");
+    // While active (no rest), entries within PROB_STALE_BYTES stay warm across tab switches.
+    assert_eq!(text.cached_layout_count(), count + 1, "previous view fits inside PROB_STALE_BYTES before rest");
 
     // Once the window rests, layouts unused by the last commit are evicted and tables shrink.
     text.rest();
@@ -117,13 +121,18 @@ fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
     assert!(cost_before > (1 << 18), "test corpus should exceed 256 KiB: {cost_before}");
     assert!(cost_before < super::STALE_BYTES, "test corpus should fit inside STALE_BYTES: {cost_before}");
     text.end_commit();
+    // Second commit hit promotes the viewed tab's working set into the protected SLRU segment.
+    for s in &entries {
+        text.layout_rich(s, &[], style, 1.0, None);
+    }
+    text.end_commit();
 
-    // Advance past the two-commit grace window while another tab is active.
+    // Advance past the two-commit probationary window while another tab is active.
     for _ in 0..5 {
         text.layout_rich("active tab header", &[], style, 1.0, None);
         text.end_commit();
     }
-    assert_eq!(text.cached_layout_count(), 23, "all 22 inactive-tab layouts stay cached past 2 commits");
+    assert_eq!(text.cached_layout_count(), 23, "all 22 promoted inactive-tab layouts stay cached past 2 commits");
 
     // Switching back to the inactive tab must hit every layout without reshaping.
     let shaped_before = text.shaped;
@@ -225,9 +234,11 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
 
     // `evict` overflowing `STALE_BYTES` on age == 1 removes >= `SHAPES_RETAIN_DEBT` layouts and runs `shapes.retain`.
     let pad = "x".repeat(4000);
-    let entry_cost = (9 + pad.len()) * super::LAYOUT_PER_BYTE + super::LAYOUT_BASE;
+    let sample = text.layout_rich(&format!("bulk 000 {pad}"), &[], style, 1.0, None);
+    let entry_cost = super::layout_heap_bytes(&sample);
+    drop(sample);
     let bulk_count = super::STALE_BYTES / entry_cost + super::SHAPES_RETAIN_DEBT + 16;
-    for i in 0..bulk_count {
+    for i in 1..bulk_count {
         text.layout_rich(&format!("bulk {i:03} {pad}"), &[], style, 1.0, None);
     }
     text.end_commit();
@@ -285,7 +296,7 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     for i in 0..layout_count {
         text.layouts.insert(
             i + 1,
-            Entry::new(std::rc::Rc::new(crate::Layout::default()), g, 500, 0),
+            Entry::new(std::rc::Rc::new(crate::Layout::default()), g, 500, 0).with_promoted(true),
         );
     }
     for i in 0..30u64 {
@@ -297,7 +308,8 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
         else {
             unreachable!("by_paragraph yields TextLayout::Paragraphs");
         };
-        text.paragraphs.insert(i + 1, Entry::new(para, g, 500, 0));
+        text.paragraphs
+            .insert(i + 1, Entry::new(para, g, 500, 0).with_promoted(true));
         text.insert_elision(
             i + 1,
             0,

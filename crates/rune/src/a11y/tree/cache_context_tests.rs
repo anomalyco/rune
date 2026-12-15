@@ -598,7 +598,7 @@ fn scoped_focus_only_with_unrelated_input_help_cut_and_live_geometry() {
 
 #[test]
 fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keeps_world_bounds_identical() {
-    use accesskit::{Affine, Point, Rect};
+    use rune_a11y::{Affine, Point, Rect};
 
     fn world_transforms(mirror: &TreeMirror) -> FxHashMap<NodeId, Affine> {
         let mut out = FxHashMap::default();
@@ -671,8 +671,8 @@ fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keep
     }
 
     fn view(s: &PaneApp, _: &mut Cx<PaneApp>) -> El {
-        let feed = memo("feed-memo", 1u64, || {
-            let mut list = col().key("feed").w(360.0);
+        let feed = memo("feed", 1u64, || {
+            let mut list = col().w(360.0);
             for i in 0..20 {
                 list = list.child(
                     col()
@@ -768,9 +768,9 @@ fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keep
     let before_char0 = char_world_box(&mirror, &before_tfs, run0_id, 0);
     let before_char4 = char_world_box(&mirror, &before_tfs, run0_id, 4);
 
-    // Slide `main-content` rigidly right by +240 px (exact integer) and +123.45 px (fractional
-    // mid-spring offset) without changing `main-content`'s own width or internal layout.
-    for dx in [240.0_f32, 123.45_f32] {
+    // Slide `main-content` rigidly right by +240 px (exact integer) and +123.375 px (1/64-pt
+    // grid-exact fractional mid-spring offset) without changing `main-content`'s own width or layout.
+    for dx in [240.0_f32, 123.375_f32] {
         rt.update(|s, tx| {
             s.sidebar_w = dx;
             tx.instant();
@@ -842,7 +842,7 @@ fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keep
 
 #[test]
 fn transform_container_clip_scroll_invalidation_and_sticky_scroller_no_double_translate() {
-    use accesskit::Affine;
+    use rune_a11y::Affine;
 
     struct ClipSticky {
         tick: u32,

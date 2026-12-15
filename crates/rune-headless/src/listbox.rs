@@ -554,6 +554,7 @@ impl Menu {
             .expanded(self.open)
             .has_popup(HasPopup::Menu)
             .controls(self.listbox.key.clone())
+            .press_on_return()
     }
 
     /// Builds the trigger in place and mounts the menu as an anchored modal overlay in `layer`

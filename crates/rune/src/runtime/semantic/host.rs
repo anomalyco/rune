@@ -36,6 +36,11 @@ impl<'a> SemanticHost<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn materialize_eager_scroll_culls(&mut self) {
+        self.core.materialize_all_eager_scroll_culls();
+    }
+
+    #[inline(always)]
     pub(crate) fn next_semantic_revision(&mut self) -> SemanticRevision {
         self.core.host.next_a11y_revision()
     }
@@ -45,15 +50,32 @@ impl<'a> SemanticHost<'a> {
     #[inline(always)]
     pub(crate) fn with_stamp_slices<R>(
         &mut self,
-        f: impl FnOnce(&[Node], &[[f32; 4]], &[f32], &mut A11yTree) -> R,
+        f: impl FnOnce(
+            &[Node],
+            &[[f32; 4]],
+            &[f32],
+            &[crate::runtime::memo_reuse::A11yReusedSpan],
+            &mut A11yTree,
+        ) -> R,
     ) -> Option<R> {
         let tree = self.core.host.a11y_mut()?;
+        let reused = self
+            .core
+            .commit
+            .a11y_reused
+            .spans_for(tree.prev_walk_nodes_gen(), self.core.tree.nodes_gen());
         Some(f(
             &self.core.tree.nodes,
             &self.core.paint.drawn,
             &self.core.paint.drawn_scale,
+            reused,
             tree,
         ))
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_a11y_walk_gen(&mut self, nodes_gen: u64) {
+        self.core.commit.a11y_reused.note_walk_gen(nodes_gen);
     }
 
     #[inline(always)]

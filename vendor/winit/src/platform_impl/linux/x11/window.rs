@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::{cmp, env};
 
-use tracing::{debug, info, warn};
+use crate::tracing::{debug, info, warn};
 use x11rb::connection::Connection;
 use x11rb::properties::{WmHints, WmSizeHints, WmSizeHintsSpecification};
 use x11rb::protocol::shape::{ConnectionExt as ShapeExt, SK, SO};
@@ -1577,25 +1577,22 @@ impl UnownedWindow {
         height: u32,
         shared_state: &SharedState,
     ) -> (u32, u32) {
-        let scale_factor = new_scale_factor / old_scale_factor;
+        let hints = dpi_normal_hints(
+            shared_state.max_inner_size,
+            shared_state.min_inner_size,
+            shared_state.resize_increments,
+            shared_state.base_size,
+            new_scale_factor,
+        );
         self.update_normal_hints(|normal_hints| {
-            let dpi_adjuster = |size: Size| -> (i32, i32) { cast_size_to_hint(size, scale_factor) };
-            let max_size = shared_state.max_inner_size.map(dpi_adjuster);
-            let min_size = shared_state.min_inner_size.map(dpi_adjuster);
-            let resize_increments = shared_state.resize_increments.map(dpi_adjuster);
-            let base_size = shared_state.base_size.map(dpi_adjuster);
-
-            normal_hints.max_size = max_size;
-            normal_hints.min_size = min_size;
-            normal_hints.size_increment = resize_increments;
-            normal_hints.base_size = base_size;
+            normal_hints.max_size = hints.max_size;
+            normal_hints.min_size = hints.min_size;
+            normal_hints.size_increment = hints.size_increment;
+            normal_hints.base_size = hints.base_size;
         })
         .expect("Failed to update normal hints");
 
-        let new_width = (width as f64 * scale_factor).round() as u32;
-        let new_height = (height as f64 * scale_factor).round() as u32;
-
-        (new_width, new_height)
+        adjust_size_for_dpi(old_scale_factor, new_scale_factor, width, height)
     }
 
     pub fn set_resizable(&self, resizable: bool) {
@@ -1680,7 +1677,7 @@ impl UnownedWindow {
             },
             #[cfg(wayland_platform)]
             Cursor::Custom(RootCustomCursor { inner: PlatformCustomCursor::Wayland(_) }) => {
-                tracing::error!("passed a Wayland cursor to X11 backend")
+                crate::tracing::error!("passed a Wayland cursor to X11 backend")
             },
         }
     }
@@ -1975,7 +1972,7 @@ impl UnownedWindow {
                 .expect_then_ignore_error("Failed to set input focus");
         }
         if let Err(e) = self.xconn.flush_requests() {
-            tracing::error!(
+            crate::tracing::error!(
                 "`flush` returned an error when focusing the window. Error was: {}",
                 e
             );
@@ -2161,5 +2158,94 @@ fn cast_size_to_hint(size: Size, scale_factor: f64) -> (i32, i32) {
     match size {
         Size::Physical(size) => cast_physical_size_to_hint(size),
         Size::Logical(size) => size.to_physical::<i32>(scale_factor).into(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DpiNormalHints {
+    max_size: Option<(i32, i32)>,
+    min_size: Option<(i32, i32)>,
+    size_increment: Option<(i32, i32)>,
+    base_size: Option<(i32, i32)>,
+}
+
+/// Convert logical/physical size constraints to X11 `WM_NORMAL_HINTS` using the
+/// absolute `new_scale_factor` (not the relative ratio `new / old`).
+fn dpi_normal_hints(
+    max_inner_size: Option<Size>,
+    min_inner_size: Option<Size>,
+    resize_increments: Option<Size>,
+    base_size: Option<Size>,
+    new_scale_factor: f64,
+) -> DpiNormalHints {
+    let dpi_adjuster = |size: Size| -> (i32, i32) { cast_size_to_hint(size, new_scale_factor) };
+    DpiNormalHints {
+        max_size: max_inner_size.map(dpi_adjuster),
+        min_size: min_inner_size.map(dpi_adjuster),
+        size_increment: resize_increments.map(dpi_adjuster),
+        base_size: base_size.map(dpi_adjuster),
+    }
+}
+
+/// Scale physical pixel dimensions by the relative DPI ratio `new / old`.
+fn adjust_size_for_dpi(
+    old_scale_factor: f64,
+    new_scale_factor: f64,
+    width: u32,
+    height: u32,
+) -> (u32, u32) {
+    let relative_scale_factor = new_scale_factor / old_scale_factor;
+    let new_width = (width as f64 * relative_scale_factor).round() as u32;
+    let new_height = (height as f64 * relative_scale_factor).round() as u32;
+    (new_width, new_height)
+}
+
+#[cfg(test)]
+mod dpi_hint_tests {
+    use super::*;
+    use crate::dpi::LogicalSize;
+
+    #[test]
+    fn dpi_normal_hints_uses_absolute_new_scale_factor() {
+        let min = Some(Size::Logical(LogicalSize::new(400.0, 300.0)));
+        let max = Some(Size::Logical(LogicalSize::new(1200.0, 900.0)));
+        let inc = Some(Size::Logical(LogicalSize::new(10.0, 20.0)));
+        let base = Some(Size::Logical(LogicalSize::new(100.0, 50.0)));
+
+        // Stepping down from 2.0 to 1.0 must produce 1x hints, not 0.5x.
+        assert_eq!(
+            dpi_normal_hints(max, min, inc, base, 1.0),
+            DpiNormalHints {
+                max_size: Some((1200, 900)),
+                min_size: Some((400, 300)),
+                size_increment: Some((10, 20)),
+                base_size: Some((100, 50)),
+            }
+        );
+
+        // Moving from 1.5 to 2.0 must produce 2x hints, not (2.0 / 1.5)x.
+        assert_eq!(
+            dpi_normal_hints(max, min, inc, base, 2.0),
+            DpiNormalHints {
+                max_size: Some((2400, 1800)),
+                min_size: Some((800, 600)),
+                size_increment: Some((20, 40)),
+                base_size: Some((200, 100)),
+            }
+        );
+
+        // Physical constraints stay untouched across DPI changes.
+        let phys_min = Some(Size::Physical(PhysicalSize::new(500, 400)));
+        assert_eq!(
+            dpi_normal_hints(None, phys_min, None, None, 2.0).min_size,
+            Some((500, 400))
+        );
+    }
+
+    #[test]
+    fn adjust_size_for_dpi_scales_physical_size_by_relative_ratio() {
+        assert_eq!(adjust_size_for_dpi(1.0, 2.0, 800, 600), (1600, 1200));
+        assert_eq!(adjust_size_for_dpi(2.0, 1.0, 1600, 1200), (800, 600));
+        assert_eq!(adjust_size_for_dpi(1.5, 2.0, 1200, 900), (1600, 1200));
     }
 }

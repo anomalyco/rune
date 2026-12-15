@@ -106,6 +106,7 @@ impl Measurement<'_> {
             self.memo_chrome_bits(),
             self.window_size,
             self.viewport_metrics,
+            self.window_focused,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
@@ -179,6 +180,7 @@ impl Measurement<'_> {
                     extra_caret_read |= child_cx.caret_read.get();
                     plan.region_reads = crate::memo::RetainedRegionReads {
                         window_size: child_cx.window_size_read.get(),
+                        window_focused: child_cx.window_focused_read.get(),
                         clock_generation: child_cx.clock_generation_read.get(),
                         wall_wake: child_cx.wall_wake.get(),
                     }
@@ -326,7 +328,7 @@ impl Measurement<'_> {
         taffy.begin_commit();
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
-        nodes.reserve(old_len.max(32));
+        types::reserve_quarter_octave(&mut nodes, old_len.max(32));
         let mut pending = std::mem::take(&mut self.memo.pending_scratch);
         pending.clear();
         let mut reused = std::mem::take(&mut self.memo.reused_scratch);
@@ -554,7 +556,7 @@ impl Measurement<'_> {
             && plans
                 .iter()
                 .all(|p| is_independent_subtree_container(&taffy, &nodes, p.new_idx));
-        let (layout, mut nodes, above_fit_styles) = if can_subtree
+        let (layout, mut nodes, above_fit_styles, carried_non_reused) = if can_subtree
             && self.try_solve_retained_subtrees(
                 text,
                 &mut taffy,
@@ -565,7 +567,7 @@ impl Measurement<'_> {
                 text_epoch,
             )
         {
-            (taffy, nodes, Vec::new())
+            (taffy, nodes, Vec::new(), false)
         } else {
             mark_plans_dirty_to_root(&mut taffy, &nodes, &plans, can_subtree);
             if text.text_epoch() != text_epoch {
@@ -669,6 +671,7 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: None,
             wm_state_read: None,
+            window_focused_read: None,
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
@@ -682,8 +685,10 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: None,
+            carried_non_reused,
             retained_rebuilt,
             retained_region_reads,
+            eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: self.splice_undo.take().map(Box::new),
             #[cfg(debug_assertions)]
             retained_snapshots,

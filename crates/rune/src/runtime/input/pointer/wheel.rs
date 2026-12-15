@@ -317,12 +317,7 @@ impl RuntimeCore {
         None
     }
 
-    /// The vertical viewport a delta `dy` at (x, y) starts a run on: from where a gesture there
-    /// starts (`Self::chain_start`: the topmost hit, or a scroll view inside it) up its ancestors,
-    /// the first that can still move that way, as Chromium chains a wheel's scroll. One at its end
-    /// passes the run to the one around it, so a short region inside a page never traps the wheel;
-    /// a viewport that only lies beneath (the timeline under an open menu, with or without a list
-    /// of its own, or under a raised panel) never takes it. A wheel's ease counts from where it heads.
+    /// Innermost vertical viewport in the hit chain that still has room to scroll along `dy`.
     pub(in crate::runtime) fn wheel_target(
         &self,
         x: f32,
@@ -397,6 +392,11 @@ impl RuntimeCore {
         start: crate::runtime::gesture_dispatch::WheelStart,
         snap_rigid: bool,
     ) {
+        if phased && !snap_rigid && self.uses_host_trackpad()
+            && self.host_trackpad_wheel_y(x, y, dy, mods, momentum, start)
+        {
+            return;
+        }
         self.wheel_input_begins();
         let Some(WheelPick {
             now,
@@ -480,6 +480,42 @@ impl RuntimeCore {
         }
     }
 
+    fn stick_bottom_rearm_target(
+        &self,
+        x: f32,
+        y: f32,
+        start: crate::runtime::gesture_dispatch::WheelStart,
+    ) -> Option<(NodeId, usize)> {
+        let at = match start {
+            crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+        };
+        let id = self.scroll_in_chain(at, false, |st| {
+            st.let_down && !st.pinned() && st.offset >= st.max - 0.5
+        })?;
+        let &i = self.tree.node_index.get(&id)?;
+        self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom).then_some((id, i))
+    }
+
+    /// Whether a vertical wheel delta that cannot scroll further still triggers an edge hook
+    /// (cancelling an active glide/pending reveal or re-arming a detached `stick_bottom` viewport).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(in crate::runtime) fn has_vertical_wheel_edge_hook(
+        &self,
+        x: f32,
+        y: f32,
+        dy: f32,
+        start: crate::runtime::gesture_dispatch::WheelStart,
+    ) -> bool {
+        if let Some(id) = self.scroll_at_axis_from(x, y, false, start) {
+            let path = self.tree.node_index.get(&id).map(|&i| self.tree.nodes[i].path.as_str());
+            if self.scroll.requests.has_reveal_for_viewport(id, path) {
+                return true;
+            }
+        }
+        dy < 0.0 && self.stick_bottom_rearm_target(x, y, start).is_some()
+    }
+
     /// When a downward wheel delta finds no viewport with room left to scroll (preserving outer
     /// scroll chaining), re-arms `stick_bottom` follow on the innermost detached viewport sitting
     /// at its bottom under `(x, y)`.
@@ -489,23 +525,13 @@ impl RuntimeCore {
         y: f32,
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) {
-        let at = match start {
-            crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
-            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
-        };
-        let Some(id) = self.scroll_in_chain(at, false, |st| {
-            st.let_down && !st.pinned() && st.offset >= st.max - 0.5
-        }) else {
+        let Some((id, i)) = self.stick_bottom_rearm_target(x, y, start) else {
             return;
         };
-        if let Some(&i) = self.tree.node_index.get(&id)
-            && self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom)
-        {
-            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                st.pin();
-            }
-            self.disarm_stop_if_past(i);
+        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.pin();
         }
+        self.disarm_stop_if_past(i);
     }
 
     /// Whether a platform-phased trackpad scroll or its OS momentum phase is actively in flight.
@@ -729,8 +755,7 @@ impl RuntimeCore {
         self.cancel_glide_reveal_for(id);
         self.interrupt_scroll_coast(Some((id, false)));
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-            st.coast_elastic[1] = false;
-            st.fling_snap[1] = false;
+            st.clear_fling_axis(1);
             st.fold_slack();
         } else {
             return;

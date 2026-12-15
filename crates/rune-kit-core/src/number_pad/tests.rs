@@ -497,7 +497,7 @@ fn runtime_disabled_keys_and_whole_pad_ignore_input() {
     assert_eq!(rt.state.hits, vec![PadKey::Digit(2)]);
     assert!(rt.take_haptics().is_empty(), "haptics(false) suppresses all haptics");
 
-    rt.state.all_disabled = true;
+    rt.update(|s, _| s.all_disabled = true);
     rt.frame(1.0 / 60.0);
     click(&mut rt, "pad-2");
     assert_eq!(rt.state.hits, vec![PadKey::Digit(2)]);
@@ -507,25 +507,27 @@ fn runtime_disabled_keys_and_whole_pad_ignore_input() {
 fn runtime_action_placements_and_equal_column_widths() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let k = Kit::neutral(true);
-        col()
-            .w(316.0)
-            .gap(16.0)
-            .child(
-                NumberPad::new()
-                    .key("auto")
-                    .gap(8.0)
-                    .decimal(true)
-                    .action(None, "Submit amount")
-                    .build(&k),
-            )
-            .child(
-                NumberPad::new()
-                    .key("br")
-                    .gap(8.0)
-                    .action(None, "OK")
-                    .action_placement(PadActionPlacement::BottomRight)
-                    .build(&k),
-            )
+        col().w_full().h_full().items_start().child(
+            col()
+                .w(316.0)
+                .gap(16.0)
+                .child(
+                    NumberPad::new()
+                        .key("auto")
+                        .gap(8.0)
+                        .decimal(true)
+                        .action(None, "Submit amount")
+                        .build(&k),
+                )
+                .child(
+                    NumberPad::new()
+                        .key("br")
+                        .gap(8.0)
+                        .action(None, "OK")
+                        .action_placement(PadActionPlacement::BottomRight)
+                        .build(&k),
+                ),
+        )
     }
 
     let mut rt = Runtime::new((), view, (340.0, 760.0), Env::new(true, 1.0));
@@ -641,6 +643,18 @@ fn runtime_focus_routed_preserves_date_field_focus_and_disabled_digits() {
     click(&mut rt, "birth-year");
     assert_eq!(focused_key(&rt).as_deref(), Some("birth-year"));
 
+    // Clicking empty grid gutter or a disabled key on a focus-routed keypad keeps field focus.
+    let k1 = el_info(&rt, "kp-1").rect;
+    let k2 = el_info(&rt, "kp-2").rect;
+    let gutter_x = (k1[0] + k1[2] + k2[0]) * 0.5;
+    let gutter_y = k1[1] + k1[3] * 0.5;
+    rt.pointer_down(gutter_x, gutter_y);
+    rt.pointer_up(gutter_x, gutter_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("birth-year"), "gutter click must keep focus");
+    click(&mut rt, "kp-0");
+    assert_eq!(focused_key(&rt).as_deref(), Some("birth-year"), "disabled key click must keep focus");
+
     // Year constrained to 1900..=2026 -> only '1' and '2' enabled!
     let mask = date_disabled_digits(
         &rt.state.date,
@@ -662,9 +676,9 @@ fn runtime_focus_routed_preserves_date_field_focus_and_disabled_digits() {
     assert_eq!(focused_key(&rt).as_deref(), Some("birth-day"));
 
     click(&mut rt, "kp-3");
-    // Mid-typing day "3_": only 0, 1 enabled.
+    // Mid-typing day "3_" in November (30 days): only 0 enabled, 1 disabled.
     let d_mask = date_disabled_digits(&rt.state.date, None, None);
-    assert!(!d_mask[0] && !d_mask[1] && d_mask[2] && d_mask[9]);
+    assert!(!d_mask[0] && d_mask[1] && d_mask[2] && d_mask[9]);
     click(&mut rt, "kp-0");
     assert_eq!(rt.state.date.value(), DateValue::new(1992, 11, 30));
 

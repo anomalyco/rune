@@ -1,10 +1,8 @@
 //! Backing-mode switching, dirty-rect upload draining, and CPU page readback for [`ImageAtlas`].
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{Backing, Held, ImageAtlas, ImagePage};
-use crate::animated::clock::AnimClock;
 use crate::pixels::{FrameData, FrameInner, GpuOnlyRgbaBytes};
 use crate::slots::Slot;
 use crate::{Decoded, GpuOnlyImage};
@@ -26,9 +24,12 @@ enum CpuRelease {
 }
 
 impl CpuRelease {
-    fn release(self) {
+    fn release(self) -> Option<Arc<FrameInner>> {
         match self {
-            Self::Decoded(handle, decoded) => handle.release_cpu(&decoded),
+            Self::Decoded(handle, decoded) => {
+                handle.release_cpu(&decoded);
+                None
+            }
             Self::Pixels(bytes) => bytes.release(),
         }
     }
@@ -84,50 +85,6 @@ impl AnimTrack {
             && let Some(stream) = stream.upgrade()
         {
             stream.trim();
-        }
-    }
-}
-
-impl Default for ImageAtlas {
-    fn default() -> Self {
-        Self {
-            pages: Vec::new(),
-            slots: crate::slots::Slots::default(),
-            starts: HashMap::new(),
-            anim_clock: AnimClock::default(),
-            frame: 0,
-            next_upload_rev: 0,
-            deferred_this_frame: Vec::new(),
-            deferred_prev_frame: Vec::new(),
-            backing: Backing::default(),
-            gpu_device_key: None,
-            atlas_id: crate::residency::next_atlas_id(),
-            layout_gen: 0,
-            dirty_pages: Vec::new(),
-            dirty_whole: false,
-            dirty_epoch: 0,
-            full_sync_epoch: 0,
-            free_pages: Vec::new(),
-            has_cpu_page_data: false,
-            touched_slots: Vec::new(),
-            shown_slots: Vec::new(),
-            touched_pages: Vec::new(),
-            shown_pages: Vec::new(),
-            head_slots_by_source: HashMap::new(),
-            tail_slots_by_source: HashMap::new(),
-            shared_tail_pages: HashMap::new(),
-            residency_event_cursor: crate::residency::current_event_seq(),
-            unmanaged_slots: std::collections::HashSet::new(),
-            unmanaged_pages: std::collections::HashSet::new(),
-            budget_pages_dirty: false,
-            gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
-            copies: 0,
-            #[cfg(test)]
-            last_lock_hold: std::time::Duration::ZERO,
-            #[cfg(test)]
-            frame_locks: 0,
-            #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
-            test_gpu_epoch: crate::gpu_upload::test_scope::current_thread_epoch(),
         }
     }
 }
@@ -231,9 +188,7 @@ impl ImageAtlas {
                 for idx in converted_dirty {
                     self.mark_page_dirty(idx);
                 }
-                for item in to_release {
-                    item.release();
-                }
+                self.release_cpu_items(to_release);
             }
             Backing::Cpu => {
                 self.has_cpu_page_data = !self.pages.is_empty();
@@ -274,6 +229,7 @@ impl ImageAtlas {
                             for key in rb.missing_slots {
                                 if let Some(slot) = self.slots.get_mut(&key) {
                                     slot.generation = 0;
+                                    slot.gpu_only_reloadable = false;
                                 }
                             }
                             if any_missing {
@@ -339,8 +295,20 @@ impl ImageAtlas {
             {
                 if reset_generation {
                     slot.generation = 0;
+                    slot.gpu_only_reloadable = false;
                 }
                 out.push(inner);
+            }
+        }
+    }
+
+    fn release_cpu_items(&mut self, to_release: Vec<CpuRelease>) {
+        for item in to_release {
+            if let Some(inner) = item.release()
+                && let Some(slot) = self.slots.get_mut(&(inner.source_id, 0))
+            {
+                slot.gpu_only_reloadable =
+                    slot.static_rgba && slot.generation != 0 && inner.is_gpu_only_reloadable();
             }
         }
     }
@@ -380,6 +348,9 @@ impl ImageAtlas {
         mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
     ) {
         let budget_active = self.gpu_budget_active();
+        if budget_active {
+            self.ensure_budget_indices();
+        }
         let Some(page) = self.pages.get_mut(index) else { return };
         if !page.is_active() {
             self.clear_page_uploads(index);
@@ -492,9 +463,7 @@ impl ImageAtlas {
         if fallback_changed && let Some(page) = self.pages.get_mut(index) {
             page.bump_content_gen();
         }
-        for item in to_release {
-            item.release();
-        }
+        self.release_cpu_items(to_release);
         self.sync_gauge();
         Self::notify_gpu_only_reloads(reload_pixels);
     }
@@ -571,7 +540,7 @@ impl ImageAtlas {
                 }
             }
         };
-        if self.gpu_budget_active() && !page.is_tail_page() && !page.is_standalone_image() {
+        if self.gpu_budget_active() && !self.budget_indices_dirty && !page.is_tail_page() && !page.is_standalone_image() {
             for &key in &self.unmanaged_slots {
                 if let Some(slot) = self.slots.get(&key) { copy_slot(key, slot); }
             }
@@ -656,6 +625,7 @@ impl ImageAtlas {
             }
             LiveSlotResult::RgbaGpuOnlyMissing(inner) => {
                 slot.generation = 0;
+                slot.gpu_only_reloadable = false;
                 UploadLiveOutcome::RgbaGpuOnlyReloadNeeded(inner)
             }
         }
@@ -792,6 +762,7 @@ impl ImageAtlas {
                 && inner.is_gpu_only_released()
             {
                 slot.generation = 0;
+                slot.gpu_only_reloadable = false;
                 reloads.push(inner);
             }
         }

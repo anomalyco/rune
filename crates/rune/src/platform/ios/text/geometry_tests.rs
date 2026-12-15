@@ -20,7 +20,7 @@ fn windowed_doc(text: &str, base_start: usize, sel: std::ops::Range<usize>) -> T
         start: base_start,
         selection: sel,
     };
-    TextDoc::new(DocKind::PlainField, false, Some(&ime), None, false)
+    TextDoc::new(DocKind::PlainField, false, true, Some(&ime), None, false)
 }
 
 fn synthetic_line(
@@ -92,10 +92,17 @@ fn doc_field_byte_and_offset_of_round_trip_with_surrogate_pairs_cjk_and_base_sta
     assert_eq!(doc.offset_of_clamped(base + 10), Some(5));
 
     // SecureField and AppEditor never expose field byte offsets.
-    let sec = TextDoc::new(DocKind::SecureField, true, None, None, true);
+    let sec = TextDoc::new(DocKind::SecureField, true, false, None, None, true);
     assert_eq!(sec.field_byte(0), None);
     assert_eq!(sec.offset_of(0), None);
-    let app = TextDoc::new(DocKind::AppEditor, false, None, Some(("abc", Some((3, 3)))), false);
+    let app = TextDoc::new(
+        DocKind::AppEditor,
+        false,
+        false,
+        None,
+        Some(("abc", Some((3, 3)))),
+        false,
+    );
     assert_eq!(app.field_byte(0), None);
     assert_eq!(app.offset_of(0), None);
 }

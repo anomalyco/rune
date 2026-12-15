@@ -27,8 +27,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM,
-    FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog,
-    IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IFileDialogCustomize,
+    IFileOpenDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumThreadWindows, IsWindowVisible, PostMessageW, WM_CLOSE,
@@ -36,12 +36,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
 use super::filter::{FilterPattern, parse_filter_pattern};
+use super::choice::usable_checkboxes;
 use super::{
-    DialogAnswer, DialogOutcome, FileDialogError, FileDialogKind, FileDialogOptions,
-    SaveFileChoice,
+    DialogAnswer, DialogOutcome, FileDialogChoice, FileDialogError, FileDialogKind,
+    FileDialogOptions,
 };
 #[cfg(feature = "native-file-dialog")]
-use super::{FileDialogFilesResult, FileDialogResult, SaveFileDialogResult};
+use super::{
+    FileDialogChoiceResult, FileDialogFilesResult, FileDialogResult, SaveFileDialogResult,
+    default_checked_ids,
+};
+#[cfg(test)]
+use super::SaveFileChoice;
 
 #[cfg(test)]
 #[path = "windows_tests.rs"]
@@ -59,7 +65,7 @@ pub(super) fn dialog_options(
     if kind == FileDialogKind::Folder {
         flags |= FOS_PICKFOLDERS;
     }
-    if kind == FileDialogKind::Open && multiple {
+    if matches!(kind, FileDialogKind::Open | FileDialogKind::Folder) && multiple {
         flags |= FOS_ALLOWMULTISELECT;
     }
     if options.add_to_recent {
@@ -166,6 +172,25 @@ pub(super) fn encode_wide_label(label: Option<&str>) -> Option<Vec<u16>> {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0);
     Some(wide)
+}
+
+/// First Win32 `IFileDialogCustomize` control ID allocated for [`FileDialogOptions::checkboxes`].
+const CHECKBOX_CONTROL_BASE: u32 = 1000;
+
+/// Formats usable [`FileDialogOptions::checkboxes`] into `(control_id, id, wide_label, checked)`
+/// tuples for `IFileDialogCustomize::AddCheckButton`.
+pub(super) fn format_checkboxes(
+    options: &FileDialogOptions,
+) -> Vec<(u32, String, Vec<u16>, bool)> {
+    usable_checkboxes(&options.checkboxes)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, cb)| {
+            let control_id = CHECKBOX_CONTROL_BASE.checked_add(u32::try_from(idx).ok()?)?;
+            let wide_label = encode_wide_label(Some(cb.label.as_str()))?;
+            Some((control_id, cb.id.clone(), wide_label, cb.checked))
+        })
+        .collect()
 }
 
 struct Slot {
@@ -314,7 +339,7 @@ fn complete_slot(slot: &Mutex<Slot>, outcome: DialogOutcome) {
 fn cancelled_answer(kind: FileDialogKind, multiple: bool) -> DialogAnswer {
     match kind {
         FileDialogKind::Save => DialogAnswer::Saved(None),
-        FileDialogKind::Open if multiple => DialogAnswer::Many(None),
+        FileDialogKind::Open | FileDialogKind::Folder if multiple => DialogAnswer::Many(None),
         FileDialogKind::Open | FileDialogKind::Folder => DialogAnswer::Single(None),
     }
 }
@@ -334,10 +359,30 @@ pub(super) async fn show_files(options: FileDialogOptions) -> FileDialogFilesRes
 }
 
 #[cfg(feature = "native-file-dialog")]
+pub(super) async fn show_folders(options: FileDialogOptions) -> FileDialogFilesResult {
+    show_outcome(FileDialogKind::Folder, true, options, None)
+        .await
+        .map(DialogAnswer::into_many)
+}
+
+#[cfg(feature = "native-file-dialog")]
 pub(super) async fn show_save(options: FileDialogOptions) -> SaveFileDialogResult {
     show_outcome(FileDialogKind::Save, false, options, None)
         .await
         .map(DialogAnswer::into_save_choice)
+}
+
+#[cfg(feature = "native-file-dialog")]
+pub(super) async fn show_choice(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+) -> FileDialogChoiceResult {
+    let defaults = default_checked_ids(&options.checkboxes);
+    let multiple = multiple && kind != FileDialogKind::Save;
+    show_outcome(kind, multiple, options, None)
+        .await
+        .map(|ans| ans.into_choice(multiple, &defaults))
 }
 
 #[cfg(feature = "native-file-dialog")]
@@ -445,7 +490,7 @@ fn run_dialog(
             };
             let dialog: IFileDialog = open_dialog.cast().map_err(com_error)?;
             // SAFETY: `dialog` is a live COM object created on this STA thread.
-            let _indices = unsafe { configure_dialog(&dialog, kind, multiple, options)? };
+            let (_, checkboxes) = unsafe { configure_dialog(&dialog, kind, multiple, options)? };
             let Some(_tid_guard) = register_dialog_thread(slot) else {
                 return Ok(cancelled_answer(kind, multiple));
             };
@@ -453,15 +498,13 @@ fn run_dialog(
             match unsafe { dialog.Show(Some(owner)) } {
                 Ok(()) => {}
                 Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => {
-                    return Ok(if kind == FileDialogKind::Open && multiple {
-                        DialogAnswer::Many(None)
-                    } else {
-                        DialogAnswer::Single(None)
-                    });
+                    return Ok(cancelled_answer(kind, multiple));
                 }
                 Err(err) => return Err(com_error(err)),
             }
-            if kind == FileDialogKind::Open && multiple {
+            // SAFETY: `dialog` completed with `S_OK` on this STA thread.
+            let checked = unsafe { read_checkbox_states(&dialog, &checkboxes) };
+            let paths = if multiple {
                 // SAFETY: `open_dialog` completed with `S_OK`.
                 let items = unsafe { open_dialog.GetResults().map_err(com_error)? };
                 // SAFETY: `items` is a live `IShellItemArray` on this STA thread.
@@ -473,14 +516,18 @@ fn run_dialog(
                     // SAFETY: `item` is a live `IShellItem` on this STA thread.
                     paths.push(unsafe { shell_item_path(&item)? });
                 }
-                Ok(DialogAnswer::Many(Some(paths)))
+                paths
             } else {
                 // SAFETY: `dialog` completed with `S_OK`.
                 let item = unsafe { dialog.GetResult().map_err(com_error)? };
                 // SAFETY: `item` is a live `IShellItem` on this STA thread.
-                let path = unsafe { shell_item_path(&item)? };
-                Ok(DialogAnswer::Single(Some(path)))
-            }
+                vec![unsafe { shell_item_path(&item)? }]
+            };
+            Ok(DialogAnswer::Choice(Some(FileDialogChoice {
+                paths,
+                filter_index: None,
+                checked,
+            })))
         }
         FileDialogKind::Save => {
             // SAFETY: STA COM is initialized on this thread.
@@ -489,7 +536,8 @@ fn run_dialog(
             };
             let dialog: IFileDialog = save_dialog.cast().map_err(com_error)?;
             // SAFETY: `dialog` is a live COM object created on this STA thread.
-            let original_indices = unsafe { configure_dialog(&dialog, kind, false, options)? };
+            let (original_indices, checkboxes) =
+                unsafe { configure_dialog(&dialog, kind, false, options)? };
             let Some(_tid_guard) = register_dialog_thread(slot) else {
                 return Ok(cancelled_answer(kind, false));
             };
@@ -512,9 +560,38 @@ fn run_dialog(
                 unsafe { dialog.GetFileTypeIndex().ok() }
                     .and_then(|idx| resolve_filter_index(idx, &original_indices))
             };
-            Ok(DialogAnswer::Saved(Some(SaveFileChoice { path, filter_index })))
+            // SAFETY: `dialog` completed with `S_OK` on this STA thread.
+            let checked = unsafe { read_checkbox_states(&dialog, &checkboxes) };
+            Ok(DialogAnswer::Choice(Some(FileDialogChoice {
+                paths: vec![path],
+                filter_index,
+                checked,
+            })))
         }
     }
+}
+
+#[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
+unsafe fn read_checkbox_states(
+    dialog: &IFileDialog,
+    checkboxes: &[(u32, String, bool)],
+) -> Vec<String> {
+    if checkboxes.is_empty() {
+        return Vec::new();
+    }
+    let customize = dialog.cast::<IFileDialogCustomize>().ok();
+    let mut checked = Vec::new();
+    for (control_id, id, default_checked) in checkboxes {
+        // SAFETY: `dialog` is a live STA COM dialog on which `control_id` was added.
+        let is_on = customize
+            .as_ref()
+            .and_then(|c| unsafe { c.GetCheckButtonState(*control_id).ok() })
+            .map_or(*default_checked, BOOL::as_bool);
+        if is_on {
+            checked.push(id.clone());
+        }
+    }
+    checked
 }
 
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
@@ -523,8 +600,10 @@ unsafe fn configure_dialog(
     kind: FileDialogKind,
     multiple: bool,
     options: &FileDialogOptions,
-) -> Result<Vec<usize>, FileDialogError> {
+) -> Result<(Vec<usize>, Vec<(u32, String, bool)>), FileDialogError> {
     let mut original_indices = Vec::new();
+    let formatted_checkboxes = format_checkboxes(options);
+    let mut configured_checkboxes = Vec::with_capacity(formatted_checkboxes.len());
     // SAFETY: caller guarantees STA COM and a live `IFileDialog`.
     unsafe {
         let base = dialog.GetOptions().map_err(com_error)?;
@@ -583,8 +662,19 @@ unsafe fn configure_dialog(
                 dialog.SetDefaultExtension(&HSTRING::from(&ext)).map_err(com_error)?;
             }
         }
+
+        if !formatted_checkboxes.is_empty() {
+            let customize = dialog.cast::<IFileDialogCustomize>().ok();
+            for (control_id, id, wide_label, initial) in formatted_checkboxes {
+                if let Some(ref c) = customize {
+                    c.AddCheckButton(control_id, PCWSTR(wide_label.as_ptr()), initial)
+                        .map_err(com_error)?;
+                }
+                configured_checkboxes.push((control_id, id, initial));
+            }
+        }
     }
-    Ok(original_indices)
+    Ok((original_indices, configured_checkboxes))
 }
 
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]

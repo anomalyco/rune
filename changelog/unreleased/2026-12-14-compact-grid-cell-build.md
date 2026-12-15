@@ -1,0 +1,1 @@
+- **Faster, lighter `GridRow::new` and `GridRow::cell` builds:** Pinned terminal cells now store compact 56-byte `GridCell` records instead of allocating full `El` / `TextSpec` trees, `GridRow::new` avoids transient `El` and `TextCold` allocations, `GridRow::byte_order` runs in O(1), and pinned cells shape and paint directly without span-decoration overhead.

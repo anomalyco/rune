@@ -31,9 +31,10 @@
 pub const SCROLL_BACK_MAX_BYTES: u64 = 32 << 20;
 
 /// Consecutive non-scroll armed frames before an allocated `ScrollBack` texture is released
-/// (`~1.8 s` at 165 Hz / `2.5 s` at 120 Hz / `5.0 s` at 60 Hz; still released immediately on any
+/// (`~0.38 s` at 120 Hz / `0.75 s` at 60 Hz; keeps active scroll bursts warm while reclaiming
+/// ping-pong VRAM promptly after scrolling settles, and still released immediately on any
 /// `Retained` active/idle trim, unfocused release, resize, or format change).
-pub const SCROLL_BACK_IDLE_FRAMES: u32 = 300;
+pub const SCROLL_BACK_IDLE_FRAMES: u32 = 45;
 const _: () = assert!(SCROLL_BACK_IDLE_FRAMES >= 2);
 
 /// Whether a `(width, height)` target of `format` fits within [`SCROLL_BACK_MAX_BYTES`] so the

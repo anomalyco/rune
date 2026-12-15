@@ -296,14 +296,24 @@ impl<S: 'static> Runtime<S> {
         /// ```
         driver pub fn back_gesture(&mut self, event: crate::BackGestureEvent) -> bool;
         #[cfg(any(all(target_os = "ios", feature = "accessibility"), test))]
-        driver pub(crate) fn perform_magic_tap_node(&mut self, target: accesskit::NodeId) -> bool;
+        driver pub(crate) fn perform_magic_tap_node(&mut self, target: rune_a11y::NodeId) -> bool;
 
         // ── Keys, IME, physical & modifiers ────────────────────────────────────────────────────────
 
         core_mut pub fn key(&mut self, ev: KeyEvent);
         core_mut pub fn repeat_key(&mut self, ev: KeyEvent);
-        core_mut pub fn ime(&mut self, ev: Ime);
-        core_mut pub fn finish_composition(&mut self);
+    }
+
+    #[inline]
+    pub fn ime(&mut self, ev: Ime) {
+        crate::runtime::hooks::register_edit();
+        self.core_mut().ime(ev);
+    }
+
+    #[inline]
+    pub fn finish_composition(&mut self) {
+        crate::runtime::hooks::register_edit();
+        self.core_mut().finish_composition();
     }
 
     #[inline(always)]
@@ -324,6 +334,24 @@ impl<S: 'static> Runtime<S> {
         core_mut pub(crate) fn paste_result_queued(&mut self, id: u64, content: Option<crate::ClipboardContent>) -> bool;
         #[cfg(test)]
         core_mut pub(crate) fn cancel_pending_pastes(&mut self);
+        /// The active input method's cursor or preedit area in view points
+        /// (`[x, y, width, height]`), or `None` when no editable text field (or
+        /// [`El::ime_cursor`](crate::El::ime_cursor)) owns the input method, or when the focused
+        /// field is secure or inside an [`El::secure`](crate::El::secure) subtree.
+        core pub fn ime_area(&self) -> Option<[f32; 4]>;
+        /// The active input method's cursor or preedit area in window points
+        /// (`[x, y, width, height]`), converted via [`Self::to_window`], or `None` when
+        /// [`Self::ime_area`] is `None`.
+        core pub fn window_ime_area(&self) -> Option<[f32; 4]>;
+        /// The focused editable field's text window around its selection for platform input
+        /// methods (reconversion and context-aware conversion), or `None` when no editable field
+        /// is focused, while a composition is open, or when the focused field is secure or inside
+        /// an [`El::secure`](crate::El::secure) subtree.
+        core pub fn ime_text(&self) -> Option<crate::edit::ImeText>;
+        /// The focused field's open IME composition (preedit) text and optional byte cursor range
+        /// within it, or `None` when no composition is open or when the focused field is secure or
+        /// inside an [`El::secure`](crate::El::secure) subtree.
+        core pub fn focused_preedit(&self) -> Option<(&str, Option<(usize, usize)>)>;
         core pub fn has_secure_focus(&self) -> bool;
         core pub fn has_focus(&self) -> bool;
         core_mut pub fn set_modifier_keys(&mut self, enabled: bool);
@@ -332,6 +360,9 @@ impl<S: 'static> Runtime<S> {
         core_mut pub fn set_key_modifier_state(&mut self, state: crate::KeyModifierState);
         /// Current extended modifier and lock state reported by [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).
         core pub fn key_modifier_state(&self) -> crate::KeyModifierState;
+        /// Currently held standard keyboard modifiers (`shift`, `ctrl`, `alt`, `logo`, `cmd`),
+        /// updated immediately as physical keyboard and modifier events arrive.
+        core pub fn held_mods(&self) -> crate::Mods;
         /// Opt into hardware media transport keys ([`Key::Media`](crate::Key::Media)), matching
         /// [`App::media_keys`](crate::App::media_keys). Off by default so apps without it receive
         /// no media key events.
@@ -438,6 +469,16 @@ impl<S: 'static> Runtime<S> {
         /// request, minimize, or window menu request; for `Menu`, `tx.key_fallback()` reports
         /// `Some(KeyFallback::Menu)` and an unconsumed press counts as handled).
         driver pub fn physical_key_input_with_fallback(&mut self, event: PhysicalInput, key: KeyEvent, base: Option<char>, fallback: crate::KeyFallback);
+        /// Like [`Self::physical_key_input`], with an optional logical [`KeyEvent`] and a
+        /// layout-level logical modifier override (such as
+        /// [`Modifier::AltGraph`](crate::Modifier::AltGraph) when physical `AltRight` is mapped to
+        /// `ISO_Level3_Shift`).
+        ///
+        /// Pass `key: None` for standalone modifier presses/releases or
+        /// [`PhysicalInput::Modifiers`] observations. Returns `true` when the host needs to
+        /// request a frame for this event (and `false` for a no-op observation at rest when no
+        /// handler or pending modifier release reacts).
+        driver pub fn physical_key_input_with_modifier(&mut self, event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, logical_modifier: Option<crate::Modifier>) -> bool;
         #[cfg_attr(any(target_os = "windows", target_os = "ios", target_os = "android"), allow(dead_code))]
         driver pub(crate) fn physical_with_fallback(&mut self, event: PhysicalInput, key: Option<KeyEvent>) -> bool;
         driver pub(crate) fn physical_then(&mut self, event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>) -> bool;

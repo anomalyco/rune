@@ -8,6 +8,7 @@ autotests = false
 
 [features]
 default = []
+node-graph = []
 serde = ["dep:serde"]
 
 [dependencies]
@@ -15,7 +16,7 @@ rune = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
-rune = { workspace = true, default-features = true }
+rune = { workspace = true, default-features = true, features = ["split"] }
 serde_json = { workspace = true }
 
 [lints]

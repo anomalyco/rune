@@ -356,3 +356,223 @@ fn drop_hidden_masks_clears_cached_text_quads_and_repaints_cleanly() {
     rt.frame(1.0 / 60.0);
     assert!(!rt.instances.is_empty());
 }
+
+#[test]
+fn crate_root_companion_api_isolates_runtimes_and_detached_fallback() {
+    use crate::{
+        commit_generation, is_live_commit, register_thread_rest_hook, register_thread_trim_hook,
+        runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
+    };
+
+    #[derive(Default)]
+    struct FallbackSlot {
+        tag: u64,
+        rest_count: usize,
+        last_rest_gen: Option<u64>,
+        trim_count: usize,
+        last_trim_gen: Option<u64>,
+    }
+
+    fn rest_initial(slot: &mut FallbackSlot, commit_gen: u64) {
+        slot.rest_count += 1;
+        slot.last_rest_gen = Some(commit_gen);
+    }
+
+    fn trim_initial(slot: &mut FallbackSlot, commit_gen: u64) {
+        slot.trim_count += 1;
+        slot.last_trim_gen = Some(commit_gen);
+    }
+
+    fn rest_ignored(slot: &mut FallbackSlot, _: u64) {
+        slot.rest_count += 100;
+    }
+
+    fn trim_ignored(slot: &mut FallbackSlot, _: u64) {
+        slot.trim_count += 100;
+    }
+
+    #[derive(Default)]
+    struct RestOnlySlot {
+        tag: u64,
+        rest_count: usize,
+        last_rest_gen: Option<u64>,
+    }
+
+    fn rest_only(slot: &mut RestOnlySlot, commit_gen: u64) {
+        slot.rest_count += 1;
+        slot.last_rest_gen = Some(commit_gen);
+    }
+
+    thread_local! {
+        static THREAD_RESTS: Cell<usize> = const { Cell::new(0) };
+        static THREAD_TRIMS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn on_thread_rest() {
+        THREAD_RESTS.set(THREAD_RESTS.get() + 1);
+    }
+
+    fn on_thread_trim() {
+        THREAD_TRIMS.set(THREAD_TRIMS.get() + 1);
+    }
+
+    struct Capture {
+        fallback: Weak<RefCell<FallbackSlot>>,
+        rest_only: Weak<RefCell<RestOnlySlot>>,
+        rt_gen: u64,
+        global_gen: u64,
+    }
+
+    struct ViewState {
+        tag: u64,
+        out: Rc<RefCell<Option<Capture>>>,
+    }
+
+    fn view(s: &ViewState, _: &mut Cx<ViewState>) -> El {
+        let slot_a = runtime_slot_with_trim(FallbackSlot::default, Some(rest_initial), Some(trim_initial));
+        let slot_b = runtime_slot_with_trim(FallbackSlot::default, Some(rest_ignored), Some(trim_ignored));
+        assert!(Rc::ptr_eq(&slot_a, &slot_b));
+        slot_a.borrow_mut().tag = s.tag;
+
+        let simple = runtime_slot(RestOnlySlot::default, Some(rest_only));
+        simple.borrow_mut().tag = s.tag * 10;
+
+        *s.out.borrow_mut() = Some(Capture {
+            fallback: Rc::downgrade(&slot_a),
+            rest_only: Rc::downgrade(&simple),
+            rt_gen: runtime_commit_generation(),
+            global_gen: commit_generation(),
+        });
+        el()
+    }
+
+    std::thread::spawn(|| {
+        register_thread_rest_hook(on_thread_rest);
+        register_thread_rest_hook(on_thread_rest);
+        register_thread_trim_hook(on_thread_trim);
+        register_thread_trim_hook(on_thread_trim);
+        THREAD_RESTS.set(0);
+        THREAD_TRIMS.set(0);
+
+        // Outside an active Runtime view build: detached fallback store and global generation.
+        assert_eq!(runtime_commit_generation(), commit_generation());
+        assert!(!is_live_commit(0));
+
+        let detached = runtime_slot_with_trim(FallbackSlot::default, Some(rest_initial), Some(trim_initial));
+        detached.borrow_mut().tag = 999;
+        let detached_again = runtime_slot_with_trim(FallbackSlot::default, Some(rest_ignored), Some(trim_ignored));
+        assert!(Rc::ptr_eq(&detached, &detached_again));
+
+        let detached_simple = runtime_slot(RestOnlySlot::default, Some(rest_only));
+        detached_simple.borrow_mut().tag = 888;
+
+        let cap_a: Rc<RefCell<Option<Capture>>> = Rc::new(RefCell::new(None));
+        let cap_b: Rc<RefCell<Option<Capture>>> = Rc::new(RefCell::new(None));
+
+        let mut rt_a = Runtime::new(
+            ViewState { tag: 1, out: Rc::clone(&cap_a) },
+            view,
+            (100.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        let mut rt_b = Runtime::new(
+            ViewState { tag: 2, out: Rc::clone(&cap_b) },
+            view,
+            (100.0, 100.0),
+            Env::new(true, 1.0),
+        );
+
+        rt_a.frame(0.0);
+        rt_b.frame(0.0);
+        let global_b1 = cap_b.borrow().as_ref().unwrap().global_gen;
+        rt_b.update(|s, _| s.tag = 22);
+        rt_b.frame(0.0);
+
+        // Detached fallback remains completely isolated from live runtimes.
+        assert_eq!(runtime_commit_generation(), commit_generation());
+        let cap_a_ref = cap_a.borrow();
+        let cap_b_ref = cap_b.borrow();
+        let a = cap_a_ref.as_ref().unwrap();
+        let b = cap_b_ref.as_ref().unwrap();
+        let a_slot = a.fallback.upgrade().unwrap();
+        let b_slot = b.fallback.upgrade().unwrap();
+        let a_simple = a.rest_only.upgrade().unwrap();
+        let b_simple = b.rest_only.upgrade().unwrap();
+
+        assert!(!Rc::ptr_eq(&detached, &a_slot));
+        assert!(!Rc::ptr_eq(&detached, &b_slot));
+        assert!(!Rc::ptr_eq(&a_slot, &b_slot));
+        assert!(!Rc::ptr_eq(&detached_simple, &a_simple));
+        assert!(!Rc::ptr_eq(&a_simple, &b_simple));
+
+        assert_eq!(a.rt_gen, 1);
+        assert_eq!(b.rt_gen, 2);
+        assert!(is_live_commit(a.global_gen));
+        assert!(is_live_commit(b.global_gen));
+        assert!(!is_live_commit(global_b1));
+        assert_eq!(a_slot.borrow().tag, 1);
+        assert_eq!(b_slot.borrow().tag, 22);
+        assert_eq!(a_simple.borrow().tag, 10);
+        assert_eq!(b_simple.borrow().tag, 220);
+        assert_eq!(detached.borrow().tag, 999);
+        assert_eq!(detached_simple.borrow().tag, 888);
+
+        let a_global = a.global_gen;
+        let b_global = b.global_gen;
+        drop(a_slot);
+        drop(b_slot);
+        drop(a_simple);
+        drop(b_simple);
+        let a_weak = a.fallback.clone();
+        let b_weak = b.fallback.clone();
+        let a_simple_weak = a.rest_only.clone();
+        let b_simple_weak = b.rest_only.clone();
+        drop(cap_a_ref);
+        drop(cap_b_ref);
+
+        // Trim fires only the initial trim callback on rt_b plus the deduplicated thread trim hook.
+        rt_b.core_mut().trim_unused();
+        assert_eq!(b_weak.upgrade().unwrap().borrow().trim_count, 1);
+        assert_eq!(b_weak.upgrade().unwrap().borrow().last_trim_gen, Some(2));
+        assert_eq!(a_weak.upgrade().unwrap().borrow().trim_count, 0);
+        assert_eq!(detached.borrow().trim_count, 0);
+        assert_eq!(THREAD_TRIMS.get(), 1);
+        assert_eq!(THREAD_RESTS.get(), 0);
+
+        // Resting rt_b while rt_a stays active runs rt_b's initial rest callbacks + thread trim hook.
+        rt_b.rest();
+        assert_eq!(b_weak.upgrade().unwrap().borrow().rest_count, 1);
+        assert_eq!(b_weak.upgrade().unwrap().borrow().last_rest_gen, Some(2));
+        assert_eq!(b_simple_weak.upgrade().unwrap().borrow().rest_count, 1);
+        assert_eq!(b_simple_weak.upgrade().unwrap().borrow().last_rest_gen, Some(2));
+        assert_eq!(a_weak.upgrade().unwrap().borrow().rest_count, 0);
+        assert_eq!(detached.borrow().rest_count, 0);
+        assert_eq!(THREAD_TRIMS.get(), 2);
+        assert_eq!(THREAD_RESTS.get(), 0);
+
+        // Resting rt_a puts every live runtime at rest, firing rt_a's rest callbacks + thread rest hook.
+        rt_a.rest();
+        assert_eq!(a_weak.upgrade().unwrap().borrow().rest_count, 1);
+        assert_eq!(a_weak.upgrade().unwrap().borrow().last_rest_gen, Some(1));
+        assert_eq!(a_simple_weak.upgrade().unwrap().borrow().rest_count, 1);
+        assert_eq!(a_simple_weak.upgrade().unwrap().borrow().last_rest_gen, Some(1));
+        assert_eq!(detached.borrow().rest_count, 0);
+        assert_eq!(detached_simple.borrow().rest_count, 0);
+        assert_eq!(THREAD_TRIMS.get(), 2);
+        assert_eq!(THREAD_RESTS.get(), 1);
+
+        // Dropping both runtimes releases their slots while detached slots survive untouched.
+        drop(rt_a);
+        drop(rt_b);
+        assert!(a_weak.upgrade().is_none());
+        assert!(b_weak.upgrade().is_none());
+        assert!(a_simple_weak.upgrade().is_none());
+        assert!(b_simple_weak.upgrade().is_none());
+        assert_eq!(detached.borrow().tag, 999);
+        assert_eq!(detached_simple.borrow().tag, 888);
+        assert!(is_live_commit(b_global));
+        assert!(!is_live_commit(a_global));
+    })
+    .join()
+    .unwrap();
+}

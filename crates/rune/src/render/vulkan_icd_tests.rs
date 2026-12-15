@@ -347,6 +347,111 @@ fn manifest_parsing_resolves_paths_and_filters_arch() {
         ParsedManifest::Invalid
     );
 }
+#[test]
+fn manifest_parsing_handles_escapes_nested_fields_and_strict_rfc8259_errors() {
+    let dir = Path::new("/usr/share/vulkan/icd.d");
+
+    // Escaped slashes, unicode escapes, surrogate pair, and sibling nested structures.
+    let complex = br#"{
+        "file_format_version": "1.0.1",
+        "meta": {"nested": [1, -2.5e+3, true, false, null, {"a": "\u0041\uD83D\uDE80"}]},
+        "ICD": {
+            "api_version": "1.3.290",
+            "extra": [{"k": "v"}],
+            "library_path": "\/usr\/lib64\/libvulkan_\u0069ntel.so",
+            "library_arch": "64",
+            "is_portability_driver": false
+        }
+    }"#;
+    assert_eq!(
+        parse_manifest_json(complex, dir, "64"),
+        ParsedManifest::Library(PathBuf::from("/usr/lib64/libvulkan_intel.so"))
+    );
+
+    // Wrong field types -> Invalid.
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"ICD":{"library_path":"/usr/lib64/liba.so","is_portability_driver":"true"}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"ICD":{"library_path":"/usr/lib64/liba.so","library_arch":64}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(br#"{"ICD":{"library_path":123}}"#, dir, "64"),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(br#"{"ICD":["not","an","object"]}"#, dir, "64"),
+        ParsedManifest::Invalid
+    );
+
+    // Trailing garbage, trailing comma, unescaped control char, leading zero, lone surrogate -> Invalid.
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"ICD":{"library_path":"/usr/lib64/liba.so"}} trailing"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"ICD":{"library_path":"/usr/lib64/liba.so",}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            b"{\"ICD\":{\"library_path\":\"/usr/lib64/lib\na.so\"}}",
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"bad": 01, "ICD":{"library_path":"/usr/lib64/liba.so"}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"ICD":{"library_path":"/usr/lib64/\uD800.so"}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"overflow": 1e400, "ICD":{"library_path":"/usr/lib64/liba.so"}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"overflow": -1e400, "ICD":{"library_path":"/usr/lib64/liba.so"}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+}
 
 #[test]
 fn scan_discovers_priority_ordered_libraries_and_ignores_other_vendors() {

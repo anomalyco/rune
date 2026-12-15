@@ -27,34 +27,175 @@ impl RuntimeCore {
             && self.paint.keep.moved.iter().copied().all(only_slides)
     }
 
+    /// Whether the last completed paint pass recorded an in-place hard-blinking caret slot.
+    #[inline]
+    pub(in crate::runtime) fn has_hard_caret_slot(&self) -> bool {
+        self.paint
+            .keep
+            .cycles
+            .caret_pulse
+            .as_ref()
+            .is_some_and(CaretPulseSlot::is_hard)
+    }
+
+    /// Whether any painted loop or GPU dot cycle on the last completed paint pass is still
+    /// actively running (excluding finished finite `El::loop_times` tracks and `reduced_motion`
+    /// held-still loops).
+    #[inline]
+    pub(in crate::runtime) fn has_running_painted_loop(&self) -> bool {
+        if !self.paint.fast.had_painted_loop {
+            return false;
+        }
+        let keep = &self.paint.keep.cycles;
+        if self.motion.loops_active() || keep.dot_cycle_count > 0 {
+            return true;
+        }
+        let store = self.scene.store();
+        keep.drawn_loops.iter().any(|&i| {
+            self.tree.nodes.get(i).is_some_and(|n| {
+                let node_t = store.node_time(n.id);
+                self.motion.loop_runs(n.id, node_t, self.reduced_motion)
+                    || self.motion.loop_track(n.id).is_some_and(|tr| {
+                        !tr.held(self.reduced_motion) && tr.pending_start(node_t).is_some()
+                    })
+            })
+        })
+    }
+
+    /// Whether any recorded `track_slots` entry currently conflicts with quiet loop patching.
+    ///
+    /// Dormant `OpacitySource::LiveTween` entries (e.g. a settled `Tween::linear` or overlay
+    /// scrollbar opacity binding left recorded in `track_slots` after settling) are permitted when
+    /// no scene track, `AnimSource::TRACKS | AnimSource::LIVE`, dirty live lane, or external live
+    /// wake is pending; any real `Live::set` / active track immediately fails closed.
+    #[inline]
+    fn has_active_quiet_track_conflict(&self) -> bool {
+        let track_slots = &self.paint.keep.cycles.track_slots;
+        if track_slots.is_empty() {
+            return false;
+        }
+        let live_quiet = !self.scene.store().running()
+            && (self.motion.anim_sources() & (AnimSource::TRACKS | AnimSource::LIVE)) == 0
+            && !self.frame.live.dirty()
+            && !self.live_pending();
+        if !live_quiet {
+            return true;
+        }
+        track_slots
+            .iter()
+            .any(|s| s.source != fast::OpacitySource::LiveTween)
+    }
+
+    /// Whether `self.paint.keep.moved` contains no nodes outside the currently recorded
+    /// `CyclePaint::slides` subtrees (always true when empty).
+    #[inline]
+    pub(in crate::runtime) fn quiet_moved_clean(&self) -> bool {
+        let slides = &self.paint.keep.cycles.slides;
+        if slides.is_empty() {
+            return self.paint.keep.moved.is_empty();
+        }
+        let nodes = &self.tree.nodes;
+        let only_slides = |id: NodeId| slides.iter().any(|sl| sl.owns_subtree_id(nodes, id));
+        self.paint.keep.moved.iter().copied().all(only_slides)
+    }
+
+    /// Whether any painted [`crate::render::ElementShaderDraw`] lacks a unique owning mounted
+    /// static (non-clock, non-`Live`, non-texture) `El::shader` node or fails marker/spec
+    /// verification.
+    pub(in crate::runtime) fn has_dynamic_or_unowned_element_shader(&self) -> bool {
+        let draws = self.paint.element_shaders();
+        if draws.is_empty() {
+            return false;
+        }
+        let recs = &self.paint.keep.recs;
+        if !self.paint.keep.is_recording()
+            || self.paint.has_active_retained_layers()
+            || recs.len() != self.tree.nodes.len()
+        {
+            return true;
+        }
+        for (draw_idx, draw) in draws.iter().enumerate() {
+            let layer_idx = draw.layer_instance;
+            if draws[..draw_idx]
+                .iter()
+                .any(|prev| prev.layer_instance == layer_idx)
+            {
+                return true;
+            }
+            let Some(inst) = self.instances.get(layer_idx as usize) else {
+                return true;
+            };
+            if inst.kind() != Some(crate::render::Kind::Layer)
+                || inst.params[3] != crate::render::LAYER_SHADER_PARAM
+                || inst.uv != crate::render::pack_u64_f32(draw.state_hash)
+            {
+                return true;
+            }
+            // In DFS pre-order, the highest-index node whose base-stream instance span contains
+            // `layer_idx` is the exact innermost owner that emitted that layer marker.
+            let extras = &self.paint.keep.rec_extras;
+            let Some(owner) = recs.iter().enumerate().rev().find_map(|(i, rec)| {
+                let inst = rec.inst(extras);
+                (rec.capture_slot() == 0 && inst[0] <= layer_idx && layer_idx < inst[1])
+                    .then_some(i)
+            }) else {
+                return true;
+            };
+            let node = &self.tree.nodes[owner];
+            if recs[owner].id != node.id || node.hidden() {
+                return true;
+            }
+            let Some(shader) = node.vis.cold.get().and_then(|vc| vc.shader.as_ref()) else {
+                return true;
+            };
+            if shader.has_live()
+                || shader.has_textures()
+                || shader.uses_clock()
+                || draw.time != 0.0
+                || shader.spec().content_hash() != draw.spec.content_hash()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether the last completed paint pass recorded only `loop_step`-patchable loops, animated
-    /// SVG icons, and/or a pulsing caret slot, with zero mixed deadlines, zero retained-layer
-    /// conflicts, no hard-blink caret toggle due at `self.clock`, and every active slot intact and
-    /// ready for in-place patching.
+    /// SVG icons, and/or a pulsing or hard-blinking caret slot, with zero mixed deadlines, zero
+    /// retained-layer conflicts, no unrecorded hard-blink caret toggle due at `self.clock`, and
+    /// every active slot intact and ready for in-place patching.
     pub(in crate::runtime) fn quiet_loop_slots_eligible(&self) -> bool {
+        let keep = &self.paint.keep.cycles;
+        let has_caret_pulse_slot = keep.caret_pulse.as_ref().is_some_and(CaretPulseSlot::is_pulse);
+        let has_caret_hard_slot = keep.caret_pulse.as_ref().is_some_and(CaretPulseSlot::is_hard);
         if self.paint.is_snapshot()
             || self.loop_check_on()
             || !self.live_visible()
             || self.time_scale <= 0.0
             || self.paint.has_busy_retained_layers()
             || self
-                .edit
-                .caret_blink
-                .due()
-                .is_some_and(|(_, due)| self.clock + CARET_BLINK_EPS >= due)
+                .motion
+                .scroll_hold_wake()
+                .is_some_and(|(due, _)| self.clock >= due)
+            || (!has_caret_hard_slot
+                && self
+                    .edit
+                    .caret_blink
+                    .due()
+                    .is_some_and(|(_, due)| self.clock + CARET_BLINK_EPS >= due))
         {
             return false;
         }
-        let keep = &self.paint.keep.cycles;
         if keep.mixed
             || keep.retained_conflict
             || keep.generation != self.commit.commits
-            || !keep.track_slots.is_empty()
-            || !keep.scrolls.is_empty()
+            || self.has_active_quiet_track_conflict()
+            || (!keep.scrolls.is_empty()
+                && ((self.motion.anim_sources() & AnimSource::SCROLL) != 0
+                    || self.has_active_scroll_coast()))
         {
             return false;
         }
-        let has_caret_pulse_slot = keep.caret_pulse.is_some();
         let has_caret_pulse = self.edit.caret_blink.is_pulsing();
         if has_caret_pulse
             && (!has_caret_pulse_slot
@@ -63,6 +204,9 @@ impl RuntimeCore {
         {
             return false;
         }
+        let has_caret_hard = has_caret_hard_slot
+            && self.caret_blink_eligible()
+            && self.host.system_caret_blink.is_some();
         let loops = keep.slots.len()
             + keep.rotations.len()
             + keep
@@ -74,7 +218,7 @@ impl RuntimeCore {
         let has_icons = !keep.icons.is_empty();
         let has_dot_cycles = keep.dot_cycle_count > 0;
         let has_running_loops = loops > 0 || has_dot_cycles;
-        let has_caret = has_caret_pulse && has_caret_pulse_slot;
+        let has_caret = (has_caret_pulse && has_caret_pulse_slot) || has_caret_hard;
         if !has_running_loops && !has_icons && !has_caret {
             return false;
         }
@@ -91,12 +235,13 @@ impl RuntimeCore {
         {
             return false;
         }
-        if (self.motion.loops_active() || self.paint.fast.had_painted_loop) && !has_running_loops {
+        if (self.motion.loops_active() || self.has_running_painted_loop()) && !has_running_loops {
             return false;
         }
         if !self.slots_hold() || (has_icons && !self.icon_slots_ready()) {
             return false;
         }
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if let Some(rewind) = self.motion.rewind() {
             if !rewind.can_record_unchanged(self.motion.rewind_writer_id(), self.viewport) {
                 return false;
@@ -129,7 +274,7 @@ impl RuntimeCore {
         let t = self.t;
         let has_icons = !self.paint.keep.cycles.icons.is_empty();
         let has_caret_pulse = self.edit.caret_blink.is_pulsing();
-        let rewind_active = self.motion.rewind().is_some_and(|r| !r.is_paused());
+        let rewind_active = self.motion.rewind_recording();
         // Validate every fallible pose and splice plan before mutating `self.instances` or any
         // runtime state.
         self.paint
@@ -156,9 +301,10 @@ impl RuntimeCore {
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);
         }
-        let mut patched = Vec::new();
-        self.sample_cycle_slots(&mut patched);
-        self.apply_rotations(&turns, &mut patched);
+        let mut patched = std::mem::take(&mut self.paint.keep.cycles.quiet_patched);
+        patched.clear();
+        self.sample_cycle_slots_with(&mut patched, false);
+        self.apply_rotations_with(&turns, &mut patched, false);
         self.paint.apply_slides(
             &self.tree.nodes,
             &self.scene,
@@ -188,6 +334,7 @@ impl RuntimeCore {
         }
         self.paint.icon_anim_wake = icon_wake;
         self.rearm_loop_wake(icon_wake);
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if rewind_active {
             let empty_opacity = fast::OpacityPlan {
                 track_updates: Vec::new(),
@@ -211,6 +358,8 @@ impl RuntimeCore {
         } else {
             self.sync_quiet_idle_upload_prefix(&patched, pre);
         }
+        patched.clear();
+        self.paint.keep.cycles.quiet_patched = patched;
         self.paint.record_idle_skip_hits(self.tree.nodes.len());
         let mut sources = 0u16;
         if self.motion.loops_active() {
@@ -232,3 +381,6 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "../cycle_quiet_tests.rs"]
 mod quiet_tests;
+#[cfg(test)]
+#[path = "unchanged_leak_tests.rs"]
+mod unchanged_leak_tests;

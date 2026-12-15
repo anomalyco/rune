@@ -323,8 +323,15 @@ fn glyph_cache_entries_table_shrinks_with_1_25x_hysteresis_and_syncs_gauge() {
         "320 entries should allocate a 512-bucket table, got cap {peak_cap}",
     );
 
-    // Soft active trim drops the 160 unheld layouts and orphaned glyph entries; 1.25x hysteresis
-    // shrinks the map from 512 buckets (`448`) down to 256 buckets (`224`, which 2x left unshrunk).
+    // Advance past SOFT_TRIM_STALE_FRAMES (120) so the 160 cache-only unheld entries become
+    // eligible for soft active eviction even while the 16 MiB layout cache retains their layouts.
+    for _ in 0..=120 {
+        ts.begin_frame();
+        ts.end_commit();
+    }
+
+    // Soft active trim drops the 160 stale unheld entries; 1.25x hysteresis shrinks the map
+    // from 512 buckets (`448`) down to 256 buckets (`224`, which 2x left unshrunk).
     ts.trim_unused();
     assert_eq!(ts.glyph_cache.len(), 160);
     let active_cap = ts.glyph_cache.entries.capacity();
@@ -607,7 +614,8 @@ fn cold_trim_and_rest_reclaim_idle_overflow_pages_and_sparse_tall_page0() {
 
 #[test]
 fn evict_to_and_rest_pin_mounted_rc_layouts_without_touch_kept_layouts() {
-    let mut text = TextSystem::default();
+    let _lang = crate::ThreadLanguageGuard::new();
+    let mut text = TextSystem::with_config(FontConfig::new().system_fonts(false));
     let style = TextStyle::new(13.0, 400.0);
 
     // Commit 0: hold one layout Rc (mounted node) while dropping 300 large unheld layouts.
@@ -735,4 +743,90 @@ fn dense_idle_page0_is_preserved_while_sparse_tall_idle_page0_is_compacted() {
     );
     assert_eq!(dense.atlas.page_used_rows(0), 0);
     assert_eq!(dense.atlas.cpu_bytes(), 0);
+}
+
+#[test]
+fn hash_and_deque_usable_cap_guards_repeat_shrink_to() {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    fn check_map<K: Eq + std::hash::Hash, V>(cap: usize) {
+        let mut map: HashMap<K, V> = HashMap::with_capacity(256);
+        let limit = crate::hash_usable_cap(cap);
+        assert!(map.capacity() > limit);
+        map.shrink_to(cap);
+        assert!(
+            map.capacity() <= limit,
+            "HashMap::shrink_to({cap}) left capacity {} > hash_usable_cap({cap}) = {limit}",
+            map.capacity()
+        );
+    }
+
+    fn check_set<K: Eq + std::hash::Hash>(cap: usize) {
+        let mut set: HashSet<K> = HashSet::with_capacity(256);
+        let limit = crate::hash_usable_cap(cap);
+        assert!(set.capacity() > limit);
+        set.shrink_to(cap);
+        assert!(
+            set.capacity() <= limit,
+            "HashSet::shrink_to({cap}) left capacity {} > hash_usable_cap({cap}) = {limit}",
+            set.capacity()
+        );
+    }
+
+    for cap in [0usize, 1, 2, 3, 4, 7, 8, 14, 15, 16, 20, 28, 32, 56, 64, 112, 128] {
+        check_map::<u8, u8>(cap);
+        check_map::<u64, u64>(cap);
+        check_map::<u64, [u64; 8]>(cap);
+        check_set::<u8>(cap);
+        check_set::<u64>(cap);
+        check_set::<[u64; 8]>(cap);
+
+        let mut deque: VecDeque<usize> = VecDeque::with_capacity(256);
+        deque.shrink_to(cap);
+        let cap_after_first = deque.capacity();
+        let ptr_after_first = deque.as_slices().0.as_ptr();
+        deque.shrink_to(cap);
+        assert_eq!(deque.capacity(), cap_after_first);
+        assert_eq!(deque.as_slices().0.as_ptr(), ptr_after_first);
+    }
+}
+
+#[test]
+fn touch_text_layouts_reuses_scratch_buffers_across_repeat_rest() {
+    let mut ts = TextSystem::default();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let style = TextStyle::new(14.0, 400.0);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+    let l1 = ts.layout_rich("Visible heading", &[], style, 1.0, Some(300.0));
+    let l2 = ts.layout_rich("Visible subtitle", &[], style, 1.0, Some(300.0));
+    let _ = cached(&mut ts, &l1, [0.0, 0.0], 1.0, false, all.clone());
+    let _ = cached(&mut ts, &l2, [0.0, 24.0], 1.0, false, all);
+    let visible = [TextLayout::Single(Rc::clone(&l1)), TextLayout::Single(Rc::clone(&l2))];
+
+    ts.begin_frame();
+    let bytes_before_touch = ts.glyph_cache.retained_bytes();
+    ts.glyph_cache.touch_text_layouts(visible.iter());
+    assert!(
+        ts.glyph_cache.retained_bytes() > bytes_before_touch,
+        "retained_bytes must account for touch_single scratch capacity"
+    );
+    if procwatch::gauges_enabled() {
+        assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+    }
+    ts.glyph_cache.trim(true);
+    let cap_after_first = ts.glyph_cache.touch_single.capacity();
+    assert!(cap_after_first > 0);
+    assert!(cap_after_first <= crate::hash_usable_cap(64));
+
+    ts.glyph_cache.touch_text_layouts(visible.iter());
+    ts.glyph_cache.trim(true);
+    assert_eq!(
+        ts.glyph_cache.touch_single.capacity(),
+        cap_after_first,
+        "repeat touch + trim(true) must keep scratch capacity stable with zero reallocations"
+    );
+    assert_eq!(ts.glyph_cache.len(), 2);
+    if procwatch::gauges_enabled() {
+        assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+    }
 }

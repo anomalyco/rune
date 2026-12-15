@@ -17,9 +17,15 @@ mod color;
 mod css;
 #[cfg(feature = "svg")]
 mod depth;
-#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg"))))]
+#[cfg(feature = "native-svg")]
+#[doc(hidden)]
+pub mod native;
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg"))))]
 pub(crate) mod header;
+mod options;
 pub(crate) mod sanitize;
+
+pub use options::SvgRasterOptions;
 
 #[cfg(feature = "svg")]
 mod imp {
@@ -28,6 +34,9 @@ mod imp {
 
     use resvg::{tiny_skia, usvg};
 
+    #[cfg(feature = "svg-text")]
+    use super::options::PreparedSvgFonts;
+    use super::options::SvgRasterOptions;
     use super::{budget, color};
     use crate::{ImageError, ImageLimits, MAX_SIDE, gzip, header};
 
@@ -65,14 +74,34 @@ mod imp {
     /// `data:` URLs accept validated raster formats (satisfying [`MAX_SIDE`] and [`MAX_ALLOC`])
     /// and bounded `image/svg+xml` nested SVGs up to [`MAX_SUB_SVG_DEPTH`] and
     /// [`MAX_SUB_SVG_BYTES`] (`text/plain` SVG fall-through remains refused).
+    #[cfg(all(test, feature = "png"))]
     pub(super) fn svg_options(
         rejected: Arc<OnceLock<ImageError>>,
         sub_depth: usize,
         sub_count: Arc<AtomicUsize>,
         max_xml_depth: usize,
     ) -> usvg::Options<'static> {
+        svg_options_with_fonts(
+            rejected,
+            sub_depth,
+            sub_count,
+            max_xml_depth,
+            #[cfg(feature = "svg-text")]
+            None,
+        )
+    }
+
+    fn svg_options_with_fonts(
+        rejected: Arc<OnceLock<ImageError>>,
+        sub_depth: usize,
+        sub_count: Arc<AtomicUsize>,
+        max_xml_depth: usize,
+        #[cfg(feature = "svg-text")] fonts: Option<Arc<PreparedSvgFonts>>,
+    ) -> usvg::Options<'static> {
         use usvg::{ImageHrefResolver, ImageKind, Options};
-        Options {
+        #[cfg(feature = "svg-text")]
+        let sub_fonts = fonts.clone();
+        let opts = Options {
             max_depth: max_xml_depth as u32,
             image_href_resolver: ImageHrefResolver {
                 resolve_string: Box::new(|_, _| None),
@@ -109,6 +138,8 @@ mod imp {
                                 sub_depth + 1,
                                 Arc::clone(&rejected),
                                 Arc::clone(&sub_count),
+                                #[cfg(feature = "svg-text")]
+                                sub_fonts.clone(),
                             ) {
                                 Ok(tree) => Some(ImageKind::SVG(tree)),
                                 Err(err) => {
@@ -135,13 +166,27 @@ mod imp {
                 }),
             },
             ..Options::default()
-        }
+        };
+        #[cfg(feature = "svg-text")]
+        let opts = match fonts {
+            Some(prepared) => prepared.apply(opts),
+            None => opts,
+        };
+        opts
     }
 
     fn svg_tree(bytes: &[u8]) -> Result<usvg::Tree, ImageError> {
         let rejected = Arc::new(OnceLock::new());
         let sub_count = Arc::new(AtomicUsize::new(0));
-        svg_tree_at_depth(bytes, MAX_SVG_BYTES, 0, rejected, sub_count)
+        svg_tree_at_depth(
+            bytes,
+            MAX_SVG_BYTES,
+            0,
+            rejected,
+            sub_count,
+            #[cfg(feature = "svg-text")]
+            None,
+        )
     }
 
     fn svg_tree_at_depth(
@@ -150,6 +195,7 @@ mod imp {
         sub_depth: usize,
         rejected: Arc<OnceLock<ImageError>>,
         sub_count: Arc<AtomicUsize>,
+        #[cfg(feature = "svg-text")] fonts: Option<Arc<PreparedSvgFonts>>,
     ) -> Result<usvg::Tree, ImageError> {
         if bytes.len() > max_bytes {
             return Err(ImageError("SVG is too large".into()));
@@ -171,7 +217,14 @@ mod imp {
         let doc = usvg::roxmltree::Document::parse_with_options(&text, xml_opt)
             .map_err(|e| ImageError(format!("SVG: {e}")))?;
         budget::check_xml_budget(&doc, max_xml_depth, max_bytes)?;
-        let opts = svg_options(Arc::clone(&rejected), sub_depth, sub_count, max_xml_depth);
+        let opts = svg_options_with_fonts(
+            Arc::clone(&rejected),
+            sub_depth,
+            sub_count,
+            max_xml_depth,
+            #[cfg(feature = "svg-text")]
+            fonts,
+        );
         let tree = usvg::Tree::from_xmltree(&doc, &opts).map_err(|e| ImageError(format!("SVG: {e}")))?;
         if let Some(err) = rejected.get() { return Err(err.clone()); }
         Ok(tree)
@@ -395,12 +448,11 @@ mod imp {
         svg_rgba_with_size_and_limits(bytes, px, ImageLimits::new())
     }
 
-    pub(super) fn svg_rgba_with_size_and_limits(
-        bytes: &[u8],
+    fn render_tree_rgba_with_size_and_limits(
+        tree: &usvg::Tree,
         px: u32,
         limits: ImageLimits,
     ) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
-        let tree = svg_tree(bytes)?;
         let size = tree.size();
         let intrinsic = [size.width(), size.height()];
         let px = if px == 0 {
@@ -417,10 +469,43 @@ mod imp {
             return Err(over_budget());
         }
         let t = tiny_skia::Transform::from_scale(k, k);
-        check_tree_budget(&tree, t, w, h, limits)?;
+        check_tree_budget(tree, t, w, h, limits)?;
         let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or_else(|| ImageError("empty SVG".into()))?;
-        resvg::render(&tree, t, &mut pixmap.as_mut());
+        resvg::render(tree, t, &mut pixmap.as_mut());
         Ok((w, h, intrinsic, demultiply_rgba(&pixmap)))
+    }
+
+    pub(super) fn svg_rgba_with_size_and_limits(
+        bytes: &[u8],
+        px: u32,
+        limits: ImageLimits,
+    ) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
+        let tree = svg_tree(bytes)?;
+        render_tree_rgba_with_size_and_limits(&tree, px, limits)
+    }
+
+    #[cfg(feature = "svg-text")]
+    pub(super) fn svg_rgba_with_options(
+        bytes: &[u8],
+        options: &SvgRasterOptions,
+    ) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        let fonts = PreparedSvgFonts::from_options(options)?.map(Arc::new);
+        let rejected = Arc::new(OnceLock::new());
+        let sub_count = Arc::new(AtomicUsize::new(0));
+        let tree = svg_tree_at_depth(bytes, MAX_SVG_BYTES, 0, rejected, sub_count, fonts)?;
+        let (w, h, _, rgba) =
+            render_tree_rgba_with_size_and_limits(&tree, options.max_side(), options.limits_value())?;
+        Ok((w, h, rgba))
+    }
+
+    #[cfg(not(feature = "svg-text"))]
+    pub(super) fn svg_rgba_with_options(
+        bytes: &[u8],
+        options: &SvgRasterOptions,
+    ) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        let (w, h, _, rgba) =
+            svg_rgba_with_size_and_limits(bytes, options.max_side(), options.limits_value())?;
+        Ok((w, h, rgba))
     }
 
     pub(super) fn svg_rgba(bytes: &[u8], px: u32) -> Result<(u32, u32, Vec<u8>), ImageError> {
@@ -494,7 +579,7 @@ pub(crate) fn svg_preflight_dimensions(
     imp::svg_preflight_dimensions(bytes, limits)
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
 pub(crate) fn svg_preflight_dimensions(
     bytes: &[u8],
     limits: crate::ImageLimits,
@@ -502,7 +587,7 @@ pub(crate) fn svg_preflight_dimensions(
     header::probe_dimensions(bytes, limits)
 }
 
-#[cfg(all(not(feature = "svg"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(not(feature = "svg"), not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))))]
 pub(crate) fn svg_preflight_dimensions(
     _: &[u8],
     _: crate::ImageLimits,
@@ -540,6 +625,53 @@ pub fn svg_rgba_cover(_: &[u8], _: u32) -> Result<Vec<u8>, ImageError> {
     Err(needs_svg_feature())
 }
 
+/// The refusal [`svg_rgba_with_options`] returns when font bytes or a fallback family are
+/// supplied without the opt-in `svg-text` feature.
+#[cfg(all(feature = "svg", not(feature = "svg-text")))]
+#[cold]
+#[inline(never)]
+fn needs_svg_text_feature() -> ImageError {
+    ImageError("SVG text font rasterization needs rune's `svg-text` feature".into())
+}
+
+/// Rasterizes an SVG or SVGZ document to straight-alpha sRGB RGBA8 using `options`.
+///
+/// Scales the drawing to fit within `options`'s `max_side` (or twice its intrinsic CSS-pixel
+/// size when `0`, capped at 4096 px) while enforcing the configured [`crate::ImageLimits`] and
+/// Rune's SVG sandbox. When built with the opt-in `svg-text` feature, app-supplied font bytes
+/// and fallback family names are loaded into an isolated font database with zero host OS fonts;
+/// when built with `svg` alone, vector-only options succeed and any text font options return an
+/// [`ImageError`] naming `svg-text`.
+pub fn svg_rgba_with_options(
+    bytes: &[u8],
+    options: &SvgRasterOptions,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    #[cfg(not(feature = "svg"))]
+    {
+        let _ = (bytes, options);
+        Err(needs_svg_feature())
+    }
+    #[cfg(all(feature = "svg", not(feature = "svg-text")))]
+    {
+        if options.has_text_options() {
+            return Err(needs_svg_text_feature());
+        }
+        imp::svg_rgba_with_options(bytes, options)
+    }
+    #[cfg(feature = "svg-text")]
+    {
+        imp::svg_rgba_with_options(bytes, options)
+    }
+}
+
 #[cfg(all(test, feature = "svg", feature = "png"))]
 #[path = "svg_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "svg-text"))]
+#[path = "svg_text_tests.rs"]
+mod text_tests;
+
+#[cfg(all(test, feature = "svg", feature = "native-svg"))]
+#[path = "svg/diff_tests.rs"]
+mod diff_tests;

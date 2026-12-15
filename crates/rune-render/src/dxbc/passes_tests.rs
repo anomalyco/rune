@@ -1,0 +1,159 @@
+//! Unit tests for precompiled DX12 layer pass bytecode lookup, magic headers, and freshness guards.
+
+use super::*;
+
+#[test]
+fn layer_pass_dxbc_blobs_are_non_empty_valid_dxbc_and_fresh() {
+    let passes: [(
+        &str,
+        [&[u8]; 2],
+        bool,
+        bool,
+        &str,
+        &str,
+        &str,
+        u64,
+        u64,
+        String,
+    ); 4] = [
+        (
+            "drop_shadow_alpha_blur",
+            DROP_SHADOW_ALPHA_BLUR,
+            DROP_SHADOW_ALPHA_BLUR_ABI_MATCHES,
+            DROP_SHADOW_ALPHA_BLUR_FRESH,
+            DROP_SHADOW_ALPHA_BLUR_DXBC_WGSL_BLAKE3,
+            DROP_SHADOW_ALPHA_BLUR_DXBC_VS_BLAKE3,
+            DROP_SHADOW_ALPHA_BLUR_DXBC_FS_BLAKE3,
+            DROP_SHADOW_ALPHA_BLUR_DXBC_ABI_FNV64,
+            crate::layers::drop_shadow::drop_shadow_alpha_blur_abi_hash(),
+            crate::layers::drop_shadow::ALPHA_BLUR_WGSL.to_owned(),
+        ),
+        (
+            "drop_shadow_composite",
+            DROP_SHADOW_COMPOSITE,
+            DROP_SHADOW_COMPOSITE_ABI_MATCHES,
+            DROP_SHADOW_COMPOSITE_FRESH,
+            DROP_SHADOW_COMPOSITE_DXBC_WGSL_BLAKE3,
+            DROP_SHADOW_COMPOSITE_DXBC_VS_BLAKE3,
+            DROP_SHADOW_COMPOSITE_DXBC_FS_BLAKE3,
+            DROP_SHADOW_COMPOSITE_DXBC_ABI_FNV64,
+            crate::layers::drop_shadow::drop_shadow_composite_abi_hash(),
+            crate::layers::drop_shadow::composite_source(),
+        ),
+        (
+            "cutout",
+            CUTOUT,
+            CUTOUT_ABI_MATCHES,
+            CUTOUT_FRESH,
+            CUTOUT_DXBC_WGSL_BLAKE3,
+            CUTOUT_DXBC_VS_BLAKE3,
+            CUTOUT_DXBC_FS_BLAKE3,
+            CUTOUT_DXBC_ABI_FNV64,
+            crate::layers::cutout::cutout_abi_hash(),
+            crate::layers::cutout::source(),
+        ),
+        (
+            "motion_blur",
+            MOTION_BLUR,
+            MOTION_BLUR_ABI_MATCHES,
+            MOTION_BLUR_FRESH,
+            MOTION_BLUR_DXBC_WGSL_BLAKE3,
+            MOTION_BLUR_DXBC_VS_BLAKE3,
+            MOTION_BLUR_DXBC_FS_BLAKE3,
+            MOTION_BLUR_DXBC_ABI_FNV64,
+            crate::layers::motion_blur::motion_blur_abi_hash(),
+            crate::layers::motion_blur::source(),
+        ),
+    ];
+
+    for (name, [vs, fs], abi_matches, fresh, rec_wgsl, rec_vs, rec_fs, rec_abi, abi_now, wgsl) in
+        &passes
+    {
+        assert!(!vs.is_empty(), "{name}.vs.dxbc must be non-empty");
+        assert!(!fs.is_empty(), "{name}.fs.dxbc must be non-empty");
+        assert!(
+            vs.starts_with(b"DXBC"),
+            "{name}.vs.dxbc must start with DXBC magic"
+        );
+        assert!(
+            fs.starts_with(b"DXBC"),
+            "{name}.fs.dxbc must start with DXBC magic"
+        );
+        assert!(*abi_matches, "{name} ABI hash must match recorded ABI");
+        assert!(*fresh, "{name} precompiled DXBC must be fresh");
+        assert_ne!(*abi_now, 0, "{name} ABI hash must be non-zero");
+        assert!(
+            glyph_compact_fresh_for(vs, fs, wgsl, *abi_now, rec_wgsl, rec_vs, rec_fs, *rec_abi),
+            "{name} freshness check must accept shipped WGSL, blobs, and ABI",
+        );
+        assert!(
+            !glyph_compact_fresh_for(
+                vs,
+                fs,
+                "// mutated",
+                *abi_now,
+                rec_wgsl,
+                rec_vs,
+                rec_fs,
+                *rec_abi
+            ),
+            "{name} freshness check must reject mutated WGSL",
+        );
+        assert!(
+            !glyph_compact_fresh_for(
+                b"DXBC_STALE",
+                fs,
+                wgsl,
+                *abi_now,
+                rec_wgsl,
+                rec_vs,
+                rec_fs,
+                *rec_abi
+            ),
+            "{name} freshness check must reject mutated VS bytecode",
+        );
+        assert!(
+            !glyph_compact_fresh_for(
+                vs,
+                b"DXBC_STALE",
+                wgsl,
+                *abi_now,
+                rec_wgsl,
+                rec_vs,
+                rec_fs,
+                *rec_abi
+            ),
+            "{name} freshness check must reject mutated FS bytecode",
+        );
+        assert!(
+            !glyph_compact_fresh_for(
+                vs,
+                fs,
+                wgsl,
+                abi_now ^ 1,
+                rec_wgsl,
+                rec_vs,
+                rec_fs,
+                *rec_abi
+            ),
+            "{name} freshness check must reject mutated ABI",
+        );
+    }
+
+    // All four new passes have distinct pipeline layouts (and differ from plain Windfoil uber).
+    let abis = [
+        crate::layers::drop_shadow::drop_shadow_alpha_blur_abi_hash(),
+        crate::layers::drop_shadow::drop_shadow_composite_abi_hash(),
+        crate::layers::cutout::cutout_abi_hash(),
+        crate::layers::motion_blur::motion_blur_abi_hash(),
+        crate::variant::windfoil_abi_hash(),
+    ];
+    for i in 0..abis.len() {
+        for j in (i + 1)..abis.len() {
+            assert_ne!(
+                abis[i], abis[j],
+                "ABI hashes at {i} and {j} must be distinct"
+            );
+        }
+    }
+}

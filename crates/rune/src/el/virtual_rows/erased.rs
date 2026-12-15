@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use super::{RowHeights, RowKeyFn, RowLabels, RowSource, key_fn};
+use super::{ErasedRowSource, RowHeights, RowLabels, RowSource};
 use crate::El;
 use crate::states::StateRef;
 
@@ -151,16 +151,73 @@ impl RowHeights {
     }
 }
 
+struct ErasedCowRowSource<K, B> {
+    key: K,
+    build: B,
+}
+
+impl<K, B> ErasedRowSource for ErasedCowRowSource<K, B>
+where
+    K: for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str> + 'static,
+    B: Fn(StateRef<'_>, usize) -> El + 'static,
+{
+    fn build_row(&self, s: crate::states::StatesRef<'_>, index: usize) -> El {
+        (self.build)(StateRef::new(s), index)
+    }
+
+    fn common_prefix(
+        &self,
+        s: crate::states::StatesRef<'_>,
+        existing: &std::collections::VecDeque<crate::el::virtual_list::RowKey>,
+        limit: usize,
+    ) -> usize {
+        super::cow_common_prefix_deque(StateRef::new(s), &self.key, existing, limit)
+    }
+
+    fn common_suffix(
+        &self,
+        s: crate::states::StatesRef<'_>,
+        existing: &std::collections::VecDeque<crate::el::virtual_list::RowKey>,
+        prefix: usize,
+        count: usize,
+    ) -> usize {
+        super::cow_common_suffix_deque(StateRef::new(s), &self.key, existing, prefix, count)
+    }
+
+    fn key_mismatch(
+        &self,
+        s: crate::states::StatesRef<'_>,
+        index: usize,
+        expected: &str,
+    ) -> Option<String> {
+        let got = (self.key)(StateRef::new(s), index);
+        (got.as_bytes() != expected.as_bytes()).then(|| got.into_owned())
+    }
+
+    fn collect_range(
+        &self,
+        s: crate::states::StatesRef<'_>,
+        range: std::ops::Range<usize>,
+        out: &mut Vec<crate::el::virtual_list::RowKey>,
+    ) {
+        let st = StateRef::new(s);
+        for i in range {
+            out.push(crate::el::virtual_list::RowKey::from((self.key)(st, i)));
+        }
+    }
+
+    #[cfg(test)]
+    fn cow_key<'a>(&self, s: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str> {
+        (self.key)(StateRef::new(s), index)
+    }
+}
+
 impl RowSource {
     pub(crate) fn new_erased(
         count: usize,
         key: impl for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(StateRef<'_>, usize) -> El + 'static,
     ) -> Self {
-        Self::from_parts(
-            count,
-            RowKeyFn::Cow(Box::new(key_fn(move |s, i| key(StateRef::new(s), i)))),
-            Box::new(move |s, i| build(StateRef::new(s), i)),
-        )
+        Self::from_ops(count, Box::new(ErasedCowRowSource { key, build }))
     }
 }

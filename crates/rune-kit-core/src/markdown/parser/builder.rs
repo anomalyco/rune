@@ -279,7 +279,7 @@ impl Builder {
                     Fence::Mermaid(closed) => (Some("mermaid".into()), closed),
                     Fence::Diff(_) => unreachable!(),
                 };
-                let coloured = if closed || line_ended { code.len() } else { code.rfind('\n').unwrap_or(0) };
+                let coloured = if closed || line_ended { code.len() } else { code.rfind('\n').map_or(0, |i| i + 1) };
                 self.sources.push(Source { lang, len: code.len(), coloured, open: !closed });
                 BlockMap::Code(map)
             }

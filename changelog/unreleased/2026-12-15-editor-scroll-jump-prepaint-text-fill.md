@@ -1,0 +1,1 @@
+- Fixed multiline text editors briefly painting a blank frame after large scroll jumps while off-screen paragraph layouts were still pending; visible lines inside finite scroll viewports now shape immediately before painting, while off-screen lines, collapsed transforms, unclipped rotated layers, and retained-layer overscan remain bounded and deferred.

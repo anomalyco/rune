@@ -108,6 +108,7 @@ impl El {
     /// ```
     #[track_caller]
     pub fn virtual_items(mut self, source: Rc<dyn VirtualItems>) -> Self {
+        crate::runtime::hooks::register_virtual();
         assert!(
             self.children.is_empty(),
             "`.virtual_items(..)` builds its own items; it takes no children"

@@ -38,42 +38,57 @@ impl RuntimeCore {
             .focused_index()
             .filter(|&f| self.tree.nodes[f].focus.order < 0 && self.can_focus(f))
             .and_then(|f| self.focus_group(f).map(|g| (g, f)));
+        struct GroupPick {
+            focused: Option<usize>,
+            selected: Option<usize>,
+            first: usize,
+        }
         let mut order: Vec<(usize, (i32, usize))> = Vec::with_capacity(all.len());
+        let mut group_slots: Option<rune_core::fx::FxHashMap<usize, usize>> = None;
+        let mut groups: Vec<(usize, GroupPick)> = Vec::new();
         for &i in &all {
-            let entry = match self.focus_group(i) {
-                None => (i, tab_sort_key(&self.tree.nodes, i)),
+            match self.focus_group(i) {
+                None => order.push((i, tab_sort_key(&self.tree.nodes, i))),
                 Some(g) => {
-                    let chosen = all
-                        .iter()
-                        .copied()
-                        .filter(|&j| self.focus_group(j) == Some(g))
-                        .find(|&j| self.kbd.focus.is(&self.tree.nodes[j].path))
-                        .or_else(|| {
-                            all.iter().copied().find(|&j| {
-                                self.focus_group(j) == Some(g) && self.tree.nodes[j].focus.selected
-                            })
-                        })
-                        .or_else(|| {
-                            all.iter()
-                                .copied()
-                                .find(|&j| self.focus_group(j) == Some(g))
-                        });
-                    if chosen != Some(i) {
-                        continue;
-                    }
-                    if let Some((fg, fi)) = focused_neg_member
-                        && fg == g
-                    {
-                        let key = if self.tree.nodes[i].focus.order > 0 {
-                            (self.tree.nodes[i].focus.order, fi)
-                        } else {
-                            tab_sort_key(&self.tree.nodes, fi)
-                        };
-                        (fi, key)
+                    let is_focused = self.kbd.focus.is(&self.tree.nodes[i].path);
+                    let is_selected = self.tree.nodes[i].focus.selected;
+                    let map = group_slots.get_or_insert_with(rune_core::fx::FxHashMap::default);
+                    if let Some(&slot) = map.get(&g) {
+                        let pick = &mut groups[slot].1;
+                        if pick.focused.is_none() && is_focused {
+                            pick.focused = Some(i);
+                        }
+                        if pick.selected.is_none() && is_selected {
+                            pick.selected = Some(i);
+                        }
                     } else {
-                        (i, tab_sort_key(&self.tree.nodes, i))
+                        let slot = groups.len();
+                        map.insert(g, slot);
+                        groups.push((
+                            g,
+                            GroupPick {
+                                focused: is_focused.then_some(i),
+                                selected: is_selected.then_some(i),
+                                first: i,
+                            },
+                        ));
                     }
                 }
+            }
+        }
+        for (g, pick) in groups {
+            let i = pick.focused.or(pick.selected).unwrap_or(pick.first);
+            let entry = if let Some((fg, fi)) = focused_neg_member
+                && fg == g
+            {
+                let key = if self.tree.nodes[i].focus.order > 0 {
+                    (self.tree.nodes[i].focus.order, fi)
+                } else {
+                    tab_sort_key(&self.tree.nodes, fi)
+                };
+                (fi, key)
+            } else {
+                (i, tab_sort_key(&self.tree.nodes, i))
             };
             order.push(entry);
         }
@@ -112,10 +127,18 @@ impl RuntimeCore {
         }
         let Some(v) = view else { return target };
         let rect = |i: usize| {
-            (self.paint.drawn.len() == nodes.len())
-                .then(|| self.paint.drawn[i])
-                .filter(|r| r[2] > 0.0 || r[3] > 0.0)
-                .map(|r| self.offset_xywh_for_presented(i, r))
+            if self.tree.built && self.paint.drawn.len() == nodes.len() {
+                return Some(self.paint.drawn[i])
+                    .filter(|r| r[2] > 0.0 || r[3] > 0.0)
+                    .map(|r| self.offset_xywh_for_presented(i, r));
+            }
+            let t = self.target_box_in_window(i);
+            let (w, h) = (t[2] - t[0], t[3] - t[1]);
+            if !(w > 0.0 || h > 0.0) {
+                return None;
+            }
+            let [sx, sy] = scrolled_delta_f64(nodes, &self.scroll.scrolls, &self.commit.virtuals, i);
+            Some([(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, w, h])
         };
         // Not above (Shift+Tab: not below) each scrolled view from `j` out to `v`.
         let in_view = |j: usize| {
@@ -163,6 +186,7 @@ impl RuntimeCore {
         };
         let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.live(p));
         let layer_scope = ctx.layer_scope_path.as_deref().and_then(|p| self.live(p));
+        let clamp_scope = ctx.clamp_scope_path.as_deref().map(|p| self.clamp_scope_node(p));
         let group_member_in_view = |g: usize| {
             let end = (g + 1..nodes.len())
                 .find(|&m| nodes[m].parent() < Some(g))
@@ -175,6 +199,7 @@ impl RuntimeCore {
                     && self.can_focus(m)
                     && trap_modal.is_none_or(|modal| self.modal_own_member(modal, m))
                     && layer_scope.is_none_or(|layer| path_inside(nodes, m, layer))
+                    && clamp_scope.is_none_or(|opt| opt.is_some_and(|scope| m != scope && node_in_subtree(nodes, m, scope)))
                     && self.tab_mode_admits(m, ctx.option_tab)
             };
             if back {

@@ -93,14 +93,8 @@ impl CachedQuads<'_> {
     #[inline]
     fn to_inst(&self, q: GlyphQuad, dx: f32, dy: f32, clip: [f32; 4], fade: [u32; 4]) -> Instance {
         let mut rect = q.rect;
-        if dx != 0.0 {
-            rect[0] += dx;
-        }
-        if dy != 0.0 {
-            rect[1] += dy;
-        } else {
-            rect[1] += 0.0;
-        }
+        rect[0] = (rect[0] + dx) + 0.0;
+        rect[1] = (rect[1] + dy) + 0.0;
         let sidx = (q.meta & STYLE_IDX_MASK) as usize;
         let style = if sidx == 0 {
             self.base_style
@@ -136,6 +130,28 @@ impl CachedQuads<'_> {
         packed_fade: [u32; 4],
     ) -> usize {
         let [dx, dy] = self.delta;
+        if cycles.open.is_none() {
+            let all_in = self.cull[2] + dx <= clip[2]
+                && self.cull[0] + dx >= clip[0]
+                && self.cull[3] + dy <= clip[3]
+                && self.cull[1] + dy >= clip[1];
+            if all_in {
+                out.reserve(self.instances.len());
+                for &q in self.instances {
+                    out.push(self.to_inst(q, dx, dy, clip, packed_fade));
+                }
+                return self.instances.len();
+            }
+            let before = out.len();
+            for &q in self.instances {
+                let (x0, y0) = (q.rect[0] + dx, q.rect[1] + dy);
+                let (x1, y1) = (x0 + q.rect[2], y0 + q.rect[3]);
+                if !(y0 > clip[3] || y1 < clip[1] || x0 > clip[2] || x1 < clip[0]) {
+                    out.push(self.to_inst(q, dx, dy, clip, packed_fade));
+                }
+            }
+            return out.len() - before;
+        }
         let counter_cull = cycles
             .open_counter_outer_clip(self.instances.len())
             .map(|outer| [outer[0], clip[1], outer[2], clip[3]]);
@@ -704,21 +720,6 @@ pub(super) fn translation_delta(
         }
     };
     let dy = if same_y {
-        if dc[1] != 0.0 {
-            let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];
-            let safe_fast = lead
-                || (meta.bounds[1] > m && meta.bounds[1] + dc[1] > m)
-                || (meta.bounds[3] < -m && meta.bounds[3] + dc[1] < -m);
-            if !safe_fast
-                && instances.iter().any(|q| {
-                    let y0 = q.rect[1] + dc[1];
-                    let y1 = y0 + q.rect[3];
-                    y0 == 0.0 && y1 + 1.0 >= clip[1] && y0 - 1.0 <= clip[3]
-                })
-            {
-                return None;
-            }
-        }
         dc[1]
     } else {
         match valid_axis_delta(
@@ -727,25 +728,7 @@ pub(super) fn translation_delta(
             meta.min_half_dist[1],
             meta.dyadic_pens[1],
         )? {
-            AxisDelta::Proven(d) => {
-                let dy = d + dc[1];
-                let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];
-                let safe_fast = lead
-                    || (meta.bounds[1] > m && meta.bounds[1] + dy > m)
-                    || (meta.bounds[3] < -m && meta.bounds[3] + dy < -m);
-                // Proven clearance guarantees no `.5` tie flips sign across `Y = 0`; only a
-                // visible glyph with `a.top == 0` landing on exact `y0 == ±0.0` could flip sign.
-                if !safe_fast
-                    && instances.iter().any(|q| {
-                        let y0 = q.rect[1] + dy;
-                        let y1 = y0 + q.rect[3];
-                        y0 == 0.0 && y1 + 1.0 >= clip[1] && y0 - 1.0 <= clip[3]
-                    })
-                {
-                    return None;
-                }
-                dy
-            }
+            AxisDelta::Proven(d) => d + dc[1],
             AxisDelta::Dyadic(d) => {
                 let dy = d + dc[1];
                 let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];

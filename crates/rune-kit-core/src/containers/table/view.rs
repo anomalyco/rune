@@ -288,6 +288,7 @@ pub(super) struct TableCore {
     selectable_cells: bool,
     virtual_columns: bool,
     frozen_columns: usize,
+    frozen_trailing_columns: usize,
     virtual_overscan: Option<(f32, f32)>,
     pub(super) auto_row_height: bool,
     pub(super) tree_column: Option<String>,
@@ -316,14 +317,14 @@ impl TableCore {
     fn header(self, state: &TableState, k: &Kit, bind: &dyn TableBind, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
         let style = self.style.unwrap_or_else(|| TableStyle::from_kit(k));
         let layout = Layout::new(self.columns, state);
-        let plan = ColumnPlan::all(&layout.columns, self.virtual_columns || self.frozen_columns > 0);
+        let plan = ColumnPlan::all(&layout.columns);
         header_row(k, state, &layout, &plan, &style, bind, custom_header)
     }
 
     fn build(self, state: &TableState, count: usize, k: &Kit, bind: &dyn TableBind, has_nesting: bool, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
         let TableCore {
             columns, header_els: _, zebra, stick_bottom, cursor_outline, scroll_wide, scroll_bar,
-            selectable_cells, virtual_columns, frozen_columns, virtual_overscan,
+            selectable_cells, virtual_columns, frozen_columns, frozen_trailing_columns, virtual_overscan,
             auto_row_height, tree_column, tree_indent, style, name,
         } = self;
         let style = style.unwrap_or_else(|| TableStyle::from_kit(k));
@@ -345,7 +346,7 @@ impl TableCore {
             &layout.sizes,
             scroll_wide,
             virtual_columns,
-            frozen_columns,
+            (frozen_columns, frozen_trailing_columns),
             view_w,
             state.columns.anchor_x(),
             &pinned,
@@ -376,8 +377,8 @@ impl TableCore {
             col().key(state.key.clone()),
             role,
             None,
-            plan.grid_coords.then_some(count),
-            plan.grid_coords.then_some(col_count),
+            Some(count + 1),
+            Some(col_count),
         )
         .focusable(true)
         .w_full()
@@ -412,7 +413,9 @@ impl TableCore {
                         .min_h(0.0)
                         .scroll(ScrollSpec { stick_bottom })
                         .scroll_xy()
-                        .on_scroll_offset(move |pos| live_x.set((pos.offset[0], pos.max[0]))),
+                        .on_scroll_offset(move |pos| {
+                            live_x.set((pos.offset[0], pos.max[0], pos.direction == rune::Direction::Rtl));
+                        }),
                     style.header_height,
                     style.row_height,
                 )

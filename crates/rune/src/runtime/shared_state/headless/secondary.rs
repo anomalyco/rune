@@ -4,7 +4,7 @@ use crate::app::WindowRequest;
 use crate::el::Shell;
 use crate::runtime::Runtime;
 use crate::window::WakeEvent;
-use crate::{CloseResponse, SharedWindowSpec, WindowHandle};
+use crate::{CloseResponse, SharedWindowSpec};
 
 impl<S: 'static> Runtime<S> {
     pub(super) fn drain_pending_shared_opens(&mut self) -> bool {
@@ -23,30 +23,127 @@ impl<S: 'static> Runtime<S> {
         if from_handle.is_empty() && pending.is_empty() {
             return false;
         }
+        if self.quitted() || self.window_closed() {
+            for (_, handle) in from_handle {
+                handle.mark_closed(Some("parent window is closed".to_owned()));
+            }
+            for req in pending {
+                let Some((_, handle)) = req.take() else { continue };
+                handle.mark_closed(Some("parent window is closed".to_owned()));
+            }
+            return false;
+        }
         let primary_key = self.core().window_key().unwrap_or("main").to_owned();
         let env = self.core().env;
+        let initial_network = self.network_status();
+        let initial_virtual_wall = self.core().frame.virtual_wall_now(self.core().clock);
         let mut added = false;
         for (spec, handle) in from_handle {
             let Some(host) = self.headless_host_mut() else { break };
-            added |= host.push_spec(&primary_key, env, spec, handle);
+            added |= host.push_spec(
+                &primary_key,
+                true,
+                env,
+                initial_network,
+                initial_virtual_wall,
+                spec,
+                handle,
+            );
         }
         for req in pending {
-            let Some(boxed) = req.take() else { continue };
-            let (spec, handle) = match boxed.downcast::<(SharedWindowSpec<S>, WindowHandle)>() {
-                Ok(pair) => *pair,
+            let Some((boxed, handle)) = req.take() else { continue };
+            let spec = match boxed.downcast::<SharedWindowSpec<S>>() {
+                Ok(spec) => *spec,
                 Err(_) => {
-                    #[cfg(debug_assertions)]
-                    eprintln!(
-                        "rune: Tx::open_shared_window state type mismatch (expected {})",
+                    let reason = format!(
+                        "Tx::open_shared_window state type mismatch (expected {})",
                         std::any::type_name::<S>()
                     );
+                    #[cfg(debug_assertions)]
+                    eprintln!("rune: {reason}");
+                    handle.mark_closed(Some(reason));
                     continue;
                 }
             };
             let Some(host) = self.headless_host_mut() else { break };
-            added |= host.push_spec(&primary_key, env, spec, handle);
+            added |= host.push_spec(
+                &primary_key,
+                true,
+                env,
+                initial_network,
+                initial_virtual_wall,
+                spec,
+                handle,
+            );
         }
         added
+    }
+
+    /// Broadcasts [`Runtime::set_network_status`] across the primary runtime and every attached
+    /// headless secondary window, returning whether any window's stored status changed.
+    pub(crate) fn set_network_status_all(&mut self, status: crate::NetworkStatus) -> bool {
+        self.drain_headless_shared_windows();
+        let mut changed = if self.window_closed() {
+            self.core_mut().sync_network_status(status)
+        } else {
+            self.with_scoped_driver(|core, app| core.set_network_status(app, status))
+        };
+        let len = self.headless_host().map_or(0, |h| h.windows.len());
+        for i in 0..len {
+            if self.headless_host().is_none_or(|h| i >= h.windows.len()) {
+                break;
+            }
+            changed |= self.with_secondary_index(i, true, |w| {
+                w.with_scoped_driver(|core, app| core.set_network_status(app, status))
+            });
+        }
+        self.drain_headless_shared_windows();
+        changed
+    }
+
+    /// Broadcasts [`Runtime::notify_clock_change`] across the primary runtime and every attached
+    /// headless secondary window.
+    pub(crate) fn notify_clock_change_all(&mut self, kind: crate::ClockChangeKind) {
+        self.drain_headless_shared_windows();
+        if !self.window_closed() {
+            self.with_scoped_driver(|core, app| core.notify_clock_change_with_driver(app, kind));
+        }
+        let len = self.headless_host().map_or(0, |h| h.windows.len());
+        for i in 0..len {
+            if self.headless_host().is_none_or(|h| i >= h.windows.len()) {
+                break;
+            }
+            self.with_secondary_index(i, true, |w| {
+                w.with_scoped_driver(|core, app| core.notify_clock_change_with_driver(app, kind));
+            });
+        }
+        self.drain_headless_shared_windows();
+    }
+
+    /// Broadcasts [`Runtime::set_wall_time`] across the primary runtime and every attached
+    /// headless secondary window.
+    pub(crate) fn set_wall_time_all(&mut self, at: crate::time::SystemTime) {
+        self.drain_headless_shared_windows();
+        self.core_mut().set_wall_time_core(at);
+        if let Some(host) = self.headless_host_mut() {
+            for win in &mut host.windows {
+                win.core.set_wall_time_core(at);
+            }
+        }
+        self.drain_headless_shared_windows();
+    }
+
+    /// Broadcasts [`Runtime::advance_wall_time`] across the primary runtime and every attached
+    /// headless secondary window.
+    pub(crate) fn advance_wall_time_all(&mut self, by: std::time::Duration) {
+        self.drain_headless_shared_windows();
+        self.core_mut().advance_wall_time_core(by);
+        if let Some(host) = self.headless_host_mut() {
+            for win in &mut host.windows {
+                win.core.advance_wall_time_core(by);
+            }
+        }
+        self.drain_headless_shared_windows();
     }
 
     pub(super) fn drain_secondary_handles(&mut self) -> bool {
@@ -201,6 +298,9 @@ impl<S: 'static> Runtime<S> {
             win.hidden = true;
             if win.core.host.window_focused == Some(true) {
                 win.core.host.window_focused = Some(false);
+                if win.core.window_focused_read() {
+                    win.core.commit.dirty = true;
+                }
             }
             if host.focused_window.as_deref() == Some(win.key.as_str()) {
                 host.focused_window = None;
@@ -258,6 +358,7 @@ impl<S: 'static> Runtime<S> {
                 i += 1;
             }
         }
+        let _ = self.drain_pending_shared_opens();
     }
 
     /// Closes an open secondary window: runs `on_close`, hides it, rescues any queued opens or

@@ -53,6 +53,49 @@ fn axis_delta_if_moved(o: &Instance, n: &Instance, max_dx: f32, max_dy: f32) -> 
     moved_by(n, o, idx, idy).then_some((idx, idy))
 }
 
+/// Result of [`super::plan_scroll_hinted`], distinguishing a `(delta, vote_rect)` pair that was
+/// actually evaluated and rejected by `plan_scroll_for_delta` from a pre-check or hinted
+/// vote-rect collection that produced no candidate without running `plan_scroll_for_delta`.
+pub(in super::super) enum HintedScrollOutcome {
+    Planned(ScrollPlan),
+    /// `plan_scroll_for_delta` ran on the hinted `(dx, dy)` with this `vote_rect` and returned `None`.
+    RejectedAfterDelta([u32; 4]),
+    /// Pre-check or hinted vote-rect collection failed before running `plan_scroll_for_delta`.
+    NoCandidate,
+}
+
+/// Fixed-size set of `(delta, vote_rect)` pairs already evaluated and rejected by
+/// `plan_scroll_for_delta` within the current frame so post-diff planning skips exact duplicate
+/// evaluations without suppressing a wider full-scan `vote_rect` for the same delta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in super::super) struct ScrollPlanContext {
+    tested_deltas: [((i32, i32), [u32; 4]); 4],
+    tested_len: u8,
+}
+
+impl ScrollPlanContext {
+    /// Returns `true` if `(delta, vote_rect)` has already been tested and rejected by
+    /// `plan_scroll_for_delta`.
+    #[inline]
+    pub(super) fn was_tested(&self, delta: (i32, i32), vote_rect: [u32; 4]) -> bool {
+        self.tested_deltas[..usize::from(self.tested_len)].contains(&(delta, vote_rect))
+    }
+
+    /// Records `(delta, vote_rect)` as already tested and rejected by `plan_scroll_for_delta`
+    /// (deduplicated, without overwriting earlier recorded entries).
+    #[inline]
+    pub(in super::super) fn record_tested(&mut self, delta: (i32, i32), vote_rect: [u32; 4]) {
+        if self.was_tested(delta, vote_rect) {
+            return;
+        }
+        let idx = usize::from(self.tested_len);
+        if idx < self.tested_deltas.len() {
+            self.tested_deltas[idx] = (delta, vote_rect);
+            self.tested_len += 1;
+        }
+    }
+}
+
 /// O(1) bounded-sample probe detecting a dominant axis-aligned integer scroll delta `(dx, dy)`
 /// across `old[prefix..old_end]` -> `new[prefix..new_end]` before running `changed_inner_inline`
 /// or `vote_axis`. Checks both same-index pairs and bounded-offset anchors (for virtualized lists).
@@ -371,4 +414,47 @@ pub(in super::super) fn should_fast_accept_scroll(
     let covered = partial_coverage_lower_bound(new_mid, dst, dx, dy, size);
     covered > dirty_area
         && (dirty_area.saturating_mul(2) < covered || covered.saturating_mul(5) > viewport_area)
+}
+
+/// Whether `now` covers enough of `size` (`InlineArea::All | Many`, or `InlineArea::Rects`
+/// totaling at least `MIN_BLIT_PCT_NUM / MIN_BLIT_PCT_DEN` of the viewport) to warrant trying
+/// [`super::plan_scroll_with_context`]. Skips tiny hover/caret partial updates (`< 16.7%`) in `O(1)`.
+#[inline]
+pub(in super::super) fn worth_trying_scroll(now: &super::super::InlineArea, size: (u32, u32)) -> bool {
+    match now {
+        super::super::InlineArea::All | super::super::InlineArea::Many => true,
+        super::super::InlineArea::Rects(r) => {
+            let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));
+            let rect_area: u64 = r.iter().map(|&x| area_u64(x)).sum();
+            viewport_area > 0
+                && rect_area.saturating_mul(super::MIN_BLIT_PCT_DEN)
+                    >= viewport_area.saturating_mul(super::MIN_BLIT_PCT_NUM)
+        }
+    }
+}
+
+/// Whether a validated [`ScrollPlan`] beats `now`: always true when normal diffing fell back to a
+/// whole frame (`All | Many`), and for `InlineArea::Rects` whenever the scroll blit's dirty strip
+/// area is less than half of the non-scroll dirty area OR the non-scroll dirty area exceeds the
+/// `20%` `MobileTbdr` retained-damage threshold.
+#[inline]
+pub(in super::super) fn prefer_scroll_over_area(
+    now: &super::super::InlineArea,
+    sp: &ScrollPlan,
+    size: (u32, u32),
+) -> bool {
+    match now {
+        super::super::InlineArea::All | super::super::InlineArea::Many => true,
+        super::super::InlineArea::Rects(existing) => {
+            let existing_rect_area: u64 = existing.iter().map(|&x| area_u64(x)).sum();
+            let sp_dirty_area: u64 = sp
+                .draw
+                .iter()
+                .map(|&[_, _, w, h]| u64::from(w).saturating_mul(u64::from(h)))
+                .sum();
+            let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));
+            sp_dirty_area.saturating_mul(2) < existing_rect_area
+                || existing_rect_area.saturating_mul(5) > viewport_area
+        }
+    }
 }

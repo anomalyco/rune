@@ -6,11 +6,14 @@ impl Host {
     pub(in super::super) fn on_wheel(&mut self, delta: winit::event::MouseScrollDelta, phase: winit::event::TouchPhase) {
         let Some(l) = self.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
-        if matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_))
-            && let Some(pacing) = &mut l.native.pacing
         {
-            let active = matches!(phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved);
-            pacing.note_precise_scroll(crate::time::now(), active);
+            self.app.rt_mut().set_host_trackpad_momentum(true);
+            if matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_))
+                && let Some(pacing) = &mut l.native.pacing
+            {
+                let active = matches!(phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved);
+                pacing.note_precise_scroll(crate::time::now(), active);
+            }
         }
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;

@@ -768,3 +768,102 @@ fn source_snapshot_preserves_screen_box_own_scale_without_double_scaling() {
     rt.frame(8.0 / 60.0);
     assert_eq!(rt.app_drag_preview_rect(), None);
 }
+
+fn filtered_preview_view(_: &(), _: &mut Cx<()>) -> El {
+    let vivid = rgb(0.9, 0.2, 0.3);
+    el().size(400.0, 320.0)
+        .child(
+            el().key("filtered-card")
+                .absolute(20.0, 20.0)
+                .size(120.0, 60.0)
+                .fill(Color::WHITE)
+                .grayscale(1.0)
+                .brightness(0.5)
+                .drag_payload(RowId(7))
+                .drag_threshold(4.0)
+                .child(
+                    el().absolute(10.0, 10.0)
+                        .size(40.0, 40.0)
+                        .fill(vivid)
+                        .drop_shadow(0.0, 6.0, 8.0, vivid),
+                ),
+        )
+        .child(
+            el().key("smart-inv-card")
+                .absolute(20.0, 120.0)
+                .size(120.0, 60.0)
+                .fill(Color::WHITE)
+                .ignores_invert_colors(true)
+                .drag_payload(RowId(8))
+                .drag_threshold(4.0)
+                .child(
+                    el().absolute(10.0, 10.0)
+                        .size(40.0, 40.0)
+                        .fill(vivid)
+                        .drop_shadow(0.0, 6.0, 8.0, vivid),
+                ),
+        )
+}
+
+#[test]
+fn drag_preview_propagates_brightness_color_matrix_and_smart_invert() {
+    let _g = DragTestGuard::acquire();
+    let approx4 = |a: [f32; 4], b: [f32; 4]| (0..4).all(|k| (a[k] - b[k]).abs() <= 1e-4);
+
+    let mut rt = Runtime::new((), filtered_preview_view, (400.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let baseline = rt.instances.len();
+    let live_ds_len = rt.core().layer_drop_shadows().len();
+    assert_eq!(live_ds_len, 2);
+    let live_filtered_fill = rt
+        .instances
+        .iter()
+        .find(|i| i.kind() == Some(Kind::Rect) && approx_eq(i.rect[1], 30.0) && approx_eq(i.rect[2], 40.0))
+        .expect("live filtered child rect")
+        .fill;
+    let live_filtered_ds = rt.core().layer_drop_shadows()[0].shadows[0].color;
+
+    // 1. Inherited grayscale(1.0) + brightness(0.5) propagates to preview primitives & drop_shadow.
+    rt.pointer_down(40.0, 40.0);
+    rt.pointer_move(200.0, 200.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.is_app_dragging());
+    assert_eq!(rt.core().layer_drop_shadows().len(), live_ds_len + 1);
+    let preview_fill = rt.instances[baseline..]
+        .iter()
+        .find(|i| i.kind() == Some(Kind::Rect) && approx_eq(i.rect[2], 40.0))
+        .expect("preview child rect")
+        .fill;
+    let preview_ds = rt.core().layer_drop_shadows()[live_ds_len].shadows[0].color;
+    assert!(approx4(preview_fill, live_filtered_fill), "preview fill {preview_fill:?} != live {live_filtered_fill:?}");
+    assert!(approx4(preview_ds, live_filtered_ds), "preview drop_shadow {preview_ds:?} != live {live_filtered_ds:?}");
+    rt.cancel_pointer();
+    rt.frame(2.0 / 60.0);
+
+    // 2. Inherited Smart Invert exemption (`ignores_invert_colors(true)`) propagates in preview.
+    rt.set_invert_colors(true);
+    rt.frame(3.0 / 60.0);
+    let inv_baseline = rt.instances.len();
+    let live_inv_fill = rt
+        .instances
+        .iter()
+        .find(|i| i.kind() == Some(Kind::Rect) && approx_eq(i.rect[1], 130.0) && approx_eq(i.rect[2], 40.0))
+        .expect("live Smart Invert child rect")
+        .fill;
+    let live_inv_ds = rt.core().layer_drop_shadows()[1].shadows[0].color;
+    rt.pointer_down(40.0, 140.0);
+    rt.pointer_move(200.0, 200.0);
+    rt.frame(4.0 / 60.0);
+    assert!(rt.is_app_dragging());
+    assert_eq!(rt.core().layer_drop_shadows().len(), live_ds_len + 1);
+    let preview_inv_fill = rt.instances[inv_baseline..]
+        .iter()
+        .find(|i| i.kind() == Some(Kind::Rect) && approx_eq(i.rect[2], 40.0))
+        .expect("preview Smart Invert child rect")
+        .fill;
+    let preview_inv_ds = rt.core().layer_drop_shadows()[live_ds_len].shadows[0].color;
+    assert!(approx4(preview_inv_fill, live_inv_fill), "preview Smart Invert fill {preview_inv_fill:?} != live {live_inv_fill:?}");
+    assert!(approx4(preview_inv_ds, live_inv_ds), "preview Smart Invert drop_shadow {preview_inv_ds:?} != live {live_inv_ds:?}");
+    rt.cancel_pointer();
+    rt.frame(5.0 / 60.0);
+}

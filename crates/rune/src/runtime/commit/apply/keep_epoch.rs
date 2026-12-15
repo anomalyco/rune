@@ -167,7 +167,7 @@ fn same_node(
         id, path: _, key,
         handlers, cold, vis, target: _, local,
         taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags,
-        hover_within_idx: _, motion_idx: _, inset_idx: _,
+        hover_within_idx: _, motion_idx: _, inset_idx: _, layout_flags,
     } = new;
 
     // Moved stubs and text inputs never count as unchanged.
@@ -180,6 +180,7 @@ fn same_node(
         || old.role_tag != *role_tag
         || !old.flags.same_for_epoch(*flags)
         || old.vis_flags != *vis_flags
+        || old.layout_flags != *layout_flags
         || old.local.w.to_bits() != local.w.to_bits()
         || old.local.h.to_bits() != local.h.to_bits()
         || !old.same_inset_bits(new)
@@ -191,27 +192,57 @@ fn same_node(
         return false;
     }
 
-    // Text layout identity: a rebuilt text matches only when it kept the exact same cached
-    // single-layout `LayoutId` or settled (non-waiting) `ParagraphLayout` id.
-    let old_layout_id = released_layout.or_else(|| {
-        old.text_layout().and_then(|layout| match layout {
-            TextLayout::Single(l) => text.layout_id(l).map(apply_scratch::ReleasedLayoutId::Single),
-            TextLayout::Paragraphs(p) if !p.waiting() => {
-                Some(apply_scratch::ReleasedLayoutId::Paragraphs(p.id()))
-            }
-            TextLayout::Paragraphs(_) | TextLayout::Columns(_) | TextLayout::Custom(_) => None,
-        })
-    });
+    // Text layout identity: a rebuilt text matches when it shares the exact same live
+    // `TextLayout::Single` `Rc` allocation (skipping `LayoutIds` hash probes) or kept the exact
+    // same cached `LayoutId` / settled (non-waiting) `ParagraphLayout` id.
     let new_layout = cold.text_ref().and_then(|t| t.layout.as_ref());
-    let same_layout = match new_layout {
-        None => old_layout_id.is_none() && old.text_layout().is_none(),
-        Some(TextLayout::Columns(_) | TextLayout::Custom(_)) => false,
-        Some(TextLayout::Single(l)) => matches!(
-            old_layout_id,
-            Some(apply_scratch::ReleasedLayoutId::Single(old_id)) if text.layout_id(l) == Some(old_id)
-        ),
-        Some(TextLayout::Paragraphs(p)) => {
-            !p.waiting() && old_layout_id == Some(apply_scratch::ReleasedLayoutId::Paragraphs(p.id()))
+    let same_layout = match (released_layout, old.text_layout(), new_layout) {
+        (None, None, None) => true,
+        (None, Some(TextLayout::Single(old_l)), Some(TextLayout::Single(new_l)))
+            if Rc::ptr_eq(old_l, new_l) =>
+        {
+            true
+        }
+        (None, Some(TextLayout::Paragraphs(old_p)), Some(TextLayout::Paragraphs(new_p)))
+            if !old_p.waiting() && !new_p.waiting() && old_p.id() == new_p.id() =>
+        {
+            true
+        }
+        _ => {
+            let old_layout_id = released_layout.or_else(|| {
+                old.text_layout().and_then(|layout| match layout {
+                    TextLayout::Single(l) => Some(apply_scratch::ReleasedLayoutId::Single {
+                        id: text.layout_id(l).and_then(std::num::NonZeroU64::new),
+                        addr: std::ptr::from_ref(&**l).addr(),
+                    }),
+                    TextLayout::Paragraphs(p) if !p.waiting() => {
+                        Some(apply_scratch::ReleasedLayoutId::Paragraphs(p.id()))
+                    }
+                    TextLayout::Paragraphs(_)
+                    | TextLayout::Columns(_)
+                    | TextLayout::Custom(_) => None,
+                })
+            });
+            match new_layout {
+                None => old_layout_id.is_none() && old.text_layout().is_none(),
+                Some(TextLayout::Columns(_) | TextLayout::Custom(_)) => false,
+                Some(TextLayout::Single(l)) => match old_layout_id {
+                    Some(apply_scratch::ReleasedLayoutId::Single { id: Some(old_id), addr }) => {
+                        std::ptr::from_ref(&**l).addr() == addr
+                            && text.layout_id(l) == Some(old_id.get())
+                    }
+                    Some(apply_scratch::ReleasedLayoutId::Single { id: None, addr }) => {
+                        !cold.text_ref().is_some_and(|t| t.spec.redacted)
+                            && std::ptr::from_ref(&**l).addr() == addr
+                            && text.layout_id(l).is_none()
+                    }
+                    _ => false,
+                },
+                Some(TextLayout::Paragraphs(p)) => {
+                    !p.waiting()
+                        && old_layout_id == Some(apply_scratch::ReleasedLayoutId::Paragraphs(p.id()))
+                }
+            }
         }
     };
     if !same_layout {
@@ -255,8 +286,13 @@ pub(super) fn preserve_unchanged_epochs(
         if old.is_moved_stub() {
             return;
         }
-        let Some(&ni) = node_index.get(&old.id) else {
-            return;
+        let ni = if nodes.get(oi).is_some_and(|n| n.id == old.id) {
+            oi
+        } else {
+            let Some(&ni) = node_index.get(&old.id) else {
+                return;
+            };
+            ni
         };
         if ni >= nodes.len() || nodes[ni].epoch == old.epoch {
             return;

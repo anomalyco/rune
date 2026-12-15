@@ -33,16 +33,7 @@ impl RuntimeCore {
         self.prune_path_ids_inner(false);
     }
 
-    fn prune_path_ids_inner(&mut self, keep_parked: bool) {
-        let parked_count = if keep_parked {
-            self.commit.memo.parked.parked_id_count()
-        } else {
-            self.commit.memo.parked.mark_path_ids_pruned();
-            0
-        };
-        if self.tree.path_ids.len() <= self.tree.node_index.len().saturating_add(parked_count) {
-            return;
-        }
+    fn retain_live_path_ids(&mut self, keep_parked: bool) {
         let Self {
             tree,
             scroll,
@@ -60,6 +51,196 @@ impl RuntimeCore {
         });
     }
 
+    fn rebuild_pinned_unmounted_paths(&mut self) {
+        self.tree.pinned_unmounted_paths.clear();
+        let Self {
+            tree,
+            scroll,
+            motion,
+            commit,
+            ..
+        } = self;
+        if scroll.scrolls.is_empty()
+            && motion.stacks.is_empty()
+            && motion.grows.is_empty()
+            && motion.reveals_is_empty()
+        {
+            return;
+        }
+        for (path, id) in &tree.path_ids {
+            if !tree.node_index.contains_key(id)
+                && !commit.memo.parked.contains_node_id(*id)
+                && (scroll.scrolls.contains_key(id)
+                    || motion.stacks.contains_key(id)
+                    || motion.grows.contains_key(id)
+                    || motion.has_reveal(*id))
+                && !path.is_empty()
+            {
+                tree.pinned_unmounted_paths.push(path.as_str().to_owned());
+            }
+        }
+    }
+
+    fn prune_path_ids_inner(&mut self, keep_parked: bool) {
+        let parked_count = if keep_parked {
+            self.commit.memo.parked.parked_id_count()
+        } else {
+            self.commit.memo.parked.mark_path_ids_pruned();
+            self.tree.parked_paths_exact = false;
+            0
+        };
+        if !keep_parked {
+            types::NodePath::without_retired_tracking(|| {
+                self.tree.pinned_unmounted_paths = Vec::new();
+                self.tree.retired_paths = Vec::new();
+                types::NodePath::clear_retired();
+                if self.tree.path_ids.len() > self.tree.node_index.len() {
+                    #[cfg(test)]
+                    record_path_prune_full();
+                    self.retain_live_path_ids(false);
+                    if self.tree.path_ids.len() > self.tree.node_index.len() {
+                        self.rebuild_pinned_unmounted_paths();
+                    }
+                }
+            });
+            return;
+        }
+
+        if parked_count == 0 {
+            self.tree.parked_paths_exact = true;
+        }
+        let batch = types::NodePath::take_retired();
+        let mut own_retired = std::mem::take(&mut self.tree.retired_paths);
+
+        // Only treat `parked_count` as an exact resident count when `prune_path_ids(false)` has
+        // not stripped parked entries from `path_ids`. When residency is uncertain, never trust
+        // `parked_count` to skip pruning (which could hide detached `Picked` paths).
+        let verified_parked = if self.tree.parked_paths_exact {
+            parked_count
+        } else {
+            0
+        };
+        if self.tree.parked_paths_exact
+            && self.tree.path_ids.len() <= self.tree.node_index.len().saturating_add(verified_parked)
+        {
+            if self.tree.path_ids.len() <= self.tree.node_index.len() {
+                self.tree.pinned_unmounted_paths.clear();
+            }
+            own_retired.clear();
+            self.tree.retired_paths = own_retired;
+            types::NodePath::recycle_retired_batch(batch);
+            return;
+        }
+
+        let total_candidates = batch
+            .len()
+            .saturating_add(own_retired.len())
+            .saturating_add(self.tree.pinned_unmounted_paths.len());
+        let use_incremental = self.tree.parked_paths_exact
+            && !batch.overflowed
+            && total_candidates > 0
+            && total_candidates.saturating_mul(4) < self.tree.path_ids.len();
+
+        if use_incremental {
+            let mut still_pinned = std::mem::take(&mut self.tree.pinned_unmounted_paths);
+            types::NodePath::without_retired_tracking(|| {
+                let Self {
+                    tree,
+                    scroll,
+                    motion,
+                    commit,
+                    ..
+                } = self;
+                let is_non_parked_pin = |id: NodeId| -> bool {
+                    scroll.scrolls.contains_key(&id)
+                        || motion.stacks.contains_key(&id)
+                        || motion.grows.contains_key(&id)
+                        || motion.has_reveal(id)
+                };
+
+                still_pinned.retain(|path| {
+                    let Some(&id) = tree.path_ids.get(path.as_str()) else {
+                        return false;
+                    };
+                    if tree.node_index.contains_key(&id)
+                        || commit.memo.parked.contains_node_id(id)
+                    {
+                        return false;
+                    }
+                    if is_non_parked_pin(id) {
+                        return true;
+                    }
+                    tree.path_ids.remove(path.as_str());
+                    false
+                });
+
+                {
+                    let mut check_path = |path_str: &str, expect_addr: Option<usize>| {
+                        let own_id = tree
+                            .path_ids
+                            .get_key_value(path_str)
+                            .filter(|(existing, _)| {
+                                expect_addr.is_none_or(|addr| existing.ptr_addr() == Some(addr))
+                            })
+                            .map(|(_, &id)| id);
+                        let Some(id) = own_id else {
+                            return;
+                        };
+                        if tree.node_index.contains_key(&id)
+                            || commit.memo.parked.contains_node_id(id)
+                        {
+                            return;
+                        }
+                        if is_non_parked_pin(id) {
+                            if !still_pinned.iter().any(|p| p == path_str) {
+                                still_pinned.push(path_str.to_owned());
+                            }
+                        } else {
+                            tree.path_ids.remove(path_str);
+                        }
+                    };
+
+                    for path_str in own_retired.drain(..) {
+                        check_path(&path_str, None);
+                    }
+                    for (path_str, addr) in batch.iter() {
+                        check_path(path_str, Some(addr));
+                    }
+                }
+                tree.pinned_unmounted_paths = still_pinned;
+            });
+            self.tree.retired_paths = own_retired;
+            types::NodePath::recycle_retired_batch(batch);
+
+            let max_expected = self
+                .tree
+                .node_index
+                .len()
+                .saturating_add(verified_parked)
+                .saturating_add(self.tree.pinned_unmounted_paths.len());
+            if self.tree.path_ids.len() <= max_expected {
+                #[cfg(test)]
+                record_path_prune_incremental();
+                return;
+            }
+        } else {
+            own_retired.clear();
+            self.tree.retired_paths = own_retired;
+            types::NodePath::recycle_retired_batch(batch);
+        }
+
+        if self.tree.path_ids.len() <= self.tree.node_index.len() {
+            self.tree.pinned_unmounted_paths.clear();
+            return;
+        }
+        types::NodePath::without_retired_tracking(|| {
+            #[cfg(test)]
+            record_path_prune_full();
+            self.retain_live_path_ids(true);
+            self.rebuild_pinned_unmounted_paths();
+        });
+    }
+
     /// Recomputes node-derived presence flags in a single pass over `self.nodes`.
     /// Returns whether any node has a loop spec.
     pub(in crate::runtime) fn refresh_node_flags(&mut self) -> bool {
@@ -67,6 +248,7 @@ impl RuntimeCore {
         versioned_shape_nodes.clear();
         let mut input_indices = std::mem::take(&mut self.tree.input_indices);
         input_indices.clear();
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut bits = 0u32;
         let mut fade_stops: Option<[f32; 2]> = None;
         for (node_idx, n) in self.tree.nodes.iter().enumerate() {
@@ -86,11 +268,13 @@ impl RuntimeCore {
                 &mut versioned_shape_nodes,
                 |_| {},
                 |packed| {
-                    debug_assert!(
-                        fade_stops.is_none_or(|prev| prev == packed),
-                        "ScrollFade::stops supports one explicit stop curve per window; got conflicting curves {fade_stops:?} vs {packed:?}"
-                    );
-                    fade_stops = Some(packed);
+                    if node_idx < present_len {
+                        debug_assert!(
+                            fade_stops.is_none_or(|prev| prev == packed),
+                            "ScrollFade::stops supports one explicit stop curve per window; got conflicting curves {fade_stops:?} vs {packed:?}"
+                        );
+                        fade_stops = Some(packed);
+                    }
                 },
             );
         }
@@ -121,7 +305,7 @@ impl RuntimeCore {
         let mut versioned_shape_nodes = std::mem::take(&mut self.tree.versioned_shape_nodes);
         let mut input_indices = std::mem::take(&mut self.tree.input_indices);
         input_indices.clear();
-        let (mut bits, mut fade_stops) = {
+        let (mut bits, fade_stops) = {
             let summary = &self.commit.apply_scratch.prev_summary;
             let f = &summary.flags;
             versioned_shape_nodes.clear();
@@ -179,19 +363,13 @@ impl RuntimeCore {
                 &mut input_indices.portal_roots,
                 &mut versioned_shape_nodes,
                 |_| {},
-                |packed| {
-                    debug_assert!(
-                        fade_stops.is_none_or(|prev| prev == packed),
-                        "ScrollFade::stops supports one explicit stop curve per window; got conflicting curves {fade_stops:?} vs {packed:?}"
-                    );
-                    fade_stops = Some(packed);
-                },
+                |_| {},
             );
         }
         self.tree.input_indices = input_indices;
         self.tree.versioned_shape_nodes = versioned_shape_nodes;
         #[cfg(test)]
-        self.assert_incremental_flags_parity(bits, fade_stops);
+        self.assert_incremental_flags_parity(bits, fade_stops, present_len);
         self.apply_node_flags(bits, fade_stops)
     }
 
@@ -364,6 +542,7 @@ impl RuntimeCore {
         );
         // Fills last commit's spare buffer and keeps this one as the next spare: a few thousand
         // nodes would otherwise grow a fresh Vec, megabytes, on every frame a node exits.
+        let prev_nodes_gen = self.tree.nodes_gen();
         self.nodes_replaced();
         let mut old = std::mem::replace(
             &mut self.tree.nodes,
@@ -378,29 +557,41 @@ impl RuntimeCore {
         remap.clear();
         remap.resize(old.len(), None);
         self.tree.node_index.rebuild(old.len());
-        for (old_idx, mut n) in old.drain(..).enumerate() {
-            if !self.scene.contains(n.id) {
-                if old_idx < old_present_len {
+        let mut pruned_text_layout = false;
+        types::NodePath::without_retired_tracking(|| {
+            for (old_idx, mut n) in old.drain(..).enumerate() {
+                if !self.scene.contains(n.id) {
+                    if old_idx < old_present_len {
+                        present_unchanged = false;
+                    }
+                    pruned_text_layout |= n.text_layout().is_some();
+                    if !n.path.is_empty() && self.tree.retired_paths.len() < 2048 {
+                        self.tree.retired_paths.push(n.path.as_str().to_owned());
+                    }
+                    self.hover_pruned(&n);
+                    self.motion.remove_reveal(n.id);
+                    self.motion.retreating_shadows.remove(&n.id);
+                    continue;
+                }
+                let old_parent = n.parent();
+                let new_parent = old_parent.and_then(|p| remap[p]);
+                n.set_parent(new_parent);
+                let idx = self.tree.nodes.len();
+                if old_idx < old_present_len && (idx != old_idx || new_parent != old_parent) {
                     present_unchanged = false;
                 }
-                self.hover_pruned(&n);
-                self.motion.remove_reveal(n.id);
-                self.motion.retreating_shadows.remove(&n.id);
-                continue;
+                remap[old_idx] = Some(idx);
+                self.tree.node_index.insert(n.id, idx);
+                self.tree.nodes.push(n);
             }
-            let old_parent = n.parent();
-            let new_parent = old_parent.and_then(|p| remap[p]);
-            n.set_parent(new_parent);
-            let idx = self.tree.nodes.len();
-            if old_idx < old_present_len && (idx != old_idx || new_parent != old_parent) {
-                present_unchanged = false;
-            }
-            remap[old_idx] = Some(idx);
-            self.tree.node_index.insert(n.id, idx);
-            self.tree.nodes.push(n);
-        }
+        });
         self.tree.spare_nodes = old;
+        if pruned_text_layout {
+            self.text.touch_kept_layouts_now();
+            self.text.end_commit();
+        }
         self.commit.memo.on_prune(&remap);
+        self.commit.a11y_reused.on_prune(prev_nodes_gen, self.tree.nodes_gen(), &remap);
         remap.clear();
         self.commit.apply_scratch.remap = remap;
         self.tree.prune_exit_slots();
@@ -439,7 +630,7 @@ impl RuntimeCore {
 
 #[cfg(test)]
 impl RuntimeCore {
-    fn assert_incremental_flags_parity(&self, bits: u32, fade_stops: Option<[f32; 2]>) {
+    fn assert_incremental_flags_parity(&self, bits: u32, fade_stops: Option<[f32; 2]>, present_len: usize) {
         let (mut key_layers, mut above_overlays, mut span_y_nodes, mut inputs, mut default_buttons) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (
@@ -476,7 +667,9 @@ impl RuntimeCore {
                 &mut shapes,
                 |_| {},
                 |packed| {
-                    fresh_stops = Some(packed);
+                    if idx < present_len {
+                        fresh_stops = Some(packed);
+                    }
                 },
             );
         }
@@ -531,6 +724,38 @@ impl RuntimeCore {
             "incremental portal_roots diverged"
         );
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PATH_PRUNE_INCREMENTAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PATH_PRUNE_FULL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+fn record_path_prune_incremental() {
+    PATH_PRUNE_INCREMENTAL.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+#[cfg(test)]
+#[inline]
+fn record_path_prune_full() {
+    PATH_PRUNE_FULL.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+#[cfg(test)]
+pub(in crate::runtime) fn path_prune_stats() -> (u64, u64) {
+    (
+        PATH_PRUNE_INCREMENTAL.with(std::cell::Cell::get),
+        PATH_PRUNE_FULL.with(std::cell::Cell::get),
+    )
+}
+
+#[cfg(test)]
+pub(in crate::runtime) fn reset_path_prune_stats() {
+    PATH_PRUNE_INCREMENTAL.with(|c| c.set(0));
+    PATH_PRUNE_FULL.with(|c| c.set(0));
 }
 
 #[cfg(test)]

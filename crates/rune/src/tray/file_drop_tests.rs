@@ -451,7 +451,7 @@ mod macos_tests {
         };
         let view = NSView::initWithFrame(mtm.alloc(), frame);
         let observer = NSObject::new();
-        let key = NSString::from_str("hidden");
+        let key = NSString::from_str("alphaValue");
         // SAFETY: `view` and `observer` are live AppKit/Foundation objects on the main thread.
         unsafe {
             let _: () = msg_send![

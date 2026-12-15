@@ -1,14 +1,18 @@
-//! Device stepping loop, push/pull quantum submission, drain/dry polling, and transparent
-//! default-device rebinding driven by [`super::Shared`].
+//! Device stepping loop, push/pull quantum submission, and background worker thread parking
+//! driven by [`super::Shared`].
 
-use super::super::buffer::{PcmBuffer, bounded_capacity_frames};
 use super::super::machine::{Event, PendingDevice, Phase};
-use super::super::render::{encode_rendered_f32, pull_idle_pace, resolve_quantum_frames};
-use super::super::{DRAIN_POLL_INTERVAL, ReopenFn, ReopenSpec, SinkDevice, SinkError};
-use super::{Inner, Shared, StepOutcome, apply_event, negotiate_format};
-use rune_core::time::Instant;
+use super::super::render::{encode_rendered_f32, pull_idle_pace};
+use super::super::{ReopenFn, ReopenSpec, SinkDevice, SinkError, SinkWaker};
+#[cfg(not(target_arch = "wasm32"))]
+use super::Inner;
+use super::device::{
+    apply_sink_error, record_accepted_before_rebind, record_lost, record_underrun,
+};
+use super::{Shared, StepOutcome, apply_event};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::Ordering;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -36,7 +40,7 @@ impl WorkerBuffers {
         Self { scratch, render }
     }
 
-    fn resize(
+    pub(super) fn resize(
         &mut self,
         quantum_frames: usize,
         frame_bytes: usize,
@@ -56,17 +60,22 @@ impl WorkerBuffers {
     }
 }
 
-/// Worker-owned device handle, reopener metadata, and scratch buffers (held on the worker stack on
-/// native targets and inside `Shared::inline` on `wasm32`).
+/// Worker-owned device handle, reopener metadata, wake handle, and scratch buffers (held on the
+/// worker stack on native targets and inside `Shared::inline` on `wasm32`).
 pub(super) struct DriverState {
-    device: Option<Box<dyn SinkDevice>>,
-    reopen: Option<ReopenFn>,
-    reopen_spec: ReopenSpec,
-    buffers: WorkerBuffers,
+    pub(super) device: Option<Box<dyn SinkDevice>>,
+    pub(super) reopen: Option<ReopenFn>,
+    pub(super) reopen_spec: ReopenSpec,
+    pub(super) buffers: WorkerBuffers,
+    pub(super) sink_waker: SinkWaker,
+    #[cfg(not(target_arch = "wasm32"))]
+    shared_weak: Option<std::sync::Weak<Shared>>,
 }
 
 pub(super) enum Work {
     Device(PendingDevice),
+    Resume,
+    Interrupted,
     Write {
         frames: usize,
         flush_seq: u64,
@@ -87,7 +96,7 @@ pub(super) enum Work {
 }
 
 impl Work {
-    fn wait(delay: Duration) -> Self {
+    pub(super) fn wait(delay: Duration) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
             Self::Wait(delay)
@@ -102,16 +111,21 @@ impl Work {
 
 impl DriverState {
     pub(super) fn new(
-        device: Box<dyn SinkDevice>,
+        mut device: Box<dyn SinkDevice>,
         reopen: Option<ReopenFn>,
         reopen_spec: ReopenSpec,
         buffers: WorkerBuffers,
+        sink_waker: SinkWaker,
     ) -> Self {
+        device.set_waker(sink_waker.clone());
         Self {
             device: Some(device),
             reopen,
             reopen_spec,
             buffers,
+            sink_waker,
+            #[cfg(not(target_arch = "wasm32"))]
+            shared_weak: None,
         }
     }
 
@@ -128,15 +142,38 @@ impl DriverState {
             shared.channels(),
             shared.is_pull_mode(),
         );
-        Self::new(device, reopen, reopen_spec, buffers)
+        let sink_waker = SinkWaker::new(
+            Arc::new(AtomicBool::new(false)),
+            Arc::downgrade(&shared.inner),
+            Arc::downgrade(&shared.condvar),
+        );
+        Self::new(device, reopen, reopen_spec, buffers, sink_waker)
+    }
+
+    pub(super) fn handles_closed(&self, shared: &Shared) -> bool {
+        if shared.is_stopped() {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .shared_weak
+            .as_ref()
+            .is_some_and(|w| w.strong_count() <= 1)
+        {
+            return true;
+        }
+        false
     }
 
     pub(super) fn step_once(&mut self, shared: &Shared) -> Work {
         if self.device.is_none() {
             return Work::Exit;
         }
+        let _ = self.sink_waker.take_pending();
         match self.next_work(shared) {
             Work::Device(pending) => self.handle_pending_device(shared, pending),
+            Work::Resume => self.handle_resume(shared),
+            Work::Interrupted => self.handle_interrupted(shared),
             Work::Write { frames, flush_seq } => self.write_quantum(shared, frames, flush_seq),
             Work::Pull { flush_seq } => self.pull_quantum(shared, flush_seq),
             Work::Poll { draining } => self.poll_empty(shared, draining),
@@ -145,9 +182,12 @@ impl DriverState {
     }
 
     fn next_work(&mut self, shared: &Shared) -> Work {
+        let interrupted = self.device.as_deref().is_some_and(SinkDevice::is_interrupted);
+        let interrupted_now = interrupted.then(|| (shared.clock)());
         let q_frames = shared.quantum_frames();
         let pull_mode = shared.is_pull_mode();
-        let g = shared.lock_inner();
+        let sample_rate = shared.sample_rate();
+        let mut g = shared.lock_inner();
         #[cfg(not(target_arch = "wasm32"))]
         if g.stop {
             return Work::Exit;
@@ -158,8 +198,26 @@ impl DriverState {
         if let Some(pending) = g.phase.pending_device() {
             return Work::Device(pending);
         }
+        if g.resume_requested {
+            g.resume_requested = false;
+            if matches!(
+                g.phase,
+                Phase::Playing { .. } | Phase::Draining { .. } | Phase::Interrupted { .. }
+            ) {
+                return Work::Resume;
+            }
+        }
+        if let Some(now) = interrupted_now
+            && matches!(g.phase, Phase::Playing { .. } | Phase::Draining { .. })
+        {
+            let outcome = apply_event(&mut g, sample_rate, Event::Interrupted { now });
+            drop(g);
+            shared.tell_if(outcome.tell_waker);
+            return Work::Interrupted;
+        }
         let (draining, idle_park) = match g.phase {
             Phase::Paused { .. } | Phase::Ended { .. } => return Work::Park,
+            Phase::Interrupted { .. } => return Work::Interrupted,
             Phase::DeviceLost { .. } => return Work::Exit,
             Phase::Playing {
                 started, underrun, ..
@@ -205,7 +263,12 @@ impl DriverState {
         };
         let q_frames = shared.quantum_frames();
         let max_frames = match dev.available_frames() {
-            Ok(Some(0)) => return Work::wait(dev.pace().max(Duration::from_millis(1))),
+            Ok(Some(0)) => {
+                if dev.is_interrupted() {
+                    return self.record_interrupted(shared);
+                }
+                return Work::wait(dev.pace().max(Duration::from_millis(1)));
+            }
             Ok(Some(avail)) => avail.min(q_frames),
             Ok(None) => q_frames,
             Err(SinkError::Underrun) => return record_underrun(shared, flush_seq, true),
@@ -216,9 +279,9 @@ impl DriverState {
         let sample_rate = shared.sample_rate();
         let channels = shared.channels();
         let frame_bytes = shared.frame_bytes();
-        let (info, volume, muted, started) = {
+        let (info, volume, muted, started, drain_remaining) = {
             let now = (shared.clock)();
-            let g = shared.lock_inner();
+            let mut g = shared.lock_inner();
             #[cfg(not(target_arch = "wasm32"))]
             if g.stop {
                 return Work::Exit;
@@ -237,16 +300,28 @@ impl DriverState {
             if g.flush_seq != flush_seq {
                 return Work::Again;
             }
+            let drain_remaining = g.render.remaining_before_drain();
+            if drain_remaining == Some(0) {
+                let outcome = apply_event(&mut g, sample_rate, Event::Finish { now, has_buffered: false });
+                drop(g);
+                shared.tell_if(outcome.tell_waker);
+                return Work::Again;
+            }
             let latency = g.phase.latency_at(now, sample_rate);
             (
                 g.render.info(sample_rate, channels, latency),
                 g.volume,
                 g.muted,
                 started,
+                drain_remaining,
             )
         };
 
         let ch = usize::from(channels);
+        let max_frames = match drain_remaining {
+            Some(rem) => max_frames.min(rem.min(usize::MAX as u64) as usize),
+            None => max_frames,
+        };
         let sample_count = max_frames.saturating_mul(ch).min(self.buffers.render.len());
         let capped_frames = sample_count / ch.max(1);
         if capped_frames == 0 {
@@ -263,24 +338,39 @@ impl DriverState {
         }
 
         if rendered == 0 {
-            let (is_draining, is_ended) = {
-                let mut g = shared.lock_inner();
-                if g.flush_seq == flush_seq && g.phase.pending_device().is_none() {
-                    g.render.commit(0);
-                }
-                (
-                    matches!(g.phase, Phase::Draining { .. }),
-                    matches!(g.phase, Phase::Ended { .. }),
-                )
-            };
-            if is_ended {
-                return Work::Park;
+            if self.handles_closed(shared) {
+                return Work::Exit;
             }
-            if started || is_draining {
+            let (is_draining, should_poll) = {
+                let mut g = shared.lock_inner();
+                #[cfg(not(target_arch = "wasm32"))]
+                if g.stop {
+                    return Work::Exit;
+                }
+                if g.phase.is_lost() {
+                    return Work::Exit;
+                }
+                if g.flush_seq != flush_seq || g.phase.pending_device().is_some() {
+                    return Work::Again;
+                }
+                if matches!(g.phase, Phase::Interrupted { .. }) {
+                    return Work::Again;
+                }
+                if matches!(g.phase, Phase::Paused { .. } | Phase::Ended { .. }) {
+                    return Work::Park;
+                }
+                g.render.commit(0);
+                let is_draining = matches!(g.phase, Phase::Draining { .. });
+                (is_draining, started || is_draining)
+            };
+            if should_poll {
                 let poll = self.poll_empty(shared, is_draining);
                 if matches!(poll, Work::Exit | Work::Again | Work::Park) {
                     return poll;
                 }
+            }
+            if self.device.as_deref().is_some_and(SinkDevice::is_interrupted) {
+                return self.record_interrupted(shared);
             }
             return Work::wait(pull_idle_pace(sample_rate, q_frames));
         }
@@ -304,7 +394,7 @@ impl DriverState {
 
     /// Writes `bytes` (`frames` interleaved PCM frames) from `self.buffers.scratch` to the active
     /// device, queries latency, commits push-ring or pull-cursor acceptance, and handles rebinds,
-    /// underruns, and device loss uniformly for both push and pull modes.
+    /// interruptions, underruns, and device loss uniformly for both push and pull modes.
     fn submit_scratch_write(
         &mut self,
         shared: &Shared,
@@ -318,7 +408,8 @@ impl DriverState {
             return Work::Exit;
         };
         let write_res = dev.write(&self.buffers.scratch[..bytes]);
-        let latency_res = if write_res.is_ok() {
+        let interrupted = dev.is_interrupted();
+        let latency_res = if write_res.is_ok() && !(interrupted && matches!(write_res, Ok(0))) {
             Some(dev.latency_frames())
         } else {
             None
@@ -346,7 +437,7 @@ impl DriverState {
                     drop(g);
                     return self.rebind_device(shared, reason);
                 }
-                let (outcome, has_pending, lost) = {
+                let (tell_waker, has_pending, lost, is_interrupted) = {
                     let mut g = shared.lock_inner();
                     let outcome = if g.flush_seq == flush_seq {
                         if accepted > 0 {
@@ -385,17 +476,29 @@ impl DriverState {
                     } else {
                         StepOutcome::default()
                     };
+                    let tell_waker = if interrupted
+                        && matches!(g.phase, Phase::Playing { .. } | Phase::Draining { .. })
+                    {
+                        apply_event(&mut g, sample_rate, Event::Interrupted { now })
+                            .tell_waker
+                            .or(outcome.tell_waker)
+                    } else {
+                        outcome.tell_waker
+                    };
                     (
-                        outcome,
+                        tell_waker,
                         g.phase.pending_device().is_some(),
                         g.phase.is_lost(),
+                        g.phase.is_interrupted(),
                     )
                 };
-                shared.tell_if(outcome.tell_waker);
+                shared.tell_if(tell_waker);
                 if lost {
                     Work::Exit
                 } else if has_pending {
                     Work::Again
+                } else if is_interrupted {
+                    self.handle_interrupted(shared)
                 } else if accepted == 0 {
                     Work::wait(pace.max(Duration::from_millis(1)))
                 } else if !pace.is_zero() {
@@ -409,228 +512,6 @@ impl DriverState {
             Err(SinkError::Lost(reason)) => record_lost(shared, reason),
         }
     }
-
-    fn rebind_device(&mut self, shared: &Shared, reason: String) -> Work {
-        // Release the invalidated device before opening the new default endpoint.
-        self.device = None;
-        let Some(opener) = self.reopen.as_ref() else {
-            return record_lost(shared, reason);
-        };
-        let opened = match opener(&self.reopen_spec) {
-            Ok(o) => o,
-            Err(err) => {
-                return record_lost(shared, format!("{reason}; rebind failed: {err}"));
-            }
-        };
-        let old_rate = shared.sample_rate();
-        let old_channels = shared.channels();
-        let (new_rate, new_channels) = negotiate_format(
-            shared.negotiate_format,
-            opened.sample_rate,
-            opened.channels,
-            old_rate,
-            old_channels,
-        );
-        let format_changed = new_rate != old_rate || new_channels != old_channels;
-        let pull_mode = shared.is_pull_mode();
-        let new_frame_bytes = shared.format.bytes_per_sample() * usize::from(new_channels);
-        let new_q_frames = resolve_quantum_frames(new_rate, pull_mode, shared.target_latency);
-        if format_changed {
-            self.buffers
-                .resize(new_q_frames, new_frame_bytes, new_channels, pull_mode);
-            shared.sample_rate.store(new_rate, Ordering::Release);
-            shared.channels.store(new_channels, Ordering::Release);
-            shared.frame_bytes.store(new_frame_bytes, Ordering::Release);
-            shared.quantum_frames.store(new_q_frames, Ordering::Release);
-        }
-        self.device = Some(opened.device);
-
-        let now = (shared.clock)();
-        finish_step(shared, |g| {
-            let outcome = apply_event(
-                g,
-                old_rate,
-                Event::DeviceRebound {
-                    now,
-                    sample_rate: new_rate,
-                    channels: new_channels,
-                    format_changed,
-                },
-            );
-            if format_changed && !pull_mode {
-                let new_cap =
-                    bounded_capacity_frames(new_rate, new_frame_bytes, shared.buffer_duration);
-                g.buffer = PcmBuffer::new(shared.format, new_rate, new_channels, new_cap);
-                shared.capacity_frames.store(new_cap, Ordering::Release);
-            }
-            if pull_mode {
-                g.render.rollback_to(g.phase.heard_floor());
-            }
-            outcome
-        })
-    }
-
-    fn poll_empty(&mut self, shared: &Shared, draining: bool) -> Work {
-        let Some(dev) = self.device.as_deref_mut() else {
-            return Work::Exit;
-        };
-        let lat_res = dev.latency_frames();
-        if let Err(SinkError::Rebind(reason)) = lat_res {
-            return self.rebind_device(shared, reason);
-        }
-        let now = (shared.clock)();
-        let sample_rate = shared.sample_rate();
-        let pull_mode = shared.is_pull_mode();
-        let (tell_waker, next_action) = {
-            let mut g = shared.lock_inner();
-            let outcome = match lat_res {
-                Ok(latency) if draining => {
-                    apply_event(&mut g, sample_rate, Event::DrainPoll { latency, now })
-                }
-                Ok(latency) => apply_event(&mut g, sample_rate, Event::DryPoll { latency, now }),
-                Err(err) => apply_sink_error(&mut g, sample_rate, pull_mode, now, err),
-            };
-            let action = match g.phase {
-                Phase::DeviceLost { .. } => Work::Exit,
-                Phase::Paused { .. } | Phase::Ended { .. } => Work::Park,
-                Phase::Playing { underrun: true, .. } if !pull_mode => Work::Park,
-                _ => Work::wait(DRAIN_POLL_INTERVAL),
-            };
-            (outcome.tell_waker, action)
-        };
-        shared.tell_if(tell_waker);
-        next_action
-    }
-
-    fn handle_pending_device(&mut self, shared: &Shared, pending: PendingDevice) -> Work {
-        let Some(dev) = self.device.as_deref_mut() else {
-            return Work::Exit;
-        };
-        let sample_rate = shared.sample_rate();
-        let pull_mode = shared.is_pull_mode();
-        match pending {
-            PendingDevice::FlushOnly => match dev.flush() {
-                Err(SinkError::Rebind(reason)) => self.rebind_device(shared, reason),
-                Err(SinkError::Lost(reason)) => record_lost(shared, reason),
-                Ok(()) | Err(SinkError::Underrun) => finish_step(shared, |g| {
-                    apply_event(g, sample_rate, Event::DeviceFlushed)
-                }),
-            },
-            PendingDevice::PauseRewind { .. } => {
-                let lat_res = dev.latency_frames();
-                let flush_res = match &lat_res {
-                    Err(SinkError::Lost(_) | SinkError::Rebind(_)) => Ok(()),
-                    _ => dev.flush(),
-                };
-                let latency = match (lat_res, flush_res) {
-                    (Err(SinkError::Rebind(reason)), _) | (_, Err(SinkError::Rebind(reason))) => {
-                        return self.rebind_device(shared, reason);
-                    }
-                    (Err(SinkError::Lost(reason)), _) | (_, Err(SinkError::Lost(reason))) => {
-                        return record_lost(shared, reason);
-                    }
-                    (Ok(latency), _) => latency,
-                    (Err(SinkError::Underrun), _) => 0,
-                };
-                finish_step(shared, |g| {
-                    let outcome = apply_event(g, sample_rate, Event::PauseFlushed { latency });
-                    if pull_mode {
-                        g.render.rollback_to(g.phase.heard_floor());
-                    }
-                    outcome
-                })
-            }
-        }
-    }
-}
-
-fn finish_step(shared: &Shared, f: impl FnOnce(&mut Inner) -> StepOutcome) -> Work {
-    let (tell_waker, lost) = {
-        let mut g = shared.lock_inner();
-        let outcome = f(&mut g);
-        (outcome.tell_waker, g.phase.is_lost())
-    };
-    shared.tell_if(tell_waker);
-    if lost { Work::Exit } else { Work::Again }
-}
-
-fn apply_sink_error(
-    g: &mut Inner,
-    sample_rate: u32,
-    pull_mode: bool,
-    now: Instant,
-    err: SinkError,
-) -> StepOutcome {
-    match err {
-        SinkError::Underrun => {
-            if pull_mode {
-                g.render.mark_underrun();
-            }
-            apply_event(g, sample_rate, Event::DeviceUnderrun { now })
-        }
-        SinkError::Lost(reason) => apply_event(g, sample_rate, Event::DeviceLost { reason, now }),
-        SinkError::Rebind(_) => StepOutcome::default(),
-    }
-}
-
-/// Records `accepted` frames right before a `Rebind` error on `latency_frames()` without claiming
-/// those freshly accepted frames were already heard (so rewind/rollback covers them cleanly).
-fn record_accepted_before_rebind(
-    g: &mut Inner,
-    sample_rate: u32,
-    accepted: usize,
-    now: Instant,
-    pull_mode: bool,
-) {
-    let _ = apply_event(
-        &mut *g,
-        sample_rate,
-        Event::WroteWhilePaused {
-            frames: accepted as u64,
-        },
-    );
-    let prev_latency = g.phase.latency_at(now, sample_rate);
-    let _ = apply_event(
-        &mut *g,
-        sample_rate,
-        Event::Wrote {
-            frames: accepted as u64,
-            latency: prev_latency.saturating_add(accepted as u64),
-            now,
-        },
-    );
-    if pull_mode {
-        g.render.commit(accepted);
-    }
-}
-
-fn record_underrun(shared: &Shared, flush_seq: u64, pull_mode: bool) -> Work {
-    let now = (shared.clock)();
-    let sample_rate = shared.sample_rate();
-    let tell_waker = {
-        let mut g = shared.lock_inner();
-        if g.flush_seq == flush_seq {
-            if pull_mode {
-                g.render.mark_underrun();
-            }
-            apply_event(&mut g, sample_rate, Event::DeviceUnderrun { now }).tell_waker
-        } else {
-            None
-        }
-    };
-    shared.tell_if(tell_waker);
-    Work::Again
-}
-
-fn record_lost(shared: &Shared, reason: String) -> Work {
-    let now = (shared.clock)();
-    let sample_rate = shared.sample_rate();
-    let tell_waker = {
-        let mut g = shared.lock_inner();
-        apply_event(&mut g, sample_rate, Event::DeviceLost { reason, now }).tell_waker
-    };
-    shared.tell_if(tell_waker);
-    Work::Exit
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -641,6 +522,7 @@ pub(super) fn run_worker(
     mut driver: DriverState,
     pull_mode: bool,
 ) {
+    driver.shared_weak = Some(weak.clone());
     loop {
         let action = {
             let Some(shared) = weak.upgrade() else {
@@ -654,6 +536,8 @@ pub(super) fn run_worker(
             Work::Exit => return,
             Work::Again
             | Work::Device(_)
+            | Work::Resume
+            | Work::Interrupted
             | Work::Write { .. }
             | Work::Pull { .. }
             | Work::Poll { .. } => continue,
@@ -662,7 +546,10 @@ pub(super) fn run_worker(
         if g.stop || g.phase.is_lost() {
             return;
         }
-        if g.phase.pending_device().is_some() {
+        if g.phase.pending_device().is_some()
+            || g.resume_requested
+            || driver.sink_waker.take_pending()
+        {
             continue;
         }
         if let Some(delay) = wait_delay {
@@ -674,7 +561,7 @@ pub(super) fn run_worker(
             continue;
         }
         let still_idle = match g.phase {
-            Phase::Paused { .. } | Phase::Ended { .. } => true,
+            Phase::Paused { .. } | Phase::Ended { .. } | Phase::Interrupted { .. } => true,
             Phase::Playing {
                 started, underrun, ..
             } => !pull_mode && g.buffer.is_empty() && (!started || underrun),

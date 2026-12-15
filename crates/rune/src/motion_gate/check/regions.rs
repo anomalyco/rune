@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::painted::marked;
 use super::raster::{CELL, Grid};

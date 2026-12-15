@@ -340,7 +340,7 @@ impl RuntimeCore {
     /// Hashes all selectable group content strictly between `h` and `f`, handling mounted siblings
     /// and any number of crossed sibling or nested virtual lists.
     pub(crate) fn between_hash_ends(&self, h: EndRef, f: EndRef) -> u64 {
-        let mut hasher = rustc_hash::FxHasher::default();
+        let mut hasher = rune_core::fx::FxHasher::default();
         let Some(g_path) = self.end_group_path(h).filter(|_| h != f) else {
             return hasher.finish();
         };
@@ -365,7 +365,7 @@ impl RuntimeCore {
                     if multi {
                         list_path.as_str().hash(&mut hasher);
                     }
-                    v.keys[*r0..=*r1].hash(&mut hasher);
+                    v.hash_key_range(*r0..=*r1, &mut hasher);
                 }
             }
             if let Some(rev) = self.virtual_document_copy_revision_for(first, last) {

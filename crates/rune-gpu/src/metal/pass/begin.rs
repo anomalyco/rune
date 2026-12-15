@@ -8,8 +8,8 @@ use std::sync::Arc;
 use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLCommandEncoder;
-use objc2_metal::{MTLClearColor, MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction};
-use parking_lot::Mutex;
+use objc2_metal::{MTLClearColor, MTLLoadAction, MTLStoreAction};
+use rune_core::sync::Mutex;
 
 use crate::bundle_check::{MAX_COLOR_ATTACHMENTS, PassContext};
 use crate::lazy_init::{Effect, Event, LoadKind, StoreKind, Subresource, SubresourceRange};
@@ -150,17 +150,23 @@ impl MetalPass {
                 return Self::invalid(rec);
             }
         }
-        let d = MTLRenderPassDescriptor::new();
+        let mut d = shared.pool.lease_render_pass_desc();
         let mut keep = shared.keep_list();
         let mut drawable = false;
-        if !query::attach_render_timestamps(&shared, &d, &mut keep, desc.timestamp_writes.as_ref()) {
+        if !query::attach_render_timestamps(&shared, d.raw(), &mut keep, desc.timestamp_writes.as_ref()) {
             shared.recycle(keep);
             return Self::invalid(rec);
         }
-        let Ok(occlusion) = query::attach_render_occlusion(&shared, &d, &mut keep, desc.occlusion_query_set) else {
+        if desc.timestamp_writes.is_some() && shared.counter_caps.timestamp_stage {
+            d.mark_timestamps();
+        }
+        let Ok(occlusion) = query::attach_render_occlusion(&shared, d.raw(), &mut keep, desc.occlusion_query_set) else {
             shared.recycle(keep);
             return Self::invalid(rec);
         };
+        if occlusion.is_some() {
+            d.mark_occlusion();
+        }
         let is_attached = |tex: &Arc<TextureRaw>, sub: Subresource| {
             desc.color_attachments.iter().flatten().any(|a| {
                 view_matches_sub(a.view, tex, sub)
@@ -186,8 +192,9 @@ impl MetalPass {
             }
             sample_count.get_or_insert(target.sample_count.max(1));
             let resolve = attachment.resolve_target.map(|r| view(r).raw.clone());
+            d.mark_color(i);
             // SAFETY: `i < desc.color_attachments.len() <= shared.max_color_attachments <= 8`, checked above.
-            let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
+            let color = unsafe { d.raw().colorAttachments().objectAtIndexedSubscript(i) };
             color.setTexture(target.raw.as_deref());
             if let Some(slice) = attachment.depth_slice { color.setDepthPlane(slice as usize); }
             if let Some(resolve) = &resolve { color.setResolveTexture(resolve.raw.as_deref()); }
@@ -222,7 +229,8 @@ impl MetalPass {
             if has_depth {
                 let (load_op, store_op) = ds.depth_ops.map_or((wgpu::LoadOp::Load, wgpu::StoreOp::Store), |o| (o.load, o.store));
                 let load_op = resolve_lazy_load_op(&rec, &target, load_op, store_op, 0.0);
-                let depth = d.depthAttachment();
+                d.mark_depth();
+                let depth = d.raw().depthAttachment();
                 depth.setTexture(target.raw.as_deref());
                 depth.setLoadAction(load_action(load_op, |v| depth.setClearDepth(f64::from(v))));
                 depth.setStoreAction(store_action(store_op, false));
@@ -230,22 +238,25 @@ impl MetalPass {
             if has_stencil {
                 let (mut load_op, store_op) = ds.stencil_ops.map_or((wgpu::LoadOp::Load, wgpu::StoreOp::Store), |o| (o.load, o.store));
                 if !has_depth { load_op = resolve_lazy_load_op(&rec, &target, load_op, store_op, 0); }
-                let stencil = d.stencilAttachment();
+                d.mark_stencil();
+                let stencil = d.raw().stencilAttachment();
                 stencil.setTexture(target.raw.as_deref());
                 stencil.setLoadAction(load_action(load_op, |v| stencil.setClearStencil(v)));
                 stencil.setStoreAction(store_action(store_op, false));
             }
             retain_view(&mut keep, target);
         }
-        let Some((raw, keep)) = open_pass_encoder(&rec, &shared, keep, desc.label, "render", drawable, |cb| shared.render_encoder(cb, &d)) else {
+        let Some((raw, keep)) = open_pass_encoder(&rec, &shared, keep, desc.label, "render", drawable, |cb| shared.render_encoder(cb, d.raw())) else {
             return Self::invalid(rec);
         };
+        drop(d);
         let context = PassContext::new(
             &color_formats[..desc.color_attachments.len().min(MAX_COLOR_ATTACHMENTS)],
             ds_format, sample_count.unwrap_or(1), desc.multiview_mask, depth_read_only, stencil_read_only,
         );
         #[cfg(debug_assertions)]
         raw.setLabel(Some(&NSString::from_str(desc.label.unwrap_or("rune metal render pass"))));
-        Self::new(rec, Some(raw), context, compact_xr, keep, occlusion)
+        let bindings = shared.pool.take_pass_bindings();
+        Self::new(rec, Some(raw), context, compact_xr, keep, bindings, occlusion)
     }
 }

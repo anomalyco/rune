@@ -139,11 +139,11 @@ impl CooldownState {
 /// sees a count past its current capacity.
 ///
 /// On the steady path `ensure` is a single comparison and allocates nothing. When it returns
-/// `true`, the underlying [`wgpu::Buffer`] was replaced and callers must rebind or rewrite.
+/// `true`, the underlying [`rune_gpu::Buffer`] was replaced and callers must rebind or rewrite.
 pub struct GrowBuffer {
     buffer: crate::OwnedBuffer,
     label: &'static str,
-    usage: wgpu::BufferUsages,
+    usage: rune_gpu::BufferUsages,
     stride: usize,
     min_bytes: u64,
     capacity: usize,
@@ -153,9 +153,9 @@ pub struct GrowBuffer {
 impl GrowBuffer {
     /// Allocates a buffer for `initial_capacity` items of `stride` bytes, floored to `min_bytes`.
     pub fn new(
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         label: &'static str,
-        usage: wgpu::BufferUsages,
+        usage: rune_gpu::BufferUsages,
         stride: usize,
         initial_capacity: usize,
         min_bytes: u64,
@@ -173,10 +173,10 @@ impl GrowBuffer {
     }
 
     /// Ensures room for at least `count` items (or completes a deferred `2×` cooldown shrink right
-    /// before the caller uploads fresh items). Returns `true` if the underlying [`wgpu::Buffer`]
+    /// before the caller uploads fresh items). Returns `true` if the underlying [`rune_gpu::Buffer`]
     /// was replaced and callers must rebind or rewrite.
     #[inline]
-    pub fn ensure(&mut self, device: &wgpu::Device, count: usize) -> bool {
+    pub fn ensure(&mut self, device: &rune_gpu::Device, count: usize) -> bool {
         if count > self.capacity {
             self.grow(device, count);
             return true;
@@ -197,14 +197,27 @@ impl GrowBuffer {
         false
     }
 
+    /// Like [`Self::ensure`], but when `force_recreate` is `true` unconditionally allocates a
+    /// fresh [`rune_gpu::Buffer`] (at least the current or grown capacity) so any held unsubmitted
+    /// encoders retain sole ownership of the prior buffer.
+    #[inline]
+    pub fn ensure_or_recreate(&mut self, device: &rune_gpu::Device, count: usize, force_recreate: bool) -> bool {
+        if force_recreate {
+            let new_cap = self.capacity.max(next_growth_capacity(self.capacity, count, self.stride));
+            self.reallocate(device, new_cap);
+            return true;
+        }
+        self.ensure(device, count)
+    }
+
     #[cold]
-    fn grow(&mut self, device: &wgpu::Device, count: usize) {
+    fn grow(&mut self, device: &rune_gpu::Device, count: usize) {
         let new_cap = next_growth_capacity(self.capacity, count, self.stride);
         self.reallocate(device, new_cap);
     }
 
     #[cold]
-    fn reallocate(&mut self, device: &wgpu::Device, new_cap: usize) {
+    fn reallocate(&mut self, device: &rune_gpu::Device, new_cap: usize) {
         self.capacity = new_cap;
         self.buffer = Self::alloc(device, self.label, self.usage, self.stride, self.capacity, self.min_bytes);
         self.cooldown.step(CooldownEvent::Reallocated);
@@ -219,10 +232,10 @@ impl GrowBuffer {
     ///   into [`CooldownState::ReadyToShrink`] so live GPU contents stay intact for any direct
     ///   draw until the next [`Self::ensure`] upload).
     ///
-    /// Returns `true` when the underlying [`wgpu::Buffer`] was replaced; callers must invalidate
+    /// Returns `true` when the underlying [`rune_gpu::Buffer`] was replaced; callers must invalidate
     /// any diff baseline or bind group referencing the old buffer. Call only between frames
     /// (in-flight GPU submissions retain their own reference to the replaced buffer).
-    pub fn shrink_if_oversized(&mut self, device: &wgpu::Device, used_bytes: u64, min_bytes: u64) -> bool {
+    pub fn shrink_if_oversized(&mut self, device: &rune_gpu::Device, used_bytes: u64, min_bytes: u64) -> bool {
         let new_cap = match shrink_plan(
             self.buffer.size(),
             used_bytes,
@@ -255,14 +268,14 @@ impl GrowBuffer {
     }
 
     fn alloc(
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         label: &'static str,
-        usage: wgpu::BufferUsages,
+        usage: rune_gpu::BufferUsages,
         stride: usize,
         capacity: usize,
         min_bytes: u64,
     ) -> crate::OwnedBuffer {
-        crate::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+        crate::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some(label),
             size: (capacity as u64).saturating_mul(stride as u64).max(min_bytes),
             usage,
@@ -271,7 +284,7 @@ impl GrowBuffer {
     }
 
     #[inline]
-    pub fn buffer(&self) -> &wgpu::Buffer {
+    pub fn buffer(&self) -> &rune_gpu::Buffer {
         &self.buffer
     }
 
@@ -281,12 +294,12 @@ impl GrowBuffer {
     }
 
     #[inline]
-    pub fn as_entire_binding(&self) -> wgpu::BindingResource<'_> {
+    pub fn as_entire_binding(&self) -> rune_gpu::BindingResource<'_> {
         self.buffer.as_entire_binding()
     }
 
     #[inline]
-    pub fn slice<S: std::ops::RangeBounds<wgpu::BufferAddress>>(&self, bounds: S) -> wgpu::BufferSlice<'_> {
+    pub fn slice<S: std::ops::RangeBounds<rune_gpu::BufferAddress>>(&self, bounds: S) -> rune_gpu::BufferSlice<'_> {
         self.buffer.slice(bounds)
     }
 }
@@ -398,11 +411,11 @@ fn shrink_plan(
 }
 
 /// Row stride in bytes for a texture copy of `width` pixels at `bytes_per_pixel` bytes each,
-/// rounded up to [`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`]. A stride past `u32::MAX` saturates to
+/// rounded up to [`rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT`]. A stride past `u32::MAX` saturates to
 /// the largest aligned `u32`, which no texture copy fits in.
 #[inline]
 pub const fn padded_row_bytes(width: u32, bytes_per_pixel: u32) -> u32 {
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64;
+    let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64;
     let padded = (width as u64 * bytes_per_pixel as u64).div_ceil(align) * align;
     let max = u32::MAX as u64 / align * align;
     if padded > max { max as u32 } else { padded as u32 }
@@ -430,19 +443,19 @@ pub struct Readback {
 }
 
 impl Readback {
-    pub fn new(device: &wgpu::Device, label: &'static str, width: u32, height: u32, bytes_per_pixel: u32) -> Self {
+    pub fn new(device: &rune_gpu::Device, label: &'static str, width: u32, height: u32, bytes_per_pixel: u32) -> Self {
         let padded_row = padded_row_bytes(width, bytes_per_pixel);
-        let buffer = crate::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = crate::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some(label),
             size: u64::from(padded_row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         }));
         Self { buffer, width, height, bytes_per_pixel, padded_row }
     }
 
     #[inline]
-    pub fn buffer(&self) -> &wgpu::Buffer {
+    pub fn buffer(&self) -> &rune_gpu::Buffer {
         &self.buffer
     }
 
@@ -467,29 +480,29 @@ impl Readback {
     }
 
     /// Records a copy of `texture`'s mip 0 from `(0, 0, 0)` into this readback buffer.
-    pub fn copy_from(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
-        self.copy_from_origin(encoder, texture, wgpu::Origin3d::ZERO);
+    pub fn copy_from(&self, encoder: &mut rune_gpu::CommandEncoder, texture: &rune_gpu::Texture) {
+        self.copy_from_origin(encoder, texture, rune_gpu::Origin3d::ZERO);
     }
 
     /// Records a copy of `texture`'s mip 0 starting at `origin` into this readback buffer.
-    pub fn copy_from_origin(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture, origin: wgpu::Origin3d) {
+    pub fn copy_from_origin(&self, encoder: &mut rune_gpu::CommandEncoder, texture: &rune_gpu::Texture, origin: rune_gpu::Origin3d) {
         crate::track_encoder(encoder);
         encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
+            rune_gpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,
                 origin,
-                aspect: wgpu::TextureAspect::All,
+                aspect: rune_gpu::TextureAspect::All,
             },
-            wgpu::TexelCopyBufferInfo {
+            rune_gpu::TexelCopyBufferInfo {
                 buffer: &self.buffer,
-                layout: wgpu::TexelCopyBufferLayout {
+                layout: rune_gpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(self.padded_row),
                     rows_per_image: Some(self.height),
                 },
             },
-            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+            rune_gpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
         );
     }
 
@@ -511,210 +524,28 @@ impl Readback {
 
     /// Blocks until `copy_from` finishes, maps the buffer, unpads rows, and unmaps.
     /// Returns `None` if polling or mapping fails.
-    pub fn try_read(&self, device: &wgpu::Device) -> Option<Vec<u8>> {
+    pub fn try_read(&self, device: &rune_gpu::Device) -> Option<Vec<u8>> {
         // A callback never panics: one that did while a failed wait unwinds (wgpu aborts the map
         // then) would abort the process. A failed map shows as `try_take_mapped`'s `None`.
-        self.buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.buffer.slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
         wait(device).then_some(())?;
         self.try_take_mapped()
     }
 
     /// Blocks until `copy_from` finishes, maps the buffer, unpads rows, and unmaps.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn read(&self, device: &wgpu::Device) -> Vec<u8> {
-        self.buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    pub fn read(&self, device: &rune_gpu::Device) -> Vec<u8> {
+        self.buffer.slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
         assert!(wait(device), "poll: the GPU device is lost");
         self.take_mapped()
     }
 }
 
 /// Waits for the device's work; false on a lost or removed device (`crate::health::poll`).
-fn wait(device: &wgpu::Device) -> bool {
-    crate::health::poll(device, wgpu::PollType::wait_indefinitely()).is_ok()
+fn wait(device: &rune_gpu::Device) -> bool {
+    crate::health::poll(device, rune_gpu::PollType::wait_indefinitely()).is_ok()
 }
 
 #[cfg(test)]
 #[path = "buffer_tests.rs"]
 mod buffer_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn padded_row_bytes_aligns_to_wgpu_copy_alignment() {
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        assert_eq!(padded_row_bytes(0, 4), 0);
-        assert_eq!(padded_row_bytes(1, 4), align);
-        assert_eq!(padded_row_bytes(64, 4), 256);
-        assert_eq!(padded_row_bytes(65, 4), 512);
-        assert_eq!(padded_row_bytes(37, 4), align);
-        assert_eq!(padded_row_bytes(2048, 1), 2048);
-    }
-
-    #[test]
-    fn unpad_rows_strips_trailing_padding() {
-        let data = [1, 2, 3, 4, 9, 9, 9, 9, 5, 6, 7, 8, 9, 9, 9, 9];
-        assert_eq!(unpad_rows(&data, 4, 2, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(unpad_rows(&data[..8], 4, 1, 8), [1, 2, 3, 4]);
-        assert!(unpad_rows(&[], 4, 0, 256).is_empty());
-    }
-
-    #[test]
-    fn shrink_plan_distinguishes_immediate_4x_cooldown_2x_and_floor() {
-        let stride = 128usize;
-        let min_bytes = 256 * stride as u64; // 32 KiB
-        // 2 MiB buffer holding 250 KiB (2000 items): >= 4x -> immediate shrink to 256 KiB (2048 items).
-        assert_eq!(shrink_plan(2 << 20, 2000 * 128, min_bytes, 0, stride), ShrinkPlan::Immediate(2048));
-        // 2 MiB buffer holding 600 KiB (2x..4x, pow2 target = 1 MiB): cooldown shrink to 8192 items.
-        assert_eq!(shrink_plan(2 << 20, 600 << 10, min_bytes, 0, stride), ShrinkPlan::Cooldown(8192));
-        // 1 MiB buffer holding 260 KiB or 500 KiB (2x..4x, pow2 target = 512 KiB): cooldown shrink.
-        assert_eq!(shrink_plan(1 << 20, 260 << 10, min_bytes, 0, stride), ShrinkPlan::Cooldown(4096));
-        assert_eq!(shrink_plan(1 << 20, 500 << 10, min_bytes, 0, stride), ShrinkPlan::Cooldown(4096));
-        // 1 MiB buffer past half (512 KiB + 1 B): pow2 target is 1 MiB -> no shrink.
-        assert_eq!(shrink_plan(1 << 20, (512 << 10) + 1, min_bytes, 0, stride), ShrinkPlan::None);
-        // Exact 4x boundary (256 KiB vs 64 KiB used) shrinks immediately; 1 byte past enters 2x cooldown.
-        assert_eq!(shrink_plan(256 << 10, 64 << 10, min_bytes, 0, stride), ShrinkPlan::Immediate(512));
-        assert_eq!(shrink_plan(256 << 10, (64 << 10) + 1, min_bytes, 0, stride), ShrinkPlan::Cooldown(1024));
-        // Zero used bytes clamps to min_bytes floor (32 KiB -> 256 items) and stops once at floor.
-        assert_eq!(shrink_plan(2 << 20, 0, min_bytes, 0, stride), ShrinkPlan::Immediate(256));
-        assert_eq!(shrink_plan(min_bytes, 0, min_bytes, 0, stride), ShrinkPlan::None);
-        // Self min_bytes overrides a smaller caller floor; zero stride and overflow return None.
-        assert_eq!(shrink_plan(128 << 10, 0, 1024, 64 << 10, stride), ShrinkPlan::Cooldown(512));
-        assert_eq!(shrink_plan(256 << 10, 0, 1024, 64 << 10, stride), ShrinkPlan::Immediate(512));
-        assert_eq!(shrink_plan(2 << 20, 0, min_bytes, 0, 0), ShrinkPlan::None);
-        assert_eq!(shrink_plan(2 << 20, u64::MAX, min_bytes, 0, stride), ShrinkPlan::None);
-        // Non-power-of-two stride rounds item capacity up so all used bytes still fit.
-        let ShrinkPlan::Immediate(cap) = shrink_plan(98_304, 4_800, 4_096, 0, 48) else {
-            panic!("expected immediate shrink for 48-byte stride");
-        };
-        assert!(cap * 48 >= 4_800 && (cap * 48) < 98_304);
-    }
-
-    #[test]
-    fn cooldown_state_stays_warm_for_three_ticks_resets_on_burst_and_defers_live_shrink() {
-        assert_eq!(COOLDOWN_SHRINK_TICKS, 4);
-        let cur = 1u64 << 20;
-        let demand = |count: usize, bytes: u64| CooldownEvent::Demand {
-            count,
-            demand_bytes: bytes,
-            cur_bytes: cur,
-            self_min_bytes: 0,
-            stride: 128,
-        };
-        let mut st = CooldownState::Active;
-
-        // 1..=3 quiet trim ticks stay warm without shrinking.
-        for expected in 1..COOLDOWN_SHRINK_TICKS {
-            assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: Some((4096, true)) }), CooldownEffect::None);
-            assert_eq!(st, CooldownState::Quiet { streak: expected });
-        }
-
-        // Demand at or below half (`cur / 2`) preserves the quiet streak; burst above half resets.
-        assert_eq!(st.step(demand(4096, cur / 2)), CooldownEffect::None);
-        assert_eq!(st, CooldownState::Quiet { streak: 3 });
-        assert_eq!(st.step(demand(4097, cur / 2 + 1)), CooldownEffect::None);
-        assert_eq!(st, CooldownState::Active);
-
-        // An ineligible trim tick or reallocation also resets to Active.
-        assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: Some((4096, true)) }), CooldownEffect::None);
-        assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: None }), CooldownEffect::None);
-        assert_eq!(st, CooldownState::Active);
-        assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: Some((4096, true)) }), CooldownEffect::None);
-        assert_eq!(st.step(CooldownEvent::Reallocated), CooldownEffect::None);
-        assert_eq!(st, CooldownState::Active);
-
-        // 4 consecutive quiet trim ticks with live data arm ReadyToShrink (preserving the live
-        // buffer), and the next quiet Demand emits Shrink(4096) and returns to Active.
-        for expected in 1..COOLDOWN_SHRINK_TICKS {
-            assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: Some((4096, true)) }), CooldownEffect::None);
-            assert_eq!(st, CooldownState::Quiet { streak: expected });
-        }
-        assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: Some((4096, true)) }), CooldownEffect::None);
-        assert_eq!(st, CooldownState::ReadyToShrink { target_capacity: 4096 });
-        assert_eq!(st.step(demand(2400, 2400 * 128)), CooldownEffect::Shrink(4096));
-        assert_eq!(st, CooldownState::Active);
-
-        // A burst Demand arriving while ReadyToShrink cancels the deferred shrink cleanly.
-        for _ in 0..COOLDOWN_SHRINK_TICKS {
-            st.step(CooldownEvent::TrimTick { eligible_2x: Some((4096, true)) });
-        }
-        assert_eq!(st, CooldownState::ReadyToShrink { target_capacity: 4096 });
-        assert_eq!(st.step(demand(5000, 5000 * 128)), CooldownEffect::None);
-        assert_eq!(st, CooldownState::Active);
-
-        // Empty trim (`has_live == false`) shrinks immediately on tick 4.
-        for _ in 1..COOLDOWN_SHRINK_TICKS {
-            assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: Some((256, false)) }), CooldownEffect::None);
-        }
-        assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: Some((256, false)) }), CooldownEffect::Shrink(256));
-        assert_eq!(st, CooldownState::Active);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn grow_buffer_cooldown_defers_live_2x_shrink_to_ensure_and_resets_on_burst() {
-        let Some((device, _queue)) = crate::tests::gpu() else { return };
-        let stride = 128usize;
-        let min_bytes = 256 * stride as u64; // 32 KiB
-        let mut buf = GrowBuffer::new(
-            &device,
-            "cooldown shrink test",
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            stride,
-            256,
-            0,
-        );
-        // Grow to 1 MiB (8192 items).
-        assert!(buf.ensure(&device, 6_000));
-        assert_eq!(buf.capacity(), 8_192);
-        assert_eq!(buf.buffer().size(), 1 << 20);
-        assert_eq!(buf.cooldown_state(), CooldownState::Active);
-
-        // Steady usage at 300 KiB (2400 items, ~3.4x slack): ticks 1..=3 keep buffer warm.
-        let quiet_used = 2_400 * stride as u64;
-        for expected in 1..COOLDOWN_SHRINK_TICKS {
-            assert!(!buf.shrink_if_oversized(&device, quiet_used, min_bytes));
-            assert_eq!(buf.capacity(), 8_192);
-            assert_eq!(buf.cooldown_state(), CooldownState::Quiet { streak: expected });
-        }
-
-        // A transient burst above 512 KiB (`cur_bytes / 2`) without reallocation resets cooldown.
-        assert!(!buf.ensure(&device, 5_000));
-        assert_eq!(buf.cooldown_state(), CooldownState::Active);
-
-        // Quiet demand <= 512 KiB leaves the quiet streak intact across ticks 1..=3; tick 4 arms
-        // ReadyToShrink without replacing the live GPU buffer yet, and the next `ensure` shrinks
-        // 1 MiB -> 512 KiB (4096 items) right before the caller uploads fresh instances.
-        for expected in 1..COOLDOWN_SHRINK_TICKS {
-            assert!(!buf.shrink_if_oversized(&device, quiet_used, min_bytes));
-            assert_eq!(buf.cooldown_state(), CooldownState::Quiet { streak: expected });
-            assert!(!buf.ensure(&device, 2_400));
-            assert_eq!(buf.cooldown_state(), CooldownState::Quiet { streak: expected });
-        }
-        assert!(!buf.shrink_if_oversized(&device, quiet_used, min_bytes));
-        assert_eq!(buf.capacity(), 8_192, "4th live trim keeps GPU buffer populated for direct draw");
-        assert_eq!(buf.cooldown_state(), CooldownState::ReadyToShrink { target_capacity: 4_096 });
-        assert!(buf.ensure(&device, 2_400), "next ensure executes deferred 2x shrink before upload");
-        assert_eq!(buf.capacity(), 4_096);
-        assert_eq!(buf.buffer().size(), 512 << 10);
-        assert_eq!(buf.cooldown_state(), CooldownState::Active);
-
-        // Repeated trim at 300 KiB does not thrash (512 KiB is tight).
-        assert!(!buf.shrink_if_oversized(&device, quiet_used, min_bytes));
-        assert_eq!(buf.capacity(), 4_096);
-
-        // Empty 2x slack (`cur = 64 KiB`, `min = 32 KiB`, `used = 0`) shrinks immediately on tick 4.
-        assert!(buf.shrink_if_oversized(&device, 512 * stride as u64, min_bytes));
-        assert_eq!(buf.capacity(), 512);
-        assert_eq!(buf.buffer().size(), 64 << 10);
-        for expected in 1..COOLDOWN_SHRINK_TICKS {
-            assert!(!buf.shrink_if_oversized(&device, 0, min_bytes));
-            assert_eq!(buf.cooldown_state(), CooldownState::Quiet { streak: expected });
-        }
-        assert!(buf.shrink_if_oversized(&device, 0, min_bytes));
-        assert_eq!(buf.capacity(), 256);
-        assert_eq!(buf.buffer().size(), min_bytes);
-        assert_eq!(buf.cooldown_state(), CooldownState::Active);
-    }
-}

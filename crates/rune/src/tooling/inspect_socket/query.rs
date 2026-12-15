@@ -68,7 +68,7 @@ pub(crate) enum WindowAppearanceScheme {
 }
 
 impl WindowAppearanceScheme {
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
     pub(crate) const fn to_color_scheme(self) -> crate::ColorScheme {
         match self {
             Self::Light => crate::ColorScheme::Light,
@@ -163,7 +163,7 @@ fn r2(v: f32) -> f64 {
 }
 
 /// Evaluates `query` against `rt`'s live non-exiting element tree without leaking secure fields.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) fn eval_find(
     rt: &RuntimeCore,
     query: &FindQuery,

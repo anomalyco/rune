@@ -3,7 +3,7 @@
 //! line chunk chaining, `caret_browsing` selection publication, `Action::SetTextSelection`,
 //! `live_scale`/`view_box`/scroll updates, inline links, and empty/oversized/secure safety.
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, Role, TextDirection, TextPosition, TextSelection as AkSel, TreeId};
+use rune_a11y::{Action as Ak, ActionData, ActionRequest, Role, TextDirection, TextPosition, TextSelection as AkSel, TreeId};
 
 use super::{WordStartCache, cache_builds_for_test, reset_cache_for_test};
 use crate::{
@@ -46,7 +46,7 @@ fn cmd_key(c: char) -> KeyEvent {
     KeyEvent { key: Key::Command(c), mods }
 }
 
-fn assert_selections_on_text_runs(tree: &accesskit::TreeUpdate) {
+fn assert_selections_on_text_runs(tree: &rune_a11y::TreeUpdate) {
     let role = |id| tree.nodes.iter().find(|(nid, _)| *nid == id).map(|(_, n)| n.role());
     for (_, n) in &tree.nodes {
         if let Some(sel) = n.text_selection() {
@@ -467,4 +467,76 @@ fn empty_oversized_unselectable_and_secure_positioned_text_safety() {
 
     let (_, plain_node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("plain")).unwrap();
     assert_eq!(plain_node.value(), Some("Unselectable"), "unselectable positioned_text still exposes its label value");
+}
+
+#[test]
+fn rtl_positioned_text_publishes_rtl_direction_right_relative_positions_and_clipped_bounds() {
+    let rects = vec![
+        [130.0, 20.0, 10.0, 14.0], // ש (0..2)
+        [120.0, 20.0, 10.0, 14.0], // ל (2..4)
+        [110.0, 20.0, 10.0, 14.0], // ו (4..6)
+        [100.0, 20.0, 10.0, 14.0], // ם (6..8)
+        [0.0; 4],                  // \n (8..9)
+        [130.0, 44.0, 10.0, 14.0], // ש (9..11)
+    ];
+    let page = PositionedText::new("שלום\nש", rects).view_box(200.0, 100.0);
+
+    let mut rt = Runtime::new(
+        page,
+        |p: &PositionedText, _: &mut Cx<PositionedText>| {
+            el().size(200.0, 100.0)
+                .child(positioned_text(p).key("rtl-full").absolute(0.0, 0.0).size(200.0, 100.0))
+                .child(
+                    el().absolute(0.0, 0.0).size(125.0, 100.0).a11y_clip().child(
+                        positioned_text(p).key("rtl-clipped").absolute(0.0, 0.0).size(200.0, 100.0),
+                    ),
+                )
+        },
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.a11y_activate("RTL PDF");
+    rt.frame(0.0);
+    let _ = rt.a11y_update().expect("initial rtl a11y tree");
+
+    let tree = rt.accessibility_tree();
+    let runs_for = |key: &str| {
+        let (_, owner) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).unwrap();
+        owner
+            .children()
+            .iter()
+            .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
+            .filter(|n| n.role() == Role::TextRun)
+            .collect::<Vec<_>>()
+    };
+
+    let full = runs_for("rtl-full");
+    assert_eq!(full.len(), 2);
+    assert_eq!(full[0].value(), Some("שלום\n"));
+    assert_eq!(full[0].text_direction(), Some(TextDirection::RightToLeft));
+    let fb0 = full[0].bounds().expect("full line 0 bounds");
+    assert_eq!((fb0.x0, fb0.y0, fb0.x1, fb0.y1), (100.0, 20.0, 140.0, 34.0));
+    let full_pos = full[0].character_positions().expect("full line 0 positions");
+    assert_eq!(full_pos, &[0.0, 10.0, 20.0, 30.0, 40.0]);
+    assert!(full_pos.windows(2).all(|w| w[0] <= w[1]), "right-relative positions must be monotonic");
+    assert_eq!(full[0].character_widths(), Some(&[10.0, 10.0, 10.0, 10.0, 0.0][..]));
+
+    assert_eq!(full[1].value(), Some("ש"));
+    assert_eq!(full[1].text_direction(), Some(TextDirection::RightToLeft));
+    assert_eq!(full[1].character_positions(), Some(&[0.0][..]));
+    assert_eq!(full[1].character_widths(), Some(&[10.0][..]));
+
+    // Clipped at x=125: right leading edge shifts inward by 15pt, preserving world x for every char.
+    let clipped = runs_for("rtl-clipped");
+    assert_eq!(clipped.len(), 2);
+    assert_eq!(clipped[0].text_direction(), Some(TextDirection::RightToLeft));
+    let cb0 = clipped[0].bounds().expect("clipped line 0 bounds");
+    assert_eq!((cb0.x0, cb0.y0, cb0.x1, cb0.y1), (100.0, 20.0, 125.0, 34.0));
+    let clip_pos = clipped[0].character_positions().expect("clipped line 0 positions");
+    assert_eq!(clip_pos, &[-15.0, -5.0, 5.0, 15.0, 25.0]);
+    for (&fp, &cp) in full_pos.iter().zip(clip_pos.iter()) {
+        assert!(((fb0.x1 - f64::from(fp)) - (cb0.x1 - f64::from(cp))).abs() < 1e-4);
+    }
+    // Single-char line at x=130..140 is completely outside the x<=125 clip and omits bounds.
+    assert_eq!(clipped[1].bounds(), None);
 }

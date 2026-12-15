@@ -5,7 +5,8 @@ mod key;
 use std::rc::Rc;
 
 use rune::{
-    Direction, El, GridTrack, Icon, Key, KeyEvent, KeyHandler, StateAccess, TextStyle, Tx, col, el,
+    Direction, El, GridTrack, Icon, Key, KeyEvent, KeyHandler, StateAccess, TextStyle, Tx,
+    TxHandler, col, el,
 };
 
 use crate::{ButtonVariant, ControlSize, Kit, State};
@@ -56,6 +57,7 @@ pub(super) struct RenderSpec {
     pub show_backspace: bool,
     pub action: Option<ActionSpec>,
     pub labels: KeyLabels,
+    pub focus_routed: bool,
     pub focusable_keys: bool,
     pub press_scale: f32,
     pub hold_config: NumberPadHoldConfig,
@@ -138,7 +140,11 @@ pub(super) fn build_pad(spec: RenderSpec, k: &Kit) -> El {
         .role("group")
         .role_description_static("keypad")
         .label(spec.pad_label.clone())
+        .preserve_focus_on_press(spec.focus_routed)
         .child(main_grid);
+    if spec.focus_routed {
+        root = root.on_background_press(TxHandler::any(|tx| tx.live_only()));
+    }
 
     if !rows.extra_row.is_empty() {
         let tracks = vec![GridTrack::new(0.0, 1.0); rows.extra_row.len()];

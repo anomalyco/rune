@@ -409,7 +409,7 @@ fn gpu_empty_middle_shelf_page_drops_texture_on_upload() {
     assert!(renderer.images[1].is_none(), "empty middle shelf page must drop its GPU texture");
     assert!(renderer.images[2].is_some(), "active page 2 texture stays live");
 
-    // Reusing page 1 recreates a smaller GPU texture and draws cleanly.
+    // Reusing overflow shelf page 1 recreates a full 1024x1024 GPU texture and draws cleanly.
     let reused = Pixels::new();
     reused.set(16, 16, [255, 0, 128, 255].repeat(16 * 16));
     let reused_placed = images.place(&reused, [16.0; 2]).unwrap();
@@ -417,7 +417,7 @@ fn gpu_empty_middle_shelf_page_drops_texture_on_upload() {
     images.end_frame();
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     let (tex, _) = renderer.images[1].as_ref().expect("reused page 1 recreated GPU texture");
-    assert_eq!((tex.width(), tex.height()), (1024, crate::pixels::IMAGE_PAGE_START_ROWS));
+    assert_eq!((tex.width(), tex.height()), (1024, 1024));
 
     let inst = Instance {
         rect: [0.0, 0.0, 4.0, 4.0],

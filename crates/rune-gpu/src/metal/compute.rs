@@ -12,9 +12,9 @@ use objc2::runtime::ProtocolObject;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 use objc2_metal::{MTLBinaryArchive, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice, MTLSize};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::*;
-use wgpu::naga;
+
 
 use super::binding::{BoundGroup, GROUPS, SmallU32, StageSlots, StoreCache, bind_group, bind_group_raw, recycle_pass_keep, set_immediates};
 use super::derive::Use;
@@ -22,24 +22,22 @@ use super::encode::Rec;
 use super::layout::{COMPUTE, Counts, GroupRaw, LayoutRaw, PipelineLayout};
 use super::pipeline::{make_state_with_builtin_retry, report_pipeline_error, resolve_or_derive_layout};
 use super::resource::MetalBuffer;
-use super::shader::{Stage, compile};
+use super::shader::{ResourceBinding, ShaderStage, Stage, compile};
 use super::store::SWAPS;
 use super::submit::Keep;
 use super::{Obj, Shared, query, send_sync};
 
-#[derive(Debug)]
 pub(crate) struct ComputePipeline {
     shared: Arc<Shared>,
     pub(super) raw: Arc<ComputeRaw>,
 }
 
-#[derive(Debug)]
 pub(crate) struct ComputeRaw {
     /// `None` when pipeline creation failed inside an active wgpu error scope: passes skip it.
     state: Option<Obj<dyn MTLComputePipelineState>>,
     layout: Arc<LayoutRaw>,
     /// The `(binding, array_index)` storage entries whose sizes the shader reads, in order.
-    sized: Vec<(naga::ResourceBinding, u32)>,
+    sized: Vec<(ResourceBinding, u32)>,
     /// Byte lengths of each `var<workgroup>` parameter, rounded up to Metal's 16-byte alignment.
     workgroup_memory: Box<[u32]>,
     workgroup: MTLSize,
@@ -48,9 +46,9 @@ send_sync!(ComputeRaw);
 
 pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::ComputePipelineDescriptor<'_>) -> ComputePipeline {
     let label = desc.label.unwrap_or("compute pipeline");
-    let stage = Stage { module: desc.module, entry: desc.entry_point, constants: desc.compilation_options.constants, kind: naga::ShaderStage::Compute };
+    let stage = Stage { module: desc.module, entry: desc.entry_point, constants: desc.compilation_options.constants, kind: ShaderStage::Compute };
     // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
-    let built = resolve_or_derive_layout(shared, desc.layout, [Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }]).and_then(|layout| {
+    let built = resolve_or_derive_layout(shared, desc.layout, [Use { module: desc.module, entry: desc.entry_point, kind: ShaderStage::Compute }]).and_then(|layout| {
         let Some(layout) = layout else { return Ok(None) };
         let mut cs = compile(shared, &stage, &layout, COMPUTE, false)?;
         let d = MTLComputePipelineDescriptor::new();
@@ -211,7 +209,6 @@ impl PassBindings {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalComputePass {
     rec: Arc<Mutex<Rec>>,
     /// `None` when timestamp query set was invalid or Metal returned `nil` for the encoder.
@@ -222,6 +219,7 @@ pub(crate) struct MetalComputePass {
     slots: StageSlots,
 }
 send_sync!(MetalComputePass);
+super::shader::debug_stub!(ComputePipeline, ComputeRaw, MetalComputePass);
 
 impl MetalComputePass {
     fn new(rec: Arc<Mutex<Rec>>, raw: Option<Obj<dyn MTLComputeCommandEncoder>>, keep: Keep) -> Self {
@@ -317,10 +315,18 @@ impl MetalComputePass {
                     }
                     super::arg_buffer::apply_compute(enc, base.buffers, &binds.arg_buffers, &group.indirect_resources);
                 }
-                for (slot, _) in &binds.acceleration_structures {
-                    slots.invalidate_buffer(usize::from(base.buffers + slot));
+                #[cfg(feature = "metal-ray-query")]
+                {
+                    for (slot, _) in &binds.acceleration_structures {
+                        slots.invalidate_buffer(usize::from(base.buffers + slot));
+                    }
+                    super::ray_query::apply_compute(rec, enc, group, base.buffers, keep)
                 }
-                super::ray_query::apply_compute(rec, enc, group, base.buffers, keep)
+                #[cfg(not(feature = "metal-ray-query"))]
+                {
+                    let _ = (rec, keep);
+                    true
+                }
             },
             |groups, scratch, keep, slots| {
                 let Some(slot) = layout.stages[COMPUTE].sizes_buffer else { return true };

@@ -21,13 +21,46 @@ fn for_each_valid_no_wrap_range(
 }
 
 impl El {
+    /// Wrap text at the element's width.
+    ///
+    /// Only affects text elements (`text(..)`, `rich(..)`, `text_input(..)`). To wrap flex
+    /// container children onto new lines, use [`El::flex_wrap`]. In debug builds, calling this
+    /// on a non-text element logs a once-per-call-site warning on stderr (silenced by
+    /// `RUNE_PERF_WARN=0`).
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn wrap(mut self) -> Self {
+        if let Some(t) = &mut self.text {
+            t.wrap = true;
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_wrap_ignored(".wrap()", std::panic::Location::caller());
+        }
+        self
+    }
+
+    /// [`El::wrap`] in place.
+    ///
+    /// Only affects text elements (`text(..)`, `rich(..)`, `text_input(..)`). To wrap flex
+    /// container children onto new lines, use [`El::set_flex_wrap`]. In debug builds, calling
+    /// this on a non-text element logs a once-per-call-site warning on stderr (silenced by
+    /// `RUNE_PERF_WARN=0`).
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn set_wrap(&mut self) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            t.wrap = true;
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_wrap_ignored(
+                ".set_wrap()",
+                std::panic::Location::caller(),
+            );
+        }
+        self
+    }
+
     el_setter_pairs! {
-        /// Wrap text at the element's width.
-        [fn(e)] wrap / set_wrap() => {
-            if let Some(t) = &mut e.text {
-                t.wrap = true;
-            }
-        };
         /// Keep text unwrapped so lines break only at explicit newlines (`\n`), matching HTML's
         /// `<textarea wrap="off">` and CSS's `white-space: pre`.
         ///
@@ -128,6 +161,12 @@ impl El {
     /// overflow the line (`overflow-wrap: anywhere`) while breaking normal words at spaces, and
     /// lowering the text's min-content width. Does not change flex shrinking; use
     /// [`El::shrink`] to allow a flex row to narrow the element.
+    ///
+    /// Only affects text elements (`text(..)`, `rich(..)`, `text_input(..)`). To wrap flex
+    /// container children onto new lines, use [`El::flex_wrap`]. In debug builds, calling this
+    /// on a non-text element logs a once-per-call-site warning on stderr (silenced by
+    /// `RUNE_PERF_WARN=0`).
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn wrap_anywhere(mut self) -> Self {
         if self.cold.input.as_ref().is_some_and(|i| i.single_line) {
             return self;
@@ -135,6 +174,12 @@ impl El {
         if let Some(t) = &mut self.text {
             t.wrap = true;
             t.set_wrap_anywhere(true);
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_wrap_ignored(
+                ".wrap_anywhere()",
+                std::panic::Location::caller(),
+            );
         }
         self
     }
@@ -394,6 +439,12 @@ impl El {
 
     /// Keep a text field to one line: long text scrolls sideways under the caret instead of
     /// wrapping. Fields are multi-line by default.
+    ///
+    /// On a [`text_input`], sets `flex-shrink: 1` when currently `0` (preserving any positive
+    /// shrink factor; call `.shrink_by(0.0)` after `.single_line()` to disable shrinking) and
+    /// lowers an automatic `min-width` to `0` so the field shrinks to fit a flex row and scrolls
+    /// sideways instead of overflowing its parent, while preserving any explicit [`El::min_w`]
+    /// and `min-height`. Has no effect on non-input elements.
     pub fn single_line(mut self) -> Self {
         let mut dropped = Vec::new();
         if let Some(i) = self
@@ -414,6 +465,12 @@ impl El {
                 if i.edit.is_masked() {
                     t.replace_content(i.edit.display().0.into());
                 }
+            }
+            if self.style.flex_shrink() == 0.0 {
+                self.style.set_flex_shrink(1.0);
+            }
+            if self.style.min_size().width.is_auto() {
+                self.style.set_min_width(length(0.0));
             }
         }
         if !dropped.is_empty() {

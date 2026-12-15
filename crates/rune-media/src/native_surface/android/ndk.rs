@@ -86,7 +86,7 @@ pub(super) fn is_available() -> bool {
 
 /// RAII owned reference to an Android `AHardwareBuffer`. Always calls `AHardwareBuffer_release`
 /// on `Drop`.
-pub(super) struct OwnedAhb {
+pub(in crate::native_surface) struct OwnedAhb {
     ptr: NonNull<c_void>,
     buffer_id: Option<u64>,
     release: ReleaseFn,

@@ -7,6 +7,8 @@
 //!
 //! - `type_start`, `type_mid`, `type_end`: one typed character (an IME commit) and the frame it
 //!   commits, keystroke after keystroke at the same place;
+//! - `type_flat`: same mid-document typing after flattening newlines to spaces (one long
+//!   paragraph exercising multi-span segmented ASCII shaping);
 //! - `enter_mid`, `backspace_mid`: Return, and Backspace of a character just typed, in the
 //!   middle (Return types a newline through the field's `on_submit`, as an editor's must:
 //!   without one it goes to the default button);
@@ -315,6 +317,20 @@ fn main() {
             }).collect();
             assert!(caret_in_view(&rt).is_some(), "{case}: caret in view after typing");
             report(kb, case, &rows);
+        }
+
+        if run("type_flat") {
+            let flat = text.replace('\n', " ");
+            let flat_mid = flat[..flat.len() / 2].rfind(' ').unwrap_or(0) + 1;
+            let mut rt = runtime(&flat, flat_mid);
+            for _ in 0..3 { rt.ime(Ime::Commit("w".into())); rt.frame(1.0 / 120.0); }
+            settle(&mut rt, &mut d);
+            let rows: Vec<_> = (0..samples).map(|i| {
+                let ch = ["a", "b", "c", " "][i % 4];
+                timed(&mut rt, &mut d, |rt| rt.ime(Ime::Commit(ch.into())))
+            }).collect();
+            assert!(caret_in_view(&rt).is_some(), "type_flat: caret in view after typing");
+            report(kb, "type_flat", &rows);
         }
 
         for case in ["enter_mid", "backspace_mid"] {

@@ -23,6 +23,19 @@ fn silent_clip_player_smoke() {
 
     player.set_looping(true);
     assert!(player.is_looping());
+    assert_eq!(player.rate(), 1.0);
+    player.set_rate(1.5);
+    assert_eq!(player.rate(), 1.5);
+    for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        player.set_rate(invalid);
+        assert_eq!(player.rate(), 1.5);
+    }
+    player.set_rate(0.0001);
+    assert_eq!(player.rate(), 0.01);
+    player.set_rate(128.0);
+    assert_eq!(player.rate(), 64.0);
+    player.set_rate(1.0);
+    assert_eq!(player.rate(), 1.0);
     player.set_volume(0.5);
     assert_eq!(player.volume(), 0.5);
     player.set_muted(true);
@@ -42,7 +55,7 @@ mod native {
     use super::super::{AudioClip, AudioClipPlayer, AudioLoopBounds};
     use crate::audio::{
         AudioBackend, AudioEvent, AudioOutputSpec, AudioOutputState, ClockFn, OpenedSink,
-        ReopenFn, SampleFormat, SinkDevice, SinkError,
+        ReopenFn, SampleFormat, SinkDevice, SinkError, SinkWaker,
     };
     use rune_core::time::Instant;
     use std::collections::VecDeque;
@@ -78,6 +91,9 @@ mod native {
         default_accept_zero: bool,
         block_write: bool,
         in_write: bool,
+        waker: Option<SinkWaker>,
+        interrupted: bool,
+        rebind_on_poll: Option<String>,
         dropped: bool,
     }
 
@@ -96,6 +112,9 @@ mod native {
                     default_accept_zero: true,
                     block_write: false,
                     in_write: false,
+                    waker: None,
+                    interrupted: false,
+                    rebind_on_poll: None,
                     dropped: false,
                 }),
                 Condvar::new(),
@@ -127,6 +146,25 @@ mod native {
             self.0.1.notify_all();
         }
 
+        fn accept_total(&self, total: usize, chunk: usize) {
+            let mut rem = total;
+            while rem > 0 {
+                let n = rem.min(chunk);
+                self.push(Script::Accept(n));
+                rem -= n;
+            }
+        }
+
+        /// Parks the worker inside `write()` so a live player mutation happens strictly before
+        /// the next render quantum and discards the in-flight pre-mutation buffer cleanly.
+        fn apply_live(&self, mutate: impl FnOnce()) {
+            self.set_block_write(true);
+            self.wait_for("worker parked in write", |s| s.in_write);
+            mutate();
+            self.push(Script::Accept(0));
+            self.set_block_write(false);
+        }
+
         fn captured_f32(&self) -> Vec<f32> {
             let s = self.0.0.lock().unwrap();
             s.captured.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
@@ -135,6 +173,31 @@ mod native {
         fn clear_captured(&self) {
             let mut s = self.0.0.lock().unwrap();
             s.captured.clear();
+        }
+
+        fn begin_interruption(&self) {
+            let waker = {
+                let mut s = self.0.0.lock().unwrap();
+                s.interrupted = true;
+                self.0.1.notify_all();
+                s.waker.clone()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+
+        fn end_interruption_rebind(&self, reason: &str) {
+            let waker = {
+                let mut s = self.0.0.lock().unwrap();
+                s.interrupted = false;
+                s.rebind_on_poll = Some(reason.to_owned());
+                self.0.1.notify_all();
+                s.waker.clone()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
         }
 
         fn wait_for(&self, what: &str, pred: impl Fn(&MockState) -> bool) {
@@ -172,6 +235,28 @@ mod native {
             AudioBackend::Wasapi
         }
 
+        fn set_waker(&mut self, waker: SinkWaker) {
+            let mut s = self.0.0.lock().unwrap();
+            s.waker = Some(waker);
+            self.0.1.notify_all();
+        }
+
+        fn is_interrupted(&self) -> bool {
+            self.0.0.lock().unwrap().interrupted
+        }
+
+        fn poll_interrupted(&mut self) -> Result<bool, SinkError> {
+            let mut s = self.0.0.lock().unwrap();
+            if s.interrupted {
+                return Ok(true);
+            }
+            if let Some(reason) = s.rebind_on_poll.take() {
+                self.0.1.notify_all();
+                return Err(SinkError::Rebind(reason));
+            }
+            Ok(false)
+        }
+
         fn write(&mut self, pcm: &[u8]) -> Result<usize, SinkError> {
             let mut s = self.0.0.lock().unwrap();
             if s.block_write {
@@ -183,6 +268,9 @@ mod native {
                     s = guard;
                 }
                 s.in_write = false;
+            }
+            if s.interrupted {
+                return Ok(0);
             }
             let max_frames = pcm.len() / s.frame_bytes;
             let action = s.script.pop_front().unwrap_or(if s.default_accept_zero {
@@ -437,5 +525,423 @@ mod native {
 
         mock.set_block_write(false);
         mock.wait_for("mock sink dropped (no Arc cycle)", |s| s.dropped);
+    }
+
+    #[test]
+    fn set_rate_end_to_end_live_rebase_and_draining_restart() {
+        // 1) One-shot 1.5x playback finishes with exact frame count and samples.
+        let clip = mono_ramp(12);
+        let clock = TestClock::new();
+        let (mock, sink) = MockHandle::new(4);
+        mock.set_default_accept_all();
+
+        let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1);
+        let player = AudioClipPlayer::from_device(clip, spec, sink, clock.clock_fn()).unwrap();
+        player.set_rate(1.5);
+        assert_eq!(player.rate(), 1.5);
+        player.play();
+
+        wait_until("1.5x one-shot ended", || player.state() == AudioOutputState::Ended);
+        let got = mock.captured_f32();
+        let exp = [0.0f32, 0.015, 0.03, 0.045, 0.06, 0.075, 0.09, 0.105];
+        assert_eq!(got.len(), exp.len());
+        for (g, e) in got.iter().zip(exp.iter()) {
+            assert!((g - e).abs() < 1e-6, "got {got:?}, expected {exp:?}");
+        }
+        assert_eq!(player.frame_position(), 12);
+
+        // 2) Live mid-stream 0.5x -> 2.0x rebase preserves sub-frame phase across a loop seam.
+        let loop_clip = mono_ramp(10);
+        let (mock2, sink2) = MockHandle::new(4);
+        mock2.push(Script::Accept(3));
+
+        let spec2 = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1);
+        let player2 =
+            AudioClipPlayer::from_device(loop_clip, spec2, sink2, clock.clock_fn()).unwrap();
+        player2
+            .set_bounds(AudioLoopBounds::new().with_playable_range(0..10).with_loop_range(2..6))
+            .unwrap();
+        player2.set_looping(true);
+        player2.set_rate(0.5);
+        player2.play();
+
+        wait_until("3 frames at 0.5x", || player2.position().accepted_frames() == 3);
+        mock2.apply_live(|| player2.set_rate(2.0));
+        mock2.push(Script::Accept(4));
+        wait_until("7 total accepted frames", || player2.position().accepted_frames() == 7);
+
+        let got2 = mock2.captured_f32();
+        let exp2 = [0.0f32, 0.005, 0.01, 0.015, 0.035, 0.035, 0.035];
+        assert_eq!(got2.len(), exp2.len());
+        for (g, e) in got2.iter().zip(exp2.iter()) {
+            assert!((g - e).abs() < 1e-6, "got {got2:?}, expected {exp2:?}");
+        }
+        assert_eq!(player2.frame_position(), 5);
+        assert_eq!(player2.loop_count(), 1);
+
+        // 3) Calling set_rate while Draining flushes unheard tail and restarts at the new speed.
+        let drain_clip = mono_ramp(16);
+        let (mock3, sink3) = MockHandle::new(4);
+        mock3.set_latency(10);
+        mock3.push(Script::Accept(16));
+
+        let spec3 = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1);
+        let player3 =
+            AudioClipPlayer::from_device(drain_clip, spec3, sink3, clock.clock_fn()).unwrap();
+        player3.play();
+
+        wait_until("entered draining", || player3.state() == AudioOutputState::Draining);
+        assert_eq!(player3.frame_position(), 6);
+
+        mock3.clear_captured();
+        // Keep latency > 0 until set_rate observes Draining; set_rate flushes the mock sink
+        // (clearing latency to 0) and restarts playback from the heard frame.
+        player3.set_rate(2.0);
+        mock3.set_default_accept_all();
+
+        wait_until("restarted draining tail ended", || {
+            player3.state() == AudioOutputState::Ended
+        });
+        assert_eq!(player3.rate(), 2.0);
+        assert_eq!(mock3.captured_f32(), [6, 8, 10, 12, 14].map(|i| i as f32 / 100.0));
+    }
+
+    #[test]
+    fn gain_ramp_pre_play_snap_live_declick_ramped_and_rollback() {
+        let clip = AudioClip::from_pcm_f32(48_000, 1, vec![1.0; 4_000]).unwrap();
+        let clock = TestClock::new();
+        let (mock, sink) = MockHandle::new(4);
+        mock.push(Script::Accept(20));
+
+        // Initial spec volume is captured by AudioClipPlayer while AudioOutput stays at unity.
+        let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1).volume(0.8);
+        let player = AudioClipPlayer::from_device(clip, spec, sink, clock.clock_fn()).unwrap();
+        assert_eq!(player.volume(), 0.8);
+        assert_eq!(player.output().volume(), 1.0);
+        assert!(!player.output().muted());
+
+        // Pre-play set_volume_ramped (and set_volume) snap immediately while paused (no fade).
+        player.set_volume_ramped(0.5, Duration::from_millis(20));
+        assert_eq!(player.volume(), 0.5);
+        player.set_looping(true);
+        player.play();
+
+        wait_until("20 pre-play snap frames", || player.position().accepted_frames() == 20);
+        let pre = mock.captured_f32();
+        assert_eq!(pre.len(), 20);
+        assert!(pre.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+
+        // Live set_volume(0.0): monotonic 5 ms (240-frame) de-click ramp.
+        mock.clear_captured();
+        mock.apply_live(|| player.set_volume(0.0));
+        mock.accept_total(260, 100);
+        wait_until("280 total accepted", || player.position().accepted_frames() == 280);
+        let vol_ramp = mock.captured_f32();
+        assert_eq!(vol_ramp.len(), 260);
+        let mut prev = 0.5f32;
+        for (i, &s) in vol_ramp[..240].iter().enumerate() {
+            assert!(s <= prev, "volume ramp rose at {i}: {s} > {prev}");
+            assert!(prev - s <= 1.0 / 240.0 + 1e-5, "step too large at {i}: {}", prev - s);
+            prev = s;
+        }
+        assert_eq!(vol_ramp[239], 0.0);
+        assert!(vol_ramp[240..].iter().all(|&s| s == 0.0));
+
+        // Duration::ZERO snaps immediately to 1.0 while playing.
+        mock.clear_captured();
+        mock.apply_live(|| player.set_volume_ramped(1.0, Duration::ZERO));
+        mock.push(Script::Accept(20));
+        wait_until("300 total accepted", || player.position().accepted_frames() == 300);
+        let snapped = mock.captured_f32();
+        assert_eq!(snapped.len(), 20);
+        assert!(snapped.iter().all(|&s| (s - 1.0).abs() < 1e-6));
+
+        // Live set_muted(true): monotonic 5 ms (240-frame) de-click ramp from 1.0 to 0.0.
+        mock.clear_captured();
+        mock.apply_live(|| player.set_muted(true));
+        mock.accept_total(260, 100);
+        wait_until("560 total accepted", || player.position().accepted_frames() == 560);
+        let mute_ramp = mock.captured_f32();
+        assert_eq!(mute_ramp.len(), 260);
+        let mut prev_m = 1.0f32;
+        for (i, &s) in mute_ramp[..240].iter().enumerate() {
+            assert!(s <= prev_m, "mute ramp rose at {i}: {s} > {prev_m}");
+            assert!(
+                prev_m - s <= 1.0 / 240.0 + 1e-5,
+                "mute step too large at {i}: {}",
+                prev_m - s
+            );
+            prev_m = s;
+        }
+        assert_eq!(mute_ramp[239], 0.0);
+        assert!(mute_ramp[240..].iter().all(|&s| s == 0.0));
+
+        // Pause, snap back to unmuted 0.0, resume, and verify explicit 20 ms (960-frame) ramp.
+        let prev_flushes = mock.0.0.lock().unwrap().flushes;
+        player.pause();
+        mock.wait_for("pause flush before 20ms ramp", |s| s.flushes > prev_flushes);
+        player.set_muted(false);
+        player.set_volume(0.0);
+        mock.clear_captured();
+        mock.push(Script::Accept(20));
+        player.play();
+        wait_until("580 total accepted", || player.position().accepted_frames() == 580);
+        assert!(mock.captured_f32().iter().all(|&s| s == 0.0));
+
+        mock.clear_captured();
+        mock.apply_live(|| player.set_volume_ramped(0.8, Duration::from_millis(20)));
+        mock.accept_total(1_000, 200);
+        wait_until("1580 total accepted", || player.position().accepted_frames() == 1_580);
+        let long_ramp = mock.captured_f32();
+        assert_eq!(long_ramp.len(), 1_000);
+        assert!(long_ramp[0] > 0.0 && long_ramp[0] < 0.01);
+        assert!((long_ramp[479] - 0.4).abs() < 1e-4);
+        assert!(long_ramp[958] < 0.8);
+        assert!((long_ramp[959] - 0.8).abs() < 1e-6);
+        assert!(long_ramp[960..].iter().all(|&s| (s - 0.8).abs() < 1e-6));
+
+        // Partial write + pause rollback replays exact stream-frame-indexed ramp values.
+        mock.clear_captured();
+        mock.set_latency(40);
+        mock.apply_live(|| player.set_volume(0.0));
+        mock.push(Script::Accept(60));
+        wait_until("1640 total accepted", || player.position().accepted_frames() == 1_640);
+        let pre_pause = mock.captured_f32();
+        assert_eq!(pre_pause.len(), 60);
+
+        let flushes_before = mock.0.0.lock().unwrap().flushes;
+        player.pause();
+        mock.wait_for("rollback pause flush", |s| s.flushes > flushes_before);
+        wait_until("rolled back to 1600", || player.position().accepted_frames() == 1_600);
+
+        mock.clear_captured();
+        mock.set_latency(0);
+        mock.push(Script::Accept(40));
+        player.play();
+        wait_until("replayed 1600..1640", || player.position().accepted_frames() == 1_640);
+        assert_eq!(mock.captured_f32(), &pre_pause[20..60]);
+    }
+
+    #[test]
+    fn in_flight_write_across_set_rate_and_set_volume_never_skips_samples_or_ramps() {
+        // 1) In-flight write accepting 240 frames across live set_rate(2.0) must NOT skip frames
+        // 240..480 (next render quantum starts seamlessly at source frame 240).
+        let samples: Vec<f32> = (0..600).map(|i| (i as f32) / 1_000.0).collect();
+        let clip = AudioClip::from_pcm_f32(48_000, 1, samples).unwrap();
+        let clock = TestClock::new();
+        let (mock, sink) = MockHandle::new(4);
+        mock.set_block_write(true);
+
+        let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1);
+        let player = AudioClipPlayer::from_device(clip, spec, sink, clock.clock_fn()).unwrap();
+        player.play();
+
+        // Wait until worker has rendered frames 0..240 at 1.0x and entered write() (accepted == 0).
+        mock.wait_for("rate test in-flight write", |s| s.in_write);
+        assert_eq!(player.position().accepted_frames(), 0);
+        player.set_rate(2.0);
+        assert_eq!(player.rate(), 2.0);
+        mock.push(Script::Accept(240));
+        mock.push(Script::Accept(10));
+        mock.set_block_write(false);
+
+        wait_until("250 accepted across live set_rate", || {
+            player.position().accepted_frames() == 250
+        });
+        let cap = mock.captured_f32();
+        assert_eq!(cap.len(), 250);
+        for i in 0..240 {
+            let exp = (i as f32) / 1_000.0;
+            assert!((cap[i] - exp).abs() < 1e-6, "pre-change frame {i}: {} != {exp}", cap[i]);
+        }
+        for i in 0..10 {
+            let exp = ((240 + i * 2) as f32) / 1_000.0;
+            assert!(
+                (cap[240 + i] - exp).abs() < 1e-6,
+                "post-change frame {}: {} != {exp}",
+                240 + i,
+                cap[240 + i]
+            );
+        }
+
+        // 2) In-flight write accepting 240 frames across live set_volume(0.0) must NOT skip the
+        // 5 ms (240-frame) de-click ramp (full ramp runs on frames 240..480).
+        let dc = AudioClip::from_pcm_f32(48_000, 1, vec![1.0; 1_000]).unwrap();
+        let (mock2, sink2) = MockHandle::new(4);
+        mock2.set_block_write(true);
+
+        let spec2 = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1);
+        let player2 = AudioClipPlayer::from_device(dc, spec2, sink2, clock.clock_fn()).unwrap();
+        player2.set_looping(true);
+        player2.play();
+
+        mock2.wait_for("gain test in-flight write", |s| s.in_write);
+        assert_eq!(player2.position().accepted_frames(), 0);
+        player2.set_volume(0.0);
+        mock2.push(Script::Accept(240));
+        mock2.accept_total(260, 130);
+        mock2.set_block_write(false);
+
+        wait_until("500 accepted across live set_volume", || {
+            player2.position().accepted_frames() == 500
+        });
+        let cap2 = mock2.captured_f32();
+        assert_eq!(cap2.len(), 500);
+        assert!(cap2[..240].iter().all(|&s| (s - 1.0).abs() < 1e-6));
+        assert!(cap2[240] > 0.99, "ramp skipped on in-flight write: cap2[240]={}", cap2[240]);
+        let mut prev = 1.0f32;
+        for (i, &s) in cap2[240..480].iter().enumerate() {
+            assert!(s <= prev, "in-flight ramp rose at {i}: {s} > {prev}");
+            assert!(prev - s <= 1.0 / 240.0 + 1e-5, "step too large at {i}: {}", prev - s);
+            prev = s;
+        }
+        assert_eq!(cap2[479], 0.0);
+        assert!(cap2[480..].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn paused_zero_snap_followed_by_play_and_immediate_fade_in_ramps_from_zero() {
+        let clip = AudioClip::from_pcm_f32(48_000, 1, vec![1.0; 2_000]).unwrap();
+        let clock = TestClock::new();
+        let (mock, sink) = MockHandle::new(4);
+        // Keep the sink paused on accept-0 until both play() and set_volume_ramped() have run.
+        let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1);
+        let player = AudioClipPlayer::from_device(clip, spec, sink, clock.clock_fn()).unwrap();
+        player.set_looping(true);
+
+        // Paused snap to 0.0 applies synchronously, then play() + set_volume_ramped(1.0, 20ms)
+        // before the first callback must ramp cleanly from 0.0 -> 1.0 over 960 frames (not jump
+        // straight to 1.0).
+        player.set_volume(0.0);
+        player.play();
+        player.set_volume_ramped(1.0, Duration::from_millis(20));
+
+        // Park and discard any callback that might have raced between play() and set_volume_ramped
+        // (remember accepted_frames() is still 0 because default_accept_zero is true!).
+        mock.apply_live(|| {});
+        mock.accept_total(1_000, 200);
+        wait_until("1000 fade-in frames accepted", || player.position().accepted_frames() == 1_000);
+
+        let cap = mock.captured_f32();
+        assert_eq!(cap.len(), 1_000);
+        assert!(
+            cap[0] > 0.0 && cap[0] <= 1.0 / 960.0 + 1e-5,
+            "fade-in did not start from 0.0: cap[0]={}",
+            cap[0]
+        );
+        let mut prev = 0.0f32;
+        for (i, &s) in cap[..960].iter().enumerate() {
+            assert!(s >= prev, "fade-in dropped at {i}: {s} < {prev}");
+            assert!(s - prev <= 1.0 / 960.0 + 1e-5, "step too large at {i}: {}", s - prev);
+            prev = s;
+        }
+        assert!((cap[479] - 0.5).abs() < 1e-4);
+        assert!((cap[959] - 1.0).abs() < 1e-6);
+        assert!(cap[960..].iter().all(|&s| (s - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn clip_player_interruption_seek_and_draining_controls_keep_hold() {
+        let clip = AudioClip::from_pcm_f32(
+            48_000,
+            1,
+            (0..500).map(|i| (i as f32) / 1_000.0).collect(),
+        )
+        .unwrap();
+        let clock = TestClock::new();
+        let (m1, s1) = MockHandle::new(4);
+        let (m2, s2) = MockHandle::new(4);
+        m1.set_latency(50);
+        m1.push(Script::Accept(100));
+        m2.set_latency(20);
+        m2.push(Script::Accept(20));
+
+        let s2_slot = Arc::new(Mutex::new(Some(s2)));
+        let reopen: ReopenFn = Arc::new(move |_| {
+            let device = s2_slot
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| crate::audio::AudioOutputError::OpenFailed("no sink".into()))?;
+            Ok(OpenedSink { device, sample_rate: 48_000, channels: 1 })
+        });
+
+        let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1);
+        let player =
+            AudioClipPlayer::from_device_with_reopen(clip.clone(), spec, s1, reopen, clock.clock_fn())
+                .unwrap();
+        player.play();
+        wait_until("100 frames accepted", || player.position().accepted_frames() == 100);
+        assert_eq!(player.frame_position(), 50);
+
+        m1.begin_interruption();
+        wait_until("clip player interrupted", || player.is_interrupted());
+        assert_eq!(player.state(), AudioOutputState::Interrupted);
+        assert!(!player.is_playing());
+        assert_eq!(player.take_events(), vec![AudioEvent::Interrupted]);
+
+        // Seeking while interrupted keeps the interruption hold intact and flushes to frame 300.
+        player.seek_frame(300);
+        m1.wait_for("seek flushed sink", |s| s.flushes == 1);
+        assert!(player.is_interrupted());
+        assert_eq!(player.frame_position(), 300);
+
+        // Resuming via rebind emits Resumed and renders from the sought frame 300.
+        m1.end_interruption_rebind("iOS audio session interruption ended");
+        m2.wait_for("20 frames after seek", |s| s.captured.len() == 20 * 4);
+        wait_until("clip player resumed", || player.state() == AudioOutputState::Playing);
+        assert!(!player.is_interrupted());
+        assert_eq!(player.take_events(), vec![AudioEvent::Resumed]);
+        let cap = m2.captured_f32();
+        assert!((cap[0] - 0.300).abs() < 1e-6, "got {}", cap[0]);
+        assert!((cap[19] - 0.319).abs() < 1e-6, "got {}", cap[19]);
+
+        // Mid-draining interruption: set_looping(true) and set_rate(2.0) reset cursor & flush
+        // WITHOUT calling play(), keeping the interruption hold intact.
+        let short_clip = AudioClip::from_pcm_f32(
+            48_000,
+            1,
+            (0..60).map(|i| (i as f32) / 100.0).collect(),
+        )
+        .unwrap();
+        let (m3, s3) = MockHandle::new(4);
+        m3.set_latency(40);
+        m3.push(Script::Accept(60));
+        let p2 = AudioClipPlayer::from_device(
+            short_clip.clone(),
+            AudioOutputSpec::new(SampleFormat::F32, 48_000, 1),
+            s3,
+            clock.clock_fn(),
+        )
+        .unwrap();
+        p2.play();
+        wait_until("short clip draining", || p2.state() == AudioOutputState::Draining);
+        m3.begin_interruption();
+        wait_until("draining clip interrupted", || p2.is_interrupted());
+
+        p2.set_rate(2.0);
+        m3.wait_for("set_rate flushed while interrupted-draining", |s| s.flushes == 1);
+        assert!(p2.is_interrupted());
+        assert_eq!(p2.rate(), 2.0);
+
+        let (m4, s4) = MockHandle::new(4);
+        m4.set_latency(40);
+        m4.push(Script::Accept(60));
+        let p3 = AudioClipPlayer::from_device(
+            short_clip,
+            AudioOutputSpec::new(SampleFormat::F32, 48_000, 1),
+            s4,
+            clock.clock_fn(),
+        )
+        .unwrap();
+        p3.play();
+        wait_until("second short clip draining", || p3.state() == AudioOutputState::Draining);
+        m4.begin_interruption();
+        wait_until("second draining clip interrupted", || p3.is_interrupted());
+
+        p3.set_looping(true);
+        m4.wait_for("set_looping flushed while interrupted-draining", |s| s.flushes == 1);
+        assert!(p3.is_interrupted());
+        assert!(p3.is_looping());
     }
 }

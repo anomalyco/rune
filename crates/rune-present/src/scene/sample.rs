@@ -75,10 +75,11 @@ impl CommittedScene {
             let layer_moving = op_moving || trans_moving || scroll_moving;
             any_motion |= layer_moving;
 
-            let snap = |v, moving| self.snap_policy.snap_translation(v, self.dpi_scale, moving);
-            let snapped_translation = snap(translation, trans_moving);
-            let snapped_scroll_offset =
-                populated_scroll.map_or(Vec2::ZERO, |_| snap(scroll_offset, scroll_moving));
+            let snapped_translation =
+                self.snap_policy.snap_translation(translation, self.dpi_scale, trans_moving);
+            let snapped_scroll_offset = populated_scroll.map_or(Vec2::ZERO, |_| {
+                self.snap_policy.snap_scroll_offset(scroll_offset, self.dpi_scale, scroll_moving)
+            });
             let screen_bounds = layer.local_bounds.translated(snapped_translation);
             let visible_bounds = screen_bounds.intersect(layer.clip_rect);
 

@@ -282,6 +282,8 @@ impl FrameProfile {
 mod prepare;
 #[cfg(test)]
 pub(super) use self::prepare::is_compositor_active;
+#[cfg(test)]
+pub(super) use self::prepare::prepare_default_ui_for_upload;
 pub(super) use self::prepare::prepare_window_render;
 
 /// Outcome of encoding one window frame, separating compositor animation from actual GPU loss.
@@ -337,13 +339,42 @@ pub(super) fn render_window_frame(
         animating
     } else if prepared.ui_prepared {
         host.app.rt_mut().frame.clear_default_ui_prepared();
-        renderer.draw(
-            &mut prepared.encoder,
-            target,
-            host.app
-                .rt()
-                .clear_color_for([prepared.size.0 as f32, prepared.size.1 as f32]),
-        );
+        let clear = host
+            .app
+            .rt()
+            .clear_color_for([prepared.size.0 as f32, prepared.size.1 as f32]);
+        #[cfg(not(target_arch = "wasm32"))]
+        let fast_blitted = {
+            let rt = host.app.rt();
+            let gate = EmptyDamageBlitGate {
+                pose_only: prepared.pose_only,
+                ui_prepared: prepared.ui_prepared,
+                has_alpha: l.alpha.is_some(),
+                synthetic_present: l.damage.synthetic_present,
+                has_single_pixel_part: prepared.part.as_deref() == Some(&[[0, 0, 1, 1]][..]),
+                loop_check_on: rt.loop_check_on(),
+                dirty_images_none: rt.images.dirty_images().is_none(),
+                surfaces_empty: rt.surfaces.is_empty(),
+                effects_empty: has_no_effects(rt),
+                has_gpu_timer: renderer.has_gpu_timer(),
+                extra_layer_passes: renderer.layer_stats().extra_passes,
+            };
+            gate.eligible()
+                && try_draw_empty_damage_blit_core(
+                    renderer,
+                    &mut prepared.encoder,
+                    target,
+                    l.config.format,
+                    prepared.target_format,
+                    prepared.size,
+                    clear,
+                )
+        };
+        #[cfg(target_arch = "wasm32")]
+        let fast_blitted = false;
+        if !fast_blitted {
+            renderer.draw(&mut prepared.encoder, target, clear);
+        }
         false
     } else {
         let rt = host.app.rt_mut();
@@ -444,7 +475,208 @@ pub(super) fn render_window_frame(
 mod submit;
 pub(super) use submit::submit_and_present_window;
 
+/// Whether the frame carries no element shaders, layer masks/blurs/shadows, or backdrop filters.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(super) fn has_no_effects(rt: &crate::runtime::RuntimeCore) -> bool {
+    rt.element_shaders().is_empty()
+        && rt.layer_masks().is_empty()
+        && rt.layer_motion_blurs().is_empty()
+        && rt.layer_scroll_fade_blurs().is_empty()
+        && rt.layer_drop_shadows().is_empty()
+        && rt.backdrop_filters().is_empty()
+}
+
+/// Fail-closed pre-lock soundness gate for the empty-damage unchanged-instances cached blit path.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug)]
+struct EmptyDamageBlitGate {
+    pose_only: bool,
+    ui_prepared: bool,
+    has_alpha: bool,
+    synthetic_present: bool,
+    has_single_pixel_part: bool,
+    loop_check_on: bool,
+    dirty_images_none: bool,
+    surfaces_empty: bool,
+    effects_empty: bool,
+    has_gpu_timer: bool,
+    extra_layer_passes: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EmptyDamageBlitGate {
+    #[inline]
+    const fn eligible(self) -> bool {
+        !self.pose_only
+            && self.ui_prepared
+            && !self.has_alpha
+            && self.synthetic_present
+            && self.has_single_pixel_part
+            && !self.loop_check_on
+            && self.dirty_images_none
+            && self.surfaces_empty
+            && self.effects_empty
+            && !self.has_gpu_timer
+            && self.extra_layer_passes == 0
+    }
+}
+
+/// Satisfies an unchanged empty-damage `Gate::Draw` frame directly from `Renderer`'s current
+/// retained-damage texture via one fullscreen exact-texel `Blit` render pass (or a single
+/// whole-texture copy on non-preserving `COPY_DST` targets), skipping the redundant
+/// `"frame (damage)"` render pass on `kept_view` and all instance/clear-quad encoding.
+///
+/// Fails closed (returning `false`) on any state, size, format, purge, hazard, or target mismatch
+/// so the caller falls back cleanly to normal `renderer.draw(...)`.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn try_draw_empty_damage_blit_core(
+    renderer: &crate::render::Renderer,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    surface_format: wgpu::TextureFormat,
+    target_format: wgpu::TextureFormat,
+    size: (u32, u32),
+    clear: [f32; 4],
+) -> bool {
+    if target_format != renderer.format()
+        || !rune_render::damaged::supports_clear(clear)
+        || renderer.core.redraws_in_place(false).is_err()
+    {
+        return false;
+    }
+    let dst = target.texture();
+    if (dst.width(), dst.height()) != size {
+        return false;
+    }
+    let mut guard = renderer.core.lock_damage();
+    let d = &mut *guard;
+    if d.loop_armed
+        || d.looped
+        || d.scroll_blit.is_some()
+        || d.pixel.is_some()
+        || d.slots != rune_render::damaged::Slots::Off
+        || d.clear != clear
+        || d.armed.as_slice() != [[0u32, 0, 1, 1]].as_slice()
+        || !d.retained.is_current()
+    {
+        return false;
+    }
+    let can_copy = d.use_copy
+        && d.copy_ring_target == rune_render::damaged::CopyRingTarget::NonPreserving
+        && dst.usage().contains(wgpu::TextureUsages::COPY_DST)
+        && d.retained
+            .as_allocated()
+            .is_some_and(|k| k.texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
+    let can_blit = !d.use_copy
+        && d.blit.as_ref().is_some_and(|b| b.format == target_format)
+        && d.retained
+            .as_allocated()
+            .is_some_and(|k| k.blit_bind.is_some());
+    if !can_copy && !can_blit {
+        return false;
+    }
+    let format_ok = d.retained.as_allocated().is_some_and(|k| {
+        (k.texture.width(), k.texture.height()) == size
+            && k.texture.format() == surface_format
+            && k.view_format == target_format
+    });
+    if !format_ok {
+        return false;
+    }
+    if renderer.core.check_armed_in_place(d, false, dst).is_err() {
+        return false;
+    }
+    let runs = d.runs.take();
+    if let Some(retired) = d.retained.promote_non_volatile_or_invalidate() {
+        d.armed.clear();
+        d.loop_armed = false;
+        d.copy_ring.reset();
+        d.scratch.stash_runs(runs);
+        d.drawn = Some(Err("purged"));
+        d.sync_gauge();
+        drop(guard);
+        drop(retired);
+        return false;
+    }
+    let Some(kept) = d.retained.as_allocated() else {
+        d.scratch.stash_runs(runs);
+        return false;
+    };
+    let kept_texture = kept.texture.clone_handle();
+    let blit_bind = can_blit.then(|| kept.blit_bind.as_ref().expect("checked").clone());
+    let blit_pipeline = can_blit.then(|| d.blit.as_ref().expect("checked").pipeline.clone());
+    d.copy_ring.reset();
+    d.armed.clear();
+    d.loop_armed = false;
+    let policy = d.policy;
+    d.retained
+        .step_with_policy(rune_render::damaged::RetainedEvent::BeginDraw, policy);
+    drop(guard);
+
+    renderer.core.flush_uploads(encoder);
+    if can_copy {
+        encoder.copy_texture_to_texture(
+            kept_texture.as_image_copy(),
+            dst.as_image_copy(),
+            wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+    } else {
+        let pipeline = blit_pipeline.as_ref().expect("checked");
+        let bind = blit_bind.as_ref().expect("checked");
+        renderer.core.note_extra_draw_pass(1, 1);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("damage blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    let mut d = renderer.core.lock_damage();
+    let retired_scroll = d.retained.tick_scroll_back_idle();
+    let policy = d.policy;
+    d.retained.step_with_policy(
+        rune_render::damaged::RetainedEvent::FinishDraw { partial: true },
+        policy,
+    );
+    d.scratch.stash_runs(runs);
+    d.sync_gauge();
+    d.last_restore.record(can_copy);
+    if can_copy {
+        d.last_copy_plan.record(rune_render::damaged::CopyPlan::Whole);
+    }
+    d.drawn = Some(Ok(crate::render::KeptDraw::Partial));
+    drop(d);
+    drop(retired_scroll);
+    true
+}
+
+#[cfg(test)]
+pub(super) use self::submit::FrameIdleWait;
 #[cfg(test)]
 pub(super) use super::draw::settle::should_commit_rebind;
-pub(super) use super::draw::settle::{FrameIdleWait, finalize_present_retries};
+pub(super) use super::draw::settle::finalize_present_retries;
 pub(in crate::window) use super::draw::{poll_subtree_captures, submit_gpu_subtree_captures};
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "render/quiet_blit_tests.rs"]
+mod quiet_blit_tests;

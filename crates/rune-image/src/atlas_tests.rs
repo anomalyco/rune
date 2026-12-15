@@ -149,7 +149,7 @@ fn rest_forgets_unshown_live_slots_and_animation_starts_on_shared_pages() {
 
 #[test]
 fn atlas_enforces_page_byte_and_slot_bounds_and_reuploads_evicted_images() {
-    // 1. Burst past IMAGE_ATLAS_MAX_PAGES (10) and IMAGE_ATLAS_MAX_BYTES (40 MiB) in one frame,
+    // 1. Burst past IMAGE_ATLAS_MAX_PAGES (12) and IMAGE_ATLAS_MAX_BYTES (48 MiB) in one frame,
     //    then keep only the persistent icons while the large images stay live in memory.
     let mut atlas = ImageAtlas::default();
     let count = IMAGE_ATLAS_MAX_PAGES + 4;
@@ -202,7 +202,7 @@ fn atlas_enforces_page_byte_and_slot_bounds_and_reuploads_evicted_images() {
     let roff = ((ry * atlas.pages[returned.page].width + rx) * 4) as usize;
     assert_eq!(&atlas.pages[returned.page].data()[roff..roff + 4], &[0, 200, 10, 255]);
 
-    // 2. Live-handle streaming across IMAGE_ATLAS_MAX_PAGES (10) pinned shared pages stays within pages & bytes bounds.
+    // 2. Live-handle streaming across IMAGE_ATLAS_MAX_PAGES (12) pinned shared pages stays within pages & bytes bounds.
     let mut bounded = ImageAtlas::default();
     let pins: Vec<Pixels> = (0..IMAGE_ATLAS_MAX_PAGES)
         .map(|i| {
@@ -244,7 +244,7 @@ fn atlas_enforces_page_byte_and_slot_bounds_and_reuploads_evicted_images() {
         assert!(b <= IMAGE_ATLAS_MAX_BYTES, "round {round}: bytes={b}");
     }
 
-    // 3. Slot-count bound (IMAGE_ATLAS_MAX_SLOTS = 2560) with live 16x16 icons held in memory.
+    // 3. Slot-count bound (IMAGE_ATLAS_MAX_SLOTS = 3072) with live 16x16 icons held in memory.
     let mut slot_atlas = ImageAtlas::default();
     let anchor = Pixels::new();
     anchor.set(16, 16, [255, 255, 0, 255].repeat(16 * 16));
@@ -450,7 +450,7 @@ fn gpu_backing_holds_zero_cpu_page_bytes_and_uploads_dirty_rects_and_full_rebuil
 
     assert_eq!(atlas.pages.len(), 2);
     assert!(atlas.pages[0].is_active() && atlas.pages[1].is_active());
-    assert_eq!(atlas.pages[0].height, 512, "shelf page 0 grew to hold 200-row band");
+    assert_eq!(atlas.pages[0].height, 384, "shelf page 0 grew in 128-row steps to hold 200-row band");
     assert_eq!(atlas.cpu_bytes(), 0, "GPU backing must allocate zero ImagePage::data bytes");
     assert!(atlas.pages.iter().all(|p| p.data().is_empty() && p.data_capacity() == 0));
 
@@ -580,11 +580,11 @@ fn held_confirms_unchanged_still_and_rejects_updates_eviction_relocate_and_anima
 
     // hold_all is atomic: when b fails, a must not be marked touched.
     assert!(!atlas.hold_all(&[held_a, held_b]));
-    assert!(!atlas.slots.get(&(a.id, 0)).unwrap().touched, "failed hold_all must not touch earlier slots");
+    assert!(!atlas.slots.get(&(a.id, 0)).unwrap().exposure.is_touched(), "failed hold_all must not touch earlier slots");
     let (_, _, held_b2) = atlas.place_at_filtered_held(&b, [16.0; 2], Some(0.0), ImageFilter::Linear).unwrap();
     let held_b2 = held_b2.unwrap();
     assert!(atlas.hold_all(&[held_a, held_b2]));
-    assert!(atlas.slots.get(&(a.id, 0)).unwrap().touched);
+    assert!(atlas.slots.get(&(a.id, 0)).unwrap().exposure.is_touched());
     atlas.end_frame();
 
     // Same-size pixel update, resize, clear, drop and atlas.clear all invalidate Held.
@@ -857,4 +857,131 @@ fn static_rgba_fast_path_invalidates_on_eviction_mutation_resize_gamut_and_reloc
         assert_eq!(atlas.place(&px, [32.0, 32.0]), None);
         assert_eq!(atlas.frame_locks, 11);
     }
+}
+
+#[test]
+fn shelf_working_set_stays_resident_without_eviction_and_rest_reclaims_cold_pages() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let tiles: Vec<Pixels> = (0..128usize)
+        .map(|i| {
+            let p = Pixels::new();
+            p.set(256, 256, [(i & 0xff) as u8, 64, 192, 255].repeat(256 * 256));
+            p
+        })
+        .collect();
+
+    // Forward scroll across 128 256x256 tiles (32 MiB across 8 pages): zero mid-scroll evictions.
+    let mut placed = Vec::with_capacity(tiles.len());
+    for chunk in tiles.chunks(16) {
+        for px in chunk {
+            placed.push(atlas.place(px, [256.0; 2]).expect("tile fits in shelf atlas"));
+        }
+        atlas.end_frame();
+    }
+    assert_eq!(atlas.active_pages(), 8);
+    assert!(atlas.active_pages() <= IMAGE_ATLAS_MAX_PAGES);
+    assert_eq!(atlas.total_bytes(), 32 * 1024 * 1024);
+    assert!(atlas.total_bytes() <= IMAGE_ATLAS_MAX_BYTES);
+    assert!(tiles.iter().all(|px| atlas.has_slot(px, 0)), "all 128 tiles stay resident during scroll");
+
+    // Simulate GPU upload clearing dirty flags, then scroll back across the full working set:
+    // every tile reuses its exact placement with zero evictions and zero page dirtying.
+    for page in &mut atlas.pages {
+        page.dirty = None;
+    }
+    for step in (0..8usize).rev() {
+        let start = step * 16;
+        for (offset, px) in tiles[start..start + 16].iter().enumerate() {
+            let got = atlas.place(px, [256.0; 2]).expect("warm tile stays placed");
+            assert_eq!(got, placed[start + offset], "tile {} must not relocate mid-scroll", start + offset);
+        }
+        atlas.end_frame();
+        assert!(
+            atlas.pages.iter().all(|p| p.dirty.is_none()),
+            "reverse scroll step {step} must dirty 0 pages",
+        );
+    }
+
+    // Idle rest after stopping on a 16-tile viewport evicts all 112 cold tiles and reclaims pages.
+    atlas.rest();
+    assert!(tiles[..16].iter().all(|px| atlas.has_slot(px, 0)), "visible tiles survive rest()");
+    assert!(tiles[16..].iter().all(|px| !atlas.has_slot(px, 0)), "cold tiles evict immediately on rest()");
+    assert!(atlas.active_pages() <= 2, "rest() must shrink active pages to <= 2, got {}", atlas.active_pages());
+    assert!(atlas.total_bytes() <= 8 * 1024 * 1024, "rest() must reclaim cold page bytes, got {}", atlas.total_bytes());
+}
+
+#[test]
+fn second_and_subsequent_shelf_pages_start_full_while_page_zero_starts_small() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+
+    // Page 0 starts compact at `IMAGE_PAGE_START_ROWS` (64 rows = 256 KiB) for small apps.
+    let icon = Pixels::new();
+    icon.set(64, 64, [12, 34, 56, 255].repeat(64 * 64));
+    let first = atlas.place(&icon, [64.0; 2]).unwrap();
+    assert_eq!(first.page, 0);
+    assert_eq!(atlas.pages[0].height, IMAGE_PAGE_START_ROWS);
+
+    // On a heavy image atlas where page 0 is full (`4 x 512x512` = 1024x1024), a small 64x64
+    // spill onto page 1 allocates directly at `IMAGE_ATLAS_SIZE` rows (1024), not 64 rows.
+    let mut heavy = ImageAtlas::default();
+    heavy.set_backing(Backing::Gpu);
+    let fillers: Vec<Pixels> = (0..4u8)
+        .map(|i| {
+            let p = Pixels::new();
+            p.set(512, 512, [i, 80, 160, 255].repeat(512 * 512));
+            p
+        })
+        .collect();
+    for p in &fillers {
+        assert_eq!(heavy.place(p, [512.0; 2]).unwrap().page, 0);
+    }
+    let spill = Pixels::new();
+    spill.set(64, 64, [90, 120, 150, 255].repeat(64 * 64));
+    let placed_spill = heavy.place(&spill, [64.0; 2]).unwrap();
+    assert_eq!(placed_spill.page, 1);
+    assert_eq!(
+        heavy.pages[1].height,
+        IMAGE_ATLAS_SIZE,
+        "2nd+ shelf page must start directly at IMAGE_ATLAS_SIZE rows to avoid realloc spikes",
+    );
+
+    // Rest drops unshown trailing pages and shrinks page 0 down to its remaining live rows.
+    heavy.end_frame();
+    let _ = heavy.place(&fillers[0], [512.0; 2]).unwrap();
+    heavy.end_frame();
+    heavy.rest();
+    assert_eq!(heavy.pages.len(), 1);
+    assert_eq!(heavy.pages[0].height, 512);
+}
+
+#[test]
+fn idle_rest_shrinks_reloadable_shelf_pages_to_tight_64_row_fit() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let kept = Pixels::new();
+    kept.set(640, 140, [30, 140, 210, 255].repeat(640 * 140));
+    let drop_me = Pixels::new();
+    drop_me.set(640, 420, [200, 60, 40, 255].repeat(640 * 420));
+
+    let p_kept = atlas.place(&kept, [640.0, 140.0]).unwrap();
+    let _ = atlas.place(&drop_me, [640.0, 420.0]).unwrap();
+    atlas.end_frame();
+    // 140 + 420 = 560 used rows -> 128-row quantized active height 640.
+    assert_eq!(atlas.pages[0].height, 640);
+
+    // Frame 2 keeps only the 140-row image; idle rest shrinks to tight 64-row fit (192, not 256).
+    assert_eq!(atlas.place(&kept, [640.0, 140.0]).unwrap(), p_kept);
+    atlas.end_frame();
+    atlas.rest();
+    assert_eq!(atlas.pages[0].height, 192, "idle rest must shrink 140 live rows to tight 192");
+    assert!(atlas.pages[0].full_upload);
+    assert_eq!(atlas.pages[0].dirty, Some((0, 192)));
+
+    let mut uploads = Vec::new();
+    atlas.drain_page_uploads(0, true, |x, y, w, h, bytes| {
+        uploads.push(([x, y, w, h], [bytes[0], bytes[1], bytes[2], bytes[3]]));
+    });
+    assert_eq!(uploads, vec![(p_kept.rect, [30, 140, 210, 255])]);
 }

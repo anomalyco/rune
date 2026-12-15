@@ -1,7 +1,7 @@
 //! WebGPU and WebGL2 backend setup, canvas surface configuration, and GPU frame submission.
 
 use std::{cell::{Cell, RefCell}, rc::Rc};
-use winit::event_loop::EventLoopProxy;
+use rune_window::event_loop::EventLoopProxy;
 use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore, time::Instant};
 pub(super) use super::draw::{CpuFallbackOutcome, Draw};
 pub(super) use super::readback::{DoneBarrier, FINISH_LIMIT, Readback, drift_wanted, when_done};
@@ -33,6 +33,7 @@ pub(super) struct GpuSideConfig {
 
 /// The GPU's side of the page: its device, the canvas's surface and Rune's renderer.
 pub(super) struct GpuSide {
+    _gpu_watch: health::GpuWatch,
     pub(super) gpu: Gpu,
     pub(super) surface: wgpu::Surface<'static>,
     pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
@@ -43,6 +44,8 @@ pub(super) struct GpuSide {
     pub(super) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     window_key: Option<String>,
     configure_gen: Rc<Cell<u64>>,
+    checked_acquire_gen: Cell<u64>,
+    lost: Rc<RefCell<Option<Loss>>>,
     health: Rc<RefCell<(crate::machine::Seq, super::web_math::SurfaceHealth)>>,
     retry_due: Rc<Cell<Option<crate::machine::Attempt>>>,
     proxy: EventLoopProxy<Wake>,
@@ -57,13 +60,18 @@ impl GpuSide {
     }
 }
 
-/// A GPU device or WebGL2 context loss (or terminal uncaptured error) waiting for
-/// `Browser::lost_device` or `IslandManager::drain_lost_devices` to handle.
+/// A GPU device or WebGL2 context loss, terminal uncaptured error, or post-configure WebGPU
+/// swapchain acquisition error waiting for `Browser::lost_device` or
+/// `IslandManager::drain_lost_devices` to handle.
 pub(super) enum Loss {
     WebGpu(String),
     WebGl(String),
     /// Terminal uncaptured GPU error already emitted as `DiagnosticCode::GpuUncapturedError`.
     TerminalError(String),
+    /// Post-configure WebGPU `getCurrentTexture()` error caught in an error scope (for example a
+    /// Vulkan/Dawn SharedImage GOB-alignment failure after a live resize); only this canvas's
+    /// swapchain failed, leaving any shared WebGPU device intact for healthy sibling canvases.
+    SwapchainError(String),
 }
 
 impl Loss {
@@ -77,7 +85,10 @@ impl Loss {
 
     pub(super) fn reason(&self) -> &str {
         match self {
-            Loss::WebGpu(why) | Loss::WebGl(why) | Loss::TerminalError(why) => why,
+            Loss::WebGpu(why)
+            | Loss::WebGl(why)
+            | Loss::TerminalError(why)
+            | Loss::SwapchainError(why) => why,
         }
     }
 
@@ -98,8 +109,7 @@ pub(super) async fn try_webgpu(
     canvas: &web_sys::HtmlCanvasElement,
     features: wgpu::Features,
     reject_software: bool,
-    srgb_blend: bool,
-    transparent: bool,
+    target: super::surface::ProbeTarget,
 ) -> Result<(Gpu, wgpu::Surface<'static>), String> {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::BROWSER_WEBGPU;
@@ -119,12 +129,25 @@ pub(super) async fn try_webgpu(
         device.destroy();
         return Err(format!("software/fallback WebGPU adapter rejected ({summary})"));
     }
-    let profile = match health::probe_webgpu_canvas(&device, canvas, srgb_blend, transparent).await {
+    let max_dim = device.limits().max_texture_dimension_2d.max(1);
+    let probe_size = target.resolve_size(canvas, max_dim);
+    let profile = match health::probe_webgpu_canvas(
+        &device,
+        canvas,
+        probe_size,
+        target.srgb_blend,
+        target.transparent,
+    )
+    .await
+    {
         Ok(profile) => profile,
         Err(why) => {
             let summary = health::summary(&device);
             device.destroy();
-            return Err(format!("WebGPU canvas swapchain probe failed ({summary}): {why}"));
+            return Err(format!(
+                "WebGPU canvas swapchain probe failed at {}x{} ({summary}): {why}",
+                probe_size.0, probe_size.1
+            ));
         }
     };
     let surface = match instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())) {
@@ -181,15 +204,14 @@ pub(super) async fn gpu(
     features: wgpu::Features,
     quitting: &std::sync::atomic::AtomicBool,
     reject_software: bool,
-    srgb_blend: bool,
-    transparent: bool,
+    target: super::surface::ProbeTarget,
 ) -> Result<(Gpu, wgpu::Surface<'static>), String> {
     #[cfg(not(feature = "webgl"))]
     let _ = quitting;
     let mut webgpu_err = None;
     for &backend in super::web_math::backend_order(health::has_navigator_gpu(), cfg!(feature = "webgl")) {
         match backend {
-            super::web_math::WebBackend::WebGpu => match try_webgpu(&canvas, features, reject_software, srgb_blend, transparent).await {
+            super::web_math::WebBackend::WebGpu => match try_webgpu(&canvas, features, reject_software, target).await {
                 Ok(pair) => return Ok(pair),
                 Err(err) => webgpu_err = Some(err),
             },
@@ -248,9 +270,10 @@ pub(super) fn gpu_side(
     rt.transparent = effective_transparent;
     let backend = gpu.adapter.get_info().backend;
     let is_gl = backend == wgpu::Backend::Gl;
+    let watch_lost = lost.clone();
     let watch_proxy = proxy.clone();
-    let restore = health::watch(&gpu.device, gpu.lost_flag(), gpu.error_gen_flag(), policy == crate::GpuLossPolicy::Terminal, move |why, is_device_loss| {
-        *lost.borrow_mut() = Some(if !is_device_loss {
+    let (restore, _gpu_watch) = health::watch(&gpu.device, gpu.lost_flag(), gpu.error_gen_flag(), policy == crate::GpuLossPolicy::Terminal, move |why, is_device_loss| {
+        *watch_lost.borrow_mut() = Some(if !is_device_loss {
             Loss::TerminalError(why)
         } else if is_gl {
             Loss::WebGl(why)
@@ -290,6 +313,7 @@ pub(super) fn gpu_side(
         super::web_math::SurfaceHealth::default()
     };
     let side = GpuSide {
+        _gpu_watch,
         gpu,
         surface,
         canvas,
@@ -300,6 +324,8 @@ pub(super) fn gpu_side(
         subtree_readbacks: Default::default(),
         window_key: rt.window_key().map(str::to_owned),
         configure_gen: Rc::new(Cell::new(0)),
+        checked_acquire_gen: Cell::new(0),
+        lost,
         health: Rc::new(RefCell::new((crate::machine::Seq::default(), initial_health))),
         retry_due: Rc::new(Cell::new(None)),
         proxy,
@@ -395,7 +421,13 @@ pub(super) fn prepare_gpu_frame(
     let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
     side.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
     #[cfg(feature = "web-video")]
-    side.renderer.prepare_surfaces(&side.gpu.device, &side.gpu.queue, &rt.surfaces, size);
+    crate::runtime::hooks::prepare_gpu_surfaces(
+        &mut side.renderer,
+        &side.gpu.device,
+        &side.gpu.queue,
+        rt,
+        size,
+    );
     side.renderer.set_frame_wake(rt.live_wake());
     crate::frame::host_step::watch_element_shaders(&mut side.renderer, &side.gpu, rt);
     // Register the pending instance slice and upload prefix proof BEFORE `arm_loop` so

@@ -2,7 +2,7 @@
 //! invalidation, cycle/duplicate guards, resource limits, and `seq`-fenced controlled inputs.
 
 use rune::TextEdit;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 mod apply;
 mod ops;

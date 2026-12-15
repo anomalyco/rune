@@ -1,0 +1,1 @@
+- Android: `process_age` now reports the process's elapsed time from `/proc/self/stat` across Zygote/ART startup (falling back to the `.init_array` `CLOCK_BOOTTIME` timestamp when `/proc/self/stat` is unavailable) instead of always returning `None`.

@@ -2,7 +2,7 @@
 
 use std::{sync::{Arc, atomic::Ordering}, time::Duration};
 use wasm_bindgen::JsCast;
-use winit::{
+use rune_window::{
     application::ApplicationHandler,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow},
@@ -142,7 +142,7 @@ impl ApplicationHandler<Wake> for Browser {
         // full-window canvas itself, without scrolling.
         let mut attrs = Window::default_attributes().with_title(app.title).with_prevent_default(false).with_active(false);
         attrs = match &existing {
-            Some(c) => attrs.with_canvas(Some(c.clone())).with_append(false),
+            Some(c) => attrs.with_html_canvas(Some(c.clone())).with_append(false),
             None => attrs.with_append(true),
         };
         let window = match event_loop.create_window(attrs) {
@@ -150,7 +150,7 @@ impl ApplicationHandler<Wake> for Browser {
             Err(e) => { error(&e.to_string(), existing.as_ref(), self.embedded, self.document); self.end(event_loop); return; }
         };
         crate::window::displays::track(&window);
-        let canvas = window.canvas().expect("winit web canvas");
+        let canvas = window.html_canvas().expect("winit web canvas");
         // The app's own canvas, for pages and tests to find beside the CPU-first one (`data-rune-cpu`).
         canvas.remove_attribute(web_math::panic::PANIC_DOM_ATTR).ok();
         canvas.remove_attribute(web_math::panic::PANIC_SOURCE_DOM_ATTR).ok();
@@ -185,7 +185,7 @@ impl ApplicationHandler<Wake> for Browser {
                 document.set_title(app.title);
                 if let Some(body) = document.body() {
                     let style = body.style();
-                    for (name, value) in [("margin", "0"), ("overflow", "hidden"), ("overscroll-behavior", "none")] {
+                    for (name, value) in [("margin", "0"), ("overflow", "hidden"), ("overscroll-behavior-y", "none")] {
                         style.set_property(name, value).ok();
                     }
                 }
@@ -198,9 +198,14 @@ impl ApplicationHandler<Wake> for Browser {
         // `CpuFirst::Only` by painting directly onto their own 2D canvas without an underlay or
         // opacity hand-off; document pages and inline canvases under Auto/Gpu/Off start on the GPU.
         let asked = cpu_first_asked();
+        let (web_cpu_first, web_asked) = if cfg!(feature = "cpu-boot") {
+            (app.cpu_first, asked.as_deref())
+        } else {
+            (crate::CpuFirst::Off, None)
+        };
         self.start = web_math::cpu_canvas::resolve_web_start(
-            app.cpu_first,
-            asked.as_deref(),
+            web_cpu_first,
+            web_asked,
             self.document,
             self.embedded,
             self.gpu_loss_policy,
@@ -542,12 +547,8 @@ impl ApplicationHandler<Wake> for Browser {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
         if panic_hook::is_panicked() { event_loop.exit(); return; }
-        if self.islands.has_window(window_id) {
-            self.islands.drain_lost_devices(&mut self.shared_webgpu);
-            self.islands.window_event(window_id, event, &self.proxy);
-            if self.islands.should_exit_loop() { event_loop.exit(); }
-            return;
-        }
+        let primary_id = self.window.as_deref().map(Window::id);
+        let Some(event) = self.islands.filter_primary_window_event(event_loop, primary_id, window_id, event, &self.proxy, &mut self.shared_webgpu) else { return };
         if matches!(event, WindowEvent::Focused(_)) { return; }
         if let WindowEvent::Occluded(occluded) = event {
             self.occluded = occluded;
@@ -609,7 +610,7 @@ impl ApplicationHandler<Wake> for Browser {
                 self.resize_redraw.resized();
             }
             WindowEvent::ThemeChanged(theme) => {
-                let dark = theme == winit::window::Theme::Dark;
+                let dark = theme == rune_window::window::Theme::Dark;
                 r.frame_touch.mark_full();
                 r.frame_cap.arm_urgent();
                 r.app.rt_mut().set_system_dark(dark);
@@ -712,7 +713,7 @@ impl ApplicationHandler<Wake> for Browser {
             earliest = Some(at);
         }
         let flow = match earliest {
-            Some(at) => ControlFlow::WaitUntil(crate::time::for_winit(at)),
+            Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
         };
         if self.waiting != earliest || earliest.is_none() && !matches!(event_loop.control_flow(), ControlFlow::Wait) {
@@ -721,10 +722,10 @@ impl ApplicationHandler<Wake> for Browser {
         }
     }
 
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: rune_window::event::StartCause) {
         if panic_hook::is_panicked() { event_loop.exit(); return; }
         if self.terminal.failed() { return; }
-        if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) {
+        if matches!(cause, rune_window::event::StartCause::ResumeTimeReached { .. }) {
             let now = Instant::now();
             let (covered, primary_due) = self.running.borrow().as_ref().map_or((false, false), |r| {
                 let covered = web_math::raf_wake::web_timer_wake_covered(
@@ -784,7 +785,7 @@ impl ApplicationHandler<Wake> for Browser {
             ready.gpu.device.destroy();
         }
         if let Some(shared) = self.shared_webgpu.take() { shared.gpu.device.destroy(); }
-        if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.canvas() { canvas.remove(); }
+        if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.html_canvas() { canvas.remove(); }
         std::mem::take(&mut self.borrowed).give_back();
         INSETS.set([0.0; 4]);
         LARGE_VIEWPORT.set(0.0);

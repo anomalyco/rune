@@ -262,11 +262,11 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         focus,
         memo: _,
         input,
-        transition,
         a11y,
         label,
         help,
-        motion,
+        trace_name,
+        trace_namespace,
         time_scale,
         scroll,
         scroll_axes,
@@ -280,11 +280,11 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
     crate::cold::Cold::ptr_eq(&a.focus, focus)
         && a.input.is_none()
         && input.is_none()
-        && opt_box_eq(&a.transition, transition)
         && a.a11y == *a11y
         && a.label == *label
         && a.help == *help
-        && a.motion == *motion
+        && a.trace_name == *trace_name
+        && a.trace_namespace == *trace_namespace
         && a.time_scale == *time_scale
         && a.scroll == *scroll
         && a.scroll_axes == *scroll_axes
@@ -302,8 +302,8 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
     let crate::el::ElRare {
         looping,
         loop_times,
-        trace_name,
-        trace_namespace,
+        transition,
+        motion,
         ride_bottom,
         role,
         live,
@@ -320,7 +320,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         instant_entrances,
         option_as_alt,
         ime_purpose,
-        window_resize,
+        window_drag_cold,
         transition_motion,
         transition_opacity_motion,
         enter_in_instant,
@@ -339,6 +339,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         virtual_rows_append_only,
         virtual_selection_skip_eager,
         virtual_overscan,
+        virtual_fill,
         virtual_row_heights,
         virtual_row_heights_version,
         virtual_row_estimates,
@@ -380,8 +381,8 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
     } = b;
     opt_box_eq(&a.looping, looping)
         && a.loop_times == *loop_times
-        && a.trace_name == *trace_name
-        && a.trace_namespace == *trace_namespace
+        && opt_box_eq(&a.transition, transition)
+        && a.motion == *motion
         && a.ride_bottom == *ride_bottom
         && a.role == *role
         && a.live.is_empty()
@@ -400,7 +401,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.instant_entrances == *instant_entrances
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
-        && a.window_resize == *window_resize
+        && a.window_drag_cold == *window_drag_cold
         && opt_box_eq(&a.transition_motion, transition_motion)
         && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant
@@ -420,6 +421,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan
+        && a.virtual_fill == *virtual_fill
         && match (&a.virtual_row_heights, virtual_row_heights) {
             (Some(x), Some(y)) => x.ptr_eq(y),
             (None, None) => true,

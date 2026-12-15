@@ -3,10 +3,14 @@
 
 use std::io::Write as _;
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use serde_json::{Value, json};
 
+use crate::FrameCacheCounts;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use crate::time::Instant;
-use crate::{FrameCacheCounts, FrameStage, FrameStageEvent, StageBoundary};
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+use crate::{FrameStage, FrameStageEvent, StageBoundary};
 
 /// Per-pass CPU and optional GPU timing entry recorded for one render pass group within a frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +47,7 @@ impl RenderPassTiming {
     }
 
     /// Serializes this pass entry to a structured [`serde_json::Value`].
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub fn to_json_value(&self) -> Value {
         json!({
             "name": self.name,
@@ -120,6 +125,7 @@ impl PassTimings {
     }
 
     /// Serializes this timing record to a structured [`serde_json::Value`].
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub fn to_json_value(&self) -> Value {
         let passes: Vec<Value> = self.passes.iter().map(RenderPassTiming::to_json_value).collect();
         json!({
@@ -165,6 +171,7 @@ impl PassTimings {
     }
 
     /// Serializes a sequence of frame timings to a [`serde_json::Value`] JSON array.
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub fn export_series_json_value(frames: &[PassTimings]) -> Value {
         Value::Array(frames.iter().map(PassTimings::to_json_value).collect())
     }
@@ -281,26 +288,20 @@ impl JsonBuf {
 
     fn f64_field(&mut self, key: &str, v: f64) {
         self.field(key);
-        if v.is_finite() {
-            serde_json::to_writer(&mut self.buf, &v).ok();
-        } else {
-            self.buf.extend_from_slice(b"null");
-        }
+        write_json_f64(&mut self.buf, v);
     }
 
     fn opt_f64_field(&mut self, key: &str, v: Option<f64>) {
         self.field(key);
         match v {
-            Some(x) if x.is_finite() => {
-                serde_json::to_writer(&mut self.buf, &x).ok();
-            }
+            Some(x) if x.is_finite() => write_json_f64(&mut self.buf, x),
             _ => self.buf.extend_from_slice(b"null"),
         }
     }
 
     fn str_field(&mut self, key: &str, s: &str) {
         self.field(key);
-        serde_json::to_writer(&mut self.buf, s).ok();
+        write_json_str(&mut self.buf, s);
     }
 
     fn write_render_pass(&mut self, p: &RenderPassTiming) {
@@ -344,6 +345,61 @@ impl JsonBuf {
     }
 }
 
+fn write_json_f64(buf: &mut Vec<u8>, v: f64) {
+    if !v.is_finite() {
+        buf.extend_from_slice(b"null");
+        return;
+    }
+    let start = buf.len();
+    write!(buf, "{v}").ok();
+    if !buf[start..].iter().any(|&b| b == b'.' || b == b'e' || b == b'E') {
+        buf.extend_from_slice(b".0");
+    }
+}
+
+fn write_json_str(buf: &mut Vec<u8>, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    buf.push(b'"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    buf.extend_from_slice(&bytes[start..i]);
+                }
+                buf.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ]);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            buf.extend_from_slice(&bytes[start..i]);
+        }
+        buf.extend_from_slice(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        buf.extend_from_slice(&bytes[start..]);
+    }
+    buf.push(b'"');
+}
+
 #[inline]
 pub(super) fn sanitize_ms(ms: f64) -> f64 {
     if ms.is_finite() && ms >= 0.0 { ms } else { 0.0 }
@@ -362,6 +418,7 @@ fn round_ms(ms: f64) -> f64 {
     (clean * 1000.0).round() / 1000.0
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[derive(Default)]
 struct StageSpan {
     depth: u32,
@@ -369,6 +426,7 @@ struct StageSpan {
     total_ms: f64,
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 impl StageSpan {
     fn reset(&mut self) {
         self.depth = 0;
@@ -399,12 +457,14 @@ impl StageSpan {
 
 /// Accumulates `FrameStage::Layout` and `FrameStage::Paint` wall-clock spans within one stepped
 /// frame without double-counting nested scopes.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[derive(Default)]
 pub(super) struct StageAccumulator {
     layout: StageSpan,
     paint: StageSpan,
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 impl StageAccumulator {
     pub(super) fn reset(&mut self) {
         self.layout.reset();
@@ -436,7 +496,7 @@ impl StageAccumulator {
 
 /// Single-frame GPU timestamp query helper backed by `wgpu::Features::TIMESTAMP_QUERY` (and
 /// `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS` when bracketing custom compositors).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub(super) struct GpuTimer {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
@@ -445,7 +505,7 @@ pub(super) struct GpuTimer {
     inside_encoders: bool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 impl GpuTimer {
     /// Allocates a 2-slot timestamp query set and staging buffer when `gpu` supports
     /// [`wgpu::Features::TIMESTAMP_QUERY`]; returns `None` otherwise.
@@ -542,7 +602,7 @@ impl GpuTimer {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 fn create_timestamp_read_buffer(device: &wgpu::Device) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("rune-headless-pass-timestamps-read"),
@@ -554,7 +614,7 @@ fn create_timestamp_read_buffer(device: &wgpu::Device) -> wgpu::Buffer {
 
 /// Classifies a timestamp staging-buffer poll + `map_async` outcome into
 /// `(should_read, is_mapped, needs_reset)`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub(super) fn classify_timestamp_map(
     poll_ok: bool,
     map_result: Option<Result<(), wgpu::BufferAsyncError>>,
@@ -567,7 +627,7 @@ pub(super) fn classify_timestamp_map(
 
 /// Converts a `[begin, end]` GPU timestamp tick pair into milliseconds, returning `None` when
 /// ticks are reversed, zeroed, sentinel (`u64::MAX`), or the timestamp period is invalid.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub(super) fn decode_timestamp_ms(begin: u64, end: u64, period_ns: f32) -> Option<f64> {
     if end >= begin
         && (begin != 0 || end != 0)

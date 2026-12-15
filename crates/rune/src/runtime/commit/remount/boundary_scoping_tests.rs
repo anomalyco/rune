@@ -716,6 +716,7 @@ fn exterior_anchored_fit_popover_preserves_and_reindexes_style_on_resize_after_b
         assert_eq!(rt_cand.stats.remount_boundary_blocked_total(), 0);
         assert_eq!(rt_cand.stats.layout_commit_kind, Some("remount_bounded"));
 
+        while rt_cand.frame(DT) {}
         let relayouts0 = rt_cand.stats.relayouts;
         let rebuilds0 = rt_cand.stats.rebuilds;
         rt_cand.set_viewport((640.0, 520.0), 1.0);

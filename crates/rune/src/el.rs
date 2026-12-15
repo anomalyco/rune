@@ -63,7 +63,7 @@ pub fn text(content: impl IntoTextStr) -> El {
 pub(crate) fn text_inner(content: TextStr) -> El {
     let mut e = base(FlexDirection::Row);
     e.role = RoleTag::TEXT;
-    e.text = Some(crate::cold::SharedBox::new(TextSpec::new(content)));
+    e.text = Some(pool::alloc_text_spec(content));
     e
 }
 mod text_spec;
@@ -111,17 +111,16 @@ pub(crate) use handlers::altitude_azimuth_to_tilt;
 pub(crate) use handlers::android_tilt_orientation_to_tilt;
 pub use help::{HelpKey, TextHelp};
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
-pub use input::{Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine, auto_grow, edit_access, text_input};
-pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_static};
+pub use input::{Autofill, EnterKeyHint, ImePurpose, InputMode, InputSpec, MultiCaretClick, OptionAsAlt, TextGeometryLine, auto_grow, edit_access, text_input};
+pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_fmt, text_static};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
-pub use layout::{AlignContent, GridAutoFlow, GridTrack, JustifyItems, JustifySelf};
+pub use layout::{AlignContent, GridAutoFlow, GridTrack, JustifyItems, JustifySelf, col_reverse, row_reverse};
 #[doc(hidden)]
 pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};
 pub use portal::{EscapeBand, OverlayTarget};
 pub(crate) use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
-pub use rare::{ImePurpose, OptionAsAlt};
 pub(crate) use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, RowBottom, VirtualFlat};
 pub use rune_motion::Cycle;
 pub use scroll::{DragAutoScroll, KeyboardDismissMode, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, VisibleRows};
@@ -135,10 +134,10 @@ pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpan
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use tx::PreparedRequest;
 pub(crate) use tx::{Commit, FocusAsk, GpuResourcesRead, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
-pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
+pub use tx::{PressActivation, ScrollFling, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
-pub use virtual_list::ScrollAnchor;
+pub use virtual_list::{ScrollAnchor, VirtualFill};
 pub use virtual_rows::{GridSection, GridSectionItem};
 pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, Transform3d, VisualColdSlot, VisualFlags, shape_has_unquantized_op, shape_has_unshiftable_ops};
 pub use visual::{Visual, VisualCold, VisualRare};
@@ -172,7 +171,7 @@ pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, Scree
 pub fn positioned_text(text: &crate::text::PositionedText) -> El {
     let mut e = base(FlexDirection::Row);
     e.role = RoleTag::TEXT;
-    e.text = Some(crate::cold::SharedBox::new(TextSpec::new_positioned(text.clone())));
+    e.text = Some(pool::alloc_text_spec_box(TextSpec::new_positioned(text.clone())));
     e
 }
 
@@ -377,6 +376,7 @@ pub(crate) type FrameDamageReadFn = Box<dyn FnOnce(crate::states::States<'_>, &c
 pub(crate) type LayoutReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<[f32; 4]>, &mut Tx)>;
 pub(crate) type PresentedReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<([f32; 4], f32)>, &mut Tx)>;
 pub(crate) type AnchorReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<(String, f32)>, &mut Tx)>;
+pub(crate) type ScrollOffsetReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::ScrollPos>, &mut Tx)>;
 
 #[derive(Clone)]
 pub(crate) enum PickRead {
@@ -421,6 +421,7 @@ pub(crate) enum PickRead {
     },
     RevealCaret { key: String, f: Rc<std::cell::Cell<Option<LayoutReadFn>>> },
     Anchor { key: String, f: Rc<std::cell::Cell<Option<AnchorReadFn>>> },
+    ScrollOffset { key: String, f: Rc<std::cell::Cell<Option<ScrollOffsetReadFn>>> },
     StaticHtml { opts: crate::StaticHtmlOptions, f: Rc<std::cell::Cell<Option<crate::runtime::web_export::StaticHtmlReadFn>>> },
 }
 impl std::fmt::Debug for PickRead {
@@ -436,6 +437,7 @@ impl std::fmt::Debug for PickRead {
             Self::Presented { .. } => f.write_str("PickRead::Presented"),
             Self::RevealCaret { .. } => f.write_str("PickRead::RevealCaret"),
             Self::Anchor { .. } => f.write_str("PickRead::Anchor"),
+            Self::ScrollOffset { .. } => f.write_str("PickRead::ScrollOffset"),
             Self::StaticHtml { .. } => f.write_str("PickRead::StaticHtml"),
         }
     }
@@ -486,7 +488,7 @@ const _: () = assert!(std::mem::size_of::<Option<El>>() == 160);
 const _: () = assert!(std::mem::size_of::<Visual>() == 32);
 
 #[inline]
-fn base(dir: FlexDirection) -> El {
+pub(in crate::el) fn base(dir: FlexDirection) -> El {
     El {
         // Relative makes every element the containing block for its absolute children, so they
         // size and pin against their parent's padding box. Taffy's default (static) hands them
@@ -569,6 +571,7 @@ pub fn icon(i: impl Into<IconSource>, size: f32) -> El {
 }
 
 fn icon_inner(source: IconSource, size: f32) -> El {
+    crate::runtime::hooks::register_icon();
     let size = match &source {
         IconSource::Static(ic) => crate::text::icon::swapped_size(ic, size),
         IconSource::Dynamic(_) => size,
@@ -624,9 +627,13 @@ pub fn canvas_vector_fit(scene: std::sync::Arc<crate::VectorScene>, time_secs: f
 }
 
 macro_rules! live_binding_setters {
-    ($($(#[$meta:meta])* $name:ident ($ty:ty => $prop:ident);)*) => {$(
+    (@reg) => {};
+    (@reg layer) => { rune_render::layers::register_layer_effects(); };
+    (@reg layer_warm) => { rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); };
+    ($($(#[$meta:meta])* $name:ident ($ty:ty => $prop:ident $(, $hook:ident)?);)*) => {$(
         $(#[$meta])*
         pub fn $name(mut self, value: impl Into<crate::live::Binding<$ty>>) -> Self {
+            live_binding_setters!(@reg $($hook)?);
             self.bind_live(crate::live::Bound::new(value, crate::live::Property::$prop));
             self
         }
@@ -636,9 +643,9 @@ macro_rules! live_binding_setters {
 impl El {
     live_binding_setters! {
         /// Bind opacity directly to a latest-wins value, without rebuilding or laying out the view.
-        live_opacity(f32 => Opacity);
+        live_opacity(f32 => Opacity, layer_warm);
         /// Bind a subtree's Gaussian blur (sigma in points), optionally smoothed with `Live::smooth`.
-        live_blur(f32 => Blur);
+        live_blur(f32 => Blur, layer_warm);
         /// Bind an additive parent-space offset in points. Descendants and hit tests follow it.
         live_offset([f32; 2] => Offset);
         /// Bind uniform scale about the element's [`origin`](Self::origin) (default centre
@@ -650,7 +657,7 @@ impl El {
         /// [`El::clip_soft`] (e.g. `.clip_soft(0.0)`) or [`El::clip_rounded`] on an unscaled parent
         /// viewport wrapping this element—not on the scaled element itself, whose own clip scales
         /// with its drawn rect—or the scaled subtree will paint over siblings and take their presses.
-        live_scale(f32 => Scale);
+        live_scale(f32 => Scale, layer);
         /// Bind the element's own presented width as a fraction of its laid-out width (clamped
         /// `>= 0.0`, default `1.0`), anchored by [`origin`](Self::origin) (default centre
         /// `(0.5, 0.5)`; use `(0.0, 0.5)` for left-anchored progress bars), without rebuilding,
@@ -692,7 +699,7 @@ impl El {
         /// let needle = el().size(4.0, 48.0).fill(Color::WHITE).origin(0.5, 1.0).live_rotation(&angle);
         /// angle.set(std::f32::consts::FRAC_PI_4);
         /// ```
-        live_rotation(f32 => Rotation);
+        live_rotation(f32 => Rotation, layer_warm);
         /// Bind perspective rotation about the vertical axis (`rotateY`) in radians about the
         /// element's [`origin`](Self::origin) (default centre `(0.5, 0.5)`), without rebuilding or
         /// laying out the view.
@@ -703,12 +710,12 @@ impl El {
         /// inverse homography, culling faces turned to or past ±90°. Accepts a `&Live<f32>`, a
         /// smoothed [`Live::smooth`](crate::Live::smooth) binding, or a [`Tween<f32>`](crate::Tween).
         /// Non-finite values normalize to `0.0`.
-        live_rotate_y(f32 => RotateY);
+        live_rotate_y(f32 => RotateY, layer_warm);
         /// Bind perspective rotation about the horizontal axis (`rotateX`) in radians about
         /// [`origin`](Self::origin), without rebuilding or laying out the view. Positive angles
         /// tip the top edge away and the bottom edge nearer using [`El::perspective`]; faces at or
         /// past ±90° are culled. Non-finite values normalize to `0.0`.
-        live_rotate_x(f32 => RotateX);
+        live_rotate_x(f32 => RotateX, layer_warm);
         /// Bind the [start, end] span of a shape's strokes that draws, as fractions (0 to 1) of
         /// their combined length, as [`Shape::trimmed`](crate::Shape::trimmed) cuts them. A
         /// [`Tween`](crate::Tween) runs a countdown ring or a travelling dash without rebuilding.
@@ -747,7 +754,7 @@ impl El {
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
     pub fn set_key(&mut self, key: impl crate::memo::IntoMemoKey) -> &mut Self {
-        self.key.set_rc(key.into_rc_str());
+        self.key.set_from_memo_key(key);
         self
     }
     /// The explicit key set by [`El::key`] or [`El::set_key`], or `None` if none was set.
@@ -768,7 +775,7 @@ impl El {
     pub fn push_child(&mut self, child: El) -> &mut Self {
         self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
         self.flags.propagate_from(child.flags);
-        self.children.push(child);
+        pool::push_child(&mut self.children, child);
         self
     }
     #[inline]
@@ -781,7 +788,7 @@ impl El {
     pub fn extend_children(&mut self, children: impl IntoIterator<Item = El>) -> &mut Self {
         self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
         let start = self.children.len();
-        self.children.extend(children);
+        pool::extend_children(&mut self.children, children);
         for child in &self.children[start..] {
             self.flags.propagate_from(child.flags);
         }
@@ -789,7 +796,13 @@ impl El {
     }
 }
 
+pub(crate) mod pool;
+
+#[cfg(test)]
+pub(crate) use text_spec::StyleRef;
 #[cfg(test)]
 mod chain_tests;
 #[cfg(test)]
 mod key_tests;
+#[cfg(test)]
+mod pool_tests;

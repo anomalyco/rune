@@ -1,7 +1,7 @@
 //! Cached pre-order node records (`CachedNode`), contiguous output range spans (`Span`), and
 //! double-buffered walk output storage (`WalkBuf`) for [`super::WalkCache`].
 
-use accesskit::{NodeId as AkId, Role};
+use rune_a11y::{NodeId as AkId, Role};
 use rune_motion::NodeId;
 
 use super::super::super::key_index::NodeIx;
@@ -41,6 +41,7 @@ pub(super) struct CachedNode {
     pub(super) geom_hash: u64,
     pub(super) inh_hash: u64,
     pub(super) flags: u16,
+    pub(super) child_s1: u8,
     pub(super) slots: Span,
     pub(super) kids: Span,
     pub(super) scrollers: Span,
@@ -65,6 +66,7 @@ impl CachedNode {
         geom_hash: 0,
         inh_hash: 0,
         flags: 0,
+        child_s1: 0,
         slots: Span(0, 0),
         kids: Span(0, 0),
         scrollers: Span(0, 0),
@@ -195,7 +197,7 @@ pub(super) fn propagate_proxy_focus(open: &[usize], nodes: &mut [CachedNode], pf
 /// accounting so `A11yTree::sync_gauge` stays strictly O(1).
 #[derive(Default)]
 pub(in crate::a11y::tree) struct SpokenCache {
-    map: rustc_hash::FxHashMap<usize, Option<String>>,
+    map: rune_core::fx::FxHashMap<usize, Option<String>>,
     string_bytes: usize,
 }
 

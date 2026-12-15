@@ -1,4 +1,4 @@
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{fmt, mem, ops::Range};
 
 use parking_lot::Mutex;
@@ -38,11 +38,39 @@ const COMMAND_SHRINK_FACTOR: u32 = 4;
 /// bloated `ID3D12CommandAllocator`. Prevents recreation churn on alternating
 /// busy/quiet frames while reclaiming peak driver slabs after transient bursts.
 const COOLDOWN_RESETS: u32 = 16;
-/// Scratch-buffer capacities retained across allocator recreation without churn.
+/// Retained scratch-buffer capacity floors for steady-frame DX12 command recording.
+/// Oversized burst allocations shrink with 4x/2x hysteresis (`cap > max(used * 4, floor)`
+/// -> `shrink_to(max(used * 2, floor))`) so steady workloads avoid per-frame reallocations
+/// while one-off bursts reclaim host memory cleanly.
 const TEMP_BARRIER_RETAIN_CAPACITY: usize = 64;
+const TEMP_MARKER_RETAIN_CAPACITY: usize = 64;
+const TEMP_LABEL_RETAIN_CAPACITY: usize = 64;
 const INTERMEDIATE_BUF_RETAIN_CAPACITY: usize = 4;
+const PASS_DYNAMIC_OFFSETS_RETAIN_CAPACITY: usize = 16;
+const TEMP_RTV_RETAIN_CAPACITY: usize = 8;
 /// Maximum number of cleared `BarrierBatch` structs cached per `CommandEncoder`.
 const FREE_BARRIER_BATCH_RETAIN: usize = 8;
+
+/// Clears a scratch `Vec` (dropping all elements / GPU references) and shrinks oversized
+/// capacity with 4x/2x hysteresis around `retain_floor`.
+#[inline]
+fn clear_vec_with_hysteresis<T>(buf: &mut Vec<T>, used: usize, retain_floor: usize) {
+    buf.clear();
+    let shrink_trigger = used.saturating_mul(4).max(retain_floor);
+    if buf.capacity() > shrink_trigger {
+        buf.shrink_to(used.saturating_mul(2).max(retain_floor));
+    }
+}
+
+/// Clears a scratch `String` and shrinks oversized capacity with 4x/2x hysteresis.
+#[inline]
+fn clear_string_with_hysteresis(buf: &mut String, used: usize, retain_floor: usize) {
+    buf.clear();
+    let shrink_trigger = used.saturating_mul(4).max(retain_floor);
+    if buf.capacity() > shrink_trigger {
+        buf.shrink_to(used.saturating_mul(2).max(retain_floor));
+    }
+}
 /// PCI vendor ID for NVIDIA GPUs (`0x10DE`).
 const NVIDIA_VENDOR_ID: u32 = 0x10de;
 /// PCI vendor ID for Intel GPUs (`0x8086`).
@@ -71,11 +99,23 @@ impl AllocatorPeak {
     }
 }
 
+/// Per-submission high-water marks of transient `CommandEncoder` scratch buffers.
+/// Reset on every `reset_all` so 4x/2x hysteresis tracks the submission peak rather than
+/// whatever the final pass left in each cleared vector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ScratchPeaks {
+    barriers: usize,
+    marker: usize,
+    label: usize,
+    dynamic_offsets: usize,
+}
+
 /// Recorded workload counters accumulated between `reset_all` calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SubmissionStats {
     pub(super) lists: u32,
     pub(super) commands: u32,
+    scratch: ScratchPeaks,
 }
 
 impl SubmissionStats {
@@ -88,6 +128,26 @@ impl SubmissionStats {
     #[inline]
     fn record_commands(&mut self, count: u32) {
         self.commands = self.commands.saturating_add(count);
+    }
+
+    #[inline]
+    fn record_barriers(&mut self, count: usize) {
+        self.scratch.barriers = self.scratch.barriers.max(count);
+    }
+
+    #[inline]
+    fn record_marker(&mut self, len: usize) {
+        self.scratch.marker = self.scratch.marker.max(len);
+    }
+
+    #[inline]
+    fn record_label(&mut self, len: usize) {
+        self.scratch.label = self.scratch.label.max(len);
+    }
+
+    #[inline]
+    fn record_dynamic_offsets(&mut self, len: usize) {
+        self.scratch.dynamic_offsets = self.scratch.dynamic_offsets.max(len);
     }
 }
 
@@ -226,6 +286,11 @@ pub(super) struct BarrierBatch {
     /// exact `ResourceBarrier` call boundaries (preventing duplicate-subresource D3D12
     /// validation errors if back-to-back calls transition the same subresource).
     ends: Vec<u32>,
+    /// High-water marks recorded during the current submission cycle (reset in `reset_all`)
+    /// so batches returned mid-recording (e.g. from `materialize_list` or `discard_encoding`)
+    /// preserve steady-state capacity instead of shrinking back to the floor every frame.
+    peak_barriers: usize,
+    peak_ends: usize,
 }
 
 impl fmt::Debug for BarrierBatch {
@@ -246,6 +311,8 @@ impl BarrierBatch {
         self.ends.push(
             u32::try_from(self.barriers.len()).expect("D3D12 resource barrier count overflow"),
         );
+        self.peak_barriers = self.peak_barriers.max(self.barriers.len());
+        self.peak_ends = self.peak_ends.max(self.ends.len());
     }
 
     pub(super) fn emit(&self, list: &Direct3D12::ID3D12GraphicsCommandList) {
@@ -262,9 +329,20 @@ impl BarrierBatch {
         self.barriers.len()
     }
 
-    fn clear(&mut self) {
+    fn clear_elements(&mut self) {
         self.barriers.clear();
         self.ends.clear();
+    }
+
+    fn trim_after_submission(&mut self) {
+        let peak_barriers = mem::take(&mut self.peak_barriers);
+        let peak_ends = mem::take(&mut self.peak_ends);
+        clear_vec_with_hysteresis(
+            &mut self.barriers,
+            peak_barriers,
+            TEMP_BARRIER_RETAIN_CAPACITY,
+        );
+        clear_vec_with_hysteresis(&mut self.ends, peak_ends, TEMP_BARRIER_RETAIN_CAPACITY);
     }
 }
 
@@ -285,6 +363,9 @@ pub(super) enum EncodingState {
     Active {
         raw: Direct3D12::ID3D12GraphicsCommandList,
         list2: Option<Direct3D12::ID3D12GraphicsCommandList2>,
+        /// Length of `CommandEncoder::intermediate_copy_bufs` when this encoding materialized,
+        /// so `discard_encoding` frees only buffers created by the abandoned list.
+        intermediate_buf_start: usize,
     },
     /// Deferred error from lazy `CreateCommandList` / `set_name`, returned by `end_encoding`.
     Failed(crate::DeviceError),
@@ -452,23 +533,68 @@ impl super::Temp {
     }
 }
 
+impl super::PassState {
+    /// Resets per-pass state and releases all GPU COM references (`resolves`, `layout.signature`)
+    /// while preserving `dynamic_storage_buffer_offsets` capacity across passes and frames.
+    fn reset_reusing_capacity(&mut self) {
+        self.has_label = false;
+        self.resolves.clear();
+        self.layout.signature = None;
+        self.layout.total_root_elements = 0;
+        self.layout.special_constants = None;
+        self.layout.immediates_info = None;
+        self.layout.sampler_heap_root_index = None;
+        self.root_elements.fill(super::RootElement::Empty);
+        self.immediates.fill(0);
+        self.dynamic_storage_buffer_offsets.clear();
+        self.dirty_root_elements = 0;
+        self.vertex_buffers.fill(Default::default());
+        self.dirty_vertex_buffers = 0;
+        self.kind = super::PassKind::Transfer;
+    }
+}
+
 impl Drop for super::CommandEncoder {
     fn drop(&mut self) {
         use crate::CommandEncoder;
         unsafe { self.discard_encoding() }
         self.close_deferred_open();
-
-        let mut rtv_pool = self.rtv_pool.lock();
-        for handle in self.temp_rtv_handles.drain(..) {
-            rtv_pool.free_handle(handle);
-        }
-        drop(rtv_pool);
+        self.free_intermediate_copy_bufs_from(0);
+        self.free_temp_rtv_handles();
 
         self.counters.command_encoders.sub(1);
     }
 }
 
 impl super::CommandEncoder {
+    /// Releases intermediate copy buffers created at or after `start` via
+    /// `DeviceAllocationContext::free_resource`, returning placed allocations to
+    /// `gpu-allocator` and decrementing `counters.buffer_memory` while preserving
+    /// `self.intermediate_copy_bufs` capacity.
+    fn free_intermediate_copy_bufs_from(&mut self, start: usize) {
+        while self.intermediate_copy_bufs.len() > start {
+            if let Some(buf) = self.intermediate_copy_bufs.pop() {
+                super::suballocation::DeviceAllocationContext::from(&*self)
+                    .free_resource(buf.resource, buf.allocation);
+            }
+        }
+    }
+
+    /// Releases transient 3D-texture RTV handles back to the device CPU pool.
+    /// Fast-paths without locking `rtv_pool` when no transient RTVs were allocated.
+    fn free_temp_rtv_handles(&mut self) {
+        if self.temp_rtv_handles.is_empty() {
+            return;
+        }
+        let mut retired = super::descriptor::RetiredHeaps::default();
+        let mut rtv_pool = self.rtv_pool.lock();
+        for handle in self.temp_rtv_handles.drain(..) {
+            rtv_pool.free_handle_into(handle, &mut retired);
+        }
+        drop(rtv_pool);
+        drop(retired);
+    }
+
     /// Closes the previous materialized `CommandBuffer`'s list if it was left open on
     /// `self.allocator`. D3D12 allows at most one recording list per command allocator.
     fn close_deferred_open(&mut self) {
@@ -478,11 +604,8 @@ impl super::CommandEncoder {
     }
 
     fn recycle_barrier_batch(&mut self, mut batch: BarrierBatch) {
-        batch.clear();
-        if self.free_barrier_batches.len() < FREE_BARRIER_BATCH_RETAIN
-            && batch.barriers.capacity() <= TEMP_BARRIER_RETAIN_CAPACITY
-            && batch.ends.capacity() <= TEMP_BARRIER_RETAIN_CAPACITY
-        {
+        batch.clear_elements();
+        if self.free_barrier_batches.len() < FREE_BARRIER_BATCH_RETAIN {
             self.free_barrier_batches.push(batch);
         }
     }
@@ -563,6 +686,7 @@ impl super::CommandEncoder {
         };
 
         if has_label {
+            self.current_submission.record_label(self.temp.label.len());
             let res = raw.set_name(&self.temp.label);
             self.temp.label.clear();
             if let Err(err) = res {
@@ -584,7 +708,12 @@ impl super::CommandEncoder {
             self.recycle_barrier_batch(batch);
         }
 
-        self.encoding = EncodingState::Active { raw, list2 };
+        let intermediate_buf_start = self.intermediate_copy_bufs.len();
+        self.encoding = EncodingState::Active {
+            raw,
+            list2,
+            intermediate_buf_start,
+        };
         Ok(())
     }
 
@@ -624,6 +753,8 @@ impl super::CommandEncoder {
         if self.temp.barriers.is_empty() {
             return;
         }
+        self.current_submission
+            .record_barriers(self.temp.barriers.len());
         match &mut self.encoding {
             EncodingState::Active { raw, .. } => {
                 unsafe { raw.ResourceBarrier(&self.temp.barriers) };
@@ -642,6 +773,7 @@ impl super::CommandEncoder {
             EncodingState::Failed(_) => {}
             EncodingState::Idle => unreachable!("CommandEncoder is not encoding"),
         }
+        self.temp.barriers.clear();
     }
 
     unsafe fn begin_pass(&mut self, kind: super::PassKind, label: crate::Label) {
@@ -652,7 +784,9 @@ impl super::CommandEncoder {
         self.pass.kind = kind;
         if let Some(label) = label {
             let (wide_label, size) = self.temp.prepare_marker(label);
+            let marker_len = wide_label.len();
             unsafe { list.BeginEvent(0, Some(wide_label.as_ptr().cast()), size) };
+            self.current_submission.record_marker(marker_len);
             self.pass.has_label = true;
         }
         self.pass.dirty_root_elements = 0;
@@ -668,14 +802,14 @@ impl super::CommandEncoder {
 
     unsafe fn end_pass(&mut self) {
         let Some(list) = self.encoding.active_list() else {
-            self.pass.clear();
+            self.pass.reset_reusing_capacity();
             return;
         };
         unsafe { list.SetDescriptorHeaps(&[]) };
         if self.pass.has_label {
             unsafe { list.EndEvent() };
         }
-        self.pass.clear();
+        self.pass.reset_reusing_capacity();
     }
 
     unsafe fn prepare_vertex_buffers(&mut self) {
@@ -968,13 +1102,45 @@ impl super::CommandEncoder {
     /// encoder must be in the closed state, the GPU must have finished executing
     /// every command list recorded against `self.allocator`, and `command_buffers`
     /// must yield all extant `CommandBuffer`s produced by this encoder.
+    /// Clears all transient per-frame scratch buffers (dropping any GPU handles held in
+    /// `pass`) and applies 4x/2x hysteresis around their steady-frame capacity floors.
+    fn trim_steady_scratch(&mut self, peaks: ScratchPeaks) {
+        self.pass.reset_reusing_capacity();
+        clear_vec_with_hysteresis(
+            &mut self.temp.barriers,
+            peaks.barriers,
+            TEMP_BARRIER_RETAIN_CAPACITY,
+        );
+        clear_vec_with_hysteresis(
+            &mut self.temp.marker,
+            peaks.marker,
+            TEMP_MARKER_RETAIN_CAPACITY,
+        );
+        clear_string_with_hysteresis(
+            &mut self.temp.label,
+            peaks.label,
+            TEMP_LABEL_RETAIN_CAPACITY,
+        );
+        clear_vec_with_hysteresis(
+            &mut self.pass.dynamic_storage_buffer_offsets,
+            peaks.dynamic_offsets,
+            PASS_DYNAMIC_OFFSETS_RETAIN_CAPACITY,
+        );
+    }
+
+    /// Cold-path trim invoked after allocator cooldown recreation or `CreateCommandAllocator`
+    /// OOM fallback to release scratch allocations back to the OS.
     fn shrink_oversized_scratch(&mut self) {
         self.temp.clear();
-        if self.temp.barriers.capacity() > TEMP_BARRIER_RETAIN_CAPACITY {
-            self.temp.barriers.shrink_to_fit();
-        }
+        self.temp.barriers.shrink_to_fit();
+        self.temp.marker.shrink_to_fit();
+        self.temp.label.shrink_to_fit();
+        self.pass.clear();
         if self.intermediate_copy_bufs.capacity() > INTERMEDIATE_BUF_RETAIN_CAPACITY {
             self.intermediate_copy_bufs.shrink_to_fit();
+        }
+        if self.temp_rtv_handles.capacity() > TEMP_RTV_RETAIN_CAPACITY {
+            self.temp_rtv_handles.shrink_to_fit();
         }
         self.free_barrier_batches.clear();
         self.free_barrier_batches.shrink_to_fit();
@@ -989,6 +1155,7 @@ impl super::CommandEncoder {
     {
         debug_assert!(matches!(self.encoding, EncodingState::Idle));
         let submission = mem::take(&mut self.current_submission);
+        self.end_of_pass_timer_query = None;
         // Drop our extra `Arc` reference to any deferred-open list (closing if unsubmitted)
         // before resetting or replacing `self.allocator`.
         self.close_deferred_open();
@@ -1006,10 +1173,30 @@ impl super::CommandEncoder {
 
         match self.allocator_trim.step(AllocatorTrimEvent::Reset(submission)) {
             AllocatorTrimEffect::ResetInPlace | AllocatorTrimEffect::None => {
-                self.intermediate_copy_bufs.clear();
+                let intermediate_used = self.intermediate_copy_bufs.len();
+                self.free_intermediate_copy_bufs_from(0);
+                clear_vec_with_hysteresis(
+                    &mut self.intermediate_copy_bufs,
+                    intermediate_used,
+                    INTERMEDIATE_BUF_RETAIN_CAPACITY,
+                );
+                let rtv_used = self.temp_rtv_handles.len();
+                self.free_temp_rtv_handles();
+                clear_vec_with_hysteresis(
+                    &mut self.temp_rtv_handles,
+                    rtv_used,
+                    TEMP_RTV_RETAIN_CAPACITY,
+                );
                 for cmd_buf in command_buffers {
                     self.recycle_command_buffer(cmd_buf, false);
                 }
+                // Trim all pooled barrier batches once per submission using each batch's
+                // recorded per-submission peak (so batches returned mid-recording from
+                // `materialize_list` keep warm steady-state capacity).
+                for batch in &mut self.free_barrier_batches {
+                    batch.trim_after_submission();
+                }
+                self.trim_steady_scratch(submission.scratch);
                 // SAFETY: caller guarantees this encoder is closed and all command lists
                 // recorded against `self.allocator` have completed GPU execution.
                 if let Err(e) = unsafe { self.allocator.Reset() } {
@@ -1021,7 +1208,8 @@ impl super::CommandEncoder {
                     if let Some(ref label) = self.allocator_label {
                         let _ = new_allocator.set_name(label);
                     }
-                    self.intermediate_copy_bufs.clear();
+                    self.free_intermediate_copy_bufs_from(0);
+                    self.free_temp_rtv_handles();
                     // Drop all encoder-owned command-list references bound to the old
                     // allocator BEFORE replacing `self.allocator` (`Queue::submit` clears
                     // its temporary cloned refs in `temp_lists` right after
@@ -1054,7 +1242,8 @@ impl super::CommandEncoder {
                     log::warn!(
                         "ID3D12Device::CreateCommandAllocator() failed during trim, falling back to Reset(): {e}"
                     );
-                    self.intermediate_copy_bufs.clear();
+                    self.free_intermediate_copy_bufs_from(0);
+                    self.free_temp_rtv_handles();
                     // Drop unused encoder-owned pooled lists from the prior spike, reclaim
                     // oversized scratch capacity under OOM pressure, and keep only the
                     // command lists returned from this submission.
@@ -1082,7 +1271,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         debug_assert!(matches!(self.encoding, EncodingState::Idle));
         // Ensure clean state even if the last encoding did not complete normally.
         self.temp.clear();
-        self.pass.clear();
+        self.pass.reset_reusing_capacity();
         self.end_of_pass_timer_query = None;
 
         // Rune: delay `ID3D12GraphicsCommandList::Reset` / `CreateCommandList` until the first
@@ -1097,21 +1286,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
         Ok(())
     }
     unsafe fn discard_encoding(&mut self) {
-        self.temp.label.clear();
+        self.temp.clear();
+        self.pass.reset_reusing_capacity();
+        self.end_of_pass_timer_query = None;
         match mem::replace(&mut self.encoding, EncodingState::Idle) {
             EncodingState::Idle | EncodingState::Lazy { .. } | EncodingState::Failed(_) => {}
             EncodingState::BarriersOnly { batch, .. } => {
                 self.recycle_barrier_batch(batch);
             }
-            EncodingState::Active { raw, list2 } => {
+            EncodingState::Active {
+                raw,
+                list2,
+                intermediate_buf_start,
+            } => {
                 if unsafe { raw.Close() }.is_ok() {
                     self.free_lists.push((raw, list2));
                 }
+                self.free_intermediate_copy_bufs_from(intermediate_buf_start);
             }
         }
     }
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
-        self.temp.label.clear();
+        self.temp.clear();
+        self.end_of_pass_timer_query = None;
         match mem::replace(&mut self.encoding, EncodingState::Idle) {
             EncodingState::Idle => unreachable!("CommandEncoder is not encoding"),
             EncodingState::Lazy { .. } => Ok(super::CommandBuffer {
@@ -1120,7 +1317,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             EncodingState::BarriersOnly { batch, .. } => Ok(super::CommandBuffer {
                 inner: super::CommandBufferInner::BarriersOnly(batch),
             }),
-            EncodingState::Active { raw, list2 } => {
+            EncodingState::Active { raw, list2, .. } => {
                 debug_assert!(self.deferred_open.is_none());
                 let shared = Arc::new(Mutex::new(ListState::Open { raw, list2 }));
                 self.deferred_open = Some(Arc::clone(&shared));
@@ -1681,9 +1878,6 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     self.write_timestamp(timestamp_writes.query_set, index);
                 }
             }
-            self.end_of_pass_timer_query = timestamp_writes
-                .end_of_pass_write_index
-                .map(|index| (timestamp_writes.query_set.raw.clone(), index));
         }
 
         let mut color_views =
@@ -1721,6 +1915,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
         }
         drop(rtv_pool);
+
+        if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
+            self.end_of_pass_timer_query = timestamp_writes
+                .end_of_pass_write_index
+                .map(|index| (timestamp_writes.query_set.raw.clone(), index));
+        }
 
         let ds_view = desc.depth_stencil_attachment.as_ref().map(|ds| {
             if ds.target.usage == wgt::TextureUses::DEPTH_STENCIL_WRITE {
@@ -1825,7 +2025,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     unsafe fn end_render_pass(&mut self) {
         if !self.pass.resolves.is_empty() {
             let Some(list) = self.encoding.active_list() else {
-                self.pass.clear();
+                self.pass.reset_reusing_capacity();
                 return;
             };
             self.temp.barriers.clear();
@@ -1893,8 +2093,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 mem::swap(&mut transition.StateBefore, &mut transition.StateAfter);
             }
             if !self.temp.barriers.is_empty() {
+                self.current_submission
+                    .record_barriers(self.temp.barriers.len());
                 profiling::scope!("ID3D12GraphicsCommandList::ResourceBarrier");
                 unsafe { list.ResourceBarrier(&self.temp.barriers) };
+                self.temp.barriers.clear();
             }
         }
 
@@ -1930,6 +2133,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     .dynamic_storage_buffer_offsets
                     .resize(range.end, 0);
             }
+            self.current_submission
+                .record_dynamic_offsets(self.pass.dynamic_storage_buffer_offsets.len());
 
             offsets_index += range.start;
 
@@ -2001,24 +2206,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
             return;
         }
         let (wide_label, size) = self.temp.prepare_marker(label);
+        let marker_len = wide_label.len();
         unsafe {
             self.encoding
                 .active_list()
                 .unwrap()
                 .SetMarker(0, Some(wide_label.as_ptr().cast()), size)
         };
+        self.current_submission.record_marker(marker_len);
     }
     unsafe fn begin_debug_marker(&mut self, group_label: &str) {
         if !self.ensure_list() {
             return;
         }
         let (wide_label, size) = self.temp.prepare_marker(group_label);
+        let marker_len = wide_label.len();
         unsafe {
             self.encoding
                 .active_list()
                 .unwrap()
                 .BeginEvent(0, Some(wide_label.as_ptr().cast()), size)
         };
+        self.current_submission.record_marker(marker_len);
     }
     unsafe fn end_debug_marker(&mut self) {
         if !self.ensure_list() {
@@ -2704,7 +2913,11 @@ mod allocator_trim_tests {
     use super::*;
 
     fn stats(lists: u32, commands: u32) -> SubmissionStats {
-        SubmissionStats { lists, commands }
+        SubmissionStats {
+            lists,
+            commands,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -3584,5 +3797,85 @@ mod allocator_trim_tests {
             open.device.destroy_buffer(buf);
             open.device.destroy_fence(caller_fence);
         }
+    }
+
+    #[test]
+    fn scratch_vec_and_string_hysteresis_reuse_steady_and_shrink_after_burst() {
+        // Steady small usage stays below floor without shrinking.
+        let mut buf: Vec<u32> = Vec::with_capacity(TEMP_BARRIER_RETAIN_CAPACITY);
+        buf.extend(0..16);
+        let floor_cap = buf.capacity();
+        clear_vec_with_hysteresis(&mut buf, 16, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), floor_cap);
+
+        // Steady workload above floor (100 in cap 128) retains capacity without thrashing.
+        buf.reserve_exact(128);
+        let steady_cap = buf.capacity();
+        buf.resize(100, 1);
+        clear_vec_with_hysteresis(&mut buf, 100, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), steady_cap);
+
+        // Holding at cap / 4 keeps capacity; dropping below cap / 4 shrinks smoothly to 2x/floor.
+        let quarter = steady_cap.div_ceil(4);
+        buf.resize(quarter, 2);
+        clear_vec_with_hysteresis(&mut buf, quarter, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert_eq!(buf.capacity(), steady_cap);
+
+        buf.resize(8, 3);
+        clear_vec_with_hysteresis(&mut buf, 8, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert!(buf.is_empty());
+        assert!(buf.capacity() <= TEMP_BARRIER_RETAIN_CAPACITY);
+
+        // Large burst steps down to 2x on moderate follow-up, then floor on idle.
+        buf.reserve_exact(1024);
+        buf.resize(1000, 4);
+        clear_vec_with_hysteresis(&mut buf, 1000, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert!(buf.capacity() >= 1000);
+
+        buf.resize(100, 5);
+        clear_vec_with_hysteresis(&mut buf, 100, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert!(buf.is_empty());
+        assert!(buf.capacity() <= 200);
+
+        clear_vec_with_hysteresis(&mut buf, 0, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert!(buf.capacity() <= TEMP_BARRIER_RETAIN_CAPACITY);
+
+        // String scratch hysteresis follows the same 4x/2x policy.
+        let mut label = String::with_capacity(512);
+        label.push_str("short");
+        clear_string_with_hysteresis(&mut label, 5, TEMP_LABEL_RETAIN_CAPACITY);
+        assert!(label.is_empty());
+        assert!(label.capacity() <= TEMP_LABEL_RETAIN_CAPACITY);
+
+        // PassState::reset_reusing_capacity clears offsets while preserving heap allocation.
+        let mut pass = super::super::PassState::new();
+        pass.dynamic_storage_buffer_offsets.resize(24, 7);
+        let ptr_before = pass.dynamic_storage_buffer_offsets.as_ptr();
+        let cap_before = pass.dynamic_storage_buffer_offsets.capacity();
+        pass.reset_reusing_capacity();
+        assert!(pass.dynamic_storage_buffer_offsets.is_empty());
+        assert_eq!(pass.dynamic_storage_buffer_offsets.as_ptr(), ptr_before);
+        assert_eq!(pass.dynamic_storage_buffer_offsets.capacity(), cap_before);
+
+        // BarrierBatch returned mid-recording preserves steady-state capacity at reset_all,
+        // then shrinks back to the steady floor on an idle submission.
+        let mut batch = BarrierBatch::default();
+        let steady_barriers = alloc::vec![
+            Direct3D12::D3D12_RESOURCE_BARRIER::default();
+            TEMP_BARRIER_RETAIN_CAPACITY + 32
+        ];
+        batch.push_slice(&steady_barriers);
+        let warm_cap = batch.barriers.capacity();
+        assert!(warm_cap >= steady_barriers.len());
+        // Simulate mid-recording return from `materialize_list` before `reset_all`.
+        batch.clear_elements();
+        assert!(batch.barriers.is_empty());
+        batch.trim_after_submission();
+        assert_eq!(batch.barriers.capacity(), warm_cap);
+        // Next submission does not touch this pooled batch -> shrinks back to floor.
+        batch.trim_after_submission();
+        assert!(batch.barriers.capacity() <= TEMP_BARRIER_RETAIN_CAPACITY);
     }
 }

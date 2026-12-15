@@ -35,6 +35,7 @@ impl El {
     /// ```
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn virtualize(mut self, estimated_row_height: f32) -> Self {
+        crate::runtime::hooks::register_virtual();
         self.cold_mut().virtual_estimate = Some(estimated_row_height.max(1.0));
         self.flags.set(ElFlags::HAS_VIRTUAL, true);
         #[cfg(debug_assertions)]
@@ -299,6 +300,42 @@ impl El {
         if let Some(pair) = crate::el::virtual_list::clamp_virtual_overscan(overscan, edge) {
             self.cold_mut().virtual_overscan = Some(pair);
         }
+        self
+    }
+
+    /// Sets how an index-built virtual list ([`El::virtual_rows`], [`El::virtual_cols`], or
+    /// [`El::virtual_grid`]) fills its offscreen overscan window after mounting the visible
+    /// viewport.
+    ///
+    /// - [`VirtualFill::Budgeted`](crate::VirtualFill::Budgeted) (default): mounts visible rows
+    ///   plus a small guard on the first frame, then progressively fills offscreen overscan over
+    ///   follow-up frames.
+    /// - [`VirtualFill::Lazy`](crate::VirtualFill::Lazy): mounts visible rows plus a small guard
+    ///   on the first frame and stops — scheduling zero idle fill frames. Offscreen overscan
+    ///   still tops up within budget on subsequent scroll, input, or animation frames and commits
+    ///   whenever scrolling reaches the overscan edge.
+    /// - [`VirtualFill::Eager`](crate::VirtualFill::Eager): mounts the full target window
+    ///   (viewport plus overscan) in one commit with no follow-up fill frames.
+    ///
+    /// ```
+    /// # use rune::{GrowthSpec, ScrollSpec, VirtualFill, col, text};
+    /// # struct App { rows: Vec<String> }
+    /// # let s = App { rows: vec!["row-0".into()] };
+    /// # let _ =
+    /// col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(
+    ///     col().key("rows").growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             s.rows.len(),
+    ///             58.0,
+    ///             |s: &App, i| s.rows[i].as_str().into(),
+    ///             |s: &App, i| text(&s.rows[i]),
+    ///         )
+    ///         .virtual_fill(VirtualFill::Lazy),
+    /// )
+    /// # ;
+    /// ```
+    pub fn virtual_fill(mut self, fill: crate::VirtualFill) -> Self {
+        self.cold_mut().virtual_fill = fill;
         self
     }
 

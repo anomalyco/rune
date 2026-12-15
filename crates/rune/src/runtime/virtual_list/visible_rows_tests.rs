@@ -21,7 +21,7 @@ fn el_and_node_sizes_unchanged_on_64bit() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
         assert!(
             std::mem::size_of::<crate::el::Handlers>() <= 128,
             "Handlers must stay compact (<= 128 bytes)"
@@ -562,7 +562,7 @@ fn top_overscroll_excludes_bottom_clipped_row_from_fully_visible() {
     // Top rubber-band overscroll of -20 pt shifts the viewport to content [-20, 80]:
     // row 0 ([0, 50]) stays wholly visible while row 1 ([50, 100]) is clipped at 80.
     let scroll_id = rt.node("scroll").expect("scroll node").id;
-    let rows_path = rt.node("rows").expect("rows node").path.as_str().to_owned();
+    let rows_path = rt.node("scroll/rows").expect("rows node").path.as_str().to_owned();
     assert_eq!(
         rt.core().commit.virtuals[rows_path.as_str()]
             .visible_rows_with_inset(-20.0, false, 0.0, 0.0),

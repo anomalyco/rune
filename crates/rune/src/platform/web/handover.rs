@@ -2,7 +2,7 @@
 //! loss and restore recovery.
 
 use std::{sync::atomic::Ordering, time::Duration};
-use winit::platform::web::WindowExtWebSys;
+use rune_window::platform::web::WindowExtWebSys;
 
 mod loss;
 use crate::time::Instant;
@@ -39,7 +39,7 @@ impl Browser {
                 gpu::gpu_side(
                     ready,
                     gpu::GpuSideConfig {
-                        canvas: self.window.as_ref().and_then(|w| w.canvas()),
+                        canvas: self.window.as_ref().and_then(|w| w.html_canvas()),
                         size: r.size,
                         start_covered: web_math::web_surface_covered(
                             !r.shared.is_visible(),
@@ -87,6 +87,9 @@ impl Browser {
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
                             rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
+                            if let Some(window) = &self.window {
+                                let _ = r.sync_surface_scale(window);
+                            }
                             crate::marks::mark("web.gpu.restored");
                             reset_loss = true;
                             if let Some(window) = &self.window { r.request_redraw(window); }
@@ -296,7 +299,7 @@ impl Browser {
                 return;
             }
             let Some(cpu) = r.draw.complete_handover() else { return };
-            if let Some(c) = self.window.as_ref().and_then(|w| w.canvas()) {
+            if let Some(c) = self.window.as_ref().and_then(|w| w.html_canvas()) {
                 c.style().remove_property("opacity").ok();
             }
             cpu.remove();
@@ -310,6 +313,9 @@ impl Browser {
                         child.set_renderer_kind(crate::RendererKind::Gpu);
                     }
                 });
+            }
+            if let Some(window) = &self.window {
+                let _ = r.sync_surface_scale(window);
             }
             r.app.rt_mut().invalidate();
             crate::marks::mark("web.handover.done");
@@ -394,23 +400,54 @@ impl Browser {
         }
     }
 
+    pub(super) fn webgpu_probe_target(
+        &self,
+        window: &rune_window::window::Window,
+        known_size: Option<(u32, u32)>,
+        srgb_blend: bool,
+    ) -> super::surface::ProbeTarget {
+        let (spec_size, fit_height) = match &self.app {
+            Some(app) => (app.size, app.fit_height),
+            None => self.running.borrow().as_ref().map_or(((0.0, 0.0), false), |r| {
+                let scale = r.app.rt().window_scale().max(1e-3);
+                ((r.size.0 as f32 / scale, r.size.1 as f32 / scale), r.input.fit_height)
+            }),
+        };
+        super::surface::ProbeTarget::from_window(
+            window,
+            known_size,
+            spec_size,
+            self.embedded,
+            fit_height,
+            self.document,
+            srgb_blend,
+            self.transparent,
+        )
+    }
+
     /// Asks the browser for the GPU immediately (`Start::GpuFirst`), once.
     pub(super) fn ask_gpu(&mut self) {
         if self.gpu_startup.1 != web_math::GpuStartup::Idle || self.start != Start::GpuFirst { return; }
-        let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) else { return };
+        let Some(window) = self.window.clone() else { return };
+        let Some(canvas) = window.html_canvas() else { return };
         self.gpu_startup.1 = web_math::GpuStartup::Done;
         crate::marks::mark("web.gpu.asked");
         let features = self.requested_features();
-        let canvas_now = self.running.borrow().as_ref().map(|r| (r.size, r.app.rt().srgb_blend()));
+        let (canvas_now, known_size) = {
+            let running = self.running.borrow();
+            let now = running.as_ref().map(|r| (r.size, r.app.rt().srgb_blend()));
+            let known = running.as_ref().and_then(|r| (!r.suspended).then_some(r.size));
+            (now, known)
+        };
         let srgb_blend = canvas_now
             .map(|(_, s)| s)
             .or_else(|| self.app.as_ref().map(|a| a.srgb_blend))
             .unwrap_or(true);
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
-        let transparent = self.transparent;
+        let probe_target = self.webgpu_probe_target(&window, known_size, srgb_blend);
         let (pending, proxy, shared) = (self.pending.clone(), self.proxy.clone(), self.shared.clone());
         wasm_bindgen_futures::spawn_local(async move {
-            let result = gpu::gpu(canvas, features, &shared.quitting, reject_software, srgb_blend, transparent).await;
+            let result = gpu::gpu(canvas, features, &shared.quitting, reject_software, probe_target).await;
             deliver_gpu(result, canvas_now, srgb_blend, pending, proxy, shared, true).await;
         });
     }
@@ -505,16 +542,22 @@ impl Browser {
     /// Probes WebGPU only on a CPU-first page. On failure, signals `Wake::WebGpuFailed` so any
     /// synchronous WebGL2 fallback still waits for a quiet window instead of running immediately.
     fn ask_webgpu(&mut self) {
-        let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) else { return };
+        let Some(window) = self.window.clone() else { return };
+        let Some(canvas) = window.html_canvas() else { return };
         crate::marks::mark("web.gpu.asked");
         let features = self.requested_features();
-        let canvas_now = self.running.borrow().as_ref().map(|r| (r.size, r.app.rt().srgb_blend()));
+        let (canvas_now, known_size) = {
+            let running = self.running.borrow();
+            let now = running.as_ref().map(|r| (r.size, r.app.rt().srgb_blend()));
+            let known = running.as_ref().and_then(|r| (!r.suspended).then_some(r.size));
+            (now, known)
+        };
         let srgb_blend = canvas_now
             .map(|(_, s)| s)
             .or_else(|| self.app.as_ref().map(|a| a.srgb_blend))
             .unwrap_or(true);
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
-        let transparent = self.transparent;
+        let probe_target = self.webgpu_probe_target(&window, known_size, srgb_blend);
         let (pending, webgpu_err, proxy, shared) = (
             self.pending.clone(),
             self.webgpu_err.clone(),
@@ -522,7 +565,7 @@ impl Browser {
             self.shared.clone(),
         );
         wasm_bindgen_futures::spawn_local(async move {
-            match gpu::try_webgpu(&canvas, features, reject_software, srgb_blend, transparent).await {
+            match gpu::try_webgpu(&canvas, features, reject_software, probe_target).await {
                 Ok(pair) => deliver_gpu(Ok(pair), canvas_now, srgb_blend, pending, proxy, shared, true).await,
                 Err(err) => {
                     if shared.quitting.load(Ordering::Acquire) { return; }
@@ -538,7 +581,7 @@ impl Browser {
     /// own browser task.
     #[cfg(feature = "webgl")]
     fn ask_webgl2(&mut self) {
-        let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) else { return };
+        let Some(canvas) = self.window.as_ref().and_then(|w| w.html_canvas()) else { return };
         if self.webgpu_err.borrow().is_none() {
             crate::marks::mark("web.gpu.asked");
         }
@@ -591,7 +634,7 @@ async fn deliver_gpu(
     canvas_now: Option<((u32, u32), bool)>,
     srgb_blend: bool,
     pending: std::rc::Rc<std::cell::RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
-    proxy: winit::event_loop::EventLoopProxy<Wake>,
+    proxy: rune_window::event_loop::EventLoopProxy<Wake>,
     shared: std::sync::Arc<crate::app::SharedCore>,
     mark_answered: bool,
 ) {

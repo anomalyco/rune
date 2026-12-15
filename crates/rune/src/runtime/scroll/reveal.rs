@@ -206,10 +206,10 @@ impl RuntimeCore {
         if glide && self.try_begin_glide_reveal(app, r, released) {
             return;
         }
-        let (mut window, was) = self.reveal_row_once(app, r, true, instant || glide, released);
+        let (mut window, was) = self.reveal_row_once(app, r, true, instant || glide, !glide, released);
         for _ in 0..8 {
             if !window { break; }
-            window = self.reveal_row_once(app, r, false, instant || glide, released).0;
+            window = self.reveal_row_once(app, r, false, instant || glide, !glide, released).0;
         }
         if glide {
             if let Some(Was { id, offset: start, glide: v, viewport }) = was
@@ -242,7 +242,9 @@ impl RuntimeCore {
                 moved
             });
             if clamped && self.virtual_viewport_uncovered() {
-                self.commit_virtual_scroll(app, &Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() });
+                let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
+                vtx.cold_mut().full_virtual_window = true;
+                self.commit_virtual_scroll(app, &vtx);
                 if let Some(i) = self.tree.nodes.iter().position(|n| n.id == id) {
                     let max = self.scroll_overflow(i).max(0.0);
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
@@ -309,6 +311,7 @@ impl RuntimeCore {
             offset,
             viewport_h,
             gliding: mode.glide().is_some(),
+            frame: self.frame.frame_seq,
         });
         let mut armed = false;
         for effect in effects {
@@ -320,6 +323,7 @@ impl RuntimeCore {
     }
 
     fn try_begin_glide_reveal(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, released: &[NodeId]) -> bool {
+        self.materialize_deferred_for_reveal(r.scope.as_deref(), &r.key, r.highlight.as_deref());
         let Some(g) = self.resolve_reveal_geometry(r) else { return false };
         if !g.estimated || g.viewport <= 0.0 {
             return false;
@@ -404,6 +408,7 @@ impl RuntimeCore {
                 let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::ClampEstimate { max });
             }
         }
+        let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::MarkLaunched { frame: self.frame.frame_seq });
         true
     }
 
@@ -414,6 +419,11 @@ impl RuntimeCore {
         let detached_before = self.scroll.requests.glide_reveal_detached();
         let mut armed = false;
         for _ in 0..2 {
+            self.materialize_deferred_for_reveal(
+                reveal.scope.as_deref(),
+                &reveal.key,
+                reveal.highlight.as_deref(),
+            );
             let Some(g) = self.resolve_reveal_geometry(&reveal) else {
                 self.cancel_glide_reveal_for(id);
                 return armed;
@@ -547,8 +557,9 @@ impl RuntimeCore {
                 })
                 .unwrap_or((f64::from(laid_top), f64::from(laid_h)));
             let origin = self.virtual_layout_origin_between(i, s);
+            let end_pad = f64::from(self.scroll_end_inset_y(s));
             let laid_end = self.scroll_children(s)
-                .map(|c| f64::from(self.tree.nodes[c].target[3] - parent.target[1]) + self.virtual_omitted_under(c, &parent.path))
+                .map(|c| f64::from(self.tree.nodes[c].target[3] - parent.target[1]) + self.virtual_omitted_under(c, &parent.path) + end_pad)
                 .reduce(f64::max)
                 .unwrap_or(0.0);
             Some((parent.path.to_string(), top + origin, height, f64::from(parent.local.h), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
@@ -556,9 +567,12 @@ impl RuntimeCore {
             let (v, index) = self.resolve_virtual_row(scope, key)?;
             if v.horizontal { return None; }
             estimated = true;
-            let top = f64::from(v.top) + f64::from(v.pad_top) + v.item_offset(index);
+            let top = v.top + f64::from(v.pad_top) + v.item_offset(index);
             let height = v.item_extent_f64(index);
-            let end = f64::from(v.top) + f64::from(v.pad_top) + v.prefix(v.row_count()) + f64::from(v.pad_bottom);
+            let vp_end = self.tree.path_ids.get(v.scroll_path.as_str())
+                .and_then(|id| self.tree.node_index.get(id))
+                .map_or(0.0, |&s_idx| f64::from(self.scroll_end_inset_y(s_idx)));
+            let end = v.top + f64::from(v.pad_top) + v.prefix(v.row_count()) + f64::from(v.pad_bottom) + vp_end;
             Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
         });
         let (path, top, height, viewport, laid_top, laid_h, laid_end) = geometry?;
@@ -598,7 +612,8 @@ impl RuntimeCore {
     /// One placement of [`Self::reveal_row`]: whether it committed, and on the first, where the
     /// viewport stood before. After the first, it moves only when the row would land somewhere
     /// else.
-    fn reveal_row_once(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, first: bool, instant: bool, released: &[NodeId]) -> (bool, Option<Was>) {
+    fn reveal_row_once(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, first: bool, instant: bool, full_window: bool, released: &[NodeId]) -> (bool, Option<Was>) {
+        self.materialize_deferred_for_reveal(r.scope.as_deref(), &r.key, r.highlight.as_deref());
         let (scope, key, highlight, center) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref(), r.center);
         let Some(g) = self.resolve_reveal_geometry(r) else { return (false, None) };
         let detach = g.stick && released.contains(&g.id);
@@ -667,7 +682,9 @@ impl RuntimeCore {
         }
         let window = if first || g.estimated { self.virtual_window_changed() } else { self.virtual_viewport_uncovered() };
         if window {
-            self.commit_virtual_scroll(app, &Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() });
+            let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
+            if full_window { vtx.cold_mut().full_virtual_window = true; }
+            self.commit_virtual_scroll(app, &vtx);
             // The commit measured rows that were estimates: the next placement clamps to the end
             // they make.
             if let Some(i) = self.tree.nodes.iter().position(|n| n.id == g.id) {

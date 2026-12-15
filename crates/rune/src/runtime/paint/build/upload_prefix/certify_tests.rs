@@ -206,7 +206,7 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
     use crate::color_matrix::ColorMatrix;
     use crate::el::ScreenScale;
     use crate::render::NO_CLIP;
-    use crate::runtime::paint::inh::{Inh, InhCold, inh_keys};
+    use crate::runtime::paint::inh::{Inh, InhCold, InhMod, inh_keys};
 
     let base_inh = Inh::default();
     let rich = InhCold {
@@ -262,8 +262,8 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
     assert!(rich.eq_sans_clip_spill(&with_spill));
     assert!(with_spill.eq_sans_clip_spill(&rich));
     assert_eq!(
-        inh_keys(&base_inh, &rich, false, (NO_CLIP, NO_CLIP)),
-        inh_keys(&base_inh, &with_spill, false, (NO_CLIP, NO_CLIP)),
+        inh_keys(&base_inh, &InhMod::DEFAULT, &rich, false, (NO_CLIP, NO_CLIP)),
+        inh_keys(&base_inh, &InhMod::DEFAULT, &with_spill, false, (NO_CLIP, NO_CLIP)),
     );
 
     // 2. `-0.0` vs `+0.0` must return `false` so `exported_inh_exact_eq` never disagrees with
@@ -471,10 +471,16 @@ fn dot_cycle_30hz_substeps_certify_prefix_and_interior_spans_skip_body_on_ticks_
         &prev1[..p_substep.prefix_len]
     ));
 
-    // 2. Crossing a 30 Hz tick with a dirty tail (`new_len == base_len`): prefix stops before the
-    //    spinner, suffix is 0 (tail dirty), and interior clean span skips the entire `body`!
+    // 2. Crossing a 30 Hz tick with a dirty tail (`new_len == base_len`): step directly to the
+    //    armed 30 Hz `loop_wake` so `frame_split` runs one exact step where the spinner ticks and
+    //    tail commits together (prefix stops before spinner, suffix is 0, interior span skips body).
+    let dt_tick1 = rt
+        .core()
+        .motion
+        .loop_wake()
+        .map_or(1.0 / 30.0, |(due, _)| (due - rt.core().clock).max(0.0));
     rt.state.tail.set("t2");
-    rt.frame(1.0 / 30.0);
+    rt.frame(dt_tick1);
     let prev2 = rt.core().paint.keep.instances.clone();
     let p_tick = rt.upload_prefix_proof().expect("tick interior span proof");
     assert!(
@@ -501,10 +507,15 @@ fn dot_cycle_30hz_substeps_certify_prefix_and_interior_spans_skip_body_on_ticks_
 
     // 3. Crossing another 30 Hz tick while tail GROWS (`new_len != base_len`): suffix must stay 0,
     //    yet interior clean span STILL skips the unchanged `body`!
+    let dt_tick2 = rt
+        .core()
+        .motion
+        .loop_wake()
+        .map_or(1.0 / 30.0, |(due, _)| (due - rt.core().clock).max(0.0));
     rt.state
         .tail
         .set("t3 streaming delta adds many glyph instances");
-    rt.frame(1.0 / 30.0);
+    rt.frame(dt_tick2);
     let prev3 = rt.core().paint.keep.instances.clone();
     assert_ne!(rt.instances.len(), prev3.len());
     let p_grow = rt.upload_prefix_proof().expect("length-changed interior proof");

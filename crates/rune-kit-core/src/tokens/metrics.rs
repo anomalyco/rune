@@ -263,24 +263,46 @@ pub struct Metrics {
 
 impl Kit {
     pub(crate) fn button_metrics(&self, size: ControlSize) -> ButtonMetrics {
-        self.metrics.button.unwrap_or_else(|| ButtonMetrics::kit(self)).get(size)
+        let m = self.metrics.button.unwrap_or_else(|| ButtonMetrics::kit(self)).get(size);
+        ButtonMetrics {
+            height: non_neg(m.height),
+            padding_x: non_neg(m.padding_x),
+            radius: non_neg(m.radius),
+            icon: non_neg(m.icon),
+        }
     }
     pub(crate) fn icon_button_metrics(&self, size: ControlSize) -> IconButtonMetrics {
         let m = self.metrics.icon_button.unwrap_or_else(|| IconButtonMetrics::kit(self)).get(size);
         IconButtonMetrics { size: non_neg(m.size), radius: non_neg(m.radius), icon: non_neg(m.icon) }
     }
     pub(crate) fn switch_metrics(&self, size: ControlSize) -> SwitchMetrics {
-        self.metrics.switch.unwrap_or(SwitchMetrics::NS_SWITCH).get(size)
+        let m = self.metrics.switch.unwrap_or(SwitchMetrics::NS_SWITCH).get(size);
+        SwitchMetrics {
+            track_width: non_neg(m.track_width),
+            track_height: non_neg(m.track_height),
+            knob_width: non_neg(m.knob_width),
+            knob_height: non_neg(m.knob_height),
+            inset: non_neg(m.inset),
+        }
     }
     pub(crate) fn switch_look(&self) -> SwitchLook {
         let look = self.metrics.switch_look.unwrap_or_else(|| SwitchLook::kit(self));
         SwitchLook { track_border: non_neg(look.track_border), ..look }
     }
     pub(crate) fn field_metrics(&self) -> FieldMetrics {
-        self.metrics.field.unwrap_or_else(|| FieldMetrics::kit(self))
+        let m = self.metrics.field.unwrap_or_else(|| FieldMetrics::kit(self));
+        FieldMetrics {
+            height: non_neg(m.height),
+            large_height: non_neg(m.large_height),
+            padding_x: non_neg(m.padding_x),
+            radius: non_neg(m.radius),
+            focus_width: non_neg(m.focus_width),
+            focus_offset: if m.focus_offset.is_finite() { m.focus_offset } else { 0.0 },
+        }
     }
     pub(crate) fn text_area_metrics(&self) -> TextAreaMetrics {
-        self.metrics.text_area.unwrap_or_else(|| TextAreaMetrics::kit(self))
+        let m = self.metrics.text_area.unwrap_or_else(|| TextAreaMetrics::kit(self));
+        TextAreaMetrics { padding: non_neg(m.padding), ..m }
     }
     pub(crate) fn checkbox_colors(&self) -> CheckboxColors {
         let m = self.metrics.checkbox.unwrap_or_else(|| CheckboxColors::kit(self));

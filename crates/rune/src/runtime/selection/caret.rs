@@ -3,29 +3,35 @@
 //! is re-measured in the same commit when an edit moves it.
 use super::*;
 
-/// Snapshot of a focused field's text and caret before an `El::on_input_key` handler runs.
+/// Snapshot of a focused field's text fingerprint and caret before an `El::on_input_key` handler runs.
 pub(in crate::runtime) struct CaretFollowCheck {
     path: String,
-    text: crate::edit::Wiped,
-    carets: Vec<crate::Caret>,
-    affinity: parley::Affinity,
+    text_fp: (usize, u64),
+    carets: crate::edit::CaretStamp,
 }
 
 impl CaretFollowCheck {
     pub(in crate::runtime) fn new(path: String, edit: &crate::TextEdit) -> Self {
+        // Detached frame snapshots carry a certified hash; live app-owned `TextEdit` models have
+        // `certified == false` and always hash live bytes so out-of-band `pub edit.text` writes
+        // are never missed.
+        let text_fp = edit
+            .certified_text_hash()
+            .map_or_else(|| edit.text_fingerprint(), |h| (edit.text.len(), h));
         Self {
             path,
-            text: crate::edit::Wiped(edit.text.clone()),
-            carets: edit.carets(),
-            affinity: edit.affinity,
+            text_fp,
+            carets: edit.caret_stamp(),
         }
     }
 
     pub(in crate::runtime) fn changed(&self, path: &str, edit: &crate::TextEdit) -> bool {
         if self.path != path { return false; }
-        self.carets != edit.carets()
-            || self.affinity != edit.affinity
-            || self.text.as_str() != edit.text.as_str()
+        if self.carets != edit.caret_stamp() { return true; }
+        let fp = edit
+            .certified_text_hash()
+            .map_or_else(|| edit.text_fingerprint(), |h| (edit.text.len(), h));
+        self.text_fp != fp
     }
 }
 
@@ -124,8 +130,15 @@ pub(crate) struct TextInputState {
     clipboard: Option<crate::clipboard::MemoryClipboard>,
 }
 
+impl Drop for TextInputState {
+    fn drop(&mut self) {
+        crate::el::InputSpec::clear_pool();
+    }
+}
+
 impl TextInputState {
     pub(in crate::runtime) fn rest(&mut self) {
+        crate::el::InputSpec::clear_pool();
         crate::runtime::rest::shrink_map(&mut self.input_scroll, 16);
         self.sel_heard.rest();
     }
@@ -380,7 +393,7 @@ impl RuntimeCore {
         let ins = self.tree.tables.node_inset(n);
         let (x0, x1) = (t[0] + ins[0], t[2] - ins[2]);
         let (y0, y1) = (y + ins[1], y + (t[3] - t[1]) - ins[3]);
-        let mut x = text_x(spec, x0, x1, tw, layout.flow());
+        let mut x = text_x_flow(spec, x0, x1, tw, layout, 1.0 / s);
         if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
             let prev = self.edit.single_line_scroll(&n.path);
             x -= single_line_offset(prev, inp, spec.display_str(Some(inp)), layout, s, (x1 - x0) * s) / s;
@@ -391,7 +404,7 @@ impl RuntimeCore {
     /// Node `i`'s caret line `[x, y, w, h]` in window points at its laid-out place, after
     /// scrolling and sticky shifts, if it is a focused text field or holds the caret of a focused
     /// `El::caret_browsing(true)` selectable text or selection group.
-    pub(in crate::runtime) fn caret_rect(&self, nodes: &[Node], i: usize) -> Option<[f32; 4]> {
+    pub(crate) fn caret_rect(&self, nodes: &[Node], i: usize) -> Option<[f32; 4]> {
         let n = &nodes[i];
         if let Some(inp) = n.input.as_ref() {
             if !inp.edit.focused { return None; }

@@ -95,7 +95,7 @@ impl Host {
         let defaults = shared_state.defaults();
         let mut empty_overlays = Vec::new();
         let dynamic = cx.dynamic;
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_socket = cx.inspect_socket;
         let (prepared, native_handle, slot, gpu_pool, wayland) = HostWaker::prepare(
             &spec.key,
@@ -109,7 +109,7 @@ impl Host {
         shared.core.connect(prepared.waker.clone());
         let shared_core = shared.core.clone();
         let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
-        let menus = crate::native_menu::MenuGuard::attach(&shared, false);
+        let menus = crate::native_menu::hooks::attach(&shared, false);
 
         let SharedFrameConfig {
             vsync,
@@ -156,6 +156,7 @@ impl Host {
             open_as,
             macos_window,
             windows_window,
+            linux_window,
             transient,
             chrome,
             titlebar,
@@ -257,6 +258,7 @@ impl Host {
                 centered,
                 macos_window,
                 windows_window,
+                linux_window,
                 exclude_from_capture: None,
                 keep_awake: false,
                 system_chrome: crate::SystemChrome::default(),
@@ -283,7 +285,7 @@ impl Host {
                 args,
                 keep_running,
                 dynamic,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 inspect_socket,
                 release_gpu: false,
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]

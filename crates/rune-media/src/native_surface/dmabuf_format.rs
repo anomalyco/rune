@@ -2,7 +2,7 @@
 //!
 //! Pure data and validation logic shared by `linux.rs` and cross-platform unit tests so format
 //! mapping, `DRM_FORMAT_MOD_INVALID` rejection, multi-plane modifier binding selection, checked
-//! stride/offset arithmetic, and `wgpu::Features` gating are verified on every host OS.
+//! stride/offset arithmetic, and `rune_gpu::Features` gating are verified on every host OS.
 
 mod import;
 
@@ -48,7 +48,7 @@ pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 /// Inline WGSL fullscreen triangle forcing alpha to `1.0` for opaque `XRGB`/`XBGR` formats
-/// (paired with `wgpu::ColorWrites::ALPHA` so RGB channels copied from the dmabuf are untouched).
+/// (paired with `rune_gpu::ColorWrites::ALPHA` so RGB channels copied from the dmabuf are untouched).
 pub(crate) const ALPHA_FILL_WGSL: &str = "\
 @vertex fn vs_fill(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {\n\
     let x = f32((vi & 1u) << 2u) - 1.0;\n\
@@ -91,6 +91,7 @@ pub(crate) enum VkFormatTag {
 }
 
 impl VkFormatTag {
+    #[cfg(target_os = "linux")]
     pub(crate) const ALL: [Self; 7] = [
         Self::B8G8R8A8Unorm,
         Self::R8G8B8A8Unorm,
@@ -101,12 +102,13 @@ impl VkFormatTag {
         Self::G10X6B10X6R10X62Plane420Unorm3Pack16,
     ];
 
+    #[cfg(target_os = "linux")]
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
 
     /// Whether DRM formats backed by this Vulkan format can be direct-sampled as a single-plane
-    /// `wgpu::Texture` without a copy or channel-swap pass.
+    /// `rune_gpu::Texture` without a copy or channel-swap pass.
     pub(crate) const fn can_direct_sample(self) -> bool {
         matches!(
             self,
@@ -132,13 +134,13 @@ pub(crate) struct DmabufFormatSpec {
     pub(crate) fourcc: u32,
     pub(crate) name: &'static str,
     pub(crate) vk_format: VkFormatTag,
-    /// `wgpu::TextureFormat` passed to `texture_from_raw` / `create_texture_from_hal` for the
+    /// `rune_gpu::TextureFormat` passed to `texture_from_raw` / `create_texture_from_hal` for the
     /// `COPY_SRC`-only imported `VkImage`. For `AR30`/`XR30`, `vk_format` is
     /// `A2R10G10B10_UNORM_PACK32` and `hal_format` is `Rgb10a2Unorm` (same 32-bit block size for
     /// `vkCmdCopyImage`, followed by an exact R<->B swizzle pass).
-    pub(crate) hal_format: wgpu::TextureFormat,
-    /// Owned copy-target `wgpu::TextureFormat`s for `[plane0, plane1]` (repeated for 1-plane RGB).
-    pub(crate) copy_formats: [wgpu::TextureFormat; 2],
+    pub(crate) hal_format: rune_gpu::TextureFormat,
+    /// Owned copy-target `rune_gpu::TextureFormat`s for `[plane0, plane1]` (repeated for 1-plane RGB).
+    pub(crate) copy_formats: [rune_gpu::TextureFormat; 2],
     /// Number of logical color/YCbCr planes (`1` for packed RGB/f16, `2` for NV12/P010).
     pub(crate) logical_planes: u8,
     /// Whether the source has an unused `X` alpha channel that must be forced to `1.0`.
@@ -159,20 +161,20 @@ impl DmabufFormatSpec {
         self.opaque_alpha || self.swap_rb
     }
 
-    /// Whether this DRM format can be direct-sampled in place as `wgpu::TextureUses::RESOURCE`
+    /// Whether this DRM format can be direct-sampled in place as `rune_gpu::TextureUses::RESOURCE`
     /// when the device supports linear-filterable `SAMPLED_IMAGE` for its explicit modifier
     /// (opaque `XRGB`/`XBGR` formats force alpha to `1.0` via `VkImageView` swizzle).
     pub(crate) const fn can_direct_sample(&self) -> bool {
         self.logical_planes == 1 && !self.swap_rb
     }
 
-    /// Extra `wgpu::Features` (beyond `VULKAN_EXTERNAL_MEMORY_DMA_BUF`) required to wrap and copy
-    /// this format on a `wgpu::Device`.
-    pub(crate) const fn required_features(&self) -> wgpu::Features {
+    /// Extra `rune_gpu::Features` (beyond `VULKAN_EXTERNAL_MEMORY_DMA_BUF`) required to wrap and copy
+    /// this format on a `rune_gpu::Device`.
+    pub(crate) const fn required_features(&self) -> rune_gpu::Features {
         match self.kind {
-            PixelKind::Rgb8Or10 { .. } | PixelKind::Rgba16Float => wgpu::Features::empty(),
-            PixelKind::Nv12 => wgpu::Features::TEXTURE_FORMAT_NV12,
-            PixelKind::P010 => wgpu::Features::TEXTURE_FORMAT_P010.union(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            PixelKind::Rgb8Or10 { .. } | PixelKind::Rgba16Float => rune_gpu::Features::empty(),
+            PixelKind::Nv12 => rune_gpu::Features::TEXTURE_FORMAT_NV12,
+            PixelKind::P010 => rune_gpu::Features::TEXTURE_FORMAT_P010.union(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM),
         }
     }
 
@@ -218,8 +220,8 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         fourcc: DRM_FORMAT_ARGB8888,
         name: "ARGB8888",
         vk_format: VkFormatTag::B8G8R8A8Unorm,
-        hal_format: wgpu::TextureFormat::Bgra8Unorm,
-        copy_formats: [wgpu::TextureFormat::Bgra8Unorm; 2],
+        hal_format: rune_gpu::TextureFormat::Bgra8Unorm,
+        copy_formats: [rune_gpu::TextureFormat::Bgra8Unorm; 2],
         logical_planes: 1,
         opaque_alpha: false,
         swap_rb: false,
@@ -230,8 +232,8 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         fourcc: DRM_FORMAT_ABGR8888,
         name: "ABGR8888",
         vk_format: VkFormatTag::R8G8B8A8Unorm,
-        hal_format: wgpu::TextureFormat::Rgba8Unorm,
-        copy_formats: [wgpu::TextureFormat::Rgba8Unorm; 2],
+        hal_format: rune_gpu::TextureFormat::Rgba8Unorm,
+        copy_formats: [rune_gpu::TextureFormat::Rgba8Unorm; 2],
         logical_planes: 1,
         opaque_alpha: false,
         swap_rb: false,
@@ -242,8 +244,8 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         fourcc: DRM_FORMAT_XRGB8888,
         name: "XRGB8888",
         vk_format: VkFormatTag::B8G8R8A8Unorm,
-        hal_format: wgpu::TextureFormat::Bgra8Unorm,
-        copy_formats: [wgpu::TextureFormat::Bgra8Unorm; 2],
+        hal_format: rune_gpu::TextureFormat::Bgra8Unorm,
+        copy_formats: [rune_gpu::TextureFormat::Bgra8Unorm; 2],
         logical_planes: 1,
         opaque_alpha: true,
         swap_rb: false,
@@ -254,8 +256,8 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         fourcc: DRM_FORMAT_XBGR8888,
         name: "XBGR8888",
         vk_format: VkFormatTag::R8G8B8A8Unorm,
-        hal_format: wgpu::TextureFormat::Rgba8Unorm,
-        copy_formats: [wgpu::TextureFormat::Rgba8Unorm; 2],
+        hal_format: rune_gpu::TextureFormat::Rgba8Unorm,
+        copy_formats: [rune_gpu::TextureFormat::Rgba8Unorm; 2],
         logical_planes: 1,
         opaque_alpha: true,
         swap_rb: false,
@@ -266,8 +268,8 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         fourcc: DRM_FORMAT_ABGR2101010,
         name: "ABGR2101010",
         vk_format: VkFormatTag::A2B10G10R10UnormPack32,
-        hal_format: wgpu::TextureFormat::Rgb10a2Unorm,
-        copy_formats: [wgpu::TextureFormat::Rgb10a2Unorm; 2],
+        hal_format: rune_gpu::TextureFormat::Rgb10a2Unorm,
+        copy_formats: [rune_gpu::TextureFormat::Rgb10a2Unorm; 2],
         logical_planes: 1,
         opaque_alpha: false,
         swap_rb: false,
@@ -278,8 +280,8 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         fourcc: DRM_FORMAT_XBGR2101010,
         name: "XBGR2101010",
         vk_format: VkFormatTag::A2B10G10R10UnormPack32,
-        hal_format: wgpu::TextureFormat::Rgb10a2Unorm,
-        copy_formats: [wgpu::TextureFormat::Rgb10a2Unorm; 2],
+        hal_format: rune_gpu::TextureFormat::Rgb10a2Unorm,
+        copy_formats: [rune_gpu::TextureFormat::Rgb10a2Unorm; 2],
         logical_planes: 1,
         opaque_alpha: true,
         swap_rb: false,
@@ -290,8 +292,8 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         fourcc: DRM_FORMAT_ARGB2101010,
         name: "ARGB2101010",
         vk_format: VkFormatTag::A2R10G10B10UnormPack32,
-        hal_format: wgpu::TextureFormat::Rgb10a2Unorm,
-        copy_formats: [wgpu::TextureFormat::Rgb10a2Unorm; 2],
+        hal_format: rune_gpu::TextureFormat::Rgb10a2Unorm,
+        copy_formats: [rune_gpu::TextureFormat::Rgb10a2Unorm; 2],
         logical_planes: 1,
         opaque_alpha: false,
         swap_rb: true,
@@ -302,8 +304,8 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         fourcc: DRM_FORMAT_XRGB2101010,
         name: "XRGB2101010",
         vk_format: VkFormatTag::A2R10G10B10UnormPack32,
-        hal_format: wgpu::TextureFormat::Rgb10a2Unorm,
-        copy_formats: [wgpu::TextureFormat::Rgb10a2Unorm; 2],
+        hal_format: rune_gpu::TextureFormat::Rgb10a2Unorm,
+        copy_formats: [rune_gpu::TextureFormat::Rgb10a2Unorm; 2],
         logical_planes: 1,
         opaque_alpha: true,
         swap_rb: true,
@@ -314,8 +316,8 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         fourcc: DRM_FORMAT_ABGR16161616F,
         name: "ABGR16161616F",
         vk_format: VkFormatTag::R16G16B16A16Sfloat,
-        hal_format: wgpu::TextureFormat::Rgba16Float,
-        copy_formats: [wgpu::TextureFormat::Rgba16Float; 2],
+        hal_format: rune_gpu::TextureFormat::Rgba16Float,
+        copy_formats: [rune_gpu::TextureFormat::Rgba16Float; 2],
         logical_planes: 1,
         opaque_alpha: false,
         swap_rb: false,
@@ -326,8 +328,8 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         fourcc: DRM_FORMAT_XBGR16161616F,
         name: "XBGR16161616F",
         vk_format: VkFormatTag::R16G16B16A16Sfloat,
-        hal_format: wgpu::TextureFormat::Rgba16Float,
-        copy_formats: [wgpu::TextureFormat::Rgba16Float; 2],
+        hal_format: rune_gpu::TextureFormat::Rgba16Float,
+        copy_formats: [rune_gpu::TextureFormat::Rgba16Float; 2],
         logical_planes: 1,
         opaque_alpha: true,
         swap_rb: false,
@@ -338,8 +340,8 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         fourcc: DRM_FORMAT_NV12,
         name: "NV12",
         vk_format: VkFormatTag::G8B8R82Plane420Unorm,
-        hal_format: wgpu::TextureFormat::NV12,
-        copy_formats: [wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm],
+        hal_format: rune_gpu::TextureFormat::NV12,
+        copy_formats: [rune_gpu::TextureFormat::R8Unorm, rune_gpu::TextureFormat::Rg8Unorm],
         logical_planes: 2,
         opaque_alpha: false,
         swap_rb: false,
@@ -350,8 +352,8 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         fourcc: DRM_FORMAT_P010,
         name: "P010",
         vk_format: VkFormatTag::G10X6B10X6R10X62Plane420Unorm3Pack16,
-        hal_format: wgpu::TextureFormat::P010,
-        copy_formats: [wgpu::TextureFormat::R16Unorm, wgpu::TextureFormat::Rg16Unorm],
+        hal_format: rune_gpu::TextureFormat::P010,
+        copy_formats: [rune_gpu::TextureFormat::R16Unorm, rune_gpu::TextureFormat::Rg16Unorm],
         logical_planes: 2,
         opaque_alpha: false,
         swap_rb: false,

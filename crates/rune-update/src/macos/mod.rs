@@ -24,7 +24,6 @@ use crate::machine::Target;
 use crate::model::{DeliveryMode, InstallKind, TargetArch, TargetOs, TargetPlatform};
 use crate::platform::{Platform, Report};
 use crate::store::{FileUpdateStore, UpdateStore};
-use crate::trust::MacTeamPolicy;
 use crate::tx::macos::DestDirLock;
 
 pub mod bundle;
@@ -38,7 +37,10 @@ pub mod supervisor;
 mod timing;
 pub mod warm;
 
-pub use self::bundle::{BundleInfo, bundle_info, bundle_root_from_exe, verify_bundle};
+pub use self::bundle::{
+    BundleInfo, DEFAULT_VERSION_KEY, bundle_info, bundle_info_with_key, bundle_root_from_exe,
+    verify_bundle,
+};
 pub use self::ls_fallback::drain_prev_pid_asn;
 pub use self::receipt::updates_disabled_by_policy;
 pub use self::supervisor::{SupervisorOptions, run_if_asked, run_if_asked_with, run_supervisor};
@@ -58,7 +60,8 @@ pub struct MacUpdateConfig {
     pub skip_gatekeeper: bool,
     /// Explicit Gatekeeper/notarization override. When `Some(b)`, decouples Gatekeeper enforcement
     /// from `TrustPolicy::mac_team` and `skip_gatekeeper`; when `None`, Gatekeeper runs unless
-    /// `skip_gatekeeper` is set or `config.trust.mac_team` is `MacTeamPolicy::Disabled`.
+    /// `skip_gatekeeper` is set or `config.trust.mac_team` does not enforce Gatekeeper by default
+    /// (i.e. `Disabled`, `AppleDevelopment`, `AnyApple`, or custom `Requirement`).
     pub require_gatekeeper: Option<bool>,
     /// Optional explicit environment variable that forces `auto_install()` when set to `"1"`.
     pub auto_install_env: Option<String>,
@@ -73,6 +76,11 @@ pub struct MacUpdateConfig {
     /// Suffix appended to `macos-arm64` / `macos-x64` when resolving an external download URL
     /// for non-replaceable or translocated bundles (defaults to `"-dmg"`).
     pub external_target_suffix: String,
+    /// Top-level `Info.plist` string key read as the bundle version (defaults to
+    /// [`DEFAULT_VERSION_KEY`], i.e. `"CFBundleShortVersionString"`). Apps that keep
+    /// `CFBundleShortVersionString` fixed (e.g. `"0.0.0"`) and carry the updater version in
+    /// `"CFBundleVersion"` or another top-level string key can override this here.
+    pub version_key: String,
 }
 
 impl Default for MacUpdateConfig {
@@ -87,17 +95,19 @@ impl Default for MacUpdateConfig {
             allowed_bundle_ids: Vec::new(),
             preferred_targets: Vec::new(),
             external_target_suffix: DEFAULT_EXTERNAL_TARGET_SUFFIX.to_owned(),
+            version_key: DEFAULT_VERSION_KEY.to_owned(),
         }
     }
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Staged {
-    pub(super) version: String,
-    pub(super) dir: PathBuf,
-    pub(super) app: PathBuf,
-    pub(super) sha256: String,
-    pub(super) meta: Option<receipt::StagedMeta>,
+pub(crate) struct Staged {
+    pub(crate) version: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) app: PathBuf,
+    pub(crate) sha256: String,
+    pub(crate) meta: Option<receipt::StagedMeta>,
+    pub(crate) channel: Option<String>,
 }
 
 fn current_mac_platform() -> TargetPlatform {
@@ -140,7 +150,7 @@ pub struct MacPlatform {
     hooks: Arc<dyn UpdateHooks>,
     install_on_quit_flag: AtomicBool,
     found: Mutex<Option<FeedCandidate>>,
-    pub(super) staged: Mutex<Option<Staged>>,
+    pub(crate) staged: Mutex<Option<Staged>>,
     last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
     pub(super) last_stage_allows_fallback: AtomicBool,
 }
@@ -159,7 +169,7 @@ impl MacPlatform {
         let exe_canon = exe.canonicalize().ok()?;
         let app = bundle_root_from_exe(&exe_canon)?;
         let exe_rel = exe_canon.strip_prefix(&app).ok()?.to_path_buf();
-        let bundle = bundle_info(&app).ok()?;
+        let bundle = bundle_info_with_key(&app, &mac_config.version_key).ok()?;
 
         let bundle_id_allowed = mac_config.allow_any_bundle_id
             || config.bundle_id.is_empty()
@@ -233,12 +243,41 @@ impl MacPlatform {
         self.install_on_quit_flag.store(enabled, Ordering::Release);
     }
 
-    pub(super) fn check_gatekeeper(&self) -> bool {
-        if let Some(require) = self.mac_config.require_gatekeeper {
-            return require;
+    pub(super) fn active_feed_channel(&self) -> String {
+        self.engine
+            .as_ref()
+            .map(|e| e.feed_channel())
+            .unwrap_or_else(|| self.config.feed_channel.clone())
+    }
+
+    fn verify_staged_channel(&self, staged: &Staged) -> Result<(), String> {
+        let active = self.active_feed_channel();
+        let in_mem_mismatch = staged
+            .channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|ch| ch != active.trim());
+        let disk_mismatch = receipt::read_staged_receipt(&self.updates_dir)
+            .is_some_and(|r| !r.matches_channel(&active));
+        if in_mem_mismatch || disk_mismatch {
+            if let Ok(mut slot) = self.staged.lock() {
+                *slot = None;
+            }
+            receipt::clear_staged_receipt(&self.updates_dir);
+            std::fs::remove_dir_all(&staged.dir).ok();
+            return Err(format!(
+                "refusing to apply staged update from a different channel (active channel: '{active}')"
+            ));
         }
-        !self.mac_config.skip_gatekeeper
-            && !matches!(self.config.trust.mac_team, MacTeamPolicy::Disabled)
+        Ok(())
+    }
+
+    pub(super) fn check_gatekeeper(&self) -> bool {
+        self.config.trust.mac_team.should_check_gatekeeper(
+            self.mac_config.require_gatekeeper,
+            self.mac_config.skip_gatekeeper,
+        )
     }
 
     fn external_target_slug(&self, plat: TargetPlatform) -> String {
@@ -256,13 +295,14 @@ impl MacPlatform {
     }
 
     fn verify_quick(&self, staged: &Staged) -> Result<(), String> {
-        receipt::verify_quick_stage(
+        receipt::verify_quick_stage_with_key(
             &staged.dir,
             &staged.app,
             &self.exe_rel,
             staged.meta,
             &self.bundle.id,
             &staged.version,
+            &self.mac_config.version_key,
         )
     }
 
@@ -279,7 +319,8 @@ impl MacPlatform {
             check_gatekeeper,
         )
         .map_err(crate::model::UpdateError::verification)?;
-        let info = bundle_info(app).map_err(crate::model::UpdateError::verification)?;
+        let info = bundle_info_with_key(app, &self.mac_config.version_key)
+            .map_err(crate::model::UpdateError::verification)?;
         if info.version != expected_version {
             return Err(crate::model::UpdateError::verification(format!(
                 "staged bundle version {} did not match expected {expected_version}",
@@ -311,6 +352,7 @@ impl MacPlatform {
             .ok()
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
+        self.verify_staged_channel(&staged)?;
         if let Err(e) = self.verify_staged(&staged, self.check_gatekeeper()) {
             if let Ok(mut slot) = self.staged.lock() {
                 *slot = None;
@@ -380,6 +422,7 @@ impl MacPlatform {
             .ok()
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
+        self.verify_staged_channel(&staged)?;
         if let Err(e) = self.verify_staged(&staged, relaunch && self.check_gatekeeper()) {
             let msg = e.to_string();
             if let Ok(mut slot) = self.last_install_failure.lock() {
@@ -594,6 +637,51 @@ impl Platform for MacPlatform {
     }
     fn stage_allows_external_fallback(&self) -> bool {
         self.last_stage_allows_fallback.load(Ordering::Acquire)
+    }
+
+    fn cancel_in_flight(&self) {
+        if let Some(ref engine) = self.engine {
+            engine.cancel_in_flight();
+        }
+    }
+
+    fn resolve_feed_channel(
+        &self,
+        channel: &str,
+        switch: crate::feed::ChannelSwitch,
+        feed: Option<&Arc<dyn crate::feed::Feed>>,
+    ) -> Option<Result<Arc<dyn crate::feed::Feed>, String>> {
+        Some(
+            self.engine
+                .as_ref()
+                .ok_or_else(|| "No update feed engine configured".to_owned())
+                .and_then(|e| {
+                    e.resolve_feed_channel(channel, switch, feed)
+                        .map_err(|err| err.to_string())
+                }),
+        )
+    }
+
+    fn set_feed_channel(
+        &self,
+        channel: &str,
+        switch: crate::feed::ChannelSwitch,
+        feed: Option<Arc<dyn crate::feed::Feed>>,
+    ) -> Result<(), String> {
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or_else(|| "No update feed engine configured".to_owned())?;
+        let previous = engine.feed_channel();
+        engine
+            .set_feed_channel(channel, switch, feed)
+            .map_err(|e| e.to_string())?;
+        let next = engine.feed_channel();
+        if let Ok(mut slot) = self.found.lock() {
+            *slot = None;
+        }
+        self.discard_mismatched_stage(&previous, &next);
+        Ok(())
     }
 }
 

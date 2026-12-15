@@ -52,6 +52,7 @@ pub(super) fn current() -> SystemScrollBars {
     let Some(mtm) = MainThreadMarker::new() else {
         return SystemScrollBars::DEFAULT;
     };
+    ensure_watched(mtm);
     let state = read(mtm);
     store(state);
     state
@@ -80,15 +81,11 @@ fn read(mtm: MainThreadMarker) -> SystemScrollBars {
     }
 }
 
-pub(super) fn watch() {
+fn ensure_watched(_mtm: MainThreadMarker) {
     thread_local! { static WATCHING: Cell<bool> = const { Cell::new(false) }; }
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
     if WATCHING.replace(true) {
         return;
     }
-    store(read(mtm));
     let block = block2::RcBlock::new(|_: NonNull<NSNotification>| {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
@@ -113,4 +110,14 @@ pub(super) fn watch() {
         )
     };
     std::mem::forget(token);
+}
+
+pub(super) fn watch() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    ensure_watched(mtm);
+    if GENERATION.load(Ordering::Acquire) == 0 {
+        store(read(mtm));
+    }
 }

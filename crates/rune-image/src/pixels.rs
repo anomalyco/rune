@@ -12,7 +12,7 @@ mod update;
 
 pub use convert::*;
 pub(crate) use dirty::{DirtyHistory, clip_rects, copy_subrects, extract_subrect, rect_contains};
-pub(crate) use gpu_only::GpuOnlyRgbaBytes;
+pub(crate) use gpu_only::{GpuOnlyRgbaBytes, LeasedRgba, LeasedSharedRgba};
 pub use crate::atlas::*;
 use crate::ColorGamut;
 #[cfg(test)]
@@ -30,8 +30,8 @@ type ReloadCallback = (Arc<dyn Fn(&Pixels) + Send + Sync>, std::sync::Weak<rune_
 #[derive(Clone)]
 pub(crate) enum FrameData {
     Empty,
-    Rgba(Arc<Vec<u8>>, ColorGamut),
-    SharedRgba(Arc<[u8]>, ColorGamut),
+    Rgba(Arc<LeasedRgba>, ColorGamut),
+    SharedRgba(Arc<LeasedSharedRgba>, ColorGamut),
     RgbaGpuOnly {
         bytes: Option<Arc<GpuOnlyRgbaBytes>>,
         gamut: ColorGamut,
@@ -72,7 +72,7 @@ impl FrameData {
         match self {
             FrameData::Empty => None,
             FrameData::Rgba(rgba, _) => (rgba.len() == need).then_some(rgba.as_slice()),
-            FrameData::SharedRgba(rgba, _) => (rgba.len() == need).then_some(rgba.as_ref()),
+            FrameData::SharedRgba(rgba, _) => (rgba.len() == need).then_some(rgba.as_slice()),
             FrameData::RgbaGpuOnly { bytes, .. } => {
                 if level != 0 || frame != 0 {
                     return None;
@@ -150,6 +150,9 @@ pub(crate) struct FrameInner {
     /// Mirror of `matches!(frame.data, FrameData::RgbaGpuOnly { bytes: None, .. })`, updated under
     /// `frame` so atlas eviction and invalidation skip non-GPU-only slots lock-free.
     pub(crate) gpu_only_released: AtomicBool,
+    /// Mirror of `frame.on_reload.is_some()`, updated under `frame` so atlas lifecycle passes
+    /// identify reloadable GPU-only slots without taking the frame lock.
+    pub(crate) has_on_reload: AtomicBool,
     /// Dedicated wake sources belonging to derived `Pixels::with_animation_control` handles.
     derived: crate::animated::control::DerivedSources,
     /// Off-UI-thread GPU residency slot shared with `Image`'s `State` (unset for raw `Pixels`).
@@ -168,6 +171,14 @@ impl FrameInner {
     #[inline]
     pub(crate) fn is_gpu_only_released(&self) -> bool {
         self.gpu_only_released.load(Ordering::Acquire)
+    }
+
+    /// Whether this frame holds released `RgbaGpuOnly` pixels (`bytes: None`) with an `on_reload`
+    /// callback registered.
+    #[inline]
+    pub(crate) fn is_gpu_only_reloadable(&self) -> bool {
+        self.gpu_only_released.load(Ordering::Acquire)
+            && self.has_on_reload.load(Ordering::Acquire)
     }
 
     /// Drops the resident CPU bytes inside `FrameData::RgbaGpuOnly` when they still match
@@ -306,6 +317,7 @@ impl Pixels {
                 generation: AtomicU64::new(generation),
                 ticket: AtomicU64::new(0),
                 gpu_only_released: AtomicBool::new(false),
+                has_on_reload: AtomicBool::new(false),
                 derived: crate::animated::control::DerivedSources::default(),
                 gpu: std::sync::OnceLock::new(),
                 image_state: std::sync::OnceLock::new(),
@@ -331,7 +343,12 @@ impl Pixels {
         if Some(rgba.len()) != rgba_byte_len(width, height) || rgba.is_empty() {
             return Self::new();
         }
-        Self::with_frame(Frame::new(width, height, 1, FrameData::Rgba(Arc::new(rgba), ColorGamut::Srgb)))
+        Self::with_frame(Frame::new(
+            width,
+            height,
+            1,
+            FrameData::Rgba(Arc::new(LeasedRgba::new(rgba)), ColorGamut::Srgb),
+        ))
     }
 
     /// Creates a GPU-only handle owning straight-alpha sRGB RGBA8 bytes (`width * height * 4`
@@ -363,6 +380,7 @@ impl Pixels {
             generation: AtomicU64::new(1),
             ticket: AtomicU64::new(0),
             gpu_only_released: AtomicBool::new(false),
+            has_on_reload: AtomicBool::new(false),
             derived: crate::animated::control::DerivedSources::default(),
             gpu: std::sync::OnceLock::new(),
             image_state: std::sync::OnceLock::new(),
@@ -388,21 +406,58 @@ impl Pixels {
         if Some(rgba.len()) != rgba_byte_len(width, height) || rgba.is_empty() {
             return Self::new();
         }
-        Self::with_frame(Frame::new(width, height, 1, FrameData::SharedRgba(rgba, ColorGamut::Srgb)))
+        Self::with_frame(Frame::new(
+            width,
+            height,
+            1,
+            FrameData::SharedRgba(Arc::new(LeasedSharedRgba::new(rgba)), ColorGamut::Srgb),
+        ))
     }
 
     /// Registers a callback fired at most once per release/eviction episode when Rune needs a
-    /// GPU-only handle's CPU pixels again (device loss, hide/wake, unshown slot eviction, shelf
-    /// compaction, or a second window's atlas cache miss).
+    /// GPU-only handle's CPU pixels again (device loss, hide/wake, atlas capacity eviction, idle
+    /// rest, shelf compaction, or a second window's atlas cache miss).
     ///
-    /// Receives a borrowed `&Pixels` handle to this image and runs strictly outside all internal
-    /// locks, so `cb` may call [`Pixels::set_gpu_only`], [`Pixels::set_shared_gpu_only`],
-    /// [`Pixels::needs_reload`], or [`Pixels::take_reload_requested`] directly without capturing a
-    /// strong `Pixels` clone (avoiding reference cycles) and without deadlocking. Replaces any
-    /// previously registered callback.
+    /// While the `Pixels` handle stays live on a non-overflow shelf page, registering `on_reload`
+    /// keeps its released GPU slot resident across off-screen active frames and periodic active
+    /// trims until atlas capacity pressure (`IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` /
+    /// `IMAGE_ATLAS_MAX_PAGES`) or idle `rest()` / `clear()` / `invalidate()`.
+    ///
+    /// **Execution model:** `cb` runs **synchronously on the UI thread** during atlas lifecycle
+    /// passes (`end_frame`, `rest`, `clear`, `invalidate`, `place`, `drain_page_uploads`),
+    /// strictly outside all internal locks. Avoid heavy decode or rasterization inline—enqueue a
+    /// job onto a background worker thread and let that worker call [`Pixels::set_gpu_only`] or
+    /// [`Pixels::set_shared_gpu_only`] to push fresh bytes and wake the UI.
+    ///
+    /// Receives a borrowed `&Pixels` handle so `cb` does not need to capture a strong `Pixels`
+    /// clone (avoiding reference cycles) and replaces any previously registered callback.
+    ///
+    /// # Example (non-blocking worker hand-off)
+    /// ```no_run
+    /// use std::sync::{Mutex, mpsc};
+    /// use rune_image::Pixels;
+    ///
+    /// let (tx, rx) = mpsc::channel::<Pixels>();
+    /// let tx = Mutex::new(tx);
+    /// let pixels = Pixels::from_rgba_gpu_only(64, 64, vec![255; 64 * 64 * 4]);
+    /// pixels.on_reload(move |px| {
+    ///     if let Ok(tx) = tx.lock() {
+    ///         let _ = tx.send(px.clone());
+    ///     }
+    /// });
+    ///
+    /// std::thread::spawn(move || {
+    ///     while let Ok(px) = rx.recv() {
+    ///         let (w, h) = px.size();
+    ///         let rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+    ///         px.set_gpu_only(w, h, rgba);
+    ///     }
+    /// });
+    /// ```
     pub fn on_reload(&self, cb: impl Fn(&Pixels) + Send + Sync + 'static) {
         let prev = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.has_on_reload.store(true, Ordering::Release);
             frame.on_reload.replace((Arc::new(cb), Arc::downgrade(&self.source)))
         };
         drop(prev);
@@ -637,7 +692,7 @@ impl Pixels {
     pub fn rgba(&self) -> Vec<u8> {
         let data = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data.clone();
         match data {
-            FrameData::Rgba(rgba, _) => (*rgba).clone(),
+            FrameData::Rgba(rgba, _) => rgba.data.clone(),
             FrameData::SharedRgba(rgba, _) => rgba.to_vec(),
             FrameData::RgbaGpuOnly { bytes: Some(rgba), .. } => rgba.as_slice().to_vec(),
             FrameData::Empty
@@ -657,6 +712,17 @@ impl Pixels {
         }
     }
 
+    /// Bytes currently leased on `IMAGE_CACHES_GAUGE` by an owned or shared raw RGBA frame.
+    #[cfg(test)]
+    pub(crate) fn rgba_lease_bytes(&self) -> usize {
+        match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
+            FrameData::Rgba(rgba, _) => rgba.leased_bytes(),
+            FrameData::SharedRgba(rgba, _) => rgba.leased_bytes(),
+            FrameData::RgbaGpuOnly { bytes: Some(rgba), .. } => rgba.leased_bytes(),
+            _ => 0,
+        }
+    }
+
     /// Holds the frame lock until dropped, so tests can pause a concurrent pixel update.
     #[cfg(test)]
     pub(crate) fn hold_frame(&self) -> impl Drop + '_ {
@@ -665,7 +731,7 @@ impl Pixels {
 
     /// Weak handle to the current streaming RGBA buffer, so tests can verify reference counts.
     #[cfg(test)]
-    fn rgba_weak(&self) -> Option<std::sync::Weak<Vec<u8>>> {
+    fn rgba_weak(&self) -> Option<std::sync::Weak<LeasedRgba>> {
         match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
             FrameData::Rgba(rgba, _) => Some(Arc::downgrade(rgba)),
             FrameData::Empty
@@ -676,10 +742,10 @@ impl Pixels {
         }
     }
 
-    /// Raw pointer to the current streaming `Arc<Vec<u8>>` without taking a `Weak` count, so
+    /// Raw pointer to the current streaming `Arc<LeasedRgba>` without taking a `Weak` count, so
     /// tests can verify in-place `Arc` reuse.
     #[cfg(test)]
-    fn rgba_arc_ptr(&self) -> Option<*const Vec<u8>> {
+    fn rgba_arc_ptr(&self) -> Option<*const LeasedRgba> {
         match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
             FrameData::Rgba(rgba, _) => Some(Arc::as_ptr(rgba)),
             FrameData::Empty

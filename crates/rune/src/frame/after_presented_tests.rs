@@ -445,3 +445,113 @@ fn tracker_wayland_discard_retry_waits_for_other_in_flight_batches_and_coalesces
     );
     assert!(tracker.is_empty());
 }
+
+#[test]
+fn tracker_drawable_supersession_carries_forward_and_fires_presented_on_newer_seq() {
+    let t2 = crate::time::now() + Duration::from_millis(16);
+    let mut tracker = AfterPresentedTracker::default();
+    let mut out = Vec::new();
+
+    // Frame 1 arms callback 10 on Drawable(1).
+    assert!(tracker.push(WaitKind::Drawable(1), vec![10]).is_empty());
+    // Frame 2 supersedes on a live shown window: appends seq 2 (deduplicated) and arms callback 20.
+    tracker.rearm_drawable(2);
+    tracker.rearm_drawable(2);
+    assert!(tracker.push(WaitKind::Drawable(2), vec![20]).is_empty());
+
+    let mut waiting = Vec::new();
+    tracker.extend_waiting_drawables(&mut waiting);
+    assert_eq!(waiting, vec![1, 2]);
+
+    // Drawable(1) reports presentedTime == 0.0 (Discarded): callback 10 stays armed on seq 2.
+    tracker.complete_drawable(1, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty(), "superseded drawable discard must stay armed on newer in-flight seq");
+    assert!(tracker.has_pending_drawable());
+    waiting.clear();
+    tracker.extend_waiting_drawables(&mut waiting);
+    assert_eq!(waiting, vec![2]);
+
+    // Drawable(2) scans out with timestamp `t2`: both Frame 1's carried-forward callback 10 and
+    // Frame 2's callback 20 receive Presented(Some(t2)).
+    tracker.complete_drawable(2, PresentedOutcome::Presented(Some(t2)), &mut out);
+    assert_eq!(
+        out,
+        vec![
+            (10, PresentedOutcome::Presented(Some(t2))),
+            (20, PresentedOutcome::Presented(Some(t2))),
+        ]
+    );
+    assert!(tracker.is_empty());
+    assert!(!tracker.has_pending_drawable());
+}
+
+#[test]
+fn tracker_drawable_supersession_all_discarded_delivers_discarded_and_early_present_wins() {
+    let t1 = crate::time::now() + Duration::from_millis(8);
+    let t2 = t1 + Duration::from_millis(16);
+    let mut tracker = AfterPresentedTracker::default();
+    let mut out = Vec::new();
+
+    // 1. Both seq 1 and superseding seq 2 discard: delivers Discarded cleanly with zero hang/leak.
+    assert!(tracker.push(WaitKind::Drawable(1), vec![10]).is_empty());
+    tracker.rearm_drawable(2);
+    tracker.complete_drawable(1, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty());
+    assert!(tracker.has_pending_drawable());
+    tracker.complete_drawable(2, PresentedOutcome::Discarded, &mut out);
+    assert_eq!(out, vec![(10, PresentedOutcome::Discarded)]);
+    assert!(tracker.is_empty());
+    out.clear();
+
+    // 2. If seq 3 still scans out before seq 4, callback 30 fires immediately on seq 3 and never
+    //    double-fires when seq 4 later completes.
+    assert!(tracker.push(WaitKind::Drawable(3), vec![30]).is_empty());
+    tracker.rearm_drawable(4);
+    tracker.complete_drawable(3, PresentedOutcome::Presented(Some(t1)), &mut out);
+    assert_eq!(out, vec![(30, PresentedOutcome::Presented(Some(t1)))]);
+    assert!(tracker.is_empty());
+    out.clear();
+    tracker.complete_drawable(4, PresentedOutcome::Presented(Some(t2)), &mut out);
+    assert!(out.is_empty());
+
+    // 3. Hide/close (`discard_all`) while multiple seqs are tracked delivers Discarded cleanly.
+    assert!(tracker.push(WaitKind::Drawable(5), vec![50]).is_empty());
+    tracker.rearm_drawable(6);
+    tracker.discard_all(&mut out);
+    assert_eq!(out, vec![(50, PresentedOutcome::Discarded)]);
+    assert!(tracker.is_empty());
+}
+
+#[test]
+fn tracker_surface_replacement_discards_old_generation_waiters_and_isolates_new_surface() {
+    let t_new = crate::time::now() + Duration::from_millis(24);
+    let mut tracker = AfterPresentedTracker::default();
+    let mut out = Vec::new();
+
+    // Surface gen 0 arms callback 10 on Drawable(1) and carries forward onto Drawable(2).
+    assert!(tracker.push(WaitKind::Drawable(1), vec![10]).is_empty());
+    tracker.rearm_drawable(2);
+    assert!(tracker.has_pending_drawable());
+
+    // GPU recovery or same-device surface recreation replaces the surface: old-generation waiters
+    // MUST be discarded immediately and can never receive `Presented` from a replacement surface.
+    tracker.on_surface_replaced(&mut out);
+    assert_eq!(out, vec![(10, PresentedOutcome::Discarded)]);
+    assert!(tracker.is_empty());
+    assert!(!tracker.has_pending_drawable());
+    out.clear();
+
+    // Late completions arriving for old-surface seqs after replacement are ignored.
+    tracker.complete_drawable(1, PresentedOutcome::Presented(Some(t_new)), &mut out);
+    tracker.complete_drawable(2, PresentedOutcome::Presented(Some(t_new)), &mut out);
+    assert!(out.is_empty());
+
+    // A waiter pushed on the replacement surface (gen 1) carries forward and completes normally.
+    assert!(tracker.push(WaitKind::Drawable(3), vec![30]).is_empty());
+    tracker.rearm_drawable(4);
+    tracker.complete_drawable(3, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty());
+    tracker.complete_drawable(4, PresentedOutcome::Presented(Some(t_new)), &mut out);
+    assert_eq!(out, vec![(30, PresentedOutcome::Presented(Some(t_new)))]);
+    assert!(tracker.is_empty());
+}

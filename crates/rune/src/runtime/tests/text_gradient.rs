@@ -250,7 +250,10 @@ fn gradient_glyph_cache_enforces_limits_and_reuses_across_translation() {
     assert!(initial_bytes > 0);
 
     // Whole-pixel translation (scrolling) reuses the exact same cached RGBA entries!
-    rt.update(|dy, _| *dy = 24.0);
+    rt.update(|dy, tx| {
+        *dy = 24.0;
+        tx.instant();
+    });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.paint.gradient_glyphs.len(), initial_entries, "whole-pixel shift must hit gradient glyph cache without adding entries");
     assert_eq!(rt.paint.gradient_glyphs.bytes(), initial_bytes);

@@ -7,6 +7,56 @@ use crate::el::Pin;
 use super::*;
 
 #[inline]
+fn is_fixed_lp(d: LengthPercentage) -> bool {
+    let raw = d.into_raw();
+    raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite()
+}
+
+#[inline]
+pub(super) fn is_fixed_lpa(d: LengthPercentageAuto) -> bool {
+    let raw = d.into_raw();
+    raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite()
+}
+
+#[inline]
+pub(super) fn is_auto_or_fixed_lpa(d: LengthPercentageAuto) -> bool {
+    let raw = d.into_raw();
+    raw.tag() == CompactLength::AUTO_TAG
+        || (raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite())
+}
+
+pub(super) fn fixed_box_edges_ok(st: &CompactStyle) -> Option<(f32, f32)> {
+    let pad = st.padding();
+    let bdr = CoreStyle::border(st);
+    let mrg = CoreStyle::margin(st);
+    let ins = st.inset();
+    let all_ok = [pad.left, pad.right, pad.top, pad.bottom]
+        .into_iter()
+        .all(is_fixed_lp)
+        && [bdr.left, bdr.right, bdr.top, bdr.bottom]
+            .into_iter()
+            .all(is_fixed_lp)
+        && [mrg.left, mrg.right, mrg.top, mrg.bottom]
+            .into_iter()
+            .all(is_fixed_lpa)
+        && [ins.left, ins.right, ins.top, ins.bottom]
+            .into_iter()
+            .all(is_auto_or_fixed_lpa);
+    if !all_ok {
+        return None;
+    }
+    let hx = pad.left.into_raw().value()
+        + pad.right.into_raw().value()
+        + bdr.left.into_raw().value()
+        + bdr.right.into_raw().value();
+    let hy = pad.top.into_raw().value()
+        + pad.bottom.into_raw().value()
+        + bdr.top.into_raw().value()
+        + bdr.bottom.into_raw().value();
+    Some((hx, hy))
+}
+
+#[inline]
 fn inner_content_size(bl: BoxLayout) -> Option<(f32, f32)> {
     if !bl.w.is_finite()
         || bl.w < 0.0
@@ -495,6 +545,47 @@ pub(super) fn validate_boundary_style_and_spine(
     Ok(())
 }
 
+/// Returns `true` when a node carrying `pixel_aspect` depends on intrinsic image aspect ratio
+/// for layout sizing. Only boxes where BOTH `width` and `height` are explicitly definite
+/// (`Length` or `Percent`) keep layout geometry invariant of decoded image aspect ratio and do
+/// not block `LayoutBoundary`.
+#[inline]
+pub(in crate::runtime::commit::remount) fn node_has_blocking_pixel_aspect(
+    n: &Node,
+    st: Option<&CompactStyle>,
+) -> bool {
+    if !n.cold.get().is_some_and(|c| c.pixel_aspect.is_some()) {
+        return false;
+    }
+    if let Some(st) = st {
+        let sz = st.size();
+        if is_definite_dim(sz.width) && is_definite_dim(sz.height) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when a vertical `virtual_grid`'s column layout is width-invariant under its
+/// owning scrollport (which `validate_boundary_style_and_spine` proves keeps a fixed inner
+/// border-box width across the remount).
+#[inline]
+pub(super) fn grid_width_invariant_for_boundary(
+    nodes: &[Node],
+    v: &crate::el::virtual_list::VirtualList,
+    old_list_idx: usize,
+) -> bool {
+    let Some(list_node) = nodes.get(old_list_idx) else {
+        return false;
+    };
+    !list_node.hidden()
+        && list_node.local.w.is_finite()
+        && list_node.local.w > 0.0
+        && v.grid_cols > 0
+        && (!v.has_grid_full_rows()
+            || (v.grid_avail_w.is_finite() && (list_node.local.w - v.grid_avail_w).abs() <= 0.5))
+}
+
 #[inline]
 fn validate_interior_node(
     taffy: &LayoutEngine,
@@ -516,7 +607,7 @@ fn validate_interior_node(
         return Err(RemountBoundaryBlocker::InteriorHazard);
     }
     if let Some(c) = n.cold.get() {
-        if c.pixel_aspect.is_some() {
+        if node_has_blocking_pixel_aspect(n, Some(taffy.style(n.taffy))) {
             return Err(RemountBoundaryBlocker::SizingOrEpoch);
         }
         if let Some(r) = c.rare.get() {

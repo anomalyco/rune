@@ -156,8 +156,8 @@ impl RuntimeCore {
                 let mut cur = i;
                 while let Some(p) = self.tree.nodes[cur].parent() {
                     if let Some(v) = self.commit.virtuals.get(self.tree.nodes[p].path.as_str()) {
-                        let row_key = self.tree.nodes[cur].key.clone()?;
-                        let row_index = v.index_of(&row_key)?;
+                        let row_key = self.tree.nodes[cur].key.as_deref()?;
+                        let row_index = v.index_of(row_key)?;
                         let row_path = &self.tree.nodes[cur].path;
                         let rel_path = if i == cur {
                             String::new()
@@ -166,7 +166,7 @@ impl RuntimeCore {
                         };
                         return Some(VirtualEnd {
                             list_path: self.tree.nodes[p].path.to_string(),
-                            row_key: row_key.to_string(),
+                            row_key: row_key.to_owned(),
                             row_index,
                             rel_path,
                             offset,
@@ -280,7 +280,7 @@ impl RuntimeCore {
         let list_node = self.live(list_path)?;
         let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
         let row_node = self.tree.direct_child_by_path(list_node, self.tree.nodes.len(), &row_path)?;
-        let mut hasher = rustc_hash::FxHasher::default();
+        let mut hasher = rune_core::fx::FxHasher::default();
         for j in (row_node..self.tree.nodes.len()).take_while(|&j| self.tree.is_descendant(j, row_node)) {
             if self.is_selectable(j)
                 && !self.subtree_exiting(j)
@@ -516,7 +516,7 @@ impl RuntimeCore {
 
     /// After a commit: drop a selection whose texts went away, stopped being selectable or
     /// changed what it selected, or whose texts between its ends changed.
-    pub(crate) fn prune_text_selection(&mut self) {
+    pub(in crate::runtime) fn prune_text_selection_impl(&mut self) {
         if self.is_host_selection() { self.prune_host_selection(); return; }
         if self.edit.selectable.phase.selection().is_none() { self.sync_frozen_selection(); return; }
         let mut rebind = false;

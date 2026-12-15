@@ -35,7 +35,7 @@ impl RuntimeCore {
             if !self.paint.fast.had_any_surface && self.surfaces.is_empty() {
                 return false;
             }
-            self.surfaces.iter().any(|s| s.surface.video().is_some())
+            crate::runtime::hooks::has_pull_video(&self.surfaces)
         }
         #[cfg(not(feature = "media"))]
         {
@@ -62,7 +62,7 @@ impl RuntimeCore {
         for keep in self.scroll.requests.keeps() {
             if let Some(hold) = &keep.hold
                 && (hold.just_finished_give
-                    || hold.just_finished_shut
+                    || hold.just_finished_shut_frames > 0
                     || self.fold_header_giving(&hold.path)
                     || self.fold_header_shut(&hold.path))
             {
@@ -88,10 +88,12 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[s].id) else {
                 return false;
             };
+            if self.pointer.touch_scroll().is_some() {
+                return false;
+            }
             if st.moving()
                 || st.direct()
                 || st.coast() != 0.0
-                || st.held
                 || st.nudge.due().is_some()
                 || st.slack.moving()
                 || st.slack.height() == 0.0
@@ -103,29 +105,13 @@ impl RuntimeCore {
         true
     }
 
-    /// Whether any mounted element shader binds a `Live` uniform or auxiliary `Pixels` texture
-    /// (`s.has_live() || s.has_textures()`), matching `cache_layer.rs` so live-uniform and
-    /// texture-backed shaders fail closed on idle-build skipping while static non-clock shaders
-    /// remain eligible.
+    /// Whether any painted `ElementShaderDraw` is dynamic (clock, `Live` uniform, or auxiliary
+    /// `Pixels` texture) or lacks a verified owning mounted static `El::shader` node, so dynamic
+    /// or synthetic/orphan shaders fail closed on idle-build skipping while mounted static
+    /// non-clock shaders remain eligible.
+    #[inline]
     fn has_dynamic_element_shader(&self) -> bool {
-        if self.paint.element_shaders().is_empty() {
-            return false;
-        }
-        let is_dynamic = |n: &crate::runtime::Node| {
-            n.vis
-                .cold
-                .get()
-                .and_then(|vc| vc.shader.as_ref())
-                .is_some_and(|s| s.has_live() || s.has_textures())
-        };
-        if let Some(lists) = self.tree.fresh_node_lists(self.commit.commit_gen()) {
-            lists
-                .live_sources
-                .iter()
-                .any(|&i| self.tree.nodes.get(i).is_some_and(is_dynamic))
-        } else {
-            self.tree.nodes.iter().any(is_dynamic)
-        }
+        self.has_dynamic_or_unowned_element_shader()
     }
 
     /// Universal preconditions shared by zero-patch idle skips, tooltip-fade overlay redraws, and
@@ -204,11 +190,21 @@ impl RuntimeCore {
     /// externally-polled paint inputs, so a subsequent quiet frame with an identical
     /// [`IdlePaintStamp`] is guaranteed to emit bit-identical instances and hit tables.
     fn idle_paint_eligible(&self) -> bool {
-        // A future hard-blink caret wake (`BlinkEffect::WakeAt`) lives in `motion.loop_wake`.
-        // Permit skipping while `self.clock < due` and the sole armed wake matches `caret_blink.due()`,
-        // keeping the armed wake intact across skipped quiet frames.
-        let loop_wake_ok = match self.motion.loop_wake() {
-            None => true,
+        // Inspect each wake lane separately (`raw_loop_wake`, `image_wake`, `scroll_hold_wake`)
+        // instead of only the combined min `motion.loop_wake()`, so an earlier `scroll_hold_wake`
+        // can never mask (or drop upon expiry) a pending delayed loop wake or animated-image wake.
+        let scroll_hold_ok = self
+            .motion
+            .scroll_hold_wake()
+            .is_none_or(|(due, _)| self.clock < due);
+        let image_wake_ok = self.motion.image_wake().is_none();
+        let caret_blink_ok = self
+            .edit
+            .caret_blink
+            .due()
+            .is_none_or(|(_, blink_due)| self.clock + 1e-9 < blink_due);
+        let raw_loop_wake_ok = match self.motion.raw_loop_wake() {
+            None => caret_blink_ok && self.slack_hold_wake_at().is_none(),
             Some((due, at)) => {
                 self.clock < due
                     && (self
@@ -223,8 +219,11 @@ impl RuntimeCore {
         };
         self.idle_paint_base_eligible(false, false, false)
             && !self.motion.loops_active()
-            && loop_wake_ok
-            && !self.paint.fast.had_painted_loop
+            && scroll_hold_ok
+            && image_wake_ok
+            && caret_blink_ok
+            && raw_loop_wake_ok
+            && !self.has_running_painted_loop()
             && !self.paint.animated_icons()
             && !self.paint.animated_icons_shown()
             && self.paint.icon_anim_wake().is_none()
@@ -243,7 +242,7 @@ impl RuntimeCore {
             && end == self.instances.len()
             && self.idle_paint_base_eligible(false, false, true)
             && !self.motion.loops_active()
-            && !self.paint.fast.had_painted_loop
+            && !self.has_running_painted_loop()
             && !self.paint.animated_icons()
             && !self.paint.animated_icons_shown()
             && self.paint.icon_anim_wake().is_none()
@@ -302,6 +301,9 @@ impl RuntimeCore {
             return IdleBuildSkip::Rebuild;
         }
         let cur = self.compute_idle_paint_stamp();
+        if self.has_hard_caret_slot() && cur.caret_blink_stamp != prev.caret_blink_stamp {
+            return self.try_skip_quiet_loop_build(prev);
+        }
         if shape_only {
             let spliced = if passive_only {
                 cur == prev && self.try_splice_passive_frame()
@@ -361,6 +363,11 @@ impl RuntimeCore {
                 self.paint.fast.pixels_build_skips += 1;
             }
             return IdleBuildSkip::Skipped { animating: false };
+        }
+        if let Some((_, blink_due)) = self.edit.caret_blink.due()
+            && blink_due > self.clock
+        {
+            self.wake_for_caret_blink(blink_due);
         }
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);
@@ -472,10 +479,21 @@ impl RuntimeCore {
             return IdleBuildSkip::Rebuild;
         }
         let cur = self.compute_idle_paint_stamp();
-        let stamp_ok = if has_dirty_shapes && self.has_dirty_active_shape() {
-            cur.matches_ignoring_active_shapes(prev)
-        } else {
+        let ignore_active_shapes = has_dirty_shapes && self.has_dirty_active_shape();
+        let ignore_hard_caret = self.has_hard_caret_slot();
+        let stamp_ok = if !ignore_active_shapes && !ignore_hard_caret {
             cur == prev
+        } else {
+            let (mut a, mut b) = (cur, prev);
+            if ignore_active_shapes {
+                a.active_shape_hash = 0;
+                b.active_shape_hash = 0;
+            }
+            if ignore_hard_caret {
+                a.caret_blink_stamp = 0;
+                b.caret_blink_stamp = 0;
+            }
+            a == b
         };
         if !stamp_ok {
             return IdleBuildSkip::Rebuild;
@@ -529,7 +547,7 @@ impl RuntimeCore {
             && ((!animating && (self.idle_paint_eligible() || self.tooltip_fade_only_eligible()))
                 || (only_quiet_anim
                     && self.idle_paint_base_eligible(true, true, false)
-                    && self.quiet_scene_and_moved_clean()
+                    && self.quiet_moved_clean()
                     && self.quiet_loop_slots_eligible()));
         self.paint.fast.idle_stamp = eligible.then(|| self.compute_idle_paint_stamp());
     }

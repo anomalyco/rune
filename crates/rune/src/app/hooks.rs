@@ -12,9 +12,7 @@ use super::*;
 ///
 /// let spec = AppSpec::new("Draft", (480.0, 320.0), || true, |_, _| el());
 /// App::new(spec)
-///     .on_close_request(|has_unsaved, _| {
-///         if *has_unsaved { CloseResponse::Defer } else { CloseResponse::Close }
-///     })
+///     .on_close_request(|dirty, _| if *dirty { CloseResponse::Defer } else { CloseResponse::Close })
 ///     .run();
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,44 +32,35 @@ pub(crate) enum TurnScope<S> {
     WithKey { enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>) },
 }
 
-impl<S> Clone for TurnScope<S> {
-    fn clone(&self) -> Self { *self }
-}
-
+impl<S> Clone for TurnScope<S> { fn clone(&self) -> Self { *self } }
 impl<S> Copy for TurnScope<S> {}
 
 impl<S> TurnScope<S> {
+    #[inline]
     pub(crate) fn enter(self, state: &mut S, key: Option<&str>) {
         match self {
-            Self::Simple { enter, .. } => {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::enter", enter, state);
-                #[cfg(not(feature = "hot"))]
-                enter(state);
-            }
-            Self::WithKey { enter, .. } => {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::enter", enter, state, key);
-                #[cfg(not(feature = "hot"))]
-                enter(state, key);
-            }
+            #[cfg(feature = "hot")]
+            Self::Simple { enter, .. } => crate::hot::patched_or_original!("turn_scope::enter", enter, state),
+            #[cfg(not(feature = "hot"))]
+            Self::Simple { enter, .. } => enter(state),
+            #[cfg(feature = "hot")]
+            Self::WithKey { enter, .. } => crate::hot::patched_or_original!("turn_scope::enter", enter, state, key),
+            #[cfg(not(feature = "hot"))]
+            Self::WithKey { enter, .. } => enter(state, key),
         }
     }
 
+    #[inline]
     pub(crate) fn leave(self, state: &mut S, key: Option<&str>) {
         match self {
-            Self::Simple { leave, .. } => {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::leave", leave, state);
-                #[cfg(not(feature = "hot"))]
-                leave(state);
-            }
-            Self::WithKey { leave, .. } => {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::leave", leave, state, key);
-                #[cfg(not(feature = "hot"))]
-                leave(state, key);
-            }
+            #[cfg(feature = "hot")]
+            Self::Simple { leave, .. } => crate::hot::patched_or_original!("turn_scope::leave", leave, state),
+            #[cfg(not(feature = "hot"))]
+            Self::Simple { leave, .. } => leave(state),
+            #[cfg(feature = "hot")]
+            Self::WithKey { leave, .. } => crate::hot::patched_or_original!("turn_scope::leave", leave, state, key),
+            #[cfg(not(feature = "hot"))]
+            Self::WithKey { leave, .. } => leave(state, key),
         }
     }
 }
@@ -191,6 +180,7 @@ impl<S: 'static> App<S> {
         /// registered). Drop non-essential app caches here and return whether visible state changed
         /// (normally `false`).
         on_memory_warning(f: fn(&mut S, &mut Tx) -> bool) => on_memory_warning;
+    } app_setters! { @opt_hook
         /// Hear the input method for an editor the app draws itself, whose caret is marked with
         /// [`El::ime_cursor`](crate::El::ime_cursor): `Ime::Preedit` with its cursor range (draw it
         /// at the caret, not yet in the text; empty ends it), `Ime::Commit` (insert it) and
@@ -203,7 +193,9 @@ impl<S: 'static> App<S> {
         /// CJK conversion, the emoji picker, dictation), as for `text_input`. While a composition
         /// is open, Return and Escape go to the input method, not `on_key`. Supported on native
         /// windows, mobile, and Web (through the hidden textarea proxy while `El::ime_cursor` is drawn).
-        on_ime(f: fn(&mut S, &crate::Ime, &mut Tx) -> bool) => runtime.on_ime;
+        on_ime(f: fn(&mut S, &crate::Ime, &mut Tx) -> bool) => runtime.on_ime; crate::runtime::hooks::register_edit;
+    }
+    app_setters! { @opt
         /// iOS: fallback handler for VoiceOver's Magic Tap gesture (two-finger double tap,
         /// `accessibilityPerformMagicTap`) when no live, enabled, modal-allowed ancestor of the
         /// VoiceOver-focused element handles it via
@@ -250,6 +242,7 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => runtime.on_back_gesture;
+    } app_setters! { @opt_hook
         /// In-window handler for a text field's context menu (right-click, Menu key, Shift+F10) on
         /// platforms where [`crate::popup_menu_supported`] is false (such as Linux), or on macOS
         /// and Windows when opted in via [`Self::in_window_popup_menus`].
@@ -269,7 +262,9 @@ impl<S: 'static> App<S> {
         ///         s.menu = Some(req);
         ///     });
         /// ```
-        on_field_menu(f: fn(&mut S, crate::FieldMenuRequest, &mut Tx)) => runtime.on_field_menu;
+        on_field_menu(f: fn(&mut S, crate::FieldMenuRequest, &mut Tx)) => runtime.on_field_menu; crate::runtime::hooks::register_edit;
+    }
+    app_setters! { @opt
         /// Intercepts a user-initiated window-close request (the native close button, Alt+F4, the
         /// window menu's Close, macOS unhandled ⌘W / Window › Close, and assistive activation of the
         /// custom close button) before the window hides, changes lifecycle or first-frame state, or
@@ -417,13 +412,13 @@ impl<S: 'static> App<S> {
         /// - **Web:** `visibilitychange` foreground resume with `Date.getTimezoneOffset()` and
         ///   coarse wall-clock drift detection.
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => runtime.on_clock_change;
-        /// Runs on the UI thread when the OS clipboard changes. Strictly opt-in: no listener or
-        /// background watcher runs unless registered (Windows `WM_CLIPBOARDUPDATE`, macOS 250 ms
-        /// `NSPasteboard.changeCount` poll, Linux Wayland data-control / focused `wl_data_device`
-        /// / X11 `XFixes`, iOS `UIPasteboardChangedNotification`, Android listener; no-op on web).
-        /// Headless scripts deliver it with `{"clipboard_change": true}`.
-        on_clipboard_change(f: fn(&mut S, &mut Tx)) => on_clipboard_change;
-        /// macOS: runs on the main thread with each link the system opens with this app
+    }
+    /// Runs on the UI thread when the OS clipboard changes. Strictly opt-in: no listener or
+    /// background watcher runs unless registered (Windows `WM_CLIPBOARDUPDATE`, macOS 250 ms
+    /// `NSPasteboard.changeCount` poll, Linux Wayland/X11, iOS, Android; no-op on web).
+    /// Headless scripts deliver it with `{"clipboard_change": true}`.
+    pub fn on_clipboard_change(mut self, f: fn(&mut S, &mut Tx)) -> Self { #[cfg(not(target_arch = "wasm32"))] crate::clipboard::watch::register_clipboard_watch(); self.on_clipboard_change = Some(f); self }
+    app_setters! { @opt /// macOS: runs on the main thread with each link the system opens with this app
         /// (`myapp://...`, from `open`, a browser or another app), including the one that launched
         /// it, which runs before the window's first frame. Each runs in arrival order as an
         /// `AppHandle::update`, so a window it opens through a handle opens in the same turn. The
@@ -769,10 +764,8 @@ impl<S: 'static> App<S> {
     /// [`Runtime::with_window`](crate::Runtime::with_window)). Use [`Self::turn_scope_with_key`]
     /// to also receive the active window's key. Replaces any earlier `turn_scope` or
     /// `turn_scope_with_key` on this app.
-    pub fn turn_scope(mut self, enter: fn(&mut S), leave: fn(&mut S)) -> Self {
-        self.runtime.turn_scope = Some(TurnScope::Simple { enter, leave });
-        self
-    }
+    #[inline]
+    pub fn turn_scope(mut self, enter: fn(&mut S), leave: fn(&mut S)) -> Self { self.runtime.turn_scope = Some(TurnScope::Simple { enter, leave }); self }
 
     /// Like [`Self::turn_scope`], but passes the active window's key (`Option<&str>`, matching
     /// [`Cx::window_key`](crate::Cx::window_key) and [`Tx::window_key`](crate::Tx::window_key))
@@ -790,28 +783,16 @@ impl<S: 'static> App<S> {
     /// use rune::{App, AppSpec, el};
     ///
     /// #[derive(Default)]
-    /// struct State {
-    ///     active: Option<u32>,
-    ///     per_window: HashMap<String, u32>,
-    /// }
-    ///
+    /// struct State { active: Option<u32>, per_window: HashMap<String, u32> }
     /// fn enter(s: &mut State, key: Option<&str>) {
-    ///     if let Some(k) = key {
-    ///         s.active = s.per_window.remove(k).or(Some(0));
-    ///     }
+    ///     if let Some(k) = key { s.active = s.per_window.remove(k).or(Some(0)); }
     /// }
-    ///
     /// fn leave(s: &mut State, key: Option<&str>) {
-    ///     if let (Some(k), Some(v)) = (key, s.active.take()) {
-    ///         s.per_window.insert(k.to_owned(), v);
-    ///     }
+    ///     if let (Some(k), Some(v)) = (key, s.active.take()) { s.per_window.insert(k.to_owned(), v); }
     /// }
-    ///
     /// let _app = App::new(AppSpec::new("Main", (480.0, 320.0), State::default, |_, _| el()))
     ///     .turn_scope_with_key(enter, leave);
     /// ```
-    pub fn turn_scope_with_key(mut self, enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>)) -> Self {
-        self.runtime.turn_scope = Some(TurnScope::WithKey { enter, leave });
-        self
-    }
+    #[inline]
+    pub fn turn_scope_with_key(mut self, enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>)) -> Self { self.runtime.turn_scope = Some(TurnScope::WithKey { enter, leave }); self }
 }

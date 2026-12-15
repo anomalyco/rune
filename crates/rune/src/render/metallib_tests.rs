@@ -21,7 +21,7 @@ fn dump_uber_msl() {
     println!("---BEGIN_OPTIONS_FNV64---\n{options_hash:016x}\n---END_OPTIONS_FNV64---");
     println!("---BEGIN_VS_MSL---\n{vs_msl}---END_VS_MSL---");
     println!("---BEGIN_FS_MSL---\n{fs_msl}---END_FS_MSL---");
-    #[cfg(feature = "metal-backend")]
+    #[cfg(all(feature = "metal-backend", feature = "metal-wgsl-compiler"))]
     {
         let native = native_uber_msl(&wgsl);
         println!("---BEGIN_NATIVE_MSL_BLAKE3---\n{}\n---END_NATIVE_MSL_BLAKE3---", native_uber_msl_hash(&native).to_hex());
@@ -37,7 +37,7 @@ fn dump_uber_msl() {
     println!("---BEGIN_WINDFOIL_ABI_FNV64---\n{:016x}\n---END_WINDFOIL_ABI_FNV64---", super::super::variant::windfoil_abi_hash());
     println!("---BEGIN_WINDFOIL_VS_MSL---\n{vs_msl}---END_WINDFOIL_VS_MSL---");
     println!("---BEGIN_WINDFOIL_FS_MSL---\n{fs_msl}---END_WINDFOIL_FS_MSL---");
-    #[cfg(feature = "metal-backend")]
+    #[cfg(all(feature = "metal-backend", feature = "metal-wgsl-compiler"))]
     {
         let native = crate::gpu::metal::render_msl(&windfoil, &entries, NATIVE_MSL_VERSION);
         println!("---BEGIN_WINDFOIL_NATIVE_VS_MSL---\n{}---END_WINDFOIL_NATIVE_VS_MSL---", native[0]);
@@ -100,6 +100,7 @@ pub const UBER_WGSL_BLAKE3: &str = \"{wgsl_hash}\";", uber_abi_hash());
         assert!(UBER_NATIVE_METALLIB.starts_with(b"MTLB") && UBER_NATIVE_METALLIB.len() > 1024);
         assert_eq!(fnv1a64(UBER_NATIVE_METALLIB), UBER_NATIVE_METALLIB_FNV64,
             "crates/rune-render/src/shaders/uber_native.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh");
+        #[cfg(feature = "metal-wgsl-compiler")]
         assert_eq!(native_uber_msl_hash(&native_uber_msl(&wgsl)).to_hex().as_str(), UBER_NATIVE_MSL_BLAKE3,
             "the Metal backend's MSL or its compile flags changed; run scripts/precompile-metal-shaders.sh");
     }
@@ -122,30 +123,92 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     );
 
     let table = include_str!("../../../rune-gpu/src/metal/builtin_table.rs");
-    let sources_block = table
-        .split("const SOURCES:")
-        .nth(1)
-        .and_then(|s| s.split("];").next())
-        .expect("builtin_table.rs SOURCES");
-    let recorded: Vec<&str> = sources_block.split('"').skip(1).step_by(2).collect();
-    assert!(!recorded.is_empty(), "builtin_table.rs SOURCES must not be empty");
+    fn parse_sources<'a>(src: &'a str, marker: &str) -> Vec<&'a str> {
+        let block = src
+            .split(marker)
+            .nth(1)
+            .and_then(|s| s.split("];").next())
+            .unwrap_or_else(|| panic!("missing {marker}"));
+        block.split('"').skip(1).step_by(2).collect()
+    }
+    let macos_recorded = parse_sources(table, "const MACOS_SOURCES:");
+    let ios_recorded = parse_sources(table, "const IOS_SOURCES:");
+    assert!(!macos_recorded.is_empty(), "builtin_table.rs MACOS_SOURCES must not be empty");
+    assert!(!ios_recorded.is_empty(), "builtin_table.rs IOS_SOURCES must not be empty");
 
     let clip = include_str!("../../../rune-render/src/shaders/clip.wgsl");
-    let rune_shaders: [(&str, String); 6] = [
-        ("rune/uber (classic)", super::super::uber_wgsl::classic().to_owned()),
+    let core_shaders: [(&str, String); 3] = [
+        (
+            "rune/glyph_compact.wgsl",
+            format!("{clip}\n{}", include_str!("../../../rune-render/src/shaders/glyph_compact.wgsl")),
+        ),
+        (
+            "rune/glyph_compact_unfaded.wgsl",
+            include_str!("../../../rune-render/src/shaders/glyph_compact_unfaded.wgsl").to_owned(),
+        ),
+        (
+            "rune/surface_alpha.wgsl",
+            include_str!("../../../rune-render/src/shaders/surface_alpha.wgsl").to_owned(),
+        ),
+    ];
+    for (name, wgsl) in &core_shaders {
+        let hash = super::super::builtin_wgsl_hash(wgsl);
+        assert!(
+            macos_recorded.binary_search(&hash.as_str()).is_ok(),
+            "core built-in shader {name} (blake3 {hash}) is missing from MACOS_SOURCES in crates/rune-gpu/src/metal/builtin_table.rs; run scripts/precompile-metal-shaders.sh on a Mac"
+        );
+        assert!(
+            ios_recorded.binary_search(&hash.as_str()).is_ok(),
+            "core built-in shader {name} (blake3 {hash}) is missing from IOS_SOURCES in crates/rune-gpu/src/metal/builtin_table.rs; run scripts/precompile-metal-shaders.sh on a Mac"
+        );
+    }
+
+    // Offscreen layer effects and backdrop blur live in lazy effects_table.rs, not core builtin_table.rs.
+    let effects_table = include_str!("../../../rune-gpu/src/metal/effects_table.rs");
+    let effects_recorded = parse_sources(effects_table, "const SOURCES:");
+    assert!(!effects_recorded.is_empty(), "effects_table.rs SOURCES must not be empty");
+    let effects_shaders: [(&str, String); 3] = [
         ("rune/backdrop_blur.wgsl", include_str!("../../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned()),
         ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../../rune-render/src/shaders/backdrop_composite.wgsl"))),
         ("rune/layer_blur.wgsl", include_str!("../../../rune-render/src/shaders/layer_blur.wgsl").to_owned()),
-        ("rune-media/video.wgsl", include_str!("../../../rune-media/src/native_surface/video.wgsl").to_owned()),
-        ("rune/surface_alpha.wgsl", include_str!("../../../rune-render/src/shaders/surface_alpha.wgsl").to_owned()),
     ];
-    for (name, wgsl) in &rune_shaders {
+    for (name, wgsl) in &effects_shaders {
         let hash = super::super::builtin_wgsl_hash(wgsl);
         assert!(
-            recorded.binary_search(&hash.as_str()).is_ok(),
-            "built-in shader {name} (blake3 {hash}) is missing from crates/rune-gpu/src/metal/builtin_table.rs; run scripts/precompile-metal-shaders.sh on a Mac"
+            macos_recorded.binary_search(&hash.as_str()).is_err()
+                && ios_recorded.binary_search(&hash.as_str()).is_err(),
+            "lazy effects shader {name} must not be duplicated in core builtin_table.rs"
+        );
+        assert!(
+            effects_recorded.binary_search(&hash.as_str()).is_ok(),
+            "lazy effects shader {name} (blake3 {hash}) is missing from crates/rune-gpu/src/metal/effects_table.rs; run scripts/precompile-metal-shaders.sh on a Mac"
         );
     }
+
+    // Classic uber is loaded via uber_native.metallib on macOS and stays in IOS_SOURCES only.
+    let uber_hash = super::super::builtin_wgsl_hash(super::super::uber_wgsl::classic());
+    assert!(
+        macos_recorded.binary_search(&uber_hash.as_str()).is_err(),
+        "uber (classic) must be excluded from macOS builtin_table.rs MACOS_SOURCES"
+    );
+    assert!(
+        ios_recorded.binary_search(&uber_hash.as_str()).is_ok(),
+        "uber (classic) (blake3 {uber_hash}) is missing from IOS_SOURCES in crates/rune-gpu/src/metal/builtin_table.rs"
+    );
+
+    // rune-media/video.wgsl lives in rune-media's crate-local metal_table.rs, not core builtin_table.rs.
+    let video_hash = super::super::builtin_wgsl_hash(include_str!("../../../rune-media/src/native_surface/video.wgsl"));
+    let media_table = include_str!("../../../rune-media/src/native_surface/metal_table.rs");
+    let media_recorded = parse_sources(media_table, "const SOURCES:");
+    assert!(
+        macos_recorded.binary_search(&video_hash.as_str()).is_err()
+            && ios_recorded.binary_search(&video_hash.as_str()).is_err(),
+        "rune-media/video.wgsl must not be duplicated in core builtin_table.rs"
+    );
+    assert!(
+        media_recorded.binary_search(&video_hash.as_str()).is_ok(),
+        "rune-media/video.wgsl (blake3 {video_hash}) is missing from crates/rune-media/src/native_surface/metal_table.rs"
+    );
 }
 
 #[test]
@@ -231,7 +294,7 @@ fn uber_shader_loads_precompiled_metallib_and_falls_back_cleanly() {
     );
 
     // Device created without PASSTHROUGH_SHADERS must fall back cleanly to WGSL.
-    let (no_pt_device, _no_pt_queue) = pollster::block_on(gpu.adapter.request_device(
+    let (no_pt_device, _no_pt_queue) = rune_core::task::block_on(gpu.adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("no-passthrough"),
             required_features: wgpu::Features::empty(),

@@ -11,14 +11,21 @@ use crate::{
 };
 
 struct GpuBudgetGuard {
+    _scope: rune_image::GpuBudgetTestScopeGuard,
     _lock: RwLockWriteGuard<'static, ()>,
 }
 
 impl GpuBudgetGuard {
     fn lock() -> Self {
         let lock = super::image_upload_offthread_tests::lock_gpu_image_test_exclusive();
+        let scope = rune_image::enter_gpu_budget_test_scope();
         rune_image::reset_residency_for_test();
-        Self { _lock: lock }
+        rune_image::set_allowed_gpu_uploaders_for_test(Some(&[]));
+        Self { _scope: scope, _lock: lock }
+    }
+
+    fn allow_gpus(&self, keys: &[u64]) {
+        rune_image::set_allowed_gpu_uploaders_for_test(Some(keys));
     }
 }
 
@@ -79,9 +86,10 @@ fn load_192_gpu_only(cache: &ImageCache, rgba: [u8; 4]) -> Image {
 /// 0 texture writes and 0 CPU RAM.
 #[test]
 fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
-    let _guard = GpuBudgetGuard::lock();
+    let guard = GpuBudgetGuard::lock();
     let Some(gpu) = Gpu::test_headless() else { return };
     let dev_key = gpu.device_key().as_u64();
+    guard.allow_gpus(&[dev_key]);
 
     const HEAD_BYTES: u64 = 192 * 192 * 4;
     const BUDGET: u64 = 20 * HEAD_BYTES;
@@ -108,6 +116,8 @@ fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
         (192.0, 192.0),
         Env::new(true, 1.0),
     );
+    rt.images.set_backing(crate::pixels::Backing::Gpu);
+    rt.images.set_gpu_device_key(Some(dev_key));
 
     // Draw each of images 0..19 until uploaded and rendered.
     for img in &imgs {
@@ -164,12 +174,13 @@ fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
 /// re-showing image 0 reloads cleanly and never samples stale/uninitialised texels.
 #[test]
 fn gpu_residency_metal_volatile_purge_and_reload() {
-    let _guard = GpuBudgetGuard::lock();
+    let guard = GpuBudgetGuard::lock();
     let Some(gpu) = Gpu::test_headless() else { return };
     if !rune_gpu::supports_purgeable_textures(&gpu.device) {
         return;
     }
     let dev_key = gpu.device_key().as_u64();
+    guard.allow_gpus(&[dev_key]);
 
     const COUNT: usize = 8;
     const HEAD_BYTES: u64 = 192 * 192 * 4;
@@ -210,11 +221,24 @@ fn gpu_residency_metal_volatile_purge_and_reload() {
         (192.0, 192.0),
         Env::new(true, 1.0),
     );
+    rt.images.set_backing(crate::pixels::Backing::Gpu);
+    rt.images.set_gpu_device_key(Some(dev_key));
 
-    // Frame 1: draw all images synchronously (frame 0) -> all resident during frame 1.
+    // Wait for off-thread head uploads kicked off by decode to publish on `dev_key` before Frame 1.
+    let expected_bytes = (COUNT as u64) * HEAD_BYTES;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let stats = ImageCache::gpu_stats();
+            stats.resident_bytes + stats.volatile_bytes == expected_bytes
+                && imgs.iter().all(|img| img.is_resident_on(dev_key))
+        }),
+        "all {COUNT} gpu_only heads must publish before Frame 1 residency assertion"
+    );
+
+    // Frame 1: draw all images -> all resident during frame 1.
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    assert_eq!(ImageCache::gpu_stats().resident_bytes, (COUNT as u64) * HEAD_BYTES);
+    assert_eq!(ImageCache::gpu_stats().resident_bytes, expected_bytes);
 
     // Frame 2: draw nothing (instant unmount so no default opacity exit fade keeps heads painted
     // at dt = 0.0) -> all transition to Volatile (`MTLPurgeableState.volatile`).
@@ -273,9 +297,10 @@ fn app_builder_sets_process_wide_image_gpu_budget() {
 /// - On Apple Silicon native Metal, zero `MTLBlitCommandEncoder`s are opened for image uploads.
 #[test]
 fn gpu_budget_shared_tails_zero_ui_writes_o_changed_steady_frame_and_two_windows() {
-    let _guard = GpuBudgetGuard::lock();
+    let guard = GpuBudgetGuard::lock();
     let Some(gpu) = Gpu::test_headless() else { return };
     let dev_key = gpu.device_key().as_u64();
+    guard.allow_gpus(&[dev_key]);
 
     const COUNT: usize = 32;
     let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -432,9 +457,10 @@ fn gpu_budget_shared_tails_zero_ui_writes_o_changed_steady_frame_and_two_windows
 /// Apple Silicon Shared Metal) when warming multiple images concurrently.
 #[test]
 fn batched_offthread_uploads_coalesce_command_encoders() {
-    let _guard = GpuBudgetGuard::lock();
+    let guard = GpuBudgetGuard::lock();
     let Some(gpu) = Gpu::test_headless() else { return };
     let dev_key = gpu.device_key().as_u64();
+    guard.allow_gpus(&[dev_key]);
 
     let cache = ImageCache::new(Arc::new(|| {}));
     const N: usize = 12;
@@ -479,8 +505,9 @@ fn batched_offthread_uploads_coalesce_command_encoders() {
 /// the freed slots once their captured submission completes — zero overflow tail pages allocated!
 #[test]
 fn tail_pool_reuses_freed_slots_by_submission_serial_during_active_scroll() {
-    let _guard = GpuBudgetGuard::lock();
+    let guard = GpuBudgetGuard::lock();
     let Some(gpu) = Gpu::test_headless() else { return };
+    guard.allow_gpus(&[gpu.device_key().as_u64()]);
 
     // Tiny head budget so all draws sample the shared 256×256 RGBA8 tail pool (16 × 64×64 slots).
     ImageCache::set_gpu_budget(Some(GpuBudget {
@@ -607,10 +634,11 @@ fn tail_pool_reuses_freed_slots_by_submission_serial_during_active_scroll() {
 /// of binding a foreign `wgpu::Texture` (`DispatchTextureView is not core`).
 #[test]
 fn foreign_device_shared_tail_page_falls_back_cleanly_without_cross_backend_bind() {
-    let _guard = GpuBudgetGuard::lock();
+    let guard = GpuBudgetGuard::lock();
     let Some(gpu_a) = Gpu::test_headless() else { return };
     let Some(gpu_b) = Gpu::test_headless_wgpu() else { return };
     let key_a = gpu_a.device_key().as_u64();
+    guard.allow_gpus(&[key_a]);
 
     ImageCache::set_gpu_budget(Some(GpuBudget {
         resident: 64 * 1024,
@@ -677,10 +705,11 @@ fn foreign_device_shared_tail_page_falls_back_cleanly_without_cross_backend_bind
 /// (native ASTC or software RGBA8 fallback) instead of leaving it blank.
 #[test]
 fn foreign_device_shared_block_tail_page_falls_back_cleanly() {
-    let _guard = GpuBudgetGuard::lock();
+    let guard = GpuBudgetGuard::lock();
     let Some(gpu_a) = Gpu::test_headless() else { return };
     let Some(gpu_b) = Gpu::test_headless_wgpu() else { return };
     let key_a = gpu_a.device_key().as_u64();
+    guard.allow_gpus(&[key_a]);
 
     ImageCache::set_gpu_budget(Some(GpuBudget {
         resident: 64 * 1024,
@@ -786,10 +815,11 @@ fn foreign_device_shared_block_tail_page_falls_back_cleanly() {
 /// recover exact pixels on frame 2 without panicking or staying blank.
 #[test]
 fn foreign_device_shared_gpu_only_tail_reloads_and_recovers_pixels() {
-    let _guard = GpuBudgetGuard::lock();
+    let guard = GpuBudgetGuard::lock();
     let Some(gpu_a) = Gpu::test_headless() else { return };
     let Some(gpu_b) = Gpu::test_headless_wgpu() else { return };
     let key_a = gpu_a.device_key().as_u64();
+    guard.allow_gpus(&[key_a]);
 
     ImageCache::set_gpu_budget(Some(GpuBudget {
         resident: 64 * 1024,

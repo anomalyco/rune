@@ -77,4 +77,289 @@ mod x11;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) use self::backend::Backend;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) use self::host::NativeViews;
+mod shell {
+    use std::any::Any;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use winit::event_loop::OwnedDisplayHandle;
+
+    use super::super::NativeViewDraw;
+    use super::super::focus::{PlatformFocusEvent, ResponderCommand};
+    use super::host::NativeViewsInner;
+
+    #[allow(clippy::type_complexity)]
+    struct NativeViewLinuxHooks {
+        create: fn(Option<OwnedDisplayHandle>, Option<Rc<dyn Fn()>>) -> Box<dyn Any>,
+        set_owned_display: fn(&mut dyn Any, OwnedDisplayHandle),
+        set_wake: fn(&dyn Any, Rc<dyn Fn()>),
+        schedule_focus: fn(&dyn Any, ResponderCommand),
+        take_focus_events: fn(&dyn Any) -> Vec<PlatformFocusEvent>,
+        has_hosted_first_responder: fn(&dyn Any) -> bool,
+        schedule_reclaim_on_rune_press: fn(&dyn Any),
+        on_host_focus_change: fn(&mut dyn Any, bool),
+        poll: fn(&mut dyn Any),
+        sync: fn(&mut dyn Any, &winit::window::Window, &[NativeViewDraw], f32),
+        detach_all: fn(&mut dyn Any),
+        detach_destroyed: fn(&mut dyn Any),
+        drop_inner: fn(Box<dyn Any>),
+    }
+
+    static LINUX_NATIVE_VIEW_HOOK: crate::runtime::hooks::HookSlot<NativeViewLinuxHooks> =
+        crate::runtime::hooks::HookSlot::new();
+
+    fn create_impl(
+        owned_display: Option<OwnedDisplayHandle>,
+        wake: Option<Rc<dyn Fn()>>,
+    ) -> Box<dyn Any> {
+        let mut inner = NativeViewsInner::default();
+        if let Some(display) = owned_display {
+            inner.set_owned_display(display);
+        }
+        if let Some(wake) = wake {
+            inner.set_wake(wake);
+        }
+        Box::new(inner)
+    }
+
+    fn downcast_ref(inner: &dyn Any) -> &NativeViewsInner {
+        inner
+            .downcast_ref::<NativeViewsInner>()
+            .expect("Linux NativeViews hook state type mismatch")
+    }
+
+    fn downcast_mut(inner: &mut dyn Any) -> &mut NativeViewsInner {
+        inner
+            .downcast_mut::<NativeViewsInner>()
+            .expect("Linux NativeViews hook state type mismatch")
+    }
+
+    fn set_owned_display_impl(inner: &mut dyn Any, display: OwnedDisplayHandle) {
+        downcast_mut(inner).set_owned_display(display);
+    }
+
+    fn set_wake_impl(inner: &dyn Any, wake: Rc<dyn Fn()>) {
+        downcast_ref(inner).set_wake(wake);
+    }
+
+    fn schedule_focus_impl(inner: &dyn Any, cmd: ResponderCommand) {
+        downcast_ref(inner).schedule_focus(cmd);
+    }
+
+    fn take_focus_events_impl(inner: &dyn Any) -> Vec<PlatformFocusEvent> {
+        downcast_ref(inner).take_focus_events()
+    }
+
+    fn has_hosted_first_responder_impl(inner: &dyn Any) -> bool {
+        downcast_ref(inner).has_hosted_first_responder()
+    }
+
+    fn schedule_reclaim_on_rune_press_impl(inner: &dyn Any) {
+        downcast_ref(inner).schedule_reclaim_on_rune_press();
+    }
+
+    fn on_host_focus_change_impl(inner: &mut dyn Any, focused: bool) {
+        downcast_mut(inner).on_host_focus_change(focused);
+    }
+
+    fn poll_impl(inner: &mut dyn Any) {
+        downcast_mut(inner).poll();
+    }
+
+    fn sync_impl(
+        inner: &mut dyn Any,
+        window: &winit::window::Window,
+        draws: &[NativeViewDraw],
+        scale: f32,
+    ) {
+        downcast_mut(inner).sync(window, draws, scale);
+    }
+
+    fn detach_all_impl(inner: &mut dyn Any) {
+        downcast_mut(inner).detach_all();
+    }
+
+    fn detach_destroyed_impl(inner: &mut dyn Any) {
+        downcast_mut(inner).detach_destroyed();
+    }
+
+    fn drop_inner_impl(boxed: Box<dyn Any>) {
+        if let Ok(mut inner) = boxed.downcast::<NativeViewsInner>() {
+            inner.detach_all();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn register_native_views() {
+        if LINUX_NATIVE_VIEW_HOOK.get().is_some() {
+            return;
+        }
+        register_native_views_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn register_native_views_cold() {
+        LINUX_NATIVE_VIEW_HOOK.register(NativeViewLinuxHooks {
+            create: create_impl,
+            set_owned_display: set_owned_display_impl,
+            set_wake: set_wake_impl,
+            schedule_focus: schedule_focus_impl,
+            take_focus_events: take_focus_events_impl,
+            has_hosted_first_responder: has_hosted_first_responder_impl,
+            schedule_reclaim_on_rune_press: schedule_reclaim_on_rune_press_impl,
+            on_host_focus_change: on_host_focus_change_impl,
+            poll: poll_impl,
+            sync: sync_impl,
+            detach_all: detach_all_impl,
+            detach_destroyed: detach_destroyed_impl,
+            drop_inner: drop_inner_impl,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_views_hook_registered() -> bool {
+        LINUX_NATIVE_VIEW_HOOK.get().is_some()
+    }
+
+    /// Per-window Linux coordinator for hosted [`El::native_view`](crate::El::native_view) slots,
+    /// lazily initialized through [`LINUX_NATIVE_VIEW_HOOK`].
+    #[derive(Default)]
+    pub(crate) struct NativeViews {
+        owned_display: RefCell<Option<OwnedDisplayHandle>>,
+        wake: RefCell<Option<Rc<dyn Fn()>>>,
+        inner: RefCell<Option<Box<dyn Any>>>,
+    }
+
+    impl NativeViews {
+        pub(crate) fn set_owned_display(&mut self, display: OwnedDisplayHandle) {
+            if let Some(inner) = self.inner.get_mut().as_deref_mut()
+                && let Some(h) = LINUX_NATIVE_VIEW_HOOK.get()
+            {
+                (h.set_owned_display)(inner, display);
+            } else {
+                *self.owned_display.get_mut() = Some(display);
+            }
+        }
+
+        pub(crate) fn set_wake(&self, wake: Rc<dyn Fn()>) {
+            *self.wake.borrow_mut() = Some(Rc::clone(&wake));
+            if let Some(inner) = self.inner.borrow().as_deref()
+                && let Some(h) = LINUX_NATIVE_VIEW_HOOK.get()
+            {
+                (h.set_wake)(inner, wake);
+            }
+        }
+
+        pub(crate) fn schedule_focus(&self, cmd: ResponderCommand) {
+            let Some(h) = LINUX_NATIVE_VIEW_HOOK.get() else {
+                return;
+            };
+            let mut slot = self.inner.borrow_mut();
+            let inner = slot.get_or_insert_with(|| {
+                (h.create)(self.owned_display.borrow_mut().take(), self.wake.borrow().clone())
+            });
+            (h.schedule_focus)(inner.as_ref(), cmd);
+        }
+
+        pub(crate) fn take_focus_events(&self) -> Vec<PlatformFocusEvent> {
+            let slot = self.inner.borrow();
+            let (Some(inner), Some(h)) = (slot.as_deref(), LINUX_NATIVE_VIEW_HOOK.get()) else {
+                return Vec::new();
+            };
+            (h.take_focus_events)(inner)
+        }
+
+        pub(crate) fn has_hosted_first_responder(&self) -> bool {
+            let slot = self.inner.borrow();
+            let (Some(inner), Some(h)) = (slot.as_deref(), LINUX_NATIVE_VIEW_HOOK.get()) else {
+                return false;
+            };
+            (h.has_hosted_first_responder)(inner)
+        }
+
+        pub(crate) fn schedule_reclaim_on_rune_press(&self) {
+            let slot = self.inner.borrow();
+            let (Some(inner), Some(h)) = (slot.as_deref(), LINUX_NATIVE_VIEW_HOOK.get()) else {
+                return;
+            };
+            (h.schedule_reclaim_on_rune_press)(inner);
+        }
+
+        pub(crate) fn on_host_focus_change(&mut self, focused: bool) {
+            if let Some(inner) = self.inner.get_mut().as_deref_mut()
+                && let Some(h) = LINUX_NATIVE_VIEW_HOOK.get()
+            {
+                (h.on_host_focus_change)(inner, focused);
+            }
+        }
+
+        pub(crate) fn poll(&mut self) {
+            if let Some(inner) = self.inner.get_mut().as_deref_mut()
+                && let Some(h) = LINUX_NATIVE_VIEW_HOOK.get()
+            {
+                (h.poll)(inner);
+            }
+        }
+
+        pub(crate) fn sync(
+            &mut self,
+            window: &winit::window::Window,
+            draws: &[NativeViewDraw],
+            scale: f32,
+        ) {
+            let slot = self.inner.get_mut();
+            if slot.is_none() && draws.is_empty() {
+                return;
+            }
+            let Some(h) = LINUX_NATIVE_VIEW_HOOK.get() else {
+                debug_assert!(
+                    draws.is_empty(),
+                    "NativeViews::sync dispatched without native view hook registered"
+                );
+                return;
+            };
+            let inner = slot.get_or_insert_with(|| {
+                (h.create)(self.owned_display.borrow_mut().take(), self.wake.borrow().clone())
+            });
+            (h.sync)(inner.as_mut(), window, draws, scale);
+        }
+
+        pub(crate) fn detach_all(&mut self) {
+            if let Some(inner) = self.inner.get_mut().as_deref_mut()
+                && let Some(h) = LINUX_NATIVE_VIEW_HOOK.get()
+            {
+                (h.detach_all)(inner);
+            }
+        }
+
+        pub(crate) fn detach_destroyed(&mut self) {
+            if let Some(inner) = self.inner.get_mut().as_deref_mut()
+                && let Some(h) = LINUX_NATIVE_VIEW_HOOK.get()
+            {
+                (h.detach_destroyed)(inner);
+            }
+        }
+    }
+
+    impl Drop for NativeViews {
+        fn drop(&mut self) {
+            if let Some(inner) = self.inner.get_mut().take()
+                && let Some(h) = LINUX_NATIVE_VIEW_HOOK.get()
+            {
+                (h.drop_inner)(inner);
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) use self::shell::{NativeViews, register_native_views};
+#[cfg(all(
+    test,
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+pub(crate) use self::shell::native_views_hook_registered;

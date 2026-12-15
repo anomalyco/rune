@@ -1,0 +1,1 @@
+- **7.3k-item image shelf sample app and GPU benchmark probe (`examples/shelf-bench`)**: add a reproducible 7,300-item virtualized image shelf example backed by 128 procedural RGBA `rune::Pixels` tiles with interactive `masonry` and `uniform` layout modes plus built-in `--first-pixels`, `--idle-ram`, `--scroll-bench`, and `--static-repaint` JSON benchmark probes.

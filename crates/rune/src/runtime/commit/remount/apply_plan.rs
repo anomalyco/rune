@@ -123,7 +123,7 @@ impl Measurement<'_> {
         if can_skip_solve {
             for (i, n) in self.nodes.iter().enumerate() {
                 if n.is_secure()
-                    || n.cold.get().is_some_and(|c| c.pixel_aspect.is_some())
+                    || boundary::node_has_blocking_pixel_aspect(n, Some(self.layout.style(n.taffy)))
                 {
                     can_skip_solve = false;
                     break;
@@ -143,6 +143,9 @@ impl Measurement<'_> {
                         can_skip_solve = false;
                         break;
                     }
+                }
+                if n.deferred_offscreen() {
+                    continue;
                 }
                 if let Some(spec) = n.text_spec() {
                     if text_layout::needs_inline_placement(spec)
@@ -186,7 +189,7 @@ impl Measurement<'_> {
         taffy.begin_commit();
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
-        nodes.reserve(old_len.max(32));
+        types::reserve_quarter_octave(&mut nodes, old_len.max(32));
         let mut pending = std::mem::take(&mut self.memo.pending_scratch);
         pending.clear();
         let mut reused = std::mem::take(&mut self.memo.reused_scratch);
@@ -209,7 +212,7 @@ impl Measurement<'_> {
 
         let root_id = nodes[0].taffy;
         let mut skipped_solve = false;
-        let (layout, mut nodes, above_fit_styles) = if can_skip_solve {
+        let (layout, mut nodes, above_fit_styles, carried_non_reused) = if can_skip_solve {
             for (old, n) in self.nodes.iter().zip(nodes.iter_mut()) {
                 n.local = old.local;
                 n.target = old.target;
@@ -232,9 +235,7 @@ impl Measurement<'_> {
                 }
             }
             if text.text_epoch() == start_text_epoch {
-                if any_kept && self.committing {
-                    text.touch_kept_layouts();
-                }
+                let _ = any_kept;
                 self.stats.layout_nodes = nodes.len();
                 if self.committing {
                     self.stats.layout_total_nodes = nodes.len();
@@ -244,7 +245,7 @@ impl Measurement<'_> {
                         .saturating_add(text_visited);
                 }
                 skipped_solve = true;
-                (taffy, nodes, Vec::new())
+                (taffy, nodes, Vec::new(), false)
             } else {
                 for n in nodes.iter().filter(|n| n.text().is_some()) {
                     taffy.mark_dirty_and_ancestors(
@@ -301,6 +302,7 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: Some(self.window_size_read),
             wm_state_read: None,
+            window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
@@ -314,8 +316,10 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: None,
+            carried_non_reused,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
+            eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
@@ -328,6 +332,7 @@ impl Measurement<'_> {
         boundary_env: RemountBoundaryEnv,
         mut plans: Vec<Plan>,
         skipped: &SkippedVirtuals,
+        allow_retry_preserve: bool,
     ) -> RemountOutcome {
         if plans.is_empty() {
             return self.finish_empty_remount(text, &boundary_env);
@@ -346,7 +351,7 @@ impl Measurement<'_> {
                 }
                 Plan::Items(plan) => {
                     for key in &plan.next_mounted {
-                        if plan.mounted_items.contains_key(key) {
+                        if emit::can_reuse_item(self.nodes, self.layout, plan, key) {
                             kept_rows.insert(crate::memo::virtual_row_tag(&plan.path, key));
                         }
                     }
@@ -381,6 +386,7 @@ impl Measurement<'_> {
             self.memo_chrome_bits(),
             self.window_size,
             self.viewport_metrics,
+            self.window_focused,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
@@ -398,7 +404,7 @@ impl Measurement<'_> {
                         let v = self.virtuals.get_mut(&plan.path).unwrap();
                         if let Some(i) = plan.focused {
                             let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, enclosing, self.key_diagnostics);
-                            measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, self.virtual_inputs);
+                            measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, plan.in_secure, self.virtual_inputs);
                             if plan.pinned.contains(&i) {
                                 let before = v.selection.pins.texts().len();
                                 selectable::virtual_selection::collect_row_into_pins_with_state(
@@ -413,7 +419,7 @@ impl Measurement<'_> {
                                     state,
                                 );
                                 if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
-                                    selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
+                                    crate::runtime::hooks::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
                                 }
                             }
                         }
@@ -435,7 +441,7 @@ impl Measurement<'_> {
                                 state,
                             );
                             if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
-                                selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
+                                crate::runtime::hooks::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
                             }
                         }
                         let mounted_iter = plan.mounted_indices();
@@ -477,7 +483,7 @@ impl Measurement<'_> {
                     Plan::Items(plan) => {
                         let enclosing = self.retained.enclosing_id(&plan.path);
                         for (pos, key) in plan.next_mounted.iter().enumerate() {
-                            if !plan.mounted_items.contains_key(key) {
+                            if !emit::can_reuse_item(self.nodes, self.layout, plan, key) {
                                 let p_before = crate::el::portal::portal_gen();
                                 let t_before = crate::el::portal::overlay_target_gen();
                                 let mut build_item = || virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
@@ -535,6 +541,7 @@ impl Measurement<'_> {
         }
         self.caret_read |= replayed.caret;
         self.window_size_read = self.window_size_read.merge(replayed.window_size);
+        self.window_focused_read |= replayed.window_focused;
         self.edr_headroom_read |= replayed.edr_headroom;
         for hash in replayed.shader_statuses {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
@@ -597,7 +604,7 @@ impl Measurement<'_> {
         taffy.begin_commit();
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
-        nodes.reserve(old_len.max(32));
+        types::reserve_quarter_octave(&mut nodes, old_len.max(32));
         let mut pending = std::mem::take(&mut self.memo.pending_scratch);
         pending.clear();
         let mut reused = std::mem::take(&mut self.memo.reused_scratch);
@@ -645,13 +652,14 @@ impl Measurement<'_> {
         } = emit;
 
         on_spine.clear();
+        types::reserve_quarter_octave(&mut on_spine, nodes.len());
         self.memo.remount_spine = on_spine;
         path_buf.clear();
         self.memo.path_scratch = path_buf;
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
         let mut solved_boundary: Option<(usize, crate::memo::CleanScrollport)> = None;
-        let (mut layout, mut nodes, above_fit_styles) = if let Some(eb) = emit_boundary {
+        let (mut layout, mut nodes, above_fit_styles, carried_non_reused) = if let Some(eb) = emit_boundary {
             let (old_scroll_idx, old_scroll_end) = (eb.old_scroll_idx, eb.old_scroll_end);
             match self.try_solve_remount_boundary(
                 text,
@@ -675,7 +683,7 @@ impl Measurement<'_> {
                             }
                         }
                     }
-                    (taffy, nodes, preserved_above_fit)
+                    (taffy, nodes, preserved_above_fit, false)
                 }
                 Err((blocker, b_idx_opt)) => {
                     pre_blocker = Some(blocker);
@@ -700,9 +708,12 @@ impl Measurement<'_> {
             self.solve(text, taffy, root_id, nodes, &reused)
         };
         old_to_new.clear();
+        types::reserve_quarter_octave(&mut old_to_new, nodes.len());
         self.memo.remount_old_to_new = old_to_new;
         if self.measure_virtuals(&nodes, false, None) {
-            if let Some((b_idx, _)) = solved_boundary {
+            if !allow_retry_preserve
+                && let Some((b_idx, _)) = solved_boundary
+            {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
@@ -748,6 +759,7 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: Some(self.window_size_read),
             wm_state_read: None,
+            window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
@@ -761,8 +773,10 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: None,
+            carried_non_reused,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
+            eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),

@@ -1,8 +1,13 @@
 //! Emission of styled paint-only [`TextDecoration`] lines (solid, double, dotted, dashed, wavy)
 //! with optional thickness and vertical offset across underline, strikethrough, and overline.
 
-use super::{Deco, DecoPattern, Decoration, PaintedDeco, StrikeSpanIndex, double_stroke_and_gap};
+use super::{
+    Deco, DecoPattern, Decoration, IntervalIndex, PaintedDeco, StrikeSpanIndex, Visit,
+    count_visit, custom_fragment_byte_range, double_stroke_and_gap, line_fragment_byte_range,
+    snap_custom_range, snap_range_to_clusters,
+};
 use parley::{Layout, PositionedLayoutItem};
+use rune_core::HashMap as FxHashMap;
 use rune_core::color::Color;
 
 use crate::{
@@ -33,6 +38,7 @@ struct RunMetrics {
 fn best_run_metrics(line: &parley::Line<'_, Ink>, a: usize, b: usize, bx0: f32, bx1: f32) -> Option<RunMetrics> {
     let mut best: Option<(f32, RunMetrics)> = None;
     for item in line.items() {
+        count_visit(Visit::StyledRun);
         let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
         let run = gr.run();
         if is_hidden_size(run.font_size()) {
@@ -61,6 +67,78 @@ fn best_run_metrics(line: &parley::Line<'_, Ink>, a: usize, b: usize, bx0: f32, 
     best.map(|(_, m)| m)
 }
 
+struct StyledRun {
+    order: usize,
+    start: usize,
+    end: usize,
+    x0: f32,
+    x1: f32,
+    metrics: RunMetrics,
+}
+
+struct StyledLine {
+    index: IntervalIndex<StyledRun, f32>,
+}
+
+impl StyledLine {
+    fn new(line: &parley::Line<'_, Ink>) -> Self {
+        let mut runs = Vec::new();
+        let (mut sorted, mut prev_x0) = (true, f32::NEG_INFINITY);
+        for (order, item) in line.items().enumerate() {
+            count_visit(Visit::StyledRun);
+            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let run = gr.run();
+            if is_hidden_size(run.font_size()) { continue; }
+            let r = run.text_range();
+            let (x0, x1) = (gr.offset(), gr.offset() + gr.advance());
+            if x0 < prev_x0 { sorted = false; }
+            prev_x0 = x0;
+            let fm = run.font_metrics();
+            let metrics = RunMetrics {
+                baseline: gr.baseline(),
+                ascent: fm.ascent,
+                underline_offset: fm.underline_offset,
+                underline_size: fm.underline_size,
+                strike_offset: fm.strikethrough_offset,
+                strike_size: fm.strikethrough_size,
+            };
+            runs.push((StyledRun { order, start: r.start, end: r.end, x0, x1, metrics }, x1));
+        }
+        Self {
+            index: IntervalIndex::new(
+                runs,
+                sorted,
+                |a, b| a.x0.total_cmp(&b.x0).then_with(|| a.order.cmp(&b.order)),
+                f32::NEG_INFINITY,
+                f32::max,
+            ),
+        }
+    }
+
+    fn best(&mut self, a: usize, b: usize, bx0: f32, bx1: f32) -> Option<RunMetrics> {
+        let consider = |best: &mut Option<(f32, usize, RunMetrics)>, r: &StyledRun| {
+            let overlap = r.x1.min(bx1) - r.x0.max(bx0);
+            if best.is_none_or(|(ov, ord, _)| overlap > ov || (overlap == ov && r.order < ord)) {
+                *best = Some((overlap, r.order, r.metrics));
+            }
+        };
+        let mut best = None;
+        for (r, _) in self.index.seek(Visit::StyledRun, |max_x1| max_x1 <= bx0) {
+            if r.x0 >= bx1 { break; }
+            count_visit(Visit::StyledRun);
+            if r.end <= a || b <= r.start || r.x1 <= bx0 { continue; }
+            consider(&mut best, r);
+        }
+        if let Some((_, _, m)) = best { return Some(m); }
+        for (r, _) in self.index.all() {
+            count_visit(Visit::StyledRun);
+            if r.end <= a || b <= r.start { continue; }
+            consider(&mut best, r);
+        }
+        best.map(|(_, _, m)| m)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_styled_box(
     deco: &TextDecoration,
@@ -71,6 +149,7 @@ fn emit_styled_box(
     scale: f32,
     origin_y: f32,
     byte: u32,
+    text_range: (u32, u32),
     line_idx: u32,
     out: &mut Vec<PaintedDeco>,
 ) {
@@ -93,26 +172,27 @@ fn emit_styled_box(
             (base.max(scale).round().max(1.0), 0.0)
         }
     };
+    let geom_h = custom_h.unwrap_or_else(|| (if raw_size > 0.0 { raw_size } else { scale }).max(scale).max(1.0));
 
     let (quad_h, pattern) = match style {
         DecorationStyle::Solid => (h, None),
         DecorationStyle::Double => (2.0 * h + gap, None),
         DecorationStyle::Dotted => {
-            let period = (h * 2.0).max(2.0);
-            let phase = (period - h) * 0.5;
-            (h, Some(DecoPattern { mode: DecoPattern::DOTTED, thickness: h, period, aux: 0.0, phase }))
+            let period = (geom_h * 2.0).max(2.0);
+            let phase = (period - geom_h) * 0.5;
+            (geom_h, Some(DecoPattern { mode: DecoPattern::DOTTED, thickness: geom_h, period, aux: 0.0, phase }))
         }
         DecorationStyle::Dashed => {
-            let dash = (h * 3.0).max(2.0);
-            let dash_gap = (h * 2.0).max(1.5);
+            let dash = (geom_h * 3.0).max(2.0);
+            let dash_gap = (geom_h * 2.0).max(1.5);
             let period = dash + dash_gap;
             (h, Some(DecoPattern { mode: DecoPattern::DASHED, thickness: h, period, aux: dash, phase: 0.0 }))
         }
         DecorationStyle::Wavy => {
-            let amp = h.max(scale);
+            let amp = geom_h.max(scale);
             let period = (amp * 6.0).max(4.0);
-            let qh = 2.0 * amp + h;
-            (qh, Some(DecoPattern { mode: DecoPattern::WAVY, thickness: h, period, aux: amp, phase: 0.0 }))
+            let qh = 2.0 * amp + geom_h;
+            (qh, Some(DecoPattern { mode: DecoPattern::WAVY, thickness: geom_h, period, aux: amp, phase: 0.0 }))
         }
     };
 
@@ -132,17 +212,19 @@ fn emit_styled_box(
             }
         }
         DecorationLine::Overline => {
-            let lift = (quad_h - h).max(0.0);
+            let stroke_h = pattern.map_or(h, |p| p.thickness);
+            let lift = (quad_h - stroke_h).max(0.0);
             (origin_y + rm.baseline - rm.ascent - lift + extra_off).round()
         }
     };
 
+    let (fs, fe) = text_range;
     if let Some(pat) = pattern {
-        out.push(PaintedDeco::with_pattern(Deco { rect: [x0, y, w, quad_h], color, radius: 0.0 }, pat, byte).with_line(line_idx));
+        out.push(PaintedDeco::with_pattern(Deco { rect: [x0, y, w, quad_h], color, radius: 0.0 }, pat, byte).with_text_range(fs, fe).with_line(line_idx));
     } else {
-        out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx).as_line());
+        out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_text_range(fs, fe).with_line(line_idx).as_line());
         if style == DecorationStyle::Double {
-            out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx).as_line());
+            out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_text_range(fs, fe).with_line(line_idx).as_line());
         }
     }
 }
@@ -182,21 +264,24 @@ impl TextSystem {
             return;
         }
         let mut span_index: Option<StrikeSpanIndex> = None;
+        let mut line_cache: FxHashMap<usize, StyledLine> = FxHashMap::default();
         let multi = decorations.len() > 1;
+        let mut box_cache = multi.then(super::super::cursor::RangeBoxCache::default);
         for deco in decorations {
-            let (a, b) = (deco.start as usize, deco.end as usize);
-            if a >= b {
+            let (raw_a, raw_b) = (deco.start as usize, deco.end as usize);
+            if raw_a >= raw_b {
                 continue;
             }
+            let (a, b) = snap_range_to_clusters(layout, raw_a, raw_b);
             let color = deco
                 .decoration_color()
                 .or_else(|| {
                     if multi && spans.len() > 1 {
-                        span_index.get_or_insert_with(|| StrikeSpanIndex::new(spans)).color_for(a, b)
+                        span_index.get_or_insert_with(|| StrikeSpanIndex::new(spans)).color_for(raw_a, raw_b)
                     } else {
                         spans
                             .iter()
-                            .find(|sp| (sp.start as usize) <= a && b <= (sp.end as usize) && sp.color.is_some())
+                            .find(|sp| (sp.start as usize) <= raw_a && raw_b <= (sp.end as usize) && sp.color.is_some())
                             .and_then(|sp| sp.color)
                     }
                 })
@@ -204,7 +289,12 @@ impl TextSystem {
             if color.a <= 0.0 {
                 continue;
             }
-            for (bb, line_idx) in range_boxes(layout, a, b, false) {
+            let boxes = match box_cache.as_mut() {
+                Some(bc) => bc.range_boxes(layout, 0, a, b),
+                None => range_boxes(layout, a, b, false),
+            };
+            let use_cache = multi || boxes.len() > 1;
+            for (bi, &(bb, line_idx)) in boxes.iter().enumerate() {
                 if !lines.contains(&line_idx) {
                     continue;
                 }
@@ -214,7 +304,16 @@ impl TextSystem {
                 }
                 let Some(line) = layout.get(line_idx) else { continue };
                 let m = line.metrics();
-                let rm = best_run_metrics(&line, a, b, bb.x0 as f32, bb.x1 as f32).unwrap_or(RunMetrics {
+                let (bx0, bx1) = (bb.x0 as f32, bb.x1 as f32);
+                let rm = if use_cache {
+                    line_cache
+                        .entry(line_idx)
+                        .or_insert_with(|| StyledLine::new(&line))
+                        .best(a, b, bx0, bx1)
+                } else {
+                    best_run_metrics(&line, a, b, bx0, bx1)
+                }
+                .unwrap_or(RunMetrics {
                     baseline: m.baseline,
                     ascent: m.line_height * 0.8,
                     underline_offset: -2.0 * scale,
@@ -222,8 +321,14 @@ impl TextSystem {
                     strike_offset: m.line_height * 0.25,
                     strike_size: 0.0,
                 });
-                let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
-                emit_styled_box(deco, rm, origin[0] + bb.x0 as f32, w, color, scale, origin[1], byte, line_idx as u32, out);
+                let lr = line.text_range();
+                let byte = lr.end.min(raw_b).saturating_sub(1) as u32;
+                let multi_frag = (bi > 0 && boxes[bi - 1].1 == line_idx) || (bi + 1 < boxes.len() && boxes[bi + 1].1 == line_idx);
+                let text_range = multi_frag
+                    .then(|| line_fragment_byte_range(layout, &line, a, b, bx0, bx1))
+                    .flatten()
+                    .map_or_else(|| { let s = lr.start.max(a).min(b); (s as u32, lr.end.min(b).max(s) as u32) }, |r| (r.start as u32, r.end as u32));
+                emit_styled_box(deco, rm, origin[0] + bb.x0 as f32, w, color, scale, origin[1], byte, text_range, line_idx as u32, out);
             }
         }
     }
@@ -249,15 +354,17 @@ impl TextSystem {
         }
         let cs = custom.scale;
         for deco in decorations {
-            let (a, b) = (deco.start as usize, deco.end as usize);
-            if a >= b {
+            let (raw_a, raw_b) = (deco.start as usize, deco.end as usize);
+            if raw_a >= raw_b {
                 continue;
             }
+            let (a, b) = snap_custom_range(custom, raw_a, raw_b);
             let color = deco.decoration_color().unwrap_or(default_color);
             if color.a <= 0.0 {
                 continue;
             }
-            for (bb, base_px, line_idx) in custom.range_boxes_with_lines(a, b) {
+            let boxes = custom.range_boxes_with_lines(a, b);
+            for (bi, &(bb, base_px, line_idx)) in boxes.iter().enumerate() {
                 if max_lines > 0 && line_idx >= max_lines {
                     continue;
                 }
@@ -284,7 +391,15 @@ impl TextSystem {
                     strike_offset: line_h_px * 0.25,
                     strike_size: 0.0,
                 };
-                let byte = line.bytes.end.min(b).saturating_sub(1) as u32;
+                let byte = line.bytes.end.min(raw_b).saturating_sub(1) as u32;
+                let multi_frag = (bi > 0 && boxes[bi - 1].2 == line_idx) || (bi + 1 < boxes.len() && boxes[bi + 1].2 == line_idx);
+                let text_range = if multi_frag {
+                    let r = custom_fragment_byte_range(custom, line_idx, a, b, bb.x0 as f32, bb.x1 as f32);
+                    (r.start as u32, r.end as u32)
+                } else {
+                    let s = line.bytes.start.max(a).min(b);
+                    (s as u32, line.bytes.end.min(b).max(s) as u32)
+                };
                 emit_styled_box(
                     deco,
                     rm,
@@ -294,6 +409,7 @@ impl TextSystem {
                     scale,
                     origin[1],
                     byte,
+                    text_range,
                     line_idx as u32,
                     out,
                 );

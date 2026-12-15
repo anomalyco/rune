@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use accesskit::{Action as Ak, ActionRequest, Role, TreeId};
+use rune_a11y::{Action as Ak, ActionRequest, Role, TreeId};
 
 use super::{P_PRESS, P_PRESS_SCALE};
 use crate::color::Color;
@@ -26,7 +26,7 @@ fn modified_press_preserves_el_and_node_sizes_and_cold_storage() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain 144 bytes");
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
     }
 
     // Empty Mods::NONE is a no-op and allocates neither Handlers nor HandlersRare.
@@ -272,6 +272,7 @@ fn child_button_occlusion_focus_and_press_paint_isolation() {
                 el().key("popup")
                     .absolute(0.0, 30.0)
                     .size(240.0, 60.0)
+                    .transition(crate::Transition::none())
                     .hit(),
             );
         }

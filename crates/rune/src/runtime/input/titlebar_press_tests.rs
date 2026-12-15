@@ -10,7 +10,7 @@ fn deferred_titlebar_press_machine_holds_until_threshold_and_arms_double_click()
     // 1. Press in deferred mode enters Holding with no action; motion inside threshold stays Holding.
     let mut state = TitlebarPress::Rest;
     let origin = (100.0, 20.0);
-    assert!(collect(&mut state, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert_eq!(state, TitlebarPress::Holding(Pair { at: 1.0, point: origin, touch: false }));
     for delta in [(0.0, 0.0), (7.9, 0.0), (-7.9, 7.9), (0.0, -7.9)] {
         let point = (origin.0 + delta.0, origin.1 + delta.1);
@@ -22,7 +22,7 @@ fn deferred_titlebar_press_machine_holds_until_threshold_and_arms_double_click()
     //    (Chromium's WindowEventFilterLinux rule: double-click is judged by press time & distance).
     for delta in [(DRAG_THRESHOLD, 0.0), (-DRAG_THRESHOLD, 0.0), (0.0, DRAG_THRESHOLD), (0.0, -DRAG_THRESHOLD)] {
         let mut s = TitlebarPress::Rest;
-        assert!(collect(&mut s, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+        assert!(collect(&mut s, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
         let moved = (origin.0 + delta.0, origin.1 + delta.1);
         assert_eq!(collect(&mut s, Event::Move { point: moved }), vec![Request::Action(TitlebarAction::Drag)], "at threshold: {delta:?}");
         assert_eq!(s, TitlebarPress::Armed(Pair { at: 1.0, point: origin, touch: false }));
@@ -30,43 +30,43 @@ fn deferred_titlebar_press_machine_holds_until_threshold_and_arms_double_click()
         assert!(collect(&mut s, Event::Move { point: (moved.0 + 20.0, moved.1) }).is_empty());
         assert!(collect(&mut s, Event::Release).is_empty());
         // A second press after double_click_interval (a real drag) starts a new Holding.
-        assert!(collect(&mut s, Event::Region { now: 1.5, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+        assert!(collect(&mut s, Event::Region { now: 1.5, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
         assert_eq!(s, TitlebarPress::Holding(Pair { at: 1.5, point: origin, touch: false }));
     }
     // Slow-hand double-click: first press crosses threshold (Drag), second press within interval
     // and CLICK_SLOP still emits DoubleClick.
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert_eq!(
         collect(&mut state, Event::Move { point: (origin.0 + DRAG_THRESHOLD, origin.1) }),
         vec![Request::Action(TitlebarAction::Drag)],
     );
     assert!(collect(&mut state, Event::Leave).is_empty());
     assert_eq!(
-        collect(&mut state, Event::Region { now: 1.15, point: origin, interval: 0.3, defer: true, touch: false }),
+        collect(&mut state, Event::Region { now: 1.15, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
     assert_eq!(state, TitlebarPress::Rest);
 
     // 3. Press -> release -> press (no motion): zero Drag, DoubleClick on second press.
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 1.8, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 1.8, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert!(collect(&mut state, Event::Release).is_empty());
     assert_eq!(state, TitlebarPress::Armed(Pair { at: 1.8, point: origin, touch: false }));
     assert_eq!(
-        collect(&mut state, Event::Region { now: 1.9, point: origin, interval: 0.3, defer: true, touch: false }),
+        collect(&mut state, Event::Region { now: 1.9, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
     assert_eq!(state, TitlebarPress::Rest);
 
     // 4. Press -> small motion inside threshold -> release -> press: zero Drag, DoubleClick.
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 2.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 2.0, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert!(collect(&mut state, Event::Move { point: (origin.0 + 2.0, origin.1 - 1.0) }).is_empty());
     assert!(collect(&mut state, Event::Release).is_empty());
     assert_eq!(state, TitlebarPress::Armed(Pair { at: 2.0, point: origin, touch: false }));
     assert_eq!(
-        collect(&mut state, Event::Region { now: 2.2, point: (origin.0 + 3.0, origin.1), interval: 0.3, defer: true, touch: false }),
+        collect(&mut state, Event::Region { now: 2.2, point: (origin.0 + 3.0, origin.1), interval: 0.3, defer: true, touch: false, double_click: true }),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
     assert_eq!(state, TitlebarPress::Rest);
@@ -75,34 +75,34 @@ fn deferred_titlebar_press_machine_holds_until_threshold_and_arms_double_click()
 
     // 5. Second press outside double-click interval starts a new Holding instead of DoubleClick.
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 3.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 3.0, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert!(collect(&mut state, Event::Release).is_empty());
-    assert!(collect(&mut state, Event::Region { now: 3.4, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 3.4, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert_eq!(state, TitlebarPress::Holding(Pair { at: 3.4, point: origin, touch: false }));
 
     // 6. Second press outside CLICK_SLOP (4 pt) starts a new Holding instead of DoubleClick.
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 4.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 4.0, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert!(collect(&mut state, Event::Release).is_empty());
     let far = (origin.0 + 5.0, origin.1);
-    assert!(collect(&mut state, Event::Region { now: 4.1, point: far, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 4.1, point: far, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert_eq!(state, TitlebarPress::Holding(Pair { at: 4.1, point: far, touch: false }));
 
     // 7. Press -> leave -> enter (move) -> press with NO release in between:
     //    leave ends the held drag wait (so motion after re-enter never fires Drag) while keeping
     //    the pair armed so the second press within interval and slop emits DoubleClick.
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 6.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 6.0, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert!(collect(&mut state, Event::Leave).is_empty());
     assert_eq!(state, TitlebarPress::Armed(Pair { at: 6.0, point: origin, touch: false }));
     assert!(collect(&mut state, Event::Move { point: (origin.0 + 30.0, origin.1) }).is_empty(), "leave ended drag wait");
     assert_eq!(
-        collect(&mut state, Event::Region { now: 6.15, point: origin, interval: 0.3, defer: true, touch: false }),
+        collect(&mut state, Event::Region { now: 6.15, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
     assert_eq!(state, TitlebarPress::Rest);
     // Leave while already Armed preserves the armed pair too.
-    assert!(collect(&mut state, Event::Region { now: 6.5, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 6.5, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert!(collect(&mut state, Event::Release).is_empty());
     assert!(collect(&mut state, Event::Leave).is_empty());
     assert_eq!(state, TitlebarPress::Armed(Pair { at: 6.5, point: origin, touch: false }));
@@ -115,18 +115,18 @@ fn deferred_titlebar_press_machine_holds_until_threshold_and_arms_double_click()
         Event::Empty { now: 7.05, point: origin, interval: 0.3, band: false, touch: false },
     ] {
         let mut s = TitlebarPress::Rest;
-        assert!(collect(&mut s, Event::Region { now: 7.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+        assert!(collect(&mut s, Event::Region { now: 7.0, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
         assert!(collect(&mut s, cancel_event).is_empty());
         assert_eq!(s, TitlebarPress::Rest);
         assert!(collect(&mut s, Event::Move { point: (origin.0 + 30.0, origin.1) }).is_empty());
     }
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 7.5, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 7.5, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert!(collect(&mut state, Event::SecondaryDown { trigger: super::WindowMenuTrigger::OnRelease }).is_empty());
     assert_eq!(state, TitlebarPress::SecondaryOnRegion(None));
     assert!(collect(&mut state, Event::Move { point: (origin.0 + 30.0, origin.1) }).is_empty());
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 7.75, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 7.75, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert_eq!(
         collect(&mut state, Event::SecondaryDown { trigger: super::WindowMenuTrigger::OnPress }),
         vec![Request::Menu],
@@ -134,7 +134,7 @@ fn deferred_titlebar_press_machine_holds_until_threshold_and_arms_double_click()
     assert_eq!(state, TitlebarPress::Rest);
     assert!(collect(&mut state, Event::Move { point: (origin.0 + 30.0, origin.1) }).is_empty());
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 8.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 8.0, point: origin, interval: 0.3, defer: true, touch: false, double_click: true }).is_empty());
     assert_eq!(
         collect(&mut state, Event::Resize { edge: crate::ResizeEdge::North }),
         vec![Request::Resize(crate::ResizeEdge::North)],
@@ -144,12 +144,12 @@ fn deferred_titlebar_press_machine_holds_until_threshold_and_arms_double_click()
     // 9. Immediate mode (macOS / Windows) still emits Drag on press and DoubleClick on second press.
     state = TitlebarPress::Rest;
     assert_eq!(
-        collect(&mut state, Event::Region { now: 9.0, point: origin, interval: 0.3, defer: false, touch: false }),
+        collect(&mut state, Event::Region { now: 9.0, point: origin, interval: 0.3, defer: false, touch: false, double_click: true }),
         vec![Request::Action(TitlebarAction::Drag)],
     );
     assert_eq!(state, TitlebarPress::Armed(Pair { at: 9.0, point: origin, touch: false }));
     assert_eq!(
-        collect(&mut state, Event::Region { now: 9.1, point: origin, interval: 0.3, defer: false, touch: false }),
+        collect(&mut state, Event::Region { now: 9.1, point: origin, interval: 0.3, defer: false, touch: false, double_click: true }),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
     assert_eq!(state, TitlebarPress::Rest);
@@ -323,9 +323,9 @@ fn deferred_window_drag_runtime_double_click_drag_leave_cancel_and_invariants() 
         let mut rt = Runtime::new(State::default(), view, (400.0, 200.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let hits = rt.core().window_drag_hits();
-        assert!(super::drag_hit_at(&hits, 250.0, 20.0), "bare drag region stays HTCAPTION on Windows");
-        assert!(!super::drag_hit_at(&hits, 20.0, 20.0), "titlebar button stays HTCLIENT on Windows");
-        assert!(!super::drag_hit_at(&hits, 80.0, 20.0), "custom on_double_press region stays HTCLIENT on Windows");
+        assert_eq!(super::drag_hit_at(&hits, 250.0, 20.0), super::DragHitKind::Caption { double_click: true }, "bare drag region stays HTCAPTION on Windows");
+        assert_eq!(super::drag_hit_at(&hits, 20.0, 20.0), super::DragHitKind::Client, "titlebar button stays HTCLIENT on Windows");
+        assert_eq!(super::drag_hit_at(&hits, 80.0, 20.0), super::DragHitKind::Client, "custom on_double_press region stays HTCLIENT on Windows");
     }
 }
 
@@ -621,3 +621,205 @@ mod linux_frame {
     }
 }
 
+#[test]
+fn window_drag_only_never_double_clicks_preserves_drag_touch_menu_and_packing() {
+    use super::{DRAG_THRESHOLD, Event, Pair, Request, TitlebarPress, WindowMenu, WindowMenuTrigger, step};
+    use crate::el::{WindowDrag, col, el, row};
+    use crate::runtime::{Runtime, TitlebarAction, TouchPhase};
+    use crate::{Cx, El, Env, ResizeEdge};
+
+    let collect = |state: &mut TitlebarPress, event: Event| -> Vec<Request> {
+        step(state, event).into_iter().collect()
+    };
+    let origin = (100.0, 20.0);
+
+    // 1. Pure machine: immediate double-press on DragOnly emits [Drag, Drag] and never arms Pair.
+    let mut state = TitlebarPress::Rest;
+    assert_eq!(
+        collect(&mut state, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: false, touch: false, double_click: false }),
+        vec![Request::Action(TitlebarAction::Drag)],
+    );
+    assert_eq!(state, TitlebarPress::Rest);
+    assert_eq!(
+        collect(&mut state, Event::Region { now: 1.1, point: origin, interval: 0.3, defer: false, touch: false, double_click: false }),
+        vec![Request::Action(TitlebarAction::Drag)],
+    );
+    assert_eq!(state, TitlebarPress::Rest);
+
+    // 2. Pure machine: deferred stationary double-press emits [None, None], drag >= 8 pt emits Drag
+    //    and returns to Rest, and cancel events clear HoldingDragOnly.
+    assert!(collect(&mut state, Event::Region { now: 2.0, point: origin, interval: 0.3, defer: true, touch: false, double_click: false }).is_empty());
+    assert_eq!(state, TitlebarPress::HoldingDragOnly(origin));
+    assert!(collect(&mut state, Event::Move { point: (origin.0 + 7.9, origin.1) }).is_empty());
+    assert!(collect(&mut state, Event::Release).is_empty());
+    assert_eq!(state, TitlebarPress::Rest);
+    assert!(collect(&mut state, Event::Region { now: 2.1, point: origin, interval: 0.3, defer: true, touch: false, double_click: false }).is_empty());
+    assert_eq!(state, TitlebarPress::HoldingDragOnly(origin));
+    assert_eq!(
+        collect(&mut state, Event::Move { point: (origin.0 + DRAG_THRESHOLD, origin.1) }),
+        vec![Request::Action(TitlebarAction::Drag)],
+    );
+    assert_eq!(state, TitlebarPress::Rest);
+    for cancel in [Event::Leave, Event::OtherPress, Event::Clear, Event::SecondaryDown { trigger: WindowMenuTrigger::None }] {
+        let mut s = TitlebarPress::Rest;
+        assert!(collect(&mut s, Event::Region { now: 3.0, point: origin, interval: 0.3, defer: true, touch: false, double_click: false }).is_empty());
+        assert!(collect(&mut s, cancel).is_empty());
+        assert_eq!(s, TitlebarPress::Rest);
+    }
+
+    // 3. Pure machine: cross-region Drag -> DragOnly and DragOnly -> Drag NEVER pair into DoubleClick.
+    for defer in [false, true] {
+        // Drag -> DragOnly (disarms prior Pair).
+        let mut s = TitlebarPress::Rest;
+        let _ = collect(&mut s, Event::Region { now: 4.0, point: origin, interval: 0.3, defer, touch: false, double_click: true });
+        if defer { let _ = collect(&mut s, Event::Release); }
+        assert_eq!(s, TitlebarPress::Armed(Pair { at: 4.0, point: origin, touch: false }));
+        let second = collect(&mut s, Event::Region { now: 4.1, point: origin, interval: 0.3, defer, touch: false, double_click: false });
+        assert_eq!(second, if defer { vec![] } else { vec![Request::Action(TitlebarAction::Drag)] });
+        if defer { let _ = collect(&mut s, Event::Release); }
+        assert_eq!(s, TitlebarPress::Rest);
+
+        // DragOnly -> Drag (no Pair was armed).
+        let _ = collect(&mut s, Event::Region { now: 5.0, point: origin, interval: 0.3, defer, touch: false, double_click: false });
+        if defer { let _ = collect(&mut s, Event::Release); }
+        let next = collect(&mut s, Event::Region { now: 5.1, point: origin, interval: 0.3, defer, touch: false, double_click: true });
+        assert_eq!(next, if defer { vec![] } else { vec![Request::Action(TitlebarAction::Drag)] });
+    }
+
+    // 4. Runtime end-to-end: immediate, deferred, cross-region, touch, secondary menu, and controls.
+    #[derive(Default)]
+    struct S { clicks: usize }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(400.0, 120.0)
+            .child(
+                row().key("bar").size(400.0, 44.0)
+                    .child(
+                        row().key("only").size(200.0, 44.0).window_drag_only()
+                            .child(el().key("btn").size(40.0, 44.0).on_press(|s: &mut S| s.clicks += 1))
+                            .child(el().key("nodrag").size(40.0, 44.0).no_window_drag()),
+                    )
+                    .child(el().key("normal").size(200.0, 44.0).window_drag()),
+            )
+    }
+
+    for defer in [false, true] {
+        let mut rt = Runtime::new(S::default(), view, (400.0, 120.0), Env::new(true, 1.0));
+        rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+        rt.double_click_interval = 0.5;
+        rt.core_mut().set_defer_titlebar_drag(defer);
+        rt.frame(0.0);
+
+        // Double-press on .window_drag_only() [80..200]: [Drag, Drag] immediate, [None, None] deferred.
+        rt.pointer_down(140.0, 22.0);
+        let a1 = rt.take_titlebar_action();
+        rt.pointer_up(140.0, 22.0);
+        rt.frame.test_clock_mut().unwrap().seek(0.1);
+        rt.pointer_down(140.0, 22.0);
+        let a2 = rt.take_titlebar_action();
+        rt.pointer_up(140.0, 22.0);
+        let expected = if defer { [None, None] } else { [Some(TitlebarAction::Drag), Some(TitlebarAction::Drag)] };
+        assert_eq!([a1, a2], expected, "defer={defer}: double-press on window_drag_only");
+
+        // Deferred drag past 8 pt emits Drag and does not arm a future DoubleClick.
+        if defer {
+            rt.frame.test_clock_mut().unwrap().seek(1.0);
+            rt.pointer_down(140.0, 22.0);
+            assert_eq!(rt.take_titlebar_action(), None);
+            rt.pointer_move(147.0, 22.0);
+            assert_eq!(rt.take_titlebar_action(), None);
+            rt.pointer_move(148.0, 22.0);
+            assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag));
+            rt.pointer_up(148.0, 22.0);
+            rt.frame.test_clock_mut().unwrap().seek(1.1);
+            rt.pointer_down(140.0, 22.0);
+            assert_eq!(rt.take_titlebar_action(), None);
+            rt.pointer_up(140.0, 22.0);
+        }
+
+        // Cross-region DragOnly (199, 22) -> Drag (201, 22) and Drag (201, 22) -> DragOnly (199, 22)
+        // are within 2 pt (< CLICK_SLOP) and 0.1 s (< interval) and must NEVER emit DoubleClick.
+        rt.frame.test_clock_mut().unwrap().seek(2.0);
+        rt.pointer_down(199.0, 22.0);
+        let _ = rt.take_titlebar_action();
+        rt.pointer_up(199.0, 22.0);
+        rt.frame.test_clock_mut().unwrap().seek(2.1);
+        rt.pointer_down(201.0, 22.0);
+        assert_ne!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick), "defer={defer}: DragOnly -> Drag");
+        rt.pointer_up(201.0, 22.0);
+        rt.frame.test_clock_mut().unwrap().seek(2.2);
+        rt.pointer_down(199.0, 22.0);
+        assert_ne!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick), "defer={defer}: Drag -> DragOnly");
+        rt.pointer_up(199.0, 22.0);
+
+        // Interactive child [0..40] and .no_window_drag() [40..80] inside .window_drag_only() keep presses.
+        rt.frame.test_clock_mut().unwrap().seek(3.0);
+        rt.pointer_down(20.0, 22.0);
+        assert_eq!(rt.take_titlebar_action(), None);
+        rt.pointer_up(20.0, 22.0);
+        rt.frame(3.016);
+        assert_eq!(rt.state.clicks, 1, "defer={defer}: button inside window_drag_only clicks");
+        rt.pointer_down(60.0, 22.0);
+        assert_eq!(rt.take_titlebar_action(), None, "defer={defer}: no_window_drag inside window_drag_only");
+        rt.pointer_up(60.0, 22.0);
+
+        // Touch on .window_drag_only(): double-tap emits nothing, drag past TOUCH_SLOP emits Drag,
+        // and long-press opens the window menu.
+        rt.set_window_menu_trigger(WindowMenuTrigger::OnRelease);
+        rt.frame.test_clock_mut().unwrap().seek(4.0);
+        rt.touch(1, TouchPhase::Started, 140.0, 22.0, 4.0);
+        assert_eq!(rt.take_titlebar_action(), None);
+        rt.touch(1, TouchPhase::Ended, 140.0, 22.0, 4.05);
+        rt.frame.test_clock_mut().unwrap().seek(4.15);
+        rt.touch(2, TouchPhase::Started, 140.0, 22.0, 4.15);
+        assert_eq!(rt.take_titlebar_action(), None, "defer={defer}: touch double-tap on window_drag_only");
+        rt.touch(2, TouchPhase::Ended, 140.0, 22.0, 4.2);
+
+        rt.frame.test_clock_mut().unwrap().seek(5.0);
+        rt.touch(3, TouchPhase::Started, 140.0, 22.0, 5.0);
+        rt.touch(3, TouchPhase::Moved, 155.0, 22.0, 5.02);
+        assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag), "defer={defer}: touch drag past slop");
+        rt.touch(3, TouchPhase::Ended, 155.0, 22.0, 5.05);
+
+        rt.frame.test_clock_mut().unwrap().seek(6.0);
+        rt.touch(4, TouchPhase::Started, 140.0, 22.0, 6.0);
+        rt.frame.test_clock_mut().unwrap().seek(6.55);
+        rt.frame(6.55);
+        assert_eq!(rt.take_window_menu(), Some(WindowMenu::Pointer), "defer={defer}: touch long-press menu");
+        rt.touch(4, TouchPhase::Ended, 140.0, 22.0, 6.6);
+
+        // Secondary right-click opens window menu on .window_drag_only() for both triggers.
+        for trigger in [WindowMenuTrigger::OnPress, WindowMenuTrigger::OnRelease] {
+            rt.set_window_menu_trigger(trigger);
+            rt.secondary_down(140.0, 22.0);
+            let on_down = rt.take_window_menu();
+            rt.secondary_up(140.0, 22.0);
+            let on_up = rt.take_window_menu();
+            assert_eq!(
+                (on_down, on_up),
+                match trigger {
+                    WindowMenuTrigger::OnPress => (Some(WindowMenu::Pointer), None),
+                    WindowMenuTrigger::OnRelease => (None, Some(WindowMenu::Pointer)),
+                    WindowMenuTrigger::None => unreachable!(),
+                },
+                "defer={defer} trigger={trigger:?}: secondary menu on window_drag_only",
+            );
+        }
+    }
+
+    // 5. Packing & struct size invariants: zero ElCold allocation on Drag/NoDrag, round-trip overwrites,
+    //    and strict El/Node/NodeCold/WindowDrag sizes.
+    assert!(el().window_drag().cold.is_empty(), "window_drag must not allocate ElCold");
+    assert!(el().no_window_drag().cold.is_empty(), "no_window_drag must not allocate ElCold");
+    assert_eq!(el().window_drag_only().window_drag_mode(), WindowDrag::DragOnly);
+    assert_eq!(el().window_drag_only().window_drag().window_drag_mode(), WindowDrag::Drag);
+    assert_eq!(el().window_drag_only().no_window_drag().window_drag_mode(), WindowDrag::NoDrag);
+    assert_eq!(el().window_drag_only().window_resize(ResizeEdge::SouthEast).window_drag_mode(), WindowDrag::Resize(ResizeEdge::SouthEast));
+    assert_eq!(el().window_resize(ResizeEdge::North).window_drag_only().window_drag_mode(), WindowDrag::DragOnly);
+    assert_eq!(std::mem::size_of::<WindowDrag>(), 1);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain strictly 136 bytes");
+        assert!(std::mem::size_of::<crate::runtime::types::NodeCold>() <= 160, "NodeCold must remain <= 160 bytes");
+    }
+}

@@ -2,8 +2,10 @@
 
 use std::ops::Range;
 
-use parley::fontique::{Attributes, FontWidth, QueryFamily, QueryStatus};
-use parley::{FontContext, FontFamilyName, Layout, PositionedLayoutItem};
+use parley::{FontFamilyName, Layout, PositionedLayoutItem};
+
+use crate::fonts::collection::FontCollection;
+use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth};
 use rune_core::tok::TextStyle;
 
 use crate::fonts::aliases::FamilyAliases;
@@ -37,38 +39,22 @@ fn stack_mentions_family(stack: &[FontFamilyName<'_>], target: &str) -> bool {
 
 fn family_covers_char(
     aliases: &FamilyAliases,
-    font_cx: &mut FontContext,
+    fonts: &FontCollection,
     family: &str,
     ch: char,
     weight: f32,
     italic: bool,
 ) -> bool {
-    let Some(id) = aliases.resolve_id(&mut font_cx.collection, family) else {
+    let Some(id) = aliases.resolve_id(fonts, family) else {
         return false;
     };
-    let font_style = if italic {
-        parley::FontStyle::Italic
-    } else {
-        parley::FontStyle::Normal
-    };
-    let attributes = Attributes::new(FontWidth::NORMAL, font_style, parley::FontWeight::new(weight));
-    let mut covered = false;
-    let mut query = font_cx.collection.query(&mut font_cx.source_cache);
-    query.set_families([QueryFamily::Id(id)]);
-    query.set_attributes(attributes);
-    query.matches_with(|font| {
-        if font
-            .charmap_index
-            .charmap(font.blob.as_ref())
+    let font_style = if italic { FontStyle::Italic } else { FontStyle::Normal };
+    let attributes = Attributes::new(FontWidth::NORMAL, font_style, FontWeight::new(weight));
+    fonts.matching_faces(id, attributes).into_iter().any(|face| {
+        face.charmap_index()
+            .charmap(face.blob().as_ref())
             .is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0))
-        {
-            covered = true;
-            QueryStatus::Stop
-        } else {
-            QueryStatus::Continue
-        }
-    });
-    covered
+    })
 }
 
 fn match_uncovered(
@@ -97,7 +83,7 @@ fn match_uncovered(
 pub(super) fn collect_matching_urls(
     state: &mut OnDemandState,
     aliases: &FamilyAliases,
-    font_cx: &mut FontContext,
+    fonts: &FontCollection,
     layout: &Layout<Ink>,
     text: &str,
     style: TextStyle,
@@ -220,7 +206,7 @@ pub(super) fn collect_matching_urls(
                 } else {
                     seg.chars().any(|ch| {
                         state.rules[i].matches_char(ch)
-                            && !family_covers_char(aliases, font_cx, target, ch, weight, italic)
+                            && !family_covers_char(aliases, fonts, target, ch, weight, italic)
                     })
                 };
                 if matched && let Some(url) = state.mark_loading(url_idx) {
@@ -240,9 +226,9 @@ pub(super) fn collect_matching_urls(
                 if crate::is_hidden_size(run.font_size()) {
                     continue;
                 }
-                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
                 let is_platform = crate::fonts::platform_face::is(run.font());
-                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
                 let is_platform = false;
 
                 if is_platform {

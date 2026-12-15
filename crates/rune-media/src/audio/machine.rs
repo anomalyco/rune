@@ -7,7 +7,9 @@ mod rewind;
 pub(crate) use rewind::{duration_to_frames, frames_to_duration};
 
 use super::{AudioEvent, AudioOutputState, AudioPosition};
-use rewind::{advance_heard, finish_pause_rewind, pause_to, rebind_phase};
+use rewind::{
+    advance_heard, finish_pause_rewind, interrupt_phase, pause_to, rebind_phase, resume_phase,
+};
 use rune_core::machine::Effects;
 use rune_core::time::Instant;
 use std::time::Duration;
@@ -67,6 +69,14 @@ pub(crate) enum Phase {
         drain_progress: Option<(u64, Instant)>,
         pending: Option<PendingDevice>,
     },
+    /// Playback suspended by an OS audio-session interruption; clock stays frozen at `heard`
+    /// while preserving `total_written` so unheard frames rewind on resume, rebind, or pause.
+    Interrupted {
+        heard: u64,
+        total_written: u64,
+        resume_draining: bool,
+        pending: Option<PendingDevice>,
+    },
     /// Stream finished draining cleanly; worker parks until `flush()`.
     Ended {
         heard: u64,
@@ -117,8 +127,18 @@ pub(crate) enum Event {
     DeviceUnderrun { now: Instant },
     /// Worker sampled device latency while `Draining` with an empty app ring.
     DrainPoll { latency: u64, now: Instant },
-    /// Worker transparently rebound the stream after a default output device change.
-    DeviceRebound { now: Instant, sample_rate: u32, channels: u16, format_changed: bool },
+    /// Backend reported an OS audio-session interruption while playing or draining.
+    Interrupted { now: Instant },
+    /// Backend cleared an OS audio-session interruption in place without a device rebind.
+    Resumed { latency: u64, now: Instant },
+    /// Worker transparently rebound the stream after a default output device change or interruption.
+    DeviceRebound {
+        now: Instant,
+        sample_rate: u32,
+        channels: u16,
+        format_changed: bool,
+        pull_mode: bool,
+    },
     /// Backend reported an unrecoverable device error.
     DeviceLost { reason: String, now: Instant },
 }
@@ -139,6 +159,7 @@ impl Phase {
             Self::Paused { .. } => AudioOutputState::Paused,
             Self::Playing { .. } => AudioOutputState::Playing,
             Self::Draining { .. } => AudioOutputState::Draining,
+            Self::Interrupted { .. } => AudioOutputState::Interrupted,
             Self::Ended { .. } => AudioOutputState::Ended,
             Self::DeviceLost { reason, .. } => AudioOutputState::DeviceLost(reason.clone()),
         }
@@ -149,11 +170,39 @@ impl Phase {
         matches!(self, Self::Playing { .. } | Self::Draining { .. })
     }
 
+    /// True while playback is suspended by an OS audio-session interruption.
+    pub(crate) fn is_interrupted(&self) -> bool {
+        matches!(self, Self::Interrupted { .. })
+    }
+
+    /// True when a `Paused` or `Interrupted` phase will resume into `Draining`.
+    pub(crate) fn is_resume_draining(&self) -> bool {
+        matches!(
+            self,
+            Self::Paused {
+                resume_draining: true,
+                ..
+            } | Self::Interrupted {
+                resume_draining: true,
+                ..
+            }
+        )
+    }
+
     /// True when `push_*` must reject new frames with `AudioPushError::Draining`.
     pub(crate) fn rejects_push_draining(&self) -> bool {
         matches!(
             self,
-            Self::Draining { .. } | Self::Ended { .. } | Self::Paused { resume_draining: true, .. }
+            Self::Draining { .. }
+                | Self::Ended { .. }
+                | Self::Paused {
+                    resume_draining: true,
+                    ..
+                }
+                | Self::Interrupted {
+                    resume_draining: true,
+                    ..
+                }
         )
     }
 
@@ -167,7 +216,8 @@ impl Phase {
         match *self {
             Self::Paused { pending, .. }
             | Self::Playing { pending, .. }
-            | Self::Draining { pending, .. } => pending,
+            | Self::Draining { pending, .. }
+            | Self::Interrupted { pending, .. } => pending,
             Self::Ended { .. } | Self::DeviceLost { .. } => None,
         }
     }
@@ -206,10 +256,17 @@ impl Phase {
 
     /// Monotonic heard frame count evaluated at `now` without mutating state.
     pub(crate) fn heard_at(&self, now: Instant, sample_rate: u32) -> u64 {
-        let Some((heard, written, segment_base, _, anchor_at, anchor_heard)) = self.active_clock()
+        let Some((heard, written, segment_base, latency, anchor_at, anchor_heard)) =
+            self.active_clock()
         else {
             return self.heard_floor();
         };
+        // Before the device has confirmed any playback progress in the current segment (for
+        // example while staging or pre-buffering initial frames ahead of hardware start), keep
+        // `heard` pinned so pause/rebind rollbacks never skip unheard staged frames.
+        if anchor_heard <= segment_base && latency >= written {
+            return heard;
+        }
         let elapsed = duration_to_frames(now.saturating_duration_since(anchor_at), sample_rate);
         let cap = segment_base.saturating_add(written);
         anchor_heard.saturating_add(elapsed).min(cap).max(heard)
@@ -231,6 +288,7 @@ impl Phase {
             Self::Paused { heard, .. }
             | Self::Playing { heard, .. }
             | Self::Draining { heard, .. }
+            | Self::Interrupted { heard, .. }
             | Self::Ended { heard }
             | Self::DeviceLost { heard, .. } => heard,
         }
@@ -240,6 +298,7 @@ impl Phase {
     pub(crate) fn accepted_frames(&self) -> u64 {
         match *self {
             Self::Paused { heard, .. }
+            | Self::Interrupted { heard, .. }
             | Self::Ended { heard }
             | Self::DeviceLost { heard, .. } => heard,
             Self::Playing { heard, segment_base, written, pending, .. }
@@ -299,6 +358,7 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                 }
                 Effects::one(Effect::WakeWorker)
             }
+            Phase::Interrupted { .. } => Effects::one(Effect::WakeWorker),
             Phase::Playing { .. }
             | Phase::Draining { .. }
             | Phase::Ended { .. }
@@ -309,6 +369,24 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
             Phase::Playing { .. } => pause_to(phase, now, sample_rate, false),
             // Paused mid-drain resumes draining when played again.
             Phase::Draining { .. } => pause_to(phase, now, sample_rate, true),
+            Phase::Interrupted {
+                heard,
+                total_written,
+                resume_draining,
+                ..
+            } => {
+                let unheard = total_written.saturating_sub(heard);
+                *phase = Phase::Paused {
+                    heard,
+                    resume_draining,
+                    pending: Some(PendingDevice::FlushOnly),
+                };
+                if unheard > 0 {
+                    Effects::two(Effect::RewindTail(unheard), Effect::WakeWorker)
+                } else {
+                    Effects::one(Effect::WakeWorker)
+                }
+            }
             Phase::Paused { .. } | Phase::Ended { .. } | Phase::DeviceLost { .. } => Effects::none(),
         },
 
@@ -324,6 +402,15 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                     anchor_heard: 0,
                     started: false,
                     underrun: false,
+                    pending: Some(PendingDevice::FlushOnly),
+                };
+                Effects::two(Effect::ClearBuffer, Effect::WakeWorker)
+            }
+            Phase::Interrupted { .. } => {
+                *phase = Phase::Interrupted {
+                    heard: 0,
+                    total_written: 0,
+                    resume_draining: false,
                     pending: Some(PendingDevice::FlushOnly),
                 };
                 Effects::two(Effect::ClearBuffer, Effect::WakeWorker)
@@ -346,6 +433,25 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                 } else {
                     *phase = Phase::Paused {
                         heard,
+                        resume_draining: true,
+                        pending,
+                    };
+                    Effects::none()
+                }
+            }
+            Phase::Interrupted {
+                heard,
+                total_written,
+                pending,
+                ..
+            } => {
+                if !has_buffered && total_written <= heard && pending.is_none() {
+                    *phase = Phase::Ended { heard };
+                    Effects::one(Effect::Emit(AudioEvent::Ended))
+                } else {
+                    *phase = Phase::Interrupted {
+                        heard,
+                        total_written,
                         resume_draining: true,
                         pending,
                     };
@@ -388,6 +494,7 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
             Phase::Playing { .. } => Effects::one(Effect::WakeWorker),
             Phase::Paused { .. }
             | Phase::Draining { .. }
+            | Phase::Interrupted { .. }
             | Phase::Ended { .. }
             | Phase::DeviceLost { .. } => Effects::none(),
         },
@@ -398,7 +505,10 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                 Phase::Playing { heard, .. } | Phase::Draining { heard, .. } => {
                     *heard = (*heard).max(observed);
                 }
-                Phase::Paused { .. } | Phase::Ended { .. } | Phase::DeviceLost { .. } => {}
+                Phase::Paused { .. }
+                | Phase::Interrupted { .. }
+                | Phase::Ended { .. }
+                | Phase::DeviceLost { .. } => {}
             }
             Effects::none()
         }
@@ -407,7 +517,8 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
             match phase {
                 Phase::Paused { pending, .. }
                 | Phase::Playing { pending, .. }
-                | Phase::Draining { pending, .. } => {
+                | Phase::Draining { pending, .. }
+                | Phase::Interrupted { pending, .. } => {
                     if matches!(*pending, Some(PendingDevice::FlushOnly)) {
                         *pending = None;
                     }
@@ -477,9 +588,10 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                 *drain_progress = None;
                 Effects::none()
             }
-            Phase::Paused { .. } | Phase::Ended { .. } | Phase::DeviceLost { .. } => {
-                Effects::none()
-            }
+            Phase::Paused { .. }
+            | Phase::Interrupted { .. }
+            | Phase::Ended { .. }
+            | Phase::DeviceLost { .. } => Effects::none(),
         },
 
         Event::DryPoll { latency, now } => match phase {
@@ -507,6 +619,7 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
             }
             Phase::Paused { .. }
             | Phase::Draining { .. }
+            | Phase::Interrupted { .. }
             | Phase::Ended { .. }
             | Phase::DeviceLost { .. } => Effects::none(),
         },
@@ -548,9 +661,10 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                 *phase = Phase::Ended { heard: final_heard };
                 Effects::one(Effect::Emit(AudioEvent::Ended))
             }
-            Phase::Paused { .. } | Phase::Ended { .. } | Phase::DeviceLost { .. } => {
-                Effects::none()
-            }
+            Phase::Paused { .. }
+            | Phase::Interrupted { .. }
+            | Phase::Ended { .. }
+            | Phase::DeviceLost { .. } => Effects::none(),
         },
 
         Event::DrainPoll { latency, now } => match phase {
@@ -592,13 +706,22 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
             }
             Phase::Paused { .. }
             | Phase::Playing { .. }
+            | Phase::Interrupted { .. }
             | Phase::Ended { .. }
             | Phase::DeviceLost { .. } => Effects::none(),
         },
 
-        Event::DeviceRebound { now, sample_rate: new_rate, channels, format_changed } => {
-            rebind_phase(phase, now, sample_rate, new_rate, channels, format_changed)
-        }
+        Event::Interrupted { now } => interrupt_phase(phase, now, sample_rate),
+
+        Event::Resumed { latency, now } => resume_phase(phase, latency, now),
+
+        Event::DeviceRebound {
+            now,
+            sample_rate: new_rate,
+            channels,
+            format_changed,
+            pull_mode,
+        } => rebind_phase(phase, now, sample_rate, new_rate, channels, format_changed, pull_mode),
 
         Event::DeviceLost { reason, now } => {
             if phase.is_lost() {

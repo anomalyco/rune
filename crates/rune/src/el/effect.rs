@@ -67,6 +67,7 @@ impl El {
     /// not in the slot's record: under `El::rotate` the slot draws upright inside a turned
     /// isolated layer (`EffectSite::in_layer`), and Rune turns what the hook painted.
     pub fn effect(mut self, mark: u32) -> Self {
+        rune_render::layers::register_layer_effects();
         if mark != 0 || self.vis.cold.mark != 0 {
             self.vis.cold_mut().mark = mark;
         }

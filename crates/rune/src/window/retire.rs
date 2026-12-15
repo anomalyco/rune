@@ -247,9 +247,8 @@ impl Retire<Weak<Gpu>> {
     /// Periodic soft give-back during sustained active drawing (`RestEffect::TrimUnused`): uses
     /// the same non-blocking poll guard as visible idle rest and keeps the warm 1 MiB SDR / 2 MiB HDR (4-target) spare layer
     /// pool and recently-closed `El::cache` targets resident without blocking the UI thread.
-    /// On Intel DX12 (where `EncoderPoll::Periodic` leaves drops unpolled between periodic ticks),
-    /// issues one post-trim non-blocking `PollType::Poll` when GPU resources or buffers were
-    /// actually dropped so deferred destructions retire promptly.
+    /// On DX12 and Vulkan, issues one post-trim non-blocking `PollType::Poll` when GPU resources
+    /// or buffers were actually dropped so deferred destructions enter triage promptly.
     /// Returns the `LayerSurfaces` breakdown at `detail`, as [`Self::give_back`] does.
     pub(crate) fn trim_unused(
         &mut self,
@@ -272,6 +271,7 @@ impl Retire<Weak<Gpu>> {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
         renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+        renderer.core.sync_atlas_used_rows(&rt.text.atlas);
         renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
         let after = renderer.gpu_resource_usage_for(wid);
         let dropped_resources = before
@@ -291,7 +291,7 @@ impl Retire<Weak<Gpu>> {
 
     /// Post-close spare layer trim (`Tx::request_cold_trim`): trims `Layers::spare` down to the
     /// warm floor (`<= 1 MiB` SDR / `<= 2 MiB` HDR, `<= 4` targets discrete or `<= 2` on iGPUs),
-    /// polls once non-blockingly on Intel DX12 if GPU targets dropped, and republishes residency.
+    /// polls once non-blockingly on DX12/Vulkan if GPU targets dropped, and republishes residency.
     pub(crate) fn trim_spare_to_warm(
         &mut self,
         gpu: &Arc<Gpu>,

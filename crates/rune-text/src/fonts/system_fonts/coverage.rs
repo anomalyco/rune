@@ -2,10 +2,18 @@
 
 mod load;
 
-use parley::fontique::{
-    Attributes, Blob, CharmapIndex, Collection, FamilyId, QueryFamily, QueryStatus,
-};
-use parley::{FontContext, FontFamilyName};
+use std::rc::Rc;
+
+use parley::FontFamilyName;
+
+use crate::fonts::blob::FontBlob as Blob;
+use crate::fonts::collection::{CharmapIndex, FamilyId, FontCollection as Collection};
+use crate::fonts::locale::Attributes;
+#[cfg(any(
+    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+    all(test, not(target_arch = "wasm32")),
+))]
+use crate::fonts::locale::{FallbackKey, Language, Script};
 
 use crate::{TextSystem, family_list, named_list};
 
@@ -22,7 +30,7 @@ fn push_unique(out: &mut Vec<FamilyId>, ids: impl IntoIterator<Item = FamilyId>)
 
 /// Resolves `names` to deduplicated `FamilyId`s in `collection`, preserving order.
 pub(super) fn push_family_ids<'a>(
-    collection: &mut Collection,
+    collection: &Collection,
     aliases: &crate::fonts::aliases::FamilyAliases,
     names: impl IntoIterator<Item = FontFamilyName<'a>>,
     out: &mut Vec<FamilyId>,
@@ -30,14 +38,14 @@ pub(super) fn push_family_ids<'a>(
     for family in names {
         match family {
             FontFamilyName::Named(name) => push_named_ids(collection, aliases, [&*name], out),
-            FontFamilyName::Generic(g) => push_unique(out, collection.generic_families(g)),
+            FontFamilyName::Generic(g) => push_unique(out, collection.generic_families(g.into())),
         }
     }
 }
 
 /// Resolves named family strings to deduplicated `FamilyId`s in `collection`, preserving order.
 pub(super) fn push_named_ids<'a>(
-    collection: &mut Collection,
+    collection: &Collection,
     aliases: &crate::fonts::aliases::FamilyAliases,
     names: impl IntoIterator<Item = &'a str>,
     out: &mut Vec<FamilyId>,
@@ -51,19 +59,19 @@ pub(super) fn push_named_ids<'a>(
 /// Families are queried through `fontique::Query` one at a time, only when earlier families do
 /// not map the requested character, matching Parley's own face selection and charmap rules.
 pub(super) struct FamilyCoverage {
-    ids: Vec<FamilyId>,
+    ids: Rc<[FamilyId]>,
     resolved: usize,
-    faces: Vec<(Blob<u8>, CharmapIndex)>,
+    faces: Vec<(Blob, CharmapIndex)>,
     attributes: Attributes,
 }
 
 impl FamilyCoverage {
-    pub(super) fn from_ids(ids: Vec<FamilyId>, attributes: Attributes) -> Self {
-        Self { ids, resolved: 0, faces: Vec::new(), attributes }
+    pub(super) fn from_ids(ids: impl Into<Rc<[FamilyId]>>, attributes: Attributes) -> Self {
+        Self { ids: ids.into(), resolved: 0, faces: Vec::new(), attributes }
     }
 
     pub(super) fn from_names<'a>(
-        collection: &mut Collection,
+        collection: &Collection,
         aliases: &crate::fonts::aliases::FamilyAliases,
         names: impl IntoIterator<Item = &'a str>,
         attributes: Attributes,
@@ -73,7 +81,7 @@ impl FamilyCoverage {
         Self::from_ids(ids, attributes)
     }
 
-    pub(super) fn covers(&mut self, font_cx: &mut FontContext, ch: char) -> bool {
+    pub(super) fn covers(&mut self, fonts: &Collection, ch: char) -> bool {
         if faces_cover(&self.faces, ch) {
             return true;
         }
@@ -81,13 +89,9 @@ impl FamilyCoverage {
             let id = self.ids[self.resolved];
             self.resolved += 1;
             let start = self.faces.len();
-            let mut query = font_cx.collection.query(&mut font_cx.source_cache);
-            query.set_families([QueryFamily::Id(id)]);
-            query.set_attributes(self.attributes);
-            query.matches_with(|font| {
-                self.faces.push((font.blob.clone(), font.charmap_index));
-                QueryStatus::Continue
-            });
+            for face in fonts.matching_faces(id, self.attributes) {
+                self.faces.push((face.blob().clone(), face.charmap_index()));
+            }
             if faces_cover(&self.faces[start..], ch) {
                 return true;
             }
@@ -102,7 +106,7 @@ fn non_emoji(list: &[&'static str], emoji: Option<&str>) -> impl Iterator<Item =
     list.iter().copied().filter(keep)
 }
 
-fn faces_cover(faces: &[(Blob<u8>, CharmapIndex)], ch: char) -> bool {
+fn faces_cover(faces: &[(Blob, CharmapIndex)], ch: char) -> bool {
     faces
         .iter()
         .any(|(blob, cmap)| cmap.charmap(blob.as_ref()).is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0)))
@@ -115,16 +119,17 @@ impl TextSystem {
         if let Some(&cached) = self.fallbacks.color_families.get(&id) {
             return cached;
         }
-        let font = self
-            .font_cx
-            .collection
+        let is_color = self
+            .fonts
             .family(id)
-            .and_then(|f| f.default_font().or_else(|| f.fonts().first()).cloned());
-        let is_color = font.is_some_and(|font| {
-            font.load(Some(&mut self.font_cx.source_cache)).is_some_and(|blob| {
-                reader_has_color_table(&mut std::io::Cursor::new(blob.as_ref()), Some(font.index()))
-            })
-        });
+            .and_then(|f| f.default_font().or_else(|| f.fonts().first()).cloned())
+            .is_some_and(|font| {
+                font.is_color()
+                    || reader_has_color_table(
+                        &mut std::io::Cursor::new(font.blob().as_ref()),
+                        Some(font.index()),
+                    )
+            });
         self.fallbacks.color_families.insert(id, is_color);
         is_color
     }
@@ -136,7 +141,7 @@ impl TextSystem {
         use rune_core::tok::Family;
         let mut candidates = Vec::new();
         let system = self.system_mono.as_deref().unwrap_or_default();
-        let collection = &mut self.font_cx.collection;
+        let collection = &self.fonts;
         let aliases = &self.family_aliases;
         let mut push_named_only = |list: Vec<FontFamilyName<'_>>| {
             let names = list.iter().filter_map(|entry| match entry {
@@ -164,7 +169,7 @@ impl TextSystem {
         };
         self.load_installed_emoji(&list);
         let mut ids = Vec::new();
-        push_family_ids(&mut self.font_cx.collection, &self.family_aliases, emoji_family_list(&list), &mut ids);
+        push_family_ids(&self.fonts, &self.family_aliases, emoji_family_list(&list), &mut ids);
         ids
     }
 
@@ -172,7 +177,7 @@ impl TextSystem {
     pub(crate) fn preferred_emoji_family_names(&mut self) -> Vec<String> {
         let ids = self.preferred_emoji_family_ids();
         ids.into_iter()
-            .filter_map(|id| self.font_cx.collection.family_name(id).map(str::to_owned))
+            .filter_map(|id| self.fonts.family_name(id).map(|s| s.to_string()))
             .collect()
     }
 
@@ -181,15 +186,57 @@ impl TextSystem {
     pub(crate) fn selected_color_family_names(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Vec<String> {
         let ids = self.selected_color_family_ids(family, mono_span);
         ids.into_iter()
-            .filter_map(|id| self.font_cx.collection.family_name(id).map(str::to_owned))
+            .filter_map(|id| self.fonts.family_name(id).map(|s| s.to_string()))
             .collect()
     }
 
     /// Active non-emoji `FamilyId`s in shaping order for `family` (or the mono-span stack when
     /// `mono_span` is true): primary families, optional `mono_scripts`, non-emoji
-    /// `symbol_families`, and already-loaded `math`.
-    pub(super) fn active_family_ids(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Vec<FamilyId> {
-        self.active_family_ids_inner(family, mono_span, true)
+    /// `symbol_families`, and already-loaded `math`. Cached in `family_stacks` for O(1) hits.
+    pub(crate) fn active_family_ids(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Rc<[FamilyId]> {
+        self.sync_family_stacks();
+        if mono_span {
+            if let Some(cached) = self.family_stacks.mono_ids() {
+                return cached;
+            }
+            let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, true, true));
+            self.family_stacks.set_mono_ids(Rc::clone(&ids));
+            return ids;
+        }
+        match family {
+            rune_core::tok::Family::Sans => {
+                if let Some(cached) = self.family_stacks.sans_ids() {
+                    return cached;
+                }
+                let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, false, true));
+                self.family_stacks.set_sans_ids(Rc::clone(&ids));
+                ids
+            }
+            rune_core::tok::Family::Mono => {
+                if let Some(cached) = self.family_stacks.mono_ids() {
+                    return cached;
+                }
+                let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, false, true));
+                self.family_stacks.set_mono_ids(Rc::clone(&ids));
+                ids
+            }
+            rune_core::tok::Family::SystemMono => {
+                if let Some(cached) = self.family_stacks.system_mono_ids() {
+                    return cached;
+                }
+                let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, false, true));
+                self.family_stacks.set_system_mono_ids(Rc::clone(&ids));
+                ids
+            }
+            rune_core::tok::Family::Named(list) => {
+                if let Some(cached) = self.family_stacks.named_ids(list) {
+                    return cached;
+                }
+                let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, false, true));
+                self.family_stacks.set_named_ids(list, Rc::clone(&ids));
+                ids
+            }
+        }
     }
 
     fn active_family_ids_inner(
@@ -199,13 +246,15 @@ impl TextSystem {
         include_symbols: bool,
     ) -> Vec<FamilyId> {
         let mut ids = Vec::new();
+        let lazy_pua = self.active_lazy_pua_families();
         let system = self.system_mono.as_deref().unwrap_or_default();
         let mono_scripts = self.mono_scripts.as_deref().unwrap_or(&[]);
-        let collection = &mut self.font_cx.collection;
+        let collection = &self.fonts;
         let aliases = &self.family_aliases;
-        let push_tail = |collection: &mut Collection, primary: &str, extra: &[&'static str], ids: &mut Vec<FamilyId>| {
+        let push_tail = |collection: &Collection, primary: &str, extra: &[&'static str], ids: &mut Vec<FamilyId>| {
             push_family_ids(collection, aliases, family_list(primary, system, self.sans.as_str()), ids);
             push_named_ids(collection, aliases, extra.iter().copied(), ids);
+            push_named_ids(collection, aliases, lazy_pua.iter().map(String::as_str), ids);
             if include_symbols {
                 let symbols = non_emoji(&self.symbol_families, self.emoji);
                 push_named_ids(collection, aliases, symbols, ids);
@@ -231,17 +280,18 @@ impl TextSystem {
     }
 
     /// Active non-emoji `FamilyId`s for an inline [`crate::SpanFamily`].
-    pub(super) fn span_family_ids(&mut self, family: &crate::SpanFamily) -> Vec<FamilyId> {
+    pub(super) fn span_family_ids(&mut self, family: &crate::SpanFamily) -> Rc<[FamilyId]> {
         match family {
             crate::SpanFamily::Sans => self.active_family_ids(rune_core::tok::Family::Sans, false),
             crate::SpanFamily::Mono => self.active_family_ids(rune_core::tok::Family::Mono, false),
             crate::SpanFamily::SystemMono => self.active_family_ids(rune_core::tok::Family::SystemMono, false),
             crate::SpanFamily::Named(list) => {
+                let sans_ids = self.active_family_ids(rune_core::tok::Family::Sans, false);
                 let system = self.system_mono.as_deref().unwrap_or_default();
                 let mut ids = Vec::new();
-                push_family_ids(&mut self.font_cx.collection, &self.family_aliases, named_list(list, system), &mut ids);
-                ids.extend(self.active_family_ids(rune_core::tok::Family::Sans, false));
-                ids
+                push_family_ids(&self.fonts, &self.family_aliases, named_list(list, system), &mut ids);
+                ids.extend_from_slice(&sans_ids);
+                Rc::from(ids)
             }
         }
     }
@@ -254,18 +304,15 @@ impl TextSystem {
     all(test, not(target_arch = "wasm32")),
 ))]
 pub(super) fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
-    use icu_properties::{CodePointMapData, PropertyNamesShort, props::Script as UScript};
-    let names = PropertyNamesShort::<UScript>::new();
+    use icu_properties::{CodePointMapData, props::Script as UScript};
+    let script_map = CodePointMapData::<UScript>::new();
     let mut scripts: Vec<[u8; 4]> = Vec::new();
     for &ch in chars {
-        let script = CodePointMapData::<UScript>::new().get(ch);
+        let script = script_map.get(ch);
         if matches!(script, UScript::Common | UScript::Inherited | UScript::Unknown) {
             continue;
         }
-        let Some(tag) = names.get_locale_script(script) else {
-            continue;
-        };
-        let Ok(bytes) = <[u8; 4]>::try_from(tag.as_str().as_bytes()) else {
+        let Some(bytes) = crate::fonts::script_fonts::script_iso_tag(script) else {
             continue;
         };
         if !scripts.contains(&bytes) {
@@ -286,11 +333,12 @@ pub(super) fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
 pub(super) fn canonical_script_cache_key(
     script: [u8; 4],
     locale: Option<&str>,
-) -> ([u8; 4], Option<parley::fontique::Language>) {
-    let language = locale.and_then(|tag| parley::fontique::Language::parse(tag).ok());
-    let key = parley::fontique::FallbackKey::new(
-        parley::fontique::Script::from_bytes(script),
-        language.as_ref(),
-    );
+) -> ([u8; 4], Option<Language>) {
+    let language = locale.and_then(|tag| Language::parse(tag).ok());
+    let key = FallbackKey::new(Script::from_bytes(script), language.as_ref());
     (script, key.locale())
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "coverage_tests.rs"]
+mod tests;

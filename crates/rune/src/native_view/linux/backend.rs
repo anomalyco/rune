@@ -146,13 +146,27 @@ impl Backend {
 
     #[cfg(x11)]
     pub(super) fn detach_if_in_x11_parent(&self, parent_win: u32) -> bool {
+        self.detach_x11_parent(parent_win, false)
+    }
+
+    #[cfg(x11)]
+    pub(super) fn detach_destroyed_x11_parent(&self, parent_win: u32) {
+        let _ = self.detach_x11_parent(parent_win, true);
+    }
+
+    #[cfg(x11)]
+    fn detach_x11_parent(&self, parent_win: u32, host_destroyed: bool) -> bool {
         let mut state = self.state.borrow_mut();
         if let BackendState::X11(slot) = &mut *state
             && slot.is_in_parent(parent_win)
         {
-            let had_focus = slot.holds_focus();
+            let had_focus = !host_destroyed && slot.holds_focus();
             let disp = slot.take_owned_display();
-            slot.destroy_now();
+            if host_destroyed {
+                slot.mark_destroyed_externally();
+            } else {
+                slot.destroy_now();
+            }
             *state = BackendState::Unbacked;
             drop(state);
             if let Some(disp) = disp {

@@ -114,7 +114,7 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
                 .fill(Color::WHITE.alpha(0.2)),
         );
         for i in 0..10 {
-            let row_el = if i == 8 {
+            let row_el = if i == 9 {
                 el().key("growing")
                     .size(220.0, s.grow_h)
                     .fill(Color::WHITE.alpha(0.35))
