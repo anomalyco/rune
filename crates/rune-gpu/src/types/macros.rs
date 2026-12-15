@@ -28,6 +28,18 @@ macro_rules! _vertex_attr_array_helper {
     };
 }
 
+/// Includes a WGSL shader file at compile time, matching `wgpu::include_wgsl!`.
+#[cfg(not(wgpu_backend))]
+#[macro_export]
+macro_rules! include_wgsl {
+    ($($token:tt)*) => {{
+        $crate::ShaderModuleDescriptor {
+            label: Some($($token)*),
+            source: $crate::ShaderSource::Wgsl(::std::borrow::Cow::Borrowed(include_str!($($token)*))),
+        }
+    }};
+}
+
 #[cfg(test)]
 macro_rules! types_vertex_attr_array {
     ($($location:expr => $format:ident),* $(,)?) => {

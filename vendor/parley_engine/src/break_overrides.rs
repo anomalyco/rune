@@ -56,7 +56,8 @@ pub type LineBreakOverrideFn = dyn Fn(LineBreakContext) -> Option<bool> + Send +
 pub static CHROMIUM_LINE_BREAK_OVERRIDE: &LineBreakOverrideFn =
     &(chromium_override as fn(LineBreakContext) -> Option<bool>);
 
-fn chromium_override(cx: LineBreakContext) -> Option<bool> {
+#[inline]
+pub(crate) fn chromium_override(cx: LineBreakContext) -> Option<bool> {
     let LineBreakContext {
         before_before,
         before,
@@ -132,6 +133,7 @@ impl<const N: usize> AsciiLineBreakTable<N> {
     /// Look up the break override for a `(before, after)` pair.
     ///
     /// Return semantics copied from [`LineBreakOverrideFn`].
+    #[inline]
     pub const fn lookup(&self, before: char, after: char) -> Option<bool> {
         let (b, a) = (before as u32, after as u32);
         if b >= 128 || a >= 128 {

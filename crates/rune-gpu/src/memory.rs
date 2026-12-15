@@ -110,20 +110,20 @@ pub fn current() -> GpuMemoryPolicy {
 }
 
 /// Converts `policy` to `wgpu::MemoryHints`, clamping degenerate `Manual` ranges safely.
-pub fn to_wgpu_hints(policy: &GpuMemoryPolicy) -> wgpu::MemoryHints {
+pub fn to_wgpu_hints(policy: &GpuMemoryPolicy) -> crate::MemoryHints {
     match policy {
-        GpuMemoryPolicy::MemoryUsage => wgpu::MemoryHints::Manual {
+        GpuMemoryPolicy::MemoryUsage => crate::MemoryHints::Manual {
             suballocated_device_memory_block_size: MEMORY_USAGE_BLOCK_SIZE,
         },
-        GpuMemoryPolicy::Performance => wgpu::MemoryHints::Performance,
-        GpuMemoryPolicy::Manual { block_size } => wgpu::MemoryHints::Manual {
+        GpuMemoryPolicy::Performance => crate::MemoryHints::Performance,
+        GpuMemoryPolicy::Manual { block_size } => crate::MemoryHints::Manual {
             suballocated_device_memory_block_size: normalize_block_size(block_size),
         },
     }
 }
 
 /// Returns `wgpu::MemoryHints` for the currently configured process-wide startup policy.
-pub fn wgpu_hints() -> wgpu::MemoryHints {
+pub fn wgpu_hints() -> crate::MemoryHints {
     // Map the policy under the lock instead of cloning it out first (`to_wgpu_hints` never locks).
     let policy = POLICY.lock().unwrap_or_else(|e| e.into_inner());
     to_wgpu_hints(&policy)

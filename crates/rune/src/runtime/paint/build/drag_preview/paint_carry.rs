@@ -37,6 +37,7 @@ pub(crate) struct PaintCarry<'a> {
     layer_scroll_fade_blurs_len: usize,
     layer_drop_shadows_len: usize,
     backdrop_filters_len: usize,
+    saved_effect_backdrops: Option<Vec<crate::render::EffectBackdropDraw>>,
     open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     shader_clocks_active: bool,
     icon_aprons_len: usize,
@@ -113,6 +114,9 @@ impl Drop for PaintCarry<'_> {
             paint.layer_scroll_fade_blurs.truncate(self.layer_scroll_fade_blurs_len);
             paint.layer_drop_shadows.truncate(self.layer_drop_shadows_len);
             paint.backdrop_filters.truncate(self.backdrop_filters_len);
+            if let Some(saved) = self.saved_effect_backdrops.take() {
+                paint.effect_backdrops = saved;
+            }
             paint.shader_clocks_active = self.shader_clocks_active;
             paint.icon_aprons.truncate(self.icon_aprons_len);
             paint.scale_frame = self.scale_frame;
@@ -171,6 +175,7 @@ impl RuntimeCore {
             layer_scroll_fade_blurs_len: self.paint.layer_scroll_fade_blurs.len(),
             layer_drop_shadows_len: self.paint.layer_drop_shadows.len(),
             backdrop_filters_len: self.paint.backdrop_filters.len(),
+            saved_effect_backdrops: (!keep_live_instances).then(|| std::mem::take(&mut self.paint.effect_backdrops)),
             open_sfb_exempt: std::mem::take(&mut self.paint.open_sfb_exempt),
             shader_clocks_active: self.paint.shader_clocks_active,
             icon_aprons_len: self.paint.icon_aprons.len(),

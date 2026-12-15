@@ -485,6 +485,7 @@ pub(super) fn has_no_effects(rt: &crate::runtime::RuntimeCore) -> bool {
         && rt.layer_scroll_fade_blurs().is_empty()
         && rt.layer_drop_shadows().is_empty()
         && rt.backdrop_filters().is_empty()
+        && rt.effect_backdrops().is_empty()
 }
 
 /// Fail-closed pre-lock soundness gate for the empty-damage unchanged-instances cached blit path.

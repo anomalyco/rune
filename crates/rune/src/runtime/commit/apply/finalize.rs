@@ -433,7 +433,8 @@ impl RuntimeCore {
         if self.kbd.modal_scope.is_some() && self.focused_index().is_none() {
             modal_cb |= self.sync_modals(app);
         }
-        modal_cb || step_cb || follows_cb || self.kbd.focus_request.is_some()
+        let space_cb = self.sync_armed_space(app);
+        modal_cb || step_cb || follows_cb || space_cb || self.kbd.focus_request.is_some()
     }
 }
 

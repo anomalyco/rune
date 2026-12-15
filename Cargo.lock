@@ -4301,6 +4301,7 @@ version = "0.0.1"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
+ "js-sys",
  "libc",
  "naga",
  "objc2",
@@ -4313,8 +4314,11 @@ dependencies = [
  "raw-window-handle",
  "rune-core",
  "rune-staging",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wayland-client",
  "wayland-protocols",
+ "web-sys",
  "wgpu",
  "wgpu-core",
  "wgpu-naga-bridge",
@@ -4864,6 +4868,8 @@ dependencies = [
  "bitflags 2.13.2",
  "block2",
  "js-sys",
+ "libc",
+ "libloading",
  "log",
  "objc2",
  "objc2-app-kit",
@@ -4873,7 +4879,12 @@ dependencies = [
  "raw-window-handle",
  "rune-core",
  "wasm-bindgen",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "web-sys",
+ "x11rb",
+ "xkbcommon-dl",
 ]
 
 [[package]]

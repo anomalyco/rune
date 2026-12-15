@@ -290,3 +290,46 @@ fn layer_reuses_and_bounds_cuts_scratch_buffer() {
     clear_cuts_scratch();
     CUTS_SCRATCH.with_borrow(|buf| assert_eq!(buf.capacity(), 0));
 }
+
+#[test]
+fn raw_byte_from_tabbed_inverts_tabs_utf8_and_wrap_breaks() {
+    assert_eq!(raw_byte_from_tabbed("", 0, false), 0);
+    assert_eq!(raw_byte_from_tabbed("hello", 0, false), 0);
+    assert_eq!(raw_byte_from_tabbed("hello", 3, false), 3);
+    assert_eq!(raw_byte_from_tabbed("hello", 99, false), 5);
+
+    // Multi-byte UTF-8: mid-character display offsets floor to the char boundary.
+    assert_eq!(raw_byte_from_tabbed("héllo🦀", 1, false), 1);
+    assert_eq!(raw_byte_from_tabbed("héllo🦀", 2, false), 1);
+    assert_eq!(raw_byte_from_tabbed("héllo🦀", 3, false), 3);
+    assert_eq!(raw_byte_from_tabbed("héllo🦀", "héllo🦀".len(), false), "héllo🦀".len());
+
+    // 4-column tab: "\tx" -> "\t   x" (left half -> 0, right half -> 1).
+    let (shown_tab, _, _, _) = tabbed("\tx", Vec::new(), Vec::new(), false);
+    assert_eq!(shown_tab, "\t   x");
+    assert_eq!(raw_byte_from_tabbed("\tx", 0, false), 0);
+    assert_eq!(raw_byte_from_tabbed("\tx", 1, false), 0);
+    assert_eq!(raw_byte_from_tabbed("\tx", 2, false), 1);
+    assert_eq!(raw_byte_from_tabbed("\tx", 3, false), 1);
+    assert_eq!(raw_byte_from_tabbed("\tx", 4, false), 1);
+    assert_eq!(raw_byte_from_tabbed("\tx", 5, false), 2);
+
+    // 3-column tab: "a\tb" -> "a\t  b" (disp 1..4).
+    assert_eq!(raw_byte_from_tabbed("a\tb", 1, false), 1);
+    assert_eq!(raw_byte_from_tabbed("a\tb", 2, false), 1);
+    assert_eq!(raw_byte_from_tabbed("a\tb", 3, false), 2);
+    assert_eq!(raw_byte_from_tabbed("a\tb", 4, false), 2);
+
+    // Wrap zero-width spaces: "a.b(c) x/ y" -> "a.\u{200B}b(\u{200B}c) x/ y".
+    let raw = "a.b(c) x/ y";
+    let (shown_wrap, _, _, _) = tabbed(raw, Vec::new(), Vec::new(), true);
+    assert_eq!(shown_wrap, "a.\u{200B}b(\u{200B}c) x/ y");
+    assert_eq!(raw_byte_from_tabbed(raw, 1, true), 1);
+    assert_eq!(raw_byte_from_tabbed(raw, 2, true), 2);
+    assert_eq!(raw_byte_from_tabbed(raw, 5, true), 2);
+    assert_eq!(raw_byte_from_tabbed(raw, 6, true), 3);
+    assert_eq!(raw_byte_from_tabbed(raw, 7, true), 4);
+    assert_eq!(raw_byte_from_tabbed(raw, 10, true), 4);
+    assert_eq!(raw_byte_from_tabbed(raw, 11, true), 5);
+    assert_eq!(raw_byte_from_tabbed(raw, shown_wrap.len(), true), raw.len());
+}
