@@ -640,40 +640,36 @@ fn pop_pooled_rc<T>(pop: impl FnOnce(&mut ElPool) -> Option<Rc<T>>) -> Option<Rc
 }
 
 #[inline]
-fn alloc_text_spec_with(
-    init: impl FnOnce(&mut TextSpec),
-    fresh: impl FnOnce() -> TextSpec,
+fn alloc_text_spec_with<T>(
+    arg: T,
+    init: impl FnOnce(&mut TextSpec, T),
+    fresh: impl FnOnce(T) -> TextSpec,
 ) -> SharedBox<TextSpec> {
     if let Some(mut rc) = pop_pooled_rc(|p| p.text_specs.pop())
         && let Some(spec) = Rc::get_mut(&mut rc)
     {
         #[cfg(test)]
         bump_stat(&TEXT_SPEC_POOL_HITS);
-        init(spec);
+        init(spec, arg);
         return SharedBox::from_rc(rc);
     }
     #[cfg(test)]
     bump_stat(&TEXT_SPEC_POOL_MISSES);
-    SharedBox::from_rc(Rc::new(fresh()))
+    SharedBox::from_rc(Rc::new(fresh(arg)))
 }
 
 /// Allocates a [`SharedBox<TextSpec>`] for `text(content)`, reusing a clean pooled `Rc<TextSpec>`
 /// in place when available.
 #[inline]
 pub(crate) fn alloc_text_spec(content: TextStr) -> SharedBox<TextSpec> {
-    let mut c = Some(content);
-    alloc_text_spec_with(
-        |spec| spec.content = c.take().unwrap(),
-        || TextSpec::new(c.take().unwrap()),
-    )
+    alloc_text_spec_with(content, |spec, c| spec.content = c, TextSpec::new)
 }
 
 /// Allocates a [`SharedBox<TextSpec>`] initialized to `value`, reusing a pooled `Rc<TextSpec>`
 /// when available (used by `positioned_text`).
 #[inline]
 pub(crate) fn alloc_text_spec_box(value: TextSpec) -> SharedBox<TextSpec> {
-    let mut v = Some(value);
-    alloc_text_spec_with(|spec| *spec = v.take().unwrap(), || v.take().unwrap())
+    alloc_text_spec_with(value, |spec, v| *spec = v, |v| v)
 }
 
 /// Recycles a uniquely-owned, non-redacted `Rc<TextSpec>` dropped by `El` or `NodeColdSlot` under
