@@ -563,7 +563,9 @@ fn pointer_edge_swipe_strip_uses_full_stack_width_not_24pt_strip() {
     settle(&mut rt);
 
     let (strip_rect, _) = rt.presented("nav-edge-strip").expect("24-pt pointer edge strip");
+    assert!(strip_rect[0].abs() < 0.5 && strip_rect[1].abs() < 0.5, "LTR strip pins to top-left: {strip_rect:?}");
     assert!((strip_rect[2] - 24.0).abs() < 0.5, "strip width is 24 pt, got {}", strip_rect[2]);
+    assert!((strip_rect[3] - 640.0).abs() < 0.5, "strip spans full 640 pt height, got {}", strip_rect[3]);
 
     // Begin dragging on the 24-pt strip and move 16 pt: progress must divide by 390 pt, not 24 pt.
     rt.pointer_down(10.0, 320.0);
@@ -602,4 +604,22 @@ fn pointer_edge_swipe_strip_uses_full_stack_width_not_24pt_strip() {
         "committed pointer edge swipe must dismiss across full 390 pt width (not 24 pt), got {dismissed_x}"
     );
     assert!((scroll_y(&rt, "home-vp") - 175.0).abs() < 1.0);
+
+    // RTL edge strip pins to the full-height right edge (x = 390 - 24 = 366, y = 0, w = 24, h = 640).
+    let mut rtl_app = ScrollApp::new(Direction::Rtl);
+    rtl_app.pointer_edge_swipe = true;
+    let mut rtl_rt = Runtime::new(rtl_app, scroll_view, (390.0, 640.0), Env::new(true, 1.0));
+    settle(&mut rtl_rt);
+    rtl_rt.update(|s, tx| {
+        drop(s.nav.push_at(Route::Detail(1), tx.clock()));
+        s.nav.settle();
+    });
+    settle(&mut rtl_rt);
+    let (rtl_strip, _) = rtl_rt.presented("nav-edge-strip").expect("RTL pointer edge strip");
+    assert!(
+        (rtl_strip[0] - 366.0).abs() < 0.5 && rtl_strip[1].abs() < 0.5,
+        "RTL strip pins to top-right: {rtl_strip:?}"
+    );
+    assert!((rtl_strip[2] - 24.0).abs() < 0.5, "RTL strip width is 24 pt, got {}", rtl_strip[2]);
+    assert!((rtl_strip[3] - 640.0).abs() < 0.5, "RTL strip spans full 640 pt height, got {}", rtl_strip[3]);
 }

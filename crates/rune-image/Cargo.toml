@@ -32,6 +32,11 @@ png = ["dep:png"]
 # Off on native targets, JPEG bytes resolve to an `ImageError` naming `jpeg`. No effect on browser
 # `wasm32`, where the browser decodes JPEG.
 jpeg = ["dep:zune-core", "dep:zune-jpeg"]
+# Opt-in pure-Rust baseline JFIF/JPEG (`SOF0`, 4:4:4) encoding of in-memory RGB8 pixels
+# (`encode_jpeg_rgb8`) with zero external codec dependencies across native and `wasm32`. Off by
+# default (and not implied by `jpeg` decode) so decoder-only builds omit the encoder tables and
+# DCT code; when off, `encode_jpeg_rgb8` returns an `ImageError` naming `jpeg-encode`.
+jpeg-encode = []
 # Native GIF (still and animated) decoding directly via `gif` (zero `image` crate dependency).
 # Off on native targets, GIF bytes resolve to an `ImageError` naming `gif`. No effect on browser
 # `wasm32`, where the browser decodes GIF.

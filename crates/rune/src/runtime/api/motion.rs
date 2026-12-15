@@ -339,10 +339,19 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Takes the schemes [`AppHandle::register_url_scheme`](crate::AppHandle::register_url_scheme)
-    /// asked to claim that this runtime didn't claim with the system (lowercased, in order): all
-    /// of them in headless runs and tests, none in a live window.
+    /// and [`AppHandle::claim_url_scheme`](crate::AppHandle::claim_url_scheme) asked to claim
+    /// that this runtime didn't claim with the system (lowercased, in order): all of them in
+    /// headless runs and tests, none in a live window.
     #[inline(always)]
     pub fn take_url_scheme_requests(&mut self) -> Vec<String> { self.core_mut().host.take_url_scheme_requests() }
+
+    /// Takes the schemes [`AppHandle::restore_url_scheme`](crate::AppHandle::restore_url_scheme)
+    /// and [`AppHandle::unregister_url_scheme`](crate::AppHandle::unregister_url_scheme) asked
+    /// to restore or unregister in headless runs and tests (lowercased, in order).
+    #[inline(always)]
+    pub fn take_url_scheme_restore_requests(&mut self) -> Vec<String> {
+        self.core_mut().host.take_url_scheme_restore_requests()
+    }
 
     /// Takes the local path open and reveal requests queued by [`Tx::open_path`] and
     /// [`Tx::reveal_path`] that this runtime didn't execute natively (all of them in headless runs
@@ -382,6 +391,14 @@ impl<S: 'static> Runtime<S> {
     /// (recorded in headless runs and tests, presented natively on macOS and iOS).
     #[inline(always)]
     pub fn take_look_up_requests(&mut self) -> Vec<crate::LookUpRequest> { self.core_mut().host.take_look_up_requests() }
+
+    /// Takes and clears foreground hand-off requests recorded on the current thread by
+    /// [`allow_foreground`](crate::allow_foreground) and
+    /// [`bring_window_to_front`](crate::bring_window_to_front) during headless runs and tests.
+    #[inline(always)]
+    pub fn take_foreground_requests(&mut self) -> Vec<crate::ForegroundRequest> {
+        crate::platform::foreground::take_requests()
+    }
 
     #[cfg(feature = "hot")]
     #[inline(always)]

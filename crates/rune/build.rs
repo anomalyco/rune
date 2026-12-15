@@ -12,6 +12,7 @@ fn main() {
     rune_dylib_abi_fingerprint();
     x11_cfg();
     desktop_embed_cfg();
+    println!("cargo::rustc-check-cfg=cfg(rune_wasm_split)");
 }
 
 fn env(key: &str) -> OsString {

@@ -2,8 +2,9 @@
 name = "rune-text"
 version = "0.0.1"
 edition.workspace = true
-# Crate code is MIT; bundled Inter and IBM Plex Mono fonts under assets/ are OFL-1.1.
-license = "MIT AND OFL-1.1"
+# Crate code is MIT (`src/path_stroke` is derived from Skia / `tiny-skia-path`, BSD-3-Clause;
+# see `LICENSE-BSD-3-CLAUSE`); bundled Inter and IBM Plex Mono fonts under assets/ are OFL-1.1.
+license = "MIT AND BSD-3-Clause AND OFL-1.1"
 description = "GPU-free text shaping, layout, font discovery, glyph rasterization, outline filling, and icon rendering for Rune."
 
 [features]
@@ -70,11 +71,6 @@ rune-image = { workspace = true }
 rune-justify = { workspace = true }
 rune-motion = { workspace = true }
 skrifa = { workspace = true }
-# Skia's paths and stroker, for icons covered as Chromium covers them (icon/area.rs): tiny-skia-path
-# as published plus `vendor/tiny-skia-path.patch` (Skia's conic splitting and stroker steps), re-made
-# by `scripts/vendor-tiny-skia-path.sh <version>`. Renamed to `rune-tiny-skia-path` as a path
-# dependency, not a patch, so resvg keeps crates.io's `tiny-skia-path` without colliding.
-tiny-skia-path = { package = "rune-tiny-skia-path", path = "../../vendor/tiny-skia-path" }
 zeno = { workspace = true }
 zeroize = { workspace = true }
 

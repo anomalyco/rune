@@ -783,6 +783,7 @@ pub(crate) enum Adapter {}
 #[cfg(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux"))))]
 #[allow(dead_code)]
 impl Adapter {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[inline(always)] pub(crate) fn new(_window: &winit::window::Window, _wake: crate::Waker) -> Option<Self> { None }
     #[inline(always)] pub(crate) fn windowless(_wake: crate::Waker) -> Option<Self> { None }
     #[inline(always)] pub(crate) fn windowless_gated(_wake: crate::Waker, _env_disabled: bool) -> Option<Self> { None }

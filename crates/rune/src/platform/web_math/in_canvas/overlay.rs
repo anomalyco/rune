@@ -109,7 +109,7 @@ impl PendingWebOverlay {
         let level = spec.options.level;
         let keys = spec.options.keys;
         let text = TextSystem::for_window(defaults.fonts, defaults.families);
-        let mut rt = Runtime::with_text(state, spec.view, at.size, Env::default(), text);
+        let mut rt = Runtime::with_text_hosted(state, spec.view, at.size, Env::default(), text);
         rt.configure(spec.runtime);
         rt.on_key = spec.on_key;
         rt.poll = spec.poll;

@@ -3,8 +3,8 @@
 // Works under Node.js and Bun; exports pure functions for unit tests and runs as a CLI directly.
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 
@@ -433,6 +433,105 @@ export function stripNameSection(bytes) {
     return out;
 }
 
+export function measureBrotliSize(bytes, quality = 11) {
+    try {
+        return brotliCompressSync(bytes, {
+            params: { [zlibConstants.BROTLI_PARAM_QUALITY]: quality },
+        }).length;
+    } catch {
+        return null;
+    }
+}
+
+function validateSafeFilename(name) {
+    if (
+        typeof name !== 'string'
+        || !name
+        || name.includes('/')
+        || name.includes('\\')
+        || name === '.'
+        || name === '..'
+        || name.includes('..')
+    ) {
+        throw new Error(`Unsafe filename in split manifest: ${String(name)}`);
+    }
+    return name;
+}
+
+function measureChunkEntry(entry, manifestDir, brotliQuality = 11) {
+    const file = validateSafeFilename(entry.file);
+    const fullPath = join(manifestDir, file);
+    let raw = typeof entry.raw_bytes === 'number' ? entry.raw_bytes : 0;
+    let gzip = null;
+    let brotli = typeof entry.brotli_bytes === 'number' ? entry.brotli_bytes : null;
+    if (existsSync(fullPath)) {
+        const bytes = new Uint8Array(readFileSync(fullPath));
+        raw = bytes.length;
+        gzip = gzipSync(bytes, { level: 9 }).length;
+        const measuredBrotli = measureBrotliSize(bytes, brotliQuality);
+        if (measuredBrotli !== null) brotli = measuredBrotli;
+    }
+    return {
+        name: String(entry.name ?? file),
+        file,
+        hash: typeof entry.hash === 'string' ? entry.hash : null,
+        imports: Array.isArray(entry.imports) ? entry.imports.map(String) : [],
+        split_points: Array.isArray(entry.split_points) ? entry.split_points.map(String) : [],
+        sizes: { raw, gzip, brotli },
+    };
+}
+
+export function analyzeSplitManifest(manifestPath, mainReport, options = {}) {
+    const brotliQuality = options.brotliQuality ?? 11;
+    const rawText = readFileSync(manifestPath, 'utf8');
+    const manifest = JSON.parse(rawText);
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+        throw new Error(`Invalid split manifest in ${manifestPath}: root must be an object`);
+    }
+    if (!Array.isArray(manifest.chunks)) {
+        throw new Error(`Invalid split manifest in ${manifestPath}: missing chunks array`);
+    }
+    const manifestDir = dirname(manifestPath);
+    const mainFile = typeof manifest.main?.file === 'string'
+        ? validateSafeFilename(manifest.main.file)
+        : basename(mainReport.file);
+    const mainEntry = {
+        name: 'main',
+        file: mainFile,
+        hash: typeof manifest.main?.hash === 'string' ? manifest.main.hash : null,
+        sizes: {
+            raw: mainReport.sizes.raw,
+            gzip: mainReport.sizes.gzip,
+            brotli: mainReport.sizes.brotli ?? (typeof manifest.main?.brotli_bytes === 'number' ? manifest.main.brotli_bytes : null),
+        },
+    };
+    const sharedEntry = manifest.shared && typeof manifest.shared === 'object'
+        ? measureChunkEntry({ ...manifest.shared, name: manifest.shared.name ?? 'shared' }, manifestDir, brotliQuality)
+        : null;
+    const chunks = manifest.chunks.map((entry) => measureChunkEntry(entry, manifestDir, brotliQuality));
+    const allModules = [mainEntry, ...(sharedEntry ? [sharedEntry] : []), ...chunks];
+    const totalRaw = allModules.reduce((acc, m) => acc + m.sizes.raw, 0);
+    const totalGzip = allModules.every((m) => m.sizes.gzip !== null)
+        ? allModules.reduce((acc, m) => acc + m.sizes.gzip, 0)
+        : null;
+    const totalBrotli = allModules.every((m) => m.sizes.brotli !== null)
+        ? allModules.reduce((acc, m) => acc + m.sizes.brotli, 0)
+        : null;
+    return {
+        build_id: typeof manifest.build_id === 'string' ? manifest.build_id : null,
+        manifest: manifestPath,
+        main: mainEntry,
+        shared: sharedEntry,
+        chunks,
+        totals: {
+            module_count: allModules.length,
+            raw: totalRaw,
+            gzip: totalGzip,
+            brotli: totalBrotli,
+        },
+    };
+}
+
 export function analyzeWasm(shippedBytes, namedBytes = shippedBytes, options = {}) {
     const topCratesLimit = options.topCrates ?? 20;
     const topFuncsLimit = options.topFuncs ?? 15;
@@ -440,14 +539,7 @@ export function analyzeWasm(shippedBytes, namedBytes = shippedBytes, options = {
     const named = namedBytes === shippedBytes ? shipped : parseWasm(namedBytes);
 
     const gzipBytes = gzipSync(shippedBytes, { level: 9 }).length;
-    let brotliBytes = null;
-    try {
-        brotliBytes = brotliCompressSync(shippedBytes, {
-            params: { [zlibConstants.BROTLI_PARAM_QUALITY]: options.brotliQuality ?? 11 },
-        }).length;
-    } catch {
-        brotliBytes = null;
-    }
+    const brotliBytes = measureBrotliSize(shippedBytes, options.brotliQuality ?? 11);
 
     const sectionMap = new Map();
     for (const sec of shipped.sections) {
@@ -514,6 +606,29 @@ export function formatTextReport(report, options = {}) {
     lines.push(`Data:   ${fmtInt(report.data_bytes)} bytes (${fmtPct(dataShare)} of raw)`);
     lines.push(`Code:   ${fmtInt(report.code_bytes)} bytes (${fmtPct(codeShare)} of raw, ${fmtInt(report.function_count)} functions)`);
 
+    if (report.split) {
+        const buildTag = report.split.build_id ? ` (build ${report.split.build_id})` : '';
+        const rows = [
+            report.split.main,
+            ...(report.split.shared ? [report.split.shared] : []),
+            ...report.split.chunks,
+        ];
+        const nameWidth = Math.max(18, ...rows.map((r) => r.name.length));
+        const fileWidth = Math.max(24, ...rows.map((r) => r.file.length));
+        lines.push(
+            '',
+            `Split chunks${buildTag}:`,
+            `  ${'Chunk'.padEnd(nameWidth)} ${'File'.padEnd(fileWidth)} ${'Raw'.padStart(12)} ${'Brotli'.padStart(12)}`,
+        );
+        for (const r of rows) {
+            const brStr = r.sizes.brotli !== null ? fmtInt(r.sizes.brotli) : 'n/a';
+            lines.push(`  ${r.name.padEnd(nameWidth)} ${r.file.padEnd(fileWidth)} ${fmtInt(r.sizes.raw).padStart(12)} ${brStr.padStart(12)}`);
+        }
+        const totalLabel = `total (${report.split.totals.module_count} modules)`;
+        const totalBr = report.split.totals.brotli !== null ? fmtInt(report.split.totals.brotli) : 'n/a';
+        lines.push(`  ${totalLabel.padEnd(nameWidth)} ${''.padEnd(fileWidth)} ${fmtInt(report.split.totals.raw).padStart(12)} ${totalBr.padStart(12)}`);
+    }
+
     if (report.sections.length > 0) {
         lines.push('', 'Sections:', `  ${'Section'.padEnd(22)} ${'Bytes'.padStart(12)} ${'Share'.padStart(7)}`);
         for (const sec of report.sections) {
@@ -562,13 +677,21 @@ function tryRunTwiggy(wasmPath, topN = 15) {
 }
 
 function runCli(argv) {
-    let stripIn = null, stripOut = null, wasmPath = null, namedPath = null;
+    let stripIn = null, stripOut = null, brotliPath = null, brotliStrip = false;
+    let wasmPath = null, namedPath = null, manifestPath = null, autoManifest = true;
     let json = false, topN = 20, useTwiggy = true;
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
         if (arg === '--strip-name') { stripIn = argv[++i]; stripOut = argv[++i]; }
+        else if (arg === '--brotli-size') {
+            if (argv[i + 1] === '--strip') { brotliStrip = true; i++; }
+            brotliPath = argv[++i];
+        }
+        else if (arg === '--strip') brotliStrip = true;
         else if (arg === '--wasm') wasmPath = argv[++i];
         else if (arg === '--named') namedPath = argv[++i];
+        else if (arg === '--manifest' || arg === '--split-manifest') manifestPath = argv[++i];
+        else if (arg === '--no-manifest') autoManifest = false;
         else if (arg === '--json') json = true;
         else if (arg === '--top') topN = Math.max(1, Number.parseInt(argv[++i], 10) || 20);
         else if (arg === '--no-twiggy') useTwiggy = false;
@@ -579,8 +702,19 @@ function runCli(argv) {
         writeFileSync(stripOut, stripNameSection(new Uint8Array(readFileSync(stripIn))));
         return;
     }
+    if (brotliPath) {
+        let bytes = new Uint8Array(readFileSync(brotliPath));
+        if (brotliStrip) bytes = stripNameSection(bytes);
+        const br = measureBrotliSize(bytes);
+        if (br === null) {
+            console.error('error: brotli compression is not available in this runtime');
+            process.exit(1);
+        }
+        process.stdout.write(`${br}\n`);
+        return;
+    }
     if (!wasmPath) {
-        console.error('usage: wasm-size-report.mjs --wasm FILE [--named FILE] [--json] [--top N]');
+        console.error('usage: wasm-size-report.mjs --wasm FILE [--named FILE] [--manifest FILE] [--json] [--top N]');
         process.exit(2);
     }
 
@@ -588,6 +722,14 @@ function runCli(argv) {
     const effectiveNamedPath = namedPath || wasmPath;
     const namedBytes = effectiveNamedPath === wasmPath ? shippedBytes : new Uint8Array(readFileSync(effectiveNamedPath));
     const report = analyzeWasm(shippedBytes, namedBytes, { file: wasmPath, topCrates: topN, topFuncs: Math.min(topN, 15) });
+    let effectiveManifest = manifestPath;
+    if (!effectiveManifest && autoManifest) {
+        const sibling = join(dirname(wasmPath), 'split-manifest.json');
+        if (existsSync(sibling)) effectiveManifest = sibling;
+    }
+    if (effectiveManifest) {
+        report.split = analyzeSplitManifest(effectiveManifest, report);
+    }
     const twiggy = useTwiggy ? tryRunTwiggy(effectiveNamedPath, Math.min(topN, 15)) : null;
 
     if (json) {

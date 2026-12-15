@@ -206,8 +206,8 @@ tx_cold_fields! {
             open_with_paths: Vec<crate::open_path::OpenWithRequest>,
             /// `Tx::look_up`, in call order.
             look_ups: Vec<crate::look_up::PendingLookUp>,
-            /// `AppHandle::register_url_scheme`: schemes to claim with the system.
-            url_schemes: Vec<crate::open_url::scheme::Claim>,
+            /// `AppHandle::*_url_scheme`: URL scheme status, claim, register, and restore requests.
+            url_schemes: Vec<crate::open_url::scheme::Request>,
             drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,
             /// Secondary windows sharing this runtime's `S` queued by [`Tx::open_shared_window`].
             shared_windows: Vec<SharedWindowRequest>,
