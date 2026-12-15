@@ -525,6 +525,7 @@ fn ancestor_chain_valid(
                 || osc.sticky != scroll_spec.stick_bottom
                 || osc.axes != scroll_node.scroll_axes
                 || osc.no_anchor != scroll_node.scroll_edges.no_anchor
+                || osc.anchor_off_top != scroll_node.scroll_edges.anchor_off_top()
                 || osc.resize_proportion != scroll_node.scroll_edges.resize_proportion
             {
                 return None;

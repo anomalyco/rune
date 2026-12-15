@@ -353,7 +353,7 @@ impl VirtualList {
         (start, end) = (lo, hi);
         // A row still at its estimate grows or shrinks once measured; anchoring to it would move
         // the measured rows below, such as the reader's row under a page that just landed.
-        let disable = pinned || self.passed || self.no_anchor;
+        let disable = pinned || self.passed || !self.anchors_at(offset);
         self.anchor_offset = (!disable).then_some(offset);
         self.anchor = if disable { None } else { self.anchor_at(offset) };
         end = end.max(start);

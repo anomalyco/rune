@@ -1,7 +1,7 @@
 //! `El::scroll_anchor`: rows inserted or grown above the view leave the row at its top where
 //! it was; without it, or at the very top, the content moves, and a viewport stuck to its
 //! bottom keeps following it.
-use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, text};
+use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row, text};
 
 #[derive(Clone, Copy)]
 struct Feed {
@@ -493,3 +493,301 @@ fn virtual_scroll_anchor_preserves_whole_row_anchoring_when_row_starts_in_view()
     assert!((y(&rt, "r10") - 0.0).abs() < 0.5, "r10 stayed at viewport top: {}", y(&rt, "r10"));
 }
 
+#[test]
+fn scroll_anchor_off_top_virtual_rows_2000_splice_and_versioned_rekey_thresholds() {
+    #[derive(Clone, Copy, Debug)]
+    enum Target {
+        List,
+        Viewport,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum RekeyMode {
+        Splice,
+        VersionedRekey,
+    }
+    struct S {
+        front: usize,
+        version: u64,
+        target: Target,
+        mode: RekeyMode,
+        read_anchor: Option<Option<(String, f32)>>,
+    }
+    const BASE_ROWS: usize = 2_000;
+    const ROW_H: f32 = 20.0;
+    fn row_key(front: usize, i: usize) -> String {
+        if i < front {
+            format!("new{:04}", front - 1 - i)
+        } else {
+            format!("r{:04}", i - front)
+        }
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.front + BASE_ROWS,
+                ROW_H,
+                |s: &S, i| row_key(s.front, i).into(),
+                |_: &S, _| el().w_full().h(ROW_H),
+            );
+        if matches!(s.mode, RekeyMode::VersionedRekey) {
+            list = list.virtual_rows_version(s.version).virtual_rows_append_only();
+        }
+        if matches!(s.target, Target::List) {
+            list = list.scroll_anchor_off_top();
+        }
+        let mut vp = col().key("vp").size(300.0, 200.0).scroll(ScrollSpec::default()).child(list);
+        if matches!(s.target, Target::Viewport) {
+            vp = vp.scroll_anchor_off_top();
+        }
+        vp
+    }
+    let y_of = |rt: &Runtime<S>, k: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(k) && !e.exiting).map(|e| e.rect[1])
+    };
+    let scroll_y = |rt: &Runtime<S>| rt.scroll_offset_f64("vp").expect("vp scroll offset").1;
+
+    for target in [Target::List, Target::Viewport] {
+        for mode in [RekeyMode::Splice, RekeyMode::VersionedRekey] {
+            let tag = format!("target={target:?} mode={mode:?}");
+            let mut rt = Runtime::new(
+                S { front: 0, version: 0, target, mode, read_anchor: None },
+                view,
+                (300.0, 200.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.frame(0.016);
+
+            // Tx::read_anchor still reports the first visible row at offset 0.0.
+            rt.update(|_, tx| {
+                tx.read_anchor("rows", |s: &mut S, a, _| s.read_anchor = Some(a));
+            });
+            assert_eq!(
+                rt.state.read_anchor.take().flatten(),
+                Some(("r0000".into(), 0.0)),
+                "{tag}: Tx::read_anchor at offset 0.0 must still report top row"
+            );
+
+            // 1) offset == 0.0: prepending 2 rows shows them at the top (no anchor shift).
+            rt.update(|s, _| { s.front += 2; s.version += 1; });
+            for _ in 0..8 { rt.frame(0.016); }
+            assert!(scroll_y(&rt).abs() < 0.05, "{tag}: offset 0.0 must stay 0.0, got {}", scroll_y(&rt));
+            assert_eq!(y_of(&rt, "new0001"), Some(0.0), "{tag}: newest row visible at y=0");
+            assert_eq!(y_of(&rt, "r0000"), Some(40.0), "{tag}: prior top row shifts down by 40pt");
+
+            // 2) offset == 0.5 (inclusive top band): prepending 2 more rows still does not anchor.
+            rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 0.5));
+            for _ in 0..4 { rt.frame(0.016); }
+            let before_05 = y_of(&rt, "new0001").expect("new0001 visible at 0.5");
+            rt.update(|s, _| { s.front += 2; s.version += 1; });
+            for _ in 0..8 { rt.frame(0.016); }
+            assert!((scroll_y(&rt) - 0.5).abs() < 0.05, "{tag}: offset 0.5 must stay 0.5, got {}", scroll_y(&rt));
+            let after_05 = y_of(&rt, "new0001").expect("new0001 visible after 0.5 prepend");
+            assert!(
+                (after_05 - before_05 - 40.0).abs() < 1.0,
+                "{tag}: at offset 0.5 prior top row shifts down by 40pt ({before_05} -> {after_05})"
+            );
+            assert!(
+                y_of(&rt, "new0003").is_some_and(|y| (y + 0.5).abs() < 1.0),
+                "{tag}: newest row visible at top at offset 0.5: {:?}",
+                y_of(&rt, "new0003")
+            );
+
+            // 3) offset == 0.6 (strictly > 0.5): anchoring engages and holds the visible row.
+            rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 0.6));
+            for _ in 0..4 { rt.frame(0.016); }
+            let before_06 = y_of(&rt, "new0003").expect("new0003 visible at 0.6");
+            rt.update(|s, _| { s.front += 2; s.version += 1; });
+            for _ in 0..8 { rt.frame(0.016); }
+            assert!(
+                (scroll_y(&rt) - 40.6).abs() < 0.5,
+                "{tag}: offset 0.6 must shift to 40.6 on prepend, got {}",
+                scroll_y(&rt)
+            );
+            let after_06 = y_of(&rt, "new0003").expect("new0003 anchored at 0.6");
+            assert!(
+                (after_06 - before_06).abs() < 1.0,
+                "{tag}: at offset 0.6 anchored row stays put ({before_06} -> {after_06})"
+            );
+
+            // 4) offset == 120.0 (deep in list): prepending 3 rows holds the reading position.
+            rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 120.0));
+            for _ in 0..4 { rt.frame(0.016); }
+            // At front == 6, index 6 is r0000 at y == 120.0 -> viewport y == 0.0.
+            let before_120 = y_of(&rt, "r0000").expect("r0000 visible at 120.0");
+            assert!(before_120.abs() < 0.5, "{tag}: r0000 starts at y=0, got {before_120}");
+            rt.update(|s, _| { s.front += 3; s.version += 1; });
+            for _ in 0..8 { rt.frame(0.016); }
+            assert!(
+                (scroll_y(&rt) - 180.0).abs() < 0.5,
+                "{tag}: offset 120.0 must shift to 180.0, got {}",
+                scroll_y(&rt)
+            );
+            let after_120 = y_of(&rt, "r0000").expect("r0000 anchored at 120.0");
+            assert!(
+                (after_120 - before_120).abs() < 0.5,
+                "{tag}: at offset 120.0 r0000 stays put ({before_120} -> {after_120})"
+            );
+
+            // 5) Returning to offset 0.0 disengages anchoring again.
+            rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 0.0));
+            for _ in 0..4 { rt.frame(0.016); }
+            assert!(scroll_y(&rt).abs() < 0.05, "{tag}: returned to 0.0");
+            rt.update(|s, _| { s.front += 2; s.version += 1; });
+            for _ in 0..8 { rt.frame(0.016); }
+            assert!(
+                scroll_y(&rt).abs() < 0.05,
+                "{tag}: back at 0.0 prepend must stay at 0.0, got {}",
+                scroll_y(&rt)
+            );
+            assert_eq!(y_of(&rt, "new0010"), Some(0.0), "{tag}: newest row revealed at y=0");
+            assert_eq!(y_of(&rt, "new0008"), Some(40.0), "{tag}: prior top row shifts down by 40pt");
+        }
+    }
+}
+
+#[test]
+fn scroll_anchor_off_top_covers_virtualize_virtual_cols_and_virtual_grid() {
+    // 1. Eager `El::virtualize`.
+    {
+        struct S { front: usize }
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            let children: Vec<El> = (0..s.front + 40)
+                .map(|i| {
+                    let k = if i < s.front { format!("a{}", s.front - 1 - i) } else { format!("b{:02}", i - s.front) };
+                    el().key(k).w_full().h(20.0)
+                })
+                .collect();
+            col().key("vp").size(300.0, 160.0).scroll(ScrollSpec::default()).child(
+                col().key("rows").w_full().growth(GrowthSpec::default())
+                    .scroll_anchor_off_top()
+                    .virtualize(20.0)
+                    .children(children),
+            )
+        }
+        let mut rt = Runtime::new(S { front: 0 }, view, (300.0, 160.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| s.front = 2);
+        for _ in 0..8 { rt.frame(0.016); }
+        assert!(rt.scroll_offset_f64("vp").unwrap().1.abs() < 0.05);
+        let y = |rt: &Runtime<S>, k: &str| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some(k) && !e.exiting).map(|e| e.rect[1])
+        };
+        assert_eq!(y(&rt, "a1"), Some(0.0));
+        assert_eq!(y(&rt, "b00"), Some(40.0));
+
+        rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 100.0));
+        for _ in 0..4 { rt.frame(0.016); }
+        let before = y(&rt, "b03").expect("b03 at y=0");
+        rt.update(|s, _| s.front = 5);
+        for _ in 0..8 { rt.frame(0.016); }
+        assert!((rt.scroll_offset_f64("vp").unwrap().1 - 160.0).abs() < 0.5);
+        assert!((y(&rt, "b03").unwrap() - before).abs() < 0.5);
+
+        rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 0.0));
+        for _ in 0..4 { rt.frame(0.016); }
+        rt.update(|s, _| s.front = 7);
+        for _ in 0..8 { rt.frame(0.016); }
+        assert!(rt.scroll_offset_f64("vp").unwrap().1.abs() < 0.05);
+        assert_eq!(y(&rt, "a6"), Some(0.0));
+    }
+
+    // 2. Horizontal `El::virtual_cols`.
+    {
+        struct S { front: usize }
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            row().key("vp").size(240.0, 100.0).scroll_x().scroll_anchor_off_top().child(
+                row().key("cols").h_full().virtual_cols(
+                    s.front + 40,
+                    40.0,
+                    |s: &S, i| {
+                        if i < s.front { format!("a{}", s.front - 1 - i).into() } else { format!("b{:02}", i - s.front).into() }
+                    },
+                    |_: &S, _| el().size(40.0, 100.0),
+                ),
+            )
+        }
+        let mut rt = Runtime::new(S { front: 0 }, view, (240.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        let x = |rt: &Runtime<S>, k: &str| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some(k) && !e.exiting).map(|e| e.rect[0])
+        };
+
+        // At scroll_x == 0.0, prepending 2 cols (80pt) shows them at the left edge.
+        rt.update(|s, _| s.front = 2);
+        for _ in 0..8 { rt.frame(0.016); }
+        assert!(rt.scroll_offset_f64("vp").unwrap().0.abs() < 0.05);
+        assert_eq!(x(&rt, "a1"), Some(0.0));
+        assert_eq!(x(&rt, "b00"), Some(80.0));
+
+        // Scrolled to scroll_x == 120.0, prepending 2 cols (80pt) anchors the visible column.
+        rt.update(|_, tx| tx.scroll_to_instant("vp", 120.0, 0.0));
+        for _ in 0..4 { rt.frame(0.016); }
+        let before = x(&rt, "b01").expect("b01 at x=0");
+        rt.update(|s, _| s.front = 4);
+        for _ in 0..8 { rt.frame(0.016); }
+        assert!((rt.scroll_offset_f64("vp").unwrap().0 - 200.0).abs() < 0.5);
+        assert!((x(&rt, "b01").unwrap() - before).abs() < 0.5);
+
+        // Returning to scroll_x == 0.0 shows new prepends again.
+        rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 0.0));
+        for _ in 0..4 { rt.frame(0.016); }
+        rt.update(|s, _| s.front = 6);
+        for _ in 0..8 { rt.frame(0.016); }
+        assert!(rt.scroll_offset_f64("vp").unwrap().0.abs() < 0.05);
+        assert_eq!(x(&rt, "a5"), Some(0.0));
+    }
+
+    // 3. 2D wrapped `El::virtual_grid`.
+    {
+        struct S { front_rows: usize }
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            let front = s.front_rows * 2;
+            col().key("vp").size(200.0, 160.0).scroll(ScrollSpec::default()).child(
+                col().key("grid").w_full().scroll_anchor_off_top().virtual_grid_cols(2).virtual_grid(
+                    front + 40,
+                    (100.0, 40.0),
+                    |s: &S, i| {
+                        let f = s.front_rows * 2;
+                        if i < f { format!("a{}", f - 1 - i).into() } else { format!("b{:02}", i - f).into() }
+                    },
+                    |_: &S, _| el().size(100.0, 40.0),
+                ),
+            )
+        }
+        let mut rt = Runtime::new(S { front_rows: 0 }, view, (200.0, 160.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        let y = |rt: &Runtime<S>, k: &str| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some(k) && !e.exiting).map(|e| e.rect[1])
+        };
+
+        // At offset 0.0, prepending 2 grid rows (4 tiles = 80pt) shows them at the top.
+        rt.update(|s, _| s.front_rows = 2);
+        for _ in 0..8 { rt.frame(0.016); }
+        assert!(rt.scroll_offset_f64("vp").unwrap().1.abs() < 0.05);
+        assert_eq!(y(&rt, "a3"), Some(0.0));
+        assert_eq!(y(&rt, "b00"), Some(80.0));
+
+        // Scrolled to offset 120.0, prepending 2 grid rows (80pt) anchors the visible row.
+        rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 120.0));
+        for _ in 0..4 { rt.frame(0.016); }
+        let before = y(&rt, "b02").expect("b02 at y=0");
+        rt.update(|s, _| s.front_rows = 4);
+        for _ in 0..8 { rt.frame(0.016); }
+        assert!((rt.scroll_offset_f64("vp").unwrap().1 - 200.0).abs() < 0.5);
+        assert!((y(&rt, "b02").unwrap() - before).abs() < 0.5);
+
+        // Returning to offset 0.0 reveals subsequent prepends at the top.
+        rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 0.0));
+        for _ in 0..4 { rt.frame(0.016); }
+        rt.update(|s, _| s.front_rows = 6);
+        for _ in 0..8 { rt.frame(0.016); }
+        assert!(rt.scroll_offset_f64("vp").unwrap().1.abs() < 0.05);
+        assert_eq!(y(&rt, "a11"), Some(0.0));
+    }
+}

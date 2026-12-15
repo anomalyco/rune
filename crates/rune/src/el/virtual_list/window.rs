@@ -99,7 +99,7 @@ impl VirtualList {
     pub fn hold(&mut self, offset: f64, pinned: bool) {
         let max = self.camera_max_offset();
         let offset = if pinned { max } else if self.passed { offset } else { offset.min(max) };
-        let disable = pinned || self.passed || self.no_anchor;
+        let disable = pinned || self.passed || !self.anchors_at(offset);
         self.anchor_offset = (!disable).then_some(offset);
         self.anchor = if disable { None } else { self.anchor_at(offset) };
         let rows = self.row_count();
@@ -128,7 +128,7 @@ impl VirtualList {
     }
 
     pub(super) fn anchor_at(&self, offset: f64) -> Option<(String, f64)> {
-        if self.no_anchor { return None; }
+        if !self.anchors_at(offset) { return None; }
         let pad = self.pad_start_f64();
         let range = self.visible_range(offset, false);
         range.clone().find(|&i| !self.is_row_no_anchor(i) && self.measured[self.row_of_item(i)].is_some())
