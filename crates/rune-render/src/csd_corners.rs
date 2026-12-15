@@ -1,10 +1,10 @@
 //! Clearing the corners a Wayland client-side frame leaves outside its rounded window.
 //!
-//! Under Rune's Linux/Wayland client-side frame, floating windows round their bottom corners
+//! Under Rune's Linux/Wayland client-side frame, floating windows round all four corners
 //! while maximizing, tiling, or entering full screen squares them. This pass fades the pixels
-//! outside the arc at the two bottom corners so the surface composites them transparently.
+//! outside the arc at all four corners so the surface composites them transparently.
 //!
-//! The fade multiplies whatever the app drew there, so it assumes the content is opaque in the two
+//! The fade multiplies whatever the app drew there, so it assumes the content is opaque in the four
 //! corner squares: Rune's root fill is (an app's window is opaque unless it asked to be
 //! translucent, and then its own alpha fades with the corners rather than behind them). A pixel the
 //! arc crosses keeps its colour and loses the same share of its alpha, which is the frame's ring's
@@ -134,8 +134,8 @@ struct Vertex {
             });
         let vertices = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("rounded corners"),
-            // Two corners, two triangles each, five values a vertex.
-            size: 12 * stride,
+            // Four corners, two triangles each, five values a vertex.
+            size: 24 * stride,
             usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
@@ -148,27 +148,32 @@ struct Vertex {
     /// Whether it already clears `size` with arcs of `radius` device pixels.
     pub fn is_prepared_for(&self, size: (u32, u32), radius: f32) -> bool { self.prepared == Some((radius, size)) }
 
-    /// Writes the two bottom corner squares of a `size` target, whose arcs have `radius` device
+    /// Writes all four corner squares of a `size` target, whose arcs have `radius` device
     /// pixels. A radius of zero draws nothing: production never asks for one (`window::surface::corners`).
     pub fn prepare(&mut self, queue: &rune_gpu::Queue, size: (u32, u32), radius: f32) {
         if self.is_prepared_for(size, radius) || radius <= 0. { return; }
         let (width, height) = (size.0.max(1) as f32, size.1.max(1) as f32);
-        // Two corners, six vertices each, five values a vertex: a fixed stack array, no heap.
-        let mut vertices = [0.0f32; 12 * 5];
+        let r = radius.min(width * 0.5).min(height * 0.5);
+        // Four corners, six vertices each, five values a vertex: a fixed stack array, no heap.
+        let mut vertices = [0.0f32; 24 * 5];
         let mut slots = vertices.as_chunks_mut::<5>().0.iter_mut();
         // Each corner's square runs from the arc's centre out to the window's edges, a radius
-        // either way; the bottom two sit a radius in from the foot's sides and off its edge, one
-        // reaching left and the other right.
-        for (centre, side) in [((radius, height - radius), -1.), ((width - radius, height - radius), 1.)] {
+        // either way: top-left, top-right, bottom-left, bottom-right.
+        for (centre, sx, sy) in [
+            ((r, r), -1.0, -1.0),
+            ((width - r, r), 1.0, -1.0),
+            ((r, height - r), -1.0, 1.0),
+            ((width - r, height - r), 1.0, 1.0),
+        ] {
             for (u, v) in [(0., 0.), (1., 0.), (0., 1.), (1., 0.), (1., 1.), (0., 1.)] {
-                let (x, y) = (centre.0 + side * u * radius, centre.1 + v * radius);
+                let (x, y) = (centre.0 + sx * u * r, centre.1 + sy * v * r);
                 if let Some(slot) = slots.next() {
                     *slot = [
                         x / width * 2.0 - 1.0,
                         1.0 - y / height * 2.0,
                         centre.0,
                         centre.1,
-                        radius,
+                        r,
                     ];
                 }
             }
@@ -214,6 +219,6 @@ struct Vertex {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
-        pass.draw(0..12, 0..1);
+        pass.draw(0..24, 0..1);
     }
 }
