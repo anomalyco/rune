@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use icu_normalizer::properties::{
     CanonicalCompositionBorrowed, CanonicalDecompositionBorrowed, Decomposed,
@@ -12,7 +12,7 @@ use icu_normalizer::properties::{
 
 use crate::fonts::collection::{Charmap, FaceInfo, FamilyId, FontCollection};
 use crate::fonts::locale::{
-    Attributes, FallbackKey, GenericFamily, Language, Script, Synthesis,
+    Attributes, GenericFamily, Language, Script, Synthesis,
 };
 
 use super::super::analyze::CharInfo;
@@ -198,59 +198,54 @@ pub fn select_face_for_cluster(
     cluster: &GraphemeCluster,
     family_buf: &mut Vec<FamilyId>,
 ) -> Option<SelectedFace> {
-    family_buf.clear();
-    family_buf.extend_from_slice(families);
-    if cluster.is_emoji() {
-        for id in collection.generic_families(GenericFamily::Emoji) {
-            if !family_buf.contains(&id) { family_buf.push(id); }
-        }
-    }
-    let fb_key = FallbackKey::new(script, language.as_ref());
-    for id in collection.fallback_families(fb_key) {
-        if !family_buf.contains(&id) { family_buf.push(id); }
-    }
-    if !fb_key.is_default() {
-        for id in collection.fallback_families(FallbackKey::new(script, None)) {
-            if !family_buf.contains(&id) { family_buf.push(id); }
-        }
-    }
+    let is_emoji = cluster.is_emoji();
+    collection.populate_cluster_families(families, is_emoji, script, language, family_buf);
 
     let mut best: Option<(SelectedFace, Coverage)> = None;
-    let try_families = |ids: &[FamilyId], best: &mut Option<(SelectedFace, Coverage)>| -> bool {
-        for &fid in ids {
-            for face in collection.matching_faces(fid, attrs) {
-                let Some(cm) = face.charmap_index().charmap(face.blob().data()) else { continue };
-                let cov = cluster.coverage(&cm);
-                let better = match best {
-                    None => true,
-                    Some((_, bc)) => cov > *bc,
-                };
-                if better {
-                    let synth = face.synthesis(attrs.width, attrs.style, attrs.weight);
-                    *best = Some((
-                        SelectedFace { family: Some(fid), face, synthesis: synth, is_emoji: cluster.is_emoji() },
-                        cov,
-                    ));
-                    if cov.is_complete() { return true; }
+    let mut try_family = |fid: FamilyId, best: &mut Option<(SelectedFace, Coverage)>| -> ControlFlow<()> {
+        collection.for_each_matching_face(fid, attrs, |face| {
+            let Some(cm) = face.charmap_index().charmap(face.blob().data()) else {
+                return ControlFlow::Continue(());
+            };
+            let cov = cluster.coverage(&cm);
+            let better = match best {
+                None => true,
+                Some((_, bc)) => cov > *bc,
+            };
+            if better {
+                let synth = face.synthesis(attrs.width, attrs.style, attrs.weight);
+                *best = Some((
+                    SelectedFace { family: Some(fid), face: face.clone(), synthesis: synth, is_emoji },
+                    cov,
+                ));
+                if cov.is_complete() {
+                    return ControlFlow::Break(());
                 }
             }
-        }
-        false
+            ControlFlow::Continue(())
+        })
     };
 
-    if try_families(family_buf, &mut best) {
-        return best.map(|(f, _)| f);
+    for &fid in family_buf.iter() {
+        if try_family(fid, &mut best).is_break() {
+            return best.map(|(f, _)| f);
+        }
     }
     if best.is_none() {
         for generic in [GenericFamily::SansSerif, GenericFamily::Serif, GenericFamily::Monospace] {
-            let gids = collection.generic_families(generic);
-            if try_families(&gids, &mut best) { break; }
-            if best.is_some() { break; }
+            if collection.for_each_generic_family(generic, |fid| try_family(fid, &mut best)).is_break()
+                || best.is_some()
+            {
+                break;
+            }
         }
     }
     if best.is_none() {
-        let all = collection.family_ids();
-        let _ = try_families(&all, &mut best);
+        for fid in (0..collection.family_count() as u32).map(FamilyId::new) {
+            if try_family(fid, &mut best).is_break() {
+                break;
+            }
+        }
     }
     best.map(|(f, _)| f)
 }
@@ -305,171 +300,25 @@ pub fn emit_harfrust_run(
     let cluster_start = builder.clusters.len() as u32;
     let glyph_start = builder.glyphs.len() as u32;
 
-    // Collect HarfRust clusters in logical order into a temporary glyph scratch, then merge
-    // adjacent HarfRust clusters that lie inside the same UAX #29 grapheme (e.g. CRLF or
-    // base + combining mark) before emitting final inline/out-of-line glyphs.
-    let is_rtl = bidi_level.is_rtl();
-    let total_glyphs = glyph_infos.len();
-    let mut temp_glyphs: Vec<Glyph> = Vec::with_capacity(total_glyphs);
-    let mut raw_clusters: Vec<(usize, usize, usize, usize, f32)> = Vec::new();
-
-    if total_glyphs == 0 {
-        raw_clusters.push((0, char_len, 0, 0, 0.0));
-    } else {
-        let mut cur_id = if is_rtl { glyph_infos[total_glyphs - 1].cluster } else { glyph_infos[0].cluster };
-        let mut cur_char_start = 0_usize;
-        let mut cur_g_start = 0_usize;
-        let mut cur_adv = 0.0_f32;
-        for idx in 0..total_glyphs {
-            let gi_idx = if is_rtl { total_glyphs - 1 - idx } else { idx };
-            let gi = &glyph_infos[gi_idx];
-            let gp = &glyph_positions[gi_idx];
-            if gi.cluster != cur_id {
-                let char_end = (gi.cluster as usize).min(char_len);
-                let g_len = temp_glyphs.len() - cur_g_start;
-                raw_clusters.push((cur_char_start, char_end, cur_g_start, g_len, cur_adv));
-                cur_id = gi.cluster;
-                cur_char_start = char_end;
-                cur_g_start = temp_glyphs.len();
-                cur_adv = 0.0;
-            }
-            let glyph = Glyph {
-                id: gi.glyph_id,
-                x: (gp.x_offset as f32) * scale,
-                y: -(gp.y_offset as f32) * scale,
-                advance: (gp.x_advance as f32) * scale,
-            };
-            cur_adv += glyph.advance;
-            temp_glyphs.push(glyph);
-        }
-        let g_len = temp_glyphs.len() - cur_g_start;
-        raw_clusters.push((cur_char_start, char_len, cur_g_start, g_len, cur_adv));
-    }
-
-    // Merge HarfRust clusters within the same UAX #29 grapheme (guarantees CRLF = 1 cluster
-    // and base + combining marks never split under emergency wrapping).
-    let mut merged: Vec<(usize, usize, usize, usize, f32)> = Vec::with_capacity(raw_clusters.len());
-    for (c_start, c_end, g_start, g_len, adv) in raw_clusters {
-        if c_start >= c_end { continue; }
-        let starts_grapheme = c_start == 0 || infos[char_range.start + c_start].is_grapheme_start();
-        if !starts_grapheme && let Some(prev) = merged.last_mut() {
-            prev.1 = c_end;
-            prev.3 += g_len;
-            prev.4 += adv;
-        } else {
-            merged.push((c_start, c_end, g_start, g_len, adv));
-        }
-    }
-
     let mut run_advance = 0.0_f32;
     let mut run_multi_span = false;
-
-    for (c_start, c_end, tg_start, tg_len, raw_adv) in merged {
-        let mut g_bounds: Vec<usize> = Vec::new();
-        g_bounds.push(c_start);
-        for c in (c_start + 1)..c_end {
-            if infos[char_range.start + c].is_grapheme_start() {
-                g_bounds.push(c);
-            }
-        }
-        g_bounds.push(c_end);
-        let grapheme_count = g_bounds.len() - 1;
-
-        let first_info = infos[char_range.start + c_start];
-        let is_newline = first_info.whitespace == Whitespace::Newline;
-        let first_byte = char_byte_offsets[c_start] as usize;
-        let first_ch = text[first_byte..].chars().next().unwrap_or('\0');
-        let spacing_extra = if is_newline {
-            0.0
-        } else {
-            let mut extra = 0.0_f32;
-            if style.letter_spacing != 0.0 && !is_zero_width_format_control(first_ch) {
-                extra += style.letter_spacing;
-            }
-            if style.word_spacing != 0.0 && first_info.whitespace.is_space_or_nbsp() {
-                extra += style.word_spacing;
-            }
-            extra
-        };
-        let atom_adv = if is_newline { 0.0 } else { raw_adv + spacing_extra };
-        run_advance += atom_adv;
-
-        // Materialize glyphs in visual paint order; apply spacing_extra to the visually-last
-        // non-inline glyph so rendered advances match measured breaker widths bit-for-bit.
-        let mut inline_glyph: Option<Glyph> = None;
-        let out_g_start = builder.glyphs.len();
-        let mut out_g_len = 0_usize;
-        if !is_newline && tg_len > 0 {
-            if tg_len == 1 && temp_glyphs[tg_start].x == 0.0 && temp_glyphs[tg_start].y == 0.0 {
-                inline_glyph = Some(temp_glyphs[tg_start]);
-            } else {
-                if is_rtl {
-                    for g in temp_glyphs[tg_start..tg_start + tg_len].iter().rev() {
-                        builder.glyphs.push(*g);
-                    }
-                } else {
-                    builder.glyphs.extend_from_slice(&temp_glyphs[tg_start..tg_start + tg_len]);
-                }
-                out_g_len = tg_len;
-                if spacing_extra != 0.0 {
-                    builder.glyphs[out_g_start + out_g_len - 1].advance += spacing_extra;
-                }
-            }
-        }
-
-        let per_grapheme = if grapheme_count > 1 { atom_adv / (grapheme_count as f32) } else { atom_adv };
-        if grapheme_count > 1 {
-            builder.ligature_advances.push((builder.clusters.len() as u32, atom_adv));
-        }
-
-        for gi in 0..grapheme_count {
-            let gs_c = g_bounds[gi];
-            let ge_c = g_bounds[gi + 1];
-            let b_start = char_byte_offsets[gs_c];
-            let full_b_len = char_byte_offsets[ge_c] - b_start;
-            let cluster_idx = builder.clusters.len() as u32;
-            let b_len = if full_b_len < u32::from(u16::MAX) {
-                full_b_len as u16
-            } else {
-                builder.large_cluster_byte_lens.push((cluster_idx, full_b_len));
-                u16::MAX
-            };
-            let info = infos[char_range.start + gs_c];
-            let c_style = char_style_indices[char_range.start + gs_c];
-            if c_style != run_style_idx {
-                run_multi_span = true;
-                builder.has_multi_span_cluster = true;
-            }
-            let c_ch = text[b_start as usize..].chars().next().unwrap_or('\0');
-            record_cluster_l1(builder, cluster_idx, info, c_ch);
-            let (glyph_data, glyph_len, is_inline) = if gi == 0 && !is_newline {
-                if let Some(ig) = inline_glyph {
-                    (ig.id, 1, true)
-                } else if out_g_len < usize::from(u8::MAX) {
-                    (out_g_start as u32, out_g_len as u8, false)
-                } else {
-                    builder.large_cluster_glyph_lens.push((cluster_idx, out_g_len as u32));
-                    (out_g_start as u32, u8::MAX, false)
-                }
-            } else {
-                (out_g_start as u32, 0, false)
-            };
-            builder.clusters.push(ShapedCluster::new(
-                b_start,
-                b_len,
-                per_grapheme,
-                glyph_data,
-                glyph_len,
-                is_inline,
-                info.whitespace,
-                info.is_soft_wrap_before(),
-                info.is_word_boundary(),
-                gi > 0,
-                true,
-            ));
-            builder.cluster_style_indices.push(c_style);
-        }
-    }
+    emit_harfrust_slice(
+        builder,
+        text,
+        char_range.start,
+        char_len,
+        infos,
+        char_style_indices,
+        style,
+        run_style_idx,
+        scale,
+        bidi_level.is_rtl(),
+        glyph_infos,
+        glyph_positions,
+        |c| char_byte_offsets[c],
+        &mut run_advance,
+        &mut run_multi_span,
+    );
 
     let mut flags = 0_u16;
     if run_multi_span { flags |= RUN_FLAG_HAS_MULTI_SPAN; }
@@ -495,6 +344,193 @@ pub fn emit_harfrust_run(
         synth_bold: style.synth_bold,
         flags,
     });
+}
+
+/// Zero-allocation logical group walker emitting one `harfrust`-shaped slice directly into
+/// `builder` (shared by [`emit_harfrust_run`] and [`emit_segmented_ascii_run`]).
+#[allow(clippy::too_many_arguments)]
+fn emit_harfrust_slice(
+    builder: &mut ShapedParagraphBuilder,
+    text: &str,
+    char_start_abs: usize,
+    char_len: usize,
+    infos: &[CharInfo],
+    char_style_indices: &[u32],
+    style: &SpanInput<'_>,
+    run_style_idx: u32,
+    scale: f32,
+    is_rtl: bool,
+    glyph_infos: &[harfrust::GlyphInfo],
+    glyph_positions: &[harfrust::GlyphPosition],
+    char_byte: impl Fn(usize) -> u32,
+    run_advance: &mut f32,
+    run_multi_span: &mut bool,
+) {
+    let total_glyphs = glyph_infos.len();
+    let mut emit_group = |c_start: usize, c_end: usize, lg_start: usize, lg_end: usize, raw_adv: f32| {
+        let mut grapheme_count = 1_usize;
+        for c in (c_start + 1)..c_end {
+            if infos[char_start_abs + c].is_grapheme_start() {
+                grapheme_count += 1;
+            }
+        }
+
+        let first_info = infos[char_start_abs + c_start];
+        let is_newline = first_info.whitespace == Whitespace::Newline;
+        let first_byte = char_byte(c_start) as usize;
+        let first_ch = text[first_byte..].chars().next().unwrap_or('\0');
+        let spacing_extra = if is_newline {
+            0.0
+        } else {
+            let mut extra = 0.0_f32;
+            if style.letter_spacing != 0.0 && !is_zero_width_format_control(first_ch) {
+                extra += style.letter_spacing;
+            }
+            if style.word_spacing != 0.0 && first_info.whitespace.is_space_or_nbsp() {
+                extra += style.word_spacing;
+            }
+            extra
+        };
+        let atom_adv = if is_newline { 0.0 } else { raw_adv + spacing_extra };
+        *run_advance += atom_adv;
+
+        // Materialize glyphs in visual paint order; apply spacing_extra to the visually-last
+        // non-inline glyph so rendered advances match measured breaker widths bit-for-bit.
+        let tg_len = lg_end - lg_start;
+        let mut inline_glyph: Option<u32> = None;
+        let out_g_start = builder.glyphs.len();
+        let mut out_g_len = 0_usize;
+        if !is_newline && tg_len > 0 {
+            let (vis_start, vis_end) = if is_rtl {
+                (total_glyphs - lg_end, total_glyphs - lg_start)
+            } else {
+                (lg_start, lg_end)
+            };
+            let g0_x = (glyph_positions[vis_start].x_offset as f32) * scale;
+            let g0_y = -(glyph_positions[vis_start].y_offset as f32) * scale;
+            if tg_len == 1 && g0_x == 0.0 && g0_y == 0.0 {
+                inline_glyph = Some(glyph_infos[vis_start].glyph_id);
+            } else {
+                for vi in vis_start..vis_end {
+                    let gi = &glyph_infos[vi];
+                    let gp = &glyph_positions[vi];
+                    builder.glyphs.push(Glyph {
+                        id: gi.glyph_id,
+                        x: (gp.x_offset as f32) * scale,
+                        y: -(gp.y_offset as f32) * scale,
+                        advance: (gp.x_advance as f32) * scale,
+                    });
+                }
+                out_g_len = tg_len;
+                if spacing_extra != 0.0 {
+                    builder.glyphs[out_g_start + out_g_len - 1].advance += spacing_extra;
+                }
+            }
+        }
+
+        let per_grapheme = if grapheme_count > 1 { atom_adv / (grapheme_count as f32) } else { atom_adv };
+        if grapheme_count > 1 {
+            builder.ligature_advances.push((builder.clusters.len() as u32, atom_adv));
+        }
+
+        let mut gs_c = c_start;
+        for gi in 0..grapheme_count {
+            let mut ge_c = gs_c + 1;
+            while ge_c < c_end && !infos[char_start_abs + ge_c].is_grapheme_start() {
+                ge_c += 1;
+            }
+            let b_start = char_byte(gs_c);
+            let full_b_len = char_byte(ge_c) - b_start;
+            let cluster_idx = builder.clusters.len() as u32;
+            let b_len = if full_b_len < u32::from(u16::MAX) {
+                full_b_len as u16
+            } else {
+                builder.large_cluster_byte_lens.push((cluster_idx, full_b_len));
+                u16::MAX
+            };
+            let info = infos[char_start_abs + gs_c];
+            let c_style = char_style_indices[char_start_abs + gs_c];
+            if c_style != run_style_idx {
+                *run_multi_span = true;
+                builder.has_multi_span_cluster = true;
+            }
+            let c_ch = text[b_start as usize..].chars().next().unwrap_or('\0');
+            record_cluster_l1(builder, cluster_idx, info, c_ch);
+            let (glyph_data, glyph_len, is_inline) = if gi == 0 && !is_newline {
+                if let Some(ig_id) = inline_glyph {
+                    (ig_id, 1, true)
+                } else if out_g_len < usize::from(u8::MAX) {
+                    (out_g_start as u32, out_g_len as u8, false)
+                } else {
+                    builder.large_cluster_glyph_lens.push((cluster_idx, out_g_len as u32));
+                    (out_g_start as u32, u8::MAX, false)
+                }
+            } else {
+                (out_g_start as u32, 0, false)
+            };
+            builder.clusters.push(ShapedCluster::new(
+                b_start,
+                b_len,
+                per_grapheme,
+                glyph_data,
+                glyph_len,
+                is_inline,
+                info.whitespace,
+                info.is_soft_wrap_before(),
+                info.is_word_boundary(),
+                gi > 0,
+                true,
+            ));
+            builder.cluster_style_indices.push(c_style);
+            gs_c = ge_c;
+        }
+    };
+
+    if total_glyphs == 0 {
+        emit_group(0, char_len, 0, 0, 0.0);
+        return;
+    }
+
+    let mut pending: Option<(usize, usize, usize, usize, f32)> = None;
+    let mut push_raw = |rc_start: usize, rc_end: usize, rg_start: usize, rg_end: usize, rc_adv: f32| {
+        if rc_start >= rc_end {
+            return;
+        }
+        let starts_grapheme = rc_start == 0 || infos[char_start_abs + rc_start].is_grapheme_start();
+        if !starts_grapheme && let Some(p) = &mut pending && p.3 == rg_start {
+            p.1 = rc_end;
+            p.3 = rg_end;
+            p.4 += rc_adv;
+        } else {
+            if let Some((cs, ce, ls, le, adv)) = pending.take() {
+                emit_group(cs, ce, ls, le, adv);
+            }
+            pending = Some((rc_start, rc_end, rg_start, rg_end, rc_adv));
+        }
+    };
+
+    let mut cur_id = if is_rtl { glyph_infos[total_glyphs - 1].cluster } else { glyph_infos[0].cluster };
+    let mut cur_char_start = 0_usize;
+    let mut cur_g_start = 0_usize;
+    let mut cur_adv = 0.0_f32;
+    for idx in 0..total_glyphs {
+        let gi_idx = if is_rtl { total_glyphs - 1 - idx } else { idx };
+        let gi = &glyph_infos[gi_idx];
+        let gp = &glyph_positions[gi_idx];
+        if gi.cluster != cur_id {
+            let char_end = (gi.cluster as usize).min(char_len);
+            push_raw(cur_char_start, char_end, cur_g_start, idx, cur_adv);
+            cur_id = gi.cluster;
+            cur_char_start = char_end;
+            cur_g_start = idx;
+            cur_adv = 0.0;
+        }
+        cur_adv += (gp.x_advance as f32) * scale;
+    }
+    push_raw(cur_char_start, char_len, cur_g_start, total_glyphs, cur_adv);
+    if let Some((cs, ce, ls, le, adv)) = pending {
+        emit_group(cs, ce, ls, le, adv);
+    }
 }
 
 /// Records UAX #9 Rule L1 classification and isolate depth events for one emitted cluster
@@ -552,18 +588,65 @@ pub fn emit_ascii_run(
     builder.clusters.reserve(bytes.len());
     builder.cluster_style_indices.reserve(bytes.len());
 
-    let mut i = 0_usize;
-    while i < bytes.len() {
+    emit_clean_ascii_slice(
+        builder, bytes, 0, bytes.len(), byte_range.start, char_range.start, infos,
+        char_style_indices, style, run_style_idx, scale, table, has_kern,
+        &mut run_advance, &mut run_multi_span,
+    );
+
+    let flags = if run_multi_span { RUN_FLAG_HAS_MULTI_SPAN } else { 0 };
+    builder.run_style_indices.push(run_style_idx);
+    builder.runs.push(ShapedRun {
+        byte_start: byte_range.start as u32,
+        byte_end: byte_range.end as u32,
+        cluster_start,
+        cluster_end: builder.clusters.len() as u32,
+        glyph_start,
+        glyph_end: builder.glyphs.len() as u32,
+        face_id,
+        span_id: style.span_id,
+        font_size: style.font_size,
+        advance: run_advance,
+        mono_shift_px: style.mono_shift_px,
+        metrics_index,
+        coords_start,
+        coords_len,
+        bidi_level,
+        synth_bold: style.synth_bold,
+        flags,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_clean_ascii_slice(
+    builder: &mut ShapedParagraphBuilder,
+    bytes: &[u8],
+    clean_start: usize,
+    clean_end: usize,
+    byte_base: usize,
+    char_base: usize,
+    infos: &[CharInfo],
+    char_style_indices: &[u32],
+    style: &SpanInput<'_>,
+    run_style_idx: u32,
+    scale: f32,
+    table: &AsciiShapeTable,
+    has_kern: bool,
+    run_advance: &mut f32,
+    run_multi_span: &mut bool,
+) {
+    let mut i = clean_start;
+    while i < clean_end {
         let b = bytes[i];
-        let info = infos[char_range.start + i];
-        let c_style = char_style_indices[char_range.start + i];
+        let info = infos[char_base + i];
+        let c_style = char_style_indices[char_base + i];
         if c_style != run_style_idx {
-            run_multi_span = true;
+            *run_multi_span = true;
             builder.has_multi_span_cluster = true;
         }
-        if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+        if b == b'\r' && i + 1 < clean_end && bytes[i + 1] == b'\n' {
             builder.clusters.push(ShapedCluster::new(
-                (byte_range.start + i) as u32, 2, 0.0, glyph_start, 0, false,
+                (byte_base + i) as u32, 2, 0.0, builder.glyphs.len() as u32, 0, false,
                 Whitespace::Newline, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
             ));
             builder.cluster_style_indices.push(c_style);
@@ -572,7 +655,7 @@ pub fn emit_ascii_run(
         }
         if b == b'\r' || b == b'\n' {
             builder.clusters.push(ShapedCluster::new(
-                (byte_range.start + i) as u32, 1, 0.0, glyph_start, 0, false,
+                (byte_base + i) as u32, 1, 0.0, builder.glyphs.len() as u32, 0, false,
                 Whitespace::Newline, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
             ));
             builder.cluster_style_indices.push(c_style);
@@ -584,20 +667,97 @@ pub fn emit_ascii_run(
         if has_kern && i + 1 < bytes.len() {
             x_adv += table.pair_delta(b, bytes[i + 1]);
         }
-        let mut adv = (x_adv as f32) * scale;
+        let mut extra = 0.0_f32;
         if style.letter_spacing != 0.0 {
-            adv += style.letter_spacing;
+            extra += style.letter_spacing;
         }
         if style.word_spacing != 0.0 && b == b' ' {
-            adv += style.word_spacing;
+            extra += style.word_spacing;
         }
-        run_advance += adv;
+        let adv = (x_adv as f32) * scale + extra;
+        *run_advance += adv;
         builder.clusters.push(ShapedCluster::new(
-            (byte_range.start + i) as u32, 1, adv, gid, 1, true,
+            (byte_base + i) as u32, 1, adv, gid, 1, true,
             info.whitespace, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
         ));
         builder.cluster_style_indices.push(c_style);
         i += 1;
+    }
+}
+
+/// Emits a mixed clean+dirty plain-ASCII LTR run, stitching `AsciiShapeTable` clean slices with
+/// `harfrust`-shaped dirty spans left-to-right for 0-ULP parity.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_segmented_ascii_run(
+    builder: &mut ShapedParagraphBuilder,
+    text: &str,
+    byte_range: Range<usize>,
+    char_range: Range<usize>,
+    infos: &[CharInfo],
+    char_style_indices: &[u32],
+    style: &SpanInput<'_>,
+    run_style_idx: u32,
+    face_id: u32,
+    metrics_index: u32,
+    units_per_em: f32,
+    bidi_level: BidiLevel,
+    table: &AsciiShapeTable,
+    used_mask: u128,
+    span_glyphs: &[(u32, u32, u32)],
+    glyph_infos: &[harfrust::GlyphInfo],
+    glyph_positions: &[harfrust::GlyphPosition],
+) {
+    let bytes = &text.as_bytes()[byte_range.clone()];
+    if bytes.is_empty() { return; }
+    let run_idx = builder.runs.len() as u32;
+    let (coords_start, coords_len) = builder.push_coords(run_idx, table.normalized_coords());
+    let scale = style.font_size / units_per_em;
+    let has_kern = table.has_kerning_for(used_mask);
+    let cluster_start = builder.clusters.len() as u32;
+    let glyph_start = builder.glyphs.len() as u32;
+    let mut run_advance = 0.0_f32;
+    let mut run_multi_span = false;
+
+    builder.clusters.reserve(bytes.len());
+    builder.cluster_style_indices.reserve(bytes.len());
+
+    let mut cursor = 0_usize;
+    let mut glyph_cursor = 0_usize;
+    for &(d_start_u32, d_end_u32, g_end_u32) in span_glyphs {
+        let (d_start, d_end, g_end) = (d_start_u32 as usize, d_end_u32 as usize, g_end_u32 as usize);
+        if cursor < d_start {
+            emit_clean_ascii_slice(
+                builder, bytes, cursor, d_start, byte_range.start, char_range.start, infos,
+                char_style_indices, style, run_style_idx, scale, table, has_kern,
+                &mut run_advance, &mut run_multi_span,
+            );
+        }
+        emit_harfrust_slice(
+            builder,
+            text,
+            char_range.start + d_start,
+            d_end - d_start,
+            infos,
+            char_style_indices,
+            style,
+            run_style_idx,
+            scale,
+            false,
+            &glyph_infos[glyph_cursor..g_end],
+            &glyph_positions[glyph_cursor..g_end],
+            |c| (byte_range.start + d_start + c) as u32,
+            &mut run_advance,
+            &mut run_multi_span,
+        );
+        cursor = d_end;
+        glyph_cursor = g_end;
+    }
+    if cursor < bytes.len() {
+        emit_clean_ascii_slice(
+            builder, bytes, cursor, bytes.len(), byte_range.start, char_range.start, infos,
+            char_style_indices, style, run_style_idx, scale, table, has_kern,
+            &mut run_advance, &mut run_multi_span,
+        );
     }
 
     let flags = if run_multi_span { RUN_FLAG_HAS_MULTI_SPAN } else { 0 };

@@ -4,6 +4,7 @@
 pub mod matching;
 pub mod scan;
 
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -23,15 +24,8 @@ pub use scan::{Charmap, CharmapIndex};
 pub struct FamilyId(u32);
 
 impl FamilyId {
-    #[inline]
-    pub const fn new(raw: u32) -> Self {
-        Self(raw)
-    }
-
-    #[inline]
-    pub const fn to_u32(self) -> u32 {
-        self.0
-    }
+    #[inline] pub const fn new(raw: u32) -> Self { Self(raw) }
+    #[inline] pub const fn to_u32(self) -> u32 { self.0 }
 }
 
 /// Identifier for a registered font blob source within a [`FontCollection`].
@@ -39,15 +33,8 @@ impl FamilyId {
 pub struct SourceId(u32);
 
 impl SourceId {
-    #[inline]
-    pub const fn new(raw: u32) -> Self {
-        Self(raw)
-    }
-
-    #[inline]
-    pub const fn to_u32(self) -> u32 {
-        self.0
-    }
+    #[inline] pub const fn new(raw: u32) -> Self { Self(raw) }
+    #[inline] pub const fn to_u32(self) -> u32 { self.0 }
 }
 
 /// Variation axis metadata extracted from an OpenType `fvar` table.
@@ -172,43 +159,25 @@ impl FaceInfo {
         }
     }
 
-    #[inline]
-    pub fn blob(&self) -> &FontBlob {
-        &self.blob
-    }
-
-    #[inline]
-    pub const fn index(&self) -> u32 {
-        self.index
-    }
-
-    #[inline]
-    pub const fn source_id(&self) -> SourceId {
-        self.source_id
-    }
-
-    #[inline]
-    pub const fn weight(&self) -> FontWeight {
-        FontWeight::new(self.weight)
-    }
+    #[inline] pub fn blob(&self) -> &FontBlob { &self.blob }
+    #[inline] pub const fn index(&self) -> u32 { self.index }
+    #[inline] pub const fn source_id(&self) -> SourceId { self.source_id }
+    #[inline] pub const fn weight(&self) -> FontWeight { FontWeight::new(self.weight) }
+    #[inline] pub const fn width(&self) -> FontWidth { FontWidth::from_ratio(self.width) }
+    #[inline] pub fn axes(&self) -> &[AxisInfo] { self.axes.as_deref().unwrap_or(&[]) }
+    #[inline] pub const fn is_variable(&self) -> bool { (self.flags & FLAG_IS_VARIABLE) != 0 }
+    #[inline] pub const fn is_color(&self) -> bool { (self.flags & FLAG_IS_COLOR) != 0 }
+    #[inline] pub const fn has_weight_axis(&self) -> bool { (self.flags & FLAG_AXIS_WGHT) != 0 }
+    #[inline] pub const fn has_width_axis(&self) -> bool { (self.flags & FLAG_AXIS_WDTH) != 0 }
+    #[inline] pub const fn has_slant_axis(&self) -> bool { (self.flags & FLAG_AXIS_SLNT) != 0 }
+    #[inline] pub const fn has_italic_axis(&self) -> bool { (self.flags & FLAG_AXIS_ITAL) != 0 }
 
     pub fn weight_range(&self) -> (f32, f32) {
-        self.axes()
-            .iter()
-            .find(|a| a.tag == *b"wght")
-            .map_or((self.weight, self.weight), |a| (a.min, a.max))
-    }
-
-    #[inline]
-    pub const fn width(&self) -> FontWidth {
-        FontWidth::from_ratio(self.width)
+        self.axes().iter().find(|a| a.tag == *b"wght").map_or((self.weight, self.weight), |a| (a.min, a.max))
     }
 
     pub fn width_range(&self) -> (f32, f32) {
-        self.axes()
-            .iter()
-            .find(|a| a.tag == *b"wdth")
-            .map_or((self.width, self.width), |a| (a.min / 100.0, a.max / 100.0))
+        self.axes().iter().find(|a| a.tag == *b"wdth").map_or((self.width, self.width), |a| (a.min / 100.0, a.max / 100.0))
     }
 
     #[inline]
@@ -222,47 +191,12 @@ impl FaceInfo {
     }
 
     #[inline]
-    pub fn axes(&self) -> &[AxisInfo] {
-        self.axes.as_deref().unwrap_or(&[])
-    }
-
-    #[inline]
     pub const fn charmap_index(&self) -> CharmapIndex {
         CharmapIndex {
             subtable_offset: self.charmap_offset,
             is_symbol: (self.flags & FLAG_CMAP_SYMBOL) != 0,
             is_mac_roman: (self.flags & FLAG_CMAP_MAC_ROMAN) != 0,
         }
-    }
-
-    #[inline]
-    pub const fn is_variable(&self) -> bool {
-        (self.flags & FLAG_IS_VARIABLE) != 0
-    }
-
-    #[inline]
-    pub const fn is_color(&self) -> bool {
-        (self.flags & FLAG_IS_COLOR) != 0
-    }
-
-    #[inline]
-    pub const fn has_weight_axis(&self) -> bool {
-        (self.flags & FLAG_AXIS_WGHT) != 0
-    }
-
-    #[inline]
-    pub const fn has_width_axis(&self) -> bool {
-        (self.flags & FLAG_AXIS_WDTH) != 0
-    }
-
-    #[inline]
-    pub const fn has_slant_axis(&self) -> bool {
-        (self.flags & FLAG_AXIS_SLNT) != 0
-    }
-
-    #[inline]
-    pub const fn has_italic_axis(&self) -> bool {
-        (self.flags & FLAG_AXIS_ITAL) != 0
     }
 
     #[inline]
@@ -280,20 +214,9 @@ pub struct FamilyInfo {
 }
 
 impl FamilyInfo {
-    #[inline]
-    pub const fn id(&self) -> FamilyId {
-        self.id
-    }
-
-    #[inline]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    #[inline]
-    pub fn fonts(&self) -> &[FaceInfo] {
-        &self.faces
-    }
+    #[inline] pub const fn id(&self) -> FamilyId { self.id }
+    #[inline] pub fn name(&self) -> &str { &self.name }
+    #[inline] pub fn fonts(&self) -> &[FaceInfo] { &self.faces }
 
     pub fn default_font(&self) -> Option<&FaceInfo> {
         let idx = matching::match_face(&self.faces, Attributes::default(), true)?;
@@ -560,6 +483,18 @@ struct SharedCollectionInner {
     family_count: AtomicUsize,
 }
 
+enum FamilyFaces<'a> {
+    Borrowed(&'a [FaceInfo]),
+    Shared(Arc<[FaceInfo]>),
+}
+
+impl FamilyFaces<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[FaceInfo] {
+        match self { Self::Borrowed(s) => s, Self::Shared(arc) => arc }
+    }
+}
+
 #[derive(Clone)]
 enum CollectionStorage {
     /// Private collection with O(1) COW cloning (`Arc::clone` + `Arc::make_mut`).
@@ -639,40 +574,21 @@ impl FontCollection {
         }
     }
 
-    pub fn register_fonts(
-        &mut self,
-        blob: FontBlob,
-        info: Option<FontInfoOverride>,
-    ) -> Vec<(FamilyId, Vec<FaceInfo>)> {
+    pub fn register_fonts(&mut self, blob: FontBlob, info: Option<FontInfoOverride>) -> Vec<(FamilyId, Vec<FaceInfo>)> {
         self.with_write(|d| d.register_fonts(blob, info))
     }
 
-    pub fn unregister_font(
-        &mut self,
-        id: FamilyId,
-        width: FontWidth,
-        style: FontStyle,
-        weight: FontWeight,
-    ) -> bool {
+    pub fn unregister_font(&mut self, id: FamilyId, width: FontWidth, style: FontStyle, weight: FontWeight) -> bool {
         self.with_write(|d| d.unregister_font(id, width, style, weight))
     }
 
-    pub fn family_id(&self, name: &str) -> Option<FamilyId> {
-        self.with_read(|d| d.family_id(name))
-    }
-
-    pub fn family_name(&self, id: FamilyId) -> Option<Arc<str>> {
-        self.with_read(|d| d.family_name(id))
-    }
-
-    pub fn family(&self, id: FamilyId) -> Option<FamilyInfo> {
-        self.with_read(|d| d.family(id))
-    }
-
-    pub fn family_ids(&self) -> Vec<FamilyId> {
-        let count = self.family_count();
-        (0..count as u32).map(FamilyId).collect()
-    }
+    pub fn family_id(&self, name: &str) -> Option<FamilyId> { self.with_read(|d| d.family_id(name)) }
+    pub fn family_name(&self, id: FamilyId) -> Option<Arc<str>> { self.with_read(|d| d.family_name(id)) }
+    pub fn family(&self, id: FamilyId) -> Option<FamilyInfo> { self.with_read(|d| d.family(id)) }
+    pub fn family_ids(&self) -> Vec<FamilyId> { (0..self.family_count() as u32).map(FamilyId).collect() }
+    pub fn family_names(&self) -> Vec<Arc<str>> { self.with_read(|d| d.families.iter().map(|e| Arc::clone(&e.name)).collect()) }
+    pub fn generic_families(&self, generic: GenericFamily) -> Vec<FamilyId> { self.with_read(|d| d.generics[generic.index()].clone()) }
+    pub fn fallback_families(&self, key: FallbackKey) -> Vec<FamilyId> { self.with_read(|d| d.fallback_families(key).to_vec()) }
 
     #[inline]
     pub fn family_count(&self) -> usize {
@@ -682,41 +598,17 @@ impl FontCollection {
         }
     }
 
-    pub fn family_names(&self) -> Vec<Arc<str>> {
-        self.with_read(|d| d.families.iter().map(|e| Arc::clone(&e.name)).collect())
-    }
-
-    pub fn generic_families(&self, generic: GenericFamily) -> Vec<FamilyId> {
-        self.with_read(|d| d.generics[generic.index()].clone())
-    }
-
-    pub fn set_generic_families(
-        &mut self,
-        generic: GenericFamily,
-        ids: impl IntoIterator<Item = FamilyId>,
-    ) {
+    pub fn set_generic_families(&mut self, generic: GenericFamily, ids: impl IntoIterator<Item = FamilyId>) {
         let ids: Vec<FamilyId> = ids.into_iter().collect();
         self.with_write(|d| d.set_generic_families(generic, ids));
     }
 
-    pub fn fallback_families(&self, key: FallbackKey) -> Vec<FamilyId> {
-        self.with_read(|d| d.fallback_families(key).to_vec())
-    }
-
-    pub fn set_fallbacks(
-        &mut self,
-        key: FallbackKey,
-        ids: impl IntoIterator<Item = FamilyId>,
-    ) -> bool {
+    pub fn set_fallbacks(&mut self, key: FallbackKey, ids: impl IntoIterator<Item = FamilyId>) -> bool {
         let ids: Vec<FamilyId> = ids.into_iter().collect();
         self.with_write(|d| d.set_or_append_fallbacks(key, ids, true))
     }
 
-    pub fn append_fallbacks(
-        &mut self,
-        key: FallbackKey,
-        ids: impl IntoIterator<Item = FamilyId>,
-    ) -> bool {
+    pub fn append_fallbacks(&mut self, key: FallbackKey, ids: impl IntoIterator<Item = FamilyId>) -> bool {
         let ids: Vec<FamilyId> = ids.into_iter().collect();
         self.with_write(|d| d.set_or_append_fallbacks(key, ids, false))
     }
@@ -738,19 +630,112 @@ impl FontCollection {
         })
     }
 
+    /// Borrows `id`'s face slice directly on private collections (0 atomics, 0 locks) or clones
+    /// the cached `Arc<[FaceInfo]>` snapshot on shared collections and releases the read lock
+    /// strictly before matching or cmap probing runs.
+    #[inline]
+    fn family_faces(&self, id: FamilyId) -> Option<FamilyFaces<'_>> {
+        match &self.storage {
+            CollectionStorage::Private(arc) => {
+                arc.families.get(id.0 as usize).map(|e| FamilyFaces::Borrowed(&e.faces))
+            }
+            CollectionStorage::Shared(shared) => {
+                let guard = shared.data.read().unwrap_or_else(|e| e.into_inner());
+                guard.families.get(id.0 as usize).map(|e| FamilyFaces::Shared(Arc::clone(&e.frozen)))
+            }
+        }
+    }
+
+    /// Visits every face in family `id` matching `attrs`, then the family's default face if not
+    /// already in the winning bucket, stopping early on [`ControlFlow::Break`].
+    pub fn for_each_matching_face<B>(
+        &self,
+        id: FamilyId,
+        attrs: Attributes,
+        f: impl FnMut(&FaceInfo) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        let Some(faces) = self.family_faces(id) else {
+            return ControlFlow::Continue(());
+        };
+        matching::visit_matching_faces(faces.as_slice(), attrs, true, f)
+    }
+
     /// Returns every face in family `id` matching `attrs`, plus the family's default face as
     /// fallback if not already in the winning bucket (matching Fontique's `Query::matches_with`).
     pub fn matching_faces(&self, id: FamilyId, attrs: Attributes) -> Vec<FaceInfo> {
+        let mut out = Vec::new();
+        let _ = self.for_each_matching_face(id, attrs, |face| {
+            out.push(face.clone());
+            ControlFlow::<()>::Continue(())
+        });
+        out
+    }
+
+    /// Populates `out` with deduplicated candidate families (`families`, optional emoji generics,
+    /// script+locale fallbacks, and default script fallbacks) under a single read borrow.
+    pub(crate) fn populate_cluster_families(
+        &self,
+        families: &[FamilyId],
+        is_emoji: bool,
+        script: Script,
+        language: Option<Language>,
+        out: &mut Vec<FamilyId>,
+    ) {
+        out.clear();
+        out.extend_from_slice(families);
         self.with_read(|d| {
-            let Some(entry) = d.families.get(id.0 as usize) else { return Vec::new() };
-            let mut indices: Vec<usize> = matching::match_faces(&entry.faces, attrs, true).collect();
-            if let Some(def) = matching::match_face(&entry.faces, Attributes::default(), true)
-                && !indices.contains(&def)
-            {
-                indices.push(def);
+            let mut push_unique = |slice: &[FamilyId]| {
+                for &id in slice {
+                    if !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+            };
+            if is_emoji {
+                push_unique(&d.generics[GenericFamily::Emoji.index()]);
             }
-            indices.into_iter().map(|idx| entry.faces[idx].clone()).collect()
-        })
+            let fb_key = FallbackKey::new(script, language.as_ref());
+            push_unique(d.fallback_families(fb_key));
+            if !fb_key.is_default() {
+                push_unique(d.fallback_families(FallbackKey::new(script, None)));
+            }
+        });
+    }
+
+    /// Visits every family registered under `generic` in priority order without allocating on
+    /// private collections (or shared collections with `<= 8` entries), releasing any read guard
+    /// before invoking `f`.
+    pub(crate) fn for_each_generic_family<B>(
+        &self,
+        generic: GenericFamily,
+        mut f: impl FnMut(FamilyId) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        match &self.storage {
+            CollectionStorage::Private(arc) => {
+                for &id in &arc.generics[generic.index()] {
+                    f(id)?;
+                }
+                ControlFlow::Continue(())
+            }
+            CollectionStorage::Shared(shared) => {
+                let (mut stack, mut len, mut heap) = ([FamilyId(0); 8], 0_usize, Vec::new());
+                {
+                    let guard = shared.data.read().unwrap_or_else(|e| e.into_inner());
+                    let slice = &guard.generics[generic.index()];
+                    if slice.len() <= stack.len() {
+                        stack[..slice.len()].copy_from_slice(slice);
+                        len = slice.len();
+                    } else {
+                        heap.extend_from_slice(slice);
+                    }
+                }
+                let slice = if heap.is_empty() { &stack[..len] } else { &heap };
+                for &id in slice {
+                    f(id)?;
+                }
+                ControlFlow::Continue(())
+            }
+        }
     }
 
     /// Estimated Rust heap bytes of this collection's metadata (excluding OS-mapped font bytes).
