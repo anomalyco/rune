@@ -28,7 +28,7 @@ use crate::event::{ElementState, KeyEvent};
 use crate::keyboard::scancode::from_win32_scancode;
 use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKey, NativeKeyCode, PhysicalKey, SmolStr};
 
-use self::layout::{Layout, LayoutCache, WindowsModifiers, hkl_from_u64, layout_cache};
+use self::layout::{LayoutCache, WindowsModifiers, hkl_from_u64, layout_cache};
 use self::surrogate::{
     SurrogateAssembler, TranslatedRing, append_wparam_utf16, keyed_char_is_text,
     standalone_char_event,
@@ -99,21 +99,16 @@ impl KeyEventBuilder {
                 let token = self.pending.add_pending();
                 *result = ProcResult::Value(0);
 
-                let (event_info, is_fake) = {
+                let (event_info, has_alt_graph) = {
                     let mut layouts = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
                     let event_info = PartialKeyEventInfo::from_message(
-                        wparam,
-                        lparam,
-                        ElementState::Pressed,
-                        &mut layouts,
+                        wparam, lparam, ElementState::Pressed, &mut layouts,
                     );
-                    let next_msg = next_kbd_msg(hwnd);
                     let (_, layout) = layouts.get_current_layout();
-                    let is_fake = next_msg
-                        .map(|m| is_current_fake(&event_info, m, layout))
-                        .unwrap_or(false);
-                    (event_info, is_fake)
+                    (event_info, layout.has_alt_graph)
                 };
+                let is_fake = next_kbd_msg(hwnd)
+                    .is_some_and(|m| is_current_fake(&event_info, m, has_alt_graph));
 
                 if is_fake {
                     MatchResult::TokenToRemove(token)
@@ -279,21 +274,16 @@ impl KeyEventBuilder {
             WM_KEYUP | WM_SYSKEYUP => {
                 let token = self.pending.add_pending();
                 *result = ProcResult::Value(0);
-                let (ev_info, is_fake) = {
+                let (ev_info, has_alt_graph) = {
                     let mut layouts = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
                     let ev_info = PartialKeyEventInfo::from_message(
-                        wparam,
-                        lparam,
-                        ElementState::Released,
-                        &mut layouts,
+                        wparam, lparam, ElementState::Released, &mut layouts,
                     );
-                    let next_msg = next_kbd_msg(hwnd);
                     let (_, layout) = layouts.get_current_layout();
-                    let is_fake = next_msg
-                        .map(|m| is_current_fake(&ev_info, m, layout))
-                        .unwrap_or(false);
-                    (ev_info, is_fake)
+                    (ev_info, layout.has_alt_graph)
                 };
+                let is_fake = next_kbd_msg(hwnd)
+                    .is_some_and(|m| is_current_fake(&ev_info, m, has_alt_graph));
                 if is_fake {
                     MatchResult::TokenToRemove(token)
                 } else {
@@ -579,10 +569,10 @@ fn get_async_kbd_state() -> [u8; 256] {
     state
 }
 
-fn is_current_fake(curr: &PartialKeyEventInfo, next_msg: MSG, layout: &Layout) -> bool {
+fn is_current_fake(curr: &PartialKeyEventInfo, next_msg: MSG, has_alt_graph: bool) -> bool {
     let curr_is_ctrl =
         matches!(curr.logical_key, PartialLogicalKey::This(Key::Named(NamedKey::Control)));
-    if layout.has_alt_graph && curr_is_ctrl {
+    if has_alt_graph && curr_is_ctrl {
         let lp = destructure_key_lparam(next_msg.lParam.0);
         return new_ex_scancode(lp.scancode, lp.extended) == 0xe038;
     }
