@@ -28,11 +28,16 @@ fn push_effect_backdrop_draw(
         return;
     }
     let rect_px = effect.backdrop_rect.map(|[lx, ly, lw, lh]| {
+        if !(lw > 0.0 && lh > 0.0) {
+            let x = rect[0] + lx * k_px;
+            let y = rect[1] + ly * k_px;
+            return [x, y, x, y];
+        }
         let bleed_px = effect.bleed * k_px;
         let x0 = rect[0] + lx * k_px - bleed_px;
         let y0 = rect[1] + ly * k_px - bleed_px;
-        let x1 = rect[0] + (lx + lw.max(0.0)) * k_px + bleed_px;
-        let y1 = rect[1] + (ly + lh.max(0.0)) * k_px + bleed_px;
+        let x1 = rect[0] + (lx + lw) * k_px + bleed_px;
+        let y1 = rect[1] + (ly + lh) * k_px + bleed_px;
         [x0, y0, x1, y1]
     });
     effect_backdrops.push(EffectBackdropDraw::new(at, rect_px, effect.backdrop_coalesce));

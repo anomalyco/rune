@@ -137,9 +137,43 @@ fn explicit_backdrop_rect_overrides_canvas_wide_slot_and_translates() {
     draw.translate(-100.0, -50.0);
     assert_eq!(draw.rect_px, Some([200.0, 350.0, 260.0, 400.0]));
 
-    // Non-finite rect falls back safely to `rect_px: None`.
+    // Non-finite explicit rect canonicalizes to an empty rect and is rejected by `slot_scissor`.
     let bad = EffectBackdropDraw::new(0, Some([f32::NAN, 0.0, 10.0, 10.0]), true);
-    assert_eq!(bad.rect_px, None);
+    assert_eq!(bad.rect_px, Some([0.0; 4]));
+    assert!(slot_unclipped_rect_px(&canvas_slot, &bad).is_none());
+    assert!(slot_scissor(&canvas_slot, Some(&bad), [0.0, 0.0], [1920, 1080], None, None).is_none());
+}
+
+#[test]
+fn empty_and_non_finite_bounded_rects_rejected_before_fractional_rounding() {
+    let canvas_slot = effect_inst([0.0, 0.0, 800.0, 600.0], NO_CLIP, true, 0.0);
+
+    // Zero-width, zero-height, 0x0, inverted, and non-finite explicit rects at fractional coords
+    // must all return `None` instead of rounding outward via floor/ceil into a 1px scissor/copy.
+    for raw in [
+        [10.3, 20.4, 10.3, 40.6],
+        [10.3, 20.4, 50.7, 20.4],
+        [10.3, 20.4, 10.3, 20.4],
+        [50.2, 20.4, 10.8, 40.6],
+        [f32::NAN, 20.4, 50.7, 40.6],
+        [10.3, f32::INFINITY, 50.7, 40.6],
+    ] {
+        let constructed = EffectBackdropDraw::with_rect(0, raw, true);
+        assert!(
+            slot_scissor(&canvas_slot, Some(&constructed), [0.0, 0.0], [800, 600], None, None).is_none(),
+            "constructed empty/non-finite rect {raw:?} must not round into a non-empty copy",
+        );
+        let literal = EffectBackdropDraw { at: 0, rect_px: Some(raw), coalesce: true };
+        assert!(
+            slot_scissor(&canvas_slot, Some(&literal), [0.0, 0.0], [800, 600], None, None).is_none(),
+            "literal empty/non-finite rect {raw:?} must not round into a non-empty copy",
+        );
+    }
+
+    // Zero-area instance rect with zero bleed at fractional coords is also rejected before rounding.
+    let zero_inst = effect_inst([10.3, 20.4, 0.0, 0.0], NO_CLIP, true, 0.0);
+    let bounded = EffectBackdropDraw::bounded(0);
+    assert!(slot_scissor(&zero_inst, Some(&bounded), [0.0, 0.0], [800, 600], None, None).is_none());
 }
 
 #[test]

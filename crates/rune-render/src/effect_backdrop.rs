@@ -43,9 +43,13 @@ impl EffectBackdropDraw {
     /// Builds a bounded backdrop configuration for the slot at instance index `at`.
     #[inline]
     pub fn new(at: u32, rect_px: Option<[f32; 4]>, coalesce: bool) -> Self {
-        let rect_px = rect_px
-            .filter(|r| r.iter().all(|v| v.is_finite()))
-            .map(|r| r.map(canonicalize_f32));
+        let rect_px = rect_px.map(|r| {
+            if r.iter().all(|v| v.is_finite()) && r[2] > r[0] && r[3] > r[1] {
+                r.map(canonicalize_f32)
+            } else {
+                [0.0; 4]
+            }
+        });
         Self { at, rect_px, coalesce }
     }
 
@@ -110,8 +114,9 @@ impl EffectBackdropState {
     }
 }
 
-/// Computes the unclipped window device-pixel bounds `[x0, y0, x1, y1]` for a bounded
-/// `Kind::Effect` slot, or `None` when coordinates are non-finite.
+/// Computes the unclipped non-empty window device-pixel bounds `[x0, y0, x1, y1]` for a bounded
+/// `Kind::Effect` slot, or `None` when coordinates are non-finite or the rectangle is empty
+/// (`x1 <= x0 || y1 <= y0`).
 #[inline]
 pub fn slot_unclipped_rect_px(instance: &Instance, draw: &EffectBackdropDraw) -> Option<[f32; 4]> {
     let raw = match draw.rect_px {
@@ -126,7 +131,7 @@ pub fn slot_unclipped_rect_px(instance: &Instance, draw: &EffectBackdropDraw) ->
             [r[0] - bleed, r[1] - bleed, r[0] + r[2].max(0.0) + bleed, r[1] + r[3].max(0.0) + bleed]
         }
     };
-    raw.iter().all(|v| v.is_finite()).then_some(raw)
+    (raw.iter().all(|v| v.is_finite()) && raw[2] > raw[0] && raw[3] > raw[1]).then_some(raw)
 }
 
 /// Resolves an effect slot's target-local draw scissor `[x, y, w, h]` and optional window
@@ -159,8 +164,10 @@ pub fn slot_scissor(
     }
     if instance.params[0] != 0.0
         && let Some(d) = draw
-        && let Some(unclipped) = slot_unclipped_rect_px(instance, d)
     {
+        let Some(unclipped) = slot_unclipped_rect_px(instance, d) else {
+            return None;
+        };
         let bx0 = edge(unclipped[0].floor(), origin[0], size[0]);
         let by0 = edge(unclipped[1].floor(), origin[1], size[1]);
         let bx1 = edge(unclipped[2].ceil(), origin[0], size[0]);

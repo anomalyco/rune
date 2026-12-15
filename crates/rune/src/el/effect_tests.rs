@@ -1,7 +1,7 @@
 use crate::el::{Visual, VisualCold};
 use crate::render::{EffectBackdropDraw, Instance, Kind};
 use crate::runtime::{Node, Runtime};
-use crate::{El, Env, col, effect, row};
+use crate::{Color, El, Env, col, effect, el, row};
 
 #[test]
 fn default_effect_backdrop_emits_zero_side_table_entries() {
@@ -142,4 +142,65 @@ fn effect_slot_equality_and_size_locks_hold() {
         assert_eq!(std::mem::size_of::<El>(), 160);
         assert_eq!(std::mem::size_of::<Node>(), 136);
     }
+}
+
+#[test]
+fn isolated_walk_layer_fold_does_not_corrupt_live_effect_backdrops() {
+    fn view(_: &(), _: &mut crate::Cx<()>) -> El {
+        col()
+            .size(200.0, 200.0)
+            .child(el().size(200.0, 20.0).fill(Color::WHITE))
+            .child(el().size(200.0, 20.0).fill(Color::BLACK))
+            .child(
+                effect(42)
+                    .size(80.0, 40.0)
+                    .effect_backdrop(true)
+                    .effect_backdrop_bounded(true)
+                    .effect_backdrop_coalesce(true),
+            )
+            // Isolated subtree whose single-child opacity layer folds at isolated index 0 via `end_layer`.
+            .child(
+                col()
+                    .key("iso-fold")
+                    .size(40.0, 40.0)
+                    .opacity(0.5)
+                    .child(el().size(40.0, 40.0).fill(Color::WHITE)),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let live_before = rt.core().effect_backdrops().to_vec();
+    assert_eq!(live_before.len(), 1);
+    let live_at = live_before[0].at as usize;
+    assert!(live_at > 0, "live bounded backdrop slot must sit past isolated start index 0");
+    assert_eq!(rt.core().instances[live_at].kind(), Some(Kind::Effect));
+
+    let capture = rt
+        .core_mut()
+        .prepare_subtree_capture("iso-fold")
+        .expect("isolated subtree capture");
+    assert!(capture.effect_backdrops.is_empty(), "isolated subtree had no effect slots");
+    assert_eq!(
+        rt.core().effect_backdrops(),
+        live_before.as_slice(),
+        "folding a layer inside an isolated walk must never shift live outer effect_backdrops",
+    );
+    assert_eq!(
+        rt.core().instances[rt.core().effect_backdrops()[0].at as usize].kind(),
+        Some(Kind::Effect),
+    );
+
+    let scaled = rt.paint_at_scale(2.0).expect("scaled repaint");
+    assert_eq!(
+        rt.core().effect_backdrops(),
+        live_before.as_slice(),
+        "scaled isolated repaint must preserve live outer effect_backdrops",
+    );
+    assert_eq!(scaled.effect_backdrops.len(), 1);
+    assert_eq!(
+        scaled.instances[scaled.effect_backdrops[0].at as usize].kind(),
+        Some(Kind::Effect),
+    );
 }

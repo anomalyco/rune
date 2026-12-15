@@ -284,7 +284,6 @@ impl RuntimeCore {
                 rt.paint.layer_scroll_fade_blurs.len(),
                 rt.paint.layer_drop_shadows.len(),
                 rt.paint.backdrop_filters.len(),
-                rt.paint.effect_backdrops.len(),
             );
             let mut carry = rt.carry_paint(false);
             let (origin_px, size) = carry.paint_isolated_nodes(order, mode, scope)?;
@@ -297,7 +296,7 @@ impl RuntimeCore {
                 layer_scroll_fade_blurs: carry.paint.layer_scroll_fade_blurs.split_off(bases.3),
                 layer_drop_shadows: carry.paint.layer_drop_shadows.split_off(bases.4),
                 backdrop_filters: carry.paint.backdrop_filters.split_off(bases.5),
-                effect_backdrops: carry.paint.effect_backdrops.split_off(bases.6),
+                effect_backdrops: std::mem::take(&mut carry.paint.effect_backdrops),
             })
         })
     }
