@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::login_item::linux::desktop_filename;
 
-use super::token::{RestorePayload, UrlSchemeRestoreToken};
+use super::token::{RestorePayload, UrlSchemeRestoreToken, is_valid_mimeapps_filename};
 use super::xdg::{
     AppIdentity, DesktopInfo, XdgPaths, format_scheme_desktop_entry, is_valid_desktop_id,
     parse_desktop_file, parse_mimeapps_section, remove_desktop_mime_type, remove_mimeapps_default,
@@ -518,16 +518,18 @@ pub(super) fn claim_in_xdg(
             xdg.path_env.as_deref(),
         )
     });
-    let token =
-        UrlSchemeRestoreToken::encode(scheme, &RestorePayload::Linux { previous_desktop_id })?;
+    let token = UrlSchemeRestoreToken::encode(
+        scheme,
+        &RestorePayload::Linux { mimeapps_file: target_file.clone(), previous_desktop_id },
+    )?;
     let desktop_id = ensure_desktop_entry_for_scheme(xdg, identity, scheme)?;
     apply_default_handler(xdg, &target_file, &mime, &desktop_id, strategy)?;
     Ok(token)
 }
 
-/// Restores the prior default handler or unregisters this app's per-user registration in the same
-/// single governing `mimeapps.list` file, checking `is_current_app` first and propagating all
-/// cleanup I/O errors.
+/// Restores the prior default handler into the exact `mimeapps.list` file persisted in `previous`
+/// (or unregisters this app's per-user registration from the governing file when `previous` is
+/// `None`), checking `is_current_app` first and propagating all cleanup I/O errors.
 pub(super) fn restore_in_xdg(
     xdg: &XdgPaths,
     identity: &AppIdentity,
@@ -535,23 +537,45 @@ pub(super) fn restore_in_xdg(
     previous: Option<&UrlSchemeRestoreToken>,
     strategy: SetDefaultStrategy,
 ) -> Result<UrlSchemeRestore, UrlSchemeError> {
-    let previous_desktop_id = match previous {
+    let (persisted_file, previous_desktop_id) = match previous {
         Some(tok) => match tok.decode_for_scheme(scheme)? {
-            RestorePayload::Linux { previous_desktop_id } => previous_desktop_id,
+            RestorePayload::Linux { mimeapps_file, previous_desktop_id } => {
+                if !is_valid_mimeapps_filename(&mimeapps_file) {
+                    return Err(UrlSchemeError::Invalid);
+                }
+                (Some(mimeapps_file), previous_desktop_id)
+            }
             _ => {
                 return Err(UrlSchemeError::Failed(
                     "restore token is for a different platform".into(),
                 ));
             }
         },
-        None => None,
+        None => (None, None),
     };
     let current_id = match status_in_xdg(Some(xdg), Some(identity), scheme, strategy.uses_xdg_mime()).handler {
         Some(h) if h.is_current_app => h.id,
         _ => return Ok(UrlSchemeRestore::NotCurrentDefault),
     };
     let mime = format!("x-scheme-handler/{scheme}");
-    let target_file = primary_mimeapps_filename(xdg, &mime);
+    let target_file = match persisted_file {
+        Some(file) => {
+            // Guard against restoring a persisted file that another app already overwrote.
+            if let Some(entry_id) = read_primary_mimeapps_default(xdg, &file, &mime) {
+                let found = find_desktop_file(xdg, &entry_id);
+                if !desktop_is_current_app(
+                    &entry_id,
+                    found.as_ref().map(|(_, i, _)| i),
+                    identity,
+                    xdg.path_env.as_deref(),
+                ) {
+                    return Ok(UrlSchemeRestore::NotCurrentDefault);
+                }
+            }
+            file
+        }
+        None => primary_mimeapps_filename(xdg, &mime),
+    };
     if let Some(prev_id) = previous_desktop_id {
         if !is_valid_desktop_id(&prev_id) {
             return Err(UrlSchemeError::Invalid);

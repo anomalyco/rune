@@ -199,10 +199,19 @@ fn restore_token_round_trips_all_platforms_and_rejects_malformed() {
                 }),
             },
         ),
-        ("myapp", RestorePayload::Linux { previous_desktop_id: None }),
         (
             "myapp",
-            RestorePayload::Linux { previous_desktop_id: Some("org.example.App.desktop".to_owned()) },
+            RestorePayload::Linux {
+                mimeapps_file: "mimeapps.list".to_owned(),
+                previous_desktop_id: None,
+            },
+        ),
+        (
+            "myapp",
+            RestorePayload::Linux {
+                mimeapps_file: "gnome-mimeapps.list".to_owned(),
+                previous_desktop_id: Some("org.example.App.desktop".to_owned()),
+            },
         ),
         ("myapp", RestorePayload::Macos { previous_app_path: None }),
         (
@@ -261,20 +270,37 @@ fn restore_token_round_trips_all_platforms_and_rejects_malformed() {
     assert!(matches!(
         UrlSchemeRestoreToken::encode(
             "myapp",
-            &RestorePayload::Linux { previous_desktop_id: Some("a".repeat(40_000)) }
+            &RestorePayload::Linux {
+                mimeapps_file: "mimeapps.list".to_owned(),
+                previous_desktop_id: Some("a".repeat(40_000)),
+            }
         ),
         Err(UrlSchemeError::Failed(_))
     ));
+    for bad_file in ["../mimeapps.list", "sub/mimeapps.list", "evil.txt", "-mimeapps.list", "GNOME-mimeapps.list"] {
+        assert!(matches!(
+            UrlSchemeRestoreToken::encode(
+                "myapp",
+                &RestorePayload::Linux {
+                    mimeapps_file: bad_file.to_owned(),
+                    previous_desktop_id: None,
+                }
+            ),
+            Err(UrlSchemeError::Failed(_))
+        ), "expected rejection for {bad_file:?}");
+    }
 
     for bad in [
         "",
         "not-a-token",
-        "rune-url-scheme-restore:v2:linux:myapp:none",
+        "rune-url-scheme-restore:v2:linux:myapp:file=6d696d65617070732e6c697374;none",
         "rune-url-scheme-restore:v1:unknown:myapp:none",
-        "rune-url-scheme-restore:v1:linux:UPPER:none",
-        "rune-url-scheme-restore:v1:linux:myapp:id=zz",
-        "rune-url-scheme-restore:v1:linux:myapp:id=ff",
-        "rune-url-scheme-restore:v1:linux:myapp:id=00",
+        "rune-url-scheme-restore:v1:linux:UPPER:file=6d696d65617070732e6c697374;none",
+        "rune-url-scheme-restore:v1:linux:myapp:none",
+        "rune-url-scheme-restore:v1:linux:myapp:file=2e2e2f6d696d65617070732e6c697374;none",
+        "rune-url-scheme-restore:v1:linux:myapp:file=6d696d65617070732e6c697374;id=zz",
+        "rune-url-scheme-restore:v1:linux:myapp:file=6d696d65617070732e6c697374;id=ff",
+        "rune-url-scheme-restore:v1:linux:myapp:file=6d696d65617070732e6c697374;id=00",
         "rune-url-scheme-restore:v1:windows:myapp:hkcu:cmd=1:4100",
         "rune-url-scheme-restore:v1:windows:myapp:hkcu:bogus=1:0000",
         "rune-url-scheme-restore:v1:windows:myapp:hkcu:def=1:0000;def=1:0000",
@@ -455,6 +481,66 @@ fn linux_desktop_specific_mimeapps_single_file_snapshot_and_isolation() {
     );
     assert!(std::fs::read_to_string(xdg.config_home.join("ubuntu-mimeapps.list")).unwrap().contains("ubuntu-other.desktop"));
     assert!(std::fs::read_to_string(xdg.config_home.join("mimeapps.list")).unwrap().contains("generic-other.desktop"));
+}
+
+#[test]
+fn linux_restore_targets_persisted_mimeapps_file_after_desktop_env_switch() {
+    let tmp = TempDir::new("linux-de-switch");
+    let mut xdg = make_xdg(tmp.path());
+    xdg.desktop_envs = vec!["gnome".to_owned()];
+    std::fs::create_dir_all(&xdg.config_home).unwrap();
+    std::fs::create_dir_all(xdg.user_applications_dir()).unwrap();
+    std::fs::write(
+        xdg.user_applications_dir().join("generic-other.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Generic Other\nExec=/usr/bin/generic-other %u\nMimeType=x-scheme-handler/myapp;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        xdg.user_applications_dir().join("kde-other.desktop"),
+        "[Desktop Entry]\nType=Application\nName=KDE Other\nExec=/usr/bin/kde-other %u\nMimeType=x-scheme-handler/myapp;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        xdg.config_home.join("mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/myapp=generic-other.desktop\n",
+    )
+    .unwrap();
+
+    // Claim under GNOME (no gnome-mimeapps.list exists -> claims generic mimeapps.list).
+    let identity = AppIdentity::from_parts(Some("com.example.App"), Some(PathBuf::from("/opt/app"))).unwrap();
+    let token = claim_in_xdg(&xdg, &identity, "myapp", SetDefaultStrategy::MimeappsOnly).unwrap();
+
+    // Switch $XDG_CURRENT_DESKTOP to KDE where kde-mimeapps.list has a stale/missing desktop ID
+    // (so mimeapps.list still governs the live handler, while primary_mimeapps_filename would pick
+    // kde-mimeapps.list if the token did not persist mimeapps_file).
+    xdg.desktop_envs = vec!["kde".to_owned()];
+    std::fs::write(
+        xdg.config_home.join("kde-mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/myapp=missing-kde.desktop\n",
+    )
+    .unwrap();
+    assert_eq!(
+        restore_in_xdg(&xdg, &identity, "myapp", Some(&token), SetDefaultStrategy::MimeappsOnly),
+        Ok(UrlSchemeRestore::Restored)
+    );
+    // Generic mimeapps.list is restored to generic-other.desktop; kde-mimeapps.list is untouched!
+    assert!(std::fs::read_to_string(xdg.config_home.join("mimeapps.list")).unwrap().contains("generic-other.desktop"));
+    assert!(std::fs::read_to_string(xdg.config_home.join("kde-mimeapps.list")).unwrap().contains("missing-kde.desktop"));
+
+    // If KDE instead has an active different handler, restore returns NotCurrentDefault untouched.
+    xdg.desktop_envs = vec!["gnome".to_owned()];
+    let token2 = claim_in_xdg(&xdg, &identity, "myapp", SetDefaultStrategy::MimeappsOnly).unwrap();
+    xdg.desktop_envs = vec!["kde".to_owned()];
+    std::fs::write(
+        xdg.config_home.join("kde-mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/myapp=kde-other.desktop\n",
+    )
+    .unwrap();
+    assert_eq!(
+        restore_in_xdg(&xdg, &identity, "myapp", Some(&token2), SetDefaultStrategy::MimeappsOnly),
+        Ok(UrlSchemeRestore::NotCurrentDefault)
+    );
+    assert!(std::fs::read_to_string(xdg.config_home.join("kde-mimeapps.list")).unwrap().contains("kde-other.desktop"));
 }
 
 #[test]

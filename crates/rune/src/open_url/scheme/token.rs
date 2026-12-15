@@ -56,14 +56,15 @@ impl UrlSchemeRestoreToken {
                     }
                 }
             }
-            RestorePayload::Linux { previous_desktop_id } => {
+            RestorePayload::Linux { mimeapps_file, previous_desktop_id } => {
                 raw.push_str("linux:");
                 raw.push_str(scheme);
-                raw.push(':');
+                raw.push_str(":file=");
+                push_hex(&mut raw, mimeapps_file.as_bytes());
                 match previous_desktop_id {
-                    None => raw.push_str("none"),
+                    None => raw.push_str(";none"),
                     Some(id) => {
-                        raw.push_str("id=");
+                        raw.push_str(";id=");
                         push_hex(&mut raw, id.as_bytes());
                     }
                 }
@@ -239,7 +240,7 @@ pub(super) enum WindowsHkcuSnapshot {
 #[allow(dead_code)]
 pub(super) enum RestorePayload {
     Headless { previous: Option<HeadlessHandlerSnapshot> },
-    Linux { previous_desktop_id: Option<String> },
+    Linux { mimeapps_file: String, previous_desktop_id: Option<String> },
     Macos { previous_app_path: Option<String> },
     Windows(WindowsHkcuSnapshot),
 }
@@ -288,16 +289,40 @@ fn parse_headless_body(body: &str) -> Result<RestorePayload, UrlSchemeError> {
     })
 }
 
-fn parse_linux_body(body: &str) -> Result<RestorePayload, UrlSchemeError> {
-    if body == "none" {
-        return Ok(RestorePayload::Linux { previous_desktop_id: None });
+/// Validates a persisted per-user `$XDG_CONFIG_HOME` `mimeapps.list` filename: either
+/// `"mimeapps.list"` or `"<desktop>-mimeapps.list"` where `<desktop>` is non-empty lowercase
+/// ASCII alphanumeric / `-` / `_` (no path separators, traversal, or control characters).
+pub(super) fn is_valid_mimeapps_filename(name: &str) -> bool {
+    if name == "mimeapps.list" {
+        return true;
     }
-    let hex = body.strip_prefix("id=").ok_or(UrlSchemeError::Invalid)?;
-    let id = decode_utf8_hex(hex)?;
-    if id.is_empty() || id.contains('\0') {
+    let Some(prefix) = name.strip_suffix("-mimeapps.list") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn parse_linux_body(body: &str) -> Result<RestorePayload, UrlSchemeError> {
+    let rest = body.strip_prefix("file=").ok_or(UrlSchemeError::Invalid)?;
+    let (file_hex, prev_part) = rest.split_once(';').ok_or(UrlSchemeError::Invalid)?;
+    let mimeapps_file = decode_utf8_hex(file_hex)?;
+    if !is_valid_mimeapps_filename(&mimeapps_file) {
         return Err(UrlSchemeError::Invalid);
     }
-    Ok(RestorePayload::Linux { previous_desktop_id: Some(id) })
+    let previous_desktop_id = if prev_part == "none" {
+        None
+    } else {
+        let hex = prev_part.strip_prefix("id=").ok_or(UrlSchemeError::Invalid)?;
+        let id = decode_utf8_hex(hex)?;
+        if id.is_empty() || id.contains('\0') {
+            return Err(UrlSchemeError::Invalid);
+        }
+        Some(id)
+    };
+    Ok(RestorePayload::Linux { mimeapps_file, previous_desktop_id })
 }
 
 fn parse_macos_body(body: &str) -> Result<RestorePayload, UrlSchemeError> {
