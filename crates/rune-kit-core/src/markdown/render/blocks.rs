@@ -10,6 +10,8 @@ use super::super::*;
 use super::chunks::{BlockCursor, ChunkIndex};
 use super::{Renderer, collapsed_bottom, collapsed_top, rendered_keys};
 use stack::RenderFrame;
+#[cfg(test)]
+pub(super) use estimate::{estimate_top_block_height, style_estimates_digest};
 pub(crate) use window::WINDOW_BLOCKS_MIN;
 
 impl Renderer<'_> {
@@ -206,7 +208,7 @@ impl Renderer<'_> {
                     InlineBlockKind::Heading(*l),
                     inl,
                     inl_map,
-                    s.headings[(*l as usize).clamp(1, 4) - 1],
+                    s.headings[(*l as usize).clamp(1, 6) - 1],
                     s.heading_color.unwrap_or(if *l >= 4 { s.muted } else { s.text }),
                     super::inline::ParaJustify::Ragged,
                 )

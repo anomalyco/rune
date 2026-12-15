@@ -289,7 +289,7 @@ fn estimate_block_content_height(
                     total += lines * style.body.line_px();
                 }
                 (Block::Heading(level, inl), _) => {
-                    let font = style.headings[(*level as usize).clamp(1, 4) - 1];
+                    let font = style.headings[(*level as usize).clamp(1, 6) - 1];
                     let lines = estimate_wrapped_lines(
                         &inl.text,
                         font.size,

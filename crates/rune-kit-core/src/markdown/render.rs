@@ -10,6 +10,8 @@ mod inline;
 mod source_copy;
 
 pub(crate) use blocks::WINDOW_BLOCKS_MIN;
+#[cfg(test)]
+pub(super) use blocks::{estimate_top_block_height, style_estimates_digest};
 pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};
@@ -198,7 +200,7 @@ pub(super) fn margins(b: &Block, s: &MarkdownStyle) -> (f32, f32) {
     match b {
         Block::Para(_) => (s.paragraph_margin[0], s.paragraph_margin[1]),
         Block::Heading(level, _) => {
-            let [top, bottom] = s.heading_margin[usize::from((*level).clamp(1, 4) - 1)];
+            let [top, bottom] = s.heading_margin[usize::from((*level).clamp(1, 6) - 1)];
             (top, bottom)
         }
         Block::Code { .. } | Block::Diff(_) | Block::Mermaid(_) => (s.code_margin[0], s.code_margin[1]),

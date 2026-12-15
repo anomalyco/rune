@@ -358,3 +358,354 @@ fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit
     super::test_rest_code_caches();
     assert_eq!(super::test_overflow_cache_counts(), (0, 0));
 }
+
+#[test]
+fn h5_h6_heading_styles_and_margins_cascade_override_estimate_and_hash() {
+    use crate::markdown::parser::parse_doc;
+    use crate::markdown::render::{estimate_top_block_height, style_estimates_digest};
+
+    let base = MarkdownStyle::neutral(false);
+    assert_eq!(base.headings.len(), 6);
+    assert_eq!(base.headings[3], base.headings[2]);
+    assert_eq!(base.headings[4], base.headings[2]);
+    assert_eq!(base.headings[5], base.headings[2]);
+    assert_eq!(
+        base.heading_margin,
+        [[28.0, 12.0], [24.0, 10.0], [20.0, 8.0], [20.0, 8.0], [20.0, 8.0], [20.0, 8.0]],
+    );
+
+    let f3 = rune::TextStyle { size: 16.0, weight: 600.0, line_height: 22.0, ..base.body };
+    let f4 = rune::TextStyle { size: 14.5, weight: 600.0, line_height: 20.0, ..base.body };
+    let f5 = rune::TextStyle { size: 12.5, weight: 500.0, line_height: 18.0, ..base.body };
+    let f6 = rune::TextStyle { size: 11.0, weight: 500.0, line_height: 16.0, ..base.body };
+    let f1 = rune::TextStyle { size: 22.0, weight: 700.0, line_height: 28.0, ..base.body };
+
+    // H3 cascades to H4..H6; H4 cascades to H5..H6; H5 and H6 override independently.
+    let from_h3 = base.clone().heading_font(3, f3).heading_margin(3, 18.0, 6.0);
+    assert_eq!(from_h3.headings[2..6], [f3, f3, f3, f3]);
+    assert_eq!(from_h3.heading_margin[2..6], [[18.0, 6.0]; 4]);
+
+    let from_h4 = from_h3.clone().heading_font(4, f4).heading_margin(4, 15.0, 5.0);
+    assert_eq!(from_h4.headings[2], f3);
+    assert_eq!(from_h4.headings[3..6], [f4, f4, f4]);
+    assert_eq!(from_h4.heading_margin[2], [18.0, 6.0]);
+    assert_eq!(from_h4.heading_margin[3..6], [[15.0, 5.0]; 3]);
+
+    let distinct = from_h4
+        .clone()
+        .heading_font(5, f5)
+        .heading_margin(5, 13.0, 4.0)
+        .heading_font(6, f6)
+        .heading_margin(6, 9.0, 2.0);
+    assert_eq!(distinct.headings[3], f4);
+    assert_eq!(distinct.headings[4], f5);
+    assert_eq!(distinct.headings[5], f6);
+    assert_eq!(distinct.heading_margin[3], [15.0, 5.0]);
+    assert_eq!(distinct.heading_margin[4], [13.0, 4.0]);
+    assert_eq!(distinct.heading_margin[5], [9.0, 2.0]);
+
+    // Out-of-range heading levels clamp to 1..=6 without clobbering H4/H5.
+    let clamped = distinct
+        .clone()
+        .heading_font(0, f1)
+        .heading_font(7, f4)
+        .heading_margin(0, 30.0, 12.0)
+        .heading_margin(9, 7.0, 1.0);
+    assert_eq!(clamped.headings[0], f1);
+    assert_eq!(clamped.headings[4], f5);
+    assert_eq!(clamped.headings[5], f4);
+    assert_eq!(clamped.heading_margin[0], [30.0, 12.0]);
+    assert_eq!(clamped.heading_margin[4], [13.0, 4.0]);
+    assert_eq!(clamped.heading_margin[5], [7.0, 1.0]);
+
+    // Style hash and estimate digests reflect H5/H6 font and margin overrides.
+    let hasher = RandomState::new();
+    assert_ne!(hasher.hash_one(&base), hasher.hash_one(base.clone().heading_font(5, f5)));
+    assert_ne!(hasher.hash_one(&base), hasher.hash_one(base.clone().heading_font(6, f6)));
+    assert_ne!(hasher.hash_one(&base), hasher.hash_one(base.clone().heading_margin(5, 13.0, 4.0)));
+    assert_ne!(hasher.hash_one(&base), hasher.hash_one(base.clone().heading_margin(6, 9.0, 2.0)));
+
+    let doc = "#### Four\n\n##### Five\n\n###### Six\n";
+    let md = Markdown::new(doc);
+    let (blocks, _, _, _, _, maps) = parse_doc(doc, true);
+    let big_h5 = base.clone().heading_font(5, rune::TextStyle { size: 28.0, weight: 600.0, line_height: 36.0, ..base.body });
+    let big_h6 = base.clone().heading_font(6, rune::TextStyle { size: 32.0, weight: 600.0, line_height: 44.0, ..base.body });
+    assert_ne!(style_estimates_digest(&md, &base), style_estimates_digest(&md, &big_h5));
+    assert_ne!(style_estimates_digest(&md, &base), style_estimates_digest(&md, &big_h6));
+    assert!(
+        estimate_top_block_height(&blocks[1], &maps[1], 0.0, false, &md, &big_h5)
+            > estimate_top_block_height(&blocks[1], &maps[1], 0.0, false, &md, &base) + 10.0,
+    );
+    assert!(
+        estimate_top_block_height(&blocks[2], &maps[2], 0.0, false, &md, &big_h6)
+            > estimate_top_block_height(&blocks[2], &maps[2], 0.0, false, &md, &base) + 18.0,
+    );
+
+    // Headless render uses distinct H4/H5/H6 fonts and collapsed margins.
+    let mut rt = Runtime::new(
+        distinct,
+        |st: &MarkdownStyle, _: &mut Cx<MarkdownStyle>| {
+            col().w(480.0).child(Markdown::new(doc).render(st).key("md"))
+        },
+        (480.0, 400.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let els = rt.elements();
+    let heading_el = |needle: &str| {
+        els.iter()
+            .find(|e| e.text.as_deref() == Some(needle))
+            .unwrap_or_else(|| panic!("missing heading {needle:?}"))
+    };
+    let h4 = heading_el("Four");
+    let h5 = heading_el("Five");
+    let h6 = heading_el("Six");
+    assert_eq!(h4.text_style.as_ref().expect("h4 style").size, 14.5);
+    assert_eq!(h5.text_style.as_ref().expect("h5 style").size, 12.5);
+    assert_eq!(h6.text_style.as_ref().expect("h6 style").size, 11.0);
+    // H4 bottom (5.0) vs H5 top (13.0) collapses to 13.0; H5 bottom (4.0) vs H6 top (9.0) to 9.0.
+    assert!(((h5.rect[1] - (h4.rect[1] + h4.rect[3])) - 13.0).abs() < 0.5);
+    assert!(((h6.rect[1] - (h5.rect[1] + h5.rect[3])) - 9.0).abs() < 0.5);
+}
+
+#[test]
+fn table_radius_applies_across_outlined_framed_scroll_wide_hover_and_plan() {
+    const TABLE: &str = concat!(
+        "| Col A | Col B | Col C |\n",
+        "|---|---|---|\n",
+        "| Alpha | Beta | Gamma |\n",
+        "| Delta | Epsilon | Zeta |\n",
+    );
+    const WIDE_TABLE: &str = concat!(
+        "| Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic |\n",
+        "|---|---|---|\n",
+        "| Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic |\n",
+    );
+
+    let hover = Color { r: 0.25, g: 0.45, b: 0.75, a: 1.0 };
+    let frame_fill = Color { r: 0.14, g: 0.16, b: 0.20, a: 1.0 };
+    let body_fill = Color { r: 0.08, g: 0.09, b: 0.11, a: 1.0 };
+    let ring = Color { r: 0.45, g: 0.48, b: 0.55, a: 1.0 };
+
+    let base = MarkdownStyle::neutral(true);
+    assert_eq!(base.table_radius, 6.0);
+    for bad in [-3.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(base.clone().table_radius(bad).table_radius, 0.0);
+    }
+    let hasher = RandomState::new();
+    assert_ne!(hasher.hash_one(&base), hasher.hash_one(base.clone().table_radius(0.0)));
+    assert_ne!(hasher.hash_one(&base), hasher.hash_one(base.clone().table_radius(10.0)));
+
+    for radius in [0.0f32, 10.0] {
+        // 1. Outlined table + last-row hover bottom corner clip.
+        let outlined = MarkdownStyle::neutral(true)
+            .table_row_hover(Some(hover))
+            .table_radius(radius);
+        let mut rt = Runtime::new(
+            outlined,
+            |st: &MarkdownStyle, _: &mut Cx<MarkdownStyle>| {
+                col().w(480.0).child(Markdown::new(TABLE).render(st).key("md"))
+            },
+            (480.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_srgb_blend(false);
+        rt.frame(0.0);
+        let els = rt.elements();
+        let outer = els.iter().find(|e| e.role == "table").expect("outlined table");
+        assert_eq!(outer.radius, radius, "outlined outer radius for {radius}");
+        let r1 = els.iter().find(|e| e.path.ends_with("/r1")).expect("last row r1").rect;
+        rt.pointer_move(r1[0] + 10.0, r1[1] + r1[3] * 0.5);
+        rt.frame(3.0 / 60.0);
+        let want_hover = hover.premul(1.0);
+        let r1_inst = rt
+            .instances
+            .iter()
+            .find(|i| {
+                i.params[1] == rune::render::KIND_RECT
+                    && i.fill.iter().zip(want_hover).all(|(a, b)| (a - b).abs() < 1e-3)
+                    && (i.rect[1] - r1[1]).abs() < 1.0
+            })
+            .expect("hovered last row instance");
+        let want_inner = (radius - 0.5).max(0.0);
+        assert_eq!(
+            rune::render::unpack_clip_radii(r1_inst.fade[3]),
+            [0.0, 0.0, want_inner, want_inner],
+            "last-row hover bottom clip for table_radius({radius})",
+        );
+
+        // 2. Framed + table_body + scroll_wide: outer frame takes table_radius, inner body keeps 4.0.
+        let framed = MarkdownStyle::neutral(true)
+            .table_frame(frame_fill, ring, 2.0)
+            .table_body(body_fill, 4.0, &[])
+            .table_radius(radius)
+            .text_width(300.0);
+        let mut rt_wide = Runtime::new(
+            framed,
+            |st: &MarkdownStyle, _: &mut Cx<MarkdownStyle>| {
+                col().w(300.0).child(Markdown::new(WIDE_TABLE).scroll_wide(true).render(st).key("md"))
+            },
+            (320.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt_wide.set_srgb_blend(false);
+        rt_wide.frame(0.0);
+        let wide_els = rt_wide.elements();
+        let decor = wide_els.iter().find(|e| e.role == "table").expect("wide framed table");
+        assert_eq!(decor.radius, radius, "scroll_wide framed decor radius for {radius}");
+        let body_card = wide_els.iter().find(|e| e.path.ends_with("/tb")).expect("inner table_body card");
+        assert_eq!(body_card.radius, 4.0, "inner table_body card radius must stay intact");
+
+        // 3. TablePlan header and last body row corners match table_radius.
+        let plan_style = MarkdownStyle::neutral(true)
+            .table_frame(frame_fill, ring, 2.0)
+            .table_radius(radius);
+        let plan = Markdown::new(TABLE).table_plan(0, &plan_style).expect("table plan");
+        let mut rt_plan = Runtime::new(
+            plan,
+            |p: &crate::markdown::TablePlan, _: &mut Cx<crate::markdown::TablePlan>| {
+                let rows = col()
+                    .child(p.render_header())
+                    .child(p.render_body_row(0))
+                    .child(p.render_body_row(1));
+                col().w(480.0).child(p.wrap_rows(rows))
+            },
+            (480.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt_plan.set_srgb_blend(false);
+        rt_plan.frame(0.0);
+        let want_frame = frame_fill.premul(1.0);
+        let frame_radii: Vec<[f32; 4]> = rt_plan
+            .instances
+            .iter()
+            .filter(|i| {
+                i.params[1] == rune::render::KIND_RECT
+                    && i.fill.iter().zip(want_frame).all(|(a, b)| (a - b).abs() < 1e-3)
+            })
+            .map(|i| i.radii)
+            .collect();
+        assert_eq!(
+            frame_radii,
+            vec![[radius, radius, 0.0, 0.0], [0.0; 4], [0.0, 0.0, radius, radius]],
+            "TablePlan row frame radii for table_radius({radius})",
+        );
+    }
+}
+
+#[test]
+fn code_scroll_bar_attaches_horizontal_bar_and_keeps_wrap_toggle_stable() {
+    const LONG_LINE: &str =
+        "const HORIZONTAL_SCROLL_BAR_TEST: &str = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";";
+    let doc = format!("```\n{LONG_LINE}\n```\n");
+
+    let base = MarkdownStyle::neutral(true);
+    let bar_a = crate::ScrollBarStyle::neutral(true).always_visible();
+    let bar_b = bar_a.thumb(hex("#ff4444").unwrap());
+    let hasher = RandomState::new();
+    assert_ne!(hasher.hash_one(&base), hasher.hash_one(base.clone().code_scroll_bar(bar_a)));
+    assert_ne!(
+        hasher.hash_one(base.clone().code_scroll_bar(bar_a)),
+        hasher.hash_one(base.clone().code_scroll_bar(bar_b)),
+    );
+
+    // Without code_scroll_bar, the tree mounts no scroll-area wrapper or scroll bar.
+    let mut rt_none = Runtime::new(
+        doc.clone(),
+        |src: &String, _: &mut Cx<String>| {
+            let st = MarkdownStyle::neutral(true);
+            col().w(260.0).child(Markdown::new(src.as_str()).scroll_wide(true).render(&st).key("md"))
+        },
+        (260.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt_none.frame(0.0);
+    let none_els = rt_none.elements();
+    assert!(!none_els.iter().any(|e| e.key.as_deref() == Some("scroll-scroll-area")));
+    assert!(!none_els.iter().any(|e| e.key.as_deref() == Some("scroll-bar")));
+
+    // With code_scroll_bar, unwrapped mounts a horizontal bar and toggling wrap preserves body's
+    // path and active selection without remounting.
+    struct State {
+        src: String,
+        wrap: bool,
+        style: MarkdownStyle,
+    }
+    let mut rt = Runtime::new(
+        State { src: doc, wrap: false, style: base.code_scroll_bar(bar_a) },
+        |s: &State, _: &mut Cx<State>| {
+            col().w(260.0).child(
+                Markdown::new(s.src.as_str())
+                    .selectable(true)
+                    .scroll_wide(true)
+                    .wrap_code(s.wrap)
+                    .render(&s.style)
+                    .key("md"),
+            )
+        },
+        (260.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let els0 = rt.elements();
+    assert!(els0.iter().any(|e| !e.exiting && e.key.as_deref() == Some("scroll-scroll-area")));
+    let bar_el = els0
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("scroll-bar"))
+        .expect("unwrapped code block with code_scroll_bar mounts horizontal scroll-bar");
+    assert!(
+        bar_el.rect[2] > bar_el.rect[3],
+        "code scroll bar must be horizontal: {:?}",
+        bar_el.rect,
+    );
+    let scroll0 = els0.iter().find(|e| !e.exiting && e.key.as_deref() == Some("scroll")).expect("scroll viewport");
+    assert_eq!(scroll0.scroll_axes, [true, false]);
+
+    rt.update(|_, tx| tx.select_all_text("md"));
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.selected_text().as_deref(), Some(LONG_LINE));
+    let body_path0 = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.text.as_deref() == Some(LONG_LINE))
+        .expect("code body text")
+        .path;
+    assert!(body_path0.contains("/scroll-scroll-area/scroll/"), "unexpected path: {body_path0}");
+
+    // Toggle wrap on: bar unmounts, scroll-scroll-area wrapper and body NodeId/selection stay intact.
+    rt.update(|s, _| s.wrap = true);
+    rt.frame(3.0 / 60.0);
+    let els1 = rt.elements();
+    assert!(els1.iter().any(|e| !e.exiting && e.key.as_deref() == Some("scroll-scroll-area")));
+    assert!(!els1.iter().any(|e| !e.exiting && e.key.as_deref() == Some("scroll-bar")));
+    let scroll1 = els1.iter().find(|e| !e.exiting && e.key.as_deref() == Some("scroll")).expect("wrapped viewport");
+    assert_eq!(scroll1.scroll_axes, [false, false]);
+    let body_path1 = els1
+        .iter()
+        .find(|e| !e.exiting && e.text.as_deref() == Some(LONG_LINE))
+        .expect("wrapped code body text")
+        .path
+        .clone();
+    assert_eq!(body_path1, body_path0, "toggling wrap must keep body path identical");
+    assert_eq!(
+        rt.selected_text().as_deref(),
+        Some(LONG_LINE),
+        "toggling wrap must not remount body or drop active selection",
+    );
+
+    // Toggle wrap back off: horizontal bar remounts while body path and selection stay intact.
+    rt.update(|s, _| s.wrap = false);
+    rt.frame(4.0 / 60.0);
+    let els2 = rt.elements();
+    assert!(els2.iter().any(|e| !e.exiting && e.key.as_deref() == Some("scroll-bar")));
+    let body_path2 = els2
+        .iter()
+        .find(|e| !e.exiting && e.text.as_deref() == Some(LONG_LINE))
+        .expect("re-unwrapped code body text")
+        .path
+        .clone();
+    assert_eq!(body_path2, body_path0);
+    assert_eq!(rt.selected_text().as_deref(), Some(LONG_LINE));
+}
