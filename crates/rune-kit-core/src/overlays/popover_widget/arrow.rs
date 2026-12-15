@@ -24,9 +24,26 @@ pub(super) fn read_cross_span(key: &str, horizontal: bool) -> Option<[f32; 2]> {
 /// Computes `(center, half_base)` along the popover edge facing its anchor, clamped strictly
 /// inside the flat span between the surface's corner radii. Returns `None` when no positive flat
 /// span remains (for example a pill-rounded or zero-length edge) or `size <= 0`.
+#[cfg(test)]
 pub(crate) fn arrow_span(
     edge_len: f32,
     radius: f32,
+    size: f32,
+    align: Align,
+    anchor_center_local: Option<f32>,
+) -> Option<(f32, f32)> {
+    arrow_span_inset(edge_len, radius, 0.0, size, align, anchor_center_local)
+}
+
+/// Computes `(center, half_base)` along the popover edge facing its anchor, clamped inside the
+/// flat span between the surface's corner radii with an additional `inset` from each corner.
+/// Returns `None` when no positive flat span remains (for example a pill-rounded or zero-length
+/// edge) or `size <= 0`. When `inset` leaves no room for clamping, the arrow stays centred at
+/// `edge_len * 0.5` with full `half_base` (capped only by half the flat span).
+pub(crate) fn arrow_span_inset(
+    edge_len: f32,
+    radius: f32,
+    inset: f32,
     size: f32,
     align: Align,
     anchor_center_local: Option<f32>,
@@ -35,22 +52,23 @@ pub(crate) fn arrow_span(
         return None;
     }
     let cr = radius.max(0.0).min(edge_len * 0.5);
-    let lo = cr;
-    let hi = edge_len - cr;
-    let hb = size.min((hi - lo).max(0.0) * 0.5);
+    let flat_lo = cr;
+    let flat_hi = edge_len - cr;
+    let hb = size.min((flat_hi - flat_lo).max(0.0) * 0.5);
     if hb <= 0.0 {
         return None;
     }
-    let cmin = lo + hb;
-    let cmax = hi - hb;
+    let ins = crate::tokens::metrics::non_neg(inset);
+    let cmin = flat_lo + ins + hb;
+    let cmax = flat_hi - ins - hb;
     let center = if cmin >= cmax {
-        (lo + hi) * 0.5
+        edge_len * 0.5
     } else if let Some(target) = anchor_center_local.filter(|v| v.is_finite()) {
         target.clamp(cmin, cmax)
     } else {
         match align {
             Align::Start => cmin,
-            Align::Center => (lo + hi) * 0.5,
+            Align::Center => edge_len * 0.5,
             Align::End => cmax,
         }
     };
@@ -58,8 +76,20 @@ pub(crate) fn arrow_span(
 }
 
 /// Builds the arrow [`Shape`] translated by `offset` along the cross axis (0 when the arrow
-/// element is tightly sized to `2 * hb`).
-fn arrow_shape(side: Side, hb: f32, pad_in: f32, offset: f32, fill: Color, bw: f32, border: Color) -> Shape {
+/// element is tightly sized to `2 * hb`). `base_depth` is the distance from the outer edge of the
+/// arrow element to the popover-facing edge (`hb` when tightly sized, or `size` on the unmeasured
+/// strip so a narrower `hb < size` triangle stays flush with the surface).
+#[allow(clippy::too_many_arguments)]
+fn arrow_shape(
+    side: Side,
+    hb: f32,
+    base_depth: f32,
+    pad_in: f32,
+    offset: f32,
+    fill: Color,
+    bw: f32,
+    border: Color,
+) -> Shape {
     let opaque_fill = fill.a >= 1.0 - f32::EPSILON;
     let has_fill = fill.a > 0.0;
     let has_border = bw > 0.0 && border.a > 0.0;
@@ -71,19 +101,20 @@ fn arrow_shape(side: Side, hb: f32, pad_in: f32, offset: f32, fill: Color, bw: f
     match side {
         // Popover sits below the anchor: arrow along top edge, pointing up.
         Side::Bottom => {
+            let tip_y = base_depth - hb + tip_inset;
             if has_fill {
                 shape = shape.fill(
-                    vec![[offset, hb], [offset + hb, tip_inset], [offset + 2.0 * hb, hb]],
+                    vec![[offset, base_depth], [offset + hb, tip_y], [offset + 2.0 * hb, base_depth]],
                     fill,
                 );
                 if cover_seam {
-                    shape = shape.rect([offset + half_bw, hb, 2.0 * hb - bw, bw], fill);
+                    shape = shape.rect([offset + half_bw, base_depth, 2.0 * hb - bw, bw], fill);
                 }
             }
             if has_border {
-                let base_y = if opaque_fill { hb + half_bw } else { hb };
+                let base_y = if opaque_fill { base_depth + half_bw } else { base_depth };
                 shape = shape.stroke_with(
-                    vec![[offset, base_y], [offset + hb, tip_inset], [offset + 2.0 * hb, base_y]],
+                    vec![[offset, base_y], [offset + hb, tip_y], [offset + 2.0 * hb, base_y]],
                     false,
                     bw,
                     LineCap::Round,
@@ -123,19 +154,20 @@ fn arrow_shape(side: Side, hb: f32, pad_in: f32, offset: f32, fill: Color, bw: f
         }
         // Popover sits right of the anchor: arrow along left edge, pointing left.
         Side::Right => {
+            let tip_x = base_depth - hb + tip_inset;
             if has_fill {
                 shape = shape.fill(
-                    vec![[hb, offset], [tip_inset, offset + hb], [hb, offset + 2.0 * hb]],
+                    vec![[base_depth, offset], [tip_x, offset + hb], [base_depth, offset + 2.0 * hb]],
                     fill,
                 );
                 if cover_seam {
-                    shape = shape.rect([hb, offset + half_bw, bw, 2.0 * hb - bw], fill);
+                    shape = shape.rect([base_depth, offset + half_bw, bw, 2.0 * hb - bw], fill);
                 }
             }
             if has_border {
-                let base_x = if opaque_fill { hb + half_bw } else { hb };
+                let base_x = if opaque_fill { base_depth + half_bw } else { base_depth };
                 shape = shape.stroke_with(
-                    vec![[base_x, offset], [tip_inset, offset + hb], [base_x, offset + 2.0 * hb]],
+                    vec![[base_x, offset], [tip_x, offset + hb], [base_x, offset + 2.0 * hb]],
                     false,
                     bw,
                     LineCap::Round,
@@ -184,6 +216,7 @@ pub(super) fn build_arrow_el(
     side: Side,
     align: Align,
     size: f32,
+    inset: f32,
     radius: f32,
     fill: Color,
     border_width: f32,
@@ -199,8 +232,8 @@ pub(super) fn build_arrow_el(
 
     if let Some([panel_pos, edge_len]) = panel_span {
         let anchor_center_local = anchor_span.map(|[ap, al]| (ap + al * 0.5) - panel_pos);
-        let (center, hb) = arrow_span(edge_len, radius, size, align, anchor_center_local)?;
-        let shape = arrow_shape(side, hb, pad_in, 0.0, fill, border_width, border);
+        let (center, hb) = arrow_span_inset(edge_len, radius, inset, size, align, anchor_center_local)?;
+        let shape = arrow_shape(side, hb, hb, pad_in, 0.0, fill, border_width, border);
         let base = el().key("arrow").unmirrored().a11y_hidden().shape(shape);
         let positioned = match side {
             Side::Bottom => base.pin(Some(center - hb), Some(-hb), None, None).size(2.0 * hb, hb + pad_in),
@@ -215,10 +248,10 @@ pub(super) fn build_arrow_el(
     // and place the arrow using the resolved alignment via `shape_with`.
     let strip = el().key("arrow").unmirrored().a11y_hidden().shape_with(move |[w, h], _| {
         let edge_len = if horizontal { w } else { h };
-        let Some((center, hb)) = arrow_span(edge_len, radius, size, align, None) else {
+        let Some((center, hb)) = arrow_span_inset(edge_len, radius, inset, size, align, None) else {
             return Shape::new();
         };
-        arrow_shape(side, hb, pad_in, center - hb, fill, border_width, border)
+        arrow_shape(side, hb, size, pad_in, center - hb, fill, border_width, border)
     });
     Some(match side {
         Side::Bottom => strip.pin(Some(0.0), Some(-size), Some(0.0), None).h(size + pad_in),

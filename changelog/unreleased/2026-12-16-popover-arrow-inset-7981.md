@@ -1,0 +1,1 @@
+- Added `Popover::arrow_inset(f32)` and `Metrics::popover_arrow_inset` (`Option<f32>`) so popover pointer arrows keep a configurable minimum distance from each corner beyond the surface's corner radius on both measured and initial unmeasured frames, centring at full arrow width when the inset exceeds the flat edge (#7981).
