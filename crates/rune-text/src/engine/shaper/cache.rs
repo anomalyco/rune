@@ -253,10 +253,10 @@ pub(super) mod test_counters {
     use std::cell::Cell;
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(super) struct KeyMaterializations {
-        pub(super) instance: usize,
-        pub(super) plan: usize,
-        pub(super) metrics: usize,
+    pub(in crate::engine::shaper) struct KeyMaterializations {
+        pub(in crate::engine::shaper) instance: usize,
+        pub(in crate::engine::shaper) plan: usize,
+        pub(in crate::engine::shaper) metrics: usize,
     }
 
     thread_local! {
@@ -277,7 +277,7 @@ pub(super) mod test_counters {
         METRICS_OWNED.with(|c| c.set(c.get().saturating_add(1)));
     }
 
-    pub(super) fn snapshot() -> KeyMaterializations {
+    pub(in crate::engine::shaper) fn snapshot() -> KeyMaterializations {
         KeyMaterializations {
             instance: INSTANCE_OWNED.with(Cell::get),
             plan: PLAN_OWNED.with(Cell::get),
@@ -285,7 +285,7 @@ pub(super) mod test_counters {
         }
     }
 
-    pub(super) fn delta(before: KeyMaterializations) -> KeyMaterializations {
+    pub(in crate::engine::shaper) fn delta(before: KeyMaterializations) -> KeyMaterializations {
         let after = snapshot();
         KeyMaterializations {
             instance: after.instance.saturating_sub(before.instance),
