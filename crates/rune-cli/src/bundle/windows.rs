@@ -12,7 +12,7 @@ use crate::bundle::archive::{collect_dir_entries, copy_path_recursive, write_bun
 use crate::bundle::config::{
     CAMERA_USAGE_KEY, DEFAULT_TIMESTAMP_URL, MIC_USAGE_KEY, ResolvedBundleConfig, validate_xml_text,
 };
-use crate::bundle::macos::escape_xml;
+use crate::bundle::macos::{escape_xml, icon_composer_stem};
 use crate::bundle::pipeline::run_command_spec;
 use crate::bundle::{BundleFormat, BundleTargetOs, CommandSpec};
 
@@ -147,6 +147,12 @@ fn sanitize_msix_identity_name(app_id: &str) -> String {
     if cleaned.len() >= 3 { cleaned } else { format!("Rune.{cleaned}") }
 }
 
+fn windows_icon_file(cfg: &ResolvedBundleConfig) -> Option<&Path> {
+    cfg.icon
+        .as_deref()
+        .filter(|path| icon_composer_stem(path).is_none())
+}
+
 /// Renders a strict XML 1.0 `AppxManifest.xml` for Windows MSIX packaging.
 pub fn render_appx_manifest(cfg: &ResolvedBundleConfig) -> Result<String, CliError> {
     let msix_ver = resolve_msix_version(cfg)?;
@@ -163,9 +169,7 @@ pub fn render_appx_manifest(cfg: &ResolvedBundleConfig) -> Result<String, CliErr
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&cfg.publisher);
-    let logo = cfg
-        .icon
-        .as_deref()
+    let logo = windows_icon_file(cfg)
         .and_then(Path::file_name)
         .and_then(|s| s.to_str())
         .map(|f| format!("Assets\\{f}"))
@@ -417,7 +421,7 @@ pub fn assemble_win_dir(cfg: &ResolvedBundleConfig, binary: &Path) -> Result<Pat
         ))
     })?;
 
-    if let Some(icon) = &cfg.icon
+    if let Some(icon) = windows_icon_file(cfg)
         && let Some(file_name) = icon.file_name()
     {
         copy_path_recursive(icon, &dir.join("Assets").join(file_name))?;
@@ -452,7 +456,7 @@ pub fn stage_msix_dir(
         fs::remove_dir_all(staging).ok();
     }
     copy_path_recursive(win_dir, staging)?;
-    if cfg.icon.is_none() {
+    if windows_icon_file(cfg).is_none() {
         let default_icon = staging.join("Assets").join("AppIcon.png");
         if !default_icon.is_file() {
             fs::create_dir_all(staging.join("Assets")).map_err(|err| {
