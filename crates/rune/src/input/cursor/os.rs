@@ -170,8 +170,7 @@ pub(crate) fn make_pending(event_loop: &ActiveEventLoop) {
 }
 
 #[cfg(target_arch = "wasm32")]
-#[path = "web.rs"]
-mod images;
+use crate::cursor::web as images;
 
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 mod images {

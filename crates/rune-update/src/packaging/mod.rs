@@ -8,6 +8,6 @@ pub mod plist;
 
 pub use manifest::{
     DeltaArtifactInput, Ed25519Keypair, ManifestBuildInput, TargetArtifactInput,
-    build_and_sign_manifest, generate_keypair, sha256_checksum,
+    build_and_sign_manifest, generate_keypair, sha256_checksum, sha256_reader,
 };
 pub use plist::{DocumentType, InfoPlist, UrlScheme, escape_xml, render_info_plist};

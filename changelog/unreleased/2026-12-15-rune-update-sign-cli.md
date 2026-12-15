@@ -1,0 +1,1 @@
+- Add `rune-update-sign` CLI binary (gated behind the lightweight `manifest-sign` feature) and streaming `sha256_reader` helper to generate Ed25519 signing seeds and build signed `schema: 1` update manifests (`Fixes #7466`).
