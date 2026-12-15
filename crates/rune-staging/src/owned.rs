@@ -1,4 +1,4 @@
-//! Sole-ownership wrappers for `wgpu::Texture` and `wgpu::Buffer` that explicitly release GPU
+//! Sole-ownership wrappers for `rune_gpu::Texture` and `rune_gpu::Buffer` that explicitly release GPU
 //! allocations on `wasm32` without waiting for JS garbage collection, while deferring destruction
 //! past `Queue::submit` whenever an unsubmitted `CommandEncoder` is open (W3C WebGPU §6.1).
 
@@ -6,56 +6,56 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Sole-ownership wrapper around [`wgpu::Texture`] (`!Clone`, zero size overhead).
+/// Sole-ownership wrapper around [`rune_gpu::Texture`] (`!Clone`, zero size overhead).
 ///
 /// On native targets, dropping simply drops the underlying handle. On `wasm32`, dropping calls
-/// [`wgpu::Texture::destroy`] immediately when no tracked `CommandEncoder` is open, or defers
+/// [`rune_gpu::Texture::destroy`] immediately when no tracked `CommandEncoder` is open, or defers
 /// destruction until every active encoder open at drop time has submitted or dropped unsubmitted.
 #[derive(Debug)]
-pub struct OwnedTexture(Option<wgpu::Texture>);
+pub struct OwnedTexture(Option<rune_gpu::Texture>);
 
-/// Sole-ownership wrapper around [`wgpu::Buffer`] (`!Clone`, zero size overhead).
+/// Sole-ownership wrapper around [`rune_gpu::Buffer`] (`!Clone`, zero size overhead).
 ///
 /// On native targets, dropping simply drops the underlying handle. On `wasm32`, dropping calls
-/// [`wgpu::Buffer::destroy`] immediately when no tracked `CommandEncoder` is open, or defers
+/// [`rune_gpu::Buffer::destroy`] immediately when no tracked `CommandEncoder` is open, or defers
 /// destruction until every active encoder open at drop time has submitted or dropped unsubmitted.
 #[derive(Debug)]
-pub struct OwnedBuffer(Option<wgpu::Buffer>);
+pub struct OwnedBuffer(Option<rune_gpu::Buffer>);
 
 const _: () = {
-    assert!(std::mem::size_of::<OwnedTexture>() == std::mem::size_of::<wgpu::Texture>());
-    assert!(std::mem::size_of::<OwnedBuffer>() == std::mem::size_of::<wgpu::Buffer>());
+    assert!(std::mem::size_of::<OwnedTexture>() == std::mem::size_of::<rune_gpu::Texture>());
+    assert!(std::mem::size_of::<OwnedBuffer>() == std::mem::size_of::<rune_gpu::Buffer>());
 };
 
 impl OwnedTexture {
     /// Takes sole ownership of `texture`.
     #[inline]
-    pub fn new(texture: wgpu::Texture) -> Self {
+    pub fn new(texture: rune_gpu::Texture) -> Self {
         Self(Some(texture))
     }
 
-    /// Consumes this wrapper and returns the inner [`wgpu::Texture`] without destroying it.
+    /// Consumes this wrapper and returns the inner [`rune_gpu::Texture`] without destroying it.
     #[inline]
-    pub fn into_inner(mut self) -> wgpu::Texture {
+    pub fn into_inner(mut self) -> rune_gpu::Texture {
         self.0.take().expect("OwnedTexture inner handle missing")
     }
 
-    /// Clones a non-owning [`wgpu::Texture`] handle for secondary views or staging copies.
+    /// Clones a non-owning [`rune_gpu::Texture`] handle for secondary views or staging copies.
     #[inline]
-    pub fn clone_handle(&self) -> wgpu::Texture {
+    pub fn clone_handle(&self) -> rune_gpu::Texture {
         self.as_ref().clone()
     }
 }
 
-impl From<wgpu::Texture> for OwnedTexture {
+impl From<rune_gpu::Texture> for OwnedTexture {
     #[inline]
-    fn from(texture: wgpu::Texture) -> Self {
+    fn from(texture: rune_gpu::Texture) -> Self {
         Self::new(texture)
     }
 }
 
 impl Deref for OwnedTexture {
-    type Target = wgpu::Texture;
+    type Target = rune_gpu::Texture;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -63,9 +63,9 @@ impl Deref for OwnedTexture {
     }
 }
 
-impl AsRef<wgpu::Texture> for OwnedTexture {
+impl AsRef<rune_gpu::Texture> for OwnedTexture {
     #[inline]
-    fn as_ref(&self) -> &wgpu::Texture {
+    fn as_ref(&self) -> &rune_gpu::Texture {
         self
     }
 }
@@ -77,9 +77,9 @@ impl PartialEq for OwnedTexture {
     }
 }
 
-impl PartialEq<wgpu::Texture> for OwnedTexture {
+impl PartialEq<rune_gpu::Texture> for OwnedTexture {
     #[inline]
-    fn eq(&self, other: &wgpu::Texture) -> bool {
+    fn eq(&self, other: &rune_gpu::Texture) -> bool {
         self.as_ref() == other
     }
 }
@@ -97,19 +97,19 @@ impl Drop for OwnedTexture {
 impl OwnedBuffer {
     /// Takes sole ownership of `buffer`.
     #[inline]
-    pub fn new(buffer: wgpu::Buffer) -> Self {
+    pub fn new(buffer: rune_gpu::Buffer) -> Self {
         Self(Some(buffer))
     }
 
-    /// Consumes this wrapper and returns the inner [`wgpu::Buffer`] without destroying it.
+    /// Consumes this wrapper and returns the inner [`rune_gpu::Buffer`] without destroying it.
     #[inline]
-    pub fn into_inner(mut self) -> wgpu::Buffer {
+    pub fn into_inner(mut self) -> rune_gpu::Buffer {
         self.0.take().expect("OwnedBuffer inner handle missing")
     }
 
-    /// Clones a non-owning [`wgpu::Buffer`] handle for secondary bindings or staging copies.
+    /// Clones a non-owning [`rune_gpu::Buffer`] handle for secondary bindings or staging copies.
     #[inline]
-    pub fn clone_handle(&self) -> wgpu::Buffer {
+    pub fn clone_handle(&self) -> rune_gpu::Buffer {
         self.as_ref().clone()
     }
 
@@ -118,7 +118,7 @@ impl OwnedBuffer {
     /// RAII guard that unconditionally calls [`flush_retired_for_encoder`] on submit or `Drop`.
     #[doc(hidden)]
     #[inline]
-    pub fn register_guarded_encoder(encoder: &wgpu::CommandEncoder) -> u64 {
+    pub fn register_guarded_encoder(encoder: &rune_gpu::CommandEncoder) -> u64 {
         let key = encoder_key(encoder);
         #[cfg(target_arch = "wasm32")]
         wasm_defer::begin_guarded_encoder(key);
@@ -126,15 +126,15 @@ impl OwnedBuffer {
     }
 }
 
-impl From<wgpu::Buffer> for OwnedBuffer {
+impl From<rune_gpu::Buffer> for OwnedBuffer {
     #[inline]
-    fn from(buffer: wgpu::Buffer) -> Self {
+    fn from(buffer: rune_gpu::Buffer) -> Self {
         Self::new(buffer)
     }
 }
 
 impl Deref for OwnedBuffer {
-    type Target = wgpu::Buffer;
+    type Target = rune_gpu::Buffer;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -142,9 +142,9 @@ impl Deref for OwnedBuffer {
     }
 }
 
-impl AsRef<wgpu::Buffer> for OwnedBuffer {
+impl AsRef<rune_gpu::Buffer> for OwnedBuffer {
     #[inline]
-    fn as_ref(&self) -> &wgpu::Buffer {
+    fn as_ref(&self) -> &rune_gpu::Buffer {
         self
     }
 }
@@ -156,9 +156,9 @@ impl PartialEq for OwnedBuffer {
     }
 }
 
-impl PartialEq<wgpu::Buffer> for OwnedBuffer {
+impl PartialEq<rune_gpu::Buffer> for OwnedBuffer {
     #[inline]
-    fn eq(&self, other: &wgpu::Buffer) -> bool {
+    fn eq(&self, other: &rune_gpu::Buffer) -> bool {
         self.as_ref() == other
     }
 }
@@ -309,10 +309,10 @@ impl<R> DeferRegistry<R> {
     }
 }
 
-/// Returns a move-invariant key identifying `encoder` (derived from `wgpu::CommandEncoder`'s
+/// Returns a move-invariant key identifying `encoder` (derived from `rune_gpu::CommandEncoder`'s
 /// backend identity `Hash`) for pairing [`track_encoder`] with [`flush_retired_for_encoder`].
 #[inline]
-pub fn encoder_key(encoder: &wgpu::CommandEncoder) -> u64 {
+pub fn encoder_key(encoder: &rune_gpu::CommandEncoder) -> u64 {
     #[cfg(any(target_arch = "wasm32", test))]
     {
         use std::hash::{Hash, Hasher};
@@ -336,8 +336,8 @@ mod wasm_defer {
     use super::{DeferRegistry, encoder_key};
 
     pub(super) enum RetiredResource {
-        Texture(wgpu::Texture),
-        Buffer(wgpu::Buffer),
+        Texture(rune_gpu::Texture),
+        Buffer(rune_gpu::Buffer),
     }
 
     impl RetiredResource {
@@ -388,7 +388,7 @@ mod wasm_defer {
         let _ = DEFER.try_with(|cell| cell.borrow_mut().begin_guarded_encoder(key));
     }
 
-    pub(super) fn track_encoder(encoder: &mut wgpu::CommandEncoder) {
+    pub(super) fn track_encoder(encoder: &mut rune_gpu::CommandEncoder) {
         let key = encoder_key(encoder);
         let Ok(Some(token)) =
             DEFER.try_with(|cell| cell.borrow_mut().begin_external_encoder(key))
@@ -411,19 +411,19 @@ mod wasm_defer {
     }
 }
 
-/// RAII drop/submit guard around a `wgpu::CommandEncoder` that registers it in the `wasm32`
+/// RAII drop/submit guard around a `rune_gpu::CommandEncoder` that registers it in the `wasm32`
 /// deferral registry without attaching `on_submitted_work_done` and settles retired resources
 /// synchronously after `Queue::submit` or deterministically in `Drop` if dropped unsubmitted.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct OwnedEncoder {
     key: u64,
-    encoder: Option<wgpu::CommandEncoder>,
+    encoder: Option<rune_gpu::CommandEncoder>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl OwnedEncoder {
     #[inline]
-    pub(crate) fn new(encoder: wgpu::CommandEncoder) -> Self {
+    pub(crate) fn new(encoder: rune_gpu::CommandEncoder) -> Self {
         let key = encoder_key(&encoder);
         #[cfg(target_arch = "wasm32")]
         wasm_defer::begin_guarded_encoder(key);
@@ -431,12 +431,12 @@ impl OwnedEncoder {
     }
 
     #[inline]
-    pub(crate) fn encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
+    pub(crate) fn encoder_mut(&mut self) -> &mut rune_gpu::CommandEncoder {
         self.encoder.as_mut().expect("OwnedEncoder inner encoder already taken")
     }
 
     #[inline]
-    pub(crate) fn submit(mut self, queue: &wgpu::Queue) -> wgpu::SubmissionIndex {
+    pub(crate) fn submit(mut self, queue: &rune_gpu::Queue) -> rune_gpu::SubmissionIndex {
         let encoder = self.encoder.take().expect("OwnedEncoder inner encoder already taken");
         let index = queue.submit([encoder.finish()]);
         drop(self);
@@ -453,14 +453,14 @@ impl Drop for OwnedEncoder {
     }
 }
 
-/// Registers an open [`wgpu::CommandEncoder`] so any [`OwnedTexture`] or [`OwnedBuffer`] dropped
+/// Registers an open [`rune_gpu::CommandEncoder`] so any [`OwnedTexture`] or [`OwnedBuffer`] dropped
 /// before submission defers `.destroy()` until every encoder open at drop time has submitted
 /// ([`flush_retired_for_encoder`]) or dropped unsubmitted. Encoders already held inside an RAII
 /// guard (`OwnedEncoder` / `TrackedEncoder`) skip `on_submitted_work_done` completely; unguarded
 /// external encoders eagerly attach one `on_submitted_work_done` guard on first registration so
 /// external submits and unsubmitted drops never leak. No-op off `wasm32`.
 #[inline]
-pub fn track_encoder(encoder: &mut wgpu::CommandEncoder) {
+pub fn track_encoder(encoder: &mut rune_gpu::CommandEncoder) {
     #[cfg(target_arch = "wasm32")]
     wasm_defer::track_encoder(encoder);
     #[cfg(not(target_arch = "wasm32"))]
@@ -479,20 +479,20 @@ pub fn flush_retired_for_encoder(key: u64) {
     let _ = key;
 }
 
-/// Explicitly retires a standalone [`wgpu::Texture`] through the `wasm32` active-encoder deferral
+/// Explicitly retires a standalone [`rune_gpu::Texture`] through the `wasm32` active-encoder deferral
 /// registry (destroying immediately when no encoder is open). Drops normally off `wasm32`.
 #[inline]
-pub fn retire_texture(texture: wgpu::Texture) {
+pub fn retire_texture(texture: rune_gpu::Texture) {
     #[cfg(target_arch = "wasm32")]
     wasm_defer::retire(wasm_defer::RetiredResource::Texture(texture));
     #[cfg(not(target_arch = "wasm32"))]
     drop(texture);
 }
 
-/// Explicitly retires a standalone [`wgpu::Buffer`] through the `wasm32` active-encoder deferral
+/// Explicitly retires a standalone [`rune_gpu::Buffer`] through the `wasm32` active-encoder deferral
 /// registry (destroying immediately when no encoder is open). Drops normally off `wasm32`.
 #[inline]
-pub fn retire_buffer(buffer: wgpu::Buffer) {
+pub fn retire_buffer(buffer: rune_gpu::Buffer) {
     #[cfg(target_arch = "wasm32")]
     wasm_defer::retire(wasm_defer::RetiredResource::Buffer(buffer));
     #[cfg(not(target_arch = "wasm32"))]

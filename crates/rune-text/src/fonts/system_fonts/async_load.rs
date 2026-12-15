@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Weak;
 
-use parley::fontique::Blob;
+use crate::fonts::blob::FontBlob as Blob;
+use crate::fonts::collection::FamilyId;
 
 use crate::TextSystem;
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,14 +43,14 @@ impl TextSystem {
         self.record_system_cjk_ids(added)
     }
 
-    pub(super) fn record_system_cjk_ids(&mut self, added: Vec<parley::fontique::FamilyId>) -> bool {
+    pub(super) fn record_system_cjk_ids(&mut self, added: Vec<FamilyId>) -> bool {
         for &id in &added {
             if !self.fallbacks.system_cjk.contains(&id) {
                 self.fallbacks.system_cjk.push(id);
             }
         }
         let shared_primary = shared_primary_family_ids(
-            &mut self.font_cx.collection,
+            &self.fonts,
             &self.family_aliases,
             &self.families.0,
             &self.families.1,
@@ -177,7 +178,7 @@ pub(super) enum FallbackJob {
 #[cfg(all(target_pointer_width = "64", not(target_arch = "wasm32")))]
 const _: () = assert!(std::mem::size_of::<FallbackJob>() <= 48);
 
-pub(crate) type PreloadedFont = (PathBuf, Blob<u8>);
+pub(crate) type PreloadedFont = (PathBuf, Blob);
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) struct CjkResult {

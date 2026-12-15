@@ -204,6 +204,7 @@ impl PaintFrame<'_> {
         self.core.frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.core.fade_stops());
+        self.ui.set_effect_backdrops(self.core.effect_backdrops());
         let (clock_before, outlines_before) = (
             self.core.text.atlas.clock(),
             self.core.text.atlas.outlines.generation(),
@@ -225,6 +226,7 @@ impl PaintFrame<'_> {
         self.core.frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.core.fade_stops());
+        self.ui.set_effect_backdrops(&[]);
         let (clock_before, outlines_before) = (
             self.core.text.atlas.clock(),
             self.core.text.atlas.outlines.generation(),

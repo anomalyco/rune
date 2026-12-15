@@ -13,8 +13,8 @@
 
 use std::sync::Mutex;
 
-static EXPERIMENTAL: Mutex<wgpu::ExperimentalFeatures> =
-    Mutex::new(wgpu::ExperimentalFeatures::disabled());
+static EXPERIMENTAL: Mutex<crate::ExperimentalFeatures> =
+    Mutex::new(crate::ExperimentalFeatures::disabled());
 
 /// Sets the process-wide startup [`wgpu::ExperimentalFeatures`] token for devices created from
 /// now on.
@@ -22,7 +22,7 @@ static EXPERIMENTAL: Mutex<wgpu::ExperimentalFeatures> =
 /// Returns `true` when `features.is_enabled()` changed, so callers can restart or discard any
 /// prewarmed or parked GPU built under the previous setting. Passing
 /// [`wgpu::ExperimentalFeatures::disabled()`] restores the default safe behavior.
-pub fn choose(features: wgpu::ExperimentalFeatures) -> bool {
+pub fn choose(features: crate::ExperimentalFeatures) -> bool {
     let mut slot = EXPERIMENTAL.lock().unwrap_or_else(|e| e.into_inner());
     let changed = slot.is_enabled() != features.is_enabled();
     *slot = features;
@@ -31,7 +31,7 @@ pub fn choose(features: wgpu::ExperimentalFeatures) -> bool {
 
 /// Returns the currently configured process-wide [`wgpu::ExperimentalFeatures`] token
 /// (`wgpu::ExperimentalFeatures::disabled()` by default).
-pub fn current() -> wgpu::ExperimentalFeatures {
+pub fn current() -> crate::ExperimentalFeatures {
     *EXPERIMENTAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -43,19 +43,19 @@ pub fn is_enabled() -> bool {
 /// Strips [`wgpu::Features::all_experimental_mask()`] from `features` when `experimental` is
 /// disabled; returns `features` unchanged when `experimental` is enabled.
 pub fn filter_with(
-    features: wgpu::Features,
-    experimental: wgpu::ExperimentalFeatures,
-) -> wgpu::Features {
+    features: crate::Features,
+    experimental: crate::ExperimentalFeatures,
+) -> crate::Features {
     if experimental.is_enabled() {
         features
     } else {
-        features - wgpu::Features::all_experimental_mask()
+        features - crate::Features::all_experimental_mask()
     }
 }
 
 /// Strips [`wgpu::Features::all_experimental_mask()`] from `features` unless experimental
 /// features are currently opted in process-wide.
-pub fn filter(features: wgpu::Features) -> wgpu::Features {
+pub fn filter(features: crate::Features) -> crate::Features {
     filter_with(features, current())
 }
 
@@ -69,15 +69,15 @@ pub fn filter(features: wgpu::Features) -> wgpu::Features {
 ///   `required_features`, and `experimental` is forwarded only if at least one experimental bit is
 ///   actually requested (least privilege).
 pub fn resolve_with(
-    adapter_features: wgpu::Features,
-    optional_features: wgpu::Features,
-    experimental: wgpu::ExperimentalFeatures,
-) -> (wgpu::Features, wgpu::ExperimentalFeatures) {
+    adapter_features: crate::Features,
+    optional_features: crate::Features,
+    experimental: crate::ExperimentalFeatures,
+) -> (crate::Features, crate::ExperimentalFeatures) {
     let required = adapter_features & filter_with(optional_features, experimental);
-    let token = if required.intersects(wgpu::Features::all_experimental_mask()) {
+    let token = if required.intersects(crate::Features::all_experimental_mask()) {
         experimental
     } else {
-        wgpu::ExperimentalFeatures::disabled()
+        crate::ExperimentalFeatures::disabled()
     };
     (required, token)
 }
@@ -87,9 +87,9 @@ pub fn resolve_with(
 /// Reads the token once so `required_features` and `experimental_features` can never disagree
 /// under concurrent [`choose`] calls.
 pub fn resolve(
-    adapter_features: wgpu::Features,
-    optional_features: wgpu::Features,
-) -> (wgpu::Features, wgpu::ExperimentalFeatures) {
+    adapter_features: crate::Features,
+    optional_features: crate::Features,
+) -> (crate::Features, crate::ExperimentalFeatures) {
     resolve_with(adapter_features, optional_features, current())
 }
 
@@ -97,7 +97,7 @@ pub fn resolve(
 #[doc(hidden)]
 pub fn clear() {
     *EXPERIMENTAL.lock().unwrap_or_else(|e| e.into_inner()) =
-        wgpu::ExperimentalFeatures::disabled();
+        crate::ExperimentalFeatures::disabled();
 }
 
 #[cfg(test)]

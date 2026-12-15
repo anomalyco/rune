@@ -1,9 +1,9 @@
 //! Regression checks for macOS `Role::Feed` mapping and catalog-wide non-`AXUnknown` coverage in
 //! `vendor/accesskit_macos`.
 
-use accesskit::Role;
+use rune_a11y::Role;
 
-use super::{MACOS_NODE_RS, MACOS_PATCH, ns_role_body};
+use super::{MACOS_NODE_RS, MACOS_ROLES_RS, ns_role_body};
 use crate::a11y::roles::{AkRole, ROLES, RoleCtx, map};
 use crate::{Cx, El, Env, Runtime, col, text};
 
@@ -138,30 +138,24 @@ fn feed_role_preserves_accesskit_feed_and_maps_to_ax_group_on_macos() {
     assert_eq!(
         ns_role_rhs("Feed"),
         "NSAccessibilityGroupRole,",
-        "vendor/accesskit_macos/src/node.rs must map Role::Feed to NSAccessibilityGroupRole"
+        "crates/rune-a11y/src/macos/roles.rs must map Role::Feed to NSAccessibilityGroupRole"
     );
     assert!(
-        MACOS_NODE_RS.contains("Role::Feed => Some(ns_string!(\"AXApplicationGroup\")),"),
-        "vendor/accesskit_macos/src/node.rs must keep AXApplicationGroup subrole for Role::Feed"
+        MACOS_ROLES_RS.contains("Role::Feed => Some(ns_string!(\"AXApplicationGroup\")),"),
+        "crates/rune-a11y/src/macos/roles.rs must keep AXApplicationGroup subrole for Role::Feed"
     );
     for snippet in [
         "fn default_role_description(role: Role) -> Option<&'static str>",
         "Role::Feed => Some(\"feed\"),",
-        ".or_else(|| default_role_description(node.role()))",
     ] {
         assert!(
-            MACOS_NODE_RS.contains(snippet),
-            "vendor/accesskit_macos/src/node.rs must include {snippet}"
-        );
-        assert!(
-            MACOS_PATCH.contains(snippet),
-            "vendor/accesskit_macos.patch must preserve {snippet}"
+            MACOS_ROLES_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/roles.rs must include {snippet}"
         );
     }
     assert!(
-        MACOS_PATCH.contains("-            Role::Feed => NSAccessibilityUnknownRole,")
-            && MACOS_PATCH.contains("+            Role::Feed => NSAccessibilityGroupRole,"),
-        "vendor/accesskit_macos.patch must carry the Feed -> NSAccessibilityGroupRole mapping"
+        MACOS_NODE_RS.contains(".or_else(|| default_role_description(node.role()))"),
+        "crates/rune-a11y/src/macos/node.rs must fall back to default_role_description"
     );
 }
 

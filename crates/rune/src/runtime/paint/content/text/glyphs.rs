@@ -11,7 +11,7 @@ const WHOLE_PIECE_MAX_LINES: usize = 64;
 const WHOLE_PIECE_MAX_BYTES: usize = 4096;
 
 impl RuntimeCore {
-    pub(super) fn paint_text_glyphs(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, glyph_count: &mut usize) {
+    pub(super) fn paint_text_glyphs(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, mut opening: Option<&mut Opening>, glyph_count: &mut usize) {
         let &TextLeaf {
             i, s, srgb, o, color, tk, raster, scale_motion, place_masks, direct, rest_origin, glide, clip, fade, shown, selected_ink, ..
         } = leaf;
@@ -19,6 +19,30 @@ impl RuntimeCore {
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
         let text_str = spec.display_str(n.input.as_deref());
         let flow = laid.view();
+        let wrap = self.motion.wrap_glides.get(&n.id);
+        // Only a streaming growth edge uncovers whole lines. A nearer scroll
+        // viewport clips normally, even when it contains a growing table.
+        let ink_bottom = wrap.map_or(leaf.y1, |g| leaf.y0 + g.ink_size()[1] * s * tk);
+        let growing = clip[3] < ink_bottom && n.vis.glide_wrap && n.glide_layout().is_some()
+            && n.parent().is_some_and(|p| {
+                let Some(edge) = self.paint.inh_cold_of(&self.paint.inh_scratch[p]).growth_bottom else { return false };
+                // The card mask allows one extra pixel for its border. Include
+                // the half-pixel tolerance used to clamp the presented edge.
+                let clips_at = |bottom: f32| (bottom - clip[3]).abs() <= 1.5;
+                if clips_at(edge) { return true; }
+                let mut parent = Some(p);
+                while let Some(j) = parent {
+                    let a = &self.tree.nodes[j];
+                    if a.vis.growth_card.is_some() {
+                        // The outer stream may already be growing past this card.
+                        // Its own presented bottom includes the scale and inset.
+                        let [_, y, _, h] = self.paint.drawn[j];
+                        if clips_at((y + h) * s) { return true; }
+                    }
+                    parent = a.parent();
+                }
+                false
+            });
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let has_fx = spec.has_glyph_effects();
         let text_grad = spec.cold.get().and_then(|c| c.text_gradient.as_deref()).filter(|g| !g.is_empty());
@@ -75,7 +99,11 @@ impl RuntimeCore {
                 f32::NEG_INFINITY..f32::INFINITY
             };
             let piece_lines = piece.line_range();
-            let (band_lo, band_hi) = band_line_range(layout, &band);
+            let (band_lo, band_hi) = if wrap.is_some() {
+                (0, layout.len())
+            } else {
+                band_line_range(layout, &band)
+            };
             let vis_lines = band_lo.max(piece_lines.start)..band_hi.min(piece_lines.end);
             if vis_lines.is_empty() && n.run_layout.is_none() && tabular.is_none() {
                 continue;
@@ -87,7 +115,7 @@ impl RuntimeCore {
             } else {
                 reveal
             };
-            let bytes = piece_reveal.is_some() || !link_fx.is_empty() || has_hl_fg || selected_ink.is_some();
+            let bytes = growing || opening.is_some() || wrap.is_some() || piece_reveal.is_some() || !link_fx.is_empty() || has_hl_fg || selected_ink.is_some();
             let run_advance = match (n.run_layout.as_deref(), &spec.cold.advance_in) {
                 (Some(r), Some((_, at))) => r.x(*at).map(|x| (r, *at, x)),
                 _ => None,
@@ -283,6 +311,14 @@ impl RuntimeCore {
                 }
                 if let Some(tab) = tabular {
                     self.text.glyphs_for_tabular(tab, r_origin, raster, bytes, band.clone(), &mut self.paint.glyph_scratch);
+                } else if wrap.is_some() || opening.as_ref().is_some_and(|o| o.gain[0] != 0.0 || layout.is_rtl()) {
+                    // Resolve one pen before choosing either an outline or a mask.
+                    // Even a run of outlines can fall back to the atlas mid-word.
+                    self.text.glyphs_in_lines_with_offsets(layout, emit_lines.clone(), r_origin, raster, true,
+                        &mut self.paint.glyph_scratch, Some(&|line, byte| {
+                            let [x, y] = wrap.map_or([0.0; 2], |w| w.offset(byte as usize));
+                            [x + opening.as_ref().map_or(0.0, |o| o.shift(line, layout.is_rtl())), y]
+                        }));
                 } else {
                     match shared.filter(|_| !direct && !secret) {
                         Some(l) => self.text.glyphs_in_lines_cached(l, emit_lines.clone(), r_origin, raster, bytes, &mut self.paint.glyph_scratch),
@@ -356,7 +392,59 @@ impl RuntimeCore {
             let outer_culled = counter_cull.is_some();
             let base_exp = if cacheable { self.text.coverage_exponent(base) } else { 1.0 };
             let mut cached_ink: (u32, [f32; 4], f32) = (0, base, base_exp);
-            for q in if lands { &[][..] } else { &self.paint.glyph_scratch[..] } {
+            let glyphs = if lands { &[][..] } else { &self.paint.glyph_scratch[..] };
+            let mut lines = layout.lines().enumerate();
+            let (mut line_end, mut next, mut clearance) = (0, 0, 1.0);
+            let (mut line_index, mut shift, mut prev_right) = (0, 0.0, f32::NEG_INFINITY);
+            for index in 0..glyphs.len() {
+                if (growing || opening.is_some()) && index == next {
+                    // One fade per moving line fragment, including its deepest
+                    // descender. Never reveal individual letters at different times.
+                    let byte = glyphs[index].byte;
+                    while line_end <= byte as usize {
+                        let Some((li, line)) = lines.next() else { line_end = usize::MAX; break; };
+                        line_end = line.text_range().end;
+                        if let Some(open) = &opening {
+                            line_index = (li + flow.piece_line_offset(&piece)) as u32;
+                            shift = open.shift(&line, layout.is_rtl());
+                            prev_right = f32::NEG_INFINITY;
+                        }
+                    }
+                    let dy = |at: u32| wrap.map_or(0.0, |w| w.offset(at as usize)[1]);
+                    let (mut left, mut right, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                    let mut prev = byte;
+                    for g in &glyphs[index..] {
+                        if g.byte as usize >= line_end || dy(g.byte) != dy(byte) { break; }
+                        if opening.is_some() {
+                            // Masks omit spaces. Check between adjacent cluster
+                            // starts in either reading direction so an appended
+                            // word cannot hide an already visible prefix.
+                            let a = piece.content(prev.min(g.byte) as usize);
+                            let b = piece.content(prev.max(g.byte) as usize);
+                            if wrap.is_some_and(|w| w.separates(prev, g.byte))
+                                || text_str.get(a..b).is_some_and(|s| s.contains(opening::breakable_space)) { break; }
+                            prev = g.byte;
+                            left = left.min(g.rect[0]);
+                            right = right.max(g.rect[0] + g.rect[2]);
+                        }
+                        bottom = bottom.max(g.rect[1] + g.rect[3]);
+                        next += 1;
+                    }
+                    let edge = origin[1] + (bottom - r_origin[1]) * zoom;
+                    let fade_px = s * tk * 4.0;
+                    clearance = if growing { ((clip[3] - edge) / fade_px).clamp(0.0, 1.0) } else { 1.0 };
+                    if let Some(open) = &mut opening {
+                        let x = |p: f32| origin[0] + (p - r_origin[0]) * zoom;
+                        let next_left = glyphs.get(next).filter(|g| (g.byte as usize) < line_end)
+                            .map_or(f32::INFINITY, |g| x(g.rect[0]));
+                        let bytes = [byte.min(prev), byte.max(prev)].map(|at| piece.content(at as usize) as u32);
+                        let rich = !self.paint.deco_scratch.is_empty() || !spec.cold.pills.is_empty();
+                        clearance = open.word(leaf, line_index, shift, [prev_right, next_left], [x(left), x(right), edge],
+                            clearance, bytes, &self.paint.deco_scratch, rich);
+                        prev_right = x(right);
+                    }
+                }
+                let q = &glyphs[index];
                 let [x0, y0] = if zoom == 1.0 && origin == r_origin { [q.rect[0], q.rect[1]] } else {
                     std::array::from_fn(|k| origin[k] + (q.rect[k] - r_origin[k]) * zoom)
                 };
@@ -433,6 +521,8 @@ impl RuntimeCore {
                 } else {
                     1.0
                 };
+                if clearance <= 0.0 { continue; }
+                let reveal_a = reveal_a * clearance;
                 if q.color == 0
                     && override_color.is_none()
                     && let Some(sampler) = &grad_sampler

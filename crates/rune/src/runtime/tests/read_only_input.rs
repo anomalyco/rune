@@ -1,7 +1,7 @@
 //! Headless Runtime tests for read-only `text_input` (`El::read_only(true)`), matching
 //! HTML/Chrome `<input readonly>` and `<textarea readonly>` semantics.
 
-use accesskit::{Action as Ak, ActionData, TextPosition, TextSelection};
+use rune_a11y::{Action as Ak, ActionData, TextPosition, TextSelection};
 
 use crate::{
     Block, ClipboardContent, Color, Cx, El, Env, Ime, Key, KeyEvent, Mods, PopupEntry, Runtime,

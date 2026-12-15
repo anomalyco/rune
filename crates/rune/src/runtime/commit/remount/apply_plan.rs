@@ -302,6 +302,7 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: Some(self.window_size_read),
             wm_state_read: None,
+            window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
@@ -385,6 +386,7 @@ impl Measurement<'_> {
             self.memo_chrome_bits(),
             self.window_size,
             self.viewport_metrics,
+            self.window_focused,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
@@ -541,6 +543,7 @@ impl Measurement<'_> {
         }
         self.caret_read |= replayed.caret;
         self.window_size_read = self.window_size_read.merge(replayed.window_size);
+        self.window_focused_read |= replayed.window_focused;
         self.edr_headroom_read |= replayed.edr_headroom;
         for hash in replayed.shader_statuses {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
@@ -758,6 +761,7 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: Some(self.window_size_read),
             wm_state_read: None,
+            window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),

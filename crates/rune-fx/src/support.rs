@@ -41,11 +41,11 @@ impl std::error::Error for FxUnsupported {}
 
 /// Checks an adapter's downlevel capabilities and a device's limits against what rune-fx binds.
 /// `FxRenderer::supported` calls this with a live adapter and device.
-pub fn fx_support(downlevel: &wgpu::DownlevelCapabilities, limits: &wgpu::Limits) -> Result<(), FxUnsupported> {
-    if !downlevel.flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE) {
+pub fn fx_support(downlevel: &rune_gpu::DownlevelCapabilities, limits: &rune_gpu::Limits) -> Result<(), FxUnsupported> {
+    if !downlevel.flags.contains(rune_gpu::DownlevelFlags::VERTEX_STORAGE) {
         return Err(FxUnsupported::VertexStorage);
     }
-    if !downlevel.flags.contains(wgpu::DownlevelFlags::FRAGMENT_STORAGE) {
+    if !downlevel.flags.contains(rune_gpu::DownlevelFlags::FRAGMENT_STORAGE) {
         return Err(FxUnsupported::FragmentStorage);
     }
     let allowed = limits.max_storage_buffers_per_shader_stage;

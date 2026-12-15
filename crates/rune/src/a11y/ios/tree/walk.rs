@@ -1,6 +1,6 @@
 //! Walks the mirrored tree in reading order and collects UIKit accessibility elements.
 
-use accesskit::{Action, Live, Node, NodeId, Role};
+use rune_a11y::{Action, Live, Node, NodeId, Role};
 
 use super::{IosTreeState, WalkAcc, WalkCtx};
 use crate::a11y::ios::{

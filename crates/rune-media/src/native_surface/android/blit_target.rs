@@ -1,4 +1,4 @@
-//! Precompiled Vulkan 1.0 fullscreen-triangle SPIR-V shaders and pooled `wgpu::Texture` blit
+//! Precompiled Vulkan 1.0 fullscreen-triangle SPIR-V shaders and pooled `rune_gpu::Texture` blit
 //! targets (`TextureUses::RESOURCE` / `SHADER_READ_ONLY_OPTIMAL`) for `ycbcr_blit`.
 
 #![allow(unsafe_code)]
@@ -7,7 +7,7 @@ use super::abi::select_memory_type;
 use super::vulkan::vk_target_format;
 use crate::native_surface::pipeline;
 use ash::vk;
-use wgpu::hal::api::Vulkan;
+use rune_gpu::hal::api::Vulkan;
 
 // Validated with `glslc --target-env=vulkan1.0 -O` and `spirv-val --target-env vulkan1.0`.
 // Source:
@@ -109,17 +109,17 @@ pub(super) const BLIT_FS_OPAQUE_SPV: &[u32] = &[
 /// `TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) so `wgpu`'s tracker never emits an
 /// `UNDEFINED` discard transition over blitted pixels.
 pub(super) struct BlitTarget {
-    pub(super) texture: wgpu::Texture,
+    pub(super) texture: rune_gpu::Texture,
     pub(super) framebuffer: vk::Framebuffer,
 }
 
 /// Allocates one pooled `BlitTarget` (`VkImage` + `VkDeviceMemory` + `VkImageView` +
-/// `VkFramebuffer`) wrapped as a `TEXTURE_BINDING`-only `wgpu::Texture`.
+/// `VkFramebuffer`) wrapped as a `TEXTURE_BINDING`-only `rune_gpu::Texture`.
 pub(super) fn create_blit_target(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     render_pass: vk::RenderPass,
     size: [u32; 2],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) -> Result<BlitTarget, String> {
     let vk_fmt = vk_target_format(format)?;
     // SAFETY: borrows raw Vulkan handles to allocate a dedicated color-target image.
@@ -230,19 +230,19 @@ pub(super) fn create_blit_target(
     };
 
     let desc = pipeline::descriptor(size[0], size[1], format);
-    let hal_desc = wgpu::hal::TextureDescriptor {
+    let hal_desc = rune_gpu::hal::TextureDescriptor {
         label: Some("ahb blit target"),
         size: desc.size,
         mip_level_count: 1,
         sample_count: 1,
         dimension: desc.dimension,
         format: desc.format,
-        usage: wgpu::TextureUses::RESOURCE,
-        memory_flags: wgpu::hal::MemoryFlags::empty(),
+        usage: rune_gpu::TextureUses::RESOURCE,
+        memory_flags: rune_gpu::hal::MemoryFlags::empty(),
         view_formats: Vec::new(),
     };
     let drop_device = raw.clone();
-    let drop_cb: wgpu::hal::DropCallback = Box::new(move || {
+    let drop_cb: rune_gpu::hal::DropCallback = Box::new(move || {
         // SAFETY: wgpu invokes `drop_cb` inside `destroy_texture` only after all GPU work
         // referencing `image` has finished and while `drop_device` (`VkDevice`) is still alive.
         unsafe {
@@ -259,7 +259,7 @@ pub(super) fn create_blit_target(
             image,
             &hal_desc,
             Some(drop_cb),
-            wgpu::hal::vulkan::TextureMemory::External,
+            rune_gpu::hal::vulkan::TextureMemory::External,
         )
     };
     drop(hal);
@@ -268,7 +268,7 @@ pub(super) fn create_blit_target(
     // blit render pass leaves it in `SHADER_READ_ONLY_OPTIMAL`.
     // SAFETY: `raw_tex` belongs to `device` and matches `desc`.
     let texture = unsafe {
-        device.create_texture_from_hal::<Vulkan>(raw_tex, &desc, wgpu::TextureUses::RESOURCE)
+        device.create_texture_from_hal::<Vulkan>(raw_tex, &desc, rune_gpu::TextureUses::RESOURCE)
     };
     Ok(BlitTarget { texture, framebuffer })
 }

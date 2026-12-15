@@ -42,7 +42,7 @@ mod gpu_upload;
 mod gpu_upload_tests;
 #[cfg(any(test, feature = "svg", all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 mod gzip;
-#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg", feature = "native-svg")), allow(dead_code))]
 mod header;
 mod heif;
 #[cfg(feature = "icc")]
@@ -85,9 +85,9 @@ mod scaled;
 mod scaled_tests;
 mod shelf;
 mod slots;
-#[cfg(feature = "svg")]
+#[cfg(any(feature = "svg", feature = "native-svg"))]
 mod svg;
-#[cfg(not(feature = "svg"))]
+#[cfg(not(any(feature = "svg", feature = "native-svg")))]
 mod svg {
     use std::sync::Arc;
 
@@ -303,6 +303,9 @@ pub use svg::{SvgRasterOptions, svg_rgba_with_options};
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;
+#[cfg(feature = "native-svg")]
+#[doc(hidden)]
+pub use svg::native as native_svg;
 pub use webp::encode_webp_lossless;
 
 // Sibling modules and the crate's tests still reach these through the crate root.

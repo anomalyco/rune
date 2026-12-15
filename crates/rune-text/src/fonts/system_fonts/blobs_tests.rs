@@ -1,7 +1,6 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use parley::fontique::Blob;
+use crate::fonts::blob::FontBlob as Blob;
 
 use super::{
     BlobCache, IDLE_BLOB_BYTES, IDLE_BLOB_ENTRIES, load_blob, mapped_file_bytes, preload_paths,
@@ -18,7 +17,7 @@ fn blob_cache_bounds_entries_and_bytes() {
     let a = PathBuf::from("a.ttf");
     let b = PathBuf::from("b.ttf");
     let c = PathBuf::from("c.ttf");
-    let small = Blob::new(Arc::new(vec![1u8; 100]));
+    let small = Blob::from_vec(vec![1u8; 100]);
 
     cache.insert(a.clone(), Some(small.clone()));
     cache.insert(b.clone(), Some(small.clone()));
@@ -34,12 +33,12 @@ fn blob_cache_bounds_entries_and_bytes() {
     assert!(cache.get(&c).is_some());
 
     // Large entry exceeding max_bytes is skipped rather than clearing valid entries.
-    let huge = Blob::new(Arc::new(vec![2u8; 2048]));
+    let huge = Blob::from_vec(vec![2u8; 2048]);
     cache.insert(PathBuf::from("huge.ttf"), Some(huge));
     assert_eq!(cache.len(), 2);
 
     // Entry fitting within max_bytes evicts oldest entries until under byte budget.
-    let big = Blob::new(Arc::new(vec![3u8; 950]));
+    let big = Blob::from_vec(vec![3u8; 950]);
     cache.insert(PathBuf::from("big.ttf"), Some(big));
     assert_eq!(cache.len(), 1);
     assert!(cache.bytes() <= 1024);
@@ -73,7 +72,7 @@ fn blob_cache_trim_idle_evicts_unreferenced_blobs_and_preserves_held() {
 
     // Active blob held externally (strong_count == 2): must NOT be evicted even when over budget.
     let held_path = PathBuf::from("held.ttf");
-    let held_blob = Blob::new(Arc::new(vec![1u8; 4096]));
+    let held_blob = Blob::from_vec(vec![1u8; 4096]);
     cache.insert(held_path.clone(), Some(held_blob.clone()));
     assert_eq!(held_blob.strong_count(), 2);
 
@@ -82,7 +81,7 @@ fn blob_cache_trim_idle_evicts_unreferenced_blobs_and_preserves_held() {
     let mid_path = PathBuf::from("mid.ttf");
     let new_path = PathBuf::from("new.ttf");
     for p in [&old_path, &mid_path, &new_path] {
-        cache.insert(p.clone(), Some(Blob::new(Arc::new(vec![2u8; 2048]))));
+        cache.insert(p.clone(), Some(Blob::from_vec(vec![2u8; 2048])));
     }
     // Negative cache entry (None) is also evictable.
     let miss_path = PathBuf::from("miss.ttf");
@@ -117,8 +116,8 @@ fn blob_cache_idle_budget_evicts_unheld_to_4mib_and_8_entries_keeping_held() {
     let one_mib = 1024 * 1024;
 
     // Two externally held blobs (strong_count == 2, 1 MiB each): must survive trim_idle intact.
-    let held_a = Blob::new(Arc::new(vec![1u8; one_mib]));
-    let held_b = Blob::new(Arc::new(vec![2u8; one_mib]));
+    let held_a = Blob::from_vec(vec![1u8; one_mib]);
+    let held_b = Blob::from_vec(vec![2u8; one_mib]);
     let held_a_path = PathBuf::from("held-a.ttf");
     let held_b_path = PathBuf::from("held-b.ttf");
     cache.insert(held_a_path.clone(), Some(held_a.clone()));
@@ -126,7 +125,7 @@ fn blob_cache_idle_budget_evicts_unheld_to_4mib_and_8_entries_keeping_held() {
 
     // Ten unreferenced fallback blobs (strong_count == 1, 1 MiB each = 10 MiB total unheld).
     for i in 0..10 {
-        cache.insert(PathBuf::from(format!("fallback-{i}.ttc")), Some(Blob::new(Arc::new(vec![3u8; one_mib]))));
+        cache.insert(PathBuf::from(format!("fallback-{i}.ttc")), Some(Blob::from_vec(vec![3u8; one_mib])));
     }
     assert_eq!(cache.len(), 12);
     assert_eq!(cache.mapped_file_bytes(), 12 * one_mib);
@@ -143,11 +142,11 @@ fn blob_cache_idle_budget_evicts_unheld_to_4mib_and_8_entries_keeping_held() {
     // Entry-count cap alone (total bytes well below 4 MiB) also trims unheld entries to <= 8
     // while preserving held entries.
     let mut small_cache = BlobCache::new(64, 64 * 1024 * 1024);
-    let held_small = Blob::new(Arc::new(vec![4u8; 4096]));
+    let held_small = Blob::from_vec(vec![4u8; 4096]);
     let held_small_path = PathBuf::from("held-small.ttf");
     small_cache.insert(held_small_path.clone(), Some(held_small.clone()));
     for i in 0..12 {
-        small_cache.insert(PathBuf::from(format!("small-{i}.ttf")), Some(Blob::new(Arc::new(vec![5u8; 4096]))));
+        small_cache.insert(PathBuf::from(format!("small-{i}.ttf")), Some(Blob::from_vec(vec![5u8; 4096])));
     }
     small_cache.trim_idle(IDLE_BLOB_ENTRIES, IDLE_BLOB_BYTES);
     assert!(small_cache.get(&held_small_path).is_some());
@@ -157,7 +156,7 @@ fn blob_cache_idle_budget_evicts_unheld_to_4mib_and_8_entries_keeping_held() {
     // Local SourceCache prunes its internal strong Blob ref before drop, so mapped blobs
     // return with strong_count() == 1 and stay evictable by trim_idle once unheld.
     let bundled = bundled_font("Inter-Regular.ttf");
-    let mapped = super::map_font_file(&bundled).expect("bundled Inter-Regular.ttf must map");
+    let mapped = super::super::mmap::load_file(&bundled).expect("bundled Inter-Regular.ttf must map");
     assert_eq!(mapped.strong_count(), 1, "map_font_file must return strong_count == 1");
 
     // Process-wide mapped_file_bytes reflects live cached file lengths (separate from rune.text.fonts).
@@ -173,9 +172,9 @@ fn blob_cache_insert_into_collects_evicted_and_overwrites_negative_with_positive
     let a_path = PathBuf::from("a.ttf");
     let b_path = PathBuf::from("b.ttf");
     let c_path = PathBuf::from("c.ttf");
-    let a_blob = Blob::new(Arc::new(vec![1u8; 100]));
-    let b_blob = Blob::new(Arc::new(vec![2u8; 200]));
-    let c_blob = Blob::new(Arc::new(vec![3u8; 300]));
+    let a_blob = Blob::from_vec(vec![1u8; 100]);
+    let b_blob = Blob::from_vec(vec![2u8; 200]);
+    let c_blob = Blob::from_vec(vec![3u8; 300]);
 
     // Positive-over-negative: a cached None is replaced cleanly by a later Some(blob).
     cache.insert_into(a_path.clone(), None, &mut evicted);

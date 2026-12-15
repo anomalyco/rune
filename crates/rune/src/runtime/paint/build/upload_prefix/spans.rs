@@ -363,6 +363,9 @@ impl RuntimeCore {
         for d in &self.paint.backdrop_filters {
             note(d.instance);
         }
+        for d in &self.paint.effect_backdrops {
+            note(d.at);
+        }
         out.finalize();
         out
     }

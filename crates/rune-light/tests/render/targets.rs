@@ -7,35 +7,35 @@ const W: u32 = 256;
 const H: u32 = 160;
 
 struct Rig {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: rune_gpu::Device,
+    queue: rune_gpu::Queue,
     light: LightRenderer,
-    base: wgpu::TextureView,
-    text: wgpu::TextureView,
-    target: wgpu::TextureView,
+    base: rune_gpu::TextureView,
+    text: rune_gpu::TextureView,
+    target: rune_gpu::TextureView,
     timed: bool,
 }
 
 fn rig() -> Option<Rig> {
     // Rune's GPU, so `RUNE_GPU_BACKEND` picks the backend these run on.
     let rune::render::Gpu { device, queue, .. } = rune::render::Gpu::test_headless()?;
-    let features = device.features() & wgpu::Features::TIMESTAMP_QUERY;
+    let features = device.features() & rune_gpu::Features::TIMESTAMP_QUERY;
     let view = |format| {
         device
-            .create_texture(&wgpu::TextureDescriptor {
+            .create_texture(&rune_gpu::TextureDescriptor {
                 label: None,
-                size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
             .create_view(&Default::default())
     };
-    let (base, text, target) = (view(wgpu::TextureFormat::Rgba16Float), view(wgpu::TextureFormat::Rgba16Float), view(wgpu::TextureFormat::Rgba8Unorm));
-    let light = LightRenderer::new(&device, &queue, W, H, wgpu::TextureFormat::Rgba8Unorm);
+    let (base, text, target) = (view(rune_gpu::TextureFormat::Rgba16Float), view(rune_gpu::TextureFormat::Rgba16Float), view(rune_gpu::TextureFormat::Rgba8Unorm));
+    let light = LightRenderer::new(&device, &queue, W, H, rune_gpu::TextureFormat::Rgba8Unorm);
     Some(Rig { device, queue, light, base, text, target, timed: !features.is_empty() })
 }
 
@@ -45,7 +45,7 @@ impl Rig {
         self.submit(encoder);
     }
 
-    fn record(&mut self, prims: &[Prim], gi: Option<Gi>) -> wgpu::CommandEncoder {
+    fn record(&mut self, prims: &[Prim], gi: Option<Gi>) -> rune_gpu::CommandEncoder {
         let lights = [Light::point(60.0, 40.0, 120.0)];
         let scene = Scene { prims, lights: &lights, settings: Settings { gi, ..Settings::default() }, emission: None };
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -53,9 +53,9 @@ impl Rig {
         encoder
     }
 
-    fn submit(&self, encoder: wgpu::CommandEncoder) {
+    fn submit(&self, encoder: rune_gpu::CommandEncoder) {
         self.queue.submit([encoder.finish()]);
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        self.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     }
 
     #[cfg(feature = "test-gpu-counters")]
@@ -124,7 +124,7 @@ fn frames_are_timed_only_once_asked() {
 fn a_steady_frame_makes_no_bind_groups() {
     use rune_light::{Glass, GlassRenderer, GlassSettings};
     let Some(mut r) = rig() else { return };
-    let mut glass = GlassRenderer::new(&r.device, W, H, wgpu::TextureFormat::Rgba8Unorm);
+    let mut glass = GlassRenderer::new(&r.device, W, H, rune_gpu::TextureFormat::Rgba8Unorm);
     let panes = [Glass::rounded(40.0, 30.0, 80.0, 60.0, 16.0)];
     let mut glass_frame = |r: &mut Rig, gi: Option<Gi>| {
         let mut encoder = r.record(&prims(8), gi);

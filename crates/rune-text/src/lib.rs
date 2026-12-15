@@ -13,8 +13,9 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::rc::Rc;
 
-use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, Script, SourceCache};
-use parley::{Alignment, FontContext, FontFamilyName, FontStyle, FontWeight, Layout, PositionedLayoutItem};
+use fonts::collection::{FamilyId, FontCollection as Collection};
+use fonts::locale::{FallbackKey, Script};
+use parley::{Alignment, FontContext, FontFamilyName, Layout, PositionedLayoutItem};
 use skrifa::FontRef;
 
 use rune_core::color::Color;
@@ -25,6 +26,8 @@ mod atlas;
 mod block;
 mod direction;
 #[doc(hidden)]
+pub mod engine;
+#[doc(hidden)]
 pub mod fonts;
 #[doc(hidden)]
 pub mod icon;
@@ -34,7 +37,7 @@ mod measurer;
 #[doc(hidden)]
 pub mod outline;
 mod paragraphs;
-mod path_stroke;
+pub(crate) use rune_svg::path_stroke;
 mod positioned;
 #[doc(hidden)]
 pub mod profile;
@@ -489,6 +492,7 @@ const SYNTHETIC_OBLIQUE: u8 = 12;
 // ---------------------------------------------------------------------------------------------
 
 pub struct TextSystem {
+    pub(crate) fonts: Collection,
     font_cx: FontContext,
     layout_cx: layout::shaper_gauge::TrackedLayoutCx,
     layout_cx_scratch: layout::cache::LayoutCxScratch,

@@ -5,14 +5,14 @@ use super::super::*;
 /// distinct plane via `rune_staging::retire_texture` unless disarmed by `mark_exported`.
 #[cfg(target_arch = "wasm32")]
 pub(crate) struct OwnedPlanes {
-    textures: [wgpu::Texture; 2],
+    textures: [rune_gpu::Texture; 2],
     exported: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(target_arch = "wasm32")]
 impl OwnedPlanes {
     #[cfg_attr(all(target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
-    pub(crate) fn new(textures: [wgpu::Texture; 2], exported: bool) -> Arc<Self> {
+    pub(crate) fn new(textures: [rune_gpu::Texture; 2], exported: bool) -> Arc<Self> {
         Arc::new(Self {
             textures,
             exported: std::sync::atomic::AtomicBool::new(exported),
@@ -42,7 +42,7 @@ impl Drop for OwnedPlanes {
 
 pub(crate) struct Imported {
     pub(super) frame: Arc<Frame>,
-    pub(super) textures: [wgpu::Texture; 2],
+    pub(super) textures: [rune_gpu::Texture; 2],
     /// Whether `textures` come from a bounded pool or decoder ring that may be returned again,
     /// so caching their bind group in `Prepared::binds` avoids per-frame reallocation without
     /// retaining one-shot textures.
@@ -67,7 +67,7 @@ impl Imported {
     }
 }
 
-/// A [`NativeSurface`]'s current frame imported onto a `wgpu::Device` as GPU texture plane(s).
+/// A [`NativeSurface`]'s current frame imported onto a `rune_gpu::Device` as GPU texture plane(s).
 ///
 /// Cloning is cheap (reference-counted). Holding an `ImportedSurface` keeps any underlying
 /// platform mapping or pooled copy slot reserved; when obtained through Rune's compositor
@@ -104,7 +104,7 @@ impl ImportedSurface {
     /// - [`Format::P010Video`] / [`Format::P010Full`]: 2 planes: plane 0 is 10-bit left-aligned
     ///   luma (`R16Unorm`, `size()`) and plane 1 is interleaved chroma (`Rg16Unorm`, half width
     ///   and height).
-    pub fn planes(&self) -> &[wgpu::Texture] {
+    pub fn planes(&self) -> &[rune_gpu::Texture] {
         match self.imported.frame.format {
             Format::Bgra | Format::Rgba16Float => &self.imported.textures[..1],
             Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
@@ -115,13 +115,13 @@ impl ImportedSurface {
 
     /// Plane 0: the sole RGB texture for [`Format::Bgra`] / [`Format::Rgba16Float`], the
     /// `R8Unorm` luma (Y) plane for NV12 formats, or the `R16Unorm` luma plane for P010 formats.
-    pub fn texture(&self) -> &wgpu::Texture {
+    pub fn texture(&self) -> &rune_gpu::Texture {
         &self.imported.textures[0]
     }
 
     /// Plane 1: the interleaved chroma (CbCr) plane (`Rg8Unorm` for NV12, `Rg16Unorm` for P010),
     /// or `None` for single-plane RGB formats ([`Format::Bgra`], [`Format::Rgba16Float`]).
-    pub fn chroma(&self) -> Option<&wgpu::Texture> {
+    pub fn chroma(&self) -> Option<&rune_gpu::Texture> {
         match self.imported.frame.format {
             Format::Bgra | Format::Rgba16Float => None,
             Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
@@ -221,7 +221,7 @@ impl ImportedSurface {
     /// Call before opening the pass that samples [`Self::texture`] / [`Self::planes`]. On Windows
     /// D3D12, Linux Vulkan, and `wgpu` Metal, waits are staged on the queue automatically during
     /// import or [`SurfaceImporter::submit`] and this returns `false`.
-    pub fn encode_wait(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
+    pub fn encode_wait(&self, encoder: &mut rune_gpu::CommandEncoder) -> bool {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let Source::PixelBuffer(b) = &self.imported.frame.source {
             return b.encode_native_wait(encoder);
@@ -252,7 +252,7 @@ pub struct ImportResidency {
 impl Imported {
     /// Exact logical mip-chain texel bytes and plane count for this imported frame.
     pub(super) fn logical_plane_bytes(&self) -> (u64, u32) {
-        let planes: &[wgpu::Texture] = match self.frame.format {
+        let planes: &[rune_gpu::Texture] = match self.frame.format {
             Format::Bgra | Format::Rgba16Float => &self.textures[..1],
             Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => &self.textures[..2],
         };
@@ -275,8 +275,8 @@ impl Imported {
 /// Exact logical bytes and distinct plane count for one pooled `CopySlot::textures` pair.
 /// Single-plane slots store `[t0.clone(), t0]`; count `textures[1]` only when distinct.
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
-pub(crate) fn copy_slot_bytes(textures: &[wgpu::Texture; 2]) -> (u64, u32) {
-    let tex_bytes = |t: &wgpu::Texture| {
+pub(crate) fn copy_slot_bytes(textures: &[rune_gpu::Texture; 2]) -> (u64, u32) {
+    let tex_bytes = |t: &rune_gpu::Texture| {
         let bpp = u64::from(t.format().block_copy_size(None).unwrap_or(4));
         u64::from(t.width()).saturating_mul(u64::from(t.height())).saturating_mul(bpp)
     };
@@ -313,7 +313,7 @@ pub(super) fn needs_submit_tracking(imported: &Imported) -> bool {
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(super) fn stage_wgpu_waits<'a>(
-    queue: &wgpu::Queue,
+    queue: &rune_gpu::Queue,
     frames: impl IntoIterator<Item = &'a Arc<Imported>>,
 ) {
     let mut seen: Vec<usize> = Vec::new();
@@ -342,8 +342,8 @@ pub(super) struct DirectSubmitSems(#[allow(dead_code)] Option<Box<dyn Send + 'st
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn prepare_direct_submit<'a>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     frames: impl IntoIterator<Item = &'a Arc<Imported>>,
 ) -> (DirectSubmitBarriers, DirectSubmitSems) {
     #[cfg(target_os = "linux")]
@@ -380,10 +380,10 @@ pub(super) fn prepare_direct_submit<'a>(
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn submit_with_direct_barriers(
-    queue: &wgpu::Queue,
-    encoder: wgpu::CommandEncoder,
+    queue: &rune_gpu::Queue,
+    encoder: rune_gpu::CommandEncoder,
     barriers: DirectSubmitBarriers,
-) -> wgpu::SubmissionIndex {
+) -> rune_gpu::SubmissionIndex {
     #[cfg(target_os = "linux")]
     {
         linux::submit_with_barriers(queue, encoder, barriers.inner)

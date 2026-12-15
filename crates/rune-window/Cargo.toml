@@ -9,16 +9,155 @@ description = "First-party windowing foundation for Rune: DPI geometry, cursors,
 default = []
 macos = []
 windows = []
-wayland = []
-wayland-dlopen = ["wayland"]
-x11 = []
-web = []
+wayland = ["dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols"]
+wayland-dlopen = ["wayland", "wayland-backend/dlopen"]
+x11 = ["dep:x11rb", "dep:libloading", "xkbcommon-dl/x11"]
+web = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 
 [dependencies]
 bitflags = "2"
 log = "0.4"
 raw-window-handle = "0.6"
 rune-core = { workspace = true }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies]
+libc = { workspace = true }
+xkbcommon-dl = "0.4.2"
+wayland-backend = { version = "0.3", optional = true, features = ["client_system"] }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", optional = true, features = ["client", "staging", "unstable"] }
+x11rb = { version = "0.13", optional = true, default-features = false, features = [
+    "allow-unsafe-code",
+    "dl-libxcb",
+    "randr",
+    "render",
+    "resource_manager",
+    "shape",
+    "shm",
+    "sync",
+    "xfixes",
+    "xinput",
+    "xkb",
+] }
+libloading = { version = "0.8", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = [
+    "CssStyleDeclaration",
+    "Document",
+    "DomRect",
+    "Element",
+    "Event",
+    "EventTarget",
+    "FocusEvent",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "IntersectionObserver",
+    "IntersectionObserverEntry",
+    "KeyboardEvent",
+    "MediaQueryList",
+    "MouseEvent",
+    "Navigator",
+    "Node",
+    "PageTransitionEvent",
+    "PointerEvent",
+    "ResizeObserver",
+    "ResizeObserverBoxOptions",
+    "ResizeObserverEntry",
+    "ResizeObserverOptions",
+    "ResizeObserverSize",
+    "Screen",
+    "UiEvent",
+    "VisibilityState",
+    "WheelEvent",
+    "Window",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true }
+objc2 = { workspace = true, features = ["relax-sign-encoding"] }
+objc2-app-kit = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "NSAppearance",
+    "NSApplication",
+    "NSBitmapImageRep",
+    "NSButton",
+    "NSColor",
+    "NSControl",
+    "NSCursor",
+    "NSEvent",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenGLView",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSTextInputClient",
+    "NSTextInputContext",
+    "NSTrackingArea",
+    "NSView",
+    "NSWindow",
+    "NSWindowScripting",
+    "NSWindowTabGroup",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "CFArray",
+    "CFBase",
+    "CFData",
+    "CFDate",
+    "CFCGTypes",
+    "CFRunLoop",
+    "CFString",
+    "CFUUID",
+    "objc2",
+] }
+objc2-core-graphics = { workspace = true, features = [
+    "std",
+    "libc",
+    "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "CGDisplayFade",
+    "CGError",
+    "CGRemoteOperation",
+    "CGWindowLevel",
+    "objc2",
+] }
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "NSArray",
+    "NSAttributedString",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSGeometry",
+    "NSKeyValueObserving",
+    "NSNotification",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSPathUtilities",
+    "NSProcessInfo",
+    "NSRange",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSValue",
+    "objc2-core-foundation",
+] }
 
 [lints]
 workspace = true

@@ -3,7 +3,7 @@
 //! line chunk chaining, `caret_browsing` selection publication, `Action::SetTextSelection`,
 //! `live_scale`/`view_box`/scroll updates, inline links, and empty/oversized/secure safety.
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, Role, TextDirection, TextPosition, TextSelection as AkSel, TreeId};
+use rune_a11y::{Action as Ak, ActionData, ActionRequest, Role, TextDirection, TextPosition, TextSelection as AkSel, TreeId};
 
 use super::{WordStartCache, cache_builds_for_test, reset_cache_for_test};
 use crate::{
@@ -46,7 +46,7 @@ fn cmd_key(c: char) -> KeyEvent {
     KeyEvent { key: Key::Command(c), mods }
 }
 
-fn assert_selections_on_text_runs(tree: &accesskit::TreeUpdate) {
+fn assert_selections_on_text_runs(tree: &rune_a11y::TreeUpdate) {
     let role = |id| tree.nodes.iter().find(|(nid, _)| *nid == id).map(|(_, n)| n.role());
     for (_, n) in &tree.nodes {
         if let Some(sel) = n.text_selection() {

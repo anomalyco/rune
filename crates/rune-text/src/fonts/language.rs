@@ -8,7 +8,10 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use parley::fontique::{Collection, FallbackKey, FamilyId, Language, Script};
+use parley::fontique::Language;
+
+use super::collection::{FamilyId, FontCollection as Collection};
+use super::locale::{FallbackKey, Language as RuneLanguage, Script};
 
 use crate::TextSystem;
 
@@ -359,11 +362,11 @@ fn order(names: &[Option<String>], writing: &Writing) -> Vec<usize> {
 /// writing each script and language implies: Han by language (Simplified Chinese when none),
 /// kana for Japanese, Hangul for Korean, Bopomofo for Traditional Chinese.
 pub(super) fn register(collection: &mut Collection, fallbacks: &[FamilyId]) {
-    let names: Vec<Option<String>> = fallbacks.iter().map(|id| collection.family_name(*id).map(str::to_owned)).collect();
+    let names: Vec<Option<String>> = fallbacks.iter().map(|id| collection.family_name(*id).map(|s| s.to_string())).collect();
     let ordered = |writing: &Writing| order(&names, writing).into_iter().map(|i| fallbacks[i]).collect::<Vec<_>>();
     let mut add = |script: &[u8; 4], locale: Option<&str>, writing: &Writing| {
-        let locale = locale.and_then(|tag| Language::parse(tag).ok());
-        collection.set_fallbacks(FallbackKey::new(Script::from_bytes(*script), locale.as_ref()), ordered(writing).into_iter());
+        let locale = locale.and_then(|tag| RuneLanguage::parse(tag).ok());
+        collection.set_fallbacks(FallbackKey::new(Script::from_bytes(*script), locale.as_ref()), ordered(writing));
     };
     // `zh-CN` is Han's default key, the one text with no language uses.
     add(b"Hani", None, &SIMPLIFIED);

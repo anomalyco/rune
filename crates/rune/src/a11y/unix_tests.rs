@@ -1,18 +1,15 @@
-//! Regression tests for Linux AT-SPI `TableCell` column/row header resolution and vendored
-//! `accesskit_atspi_common` / `accesskit_unix` patch parity (`#5071`).
+//! Regression tests for Linux AT-SPI2 `TableCell` column/row header resolution in
+//! `rune-a11y::linux` (`#5071`).
 
-use accesskit::Role;
+use rune_a11y::Role;
 
 use super::tests_support::ak_node;
 use crate::{Cx, El, Env, Runtime, col, row, text};
 
-const ATSPI_NODE_RS: &str =
-    include_str!("../../../../vendor/accesskit_atspi_common/src/node.rs");
-const ATSPI_COMMON_PATCH: &str =
-    include_str!("../../../../vendor/accesskit_atspi_common.patch");
-const UNIX_TABLE_CELL_RS: &str =
-    include_str!("../../../../vendor/accesskit_unix/src/atspi/interfaces/table_cell.rs");
-const UNIX_PATCH: &str = include_str!("../../../../vendor/accesskit_unix.patch");
+const LINUX_NODE_RS: &str = include_str!("../../../rune-a11y/src/linux/node.rs");
+const LINUX_TABLE_RS: &str = include_str!("../../../rune-a11y/src/linux/table.rs");
+const LINUX_TABLE_CELL_RS: &str =
+    include_str!("../../../rune-a11y/src/linux/interfaces/table_cell.rs");
 
 #[test]
 fn table_headers_and_spans_emit_accesskit_roles_and_zero_based_indices() {
@@ -61,30 +58,20 @@ fn table_headers_and_spans_emit_accesskit_roles_and_zero_based_indices() {
 }
 
 #[test]
-fn atspi_table_cell_header_vendor_matches_patches() {
-    assert!(ATSPI_NODE_RS.contains("pub fn table_cell_column_header_cells(&self) -> Result<Vec<FullNodeId>>"));
-    assert!(ATSPI_NODE_RS.contains("pub fn table_cell_row_header_cells(&self) -> Result<Vec<FullNodeId>>"));
-    assert!(ATSPI_NODE_RS.contains("fn table_cell_headers("));
-    assert!(ATSPI_NODE_RS.contains("Role::ColumnHeader"));
-    assert!(ATSPI_NODE_RS.contains("Role::RowHeader"));
-    assert!(ATSPI_NODE_RS.contains("if is_table_role(role)"));
-    assert!(ATSPI_NODE_RS.contains("cell.id == target_id"));
+fn atspi_table_cell_header_bridge_preserves_scoped_resolution() {
+    assert!(LINUX_NODE_RS.contains("pub(crate) fn table_cell_column_header_cells(&self) -> Result<Vec<NodeId>>"));
+    assert!(LINUX_NODE_RS.contains("pub(crate) fn table_cell_row_header_cells(&self) -> Result<Vec<NodeId>>"));
+    assert!(LINUX_TABLE_RS.contains("pub(crate) fn table_cell_headers("));
+    assert!(LINUX_TABLE_RS.contains("Role::ColumnHeader"));
+    assert!(LINUX_TABLE_RS.contains("Role::RowHeader"));
+    assert!(LINUX_TABLE_RS.contains("if is_table_role(role)"));
+    assert!(LINUX_TABLE_RS.contains("cell.id == target_id"));
 
-    assert!(ATSPI_COMMON_PATCH.contains("+    pub fn table_cell_column_header_cells(&self) -> Result<Vec<FullNodeId>>"));
-    assert!(ATSPI_COMMON_PATCH.contains("+    pub fn table_cell_row_header_cells(&self) -> Result<Vec<FullNodeId>>"));
-    assert!(ATSPI_COMMON_PATCH.contains("+fn table_cell_headers("));
-
-    assert!(UNIX_TABLE_CELL_RS.contains("fn get_column_header_cells(&self) -> fdo::Result<Vec<OwnedObjectAddress>>"));
-    assert!(UNIX_TABLE_CELL_RS.contains("fn get_row_header_cells(&self) -> fdo::Result<Vec<OwnedObjectAddress>>"));
-    assert!(UNIX_TABLE_CELL_RS.contains(".table_cell_column_header_cells()"));
-    assert!(UNIX_TABLE_CELL_RS.contains(".table_cell_row_header_cells()"));
-    assert!(!UNIX_TABLE_CELL_RS.contains("Header cells aren't linked"));
-
-    assert!(UNIX_PATCH.contains("+    fn get_column_header_cells(&self) -> fdo::Result<Vec<OwnedObjectAddress>>"));
-    assert!(UNIX_PATCH.contains("+    fn get_row_header_cells(&self) -> fdo::Result<Vec<OwnedObjectAddress>>"));
-    assert!(UNIX_PATCH.contains("+            .table_cell_column_header_cells()"));
-    assert!(UNIX_PATCH.contains("+            .table_cell_row_header_cells()"));
-    assert!(!UNIX_PATCH.contains("Header cells aren't linked"));
+    assert!(LINUX_TABLE_CELL_RS.contains("fn get_row_column_span(&self) -> fdo::Result<(i32, i32, i32, i32)>"));
+    assert!(LINUX_TABLE_CELL_RS.contains("fn get_column_header_cells(&self) -> fdo::Result<Vec<ObjectAddress>>"));
+    assert!(LINUX_TABLE_CELL_RS.contains("fn get_row_header_cells(&self) -> fdo::Result<Vec<ObjectAddress>>"));
+    assert!(LINUX_TABLE_CELL_RS.contains(".table_cell_column_header_cells()"));
+    assert!(LINUX_TABLE_CELL_RS.contains(".table_cell_row_header_cells()"));
 }
 
 #[cfg(all(feature = "accessibility", target_os = "linux", feature = "dbus"))]

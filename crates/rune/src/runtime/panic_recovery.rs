@@ -47,7 +47,7 @@ pub enum PanicPhase {
     /// Inside `AppSpec::poll`.
     Poll,
     /// Inside an element or window input/lifecycle handler (`on_press`, `on_key`, `on_drag`,
-    /// `on_mount`, `on_focus`, `on_visibility`, `on_modifiers`, `on_ime`, etc.).
+    /// `on_mount`, `on_unmount`, `on_focus`, `on_visibility`, `on_modifiers`, `on_ime`, etc.).
     Handler,
     /// Inside `Runtime::update` / `AppHandle::update` or a window lifecycle callback
     /// (`on_ready`, `on_close`, `on_rest`, `on_window_geometry`, etc.).
