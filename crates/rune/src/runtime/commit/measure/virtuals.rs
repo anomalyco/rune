@@ -516,6 +516,9 @@ fn measure_one_virtual(
 ) -> bool {
     let nodes = ctx.nodes;
     let mut retry = false;
+    let unsettled = if !ctx.pass.forced() && virtuals.len() > 1 {
+        nested_anchor::unsettled_nested_rows(nodes, virtuals, path, ci, ctx.path_ids, ctx.node_index, ctx.scrolls, ctx.scroll_requests, ctx.pin_bottom)
+    } else { Vec::new() };
     let (horizontal, sole_scroll_child, nested, si) = {
         let Some(v) = virtuals.get_mut(path) else { return false };
     if v.is_grid() {
@@ -554,7 +557,7 @@ fn measure_one_virtual(
     } else {
         let mut expected = v.mounted_indices();
         let mut in_lockstep = true;
-        for n in children(nodes, ci).map(|c| &nodes[c]) {
+        for (c, n) in children(nodes, ci).map(|c| (c, &nodes[c])) {
             let Some(key) = n.key.as_deref() else { continue };
             let idx = if in_lockstep
                 && let Some(cand) = expected.next()
@@ -566,11 +569,12 @@ fn measure_one_virtual(
                 v.index_of(key)
             };
             if let Some(idx) = idx {
+                let skip = !unsettled.is_empty() && unsettled.contains(&c);
                 if let Some(undo) = ctx.splice_undo.as_mut() {
-                    undo.record_measured_row(path, v, idx);
+                    if !skip { undo.record_measured_row(path, v, idx); }
                     undo.record_no_anchor(path, v, idx, n.scroll_edges.no_anchor);
                 }
-                v.set_row_height(idx, if v.horizontal { n.local.w } else { n.local.h });
+                if !skip { v.set_row_height(idx, if v.horizontal { n.local.w } else { n.local.h }); }
                 v.set_row_no_anchor(idx, n.scroll_edges.no_anchor);
             }
         }
