@@ -55,27 +55,26 @@ unsafe fn filter_type_listed(filter_cls: &'static AnyClass, kind: &NSString) -> 
     }
 }
 
-/// Validates whether `filter` accepts KVC `key` before calling `setValue:forKey:`.
+/// Validates whether `filter` advertises `key` in `-inputKeys` before calling
+/// `setValue:forKey:`. Returns `false` whenever `-inputKeys` is absent or returns `nil` so
+/// callers never invoke unchecked KVC setters and instead fall back cleanly to `Popover`.
 ///
 /// # Safety
 /// Must be called with a live `CAFilter` instance.
 unsafe fn filter_accepts_key(filter: &AnyObject, key: &NSString) -> bool {
     let cls = AnyObject::class(filter);
-    if !cls.responds_to(sel!(setValue:forKey:)) {
+    if !cls.responds_to(sel!(setValue:forKey:)) || !cls.responds_to(sel!(inputKeys)) {
         return false;
     }
-    if cls.responds_to(sel!(inputKeys)) {
-        // SAFETY: verified `-inputKeys` exists; returns `NSArray<NSString *> *` or `nil`.
-        unsafe {
-            let keys: *mut AnyObject = msg_send![filter, inputKeys];
-            let Some(keys) = keys.as_ref() else {
-                return false;
-            };
-            let contains: Bool = msg_send![keys, containsObject: key];
-            return contains.as_bool();
-        }
+    // SAFETY: verified `-inputKeys` exists; returns `NSArray<NSString *> *` or `nil`.
+    unsafe {
+        let keys: *mut AnyObject = msg_send![filter, inputKeys];
+        let Some(keys) = keys.as_ref() else {
+            return false;
+        };
+        let contains: Bool = msg_send![keys, containsObject: key];
+        contains.as_bool()
     }
-    true
 }
 
 /// Safely sets a validated KVC key on `filter`; returns `false` if the key is rejected.
