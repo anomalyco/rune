@@ -333,17 +333,18 @@ impl Browser {
         let initial_suspended = window.html_canvas().as_ref().is_some_and(|c| {
             web_math::initial_web_suspended(health::canvas_hidden_or_detached(c), css, fit_height)
         });
+        let start_covered = web_math::web_surface_covered(
+            !doc_visible,
+            initial_suspended,
+            self.occluded,
+        );
         let draw = match gpu {
             Some(ready) => match gpu::gpu_side(
                 ready,
                 gpu::GpuSideConfig {
                     canvas: window.html_canvas(),
                     size: physical,
-                    start_covered: web_math::web_surface_covered(
-                        !doc_visible,
-                        initial_suspended,
-                        self.occluded,
-                    ),
+                    start_covered,
                     transparent: self.transparent,
                     policy: self.gpu_loss_policy,
                 },
@@ -539,6 +540,9 @@ impl Browser {
             band: None,
             size: physical,
             on_ready,
+            first_ready: web_math::ready::WebFirstReady::default(),
+            ready_alive: std::rc::Rc::new(std::cell::Cell::new(true)),
+            initial_covered_polled: false,
             frame_reports,
             observability,
             late_fonts,
@@ -562,6 +566,13 @@ impl Browser {
         if run.pinch_zoom_eligible() && run.input.pinch_scale > 1.0 {
             let _ = run.sync_surface_scale(&window);
         }
+        let is_quitting = self.shared.quitting.load(std::sync::atomic::Ordering::Acquire);
+        let should_end = if terminal_init_error.is_some() || is_quitting {
+            run.disarm_first_ready();
+            false
+        } else {
+            run.init_first_ready(now, start_covered, &window)
+        };
         *self.running.borrow_mut() = Some(run);
         if !queued_shared.is_empty() {
             for island in queued_shared {
@@ -585,7 +596,9 @@ impl Browser {
         if let Some(reason) = terminal_init_error {
             self.enter_terminal_gpu_loss(reason.clone());
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &reason);
-        } else {
+        } else if should_end || is_quitting {
+            self.retire_primary_or_end(event_loop);
+        } else if !start_covered {
             self.request_primary_redraw();
         }
     }

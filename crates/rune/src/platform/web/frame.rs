@@ -1,6 +1,6 @@
 //! Per-frame redraw loop and host frame request application.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use rune_window::{event_loop::{ActiveEventLoop, EventLoopProxy}, platform::web::WindowExtWebSys, window::Window};
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo};
@@ -255,25 +255,28 @@ impl FrameHost for WebFrameHost<'_> {
         }
         self.r.frame_reports.clear_input();
         self.r.last_presented = None;
-        match web_math::web_miss_action(missed) {
-            web_math::WebMissAction::Fatal => {
+        let retry = match web_math::web_miss_action(missed) {
+            web_math::WebMissAction::Fatal if self.r.presented || !self.r.is_covered_now() => {
                 self.fatal_error = Some("WebGPU canvas acquisition failed".into());
+                return;
             }
-            web_math::WebMissAction::CoveredOnly => {
-                if !stepped {
-                    self.r.app.covered_wake();
-                    self.r.clipboard.flush_core(self.r.app.rt_mut());
-                }
-                crate::haptics::flush_live(self.r.app.rt_mut(), false);
-            }
-            web_math::WebMissAction::RetryNextFrame => {
-                if !stepped {
-                    self.r.app.covered_wake();
-                    self.r.clipboard.flush_core(self.r.app.rt_mut());
-                }
-                crate::haptics::flush_live(self.r.app.rt_mut(), false);
-                self.r.request_redraw(self.window);
-            }
+            web_math::WebMissAction::Fatal | web_math::WebMissAction::CoveredOnly => false,
+            web_math::WebMissAction::RetryNextFrame => true,
+        };
+        let polled = if !retry {
+            let (polled, end) = self.r.on_covered_frame_skipped(self.window, stepped);
+            self.should_end |= end;
+            polled
+        } else {
+            false
+        };
+        if !stepped && !polled {
+            self.r.app.covered_wake();
+            self.r.clipboard.flush_core(self.r.app.rt_mut());
+        }
+        crate::haptics::flush_live(self.r.app.rt_mut(), false);
+        if retry {
+            self.r.request_redraw(self.window);
         }
     }
 
@@ -601,17 +604,7 @@ impl FrameHost for WebFrameHost<'_> {
             self.first_presented_at = Some(now);
             crate::marks::mark("web.first.presented");
             self.r.input.presented();
-            // In a task of its own: a click or key that came with the first frame is handled
-            // first, not after what the app starts once it shows (about 9 ms in OpenCode's).
-            if let Some(mut ready) = self.r.on_ready.take() {
-                let handle = self.r.window_handle.clone();
-                let target = self.r.panic_target.clone();
-                after(Duration::ZERO, move || {
-                    let _island = target.enter();
-                    let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Update);
-                    ready(&handle);
-                });
-            }
+            self.r.on_first_frame_presented();
             page_fonts::share_later(self.r.fonts, self.r.shared.clone());
             let proxy = self.proxy.clone();
             full_faces::fetch(

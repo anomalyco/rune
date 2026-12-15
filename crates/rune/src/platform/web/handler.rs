@@ -478,7 +478,9 @@ impl ApplicationHandler<Wake> for Browser {
                     );
                     if release_surface { r.request_release_surface_buffers(window); }
                     let compositor_animating = r.app.compositor_animating();
-                    if !(is_app_wake && release_surface && !requests.woken && !had_updates && !updates_changed && !host_changed && !compositor_animating) {
+                    if !is_app_wake && covered && r.initial_covered_polled && !r.presented {
+                        should_end |= r.finish_covered_start_wake(window, had_updates, any_updated || host_changed || in_canvas_changed);
+                    } else if !(is_app_wake && release_surface && !requests.woken && !had_updates && !updates_changed && !host_changed && !compositor_animating) {
                     let panic_target = &r.panic_target;
                     let outcome = r.app.apply_app_wake(
                         web_math::raf_wake::WebAppWakeInput {
@@ -641,8 +643,11 @@ impl ApplicationHandler<Wake> for Browser {
                 let _island = r.panic_target.enter();
                 let now = Instant::now();
                 let hidden = !self.shared.is_visible();
+                if let Some(window) = self.window.as_ref() { should_end |= r.poll_first_ready_fallback(window, now); }
                 let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
-                let (rest_redraw, idle_reclaim) = if !covered {
+                let (rest_redraw, idle_reclaim) = if should_end {
+                    (false, false)
+                } else if !covered {
                     r.reset_covered_trim();
                     (r.step_rest(crate::window::RestEvent::Woke { now }), r.step_idle_surface_tick(now))
                 } else {
@@ -690,6 +695,7 @@ impl ApplicationHandler<Wake> for Browser {
                             earliest = Some(wall_start + Duration::from_secs_f64(target.max(0.0)));
                         }
                     }
+                    r.fold_first_ready_deadline(&mut earliest);
                 }
             }
         }
@@ -698,11 +704,10 @@ impl ApplicationHandler<Wake> for Browser {
             return;
         }
         if needs_redraw && let Some(window) = &self.window { window.request_redraw(); }
-        if let Some(at) = self.islands.earliest_deadline()
-            && earliest.is_none_or(|best| at < best)
-        {
+        if let Some(at) = self.islands.earliest_deadline() && earliest.is_none_or(|best| at < best) {
             earliest = Some(at);
         }
+        if self.islands.should_exit_loop() { event_loop.exit(); return; }
         let flow = match earliest {
             Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
@@ -718,6 +723,8 @@ impl ApplicationHandler<Wake> for Browser {
         if self.terminal.failed() { return; }
         if matches!(cause, rune_window::event::StartCause::ResumeTimeReached { .. }) {
             let now = Instant::now();
+            let ready_end = self.window.as_ref().is_some_and(|w| self.running.borrow_mut().as_mut().is_some_and(|r| r.poll_first_ready_fallback(w, now)));
+            if ready_end { self.retire_primary_or_end(event_loop); return; }
             let (covered, primary_due) = self.running.borrow().as_ref().map_or((false, false), |r| {
                 let covered = web_math::raf_wake::web_timer_wake_covered(
                     r.raf_wake,
