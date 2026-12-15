@@ -1,0 +1,1 @@
+- `El::adaptive_stream` lets streaming text follow the pace of incoming lines, with a lighter reveal at low speeds and a smoother climb during bursts.

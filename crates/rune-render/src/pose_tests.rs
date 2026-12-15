@@ -120,7 +120,7 @@ fn plan_disjoint_from_pose_range_rejects_overlapping_enclosing_and_effects() {
 
 #[test]
 fn has_ready_pose_targets_fails_closed_when_stationary_target_or_pipeline_missing() {
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut layers = Layers::default();
     assert!(layers.has_ready_pose_targets(fmt, 0, true));
 

@@ -25,7 +25,7 @@ impl DevicePipelineCache {
     pub fn get_element_shader_pipeline(
         &self,
         key: ElementShaderPipelineKey,
-    ) -> Option<wgpu::RenderPipeline> {
+    ) -> Option<rune_gpu::RenderPipeline> {
         self.write_unsynced(|s| s.element_shader_pipelines.get(&key)).flatten()
     }
 
@@ -56,7 +56,7 @@ impl DevicePipelineCache {
     pub fn put_element_shader_pipeline(
         &self,
         key: ElementShaderPipelineKey,
-        value: wgpu::RenderPipeline,
+        value: rune_gpu::RenderPipeline,
     ) {
         let mut value = Some(value);
         let mut wakes = Vec::new();
@@ -94,7 +94,7 @@ impl DevicePipelineCache {
     /// renderer sharing this device wakes `wake`.
     pub fn sync_element_shader_watchers(
         &self,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         watched_hashes: &[u64],
         wake: &Arc<Wake>,
     ) {

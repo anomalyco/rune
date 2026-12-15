@@ -448,12 +448,12 @@ impl Renderer {
             matches!(
                 rune_gpu::health::poll(
                     &device,
-                    wgpu::PollType::Wait {
+                    rune_gpu::PollType::Wait {
                         submission_index: None,
                         timeout: Some(std::time::Duration::ZERO),
                     },
                 ),
-                Ok(wgpu::PollStatus::QueueEmpty)
+                Ok(rune_gpu::PollStatus::QueueEmpty)
             )
         });
         #[cfg(target_arch = "wasm32")]
@@ -482,7 +482,7 @@ impl Renderer {
     /// retained damage to `Cold` (returning `true` when invalidated so callers never draw garbage).
     pub fn promote_damage_retained_with(
         &mut self,
-        promote: impl FnMut(&wgpu::Texture) -> Option<rune_gpu::PurgeableState>,
+        promote: impl FnMut(&rune_gpu::Texture) -> Option<rune_gpu::PurgeableState>,
     ) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let retired = d.retained.promote_or_invalidate_with(promote);

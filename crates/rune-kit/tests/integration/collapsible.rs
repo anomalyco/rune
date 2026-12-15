@@ -558,24 +558,12 @@ fn grow_header_title_with_wraps_cleanly_in_ltr_and_rtl_and_keeps_single_line_hei
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let k = Kit::neutral(true);
-        col()
-            .w(220.0)
-            .gap(8.0)
-            .child(
-                Collapsible::new("Accessible multi-line LTR", false)
-                    .arrow_always()
-                    .arrow_start()
-                    .grow_header()
-                    .title_with(|font, ink| {
-                        text(LONG_TITLE).key("wrap-title").font(font).color(ink).wrap().shrink().min_w(0.0)
-                    })
-                    .trailing(Button::new("Act").control_size(ControlSize::Small).build(&k).key("act"))
-                    .build(&k)
-                    .key("multi-ltr"),
-            )
-            .child(
-                col().w_full().dir(Direction::Rtl).child(
-                    Collapsible::new("Accessible multi-line RTL", false)
+        el().w_full().h_full().child(
+            col()
+                .w(220.0)
+                .gap(8.0)
+                .child(
+                    Collapsible::new("Accessible multi-line LTR", false)
                         .arrow_always()
                         .arrow_start()
                         .grow_header()
@@ -584,34 +572,48 @@ fn grow_header_title_with_wraps_cleanly_in_ltr_and_rtl_and_keeps_single_line_hei
                         })
                         .trailing(Button::new("Act").control_size(ControlSize::Small).build(&k).key("act"))
                         .build(&k)
-                        .key("multi-rtl"),
+                        .key("multi-ltr"),
+                )
+                .child(
+                    col().w_full().dir(Direction::Rtl).child(
+                        Collapsible::new("Accessible multi-line RTL", false)
+                            .arrow_always()
+                            .arrow_start()
+                            .grow_header()
+                            .title_with(|font, ink| {
+                                text(LONG_TITLE).key("wrap-title").font(font).color(ink).wrap().shrink().min_w(0.0)
+                            })
+                            .trailing(Button::new("Act").control_size(ControlSize::Small).build(&k).key("act"))
+                            .build(&k)
+                            .key("multi-rtl"),
+                    ),
+                )
+                .child(
+                    Collapsible::new("Short", false)
+                        .arrow_always()
+                        .arrow_start()
+                        .grow_header()
+                        .title_with(|font, ink| {
+                            text("Short").key("wrap-title").font(font).color(ink).wrap().shrink().min_w(0.0)
+                        })
+                        .trailing(Button::new("Act").control_size(ControlSize::Small).build(&k).key("act"))
+                        .build(&k)
+                        .key("single-default"),
+                )
+                .child(
+                    Collapsible::new("Short small", false)
+                        .control_size(ControlSize::Small)
+                        .arrow_always()
+                        .arrow_start()
+                        .grow_header()
+                        .title_with(|font, ink| {
+                            text("Short").key("wrap-title").font(font).color(ink).wrap().shrink().min_w(0.0)
+                        })
+                        .trailing(Button::new("Act").control_size(ControlSize::Mini).build(&k).key("act"))
+                        .build(&k)
+                        .key("single-small"),
                 ),
-            )
-            .child(
-                Collapsible::new("Short", false)
-                    .arrow_always()
-                    .arrow_start()
-                    .grow_header()
-                    .title_with(|font, ink| {
-                        text("Short").key("wrap-title").font(font).color(ink).wrap().shrink().min_w(0.0)
-                    })
-                    .trailing(Button::new("Act").control_size(ControlSize::Small).build(&k).key("act"))
-                    .build(&k)
-                    .key("single-default"),
-            )
-            .child(
-                Collapsible::new("Short small", false)
-                    .control_size(ControlSize::Small)
-                    .arrow_always()
-                    .arrow_start()
-                    .grow_header()
-                    .title_with(|font, ink| {
-                        text("Short").key("wrap-title").font(font).color(ink).wrap().shrink().min_w(0.0)
-                    })
-                    .trailing(Button::new("Act").control_size(ControlSize::Mini).build(&k).key("act"))
-                    .build(&k)
-                    .key("single-small"),
-            )
+        )
     }
 
     let mut rt = Runtime::new((), view, (260.0, 600.0), Env::new(true, 1.0));
@@ -673,28 +675,30 @@ fn grow_header_start_arrow_interactions_keyboard_and_clean_a11y() {
 
     fn view(s: &InteractiveApp, _: &mut Cx<InteractiveApp>) -> El {
         let k = Kit::neutral(true);
-        col().w(220.0).child(
-            Collapsible::new("Accessible summary", s.open)
-                .arrow_always()
-                .arrow_start()
-                .grow_header()
-                .title_with(|font, ink| {
-                    text(VISUAL_TITLE).key("wrap-title").font(font).color(ink).wrap().shrink().min_w(0.0)
-                })
-                .trailing(
-                    Button::new("Reset")
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut InteractiveApp| s.trailing_clicks += 1)
-                        .build(&k)
-                        .key("reset"),
-                )
-                .on_toggle(|s: &mut InteractiveApp| {
-                    s.open = !s.open;
-                    s.toggles += 1;
-                })
-                .child(text("Section body"))
-                .build(&k)
-                .key("section"),
+        el().w_full().h_full().child(
+            col().w(220.0).child(
+                Collapsible::new("Accessible summary", s.open)
+                    .arrow_always()
+                    .arrow_start()
+                    .grow_header()
+                    .title_with(|font, ink| {
+                        text(VISUAL_TITLE).key("wrap-title").font(font).color(ink).wrap().shrink().min_w(0.0)
+                    })
+                    .trailing(
+                        Button::new("Reset")
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut InteractiveApp| s.trailing_clicks += 1)
+                            .build(&k)
+                            .key("reset"),
+                    )
+                    .on_toggle(|s: &mut InteractiveApp| {
+                        s.open = !s.open;
+                        s.toggles += 1;
+                    })
+                    .child(text("Section body"))
+                    .build(&k)
+                    .key("section"),
+            ),
         )
     }
 
@@ -770,49 +774,51 @@ fn wrap_wraps_default_title_across_all_three_arrow_placements() {
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let k = Kit::neutral(true);
-        col()
-            .w(220.0)
-            .gap(8.0)
-            .child(Collapsible::new(LONG_TITLE, false).arrow_always().wrap().build(&k).key("after"))
-            .child(Collapsible::new(LONG_TITLE, false).arrow_always().arrow_start().wrap().build(&k).key("start"))
-            .child(Collapsible::new(LONG_TITLE, false).arrow_always().arrow_end().wrap().build(&k).key("end"))
-            .child(
-                Collapsible::new(LONG_TITLE, false)
-                    .arrow_always()
-                    .wrap()
-                    .trailing(Button::new("Go").control_size(ControlSize::Small).build(&k).key("go"))
-                    .build(&k)
-                    .key("after-trailing"),
-            )
-            .child(
-                Collapsible::new(LONG_TITLE, false)
-                    .arrow_always()
-                    .arrow_start()
-                    .wrap()
-                    .trailing(Button::new("Go").control_size(ControlSize::Small).build(&k).key("go"))
-                    .build(&k)
-                    .key("start-trailing"),
-            )
-            .child(
-                Collapsible::new(LONG_TITLE, false)
-                    .arrow_always()
-                    .arrow_end()
-                    .wrap()
-                    .trailing(Button::new("Go").control_size(ControlSize::Small).build(&k).key("go"))
-                    .build(&k)
-                    .key("end-trailing"),
-            )
-            .child(Collapsible::new("Short", false).arrow_always().wrap().build(&k).key("short"))
-            .child(
-                col().w_full().dir(Direction::Rtl).child(
+        el().w_full().h_full().child(
+            col()
+                .w(220.0)
+                .gap(8.0)
+                .child(Collapsible::new(LONG_TITLE, false).arrow_always().wrap().build(&k).key("after"))
+                .child(Collapsible::new(LONG_TITLE, false).arrow_always().arrow_start().wrap().build(&k).key("start"))
+                .child(Collapsible::new(LONG_TITLE, false).arrow_always().arrow_end().wrap().build(&k).key("end"))
+                .child(
+                    Collapsible::new(LONG_TITLE, false)
+                        .arrow_always()
+                        .wrap()
+                        .trailing(Button::new("Go").control_size(ControlSize::Small).build(&k).key("go"))
+                        .build(&k)
+                        .key("after-trailing"),
+                )
+                .child(
+                    Collapsible::new(LONG_TITLE, false)
+                        .arrow_always()
+                        .arrow_start()
+                        .wrap()
+                        .trailing(Button::new("Go").control_size(ControlSize::Small).build(&k).key("go"))
+                        .build(&k)
+                        .key("start-trailing"),
+                )
+                .child(
                     Collapsible::new(LONG_TITLE, false)
                         .arrow_always()
                         .arrow_end()
                         .wrap()
+                        .trailing(Button::new("Go").control_size(ControlSize::Small).build(&k).key("go"))
                         .build(&k)
-                        .key("end-rtl"),
+                        .key("end-trailing"),
+                )
+                .child(Collapsible::new("Short", false).arrow_always().wrap().build(&k).key("short"))
+                .child(
+                    col().w_full().dir(Direction::Rtl).child(
+                        Collapsible::new(LONG_TITLE, false)
+                            .arrow_always()
+                            .arrow_end()
+                            .wrap()
+                            .build(&k)
+                            .key("end-rtl"),
+                    ),
                 ),
-            )
+        )
     }
 
     let mut rt = Runtime::new((), view, (260.0, 1400.0), Env::new(true, 1.0));

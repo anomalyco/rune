@@ -303,14 +303,14 @@ fn help_tooltip_overlapping_native_view_occludes_and_dismissal_restores() {
 fn presented_detects_non_modal_occlusion_open_move_and_close() {
     use crate::window::Presented;
 
-    let cfg = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let cfg = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 240,
         height: 160,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: Vec::new(),
         color_space: Default::default(),
     };

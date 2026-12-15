@@ -72,7 +72,7 @@ impl SubtreeReadbackQueue {
             let target_format = renderer.subtree_target_format(capture.srgb_blend);
             let bgra = matches!(
                 target_format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+                rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb
             );
             let srgb_target = target_format.is_srgb();
             let readback = renderer.render_subtree_to_readback(
@@ -89,7 +89,7 @@ impl SubtreeReadbackQueue {
             readback
                 .buffer()
                 .slice(..)
-                .map_async(wgpu::MapMode::Read, move |res| {
+                .map_async(rune_gpu::MapMode::Read, move |res| {
                     let outcome = res.map_err(|e| format!("GPU readback failed: {e}"));
                     *crate::sync::lock_unpoisoned(&slot) = Some(outcome);
                     wake_map();
@@ -110,7 +110,7 @@ impl SubtreeReadbackQueue {
     #[must_use]
     pub(crate) fn poll(
         &mut self,
-        device: Option<&wgpu::Device>,
+        device: Option<&rune_gpu::Device>,
         gpu_lost: bool,
     ) -> Vec<SubtreeReadbackResult> {
         if self.in_flight.is_empty() {
@@ -119,7 +119,7 @@ impl SubtreeReadbackQueue {
         if gpu_lost
             || device.is_some_and(|device| {
                 matches!(
-                    rune_gpu::health::poll(device, wgpu::PollType::Poll),
+                    rune_gpu::health::poll(device, rune_gpu::PollType::Poll),
                     Err(rune_gpu::health::PollFailed::Lost)
                 )
             })

@@ -42,11 +42,11 @@ pub(super) trait HeadlessApp {
     fn has_compositor(&self) -> bool;
     #[cfg(not(target_arch = "wasm32"))]
     fn compositor_animating(&self) -> bool { false }
-    fn compositor_features(&self) -> wgpu::Features;
+    fn compositor_features(&self) -> rune_gpu::Features;
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool;
     fn release_compositor_gpu(&mut self) {}
     fn drop_compositor(&mut self) {}
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String>;
     #[cfg(not(target_arch = "wasm32"))]
     fn text_idle_owed(&self) -> bool { false }
     #[cfg(not(target_arch = "wasm32"))]
@@ -302,8 +302,8 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         self.comp.as_ref().is_some_and(|c| c.animating())
             || self.rt.core().frame.compositor_redraw_requested()
     }
-    fn compositor_features(&self) -> wgpu::Features {
-        self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
+    fn compositor_features(&self) -> rune_gpu::Features {
+        self.comp.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool {
         let Some(comp) = self.comp.as_deref_mut() else { return false };
@@ -319,7 +319,7 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
             c.release_gpu();
         }
     }
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))
     }
     #[cfg(not(target_arch = "wasm32"))]

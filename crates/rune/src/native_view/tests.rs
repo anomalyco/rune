@@ -616,14 +616,14 @@ fn paint_order_dedup_matching_and_transaction_settle_gate() {
 fn presented_detects_native_view_changes_without_retaining_slot() {
     use crate::window::Presented;
 
-    let cfg = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let cfg = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 200,
         height: 100,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: Vec::new(),
         color_space: Default::default(),
     };

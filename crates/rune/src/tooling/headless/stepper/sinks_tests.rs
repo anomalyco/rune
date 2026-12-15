@@ -11,13 +11,13 @@ use crate::tooling::{CaptureEncode, CapturedGpuFrame, GpuFrameRequest, GpuFrameS
 #[test]
 fn stepper_capture_plan_and_rgb10a2_linear_decode() {
     struct DummySink {
-        format: Option<wgpu::TextureFormat>,
+        format: Option<rune_gpu::TextureFormat>,
         encode: CaptureEncode,
     }
     impl GpuFrameSink for DummySink {
-        fn format(&self) -> Option<wgpu::TextureFormat> { self.format }
+        fn format(&self) -> Option<rune_gpu::TextureFormat> { self.format }
         fn encode(&self) -> CaptureEncode { self.encode }
-        fn acquire(&mut self, _: &wgpu::Device, _: &GpuFrameRequest) -> Result<wgpu::Texture, String> {
+        fn acquire(&mut self, _: &rune_gpu::Device, _: &GpuFrameRequest) -> Result<rune_gpu::Texture, String> {
             Err("unused".into())
         }
         fn on_complete(&mut self, _: CapturedGpuFrame) -> Result<(), String> { Ok(()) }
@@ -36,7 +36,7 @@ fn stepper_capture_plan_and_rgb10a2_linear_decode() {
     let plan = resolve_stepper_capture_plan(None, HeadlessPixelFormat::LinearRgba16F, Some(true));
     assert_eq!(
         (plan.render_format, plan.sink_format, plan.srgb_blend, plan.needs_hdr_pass),
-        (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float, false, false),
+        (rune_gpu::TextureFormat::Rgba16Float, rune_gpu::TextureFormat::Rgba16Float, false, false),
     );
 
     let drv_native = GpuSinkDriver::try_new(
@@ -48,12 +48,12 @@ fn stepper_capture_plan_and_rgb10a2_linear_decode() {
         resolve_stepper_capture_plan(Some(&drv_native), HeadlessPixelFormat::LinearRgba16F, Some(true));
     assert_eq!(
         (plan.render_format, plan.sink_format, plan.srgb_blend, plan.needs_hdr_pass),
-        (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float, false, false),
+        (rune_gpu::TextureFormat::Rgba16Float, rune_gpu::TextureFormat::Rgba16Float, false, false),
     );
 
     let drv_bgra = GpuSinkDriver::try_new(
         Box::new(DummySink {
-            format: Some(wgpu::TextureFormat::Bgra8Unorm),
+            format: Some(rune_gpu::TextureFormat::Bgra8Unorm),
             encode: CaptureEncode::Native,
         }),
         1,
@@ -63,7 +63,7 @@ fn stepper_capture_plan_and_rgb10a2_linear_decode() {
         resolve_stepper_capture_plan(Some(&drv_bgra), HeadlessPixelFormat::SrgbRgba8, Some(false));
     assert_eq!(
         (plan.render_format, plan.sink_format, plan.srgb_blend, plan.needs_hdr_pass),
-        (wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8Unorm, true, false),
+        (rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8Unorm, true, false),
     );
 
     let drv_pq = GpuSinkDriver::try_new(
@@ -75,13 +75,13 @@ fn stepper_capture_plan_and_rgb10a2_linear_decode() {
         resolve_stepper_capture_plan(Some(&drv_pq), HeadlessPixelFormat::SrgbRgba8, Some(true));
     assert_eq!(
         (plan.render_format, plan.sink_format, plan.srgb_blend, plan.needs_hdr_pass),
-        (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgb10a2Unorm, false, true),
+        (rune_gpu::TextureFormat::Rgba16Float, rune_gpu::TextureFormat::Rgb10a2Unorm, false, true),
     );
 
     assert!(
         GpuSinkDriver::try_new(
             Box::new(DummySink {
-                format: Some(wgpu::TextureFormat::R8Unorm),
+                format: Some(rune_gpu::TextureFormat::R8Unorm),
                 encode: CaptureEncode::Native,
             }),
             1,
@@ -90,7 +90,7 @@ fn stepper_capture_plan_and_rgb10a2_linear_decode() {
     );
 
     let packed = 1023u32 | (512u32 << 10) | (3u32 << 30);
-    let lin10 = decode_raw_to_linear_f32(&packed.to_le_bytes(), wgpu::TextureFormat::Rgb10a2Unorm);
+    let lin10 = decode_raw_to_linear_f32(&packed.to_le_bytes(), rune_gpu::TextureFormat::Rgb10a2Unorm);
     assert_eq!(lin10.len(), 4);
     assert!((lin10[0] - 1.0).abs() < 1e-4);
     assert!((lin10[1] - 512.0 / 1023.0).abs() < 1e-4);
@@ -105,7 +105,7 @@ fn timestamp_map_classification_and_decode() {
 
     assert_eq!(classify_timestamp_map(true, Some(Ok(()))), (true, true, false));
     assert_eq!(
-        classify_timestamp_map(true, Some(Err(wgpu::BufferAsyncError))),
+        classify_timestamp_map(true, Some(Err(rune_gpu::BufferAsyncError))),
         (false, false, true),
     );
     assert_eq!(classify_timestamp_map(true, None), (false, false, true));
@@ -206,21 +206,21 @@ mod gpu_tests {
     struct GpuSinkLog {
         events: Vec<String>,
         requests: Vec<GpuFrameRequest>,
-        completed: Vec<(usize, wgpu::TextureFormat, ColorInfo, f64)>,
+        completed: Vec<(usize, rune_gpu::TextureFormat, ColorInfo, f64)>,
         finish_calls: usize,
     }
 
     struct MockGpuSink {
-        format: Option<wgpu::TextureFormat>,
+        format: Option<rune_gpu::TextureFormat>,
         log: Arc<Mutex<GpuSinkLog>>,
-        pool: Vec<wgpu::Texture>,
+        pool: Vec<rune_gpu::Texture>,
         fail_acquire_at: Option<usize>,
         fail_before_submit_at: Option<usize>,
         fail_complete_at: Option<usize>,
     }
 
     impl MockGpuSink {
-        fn new(format: Option<wgpu::TextureFormat>, log: Arc<Mutex<GpuSinkLog>>) -> Self {
+        fn new(format: Option<rune_gpu::TextureFormat>, log: Arc<Mutex<GpuSinkLog>>) -> Self {
             Self {
                 format,
                 log,
@@ -233,15 +233,15 @@ mod gpu_tests {
     }
 
     impl GpuFrameSink for MockGpuSink {
-        fn format(&self) -> Option<wgpu::TextureFormat> {
+        fn format(&self) -> Option<rune_gpu::TextureFormat> {
             self.format
         }
 
         fn acquire(
             &mut self,
-            device: &wgpu::Device,
+            device: &rune_gpu::Device,
             request: &GpuFrameRequest,
-        ) -> Result<wgpu::Texture, String> {
+        ) -> Result<rune_gpu::Texture, String> {
             {
                 let mut log = self.log.lock().unwrap();
                 log.events.push(format!("acquire:{}", request.index));
@@ -258,16 +258,16 @@ mod gpu_tests {
             }) {
                 return Ok(self.pool.swap_remove(pos));
             }
-            Ok(device.create_texture(&wgpu::TextureDescriptor {
+            Ok(device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some("stepper-mock-gpu-sink"),
-                size: wgpu::Extent3d {
+                size: rune_gpu::Extent3d {
                     width: request.width,
                     height: request.height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format: request.format,
                 usage: request.required_usage,
                 view_formats: &[],
@@ -276,7 +276,7 @@ mod gpu_tests {
 
         fn before_submit(
             &mut self,
-            encoder: &mut wgpu::CommandEncoder,
+            encoder: &mut rune_gpu::CommandEncoder,
             request: &GpuFrameRequest,
         ) -> Result<(), String> {
             encoder.insert_debug_marker("stepper-gpu-sink-before-submit");
@@ -397,7 +397,7 @@ mod gpu_tests {
         {
             let g = log.lock().unwrap();
             assert_eq!(&g.events[0..3], &["acquire:0", "before_submit:0", "on_complete:0"]);
-            assert_eq!(g.requests[0].required_usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+            assert_eq!(g.requests[0].required_usage, rune_gpu::TextureUsages::RENDER_ATTACHMENT);
             assert!(!g.requests[0].needs_copy_src());
         }
         assert!(
@@ -427,7 +427,7 @@ mod gpu_tests {
         let combo_cpu = Arc::new(Mutex::new(CpuSinkLog::default()));
         let mut combo = anim_app()
             .gpu_frame_sink(MockGpuSink::new(
-                Some(wgpu::TextureFormat::Rgba16Float),
+                Some(rune_gpu::TextureFormat::Rgba16Float),
                 Arc::clone(&combo_gpu),
             ))
             .frame_sink(MockCpuSink::new(Arc::clone(&combo_cpu)))
@@ -440,9 +440,9 @@ mod gpu_tests {
             combo.step_frame().expect("step combo");
             let rgba = combo.read_rgba_buffer().expect("readback with companion sinks");
             let g = combo_gpu.lock().unwrap();
-            assert_eq!(g.requests[i].format, wgpu::TextureFormat::Rgba16Float);
+            assert_eq!(g.requests[i].format, rune_gpu::TextureFormat::Rgba16Float);
             assert!(g.requests[i].needs_copy_src());
-            assert_eq!(g.completed[i].1, wgpu::TextureFormat::Rgba16Float);
+            assert_eq!(g.completed[i].1, rune_gpu::TextureFormat::Rgba16Float);
             assert_eq!(g.completed[i].2.transfer, Transfer::Linear);
             let c = combo_cpu.lock().unwrap();
             assert_eq!(c.frames.len(), i + 1);
@@ -455,7 +455,7 @@ mod gpu_tests {
         // Unsupported format fails cleanly at build time.
         let bad_log = Arc::new(Mutex::new(GpuSinkLog::default()));
         let bad = anim_app()
-            .gpu_frame_sink(MockGpuSink::new(Some(wgpu::TextureFormat::R8Unorm), bad_log))
+            .gpu_frame_sink(MockGpuSink::new(Some(rune_gpu::TextureFormat::R8Unorm), bad_log))
             .headless_stepper_with_gpu(gpu, HeadlessStepperConfig::default().scale(1.0));
         let bad_err = bad.err().expect("R8Unorm must fail");
         assert!(bad_err.contains("unsupported GpuFrameSink texture format"), "got {bad_err}");
@@ -560,7 +560,7 @@ mod gpu_tests {
                 "{label}: subframes must not emit separately to gpu sink",
             );
             assert!(
-                g.requests[i].required_usage.contains(wgpu::TextureUsages::COPY_DST),
+                g.requests[i].required_usage.contains(rune_gpu::TextureUsages::COPY_DST),
                 "{label}: shuttered native gpu sink must request COPY_DST for averaged upload",
             );
             let c = cpu_log.lock().unwrap();
@@ -615,7 +615,7 @@ mod gpu_tests {
         assert_eq!(comp_pass.gpu_ms, comp_timings.gpu_ms);
 
         let has_encoder_ts = comp_timed.gpu().device.features().contains(
-            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+            rune_gpu::Features::TIMESTAMP_QUERY | rune_gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
         );
         if !has_encoder_ts {
             assert!(
@@ -640,7 +640,7 @@ mod gpu_tests {
         if let Some(gpu) = Gpu::test_headless() {
             let gpu = Arc::new(gpu);
             let has_both = gpu.device.features().contains(
-                wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+                rune_gpu::Features::TIMESTAMP_QUERY | rune_gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
             );
             let mut shared_comp = HeadlessStepper::with_gpu(
                 anim_app().compositor(DefaultUiCompositor),
@@ -667,18 +667,18 @@ mod gpu_tests {
         let Some(gpu) = Gpu::test_headless() else { return };
         let Some(mut timer) = GpuTimer::new(&gpu) else { return };
 
-        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
         timer.read_buffer().destroy();
         assert!(timer.read_ms(&gpu.device).is_none());
         drop(rune_core::task::block_on(scope.pop()));
 
-        let check = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let check = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
         let mapped = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&mapped);
-        timer.read_buffer().slice(..).map_async(wgpu::MapMode::Read, move |res| {
+        timer.read_buffer().slice(..).map_async(rune_gpu::MapMode::Read, move |res| {
             *slot.lock().unwrap() = Some(res.is_ok());
         });
-        rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely())
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely())
             .expect("poll recovered timestamp staging buffer");
         assert_eq!(*mapped.lock().unwrap(), Some(true));
         timer.read_buffer().unmap();

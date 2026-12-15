@@ -25,6 +25,9 @@ mod params;
 mod pipes;
 mod renderer;
 mod sim;
+mod spv;
+#[cfg(test)]
+mod spv_tests;
 mod support;
 #[cfg(test)]
 mod tests;

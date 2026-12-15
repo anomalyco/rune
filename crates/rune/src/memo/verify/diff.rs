@@ -307,6 +307,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         launch_fill,
         hold_landing,
         row_face,
+        adaptive_stream,
         press_color,
         hover_border,
         press_border,
@@ -460,6 +461,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         && a.launch_fill == *launch_fill
         && a.hold_landing == *hold_landing
         && a.row_face == *row_face
+        && opt_f32_eq(a.adaptive_stream, *adaptive_stream)
         && a.press_color == *press_color
         && a.hover_border == *hover_border
         && a.press_border == *press_border

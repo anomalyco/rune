@@ -7,8 +7,8 @@ use crate::tooling::CaptureEncode;
 /// Returns `true` when `format` carries more than 8 bits per color channel and should preserve
 /// depth through `--video` (`rgba64le`) and `--out` (16-bit PNG).
 #[inline]
-pub(crate) const fn is_high_depth_format(format: wgpu::TextureFormat) -> bool {
-    matches!(format, wgpu::TextureFormat::Rgb10a2Unorm | wgpu::TextureFormat::Rgba16Float)
+pub(crate) const fn is_high_depth_format(format: rune_gpu::TextureFormat) -> bool {
+    matches!(format, rune_gpu::TextureFormat::Rgb10a2Unorm | rune_gpu::TextureFormat::Rgba16Float)
 }
 
 /// Bit-exact 10-bit unsigned (`0..=1023`) to 16-bit unsigned (`0..=65535`) expansion via top-bit
@@ -115,18 +115,18 @@ pub(crate) fn rgba16le_to_rgba8(rgba64le: &[u8]) -> Vec<u8> {
 /// output straight alpha).
 pub(crate) fn decode_readback_to_srgb_rgba8(
     mut raw: Vec<u8>,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     premultiplied: bool,
 ) -> Vec<u8> {
     match format {
-        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => raw,
-        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+        rune_gpu::TextureFormat::Rgba8Unorm | rune_gpu::TextureFormat::Rgba8UnormSrgb => raw,
+        rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb => {
             for px in raw.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
             raw
         }
-        wgpu::TextureFormat::Rgb10a2Unorm => {
+        rune_gpu::TextureFormat::Rgb10a2Unorm => {
             for px in raw.as_chunks_mut::<4>().0 {
                 let v = u32::from_le_bytes(*px);
                 let r = (v & 0x3ff) as f32 / 1023.0;
@@ -145,7 +145,7 @@ pub(crate) fn decode_readback_to_srgb_rgba8(
             }
             raw
         }
-        wgpu::TextureFormat::Rgba16Float => {
+        rune_gpu::TextureFormat::Rgba16Float => {
             let mut out = Vec::with_capacity(raw.len() / 2);
             for px in raw.as_chunks::<8>().0 {
                 let r = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]]));
@@ -178,16 +178,16 @@ pub(crate) fn decode_readback_to_srgb_rgba8(
 ///   for HDR modes), and quantizes cleanly to 16-bit unsigned LE integers.
 pub(crate) fn decode_readback_to_rgba64le(
     raw: &[u8],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     premultiplied: bool,
     srgb_blend: bool,
     encode: CaptureEncode,
 ) -> Vec<u8> {
     match format {
-        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
+        rune_gpu::TextureFormat::Rgba8Unorm | rune_gpu::TextureFormat::Rgba8UnormSrgb => {
             expand_rgba8_to_rgba64le(raw)
         }
-        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+        rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb => {
             let mut out = Vec::with_capacity(raw.len().saturating_mul(2));
             for px in raw.as_chunks::<4>().0 {
                 for c in [px[2], px[1], px[0], px[3]] {
@@ -196,7 +196,7 @@ pub(crate) fn decode_readback_to_rgba64le(
             }
             out
         }
-        wgpu::TextureFormat::Rgb10a2Unorm => {
+        rune_gpu::TextureFormat::Rgb10a2Unorm => {
             if srgb_blend && !encode.is_hdr() {
                 if !premultiplied {
                     return unpack_rgb10a2_to_rgba64le(raw);
@@ -252,7 +252,7 @@ pub(crate) fn decode_readback_to_rgba64le(
             }
             out
         }
-        wgpu::TextureFormat::Rgba16Float => {
+        rune_gpu::TextureFormat::Rgba16Float => {
             let mut out = Vec::with_capacity(raw.len());
             for px in raw.as_chunks::<8>().0 {
                 let r = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]]));
@@ -309,7 +309,7 @@ impl DecodedFrame {
 
     pub(crate) fn decode_raw(
         raw: Vec<u8>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         premultiplied: bool,
         srgb_blend: bool,
         encode: CaptureEncode,

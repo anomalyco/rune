@@ -16,7 +16,7 @@ pub(super) use super::surface::{CPU_MAX_DIM, ResizeRedraw, band_css, set_band_he
 
 enum WebDrawable {
     Cpu,
-    Gpu(wgpu::SurfaceTexture),
+    Gpu(rune_gpu::SurfaceTexture),
 }
 
 enum PreparedWeb {

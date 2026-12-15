@@ -165,9 +165,7 @@ pub fn slot_scissor(
     if instance.params[0] != 0.0
         && let Some(d) = draw
     {
-        let Some(unclipped) = slot_unclipped_rect_px(instance, d) else {
-            return None;
-        };
+        let unclipped = slot_unclipped_rect_px(instance, d)?;
         let bx0 = edge(unclipped[0].floor(), origin[0], size[0]);
         let by0 = edge(unclipped[1].floor(), origin[1], size[1]);
         let bx1 = edge(unclipped[2].ceil(), origin[0], size[0]);

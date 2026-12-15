@@ -9,8 +9,8 @@ impl Renderer {
     #[inline]
     pub(crate) fn prepare_frame_layers(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         instances: &[Instance],
         viewport: (u32, u32),
         staging: &rune_staging::Staging,
@@ -50,8 +50,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_frame_layers_impl(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         instances: &[Instance],
         viewport: (u32, u32),
         staging: &rune_staging::Staging,
@@ -101,7 +101,7 @@ impl Renderer {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn prepare_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance], viewport: (u32, u32)) {
+    pub fn prepare_layers(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance], viewport: (u32, u32)) {
         if super::hooks::get().is_none()
             && (instances.iter().any(|i| i.kind() == Some(Kind::Layer))
                 || !self.layers.plan.is_empty()
@@ -113,7 +113,7 @@ impl Renderer {
     }
 
     #[inline]
-    pub fn prepare_layers_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance], viewport: (u32, u32), scoped_scan: bool) {
+    pub fn prepare_layers_inner(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance], viewport: (u32, u32), scoped_scan: bool) {
         if let Some(h) = super::hooks::get() {
             (h.prepare_layers_inner)(self, device, queue, instances, viewport, scoped_scan);
         } else {
@@ -121,7 +121,7 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn prepare_layers_inner_impl(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance], viewport: (u32, u32), scoped_scan: bool) {
+    pub(crate) fn prepare_layers_inner_impl(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance], viewport: (u32, u32), scoped_scan: bool) {
         let staging = self.uploads.staging(device, queue);
         self.layers.viewport = viewport;
         #[cfg(any(test, feature = "test-hooks"))]
@@ -260,10 +260,10 @@ impl Renderer {
                         }
                     }
                     None => {
-                        let buf = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+                        let buf = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
                             label: Some("layer fade globals"),
                             size: std::mem::size_of::<Globals>() as u64,
-                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
                             mapped_at_creation: false,
                         }));
                         staging.write_buffer(&buf, 0, bytemuck::bytes_of(&globals));
@@ -376,7 +376,7 @@ impl Renderer {
     }
 
     /// Carries out the moves the plan decided, in its order: the one place a target changes pool.
-    fn commit(&mut self, device: &wgpu::Device) {
+    fn commit(&mut self, device: &rune_gpu::Device) {
         for i in 0..self.layers.planner.moves.len() {
             match self.layers.planner.moves[i] {
                 Move::Park(slot) => {
@@ -441,7 +441,7 @@ impl Renderer {
     /// that composites it.
     fn paint_layers(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
         blur_atlas_primary: Option<[u32; 2]>,
         blur_atlas_work: Option<[u32; 2]>,
@@ -559,7 +559,7 @@ impl Renderer {
 
     pub(crate) fn prepare_layer_shader_impl(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
         index: usize,
         shader_idx: usize,
@@ -592,7 +592,7 @@ impl Renderer {
         );
     }
 
-    pub(crate) fn check_layer_shaders_impl(&mut self, device: &wgpu::Device) {
+    pub(crate) fn check_layer_shaders_impl(&mut self, device: &rune_gpu::Device) {
         let has_shaders = self.layers.plan.iter().any(|l| l.planned != Planned::Hidden && l.shader.is_some());
         if has_shaders {
             #[cfg(target_arch = "wasm32")]
@@ -646,7 +646,7 @@ impl Renderer {
     /// `instances` require without acquiring a canvas texture or encoding a GPU frame.
     #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
     #[inline]
-    pub fn precheck_layer_features(&mut self, device: &wgpu::Device, instances: &[Instance]) {
+    pub fn precheck_layer_features(&mut self, device: &rune_gpu::Device, instances: &[Instance]) {
         if let Some(h) = super::hooks::get() {
             (h.precheck_layer_features)(self, device, instances);
         } else {
@@ -658,7 +658,7 @@ impl Renderer {
     }
 
     #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
-    pub(crate) fn precheck_layer_features_impl(&mut self, device: &wgpu::Device, instances: &[Instance]) {
+    pub(crate) fn precheck_layer_features_impl(&mut self, device: &rune_gpu::Device, instances: &[Instance]) {
         let (isolation, plus_lighter, blur) = needed_layer_features(instances);
         if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return; }
         self.check_features(device, |feature| match feature {
@@ -671,7 +671,7 @@ impl Renderer {
     /// Builds and checks the pipelines this frame's layers need (`breaker`), and plans the frame
     /// without the ones the device refused or hasn't taken yet: a dissolve as source-over, a blur
     /// unblurred. Whether layers can isolate; when they can't, each group draws in its parent.
-    fn check_layer_features(&mut self, device: &wgpu::Device) -> (bool, bool) {
+    fn check_layer_features(&mut self, device: &rune_gpu::Device) -> (bool, bool) {
         // Validate/compile any custom element shaders first: broken shaders fall back unshaded,
         // while pending shaders either fall back unshaded (default) or hide the layer until ready.
         if let Some(sh) = element_shader::hooks::get() {

@@ -391,7 +391,7 @@ pub(crate) fn focused_input_hash_impl(view: SemanticView<'_>) -> u64 {
     let e = &input.edit;
     let mut h = mix(mix(n.id.0, n.text_epoch()), e.anchor as u64);
     h = mix(h, e.focus as u64);
-    h = mix(h, u64::from(e.affinity == parley::Affinity::Upstream));
+    h = mix(h, u64::from(e.affinity == rune_core::Affinity::Upstream));
     h = mix(h, e.text.len() as u64);
     if !e.is_secure() && e.text.len() <= 4096 {
         h = mix(h, hash_str(&e.text));

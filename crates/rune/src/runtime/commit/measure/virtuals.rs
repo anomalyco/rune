@@ -329,7 +329,7 @@ impl Measurement<'_> {
                 .flatten();
             let mut uniform_h: Option<u32> = None;
             let mut uniform_ok = same_grid_id.is_some()
-                && v.pinned_header.is_none()
+                && v.pinned_headers.is_empty()
                 && v.sticky_headers.is_none()
                 && v.grid_full_rows.is_none();
             // What the rows read, so a memo holding the list can keep them while it holds.
@@ -339,7 +339,7 @@ impl Measurement<'_> {
                     if v.append_only_fast {
                         for i in v.mounted_indices() { v.check_append_row_key(path, i, self.commits, &rows, state); }
                     }
-                    let pinned_geom = pinned_header_geom(v);
+                    let pinned_geoms = pinned_headers_geom(v);
                     let sticky_headers = v.sticky_headers.clone();
                     let full_rows = v.grid_full_rows.clone();
                     let full_row_w = v.grid_full_row_width();
@@ -388,16 +388,16 @@ impl Measurement<'_> {
                     let mut row_flags = ElFlags::default();
                     let old_children = std::mem::take(&mut el.children);
                     if old_children.capacity() > 0 { crate::el::pool::recycle_children(old_children); }
-                    let has_special_rows = pinned_geom.is_some() || sticky_headers.is_some() || full_rows.is_some();
+                    let has_special_rows = !pinned_geoms.is_empty() || sticky_headers.is_some() || full_rows.is_some();
                     let mounted = v.mounted_indices();
                     crate::el::pool::extend_children(&mut el.children, mounted.map(|i| {
                         let quiet = v.mounts_quietly(i, commits);
                         let mut row = build(i, v.keys[i].as_str());
                         row_flags.propagate_from(row.flags);
                         if has_special_rows {
-                            let is_sticky = sticky_headers.as_deref().is_some_and(|hs| hs.binary_search(&i).is_ok());
+                            let sticky_depth = sticky_headers.as_deref().and_then(|hs| hs.binary_search_by_key(&i, |&(h, _)| h).ok().map(|p| hs[p].1));
                             let is_full_row = full_rows.as_deref().is_some_and(|fr| fr.binary_search_by_key(&i, |e| e.item).is_ok());
-                            finish_mounted_row(&mut row, i, pinned_geom, is_sticky, is_full_row.then_some(full_row_w), quiet);
+                            finish_mounted_row(&mut row, i, pinned_geoms.as_slice(), sticky_depth, is_full_row.then_some(full_row_w), quiet);
                         } else {
                             row.flags.set(ElFlags::VIRTUAL_MOUNT, quiet);
                         }
@@ -447,7 +447,7 @@ impl Measurement<'_> {
                 v.set_row_no_anchor(i, child.cold.scroll_edges.no_anchor);
             }
             v.reanchor_if_excluded();
-            let pinned_geom = pinned_header_geom(v);
+            let pinned_geoms = pinned_headers_geom(v);
             let full_row_w = v.grid_full_row_width();
             // Dev installs the stored source before the children loop, releasing the old indexed
             // builder before the kept rows and copied texts it would overlap with.
@@ -455,7 +455,7 @@ impl Measurement<'_> {
             let mut prev_children = std::mem::take(&mut el.children);
             let prev_len = prev_children.len();
             let mounted_count = v.range.end.min(prev_len).saturating_sub(v.range.start.min(prev_len))
-                + usize::from(v.pinned_header.is_some_and(|h| h < prev_len && !v.range.contains(&h)));
+                + v.pinned_headers.as_slice().iter().filter(|&&h| h < prev_len && !v.range.contains(&h)).count();
             let mut row_flags = ElFlags::default();
             crate::el::pool::extend_children(
                 &mut el.children,
@@ -471,10 +471,10 @@ impl Measurement<'_> {
                             return None;
                         }
                         row_flags.propagate_from(child.flags);
-                        let is_sticky = v.is_sticky_header(i);
+                        let sticky_depth = v.sticky_header_depth(i);
                         let full_row = v.is_grid_full_row(i).then_some(full_row_w);
                         let quiet = v.mounts_quietly(i, self.commits);
-                        finish_mounted_row(&mut child, i, pinned_geom, is_sticky, full_row, quiet);
+                        finish_mounted_row(&mut child, i, pinned_geoms.as_slice(), sticky_depth, full_row, quiet);
                         Some(child)
                     }),
                 },
@@ -524,7 +524,7 @@ fn measure_one_virtual(
     if v.is_grid() {
         let same_grid = ctx.splice_undo.is_none() && !v.keys.is_empty() && ctx.node_index.is_same_grid(nodes[ci].id);
         let skip_grid_measure = same_grid && ctx.node_index.last_solve_taffy_visits() == Some(0);
-        let uniform_h = (!skip_grid_measure && same_grid && !v.has_grid_full_rows() && v.pinned_header.is_none() && !nodes[ci].in_whole_rows())
+        let uniform_h = (!skip_grid_measure && same_grid && !v.has_grid_full_rows() && v.pinned_headers.is_empty() && !nodes[ci].in_whole_rows())
             .then_some(ctx.uniform_grid_hint).flatten()
             .filter(|&(gid, commits, hb)| gid == nodes[ci].id && commits == ctx.commits && nodes.get(ci + 1).is_none_or(|c| c.parent() != Some(ci) || c.local.h.to_bits() == hb))
             .map(|(_, _, hb)| f32::from_bits(hb));
@@ -654,19 +654,19 @@ fn unmounted_pinned_indices(v: &crate::el::virtual_list::VirtualList) -> Vec<usi
     v.selection.pins.rows().iter().filter_map(|key| v.index_of(key)).filter(|&i| !v.is_mounted(i)).collect()
 }
 
-fn pinned_header_geom(v: &crate::el::virtual_list::VirtualList) -> Option<(usize, (f32, f32, f32))> {
-    v.pinned_header.map(|h| (h, (v.pad_top + (v.item_offset(h) - v.layout_origin) as f32, v.pad_left, v.pad_right)))
+fn pinned_headers_geom(v: &crate::el::virtual_list::VirtualList) -> crate::el::virtual_list::PinnedSlot<(usize, (f32, f32, f32))> {
+    v.pinned_headers.map(|&h| (h, (v.pad_top + (v.item_offset(h) - v.layout_origin) as f32, v.pad_left, v.pad_right)))
 }
 
-fn finish_mounted_row(row: &mut El, i: usize, pinned: Option<(usize, (f32, f32, f32))>, is_sticky: bool, full_row_w: Option<f32>, quiet: bool) {
-    if let Some((h, geom)) = pinned && h == i {
-        crate::el::virtual_rows::prepare_sticky_row(row, Some(geom));
+fn finish_mounted_row(row: &mut El, i: usize, pinned: &[(usize, (f32, f32, f32))], sticky_depth: Option<u8>, full_row_w: Option<f32>, quiet: bool) {
+    if let Some(&(_, geom)) = pinned.iter().find(|&&(h, _)| h == i) {
+        crate::el::virtual_rows::prepare_sticky_row(row, sticky_depth.unwrap_or(0), Some(geom));
     } else {
         if let Some(w) = full_row_w {
             crate::el::virtual_rows::prepare_grid_full_row(row, w);
         }
-        if is_sticky {
-            crate::el::virtual_rows::prepare_sticky_row(row, None);
+        if let Some(depth) = sticky_depth {
+            crate::el::virtual_rows::prepare_sticky_row(row, depth, None);
         }
     }
     row.flags.set(ElFlags::VIRTUAL_MOUNT, quiet);

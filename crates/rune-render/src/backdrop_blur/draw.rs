@@ -36,7 +36,7 @@ impl Renderer {
         pyr.encoded.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|e| e.epoch)
     }
 
-    pub fn has_cached_backdrop_blur(&self, at: u32, format: wgpu::TextureFormat, expected_epoch: u64) -> bool {
+    pub fn has_cached_backdrop_blur(&self, at: u32, format: rune_gpu::TextureFormat, expected_epoch: u64) -> bool {
         let Some(blur) = &self.backdrop_blur else { return false };
         let Ok(k) = blur.records.binary_search_by_key(&at, |r| r.at) else { return false };
         blur.record_matches_pyramid(&blur.records[k], format, expected_epoch, self.partial_blur_residency_ctx())
@@ -53,8 +53,8 @@ impl Renderer {
     #[inline]
     pub fn prepare_backdrop_blur(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         instances: &[Instance],
         viewport: (u32, u32),
         byte_source: bool,
@@ -83,8 +83,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_backdrop_blur_impl(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         instances: &[Instance],
         (vw, vh): (u32, u32),
         byte_source: bool,
@@ -333,7 +333,7 @@ impl Renderer {
     pub fn draw_backdrop_blur(
         &self,
         pass: &mut ActivePass<'_, '_>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         at: u32,
         instance: &Instance,
         target: Option<usize>,
@@ -352,7 +352,7 @@ impl Renderer {
     pub(crate) fn draw_backdrop_blur_impl(
         &self,
         pass: &mut ActivePass<'_, '_>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         at: u32,
         instance: &Instance,
         target: Option<usize>,
@@ -563,7 +563,7 @@ impl Renderer {
 
 #[cold]
 #[inline(never)]
-fn log_draw_fallback(reason: &'static str, at: u32, format: wgpu::TextureFormat, in_layer: bool) {
+fn log_draw_fallback(reason: &'static str, at: u32, format: rune_gpu::TextureFormat, in_layer: bool) {
     crate::gpu_log_fallback_once(("backdrop_blur::draw", reason, format, in_layer), || {
         format!(
             "rune: backdrop_blur degraded to fill-only ({reason}: at={at}, format={format:?}, in_layer={in_layer})"
@@ -573,7 +573,7 @@ fn log_draw_fallback(reason: &'static str, at: u32, format: wgpu::TextureFormat,
 
 #[cold]
 #[inline(never)]
-fn log_draw_record_missing(at: u32, format: wgpu::TextureFormat, in_layer: bool, prepared: usize) {
+fn log_draw_record_missing(at: u32, format: rune_gpu::TextureFormat, in_layer: bool, prepared: usize) {
     crate::gpu_log_fallback_once(("backdrop_blur::draw::record_missing", format, in_layer), || {
         format!(
             "rune: backdrop_blur degraded to fill-only (record not prepared: at={at}, format={format:?}, in_layer={in_layer}, prepared_records={prepared})"
@@ -585,12 +585,12 @@ fn log_draw_record_missing(at: u32, format: wgpu::TextureFormat, in_layer: bool,
 #[inline(never)]
 fn log_draw_missing_composite(
     at: u32,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     in_layer: bool,
-    composites: &[(wgpu::TextureFormat, crate::pipelines::cache::BackdropCompositePipelines)],
+    composites: &[(rune_gpu::TextureFormat, crate::pipelines::cache::BackdropCompositePipelines)],
 ) {
     crate::gpu_log_fallback_once(("backdrop_blur::draw::missing_composite", format, in_layer), || {
-        let available: Vec<wgpu::TextureFormat> = composites.iter().map(|(f, _)| *f).collect();
+        let available: Vec<rune_gpu::TextureFormat> = composites.iter().map(|(f, _)| *f).collect();
         format!(
             "rune: backdrop_blur degraded to fill-only (missing composite pipeline: at={at}, format={format:?}, in_layer={in_layer}, composites={available:?})"
         )
@@ -601,7 +601,7 @@ fn log_draw_missing_composite(
 #[inline(never)]
 fn log_draw_epoch_mismatch(
     at: u32,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     in_layer: bool,
     expected_epoch: u64,
     blur: &BackdropBlur,
@@ -624,7 +624,7 @@ fn log_draw_epoch_mismatch(
 fn log_draw_split_fallback(
     err: pass::SplitFailure,
     at: u32,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     in_layer: bool,
     opaque: bool,
     batch: u32,
@@ -632,7 +632,7 @@ fn log_draw_split_fallback(
     backdrops: &[pass::Backdrop],
 ) {
     crate::gpu_log_fallback_once(("backdrop_blur::draw::split", err, format, in_layer, opaque), || {
-        let pool: Vec<wgpu::TextureFormat> = backdrops.iter().map(|b| b.format).collect();
+        let pool: Vec<rune_gpu::TextureFormat> = backdrops.iter().map(|b| b.format).collect();
         format!(
             "rune: backdrop_blur degraded to fill-only (split failed: {}; at={at}, opaque={opaque}, batch={batch}, filter_slot={filter_slot:?})",
             err.describe(format, in_layer, &pool),
@@ -645,7 +645,7 @@ fn log_draw_split_fallback(
 fn log_draw_filter_fallback(
     reason: &'static str,
     at: u32,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     in_layer: bool,
     filter_slot: usize,
 ) {

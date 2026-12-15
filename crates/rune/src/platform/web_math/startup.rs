@@ -178,8 +178,8 @@ impl SurfaceHealth {
 /// `WebGPUSwapBufferProvider` pool. WebGL2 canvases (`wgpu::Backend::Gl`) must never call
 /// `getContext("webgpu")` or drop their GL context on hide.
 #[inline]
-pub(crate) const fn should_unconfigure_web_surface(backend: wgpu::Backend) -> bool {
-    matches!(backend, wgpu::Backend::BrowserWebGpu)
+pub(crate) const fn should_unconfigure_web_surface(backend: rune_gpu::Backend) -> bool {
+    matches!(backend, rune_gpu::Backend::BrowserWebGpu)
 }
 
 /// GOB-aligned fallback dimension used by the detached WebGPU swapchain probe only when a canvas
@@ -317,7 +317,7 @@ pub(crate) enum WebResizeSurfaceAction {
 
 /// Decides how `resize_surface` updates and configures a web GPU surface for non-zero `next`.
 pub(crate) fn plan_web_surface_resize(
-    backend: wgpu::Backend,
+    backend: rune_gpu::Backend,
     current: (u32, u32),
     next: (u32, u32),
     document: bool,
@@ -347,8 +347,8 @@ pub(crate) const GPU_START_QUIET_LIMIT: std::time::Duration = std::time::Duratio
 /// WebGPU resolves from browser promises and warms pipelines asynchronously off the main thread;
 /// WebGL2 (`wgpu-core`) resolves `request_adapter` and `request_device` synchronously without
 /// yielding, and winit's `EventLoopProxy::send_event` dispatches via `queueMicrotask`.
-pub(crate) fn needs_ready_yield(backend: wgpu::Backend) -> bool {
-    backend == wgpu::Backend::Gl
+pub(crate) fn needs_ready_yield(backend: rune_gpu::Backend) -> bool {
+    backend == rune_gpu::Backend::Gl
 }
 
 /// Which backend a scheduled CPU-first GPU startup timer is waiting to start.

@@ -1,17 +1,17 @@
 use super::*;
 use crate::{NativeView, NativeViewDraw, NativeViewPlacement};
 
-fn test_config() -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+fn test_config() -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 800,
         height: 600,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
-        color_space: wgpu::SurfaceColorSpace::Auto,
+        color_space: rune_gpu::SurfaceColorSpace::Auto,
     }
 }
 
@@ -106,12 +106,12 @@ fn apply_handles_unsupported_and_configure_rollback() {
         &mut cfg,
         &mut state,
         up,
-        || vec![wgpu::CompositeAlphaMode::Opaque],
+        || vec![rune_gpu::CompositeAlphaMode::Opaque],
         |_| Ok(()),
     );
     assert_eq!(res, Ok(false));
     assert_eq!(state, MetalAlpha::Unsupported);
-    assert_eq!(cfg.alpha_mode, wgpu::CompositeAlphaMode::Opaque);
+    assert_eq!(cfg.alpha_mode, rune_gpu::CompositeAlphaMode::Opaque);
 
     state.reset();
     assert_eq!(state, MetalAlpha::Opaque);
@@ -124,17 +124,17 @@ fn apply_handles_unsupported_and_configure_rollback() {
         up,
         || {
             vec![
-                wgpu::CompositeAlphaMode::Opaque,
-                wgpu::CompositeAlphaMode::PostMultiplied,
+                rune_gpu::CompositeAlphaMode::Opaque,
+                rune_gpu::CompositeAlphaMode::PostMultiplied,
             ]
         },
         |next| {
-            assert_eq!(next.alpha_mode, wgpu::CompositeAlphaMode::PostMultiplied);
+            assert_eq!(next.alpha_mode, rune_gpu::CompositeAlphaMode::PostMultiplied);
             Err("refused".to_owned())
         },
     );
     assert_eq!(err, Err("refused".to_owned()));
-    assert_eq!(cfg.alpha_mode, wgpu::CompositeAlphaMode::Opaque);
+    assert_eq!(cfg.alpha_mode, rune_gpu::CompositeAlphaMode::Opaque);
     assert_eq!(state, MetalAlpha::Opaque);
 
     let Effects::One(up) = state.step(MetalAlphaEvent::PreAcquire { needed: true }) else {
@@ -147,14 +147,14 @@ fn apply_handles_unsupported_and_configure_rollback() {
             up,
             || {
                 vec![
-                    wgpu::CompositeAlphaMode::Opaque,
-                    wgpu::CompositeAlphaMode::PostMultiplied,
+                    rune_gpu::CompositeAlphaMode::Opaque,
+                    rune_gpu::CompositeAlphaMode::PostMultiplied,
                 ]
             },
             |_| Ok(()),
         ),
         Ok(true)
     );
-    assert_eq!(cfg.alpha_mode, wgpu::CompositeAlphaMode::PostMultiplied);
+    assert_eq!(cfg.alpha_mode, rune_gpu::CompositeAlphaMode::PostMultiplied);
     assert_eq!(state, MetalAlpha::Active);
 }

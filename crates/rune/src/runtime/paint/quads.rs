@@ -288,6 +288,15 @@ impl TextQuads {
         self.max_entries > 0 && self.max_bytes > 0
     }
 
+    /// Whether an entry holding `instance_count` quads can fit within `max_entries` and `max_bytes`.
+    #[inline]
+    pub(super) fn can_admit_instances(&self, instance_count: usize) -> bool {
+        let min_pages = usize::from(instance_count > 0);
+        self.max_entries > 0
+            && instance_count <= self.max_bytes / size_of::<GlyphQuad>()
+            && entry_bytes(instance_count, min_pages, min_pages, 0, 0) <= self.max_bytes
+    }
+
     /// Whether `layout` previously proved uncacheable or incomplete under whole-piece expansion.
     #[inline]
     pub(super) fn is_whole_uncacheable(&self, layout: LayoutId) -> bool {
@@ -502,6 +511,19 @@ impl TextQuads {
             true
         } else {
             false
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove_glided(&mut self, node: NodeId, piece: usize, glide: GlideKey) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let Some(slot) = Slot::new(node, piece, glide.phase) else {
+            return;
+        };
+        if self.remove_slot(slot) {
+            self.sync_gauge();
         }
     }
 
@@ -840,3 +862,7 @@ mod glide_tests;
 #[cfg(test)]
 #[path = "quads/pool_tests.rs"]
 mod pool_tests;
+
+#[cfg(test)]
+#[path = "quads/admission_tests.rs"]
+mod admission_tests;

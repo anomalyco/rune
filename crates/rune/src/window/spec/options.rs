@@ -216,8 +216,8 @@ impl WindowOptions {
 /// Whether a Windows window should set `WS_EX_NOREDIRECTIONBITMAP`: only when the window is
 /// transparent and DirectComposition (`DxgiFromVisual`) is active.
 #[cfg(any(target_os = "windows", test))]
-pub(crate) const fn needs_no_redirection_bitmap(transparent: bool, swapchain: wgpu::Dx12SwapchainKind) -> bool {
-    transparent && matches!(swapchain, wgpu::Dx12SwapchainKind::DxgiFromVisual)
+pub(crate) const fn needs_no_redirection_bitmap(transparent: bool, swapchain: rune_gpu::Dx12SwapchainKind) -> bool {
+    transparent && matches!(swapchain, rune_gpu::Dx12SwapchainKind::DxgiFromVisual)
 }
 
 /// Colour space for a macOS window's presentation (`NSWindow.colorSpace` and its

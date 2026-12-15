@@ -1,7 +1,7 @@
 //! Headless tests for `El::aria_disabled_pressable(bool)` and raw-`El` keyboard suppression
 //! parity across pointer, touch, keyboard, AccessKit, and the web accessibility mirror.
 
-use accesskit::Action as Ak;
+use crate::accesskit::Action as Ak;
 use serde_json::{Value, json};
 
 use crate::el::{Cursor, Drag, El, col, el, row, text, text_input};
@@ -12,7 +12,7 @@ use crate::{Color, Cx, Key, KeyEvent, Mods, PointerButton, ScrollSpec, TextEdit,
 
 const DT: f64 = 1.0 / 60.0;
 
-fn ak_node<'a>(tree: &'a accesskit::TreeUpdate, key: &str) -> &'a accesskit::Node {
+fn ak_node<'a>(tree: &'a crate::accesskit::TreeUpdate, key: &str) -> &'a crate::accesskit::Node {
     tree.nodes
         .iter()
         .find(|(_, n)| n.author_id() == Some(key))

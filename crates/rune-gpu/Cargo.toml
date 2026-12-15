@@ -62,6 +62,10 @@ direct-dx12 = []
 direct-vulkan = ["dep:ash", "dep:libc", "dep:libloading"]
 # Live GPU resource counters (`Device::get_internal_counters`) for the storage-swap buffer-count test.
 test-gpu-counters = ["wgpu/counters"]
+# GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
+test-gpu-noop = ["wgpu/noop"]
+# Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
+webgl = ["wgpu-webgpu", "wgpu/webgl"]
 
 [dependencies]
 bitflags = "2"

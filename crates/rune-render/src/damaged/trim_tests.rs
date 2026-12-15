@@ -377,15 +377,15 @@ fn filtered_patched_scratch_is_accounted_trimmed_and_cleared() {
 #[test]
 fn give_back_drains_cached_layer_pools_and_damage_volatile_requires_confirmed_idle_device() {
     use rune_gpu::PurgeableState;
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
     let Some((device, queue)) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
     }) else {
         return;
     };
 
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let mut renderer = crate::Renderer::new(&device, format);
     // Real cached-layer instance encoding (matching `crates/rune/src/render/layers/scan_tests.rs`).
     let mut cached_begin = Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec::default());
@@ -419,32 +419,32 @@ fn retained_damage_volatile_tracking_skips_resident_promote_and_wires_focus_and_
     use rune_gpu::PurgeableState;
     use crate::damaged::retained::{PromoteResult, Retained, purge};
 
-    struct IdleDeviceHooks(wgpu::Device);
+    struct IdleDeviceHooks(rune_gpu::Device);
     impl crate::HostDeviceHooks for IdleDeviceHooks {
         fn is_lost(&self) -> bool { false }
         fn error_gen(&self) -> u64 { 0 }
         fn is_lost_or_terminal_failed(&self) -> bool { false }
-        fn with_live_device_for_trim(&self, f: &mut dyn FnMut(&wgpu::Device)) { f(&self.0); }
+        fn with_live_device_for_trim(&self, f: &mut dyn FnMut(&rune_gpu::Device)) { f(&self.0); }
     }
 
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
     let Some((device, _queue)) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
     }) else {
         return;
     };
 
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let mut renderer = crate::Renderer::new(&device, format);
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+    let tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("volatile-test-retained"),
-        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());

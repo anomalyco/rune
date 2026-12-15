@@ -104,7 +104,7 @@ impl RuntimeCore {
                     }
                 } else if input_caret.is_some() {
                     let byte = e.display_index(sf).min(spec.display_str(Some(inp)).len());
-                    extra_carets.push(Self::caret_rect_for_flow(flow, spec, byte, aff, inp.caret_style, origin, r0, tk, s, gliding));
+                    extra_carets.push(Self::caret_rect_for_flow(flow, spec, byte, crate::text::affinity_to_parley(aff), inp.caret_style, origin, r0, tk, s, gliding));
                 }
             }
         }

@@ -641,12 +641,12 @@ impl Layers {
 /// here, its composite and needed image/glyph pages at the next `refresh_layer_bindings`.
 #[allow(clippy::too_many_arguments)]
 pub fn rebind_target(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    globals: &wgpu::Buffer,
-    outlines: Option<&wgpu::Texture>,
-    atlas: &wgpu::Texture,
-    image_sampler: &wgpu::Sampler,
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::BindGroupLayout,
+    globals: &rune_gpu::Buffer,
+    outlines: Option<&rune_gpu::Texture>,
+    atlas: &rune_gpu::Texture,
+    image_sampler: &rune_gpu::Sampler,
     slabs: &slab::LayerSlabs,
     t: &mut Target,
     generation: u64,
@@ -674,14 +674,14 @@ pub fn rebind_target(
     t.binding = generation;
     t.slab_gen = slab_gen;
     #[cfg(any(test, feature = "test-hooks"))]
-    { t.outline_rows = outlines.map_or(0, wgpu::Texture::height); }
+    { t.outline_rows = outlines.map_or(0, rune_gpu::Texture::height); }
 }
 
 /// Drops bindings from `slots`/`bound` whose page version no longer matches `versions` or (when
 /// `needed` is `Some`) whose page is no longer drawn, trimming trailing `None`s while preserving
 /// heap capacity.
 fn drop_stale_slots(
-    slots: &mut Vec<Option<wgpu::BindGroup>>,
+    slots: &mut Vec<Option<rune_gpu::BindGroup>>,
     bound: &mut Vec<(usize, u64)>,
     versions: &[u64],
     needed: Option<&[usize]>,

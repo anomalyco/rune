@@ -4,7 +4,7 @@
 //! private `Vec` (zero allocation when single-caret). Overlapping or colliding carets merge
 //! deterministically, keeping the primary caret primary and secondary carets sorted and disjoint.
 
-use parley::Layout;
+use rune_text::parley::Layout;
 use rune_text::{Ink, TextFlow};
 
 use super::*;
@@ -64,8 +64,8 @@ impl Caret {
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum CaretStamp {
-    Single(usize, usize, parley::Affinity),
-    Multi(Vec<Caret>, parley::Affinity),
+    Single(usize, usize, Affinity),
+    Multi(Vec<Caret>, Affinity),
 }
 
 impl CaretStamp {
@@ -88,7 +88,7 @@ pub struct SavedCaret {
     anchor: usize,
     focus: usize,
     column: Column,
-    affinity: parley::Affinity,
+    affinity: Affinity,
 }
 
 impl SavedCaret {
@@ -113,12 +113,12 @@ pub(super) struct SecondaryCaret {
     pub(super) anchor: usize,
     pub(super) focus: usize,
     pub(super) column: Column,
-    pub(super) affinity: parley::Affinity,
+    pub(super) affinity: Affinity,
 }
 
 impl SecondaryCaret {
     pub(super) fn new(anchor: usize, focus: usize) -> Self {
-        Self { anchor, focus, column: Column::Free, affinity: parley::Affinity::Downstream }
+        Self { anchor, focus, column: Column::Free, affinity: Affinity::Downstream }
     }
 
     pub(super) fn range(&self) -> (usize, usize) {
@@ -184,7 +184,7 @@ impl TextEdit {
     /// Secondary carets (excluding primary) as `(anchor, focus, affinity)`, for painting and
     /// layout queries. Empty in single-caret mode.
     #[doc(hidden)]
-    pub fn secondary_carets(&self) -> impl Iterator<Item = (usize, usize, parley::Affinity)> + '_ {
+    pub fn secondary_carets(&self) -> impl Iterator<Item = (usize, usize, Affinity)> + '_ {
         self.secondary.iter().map(|c| (
             Self::clamp_char_boundary(&self.text, c.anchor),
             Self::clamp_char_boundary(&self.text, c.focus),
@@ -286,7 +286,7 @@ impl TextEdit {
         }
         self.typing = Typing::Inherited;
         self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
         self.normalize_carets();
         self.composition.forget_display_map_if_stale(self.text.len(), self.range());
     }
@@ -385,7 +385,7 @@ impl TextEdit {
         &mut self,
         anchor: usize,
         focus: usize,
-        affinity: parley::Affinity,
+        affinity: Affinity,
         base: &[SavedCaret],
     ) {
         let primary = SavedCaret { anchor, focus, column: Column::Free, affinity };
@@ -411,7 +411,7 @@ impl TextEdit {
         self.affinity = if preserve_selection_affinity || self.anchor == self.focus {
             primary.affinity
         } else {
-            parley::Affinity::Downstream
+            Affinity::Downstream
         };
         self.secondary.clear();
         self.secondary.reserve(secondary.len());

@@ -19,38 +19,38 @@ fn capture_color_info_matches_format_and_blend_mode() {
     let srgb = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
     let linear = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Linear, gamut: ColorGamut::Srgb };
 
-    assert_eq!(capture_color_info(wgpu::TextureFormat::Rgba8Unorm, true), srgb);
-    assert_eq!(capture_color_info(wgpu::TextureFormat::Bgra8Unorm, true), srgb);
-    assert_eq!(capture_color_info(wgpu::TextureFormat::Rgba8Unorm, false), linear);
-    assert_eq!(capture_color_info(wgpu::TextureFormat::Bgra8Unorm, false), linear);
+    assert_eq!(capture_color_info(rune_gpu::TextureFormat::Rgba8Unorm, true), srgb);
+    assert_eq!(capture_color_info(rune_gpu::TextureFormat::Bgra8Unorm, true), srgb);
+    assert_eq!(capture_color_info(rune_gpu::TextureFormat::Rgba8Unorm, false), linear);
+    assert_eq!(capture_color_info(rune_gpu::TextureFormat::Bgra8Unorm, false), linear);
 
     // Hardware sRGB targets always hold sRGB-encoded bytes regardless of srgb_blend.
-    assert_eq!(capture_color_info(wgpu::TextureFormat::Rgba8UnormSrgb, false), srgb);
-    assert_eq!(capture_color_info(wgpu::TextureFormat::Bgra8UnormSrgb, false), srgb);
+    assert_eq!(capture_color_info(rune_gpu::TextureFormat::Rgba8UnormSrgb, false), srgb);
+    assert_eq!(capture_color_info(rune_gpu::TextureFormat::Bgra8UnormSrgb, false), srgb);
 
     // 10-bit and half-float capture targets blend in linear light.
-    assert_eq!(capture_color_info(wgpu::TextureFormat::Rgb10a2Unorm, false), linear);
-    assert_eq!(capture_color_info(wgpu::TextureFormat::Rgba16Float, false), linear);
-    assert_eq!(capture_color_info(wgpu::TextureFormat::Rgba16Float, true), linear);
+    assert_eq!(capture_color_info(rune_gpu::TextureFormat::Rgb10a2Unorm, false), linear);
+    assert_eq!(capture_color_info(rune_gpu::TextureFormat::Rgba16Float, false), linear);
+    assert_eq!(capture_color_info(rune_gpu::TextureFormat::Rgba16Float, true), linear);
 }
 
 #[test]
 fn supported_format_validation_and_blend_resolution() {
     for fmt in [
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        wgpu::TextureFormat::Rgb10a2Unorm,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8UnormSrgb,
+        rune_gpu::TextureFormat::Bgra8Unorm,
+        rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        rune_gpu::TextureFormat::Rgb10a2Unorm,
+        rune_gpu::TextureFormat::Rgba16Float,
     ] {
         assert!(is_supported_format(fmt));
         assert!(validate_format(fmt).is_ok());
     }
     for bad in [
-        wgpu::TextureFormat::R8Unorm,
-        wgpu::TextureFormat::Depth24Plus,
-        wgpu::TextureFormat::Rgba32Uint,
+        rune_gpu::TextureFormat::R8Unorm,
+        rune_gpu::TextureFormat::Depth24Plus,
+        rune_gpu::TextureFormat::Rgba32Uint,
     ] {
         assert!(!is_supported_format(bad));
         assert!(validate_format(bad).is_err());
@@ -59,20 +59,20 @@ fn supported_format_validation_and_blend_resolution() {
     assert_eq!(resolve_capture_format(None, true), (OFFSCREEN_FORMAT, true));
     assert_eq!(resolve_capture_format(None, false), (OFFSCREEN_FORMAT_LINEAR, false));
     assert_eq!(
-        resolve_capture_format(Some(wgpu::TextureFormat::Rgb10a2Unorm), true),
-        (wgpu::TextureFormat::Rgb10a2Unorm, false),
+        resolve_capture_format(Some(rune_gpu::TextureFormat::Rgb10a2Unorm), true),
+        (rune_gpu::TextureFormat::Rgb10a2Unorm, false),
     );
     assert_eq!(
-        resolve_capture_format(Some(wgpu::TextureFormat::Rgba16Float), true),
-        (wgpu::TextureFormat::Rgba16Float, false),
+        resolve_capture_format(Some(rune_gpu::TextureFormat::Rgba16Float), true),
+        (rune_gpu::TextureFormat::Rgba16Float, false),
     );
     assert_eq!(
-        resolve_capture_format(Some(wgpu::TextureFormat::Bgra8Unorm), false),
-        (wgpu::TextureFormat::Bgra8Unorm, true),
+        resolve_capture_format(Some(rune_gpu::TextureFormat::Bgra8Unorm), false),
+        (rune_gpu::TextureFormat::Bgra8Unorm, true),
     );
     assert_eq!(
-        resolve_capture_format(Some(wgpu::TextureFormat::Bgra8UnormSrgb), true),
-        (wgpu::TextureFormat::Bgra8UnormSrgb, false),
+        resolve_capture_format(Some(rune_gpu::TextureFormat::Bgra8UnormSrgb), true),
+        (rune_gpu::TextureFormat::Bgra8UnormSrgb, false),
     );
 }
 
@@ -81,7 +81,7 @@ fn decode_readback_handles_bgra_rgb10a2_linear_and_rgba16float() {
     // BGRA8 swaps R and B in place.
     let bgra = vec![10, 20, 30, 255];
     assert_eq!(
-        record::decode_readback_to_srgb_rgba8(bgra, wgpu::TextureFormat::Bgra8Unorm, true),
+        record::decode_readback_to_srgb_rgba8(bgra, rune_gpu::TextureFormat::Bgra8Unorm, true),
         vec![30, 20, 10, 255],
     );
 
@@ -90,7 +90,7 @@ fn decode_readback_handles_bgra_rgb10a2_linear_and_rgba16float() {
     let packed = 1023u32 | (g_10 << 10) | (3u32 << 30);
     let out10 = record::decode_readback_to_srgb_rgba8(
         packed.to_le_bytes().to_vec(),
-        wgpu::TextureFormat::Rgb10a2Unorm,
+        rune_gpu::TextureFormat::Rgb10a2Unorm,
         true,
     );
     let want_g = (crate::color::srgb_encode(0.25) * 255.0).round() as i32;
@@ -107,7 +107,7 @@ fn decode_readback_handles_bgra_rgb10a2_linear_and_rgba16float() {
     for bits in [f16_over, f16_neg, 0x3400u16, f16_one] {
         raw16.extend_from_slice(&bits.to_le_bytes());
     }
-    let out16 = record::decode_readback_to_srgb_rgba8(raw16, wgpu::TextureFormat::Rgba16Float, true);
+    let out16 = record::decode_readback_to_srgb_rgba8(raw16, rune_gpu::TextureFormat::Rgba16Float, true);
     assert_eq!(out16[0], 255);
     assert_eq!(out16[1], 0);
     assert!((out16[2] as i32 - want_g).abs() <= 1);
@@ -122,7 +122,7 @@ struct PoolLog {
     before_submits: Vec<usize>,
     completed_indices: Vec<usize>,
     completed_colors: Vec<ColorInfo>,
-    completed_formats: Vec<wgpu::TextureFormat>,
+    completed_formats: Vec<rune_gpu::TextureFormat>,
     completed_times: Vec<f64>,
     allocated_textures: usize,
     reused_textures: usize,
@@ -131,8 +131,8 @@ struct PoolLog {
 }
 
 struct PooledGpuSink {
-    format: Option<wgpu::TextureFormat>,
-    pool: Vec<wgpu::Texture>,
+    format: Option<rune_gpu::TextureFormat>,
+    pool: Vec<rune_gpu::Texture>,
     log: Arc<Mutex<PoolLog>>,
     fail_acquire_at: Option<usize>,
     fail_before_submit_at: Option<usize>,
@@ -141,7 +141,7 @@ struct PooledGpuSink {
 }
 
 impl PooledGpuSink {
-    fn new(format: Option<wgpu::TextureFormat>, log: Arc<Mutex<PoolLog>>) -> Self {
+    fn new(format: Option<rune_gpu::TextureFormat>, log: Arc<Mutex<PoolLog>>) -> Self {
         Self {
             format,
             pool: Vec::new(),
@@ -161,22 +161,22 @@ impl Drop for PooledGpuSink {
 }
 
 impl GpuFrameSink for PooledGpuSink {
-    fn format(&self) -> Option<wgpu::TextureFormat> {
+    fn format(&self) -> Option<rune_gpu::TextureFormat> {
         self.format
     }
 
     fn acquire(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         request: &GpuFrameRequest,
-    ) -> Result<wgpu::Texture, String> {
+    ) -> Result<rune_gpu::Texture, String> {
         if self.fail_acquire_at == Some(request.index) {
             return Err(format!("acquire failed at frame {}", request.index));
         }
         let mut log = self.log.lock().unwrap();
         log.requests.push(*request);
         let usage = if self.omit_copy_src {
-            wgpu::TextureUsages::RENDER_ATTACHMENT
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT
         } else {
             request.required_usage
         };
@@ -190,16 +190,16 @@ impl GpuFrameSink for PooledGpuSink {
             return Ok(self.pool.swap_remove(pos));
         }
         log.allocated_textures += 1;
-        Ok(device.create_texture(&wgpu::TextureDescriptor {
+        Ok(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("pooled-gpu-sink"),
-            size: wgpu::Extent3d {
+            size: rune_gpu::Extent3d {
                 width: request.width,
                 height: request.height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: request.format,
             usage,
             view_formats: &[],
@@ -208,7 +208,7 @@ impl GpuFrameSink for PooledGpuSink {
 
     fn before_submit(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         request: &GpuFrameRequest,
     ) -> Result<(), String> {
         if self.fail_before_submit_at == Some(request.index) {
@@ -271,8 +271,8 @@ fn headless_gpu_sink_reuses_pooled_textures_without_copy_src_or_readback() {
 
     for (requested, want_fmt, want_transfer) in [
         (None, OFFSCREEN_FORMAT, Transfer::Srgb),
-        (Some(wgpu::TextureFormat::Rgb10a2Unorm), wgpu::TextureFormat::Rgb10a2Unorm, Transfer::Linear),
-        (Some(wgpu::TextureFormat::Rgba16Float), wgpu::TextureFormat::Rgba16Float, Transfer::Linear),
+        (Some(rune_gpu::TextureFormat::Rgb10a2Unorm), rune_gpu::TextureFormat::Rgb10a2Unorm, Transfer::Linear),
+        (Some(rune_gpu::TextureFormat::Rgba16Float), rune_gpu::TextureFormat::Rgba16Float, Transfer::Linear),
     ] {
         let log = Arc::new(Mutex::new(PoolLog::default()));
         test_app()
@@ -302,7 +302,7 @@ fn headless_gpu_sink_reuses_pooled_textures_without_copy_src_or_readback() {
             assert_eq!(req.size(), (32, 20));
             assert_eq!(req.format, want_fmt);
             assert!(!req.needs_copy_src(), "GPU-only run must not require COPY_SRC");
-            assert_eq!(req.required_usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+            assert_eq!(req.required_usage, rune_gpu::TextureUsages::RENDER_ATTACHMENT);
             assert_eq!(
                 req.color,
                 ColorInfo { matrix: Matrix::Bt709, transfer: want_transfer, gamut: ColorGamut::Srgb },
@@ -325,7 +325,7 @@ fn headless_gpu_sink_alongside_cpu_frame_sink_requests_copy_src_and_decodes_f16(
     let cpu_out = Arc::clone(&cpu_frames);
 
     test_app()
-        .gpu_frame_sink(PooledGpuSink::new(Some(wgpu::TextureFormat::Rgba16Float), Arc::clone(&log)))
+        .gpu_frame_sink(PooledGpuSink::new(Some(rune_gpu::TextureFormat::Rgba16Float), Arc::clone(&log)))
         .on_captured_frame(move |frame| {
             cpu_out.lock().unwrap().push(frame);
             Ok(())
@@ -354,7 +354,7 @@ fn headless_gpu_sink_untouched_on_zero_frames_and_rejects_bad_format_or_usage() 
     // --frames 0 leaves the sink completely untouched (no acquire, no finish).
     let log = Arc::new(Mutex::new(PoolLog::default()));
     test_app()
-        .gpu_frame_sink(PooledGpuSink::new(Some(wgpu::TextureFormat::Rgba16Float), Arc::clone(&log)))
+        .gpu_frame_sink(PooledGpuSink::new(Some(rune_gpu::TextureFormat::Rgba16Float), Arc::clone(&log)))
         .args(["--frames", "0", "--size", "16x12"].map(String::from))
         .try_run()
         .expect("--frames 0 must succeed");
@@ -367,7 +367,7 @@ fn headless_gpu_sink_untouched_on_zero_frames_and_rejects_bad_format_or_usage() 
     // Unsupported explicit format fails cleanly at startup.
     let bad_log = Arc::new(Mutex::new(PoolLog::default()));
     let err = test_app()
-        .gpu_frame_sink(PooledGpuSink::new(Some(wgpu::TextureFormat::R8Unorm), Arc::clone(&bad_log)))
+        .gpu_frame_sink(PooledGpuSink::new(Some(rune_gpu::TextureFormat::R8Unorm), Arc::clone(&bad_log)))
         .args(["--frames", "1", "--size", "16x12"].map(String::from))
         .try_run()
         .unwrap_err();

@@ -16,7 +16,7 @@ pub struct ArmedGpuLayout {
     pub retained_end: u32,
     pub total_instances: u32,
     pub viewport: (u32, u32),
-    pub format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
     pub srgb_blend: bool,
     pub atlas_epoch: u64,
     pub binding_epoch: u64,
@@ -68,9 +68,9 @@ pub struct ArmedPoseDraw {
 /// Lazily allocated GPU resources for one armed retained pose layer on [`Renderer`](crate::Renderer).
 pub struct PoseGpuState {
     pub projection_buf: rune_staging::OwnedBuffer,
-    pub base_bind: wgpu::BindGroup,
-    pub image_binds: Vec<Option<wgpu::BindGroup>>,
-    pub glyph_binds: Vec<Option<wgpu::BindGroup>>,
+    pub base_bind: rune_gpu::BindGroup,
+    pub image_binds: Vec<Option<rune_gpu::BindGroup>>,
+    pub glyph_binds: Vec<Option<rune_gpu::BindGroup>>,
     pub armed: Option<ArmedGpuLayout>,
     /// True once any stationary prefix/suffix layer targets for `armed` have been encoded into the
     /// active command encoder (immediately `true` when `layers.plan_is_empty()`).

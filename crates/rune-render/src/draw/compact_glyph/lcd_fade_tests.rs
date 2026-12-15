@@ -363,17 +363,17 @@ fn planner_packs_three_page_lcd_runs_and_copy_src_enables_webgpu_only() {
         assert_eq!(run.len(), MIN_COMPACT_GLYPH_RUN as u32);
     }
     assert!(
-        crate::fill::backend_atlas_copy_src(wgpu::Backend::BrowserWebGpu),
+        crate::fill::backend_atlas_copy_src(rune_gpu::Backend::BrowserWebGpu),
         "WebGPU must enable COPY_SRC for GPU-to-GPU glyph atlas page growth",
     );
     #[cfg(target_arch = "wasm32")]
     assert!(
-        !crate::fill::backend_atlas_copy_src(wgpu::Backend::Gl),
+        !crate::fill::backend_atlas_copy_src(rune_gpu::Backend::Gl),
         "WebGL2 must keep COPY_SRC disabled",
     );
     #[cfg(target_vendor = "apple")]
     assert!(
-        !crate::fill::backend_atlas_copy_src(wgpu::Backend::Metal),
+        !crate::fill::backend_atlas_copy_src(rune_gpu::Backend::Metal),
         "Apple Metal must keep COPY_SRC disabled for MTLStorageMode::Shared",
     );
 }

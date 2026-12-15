@@ -585,14 +585,14 @@ fn waterfall_image_and_overlay_spans_split_while_tiny_emoji_and_over_budget_span
 #[test]
 fn vulkan_pinned_policy_selects_hardware_vulkan_only() {
     use super::variant::should_build_vulkan_pinned;
-    assert!(should_build_vulkan_pinned(wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu));
-    assert!(should_build_vulkan_pinned(wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu));
-    assert!(should_build_vulkan_pinned(wgpu::Backend::Vulkan, wgpu::DeviceType::Other));
-    assert!(!should_build_vulkan_pinned(wgpu::Backend::Vulkan, wgpu::DeviceType::Cpu));
-    assert!(!should_build_vulkan_pinned(wgpu::Backend::Gl, wgpu::DeviceType::IntegratedGpu));
-    assert!(!should_build_vulkan_pinned(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu));
-    assert!(!should_build_vulkan_pinned(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu));
-    assert!(!should_build_vulkan_pinned(wgpu::Backend::Noop, wgpu::DeviceType::Other));
+    assert!(should_build_vulkan_pinned(rune_gpu::Backend::Vulkan, rune_gpu::DeviceType::IntegratedGpu));
+    assert!(should_build_vulkan_pinned(rune_gpu::Backend::Vulkan, rune_gpu::DeviceType::DiscreteGpu));
+    assert!(should_build_vulkan_pinned(rune_gpu::Backend::Vulkan, rune_gpu::DeviceType::Other));
+    assert!(!should_build_vulkan_pinned(rune_gpu::Backend::Vulkan, rune_gpu::DeviceType::Cpu));
+    assert!(!should_build_vulkan_pinned(rune_gpu::Backend::Gl, rune_gpu::DeviceType::IntegratedGpu));
+    assert!(!should_build_vulkan_pinned(rune_gpu::Backend::Dx12, rune_gpu::DeviceType::DiscreteGpu));
+    assert!(!should_build_vulkan_pinned(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu));
+    assert!(!should_build_vulkan_pinned(rune_gpu::Backend::Noop, rune_gpu::DeviceType::Other));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -770,9 +770,9 @@ fn pinned_image_fast_and_pinned_image_match_uber_shader_pixels() {
         let target = super::Offscreen::with_format(device, w, h, format);
 
         let compile_pipe = |wgsl: &str, label: &str| {
-            let shader = super::dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let shader = super::dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
             }));
             super::Renderer::pipeline_with(
                 device,

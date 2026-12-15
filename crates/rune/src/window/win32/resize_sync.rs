@@ -91,7 +91,7 @@ impl DragResizeSync {
 
     /// Whether an existing active drag D3D11 device is stale or mismatched against `device` and
     /// must be replaced (so any swap chain opened on it drops first).
-    pub(super) fn has_stale_device(&self, device: &wgpu::Device) -> bool {
+    pub(super) fn has_stale_device(&self, device: &rune_gpu::Device) -> bool {
         self.gpu.as_ref().is_some_and(|g| !g.device.matches(device))
     }
 
@@ -113,9 +113,9 @@ impl DragResizeSync {
     /// texture slot covering `(size, format)`.
     pub(super) fn ensure_gpu_target(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         exact: bool,
     ) -> Result<(&mut DragDevice, usize, &DragSlot), String> {
         if self.gpu.as_ref().is_none_or(|g| !g.device.matches(device)) {
@@ -190,7 +190,7 @@ impl DragResizeSync {
 /// so `Win::resize_surface` never mistakes the swap chain as already at `drag_size` and skips
 /// `ResizeBuffers`.
 pub(super) fn commit_or_rollback_config(
-    config: &mut wgpu::SurfaceConfiguration,
+    config: &mut rune_gpu::SurfaceConfiguration,
     drag_size: (u32, u32),
     surface_size_before_drag: (u32, u32),
     succeeded: bool,

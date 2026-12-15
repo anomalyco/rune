@@ -31,7 +31,7 @@ struct NativeViewMacHooks {
         &[NativeViewDraw],
         f32,
         &winit::window::Window,
-        &wgpu::Surface<'_>,
+        &rune_gpu::Surface<'_>,
     ) -> bool,
     present: fn(&mut dyn Any, &[NativeViewDraw], f32, &mut dyn FnMut()),
     present_cpu: fn(&mut dyn Any, &winit::window::Window, &[NativeViewDraw], f32, &mut dyn FnMut()),
@@ -95,7 +95,7 @@ fn update_draws_impl(
     draws: &[NativeViewDraw],
     scale: f32,
     window: &winit::window::Window,
-    surface: &wgpu::Surface<'_>,
+    surface: &rune_gpu::Surface<'_>,
 ) -> bool {
     downcast_mut(inner).update_draws(draws, scale, window, surface)
 }
@@ -244,7 +244,7 @@ impl NativeViews {
         draws: &[NativeViewDraw],
         scale: f32,
         window: &winit::window::Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
     ) -> bool {
         let slot = self.inner.get_mut();
         if slot.is_none() && draws.is_empty() {

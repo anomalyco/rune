@@ -56,7 +56,7 @@ pub(super) struct PendingApp {
     pub(super) same_tab_router: Option<Box<dyn Fn(&str) -> bool>>,
     pub(super) on_gpu_fallback: Option<crate::app::OnGpuFallback>,
     pub(super) gpu: Option<crate::render::Gpu>,
-    pub(super) compositor_features: wgpu::Features,
+    pub(super) compositor_features: rune_gpu::Features,
     pub(super) shared: Arc<SharedCore>,
     pub(super) initial_windows: Vec<super::islands::PendingIsland>,
     pub(super) initial_in_canvas: Vec<crate::AnyWindowSpec>,
@@ -118,7 +118,7 @@ pub(super) trait WebApp {
     }
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool;
     fn has_compositor(&self) -> bool;
-    fn compositor_features(&self) -> wgpu::Features;
+    fn compositor_features(&self) -> rune_gpu::Features;
     fn compositor_animating(&self) -> bool;
     fn compositor_draws_own(&self) -> bool;
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool;
@@ -538,7 +538,7 @@ impl<S: 'static> TypedWebApp<S> {
         let same_tab_router = app.same_tab_router.take();
         let on_gpu_fallback = app.on_gpu_fallback.take();
         let gpu = app.gpu.take();
-        let compositor_features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
+        let compositor_features = app.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features());
         let shared = app.shared.core.clone();
         #[cfg(debug_assertions)]
         let dev_state_key = app
@@ -623,8 +623,8 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
 
     fn has_compositor(&self) -> bool { self.compositor.is_some() }
 
-    fn compositor_features(&self) -> wgpu::Features {
-        self.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
+    fn compositor_features(&self) -> rune_gpu::Features {
+        self.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
 
     fn compositor_animating(&self) -> bool {
@@ -727,7 +727,7 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
     }
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool { self.rt.try_invoke_on_panic(report) }
     fn has_compositor(&self) -> bool { false }
-    fn compositor_features(&self) -> wgpu::Features { wgpu::Features::empty() }
+    fn compositor_features(&self) -> rune_gpu::Features { rune_gpu::Features::empty() }
     fn compositor_animating(&self) -> bool { false }
     fn compositor_draws_own(&self) -> bool { false }
     fn render_compositor(&mut self, _args: CompositorFrame<'_>) -> bool { false }

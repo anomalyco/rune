@@ -31,7 +31,7 @@ impl OverlayCore {
         let moved = self.panel.as_ref().map(|p| p.raw_handles());
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let handover = match &backing {
-            Backing::Window(w) if matches!(Gpu::dx12_swapchain_kind(), wgpu::Dx12SwapchainKind::DxgiFromVisual) => {
+            Backing::Window(w) if matches!(Gpu::dx12_swapchain_kind(), rune_gpu::Dx12SwapchainKind::DxgiFromVisual) => {
                 crate::platform::win32::hwnd(w)
                     .and_then(|hwnd| crate::platform::win32::dcomp_handover::Handover::new(hwnd as isize).ok())
             }
@@ -39,7 +39,7 @@ impl OverlayCore {
         };
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let dcomp_visual = handover.as_ref().map(|h| h.visual());
-        let make = |instance: &wgpu::Instance| -> Option<wgpu::Surface<'static>> {
+        let make = |instance: &rune_gpu::Instance| -> Option<rune_gpu::Surface<'static>> {
             match &backing {
                 Backing::Window(w) => {
                     #[cfg(target_os = "macos")]
@@ -47,7 +47,7 @@ impl OverlayCore {
                         // SAFETY: the panel keeps the view (and its layer) alive while the
                         // overlay holds this surface; AppKit's display handle carries nothing.
                         return unsafe {
-                            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                            instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::RawHandle {
                                 raw_display_handle: Some(display),
                                 raw_window_handle: window,
                             })
@@ -58,7 +58,7 @@ impl OverlayCore {
                     if let Some(visual) = dcomp_visual {
                         // SAFETY: `handover` lives in `Live` and drops strictly after `surface`.
                         return unsafe {
-                            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual))
+                            instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::CompositionVisual(visual))
                         }
                         .ok();
                     }
@@ -70,7 +70,7 @@ impl OverlayCore {
                     // SAFETY: the layer surface outlives this wgpu surface (`Live` drops the
                     // surface first), and winit keeps the display alive.
                     unsafe {
-                        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                        instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::RawHandle {
                             raw_display_handle: Some(display),
                             raw_window_handle: window,
                         })
@@ -83,7 +83,7 @@ impl OverlayCore {
                     // SAFETY: the X window and its connection outlive this wgpu surface (`Live`
                     // drops the surface first).
                     unsafe {
-                        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                        instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::RawHandle {
                             raw_display_handle: Some(display),
                             raw_window_handle: window,
                         })
@@ -152,8 +152,8 @@ impl OverlayCore {
             Backing::Layer(layer) => Some(layer.current_scale()),
             _ => None,
         };
-        let make_surface = |instance: &wgpu::Instance| make(instance).ok_or_else(|| "could not create its GPU surface".to_owned());
-        let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, existing: Option<Renderer>| -> Result<_, crate::render::SurfaceSetupError> {
+        let make_surface = |instance: &rune_gpu::Instance| make(instance).ok_or_else(|| "could not create its GPU surface".to_owned());
+        let setup_surface = |gpu: &Gpu, surface: &rune_gpu::Surface<'_>, existing: Option<Renderer>| -> Result<_, crate::render::SurfaceSetupError> {
             let max_dim = crate::window::max_surface_dim(Some(gpu));
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             let size = match layer_scale {

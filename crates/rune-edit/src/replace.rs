@@ -200,7 +200,7 @@ impl TextEdit {
     ) {
         // Callers sync first; a second whole-text pass here would show on every keystroke.
         self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
         let del_len = b - a;
         let ins_len = s.len();
         if self.marks.is_empty()

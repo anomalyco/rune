@@ -3,14 +3,17 @@ name = "rune-a11y"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Rune's owned accessibility tree, text navigation, long-text range model, and native macOS NSAccessibility and Linux AT-SPI2 bridges."
+description = "Rune's owned accessibility tree, text navigation, long-text range model, and native macOS, Linux, and Android accessibility bridges."
 
 [features]
 default = []
 # Temporary M4-1..M4-3 compatibility bridge converting between `rune-a11y` and `accesskit` 0.25
-# for platforms whose native bridges have not yet been promoted (Windows, Android).
-# Never enabled on macOS, Linux, iOS, or wasm32.
+# for platforms whose native bridges have not yet been promoted (Windows).
+# Never enabled on macOS, Linux, Android, iOS, or wasm32.
 accesskit-compat = ["dep:accesskit"]
+# Native Android TalkBack (`AccessibilityNodeProvider`) bridge (`rune_a11y::android`),
+# compiled only on Android directly over `jni-sys`.
+android = ["dep:jni-sys"]
 # Native Linux/Unix AT-SPI2 D-Bus bridge (`rune_a11y::linux`), compiled on desktop Unix targets.
 linux = [
     "dep:async-channel",
@@ -27,6 +30,9 @@ macos = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 [dependencies]
 rune-core = { workspace = true }
 accesskit = { version = "0.25.2", optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = { version = "0.3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true, optional = true }
