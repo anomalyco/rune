@@ -4192,7 +4192,6 @@ name = "rune-edit"
 version = "0.0.1"
 dependencies = [
  "js-sys",
- "parley",
  "rune-core",
  "rune-text",
  "serde_json",
