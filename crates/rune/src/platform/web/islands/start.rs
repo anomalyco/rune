@@ -240,7 +240,7 @@ impl IslandManager {
                         let res = match gpu::gpu(gpu_canvas, features, &shared_core.quitting, false, probe_target).await {
                             Ok((gpu, surface)) => {
                                 let backend = gpu.adapter.get_info().backend;
-                                let renderer = if backend == wgpu::Backend::BrowserWebGpu
+                                let renderer = if backend == rune_gpu::Backend::BrowserWebGpu
                                     && let Some(format) = super::super::pipelines::surface_render_format(&gpu, &surface, srgb_blend)
                                 {
                                     let warmed = super::super::pipelines::warm(&gpu.device, format).await;
@@ -352,7 +352,7 @@ impl IslandManager {
                 }
             };
             let (owns_gpu_device, shares_gpu_device) = if let Some(ready) = ready.as_ref() {
-                let is_webgpu = ready.gpu.adapter.get_info().backend == wgpu::Backend::BrowserWebGpu;
+                let is_webgpu = ready.gpu.adapter.get_info().backend == rune_gpu::Backend::BrowserWebGpu;
                 let shares_device = if slot.adopted_gpu || !is_webgpu {
                     false
                 } else if slot.shared_gpu_device {

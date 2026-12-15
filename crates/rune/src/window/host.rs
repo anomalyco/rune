@@ -123,7 +123,7 @@ pub(crate) struct Host {
     /// Swap-chain vsync on desktop platforms (`App::vsync`, default `true`).
     pub(in crate::window) vsync: bool,
     /// Explicit swap-chain presentation mode override (`App::present_mode`, default `None`).
-    pub(in crate::window) present_mode: Option<wgpu::PresentMode>,
+    pub(in crate::window) present_mode: Option<rune_gpu::PresentMode>,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     pub(in crate::window) applied_theme: Option<winit::window::Theme>,
     pub(in crate::window) native_handle: WindowHandle,

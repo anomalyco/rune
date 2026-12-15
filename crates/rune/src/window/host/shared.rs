@@ -13,7 +13,7 @@ use crate::window::WindowHandle;
 
 pub(super) struct SharedFrameConfig<S: 'static> {
     pub(super) vsync: bool,
-    pub(super) present_mode: Option<wgpu::PresentMode>,
+    pub(super) present_mode: Option<rune_gpu::PresentMode>,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
     pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
@@ -31,7 +31,7 @@ pub(super) fn take_shared_frame_config<S: 'static>(
         (Some(mode), _) => (
             !matches!(
                 mode,
-                wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+                rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate
             ),
             Some(mode),
         ),

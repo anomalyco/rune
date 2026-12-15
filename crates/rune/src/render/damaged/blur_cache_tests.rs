@@ -65,16 +65,16 @@ fn render_armed(
     clear: [f32; 4],
     size: (u32, u32),
 ) -> (Vec<u8>, super::super::Drawn) {
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("blur-cache-test-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -685,15 +685,15 @@ fn gpu_owned_pass_backdrop_blur_fails_closed_on_clear_draw_over_dropped_encoder_
     let over_target = Offscreen::with_format(&gpu.device, size.0, size.1, OFFSCREEN_FORMAT);
     let mut enc_over = gpu.device.create_command_encoder(&Default::default());
     {
-        let _clear = enc_over.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let _clear = enc_over.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("draw_over seed"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &over_target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.1, g: 0.8, b: 0.2, a: 1.0 }),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: 0.1, g: 0.8, b: 0.2, a: 1.0 }),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,

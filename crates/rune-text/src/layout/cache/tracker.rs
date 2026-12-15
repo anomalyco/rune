@@ -682,6 +682,7 @@ impl<T: CacheValue> Cache<T> {
     pub(crate) fn clear(&mut self) {
         self.hints = None;
         self.recycle = None;
+        self.ephemeral = None;
         self.ghost = None;
         self.l1 = None;
         self.l1_len = 0;

@@ -77,6 +77,9 @@ impl RuntimeCore {
         };
         let cold_stale = one.cold().is_some_and(|cold| {
             one.frame_work()
+                || cold.focus_to.is_some()
+                || cold.menu_return_focus.is_some()
+                || cold.keyboard_cues.is_some()
                 || cold.window_frame.is_some()
                 || cold.window_opacity.is_some()
                 || cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend())

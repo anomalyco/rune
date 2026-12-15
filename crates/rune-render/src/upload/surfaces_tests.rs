@@ -12,17 +12,17 @@ impl crate::HostDeviceHooks for LiveHostHooks {
     #[cfg(not(target_arch = "wasm32"))]
     fn is_lost_or_terminal_failed(&self) -> bool { false }
     #[cfg(not(target_arch = "wasm32"))]
-    fn with_live_device_for_trim(&self, _f: &mut dyn FnMut(&wgpu::Device)) {}
+    fn with_live_device_for_trim(&self, _f: &mut dyn FnMut(&rune_gpu::Device)) {}
 }
 
-fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+fn test_gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
     #[cfg(target_os = "windows")]
     {
-        desc.backends = wgpu::Backends::DX12;
+        desc.backends = rune_gpu::Backends::DX12;
     }
-    desc.flags &= !wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
-    let instance = wgpu::Instance::new(desc);
+    desc.flags &= !rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+    let instance = rune_gpu::Instance::new(desc);
     let pick = match rune_gpu::pick::pick(&instance, None, false) {
         Ok(pick) => pick,
         Err(err) => {
@@ -30,15 +30,15 @@ fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
             return None;
         }
     };
-    let limits = wgpu::Limits::downlevel_defaults()
+    let limits = rune_gpu::Limits::downlevel_defaults()
         .using_resolution(pick.adapter.limits())
         .using_alignment(pick.adapter.limits());
     let (device, queue) =
-        rune_core::task::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+        rune_core::task::block_on(pick.adapter.request_device(&rune_gpu::DeviceDescriptor {
             label: Some("rune-render-surfaces-test"),
             required_features: rune_gpu::backend::free_features(&pick.adapter),
             required_limits: limits,
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            memory_hints: rune_gpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .ok()?;
@@ -153,7 +153,7 @@ fn prepare_surfaces_preserves_unrelated_layer_render_reuse_and_admits_stationary
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
     renderer.submit(&queue, enc);
-    rune_gpu::health::poll(&device, wgpu::PollType::wait_indefinitely()).unwrap();
+    rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).unwrap();
 
     // Stationary custom `fade_stops` layer must now pass `can_keep_unchanged_layers`!
     let staging = renderer.uploads.staging(&device, &queue);
@@ -215,20 +215,20 @@ fn native_surface_allows_partial_damage_when_stationary_and_localizes_dirty_subr
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
     renderer.set_retained_damage_policy(damaged::RetainedDamagePolicy::Standard);
 
-    let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+    let dst_tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("surface-partial-dst"),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: size.0,
             height: size.1,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let target = Offscreen::from_texture(dst_tex).with_readback(&device);
@@ -404,20 +404,20 @@ fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_re
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
     renderer.set_retained_damage_policy(damaged::RetainedDamagePolicy::Standard);
 
-    let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+    let dst_tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("surface-blur-halo-dst"),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: size.0,
             height: size.1,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let target = Offscreen::from_texture(dst_tex);

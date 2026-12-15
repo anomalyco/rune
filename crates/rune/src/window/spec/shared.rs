@@ -69,7 +69,7 @@ pub struct SharedWindowSpec<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: Option<bool>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) present_mode: Option<wgpu::PresentMode>,
+    pub(crate) present_mode: Option<rune_gpu::PresentMode>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) ambient_period: Option<Option<std::time::Duration>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -207,11 +207,11 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`) for this window,
     /// like [`App::present_mode`](crate::App::present_mode) (defaults to the primary app's
     /// setting). Updates [`Self::vsync`] to stay consistent.
-    pub fn present_mode(mut self, mode: wgpu::PresentMode) -> Self {
+    pub fn present_mode(mut self, mode: rune_gpu::PresentMode) -> Self {
         self.present_mode = Some(mode);
         self.vsync = Some(!matches!(
             mode,
-            wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+            rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate
         ));
         self
     }

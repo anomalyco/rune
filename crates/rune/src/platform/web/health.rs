@@ -70,17 +70,17 @@ pub(super) fn has_navigator_gpu() -> bool {
 }
 
 /// The JS `GPUDevice` under `device`; none on WebGL2.
-fn js_device(device: &wgpu::Device) -> Option<&JsValue> {
+fn js_device(device: &rune_gpu::Device) -> Option<&JsValue> {
     device.as_webgpu().map(|d| d.as_ref())
 }
 
 /// The adapter under `device`, as the browser describes it.
-pub(crate) fn summary(device: &wgpu::Device) -> String {
+pub(crate) fn summary(device: &rune_gpu::Device) -> String {
     js_device(device).map_or_else(|| "WebGL2".into(), gpu_summary)
 }
 
 /// Whether `device`'s WebGPU `GPUDevice.adapterInfo` identifies a software/fallback adapter.
-pub(super) fn is_software_device(device: &wgpu::Device) -> bool {
+pub(super) fn is_software_device(device: &rune_gpu::Device) -> bool {
     js_device(device).is_some_and(is_software_device_js)
 }
 
@@ -124,7 +124,7 @@ pub(super) fn unconfigure_webgpu_canvas(canvas: &web_sys::HtmlCanvasElement) {
 /// locking `source_canvas` to `"webgpu"`, returning the first passing
 /// [`super::web_math::WebGpuCanvasProfile`].
 pub(super) async fn probe_webgpu_canvas(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     source_canvas: &web_sys::HtmlCanvasElement,
     probe_size: (u32, u32),
     srgb_blend: bool,
@@ -158,8 +158,8 @@ pub(super) async fn probe_webgpu_canvas(
         .ok()
         .and_then(|v| v.as_string())
         .and_then(|name| match name.as_str() {
-            "bgra8unorm" => Some(wgpu::TextureFormat::Bgra8Unorm),
-            "rgba8unorm" => Some(wgpu::TextureFormat::Rgba8Unorm),
+            "bgra8unorm" => Some(rune_gpu::TextureFormat::Bgra8Unorm),
+            "rgba8unorm" => Some(rune_gpu::TextureFormat::Rgba8Unorm),
             _ => None,
         });
     let allow_copy_usage = js_sys::Reflect::get(&res, &JsValue::from_str("allowCopyUsage"))
@@ -174,7 +174,7 @@ pub(crate) struct Scopes<'d>(&'d JsValue);
 
 impl<'d> Scopes<'d> {
     /// None on WebGL2, which uses `wgpu-core` scopes instead of a JS `GPUDevice`.
-    pub(crate) fn push(device: &'d wgpu::Device) -> Option<Self> {
+    pub(crate) fn push(device: &'d rune_gpu::Device) -> Option<Self> {
         let js = js_device(device)?;
         push_scopes(js);
         Some(Self(js))
@@ -193,7 +193,7 @@ impl<'d> Scopes<'d> {
     }
 }
 
-pub(crate) fn push_owned_scopes(device: &wgpu::Device) -> Option<rune_render::WebScopes> {
+pub(crate) fn push_owned_scopes(device: &rune_gpu::Device) -> Option<rune_render::WebScopes> {
     let js = js_device(device)?.clone();
     push_scopes(&js);
     Some(rune_render::WebScopes::new(move |answer| {
@@ -258,7 +258,7 @@ enum WebRestoreKind {
 }
 
 impl WebRestore {
-    pub(crate) fn restore(&self, device: &wgpu::Device) {
+    pub(crate) fn restore(&self, device: &rune_gpu::Device) {
         match &self.0 {
             WebRestoreKind::WebGpu => restore_webgpu(device),
             WebRestoreKind::WebGl2 { log, gpu_lost, error_gen, on_lost, terminal } => {
@@ -277,14 +277,14 @@ impl WebRestore {
 
 /// Clears any foreign JS `device.onuncapturederror` handler on a WebGPU device without touching
 /// Rune's `addEventListener('uncapturederror', ...)` or `device.lost.then(...)` watches.
-pub(crate) fn restore_webgpu(device: &wgpu::Device) {
+pub(crate) fn restore_webgpu(device: &rune_gpu::Device) {
     if let Some(js) = js_device(device) {
         restore_gpu(js);
     }
 }
 
 fn install_webgl2_callbacks(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     log: Arc<Mutex<ErrorLog>>,
     gpu_lost: Arc<AtomicBool>,
     error_gen: Arc<AtomicU64>,
@@ -293,12 +293,12 @@ fn install_webgl2_callbacks(
 ) {
     let on_lost_err = Arc::clone(&on_lost);
     let gpu_lost_err = Arc::clone(&gpu_lost);
-    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+    device.on_uncaptured_error(Arc::new(move |error: rune_gpu::Error| {
         error_gen.fetch_add(1, Ordering::Release);
         let kind = match &error {
-            wgpu::Error::Validation { .. } => "GPUValidationError",
-            wgpu::Error::OutOfMemory { .. } => "GPUOutOfMemoryError",
-            wgpu::Error::Internal { .. } => "GPUInternalError",
+            rune_gpu::Error::Validation { .. } => "GPUValidationError",
+            rune_gpu::Error::OutOfMemory { .. } => "GPUOutOfMemoryError",
+            rune_gpu::Error::Internal { .. } => "GPUInternalError",
         };
         let message = error.to_string();
         let line = log_error_line(&mut log.lock().unwrap_or_else(|e| e.into_inner()), "WebGL2", kind, &message);
@@ -317,7 +317,7 @@ fn install_webgl2_callbacks(
     }));
     device.set_device_lost_callback(move |reason, message| {
         gpu_lost.store(true, Ordering::Release);
-        if !terminal && reason == wgpu::DeviceLostReason::Destroyed { return; }
+        if !terminal && reason == rune_gpu::DeviceLostReason::Destroyed { return; }
         let PageOnly(slot) = &*on_lost;
         let taken = slot.borrow_mut().take();
         if let Some(lost) = taken {
@@ -348,7 +348,7 @@ impl Drop for GpuWatch {
 /// callbacks logged to `console.error`), returning the state needed to restore them later and an
 /// RAII [`GpuWatch`] that detaches this canvas's JS listeners on drop.
 pub(super) fn watch(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     gpu_lost: Arc<AtomicBool>,
     error_gen: Arc<AtomicU64>,
     terminal: bool,

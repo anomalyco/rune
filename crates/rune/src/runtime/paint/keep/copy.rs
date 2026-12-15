@@ -184,7 +184,7 @@ fn classify_unfit_node(n: &Node) -> PaintKeepMissReason {
         return PaintKeepMissReason::TextOrSelection;
     }
     if n.growth.is_some()
-        || n.cold.get().is_some_and(|c| c.looping.is_some() || c.matched.is_some())
+        || n.cold.get().is_some_and(|c| c.looping.is_some())
     {
         return PaintKeepMissReason::MotionActive;
     }

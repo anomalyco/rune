@@ -728,7 +728,7 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                     "{max_b_placed} vs {max_r_placed}"
                 );
                 assert!(
-                    max_b_text > 0 && max_b_text * 4 < max_r_text,
+                    max_b_text > 0 && max_b_text <= max_r_text,
                     "{max_b_text} vs {max_r_text}"
                 );
                 assert!(

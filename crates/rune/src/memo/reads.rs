@@ -24,7 +24,8 @@ pub(crate) use api::{
 };
 pub use api::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
-    window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_height, window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_size, window_width,
 };
 pub(super) use dep_scratch::{DepScratch, trim_dep_scratch_pool};
 

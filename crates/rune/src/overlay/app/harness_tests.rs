@@ -411,7 +411,7 @@ impl<T: 'static> Overlay<T> {
     pub(in crate::overlay) fn quiet_step_frame(
         &mut self,
         presented: &crate::window::Presented,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         now: Instant,
         next_tick: Option<Instant>,
     ) -> Option<(bool, f64)> {
@@ -436,9 +436,9 @@ impl<T: 'static> Overlay<T> {
     pub(in crate::overlay) fn render_offscreen(
         &mut self,
         gpu: &crate::render::Gpu,
-        enc: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
+        enc: &mut rune_gpu::CommandEncoder,
+        target: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
         size: (u32, u32),
         dt: f64,
     ) -> bool {

@@ -39,6 +39,8 @@ const IDLE_BYTES: usize = 512 * 1024;
 const IDLE_ENTRIES: usize = 512;
 /// One paragraph's share: past it, an entry drops its lines and starts again from what shows.
 const ENTRY_BYTES: usize = 1 << 20;
+/// Maximum glyphs one entry may hold (`ENTRY_BYTES / size_of::<Glyph>() = 32,768`).
+const MAX_ENTRY_GLYPHS: usize = ENTRY_BYTES / size_of::<Glyph>();
 /// Frames since last paint before soft trim (`GlyphCache::trim(false)`) evicts entries whose
 /// `Rc<Layout>` is only held by the stale layout cache (`strong_count() == 1`).
 const SOFT_TRIM_STALE_FRAMES: u64 = 120;
@@ -625,6 +627,10 @@ mod tests;
 #[cfg(test)]
 #[path = "glyph_cache_trim_tests.rs"]
 mod trim_tests;
+
+#[cfg(test)]
+#[path = "glyph_cache/admission_tests.rs"]
+mod admission_tests;
 #[cfg(test)]
 mod spare_ring_tests {
     use super::*;

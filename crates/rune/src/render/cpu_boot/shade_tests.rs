@@ -57,7 +57,7 @@ fn gaussian_blur_box(p: [f32; 2], half: [f32; 2], radii: [f32; 4], sigma: f32) -
 }
 
 fn render_gpu_bgra(gpu: &Gpu, instances: &[Instance], size: (u32, u32), clear: [f32; 4]) -> Vec<u8> {
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(true);
     let mut atlas = Atlas::new();
@@ -440,7 +440,7 @@ fn valid_image_matches_gpu_byte_for_byte() {
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints valid images");
 
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(true);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
@@ -588,7 +588,7 @@ fn pixels_tint_and_nearest_filter_match_gpu_byte_for_byte() {
     }
     assert_eq!(levels.len(), 2, "Nearest checkerboard must have exactly 2 levels, got {levels:?}");
 
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(true);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
@@ -760,7 +760,7 @@ fn pixels_wrap_extend_repeat_mirror_match_gpu_byte_for_byte() {
         }
     }
 
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(true);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
@@ -862,7 +862,7 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints fractional premul/tint");
 
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(true);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);

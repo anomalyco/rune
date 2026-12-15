@@ -214,21 +214,21 @@ impl Materials {
 
     /// A window frame animation started or stopped: it presents with transactions while it
     /// moves, and native materials keep them on after it lands.
-    pub(crate) fn set_moving(&mut self, surface: &wgpu::Surface<'_>, on: bool) {
+    pub(crate) fn set_moving(&mut self, surface: &rune_gpu::Surface<'_>, on: bool) {
         if let Some(on) = self.update_flag(|f| f.moving(on)) { crate::platform::macos::present_with_transaction(surface, on); }
     }
 
     /// A newly created window's first frame presents inside the order-in Core Animation
     /// transaction so the window comes on screen with its first drawable; turning it off right
     /// after restores async presentation unless materials, a move, or live resize need it.
-    pub(crate) fn set_launch(&mut self, surface: &wgpu::Surface<'_>, on: bool) {
+    pub(crate) fn set_launch(&mut self, surface: &rune_gpu::Surface<'_>, on: bool) {
         if let Some(on) = self.update_flag(|f| f.launch(on)) { crate::platform::macos::present_with_transaction(surface, on); }
     }
 
     /// The user started or stopped dragging the window's edge: each frame of the drag presents
     /// in the transaction that resizes the window, and `NSWindowDidEndLiveResizeNotification`
     /// turns it off as soon as they let go even if the window is idle afterwards.
-    pub(crate) fn set_live(&mut self, window: &winit::window::Window, surface: &wgpu::Surface<'_>, on: bool) {
+    pub(crate) fn set_live(&mut self, window: &winit::window::Window, surface: &rune_gpu::Surface<'_>, on: bool) {
         if on && self.live_end.is_none()
             && let (Some(win), Some(metal)) = (crate::platform::macos::ns_window(window), metal_layer(surface))
         {
@@ -245,7 +245,7 @@ impl Materials {
     /// Clearing (`on == false`) updates `PresentFlag::sync_resize` unconditionally even when
     /// `surface` disappeared mid-draw (such as failed surface recovery), preventing a permanently
     /// latched transaction flag.
-    pub(crate) fn set_sync_resize(&mut self, surface: Option<&wgpu::Surface<'_>>, on: bool) {
+    pub(crate) fn set_sync_resize(&mut self, surface: Option<&rune_gpu::Surface<'_>>, on: bool) {
         let Some(write) = self.update_flag(|f| f.apply_sync_resize(surface.is_some(), on)) else {
             return;
         };
@@ -338,7 +338,7 @@ impl Materials {
     fn attach_metal(
         &mut self,
         window: &winit::window::Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
     ) -> Option<bool> {
         let metal = metal_layer(surface)?;
         let view = match self.view.clone() {
@@ -388,7 +388,7 @@ impl Materials {
     /// elements, and off when it found none (or lost transparency). True when it switched them on,
     /// handed over from CPU to Metal with transactions armed, or needs a fallback rebuild: wgpu
     /// reads `presentsWithTransaction` when it acquires a drawable, and this one is already out.
-    pub(crate) fn update(&mut self, transparent: bool, found: bool, window: &winit::window::Window, surface: &wgpu::Surface<'_>) -> bool {
+    pub(crate) fn update(&mut self, transparent: bool, found: bool, window: &winit::window::Window, surface: &rune_gpu::Surface<'_>) -> bool {
         if self.active && (!found || !transparent || self.mode == Mode::Off) {
             let _attached = self.attach_metal(window, surface);
             // `present` hides the views in this frame's transaction; they stay for the next activation.
@@ -427,7 +427,7 @@ impl Materials {
         draws: &[MaterialDraw],
         scale: f32,
         window: &winit::window::Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
     ) -> bool {
         if !self.active {
             return self.update(transparent, !draws.is_empty(), window, surface);

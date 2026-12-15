@@ -574,7 +574,11 @@ fn post_splice_blank_separator_edits_and_unseeded_self_heal_avoid_fill_scans() {
         let TextLayout::Paragraphs(pl0) = ts.layout_text(&spec_dn, true, scale, max_w, Alignment::Start, None) else {
             panic!("{mode}: expected ParagraphLayout");
         };
-        let mut pl = Rc::new(pl0.with_span_proof(pl0.disjoint_spans, pl0.span_proof));
+        let mut pl = pl0.with_span_proof(pl0.disjoint_spans, pl0.span_proof);
+        if let Some(lz) = pl.lazy.as_mut() {
+            Rc::make_mut(lz).cost_stats.0 = types::ParagraphLayoutId::next();
+        }
+        let mut pl = Rc::new(pl);
         assert!(pl.waiting(), "{mode}: expected waiting paragraphs");
         let _ = types::take_cache_cost_scans();
         let _ = types::take_top2_scans();

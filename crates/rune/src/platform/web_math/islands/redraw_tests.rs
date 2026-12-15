@@ -76,20 +76,20 @@ struct IslandFrameHost<S: 'static> {
     step_at: Instant,
     frames_drawn: u32,
     last_presented: Option<Presented>,
-    config: wgpu::SurfaceConfiguration,
+    config: rune_gpu::SurfaceConfiguration,
 }
 
 impl<S: 'static> IslandFrameHost<S> {
     fn new(mut island: SharedIslandRuntime<S>, start: Instant, checking_gpu: bool) -> Self {
         island.rt_mut().wall_start = Some(start);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+        let config = rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8Unorm,
             width: 480,
             height: 320,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: rune_gpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: Vec::new(),
             color_space: Default::default(),
         };

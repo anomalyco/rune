@@ -33,7 +33,7 @@ impl Host {
         let opt_in = self.resize_sync_enabled();
         let opaque = !self.options.transparent;
         let dxgi_from_visual =
-            matches!(Gpu::dx12_swapchain_kind(), wgpu::Dx12SwapchainKind::DxgiFromVisual);
+            matches!(Gpu::dx12_swapchain_kind(), rune_gpu::Dx12SwapchainKind::DxgiFromVisual);
         let handed_over = self
             .win
             .as_ref()
@@ -44,7 +44,7 @@ impl Host {
         let hardware_adapter = self
             .gpu
             .as_ref()
-            .is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type != wgpu::DeviceType::Cpu);
+            .is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type != rune_gpu::DeviceType::Cpu);
         let srgb_blend = self.app.rt().srgb_blend();
         let supported_format = self.win.as_ref().is_some_and(|w| {
             let fmt = crate::window::blend_target(w.config.format, srgb_blend);

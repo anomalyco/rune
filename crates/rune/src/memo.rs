@@ -132,7 +132,8 @@ pub use cached::{PairHasher, build_scope, build_scope_pass, cached, digest};
 pub use key::IntoMemoKey;
 pub use reads::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
-    window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_height, window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_size, window_width,
 };
 pub use region::{region, region_warnings, region_with};
 pub use retained::{

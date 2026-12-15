@@ -591,11 +591,17 @@ impl RuntimeCore {
 #[inline]
 fn span_has_unmounted(v: &crate::el::virtual_list::VirtualList, r0: usize, r1: usize) -> bool {
     if r0 == r1 {
-        !v.is_mounted(r0)
-    } else {
-        (r0 < v.range.start && !(r0 + 1 == v.range.start && v.pinned_header == Some(r0)))
-            || r1 >= v.range.end
+        return !v.is_mounted(r0);
     }
+    if r1 >= v.range.end {
+        return true;
+    }
+    if r0 >= v.range.start {
+        return false;
+    }
+    let need_hi = r1.min(v.range.start - 1);
+    let need_len = need_hi - r0 + 1;
+    v.pinned_headers.len() < need_len || (r0..=need_hi).any(|r| !v.pinned_headers.contains(r))
 }
 
 /// Returns the row key of `end` inside `list_path` — either directly when `end.list_path == list_path`,

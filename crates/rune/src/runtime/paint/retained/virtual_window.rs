@@ -255,8 +255,8 @@ impl RuntimeCore {
             || v.is_rebased()
             || v.has_extent_correction()
             // Unpinned `virtual_sticky_headers` stay Phase-A bounded via `ScrollThresholdBounds`;
-            // an actively out-of-window `pinned_header` always fails closed.
-            || v.pinned_header.is_some()
+            // actively out-of-window `pinned_headers` always fail closed.
+            || !v.pinned_headers.is_empty()
             || v.focused_row.is_some()
             || !v.selection.pins.rows().is_empty()
             || !v.selection.pins.texts().is_empty()

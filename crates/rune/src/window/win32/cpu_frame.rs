@@ -596,7 +596,7 @@ impl Host {
         let init = CpuWinInit {
             size,
             scale,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
             has_alpha: false,
             visible: true,
             settle_reveal: self.shown && !built,

@@ -450,14 +450,14 @@ fn gpu_build_renderer_and_overlay_prewarm_shaders_warm_shared_cache_for_first_fr
     let Some(gpu) = Gpu::test_headless() else { return };
     let reveal = ShaderSpec::new(REVEAL_WGSL);
     let specs = [reveal.clone()];
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+    let config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         format: OFFSCREEN_FORMAT,
         width: 64,
         height: 64,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     };

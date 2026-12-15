@@ -23,20 +23,20 @@ mod tests {
         ] {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             {
-                let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let _pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                     label: None,
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &alpha.view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                        ops: rune_gpu::Operations {
+                            load: rune_gpu::LoadOp::Clear(rune_gpu::Color {
                                 r: color[0] as f64,
                                 g: color[1] as f64,
                                 b: color[2] as f64,
                                 a: color[3] as f64,
                             }),
-                            store: wgpu::StoreOp::Store,
+                            store: rune_gpu::StoreOp::Store,
                         },
                     })],
                     depth_stencil_attachment: None,

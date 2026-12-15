@@ -47,10 +47,10 @@ use counters::lookup_half_write_hook;
 /// [`rune_image::GpuResidentSlot`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct UploadedImageTexture {
-    pub(crate) texture: wgpu::Texture,
+    pub(crate) texture: rune_gpu::Texture,
     pub(crate) device_key: u64,
     pub(crate) generation: u64,
-    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) format: rune_gpu::TextureFormat,
     /// First logical image mip stored at GPU mip level 0 (`> 0` only when the image exceeds
     /// `max_texture_dimension_2d`).
     pub(crate) base_mip: u32,
@@ -170,7 +170,7 @@ struct WorkerState {
     closed: bool,
     active_workers: usize,
     queue: UploadJobQueue<GpuUploadPayload>,
-    gpu: Option<(wgpu::Device, wgpu::Queue)>,
+    gpu: Option<(rune_gpu::Device, rune_gpu::Queue)>,
     lru: VecDeque<ResidentRecord>,
     resident_bytes: u64,
     max_entries: usize,
@@ -193,7 +193,7 @@ pub(crate) struct ImageUploadWorker {
 static WORKER_REGISTRY: Mutex<Vec<(Option<DeviceId>, Weak<ImageUploadWorker>)>> = Mutex::new(Vec::new());
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn for_device(device: &wgpu::Device, fallback_key: u64) -> Option<Arc<ImageUploadWorker>> {
+pub(crate) fn for_device(device: &rune_gpu::Device, fallback_key: u64) -> Option<Arc<ImageUploadWorker>> {
     let id = DeviceId::of(device);
     let (found, pruned) = {
         let mut reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -391,8 +391,8 @@ impl ImageUploadWorker {
 
     pub(super) fn ensure_tail(
         &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         payload: &GpuUploadPayload,
     ) -> bool {
         if !self.is_live() {
@@ -404,8 +404,8 @@ impl ImageUploadWorker {
 
     pub(super) fn ensure_tail_level(
         &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         payload: &GpuUploadPayload,
         level: usize,
     ) -> bool {
@@ -707,8 +707,8 @@ pub struct ImageUploadGuard {
 impl ImageUploadGuard {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn register(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         device_key: DeviceKey,
         lost: Arc<AtomicBool>,
     ) -> Self {

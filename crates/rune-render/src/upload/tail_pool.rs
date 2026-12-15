@@ -22,7 +22,7 @@ use crate::upload::compressed::block_wgpu_format;
 /// Shared fixed-size GPU tail page texture referenced by every window's `ImageAtlas` on
 /// `device_key`.
 pub(crate) struct UploadedTailTexture {
-    pub(crate) texture: wgpu::Texture,
+    pub(crate) texture: rune_gpu::Texture,
     pub(crate) device_key: u64,
     pub(crate) page_id: u64,
 }
@@ -147,8 +147,8 @@ impl DeviceTailPool {
     /// shared tail pool off the UI thread, publishing a [`PublishedTail`] into `payload`'s slot.
     pub(crate) fn publish_tail(
         self: &Arc<Self>,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         alive: Weak<AtomicBool>,
         payload: &GpuUploadPayload,
     ) -> bool {
@@ -159,8 +159,8 @@ impl DeviceTailPool {
     /// tail level when `None`) of `payload` into this device's shared tail pool off the UI thread.
     pub(crate) fn publish_tail_level(
         self: &Arc<Self>,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         alive: Weak<AtomicBool>,
         payload: &GpuUploadPayload,
         requested_level: Option<usize>,
@@ -326,21 +326,21 @@ impl DeviceTailPool {
     }
 }
 
-fn supports_block_format(device: &wgpu::Device, format: BlockFormat) -> bool {
+fn supports_block_format(device: &rune_gpu::Device, format: BlockFormat) -> bool {
     let feats = device.features();
     match format {
-        BlockFormat::Bc7 => feats.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
-        BlockFormat::Astc { .. } => feats.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
+        BlockFormat::Bc7 => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_BC),
+        BlockFormat::Astc { .. } => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC),
     }
 }
 
 #[allow(clippy::type_complexity)]
 fn extract_tail_plan(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     max_texture_dim: u32,
     payload: &GpuUploadPayload,
     requested_level: Option<usize>,
-) -> Option<(usize, u32, u32, TailPageMeta, bool, wgpu::TextureFormat, Option<Vec<u8>>)> {
+) -> Option<(usize, u32, u32, TailPageMeta, bool, rune_gpu::TextureFormat, Option<Vec<u8>>)> {
     if payload.is_blocks() {
         let info = payload.block_info()?;
         let (tail_lv, tw, th) = match requested_level {
@@ -370,9 +370,9 @@ fn extract_tail_plan(
         } else {
             let (dw, dh, rgba) = payload.decode_block_level_rgba(tail_lv)?;
             let fmt = if info.srgb {
-                wgpu::TextureFormat::Rgba8UnormSrgb
+                rune_gpu::TextureFormat::Rgba8UnormSrgb
             } else {
-                wgpu::TextureFormat::Rgba8Unorm
+                rune_gpu::TextureFormat::Rgba8Unorm
             };
             Some((tail_lv, dw, dh, meta, false, fmt, Some(rgba)))
         }
@@ -394,19 +394,19 @@ fn extract_tail_plan(
             th,
             TailPageMeta::Rgba8,
             false,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
+            rune_gpu::TextureFormat::Rgba8UnormSrgb,
             None,
         ))
     }
 }
 
 fn create_tail_texture(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
     native_block: bool,
     width: u32,
     height: u32,
-) -> wgpu::Texture {
+) -> rune_gpu::Texture {
     if native_block {
         Renderer::block_image_texture(device, format, width, height, 1)
     } else {
@@ -416,8 +416,8 @@ fn create_tail_texture(
 
 #[allow(clippy::too_many_arguments)]
 fn write_tail_region(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
+    queue: &rune_gpu::Queue,
+    texture: &rune_gpu::Texture,
     x: u32,
     y: u32,
     width: u32,
@@ -428,22 +428,22 @@ fn write_tail_region(
 ) {
     #[cfg(any(test, feature = "test-hooks"))]
     super::worker::note_texture_write();
-    let origin = wgpu::Origin3d { x, y, z: 0 };
-    let layout = wgpu::TexelCopyBufferLayout {
+    let origin = rune_gpu::Origin3d { x, y, z: 0 };
+    let layout = rune_gpu::TexelCopyBufferLayout {
         offset: 0,
         bytes_per_row: Some(bytes_per_row),
         rows_per_image: Some(rows_per_image),
     };
-    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    let size = rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 };
     if rune_gpu::write_shared_texture_disjoint(texture, 0, origin, bytes, layout, size) {
         return;
     }
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
+        rune_gpu::TexelCopyTextureInfo {
             texture,
             mip_level: 0,
             origin,
-            aspect: wgpu::TextureAspect::All,
+            aspect: rune_gpu::TextureAspect::All,
         },
         bytes,
         layout,

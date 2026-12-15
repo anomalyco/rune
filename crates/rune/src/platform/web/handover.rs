@@ -70,7 +70,7 @@ impl Browser {
                 }
                 Ok(side) => {
                     use web_math::draw_mode::{WebDrawEffect, WebDrawEvent};
-                    let is_gl = side.backend == wgpu::Backend::Gl;
+                    let is_gl = side.backend == rune_gpu::Backend::Gl;
                     let shares_device = self
                         .shared_webgpu
                         .as_ref()
@@ -229,7 +229,7 @@ impl Browser {
                     if let Some(barrier) = h.barrier.as_ref() {
                         // A lost device fails the poll; the barrier then stays unfinished and the
                         // timeout below falls back to the CPU as it would without the poll.
-                        h.side.gpu.device.poll(wgpu::PollType::Poll).ok();
+                        h.side.gpu.device.poll(rune_gpu::PollType::Poll).ok();
                         barrier.is_done()
                     } else {
                         false
@@ -393,10 +393,10 @@ impl Browser {
         let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, reason);
     }
 
-    fn requested_features(&self) -> wgpu::Features {
+    fn requested_features(&self) -> rune_gpu::Features {
         match &self.app {
             Some(app) => app.compositor_features,
-            None => self.running.borrow().as_ref().map_or(wgpu::Features::empty(), |r| r.app.compositor_features()),
+            None => self.running.borrow().as_ref().map_or(rune_gpu::Features::empty(), |r| r.app.compositor_features()),
         }
     }
 
@@ -630,7 +630,7 @@ impl Browser {
 ///   once across browser turns via `pipelines::warm_webgl2` and hands it straight into `gpu_side`;
 ///   otherwise yields a browser macrotask so synchronous `Renderer::try_new` runs in its own task.
 async fn deliver_gpu(
-    result: Result<(crate::render::Gpu, wgpu::Surface<'static>), String>,
+    result: Result<(crate::render::Gpu, rune_gpu::Surface<'static>), String>,
     canvas_now: Option<((u32, u32), bool)>,
     srgb_blend: bool,
     pending: std::rc::Rc<std::cell::RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
@@ -647,7 +647,7 @@ async fn deliver_gpu(
         Err(err) => Err(err),
         Ok((gpu, surface)) => {
             let backend = gpu.adapter.get_info().backend;
-            if backend == wgpu::Backend::Gl {
+            if backend == rune_gpu::Backend::Gl {
                 #[cfg(feature = "webgl")]
                 {
                     let size = canvas_now.map_or((1, 1), |(s, _)| s);

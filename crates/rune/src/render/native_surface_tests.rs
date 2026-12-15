@@ -102,10 +102,10 @@ fn video_interleaves_with_renderer_and_external_timing_on(gpu: Gpu) {
 
     // External pass timing takes precedence without resolving NativeSurface's unwritten
     // query set. Frame completion still arrives, with no native GPU timestamps.
-    if gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-        let external = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+    if gpu.device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY) {
+        let external = gpu.device.create_query_set(&rune_gpu::QuerySetDescriptor {
             label: Some("external UI timing"),
-            ty: wgpu::QueryType::Timestamp,
+            ty: rune_gpu::QueryType::Timestamp,
             count: 2,
         });
         let (done, completion) = std::sync::mpsc::channel();
@@ -120,7 +120,7 @@ fn video_interleaves_with_renderer_and_external_timing_on(gpu: Gpu) {
             &mut encoder,
             &target.view,
             [0.0; 4],
-            Some(wgpu::RenderPassTimestampWrites {
+            Some(rune_gpu::RenderPassTimestampWrites {
                 query_set: &external,
                 beginning_of_pass_write_index: Some(0),
                 end_of_pass_write_index: Some(1),
@@ -513,7 +513,7 @@ fn build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_
     // 1. Formats already in `self.extra` (e.g. Rgba16Float for HDR/wide-color layers) compile off
     // the UI thread in `build_surfaces`; `prepare_surfaces` hits existing pipelines with 0 compiles.
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    renderer.add_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    renderer.add_format(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
     renderer.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || {
         assert!(done_tx.send(()).is_ok());
@@ -531,34 +531,34 @@ fn build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_
     );
     let surfaces = renderer.surfaces.as_ref().expect("surface renderer installed");
     assert!(surfaces.has_format(OFFSCREEN_FORMAT));
-    assert!(surfaces.has_format(wgpu::TextureFormat::Rgba16Float));
+    assert!(surfaces.has_format(rune_gpu::TextureFormat::Rgba16Float));
 
     // Repeating `prepare_surfaces` stays idempotent with zero compiles.
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 8));
     assert_eq!(renderer.uploads.surface_format_compiles, 0);
 
     // Adding a brand new format after `surfaces` exists compiles lazily once.
-    renderer.add_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    renderer.add_format(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     assert_eq!(renderer.uploads.surface_format_compiles, 1);
     assert!(
         renderer
             .surfaces
             .as_ref()
             .expect("surface renderer")
-            .has_format(wgpu::TextureFormat::Bgra8Unorm),
+            .has_format(rune_gpu::TextureFormat::Bgra8Unorm),
     );
-    renderer.add_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    renderer.add_format(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     assert_eq!(renderer.uploads.surface_format_compiles, 1);
 
     // 2. A format added AFTER `build_surfaces` started (while the background thread is in flight)
     // is still compiled lazily by `prepare_surfaces`, while pre-known `Rgba16Float` is reused.
     let mut late_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    late_renderer.add_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    late_renderer.add_format(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
     let (late_tx, late_rx) = std::sync::mpsc::sync_channel(1);
     late_renderer.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || {
         assert!(late_tx.send(()).is_ok());
     });
-    late_renderer.add_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    late_renderer.add_format(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     late_rx
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("background surface build finished");
@@ -570,11 +570,11 @@ fn build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_
     );
     let late_surfaces = late_renderer.surfaces.as_ref().expect("surface renderer installed");
     assert!(late_surfaces.has_format(OFFSCREEN_FORMAT));
-    assert!(late_surfaces.has_format(wgpu::TextureFormat::Rgba16Float));
-    assert!(late_surfaces.has_format(wgpu::TextureFormat::Bgra8Unorm));
+    assert!(late_surfaces.has_format(rune_gpu::TextureFormat::Rgba16Float));
+    assert!(late_surfaces.has_format(rune_gpu::TextureFormat::Bgra8Unorm));
 
     // 3. 8-bit SDR renderer with empty `self.extra` compiles zero extra formats on the UI thread.
-    let mut sdr = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let mut sdr = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let (sdr_tx, sdr_rx) = std::sync::mpsc::sync_channel(1);
     sdr.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || {
         assert!(sdr_tx.send(()).is_ok());
@@ -584,7 +584,7 @@ fn build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_
         .expect("sdr background surface build finished");
     sdr.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 8));
     assert_eq!(sdr.uploads.surface_format_compiles, 0);
-    assert!(sdr.surfaces.as_ref().expect("sdr surface renderer").has_format(wgpu::TextureFormat::Bgra8Unorm));
+    assert!(sdr.surfaces.as_ref().expect("sdr surface renderer").has_format(rune_gpu::TextureFormat::Bgra8Unorm));
 }
 
 #[test]
@@ -669,9 +669,9 @@ fn p010_byte_frames_render_on_default_wgpu_device() {
     let adapter_supports_16bit_norm = gpu
         .adapter
         .features()
-        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+        .contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM);
     assert_eq!(
-        gpu.device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+        gpu.device.features().contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM),
         adapter_supports_16bit_norm,
         "default wgpu device must enable TEXTURE_FORMAT_16BIT_NORM whenever the adapter advertises it",
     );

@@ -386,7 +386,7 @@ fn expand_10_to_16_and_rgb10a2_unpack_are_bit_exact() {
 
     // When srgb_blend is true and straight alpha, decode_readback_to_rgba64le preserves bit-exact unpack.
     assert_eq!(
-        decode_readback_to_rgba64le(&word.to_le_bytes(), wgpu::TextureFormat::Rgb10a2Unorm, false, true, CaptureEncode::Native),
+        decode_readback_to_rgba64le(&word.to_le_bytes(), rune_gpu::TextureFormat::Rgb10a2Unorm, false, true, CaptureEncode::Native),
         unpacked
     );
 }
@@ -406,7 +406,7 @@ fn rgba16float_gradient_preserves_full_10bit_depth_and_hdr_pq_hlg_encoding() {
     }
     let out = decode_readback_to_rgba64le(
         &raw,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba16Float,
         true,
         false,
         CaptureEncode::Native,
@@ -432,7 +432,7 @@ fn rgba16float_gradient_preserves_full_10bit_depth_and_hdr_pq_hlg_encoding() {
     let pq_encode = CaptureEncode::pq(1000.0);
     let pq_out = decode_readback_to_rgba64le(
         &hdr_raw,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba16Float,
         true,
         false,
         pq_encode,
@@ -447,7 +447,7 @@ fn rgba16float_gradient_preserves_full_10bit_depth_and_hdr_pq_hlg_encoding() {
     // HDR HLG maps linear 1.0 -> ~75% HLG (~49152) and linear 4.0 higher.
     let hlg_out = decode_readback_to_rgba64le(
         &hdr_raw,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba16Float,
         true,
         false,
         CaptureEncode::Hlg,
@@ -714,12 +714,12 @@ fn pipelined_readbacks_match_serial_pixels_in_order_across_wraps() {
         actual.extend(ring.make_room(&gpu.device));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let _pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: i as f64 / 12.0, g: 0.1, b: 0.3, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: i as f64 / 12.0, g: 0.1, b: 0.3, a: 1.0 }),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
@@ -736,12 +736,12 @@ fn pipelined_readbacks_match_serial_pixels_in_order_across_wraps() {
     for i in 0..11 {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let _pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: i as f64 / 12.0, g: 0.1, b: 0.3, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: i as f64 / 12.0, g: 0.1, b: 0.3, a: 1.0 }),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
@@ -793,12 +793,12 @@ fn in_flight_paces_gpu_submissions_before_exceeding_depth() {
     for i in 0..12usize {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let _pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: i as f64 / 12.0, g: 0.2, b: 0.4, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: i as f64 / 12.0, g: 0.2, b: 0.4, a: 1.0 }),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
@@ -816,6 +816,6 @@ fn in_flight_paces_gpu_submissions_before_exceeding_depth() {
             DEPTH - 1
         );
     }
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).unwrap();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).unwrap();
     assert_eq!(completed.load(Ordering::Acquire), 12);
 }

@@ -311,6 +311,7 @@ pub(crate) fn pyramid_mip_dims(width: u32, height: u32) -> Vec<(u32, u32)> {
 impl GlassRenderer {
     pub fn new(device: &rune_gpu::Device, width: u32, height: u32, format: rune_gpu::TextureFormat) -> GlassRenderer {
         crate::metal::register_builtin_library();
+        crate::spv::register_builtin_library();
         let f = rune_gpu::ShaderStages::FRAGMENT;
         let limits = device.limits();
         let max_glass = max_storage_items(&limits, std::mem::size_of::<Glass>());

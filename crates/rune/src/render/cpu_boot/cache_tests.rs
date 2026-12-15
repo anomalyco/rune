@@ -921,7 +921,7 @@ fn cpu_takes_atlases_back_invalidates_runtime_when_resident_caches_were_nonempty
 #[test]
 fn warm_frame_with_elided_scope_does_not_poison_gpu_cache() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let size = (64u32, 64u32);
     let mut renderer = crate::render::Renderer::new(&gpu.device, format);
 

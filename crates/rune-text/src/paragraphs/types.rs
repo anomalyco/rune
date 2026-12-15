@@ -414,8 +414,11 @@ impl ParagraphLayout {
     /// O(1) header clone updating `disjoint_spans` / `span_proof` with a fresh id while sharing
     /// `paragraphs` via `Rc::clone` so existing snapshots stay immutable.
     pub(super) fn with_span_proof(&self, disjoint_spans: bool, span_proof: SpanProof) -> Self {
-        let Self { id: _, paragraphs, line_widgets, width, full_width, height, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, shaped_epoch, newline, blank_box, disjoint_spans: _, span_proof: _, keyed, lazy } = self;
-        Self { id: ParagraphLayoutId::next(), paragraphs: Rc::clone(paragraphs), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: shaped_epoch.clone(), newline: *newline, blank_box: *blank_box, disjoint_spans, span_proof, keyed: keyed.clone(), lazy: lazy.clone() }
+        let Self { id: old_id, paragraphs, line_widgets, width, full_width, height, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, shaped_epoch, newline, blank_box, disjoint_spans: _, span_proof: _, keyed, lazy } = self;
+        let new_id = ParagraphLayoutId::next();
+        let mut next_lazy = lazy.clone();
+        Lazy::roll_owner_id(&mut next_lazy, *old_id, new_id);
+        Self { id: new_id, paragraphs: Rc::clone(paragraphs), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: shaped_epoch.clone(), newline: *newline, blank_box: *blank_box, disjoint_spans, span_proof, keyed: keyed.clone(), lazy: next_lazy }
     }
 
     #[inline] pub(crate) fn tracked_bytes(&self) -> u32 { self.keyed.as_ref().map_or(0, |k| k.tracked_bytes.get()) }
@@ -493,19 +496,35 @@ impl ParagraphLayout {
     pub(super) fn resolve_and_seed_cache_cost(&mut self) -> usize {
         if let Some(lazy) = self.lazy.as_deref() {
             if self.keyed.as_ref().is_some_and(|k| k.cost_units.get() != 0) && lazy.cost_stats.0 == self.id {
-                let cost = Self::cache_cost_from_stats(self.paragraphs.len(), lazy.cost_stats.1, lazy.cost_stats.2);
+                let (sb, sc) = (lazy.cost_stats.1, lazy.cost_stats.2);
+                if let Some(k) = self.keyed.as_ref() { k.cost_shaped.set(Some((sb, sc))); }
+                let cost = Self::cache_cost_from_stats(self.paragraphs.len(), sb, sc);
                 #[cfg(debug_assertions)]
-                if self.paragraphs.len() <= 1024 { debug_assert_eq!(cost, self.cache_cost_parts_uncounted().0); }
+                if self.paragraphs.len() <= 1024 {
+                    let (ec, esb, esc, eex) = self.cache_cost_parts_uncounted();
+                    debug_assert_eq!((cost, sb, sc, 0), (ec, esb, esc, eex));
+                }
                 return cost;
             }
         } else if let Some(cost) = self.keyed.as_ref().map(|k| k.cost_units.get()).filter(|&c| c > 0 && c < u32::MAX) {
             #[cfg(debug_assertions)]
-            if self.paragraphs.len() <= 1024 { debug_assert_eq!(cost as usize, self.cache_cost_parts_uncounted().0); }
+            if self.paragraphs.len() <= 1024 {
+                let (ec, esb, esc, eex) = self.cache_cost_parts_uncounted();
+                debug_assert_eq!(cost as usize, ec);
+                if let Some((sb, sc)) = self.keyed.as_ref().and_then(|k| k.cost_shaped.get()) {
+                    debug_assert_eq!((sb, sc, 0), (esb, esc, eex));
+                }
+            }
             return cost as usize;
         }
         let (cost, bytes, distinct_n, extra_bytes) = self.cache_cost_parts();
-        if extra_bytes == 0 && let Some(lz) = self.lazy.as_mut() && let Some(lz_mut) = Rc::get_mut(lz) {
-            lz_mut.cost_stats = (self.id, bytes, distinct_n);
+        if extra_bytes == 0 {
+            if let Some(lz) = self.lazy.as_mut() && let Some(lz_mut) = Rc::get_mut(lz) {
+                lz_mut.cost_stats = (self.id, bytes, distinct_n);
+            }
+            if let Some(k) = self.keyed.as_ref() { k.cost_shaped.set(Some((bytes, distinct_n))); }
+        } else if let Some(k) = self.keyed.as_ref() {
+            k.cost_shaped.set(None);
         }
         cost
     }
@@ -606,6 +625,19 @@ impl Paragraph {
             None
         } else {
             Some(Box::new(ParagraphExtra { isolates, pad }))
+        }
+    }
+
+    /// Constructs an unshaped waiting paragraph or packed waiting run at vertical cursor `y`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) fn waiting_record(
+        start: usize, end: usize, y: f64, height: f32, width: f32, key: u64,
+        extra: Option<Box<ParagraphExtra>>, layout: Rc<Layout<Ink>>, lines: u32, line_offset: u32, flow: Flow, run: bool,
+    ) -> Self {
+        Self {
+            start: Self::sat_u32(start), end: Self::sat_u32(end), y: y.round() as f32, y_frac: 0.0, height,
+            widths: [width, width], key, extra, layout, lines, line_offset, flags: Self::pack_flags(flow, false, run),
         }
     }
 

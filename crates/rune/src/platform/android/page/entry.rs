@@ -377,7 +377,7 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) start_visible: bool,
     pub(super) transparent: bool,
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-    pub(super) present_mode: Option<wgpu::PresentMode>,
+    pub(super) present_mode: Option<rune_gpu::PresentMode>,
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     pub(super) inspect_deny_input: bool,
     pub(super) exclude_from_capture: bool,

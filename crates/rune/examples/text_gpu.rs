@@ -57,7 +57,7 @@ fn frame(
     renderer: &mut Renderer,
     rt: &mut Runtime<State>,
     out: &Offscreen,
-    writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    writes: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
     copy_out: bool,
 ) {
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (out.width, out.height));
@@ -137,7 +137,7 @@ struct WorkloadStats {
 
 fn measure_workload(
     gpu: &Gpu,
-    info: &wgpu::AdapterInfo,
+    info: &rune_gpu::AdapterInfo,
     period_ns: f32,
     out: &Offscreen,
     renderer: &mut Renderer,
@@ -146,21 +146,21 @@ fn measure_workload(
     scratch: &mut Vec<f64>,
     step: &mut dyn FnMut(&mut Runtime<State>, usize),
 ) -> Result<WorkloadStats, String> {
-    let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+    let queries = gpu.device.create_query_set(&rune_gpu::QuerySetDescriptor {
         label: Some("text-gpu-timestamps"),
-        ty: wgpu::QueryType::Timestamp,
+        ty: rune_gpu::QueryType::Timestamp,
         count: QUERY_COUNT,
     });
-    let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let resolve = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("text-gpu-timestamp-resolve"),
         size: TIMESTAMP_BUFFER_BYTES,
-        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        usage: rune_gpu::BufferUsages::QUERY_RESOLVE | rune_gpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let read = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let read = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("text-gpu-timestamp-read"),
         size: TIMESTAMP_BUFFER_BYTES,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::MAP_READ | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
 
@@ -169,7 +169,7 @@ fn measure_workload(
         rt.frame(1.0 / 120.0);
         let writes = f.checked_sub(WARMUP_FRAMES).map(|sample_idx| {
             let first = (sample_idx * 2) as u32;
-            wgpu::RenderPassTimestampWrites {
+            rune_gpu::RenderPassTimestampWrites {
                 query_set: &queries,
                 beginning_of_pass_write_index: Some(first),
                 end_of_pass_write_index: Some(first + 1),
@@ -178,7 +178,7 @@ fn measure_workload(
         frame(gpu, renderer, rt, out, writes, false);
         // Wait for each render command buffer to finish on the GPU before continuing and before
         // resolving queries so Metal counter resolves never race the pass's final fragment sample.
-        if let Err(err) = rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()) {
+        if let Err(err) = rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()) {
             return Err(format!(
                 "text_gpu perf failed: GPU poll failed after render submission \
                  (adapter={} backend={:?} workload={workload} frame={f} period_ns={period_ns}): {err}",
@@ -187,7 +187,7 @@ fn measure_workload(
         }
     }
 
-    let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+    let mut enc = gpu.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
         label: Some("text-gpu-timestamp-resolve"),
     });
     enc.resolve_query_set(&queries, 0..QUERY_COUNT, &resolve, 0);
@@ -196,10 +196,10 @@ fn measure_workload(
 
     let map_result = Arc::new(Mutex::new(None));
     let map_slot = Arc::clone(&map_result);
-    read.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+    read.slice(..).map_async(rune_gpu::MapMode::Read, move |res| {
         *map_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
     });
-    if let Err(err) = rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()) {
+    if let Err(err) = rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()) {
         return Err(format!(
             "text_gpu perf failed: GPU poll failed during timestamp readback \
              (adapter={} backend={:?} workload={workload} period_ns={period_ns}): {err}",
@@ -275,7 +275,7 @@ fn measure_workload(
 }
 
 fn perf(scale: f32, mode: Option<&str>) -> ExitCode {
-    let gpu = match Gpu::try_with_features(Gpu::instance(), None, wgpu::Features::TIMESTAMP_QUERY) {
+    let gpu = match Gpu::try_with_features(Gpu::instance(), None, rune_gpu::Features::TIMESTAMP_QUERY) {
         Ok(gpu) => gpu,
         Err(err) => {
             eprintln!("text_gpu perf failed: could not acquire GPU with TIMESTAMP_QUERY: {err}");
@@ -284,7 +284,7 @@ fn perf(scale: f32, mode: Option<&str>) -> ExitCode {
     };
     let info = gpu.adapter.get_info();
     let period_ns = gpu.queue.get_timestamp_period();
-    if !gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+    if !gpu.device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY) {
         eprintln!(
             "text_gpu perf failed: adapter lacks wgpu::Features::TIMESTAMP_QUERY \
              (adapter={} backend={:?} period_ns={period_ns})",

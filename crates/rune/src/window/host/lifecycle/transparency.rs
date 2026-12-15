@@ -262,7 +262,7 @@ impl Host {
                 .is_some_and(|b| b >= MIN_BACKDROP_BUILD)
                 && matches!(
                     crate::render::Gpu::dx12_swapchain_kind(),
-                    wgpu::Dx12SwapchainKind::DxgiFromVisual
+                    rune_gpu::Dx12SwapchainKind::DxgiFromVisual
                 );
             if !os_ok {
                 return false;
@@ -381,10 +381,10 @@ impl Host {
                 ) else {
                     return;
                 };
-                next_config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+                next_config.alpha_mode = rune_gpu::CompositeAlphaMode::Opaque;
                 set_window_alpha(&mut next_config, gpu, transparent, client_frame, translucent);
             } else if !transparent && !client_frame {
-                next_config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+                next_config.alpha_mode = rune_gpu::CompositeAlphaMode::Opaque;
             }
 
             if !w.is_panel() {
@@ -425,7 +425,7 @@ impl Host {
                 w.alpha = alpha_pass(gpu, transparent, &w.config, target_format);
                 w.damage.reset();
                 w.presented = None;
-                Some(transparent && w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque)
+                Some(transparent && w.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque)
             } else {
                 None
             }

@@ -1,0 +1,1 @@
+- **Scroll observers now preserve explicit element opacity animations.** `on_at_bottom` (and sibling scroll observers) no longer force an instant commit during normal scrolling, so explicit `opacity_motion` transitions animate smoothly while initial mount and explicit `Tx::instant()` / `Tx::settle()` jumps still snap immediately on the same frame. (#7678)

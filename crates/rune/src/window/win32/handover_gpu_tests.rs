@@ -13,7 +13,7 @@ use crate::{
     },
     window::CpuFirst,
 };
-use wgpu::{AdapterInfo, Backend, DeviceType, Dx12SwapchainKind};
+use rune_gpu::{AdapterInfo, Backend, DeviceType, Dx12SwapchainKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SimAdapterEnv {

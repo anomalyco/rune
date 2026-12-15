@@ -213,12 +213,12 @@ fn cpu_backed_same_row_texel_append_triggers_outline_upload() {
 fn software_adapter_routes_windfoil_fills_to_cpu_and_retains_cpu_outlines() {
     use crate::upload::{flush_pre_upload_fills, is_software_device_type};
 
-    assert!(is_software_device_type(wgpu::DeviceType::Cpu));
+    assert!(is_software_device_type(rune_gpu::DeviceType::Cpu));
     for hw in [
-        wgpu::DeviceType::IntegratedGpu,
-        wgpu::DeviceType::DiscreteGpu,
-        wgpu::DeviceType::VirtualGpu,
-        wgpu::DeviceType::Other,
+        rune_gpu::DeviceType::IntegratedGpu,
+        rune_gpu::DeviceType::DiscreteGpu,
+        rune_gpu::DeviceType::VirtualGpu,
+        rune_gpu::DeviceType::Other,
     ] {
         assert!(!is_software_device_type(hw), "{hw:?} must not route to software CPU fills");
     }
@@ -228,7 +228,7 @@ fn software_adapter_routes_windfoil_fills_to_cpu_and_retains_cpu_outlines() {
     let mut sw_atlas = rune_text::Atlas::new();
     sw_atlas.outlines = OutlineStore::from_texels(vec![[1u32; 4]; WIDTH as usize + 4]);
     sw_atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
-    crate::Renderer::release_cpu_outlines(&mut sw_atlas, is_software_device_type(wgpu::DeviceType::Cpu));
+    crate::Renderer::release_cpu_outlines(&mut sw_atlas, is_software_device_type(rune_gpu::DeviceType::Cpu));
     assert_eq!(sw_atlas.outlines.backing(), OutlineBacking::Cpu);
 
     let mut hw_atlas = rune_text::Atlas::new();
@@ -236,7 +236,7 @@ fn software_adapter_routes_windfoil_fills_to_cpu_and_retains_cpu_outlines() {
     hw_atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
     let env_retains_cpu =
         crate::fill::fill_drift_enabled() || rune_text::fill_bench::is_recording();
-    crate::Renderer::release_cpu_outlines(&mut hw_atlas, is_software_device_type(wgpu::DeviceType::DiscreteGpu));
+    crate::Renderer::release_cpu_outlines(&mut hw_atlas, is_software_device_type(rune_gpu::DeviceType::DiscreteGpu));
     if cfg!(target_vendor = "apple") || env_retains_cpu {
         assert_eq!(hw_atlas.outlines.backing(), OutlineBacking::Cpu);
     } else {
