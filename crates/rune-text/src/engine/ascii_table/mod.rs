@@ -70,6 +70,7 @@ pub struct AsciiShapeTable {
     kern_right: Box<[u8]>,
     kern_delta: Box<[i32]>,
     normalized_coords: Box<[harfrust::NormalizedCoord]>,
+    pub(crate) segment_guard: u8,
     pub(crate) segment_pad: u8,
 }
 
@@ -136,6 +137,11 @@ impl AsciiShapeTable {
             Ok(idx) => self.kern_delta[lo + idx],
             Err(_) => 0,
         }
+    }
+
+    #[inline]
+    pub const fn segment_guard(&self) -> u8 {
+        self.segment_guard
     }
 
     #[inline]
@@ -337,17 +343,20 @@ fn build_inner(
         kern_offsets[ASCII_COUNT] = u16::try_from(kern_right.len()).ok()?;
     }
 
-    let raw_pad = st.max_back.max(st.max_look).max(st.max_input_tail).max(1);
-    let segment_pad = if st.any_skip_non_marks || st.nested_unsafe || raw_pad > MAX_SEGMENT_PAD {
-        0
+    let (segment_guard, segment_pad) = if st.any_skip_non_marks || st.nested_unsafe {
+        (0_u8, 0_u8)
     } else {
-        raw_pad
+        let guard = st.max_back.saturating_add(st.max_look).max(1);
+        let pad = guard
+            .saturating_add(st.max_input_tail.saturating_sub(1))
+            .saturating_add(1);
+        if pad <= MAX_SEGMENT_PAD { (guard, pad) } else { (0_u8, 0_u8) }
     };
 
     Some(Box::new(AsciiShapeTable {
         eligible_mask: st.eligible,
-        non_ascii_context_unsafe_mask: st.ctx_unsafe,
-        edge_context_unsafe_mask: st.edge_unsafe,
+        non_ascii_context_unsafe_mask: st.ctx_unsafe & st.eligible,
+        edge_context_unsafe_mask: st.edge_unsafe & st.eligible,
         fallback_first_mask,
         fallback_second_mask,
         fallback_next_mask: st.fallback_next_mask,
@@ -359,6 +368,7 @@ fn build_inner(
         kern_right: kern_right.into_boxed_slice(),
         kern_delta: kern_delta.into_boxed_slice(),
         normalized_coords: coords.to_vec().into_boxed_slice(),
+        segment_guard,
         segment_pad,
     }))
 }

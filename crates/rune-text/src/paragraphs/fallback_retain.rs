@@ -133,16 +133,18 @@ pub(super) fn resolve_stable_primary_face(
         if italic { RuneStyle::Italic } else { RuneStyle::Normal },
         RuneWeight::new(query_weight),
     );
-    for face in ts.fonts.matching_faces(id, attrs) {
+    match ts.fonts.for_each_matching_face(id, attrs, |face| {
         let Some(charmap) = face.charmap_index().charmap(face.blob().as_ref()) else {
-            continue;
+            return std::ops::ControlFlow::Continue(());
         };
         let (blob_id, face_index) = (face.blob().id(), face.index());
         let covers_printable_ascii = crate::layout::shape::printable_ascii_fully_covered_rune(blob_id, face_index, &charmap);
-        let synthesis = crate::fonts::collection::matching::compute_synthesis(&face, attrs);
-        return Some(PrimaryFace { blob_id, face_index, synthesis, covers_printable_ascii });
+        let synthesis = crate::fonts::collection::matching::compute_synthesis(face, attrs);
+        std::ops::ControlFlow::Break(PrimaryFace { blob_id, face_index, synthesis, covers_printable_ascii })
+    }) {
+        std::ops::ControlFlow::Break(primary) => Some(primary),
+        std::ops::ControlFlow::Continue(()) => None,
     }
-    None
 }
 
 /// Whether `layout` for paragraph text `words` is proven immune to additive system fallback
