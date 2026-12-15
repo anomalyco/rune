@@ -1,6 +1,7 @@
 //! `ImageCache`: content-addressed image handles that share one decode, and the requests that
 //! queue one.
 
+mod fetch;
 mod load;
 
 use std::collections::HashMap;
@@ -11,11 +12,11 @@ use std::sync::mpsc;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::decode::{INLINE_RGBA_PIXELS, Job, JobTarget, decode_later};
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-use crate::decode::{browser_decodes, decode_encoded_in_browser, wanted};
+pub(crate) use fetch::decode_input_web;
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+use crate::decode::wanted;
 use crate::image::{Image, Input};
 use crate::pixels::Pixels;
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-use crate::{DecodeFailure, Decoded};
 use crate::{ImageError, ImageId, ImageLimits, ReloadSpec, State, MAX_SIDE};
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use crate::from_url;
@@ -124,6 +125,29 @@ impl CacheEntries {
         self.map.get(id)
     }
 
+    pub(crate) fn remove(&mut self, id: &ImageId) -> bool {
+        let Some(weak) = self.map.remove(id) else {
+            return false;
+        };
+        let target = weak.upgrade();
+        let live = if target.is_some() {
+            self.map.retain(|_, entry| !Weak::ptr_eq(entry, &weak));
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                self.ktx2_headers.retain(|_, entry| {
+                    entry.live.retain(|w| !Weak::ptr_eq(w, &weak) && w.strong_count() > 0);
+                    !entry.live.is_empty()
+                });
+            }
+            true
+        } else {
+            false
+        };
+        drop(target);
+        self.sync_gauge();
+        live
+    }
+
     #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
@@ -213,6 +237,10 @@ impl CacheEntries {
     /// Claims `(path, start_level, limits)` for `state` before KTX2 body I/O, or returns the
     /// live canonical `State` that already claimed it so this worker skips body decompression and
     /// follows the canonical decode (still registering `state` in `ktx2_headers.live`).
+    ///
+    /// If `state` was already evicted while in flight (its original `state.id` is absent or
+    /// points to a different `State`), skips registering both `ktx2_headers` and the canonical
+    /// `level_id` alias so an evicted handle can never re-enter the cache.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn claim_or_follow_ktx2_level(
         &mut self,
@@ -223,6 +251,10 @@ impl CacheEntries {
         state: &Arc<State>,
     ) -> Option<Arc<State>> {
         let weak = Arc::downgrade(state);
+        let still_cached = self.map.get(&state.id).is_some_and(|entry| Weak::ptr_eq(entry, &weak));
+        if !still_cached {
+            return None;
+        }
         self.register_ktx2_header_live(path, header, weak.clone());
         let level_id = load::file_scaled_level_id(path, start_level, limits);
         if let Some(existing) = self.map.get(&level_id).and_then(Weak::upgrade)
@@ -284,6 +316,16 @@ impl ImageCache {
     /// per-load limits are passed.
     pub fn default_limits(&self) -> ImageLimits {
         self.default_limits
+    }
+
+    /// Removes the cached entry for `id` (as returned by [`Image::id`]) so a subsequent request
+    /// for the same key or payload starts a fresh load instead of reusing the existing handle.
+    ///
+    /// Returns `true` if a live entry was removed. Existing [`Image`] handles keep working
+    /// unchanged; only future lookups on this [`ImageCache`] miss. Use this to retry a failed
+    /// background fetch while older handles may still be alive.
+    pub fn evict(&self, id: ImageId) -> bool {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).remove(&id)
     }
 
     fn new_state(&self, id: ImageId, pixels: Pixels, reload: Option<ReloadSpec>) -> Arc<State> {
@@ -687,94 +729,6 @@ impl ImageCache {
             }
         }
         image
-    }
-}
-
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-pub(crate) async fn decode_input_web(
-    input: Input,
-    weak: &Weak<State>,
-    alive: &dyn Fn() -> bool,
-) -> Option<Result<Decoded, DecodeFailure>> {
-    match input {
-        Input::Url(url, px) => from_url::fetch_and_land_in_slices(&url, px, weak, alive)
-            .await
-            .map(|res| res.map_err(DecodeFailure::from)),
-        Input::UrlLimited(limited) => {
-            let (url, px, limits) = *limited;
-            from_url::fetch_and_land_with_limits_in_slices(&url, px, limits, weak, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
-        }
-        Input::UrlScaled(scaled) => {
-            let (url, max_px, limits) = *scaled;
-            from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, weak, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
-        }
-        Input::UrlResized(resized) => {
-            let (url, target, limits) = *resized;
-            from_url::fetch_and_land_scaled_in_slices(&url, target.max_px(), limits, weak, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
-        }
-        Input::Encoded(bytes) if browser_decodes(&bytes) => {
-            decode_encoded_in_browser(&bytes, ImageLimits::new(), None, true, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
-        }
-        Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
-            let limits = *limits;
-            let allow_anim = crate::animated::web::allow_browser_animation(None, limits);
-            decode_encoded_in_browser(&bytes, limits, None, allow_anim, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
-        }
-        Input::EncodedScaled(bytes, max_px) if browser_decodes(&bytes) => {
-            decode_encoded_in_browser(&bytes, ImageLimits::new(), Some(max_px), false, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
-        }
-        Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
-            let limits = *limits;
-            let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
-            decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
-        }
-        Input::EncodedResized(resized) if browser_decodes(&resized.0) => {
-            let (bytes, target, limits) = *resized;
-            let orig = crate::probe::web_upright_dimensions(&bytes);
-            let max_px = orig.map_or_else(|| target.max_px(), |[w, h]| {
-                let (tw, th) = target.dimensions(w, h);
-                tw.max(th)
-            });
-            let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
-            decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, alive)
-                .await
-                .map(|mut res| {
-                    if let (Ok(decoded), Some([w, h])) = (&mut res, orig)
-                        && decoded.intrinsic.is_none()
-                    {
-                        decoded.intrinsic = Some([w as f32, h as f32]);
-                    }
-                    res.map_err(DecodeFailure::from)
-                })
-        }
-        #[cfg(not(feature = "svg"))]
-        Input::Svg(bytes, px) => {
-            from_url::decode_svg_in_browser("svg", &bytes, px, ImageLimits::new(), alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
-        }
-        #[cfg(not(feature = "svg"))]
-        Input::SvgLimited(svg) => {
-            let (bytes, px, limits) = *svg;
-            from_url::decode_svg_in_browser("svg", &bytes, px, limits, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
-        }
-        input => input.decode(alive),
     }
 }
 

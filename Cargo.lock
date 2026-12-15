@@ -3795,7 +3795,6 @@ dependencies = [
  "libc",
  "libloading",
  "log",
- "naga",
  "ndk-sys",
  "objc2",
  "objc2-app-kit",

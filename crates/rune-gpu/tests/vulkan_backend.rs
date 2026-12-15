@@ -555,3 +555,118 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
     }
     assert!(cb_ran.load(Ordering::SeqCst));
 }
+
+#[test]
+fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
+    let Some((_inst, _adapter, device, queue)) = try_open_device() else { return };
+    let extent = Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
+    let tex = device.create_texture(&TextureDescriptor {
+        label: Some("reordered_undef"),
+        size: extent,
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    }).expect("tex");
+    let view = tex.create_view(&TextureViewDescriptor::default()).expect("view");
+    let readback = device.create_buffer(&BufferDescriptor {
+        label: Some("reordered_rb"), size: 16 * 16 * 4,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false,
+    }).expect("readback");
+
+    // Record `cb_later` first while `tex` is globally `UNDEFINED` (assumed_initial = UNDEFINED).
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::UNDEFINED);
+    let mut enc_later = device.create_command_encoder().expect("enc_later");
+    {
+        let _rp = enc_later.begin_render_pass(&RenderPassDesc {
+            color_attachments: &[ColorAttachment {
+                view: &view, resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::GREEN), store: StoreOp::Store },
+            }],
+            depth_stencil_attachment: None,
+        }).expect("rp_later");
+    }
+    enc_later
+        .copy_texture_to_buffer(&tex, 0, Origin3d::ZERO, &readback, 0, 16 * 4, 16, extent)
+        .expect("copy_later");
+    let cb_later = enc_later.finish().expect("finish_later");
+
+    // Submit `cb_earlier` first so `tex` moves to `COLOR_ATTACHMENT_OPTIMAL` with write access.
+    let mut enc_earlier = device.create_command_encoder().expect("enc_earlier");
+    {
+        let _rp = enc_earlier.begin_render_pass(&RenderPassDesc {
+            color_attachments: &[ColorAttachment {
+                view: &view, resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
+            }],
+            depth_stencil_attachment: None,
+        }).expect("rp_earlier");
+    }
+    queue.submit(vec![enc_earlier.finish().expect("finish_earlier")]).expect("submit_earlier");
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+
+    // Submitting `cb_later` must synchronize via `VkMemoryBarrier` (never `newLayout = UNDEFINED`).
+    queue.submit(vec![cb_later]).expect("submit_later");
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+
+    readback.map_sync(MapMode::Read, 0..(16 * 16 * 4), Some(Duration::from_secs(5))).expect("map");
+    {
+        let px = readback.get_mapped_range(0..(16 * 16 * 4)).expect("lease");
+        assert!(px.chunks_exact(4).all(|c| c == [0, 255, 0, 255]));
+    }
+    readback.unmap().expect("unmap");
+}
+
+#[test]
+fn live_vulkan_interleaved_multi_cb_batch_layout_fixups() {
+    let Some((_inst, _adapter, device, queue)) = try_open_device() else { return };
+    let extent = Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
+    let tex = device.create_texture(&TextureDescriptor {
+        label: Some("interleaved_batch"),
+        size: extent,
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    }).expect("tex");
+    let view = tex.create_view(&TextureViewDescriptor::default()).expect("view");
+    let readback = device.create_buffer(&BufferDescriptor {
+        label: Some("interleaved_rb"), size: 16 * 16 * 4,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false,
+    }).expect("readback");
+
+    // Seed `tex` into `TRANSFER_DST_OPTIMAL` (blue) so both CBs snapshot `TRANSFER_DST_OPTIMAL`.
+    let blue: Vec<u8> = [0u8, 0, 255, 255].repeat(16 * 16);
+    queue.write_texture(&tex, 0, Origin3d::ZERO, &blue, 16 * 4, 16, extent).expect("seed_blue");
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+
+    // `cb0` renders red (`TRANSFER_DST_OPTIMAL -> COLOR_ATTACHMENT_OPTIMAL`).
+    let mut enc0 = device.create_command_encoder().expect("enc0");
+    {
+        let _rp = enc0.begin_render_pass(&RenderPassDesc {
+            color_attachments: &[ColorAttachment {
+                view: &view, resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
+            }],
+            depth_stencil_attachment: None,
+        }).expect("rp0");
+    }
+    let cb0 = enc0.finish().expect("finish0");
+
+    // `cb1` is recorded before `cb0` submits, so it assumes `TRANSFER_DST_OPTIMAL` and copies out.
+    let mut enc1 = device.create_command_encoder().expect("enc1");
+    enc1.copy_texture_to_buffer(&tex, 0, Origin3d::ZERO, &readback, 0, 16 * 4, 16, extent)
+        .expect("copy1");
+    let cb1 = enc1.finish().expect("finish1");
+
+    // Interleaved batch fixup must transition `cb0`'s `COLOR_ATTACHMENT_OPTIMAL` output for `cb1`.
+    queue.submit(vec![cb0, cb1]).expect("submit_batch");
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+
+    readback.map_sync(MapMode::Read, 0..(16 * 16 * 4), Some(Duration::from_secs(5))).expect("map");
+    {
+        let px = readback.get_mapped_range(0..(16 * 16 * 4)).expect("lease");
+        assert!(px.chunks_exact(4).all(|c| c == [255, 0, 0, 255]));
+    }
+    readback.unmap().expect("unmap");
+}

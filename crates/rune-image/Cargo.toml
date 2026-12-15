@@ -23,10 +23,11 @@ web-browser = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 # Off (for example with `default-features = false`) or on non-macOS targets, `PdfPreview` stays
 # available and returns `PdfPreviewError::Unsupported`.
 pdf-preview = []
-# PNG, APNG, and ICNS PNG decoding directly via `png` (zero `image` crate dependency). On native
-# targets, disabling `png` omits the Rust PNG decoder and returns an `ImageError` naming `png`.
-# On browser `wasm32`, disabling `png` hands PNG and ICNS bytes to the browser's `createImageBitmap`
-# decoder instead.
+# PNG, APNG, and ICNS PNG decoding and straight-alpha RGBA8 PNG encoding (`encode_png_rgba8`)
+# directly via `png` (zero `image` crate dependency). On native targets, disabling `png` omits the
+# Rust PNG decoder and returns an `ImageError` naming `png`; off on any target, `encode_png_rgba8`
+# returns an `ImageError` naming `png`. On browser `wasm32`, disabling `png` hands PNG and ICNS
+# bytes to the browser's `createImageBitmap` decoder instead.
 png = ["dep:png"]
 # Native JPEG decoding directly via `zune-jpeg` (single JPEG decoder, zero `image` crate dep).
 # Off on native targets, JPEG bytes resolve to an `ImageError` naming `jpeg`. No effect on browser

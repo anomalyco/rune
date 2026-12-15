@@ -5,6 +5,9 @@ fn shift(k: Key) -> KeyEvent { KeyEvent { key: k, mods: Mods { shift: true, ..Mo
 fn cmd(c: char) -> KeyEvent {
     KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, ctrl: !cfg!(target_os = "macos"), ..Mods::default() } }
 }
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent { key: Key::Text(c.to_string()), mods: Mods { ctrl: true, ..Mods::default() } }
+}
 
 #[test]
 fn add_carets_deduplicates_merges_overlaps_and_keeps_abutting_selections() {
@@ -558,4 +561,119 @@ fn restore_carets_clamps_stale_offsets_snaps_utf8_and_rules() {
     rich.restore_carets(&saved_on_rule);
     assert!(!rich.on_rule(rich.focus));
     assert_eq!(rich.carets(), vec![Caret::caret(7), Caret::caret(0)]);
+}
+
+#[test]
+fn macos_ctrl_k_multi_caret_plain_eol_and_utf8_round_trips_undo_redo() {
+    let mut e = TextEdit::new("alpha one\nbeta two\ngamma three");
+    e.set_caret(5); // "alpha| one"
+    assert!(e.add_caret(14)); // "beta| two"
+    assert!(e.add_caret(24)); // "gamma| three"
+
+    // First Ctrl+K kills to end of each line in one atomic undo step.
+    e.key_in_on(&ctrl('k'), None, KeyPlatform::Mac);
+    assert_eq!(e.text, "alpha\nbeta\ngamma");
+    assert_eq!(e.carets(), vec![Caret::caret(5), Caret::caret(10), Caret::caret(16)]);
+
+    // Second Ctrl+K at EOL kills each line break atomically without disturbing EOF caret.
+    e.key_in_on(&ctrl('k'), None, KeyPlatform::Mac);
+    assert_eq!(e.text, "alphabetagamma");
+    assert_eq!(e.carets(), vec![Caret::caret(5), Caret::caret(9), Caret::caret(14)]);
+
+    e.undo();
+    assert_eq!(e.text, "alpha\nbeta\ngamma");
+    assert_eq!(e.carets(), vec![Caret::caret(5), Caret::caret(10), Caret::caret(16)]);
+
+    e.undo();
+    assert_eq!(e.text, "alpha one\nbeta two\ngamma three");
+    assert_eq!(e.carets(), vec![Caret::caret(5), Caret::caret(14), Caret::caret(24)]);
+
+    e.redo();
+    assert_eq!(e.text, "alpha\nbeta\ngamma");
+    assert_eq!(e.carets(), vec![Caret::caret(5), Caret::caret(10), Caret::caret(16)]);
+
+    e.redo();
+    assert_eq!(e.text, "alphabetagamma");
+    assert_eq!(e.carets(), vec![Caret::caret(5), Caret::caret(9), Caret::caret(14)]);
+
+    // Multibyte UTF-8 text preserves valid char boundaries in primary and secondary carets.
+    let mut u = TextEdit::new("héllo world\nfóo bar");
+    let first = "hé".len(); // 3
+    let second = "héllo world\nfó".len(); // 16
+    u.set_caret(first);
+    assert!(u.add_caret(second));
+
+    u.key_in_on(&ctrl('k'), None, KeyPlatform::Mac);
+    assert_eq!(u.text, "hé\nfó");
+    assert_eq!(u.carets(), vec![Caret::caret(3), Caret::caret(7)]);
+    for c in u.carets() {
+        assert!(c.anchor <= u.text.len() && u.text.is_char_boundary(c.anchor));
+        assert!(c.focus <= u.text.len() && u.text.is_char_boundary(c.focus));
+    }
+    for s in &u.secondary {
+        assert!(s.anchor <= u.text.len() && u.text.is_char_boundary(s.anchor));
+        assert!(s.focus <= u.text.len() && u.text.is_char_boundary(s.focus));
+    }
+
+    u.undo();
+    assert_eq!(u.text, "héllo world\nfóo bar");
+    assert_eq!(u.carets(), vec![Caret::caret(first), Caret::caret(second)]);
+
+    u.redo();
+    assert_eq!(u.text, "hé\nfó");
+    assert_eq!(u.carets(), vec![Caret::caret(3), Caret::caret(7)]);
+}
+
+#[test]
+fn code_block_tab_and_insert_tab_multi_caret_collapsed_and_selected_undo_redo() {
+    // Collapsed carets in a multiline code block insert tabs atomically on Key::Tab.
+    let mut e = TextEdit::from_parts("foo\nbar\nbaz", vec![], vec![Block::Code; 3]);
+    e.set_caret(0);
+    assert!(e.add_caret(4));
+    assert!(e.add_caret(8));
+
+    e.key(&key(Key::Tab), None);
+    assert_eq!(e.text, "\tfoo\n\tbar\n\tbaz");
+    assert_eq!(e.carets(), vec![Caret::caret(1), Caret::caret(6), Caret::caret(11)]);
+
+    e.undo();
+    assert_eq!(e.text, "foo\nbar\nbaz");
+    assert_eq!(e.carets(), vec![Caret::caret(0), Caret::caret(4), Caret::caret(8)]);
+
+    e.redo();
+    assert_eq!(e.text, "\tfoo\n\tbar\n\tbaz");
+    assert_eq!(e.carets(), vec![Caret::caret(1), Caret::caret(6), Caret::caret(11)]);
+
+    // Non-empty selections replace all ranges with tabs via Key::Tab and EditCmd::InsertTab.
+    let mut sel_key = TextEdit::from_parts("aa_x\nbb_y", vec![], vec![Block::Code; 2]);
+    sel_key.set_selection(2, 4);
+    assert!(sel_key.add_selection(7, 9));
+
+    sel_key.key(&key(Key::Tab), None);
+    assert_eq!(sel_key.text, "aa\t\nbb\t");
+    assert_eq!(sel_key.carets(), vec![Caret::caret(3), Caret::caret(7)]);
+
+    sel_key.undo();
+    assert_eq!(sel_key.text, "aa_x\nbb_y");
+    assert_eq!(sel_key.carets(), vec![Caret::selection(2, 4), Caret::selection(7, 9)]);
+
+    sel_key.redo();
+    assert_eq!(sel_key.text, "aa\t\nbb\t");
+    assert_eq!(sel_key.carets(), vec![Caret::caret(3), Caret::caret(7)]);
+
+    let mut sel_cmd = TextEdit::from_parts("aa_x\nbb_y", vec![], vec![Block::Code; 2]);
+    sel_cmd.set_selection(2, 4);
+    assert!(sel_cmd.add_selection(7, 9));
+
+    sel_cmd.apply_command(EditCmd::InsertTab, None, false, None, 10);
+    assert_eq!(sel_cmd.text, "aa\t\nbb\t");
+    assert_eq!(sel_cmd.carets(), vec![Caret::caret(3), Caret::caret(7)]);
+
+    sel_cmd.undo();
+    assert_eq!(sel_cmd.text, "aa_x\nbb_y");
+    assert_eq!(sel_cmd.carets(), vec![Caret::selection(2, 4), Caret::selection(7, 9)]);
+
+    sel_cmd.redo();
+    assert_eq!(sel_cmd.text, "aa\t\nbb\t");
+    assert_eq!(sel_cmd.carets(), vec![Caret::caret(3), Caret::caret(7)]);
 }

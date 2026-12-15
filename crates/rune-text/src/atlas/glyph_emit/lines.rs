@@ -295,25 +295,26 @@ impl TextSystem {
                 };
                 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
                 if self.glyph_effect.is_none() && platform {
-                    let mut pre_rel = glyph_run.offset();
+                    let mut pre_glyphs = glyph_run.positioned_glyphs();
                     let mut pre_reqs: Vec<(u32, f32)> = Vec::new();
-                    for (index, g) in glyph_run.glyphs().enumerate() {
+                    let mut index = 0usize;
+                    while let Some((pre_rel, g)) = pre_glyphs.next_with_pen() {
                         let px = pen_x(pre_rel, g.x);
                         if let Some((xb_lo, xb_hi)) = x_limits
                             && (px < xb_lo || px > xb_hi)
                         {
-                            pre_rel += g.advance;
+                            index += 1;
                             continue;
                         }
                         let byte = table.get(gi + index).copied().unwrap_or(0);
                         let (pen, _) = position([px, baseline], byte);
                         pre_reqs.push((g.id, pen[0]));
-                        pre_rel += g.advance;
+                        index += 1;
                     }
                     self.prewarm_platform_glyphs(&face, k, &pre_reqs);
                 }
-                let mut rel = glyph_run.offset();
-                for g in glyph_run.glyphs() {
+                let mut glyphs = glyph_run.positioned_glyphs();
+                while let Some((rel, g)) = glyphs.next_with_pen() {
                     let px = pen_x(rel, g.x);
                     if let Some((xb_lo, xb_hi)) = x_limits
                         && (px < xb_lo || px > xb_hi)
@@ -322,7 +323,6 @@ impl TextSystem {
                             gi += 1;
                         }
                         mark_y.skip(&glyph_run, g);
-                        rel += g.advance;
                         continue;
                     }
                     let cluster_byte = if need_bytes {
@@ -340,7 +340,6 @@ impl TextSystem {
                         self.glide = motion;
                     }
                     self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
-                    rel += g.advance;
                 }
             }
             debug_assert!(!need_bytes || gi == table.len());

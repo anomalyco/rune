@@ -8,6 +8,8 @@
 mod copy;
 pub(crate) mod pass;
 mod state;
+#[cfg(test)]
+mod tests;
 
 pub use pass::{Dx12ComputePass, Dx12RenderPass};
 pub use state::{
@@ -25,11 +27,28 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::dx12::device::Dx12Device;
 use crate::dx12::pipeline::{Dx12BindGroup, Dx12ComputePipeline, Dx12RenderPipeline};
-use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView, UploadSlice};
+use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView, UploadSlabPin, UploadSlice};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily, map_texture_format, set_debug_name};
 use crate::types;
 
 const BARRIER_RETAIN_FLOOR: usize = 64;
+
+#[inline]
+pub(crate) const fn is_pure_generic_read_state(state: D3D12_RESOURCE_STATES) -> bool {
+    state.0 != 0 && (state.0 & !D3D12_RESOURCE_STATE_GENERIC_READ.0) == 0
+}
+
+#[inline]
+pub(crate) const fn combine_buffer_state(
+    prev: D3D12_RESOURCE_STATES,
+    target: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_STATES {
+    if is_pure_generic_read_state(prev) && is_pure_generic_read_state(target) {
+        D3D12_RESOURCE_STATES(prev.0 | target.0)
+    } else {
+        target
+    }
+}
 
 /// Holds strong references to every GPU dependency referenced by a command buffer until its
 /// submission fence completes on the GPU (preventing early `PlacedAllocation`, descriptor heap,
@@ -45,6 +64,7 @@ pub(crate) struct RetainedResources {
     pub query_sets: Vec<Dx12QuerySet>,
     pub raw_resources: Vec<ID3D12Resource>,
     pub upload_slices: Vec<UploadSlice>,
+    pub upload_slab_pins: Vec<UploadSlabPin>,
 }
 
 pub(crate) struct EncoderPendingMap {
@@ -294,7 +314,8 @@ impl Dx12CommandEncoder {
         let id = buffer.identity();
         if let Some(rec) = self.local_buf_states.get_mut(&id) {
             let prev = rec.final_state;
-            if prev == target {
+            let next = combine_buffer_state(prev, target);
+            if prev == next {
                 if target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
                     self.pending_barriers.push(PendingBarrier {
                         resource: buffer.resource.clone(),
@@ -307,12 +328,25 @@ impl Dx12CommandEncoder {
                 }
                 return;
             }
-            rec.final_state = target;
+            rec.final_state = next;
+            if let Some(last) = self.pending_barriers.last_mut() {
+                if !last.is_uav
+                    && last.resource == buffer.resource
+                    && last.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+                    && last.after == prev
+                {
+                    last.after = next;
+                    if last.before == last.after {
+                        self.pending_barriers.pop();
+                    }
+                    return;
+                }
+            }
             self.pending_barriers.push(PendingBarrier {
                 resource: buffer.resource.clone(),
                 subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 before: prev,
-                after: target,
+                after: next,
                 is_uav: false,
             });
             let _ = self.encoding.step(EncodingEvent::QueueBarrier);

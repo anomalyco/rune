@@ -1,0 +1,716 @@
+//! Zero-dependency WGSL -> MSL 2.3–3.1 translator matching `crates/rune-gpu/src/metal/layout.rs`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+
+use super::ast::*;
+use super::check::{Type, ValidatedModule};
+mod helpers;
+use helpers::*;
+use super::{WgslError, WgslStage};
+
+/// Metal slot assignment for one `@group/@binding` resource.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MslBindTarget {
+    pub buffer: Option<u8>,
+    pub texture: Option<u8>,
+    pub sampler: Option<u8>,
+    pub mutable: bool,
+}
+
+/// Options controlling WGSL -> MSL translation.
+#[derive(Clone, Debug, Default)]
+pub struct MslOptions {
+    /// Optional explicit `(group, binding) -> MslBindTarget` map matching `metal/layout.rs`.
+    /// Unmapped bindings receive sequential slots per resource kind.
+    pub binding_map: BTreeMap<(u32, u32), MslBindTarget>,
+    /// Optional buffer slot for `var<immediate>` (defaults to buffer 0 if present).
+    pub immediates_buffer: Option<u8>,
+    /// Optional `override` constant values (`name -> f64`).
+    pub overrides: BTreeMap<String, f64>,
+    /// Optional single entry point to emit (all entry points emitted when `None`).
+    pub entry_point: Option<String>,
+}
+
+/// Translated MSL source + metadata.
+#[derive(Clone, Debug)]
+pub struct MslOutput {
+    pub source: String,
+    pub entry_points: Vec<(String, WgslStage, [u32; 3])>,
+}
+
+pub fn emit_msl(module: &ValidatedModule, opts: &MslOptions) -> Result<MslOutput, WgslError> {
+    let mut w = MslWriter::new(module, opts);
+    w.write_module()?;
+    let eps = module
+        .entry_points()
+        .iter()
+        .filter(|e| opts.entry_point.as_deref().is_none_or(|n| n == e.name))
+        .map(|e| (msl_fn_name(&e.name, true), e.stage, e.workgroup_size))
+        .collect();
+    Ok(MslOutput { source: w.out, entry_points: eps })
+}
+
+#[derive(Clone)]
+pub(super) struct GlobalSlot {
+    pub(super) name: String,
+    pub(super) space: AddressSpace,
+    pub(super) access: Option<AccessMode>,
+    pub(super) ty: Type,
+    pub(super) slot: MslBindTarget,
+}
+
+struct MslWriter<'a> {
+    module: &'a ValidatedModule,
+    opts: &'a MslOptions,
+    out: String,
+    globals: Vec<GlobalSlot>,
+    helper_names: HashSet<String>,
+    struct_names: HashSet<String>,
+    io_structs: HashMap<String, WgslStage>,
+    buffer_structs: HashSet<String>,
+    /// Stack tracking loop/switch nesting for WGSL `continuing` block propagation on `continue`.
+    continuing_stack: Vec<LoopFrame>,
+}
+
+impl<'a> MslWriter<'a> {
+    fn new(module: &'a ValidatedModule, opts: &'a MslOptions) -> Self {
+        let mut next_buf = 0u8;
+        let mut next_tex = 0u8;
+        let mut next_smp = 0u8;
+
+        let has_imm = module
+            .globals()
+            .iter()
+            .any(|g| g.space == AddressSpace::Immediate);
+        let imm_slot = opts.immediates_buffer.unwrap_or(0);
+        if has_imm && next_buf <= imm_slot {
+            next_buf = imm_slot.saturating_add(1);
+        }
+
+        let mut globals = Vec::new();
+        for g in module.globals() {
+            if matches!(g.space, AddressSpace::Private | AddressSpace::Workgroup) {
+                continue;
+            }
+            let slot = if g.space == AddressSpace::Immediate {
+                MslBindTarget { buffer: Some(imm_slot), ..Default::default() }
+            } else if let (Some(gr), Some(bi)) = (g.group, g.binding)
+                && let Some(&explicit) = opts.binding_map.get(&(gr, bi))
+            {
+                explicit
+            } else {
+                match &g.ty {
+                    Type::Sampler | Type::SamplerComparison => {
+                        let s = next_smp;
+                        next_smp = next_smp.saturating_add(1);
+                        MslBindTarget { sampler: Some(s), ..Default::default() }
+                    }
+                    Type::Texture2d(_)
+                    | Type::Texture3d(_)
+                    | Type::Texture2dArray(_)
+                    | Type::TextureCube(_)
+                    | Type::TextureDepth2d
+                    | Type::TextureStorage2d { .. } => {
+                        let t = next_tex;
+                        next_tex = next_tex.saturating_add(1);
+                        MslBindTarget { texture: Some(t), ..Default::default() }
+                    }
+                    _ => {
+                        let b = next_buf;
+                        next_buf = next_buf.saturating_add(1);
+                        let mutable = g.space == AddressSpace::Storage
+                            && g.access != Some(AccessMode::Read);
+                        MslBindTarget { buffer: Some(b), mutable, ..Default::default() }
+                    }
+                }
+            };
+            globals.push(GlobalSlot {
+                name: g.name.clone(),
+                space: g.space,
+                access: g.access,
+                ty: g.ty.clone(),
+                slot,
+            });
+        }
+
+        let struct_names = module.structs().keys().cloned().collect();
+        let mut helper_names = HashSet::new();
+        let mut io_structs = HashMap::new();
+        for f in &module.ast.functions {
+            let stage = entry_stage(&f.attrs);
+            if let Some(st) = stage {
+                for p in &f.params {
+                    if let TypeExpr::Named(sn) = &p.ty
+                        && module.structs().contains_key(sn)
+                    {
+                        io_structs.insert(sn.clone(), st);
+                    }
+                }
+            } else {
+                helper_names.insert(f.name.clone());
+            }
+        }
+
+        let mut buffer_structs = HashSet::new();
+        for g in module.globals() {
+            if matches!(g.space, AddressSpace::Uniform | AddressSpace::Storage | AddressSpace::Immediate) {
+                collect_buffer_structs(&g.ty, module, &mut buffer_structs);
+            }
+        }
+        Self {
+            module,
+            opts,
+            out: String::with_capacity(4096),
+            globals,
+            helper_names,
+            struct_names,
+            io_structs,
+            buffer_structs,
+            continuing_stack: Vec::new(),
+        }
+    }
+
+    fn write_module(&mut self) -> Result<(), WgslError> {
+        self.out.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n");
+
+        // Top-level constants
+        for c in &self.module.ast.consts {
+            let ty_str = c
+                .ty
+                .as_ref()
+                .map(|t| self.msl_type_expr(t))
+                .unwrap_or_else(|| "auto".to_owned());
+            let expr = self.emit_expr(&c.init);
+            writeln!(self.out, "constant {ty_str} {} = {expr};", c.name).ok();
+        }
+        // Top-level overrides specialized to constants
+        for o in &self.module.ast.overrides {
+            let ty_str = o
+                .ty
+                .as_ref()
+                .map(|t| self.msl_type_expr(t))
+                .unwrap_or_else(|| "float".to_owned());
+            let val = if let Some(&v) = self.opts.overrides.get(&o.name) {
+                match ty_str.as_str() {
+                    "bool" => if v != 0.0 { "true".to_owned() } else { "false".to_owned() },
+                    "uint" => format!("{}u", v as u32),
+                    "int" => format!("{}", v as i32),
+                    _ => format_msl_f32(v),
+                }
+            } else if let Some(init) = &o.init {
+                self.emit_expr(init)
+            } else {
+                "0".to_owned()
+            };
+            writeln!(self.out, "constant {ty_str} {} = {val};", o.name).ok();
+        }
+        if !self.module.ast.consts.is_empty() || !self.module.ast.overrides.is_empty() {
+            self.out.push('\n');
+        }
+
+        // Struct declarations (P1.7: exact WGSL byte offsets via packed_vec3 + explicit padding)
+        for s in &self.module.ast.structs {
+            let layout = self.module.struct_layout(&s.name);
+            let is_vs_in = self.io_structs.get(&s.name) == Some(&WgslStage::Vertex);
+            let is_buf = self.buffer_structs.contains(&s.name);
+            writeln!(self.out, "struct {} {{", s.name).ok();
+            let mut cursor = 0u32;
+            let mut pad_idx = 0u32;
+            for (idx, f) in s.fields.iter().enumerate() {
+                let fl = layout.and_then(|sl| sl.fields.get(idx));
+                if is_buf && let Some(fl) = fl {
+                    if fl.offset > cursor {
+                        let gap = fl.offset - cursor;
+                        writeln!(self.out, "    uint8_t _pad_{pad_idx}[{gap}];").ok();
+                        pad_idx += 1;
+                    }
+                    let (ty, emitted_size) = msl_buffer_field_type(&fl.ty, &self.msl_type_expr(&f.ty), self.module);
+                    writeln!(self.out, "    {ty} {};", f.name).ok();
+                    cursor = fl.offset + emitted_size;
+                } else {
+                    let ty = self.msl_type_expr(&f.ty);
+                    let attr = fl
+                        .and_then(|fl| fl.binding.as_ref())
+                        .map(|b| msl_field_attr(b, is_vs_in))
+                        .unwrap_or_default();
+                    writeln!(self.out, "    {ty} {}{attr};", f.name).ok();
+                }
+            }
+            if is_buf && let Some(sl) = layout && sl.size > cursor {
+                let tail = sl.size - cursor;
+                writeln!(self.out, "    uint8_t _pad_{pad_idx}[{tail}];").ok();
+            }
+            self.out.push_str("};\n\n");
+        }
+
+        // Functions (helpers first, then entry points)
+        for f in &self.module.ast.functions {
+            if entry_stage(&f.attrs).is_none() {
+                self.write_function(f, None)?;
+            }
+        }
+        for f in &self.module.ast.functions {
+            if let Some(stage) = entry_stage(&f.attrs) {
+                if self.opts.entry_point.as_deref().is_some_and(|n| n != f.name) {
+                    continue;
+                }
+                self.write_function(f, Some(stage))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_function(&mut self, f: &FnDecl, stage: Option<WgslStage>) -> Result<(), WgslError> {
+        self.continuing_stack.clear();
+        let ret_ty = match &f.return_ty {
+            Some(rt) => self.msl_type_expr(rt),
+            None => "void".to_owned(),
+        };
+        let stage_kw = match stage {
+            Some(WgslStage::Vertex) => "vertex ",
+            Some(WgslStage::Fragment) => "fragment ",
+            Some(WgslStage::Compute) => "kernel ",
+            None => "",
+        };
+
+        // Vertex single-@builtin(position) return needs a tiny wrapper struct in MSL.
+        let bare_vs_pos = stage == Some(WgslStage::Vertex)
+            && f.return_attrs.iter().any(|a| a.name == "builtin");
+        let actual_ret = if bare_vs_pos {
+            let wrap = format!("_RuneVsOut_{}", f.name);
+            writeln!(self.out, "struct {wrap} {{ {ret_ty} _pos [[position]]; }};").ok();
+            wrap
+        } else {
+            ret_ty
+        };
+
+        write!(self.out, "{stage_kw}{actual_ret} {}(", msl_fn_name(&f.name, stage.is_some())).ok();
+        let mut first = true;
+        for p in &f.params {
+            if !first {
+                self.out.push_str(", ");
+            }
+            first = false;
+            let ty = self.msl_type_expr(&p.ty);
+            let attr = if stage.is_some() {
+                msl_param_attr(&p.attrs, &p.ty, &self.struct_names)
+            } else {
+                String::new()
+            };
+            write!(self.out, "{ty} {}{attr}", p.name).ok();
+        }
+        // Pass bound globals to both entry points (with [[buffer/texture/sampler]]) and helpers.
+        for g in &self.globals {
+            if !first {
+                self.out.push_str(", ");
+            }
+            first = false;
+            let decl = msl_global_param(g, stage.is_some());
+            self.out.push_str(&decl);
+        }
+        self.out.push_str(") {\n");
+        let wrap_ret = if bare_vs_pos { Some(actual_ret) } else { None };
+        for stmt in &f.body {
+            self.write_stmt(stmt, 1, wrap_ret.as_deref());
+        }
+        self.out.push_str("}\n\n");
+        Ok(())
+    }
+
+    fn write_stmt(&mut self, stmt: &Stmt, indent: usize, wrap_ret: Option<&str>) {
+        let pad = "    ".repeat(indent);
+        match stmt {
+            Stmt::Block(stmts) => {
+                writeln!(self.out, "{pad}{{").ok();
+                for s in stmts {
+                    self.write_stmt(s, indent + 1, wrap_ret);
+                }
+                writeln!(self.out, "{pad}}}").ok();
+            }
+            Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
+                let ty_str = ty
+                    .as_ref()
+                    .map(|t| self.msl_type_expr(t))
+                    .unwrap_or_else(|| "auto".to_owned());
+                let rhs = self.emit_expr(init);
+                writeln!(self.out, "{pad}const {ty_str} {name} = {rhs};").ok();
+            }
+            Stmt::Var { name, ty, init, .. } => {
+                let ty_str = ty
+                    .as_ref()
+                    .map(|t| self.msl_type_expr(t))
+                    .unwrap_or_else(|| "auto".to_owned());
+                if let Some(init) = init {
+                    let rhs = self.emit_expr(init);
+                    writeln!(self.out, "{pad}{ty_str} {name} = {rhs};").ok();
+                } else {
+                    writeln!(self.out, "{pad}{ty_str} {name} = {{}};").ok();
+                }
+            }
+            Stmt::Assign { lhs, op, rhs, .. } => {
+                let l = self.emit_expr(lhs);
+                let r = self.emit_expr(rhs);
+                writeln!(self.out, "{pad}{l} {} {r};", assign_op_str(*op)).ok();
+            }
+            Stmt::PhonyAssign { rhs, .. } => {
+                let r = self.emit_expr(rhs);
+                writeln!(self.out, "{pad}(void)({r});").ok();
+            }
+            Stmt::IncrDecr { lhs, incr, .. } => {
+                let l = self.emit_expr(lhs);
+                writeln!(self.out, "{pad}{l}{};", if *incr { "++" } else { "--" }).ok();
+            }
+            Stmt::Return { value, .. } => match (value, wrap_ret) {
+                (Some(v), Some(wrap)) => {
+                    let e = self.emit_expr(v);
+                    writeln!(self.out, "{pad}return {wrap} {{ {e} }};").ok();
+                }
+                (Some(v), None) => {
+                    let e = self.emit_expr(v);
+                    writeln!(self.out, "{pad}return {e};").ok();
+                }
+                (None, _) => {
+                    writeln!(self.out, "{pad}return;").ok();
+                }
+            },
+            Stmt::If { cond, then_body, else_body, .. } => {
+                let c = self.emit_expr(cond);
+                writeln!(self.out, "{pad}if ({c}) {{").ok();
+                for s in then_body {
+                    self.write_stmt(s, indent + 1, wrap_ret);
+                }
+                if let Some(eb) = else_body {
+                    writeln!(self.out, "{pad}}} else {{").ok();
+                    for s in eb {
+                        self.write_stmt(s, indent + 1, wrap_ret);
+                    }
+                }
+                writeln!(self.out, "{pad}}}").ok();
+            }
+            Stmt::For { init, cond, update, body, .. } => {
+                let init_s = init
+                    .as_deref()
+                    .map(|s| self.inline_simple_stmt(s))
+                    .unwrap_or_default();
+                let cond_s = cond.as_ref().map(|e| self.emit_expr(e)).unwrap_or_default();
+                let upd_s = update
+                    .as_deref()
+                    .map(|s| self.inline_simple_stmt(s))
+                    .unwrap_or_default();
+                writeln!(self.out, "{pad}for ({init_s}; {cond_s}; {upd_s}) {{").ok();
+                self.continuing_stack.push(LoopFrame::Plain);
+                for s in body {
+                    self.write_stmt(s, indent + 1, wrap_ret);
+                }
+                self.continuing_stack.pop();
+                writeln!(self.out, "{pad}}}").ok();
+            }
+            Stmt::While { cond, body, .. } => {
+                let c = self.emit_expr(cond);
+                writeln!(self.out, "{pad}while ({c}) {{").ok();
+                self.continuing_stack.push(LoopFrame::Plain);
+                for s in body {
+                    self.write_stmt(s, indent + 1, wrap_ret);
+                }
+                self.continuing_stack.pop();
+                writeln!(self.out, "{pad}}}").ok();
+            }
+            Stmt::Loop { body, continuing, .. } => {
+                writeln!(self.out, "{pad}while (true) {{").ok();
+                if let Some(cont) = continuing {
+                    writeln!(self.out, "{pad}    bool _rune_cont = false;").ok();
+                    writeln!(self.out, "{pad}    do {{").ok();
+                    self.continuing_stack.push(LoopFrame::Continuing);
+                    for s in body {
+                        self.write_stmt(s, indent + 2, wrap_ret);
+                    }
+                    self.continuing_stack.pop();
+                    writeln!(self.out, "{pad}        _rune_cont = true;").ok();
+                    writeln!(self.out, "{pad}    }} while (false);").ok();
+                    writeln!(self.out, "{pad}    if (!_rune_cont) {{ break; }}").ok();
+                    self.continuing_stack.push(LoopFrame::Plain);
+                    for s in cont {
+                        self.write_stmt(s, indent + 1, wrap_ret);
+                    }
+                    self.continuing_stack.pop();
+                } else {
+                    self.continuing_stack.push(LoopFrame::Plain);
+                    for s in body {
+                        self.write_stmt(s, indent + 1, wrap_ret);
+                    }
+                    self.continuing_stack.pop();
+                }
+                writeln!(self.out, "{pad}}}").ok();
+            }
+            Stmt::Switch { selector, cases, .. } => {
+                let in_cont = matches!(
+                    self.continuing_stack.last(),
+                    Some(LoopFrame::Continuing | LoopFrame::SwitchInContinuing)
+                );
+                if in_cont {
+                    self.continuing_stack.push(LoopFrame::SwitchInContinuing);
+                }
+                let sel = self.emit_expr(selector);
+                writeln!(self.out, "{pad}switch ({sel}) {{").ok();
+                for case in cases {
+                    for s in &case.selectors {
+                        let sv = self.emit_expr(s);
+                        writeln!(self.out, "{pad}    case {sv}:").ok();
+                    }
+                    if case.is_default {
+                        writeln!(self.out, "{pad}    default:").ok();
+                    }
+                    writeln!(self.out, "{pad}    {{").ok();
+                    for st in &case.body {
+                        self.write_stmt(st, indent + 2, wrap_ret);
+                    }
+                    writeln!(self.out, "{pad}        break;\n{pad}    }}").ok();
+                }
+                writeln!(self.out, "{pad}}}").ok();
+                if in_cont {
+                    self.continuing_stack.pop();
+                    writeln!(self.out, "{pad}if (_rune_cont) {{ break; }}").ok();
+                }
+            }
+            Stmt::Break(_) => { writeln!(self.out, "{pad}break;").ok(); }
+            Stmt::Continue(_) => {
+                if matches!(
+                    self.continuing_stack.last(),
+                    Some(LoopFrame::Continuing | LoopFrame::SwitchInContinuing)
+                ) {
+                    writeln!(self.out, "{pad}_rune_cont = true; break;").ok();
+                } else {
+                    writeln!(self.out, "{pad}continue;").ok();
+                }
+            }
+            Stmt::Discard(_) => { writeln!(self.out, "{pad}discard_fragment();").ok(); }
+            Stmt::Expr(e) => {
+                let s = self.emit_expr(e);
+                writeln!(self.out, "{pad}{s};").ok();
+            }
+        }
+    }
+
+    fn inline_simple_stmt(&self, stmt: &Stmt) -> String {
+        match stmt {
+            Stmt::Var { name, ty, init, .. } => {
+                let ty_str = ty
+                    .as_ref()
+                    .map(|t| self.msl_type_expr(t))
+                    .unwrap_or_else(|| "auto".to_owned());
+                if let Some(init) = init {
+                    format!("{ty_str} {name} = {}", self.emit_expr(init))
+                } else {
+                    format!("{ty_str} {name} = {{}}")
+                }
+            }
+            Stmt::Assign { lhs, op, rhs, .. } => {
+                format!("{} {} {}", self.emit_expr(lhs), assign_op_str(*op), self.emit_expr(rhs))
+            }
+            Stmt::IncrDecr { lhs, incr, .. } => {
+                format!("{}{}", self.emit_expr(lhs), if *incr { "++" } else { "--" })
+            }
+            Stmt::Expr(e) => self.emit_expr(e),
+            _ => String::new(),
+        }
+    }
+
+    fn emit_expr(&self, expr: &Expr) -> String {
+        match expr {
+            Expr::Lit(Literal::Bool(b)) => if *b { "true" } else { "false" }.to_owned(),
+            Expr::Lit(Literal::Int(v, Some('u'))) => format!("{}u", *v as u32),
+            Expr::Lit(Literal::Int(v, _)) => format!("{v}"),
+            Expr::Lit(Literal::Float(v, _)) => format_msl_f32(*v),
+            Expr::Ident(name) => name.clone(),
+            Expr::Unary { op, expr } => {
+                let op_s = match op {
+                    UnOp::Neg => "-",
+                    UnOp::Not => "!",
+                    UnOp::BitNot => "~",
+                    UnOp::AddrOf => "&",
+                    UnOp::Deref => "*",
+                };
+                format!("({op_s}{})", self.emit_expr(expr))
+            }
+            Expr::Binary { op, left, right } => {
+                format!("({} {} {})", self.emit_expr(left), bin_op_str(*op), self.emit_expr(right))
+            }
+            Expr::Member { base, field } => format!("{}.{field}", self.emit_expr(base)),
+            Expr::Index { base, index } => {
+                format!("{}[{}]", self.emit_expr(base), self.emit_expr(index))
+            }
+            Expr::Call { callee, template_args, args } => {
+                self.emit_call(callee, template_args, args)
+            }
+        }
+    }
+
+    fn emit_call(&self, callee: &str, template_args: &[TemplateArg], args: &[Expr]) -> String {
+        let a: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
+        match callee {
+            "textureSample" if a.len() >= 3 => format!("{}.sample({}, {})", a[0], a[1], a[2]),
+            "textureSampleLevel" if a.len() >= 4 => {
+                format!("{}.sample({}, {}, level({}))", a[0], a[1], a[2], a[3])
+            }
+            "textureLoad" if a.len() >= 3 => {
+                format!("{}.read(uint2({}), uint({}))", a[0], a[1], a[2])
+            }
+            "textureStore" if a.len() >= 3 => {
+                format!("{}.write({}, uint2({}))", a[0], a[2], a[1])
+            }
+            "textureDimensions" if a.len() >= 2 => {
+                format!("uint2({}.get_width({}), {}.get_height({}))", a[0], a[1], a[0], a[1])
+            }
+            "textureDimensions" if !a.is_empty() => {
+                format!("uint2({}.get_width(), {}.get_height())", a[0], a[0])
+            }
+            "bitcast" if a.len() == 1 => {
+                let target = match template_args.first() {
+                    Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                    _ => "float".to_owned(),
+                };
+                format!("as_type<{target}>({})", a[0])
+            }
+            "array" => {
+                let elem_ty = match template_args.first() {
+                    Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                    _ => infer_msl_elem_type(args.first()),
+                };
+                format!("metal::array<{elem_ty}, {}>{{{}}}", a.len(), a.join(", "))
+            }
+            "dpdx" if a.len() == 1 => format!("dfdx({})", a[0]),
+            "dpdy" if a.len() == 1 => format!("dfdy({})", a[0]),
+            "inverseSqrt" if a.len() == 1 => format!("rsqrt({})", a[0]),
+            "workgroupBarrier" => "threadgroup_barrier(mem_flags::mem_threadgroup)".to_owned(),
+            "storageBarrier" => "threadgroup_barrier(mem_flags::mem_device)".to_owned(),
+            "select" if a.len() == 3 => format!("metal::select({}, {}, {})", a[0], a[1], a[2]),
+            _ => {
+                // Struct constructor
+                if self.struct_names.contains(callee) {
+                    return format!("{callee}{{{}}}", a.join(", "));
+                }
+                // Vector/scalar type constructor
+                if let Some(msl_ty) = self.msl_ctor_name(callee, template_args) {
+                    return format!("{msl_ty}({})", a.join(", "));
+                }
+                // Helper function call: append module globals
+                if self.helper_names.contains(callee) && !self.globals.is_empty() {
+                    let mut full = a;
+                    for g in &self.globals {
+                        full.push(g.name.clone());
+                    }
+                    return format!("{callee}({})", full.join(", "));
+                }
+                format!("{callee}({})", a.join(", "))
+            }
+        }
+    }
+
+    fn msl_ctor_name(&self, callee: &str, template_args: &[TemplateArg]) -> Option<String> {
+        match callee {
+            "f32" => Some("float".to_owned()),
+            "f16" => Some("half".to_owned()),
+            "u32" => Some("uint".to_owned()),
+            "i32" => Some("int".to_owned()),
+            "bool" => Some("bool".to_owned()),
+            "vec2f" => Some("float2".to_owned()),
+            "vec3f" => Some("float3".to_owned()),
+            "vec4f" => Some("float4".to_owned()),
+            "vec2u" => Some("uint2".to_owned()),
+            "vec3u" => Some("uint3".to_owned()),
+            "vec4u" => Some("uint4".to_owned()),
+            "vec2i" => Some("int2".to_owned()),
+            "vec3i" => Some("int3".to_owned()),
+            "vec4i" => Some("int4".to_owned()),
+            "vec2" | "vec3" | "vec4" => {
+                let n = &callee[3..4];
+                let scalar = match template_args.first() {
+                    Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                    _ => "float".to_owned(),
+                };
+                Some(format!("{scalar}{n}"))
+            }
+            _ => None,
+        }
+    }
+
+    fn msl_type_expr(&self, ty: &TypeExpr) -> String {
+        match ty {
+            TypeExpr::Named(n) => match n.as_str() {
+                "f32" => "float".to_owned(),
+                "f16" => "half".to_owned(),
+                "u32" => "uint".to_owned(),
+                "i32" => "int".to_owned(),
+                "bool" => "bool".to_owned(),
+                "vec2f" => "float2".to_owned(),
+                "vec3f" => "float3".to_owned(),
+                "vec4f" => "float4".to_owned(),
+                "vec2u" => "uint2".to_owned(),
+                "vec3u" => "uint3".to_owned(),
+                "vec4u" => "uint4".to_owned(),
+                "vec2i" => "int2".to_owned(),
+                "vec3i" => "int3".to_owned(),
+                "vec4i" => "int4".to_owned(),
+                "mat2x2f" => "float2x2".to_owned(),
+                "mat3x3f" => "float3x3".to_owned(),
+                "mat4x4f" => "float4x4".to_owned(),
+                "sampler" | "sampler_comparison" => "sampler".to_owned(),
+                "texture_depth_2d" => "depth2d<float>".to_owned(),
+                other => other.to_owned(),
+            },
+            TypeExpr::Template { name, args } => match name.as_str() {
+                "vec2" | "vec3" | "vec4" => {
+                    let s = match args.first() {
+                        Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                        _ => "float".to_owned(),
+                    };
+                    format!("{s}{}", &name[3..4])
+                }
+                "mat2x2" | "mat3x3" | "mat4x4" | "mat3x2" | "mat4x3" => {
+                    let s = match args.first() {
+                        Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                        _ => "float".to_owned(),
+                    };
+                    format!("{s}{}", &name[3..])
+                }
+                "array" => {
+                    let elem = match args.first() {
+                        Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                        _ => "float".to_owned(),
+                    };
+                    match args.get(1) {
+                        Some(TemplateArg::Expr(e)) => {
+                            format!("metal::array<{elem}, {}>", self.emit_expr(e))
+                        }
+                        _ => format!("{elem}*"),
+                    }
+                }
+                "texture_2d" => {
+                    let s = match args.first() {
+                        Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                        _ => "float".to_owned(),
+                    };
+                    format!("texture2d<{s}>")
+                }
+                "texture_3d" => {
+                    let s = match args.first() {
+                        Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                        _ => "float".to_owned(),
+                    };
+                    format!("texture3d<{s}>")
+                }
+                "texture_2d_array" => {
+                    let s = match args.first() {
+                        Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                        _ => "float".to_owned(),
+                    };
+                    format!("texture2d_array<{s}>")
+                }
+                _ => name.clone(),
+            },
+        }
+    }
+}

@@ -98,6 +98,7 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
         let ti_mgr = state.text_input_manager.clone();
         let cursor_shape_mgr = state.cursor_shape_manager.clone();
         let compositor = state.compositor.clone();
+        let viewporter = state.viewporter.clone();
         let rel_ptr_mgr = state.relative_pointer_manager.clone();
         let gestures_mgr = state.pointer_gestures.clone();
 
@@ -139,11 +140,21 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
             let ptr_proxy = proxy.get_pointer(qh, PointerData { seat: proxy.clone() });
             let shape_dev = cursor_shape_mgr.as_ref().map(|m| m.get_pointer(&ptr_proxy, qh, ()));
             let cursor_surf = compositor.as_ref().map(|c| c.create_surface(qh, ()));
+            let cursor_viewport = cursor_surf
+                .as_ref()
+                .zip(viewporter.as_ref())
+                .map(|(surf, vp)| vp.get_viewport(surf, qh, ()));
             let rel_ptr = rel_ptr_mgr.as_ref().map(|m| m.get_relative_pointer(&ptr_proxy, qh, ()));
             seat.pinch_gesture = gestures_mgr
                 .as_ref()
                 .map(|m| m.get_pinch_gesture(&ptr_proxy, qh, PinchGestureData::default()));
-            seat.pointer = Some(PointerState::new(ptr_proxy, shape_dev, cursor_surf, rel_ptr));
+            seat.pointer = Some(PointerState::new(
+                ptr_proxy,
+                shape_dev,
+                cursor_surf,
+                cursor_viewport,
+                rel_ptr,
+            ));
         } else if !has_ptr {
             state.serial_tracker.lock().unwrap().on_pointer_removed(seat_global_name);
             if let Some(pinch) = seat.pinch_gesture.take() {

@@ -18,7 +18,6 @@ use x11rb::protocol::xproto::{
     WindowWrapper,
 };
 use x11rb::wrapper::ConnectionExt as _;
-use x11rb::xcb_ffi::XCBConnection;
 
 use crate::platform::x11::{X11WmProperties, XWindow};
 use crate::window::WindowLevel;
@@ -43,41 +42,6 @@ pub(crate) fn register_primary_xconn(xconn: &Arc<XConnection>) {
 pub(crate) fn primary_xconn() -> Option<Arc<XConnection>> {
     let slot = PRIMARY_XCONN.get()?;
     slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade)
-}
-
-fn existing_atoms(xcb: &XCBConnection, xwindow: u32, property: u32) -> Result<Vec<u32>, ReplyError> {
-    let reply = xcb.get_property(false, xwindow, property, AtomEnum::ATOM, 0, 64)?.reply()?;
-    if reply.format != 32 {
-        return Ok(Vec::new());
-    }
-    Ok(reply.value32().map(Iterator::collect).unwrap_or_default())
-}
-
-fn merge_atom(existing: &[u32], atom: u32) -> Vec<u32> {
-    let mut out = Vec::with_capacity(existing.len() + 1);
-    let mut seen = false;
-    for &item in existing {
-        if item != 0 && !out.contains(&item) {
-            if item == atom {
-                seen = true;
-            }
-            out.push(item);
-        }
-    }
-    if atom != 0 && !seen {
-        out.push(atom);
-    }
-    out
-}
-
-fn remove_atom(existing: &[u32], atom: u32) -> Vec<u32> {
-    let mut out = Vec::with_capacity(existing.len());
-    for &item in existing {
-        if item != 0 && item != atom && !out.contains(&item) {
-            out.push(item);
-        }
-    }
-    out
 }
 
 fn property_u32s(
@@ -134,16 +98,12 @@ pub(crate) fn set_transient_for(
         )?
         .check()?;
         if modal {
-            let current = existing_atoms(xcb, inner.xwindow, atoms._NET_WM_STATE)?;
-            let updated = merge_atom(&current, atoms._NET_WM_STATE_MODAL);
-            xcb.change_property32(
-                PropMode::REPLACE,
-                inner.xwindow,
-                atoms._NET_WM_STATE,
-                AtomEnum::ATOM,
-                &updated,
-            )?
-            .check()?;
+            let st = inner.state.lock().unwrap();
+            inner.try_update_net_wm_state_property_locked(
+                &st,
+                &[atoms._NET_WM_STATE_MODAL],
+                &[],
+            )?;
         }
         xcb.flush()?;
         Ok(())
@@ -172,39 +132,44 @@ pub(crate) fn set_skip_taskbar(
         return;
     }
 
-    let write_property = || -> Result<(), ReplyError> {
-        let current = existing_atoms(xcb, inner.xwindow, atoms._NET_WM_STATE)?;
-        let mut updated = match skip {
-            Some(true) => merge_atom(&current, atoms._NET_WM_STATE_SKIP_TASKBAR),
-            Some(false) => remove_atom(&current, atoms._NET_WM_STATE_SKIP_TASKBAR),
-            None => merge_atom(&current, 0),
-        };
-        if level_atom != 0 {
-            updated = merge_atom(&updated, level_atom);
+    let mut add = [0u32; 2];
+    let mut add_len = 0;
+    let mut remove = [0u32; 1];
+    let mut remove_len = 0;
+    match skip {
+        Some(true) => {
+            add[add_len] = atoms._NET_WM_STATE_SKIP_TASKBAR;
+            add_len += 1;
         }
-        xcb.change_property32(
-            PropMode::REPLACE,
-            inner.xwindow,
-            atoms._NET_WM_STATE,
-            AtomEnum::ATOM,
-            &updated,
-        )?
-        .check()?;
-        xcb.flush()?;
-        Ok(())
-    };
+        Some(false) => {
+            remove[remove_len] = atoms._NET_WM_STATE_SKIP_TASKBAR;
+            remove_len += 1;
+        }
+        None => {}
+    }
+    if level_atom != 0 {
+        add[add_len] = level_atom;
+        add_len += 1;
+    }
 
     if !before_remap {
-        write_property().ok();
+        let st = inner.state.lock().unwrap();
+        inner
+            .try_update_net_wm_state_property_locked(&st, &add[..add_len], &remove[..remove_len])
+            .ok();
         return;
     }
 
+    let st = inner.state.lock().unwrap();
     let Some(attrs) = xcb.get_window_attributes(inner.xwindow).ok().and_then(|c| c.reply().ok()) else {
         return;
     };
     if attrs.map_state == MapState::UNMAPPED {
-        write_property().ok();
+        inner
+            .try_update_net_wm_state_property_locked(&st, &add[..add_len], &remove[..remove_len])
+            .ok();
     } else if let Some(skip_val) = skip {
+        drop(st);
         let root = inner.xconn.default_root().root;
         let action = if skip_val { NET_WM_STATE_ADD } else { NET_WM_STATE_REMOVE };
         let event = ClientMessageEvent::new(

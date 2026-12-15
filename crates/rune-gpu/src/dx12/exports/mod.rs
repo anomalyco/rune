@@ -502,6 +502,7 @@ impl Device {
                     module: m,
                     entry_point: f.entry_point.unwrap_or("fs_main"),
                     targets: f.targets,
+                    constants: f.compilation_options.constants,
                 }),
                 None => return RenderPipeline { raw: None, _live: None },
             },
@@ -514,6 +515,7 @@ impl Device {
                 module: vs,
                 entry_point: desc.vertex.entry_point.unwrap_or("vs_main"),
                 buffers: &vbs,
+                constants: desc.vertex.compilation_options.constants,
             },
             primitive: desc.primitive,
             depth_stencil: desc.depth_stencil.clone(),
@@ -548,6 +550,7 @@ impl Device {
             layout,
             module,
             entry_point: desc.entry_point.unwrap_or("main"),
+            constants: desc.compilation_options.constants,
         };
         match self.0.create_compute_pipeline(&raw_desc) {
             Ok(p) => ComputePipeline { raw: Some(p) },

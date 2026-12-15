@@ -477,9 +477,35 @@ fn compositor_samples_native_surface_in_effect_slot_and_reuses_cache_across_adop
                         .into(),
                     ),
                 });
+                let bgl = f.device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+                    label: Some("comp-surface-test"),
+                    entries: &[
+                        rune_gpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: rune_gpu::ShaderStages::FRAGMENT,
+                            ty: rune_gpu::BindingType::Texture {
+                                sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: rune_gpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        rune_gpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: rune_gpu::ShaderStages::FRAGMENT,
+                            ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
+                let layout = f.device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+                    label: Some("comp-surface-test"),
+                    bind_group_layouts: &[Some(&bgl)],
+                    immediate_size: 0,
+                });
                 self.pipeline = Some(f.device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
                     label: Some("comp-surface-test"),
-                    layout: None,
+                    layout: Some(&layout),
                     vertex: rune_gpu::VertexState {
                         module: &shader,
                         entry_point: Some("vs"),
@@ -629,12 +655,20 @@ fn worker_builds_on(gpu: Gpu) -> (Vec<u32>, bool) {
             let cache = device.features().contains(rune_gpu::Features::PIPELINE_CACHE).then(|| unsafe {
                 device.create_pipeline_cache(&rune_gpu::PipelineCacheDescriptor { label: None, data: None, fallback: true })
             });
+            let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+                label: Some("double"),
+                entries: &[rune_gpu::BindGroupLayoutEntry {
+                    binding: 0, visibility: rune_gpu::ShaderStages::COMPUTE, count: None,
+                    ty: rune_gpu::BindingType::Buffer { ty: rune_gpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                }],
+            });
+            let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: Some("double"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
             let pipeline = device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
-                label: Some("double"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: cache.as_ref(),
+                label: Some("double"), layout: Some(&layout), module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: cache.as_ref(),
             });
             let values = device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: 16, usage: B::STORAGE | B::COPY_DST | B::COPY_SRC, mapped_at_creation: false });
             queue.write_buffer(&values, 0, bytemuck::cast_slice(&[1u32, 2, 3, 4]));
-            let group = device.create_bind_group(&rune_gpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0),
+            let group = device.create_bind_group(&rune_gpu::BindGroupDescriptor { label: None, layout: &bgl,
                 entries: &[rune_gpu::BindGroupEntry { binding: 0, resource: values.as_entire_binding() }] });
             let mut encoder = device.create_command_encoder(&Default::default());
             {

@@ -10,8 +10,8 @@ use zvariant::{LE, ObjectPath, Signature, Type, to_bytes};
 use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
 use crate::roles::{ActionHandler, ActionRequest, Role};
 
-use super::adapter::{EventSink, TestSignal, TreeAdapter, next_adapter_id};
-use super::context::{ActionHandlerMutex, AppContext};
+use super::adapter::{Adapter, EventSink, TestSignal, TreeAdapter, next_adapter_id};
+use super::context::{ActionHandlerMutex, AppContext, Message};
 use super::interfaces::CacheInterface;
 use super::node::PlatformRoot;
 use super::wire::{
@@ -521,4 +521,42 @@ fn dropping_tree_adapter_unregisters_interfaces_and_removes_cache_entries() {
         .collect();
     assert_eq!(removed_cache, vec![NodeId(1), NodeId(0)]);
     assert_eq!(unregistered, vec![NodeId(1), NodeId(0)]);
+}
+
+#[test]
+fn pending_adapter_ignores_incremental_update_until_initial_tree() {
+    let (mut adapter, rx) = Adapter::new_pending_for_test(NoOpActionHandler);
+    assert!(adapter.is_pending_for_test());
+    assert!(rx.try_recv().is_err());
+
+    // Incremental update with `tree: None` while Pending must not panic or emit messages.
+    adapter.update_if_active(|| update(vec![(NodeId(1), Node::new(Role::Button))]));
+    assert!(adapter.is_pending_for_test());
+    assert!(rx.try_recv().is_err());
+
+    // Full initial tree promotes Pending -> Active and registers the initial tree.
+    adapter.update_if_active(initial_tree);
+    assert!(adapter.is_active_for_test());
+    let mut saw_register = false;
+    while let Ok(msg) = rx.try_recv() {
+        if matches!(msg, Message::RegisterInterfaces { .. }) {
+            saw_register = true;
+        }
+    }
+    assert!(saw_register, "promoting Pending -> Active must register initial tree interfaces");
+
+    // Subsequent incremental updates now apply against the active tree.
+    adapter.update_if_active(|| {
+        update(vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1), NodeId(2)])),
+            (NodeId(2), Node::new(Role::Button)),
+        ])
+    });
+    let mut saw_cache_add = false;
+    while let Ok(msg) = rx.try_recv() {
+        if matches!(msg, Message::EmitCacheAdd { .. }) {
+            saw_cache_add = true;
+        }
+    }
+    assert!(saw_cache_add, "active adapter must emit cache add for incremental child");
 }

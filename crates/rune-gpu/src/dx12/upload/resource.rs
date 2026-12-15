@@ -51,6 +51,8 @@ pub struct Dx12Buffer {
     pub usage: types::BufferUsages,
     pub(crate) heap_type: D3D12_HEAP_TYPE,
     pub(crate) mapped_ptr: Option<NonNull<u8>>,
+    pub(crate) creation_staging: Arc<Mutex<Option<super::UploadSlice>>>,
+    pub(crate) last_used_serial: Arc<AtomicU64>,
     pub(crate) state: Arc<Mutex<D3D12_RESOURCE_STATES>>,
     pub(crate) map_state: Arc<Mutex<BufferMapState>>,
     pub(crate) map_leases: Arc<Mutex<ActiveMapLeases>>,
@@ -78,8 +80,7 @@ impl Dx12Buffer {
             desc.size.max(4)
         };
         let is_readback = desc.usage.contains(types::BufferUsages::MAP_READ);
-        let is_upload = !is_readback
-            && (desc.usage.contains(types::BufferUsages::MAP_WRITE) || desc.mapped_at_creation);
+        let is_upload = !is_readback && desc.usage.contains(types::BufferUsages::MAP_WRITE);
         let (heap_type, initial_state) = if is_readback {
             (D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)
         } else if is_upload {
@@ -141,7 +142,16 @@ impl Dx12Buffer {
         };
         // SAFETY: live D3D12 buffer has a constant GPU virtual address for its lifetime.
         let gpu_va = unsafe { resource.GetGPUVirtualAddress() };
-        let initial_map_state = if desc.mapped_at_creation && mapped_ptr.is_some() {
+        let creation_staging = if desc.mapped_at_creation && heap_type == D3D12_HEAP_TYPE_DEFAULT {
+            let mut slice = sync.upload_ring.alloc_upload_slice(device, desc.size.max(4), 4)?;
+            slice.as_mut_slice().fill(0);
+            Some(slice)
+        } else {
+            None
+        };
+        let initial_map_state = if desc.mapped_at_creation
+            && (mapped_ptr.is_some() || creation_staging.is_some())
+        {
             BufferMapState::Mapped { mode: types::MapMode::Write, range: 0..desc.size }
         } else {
             BufferMapState::Unmapped
@@ -158,6 +168,8 @@ impl Dx12Buffer {
             usage: desc.usage,
             heap_type,
             mapped_ptr,
+            creation_staging: Arc::new(Mutex::new(creation_staging)),
+            last_used_serial: Arc::new(AtomicU64::new(0)),
             state: Arc::new(Mutex::new(initial_state)),
             map_state: Arc::new(Mutex::new(initial_map_state)),
             map_leases: Arc::new(Mutex::new(ActiveMapLeases::default())),
@@ -180,6 +192,11 @@ impl Dx12Buffer {
 
     pub fn destroy(&self) {
         self.unmap().ok();
+    }
+
+    /// Returns the currently committed D3D12 resource state of this buffer (updated on `submit`).
+    pub fn committed_state(&self) -> D3D12_RESOURCE_STATES {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[inline]

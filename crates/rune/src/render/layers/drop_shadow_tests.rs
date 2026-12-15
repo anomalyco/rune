@@ -127,16 +127,18 @@ fn size_invariants_and_uniform_abi_preserved() {
 
 #[test]
 fn drop_shadow_wgsl_validates_in_naga() {
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    );
-    let blur_mod = naga::front::wgsl::parse_str(ALPHA_BLUR_WGSL).expect("parse ALPHA_BLUR_WGSL");
-    validator.validate(&blur_mod).expect("validate ALPHA_BLUR_WGSL");
+    rune_gpu::wgsl::parse_and_validate_with_caps(
+        ALPHA_BLUR_WGSL,
+        rune_gpu::wgsl::WgslCapabilities::empty(),
+    )
+    .expect("validate ALPHA_BLUR_WGSL");
 
     let comp_src = composite_source();
-    let comp_mod = naga::front::wgsl::parse_str(&comp_src).expect("parse drop shadow composite WGSL");
-    validator.validate(&comp_mod).expect("validate drop shadow composite WGSL");
+    rune_gpu::wgsl::parse_and_validate_with_caps(
+        &comp_src,
+        rune_gpu::wgsl::WgslCapabilities::empty(),
+    )
+    .expect("validate drop shadow composite WGSL");
 }
 
 #[test]
