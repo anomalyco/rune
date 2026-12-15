@@ -544,26 +544,22 @@ fn pipeline_build_events_export_on_ui_and_effect_warm_tracks() {
 
     // Anchor timeline at t = 0 with a Redraw stage.
     rec.record_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(0));
-    rec.record_pipeline_build_at(
-        t(base, 5_000_000),
-        &PipelineBuildEvent {
-            key: "uber",
-            duration: Duration::from_millis(2),
-            warm_thread: false,
-            precompiled: true,
-            seq: Some(0),
-        },
-    );
-    rec.record_pipeline_build_at(
-        t(base, 8_000_000),
-        &PipelineBuildEvent {
-            key: "layer gaussian",
-            duration: Duration::from_micros(1_500),
-            warm_thread: true,
-            precompiled: false,
-            seq: None,
-        },
-    );
+    rec.observe(FrameObservation::PipelineBuilt(&PipelineBuildEvent {
+        key: "uber",
+        completed_at: t(base, 5_000_000),
+        duration: Duration::from_millis(2),
+        warm_thread: false,
+        precompiled: true,
+        seq: Some(0),
+    }));
+    rec.observe(FrameObservation::PipelineBuilt(&PipelineBuildEvent {
+        key: "layer gaussian",
+        completed_at: t(base, 8_000_000),
+        duration: Duration::from_micros(1_500),
+        warm_thread: true,
+        precompiled: false,
+        seq: None,
+    }));
     rec.record_stage_parts(t(base, 10_000_000), FrameStage::Redraw, StageBoundary::End, Some(0));
 
     let root = JsonParser::parse(&rec.snapshot().to_json_string()).expect("valid JSON");
@@ -607,16 +603,14 @@ fn pipeline_build_events_export_on_ui_and_effect_warm_tracks() {
     // UI-only pipeline builds must NOT emit an empty EffectWarm track (tid 3).
     let mut ui_only = ChromeTraceRecorder::new(16);
     ui_only.set_recording(true);
-    ui_only.record_pipeline_build_at(
-        t(base, 1_000_000),
-        &PipelineBuildEvent {
-            key: "element shader",
-            duration: Duration::from_micros(500),
-            warm_thread: false,
-            precompiled: false,
-            seq: Some(1),
-        },
-    );
+    ui_only.observe(FrameObservation::PipelineBuilt(&PipelineBuildEvent {
+        key: "element shader",
+        completed_at: t(base, 1_000_000),
+        duration: Duration::from_micros(500),
+        warm_thread: false,
+        precompiled: false,
+        seq: Some(1),
+    }));
     let ui_root = JsonParser::parse(&ui_only.snapshot().to_json_string()).expect("valid JSON");
     assert!(
         !ui_root
@@ -626,6 +620,49 @@ fn pipeline_build_events_export_on_ui_and_effect_warm_tracks() {
             .any(|e| e.get("tid").as_f64() == 3.0),
         "no EffectWarm track metadata should be emitted without warm_thread builds"
     );
+}
+
+#[test]
+fn delayed_warm_thread_delivery_preserves_original_completion_timestamp() {
+    let base = rune::time::now();
+    let mut rec = ChromeTraceRecorder::new(64);
+    rec.set_recording(true);
+
+    // Frame 0 anchors the trace epoch at t = 0..16 ms, followed by Frame 3 at t = 50..66 ms.
+    rec.record_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(0));
+    rec.record_stage_parts(t(base, 16_000_000), FrameStage::Redraw, StageBoundary::End, Some(0));
+    rec.record_stage_parts(t(base, 50_000_000), FrameStage::Redraw, StageBoundary::Begin, Some(3));
+    rec.record_stage_parts(t(base, 66_000_000), FrameStage::Redraw, StageBoundary::End, Some(3));
+
+    // Warm build actually finished at t = 9 ms (taking 3 ms => [6 ms, 9 ms]), delivered late
+    // after Frame 3 via `observe` — must NOT shift to t = 66 ms or current wall clock.
+    rec.observe(FrameObservation::PipelineBuilt(&PipelineBuildEvent {
+        key: "backdrop blur",
+        completed_at: t(base, 9_000_000),
+        duration: Duration::from_millis(3),
+        warm_thread: true,
+        precompiled: false,
+        seq: None,
+    }));
+
+    let root = JsonParser::parse(&rec.snapshot().to_json_string()).expect("valid JSON");
+    let spans: Vec<&Json> = root
+        .get("traceEvents")
+        .as_arr()
+        .iter()
+        .filter(|e| e.get("ph").as_str() == "X")
+        .collect();
+    assert_eq!(spans.len(), 3);
+    // Chronological order: Frame 0 (ts=0), EffectWarm backdrop blur (ts=6_000), Frame 3 (ts=50_000).
+    assert_eq!(spans[0].get("name").as_str(), "Redraw");
+    assert_eq!(spans[0].get("ts").as_f64(), 0.0);
+    assert_eq!(spans[1].get("name").as_str(), "backdrop blur");
+    assert_eq!(spans[1].get("cat").as_str(), "gpu.pipeline");
+    assert_eq!(spans[1].get("tid").as_f64(), 3.0);
+    assert_eq!(spans[1].get("ts").as_f64(), 6_000.0);
+    assert_eq!(spans[1].get("dur").as_f64(), 3_000.0);
+    assert_eq!(spans[2].get("name").as_str(), "Redraw");
+    assert_eq!(spans[2].get("ts").as_f64(), 50_000.0);
 }
 
 #[test]
@@ -689,6 +726,7 @@ fn disabled_recorder_skips_pipeline_and_layer_build_events_without_allocating() 
     let mut rec = ChromeTraceRecorder::with_default_capacity();
     let pipe = PipelineBuildEvent {
         key: "uber",
+        completed_at: rune::time::now(),
         duration: Duration::from_millis(1),
         warm_thread: false,
         precompiled: true,
@@ -737,6 +775,7 @@ fn window_monitor_records_pipeline_and_layer_events_into_chrome_trace() {
         let saved = scope.saved_attempt();
         rune_present::timing::stage::emit_pipeline_built(PipelineBuildEvent {
             key: "element shader",
+            completed_at: rune::time::now(),
             duration: Duration::from_micros(450),
             warm_thread: false,
             precompiled: false,
@@ -754,6 +793,7 @@ fn window_monitor_records_pipeline_and_layer_events_into_chrome_trace() {
             .expect("observation slot")
             .deliver_pipeline_built(&PipelineBuildEvent {
                 key: "backdrop blur",
+                completed_at: rune::time::now(),
                 duration: Duration::from_micros(900),
                 warm_thread: true,
                 precompiled: true,

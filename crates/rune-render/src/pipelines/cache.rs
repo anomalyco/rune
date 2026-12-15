@@ -188,12 +188,12 @@ impl ShaderCachePurge {
 /// can publish its pipeline. Share the build gate until the cooldown is reset.
 #[inline]
 pub(crate) fn create_render_pipeline(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
-    create_render_pipeline_with_meta(device, desc, desc.cache.is_some())
+    create_render_pipeline_with_meta(device, desc, false)
 }
 
 #[inline]
-pub(crate) fn create_render_pipeline_with_meta(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor<'_>, precompiled: bool) -> wgpu::RenderPipeline {
-    crate::build_obs::observe_pipeline_build(desc.label, precompiled, || {
+pub(crate) fn create_render_pipeline_with_meta(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor<'_>, bytecode_precompiled: bool) -> wgpu::RenderPipeline {
+    crate::build_obs::observe_pipeline_build(desc.label, || bytecode_precompiled || (desc.cache.is_some() && disk::has_loaded_disk_cache(device)), || {
         #[cfg(target_os = "windows")]
         if let Some(cache) = for_device(device) {
             let _build = cache.shader_builds.read().unwrap_or_else(|e| e.into_inner());

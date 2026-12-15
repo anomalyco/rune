@@ -11,16 +11,18 @@
 use std::cell::Cell;
 use std::sync::OnceLock;
 
-use rune_present::timing::build::{LayerTargetAllocEvent, PipelineBuildEvent};
+use rune_present::timing::build::{LayerTargetAllocEvent, ObserverSession, PipelineBuildEvent};
 
-/// Installed process-wide callbacks routing build events into `rune-present`'s `FrameObservation`.
+/// Process-wide callbacks routing build events into `rune-present`'s `FrameObservation`.
 #[derive(Clone, Copy)]
-struct BuildObsHooks {
-    obs_active: fn() -> bool,
-    any_gate_enabled: fn() -> bool,
-    emit_pipeline: fn(PipelineBuildEvent),
-    emit_layer_target: fn(LayerTargetAllocEvent),
-    push_background_pipeline: fn(PipelineBuildEvent),
+pub struct BuildObsHooks {
+    pub obs_active: fn() -> bool,
+    pub current_observer_id: fn() -> Option<u64>,
+    pub active_observer_session: fn(Option<u64>) -> Option<ObserverSession>,
+    pub is_session_active: fn(ObserverSession) -> bool,
+    pub emit_pipeline: fn(PipelineBuildEvent),
+    pub emit_layer_target: fn(LayerTargetAllocEvent),
+    pub push_background_pipeline: fn(ObserverSession, PipelineBuildEvent),
 }
 
 static HOOKS: OnceLock<BuildObsHooks> = OnceLock::new();
@@ -28,54 +30,71 @@ static HOOKS: OnceLock<BuildObsHooks> = OnceLock::new();
 thread_local! {
     /// Nesting depth marking background pipeline-warming threads (`EffectWarm`,
     /// `rune-element-shader`) so builds on those threads tag `warm_thread: true` and route through
-    /// the thread-safe background queue instead of UI-thread TLS.
+    /// the session-tagged background queue instead of UI-thread TLS.
     static WARM_THREAD_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Originating window's `observer_id` captured on the UI thread when spawning/enqueuing a
+    /// background pipeline build, ensuring cross-window attribution stays exact.
+    static WARM_OBSERVER_ID: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Installs custom build-observation callbacks. The first installation wins; later calls are a
 /// no-op.
-pub fn install(
-    obs_active: fn() -> bool,
-    any_gate_enabled: fn() -> bool,
-    emit_pipeline: fn(PipelineBuildEvent),
-    emit_layer_target: fn(LayerTargetAllocEvent),
-    push_background_pipeline: fn(PipelineBuildEvent),
-) {
-    let _ = HOOKS.get_or_init(|| BuildObsHooks {
-        obs_active,
-        any_gate_enabled,
-        emit_pipeline,
-        emit_layer_target,
-        push_background_pipeline,
-    });
+pub fn install(hooks: BuildObsHooks) {
+    let _ = HOOKS.get_or_init(|| hooks);
 }
 
 /// Installs the standard `rune-present` build-observation hooks, once per process.
 pub fn install_default() {
-    install(
-        rune_present::timing::stage::obs_active,
-        rune_present::timing::stage::any_gate_enabled,
-        rune_present::timing::stage::emit_pipeline_built,
-        rune_present::timing::stage::emit_layer_target_allocated,
-        rune_present::timing::build::push_background_pipeline_build,
-    );
+    install(BuildObsHooks {
+        obs_active: rune_present::timing::stage::obs_active,
+        current_observer_id: rune_present::timing::stage::current_observer_id,
+        active_observer_session: rune_present::timing::build::active_observer_session,
+        is_session_active: rune_present::timing::build::is_observer_session_active,
+        emit_pipeline: rune_present::timing::stage::emit_pipeline_built,
+        emit_layer_target: rune_present::timing::stage::emit_layer_target_allocated,
+        push_background_pipeline: rune_present::timing::build::push_background_pipeline_build,
+    });
 }
 
-/// RAII guard marking the current thread as an off-UI pipeline-warming thread (`warm_thread: true`).
+/// Captures the active UI-thread observer ID (when observation is currently open on this thread)
+/// so spawned background workers (`EffectWarm`, `rune-element-shader`) attribute builds strictly
+/// to their originating window. Costs one `OnceLock` + TLS `bool` load when inactive.
+#[inline(always)]
+pub fn current_observer_id() -> Option<u64> {
+    let hooks = HOOKS.get()?;
+    (hooks.current_observer_id)()
+}
+
+/// RAII guard marking the current thread as an off-UI pipeline-warming thread (`warm_thread: true`)
+/// optionally bound to an originating window's `observer_id`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct WarmThreadGuard(());
+pub(crate) struct WarmThreadGuard {
+    prev_observer: Option<u64>,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn enter_warm_thread() -> WarmThreadGuard {
+pub(crate) fn enter_warm_thread_for(observer_id: Option<u64>) -> WarmThreadGuard {
     WARM_THREAD_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
-    WarmThreadGuard(())
+    let prev_observer = WARM_OBSERVER_ID.with(|id| {
+        let prev = id.get();
+        id.set(observer_id);
+        prev
+    });
+    WarmThreadGuard { prev_observer }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[inline]
+pub(crate) fn enter_warm_thread() -> WarmThreadGuard {
+    enter_warm_thread_for(None)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for WarmThreadGuard {
     #[inline]
     fn drop(&mut self) {
+        WARM_OBSERVER_ID.with(|id| id.set(self.prev_observer));
         WARM_THREAD_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
@@ -94,18 +113,34 @@ pub fn is_active() -> bool {
         return false;
     };
     if is_warm_thread() {
-        (hooks.any_gate_enabled)()
+        (hooks.active_observer_session)(WARM_OBSERVER_ID.get()).is_some()
     } else {
         (hooks.obs_active)()
     }
 }
 
+/// Captured start state for an in-flight timed pipeline build.
+pub(crate) struct PipelineBuildToken {
+    start: rune_core::time::Instant,
+    warm_session: Option<ObserverSession>,
+}
+
 /// Starts timing a pipeline compilation if observation is active on this thread, returning `None`
 /// with zero clock reads when inactive.
 #[inline(always)]
-pub(crate) fn begin_pipeline_build() -> Option<rune_core::time::Instant> {
-    if is_active() {
-        Some(rune_core::time::now())
+pub(crate) fn begin_pipeline_build() -> Option<PipelineBuildToken> {
+    let hooks = HOOKS.get()?;
+    if is_warm_thread() {
+        let session = (hooks.active_observer_session)(WARM_OBSERVER_ID.get())?;
+        Some(PipelineBuildToken {
+            start: rune_core::time::now(),
+            warm_session: Some(session),
+        })
+    } else if (hooks.obs_active)() {
+        Some(PipelineBuildToken {
+            start: rune_core::time::now(),
+            warm_session: None,
+        })
     } else {
         None
     }
@@ -113,46 +148,64 @@ pub(crate) fn begin_pipeline_build() -> Option<rune_core::time::Instant> {
 
 /// Completes a timed pipeline build started by [`begin_pipeline_build`] and emits
 /// `FrameObservation::PipelineBuilt`.
+///
+/// For off-UI warm-thread builds, rechecks that the originating `(observer_id, epoch)` is still
+/// active so builds started before a gate disable or disable/re-enable cycle are dropped cleanly.
 #[cold]
 #[inline(never)]
 pub(crate) fn finish_pipeline_build(
     key: &'static str,
-    start: rune_core::time::Instant,
+    token: PipelineBuildToken,
     precompiled: bool,
 ) {
     let Some(hooks) = HOOKS.get() else {
         return;
     };
-    let warm_thread = is_warm_thread();
-    let event = PipelineBuildEvent {
-        key,
-        duration: start.elapsed(),
-        warm_thread,
-        precompiled,
-        seq: None,
-    };
-    if warm_thread {
-        (hooks.push_background_pipeline)(event);
+    let completed_at = rune_core::time::now();
+    let duration = completed_at.saturating_duration_since(token.start);
+    if let Some(session) = token.warm_session {
+        if !(hooks.is_session_active)(session) {
+            return;
+        }
+        (hooks.push_background_pipeline)(
+            session,
+            PipelineBuildEvent {
+                key,
+                completed_at,
+                duration,
+                warm_thread: true,
+                precompiled,
+                seq: None,
+            },
+        );
     } else {
-        (hooks.emit_pipeline)(event);
+        (hooks.emit_pipeline)(PipelineBuildEvent {
+            key,
+            completed_at,
+            duration,
+            warm_thread: false,
+            precompiled,
+            seq: None,
+        });
     }
 }
 
 /// Runs `build`, capturing wall-clock duration and emitting `FrameObservation::PipelineBuilt` only
-/// when build observation is active on this thread. Zero clock reads when disabled.
+/// when build observation is active on this thread. Evaluates `precompiled` lazily only when
+/// active; zero clock reads when disabled.
 #[inline(always)]
 pub(crate) fn observe_pipeline_build<T>(
     label: Option<&str>,
-    precompiled: bool,
+    precompiled: impl FnOnce() -> bool,
     build: impl FnOnce() -> T,
 ) -> T {
-    let start = begin_pipeline_build();
+    let token = begin_pipeline_build();
     let out = build();
-    if let Some(start) = start {
+    if let Some(token) = token {
         finish_pipeline_build(
             crate::pipelines::cache::pipeline_label_key(label),
-            start,
-            precompiled,
+            token,
+            precompiled(),
         );
     }
     out
@@ -204,6 +257,7 @@ mod tests {
 
     use rune_present::timing::build::{
         LayerTargetAllocEvent, PipelineBuildEvent, clear_background_pipeline_builds,
+        has_pending_background_pipeline_builds,
     };
     use rune_present::timing::encoded::FrameReports;
     use rune_present::timing::stage::{
@@ -251,8 +305,17 @@ mod tests {
             let mut scope = obs.enter_frame(&mut reports);
             assert!(!is_active(), "disabled gate must keep build_obs inactive on UI thread");
             assert!(begin_pipeline_build().is_none());
-            let val = observe_pipeline_build(Some("uber"), true, || 42u32);
+            let mut precompiled_evaluated = false;
+            let val = observe_pipeline_build(
+                Some("uber"),
+                || {
+                    precompiled_evaluated = true;
+                    true
+                },
+                || 42u32,
+            );
             assert_eq!(val, 42);
+            assert!(!precompiled_evaluated, "disabled path must not evaluate precompiled closure");
             emit_layer_target_allocated([512, 256], wgpu::TextureFormat::Bgra8UnormSrgb, false);
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -305,19 +368,22 @@ mod tests {
         );
 
         #[cfg(not(target_arch = "wasm32"))]
-        std::thread::spawn(|| {
-            let _warm = enter_warm_thread();
-            assert!(is_warm_thread());
-            assert!(is_active());
-            observe_pipeline_build(Some("element shader"), false, || ());
-        })
-        .join()
-        .expect("warm thread join");
+        {
+            let obs_id = obs.observer_id();
+            std::thread::spawn(move || {
+                let _warm = enter_warm_thread_for(obs_id);
+                assert!(is_warm_thread());
+                assert!(is_active());
+                observe_pipeline_build(Some("element shader"), || false, || ());
+            })
+            .join()
+            .expect("warm thread join");
+        }
 
         {
             let mut scope = obs.enter_frame(&mut reports);
             assert!(is_active());
-            observe_pipeline_build(Some("uber"), true, || ());
+            observe_pipeline_build(Some("uber"), || true, || ());
             emit_layer_target_allocated([512, 256], wgpu::TextureFormat::Bgra8UnormSrgb, false);
             emit_layer_target_allocated([256, 128], wgpu::TextureFormat::Rgba16Float, true);
             scope.end();
@@ -359,6 +425,66 @@ mod tests {
         assert_eq!(layers[1].bytes, 256 * 128 * 8);
         assert!(layers[1].reused_pool);
         assert_eq!(layers[1].seq, Some(0));
+
+        gate.set_enabled(false);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn in_flight_warm_build_is_dropped_after_disable_and_reenable() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        install_default();
+        clear_background_pipeline_builds();
+
+        let gate = FrameGate::new(true);
+        let pipes = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let sink = Rc::clone(&pipes);
+        let obs = HostObservability::new(
+            WindowObservability {
+                on_frame_observation: Some(ObservationRegistration {
+                    gate: gate.clone(),
+                    hook: Box::new(move |ev| {
+                        if let FrameObservation::PipelineBuilt(p) = ev {
+                            sink.borrow_mut().push(p.key);
+                        }
+                    }),
+                }),
+                ..Default::default()
+            },
+            Some("main"),
+        );
+        let mut reports = FrameReports::with_observability(
+            None,
+            obs.wants_stages(),
+            obs.observation_slot(),
+            Some("main"),
+        );
+
+        // Start an off-UI build under the initial enabled epoch.
+        let token = {
+            let _warm = enter_warm_thread_for(obs.observer_id());
+            begin_pipeline_build().expect("active warm session at start")
+        };
+
+        // Disable and re-enable the gate while the build is still in flight.
+        gate.set_enabled(false);
+        gate.set_enabled(true);
+
+        // Finishing the stale build must drop it immediately rather than leaking into the new epoch.
+        finish_pipeline_build("stale_in_flight", token, false);
+        assert!(!has_pending_background_pipeline_builds());
+
+        // A new build started under the re-enabled epoch IS delivered.
+        {
+            let _warm = enter_warm_thread_for(obs.observer_id());
+            observe_pipeline_build(Some("backdrop blur"), || true, || ());
+        }
+        {
+            let mut scope = obs.enter_frame(&mut reports);
+            scope.end();
+            reports.end_attempt(scope.saved_attempt());
+        }
+        assert_eq!(*pipes.borrow(), vec!["backdrop blur"]);
 
         gate.set_enabled(false);
     }

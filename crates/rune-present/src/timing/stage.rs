@@ -7,8 +7,8 @@
 //! traffic.
 
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use crate::timing::build::{
     LayerTargetAllocEvent, PipelineBuildEvent, clear_background_pipeline_builds,
@@ -19,8 +19,9 @@ use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
 use rune_core::time::Instant;
 
 pub use super::scope::{
-    FrameStageScope, HostObservability, ObservationSlot, StageGuard, StageScopeGuard, active, emit,
-    emit_layer_target_allocated, emit_pipeline_built, mask_outer_scope, obs_active,
+    FrameStageScope, HostObservability, ObservationSlot, StageGuard, StageScopeGuard, active,
+    current_observer_id, current_observer_session, emit, emit_layer_target_allocated,
+    emit_pipeline_built, mask_outer_scope, obs_active,
 };
 
 static ACTIVE_GATES: AtomicUsize = AtomicUsize::new(0);
@@ -64,6 +65,23 @@ impl Drop for GateState {
         if (*self.0.get_mut() & 1) != 0 {
             dec_active_gates();
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct WeakGate(Weak<GateState>);
+
+impl WeakGate {
+    #[inline]
+    pub(super) fn state(&self) -> Option<(bool, u64)> {
+        let strong = self.0.upgrade()?;
+        let raw = strong.0.load(Ordering::Acquire);
+        Some(((raw & 1) != 0, raw >> 1))
+    }
+
+    #[inline]
+    pub(super) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
     }
 }
 
@@ -142,6 +160,11 @@ impl FrameGate {
     pub fn state(&self) -> (bool, u64) {
         let raw = self.state.0.load(Ordering::Relaxed);
         ((raw & 1) != 0, raw >> 1)
+    }
+
+    #[inline]
+    pub(super) fn downgrade(&self) -> WeakGate {
+        WeakGate(Arc::downgrade(&self.state))
     }
 }
 

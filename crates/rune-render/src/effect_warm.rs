@@ -306,6 +306,7 @@ pub struct WarmJob {
     pub rest: (std::time::Duration, std::time::Duration),
     pub sender: mpsc::Sender<WarmedEffects>,
     pub timing: Arc<Mutex<Option<(f64, f64)>>>,
+    pub observer_id: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub refuse: Option<breaker::Feature>,
     #[cfg(any(test, feature = "test-hooks"))]

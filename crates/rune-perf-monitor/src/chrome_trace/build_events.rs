@@ -33,12 +33,13 @@ pub(crate) struct LayerTargetAllocTrace {
 }
 
 impl ChromeTraceRecorder {
-    /// Records one [`PipelineBuildEvent`] anchored to `rune::time::now()`.
+    /// Records one [`PipelineBuildEvent`] anchored to `ev.completed_at` (never shifted by
+    /// delayed UI-thread delivery).
     pub(super) fn record_pipeline_build(&mut self, ev: &PipelineBuildEvent) {
         if !self.recording {
             return;
         }
-        self.record_pipeline_build_at(rune::time::now(), ev);
+        self.record_pipeline_build_at(ev.completed_at, ev);
     }
 
     /// Records one [`PipelineBuildEvent`] whose compilation completed at monotonic instant `at`.

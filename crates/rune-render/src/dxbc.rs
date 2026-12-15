@@ -198,7 +198,7 @@ pub(crate) fn create_render_pipeline_pair(
     fragment: &TrackedShader,
     spec: &RenderPipelineSpec<'_>,
 ) -> wgpu::RenderPipeline {
-    let precompiled = (vertex.precompiled && fragment.precompiled) || spec.cache.is_some();
+    let precompiled = vertex.precompiled && fragment.precompiled;
     crate::pipelines::cache::create_render_pipeline_with_meta(
         device,
         &wgpu::RenderPipelineDescriptor {

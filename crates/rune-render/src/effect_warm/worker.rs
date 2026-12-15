@@ -291,7 +291,6 @@ pub(crate) fn build_backdrop_blur_impl(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
-    let _warm_obs = crate::build_obs::enter_warm_thread();
     let WarmJob {
         device,
         layout,
@@ -307,6 +306,7 @@ fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
         rest,
         sender,
         timing,
+        observer_id,
         #[cfg(any(test, feature = "test-hooks"))]
         refuse,
         #[cfg(any(test, feature = "test-hooks"))]
@@ -314,6 +314,7 @@ fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
         #[cfg(any(test, feature = "test-hooks"))]
         on_build,
     } = job;
+    let _warm_obs = crate::build_obs::enter_warm_thread_for(observer_id);
     let cancelled = || cancel.load(Ordering::Acquire);
     pace::lower();
     // Nothing is compiled while the window still draws: the launch's frames and whatever the
@@ -457,6 +458,7 @@ impl Renderer {
             rest: self.effect_warm.rest,
             sender,
             timing: self.effect_warm.timing.clone(),
+            observer_id: crate::build_obs::current_observer_id(),
             #[cfg(any(test, feature = "test-hooks"))]
             refuse: self.breakers.refuse,
             #[cfg(any(test, feature = "test-hooks"))]
