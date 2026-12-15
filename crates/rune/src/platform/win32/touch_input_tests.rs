@@ -464,45 +464,49 @@ fn win32_pen_capture_loss_cancels_active_pen_drag_without_touch_controls() {
         id,
     };
 
-    // Pen pointer 99 starts and moves through the real Win32 pointer-message scope.
+    // Pen pointer 99 starts through the real Win32 pointer-message scope.
     assert!(with_win32_pointer_message(WM_POINTERDOWN, 99, |_| Some(PT_PEN), || {
         let (core, mut app) = rt.split_mut();
         crate::window::touch_core_at(core, &mut app, &mk(99, WinitTouchPhase::Started, 40.0, 40.0), 0.0);
     }).is_some());
-    assert!(with_win32_pointer_message(WM_POINTERUPDATE, 99, |_| Some(PT_PEN), || {
-        let (core, mut app) = rt.split_mut();
-        crate::window::touch_core_at(core, &mut app, &mk(99, WinitTouchPhase::Moved, 70.0, 55.0), 0.016);
-    }).is_some());
     assert!(rt.core().pointer_captured(), "active pen drag holds pointer capture");
 
-    // `WM_POINTERCAPTURECHANGED` arrives for pen 99 after Windows retires `GetPointerType(99)`,
-    // and its `WindowEvent::Touch(Cancelled)` is buffered instead of dispatched synchronously.
+    // Both `WM_POINTERUPDATE` (`Moved`) and `WM_POINTERCAPTURECHANGED` (`Cancelled`, after Windows
+    // retires `GetPointerType(99)`) arrive while buffering instead of dispatching synchronously.
+    assert!(with_win32_pointer_message(WM_POINTERUPDATE, 99, |_| Some(PT_PEN), || {}).is_some());
     assert!(with_win32_pointer_message(WM_POINTERCAPTURECHANGED, 99, |_| None, || {}).is_some());
 
     // A second unrelated touch pointer (101) also ends and buffers without clobbering pen 99.
     assert!(with_win32_pointer_message(WM_POINTERDOWN, 101, |_| Some(PT_TOUCH), || {}).is_some());
     assert!(with_win32_pointer_message(WM_POINTERUP, 101, |_| None, || {}).is_some());
 
-    // While a different live touch pointer (100) is dispatching, draining buffered pen 99
-    // cancellation MUST match strictly by `pointer_id` (Pen), route to `cancel_pointer()`,
-    // and leave touch 101's pending terminal entry intact.
+    // While a different live touch pointer (100) is dispatching, draining buffered pen 99 `Moved`
+    // MUST peek `(99, Pen)` without consuming the pending-terminal entry so the following buffered
+    // pen 99 `Cancelled` STILL classifies as Pen, routes to `cancel_pointer()`, and leaves touch
+    // 101's pending-terminal entry intact.
     assert!(with_win32_pointer_message(WM_POINTERDOWN, 100, |_| Some(PT_TOUCH), || {
         let (core, mut app) = rt.split_mut();
+        crate::window::touch_core_at(
+            core,
+            &mut app,
+            &mk(99, WinitTouchPhase::Moved, 70.0, 55.0),
+            0.016,
+        );
         crate::window::touch_core_at(
             core,
             &mut app,
             &mk(99, WinitTouchPhase::Cancelled, 70.0, 55.0),
             0.032,
         );
-        let (p101, t101) = current_touch_telemetry(101, None, 1.0);
+        let (p101, t101) = current_touch_telemetry(101, crate::TouchPhase::Ended, None, 1.0);
         assert_eq!(p101, PrimaryPointer::Touch);
         assert_eq!(t101.kind, crate::PointerKind::Touch);
-        let (p100, t100) = current_touch_telemetry(100, None, 1.0);
+        let (p100, t100) = current_touch_telemetry(100, crate::TouchPhase::Started, None, 1.0);
         assert_eq!(p100, PrimaryPointer::Touch);
         assert_eq!(t100.kind, crate::PointerKind::Touch);
     }).is_some());
     assert!(with_win32_pointer_message(WM_POINTERUP, 100, |_| None, || {
-        let _ = current_touch_telemetry(100, None, 1.0);
+        let _ = current_touch_telemetry(100, crate::TouchPhase::Ended, None, 1.0);
     }).is_some());
 
     rt.frame(0.0);

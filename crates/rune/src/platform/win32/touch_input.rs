@@ -251,21 +251,29 @@ fn classify_win32_message_with_table(
 
 fn resolve_pointer_kind_for(
     pid: u32,
+    phase: crate::TouchPhase,
     query_pointer_type: impl FnOnce(u32) -> Option<POINTER_INPUT_TYPE>,
 ) -> Option<MessagePointerKind> {
+    let consume_terminal = matches!(phase, crate::TouchPhase::Ended | crate::TouchPhase::Cancelled);
     let current = CURRENT_POINTER.get();
     if let Some(CurrentPointerMessage { pointer_id: Some(live_id), kind }) = current {
         if live_id == pid {
-            POINTER_KINDS.with(|table| {
-                take_pointer_kind(&mut table.borrow_mut().pending_terminal, pid);
-            });
+            if consume_terminal {
+                POINTER_KINDS.with(|table| {
+                    take_pointer_kind(&mut table.borrow_mut().pending_terminal, pid);
+                });
+            }
             return Some(kind);
         }
     }
     let cached = POINTER_KINDS.with(|table| {
         let mut table = table.borrow_mut();
-        take_pointer_kind(&mut table.pending_terminal, pid)
-            .or_else(|| find_pointer_kind(&table.active, pid))
+        let terminal = if consume_terminal {
+            take_pointer_kind(&mut table.pending_terminal, pid)
+        } else {
+            find_pointer_kind(&table.pending_terminal, pid)
+        };
+        terminal.or_else(|| find_pointer_kind(&table.active, pid))
     });
     if let Some(kind) = cached {
         return Some(kind);
@@ -475,11 +483,12 @@ thread_local! {
 /// when inside a `WM_POINTER*` message and falling back to winit's `Touch::force`.
 pub(crate) fn current_touch_telemetry(
     touch_id: u64,
+    phase: crate::TouchPhase,
     fallback_pressure: Option<f32>,
     input_scale: f32,
 ) -> (PrimaryPointer, crate::el::PointerTelemetry) {
     let pid = touch_id as u32;
-    let resolved_kind = resolve_pointer_kind_for(pid, query_pointer_type);
+    let resolved_kind = resolve_pointer_kind_for(pid, phase, query_pointer_type);
     let primary = resolved_kind.map_or(PrimaryPointer::Touch, MessagePointerKind::primary_pointer);
     let telemetry = match resolved_kind {
         Some(MessagePointerKind::Pen) => {
