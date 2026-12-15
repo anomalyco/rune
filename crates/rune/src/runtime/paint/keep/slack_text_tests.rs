@@ -295,3 +295,92 @@ fn slack_width_text_leaf_reuses_with_tight_px8_padding_on_resize() {
         }
     }
 }
+
+#[test]
+fn slack_width_text_leaf_nonzero_left_inset_fails_closed_across_clip_widening() {
+    #[derive(Clone)]
+    struct ClipState {
+        clip_w: f32,
+        box_w: f32,
+    }
+
+    fn view(s: &ClipState, _: &mut Cx<ClipState>) -> El {
+        let leaf = text("Inset clip")
+            .key("inset-leaf")
+            .font(TextStyle::new(13.0, 500.0))
+            .color(Color::WHITE)
+            .grow(1.0)
+            .shrink()
+            .truncate()
+            .pl(160.0)
+            .py(4.0);
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("clipper")
+                    .w(s.clip_w)
+                    .h(28.0)
+                    .clip_x()
+                    .child(row().key("inner").w(s.box_w).h(28.0).child(leaf)),
+            )
+    }
+
+    for scale in [1.0f32, 1.5, 2.0] {
+        // Start with the outer clip cutting through the leaf's glyphs (160pt left inset +
+        // text width > 190pt clip) while the leaf's own box is wide enough not to elide.
+        let mut rts = make_triple(
+            ClipState { clip_w: 190.0, box_w: 360.0 },
+            view,
+            (640.0, 100.0),
+            scale,
+        );
+
+        // 1. Widen both the clip and the leaf's trailing slack: glyphs past x=190 become newly
+        //    visible, so slack-text reuse MUST fail closed (0 hits) and match fresh paint.
+        for r in &mut rts {
+            r.update(|st, tx| {
+                tx.instant();
+                st.clip_w = 400.0;
+                st.box_w = 400.0;
+            });
+        }
+        rts[0].frame(1.0 / 60.0);
+        rts[1].frame(1.0 / 60.0);
+        rts[2].paint.keep.off_once = true;
+        rts[2].frame(1.0 / 60.0);
+        assert_parity(&rts, &format!("inset-clip-widen scale={scale}"));
+        assert_eq!(
+            rts[0].paint.keep.last_slack_text_hits, 0,
+            "scale={scale}: widening clip over inset text must fail closed on verify",
+        );
+        assert_eq!(
+            rts[1].paint.keep.last_slack_text_hits, 0,
+            "scale={scale}: widening clip over inset text must fail closed on copy",
+        );
+
+        // 2. Once fully clear of the clip, further slack-width growth MUST resume reuse.
+        for r in &mut rts {
+            r.update(|st, tx| {
+                tx.instant();
+                st.clip_w = 520.0;
+                st.box_w = 500.0;
+            });
+        }
+        rts[0].frame(1.0 / 60.0);
+        rts[1].frame(1.0 / 60.0);
+        rts[2].paint.keep.off_once = true;
+        rts[2].frame(1.0 / 60.0);
+        assert_parity(&rts, &format!("inset-clear-reuse scale={scale}"));
+        assert_eq!(
+            rts[0].paint.keep.last_slack_text_hits, 1,
+            "scale={scale}: fully clear inset text must resume slack-text verify-reuse",
+        );
+        assert_eq!(
+            rts[1].paint.keep.last_slack_text_hits, 1,
+            "scale={scale}: fully clear inset text must resume slack-text copy-reuse",
+        );
+    }
+}

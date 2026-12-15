@@ -222,11 +222,19 @@ pub(super) fn check_slack_text_leaf(
         new_r[3].max(new_r[1] + full_h) + pad_y,
     ];
     new_bounds = shift::union_bounds(new_bounds, tb);
+    let ins = raw_ins.map(|v| v * s);
+    let eo_y = r_paint_exact[1] - new_r[1];
+    let text_x0 = new_r[0].min(r_paint_exact[0]) + ins[0];
+    let text_x1 = new_r[0].max(r_paint_exact[0]) + ins[0] + full_w;
+    let text_y0_lo = new_r[1].min(r_paint_exact[1]) + ins[1];
+    let text_y0_hi = new_r[1].max(r_paint_exact[1]) + ins[1];
+    let text_y1_lo = new_r[3] + eo_y.min(0.0) - ins[3];
+    let text_y1_hi = new_r[3] + eo_y.max(0.0) - ins[3];
     let mut ink_bounds = [
-        new_r[0] - pad_x,
-        new_r[1].min(new_r[3] - full_h) - pad_y,
-        (new_r[0] + full_w) + pad_x,
-        new_r[3].max(new_r[1] + full_h) + pad_y,
+        text_x0 - pad_x,
+        text_y0_lo.min(text_y1_lo - full_h) - pad_y,
+        text_x1 + pad_x,
+        text_y1_hi.max(text_y0_hi + full_h) + pad_y,
     ];
 
     let k = &rt.paint.keep;
