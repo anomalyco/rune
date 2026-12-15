@@ -112,18 +112,18 @@ fn multi_depth_section_bounds_pinned_chain_and_zero_alloc_inline() {
     assert_eq!(v.section_end(55), Some(v.row_end(100)));
 
     // Active ancestor chains for in-range headers.
-    assert_eq!(v.sticky_ancestors(0).as_slice(), &[]);
+    assert!(v.sticky_ancestors(0).is_empty());
     assert_eq!(v.sticky_ancestors(5).as_slice(), &[0]);
     assert_eq!(v.sticky_ancestors(10).as_slice(), &[0, 5]);
     assert_eq!(v.sticky_ancestors(20).as_slice(), &[0, 5]);
     assert_eq!(v.sticky_ancestors(30).as_slice(), &[0]);
     assert_eq!(v.sticky_ancestors(35).as_slice(), &[0, 30]);
-    assert_eq!(v.sticky_ancestors(50).as_slice(), &[]);
+    assert!(v.sticky_ancestors(50).is_empty());
     assert_eq!(v.sticky_ancestors(55).as_slice(), &[50]);
 
     // Pinned header chains across every transition (including range.start landing on headers).
     v.place(0..15);
-    assert_eq!(v.pinned_headers.as_slice(), &[]);
+    assert!(v.pinned_headers.is_empty());
 
     v.place(3..15);
     assert_eq!(v.pinned_headers.as_slice(), &[0]);
