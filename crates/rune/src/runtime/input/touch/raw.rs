@@ -416,6 +416,17 @@ impl RuntimeCore {
                                     id, path: path.into_boxed_str(), start_local: local, last_local: local, last_size: size,
                                     last_window: (x, y), last_telemetry: ev_telemetry, handler: f,
                                 })));
+                                if self.kbd.armed_space.is_held() {
+                                    let prev = crate::el::take_chain_flags(one);
+                                    let (ran, node_local) = self.disarm_space_in_tx(app, one);
+                                    if ran {
+                                        if node_local { one.local_only = true; }
+                                        crate::el::merge_chain_flags(one, prev);
+                                    } else {
+                                        one.live_only = prev.0;
+                                        one.local_only = !prev.0 && prev.1;
+                                    }
+                                }
                                 return true;
                             }
                         }

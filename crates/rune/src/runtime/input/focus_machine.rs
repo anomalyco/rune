@@ -475,6 +475,8 @@ pub(in crate::runtime) enum ArmedSpace {
         link_index: Option<usize>,
         /// Captured `on_pressing_change` callback + `local_only` flag so unmount still delivers `false`.
         on_pressing_change: Option<(crate::el::WindowFocusFn, bool)>,
+        /// Whether `on_pressing_change(true)` was actually delivered when this Space hold armed.
+        delivered: bool,
     },
 }
 
@@ -531,6 +533,8 @@ pub(crate) struct KeyboardState {
     pub(super) key_releases: crate::runtime::key_releases::KeyReleases,
     /// Unmodified `Space` hold armed to activate an opted-in focused control on key-up.
     pub(in crate::runtime) armed_space: ArmedSpace,
+    /// True while dispatching a queued key event superseded by a same-frame pointer/touch press.
+    pub(in crate::runtime) space_arm_suppressed: bool,
     /// Whether an app/window `on_key_up_capture` hook is installed on the matching `RuntimeHooks`.
     pub(super) has_on_key_up_capture: bool,
     /// The open modals and where focus returns as each closes (`modal_focus`).
@@ -616,6 +620,7 @@ impl KeyboardState {
             key_modifier_state: Default::default(),
             key_releases: Default::default(),
             armed_space: ArmedSpace::Idle,
+            space_arm_suppressed: false,
             has_on_key_up_capture: false,
             keys_lost: false,
             focus_lost_sent: false,
