@@ -390,3 +390,29 @@ fn read_worker_device_notifies_on_read_and_drop_joins_in_flight_callback() {
     );
     releaser.join().expect("releaser thread");
 }
+
+#[test]
+fn read_worker_is_idle_tracks_queued_and_in_flight_work() {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = ReadWorker::<()>::spawn("test-dmabuf-read", move |()| {
+        entered_tx.send(()).ok();
+        release_rx.recv().ok();
+        done_tx.send(()).ok();
+        ControlFlow::Continue(())
+    })
+    .expect("spawn ReadWorker");
+
+    assert!(worker.is_idle(), "fresh ReadWorker must start idle");
+    assert!(worker.send(()).is_ok());
+    entered_rx.recv_timeout(WAIT_TIMEOUT).expect("entered");
+    assert!(!worker.is_idle(), "ReadWorker with in-flight item must not be idle");
+    release_tx.send(()).ok();
+    done_rx.recv_timeout(WAIT_TIMEOUT).expect("done");
+    let deadline = rune_core::time::now() + WAIT_TIMEOUT;
+    while !worker.is_idle() && rune_core::time::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(worker.is_idle(), "ReadWorker must return to idle after item finishes");
+}

@@ -484,6 +484,7 @@ impl Renderer {
             self.uploads.trim_oversized();
         }
         self.disarm_pose();
+        self.trim_unused_surfaces();
         #[cfg(not(target_arch = "wasm32"))]
         self.reap_lcd_workers();
         #[cfg(not(target_arch = "wasm32"))]
@@ -620,6 +621,7 @@ impl Renderer {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = demoted;
+        self.trim_unused_surfaces();
         #[cfg(not(target_arch = "wasm32"))]
         self.reap_lcd_workers();
         #[cfg(not(target_arch = "wasm32"))]

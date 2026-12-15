@@ -4,7 +4,7 @@ mod read_worker;
 pub(crate) use read_worker::*;
 
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ThreadId};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,7 +15,7 @@ enum Signal {
     Pending,
     /// The worker is inside its poll loop; `rewake` marks a submission that arrived mid-poll.
     Polling { rewake: bool },
-    /// Shutdown requested or the worker exited; never poll again.
+    /// Worker exited (or failed to spawn) after dropping its poll closure and device; never poll again.
     Stopped,
 }
 
@@ -24,6 +24,10 @@ struct WorkerState {
     /// When true, the worker exits cleanly instead of parking in `Signal::Idle` once the current
     /// poll observes `PollStatus::QueueEmpty` with no pending rewake.
     exit_when_idle: bool,
+    /// When true, immediate shutdown was requested (or the worker is unwinding/exiting); `run_loop`
+    /// returns promptly and only `ExitGuard::drop` transitions `signal` to `Signal::Stopped` after
+    /// dropping `poll` and its `Device`.
+    stop_requested: bool,
 }
 
 struct Shared {
@@ -53,6 +57,9 @@ impl CompletionWake {
 
     fn wake_inner(&self, clear_exit: bool) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stop_requested {
+            return;
+        }
         match state.signal {
             Signal::Idle => {
                 if clear_exit {
@@ -77,8 +84,21 @@ impl CompletionWake {
         }
     }
 
-    /// Waits until `CompletionWorker::stop` or worker exit has transitioned the signal to
-    /// `Stopped`.
+    /// Waits until `CompletionWorker::stop` (or worker exit) has requested shutdown.
+    #[cfg(test)]
+    pub(crate) fn wait_stopping(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.stop_requested && state.signal != Signal::Stopped {
+            state = self
+                .shared
+                .condvar
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Waits until worker exit (`ExitGuard::drop`) has dropped the poll closure/device and
+    /// transitioned the signal to `Stopped`.
     #[cfg(test)]
     pub(crate) fn wait_stopped(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,6 +194,7 @@ struct ExitGuard(Arc<Shared>);
 impl Drop for ExitGuard {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stop_requested = true;
         state.signal = Signal::Stopped;
         self.0.condvar.notify_all();
     }
@@ -184,6 +205,7 @@ impl Drop for ExitGuard {
 pub(crate) struct CompletionWorker {
     wake: CompletionWake,
     thread: Option<JoinHandle<()>>,
+    worker_tid: Option<ThreadId>,
 }
 
 impl CompletionWorker {
@@ -211,6 +233,7 @@ impl CompletionWorker {
             state: Mutex::new(WorkerState {
                 signal: Signal::Idle,
                 exit_when_idle: false,
+                stop_requested: false,
             }),
             condvar: Condvar::new(),
         });
@@ -219,8 +242,10 @@ impl CompletionWorker {
             .name("rune-video-completion".into())
             .spawn(move || {
                 // Declared first so `poll` (and the `rune_gpu::Device` it owns) drops before
-                // `ExitGuard::drop` transitions to `Stopped` and notifies waiters.
+                // `ExitGuard::drop` transitions to `Stopped` and notifies waiters, on both
+                // normal exit and panic unwind.
                 let _exit = ExitGuard(worker_shared.clone());
+                let mut poll = poll;
                 run_loop(&worker_shared, &mut poll);
                 drop(poll);
             });
@@ -233,6 +258,7 @@ impl CompletionWorker {
             state: Mutex::new(WorkerState {
                 signal: Signal::Idle,
                 exit_when_idle: false,
+                stop_requested: false,
             }),
             condvar: Condvar::new(),
         });
@@ -240,25 +266,28 @@ impl CompletionWorker {
     }
 
     fn from_spawn_result(shared: Arc<Shared>, spawned: std::io::Result<JoinHandle<()>>) -> Self {
-        let thread = match spawned {
-            Ok(thread) => Some(thread),
+        let (thread, worker_tid) = match spawned {
+            Ok(thread) => {
+                let tid = thread.thread().id();
+                (Some(thread), Some(tid))
+            }
             Err(err) => {
                 static LOGGED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
                 if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     eprintln!("rune: couldn't spawn video completion thread: {err}");
                 }
-                shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .signal = Signal::Stopped;
-                None
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.stop_requested = true;
+                state.signal = Signal::Stopped;
+                shared.condvar.notify_all();
+                (None, None)
             }
         };
         Self {
             wake: CompletionWake { shared },
             thread,
+            worker_tid,
         }
     }
 
@@ -266,7 +295,8 @@ impl CompletionWorker {
         self.wake.wake();
     }
 
-    /// Wakes the worker if it is still live; returns `false` if the thread has already stopped.
+    /// Wakes the worker if it is still live; returns `false` if shutdown was requested or the
+    /// thread has already stopped.
     pub(crate) fn try_wake(&self) -> bool {
         let mut state = self
             .wake
@@ -274,6 +304,9 @@ impl CompletionWorker {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if state.stop_requested {
+            return false;
+        }
         match state.signal {
             Signal::Idle => {
                 state.exit_when_idle = false;
@@ -305,8 +338,18 @@ impl CompletionWorker {
             == Signal::Stopped
     }
 
-    /// Transitions an idle worker to `Stopped` immediately (returning `true` so the caller can
-    /// join it without blocking), or marks an active worker to exit once its queue drains.
+    fn is_exiting(&self) -> bool {
+        let state = self
+            .wake
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.stop_requested || state.signal == Signal::Stopped
+    }
+
+    /// Requests immediate exit for an idle/stopped worker (returning `true` so the caller can
+    /// stop/join it without blocking), or marks an active worker to exit once its queue drains.
     pub(crate) fn request_exit_when_idle(&self) -> bool {
         let mut state = self
             .wake
@@ -314,9 +357,12 @@ impl CompletionWorker {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if state.stop_requested || state.signal == Signal::Stopped {
+            return true;
+        }
         match state.signal {
-            Signal::Idle | Signal::Stopped => {
-                state.signal = Signal::Stopped;
+            Signal::Idle => {
+                state.stop_requested = true;
                 self.wake.shared.condvar.notify_all();
                 true
             }
@@ -324,7 +370,20 @@ impl CompletionWorker {
                 state.exit_when_idle = true;
                 false
             }
+            Signal::Stopped => true,
         }
+    }
+
+    /// Drops the `JoinHandle` without joining (`pthread_detach` on Unix so glibc reclaims the
+    /// thread stack immediately on exit). `Self::stop` still fences on `Signal::Stopped` via
+    /// `Self::worker_tid` before device teardown.
+    pub(crate) fn detach_handle(&mut self) {
+        drop(self.thread.take());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_join_handle(&self) -> bool {
+        self.thread.is_some()
     }
 
     pub(crate) fn waker(&self) -> CompletionWake {
@@ -341,7 +400,7 @@ impl CompletionWorker {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        while state.signal == Signal::Pending {
+        while state.signal == Signal::Pending && !state.stop_requested {
             state = self
                 .wake
                 .shared
@@ -351,9 +410,10 @@ impl CompletionWorker {
         }
     }
 
-    /// Signals the worker to stop and joins it so no poll can race device teardown.
+    /// Signals the worker to stop and waits until it exits (joining its handle, or waiting on
+    /// `Signal::Stopped` after `detach_handle`) so no poll can race device teardown.
     /// Idempotent, unwind-safe, and safe if dropped from a callback running on the worker thread
-    /// itself (in which case it signals stop without self-joining).
+    /// itself (in which case it signals stop without self-joining or self-waiting).
     pub(crate) fn stop(&mut self) {
         {
             let mut state = self
@@ -362,13 +422,29 @@ impl CompletionWorker {
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            state.signal = Signal::Stopped;
+            state.stop_requested = true;
             self.wake.shared.condvar.notify_all();
         }
-        if let Some(handle) = self.thread.take()
-            && handle.thread().id() != std::thread::current().id()
-        {
-            handle.join().ok();
+        let current = std::thread::current().id();
+        if let Some(handle) = self.thread.take() {
+            if handle.thread().id() != current {
+                handle.join().ok();
+            }
+        } else if self.worker_tid.is_some_and(|id| id != current) {
+            let mut state = self
+                .wake
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while state.signal != Signal::Stopped {
+                state = self
+                    .wake
+                    .shared
+                    .condvar
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
         }
     }
 }
@@ -418,7 +494,7 @@ impl CompletionSlot {
         let (waker, dead) = {
             let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(worker) = slot.as_ref()
-                && !worker.is_stopped()
+                && !worker.is_exiting()
             {
                 return worker.waker();
             }
@@ -432,15 +508,21 @@ impl CompletionSlot {
         waker
     }
 
-    /// Stops and joins the completion thread when idle, or asks an in-flight poll to exit once
-    /// its GPU queue drains.
+    /// Stops and joins the completion thread when idle (or prunes an already-stopped slot), or
+    /// marks an in-flight poll to exit on `QueueEmpty` and detaches its `JoinHandle` so the OS
+    /// reclaims the thread stack immediately on exit.
     pub(crate) fn retire_when_idle(&self) {
         let to_stop = {
             let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-            match slot.as_ref() {
-                Some(worker) if worker.request_exit_when_idle() => slot.take(),
-                _ => None,
-            }
+            let take = match slot.as_mut() {
+                Some(worker) if worker.is_stopped() || worker.request_exit_when_idle() => true,
+                Some(worker) => {
+                    worker.detach_handle();
+                    false
+                }
+                None => false,
+            };
+            if take { slot.take() } else { None }
         };
         if let Some(mut worker) = to_stop {
             worker.stop();
@@ -458,7 +540,6 @@ impl CompletionSlot {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn is_spawned(&self) -> bool {
         self.worker
             .lock()
@@ -475,7 +556,7 @@ impl CompletionSlot {
         };
         if let Some(shared) = shared {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            while state.signal == Signal::Pending {
+            while state.signal == Signal::Pending && !state.stop_requested {
                 state = shared
                     .condvar
                     .wait(state)
@@ -549,19 +630,21 @@ fn run_loop(
     loop {
         {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            while state.signal == Signal::Idle {
+            while state.signal == Signal::Idle && !state.stop_requested {
                 state = shared
                     .condvar
                     .wait(state)
                     .unwrap_or_else(|e| e.into_inner());
             }
+            if state.stop_requested || state.signal == Signal::Stopped {
+                return;
+            }
             match state.signal {
-                Signal::Stopped => return,
                 Signal::Pending => {
                     state.signal = Signal::Polling { rewake: false };
                     shared.condvar.notify_all();
                 }
-                Signal::Polling { .. } | Signal::Idle => unreachable!(),
+                Signal::Polling { .. } | Signal::Idle | Signal::Stopped => unreachable!(),
             }
         }
         let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
@@ -569,8 +652,10 @@ fn run_loop(
             match poll() {
                 Ok(rune_gpu::PollStatus::QueueEmpty) => {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.stop_requested || state.signal == Signal::Stopped {
+                        return;
+                    }
                     match state.signal {
-                        Signal::Stopped => return,
                         Signal::Polling { rewake: true } => {
                             state.signal = Signal::Polling { rewake: false };
                             drop(state);
@@ -578,20 +663,21 @@ fn run_loop(
                         }
                         Signal::Polling { rewake: false } => {
                             if state.exit_when_idle {
-                                state.signal = Signal::Stopped;
-                                shared.condvar.notify_all();
+                                state.stop_requested = true;
                                 return;
                             }
                             state.signal = Signal::Idle;
                             break;
                         }
-                        Signal::Idle | Signal::Pending => unreachable!(),
+                        Signal::Idle | Signal::Pending | Signal::Stopped => unreachable!(),
                     }
                 }
                 Ok(_) => {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.stop_requested || state.signal == Signal::Stopped {
+                        return;
+                    }
                     match state.signal {
-                        Signal::Stopped => return,
                         Signal::Polling { rewake: true } => {
                             state.signal = Signal::Polling { rewake: false };
                             drop(state);
@@ -599,7 +685,7 @@ fn run_loop(
                             continue;
                         }
                         Signal::Polling { rewake: false } => {}
-                        Signal::Idle | Signal::Pending => unreachable!(),
+                        Signal::Idle | Signal::Pending | Signal::Stopped => unreachable!(),
                     }
                     let BackoffEffect::Sleep(wait_for) =
                         step_backoff(&mut backoff, BackoffEvent::BusyPoll)
@@ -609,21 +695,31 @@ fn run_loop(
                     let (mut state, _) = shared
                         .condvar
                         .wait_timeout_while(state, wait_for, |s| {
-                            matches!(s.signal, Signal::Polling { rewake: false })
+                            !s.stop_requested
+                                && matches!(s.signal, Signal::Polling { rewake: false })
                         })
                         .unwrap_or_else(|e| e.into_inner());
+                    if state.stop_requested || state.signal == Signal::Stopped {
+                        return;
+                    }
                     match state.signal {
-                        Signal::Stopped => return,
                         Signal::Polling { rewake: true } => {
                             state.signal = Signal::Polling { rewake: false };
                             drop(state);
                             let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
                         }
                         Signal::Polling { rewake: false } => {}
-                        Signal::Idle | Signal::Pending => unreachable!(),
+                        Signal::Idle | Signal::Pending | Signal::Stopped => unreachable!(),
                     }
                 }
-                Err(_) => return,
+                Err(_) => {
+                    shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .stop_requested = true;
+                    return;
+                }
             }
         }
     }

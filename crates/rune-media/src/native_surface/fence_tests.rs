@@ -265,6 +265,47 @@ mod waiter_tests {
         assert!(!waiter.is_spawned());
         assert!(started.elapsed() < Duration::from_secs(2), "stop() hung on unsignaled fence");
     }
+
+    #[test]
+    fn deferred_waiter_is_idle_and_stop_retires_thread() {
+        let mut waiter = DeferredWaiter::default();
+        assert!(waiter.is_idle());
+        assert!(!waiter.is_spawned());
+
+        let surface = NativeSurface::new();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        surface.set_waker(std::sync::Arc::new(move || {
+            woke_tx.send(()).ok();
+        }));
+        surface.push_bytes(synthetic(8, 8, 1), 1).unwrap();
+        let frame = surface.latest().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        waiter.watch(
+            surface.key(),
+            surface.clone(),
+            &frame,
+            Box::new(move |_| {
+                entered_tx.send(()).ok();
+                release_rx.recv().ok();
+                PollStatus::Ready
+            }),
+        );
+        entered_rx.recv_timeout(WAIT).expect("entered wait step");
+        assert!(waiter.is_spawned());
+        assert!(!waiter.is_idle());
+
+        release_tx.send(()).ok();
+        woke_rx.recv_timeout(WAIT).expect("surface woken after Ready");
+        let deadline = rune_core::time::now() + WAIT;
+        while !waiter.is_idle() && rune_core::time::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(waiter.is_idle());
+        waiter.stop();
+        assert!(!waiter.is_spawned());
+        assert!(waiter.is_idle());
+    }
 }
 
 #[cfg(target_os = "windows")]

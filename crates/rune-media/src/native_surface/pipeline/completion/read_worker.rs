@@ -13,7 +13,10 @@ pub(crate) type OnRead = Box<dyn FnOnce(Result<(), String>) + Send>;
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 enum QueueState<T> {
     /// Worker is running and accepts queued items.
-    Running(VecDeque<T>),
+    Running {
+        queue: VecDeque<T>,
+        in_flight: bool,
+    },
     /// Shutdown requested; no more items are accepted and the worker is finishing up.
     Stopping,
     /// Worker has released its closure, device, and queued items and is exiting.
@@ -36,7 +39,7 @@ impl<T> Drop for ReadExitGuard<T> {
         let pending = {
             let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             match std::mem::replace(&mut *state, QueueState::Stopping) {
-                QueueState::Running(queue) => queue,
+                QueueState::Running { queue, .. } => queue,
                 QueueState::Stopping | QueueState::Stopped => VecDeque::new(),
             }
         };
@@ -59,7 +62,7 @@ impl<T> ReadStopProbe<T> {
     /// Waits until `ReadWorker::stop` or worker exit has moved the queue out of `Running`.
     pub(crate) fn wait_stopping(&self) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        while matches!(*state, QueueState::Running(_)) {
+        while matches!(*state, QueueState::Running { .. }) {
             state = self
                 .0
                 .condvar
@@ -97,7 +100,10 @@ impl<T: Send + 'static> ReadWorker<T> {
         run: impl FnMut(T) -> ControlFlow<()> + Send + 'static,
     ) -> std::io::Result<Self> {
         let shared = Arc::new(ReadShared {
-            state: Mutex::new(QueueState::Running(VecDeque::new())),
+            state: Mutex::new(QueueState::Running {
+                queue: VecDeque::new(),
+                in_flight: false,
+            }),
             condvar: Condvar::new(),
         });
         let worker_shared = shared.clone();
@@ -121,12 +127,23 @@ impl<T: Send + 'static> ReadWorker<T> {
     pub(crate) fn send(&self, item: T) -> Result<(), T> {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         match &mut *state {
-            QueueState::Running(queue) => {
+            QueueState::Running { queue, .. } => {
                 queue.push_back(item);
                 self.shared.condvar.notify_one();
                 Ok(())
             }
             QueueState::Stopping | QueueState::Stopped => Err(item),
+        }
+    }
+
+    /// True when no items are queued or currently running on the worker thread.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn is_idle(&self) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            QueueState::Running { queue, in_flight } => queue.is_empty() && !*in_flight,
+            QueueState::Stopping => false,
+            QueueState::Stopped => true,
         }
     }
 
@@ -152,7 +169,7 @@ impl<T: Send + 'static> ReadWorker<T> {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let prev = match *state {
                 QueueState::Stopped => QueueState::Stopped,
-                QueueState::Running(_) | QueueState::Stopping => {
+                QueueState::Running { .. } | QueueState::Stopping => {
                     std::mem::replace(&mut *state, QueueState::Stopping)
                 }
             };
@@ -214,11 +231,15 @@ fn run_queue<T>(shared: &ReadShared<T>, run: &mut impl FnMut(T) -> ControlFlow<(
     loop {
         let item = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let QueueState::Running { in_flight, .. } = &mut *state {
+                *in_flight = false;
+            }
             loop {
                 match &mut *state {
                     QueueState::Stopping | QueueState::Stopped => return,
-                    QueueState::Running(queue) => {
+                    QueueState::Running { queue, in_flight } => {
                         if let Some(item) = queue.pop_front() {
+                            *in_flight = true;
                             break item;
                         }
                         state = shared

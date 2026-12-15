@@ -127,6 +127,13 @@ impl Importer {
         })
     }
 
+    pub(crate) fn is_idle(&self) -> bool {
+        self.reads.is_idle()
+            && self.pending_copy.is_none()
+            && self.pending_batch.is_empty()
+            && self.pending_wait_sems.is_empty()
+    }
+
     pub(crate) fn stop(&mut self) {
         self.reads.stop();
     }

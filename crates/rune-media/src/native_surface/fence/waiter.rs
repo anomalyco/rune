@@ -185,6 +185,19 @@ impl DeferredWaiter {
         drop(removed);
     }
 
+    /// True when no deferred fence wait is queued or in flight (including when no waiter thread
+    /// has been spawned).
+    pub(crate) fn is_idle(&self) -> bool {
+        let Some(shared) = &self.shared else {
+            return true;
+        };
+        let st = shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.in_flight.is_none() && !st.jobs.iter().any(|j| j.frame.strong_count() > 0)
+    }
+
     pub(crate) fn stop(&mut self) {
         if let Some(shared) = self.shared.take() {
             let removed = {

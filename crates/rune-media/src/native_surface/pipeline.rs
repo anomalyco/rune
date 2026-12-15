@@ -129,6 +129,10 @@ impl SurfaceRenderer {
     pub fn draws_nothing(&self) -> bool {
         match self.0 {}
     }
+    #[doc(hidden)]
+    pub fn completion_spawned(&self) -> bool {
+        match self.0 {}
+    }
     pub fn timestamp_writes(&self) -> Option<rune_gpu::RenderPassTimestampWrites<'_>> {
         match self.0 {}
     }
@@ -512,12 +516,27 @@ impl SurfaceRenderer {
                 p.binds.retain(|(tex, _, _)| !evicted.contains(&tex[0]));
             }
         }
+        if self.draws.is_empty() {
+            self.draws.shrink_to_fit();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.draws.is_empty()
             && !self.importer.has_pending_submit()
             && self.resolves.is_empty()
         {
             self.completion.retire_when_idle();
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn completion_spawned(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.completion.is_spawned()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
         }
     }
 
