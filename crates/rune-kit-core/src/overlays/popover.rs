@@ -42,6 +42,24 @@ pub fn anchored(k: &Kit, content: El, anchor_key: &str, placement: Placement, ga
         .token_motion(k.motion.overlay)
 }
 
+/// Like [`anchored`], placing `content` next to an explicit window-point rect `[x, y, w, h]`
+/// (such as a text caret from `Cx::caret`) via [`El::anchored_rect_fit`](rune::El::anchored_rect_fit).
+pub fn anchored_rect(k: &Kit, content: El, rect: [f32; 4], placement: Placement, gap: f32) -> El {
+    let fade = Transition {
+        insertion: Effect::IDENTITY,
+        removal: Effect::opacity(0.0),
+        springs: SpringPair::new(tokens::INSTANT, Spring::new(0.25, 0.0)),
+        ..Transition::identity()
+    };
+    FloatingPlacement::new(placement)
+        .gap(gap)
+        .apply_rect(content, rect)
+        .transition(fade)
+        .instant_changes()
+        .motion_intent(rune::MotionIntent::CUT)
+        .token_motion(k.motion.overlay)
+}
+
 /// Anchors `content` with [`El::anchored_fit`](rune::El::anchored_fit) on all four sides so
 /// overflowing dropdowns and side-placed submenus shrink and scroll inside the window.
 pub(crate) fn fit(content: El, anchor: &str, side: Side, align: Align, gap: f32) -> El {
