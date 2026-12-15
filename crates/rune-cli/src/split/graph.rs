@@ -262,11 +262,11 @@ fn assign_ownership(
         );
         for f in extra.funcs {
             if module.defined_func_offset(f).is_some() {
-                func_owner.entry(f).or_insert(Owner::Main);
+                func_owner.insert(f, Owner::Main);
             }
         }
         for d in extra.data {
-            data_owner.entry(d).or_insert(Owner::Main);
+            data_owner.insert(d, Owner::Main);
         }
     }
 

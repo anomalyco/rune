@@ -342,7 +342,7 @@ pub(crate) fn build_chunk_plan(
         .iter()
         .any(|&d| matches!(module.data_segments[d as usize].kind, ParsedDataKind::Active { .. }));
     let mut needs_table = false;
-    let mut refs_shared_data = false;
+    let mut refs_shared_symbol = false;
 
     for &f in owned_funcs {
         if let Some(off) = module.defined_func_offset(f) {
@@ -363,40 +363,60 @@ pub(crate) fn build_chunk_plan(
                     needs_table = true;
                 }
             }
-            for &d in &body.used_data {
-                if owner != Owner::Shared && ctx.data_owner.get(&d) == Some(&Owner::Shared) {
-                    refs_shared_data = true;
+            if owner != Owner::Shared {
+                for &d in &body.used_data {
+                    if ctx.data_owner.get(&d) == Some(&Owner::Shared) {
+                        refs_shared_symbol = true;
+                    }
                 }
-            }
-            for reloc in &body.relocs {
-                if !matches!(
-                    reloc.entry.ty,
-                    RelocationType::TypeIndexLeb
-                        | RelocationType::TableNumberLeb
-                        | RelocationType::SectionOffsetI32
-                ) {
-                    if let Some(LinkingSymbol::Data { symbol: Some(def), .. }) =
-                        module.linking.symbols.get(reloc.entry.index as usize)
-                    {
-                        if owner != Owner::Shared
-                            && ctx.data_owner.get(&def.index) == Some(&Owner::Shared)
-                        {
-                            refs_shared_data = true;
+                for &ty_idx in &body.indirect_call_types {
+                    if ctx.existing_slots.values().any(|&target_fn| {
+                        ctx.func_owner.get(&target_fn) == Some(&Owner::Shared)
+                            && module.func_type_index(target_fn).ok() == Some(ty_idx)
+                    }) {
+                        refs_shared_symbol = true;
+                    }
+                }
+                for reloc in &body.relocs {
+                    if !matches!(
+                        reloc.entry.ty,
+                        RelocationType::TypeIndexLeb
+                            | RelocationType::TableNumberLeb
+                            | RelocationType::SectionOffsetI32
+                    ) {
+                        match module.linking.symbols.get(reloc.entry.index as usize) {
+                            Some(LinkingSymbol::Data { symbol: Some(def), .. })
+                                if ctx.data_owner.get(&def.index) == Some(&Owner::Shared) =>
+                            {
+                                refs_shared_symbol = true;
+                            }
+                            Some(LinkingSymbol::Func { index, .. })
+                                if ctx.func_owner.get(index) == Some(&Owner::Shared) =>
+                            {
+                                refs_shared_symbol = true;
+                            }
+                            _ => {}
                         }
                     }
                 }
             }
         }
     }
-    for &d in owned_data {
-        for reloc in &module.data_segments[d as usize].relocs {
-            if let Some(LinkingSymbol::Data { symbol: Some(def), .. }) =
-                module.linking.symbols.get(reloc.entry.index as usize)
-            {
-                if owner != Owner::Shared
-                    && ctx.data_owner.get(&def.index) == Some(&Owner::Shared)
-                {
-                    refs_shared_data = true;
+    if owner != Owner::Shared {
+        for &d in owned_data {
+            for reloc in &module.data_segments[d as usize].relocs {
+                match module.linking.symbols.get(reloc.entry.index as usize) {
+                    Some(LinkingSymbol::Data { symbol: Some(def), .. })
+                        if ctx.data_owner.get(&def.index) == Some(&Owner::Shared) =>
+                    {
+                        refs_shared_symbol = true;
+                    }
+                    Some(LinkingSymbol::Func { index, .. })
+                        if ctx.func_owner.get(index) == Some(&Owner::Shared) =>
+                    {
+                        refs_shared_symbol = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -470,7 +490,7 @@ pub(crate) fn build_chunk_plan(
         &imported_funcs,
         &imported_globals,
         import_memory.is_some() || import_table.is_some(),
-        refs_shared_data,
+        refs_shared_symbol,
     );
 
     Ok(ModulePlan {

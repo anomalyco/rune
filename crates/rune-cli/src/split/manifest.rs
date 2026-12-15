@@ -175,16 +175,21 @@ pub fn measure_brotli_bytes(data: &[u8], skip: bool) -> Option<u64> {
         .spawn()
         .ok()?;
     let mut stdin = child.stdin.take()?;
-    let output = std::thread::scope(|scope| {
+    let (write_res, output) = std::thread::scope(|scope| {
         let writer = scope.spawn(move || {
-            let _ = stdin.write_all(data);
+            let res = stdin.write_all(data);
             drop(stdin);
+            res
         });
         let out = child.wait_with_output();
-        let _ = writer.join();
-        out
-    })
-    .ok()?;
+        let write_res = match writer.join() {
+            Ok(res) => res.ok(),
+            Err(_) => None,
+        };
+        (write_res, out)
+    });
+    write_res?;
+    let output = output.ok()?;
     if output.status.success() {
         Some(output.stdout.len() as u64)
     } else {

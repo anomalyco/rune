@@ -85,11 +85,13 @@ fn build_fixture_wasm(opts: &FixtureOptions) -> Vec<u8> {
 
     // Type 0: () -> i32
     // Type 1: (i32) -> i32
-    // Type 2: (i32, i32) -> i32  (used via call_indirect + R_WASM_TYPE_INDEX_LEB in main & alpha)
+    // Type 2: (i64) -> i64       (unused placeholder so Type 3 genuinely remaps -> 2 in main & alpha!)
+    // Type 3: (i32, i32) -> i32  (used via call_indirect + R_WASM_TYPE_INDEX_LEB in main & alpha)
     let mut sec_type = Vec::new();
-    write_uleb128_u32(3, &mut sec_type);
+    write_uleb128_u32(4, &mut sec_type);
     sec_type.extend_from_slice(&[0x60, 0x00, 0x01, 0x7F]);
     sec_type.extend_from_slice(&[0x60, 0x01, 0x7F, 0x01, 0x7F]);
+    sec_type.extend_from_slice(&[0x60, 0x01, 0x7E, 0x01, 0x7E]);
     sec_type.extend_from_slice(&[0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F]);
     write_section(1, &sec_type, &mut wasm);
     section_ord += 1;
@@ -115,9 +117,9 @@ fn build_fixture_wasm(opts: &FixtureOptions) -> Vec<u8> {
     // 7: beta_private () -> i32
     // 8: shared_util () -> i32
     // 9: shared_leaf () -> i32
-    // 10: table_cb (i32, i32) -> i32  (only reachable via table slot 1 + call_indirect type 2!)
+    // 10: table_cb (i32, i32) -> i32  (only reachable via table slot 1 + call_indirect type 3!)
     // [optional 11: beta_extra () -> i32]
-    let mut def_types = vec![0u32, 1, 0, 0, 0, 0, 0, 0, 2];
+    let mut def_types = vec![0u32, 1, 0, 0, 0, 0, 0, 0, 3];
     if opts.extra_beta_helper {
         def_types.push(0);
     }
@@ -206,7 +208,7 @@ fn build_fixture_wasm(opts: &FixtureOptions) -> Vec<u8> {
         b.extend_from_slice(&encode_sleb128_i32_padded5(1)); // TableIndexSleb table_cb (sym 10)
         let ci_type_off = b.len() + 1;
         b.push(0x11);
-        b.extend_from_slice(&encode_uleb128_u32_padded5(2)); // TypeIndexLeb type 2
+        b.extend_from_slice(&encode_uleb128_u32_padded5(3)); // TypeIndexLeb type 3 (remaps -> 2!)
         b.push(0x00); // table 0
         b.push(0x6A);
         let call_a_off = b.len() + 1;
@@ -226,7 +228,7 @@ fn build_fixture_wasm(opts: &FixtureOptions) -> Vec<u8> {
                 (4, data_off, sym_main_data, Some(0)),       // MemoryAddrSleb
                 (0, call_helper_off, 3, None),               // FunctionIndexLeb
                 (1, tbl_slot_off, 10, None),                 // TableIndexSleb (table_cb)
-                (6, ci_type_off, 2, None),                   // TypeIndexLeb (WASM type 2!)
+                (6, ci_type_off, 3, None),                   // TypeIndexLeb (WASM type 3 -> remaps to 2!)
                 (0, call_a_off, 4, None),                    // FunctionIndexLeb (feature_a_entry)
                 (0, call_b_off, 6, None),                    // FunctionIndexLeb (feature_b_entry)
             ],
@@ -262,13 +264,13 @@ fn build_fixture_wasm(opts: &FixtureOptions) -> Vec<u8> {
         local_relocs.push((0, call_mh_off, 3, None));
         b.push(0x6A);
 
-        // `call_indirect` with TypeIndexLeb (type 2 in input -> remapped in alpha!)
+        // `call_indirect` with TypeIndexLeb (input type 3 -> remapped to output type 2 in alpha!)
         b.extend_from_slice(&[0x41, 0x01, 0x41, 0x02, 0x41, 0x01]);
         let ci_ty_off = b.len() + 1;
         b.push(0x11);
-        b.extend_from_slice(&encode_uleb128_u32_padded5(2)); // TypeIndexLeb -> type 2
+        b.extend_from_slice(&encode_uleb128_u32_padded5(3)); // TypeIndexLeb -> input type 3
         b.push(0x00);
-        local_relocs.push((6, ci_ty_off, 2, None));
+        local_relocs.push((6, ci_ty_off, 3, None));
         b.push(0x6A);
 
         if opts.include_shared_func {
@@ -761,9 +763,13 @@ fn splits_with_padded_relocs_addends_type_index_leb_data_relocs_and_table_reacha
     assert_eq!(&main_seg[4..8], &1032u32.to_le_bytes(), "reloc.DATA MemoryAddrI32 patched with +8 addend");
     assert_eq!(&main_seg[8..], b"MAIN_DATA");
     assert_eq!(main.data_payloads[1], b"TABLE_CB_DATA");
-    // Padded 5-byte relocations preserved in main (1 opcode + 5-byte LEB = 6 bytes; call_indirect = 7 bytes).
+    // Padded 5-byte relocations preserved in main; input type 3 genuinely remapped to output type 2.
     assert!(main.calls.iter().any(|&(_, len)| len == 6), "5-byte padded FunctionIndexLeb preserved");
-    assert!(main.call_indirects.iter().any(|&(_, len)| len == 7), "5-byte padded TypeIndexLeb preserved");
+    assert!(
+        main.call_indirects.contains(&(2, 7)),
+        "TypeIndexLeb in main must remap input type 3 -> output type 2 with 5-byte padded width: {:?}",
+        main.call_indirects
+    );
 
     // Inspect shared.<hash12>.wasm: extracted ONCE, zero duplication.
     let shared = inspect_module(&output.files[&shared_meta.file]);
@@ -785,8 +791,8 @@ fn splits_with_padded_relocs_addends_type_index_leb_data_relocs_and_table_reacha
         alpha.i32_consts
     );
     assert!(
-        alpha.call_indirects.iter().any(|&(_, len)| len == 7),
-        "TypeIndexLeb in chunk must patch to remapped type preserving 5-byte padded width: {:?}",
+        alpha.call_indirects.contains(&(2, 7)),
+        "TypeIndexLeb in chunk must remap input type 3 -> output type 2 with 5-byte padded width: {:?}",
         alpha.call_indirects
     );
     assert_eq!(alpha_meta.imports, vec!["main", "shared"]);
