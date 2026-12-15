@@ -371,3 +371,80 @@ fn callout_shaped_note_with_visible_prose_inside_keyed_group_does_not_double_rea
         ]
     );
 }
+
+#[test]
+fn nested_disjoint_clipping_containers_omit_unfocused_and_never_leak_raw_frame() {
+    let outer_id = NodeId(20);
+    let inner_id = NodeId(21);
+    let hidden_btn_id = NodeId(22);
+    let focused_btn_id = NodeId(23);
+    let status_id = NodeId(24);
+    let disjoint_group_id = NodeId(25);
+    let group_btn_id = NodeId(26);
+
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(Rect::new(0.0, 0.0, 300.0, 400.0));
+    root.set_children(vec![outer_id, status_id]);
+
+    let mut outer = Node::new(Role::ScrollView);
+    outer.set_bounds(Rect::new(0.0, 0.0, 300.0, 100.0));
+    outer.set_clips_children();
+    outer.set_children(vec![inner_id]);
+
+    let mut inner = Node::new(Role::ScrollView);
+    inner.set_bounds(Rect::new(0.0, 200.0, 300.0, 300.0));
+    inner.set_clips_children();
+    inner.set_children(vec![hidden_btn_id, focused_btn_id]);
+
+    let mk_btn = |lbl: &str, y0: f64, y1: f64| {
+        let mut n = Node::new(Role::Button);
+        n.set_label(lbl);
+        n.set_bounds(Rect::new(10.0, y0, 110.0, y1));
+        n.add_action(Action::Click);
+        n.add_action(Action::Focus);
+        n
+    };
+
+    let mut status = Node::new(Role::Status);
+    status.set_label("Banner");
+    status.set_bounds(Rect::new(0.0, 0.0, 300.0, 100.0));
+    status.set_clips_children();
+    status.set_children(vec![disjoint_group_id]);
+
+    let mut disjoint_group = Node::new(Role::Group);
+    disjoint_group.set_bounds(Rect::new(0.0, 200.0, 300.0, 300.0));
+    disjoint_group.set_clips_children();
+    disjoint_group.set_children(vec![group_btn_id]);
+
+    let mut tree = IosTreeState::default();
+    let _ = tree.apply_update(&TreeUpdate {
+        nodes: vec![
+            (ROOT, root),
+            (outer_id, outer),
+            (inner_id, inner),
+            (hidden_btn_id, mk_btn("Hidden", 210.0, 250.0)),
+            (focused_btn_id, mk_btn("Focused", 250.0, 290.0)),
+            (status_id, status),
+            (disjoint_group_id, disjoint_group),
+            (group_btn_id, mk_btn("Unreachable", 210.0, 250.0)),
+        ],
+        tree: Some(TreeInfo::new(ROOT)),
+        tree_id: TreeId::ROOT,
+        focus: focused_btn_id,
+        kind: rune_a11y::UpdateKind::Full,
+    });
+
+    let ids: Vec<NodeId> = tree.elements().iter().map(|e| e.node_id).collect();
+    assert_eq!(ids, vec![focused_btn_id, status_id]);
+
+    let focused_el = tree.element_by_node(focused_btn_id).expect("focused stays reachable");
+    assert!(focused_el.focused);
+    assert!(
+        focused_el.frame.is_empty(),
+        "focused control inside disjoint clips must not leak raw unclipped frame: {:?}",
+        focused_el.frame
+    );
+
+    let status_el = tree.element_by_node(status_id).expect("status present");
+    assert_eq!(status_el.frame, IosFrame::new(0.0, 0.0, 300.0, 100.0));
+}
