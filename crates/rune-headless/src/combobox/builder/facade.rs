@@ -6,7 +6,10 @@ use std::rc::Rc;
 use rune::{El, HasPopup, Transition, Tx};
 
 use super::ErasedCombobox;
-use crate::combobox::{ComboboxFilter, ComboboxOption, ComboboxOptionState, ComboboxState};
+use crate::combobox::{
+    ComboboxChipRemove, ComboboxChipState, ComboboxFilter, ComboboxLabels, ComboboxOption,
+    ComboboxOptionState, ComboboxState,
+};
 use crate::popover::delegate_builder_methods;
 use crate::{FloatingPlacement, Placement, pin_lens};
 
@@ -38,7 +41,7 @@ impl<S: 'static> Combobox<S> {
         0 => "ErasedCombobox";
         ((impl Into<String>): label, placeholder, search_label, boundary, scope)
         ((Option<&str>): current, current_label)
-        ((bool): external_filter, disabled, modal_wheel_outside, controls, wire_trigger_role, multiple, close_on_choose)
+        ((bool): external_filter, disabled, modal_wheel_outside, controls, wire_trigger_role, multiple, close_on_choose, backspace_focuses_chip)
         ((El): trigger, search_input, surface, list_container, empty_content, footer)
         (filter(predicate: impl Fn(&ComboboxOption, &str) -> bool + 'static))
         (filter_with(rank: impl Fn(&[ComboboxOption], &str) -> Vec<usize> + 'static))
@@ -51,7 +54,10 @@ impl<S: 'static> Combobox<S> {
         (transition(transition: Transition))
         (wrap_anchored(wrap: impl FnOnce(El) -> El + 'static))
         (has_popup(popup: Option<HasPopup>))
+        (labels(labels: ComboboxLabels))
         (render_option(render: impl Fn(ComboboxOptionState<'_>) -> El + 'static))
+        (render_chip(render: impl Fn(ComboboxChipState<'_>) -> El + 'static))
+        (render_chip_with(render: impl Fn(ComboboxChipState<'_>, ComboboxChipRemove) -> El + 'static))
         (build_trigger() -> El)
         (build(layer: &mut Vec<El>) -> El)
     );
