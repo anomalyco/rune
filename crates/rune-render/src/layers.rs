@@ -64,6 +64,7 @@ pub struct Layers {
     pub pending_scroll_fade_blurs: Vec<scroll_fade_blur::LayerScrollFadeBlurDraw>,
     pub pending_drop_shadows: Vec<drop_shadow::LayerDropShadowDraw>,
     pub pending_backdrop_filters: Vec<backdrop_blur::BackdropFilterDraw>,
+    pub effect_backdrops: effect_backdrop::EffectBackdropState,
     pub viewport: (u32, u32),
     pub slabs: slab::LayerSlabs,
     pub page_bindings: PageBindings,
@@ -174,6 +175,7 @@ impl Layers {
     pub fn plan_disjoint_from_pose_range(&self, retained_start: usize, retained_end: usize) -> bool {
         if retained_start > retained_end
             || !self.pending_backdrop_filters.is_empty()
+            || !self.effect_backdrops.pending.is_empty()
             || !self.pending_scroll_fade_blurs.is_empty()
             || !self.pending_shaders.is_empty()
         {
@@ -513,6 +515,7 @@ impl Default for Layers {
             pending_scroll_fade_blurs: Vec::new(),
             pending_drop_shadows: Vec::new(),
             pending_backdrop_filters: Vec::new(),
+            effect_backdrops: effect_backdrop::EffectBackdropState::default(),
             viewport: (0, 0),
             slabs: slab::LayerSlabs::default(),
             page_bindings: PageBindings::default(),

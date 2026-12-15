@@ -537,15 +537,17 @@ impl Renderer {
             }
             let Some((target, inline_clip)) = self.effect_target(*at) else { continue };
             let (origin, size) = self.target_frame(target);
-            if let Some(ic) = inline_clip {
+            let outer = if let Some(ic) = inline_clip {
                 let (ix0, iy0) = (edge(ic[0].floor(), origin[0], size[0]), edge(ic[1].floor(), origin[1], size[1]));
                 let (ix1, iy1) = (edge(ic[2].ceil(), origin[0], size[0]), edge(ic[3].ceil(), origin[1], size[1]));
                 if ix1 <= ix0 || iy1 <= iy0 { continue; }
-            }
-            let c = instance.clip;
-            let (x0, y0) = (edge(c[0].floor(), origin[0], size[0]), edge(c[1].floor(), origin[1], size[1]));
-            let (x1, y1) = (edge(c[2].ceil(), origin[0], size[0]), edge(c[3].ceil(), origin[1], size[1]));
-            if x1 <= x0 || y1 <= y0 { continue; }
+                Some([ix0, iy0, ix1 - ix0, iy1 - iy0])
+            } else {
+                None
+            };
+            let Some((scissor, _)) = effect_backdrop::slot_scissor(instance, self.effect_backdrop_at(*at), origin, size, outer, None) else {
+                continue;
+            };
             let format = if target.is_some() { self.layer_format() } else { self.format };
             out.push(EffectSite {
                 index: *at,
@@ -558,7 +560,7 @@ impl Renderer {
                 format,
                 origin,
                 size,
-                scissor: [x0, y0, x1 - x0, y1 - y0],
+                scissor,
                 in_layer: target.is_some(),
                 srgb_blend: self.srgb_blend,
                 backdrop: None,

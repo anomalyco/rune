@@ -533,6 +533,7 @@ impl RuntimeCore {
             if !skip_paint && visible && clip_non_empty && effective_opacity > 0.001 && slot_o > 0.001 {
                 let hole = paint_slots::push_backdrop_effect(
                     &mut self.instances,
+                    &mut self.paint.effect_backdrops,
                     (effect, mark),
                     ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
                     (*clip, *fade, *fade_origin),

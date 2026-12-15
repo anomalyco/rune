@@ -742,6 +742,7 @@ impl RuntimeCore {
                 for sfb in &mut self.paint.layer_scroll_fade_blurs { sfb.shift_instances_from(at as u32, count as u32); }
                 for ds in &mut self.paint.layer_drop_shadows { ds.shift_instances_from(at as u32, count as u32); }
                 for bf in &mut self.paint.backdrop_filters { if bf.instance as usize >= at { bf.instance += count as u32; } }
+                for eb in &mut self.paint.effect_backdrops { if eb.at as usize >= at { eb.at += count as u32; } }
                 self.paint.keep.cycles.shift_after(at, count);
                 self.paint.shift_selection_rect_indices_from(at, count);
                 self.paint.keep.off_once = true;
