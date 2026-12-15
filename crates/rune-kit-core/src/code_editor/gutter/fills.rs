@@ -204,18 +204,18 @@ pub(in crate::code_editor) fn project_line_fills(
 }
 
 /// Projects visible [`LineFill`] model byte ranges through `display_edit`'s display/conceal/preedit
-/// transforms onto `display_starts` (aligned with `plan`'s display-line geometry). When
-/// `collapsed_source_starts` is `Some`, ranges falling strictly inside collapsed fold bodies are
-/// suppressed before display projection.
+/// transforms onto `display_starts` using `bounds_plan`'s display-line geometry. When
+/// `collapsed_source` is `Some`, ranges falling strictly inside collapsed fold bodies are suppressed
+/// against the fold-aware plan before display projection.
 pub(in crate::code_editor) fn project_display_line_fills(
     fills: &[LineFill],
     display_edit: &TextEdit,
     display_starts: &[usize],
     display_len: usize,
-    collapsed_source_starts: Option<(&[usize], usize)>,
-    plan: &GutterPlan,
+    collapsed_source: Option<(&[usize], usize, &GutterPlan)>,
+    bounds_plan: &GutterPlan,
 ) -> Vec<ProjectedRowFill> {
-    if fills.is_empty() || display_starts.is_empty() || plan.visible_line_count() == 0 {
+    if fills.is_empty() || display_starts.is_empty() || bounds_plan.visible_line_count() == 0 {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(fills.len());
@@ -226,11 +226,11 @@ pub(in crate::code_editor) fn project_display_line_fills(
         if r.start >= r.end || (bg.is_none() && left_bar.is_none()) {
             continue;
         }
-        if let Some((src_starts, src_len)) = collapsed_source_starts {
+        if let Some((src_starts, src_len, fold_plan)) = collapsed_source {
             let Some((first_src, last_src)) = byte_range_to_source_lines(src_starts, src_len, r.start, r.end) else {
                 continue;
             };
-            if plan.visible_range_for_source_lines(first_src, last_src).is_none() {
+            if fold_plan.visible_range_for_source_lines(first_src, last_src).is_none() {
                 continue;
             }
         }
@@ -246,7 +246,7 @@ pub(in crate::code_editor) fn project_display_line_fills(
         else {
             continue;
         };
-        let Some((y, height)) = visible_index_span_bounds(plan, first_row, last_row) else {
+        let Some((y, height)) = visible_index_span_bounds(bounds_plan, first_row, last_row) else {
             continue;
         };
         out.push(ProjectedRowFill { y, height, bg, left_bar });

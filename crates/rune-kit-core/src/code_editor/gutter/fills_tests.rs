@@ -653,6 +653,61 @@ fn concealed_text_projects_line_fills_onto_display_rows() {
 }
 
 #[test]
+fn multiline_replacement_with_expanded_fold_aligns_trailing_line_fill() {
+    // Model text "a\nb\nc" with an expanded fold and multiline display replacement 0..1 -> "a\nx"
+    // expands display text to 4 lines ("a\nx\nb\nc") while source line count is 3; the fill
+    // targeting "c" (bytes 4..5) must stay visible and align with "c"'s rendered visual row (row 3).
+    fn view(edit: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        let k = Kit::neutral(true);
+        col().w(360.0).h(180.0).child(
+            CodeEditor::new(edit)
+                .plain()
+                .fold(FoldRange::expanded(0, 2))
+                .line_fills_include_gutter(true)
+                .line_fill(LineFill::new(4, 5).bg(BG_ADD).left_bar(3.0, GREEN))
+                .on_edit(|e: &mut TextEdit| e)
+                .build(&k),
+        )
+    }
+
+    let mut edit = TextEdit::new("a\nb\nc");
+    edit.set_replacements([(0..1, "a\nx")]);
+    let mut rt = Runtime::new(edit, view, (360.0, 180.0), Env::new(true, 1.0));
+    let snap = rt.frame_snapshot(0.0).snapshot;
+
+    let k = Kit::neutral(true);
+    let line_px = k.ty.mono.line_px();
+    let g = find(&rt, "gutter").unwrap().rect;
+    let g_bgs = keys_with_prefix(&rt, "gutter-line-fill-bg-");
+    let c_bgs = keys_with_prefix(&rt, "code-line-fill-bg-");
+    let g_bars = keys_with_prefix(&rt, "gutter-line-fill-bar-");
+    assert_eq!(g_bgs.len(), 1, "trailing 'c' fill must not be dropped when replacement adds display rows");
+    assert_eq!(c_bgs.len(), 1);
+    assert_eq!(g_bars.len(), 1);
+    let want_y = g[1] + PAD_Y + 3.0 * line_px;
+    assert!((g_bgs[0].rect[1] - want_y).abs() < 0.5, "'c' fill y {} must align on display row 3 ({want_y})", g_bgs[0].rect[1]);
+    assert!((g_bgs[0].rect[1] - c_bgs[0].rect[1]).abs() < 0.01);
+    assert!((g_bgs[0].rect[3] - line_px).abs() < 0.5);
+    assert!((g_bars[0].rect[2] - 3.0).abs() < 0.01);
+
+    // Verify the painted "c" text run's baseline sits directly inside the projected code-pane band.
+    let c_run = snap
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            PaintCommand::Text(r) if r.line_index == 3 && &r.display[r.bytes.clone()] == "c" => Some(r),
+            _ => None,
+        })
+        .expect("missing painted 'c' text run on display row 3");
+    assert!(
+        c_run.baseline_origin[1] >= c_bgs[0].rect[1] && c_run.baseline_origin[1] <= c_bgs[0].rect[1] + c_bgs[0].rect[3],
+        "painted 'c' baseline {} must lie within code fill band {:?}",
+        c_run.baseline_origin[1],
+        c_bgs[0].rect,
+    );
+}
+
+#[test]
 fn secure_code_editor_suppresses_gutter_line_fills_and_line_fills_include_gutter() {
     const SECRET: &str = "secret-line-0\nsecret-line-1";
 

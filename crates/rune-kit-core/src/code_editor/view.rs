@@ -236,16 +236,29 @@ impl CodeEditor {
                         None => edit,
                     };
                     let display_starts = resolve_line_starts(&display_text, None);
+                    let display_plan_owned = (display_starts.len() != plan.visible_line_count()).then(|| {
+                        let disp_opts = GutterOptions { active_line: None, format_numbers: false, ..gutter_opts };
+                        GutterPlan::build_with_folds(
+                            &display_text,
+                            &display_text,
+                            display_starts.len(),
+                            style,
+                            disp_opts,
+                            None,
+                            None,
+                        )
+                    });
+                    let bounds_plan = display_plan_owned.as_ref().unwrap_or(&plan);
                     let collapsed_src = fold_map
                         .has_collapsed()
-                        .then(|| (source_starts.as_deref().unwrap_or(&[]), edit.text.len()));
+                        .then(|| (source_starts.as_deref().unwrap_or(&[]), edit.text.len(), &plan));
                     project_display_line_fills(
                         &line_fills,
                         display_edit,
                         &display_starts,
                         display_text.len(),
                         collapsed_src,
-                        &plan,
+                        bounds_plan,
                     )
                 } else {
                     project_line_fills(&line_fills, source_starts.as_deref().unwrap_or(&[]), edit.text.len(), &plan)
