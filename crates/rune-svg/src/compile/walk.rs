@@ -100,6 +100,7 @@ pub(super) enum WalkTask {
         current_color: [u8; 4],
         sub_depth: usize,
         parent_mask_id: Option<Box<str>>,
+        mask_chain_depth: usize,
     },
     FinishFeImage {
         target_sink_idx: usize,
@@ -317,6 +318,7 @@ impl CompileEngine {
                     current_color,
                     sub_depth,
                     parent_mask_id,
+                    mask_chain_depth,
                 } => {
                     let sub_sink = self.sinks.pop().expect("mask sink");
                     let new_mask = MaskPlan {
@@ -331,9 +333,8 @@ impl CompileEngine {
                     {
                         attach_mask_tail(mask, new_mask);
                     }
-                    self.guard.exit();
-                    if let Some(pid) = parent_mask_id {
-                        self.enqueue_mask(
+                    let continued = if let Some(pid) = parent_mask_id {
+                        match self.enqueue_mask(
                             target_sink_idx,
                             push_cmd_idx,
                             doc_idx,
@@ -344,8 +345,24 @@ impl CompileEngine {
                             font_size,
                             current_color,
                             sub_depth,
+                            mask_chain_depth + 1,
                             budget,
-                        )?;
+                        ) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                for _ in 0..mask_chain_depth {
+                                    self.guard.exit();
+                                }
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if !continued {
+                        for _ in 0..mask_chain_depth {
+                            self.guard.exit();
+                        }
                     }
                 }
                 WalkTask::FinishFeImage {
@@ -567,6 +584,7 @@ impl CompileEngine {
                 layer.font_size,
                 layer.current_color,
                 layer.sub_depth,
+                1,
                 budget,
             )?;
         }
@@ -586,8 +604,9 @@ impl CompileEngine {
         font_size: f32,
         current_color: [u8; 4],
         sub_depth: usize,
+        mask_chain_depth: usize,
         budget: &mut CompileBudget,
-    ) -> Result<(), SvgError> {
+    ) -> Result<bool, SvgError> {
         let Some(prep) = prepare_mask_level(
             doc_idx,
             &self.docs[doc_idx],
@@ -600,7 +619,7 @@ impl CompileEngine {
             &mut self.guard,
         )?
         else {
-            return Ok(());
+            return Ok(false);
         };
         self.sinks.push(CmdSink::new());
         let saved_anc = std::mem::replace(
@@ -625,6 +644,7 @@ impl CompileEngine {
             current_color,
             sub_depth,
             parent_mask_id: prep.parent_mask_id,
+            mask_chain_depth,
         });
         let children: Vec<NodeId> = self.docs[doc_idx].doc.children(prep.mask_node).collect();
         let mstyle = InheritedStyle::root(current_color);
@@ -642,7 +662,7 @@ impl CompileEngine {
                 is_use_root: false,
             });
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn enqueue_doc_root_children(

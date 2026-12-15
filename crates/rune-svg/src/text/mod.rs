@@ -33,6 +33,7 @@ pub(crate) struct LoadedFace {
 pub struct FontSet {
     faces: Vec<LoadedFace>,
     fallback_family: Option<Box<str>>,
+    blob_count: usize,
     total_bytes: usize,
 }
 
@@ -54,7 +55,7 @@ impl FontSet {
     /// Validates and adds an SFNT (`.ttf`/`.otf`) or TTC (`.ttc`/`.otc`) font blob.
     pub fn add_font_bytes(&mut self, bytes: impl Into<Arc<[u8]>>) -> Result<(), SvgError> {
         let blob: Arc<[u8]> = bytes.into();
-        if self.faces.len() >= MAX_SVG_FONT_BLOBS {
+        if self.blob_count >= MAX_SVG_FONT_BLOBS {
             return Err(SvgError::new(format!(
                 "SVG exceeds maximum font count of {MAX_SVG_FONT_BLOBS}"
             )));
@@ -110,12 +111,8 @@ impl FontSet {
         if pending_faces.is_empty() {
             return Err(SvgError::new("SVG font data contains no valid font faces"));
         }
-        if self.faces.len().saturating_add(pending_faces.len()) > MAX_SVG_FONT_BLOBS {
-            return Err(SvgError::new(format!(
-                "SVG exceeds maximum font count of {MAX_SVG_FONT_BLOBS}"
-            )));
-        }
         self.faces.extend(pending_faces);
+        self.blob_count += 1;
         self.total_bytes = next_total_bytes;
         Ok(())
     }

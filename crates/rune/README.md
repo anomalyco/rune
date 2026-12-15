@@ -33,7 +33,7 @@ parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
 Rune's other forks — the AccessKit adapters
-(`rune-accesskit-*`) and `tiny-skia-path` — are path dependencies inside the Rune checkout, so no
+(`rune-accesskit-*`) — are path dependencies inside the Rune checkout, so no
 patch entry is needed for them (an old workspace listing `accesskit_*` must remove those entries when bumping, or Cargo will fail to match the renamed packages).
 
 ### From a mirror or without network
