@@ -226,7 +226,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         live_wake: Waker,
     ) -> Self {
         let text = TextSystem::for_window(defaults.fonts, defaults.families);
-        let mut rt = Runtime::with_text((), |_, _| crate::el(), viewport, env, text);
+        let mut rt = Runtime::with_text_hosted((), |_, _| crate::el(), viewport, env, text);
         rt.core_mut().enable_motion_needs_cause();
         rt.set_live_waker(live_wake);
         let (mut core, _, _, _, _) = rt.into_parts();

@@ -6,9 +6,15 @@ use crate::raw_window_handle::{
     AndroidNdkWindowHandle, AppKitWindowHandle, RawWindowHandle, UiKitWindowHandle,
     WaylandWindowHandle, WebWindowHandle, Win32WindowHandle, XcbWindowHandle, XlibWindowHandle,
 };
-use crate::{Env, ForegroundRequest, Runtime, allow_foreground, bring_window_to_front, el};
+use crate::text::TextSystem;
+use crate::{
+    App, AppSpec, Env, ForegroundRequest, Runtime, SharedWindowSpec, allow_foreground,
+    bring_window_to_front, el,
+};
 
-use super::{ANY_PROCESS_ID, resolve_process_id, with_capture};
+use super::{
+    ANY_PROCESS_ID, headless_runtime_count, is_capturing, resolve_process_id, with_capture,
+};
 
 fn dummy_ptr(addr: usize) -> NonNull<c_void> {
     NonNull::new(std::ptr::without_provenance_mut(addr)).expect("non-zero test address")
@@ -93,28 +99,112 @@ fn bring_window_to_front_captures_win32_and_rejects_non_win32_handles() {
 }
 
 #[test]
-fn runtime_take_foreground_requests_drains_in_order_and_resets_on_new_runtime() {
-    // Seed a stale request before creating a Runtime; Runtime::new must start clean.
-    let _ = allow_foreground(Some(111));
-    let mut rt = Runtime::new((), |_, _| el(), (80.0, 40.0), Env::default());
-    assert!(rt.take_foreground_requests().is_empty());
+fn runtime_take_foreground_requests_drains_in_order() {
+    let (_, leftover) = with_capture(|| {
+        let mut rt = Runtime::new((), |_, _| el(), (80.0, 40.0), Env::default());
+        assert!(rt.take_foreground_requests().is_empty());
 
-    rt.update(|_, _| {
-        assert!(allow_foreground(Some(2026)));
-        assert!(allow_foreground(None));
-        assert!(bring_window_to_front(win32_handle(0x2468)));
-        assert!(!bring_window_to_front(RawWindowHandle::Web(WebWindowHandle::new(3))));
+        rt.update(|_, _| {
+            assert!(allow_foreground(Some(2026)));
+            assert!(allow_foreground(None));
+            assert!(bring_window_to_front(win32_handle(0x2468)));
+            assert!(!bring_window_to_front(RawWindowHandle::Web(WebWindowHandle::new(3))));
+        });
+
+        assert_eq!(
+            rt.take_foreground_requests(),
+            [
+                ForegroundRequest::AllowProcess(Some(2026)),
+                ForegroundRequest::AllowProcess(None),
+                ForegroundRequest::BringWin32WindowToFront(0x2468),
+            ]
+        );
+        assert!(rt.take_foreground_requests().is_empty());
     });
+    assert!(leftover.is_empty());
+}
 
+#[test]
+fn app_init_and_shared_window_preserve_foreground_requests_in_headless_runtime() {
+    let (_, leftover) = with_capture(|| {
+        let mut app = App::new(AppSpec::new("Launcher", (200.0, 120.0), || (), |_, _| el())).init(
+            || {
+                assert!(allow_foreground(Some(3141)));
+                assert!(bring_window_to_front(win32_handle(0x3142)));
+            },
+        );
+        let _child = app.shared_window(SharedWindowSpec::new(
+            "child",
+            "Child",
+            (120.0, 80.0),
+            |_, _| el(),
+        ));
+
+        let mut rt = app.headless_runtime((200.0, 120.0), Env::default());
+        assert_eq!(
+            rt.take_foreground_requests(),
+            [
+                ForegroundRequest::AllowProcess(Some(3141)),
+                ForegroundRequest::BringWin32WindowToFront(0x3142),
+            ]
+        );
+        assert!(rt.take_foreground_requests().is_empty());
+
+        // Creating another Runtime on the same thread must not clear queued requests.
+        rt.update(|_, _| {
+            assert!(allow_foreground(Some(4242)));
+        });
+        let _other = Runtime::new((), |_, _| el(), (60.0, 40.0), Env::default());
+        assert_eq!(
+            rt.take_foreground_requests(),
+            [ForegroundRequest::AllowProcess(Some(4242))]
+        );
+    });
+    assert!(leftover.is_empty());
+}
+
+#[test]
+fn standalone_runtime_arms_and_disarms_headless_capture_while_hosted_stays_unarmed() {
+    let base = headless_runtime_count();
+
+    let mut rt1 = Runtime::new((), |_, _| el(), (80.0, 40.0), Env::default());
+    assert_eq!(headless_runtime_count(), base + 1);
+    assert!(is_capturing());
+
+    // Without any `with_capture` wrapper, standalone `Runtime::new` captures deterministically.
+    let _ = rt1.take_foreground_requests();
+    rt1.update(|_, _| {
+        assert!(allow_foreground(Some(5150)));
+        assert!(bring_window_to_front(win32_handle(0x5150)));
+    });
     assert_eq!(
-        rt.take_foreground_requests(),
+        rt1.take_foreground_requests(),
         [
-            ForegroundRequest::AllowProcess(Some(2026)),
-            ForegroundRequest::AllowProcess(None),
-            ForegroundRequest::BringWin32WindowToFront(0x2468),
+            ForegroundRequest::AllowProcess(Some(5150)),
+            ForegroundRequest::BringWin32WindowToFront(0x5150),
         ]
     );
-    assert!(rt.take_foreground_requests().is_empty());
+
+    let mut text = TextSystem::default();
+    text.set_respect_user_font_smoothing(false);
+    let rt2 = Runtime::with_text((), |_, _| el(), (80.0, 40.0), Env::default(), text);
+    assert_eq!(headless_runtime_count(), base + 2);
+
+    // Native hosted runtimes (`with_text_hosted`) must NOT arm headless foreground capture.
+    let mut hosted_text = TextSystem::default();
+    hosted_text.set_respect_user_font_smoothing(false);
+    let hosted =
+        Runtime::with_text_hosted((), |_, _| el(), (80.0, 40.0), Env::default(), hosted_text);
+    assert_eq!(headless_runtime_count(), base + 2);
+    drop(hosted);
+    assert_eq!(headless_runtime_count(), base + 2);
+
+    drop(rt2);
+    assert_eq!(headless_runtime_count(), base + 1);
+    assert!(is_capturing());
+
+    drop(rt1);
+    assert_eq!(headless_runtime_count(), base);
 }
 
 #[test]

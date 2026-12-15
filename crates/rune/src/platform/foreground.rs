@@ -12,9 +12,9 @@
 //!
 //! On non-Windows targets there is no OS foreground-stealing lock, so [`allow_foreground`] is a
 //! no-op returning `true`, and [`bring_window_to_front`] returns `false` for non-matching handles.
-//! During headless runs and unit tests, both calls record [`ForegroundRequest`] entries into a
-//! thread-local capture buffer (drained via [`crate::Runtime::take_foreground_requests`]) without
-//! touching desktop focus.
+//! During headless runs and standalone [`crate::Runtime`] usage, both calls record
+//! [`ForegroundRequest`] entries into a thread-local capture buffer (drained via
+//! [`crate::Runtime::take_foreground_requests`]) without touching desktop focus.
 
 use std::cell::RefCell;
 
@@ -59,6 +59,7 @@ pub(crate) const fn resolve_process_id(pid: Option<u32>) -> u32 {
 struct CaptureSlot {
     #[cfg(test)]
     scoped_depth: usize,
+    headless_runtimes: usize,
     requests: Vec<ForegroundRequest>,
 }
 
@@ -67,9 +68,55 @@ thread_local! {
         RefCell::new(CaptureSlot {
             #[cfg(test)]
             scoped_depth: 0,
+            headless_runtimes: 0,
             requests: Vec::new(),
         })
     };
+}
+
+/// RAII lease held by [`crate::runtime::window_requests::HostState`] while a standalone or
+/// headless [`crate::Runtime`] is alive on the creating thread.
+///
+/// Arming on `Runtime::new` / `Runtime::with_text` / `App::headless_runtime` (and disarming on
+/// drop) enables deterministic thread-local capture even in downstream test crates that compile
+/// `rune` without `cfg(test)`, while native windowed hosts keep an unarmed lease so OS Win32
+/// calls dispatch normally.
+pub(crate) struct HeadlessForegroundLease {
+    armed: bool,
+}
+
+impl HeadlessForegroundLease {
+    #[inline]
+    pub(crate) const fn unarmed() -> Self {
+        Self { armed: false }
+    }
+
+    #[inline]
+    pub(crate) fn arm(&mut self) {
+        if !self.armed {
+            CAPTURE.with(|slot| {
+                slot.borrow_mut().headless_runtimes += 1;
+            });
+            self.armed = true;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn disarm(&mut self) {
+        if self.armed {
+            CAPTURE.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                slot.headless_runtimes = slot.headless_runtimes.saturating_sub(1);
+            });
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for HeadlessForegroundLease {
+    fn drop(&mut self) {
+        self.disarm();
+    }
 }
 
 /// Grants another process permission to take the foreground window on Windows.
@@ -82,9 +129,10 @@ thread_local! {
 ///   when Windows accepts the grant and `false` when this process does not currently hold
 ///   foreground permission.
 /// - **Other platforms:** returns `true` (no OS foreground lock restricts child windows).
-/// - **Headless runs and tests:** records [`ForegroundRequest::AllowProcess`] on the current
-///   thread (read with [`crate::Runtime::take_foreground_requests`]) and returns `true` without
-///   touching desktop focus.
+/// - **Headless runs and standalone [`crate::Runtime`]s:** records
+///   [`ForegroundRequest::AllowProcess`] on the current thread (read with
+///   [`crate::Runtime::take_foreground_requests`]) and returns `true` without touching desktop
+///   focus.
 ///
 /// ```no_run
 /// use rune::allow_foreground;
@@ -108,8 +156,8 @@ pub fn allow_foreground(pid: Option<u32>) -> bool {
 /// - **Windows (`RawWindowHandle::Win32`):** if the window is minimized (`IsIconic != 0`), calls
 ///   `ShowWindow(hwnd, SW_RESTORE)`, then calls `SetForegroundWindow(hwnd) != 0`.
 /// - **Non-matching handles or non-Windows platforms:** returns `false`.
-/// - **Headless runs and tests:** for a `RawWindowHandle::Win32` handle, records
-///   [`ForegroundRequest::BringWin32WindowToFront`] on the current thread (read with
+/// - **Headless runs and standalone [`crate::Runtime`]s:** for a `RawWindowHandle::Win32` handle,
+///   records [`ForegroundRequest::BringWin32WindowToFront`] on the current thread (read with
 ///   [`crate::Runtime::take_foreground_requests`]) and returns `true` without touching desktop
 ///   focus; non-`Win32` handles record nothing and return `false`.
 ///
@@ -139,33 +187,24 @@ pub(crate) fn take_requests() -> Vec<ForegroundRequest> {
     CAPTURE.with(|slot| std::mem::take(&mut slot.borrow_mut().requests))
 }
 
-/// Clears ambient captured requests on the current thread when constructing a fresh [`crate::Runtime`].
-pub(crate) fn headless_reset() {
-    CAPTURE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        #[cfg(test)]
-        if slot.scoped_depth > 0 {
-            return;
-        }
-        slot.requests.clear();
-    });
-}
-
 fn record_request(request: ForegroundRequest) {
     CAPTURE.with(|slot| slot.borrow_mut().requests.push(request));
 }
 
 fn is_capturing() -> bool {
-    #[cfg(test)]
-    if CAPTURE.with(|slot| slot.borrow().scoped_depth > 0) {
-        return true;
-    }
-    headless()
+    let thread_armed = CAPTURE.with(|slot| {
+        let slot = slot.borrow();
+        #[cfg(test)]
+        if slot.scoped_depth > 0 {
+            return true;
+        }
+        slot.headless_runtimes > 0
+    });
+    thread_armed || headless()
 }
 
 fn headless() -> bool {
-    cfg!(test)
-        || crate::credentials::headless_runtime_noted()
+    crate::credentials::headless_runtime_noted()
         || crate::credentials::any_scoped_headless_active()
         || crate::tooling::headless_run().is_some()
         || crate::is_headless()
@@ -209,6 +248,11 @@ fn platform_bring_win32_to_front(raw_hwnd: isize) -> bool {
 #[cfg(not(target_os = "windows"))]
 fn platform_bring_win32_to_front(_raw_hwnd: isize) -> bool {
     false
+}
+
+#[cfg(test)]
+pub(crate) fn headless_runtime_count() -> usize {
+    CAPTURE.with(|slot| slot.borrow().headless_runtimes)
 }
 
 /// Runs `f` inside an isolated thread-local foreground capture scope, returning `f`'s output and
