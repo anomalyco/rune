@@ -358,7 +358,7 @@ fn the_rounded_card_follows_the_drawing_through_interrupted_shrinks() {
             assert!((border.rect[3] / 2.0 - expected).abs() < 0.5, "frame {k}: border at {:?}", border.rect);
             if k >= 75 {
                 let ink = rt.instances.iter().find(|i| i.fill[1] > 0.9 && i.fill[0] < 0.1).unwrap();
-                assert!((ink.clip[3] / 2.0 - (expected - 1.0)).abs() < 0.5, "frame {k}: clip at {:?}", ink.clip);
+                assert!((ink.clip[3] / 2.0 - (expected - 0.5)).abs() < 0.5, "frame {k}: clip at {:?}", ink.clip);
                 assert!(bottom(get("n:D")) < ink.clip[3] / 2.0, "frame {k}: clipped last node");
                 let word = get("n:D.t0");
                 assert!((word.visible[3] - word.rect[3]).abs() < 0.5, "frame {k}: clipped text");

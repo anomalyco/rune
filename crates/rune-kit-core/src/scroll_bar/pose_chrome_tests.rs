@@ -980,8 +980,8 @@ mod gpu_parity {
 
 #[test]
 fn held_overlay_bar_admits_mid_fade_opacity_when_thumb_settled_and_rejects_unsettled_thumb() {
-    let style = ScrollBarStyle::native(THUMB_REST, THUMB_HOVER).inside();
-    let mut rt = Runtime::new(NativeHtmlState::new(style, Direction::Ltr, true), native_html_view, (280.0, 200.0), Env::new(true, 1.0));
+    let style = ScrollBarStyle::scroll_view(&Kit::neutral(true)).hover_target();
+    let mut rt = Runtime::new(NativeHtmlState::new(style, Direction::Ltr, true), |s, cx| native_html_view(s, cx).scroll_bar_hover("html-scroller"), (280.0, 200.0), Env::new(true, 1.0));
     let _ = rt.frame(0.0);
     rt.pointer_move(100.0, 80.0);
     let _ = rt.frame(1.0 / 60.0);

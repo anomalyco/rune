@@ -5,7 +5,8 @@ use std::rc::Rc;
 use rune::{Color, ColorSpan, Cx, El, Env, Ime, PaintCommand, Runtime, SharedSpans, Span, TextEdit, col};
 
 use super::highlight::session_cache::{
-    editor_syntax_cache_stats, resolve_editor_spans, rest_editor_syntax_cache, trim_editor_syntax_cache,
+    editor_syntax_cache_stats, peek_editor_spans, resolve_editor_spans, rest_editor_syntax_cache,
+    trim_editor_syntax_cache,
 };
 use super::*;
 use crate::Kit;
@@ -149,16 +150,27 @@ fn large_tex_full_range_coloring_and_bulk_delete_undo_redo_cycle() {
         rt.frame(0.0);
         let mut frames = 0usize;
         let mut needs_more = true;
+        let mut settled_spans = None;
         while needs_more && frames < 8 {
             needs_more = rt.frame(1.0 / 60.0);
             frames += 1;
+            if let Some((spans, true)) = peek_editor_spans(&rt.state.code, "tex", &theme) {
+                settled_spans = Some(spans);
+                break;
+            }
         }
-        let (final_spans, still_pending) = resolve_editor_spans(&rt.state.code, "tex", &theme, 0);
-        assert!(still_pending.is_none(), "runtime continuation ticks must finish full document within 8 frames");
+        let final_spans = settled_spans
+            .or_else(|| peek_editor_spans(&rt.state.code, "tex", &theme).and_then(|(s, ok)| ok.then_some(s)))
+            .expect("runtime continuation ticks must finish full document within 8 frames");
         assert!(last_line.clone().any(|b| final_spans.color_at(b).is_some()));
         // Background `TEXT_FILL` shaping is wall-clock budgeted (1.5 ms/frame), so debug builds
-        // may take more frames after syntax highlighting has settled to reach full idle.
+        // may take more frames after syntax highlighting has settled to reach full idle, while
+        // no unrelated animation source may remain active.
         while needs_more && frames < 512 {
+            assert!(
+                rt.text_fill_only_animating(),
+                "only AnimSource::TEXT_FILL may keep CodeEditor animating after syntax settles",
+            );
             needs_more = rt.frame(1.0 / 60.0);
             frames += 1;
         }

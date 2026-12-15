@@ -516,6 +516,7 @@ fn retained_present_animating_stays_true_while_armed_chrome_opacity_fades() {
                     el().key("scroll-bar")
                         .absolute(192.0, 0.0)
                         .size(8.0, 150.0)
+                        .fill(ROW_B)
                         .live_opacity(
                             s.op.smooth_with(crate::Anim::new(crate::Curve::ease_in_out(0.20))),
                         ),
@@ -530,8 +531,6 @@ fn retained_present_animating_stays_true_while_armed_chrome_opacity_fades() {
         (240.0, 190.0),
         Env::new(true, 1.0),
     );
-    rt.set_live_visible(true);
-    rt.set_live_waker(std::sync::Arc::new(|| {}));
     let _ = rt.frame(0.0);
     let _ = rt.frame(1.0 / 60.0);
     let track_node = rt
@@ -544,11 +543,16 @@ fn retained_present_animating_stays_true_while_armed_chrome_opacity_fades() {
         .id;
     rt.state.op.set(1.0);
     let _ = rt.frame(0.02);
+    let thumb_template = *rt.core().instances.last().expect("scroll-bar rect");
     let bridge = rt.core_mut().paint.present.as_deref_mut().expect("bridge");
     let frame = bridge.latest_frame().expect("frame");
     let (mut armed, _) = bridge
         .plan_arm_single_layer(&frame, [240, 190], 1, 1)
         .expect("arm");
+    assert!(
+        armed.total_instances > armed.prefix_end.saturating_add(armed.retained_len),
+        "scroll-bar must paint a suffix instance for base_thumb_slot",
+    );
     armed.scroll_chrome = Some(ArmedScrollChrome {
         spec: VerticalNativeChromeSpec {
             viewport_size: [200.0, 150.0],
@@ -580,10 +584,14 @@ fn retained_present_animating_stays_true_while_armed_chrome_opacity_fades() {
         slot_node: track_node,
         thumb_node: track_node,
         press_node: track_node,
-        base_thumb_slot: None,
-        thumb_template: None,
+        base_thumb_slot: Some(armed.prefix_end),
+        thumb_template: Some(thumb_template),
     });
     bridge.commit_armed_pose(armed);
+    assert!(
+        bridge.pose_state().armed_or_pending().is_some(),
+        "commit_armed_pose must keep ArmedScrollChrome armed",
+    );
     assert!(
         rt.core().retained_present_animating(),
         "retained_present_animating() must stay true while armed scrollbar chrome opacity fades"
