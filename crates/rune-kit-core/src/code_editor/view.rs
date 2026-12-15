@@ -324,6 +324,7 @@ impl CodeEditor {
             let edit_opts = EditOptions {
                 indent: self.indent,
                 indent_with_tab: self.indent_with_tab,
+                handle_enter: self.handle_enter,
                 auto_indent: self.auto_indent,
                 auto_close_pairs: self.auto_close_pairs,
             };

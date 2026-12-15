@@ -92,7 +92,7 @@ impl Paths {
     pub(crate) fn trim(&mut self) {
         for map in [&mut self.now, &mut self.last] {
             let cap = map.len().saturating_mul(2).max(32);
-            if map.capacity() > cap {
+            if map.capacity() > crate::hash_usable_cap(cap) {
                 map.shrink_to(cap);
             }
         }

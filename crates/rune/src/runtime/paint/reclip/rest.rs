@@ -112,7 +112,7 @@ fn shrink_tight_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
     floor: usize,
 ) {
     let target = headroom_1_125(m.len(), floor);
-    if m.capacity() > target {
+    if m.capacity() > crate::runtime::hash_usable_cap(target) {
         m.shrink_to(target);
     }
 }

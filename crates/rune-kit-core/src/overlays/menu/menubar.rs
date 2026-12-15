@@ -18,16 +18,16 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use rune::{El, HasPopup, Tx, el, row};
+use rune::{El, HasPopup, KeyHandler, StateAccess, Tx, el, row};
 
-use self::input::{ChangeBind, build_scrim, wire_compact_trigger, wire_popup_layer, wire_trigger};
+use self::input::{build_scrim, wire_compact_trigger, wire_popup_layer, wire_trigger};
 use super::super::overlay::{scrim_key, trigger_key};
 use super::super::popover::anchored;
 use super::access_key::{
     EnabledSlot, access_key_text, default_alt_activation, handle_closed_menubar_key,
     handle_menubar_activation_key, normalize_access_key,
 };
-use super::{AnyState, Closers, Menu, close_submenus, open_submenus, shield_surface};
+use super::{Closers, Menu, close_submenus, open_submenus, shield_surface};
 use crate::{Button, ButtonVariant, ControlSize, Kit, headless};
 
 /// Default horizontal spacing between menubar triggers, in points.
@@ -36,7 +36,7 @@ const DEFAULT_GAP: f32 = 2.0;
 /// Minimum tracked-entry count before sweeping dead menubars on insertion.
 const MAX_TRACKED_MENUBARS: usize = 64;
 
-pub(super) type OpenChangeFn = Rc<dyn Fn(&mut AnyState, Option<&str>, &mut Tx)>;
+pub(super) type OpenChangeFn = Rc<dyn Fn(StateAccess<'_>, Option<&str>, &mut Tx)>;
 
 /// Live per-runtime menubar state shared across [`Menubar::build_triggers`] and
 /// [`Menubar::build_overlay`] so trigger handlers inside a `rune::memo` subtree always see the
@@ -93,14 +93,14 @@ impl MenubarShared {
         self.active_return_to.borrow().clone()
     }
 
-    pub(super) fn close_submenus(&self, s: &mut AnyState, tx: &mut Tx) {
+    pub(super) fn close_submenus(&self, s: StateAccess<'_>, tx: &mut Tx) {
         let closers = self.active_closers.borrow_mut().take();
         if let Some(closers) = closers {
             close_submenus(&closers, s, tx);
         }
     }
 
-    pub(super) fn close_innermost_submenu(&self, s: &mut AnyState, tx: &mut Tx) -> bool {
+    pub(super) fn close_innermost_submenu(&self, s: StateAccess<'_>, tx: &mut Tx) -> bool {
         let innermost = {
             let mut slot = self.active_closers.borrow_mut();
             let Some(closers) = slot.as_ref() else {
@@ -115,7 +115,7 @@ impl MenubarShared {
             *slot = next;
             last
         };
-        innermost(s, false, tx);
+        innermost.call(s, false, tx);
         true
     }
 }
@@ -313,7 +313,7 @@ pub struct Menubar {
     slots: Vec<MenubarMenu>,
     compact_trigger: Option<El>,
     open: Option<String>,
-    change: Option<ChangeBind>,
+    change: Option<OpenChangeFn>,
     gap: f32,
     control_size: ControlSize,
     non_blocking_dismiss: bool,
@@ -418,7 +418,11 @@ impl Menubar {
         mut self,
         f: impl Fn(&mut S, Option<&str>, &mut Tx) + 'static,
     ) -> Self {
-        self.change = Some(ChangeBind::new(f));
+        self.change = Some(Rc::new(move |s: StateAccess<'_>, open: Option<&str>, tx: &mut Tx| {
+            if let Some(s) = s.cast::<S>() {
+                f(s, open, tx);
+            }
+        }));
         self
     }
 
@@ -632,16 +636,20 @@ impl Menubar {
             }
         }
 
-        if self.alt_activation && let Some(bind) = &self.change && !plan.enabled_slots.is_empty() {
+        if self.alt_activation && let Some(set) = &self.change && !plan.enabled_slots.is_empty() {
             let (mk, sl, sh, st) = (
                 self.key.clone(),
                 plan.enabled_slots.clone(),
                 plan.shared.clone(),
-                bind.set.clone(),
+                set.clone(),
             );
-            bar = (bind.menu_bar_key)(bar, Rc::new(move |s, ev, tx| handle_menubar_activation_key(s, ev, tx, &mk, &sl, &sh, &st, true)));
-            let (sl, sh, st) = (plan.enabled_slots.clone(), plan.shared.clone(), bind.set.clone());
-            bar = (bind.key)(bar, Rc::new(move |s, ev, tx| handle_closed_menubar_key(s, ev, tx, &sl, &sh.live_open, &st)));
+            bar = bar.on_menu_bar_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+                handle_menubar_activation_key(s, ev, tx, &mk, &sl, &sh, &st, true)
+            }));
+            let (sl, sh, st) = (plan.enabled_slots.clone(), plan.shared.clone(), set.clone());
+            bar = bar.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+                handle_closed_menubar_key(s, ev, tx, &sl, &sh.live_open, &st)
+            }));
             let sh = plan.shared.clone();
             bar = bar.on_focus_within_change_any(move |within, tx| if !within && sh.live_open.get().is_none() { tx.set_keyboard_cues(false); tx.clear_menu_return_focus(); });
         }
