@@ -208,10 +208,11 @@ fn reads_heap_bytes(r: &super::Reads) -> u64 {
         let cap = match read {
             Read::Caret(k, _) | Read::Layout(k, _) | Read::LayoutWith(k, _, _)
             | Read::AnchorPlacement(k, _) | Read::FieldSelection(k, _) => k.capacity(),
-            Read::Selection(_) | Read::WindowSize(_) | Read::WindowWidth(_)
+            Read::Selection(_) | Read::TouchSelection(_) | Read::WindowSize(_) | Read::WindowWidth(_)
             | Read::WindowHeight(_) | Read::VisibleViewport(_) | Read::UnoccludedViewportSize(_)
             | Read::KeyboardResizesViewport(_) | Read::WindowFocused(_) | Read::PopupOpen(..) | Read::EdrHeadroom(..)
             | Read::ShaderStatus(..) | Read::NetworkStatus(..) | Read::ClockGeneration(..)
+            | Read::ExternalGeneration(..)
             | Read::WallWake(..) | Read::SystemChrome(..) | Read::ShortcutsInhibitStatus(..) => 0,
         };
         bytes = bytes.saturating_add(cap as u64);

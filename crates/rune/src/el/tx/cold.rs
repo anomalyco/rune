@@ -203,6 +203,7 @@ tx_cold_fields! {
             /// `Tx::haptic`, in order.
             haptics: Vec<crate::Haptic>,
             open_paths: Vec<crate::open_path::PathRequest>,
+            open_with_paths: Vec<crate::open_path::OpenWithRequest>,
             /// `Tx::look_up`, in call order.
             look_ups: Vec<crate::look_up::PendingLookUp>,
             /// `AppHandle::*_url_scheme`: URL scheme status, claim, register, and restore requests.
@@ -218,6 +219,8 @@ tx_cold_fields! {
             /// Unkeyed wall-clock wake deadlines (nanoseconds since `UNIX_EPOCH`) queued via
             /// `Tx::wake_at_wall_time` or `Tx::wake_at_unix`.
             wall_wakes: Vec<i128>,
+            /// In-tree touch selection handle grab/drag/release operations, in call order.
+            touch_handle_ops: Vec<crate::runtime::selection::touch_ui::TouchHandleOp>,
         }
 
         or {
@@ -533,6 +536,7 @@ impl TxCold {
             || !self.frame_captures.is_empty()
             || !self.after_presented.is_empty()
             || self.select.is_some()
+            || !self.touch_handle_ops.is_empty()
             || self.field_menu_resolution.is_some()
             || self.popup_menu_resolution.is_some()
             || !self.drop_finishes.is_empty()

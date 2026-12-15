@@ -105,7 +105,8 @@ impl<'a> CodeView<'a> {
         self
     }
 
-    /// Opts into [`El::by_line`] per-line cached text layout when wrapping (`false` by default).
+    /// Opts into [`El::by_line`] per-line cached text layout for both wrapped and unwrapped
+    /// source views (`false` by default).
     pub fn by_line(mut self, on: bool) -> Self {
         self.by_line = on;
         self
@@ -218,10 +219,14 @@ impl<'a> CodeView<'a> {
         }
         code = if !self.wrap {
             code.nowrap()
+        } else if self.wrap_anywhere {
+            code.wrap_anywhere().wrap_greedy()
         } else {
-            let c_el = if self.wrap_anywhere { code.wrap_anywhere().wrap_greedy() } else { code.wrap().wrap_greedy() };
-            if self.by_line { c_el.by_line() } else { c_el }
+            code.wrap().wrap_greedy()
         };
+        if self.by_line {
+            code = code.by_line();
+        }
         code = attach_layout_observer(
             code,
             self.wrap,

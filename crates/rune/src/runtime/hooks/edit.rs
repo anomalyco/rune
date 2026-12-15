@@ -40,7 +40,7 @@ pub(crate) struct EditHooks {
     pub(in crate::runtime) with_focused_state_dyn: fn(
         &mut RuntimeCore,
         &mut dyn AppDriver,
-        &mut dyn FnMut(crate::states::States<'_>, &EditFn, &mut Tx) -> EditOutcome,
+        &mut dyn FnMut(crate::states::States<'_>, &EditFn, &mut Tx) -> (EditOutcome, crate::InputCause),
         bool,
         &mut Tx,
     ) -> bool,

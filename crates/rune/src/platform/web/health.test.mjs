@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, disposeAllGpuWatches, hasNavigatorGpu, isSoftwareDevice, probeWebGpuCanvas, restoreGpu, unconfigureWebGpuCanvas, watchGpu } from './health.js';
+import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, disposeAllGpuWatches, hasNavigatorGpu, isChromiumBrowser, isSoftwareDevice, probeWebGpuCanvas, restoreGpu, unconfigureWebGpuCanvas, watchGpu } from './health.js';
 
 test('restoreGpu clears foreign onuncapturederror without duplicating watchGpu listeners', async () => {
     let resolveLost;
@@ -698,4 +698,88 @@ test('probeWebGpuCanvas fails closed when device APIs, detached canvas creation,
         assert.equal(c.width, 0);
         assert.equal(c.height, 0);
     }
+});
+
+test('isChromiumBrowser detects Blink/Chromium via userAgentData.brands and UA while excluding Safari, iOS WebKit, and Firefox', () => {
+    // 1. userAgentData.brands takes precedence when populated (ignoring GREASE brands).
+    assert.equal(isChromiumBrowser({
+        userAgentData: {
+            brands: [
+                { brand: 'Not/A)Brand', version: '8' },
+                { brand: 'Chromium', version: '131' },
+                { brand: 'Google Chrome', version: '131' },
+            ],
+        },
+        userAgent: '',
+    }), true);
+    assert.equal(isChromiumBrowser({
+        userAgentData: {
+            brands: [
+                { brand: 'Not;A=Brand', version: '24' },
+                { brand: 'Microsoft Edge', version: '131' },
+                { brand: 'Chromium', version: '131' },
+            ],
+        },
+        userAgent: '',
+    }), true);
+    assert.equal(isChromiumBrowser({
+        userAgentData: {
+            brands: [{ brand: 'HeadlessChrome', version: '131' }],
+        },
+        userAgent: '',
+    }), true);
+    // Non-Chromium userAgentData.brands rejects even if UA contains Chrome/.
+    assert.equal(isChromiumBrowser({
+        userAgentData: {
+            brands: [{ brand: 'Not/A)Brand', version: '8' }, { brand: 'Firefox', version: '133' }],
+        },
+        userAgent: 'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36',
+    }), false);
+
+    // 2. Empty userAgentData.brands falls back to userAgent.
+    assert.equal(isChromiumBrowser({
+        userAgentData: { brands: [] },
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    }), true);
+
+    // 3. UA fallback: Chrome, Edge, Chromium, Electron -> true.
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    }), true);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0',
+    }), true);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) MyApp/1.0 Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36',
+    }), true);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Electron/33.0.0',
+    }), true);
+
+    // 4. Safari (macOS/iOS), iOS WebKit wrappers (CriOS, EdgiOS, FxiOS), and Firefox -> false.
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15',
+    }), false);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
+    }), false);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1',
+    }), false);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 EdgiOS/131.0.2903.51 Mobile/15E148 Safari/605.1.15',
+    }), false);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/132.0 Mobile/15E148 Safari/605.1.15',
+    }), false);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0',
+    }), false);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Chrome/131.0.0.0 Firefox/133.0',
+    }), false);
+
+    // 5. Missing/empty navigator -> false.
+    assert.equal(isChromiumBrowser(null), false);
+    assert.equal(isChromiumBrowser({}), false);
 });

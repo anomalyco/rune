@@ -40,10 +40,11 @@ pub(crate) use elements::GpuResourcesRead;
 pub(crate) use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
 pub(crate) use pick::{
     AnchorReadFn, ElementsReadFn, FrameDamageReadFn, LayoutReadFn, PickFn, PickRead, PickStackFn,
-    PresentedReadFn, ScrollOffsetReadFn, TextLineFn, TextOffsetFn,
+    PresentedReadFn, ScrollOffsetReadFn, TextHitFn, TextLineFn, TextOffsetFn,
 };
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub(crate) use keymap::{KeymapSnapshot, KeymapTxOp};
+pub use keys::InputCause;
 pub(crate) use keys::{InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
 pub use scroll::{ScrollFling, ScrollGlide};
@@ -63,6 +64,9 @@ mod test_support_tests;
 #[cfg(test)]
 #[path = "tx/wake_tests.rs"]
 mod wake_tests;
+
+#[cfg(test)]
+mod read_anchors_tests;
 
 #[cfg(test)]
 mod tests;
@@ -87,6 +91,8 @@ pub struct Tx {
     pub(crate) input_time: Option<crate::time::Instant>,
     /// `Tx::input_waiting`.
     pub(crate) input_waiting: bool,
+    /// `Tx::input_cause`.
+    pub(crate) input_cause: Option<InputCause>,
     pub(crate) physical_key: Option<crate::PhysicalKeyCode>,
     pub(crate) key_base: Option<char>,
     pub(crate) focused: Option<Box<str>>,
@@ -253,7 +259,7 @@ impl Tx {
         self.cold().is_some_and(|cold| {
             cold.scrolls()
                 || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
-                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic || !cold.retained_invalidations.is_empty()
+                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || !cold.touch_handle_ops.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic || !cold.retained_invalidations.is_empty()
         })
     }
 
@@ -286,6 +292,7 @@ impl Tx {
             && cold.frame_captures.is_empty()
             && cold.after_presented.is_empty()
             && cold.select.is_none()
+            && cold.touch_handle_ops.is_empty()
             && cold.field_menu_resolution.is_none()
             && cold.popup_menu_resolution.is_none()
             && cold.drop_finishes.is_empty()

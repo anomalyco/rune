@@ -39,6 +39,7 @@ pub(crate) use selection_rects::{
     FieldSelection, SELECTION, SelectedRange, boxes_moved, field_selection_key,
     field_selection_of, field_selection_read_key,
 };
+pub(crate) use selection::touch_ui::{TOUCH_SELECTION, touch_selection_moved};
 
 /// Extra measurements one commit may take while a read moves.
 pub(super) const PASSES: usize = 2;
@@ -191,6 +192,7 @@ pub(crate) struct LayoutRects {
     pub(crate) placements: Rc<HashMap<String, Option<(crate::Side, crate::Align)>>>,
     pub(crate) selection: Rc<[[f32; 4]]>,
     pub(crate) field_selection: FieldSelection,
+    pub(crate) touch_selection: Option<Rc<crate::TouchSelectionSnapshot>>,
 }
 
 impl std::ops::Deref for LayoutRects {

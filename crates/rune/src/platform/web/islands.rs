@@ -316,7 +316,7 @@ impl IslandManager {
                 }
                 r.note_redraw_delivered();
             }
-            self.redraw_slot(idx, proxy);
+            self.redraw_slot(idx, proxy, true);
             return true;
         }
         let slot = &mut self.slots[idx];
@@ -364,11 +364,11 @@ impl IslandManager {
     pub(super) fn resize_redraw(&mut self, window_id: WindowId, proxy: &EventLoopProxy<Wake>) {
         let Some(idx) = self.slots.iter().position(|s| s.window_id == window_id) else { return };
         if self.slots[idx].resize_redraw.fired() {
-            self.redraw_slot(idx, proxy);
+            self.redraw_slot(idx, proxy, false);
         }
     }
 
-    fn redraw_slot(&mut self, idx: usize, proxy: &EventLoopProxy<Wake>) {
+    fn redraw_slot(&mut self, idx: usize, proxy: &EventLoopProxy<Wake>, in_raf: bool) {
         let slot = &self.slots[idx];
         slot.resize_redraw.step(web_math::ResizeRedrawEvent::Drawing);
         let (fatal, should_unmount) = {
@@ -377,7 +377,7 @@ impl IslandManager {
             if let Some(why) = r.draw.gpu_mut().and_then(|side| side.renderer.poll_uber_check()) {
                 (Some(format!("The GPU rejected Rune's shader ({why}).")), false)
             } else {
-                frame::redraw_island(r, &slot.window, proxy)
+                frame::redraw_island(r, &slot.window, proxy, in_raf)
             }
         };
         if let Some(msg) = fatal {
@@ -451,8 +451,9 @@ impl IslandManager {
     /// Returns the earliest pending timer wake across all mounted islands, requesting immediate
     /// redraws for any visible idle island whose deadline has already arrived while avoiding
     /// `ControlFlow::WaitUntil` churn for visible islands with an armed rAF redraw.
-    pub(super) fn earliest_deadline(&self) -> Option<Instant> {
+    pub(super) fn earliest_deadline(&mut self) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
+        let mut to_unmount = Vec::new();
         for slot in &self.slots {
             let mut needs_redraw = false;
             {
@@ -461,10 +462,17 @@ impl IslandManager {
                 let _island = r.panic_target.enter();
                 let now = Instant::now();
                 let hidden = !slot.shared.is_visible();
+                if r.poll_first_ready_fallback(&slot.window, now) {
+                    to_unmount.push(slot.id);
+                    continue;
+                }
                 let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
                 if !covered {
                     r.reset_covered_trim();
-                    if r.step_rest(crate::window::RestEvent::Woke { now }) {
+                    let rest_redraw = r.step_rest(crate::window::RestEvent::Woke { now });
+                    let idle_reclaim = r.step_idle_surface_tick(now);
+                    if rest_redraw || idle_reclaim {
+                        if idle_reclaim { r.frame_cap.clear_deferred(); }
                         r.note_redraw_requested();
                         needs_redraw = true;
                     }
@@ -474,6 +482,7 @@ impl IslandManager {
                         r.commit_requests(&slot.window);
                     }
                 }
+                r.fold_first_ready_deadline(&mut earliest);
                 let rt = r.app.rt();
                 let Some(wall_start) = rt.wall_start else { continue };
                 let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
@@ -509,6 +518,9 @@ impl IslandManager {
                 slot.window.request_redraw();
             }
         }
+        for id in to_unmount {
+            self.unmount_island(id);
+        }
         earliest
     }
 
@@ -519,13 +531,17 @@ impl IslandManager {
         for slot in &self.slots {
             let mut running = slot.running.borrow_mut();
             let Some(r) = &mut *running else { continue };
+            let _island = r.panic_target.enter();
+            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Poll);
+            if r.poll_first_ready_fallback(&slot.window, now) {
+                to_unmount.push(slot.id);
+                continue;
+            }
             let covered = web_math::raf_wake::web_timer_wake_covered(
                 r.raf_wake,
                 !slot.shared.is_visible(),
                 r.suspended,
             );
-            let _island = r.panic_target.enter();
-            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Poll);
             if covered {
                 if r.handle_covered_timer_wake(&slot.window, now) {
                     to_unmount.push(slot.id);

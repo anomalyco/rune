@@ -282,12 +282,11 @@ fn init_gpu_and_renderer(
             Ok((gpu, renderer))
         }
         None => {
-            let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
+            Gpu::for_headless_setup(features, |gpu| {
                 Renderer::try_new_classified(&gpu.device, target_format)
                     .map_err(crate::render::SurfaceSetupError::from_shader)
             })
-            .map_err(|e| StartError::Headless(e.message))?;
-            Ok((Arc::new(gpu), renderer))
+            .map_err(|e| StartError::Headless(e.message))
         }
     }
 }
@@ -310,6 +309,14 @@ fn report_summary(
     }
     for req in win.app.rt_mut().host.take_path_requests() {
         eprintln!("rune: {} {} (headless: not opened)", req.action.verb(), req.path.display());
+    }
+    for req in win.app.rt_mut().host.take_open_with_requests() {
+        let paths: Vec<_> = req.paths.iter().map(|p| p.display().to_string()).collect();
+        eprintln!(
+            "rune: open_paths_with {} [{}] (headless: not opened)",
+            req.application.display(),
+            paths.join(", "),
+        );
     }
     let elapsed = wall.elapsed().as_secs_f64();
     let plural = if shot_count == 1 { "" } else { "s" };

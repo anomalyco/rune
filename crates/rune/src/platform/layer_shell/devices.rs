@@ -43,7 +43,7 @@ impl Dispatch<WlPointer, ()> for State {
                     // Until the surface sets a cursor, the pointer keeps the one it arrived with.
                     let (x, y) = (pointer::clean_wire(surface_x), pointer::clean_wire(surface_y));
                     state.step_pointer(pointer::Event::Reset);
-                    state.over = Over::Overlay { serial, cursor: None };
+                    state.over = Over::Overlay { serial, cursor: None, pos: (x, y) };
                     state.record_overlay_pointer(x, y);
                     state.input.push(Input::Move(x, y));
                 } else if let Some(output_id) = next_catcher {
@@ -57,6 +57,9 @@ impl Dispatch<WlPointer, ()> for State {
             }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } if state.over.inside_overlay() => {
                 let (x, y) = (pointer::clean_wire(surface_x), pointer::clean_wire(surface_y));
+                if let Over::Overlay { pos, .. } = &mut state.over {
+                    *pos = (x, y);
+                }
                 state.record_overlay_pointer(x, y);
                 state.input.push(Input::Move(x, y));
             }
@@ -84,6 +87,9 @@ impl Dispatch<WlPointer, ()> for State {
                 let pressed = button_state == wl_pointer::ButtonState::Pressed;
                 if pressed {
                     state.reset_compose();
+                    if let Over::Overlay { pos: (x, y), .. } = state.over {
+                        state.input.push(Input::Move(x, y));
+                    }
                 }
                 state.input_serial.step(activation_machine::InputEvent::PointerButton { serial, inside: true, pressed });
                 state.dnd.record_pointer_button(serial, true, pressed);

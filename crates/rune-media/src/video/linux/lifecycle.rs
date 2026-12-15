@@ -3,8 +3,9 @@
 //!
 //! Kept free of `unsafe` and Linux-only FFI so every unit test runs on every host OS.
 
-use std::sync::Mutex;
+use super::super::MediaStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Maximum consecutive preroll pull/downgrade retries before waiting for the next bus
 /// `AsyncDone` renegotiation event.
@@ -112,6 +113,13 @@ impl<T> DmabufLifecycle<T> {
         drop(drained);
     }
 
+    /// Permanently retains quarantined samples (and any late incomplete-read callbacks) when
+    /// teardown could not confirm `GST_STATE_NULL`, so DMA-BUFs are never returned to a
+    /// potentially still-running hardware decoder.
+    pub(super) fn retain_unstopped(self: Arc<Self>) {
+        std::mem::forget(self);
+    }
+
     #[cfg(test)]
     pub(super) fn quarantined_len(&self) -> usize {
         crate::lock::lock(&self.quarantine).samples.len()
@@ -217,4 +225,88 @@ pub(super) const fn replacement_pull_queue(applied_playing: bool) -> Replacement
 #[inline]
 pub(super) const fn should_await_replacement_on_live_downgrade(seeking: bool) -> bool {
     seeking
+}
+
+/// Shared handle to a [`MediaStream`] captured by GStreamer signal closures (`source-setup`,
+/// `need-data`, `seek-data`) and owned by `GstPipeline`.
+///
+/// Clearing the slot during teardown drops the backing stream deterministically even if `playbin`
+/// stays alive while an audio sink blocks inside `set_state(Null)`.
+#[derive(Clone)]
+pub(super) struct MediaStreamSlot(Arc<Mutex<Option<MediaStream>>>);
+
+impl MediaStreamSlot {
+    pub(super) fn new(stream: MediaStream) -> Self {
+        Self(Arc::new(Mutex::new(Some(stream))))
+    }
+
+    pub(super) fn get(&self) -> Option<MediaStream> {
+        crate::lock::lock(&self.0).clone()
+    }
+
+    /// Clears the slot and drops any previously held [`MediaStream`] outside the mutex lock.
+    pub(super) fn clear(&self) {
+        let prev = crate::lock::lock(&self.0).take();
+        drop(prev);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::{DmabufLifecycle, MediaStreamSlot};
+    use crate::video::MediaStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn clear_drops_backing_stream_while_signal_closure_clones_stay_alive() {
+        let bytes: Arc<[u8]> = Arc::from(&b"ftypmp42"[..]);
+        let stream = MediaStream::from_bytes(Arc::clone(&bytes), "video/mp4", "mp4");
+        assert_eq!(Arc::strong_count(&bytes), 2);
+
+        let pipeline_slot = MediaStreamSlot::new(stream);
+        let source_setup_slot = pipeline_slot.clone();
+        let appsrc_feed_slot = source_setup_slot.clone();
+        assert_eq!(Arc::strong_count(&bytes), 2);
+        assert!(source_setup_slot.get().is_some());
+
+        pipeline_slot.clear();
+        assert_eq!(Arc::strong_count(&bytes), 1, "clear must drop MediaStream immediately");
+        assert!(source_setup_slot.get().is_none());
+        assert!(appsrc_feed_slot.get().is_none());
+    }
+
+    #[test]
+    fn retain_unstopped_keeps_quarantined_and_late_samples_alive() {
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let lc = Arc::new(DmabufLifecycle::new());
+        let late_ref = Arc::clone(&lc);
+        lc.handle_read_result(
+            DropCounter(Arc::clone(&dropped)),
+            &Err("wait for the dmabuf copy: timed out".into()),
+        );
+        assert_eq!(lc.quarantined_len(), 1);
+
+        lc.retain_unstopped();
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        late_ref.handle_read_result(
+            DropCounter(Arc::clone(&dropped)),
+            &Err("wait for the dmabuf copy: device lost".into()),
+        );
+        assert_eq!(late_ref.quarantined_len(), 2);
+        drop(late_ref);
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            0,
+            "retain_unstopped must keep quarantined and late samples alive",
+        );
+    }
 }

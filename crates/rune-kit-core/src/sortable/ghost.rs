@@ -48,12 +48,22 @@ pub(crate) struct GhostPayload {
 /// Detached ghost snapshot cached by `.inline_ghost(false).build(...)` so a subsequent
 /// [`SortableList::build_ghost`](super::SortableList::build_ghost) call can render the same ghost
 /// without re-supplying items.
+/// Window-space drag anchor fed into [`SortableMeasure::update_ghost_offset`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GhostAnchor {
+    pub raw: [f32; 2],
+    pub pointer: [f32; 2],
+    pub grab_offset: [f32; 2],
+    pub locked_x: Option<f32>,
+}
+
 #[derive(Clone)]
 pub(crate) struct PendingGhost {
     pub item_id: String,
     pub content: El,
     pub opacity: f32,
     pub is_custom: bool,
+    pub flat_surface: bool,
 }
 
 pub(crate) fn fallback_ghost_size(snapshot: &SortableState, is_custom: bool) -> [f32; 2] {
@@ -89,6 +99,21 @@ pub(crate) fn clamp_ghost_window_pos(
     ghost_size: [f32; 2],
     opts: GhostOptions,
 ) -> [f32; 2] {
+    clamp_ghost_window_pos_with_grab(raw, None, None, locked_x, clamp_bounds, ghost_size, opts)
+}
+
+/// Variant of [`clamp_ghost_window_pos`] that caps ghost height to `bh` and clamps
+/// `grab_offset[1]` into `0.0..=capped_h` so tall items or compact custom ghosts never freeze
+/// `gy` at `by`.
+pub(crate) fn clamp_ghost_window_pos_with_grab(
+    raw: [f32; 2],
+    pointer: Option<[f32; 2]>,
+    grab_offset: Option<[f32; 2]>,
+    locked_x: Option<f32>,
+    clamp_bounds: Option<[f32; 4]>,
+    ghost_size: [f32; 2],
+    opts: GhostOptions,
+) -> [f32; 2] {
     let mut gx = if opts.lock_x {
         locked_x.filter(|x| x.is_finite()).unwrap_or(raw[0])
     } else {
@@ -105,13 +130,50 @@ pub(crate) fn clamp_ghost_window_pos(
         && bh > 0.0
     {
         let gw = if ghost_size[0].is_finite() { ghost_size[0].max(0.0) } else { 0.0 };
-        let gh = if ghost_size[1].is_finite() { ghost_size[1].max(0.0) } else { 0.0 };
+        let raw_gh = if ghost_size[1].is_finite() { ghost_size[1].max(0.0) } else { 0.0 };
+        let capped_h = raw_gh.min(bh);
+        if let (Some(pt), Some(grab)) = (pointer, grab_offset)
+            && pt[1].is_finite()
+            && grab[1].is_finite()
+        {
+            let clamped_grab_y = if capped_h > 0.0 { grab[1].clamp(0.0, capped_h) } else { grab[1].max(0.0) };
+            gy = pt[1] - clamped_grab_y;
+        }
         let max_x = (bx + bw - gw).max(bx);
-        let max_y = (by + bh - gh).max(by);
+        let max_y = (by + bh - capped_h).max(by);
         gx = gx.clamp(bx, max_x);
         gy = gy.clamp(by, max_y);
     }
     [gx, gy]
+}
+
+/// Clamps a `Lift`-mode item's vertical offset so its inner card stays inside
+/// `[vy, (vy + vh - card_h).max(vy)]` (with `card_h = dragged_h.min(vh)`), returning the clamped
+/// offset and the viewport height cap `Some(vh)` for `.max_h(vh).clip_soft(0.0)`.
+pub(crate) fn clamp_lift_shift(
+    raw_shift: f32,
+    dragged_rect: Option<[f32; 4]>,
+    scroll_delta: f32,
+    clamp_bounds: Option<[f32; 4]>,
+) -> (f32, Option<f32>) {
+    let (Some([_, start_y, _, dragged_h]), Some([_, vy, _, vh])) = (dragged_rect, clamp_bounds) else {
+        return (raw_shift, None);
+    };
+    if !start_y.is_finite()
+        || !dragged_h.is_finite()
+        || dragged_h <= 0.0
+        || !vy.is_finite()
+        || !vh.is_finite()
+        || vh <= 0.0
+    {
+        return (raw_shift, None);
+    }
+    let delta = if scroll_delta.is_finite() { scroll_delta } else { 0.0 };
+    let slot_y = start_y - delta;
+    let card_h = dragged_h.min(vh);
+    let max_y = (vy + vh - card_h).max(vy);
+    let clamped_y = (slot_y + raw_shift).clamp(vy, max_y);
+    (clamped_y - slot_y, Some(vh))
 }
 
 /// Builds the host-level floating copy used by [`SortableDragPresentation::Ghost`](super::SortableDragPresentation::Ghost)
@@ -121,11 +183,13 @@ pub(crate) fn clamp_ghost_window_pos(
 /// When `is_custom` is `false`, forces the dragged item's measured `dragged_rect()` dimensions onto
 /// the ghost (preserving exact cloned-content sizing). When `is_custom` is `true`, lets the custom
 /// ghost element size naturally without stretching it to the expanded source item's height.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_ghost_el(
     list_key: &str,
     content: El,
     is_custom: bool,
     opacity: f32,
+    flat_surface: bool,
     snapshot: &SortableState,
     measure: &SortableMeasure,
     k: &Kit,
@@ -137,7 +201,6 @@ pub(crate) fn build_ghost_el(
         .live_offset(measure.ghost_offset())
         .drawn_rect_into(measure.ghost_rect())
         .radius(k.radius.sm)
-        .fill(crate::over(k.c.layer_02, k.c.bg_base))
         .layer_opacity(alpha)
         .raise()
         .transition(Transition::none())
@@ -147,18 +210,35 @@ pub(crate) fn build_ghost_el(
         .hover_passes_below()
         .wheel_passes_below()
         .child(content);
+    if !flat_surface {
+        ghost = ghost.fill(crate::over(k.c.layer_02, k.c.bg_base));
+    }
     let drag_count = snapshot.dragging_ids().len();
     if drag_count > 1 {
         ghost = ghost.child(drag_count_badge(list_key, drag_count, k));
     }
+    let clamp_bh = measure
+        .ghost_options()
+        .clamp_to_viewport
+        .then(|| measure.clamp_bounds_rect())
+        .flatten()
+        .map(|r| r[3])
+        .filter(|&bh| bh.is_finite() && bh > 0.0);
     if !is_custom
         && let Some([_, _, w, h]) = snapshot.dragged_rect()
         && w > 0.0
         && h > 0.0
     {
-        ghost = ghost.size(w, h);
+        ghost = match clamp_bh {
+            Some(bh) => ghost.size(w, h.min(bh)).clip_soft(0.0),
+            None => ghost.size(w, h),
+        };
+    } else if is_custom
+        && let Some(bh) = clamp_bh
+    {
+        ghost = ghost.max_h(bh).clip_soft(0.0);
     }
-    k.elevate(ghost, &k.elevation.raised)
+    if flat_surface { ghost } else { k.elevate(ghost, &k.elevation.raised) }
 }
 
 pub(crate) fn drag_count_badge(list_key: &str, count: usize, k: &Kit) -> El {
@@ -193,14 +273,15 @@ pub(crate) fn finalize_eager_ghost(
     };
     let fallback = fallback_ghost_size(snapshot, payload.is_custom);
     measure.set_ghost_meta(payload.is_custom, fallback);
-    measure.update_ghost_offset(snapshot.ghost_position(), snapshot.ghost_locked_x());
+    measure.update_ghost_offset(snapshot.ghost_anchor());
     let pending = cache_detached.then(|| PendingGhost {
         item_id: snapshot.dragging_id().unwrap_or_default().to_owned(),
         content: payload.content.clone(),
         opacity,
         is_custom: payload.is_custom,
+        flat_surface: false,
     });
-    let el = build_ghost_el(list_key, payload.content, payload.is_custom, opacity, snapshot, measure, k);
+    let el = build_ghost_el(list_key, payload.content, payload.is_custom, opacity, false, snapshot, measure, k);
     (Some(el), pending)
 }
 
@@ -227,21 +308,21 @@ pub(crate) fn build_detached_ghost<S: 'static>(
             clamp_to_viewport: ghost_clamp_to_viewport.unwrap_or(prev.clamp_to_viewport),
         });
     }
-    let resolved: Option<(El, bool, f32)> = match (presentation, content) {
+    let resolved: Option<(El, bool, f32, bool)> = match (presentation, content) {
         (super::items::SortableDragPresentation::Ghost { opacity, .. }, super::list::ListContent::Flat(items))
             if !items.is_empty() =>
         {
-            extract_ghost_payload(items, drag_id).map(|p| (p.content, p.is_custom, opacity))
+            extract_ghost_payload(items, drag_id).map(|p| (p.content, p.is_custom, opacity, false))
         }
         (super::items::SortableDragPresentation::Ghost { opacity, .. }, super::list::ListContent::Grouped(groups))
             if !groups.is_empty() =>
         {
             extract_ghost_payload(groups.into_iter().flat_map(|g| g.items), drag_id)
-                .map(|p| (p.content, p.is_custom, opacity))
+                .map(|p| (p.content, p.is_custom, opacity, false))
         }
         _ => None,
     }
-    .or_else(|| measure.detached_ghost_for(drag_id).map(|p| (p.content, p.is_custom, p.opacity)))
+    .or_else(|| measure.detached_ghost_for(drag_id).map(|p| (p.content, p.is_custom, p.opacity, p.flat_surface)))
     .or_else(|| {
         let super::items::SortableDragPresentation::Ghost { opacity, .. } = presentation else {
             return None;
@@ -249,13 +330,13 @@ pub(crate) fn build_detached_ghost<S: 'static>(
         measure
             .virtual_measure()
             .cached_drag_content(drag_id)
-            .map(|(el, is_custom)| (el, is_custom, opacity))
+            .map(|(el, is_custom)| (el, is_custom, opacity, false))
     });
-    let (content, is_custom, opacity) = resolved?;
+    let (content, is_custom, opacity, flat_surface) = resolved?;
     let fallback = fallback_ghost_size(snapshot, is_custom);
     measure.set_ghost_meta(is_custom, fallback);
-    measure.update_ghost_offset(snapshot.ghost_position(), snapshot.ghost_locked_x());
-    Some(build_ghost_el(list_key, content, is_custom, opacity, snapshot, &measure, k))
+    measure.update_ghost_offset(snapshot.ghost_anchor());
+    Some(build_ghost_el(list_key, content, is_custom, opacity, flat_surface, snapshot, &measure, k))
 }
 
 pub(crate) struct ScrollWrapOptions {

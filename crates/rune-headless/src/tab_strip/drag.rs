@@ -57,8 +57,12 @@ struct ActiveLane {
     hi: usize,
 }
 
+fn sanitize_slop(points: f32) -> f32 {
+    if points.is_finite() && points > 0.0 { points } else { 0.0 }
+}
+
 /// App-owned gesture state for a reorderable [`super::TabStrip`].
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TabDragState {
     phase: TabDragPhase,
     lane: Option<ActiveLane>,
@@ -66,12 +70,44 @@ pub struct TabDragState {
     pub width_lock: Option<f32>,
     hovered: Option<String>,
     swallow_click: bool,
+    slop: f32,
+}
+
+impl Default for TabDragState {
+    fn default() -> Self {
+        Self {
+            phase: TabDragPhase::Idle,
+            lane: None,
+            width_lock: None,
+            hovered: None,
+            swallow_click: false,
+            slop: TAB_DRAG_SLOP,
+        }
+    }
 }
 
 impl TabDragState {
     /// Creates an idle [`TabDragState`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the pointer travel threshold in points before a press promotes to a drag (builder).
+    /// Negative and non-finite values clamp to `0.0`.
+    pub fn with_drag_threshold(mut self, points: f32) -> Self {
+        self.slop = sanitize_slop(points);
+        self
+    }
+
+    /// Updates the pointer travel threshold in points before a press promotes to a drag.
+    /// Negative and non-finite values clamp to `0.0`.
+    pub fn set_drag_threshold(&mut self, points: f32) {
+        self.slop = sanitize_slop(points);
+    }
+
+    /// Active pointer drag threshold in points (default [`TAB_DRAG_SLOP`]).
+    pub fn drag_threshold(&self) -> f32 {
+        self.slop
     }
 
     /// Current drag phase.
@@ -145,7 +181,8 @@ impl TabDragState {
         let Some(lane) = &self.lane else { return };
         let (index, pinned, pitch) = match self.phase {
             TabDragPhase::Pressed { index, pinned, pitch } => {
-                if along.hypot(cross) < TAB_DRAG_SLOP {
+                let dist = along.hypot(cross);
+                if dist <= 0.0 || dist < self.slop {
                     return;
                 }
                 (index, pinned, pitch)
@@ -206,7 +243,9 @@ impl TabDragState {
         cancel_cross: Option<f32>,
     ) -> TabDragCommit {
         let (along, cross) = match orientation {
-            Orientation::Horizontal => (drag.dx, drag.dy),
+            Orientation::Horizontal => {
+                (if drag.direction() == rune::Direction::Rtl { -drag.dx } else { drag.dx }, drag.dy)
+            }
             Orientation::Vertical => (drag.dy, drag.dx),
         };
         match drag.phase {

@@ -118,14 +118,26 @@ mod mac {
     static ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     static HOST1_DEFER: AtomicBool = AtomicBool::new(false);
 
-    pub fn main() {
-        if std::env::var_os(CASE).is_some() {
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_secs(15));
-                eprintln!("macos_quit_request: child timed out");
-                std::process::exit(99);
-            });
+    struct WatchdogGuard(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for WatchdogGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() { let _sent = tx.send(()); }
         }
+    }
+
+    pub fn main() {
+        let _watchdog = if std::env::var_os(CASE).is_some() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if matches!(rx.recv_timeout(Duration::from_secs(15)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    eprintln!("macos_quit_request: child timed out");
+                    std::process::exit(99);
+                }
+            });
+            Some(WatchdogGuard(Some(tx)))
+        } else {
+            None
+        };
         match rune::env::var(CASE).as_deref() {
             Some("no_hook_delegate_now") => case_no_hook_delegate_now(),
             Some("no_hook_terminate") => case_no_hook_terminate(),
@@ -272,9 +284,9 @@ mod mac {
             std::thread::spawn(move || {
                 let start = rune::time::now();
                 while HOOK_COUNT.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(5) {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(2));
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(10));
                 quit_handle.quit();
             });
         });

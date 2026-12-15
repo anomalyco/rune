@@ -77,9 +77,11 @@ mod wayland {
             .cpu_first(CpuFirst::Auto);
         let handle = app.handle();
         let timeout_handle = handle.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(10));
-            timeout_handle.quit();
+            if matches!(done_rx.recv_timeout(Duration::from_secs(10)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                timeout_handle.quit();
+            }
         });
 
         let sub_win = substrate.clone();
@@ -146,6 +148,7 @@ mod wayland {
             sub_close.borrow_mut().take();
         })
         .run();
+        let _sent = done_tx.send(());
 
         let g = globals_seen.load(Ordering::SeqCst);
         let s = syncs_seen.load(Ordering::SeqCst);

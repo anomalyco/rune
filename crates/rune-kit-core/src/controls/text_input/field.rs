@@ -123,7 +123,7 @@ impl TextField {
         let mut wrapper = row()
             .key("wrapper")
             .w_full()
-            .min_h(k.text_size(32.0))
+            .min_h(k.touch_floor(k.text_size(32.0)))
             .px(12.0)
             .py(if self.multiline { 6.0 } else { 0.0 })
             .center_y()

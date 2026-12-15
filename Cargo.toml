@@ -279,6 +279,36 @@ codegen-units = 16
 [profile.test.package."*"]
 opt-level = 2
 
+# Compile large test-harness crates unoptimised so test builds stay fast and within CI runner RAM,
+# while dependencies and leaf compute crates (rune-motion, rune-paint, rune-taffy, rune-svg,
+# rune-text, rune-image, rune-render, rune-core) remain at opt-level = 2.
+[profile.test.package.rune]
+opt-level = 0
+
+[profile.test.package.rune-kit-core]
+opt-level = 0
+
+[profile.test.package.rune-kit]
+opt-level = 0
+
+[profile.test.package.rune-headless]
+opt-level = 0
+
+[profile.test.package.rune-cli]
+opt-level = 0
+
+[profile.test.package.rune-psychoscript]
+opt-level = 0
+
+[profile.test.package.psychoscript-panel]
+opt-level = 0
+
+[profile.test.package.rune-www]
+opt-level = 0
+
+[profile.test.package.kit-gallery]
+opt-level = 0
+
 # Rapid targeted test loop: inherits test (dependencies stay at opt-level 2 so layout/text/png
 # remain fast), while compiling `rune` itself at opt-level 0 with debug = 0 to avoid multi-minute
 # -O2 codegen when filtering a few tests.

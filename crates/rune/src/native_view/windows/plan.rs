@@ -500,3 +500,23 @@ pub(crate) fn dcomp_under_plan_from_draws(draws: &[NativeViewDraw]) -> Vec<Dcomp
         .filter_map(|idx| DcompUnderState::from_draw(&draws[idx]))
         .collect()
 }
+
+/// Decides whether resizing a direct child `HWND` should pass `SWP_ASYNCWINDOWPOS`.
+///
+/// Returns `None` when `GetWindowThreadProcessId` could not resolve a live owning thread and
+/// process (`child_tid == 0 || child_pid == 0`), `Some(false)` for same-process children (keeping
+/// in-process child resizes synchronous and tear-free), and `Some(true)` for child `HWND`s owned
+/// by another process so `SetWindowPos` posts the resize asynchronously when the foreign thread
+/// runs on an unattached input queue (avoiding synchronous cross-process `SendMessage` stalls,
+/// though Win32 input-queue attachment can still synchronize the two threads).
+#[inline]
+pub(crate) const fn child_resize_uses_async_pos(
+    current_pid: u32,
+    child_tid: u32,
+    child_pid: u32,
+) -> Option<bool> {
+    if child_tid == 0 || child_pid == 0 {
+        return None;
+    }
+    Some(child_pid != current_pid)
+}

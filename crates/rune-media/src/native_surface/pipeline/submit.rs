@@ -80,9 +80,13 @@ impl SurfaceRenderer {
         if frames.is_empty() {
             self.queries_used
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            return self
+            let index = self
                 .importer
                 .submit_in_flight(queue, encoder, direct, Some(&self.completion));
+            if self.draws.is_empty() && !self.importer.has_pending_submit() {
+                self.completion.retire_when_idle();
+            }
+            return index;
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         self.importer.clear_pending_wake();

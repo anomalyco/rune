@@ -10,7 +10,7 @@
 //! All WAI-ARIA semantics, closed arrow stepping, modal dismissal, focus return, and floating
 //! placement delegate directly to [`crate::headless::Select`].
 
-use rune::{El, Icon, TextStyle, Transition, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, TextStyle, Transition, Tx, col, el, icon, row, spacer, text};
 use rune_motion::{Effect, Spring, SpringPair, tokens};
 
 pub use rune_headless::{SelectEvent, SelectOption, SelectOptionState, SelectPhase, SelectState};
@@ -53,6 +53,7 @@ fn trigger_metrics(k: &Kit, appearance: SelectAppearance, size: Option<ControlSi
             SelectAppearance::Field => (ControlSize::Large, k.text_size(28.0)),
         },
     };
+    let height = k.touch_floor(height);
     let (icon, chevron, chevron_box) = match resolved {
         ControlSize::Mini => (
             k.text_size(10.0),
@@ -121,6 +122,8 @@ pub struct Select {
     appearance: SelectAppearance,
     size: Option<ControlSize>,
     surface: PopupSurface,
+    focus_highlight: bool,
+    focus_highlight_color: Option<Color>,
 }
 
 impl Select {
@@ -137,6 +140,7 @@ impl Select {
             icon: None, leading: None, trailing: None, option_leading: None, invalid: false,
             state: State::Rest, appearance: SelectAppearance::Inline,
             size: None, surface: PopupSurface::default(),
+            focus_highlight: false, focus_highlight_color: None,
         }
     }
 
@@ -297,6 +301,23 @@ impl Select {
         /// Down or last option on Up when [`Self::current`] is `None`, and leave `Alt+Down`, Space,
         /// and pointer press opening the popup as usual.
         [call] step_closed(enabled: bool) => headless;
+        /// Controls whether held key repeats activate the trigger, step closed options, or pick
+        /// open popup options (default `true`). Pass `false` so holding `Enter` never opens and
+        /// immediately picks an option.
+        [call] key_repeat(enabled: bool) => headless;
+        /// Activates the focused trigger on `Enter` without requiring `Cx::press_on_return`
+        /// (default `false`).
+        [call] press_on_return(enabled: bool) => headless;
+        /// Marks the trigger with [`El::autofocus`](rune::El::autofocus) when enabled (default `false`).
+        [call] autofocus(enabled: bool) => headless;
+        /// Marks the active open listbox option with [`El::autofocus`](rune::El::autofocus) so
+        /// modal and popover focus lands directly on it even under `Cx::web_focus` (default `false`).
+        [call] popup_autofocus(enabled: bool) => headless;
+        /// Controls whether popup options emit `aria-posinset`/`aria-setsize` (default `true`).
+        [call] emit_position_in_set(enabled: bool) => headless;
+        /// Replaces trigger and option focus rings with a background highlight tint across both
+        /// [`SelectAppearance::Inline`] and [`SelectAppearance::Field`] (default `false`).
+        [set] focus_highlight(enabled: bool) => focus_highlight;
         [set] invalid(i: bool) => invalid;
         [set] appearance(a: SelectAppearance) => appearance;
         /// Scales the trigger to a [`ControlSize`], taking its height from `Kit::metrics.button`
@@ -393,6 +414,14 @@ impl Select {
         self
     }
 
+    /// Sets a custom background highlight tint for [`Self::focus_highlight`] (implies
+    /// `focus_highlight(true)`, overriding the default `k.c.hover` tint).
+    pub fn focus_highlight_color(mut self, color: Color) -> Self {
+        self.focus_highlight = true;
+        self.focus_highlight_color = Some(color);
+        self
+    }
+
     /// The field alone, for an app that opens its own menu or picker on press (`on_toggle`):
     /// `open` still turns the chevron and highlights the field, but no listbox is built.
     pub fn trigger(mut self, k: &Kit) -> El {
@@ -424,6 +453,7 @@ impl Select {
         let check_side = k.text_size(14.0);
         let overlay_motion = k.motion.overlay;
         let option_leading = self.option_leading;
+        let opt_hl = self.focus_highlight.then(|| self.focus_highlight_color.unwrap_or(hover));
 
         let max_h = self.max_height.unwrap_or_else(|| listbox_max_height(row_m.height));
         // About six and three-quarter rows tall at most by default, so a longer list shows its
@@ -495,7 +525,14 @@ impl Select {
                     item = item.fill(selected_fill);
                 }
                 if !opt.disabled {
-                    item = if opt.highlighted { item.fill(hover) } else { item.focus_highlight(hover) };
+                    let hl = opt_hl.unwrap_or(hover);
+                    item = if opt.highlighted {
+                        item.fill(hl)
+                    } else if opt_hl.is_some() {
+                        item.no_focus_ring().focus_highlight(hl)
+                    } else {
+                        item.focus_highlight(hl)
+                    };
                 } else {
                     item = item.layer_opacity(0.5);
                 }
@@ -570,22 +607,46 @@ impl Select {
             t.child(chevron_el)
         };
         let base = row().center_y();
+        let hl_color = self.focus_highlight.then(|| self.focus_highlight_color.unwrap_or(c.hover));
         let trigger = match self.appearance {
             SelectAppearance::Inline => {
                 let hover = self.state == State::Hover || open;
                 // select.css: the inline trigger takes the default ring, 2 out, while closed
-                // (opencode#64909).
-                let t = if open {
+                // (opencode#64909), unless opted into focus_highlight.
+                let t = if let Some(hl) = hl_color {
+                    if open || disabled {
+                        base.no_focus_ring()
+                    } else {
+                        base.no_focus_ring().focus_highlight(hl)
+                    }
+                } else if open {
                     base.no_focus_ring()
                 } else {
                     k.focus_ring_state(base, 2.0, 2.0, self.state == State::Focus)
                 };
-                let t = attach_children(
+                let mut t = attach_children(
                     t.h(m.height).pl(m.pl).pr(m.pr).py(m.py).gap(m.gap).radius(m.radius),
                     text(label).key("value").font(m.font).color(ink).truncate().a11y_hidden(),
                     icon(chevron, m.chevron).key("chevron").color(c.icon_muted).a11y_hidden(),
                 );
-                k.overlay_state(t, self.state, hover, !disabled)
+                if k.touch_controls() {
+                    t = t.min_w(crate::tokens::metrics::TOUCH_TARGET_MIN);
+                }
+                if let Some(hl) = hl_color {
+                    if hover {
+                        t.fill(c.hover)
+                    } else if self.state == State::Pressed {
+                        t.fill(c.pressed)
+                    } else if self.state == State::Focus && !open {
+                        t.fill(hl)
+                    } else if !disabled {
+                        t.press(c.pressed)
+                    } else {
+                        t
+                    }
+                } else {
+                    k.overlay_state(t, self.state, hover, !disabled)
+                }
             }
             SelectAppearance::Field => {
                 let t = if self.fill || (self.width.is_none() && k.fill_fields()) {
@@ -603,9 +664,23 @@ impl Select {
                         .child(icon(chevron, m.chevron).key("chevron").color(c.icon_muted))
                         .a11y_hidden(),
                 );
-                // select.css:34-35, 100-108: a 1 point ring just inside the box, in place of the
-                // shadow, while focus is in the closed field (`:focus-within`) or it's invalid.
-                if self.invalid && !disabled {
+                if let Some(hl) = hl_color {
+                    if self.invalid && !disabled {
+                        t = t.outline(1.0, -1.0, c.danger.fg).no_focus_ring();
+                        if !open {
+                            t = t.focus_highlight(hl);
+                        }
+                    } else if self.state == State::Focus && !open {
+                        t = k.elevate(t.fill(over(hl, c.bg_base)), k.elevation.input()).no_focus_ring();
+                    } else {
+                        t = k.elevate(t, k.elevation.input()).no_focus_ring();
+                        if !open && !disabled {
+                            t = t.focus_highlight(hl);
+                        }
+                    }
+                } else if self.invalid && !disabled {
+                    // select.css:34-35, 100-108: a 1 point ring just inside the box, in place of
+                    // the shadow, while focus is in the closed field (`:focus-within`) or invalid.
                     t = t.outline(1.0, -1.0, c.danger.fg).no_focus_ring();
                 } else if self.state == State::Focus && !open {
                     t = t.outline(1.0, -1.0, c.border_focus).no_focus_ring();

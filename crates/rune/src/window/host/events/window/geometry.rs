@@ -363,6 +363,9 @@ impl Host {
                 self.cancel_direct_manipulation();
                 self.reset_windows_input_pane_inset();
             }
+            if self.release_gpu_minimized.is_some() {
+                self.note_window_minimized(crate::time::now());
+            }
             return;
         }
         #[cfg(target_os = "windows")]
@@ -375,6 +378,13 @@ impl Host {
         let kb_inset_changed = self.sync_windows_input_pane_inset();
         #[cfg(not(target_os = "windows"))]
         let kb_inset_changed = false;
+        if self.release_gpu_minimized.is_some() {
+            if minimized {
+                self.note_window_minimized(crate::time::now());
+            } else {
+                self.note_window_restored();
+            }
+        }
         #[cfg(target_os = "windows")]
         if maximize_changed {
             self.sync_window_backdrop(true);

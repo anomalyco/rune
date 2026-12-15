@@ -26,7 +26,7 @@ impl El {
     /// [`El::selectable`] in place.
     pub fn set_selectable(&mut self, on: bool) -> &mut Self {
         if let Some(t) = &mut self.text {
-            if self.cold.input.is_some() || t.redacted || t.has_text_path() { return self; }
+            if t.redacted || t.has_text_path() || record_input_selectable(&mut self.cold, on, true) { return self; }
             if on {
                 crate::clipboard::register_clipboard();
                 crate::runtime::hooks::register_selection();
@@ -50,7 +50,7 @@ impl El {
             return;
         }
         if let Some(t) = &mut self.text {
-            if self.cold.input.is_some() || t.redacted || t.has_text_path() {
+            if t.redacted || t.has_text_path() || record_input_selectable(&mut self.cold, true, false) {
                 return;
             }
             t.selectable = true;
@@ -332,4 +332,18 @@ impl El {
 pub fn edit_access_opt<S, F: for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit>>(f: F) -> F {
     crate::runtime::hooks::register_edit();
     f
+}
+
+/// Records [`El::selectable`] on a [`text_input`](crate::text_input)'s [`InputSpec`] without
+/// setting `TextSpec::selectable` until flatten demotes an eligible read-only field.
+fn record_input_selectable(cold: &mut ElColdSlot, on: bool, register: bool) -> bool {
+    let Some(inp) = cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) else {
+        return false;
+    };
+    if on && register {
+        crate::clipboard::register_clipboard();
+        crate::runtime::hooks::register_selection();
+    }
+    inp.selectable = on;
+    true
 }

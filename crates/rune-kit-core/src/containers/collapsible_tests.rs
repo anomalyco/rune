@@ -386,7 +386,7 @@ fn accordion_consumes_disclosure_and_preserves_golden_without_controls() {
     let content = req_a11y(item0, "content");
     assert_eq!(trig["role"], "button");
     assert!(states(trig).contains(&"expanded"));
-    assert!(trig.get("controls").is_none(), "Accordion omits controls to keep disclosures-open.json unchanged: {trig}");
+    assert_eq!(trig["controls"], json!(["content"]));
     assert_eq!(content["role"], "region");
     assert_eq!(content["name"], "General");
 

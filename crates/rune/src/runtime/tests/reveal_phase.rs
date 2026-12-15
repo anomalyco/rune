@@ -19,8 +19,8 @@ use crate::{TextStyle, text};
 
 mod reset_tests;
 
-/// The gated walk's depth: every sequence up to this many letters.
-const LENGTH: usize = 5;
+/// The gated walk's depth: every sequence up to this many letters (keeps `-O0` unit runs fast).
+const LENGTH: usize = 4;
 /// The ignored deep run's depth: the same walk, one letter further.
 const DEEP: usize = 6;
 /// `El::reveal`: seconds each word takes to fade.

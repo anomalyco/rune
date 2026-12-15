@@ -19,15 +19,28 @@ thread_local! {
 }
 
 #[inline]
-fn fixed_uniform_cell_height(row: &El) -> Option<f32> {
+pub(in crate::runtime::commit) fn set_uniform_grid_cell_h(hint: Option<(NodeId, u64, u32)>) { UNIFORM_GRID_CELL_H.set(hint); }
+#[inline]
+fn cold_blocks_fixed_height(c: &crate::el::ElCold) -> bool {
+    c.memo.is_some() || c.input.is_some() || c.rare.get().is_some_and(|r| {
+        r.above.is_some() || r.portal.is_some() || r.span_y_of.is_some() || r.aspect_fit != 0.0
+            || r.ride_bottom.is_some() || r.growth.is_some() || r.sticky.is_some() || !r.live.is_empty()
+            || r.virtual_rows.is_some() || r.virtual_items.is_some() || r.on_path.is_some() || r.matched.is_some()
+    })
+}
+
+#[inline]
+pub(in crate::runtime::commit) fn fixed_uniform_cell_height(row: &El) -> Option<f32> {
     use taffy::style::{BoxSizing, CompactLength, CoreStyle, Display};
     let len = |r: CompactLength| (r.tag() == CompactLength::LENGTH_TAG).then(|| r.value()).filter(|&v| v >= 0.0 && !v.is_sign_negative() && v.is_finite());
-    if !row.cold.is_empty() || row.text.is_some() || row.vis.cold.get().is_some_and(|v| v.border_layout || v.pixels.is_some()) { return None; }
+    if row.text.is_some() || row.vis.cold.get().is_some_and(|v| v.border_layout) || row.cold.get().is_some_and(cold_blocks_fixed_height) { return None; }
     let s = &row.style;
     if s.display() == Display::None || s.position().is_out_of_flow() || s.box_sizing() != BoxSizing::BorderBox
         || s.aspect_ratio().is_some() || s.is_replaced() || s.is_compressible_replaced()
         || !s.min_size().height.is_auto() || !s.max_size().height.is_auto()
     { return None; }
+    let m = s.margin();
+    if len(m.top.into_raw()) != Some(0.0) || len(m.bottom.into_raw()) != Some(0.0) { return None; }
     let h = len(s.size().height.into_raw())?;
     let (p, b) = (s.padding(), s.border());
     let pb_h = len(p.top.into_raw())? + len(b.top.into_raw())? + len(p.bottom.into_raw())? + len(b.bottom.into_raw())?;
@@ -524,7 +537,7 @@ fn measure_one_virtual(
     if v.is_grid() {
         let same_grid = ctx.splice_undo.is_none() && !v.keys.is_empty() && ctx.node_index.is_same_grid(nodes[ci].id);
         let skip_grid_measure = same_grid && ctx.node_index.last_solve_taffy_visits() == Some(0);
-        let uniform_h = (!skip_grid_measure && same_grid && !v.has_grid_full_rows() && v.pinned_headers.is_empty() && !nodes[ci].in_whole_rows())
+        let uniform_h = (!skip_grid_measure && ctx.splice_undo.is_none() && !v.keys.is_empty() && !v.has_grid_full_rows() && v.pinned_headers.is_empty() && !nodes[ci].in_whole_rows())
             .then_some(ctx.uniform_grid_hint).flatten()
             .filter(|&(gid, commits, hb)| gid == nodes[ci].id && commits == ctx.commits && nodes.get(ci + 1).is_none_or(|c| c.parent() != Some(ci) || c.local.h.to_bits() == hb))
             .map(|(_, _, hb)| f32::from_bits(hb));
@@ -680,7 +693,7 @@ fn collect_offscreen_pin(
     state: crate::states::StatesRef<'_>,
 ) {
     let before = pins.texts().len();
-    selectable::virtual_selection::collect_row_into_pins_with_state(pins, row, path, key, index, list_group, inert, selection_off, state);
+    selectable::virtual_selection::collect_row_into_pins_with_state(pins, row, path, key, index, list_group, inert, selection_off, in_secure, state);
     if let Some(fm) = frozen_texts && let Some((texts, _)) = pins.text_buffers() {
         crate::runtime::hooks::apply_frozen_offscreen(row, path, key, freeze_while_selected, in_secure, fm, &mut texts[before..]);
     }

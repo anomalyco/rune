@@ -218,6 +218,7 @@ impl AnyHost for Host {
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
             .chain(self.rest.wake_deadline(paced, settled_idle, now))
+            .chain(self.minimized_gpu.deadline())
             .chain(self.retire.deadline())
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))

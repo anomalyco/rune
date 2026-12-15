@@ -19,6 +19,7 @@ use super::labels::{LabelsFn, SortableLabel};
 use super::machine::{SortableDropOnto, SortableKeyboardMode, SortableMove, SortableMultiMove, SortableState};
 use super::measure::for_list;
 use super::roles::{SortableItemRole, apply_container_a11y};
+use super::types::SortableLiftStyle;
 use super::virtual_rows::{VirtualBuildArgs, VirtualOptions, VirtualSpec, build_virtual_list};
 use crate::Kit;
 use crate::overlays::combobox::builder_setters;
@@ -60,8 +61,10 @@ pub struct SortableList<S: 'static> {
     decorate_viewport: Option<Box<dyn FnOnce(El) -> El>>,
     keyboard_mode: SortableKeyboardMode,
     presentation: SortableDragPresentation,
+    lift_style: SortableLiftStyle,
     ghost_lock_x: Option<bool>,
     ghost_clamp_to_viewport: Option<bool>,
+    clamp_drag_to_viewport: Option<bool>,
     inline_ghost: bool,
     allow_drop_onto: bool,
     motion: Option<Spring>,
@@ -96,8 +99,10 @@ impl<S: 'static> SortableList<S> {
             decorate_viewport: None,
             keyboard_mode: SortableKeyboardMode::Standard,
             presentation: SortableDragPresentation::default(),
+            lift_style: SortableLiftStyle::default(),
             ghost_lock_x: None,
             ghost_clamp_to_viewport: None,
+            clamp_drag_to_viewport: None,
             inline_ghost: true,
             allow_drop_onto: false,
             motion: None,
@@ -237,6 +242,9 @@ impl<S: 'static> SortableList<S> {
         /// Configures how pointer-dragged items are presented (default
         /// [`SortableDragPresentation::Lift`]).
         [set] drag_presentation(presentation: SortableDragPresentation) => presentation;
+        /// Configures the visual surface treatment of the dragged item in
+        /// [`SortableDragPresentation::Lift`] (default [`SortableLiftStyle::Elevated`]).
+        [set] lift_style(style: SortableLiftStyle) => lift_style;
         /// Locks the floating drag ghost horizontally to the dragged item's column `x` origin in
         /// [`SortableDragPresentation::Ghost`] (default `false`, unconstrained 2D).
         [some] ghost_lock_x(lock: bool) => ghost_lock_x;
@@ -244,6 +252,10 @@ impl<S: 'static> SortableList<S> {
         /// list container's bounds when not scrollable) in [`SortableDragPresentation::Ghost`]
         /// (default `false`, unclamped).
         [some] ghost_clamp_to_viewport(clamp: bool) => ghost_clamp_to_viewport;
+        /// Clamps the active pointer-drag visual inside the scroll viewport (falling back to the
+        /// list container's bounds when not scrollable) in both [`SortableDragPresentation::Ghost`]
+        /// and [`SortableDragPresentation::Lift`] (default `false`).
+        [some] clamp_drag_to_viewport(clamp: bool) => clamp_drag_to_viewport;
         /// Controls whether [`Self::build`] mounts the floating drag ghost inside the list/scroll
         /// container (default `true`). Set `false` when mounting the ghost separately via
         /// [`Self::build_ghost`], or prefer [`Self::build_with_ghost`] / [`Self::build_layered`].
@@ -407,7 +419,7 @@ impl<S: 'static> SortableList<S> {
             &self.key,
             self.presentation,
             self.ghost_lock_x,
-            self.ghost_clamp_to_viewport,
+            self.clamp_drag_to_viewport.or(self.ghost_clamp_to_viewport),
             self.content,
             &self.snapshot,
             k,
@@ -423,9 +435,10 @@ impl<S: 'static> SortableList<S> {
             effective_scroll.map(|_| scroll_viewport_key(&self.key)).or_else(|| self.external_scroll_key.clone());
         measure.configure_host_mode(inline_ghost, effective_scroll.is_some(), self.external_scroll_key.is_some());
         measure.set_cross_group(self.cross_group);
+        let clamp_drag = self.clamp_drag_to_viewport.unwrap_or(false);
         measure.set_ghost_options(GhostOptions {
             lock_x: self.ghost_lock_x.unwrap_or(false),
-            clamp_to_viewport: self.ghost_clamp_to_viewport.unwrap_or(false),
+            clamp_to_viewport: self.clamp_drag_to_viewport.or(self.ghost_clamp_to_viewport).unwrap_or(false),
         });
 
         let scroll_opts = ScrollWrapOptions {
@@ -452,6 +465,8 @@ impl<S: 'static> SortableList<S> {
                         gap: self.gap,
                         keyboard_mode: self.keyboard_mode,
                         presentation: self.presentation,
+                        lift_style: self.lift_style,
+                        clamp_drag_to_viewport: clamp_drag,
                         allow_drop_onto: self.allow_drop_onto,
                         list_spring,
                         snapshot: self.snapshot,
@@ -485,6 +500,8 @@ impl<S: 'static> SortableList<S> {
                     on_layout: self.on_layout.take(),
                     keyboard_mode: self.keyboard_mode,
                     presentation: self.presentation,
+                    lift_style: self.lift_style,
+                    clamp_drag_to_viewport: clamp_drag,
                     allow_drop_onto: self.allow_drop_onto,
                     list_spring,
                     snapshot: self.snapshot,
@@ -515,6 +532,8 @@ impl<S: 'static> SortableList<S> {
                     on_layout: self.on_layout.take(),
                     keyboard_mode: self.keyboard_mode,
                     presentation: self.presentation,
+                    lift_style: self.lift_style,
+                    clamp_drag_to_viewport: clamp_drag,
                     allow_drop_onto: self.allow_drop_onto,
                     list_spring,
                     snapshot: self.snapshot,

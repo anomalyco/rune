@@ -506,6 +506,388 @@ fn same_frame_consecutive_keys_see_live_caret_and_custom_geometry_respects_affin
 }
 
 #[test]
+fn same_commit_up_down_caret_column_preservation_across_wrapped_blocks() {
+    struct Blocks {
+        a: TextEdit,
+        b: TextEdit,
+        transfers: usize,
+        erased_off: Option<usize>,
+    }
+
+    fn view(s: &Blocks, _: &mut Cx<Blocks>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        col()
+            .size(130.0, 260.0)
+            .gap(12.0)
+            .child(
+                text_input(&s.a, st)
+                    .key("a")
+                    .w_full()
+                    .on_edit(|s: &mut Blocks| &mut s.a)
+                    .on_input_key(|_: &mut Blocks, ev, tx| {
+                        if ev.key == Key::Down && tx.input_at_visual_edge("a", false) == Some(true) {
+                            let cx = tx.input_caret("a").expect("focused caret rect")[0];
+                            tx.focus("b", false);
+                            tx.text_offset_on_edge_line("b", true, cx, |s: &mut Blocks, off, _| {
+                                s.a.focused = false;
+                                s.b.focused = true;
+                                s.b.set_caret(off.expect("edge offset on b"));
+                                s.transfers += 1;
+                            });
+                            tx.text_offset_on_edge_line_erased("b", true, cx, |mut access, off, _| {
+                                if let Some(s) = access.cast::<Blocks>() {
+                                    s.erased_off = off;
+                                }
+                            });
+                            return true;
+                        }
+                        false
+                    }),
+            )
+            .child(
+                text_input(&s.b, st)
+                    .key("b")
+                    .w_full()
+                    .on_edit(|s: &mut Blocks| &mut s.b)
+                    .on_input_key(|_: &mut Blocks, ev, tx| {
+                        if ev.key == Key::Up && tx.input_at_visual_edge("b", true) == Some(true) {
+                            let cx = tx.input_caret("b").expect("focused caret rect")[0];
+                            tx.focus("a", false);
+                            tx.text_offset_on_edge_line("a", false, cx, |s: &mut Blocks, off, _| {
+                                s.b.focused = false;
+                                s.a.focused = true;
+                                s.a.set_caret(off.expect("edge offset on a"));
+                                s.transfers += 1;
+                            });
+                            return true;
+                        }
+                        false
+                    }),
+            )
+    }
+
+    let mut a = TextEdit::new("alpha beta gamma delta epsilon zeta");
+    a.focused = true;
+    let b = TextEdit::new("one two three four five six seven eight");
+    let mut rt = Runtime::new(
+        Blocks {
+            a,
+            b,
+            transfers: 0,
+            erased_off: None,
+        },
+        view,
+        (130.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Ensure both blocks actually soft-wrap onto multiple visual lines.
+    let (_, a_total) = rt.input_visual_line("a").unwrap();
+    let (_, b_total) = rt.input_visual_line("b").unwrap();
+    assert!(a_total >= 2 && b_total >= 2, "expected wrapped blocks: a={a_total}, b={b_total}");
+
+    // Place caret mid-way along block `a`'s last visual line.
+    let a_end = rt.state.a.text.len();
+    let a_last_start = rt.text_line("a", a_end).unwrap().start;
+    let mid_a = rt.state.a.text.floor_char_boundary((a_last_start + a_end) / 2);
+    assert!(mid_a > a_last_start && mid_a < a_end);
+    rt.state.a.set_caret(mid_a);
+    rt.invalidate();
+    rt.frame(0.0);
+    let a_caret_x = rt.input_caret("a").unwrap()[0];
+    assert!(a_caret_x > 10.0, "caret should sit inside the line, not at x=0: {a_caret_x}");
+
+    // Single Down key -> single frame(): lands directly at matching column on `b`'s first line
+    // with ZERO intermediate byte-0 frame.
+    rt.key(key(Key::Down));
+    rt.frame(0.0);
+    assert_eq!(rt.state.transfers, 1);
+    assert!(rt.state.b.focused && !rt.state.a.focused);
+    assert_eq!(rt.state.erased_off, Some(rt.state.b.focus));
+    assert!(rt.state.b.focus > 0, "must not pass through byte 0 on first commit");
+    assert_eq!(rt.input_visual_line("b").unwrap().0, 0, "must land on first visual line of b");
+    let b_caret_x = rt.input_caret("b").unwrap()[0];
+    assert!(
+        (b_caret_x - a_caret_x).abs() <= 12.0,
+        "column drifted on Down: a={a_caret_x}, b={b_caret_x}"
+    );
+
+    // Single Up key -> single frame(): returns directly to `a`'s last visual line near same column.
+    rt.key(key(Key::Up));
+    rt.frame(0.0);
+    assert_eq!(rt.state.transfers, 2);
+    assert!(rt.state.a.focused && !rt.state.b.focused);
+    assert_eq!(rt.input_visual_line("a").unwrap().0 + 1, a_total);
+    let a_back_x = rt.input_caret("a").unwrap()[0];
+    assert!(
+        (a_back_x - b_caret_x).abs() <= 12.0,
+        "column drifted on Up: b={b_caret_x}, a_back={a_back_x}"
+    );
+}
+
+#[test]
+fn input_caret_matches_cx_caret_across_scroll_hscroll_ime_geometry_and_shift_selection() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Parity {
+        edit: TextEdit,
+        single_line: bool,
+        use_geom: bool,
+        cx_caret: Rc<Cell<Option<[f32; 4]>>>,
+        tx_caret: Option<[f32; 4]>,
+    }
+
+    fn view(s: &Parity, cx: &mut Cx<Parity>) -> El {
+        s.cx_caret.set(cx.caret("field"));
+        let mut field = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+            .key("field")
+            .w(120.0)
+            .on_edit(|s: &mut Parity| &mut s.edit)
+            .on_input_key(|s: &mut Parity, _, tx| {
+                s.tx_caret = tx.input_caret("field");
+                true
+            });
+        if s.single_line {
+            field = field.single_line().h(26.0);
+        }
+        if s.use_geom {
+            let lines = vec![TextGeometryLine {
+                range: 0..s.edit.text.len(),
+                rect: [0.0, 0.0, 100.0, 18.0],
+                carets: (0..=s.edit.text.chars().count()).map(|k| k as f32 * 8.0).collect(),
+            }];
+            field = field.text_geometry(lines).size(120.0, 26.0);
+        }
+        col()
+            .key("vp")
+            .size(160.0, 50.0)
+            .scroll(crate::ScrollSpec { stick_bottom: false })
+            .child(crate::el().h(40.0))
+            .child(field)
+            .child(crate::el().h(80.0))
+    }
+
+    // 1. Vertical scroll + Shift selection (anchor != focus) parity.
+    let mut edit = TextEdit::new("hello world\nsecond line");
+    edit.focused = true;
+    edit.anchor = 0;
+    edit.focus = 6;
+    let cx_caret = Rc::new(Cell::new(None));
+    let mut rt = Runtime::new(
+        Parity {
+            edit,
+            single_line: false,
+            use_geom: false,
+            cx_caret: cx_caret.clone(),
+            tx_caret: None,
+        },
+        view,
+        (160.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 25.0));
+    rt.frame(0.0);
+    rt.invalidate();
+    rt.frame(0.0);
+    let rt_rect = rt.input_caret("field").expect("runtime caret");
+    assert_eq!(cx_caret.get(), Some(rt_rect), "vertical scroll Cx::caret parity");
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods { shift: true, ..Mods::default() },
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.tx_caret, Some(rt_rect), "non-empty Shift selection still reads active focus x");
+
+    // 2. Active IME preedit parity.
+    rt.state.edit.set_caret(5);
+    rt.invalidate();
+    rt.frame(0.0);
+    rt.ime(crate::Ime::Preedit("かん".into(), Some((3, 3)), Vec::new()));
+    rt.frame(0.0);
+    rt.invalidate();
+    rt.frame(0.0);
+    let ime_rt = rt.input_caret("field").expect("ime caret");
+    assert_eq!(cx_caret.get(), Some(ime_rt), "IME preedit Cx::caret parity");
+    rt.key(key(Key::Down));
+    rt.frame(0.0);
+    assert_eq!(rt.state.tx_caret, Some(ime_rt));
+    rt.ime(crate::Ime::Commit("漢".into()));
+    rt.frame(0.0);
+
+    // 3. Single-line horizontal scroll parity.
+    let mut long = TextEdit::new("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    long.focused = true;
+    long.set_caret(long.text.len());
+    rt.state.edit = long;
+    rt.state.single_line = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    rt.invalidate();
+    rt.frame(0.0);
+    let hscroll_rt = rt.input_caret("field").expect("hscroll caret");
+    assert_eq!(cx_caret.get(), Some(hscroll_rt), "single-line hscroll Cx::caret parity");
+    rt.key(key(Key::Down));
+    rt.frame(0.0);
+    assert_eq!(rt.state.tx_caret, Some(hscroll_rt));
+
+    // 4. Custom El::text_geometry parity.
+    let mut g_edit = TextEdit::new("abcdef");
+    g_edit.focused = true;
+    g_edit.set_caret(3);
+    rt.state.edit = g_edit;
+    rt.state.single_line = false;
+    rt.state.use_geom = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    rt.invalidate();
+    rt.frame(0.0);
+    let geom_rt = rt.input_caret("field").expect("geom caret");
+    assert_eq!(cx_caret.get(), Some(geom_rt), "text_geometry Cx::caret parity");
+    rt.key(key(Key::Down));
+    rt.frame(0.0);
+    assert_eq!(rt.state.tx_caret, Some(geom_rt));
+}
+
+#[test]
+fn scaled_and_rotated_source_fields_preserve_caret_column_via_input_caret() {
+    struct Transformed {
+        plain: TextEdit,
+        scaled: TextEdit,
+        rotated: TextEdit,
+        dst: TextEdit,
+        tx_scaled_caret: Option<[f32; 4]>,
+        tx_rotated_caret: Option<[f32; 4]>,
+        rotated_roundtrip: Option<usize>,
+    }
+
+    fn view(s: &Transformed, _: &mut Cx<Transformed>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        col()
+            .size(300.0, 320.0)
+            .gap(16.0)
+            .child(
+                text_input(&s.plain, st)
+                    .key("plain")
+                    .w(160.0)
+                    .on_edit(|s: &mut Transformed| &mut s.plain),
+            )
+            .child(
+                text_input(&s.scaled, st)
+                    .key("scaled")
+                    .w(160.0)
+                    .origin(0.0, 0.0)
+                    .scale(1.5)
+                    .on_edit(|s: &mut Transformed| &mut s.scaled)
+                    .on_input_key(|s: &mut Transformed, ev, tx| {
+                        s.tx_scaled_caret = tx.input_caret("scaled");
+                        if ev.key == Key::Down && tx.input_at_visual_edge("scaled", false) == Some(true) {
+                            let cx = tx.input_caret("scaled").unwrap()[0];
+                            tx.focus("dst", false);
+                            tx.text_offset_on_edge_line("dst", true, cx, |s: &mut Transformed, off, _| {
+                                s.scaled.focused = false;
+                                s.dst.focused = true;
+                                s.dst.set_caret(off.unwrap());
+                            });
+                            return true;
+                        }
+                        false
+                    }),
+            )
+            .child(
+                text_input(&s.dst, st)
+                    .key("dst")
+                    .w(240.0)
+                    .on_edit(|s: &mut Transformed| &mut s.dst),
+            )
+            .child(
+                text_input(&s.rotated, st)
+                    .key("rotated")
+                    .w(160.0)
+                    .rotate(0.25)
+                    .on_edit(|s: &mut Transformed| &mut s.rotated)
+                    .on_input_key(|s: &mut Transformed, _, tx| {
+                        s.tx_rotated_caret = tx.input_caret("rotated");
+                        let cx = s.tx_rotated_caret.unwrap()[0];
+                        tx.text_offset_on_edge_line("rotated", false, cx, |s: &mut Transformed, off, _| {
+                            s.rotated_roundtrip = off;
+                        });
+                        true
+                    }),
+            )
+    }
+
+    let mut plain = TextEdit::new("abcdef\nghijkl");
+    plain.set_caret(10);
+    let mut scaled = TextEdit::new("abcdef\nghijkl");
+    scaled.focused = true;
+    scaled.set_caret(10);
+    let mut rotated = TextEdit::new("abcdef\nghijkl");
+    rotated.set_caret(10);
+    let dst = TextEdit::new("0123456789abcdefghij");
+
+    let mut rt = Runtime::new(
+        Transformed {
+            plain,
+            scaled,
+            rotated,
+            dst,
+            tx_scaled_caret: None,
+            tx_rotated_caret: None,
+            rotated_roundtrip: None,
+        },
+        view,
+        (300.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Scaled input_caret reflects 1.5x height & horizontal advance vs unscaled twin.
+    let plain_rect = rt.input_caret("plain").unwrap();
+    let plain_box = rt.presented("plain").unwrap().0;
+    let scaled_rect = rt.input_caret("scaled").unwrap();
+    let scaled_box = rt.presented("scaled").unwrap().0;
+    let plain_dx = plain_rect[0] - plain_box[0];
+    let scaled_dx = scaled_rect[0] - scaled_box[0];
+    assert!(
+        (scaled_dx - plain_dx * 1.5).abs() <= 1.0,
+        "scaled caret x offset must scale by 1.5x: plain_dx={plain_dx}, scaled_dx={scaled_dx}"
+    );
+    assert!(
+        (scaled_rect[3] - plain_rect[3] * 1.5).abs() <= 1.0,
+        "scaled caret height must scale by 1.5x: plain_h={}, scaled_h={}",
+        plain_rect[3],
+        scaled_rect[3]
+    );
+
+    // Down from scaled source field preserves screen x column onto upright `dst` in one commit.
+    rt.key(key(Key::Down));
+    rt.frame(0.0);
+    assert_eq!(rt.state.tx_scaled_caret, Some(scaled_rect));
+    assert!(rt.state.dst.focused && rt.state.dst.focus > 0);
+    let dst_x = rt.input_caret("dst").unwrap()[0];
+    assert!(
+        (dst_x - scaled_rect[0]).abs() <= 10.0,
+        "Down from scaled field must preserve screen x: scaled={}, dst={dst_x}",
+        scaled_rect[0]
+    );
+
+    // 2. Rotated source field input_caret round-trips through text_offset_on_edge_line to exact byte 10.
+    rt.state.dst.focused = false;
+    rt.state.rotated.focused = true;
+    rt.state.rotated.set_caret(10);
+    rt.invalidate();
+    rt.frame(0.0);
+    let rot_rect = rt.input_caret("rotated").unwrap();
+    rt.key(key(Key::Down));
+    rt.frame(0.0);
+    assert_eq!(rt.state.tx_rotated_caret, Some(rot_rect));
+    assert_eq!(rt.state.rotated_roundtrip, Some(10), "rotated input_caret must invert to exact byte 10");
+}
+
+#[test]
 fn el_and_tx_sizes_stay_within_budget() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);

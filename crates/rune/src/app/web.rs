@@ -76,6 +76,11 @@ impl GpuFallback {
 /// Default HTML attribute name emitted for [`El::test_id`](crate::El::test_id).
 pub(crate) const DEFAULT_TEST_ID_ATTRIBUTE: &str = "data-testid";
 
+/// Default idle delay before a Chromium WebGPU canvas reconfigures its swapchain to release spare
+/// swap-chain buffers back down to a single backing texture ([`App::web_idle_surface_reconfigure`]).
+pub(crate) const DEFAULT_WEB_IDLE_SURFACE_RECONFIGURE: std::time::Duration =
+    std::time::Duration::from_secs(3);
+
 const RESERVED_TEST_ID_ATTRS: &[&str] = &[
     "id",
     "class",
@@ -490,6 +495,24 @@ impl<S: 'static> App<S> {
     pub fn test_id_attribute(mut self, attr: impl Into<String>) -> Self {
         let attr = attr.into();
         self.runtime.test_id_attribute = normalize_test_id_attribute(&attr);
+        self
+    }
+
+    /// On Chromium WebGPU, controls how long a visible canvas stays idle after a multi-frame
+    /// burst before Rune synchronously reconfigures its `GPUCanvasContext` inside the next
+    /// `requestAnimationFrame` and repaints once to release spare swap-chain buffers back down to
+    /// a single backing texture.
+    ///
+    /// Defaults to `Some(Duration::from_secs(3))`. Pass `None` (or `Some(Duration::ZERO)`) to
+    /// disable automatic idle and window-blur reconfiguration while keeping explicit
+    /// [`AppHandle::release_surface_buffers`] available. Sibling [`WebIsland`] canvases inherit
+    /// this setting unless overridden with [`WebIsland::web_idle_surface_reconfigure`].
+    /// `globalThis.RUNE_IDLE_SURFACE_RECONFIGURE` overrides both without a rebuild
+    /// (`false`/`0`/`"off"`/`"no"`/`"none"` acts as a hard kill-switch; `"force"`/`"force:<ms>"`
+    /// bypasses the Chromium check on WebGPU only). Ignored on WebGL2, CPU 2D canvases, and native
+    /// platforms.
+    pub fn web_idle_surface_reconfigure(mut self, after: Option<std::time::Duration>) -> Self {
+        self.web_idle_surface_reconfigure = after.filter(|d| !d.is_zero());
         self
     }
 }

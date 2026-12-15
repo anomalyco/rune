@@ -79,6 +79,7 @@ pub struct Shared {
     /// HTTP request headers for a URL source. Never logged.
     pub(super) headers: Vec<(String, String)>,
     pub(super) kind: Kind,
+    pub(super) video_only: bool,
     pub(super) ctl: Mutex<Control>,
     pub(super) wakes: Mutex<Vec<Weak<rune_core::live::Wake>>>,
     pub(super) waker: WakerSlot,
@@ -321,6 +322,7 @@ pub(crate) enum Pending {
 #[derive(Clone, Debug)]
 pub(crate) struct Control {
     pub(super) kind: Kind,
+    pub(super) video_only: bool,
     // Intent, from the handle.
     pub rate: f32,
     pub looping: bool,
@@ -364,6 +366,7 @@ impl Default for Control {
     fn default() -> Self {
         Self {
             kind: Kind::Video,
+            video_only: false,
             rate: 1.0,
             looping: false,
             muted: true,

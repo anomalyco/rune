@@ -36,6 +36,7 @@ pub(crate) struct CodeSurfaceOpts {
     pub(crate) site: &'static Location<'static>,
     pub(crate) key: Option<String>,
     pub(crate) cache_key: Option<u64>,
+    pub(crate) model_id: Option<u64>,
     pub(crate) label: Option<String>,
     pub(crate) description: Option<String>,
     pub(crate) syntax_theme: Option<SyntaxTheme>,
@@ -75,6 +76,7 @@ impl CodeSurfaceOpts {
             site,
             key: None,
             cache_key: None,
+            model_id: None,
             label: None,
             description: None,
             syntax_theme: None,
@@ -109,7 +111,21 @@ impl CodeSurfaceOpts {
         }
     }
 
-    pub(crate) fn site_key(&self, language: Option<&str>, highlight_key: Option<u64>, model_id: Option<u64>) -> u64 {
+    /// Stable mounted layout-site identity independent of accessibility labels, cache keys,
+    /// syntax configuration, and buffer `model_id`, so swapping those properties at unchanged
+    /// element geometry preserves the last observed wrap width on single-instance sites.
+    pub(crate) fn layout_site_key(&self) -> u64 {
+        hash_of((
+            self.site.file(),
+            self.site.line(),
+            self.site.column(),
+            rune::memo::current_memo_site_id(),
+            self.key.as_deref(),
+            self.width.map(f32::to_bits),
+        ))
+    }
+
+    pub(crate) fn site_key(&self, _language: Option<&str>, _highlight_key: Option<u64>, model_id: Option<u64>) -> u64 {
         hash_of((
             self.site.file(),
             self.site.line(),
@@ -117,10 +133,7 @@ impl CodeSurfaceOpts {
             rune::memo::current_memo_site_id(),
             self.key.as_deref(),
             self.cache_key,
-            highlight_key,
             model_id,
-            self.label.as_deref(),
-            language,
             self.width.map(f32::to_bits),
         ))
     }
@@ -171,10 +184,23 @@ impl CodeSurfaceOpts {
         if let Some(w) = self.wrap_width {
             return ResolvedWrapWidth { wrap_width: Some(w), confirmed: false, expected_gutter_w, pad_x2 };
         }
-        if let Some(w) = gutter_slot.and_then(|slot| {
-            slot.borrow().wrap_width_for_chrome_with_fallback(site_key, call_site_key, expected_gutter_w, pad_x2)
-        }) {
-            return ResolvedWrapWidth { wrap_width: Some(w), confirmed: true, expected_gutter_w, pad_x2 };
+        if let Some(slot) = gutter_slot {
+            let layout_site = self.layout_site_key();
+            let model_site = self.model_id.map(|id| hash_of((layout_site, id)));
+            let _ = call_site_key;
+            let mut caches = slot.borrow_mut();
+            caches.bind_layout_site(site_key, layout_site, model_site);
+            if let Some(w) = caches.wrap_width_for_chrome_with_fallback(
+                site_key,
+                layout_site,
+                model_site,
+                expected_gutter_w,
+                pad_x2,
+            ) {
+                caches.set_planned_pending(site_key, false);
+                return ResolvedWrapWidth { wrap_width: Some(w), confirmed: true, expected_gutter_w, pad_x2 };
+            }
+            caches.set_planned_pending(site_key, true);
         }
         let estimated = self.estimate_wrap_width(expected_gutter_w, pad_x2);
         ResolvedWrapWidth { wrap_width: estimated, confirmed: false, expected_gutter_w, pad_x2 }

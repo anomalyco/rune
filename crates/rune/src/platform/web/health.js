@@ -10,6 +10,25 @@ export function hasNavigatorGpu() {
     return typeof globalThis.navigator?.gpu === 'object' && globalThis.navigator.gpu !== null;
 }
 
+const CHROMIUM_BRAND_RE = /\b(?:chromium|google chrome|headlesschrome|microsoft edge|electron|opera|brave|vivaldi)\b/i;
+const NON_BLINK_UA_RE = /\b(?:firefox|fxios|crios|edgios|opios)\b/i;
+const BLINK_UA_RE = /\b(?:chrome|chromium|headlesschrome|edg|edga|opr|electron)\//i;
+
+// Whether `nav` identifies a Blink/Chromium browser (and therefore uses Chromium's multi-buffer
+// `WebGPUSwapBufferProvider` pool). Checks `userAgentData.brands` first when populated, then falls
+// back to Blink UA tokens while excluding Firefox and iOS WebKit browsers (`CriOS`, `EdgiOS`,
+// `FxiOS`, `OPiOS`).
+export function isChromiumBrowser(nav = globalThis.navigator) {
+    if (!nav || typeof nav !== 'object') return false;
+    const brands = nav.userAgentData?.brands;
+    if (Array.isArray(brands) && brands.length > 0) {
+        return brands.some((entry) => typeof entry?.brand === 'string' && CHROMIUM_BRAND_RE.test(entry.brand));
+    }
+    const ua = typeof nav.userAgent === 'string' ? nav.userAgent : '';
+    if (!ua || NON_BLINK_UA_RE.test(ua)) return false;
+    return BLINK_UA_RE.test(ua);
+}
+
 const SOFTWARE_ADAPTER_RE = /swiftshader|llvmpipe|lavapipe|mesa offscreen|microsoft basic render driver|software rasterizer/i;
 
 // The adapter a device runs on, as far as the browser says: vendor, architecture, device and

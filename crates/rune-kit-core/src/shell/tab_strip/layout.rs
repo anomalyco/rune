@@ -15,9 +15,10 @@ use super::widths::{
     CacheEpoch, FALLBACK_CONTENT_WIDTH, StripNaturalCache, apply_shrink_ratio, clamp_tab_width, intrinsic_shrink_ratio,
     mean_unpinned_width, scroll_bounds, shrink_intrinsic_bounds,
 };
-use super::band::{band, landing_slot, resolve_rtl_x, wrap_vertical_scrims};
+use super::band::{band, landing_slot, resolve_rtl_x, wrap_horizontal_scroll, wrap_vertical_scroll};
 use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, group, tab};
-use crate::{IconButton, Kit, ScrollOverflow, Spinner};
+use crate::containers::table::ViewportScrollBar;
+use crate::{IconButton, Kit, Spinner};
 
 pub(super) type Wrap<'a> = Box<dyn FnOnce(El, TabDensity) -> El + 'a>;
 pub(super) type Build<'a> = Box<dyn FnMut(usize) -> TabItemCore<'a> + 'a>;
@@ -38,6 +39,13 @@ pub(super) struct TabBindCtx<'a> {
     pub auto: &'a Rc<auto_scroll::View>,
 }
 
+pub(super) struct ListKeyCtx {
+    pub ids: Vec<String>,
+    pub partitions: Vec<(usize, usize)>,
+    pub vertical: bool,
+    pub scroll_key: String,
+}
+
 pub(super) trait TabBind {
     fn has_close(&self) -> bool;
     fn has_access(&self) -> bool;
@@ -47,6 +55,7 @@ pub(super) trait TabBind {
     fn bind_close_button(&self, button: IconButton, id: String, lock: f32, ratio_lock: Option<f32>) -> IconButton;
     fn bind_tab(&self, slot: El, ctx: TabBindCtx<'_>) -> El;
     fn bind_group_header(&self, header: El, ctx: GroupBindCtx<'_>) -> El;
+    fn bind_list_key(&self, list: El, ctx: ListKeyCtx) -> El;
 }
 
 pub(super) struct TabItemCore<'a> {
@@ -108,6 +117,7 @@ pub(super) struct Strip {
     pub separator: Color,
     pub gap: f32,
     pub row_height: f32,
+    pub tab_radius: f32,
     pub two_line_height: f32,
     pub link_inset: f32,
     pub count: usize,
@@ -194,6 +204,9 @@ pub(super) struct TabStripCore<'a> {
     pub pinned_tab_width: Option<f32>,
     pub gap: Option<f32>,
     pub row_height: Option<f32>,
+    pub tab_radius: Option<f32>,
+    pub scroll_bar: ViewportScrollBar,
+    pub keyboard_reorder: bool,
     pub select_on_drag_start: Option<bool>,
     pub tear: Option<TearOutSpec>,
     pub allow_drop_onto: bool,
@@ -238,6 +251,9 @@ impl<'a> TabStripCore<'a> {
             pinned_tab_width: None,
             gap: None,
             row_height: None,
+            tab_radius: None,
+            scroll_bar: ViewportScrollBar::None,
+            keyboard_reorder: true,
             select_on_drag_start: None,
             tear: None,
             allow_drop_onto: false,
@@ -491,6 +507,7 @@ impl<'a> TabStripCore<'a> {
             separator: if k.dark { k.c.layer_02 } else { k.c.layer_03 },
             gap,
             row_height,
+            tab_radius: self.tab_radius.unwrap_or_else(|| k.tab_strip_metrics().radius),
             two_line_height,
             link_inset: 8.0,
             count,
@@ -717,6 +734,12 @@ impl<'a> TabStripCore<'a> {
             prev_visible_tab = Some(i);
             prev_was_tab = true;
         }
+        let kbd_ctx = self.keyboard_reorder.then(|| ListKeyCtx {
+            ids: slots.iter().map(|s| s.id.as_ref().to_owned()).collect(),
+            partitions: snap_partitions.clone(),
+            vertical,
+            scroll_key: st.scroll_key.clone(),
+        });
         auto_scroll::set_drop_onto_snapshot(&st.auto, auto_scroll::DropOntoSnapshot {
             ids: slots.iter().map(|s| s.id.as_ref().to_owned()).collect(),
             allow: snap_allow,
@@ -752,23 +775,18 @@ impl<'a> TabStripCore<'a> {
             bind.bind_incoming_dwell(sentinel)
         });
         let fade = overflow.fade();
+        let bar_style = self.scroll_bar.resolve(k);
         let root = if vertical {
             let list = rune_headless::tab_strip::aria_tab_list(col().key(st.list_key.clone()), self.label, None).w_full().pb(fade).children(tabs);
-            let scroll = col()
-                .key(st.scroll_key.clone())
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .scroll_margin(fade)
-                .child(list);
-            let scroll = wrap_vertical_scrims(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, fade, st.base);
+            let list = match kbd_ctx { Some(ctx) => bind.bind_list_key(list, ctx), None => list };
+            let scroll = col().key(st.scroll_key.clone()).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_margin(fade).child(list);
+            let scroll = wrap_vertical_scroll(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, fade, st.base, bar_style);
             col().key(self.key).w_full().grow(1.0).min_h(0.0).child(scroll).children(self.trailing).children(dwell_sentinel)
         } else {
             let list = rune_headless::tab_strip::aria_tab_list(row().key(st.list_key.clone()), self.label, None).gap(gap).center_y().children(tabs);
+            let list = match kbd_ctx { Some(ctx) => bind.bind_list_key(list, ctx), None => list };
             let scroll = row().key(st.scroll_key.clone()).h(st.row_height).shrink().min_w(0.0).scroll_x().scroll_x_wheel(self.scroll_x_wheel).scroll_fade(ScrollFade::strength(fade).linear().full_at(0.1)).scroll_margin(fade).child(list);
-            let scroll = auto_scroll::watch(scroll, &st.auto);
-            let scroll = if self.chevrons { ScrollOverflow::new(st.scroll_key.clone(), scroll).fill(st.base).build(k).h(st.row_height).shrink().min_w(0.0) } else { scroll };
+            let scroll = wrap_horizontal_scroll(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, st.row_height, st.base, self.chevrons, bar_style, k);
             // It grows into the space it's given, so its width is what the tabs may share.
             row().key(self.key).h(st.row_height).max_h(st.row_height).grow(1.0).shrink().min_w(0.0).gap(gap).center_y().child(scroll).children(self.trailing).children(dwell_sentinel)
         };

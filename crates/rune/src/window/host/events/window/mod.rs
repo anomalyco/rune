@@ -102,6 +102,10 @@ impl Host {
             | WindowEvent::ScaleFactorChanged { .. } => self.look_stale(),
             _ => {}
         }
+        #[cfg(target_os = "macos")]
+        if !matches!(event, WindowEvent::RedrawRequested) && let Some(w) = &mut self.win {
+            w.native.demote_expose.clear();
+        }
         if !matches!(event, WindowEvent::RedrawRequested)
             && !defers_input_wake(&event)
             && let Some(w) = &mut self.win
@@ -249,6 +253,15 @@ impl Host {
                 }
                 if occluded && self.flush_rest_if_ran(event_loop, rest_before) {
                     return;
+                }
+                if self.release_gpu_minimized.is_some() {
+                    if occluded {
+                        if self.is_minimized_now() {
+                            self.note_window_minimized(crate::time::now());
+                        }
+                    } else {
+                        self.note_window_restored();
+                    }
                 }
             } else {
                 if !occluded && let Some(w) = self.win.as_mut() {

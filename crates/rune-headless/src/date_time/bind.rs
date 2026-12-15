@@ -8,7 +8,7 @@ use std::rc::Rc;
 use rune::{BoolHandler, KeyEvent, KeyHandler, StateAccess, Tx, TxHandler};
 
 use super::machine::Change;
-use crate::{Lens, Notify, OptionalLens, pin_lens, pin_opt_lens};
+use crate::{Lens, Notify, OptionalLens, StrHandler, pin_lens, pin_opt_lens};
 
 pub(crate) type LegacyCloseFn = Rc<dyn Fn(&mut (dyn Any + 'static), &mut Tx)>;
 pub(crate) type ValueFn<V> = Notify<Option<V>>;
@@ -42,6 +42,10 @@ pub(crate) fn erase_opt_lens<S: 'static, St: 'static>(
 pub(crate) fn erase_notify<S: 'static, V: 'static>(
     f: impl Fn(&mut S, V, &mut Tx) + 'static,
 ) -> Notify<V> {
+    Rc::new(move |s, v, tx| f(state::<S>(s), v, tx))
+}
+
+pub(crate) fn erase_str<S: 'static>(f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> StrHandler {
     Rc::new(move |s, v, tx| f(state::<S>(s), v, tx))
 }
 

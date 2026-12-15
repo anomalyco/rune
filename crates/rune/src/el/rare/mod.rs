@@ -245,7 +245,7 @@ impl Empty for ElRare {
         on_path: None, sticky: None,
         scroll_edges: ScrollEdges {
             fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0,
-            anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false,
+            anchor: 0, no_anchor: false, resize_proportion: false, x_wheel: false,
             drag_auto_scroll: None,
             overscroll_x: crate::el::OverscrollBehavior::Auto,
             overscroll_y: crate::el::OverscrollBehavior::Auto,

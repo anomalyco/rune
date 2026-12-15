@@ -6,28 +6,67 @@
 mod worker;
 
 use super::super::phases::Item;
-use super::super::{Kind, Meta, Shared};
-use super::abi::{GstApi, gst_api};
+use super::super::{Kind, MediaSource, Meta, Shared};
+use super::abi::{GstApi, GstState, GstStateChange};
 use super::caps::build_appsink_caps;
-use super::ffi::{GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
+use super::ffi::{BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
 use super::gpu::prefers_custom_decoder_order;
-use super::lifecycle::DmabufLifecycle;
-use super::state::{DecodedFrame, FirstFrameLatch, ResolvedSource, sanitize_time};
+use super::lifecycle::{DmabufLifecycle, MediaStreamSlot};
+use super::state::{DecodedFrame, FirstFrameLatch, ResolvedSource, playbin_flags, sanitize_time};
 use crate::lock::lock;
 use crate::native_surface::linux as ns_linux;
 use rune_core::time::Instant;
 use std::ffi::CString;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Poll slice for active playback / preroll (16 ms in GStreamer nanoseconds).
 pub(super) const POLL_NS: u64 = 16_000_000;
+/// Bounded state probe before detaching a stuck async `playbin` teardown (50 ms).
+const ASYNC_TEARDOWN_CHECK_NS: u64 = 50_000_000;
+/// Cap on concurrently detached `rune-gst-reap` threads finishing stuck audio-sink teardowns.
+const MAX_DETACHED_REAPERS: usize = 4;
 
-/// Owns a GStreamer `playbin`/`playbin3` pipeline and guarantees `GST_STATE_NULL` transition
-/// before any element, bus, or quarantined dmabuf sample reference is released.
+static DETACHED_REAPERS: AtomicUsize = AtomicUsize::new(0);
+
+fn try_reserve_reaper_slot() -> bool {
+    DETACHED_REAPERS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_DETACHED_REAPERS).then_some(n + 1)
+        })
+        .is_ok()
+}
+
+/// Ensures a moved `playbin` still transitions to `GST_STATE_NULL` (and releases any deferred
+/// dmabuf quarantine strictly after `set_null()` returns) even if thread spawn fails.
+struct DetachedPlaybin {
+    playbin: GstElementRef,
+    dmabuf_lifecycle: Option<Arc<DmabufLifecycle<GstSampleRef>>>,
+}
+
+fn finish_deferred_dmabuf(stopped: bool, lc: Option<Arc<DmabufLifecycle<GstSampleRef>>>) {
+    if let Some(lc) = lc {
+        if stopped {
+            lc.mark_pipeline_stopped();
+        } else {
+            lc.retain_unstopped();
+        }
+    }
+}
+
+impl Drop for DetachedPlaybin {
+    fn drop(&mut self) {
+        finish_deferred_dmabuf(self.playbin.set_null(), self.dmabuf_lifecycle.take());
+    }
+}
+
+/// Owns a GStreamer `playbin`/`playbin3` pipeline and guarantees ordered teardown before any
+/// element, bus, or quarantined dmabuf sample reference is released.
 pub(super) struct GstPipeline {
     pub(super) appsink: Option<GstElementRef>,
-    pub(super) bus: GstBusRef,
-    pub(super) playbin: GstElementRef,
+    bus: Option<GstBusRef>,
+    playbin: Option<GstElementRef>,
+    stream_slot: Option<MediaStreamSlot>,
     /// Explicit `(fourcc, modifier)` pairs advertised for zero-copy dmabuf import on this
     /// pipeline (empty for headless, audio-only, software renderer, downgraded playback, or
     /// missing `libgstallocators`).
@@ -38,15 +77,78 @@ pub(super) struct GstPipeline {
 
 impl Drop for GstPipeline {
     fn drop(&mut self) {
-        // Transition to NULL synchronously BEFORE releasing quarantined `GstSampleRef`s and
-        // dropping `appsink`/`bus`/`playbin` so hardware decoders stop first and cannot overwrite
-        // any timed-out GPU dmabuf while live.
-        self.playbin.set_null();
-        self.dmabuf_lifecycle.mark_pipeline_stopped();
+        self.teardown(false);
     }
 }
 
 impl GstPipeline {
+    pub(super) fn playbin(&self) -> &GstElementRef {
+        self.playbin.as_ref().expect("GstPipeline used after teardown")
+    }
+
+    pub(super) fn bus(&self) -> &GstBusRef {
+        self.bus.as_ref().expect("GstPipeline used after teardown")
+    }
+
+    /// Ordered, idempotent pipeline teardown:
+    /// 1. Flush the bus so no further messages queue.
+    /// 2. Flush, stop to `Null`, and drop `appsink`.
+    /// 3. Stop all non-`playsink` children (decoders, demuxers, `appsrc`) WITHOUT sending
+    ///    `FLUSH_START` to `playbin` first (which would deadlock `GstAudioBaseSink` if ALSA /
+    ///    PipeWire is blocked in `prepare()`).
+    /// 4. Release quarantined dmabuf samples (now that video decoders are stopped) and drop `bus`.
+    /// 5. Take `playbin`: if `detach_if_async` and state is still async after 50 ms (with fewer
+    ///    than 4 detached reapers active), finish `set_null()` on a detached `rune-gst-reap`
+    ///    thread; otherwise flush and `set_null()` in place.
+    pub(super) fn teardown(&mut self, detach_if_async: bool) {
+        if let Some(bus) = &self.bus {
+            bus.set_flushing(true);
+        }
+        if let Some(appsink) = self.appsink.take() {
+            appsink.send_flush_start();
+            let _ = appsink.set_null();
+            drop(appsink);
+        }
+        let all_non_playsink_stopped =
+            self.playbin.as_ref().is_some_and(GstElementRef::stop_non_playsink_children);
+        if let Some(slot) = self.stream_slot.take() {
+            slot.clear();
+        }
+        if all_non_playsink_stopped {
+            self.dmabuf_lifecycle.mark_pipeline_stopped();
+        }
+        drop(self.bus.take());
+        if let Some(playbin) = self.playbin.take() {
+            let deferred_dmabuf =
+                (!all_non_playsink_stopped).then(|| Arc::clone(&self.dmabuf_lifecycle));
+            if detach_if_async
+                && playbin.is_state_async(ASYNC_TEARDOWN_CHECK_NS)
+                && try_reserve_reaper_slot()
+            {
+                let detached = DetachedPlaybin { playbin, dmabuf_lifecycle: deferred_dmabuf };
+                let spawned = std::thread::Builder::new()
+                    .name("rune-gst-reap".into())
+                    .spawn(move || {
+                        struct ReaperSlotGuard;
+                        impl Drop for ReaperSlotGuard {
+                            fn drop(&mut self) {
+                                DETACHED_REAPERS.fetch_sub(1, Ordering::Release);
+                            }
+                        }
+                        let _slot = ReaperSlotGuard;
+                        drop(detached);
+                    });
+                if spawned.is_err() {
+                    DETACHED_REAPERS.fetch_sub(1, Ordering::Release);
+                }
+            } else {
+                playbin.send_flush_start();
+                finish_deferred_dmabuf(playbin.set_null(), deferred_dmabuf);
+                drop(playbin);
+            }
+        }
+    }
+
     pub(super) fn build(
         api: GstApi,
         source: &ResolvedSource,
@@ -54,7 +156,36 @@ impl GstPipeline {
         kind: Kind,
         headless: bool,
     ) -> Result<Self, String> {
-        Self::build_with_dmabuf(api, source, headers, kind, headless, !headless)
+        Self::build_with_dmabuf(api, source, headers, kind, headless, false, !headless)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_live(
+        api: GstApi,
+        source: &ResolvedSource,
+        headers: &[(String, String)],
+        kind: Kind,
+        video_only: bool,
+        muted: bool,
+        volume: f32,
+        allow_dmabuf: bool,
+    ) -> Result<Self, String> {
+        let mut pipe =
+            Self::build_with_dmabuf(api, source, headers, kind, false, video_only, allow_dmabuf)?;
+        pipe.playbin().set_bool_prop(c"mute", muted || video_only);
+        pipe.playbin().set_double_prop(c"volume", f64::from(volume.clamp(0.0, 1.0)));
+        if pipe.playbin().set_state(GstState::Paused) == GstStateChange::Failure {
+            let mut msg = "failed to start GStreamer pipeline".to_owned();
+            while let Some(ev) = pipe.bus().pop() {
+                if let BusEvent::Error(err) = ev {
+                    msg = err;
+                    break;
+                }
+            }
+            pipe.teardown(false);
+            return Err(msg);
+        }
+        Ok(pipe)
     }
 
     pub(super) fn build_with_dmabuf(
@@ -63,6 +194,7 @@ impl GstPipeline {
         headers: &[(String, String)],
         kind: Kind,
         headless: bool,
+        video_only: bool,
         allow_dmabuf_hint: bool,
     ) -> Result<Self, String> {
         let gpu = (!headless && kind == Kind::Video).then(ns_linux::render_gpu_info).flatten();
@@ -80,7 +212,7 @@ impl GstPipeline {
             playbin.connect_gpu_decoder_sort(gpu);
         }
 
-        match source {
+        let stream_slot = match source {
             ResolvedSource::Uri(uri) => {
                 let c_uri = CString::new(uri.as_str())
                     .map_err(|_| "media URI contains a NUL byte".to_owned())?;
@@ -88,12 +220,15 @@ impl GstPipeline {
                 if !headers.is_empty() {
                     playbin.connect_source_setup_headers(headers.to_vec());
                 }
+                None
             }
             ResolvedSource::AppSrc(stream) => {
                 playbin.set_string_prop(c"uri", c"appsrc://");
-                playbin.connect_source_setup_stream(stream.clone());
+                let slot = MediaStreamSlot::new(stream.clone());
+                playbin.connect_source_setup_stream(slot.clone());
+                Some(slot)
             }
-        }
+        };
 
         let mut import_formats = Vec::new();
         let mut dmabuf_disabled = !allow_dmabuf_hint;
@@ -127,19 +262,13 @@ impl GstPipeline {
             }
         };
 
-        if headless {
+        if headless || (kind == Kind::Video && video_only) {
             let fake_audio = GstElementRef::make(api, c"fakesink")?;
             fake_audio.set_bool_prop(c"sync", false);
             playbin.set_element_prop(c"audio-sink", &fake_audio);
         }
 
-        let flags = match (kind, headless) {
-            (Kind::Video, false) => c"video+audio+soft-volume",
-            (Kind::Video, true) => c"video",
-            (Kind::Audio, false) => c"audio+soft-volume",
-            (Kind::Audio, true) => c"audio",
-        };
-        playbin.set_arg(c"flags", flags);
+        playbin.set_arg(c"flags", playbin_flags(kind, headless, video_only));
 
         let bus = playbin
             .bus()
@@ -147,8 +276,9 @@ impl GstPipeline {
 
         Ok(Self {
             appsink,
-            bus,
-            playbin,
+            bus: Some(bus),
+            playbin: Some(playbin),
+            stream_slot,
             import_formats,
             dmabuf_disabled,
             dmabuf_lifecycle: Arc::new(DmabufLifecycle::new()),
@@ -185,7 +315,7 @@ impl GstPipeline {
         if let Some(has) = stream_has_audio {
             return has;
         }
-        if let Some(n_audio) = self.playbin.get_int_prop(c"n-audio") {
+        if let Some(n_audio) = self.playbin().get_int_prop(c"n-audio") {
             return n_audio > 0;
         }
         true
@@ -284,20 +414,30 @@ impl Drop for WorkerHandle {
 impl WorkerHandle {
     pub(super) fn spawn(
         shared: &Arc<Shared>,
-        source: ResolvedSource,
+        source: MediaSource,
         headers: Vec<(String, String)>,
         kind: Kind,
+        video_only: bool,
         muted: bool,
         volume: f32,
     ) -> Result<Self, String> {
-        let api = gst_api()?;
-        let channel = Arc::new(WorkerChannel::new(kind, muted, volume));
+        let init_muted = muted || video_only;
+        let channel = Arc::new(WorkerChannel::new(kind, init_muted, volume));
         let worker_ch = Arc::clone(&channel);
         let weak_shared = Arc::downgrade(shared);
         std::thread::Builder::new()
             .name("rune-gst-player".into())
             .spawn(move || {
-                worker::run_worker(api, worker_ch, weak_shared, source, headers, kind, muted, volume);
+                worker::run_worker(
+                    worker_ch,
+                    weak_shared,
+                    source,
+                    headers,
+                    kind,
+                    video_only,
+                    init_muted,
+                    volume,
+                );
             })
             .map_err(|e| format!("could not spawn GStreamer playback thread: {e}"))?;
         Ok(Self { channel })

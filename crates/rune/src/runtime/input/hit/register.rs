@@ -8,7 +8,7 @@ impl RuntimeCore {
         pinh_clip: [f32; 4],
         (effective_opacity, visible): (f32, bool),
         rect_pt: [f32; 4],
-        (press_k, press_anchor, press_off): (f32, [f32; 2], [f32; 2]),
+        (press_k, press_xy, press_anchor, press_off): (f32, Option<[f32; 2]>, [f32; 2], [f32; 2]),
     ) {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
@@ -44,6 +44,15 @@ impl RuntimeCore {
                 } else { rect_pt };
                 let sc = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
                 let rect_pt = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), rect_pt.map(|v| v * s), sc, s).map(|v| v / s);
+                let rect_pt = if let Some([px, py]) = press_xy {
+                    let [ax, ay] = press_anchor;
+                    [
+                        ax + (rect_pt[0] - ax) / px,
+                        ay + (rect_pt[1] - ay) / py,
+                        ax + (rect_pt[2] - ax) / px,
+                        ay + (rect_pt[3] - ay) / py,
+                    ]
+                } else { rect_pt };
                 let cr = [
                     rect_pt[0].max(c[0] / s),
                     rect_pt[1].max(c[1] / s),
@@ -62,12 +71,14 @@ impl RuntimeCore {
                     let hits_after = self.hit.hits_len();
                     if hits_after > hits_before {
                         let meta = self.bake_hit_entry_meta(i);
+                        let drawn = self.paint.drawn.get(i).copied();
                         self.hit.record_packed_hits(
                             hits_before,
                             hits_after,
                             self.tree.nodes_gen(),
                             self.commit.commit_gen(),
                             meta,
+                            drawn,
                         );
                     }
                 }
@@ -166,6 +177,47 @@ impl RuntimeCore {
                 break;
             }
             cur = pn.parent();
+        }
+        rect
+    }
+
+    /// Compensates unturned `rect` (points, `[x0, y0, x1, y1]`) by node `i`'s active
+    /// `El::press_offset` and non-uniform `El::press_scale_xy` about `El::origin`, matching
+    /// `register_node_hits` so turned `node_contains` and conservative bounds keep resting bounds.
+    #[inline]
+    pub(in crate::runtime) fn unscale_press_xy_rect(&self, i: usize, mut rect: [f32; 4]) -> [f32; 4] {
+        let n = &self.tree.nodes[i];
+        let Some(h) = n.handlers.get() else {
+            return rect;
+        };
+        let press_xy = presented_press_scale_xy(&self.scene, n);
+        let has_off = h.press_offset.is_some();
+        if press_xy.is_none() && !has_off {
+            return rect;
+        }
+        // Compute `press_anchor` before subtracting `press_offset`: `build.rs` pivots `own_turn`
+        // around the offset-shifted box's `El::origin`.
+        let [ox, oy] = n.vis.origin.unwrap_or([0.5, 0.5]);
+        let ax = rect[0] + ox * (rect[2] - rect[0]);
+        let ay = rect[1] + oy * (rect[3] - rect[1]);
+        if has_off {
+            let parent_scale = n
+                .parent()
+                .and_then(|p| self.paint.inh_scratch.get(p))
+                .map_or(1.0, |ph| self.paint.inh_mod_of(ph).scale);
+            let dx = self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0) * parent_scale;
+            let dy = self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0) * parent_scale;
+            if dx != 0.0 || dy != 0.0 {
+                rect = [rect[0] - dx, rect[1] - dy, rect[2] - dx, rect[3] - dy];
+            }
+        }
+        if let Some([px, py]) = press_xy {
+            rect = [
+                ax + (rect[0] - ax) / px,
+                ay + (rect[1] - ay) / py,
+                ax + (rect[2] - ax) / px,
+                ay + (rect[3] - ay) / py,
+            ];
         }
         rect
     }

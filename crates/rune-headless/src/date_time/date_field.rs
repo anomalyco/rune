@@ -37,6 +37,7 @@ pub(super) struct DatePickerConfig {
     pub(super) explicit_first_day: Option<Weekday>,
     pub(super) locale_first_day: Option<Weekday>,
     pub(super) is_date_disabled: Option<DisabledDateFn>,
+    pub(super) year_navigation: bool,
     pub(super) placement: Placement,
     pub(super) legacy_close: Option<MakeLegacyClose>,
     pub(super) render_picker_button: Option<RenderPickerBtnFn>,
@@ -52,6 +53,7 @@ impl Default for DatePickerConfig {
             explicit_first_day: None,
             locale_first_day: None,
             is_date_disabled: None,
+            year_navigation: true,
             placement: Placement::BottomStart,
             legacy_close: None,
             render_picker_button: None,
@@ -212,6 +214,7 @@ impl DatePickerConfig {
                         max,
                         first_day_of_week: self.resolved_first_day(),
                         is_disabled,
+                        year_navigation: self.year_navigation,
                         lens: lens_opt,
                         on_select,
                         on_escape,
@@ -226,6 +229,7 @@ impl DatePickerConfig {
             popover_label,
             self.placement,
             picker_open,
+            self.year_navigation,
             on_close,
             on_close_any,
             picker,
@@ -273,6 +277,8 @@ macro_rules! impl_date_picker_builders {
         }
         /// Marks dates matching `f` as disabled in the calendar popover.
         pub fn is_date_disabled(mut self, f: impl Fn($crate::date_time::DateValue) -> bool + 'static) -> Self { self.picker.is_date_disabled = Some(std::rc::Rc::new(f)); self }
+        /// Shows or hides the previous/next year buttons in the calendar popover header (default `true`).
+        pub fn year_navigation(mut self, show: bool) -> Self { self.picker.year_navigation = show; self }
         /// Preferred placement of the calendar popover relative to the field (default [`crate::Placement::BottomStart`]).
         pub fn placement(mut self, placement: $crate::Placement) -> Self { self.picker.placement = placement; self }
         /// Render-prop slot invoked for the trailing calendar popover trigger button.

@@ -191,12 +191,25 @@ mod wayland_tests {
         assert_eq!(outcome.occluded, Some(true));
 
         let (rects, count) = opaque_region_rects(800, 600, 10.0);
-        assert_eq!(count, 2);
-        assert_eq!(rects[0], (0, 0, 800, 590));
-        assert_eq!(rects[1], (10, 590, 780, 10));
+        assert_eq!(count, 3);
+        assert_eq!(rects[0], (10, 0, 780, 10));
+        assert_eq!(rects[1], (0, 10, 800, 580));
+        assert_eq!(rects[2], (10, 590, 780, 10));
 
-        let (_, full_count) = opaque_region_rects(800, 600, 0.0);
+        let (short_rects, short_count) = opaque_region_rects(800, 16, 10.0);
+        assert_eq!(short_count, 1);
+        assert_eq!(short_rects[0], (8, 0, 784, 16));
+
+        let (narrow_rects, narrow_count) = opaque_region_rects(16, 600, 10.0);
+        assert_eq!(narrow_count, 1);
+        assert_eq!(narrow_rects[0], (0, 8, 16, 584));
+
+        let (_, tiny_count) = opaque_region_rects(16, 16, 10.0);
+        assert_eq!(tiny_count, 0);
+
+        let (full_rects, full_count) = opaque_region_rects(800, 600, 0.0);
         assert_eq!(full_count, 1);
+        assert_eq!(full_rects[0], (0, 0, i32::MAX, i32::MAX));
 
         let caps_bytes: Vec<u8> = [1u32, 2, 4].into_iter().flat_map(u32::to_le_bytes).collect();
         let caps = parse_wm_capabilities(&caps_bytes);

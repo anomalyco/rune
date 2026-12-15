@@ -327,3 +327,164 @@ float4 ps_main(VsOut i) : SV_Target {
     }
     readback.unmap();
 }
+
+#[test]
+fn dx12_swapchain_flags_with_waitable_respects_all_policies() {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    };
+
+    use crate::types::{Dx12UseFrameLatencyWaitableObject, PresentMode};
+
+    use super::super::swapchain::{
+        can_resize_swapchain, mode_uses_waitable, swapchain_flags, swapchain_flags_with_waitable,
+    };
+
+    let none = DXGI_SWAP_CHAIN_FLAG(0);
+    let waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    let tearing = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+
+    for mode in [PresentMode::Fifo, PresentMode::Mailbox, PresentMode::Immediate] {
+        for allow_tearing in [false, true] {
+            let expected_tearing =
+                if allow_tearing && mode == PresentMode::Immediate { tearing } else { none };
+
+            assert_eq!(
+                swapchain_flags_with_waitable(
+                    allow_tearing,
+                    mode,
+                    &Dx12UseFrameLatencyWaitableObject::None,
+                ),
+                expected_tearing,
+                "None policy must omit FRAME_LATENCY_WAITABLE_OBJECT ({mode:?}, tearing={allow_tearing})",
+            );
+            assert_eq!(
+                swapchain_flags_with_waitable(
+                    allow_tearing,
+                    mode,
+                    &Dx12UseFrameLatencyWaitableObject::Wait,
+                ),
+                waitable | expected_tearing,
+                "Wait policy must set FRAME_LATENCY_WAITABLE_OBJECT ({mode:?}, tearing={allow_tearing})",
+            );
+            assert_eq!(
+                swapchain_flags_with_waitable(
+                    allow_tearing,
+                    mode,
+                    &Dx12UseFrameLatencyWaitableObject::DontWait,
+                ),
+                waitable | expected_tearing,
+                "DontWait policy must keep FRAME_LATENCY_WAITABLE_OBJECT for Slot ({mode:?}, tearing={allow_tearing})",
+            );
+            assert_eq!(
+                swapchain_flags(allow_tearing, mode),
+                swapchain_flags_with_waitable(
+                    allow_tearing,
+                    mode,
+                    &Dx12UseFrameLatencyWaitableObject::Wait,
+                ),
+                "legacy swapchain_flags must preserve Wait default ({mode:?}, tearing={allow_tearing})",
+            );
+        }
+    }
+
+    // DXGI forbids adding or removing FRAME_LATENCY_WAITABLE_OBJECT via ResizeBuffers.
+    let w_none = mode_uses_waitable(&Dx12UseFrameLatencyWaitableObject::None);
+    let w_wait = mode_uses_waitable(&Dx12UseFrameLatencyWaitableObject::Wait);
+    let w_dont_wait = mode_uses_waitable(&Dx12UseFrameLatencyWaitableObject::DontWait);
+    assert!(!w_none && w_wait && w_dont_wait);
+    assert!(can_resize_swapchain(false, false, w_wait, false, false, w_dont_wait));
+    assert!(can_resize_swapchain(false, false, w_none, false, false, w_none));
+    assert!(!can_resize_swapchain(false, false, w_wait, false, false, w_none));
+    assert!(!can_resize_swapchain(false, false, w_none, false, false, w_dont_wait));
+    assert!(!can_resize_swapchain(false, false, w_wait, true, false, w_wait));
+    assert!(!can_resize_swapchain(false, false, w_wait, false, true, w_wait));
+}
+
+#[test]
+fn dx12_wait_for_frame_latency_never_blocks_under_dont_wait_and_consumes_under_wait() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{CreateSemaphoreW, ReleaseSemaphore};
+    use windows::core::PCWSTR;
+
+    use crate::types::{
+        Dx12BackendOptions, Dx12UseFrameLatencyWaitableObject, InstanceFlags,
+    };
+
+    use super::super::device::Dx12Instance;
+    use super::super::swapchain::{SurfaceError, wait_for_frame_latency};
+
+    struct SemGuard(HANDLE);
+    impl Drop for SemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` is an owned Win32 semaphore created by `CreateSemaphoreW`.
+                unsafe { CloseHandle(self.0).ok(); }
+            }
+        }
+    }
+
+    // SAFETY: creates an unnamed Win32 semaphore with initial count 0 and max count 2.
+    let sem = SemGuard(
+        unsafe { CreateSemaphoreW(None, 0, 2, PCWSTR::null()) }
+            .expect("create 0-count test semaphore"),
+    );
+
+    // 0-count semaphore: DontWait and None must return immediately without blocking or timing out.
+    assert_eq!(
+        wait_for_frame_latency(&Dx12UseFrameLatencyWaitableObject::DontWait, Some(sem.0), 1_000),
+        Ok(())
+    );
+    assert_eq!(
+        wait_for_frame_latency(&Dx12UseFrameLatencyWaitableObject::None, Some(sem.0), 1_000),
+        Ok(())
+    );
+    // Wait must time out cleanly when no permit is available.
+    assert_eq!(
+        wait_for_frame_latency(&Dx12UseFrameLatencyWaitableObject::Wait, Some(sem.0), 5),
+        Err(SurfaceError::Timeout)
+    );
+
+    // Release 1 permit: DontWait must NOT consume it, while Wait consumes it once and then times out.
+    // SAFETY: `sem.0` is a live semaphore handle with max count 2 and current count 0.
+    unsafe { ReleaseSemaphore(sem.0, 1, None) }.expect("release semaphore permit");
+    assert_eq!(
+        wait_for_frame_latency(&Dx12UseFrameLatencyWaitableObject::DontWait, Some(sem.0), 1_000),
+        Ok(())
+    );
+    assert_eq!(
+        wait_for_frame_latency(&Dx12UseFrameLatencyWaitableObject::Wait, Some(sem.0), 50),
+        Ok(())
+    );
+    assert_eq!(
+        wait_for_frame_latency(&Dx12UseFrameLatencyWaitableObject::Wait, Some(sem.0), 5),
+        Err(SurfaceError::Timeout)
+    );
+
+    // Missing or invalid waitable handles are no-ops under Wait.
+    assert_eq!(
+        wait_for_frame_latency(&Dx12UseFrameLatencyWaitableObject::Wait, None, 5),
+        Ok(())
+    );
+    assert_eq!(
+        wait_for_frame_latency(
+            &Dx12UseFrameLatencyWaitableObject::Wait,
+            Some(HANDLE::default()),
+            5,
+        ),
+        Ok(())
+    );
+
+    // Verify Dx12Instance::new_with_options stores the requested waitable mode (when env unset).
+    if rune_core::env::var("WGPU_DX12_USE_FRAME_LATENCY_WAITABLE_OBJECT").is_none() {
+        let mut opts = Dx12BackendOptions::default();
+        opts.latency_waitable_object = Dx12UseFrameLatencyWaitableObject::DontWait;
+        if let Ok(inst) = Dx12Instance::new_with_options(InstanceFlags::empty(), &opts) {
+            assert!(matches!(
+                inst.waitable_mode,
+                Dx12UseFrameLatencyWaitableObject::DontWait
+            ));
+        }
+    }
+}

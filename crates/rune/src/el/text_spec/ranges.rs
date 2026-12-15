@@ -143,6 +143,9 @@ impl Drop for TextSpec {
                 wipe_replacements(&mut rare.replacements);
                 wipe_replacements(&mut rare.a11y_replacements);
                 wipe_replacements(&mut rare.source_a11y_replacements);
+                if let Some(mut copy_edit) = rare.copy_edit.take() {
+                    super::wipe_rich_copy_spec(&mut copy_edit);
+                }
             }
         }
     }
@@ -236,6 +239,9 @@ impl TextSpec {
         // `source_slice` would widen it to.
         if end <= start {
             return Some(String::new());
+        }
+        if self.cold.copy_edit.is_some() {
+            return self.copy_edit_plain(start as usize, end as usize);
         }
         self.extract_slice(start, end, Extract::COPY).map(std::borrow::Cow::into_owned)
     }
@@ -448,6 +454,9 @@ impl TextCold {
         r.pills.clear();
         r.blocks.clear();
         r.soft_breaks.clear();
+        if let Some(mut copy_edit) = r.copy_edit.take() && wipe_sensitive {
+            super::wipe_rich_copy_spec(&mut copy_edit);
+        }
     }
 }
 

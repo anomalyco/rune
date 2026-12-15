@@ -98,11 +98,9 @@ impl CodeEditor {
         // Compute wrap width and gutter/active-line plan only when needed.
         let lang = self.language.as_deref();
         let model_id = self.lens.is_some().then(|| edit.model_id());
-        let call_site_key = self.surface.site_key(lang, self.highlight_key, None);
-        let base_site_key = match model_id {
-            Some(id) => self.surface.site_key(lang, self.highlight_key, Some(id)),
-            None => call_site_key,
-        };
+        self.surface.model_id = model_id;
+        let call_site_key = self.surface.layout_site_key();
+        let base_site_key = self.surface.site_key(lang, self.highlight_key, model_id);
         let is_secure = edit.is_secure();
         let line_fills = std::mem::take(&mut self.surface.line_fills);
         let project_line_fills_on = self.surface.line_fills_include_gutter && !is_secure && !line_fills.is_empty();
@@ -364,8 +362,8 @@ impl CodeEditor {
         );
         if !self.wrap {
             field = field.nowrap();
-        } else if self.wrap_anywhere {
-            field = field.wrap_anywhere();
+        } else {
+            field = if self.wrap_anywhere { field.wrap_anywhere().wrap_greedy() } else { field.wrap_greedy() };
         }
         field = attach_layout_observer(
             field,
@@ -551,19 +549,20 @@ pub(super) fn attach_layout_observer(
         el.on_layout_any_exact(move |rect, tx| {
             let _keep_alive = &mounted_pin;
             let has_valid_width = rect[2].is_finite() && rect[2] > 0.0;
-            if has_valid_width {
+            let was_pending = if has_valid_width {
                 slot.borrow_mut().record_wrap_width_for_call_site(
                     site_key,
                     call_site_key,
                     rect[2],
                     expected_gutter_w,
                     pad_x2,
-                );
+                )
             } else {
                 slot.borrow_mut().clear_wrap_width_for_call_site(site_key, call_site_key);
-            }
+                false
+            };
             let width_matches = has_valid_width && used_wrap_width.map(f32::to_bits) == Some(rect[2].to_bits());
-            let needs_rebuild = consumed_wrap && has_valid_width && !width_matches;
+            let needs_rebuild = consumed_wrap && has_valid_width && (was_pending || !width_matches);
             if let Some(handle) = &layout_handle {
                 handle.record_text_rect(rect, width_matches);
             }

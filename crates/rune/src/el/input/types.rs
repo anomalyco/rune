@@ -386,6 +386,8 @@ pub struct InputSpec {
     pub(crate) multi_caret_click: MultiCaretClick,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
+    /// `El::selectable`: opts a read-only field into selectable-text demotion for `El::selection_group`.
+    pub(crate) selectable: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
     pub(crate) local_only: bool,
     /// `El::secure`: mirrors inherited secure ancestry onto offscreen virtual inputs.
@@ -594,6 +596,7 @@ impl InputSpec {
             accepts_text_drop: true,
             multi_caret_click: MultiCaretClick::Off,
             read_only: false,
+            selectable: false,
             local_only: false,
             secure: false,
             selection_style: None,
@@ -674,6 +677,7 @@ impl InputSpec {
         self.accepts_text_drop = true;
         self.multi_caret_click = MultiCaretClick::Off;
         self.read_only = false;
+        self.selectable = false;
         self.local_only = false;
         self.secure = false;
         self.selection_style = None;

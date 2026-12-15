@@ -1,5 +1,5 @@
 use super::bounds::PlaybackCursor;
-use super::gain::DEFAULT_DECLICK_RAMP;
+use super::gain::{DEFAULT_DECLICK_RAMP, GainTransition};
 use super::{AudioClip, AudioClipError, AudioLoopBounds};
 use crate::audio::AudioRenderInfo;
 use std::time::Duration;
@@ -453,7 +453,7 @@ fn gain_envelope_ramping_and_rollback_determinism() {
     assert!(pre.iter().all(|&s| s == 1.0));
 
     // 5 ms de-click ramp at 48 kHz = 240 frames anchored at stream frame 10 by the next render.
-    cur.queue_volume(0.0, DEFAULT_DECLICK_RAMP, false, 0);
+    cur.queue_volume(0.0, GainTransition::Linear(DEFAULT_DECLICK_RAMP), false, 0);
 
     let mut ramp = [0.0f32; 250 * 2];
     assert_eq!(cur.render(&clip, &mut ramp, render_info(10, 48_000, 2)), (250, false));
@@ -477,13 +477,13 @@ fn gain_envelope_ramping_and_rollback_determinism() {
     assert_eq!(&replay[4 * 2..], &ramp[..10 * 2]);
 
     // Duration::ZERO snaps immediately on the next render quantum.
-    cur.queue_volume(0.4, Duration::ZERO, false, 260);
+    cur.queue_volume(0.4, GainTransition::Linear(Duration::ZERO), false, 260);
     let mut snapped = [0.0f32; 4];
     assert_eq!(cur.render(&clip, &mut snapped, render_info(260, 48_000, 2)), (2, false));
     assert!(snapped.iter().all(|&s| (s - 0.4).abs() < 1e-6));
 
     // Resetting stream frame to 0 (flush/seek) snaps to target rather than reverting to `from_gain`.
-    cur.queue_volume(0.8, DEFAULT_DECLICK_RAMP, false, 260);
+    cur.queue_volume(0.8, GainTransition::Linear(DEFAULT_DECLICK_RAMP), false, 260);
     cur.reset_to(0, 48_000, false);
     let mut post_reset = [0.0f32; 4];
     assert_eq!(cur.render(&clip, &mut post_reset, render_info(0, 48_000, 2)), (2, false));
@@ -496,14 +496,14 @@ fn gain_envelope_preserves_unheard_history_across_retarget_and_rollback() {
     let mut cur = PlaybackCursor::with_gain(600, 48_000, 48_000, 1.0, false);
 
     // Start 1.0 -> 0.0 fade over 240 frames at stream frame 0, render 0..120.
-    cur.queue_volume(0.0, DEFAULT_DECLICK_RAMP, false, 0);
+    cur.queue_volume(0.0, GainTransition::Linear(DEFAULT_DECLICK_RAMP), false, 0);
     let mut first_half = [0.0f32; 120];
     assert_eq!(cur.render(&clip, &mut first_half, render_info(0, 48_000, 1)), (120, false));
     assert!((first_half[60] - (1.0 - 61.0 / 240.0)).abs() < 1e-5);
     assert!((first_half[119] - 0.5).abs() < 1e-6);
 
     // Retarget to 0.8 at stream frame 120 while heard=0 (keeping seg0 unheard history intact).
-    cur.queue_volume(0.8, DEFAULT_DECLICK_RAMP, false, 0);
+    cur.queue_volume(0.8, GainTransition::Linear(DEFAULT_DECLICK_RAMP), false, 0);
     let mut second_half = [0.0f32; 60];
     assert_eq!(cur.render(&clip, &mut second_half, render_info(120, 48_000, 1)), (60, false));
     assert!((second_half[0] - (0.5 + 0.3 / 240.0)).abs() < 1e-5);
@@ -557,7 +557,7 @@ fn draining_rate_change_rebases_active_gain_fade_without_snapping() {
     let mut cur = PlaybackCursor::with_gain(200, 48_000, 48_000, 1.0, false);
 
     // Active 240-frame fade 1.0 -> 0.0 starting at stream frame 0.
-    cur.queue_volume(0.0, DEFAULT_DECLICK_RAMP, false, 0);
+    cur.queue_volume(0.0, GainTransition::Linear(DEFAULT_DECLICK_RAMP), false, 0);
     let mut initial = [0.0f32; 120];
     assert_eq!(cur.render(&clip, &mut initial, render_info(0, 48_000, 1)), (120, false));
 

@@ -830,3 +830,81 @@ fn snapshot_and_splice_parked_slot_preserves_oof_free_cold_final_and_clears_with
     assert!(oof_snap.cache.is_empty(), "non-empty OofCandidates must clear snapshotted CompactCache");
     assert!(oof_snap.cold_final.is_none(), "non-empty OofCandidates must not retain ParkedColdFinal");
 }
+
+#[test]
+fn reuse_contiguous_slots_matches_single_reuse_slot() {
+    use crate::{CompactStyle, SlotId};
+
+    let mut batched = LayoutStore::new();
+    let mut single = LayoutStore::new();
+
+    let build = |store: &mut LayoutStore| -> (SlotId, Vec<SlotId>) {
+        store.begin_commit();
+        let mut all = Vec::new();
+        let m_root = store.begin_children();
+        let mut row_slots = Vec::new();
+        let mut idx = 1u32;
+        for r in 0..4u64 {
+            let m_row = store.begin_children();
+            let mut leaves = Vec::new();
+            for c in 0..2u64 {
+                let key = 100 + r * 10 + c;
+                let (s, _) = store.sync_node(
+                    key,
+                    idx + 1 + c as u32,
+                    CompactStyle::default(),
+                    None,
+                    false,
+                    store.begin_children(),
+                    false,
+                );
+                leaves.push(s);
+            }
+            for &l in &leaves {
+                store.push_child(l);
+            }
+            let (rs, _) =
+                store.sync_node(10 + r, idx, CompactStyle::default(), None, false, m_row, false);
+            row_slots.push(rs);
+            all.push(rs);
+            all.extend_from_slice(&leaves);
+            idx += 3;
+        }
+        for &rs in &row_slots {
+            store.push_child(rs);
+        }
+        let (root, _) = store.sync_node(1, 0, CompactStyle::default(), None, false, m_root, false);
+        store.finish_flatten();
+        (root, all)
+    };
+
+    let (root_b, slots_b) = build(&mut batched);
+    let (root_s, slots_s) = build(&mut single);
+    assert_eq!(root_b, root_s);
+    assert_eq!(slots_b, slots_s);
+
+    batched.begin_commit();
+    batched.reuse_slot(root_b, 0);
+    batched.reuse_contiguous_slots(&slots_b, 1);
+    batched.finish_flatten();
+
+    single.begin_commit();
+    single.reuse_slot(root_s, 0);
+    for (k, &s) in slots_s.iter().enumerate() {
+        single.reuse_slot(s, 1 + k as u32);
+    }
+    single.finish_flatten();
+
+    fn kids(store: &LayoutStore, s: SlotId) -> &[u32] {
+        let slot = &store.slots[s.0 as usize];
+        let start = slot.child_start as usize;
+        &store.curr_children[start..start + slot.child_len() as usize]
+    }
+
+    assert_eq!(batched.live_count(), single.live_count());
+    assert_eq!(kids(&batched, root_b), kids(&single, root_s));
+    for &s in &slots_b {
+        assert_eq!(kids(&batched, s), kids(&single, s));
+        assert_eq!(batched.node_idx[s.0 as usize], single.node_idx[s.0 as usize]);
+    }
+}

@@ -348,3 +348,101 @@ fn segmented_toggle_mode_single_select_deselect_and_multi_toggle() {
     click_key(&mut rt, "dis-tog-item-0");
     assert_eq!(rt.state.disabled_hits, 0);
 }
+
+#[test]
+fn segmented_aria_disabled_and_no_focus_follows_across_modes() {
+    #[derive(Default)]
+    struct App {
+        radio: Option<usize>,
+        tabs: Option<usize>,
+        toggle: Vec<usize>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col()
+            .gap(8.0)
+            .child(
+                Segmented::new("sr")
+                    .label("Radio")
+                    .selected_opt(s.radio)
+                    .no_focus_follows()
+                    .item(SegmentedItem::new("r0", "R0"))
+                    .item(SegmentedItem::new("r1", "R1").aria_disabled(true))
+                    .item(SegmentedItem::new("r2", "R2"))
+                    .render_item(|st| {
+                        let tag = if st.aria_disabled { "off" } else { st.label };
+                        row().size(48.0, 20.0).child(text(tag).a11y_hidden())
+                    })
+                    .on_select(|s: &mut App, i, _| s.radio = Some(i))
+                    .build(),
+            )
+            .child(
+                Segmented::new("st")
+                    .as_tabs()
+                    .no_focus_follows()
+                    .label("Tabs")
+                    .selected_opt(s.tabs)
+                    .item(SegmentedItem::new("t0", "T0"))
+                    .item(SegmentedItem::new("t1", "T1").aria_disabled(true))
+                    .item(SegmentedItem::new("t2", "T2"))
+                    .render_item(|st| row().size(48.0, 20.0).child(text(st.label).a11y_hidden()))
+                    .on_select(|s: &mut App, i, _| s.tabs = Some(i))
+                    .build(),
+            )
+            .child(
+                Segmented::new("sg")
+                    .as_toggle()
+                    .label("Toggle")
+                    .item(SegmentedItem::new("g0", "G0"))
+                    .item(SegmentedItem::new("g1", "G1").aria_disabled(true))
+                    .render_item(|st| row().size(48.0, 20.0).child(text(st.label).a11y_hidden()))
+                    .on_select(|s: &mut App, i, _| s.toggle.push(i))
+                    .build(),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App { radio: Some(0), tabs: Some(0), toggle: Vec::new() },
+        view,
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Radio mode: arrows move without selecting, land on aria_disabled without selecting.
+    rt.update(|_, tx| tx.focus("sr-item-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("sr-item-1"));
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.radio, Some(0));
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("sr-item-2"));
+    assert_eq!(rt.state.radio, Some(0), "no_focus_follows waits for Space/Enter");
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.radio, Some(2));
+
+    // Tabs mode: no_focus_follows implies Manual; aria_disabled lands without activating.
+    rt.update(|_, tx| tx.focus("st-item-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("st-item-1"));
+    press_text(&mut rt, " ");
+    assert_eq!(rt.state.tabs, Some(0));
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("st-item-2"));
+    assert_eq!(rt.state.tabs, Some(0));
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.tabs, Some(2));
+
+    // Toggle mode: aria_disabled item stays focusable and drops activation.
+    let tree = rt.accessibility_json();
+    assert!(has_state(find_a11y(&tree, "sg-item-1").unwrap(), "disabled"));
+    rt.update(|_, tx| tx.focus("sg-item-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("sg-item-1"));
+    press_text(&mut rt, " ");
+    click_key(&mut rt, "sg-item-1");
+    assert!(rt.state.toggle.is_empty());
+}

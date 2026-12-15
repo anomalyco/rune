@@ -740,7 +740,7 @@ impl Renderer {
     /// ```no_run
     /// use rune_render::{OFFSCREEN_FORMAT, PrewarmEffects, Renderer};
     ///
-    /// fn renderer_with_blur(device: &wgpu::Device) -> Renderer {
+    /// fn renderer_with_blur(device: &rune_gpu::Device) -> Renderer {
     ///     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     ///     renderer.set_prewarm_effects(PrewarmEffects::BACKDROP_BLUR);
     ///     assert_eq!(renderer.prewarm_effects(), PrewarmEffects::BACKDROP_BLUR);

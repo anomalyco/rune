@@ -39,6 +39,7 @@ pub(crate) mod platform;
 mod pointer_telemetry;
 mod present;
 mod readback;
+mod ready;
 mod recovery;
 mod setup;
 mod static_snapshot;
@@ -403,6 +404,9 @@ struct Running {
     frame_cap: rune_present::pacing::frame_cap::FrameCap,
     rest: crate::window::Rest,
     rest_after: std::time::Duration,
+    idle_surface_after: Option<std::time::Duration>,
+    idle_surface_config: web_math::idle_surface::WebIdleSurfaceConfig,
+    idle_surface: web_math::idle_surface::IdleSurfaceState,
     suspended: bool,
     /// External host activity since the previous frame (`Untouched`, `ScrollOnly`, or `Full`).
     frame_touch: web_math::present::WebFrameTouch,
@@ -428,8 +432,14 @@ struct Running {
     shares_gpu_device: bool,
     /// Set once a device/context loss arrives so lost renderers never republish stale GPU bytes.
     gpu_device_lost: bool,
-    /// `App::on_ready`, which runs once that first frame is presented, as a window's does.
+    /// `App::on_ready`, which runs once on Frame 0 presentation, a covered skip, or 1 s fallback.
     on_ready: Option<crate::app::OnWindow>,
+    /// One-shot readiness latch mirroring native `FirstFrame`'s `OnReady` machine.
+    first_ready: web_math::ready::WebFirstReady,
+    /// Shared liveness flag cleared on close/quit/unmount so a queued `on_ready` task never runs.
+    ready_alive: Rc<std::cell::Cell<bool>>,
+    /// Whether an initial covered `AppSpec::poll` already ran before Frame 0 presented.
+    initial_covered_polled: bool,
     /// `App::on_frame_encoded`'s reports: each drawn frame, numbered.
     frame_reports: crate::frame::encoded::FrameReports,
     observability: crate::frame::stage::HostObservability,
@@ -474,6 +484,7 @@ impl Running {
             .owns_gpu_device
             .then(|| self.draw.gpu().map(|s| panic_hook::register_gpu_device(s.gpu.device.clone())))
             .flatten();
+        self.sync_idle_surface_config();
     }
 
     fn on_page_hide(&mut self) {
@@ -533,6 +544,7 @@ impl Running {
     /// page, marks `SharedCore` invisible only when `mark_invisible` is true (never when other
     /// mounted sibling islands still share it), then destroys any owned GPU device.
     fn close(mut self, mark_invisible: bool) {
+        self.disarm_first_ready();
         self.flush_on_quit();
         self.teardown_handles(mark_invisible);
     }
@@ -544,6 +556,7 @@ impl Running {
     }
 
     fn teardown_handles(mut self, mark_invisible: bool) {
+        self.disarm_first_ready();
         self.quit_consent.reset();
         self.clear_gpu_residency(None);
         self.native_views.detach_all();

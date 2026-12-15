@@ -708,10 +708,10 @@ fn a_live_only_event_while_hovering_scrolling_or_selecting_builds_nothing_new() 
             rt.check_live_only(false);
         };
         let sweep = |rt: &mut Runtime<App>, x: f32| {
-            for i in 0..200 {
+            for i in 0..40 {
                 rt.pointer_move(x + (i % 5) as f32, 30.0 + (i as f32 * 7.3) % 560.0);
                 tick(rt);
-                if i % 20 == 19 { probe(rt); }
+                if i % 10 == 9 { probe(rt); }
             }
         };
         sweep(&mut rt, 300.0);

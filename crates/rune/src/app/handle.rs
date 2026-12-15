@@ -208,6 +208,22 @@ impl<S: 'static> AppHandle<S> {
         sample_primary_memory_core(&self.shared.core)
     }
 
+    /// Requests an immediate WebGPU swap-buffer release on this app's primary web canvas.
+    ///
+    /// When the canvas is visible and currently holds multiple swap-chain buffers on a WebGPU
+    /// surface, Rune schedules a single uncapped `requestAnimationFrame` that synchronously
+    /// unconfigures, reconfigures, and repaints the canvas to drop spare swap buffers without
+    /// waking [`AppSpec::poll`](crate::AppSpec::poll). When the canvas is already hidden,
+    /// occluded, or zero-sized, its WebGPU surface is unconfigured directly without scheduling
+    /// `requestAnimationFrame`. Safe no-op on native targets, after close/unmount, on WebGL2 or
+    /// CPU 2D canvases, on single-buffer surfaces, or when
+    /// `globalThis.RUNE_IDLE_SURFACE_RECONFIGURE` disables release.
+    #[inline]
+    pub fn release_surface_buffers(&self) {
+        #[cfg(any(target_arch = "wasm32", test))]
+        self.shared.core.request_release_surface_buffers();
+    }
+
     /// Change the state from this thread: `f` runs on the UI thread, in call order, even while no
     /// window shows, and the next frame commits it with the motion its `Tx` asks for.
     pub fn update(&self, f: impl FnOnce(&mut S, &mut Tx) + Send + 'static) {

@@ -25,6 +25,7 @@ use super::items::{
 use super::labels::LabelsFn;
 use super::list::{ListContent, SortableList};
 use super::machine::{SortableKeyboardMode, SortablePhase, SortableState};
+use super::types::SortableLiftStyle;
 use super::measure::SortableMeasure;
 use super::roles::{
     ItemA11yMeta, SortableItemRole, apply_host_content_a11y, apply_slot_a11y, apply_wrapper_role,
@@ -219,6 +220,8 @@ pub(crate) struct VirtualBuildArgs<S: 'static> {
     pub gap: f32,
     pub keyboard_mode: SortableKeyboardMode,
     pub presentation: SortableDragPresentation,
+    pub lift_style: SortableLiftStyle,
+    pub clamp_drag_to_viewport: bool,
     pub allow_drop_onto: bool,
     pub list_spring: Spring,
     pub snapshot: SortableState,
@@ -255,6 +258,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         gap,
         keyboard_mode,
         presentation,
+        lift_style,
+        clamp_drag_to_viewport,
         allow_drop_onto: default_drop_onto,
         list_spring,
         snapshot,
@@ -298,10 +303,13 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
     let offscreen_lift = matches!(presentation, SortableDragPresentation::Lift)
         && pointer_drag_info.as_ref().is_some_and(|(_, from_idx)| !vm.is_row_visible(*from_idx));
 
-    let ghost_opacity = match presentation {
-        SortableDragPresentation::Ghost { opacity, .. } => Some(opacity),
-        SortableDragPresentation::Lift if offscreen_lift => Some(1.0),
-        _ => None,
+    let (ghost_opacity, flat_surface) = match presentation {
+        SortableDragPresentation::Ghost { opacity, .. } => (Some(opacity), false),
+        SortableDragPresentation::Lift if offscreen_lift => match lift_style.flat_alpha() {
+            Some(alpha) => (Some(alpha), true),
+            None => (Some(1.0), false),
+        },
+        _ => (None, false),
     };
     let (ghost, pending_ghost) = match pointer_drag_info.as_ref().zip(ghost_opacity).and_then(|((drag_id, _), opacity)| {
         vm.cached_drag_content(drag_id).map(|(content, is_custom)| (drag_id.clone(), content, is_custom, opacity))
@@ -309,14 +317,15 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         Some((drag_id, content, is_custom, opacity)) => {
             let fallback = fallback_ghost_size(&snapshot, is_custom);
             measure.set_ghost_meta(is_custom, fallback);
-            measure.update_ghost_offset(snapshot.ghost_position(), snapshot.ghost_locked_x());
+            measure.update_ghost_offset(snapshot.ghost_anchor());
             let pending = cache_detached.then(|| PendingGhost {
                 item_id: drag_id,
                 content: content.clone(),
                 opacity,
                 is_custom,
+                flat_surface,
             });
-            let el = build_ghost_el(&list_key, content, is_custom, opacity, &snapshot, &measure, k);
+            let el = build_ghost_el(&list_key, content, is_custom, opacity, flat_surface, &snapshot, &measure, k);
             (Some(el), pending)
         }
         None => (None, None),
@@ -363,6 +372,13 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         SortableDragPresentation::Lift => is_kbd_lifted_any || drag_count > 1,
         SortableDragPresentation::Ghost { .. } | SortableDragPresentation::Indicator => true,
     };
+    let lift_clamp_bounds = (clamp_drag_to_viewport && matches!(presentation, SortableDragPresentation::Lift))
+        .then(|| measure.clamp_bounds_rect())
+        .flatten();
+    let clamped_slot_min_h = lift_clamp_bounds
+        .and_then(|_| snapshot.dragged_rect())
+        .map(|r| r[3])
+        .filter(|&h| h.is_finite() && h > 0.0);
     let key_list = list_key.clone();
     let key_id_fn = spec.id_fn.clone();
 
@@ -478,6 +494,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                     gap,
                     drag_count,
                     presentation,
+                    lift_style,
+                    clamp_bounds: lift_clamp_bounds,
                     list_spring,
                     snapshot: &build_snapshot,
                     is_pointer_dragged,
@@ -495,6 +513,9 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                 .w_full()
                 .drawn_rect_into(&rect)
                 .child(inner);
+            if is_pointer_dragged && !offscreen_lift && let Some(min_h) = clamped_slot_min_h {
+                slot = slot.min_h(min_h);
+            }
             if show_drop_bar {
                 slot = attach_drop_indicator(slot, &build_list_key, gap, index, count, active_target.as_ref(), &kit);
             }
@@ -519,6 +540,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                 gap,
                 drag_count,
                 presentation,
+                lift_style,
+                clamp_bounds: lift_clamp_bounds,
                 list_spring,
                 snapshot: &build_snapshot,
                 is_pointer_dragged,
@@ -535,6 +558,9 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
             .w_full()
             .drawn_rect_into(&rect)
             .child(inner);
+        if is_pointer_dragged && !offscreen_lift && let Some(min_h) = clamped_slot_min_h {
+            slot = slot.min_h(min_h);
+        }
 
         slot =
             attach_item_press_handlers(slot, item.on_press, item.on_double_press, !has_handle && kbd_focusable, &kit);

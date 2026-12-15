@@ -1,0 +1,1 @@
+- Reuse `BreakerCursor::x` in `LineSink::commit` when a committed line has a single non-explicit text slice with intact ligature atom boundaries, avoiding redundant `align::slice_advance` cluster rescans on single-run lines while preserving bit-for-bit advance parity.

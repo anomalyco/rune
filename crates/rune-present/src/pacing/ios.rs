@@ -38,6 +38,14 @@ pub const FALLBACK_PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 60);
 /// discontinuous or bogus forward jumps before they can push animation time into the future.
 pub const MAX_TARGET_LEAD_SECS: f64 = 0.100;
 
+/// Minimum plausible display refresh period accepted from `CADisplayLink` (240 Hz).
+pub const MIN_REFRESH_PERIOD_SECS: f64 = 1.0 / 240.0;
+
+/// Default display refresh period assumed before a native `CADisplayLink` tick reports one
+/// (60 Hz), and upper bound for resolved refresh periods when dropped frames stretch
+/// `targetTimestamp - timestamp`.
+pub const DEFAULT_REFRESH_PERIOD_SECS: f64 = 1.0 / 60.0;
+
 /// Maximum backward age accepted when mapping `UITouch.timestamp` onto [`Instant`].
 /// Guards against zero/uninitialized timestamps or bogus clock discontinuities while keeping
 /// legitimate queued touch events intact.
@@ -659,6 +667,30 @@ pub fn resolve_display_link_target(
         if sum.is_finite() && sum > 0.0 {
             return Some(sum);
         }
+    }
+    None
+}
+
+/// Resolves the active display refresh period (in seconds) from a `CADisplayLink` callback.
+///
+/// Prefers `target_timestamp - timestamp` when `timestamp > 0.0` and the delta is in
+/// `(0.0, MAX_TARGET_LEAD_SECS]` (detecting 60 Hz Low Power Mode on 120 Hz ProMotion panels while
+/// capping multi-frame hitches at `DEFAULT_REFRESH_PERIOD_SECS`), falls back to `duration` in the
+/// same valid range when the timestamp delta is stale or missing, and returns `None` otherwise.
+#[inline]
+pub fn resolve_display_link_period(
+    target_timestamp: f64,
+    timestamp: f64,
+    duration: f64,
+) -> Option<f64> {
+    if timestamp.is_finite() && timestamp > 0.0 && target_timestamp.is_finite() {
+        let delta = target_timestamp - timestamp;
+        if delta.is_finite() && delta > 0.0 && delta <= MAX_TARGET_LEAD_SECS {
+            return Some(delta.clamp(MIN_REFRESH_PERIOD_SECS, DEFAULT_REFRESH_PERIOD_SECS));
+        }
+    }
+    if duration.is_finite() && duration > 0.0 && duration <= MAX_TARGET_LEAD_SECS {
+        return Some(duration.clamp(MIN_REFRESH_PERIOD_SECS, DEFAULT_REFRESH_PERIOD_SECS));
     }
     None
 }

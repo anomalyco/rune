@@ -92,6 +92,11 @@ impl IslandManager {
                 }
                 slot.window.request_redraw();
             }
+            if slot.control.take_release_surface_buffers()
+                && let Some(r) = &mut *slot.running.borrow_mut()
+            {
+                r.request_release_surface_buffers(&slot.window);
+            }
             if let Some(r) = &mut *slot.running.borrow_mut() {
                 if r.app.rt().text.families_behind() {
                     r.frame_touch.mark_full();
@@ -111,6 +116,9 @@ impl IslandManager {
                     r.shortcuts.drain();
                     r.clipboard.receive_core(r.app.rt_mut());
                     r.frame_capture.receive_core(r.app.rt_mut());
+                    if slot.shared.take_release_surface_buffers() {
+                        r.request_release_surface_buffers(&slot.window);
+                    }
                     let requests = slot.shared.take_window();
                     if let Some(scheme) = requests.color_scheme {
                         crate::window::set_app_color_scheme_state(scheme);

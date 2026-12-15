@@ -1,10 +1,9 @@
 name: clippy
 
-# Workspace-wide Clippy check enforcing [workspace.lints.clippy] deny lints on pull requests and
-# pushes to dev. Runs without -D warnings so pre-existing warn lints do not block CI.
+# Fast workspace-wide and Web/Wasm Clippy lints on pull requests enforcing [workspace.lints.clippy]
+# deny lints. Extra feature-matrix Clippy loops run on the 2-hourly sharded cron in
+# linux-windows-tests.yml.
 on:
-  push:
-    branches: [dev]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
@@ -22,30 +21,28 @@ env:
 jobs:
   clippy:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
+    env:
+      # Scoped to native Linux so wasm32-unknown-unknown lints never receive -fuse-ld=mold.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v5
+      - name: Install mold linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
       - name: Rust toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: clippy
           cache-on-failure: true
-      - run: cargo clippy --workspace --all-targets
-      - name: Clippy rune-perf-monitor ui feature
-        run: cargo clippy -p rune-perf-monitor --features ui --all-targets --no-deps -- -D warnings
-      - name: Clippy lean rune-kit-core (studio disabled)
+      - name: Clippy workspace (all targets, no-deps)
+        run: cargo clippy --workspace --all-targets --no-deps
+      # Enforce only wasm32/WebGL2 disallowed_methods and disallowed_types here; native
+      # `cargo clippy --workspace --all-targets` above enforces all workspace lints, and
+      # pre-existing `platform/web/*` `let_underscore_must_use` cleanup is tracked separately.
+      - name: Clippy wasm32 and WebGL2 disallowed APIs
         run: |
-          cargo clippy -p rune-kit-core --all-targets --no-deps -- -D warnings
-          cargo clippy -p rune-kit-core --features syntax,markdown,mermaid,math --all-targets --no-deps -- -D warnings
-          cargo clippy -p rune-theme-opencode --lib --no-deps -- -D warnings
-      - name: Clippy rune-i18n (wasm32-unknown-unknown)
-        run: cargo clippy --locked -p rune-i18n --target wasm32-unknown-unknown --lib --no-deps -- -D warnings
-      - name: Clippy rune-psychoscript feature matrix
-        run: |
-          cargo clippy --locked -p rune-psychoscript --no-default-features --features runtime,serde --target wasm32-unknown-unknown --lib --no-deps -- -D warnings
-          cargo clippy --locked -p rune-psychoscript --no-default-features --features runtime,serde --tests --no-deps -- -D warnings
-          cargo clippy --locked -p rune-psychoscript --no-default-features --features compiler --all-targets --no-deps -- -D warnings
-          cargo clippy --locked -p rune-psychoscript --all-features --all-targets --no-deps -- -D warnings
-      - name: Clippy rune-update
-        run: cargo clippy --locked -p rune-update --all-features --all-targets --no-deps -- -D warnings
+          cargo clippy -p rune --no-default-features --target wasm32-unknown-unknown --no-deps -- -A clippy::all -A warnings -A clippy::let_underscore_must_use -D clippy::disallowed_methods -D clippy::disallowed_types
+          cargo clippy -p rune --no-default-features --features webgl --target wasm32-unknown-unknown --no-deps -- -A clippy::all -A warnings -A clippy::let_underscore_must_use -D clippy::disallowed_methods -D clippy::disallowed_types

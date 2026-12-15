@@ -249,6 +249,7 @@ pub struct Button {
     look: Label,
     variant: ButtonVariant,
     icon: Option<&'static Icon>,
+    mirror_icon_in_rtl: bool,
     leading: Option<Slot>,
     trailing: Option<Slot>,
     show_shortcut: bool,
@@ -259,7 +260,7 @@ impl Button {
     pub fn new(label: impl Into<String>) -> Button {
         Button {
             label: label.into(), look: Label::Text, variant: ButtonVariant::Neutral,
-            icon: None, leading: None, trailing: None, show_shortcut: false, common: ActionCommon::default(),
+            icon: None, mirror_icon_in_rtl: false, leading: None, trailing: None, show_shortcut: false, common: ActionCommon::default(),
         }
     }
     action_button_setters!(
@@ -269,6 +270,10 @@ impl Button {
     builder_setters! {
         [set] variant(v: ButtonVariant) => variant;
         [some] icon(i: &'static Icon) => icon;
+        /// Horizontally mirrors the [`Self::icon`] glyph in right-to-left (`Direction::Rtl`)
+        /// layouts via [`El::mirror_in_rtl`](rune::El::mirror_in_rtl) (default `false`), for
+        /// directional glyphs such as back/forward arrows or chevrons.
+        [set] mirror_icon_in_rtl(on: bool) => mirror_icon_in_rtl;
         /// Render the shortcut set with [`Button::shortcut`] inline beside a plain text label,
         /// formatted like [`MenuItem::shortcut`](crate::MenuItem::shortcut) in the label's font at
         /// 60% of the label ink's alpha. Off by default. Applies only to plain text labels (not
@@ -341,9 +346,9 @@ impl Button {
     pub fn build(mut self, k: &Kit) -> El {
         #[allow(deprecated)]
         let (h, px, radius, icon_size, gap, control) = match self.common.size {
-            Size::Legacy(ButtonSize::Small) => (k.text_size(24.0), 9.0, k.radius.sm, k.text_size(16.0), 6.0, None),
-            Size::Legacy(ButtonSize::Normal) => (k.text_size(28.0), 11.0, k.radius.md, k.text_size(16.0), 6.0, None),
-            Size::Legacy(ButtonSize::Large) => (k.text_size(32.0), 15.0, k.radius.md, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Small) => (k.touch_floor(k.text_size(24.0)), 9.0, k.radius.sm, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Normal) => (k.touch_floor(k.text_size(28.0)), 11.0, k.radius.md, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Large) => (k.touch_floor(k.text_size(32.0)), 15.0, k.radius.md, k.text_size(16.0), 6.0, None),
             Size::Control(c) => {
                 let m = k.button_metrics(c);
                 (m.height, m.padding_x, m.radius, m.icon, if c == ControlSize::Mini { 4.0 } else { 6.0 }, Some(c))
@@ -390,7 +395,11 @@ impl Button {
         let interactive = self.variant != ButtonVariant::Loading;
         let enabled = self.common.state != State::Disabled && interactive;
         let paint_interactive = interactive && (!self.common.aria_disabled || self.common.state == State::Focus);
-        let mut e = s.paint(k, row().h(h).px(px).gap(gap).center().radius(radius), self.common.state, paint_interactive);
+        let mut base = row().h(h).px(px).gap(gap).center().radius(radius);
+        if k.touch_controls() {
+            base = base.min_w(crate::tokens::metrics::TOUCH_TARGET_MIN);
+        }
+        let mut e = s.paint(k, base, self.common.state, paint_interactive);
         // The label says what the icon and text inside show: they stay out of the tree.
         let rolling = matches!(self.look, Label::Rolling(_));
         if let Some(lead) = self.leading {
@@ -398,6 +407,7 @@ impl Button {
         }
         if let Some(i) = self.icon {
             let mut ic = icon(i, icon_size).key("icon").color(icon_c).a11y_hidden();
+            if self.mirror_icon_in_rtl { ic = ic.mirror_in_rtl(); }
             if rolling { ic = ic.width_leads(); }
             e = e.child(ic);
         }

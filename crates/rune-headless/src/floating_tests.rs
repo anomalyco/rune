@@ -381,3 +381,121 @@ fn floating_placement_apply_rect_matches_compute_with_margin_round_and_boundary(
     let bound_r = find_el(&rt, "p-bound").target;
     assert_eq!(bound_r, [106.0, 60.0, 100.0, 40.0]);
 }
+
+#[test]
+fn floating_placement_scope_accessor_empty_clear_and_modal_hit_scoping() {
+    let default_fp = FloatingPlacement::new(Placement::BottomStart);
+    assert_eq!(default_fp.scope_key(), None);
+
+    let scoped_fp = default_fp.clone().scope("dlg-field");
+    assert_eq!(scoped_fp.scope_key(), Some("dlg-field"));
+    assert_eq!(
+        scoped_fp.clone().gap(6.0).margin(12.0).boundary("pane").scope_key(),
+        Some("dlg-field")
+    );
+    assert_eq!(scoped_fp.scope("").scope_key(), None);
+
+    struct S {
+        clicks: usize,
+        open: bool,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        let mut layer = Vec::new();
+        // Mount scoped rect-anchored surfaces before the modal to verify layer lift + live hits.
+        let scoped_panel = FloatingPlacement::new(Placement::BottomStart)
+            .gap(4.0)
+            .fit(false)
+            .scope("dlg-field")
+            .apply_rect(
+                col().key("scoped-pop").size(100.0, 40.0).child(
+                    el().key("scoped-btn")
+                        .size(100.0, 40.0)
+                        .on_press(|s: &mut S| s.clicks += 1),
+                ),
+                [120.0, 80.0, 2.0, 16.0],
+            );
+        let unscoped_panel = FloatingPlacement::new(Placement::BottomStart)
+            .gap(4.0)
+            .fit(false)
+            .apply_rect(
+                col().key("unscoped-pop").size(60.0, 30.0).child(
+                    el().key("unscoped-btn").size(60.0, 30.0).on_press(|_: &mut S| {}),
+                ),
+                [10.0, 10.0, 2.0, 16.0],
+            );
+        Tooltip::new("scoped-tip")
+            .open(true)
+            .anchor_rect([120.0, 80.0, 2.0, 16.0])
+            .scope("dlg-field")
+            .placement(Placement::TopStart)
+            .content(el().size(80.0, 24.0))
+            .build_overlay(&mut layer);
+        HoverCard::new("scoped-hc")
+            .open(true)
+            .anchor_rect([120.0, 120.0, 2.0, 16.0])
+            .scope("dlg-field")
+            .content(el().size(80.0, 24.0))
+            .build_overlay(&mut layer);
+        let _pop = Popover::new("scoped-p")
+            .scope("dlg-field")
+            .trigger(el().size(10.0, 10.0))
+            .content(el().size(10.0, 10.0))
+            .build(&mut layer);
+
+        let modal = col()
+            .key("dlg")
+            .absolute(80.0, 40.0)
+            .size(240.0, 180.0)
+            .role("dialog")
+            .label("Modal")
+            .modal(true, |s: &mut S| s.open = false)
+            .child(el().key("dlg-field").size(160.0, 30.0));
+        let base = col()
+            .size(400.0, 300.0)
+            .child(scoped_panel)
+            .child(unscoped_panel)
+            .child(modal);
+        root(base, layer)
+    }
+
+    let mut rt = Runtime::new(S { clicks: 0, open: true }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    assert!(!find_el(&rt, "scoped-btn").inert, "scoped apply_rect overlay stays live inside modal");
+    assert!(find_el(&rt, "unscoped-btn").inert, "unscoped apply_rect overlay stays inert outside modal");
+    assert!(!find_el(&rt, "scoped-tip-tooltip").inert, "Tooltip::scope keeps anchor_rect tooltip live inside modal");
+    assert!(!find_el(&rt, "scoped-hc-card").inert, "HoverCard::scope keeps anchor_rect hover card live inside modal");
+
+    let r = find_el(&rt, "scoped-btn").target;
+    rt.pointer_down(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_up(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 1, "clicking scoped rect overlay inside modal must fire press");
+    assert!(rt.state.open, "clicking scoped rect overlay must not dismiss enclosing modal");
+}
+
+#[test]
+fn floating_builder_setters_and_combobox_facade_expose_scope() {
+    #[derive(Default)]
+    struct S {
+        combo: ComboboxState,
+    }
+    let opts = [ComboboxOption::new("a", "Alpha")];
+    let state = ComboboxState::default();
+    let mut layer = Vec::new();
+    let _cb = Combobox::<S>::new("cb-scope", &state, &opts, |s| &mut s.combo)
+        .scope("modal-anchor")
+        .placement(Placement::TopStart)
+        .build(&mut layer);
+    let _sel = Select::new("sel-scope")
+        .scope("modal-anchor")
+        .option(SelectOption::new("a", "Alpha"))
+        .trigger(row().size(40.0, 20.0))
+        .build(&mut layer);
+    let _menu = Menu::new("mn-scope")
+        .scope("modal-anchor")
+        .trigger(row().size(40.0, 20.0))
+        .item(MenuItem::new("a", "Alpha"))
+        .build_anchored(&mut layer);
+}

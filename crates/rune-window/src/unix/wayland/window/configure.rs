@@ -221,23 +221,33 @@ pub(crate) fn position_within_surface(
         && position.y < f64::from(size.height)
 }
 
-/// Computes `wl_region` rectangles for `wl_surface.set_opaque_region` given a floating bottom
-/// corner radius (leaving the two rounded bottom corner squares translucent for compositor blend).
+/// Computes `wl_region` rectangles for `wl_surface.set_opaque_region` given a floating 4-corner
+/// radius (leaving all four `r x r` rounded corner squares translucent for compositor blend).
 pub(crate) fn opaque_region_rects(
     width: i32,
     height: i32,
     corner_radius: f32,
-) -> ([(i32, i32, i32, i32); 2], usize) {
-    let radius = corner_radius.max(0.0) as i32;
-    if radius <= 0 || width <= 2 * radius || height <= radius {
-        ([(0, 0, i32::MAX, i32::MAX), (0, 0, 0, 0)], 1)
+) -> ([(i32, i32, i32, i32); 3], usize) {
+    let raw = if corner_radius.is_finite() && corner_radius > 0.0 {
+        corner_radius.ceil() as i32
     } else {
-        (
+        0
+    };
+    if raw <= 0 || width <= 0 || height <= 0 {
+        return ([(0, 0, i32::MAX, i32::MAX), (0, 0, 0, 0), (0, 0, 0, 0)], 1);
+    }
+    let r = raw.min(width / 2 + width % 2).min(height / 2 + height % 2);
+    match (width > 2 * r, height > 2 * r) {
+        (true, true) => (
             [
-                (0, 0, width, height - radius),
-                (radius, height - radius, width - 2 * radius, radius),
+                (r, 0, width - 2 * r, r),
+                (0, r, width, height - 2 * r),
+                (r, height - r, width - 2 * r, r),
             ],
-            2,
-        )
+            3,
+        ),
+        (true, false) => ([(r, 0, width - 2 * r, height), (0, 0, 0, 0), (0, 0, 0, 0)], 1),
+        (false, true) => ([(0, r, width, height - 2 * r), (0, 0, 0, 0), (0, 0, 0, 0)], 1),
+        (false, false) => ([(0, 0, 0, 0); 3], 0),
     }
 }

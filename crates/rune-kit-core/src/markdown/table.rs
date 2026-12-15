@@ -96,14 +96,9 @@ pub(super) fn with_tnum(features: &'static str) -> &'static str {
     if features.contains("tnum") {
         return features;
     }
-    static INTERNED: std::sync::Mutex<Vec<(&'static str, &'static str)>> = std::sync::Mutex::new(Vec::new());
-    let mut interned = INTERNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(&(_, out)) = interned.iter().find(|(f, _)| *f == features) {
-        return out;
-    }
-    let out: &'static str = Box::leak(format!("{features}, 'tnum' 1").into_boxed_str());
-    interned.push((features, out));
-    out
+    rune::TextStyle::new(0.0, 0.0)
+        .try_intern_features(&format!("{features}, 'tnum' 1"))
+        .map_or("'tnum' 1", |s| s.features)
 }
 
 impl MarkdownStyle {
@@ -367,8 +362,8 @@ impl Renderer<'_> {
         }
         if let Some(fill) = fill {
             match fixed {
-                Some(_) => decor = decor.radius(6.0).fill(fill),
-                None => frame = frame.radius(6.0).fill(fill),
+                Some(_) => decor = decor.radius(s.table_radius).fill(fill),
+                None => frame = frame.radius(s.table_radius).fill(fill),
             }
         }
         // Keep horizontal frame/column springs active throughout the entire stream—not only while
@@ -385,19 +380,19 @@ impl Renderer<'_> {
             }
         }
         let round = ring.is_some() || fill.is_some();
-        let mut viewport_corners = if round { [6.0; 4] } else { [0.0; 4] };
+        let mut viewport_corners = if round { [s.table_radius; 4] } else { [0.0; 4] };
         if let Some(body) = &s.table_body {
             // The frame doesn't clip, so the card's shadow shows past it; the header row and
             // the card clip their own overflow instead.
             if let Some(ring) = ring {
                 match fixed {
-                    Some(_) => decor = ringed(decor.radius(6.0), ring),
-                    None => frame = ringed(frame.radius(6.0), ring),
+                    Some(_) => decor = ringed(decor.radius(s.table_radius), ring),
+                    None => frame = ringed(frame.radius(s.table_radius), ring),
                 }
             }
             // The header's overflow stops at the frame's rounded top corners (handled by the
             // stationary viewport when `fixed` is set).
-            let r = if round { (6.0 - inset).max(0.0) } else { 0.0 };
+            let r = if round { (s.table_radius - inset).max(0.0) } else { 0.0 };
             // Keep the header row mounted at the top of the table frame above `vrows` (outside
             // the virtualized body) so it scrolls with the enclosing document.
             let head = data.head(self, &geom);
@@ -439,8 +434,8 @@ impl Renderer<'_> {
             }
         } else {
             match (ring, fixed.is_some()) {
-                (Some(ring), true) => decor = ringed(decor.radius(6.0), ring),
-                (Some(ring), false) => frame = ringed(frame.radius(6.0), ring).clip_rounded(6.0),
+                (Some(ring), true) => decor = ringed(decor.radius(s.table_radius), ring),
+                (Some(ring), false) => frame = ringed(frame.radius(s.table_radius), ring).clip_rounded(s.table_radius),
                 (None, true) => {}
                 (None, false) => frame = frame.clip_soft(0.0),
             }

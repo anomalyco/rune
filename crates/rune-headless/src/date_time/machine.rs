@@ -121,6 +121,9 @@ pub enum SegmentEditPhase<Seg: Copy + Eq> {
     Idle,
     /// `segment` is focused and ready for a fresh digit sequence or step.
     Focused { segment: Seg },
+    /// Focus just auto-advanced into `segment` from a completed previous segment, so one
+    /// immediate separator keystroke is swallowed without skipping `segment`.
+    AutoAdvanced { segment: Seg },
     /// `segment` is mid-way through a multi-digit entry.
     Typing { segment: Seg, buffer: u32, digits: u8 },
 }
@@ -130,9 +133,9 @@ impl<Seg: Copy + Eq> SegmentEditPhase<Seg> {
     pub const fn active_segment(self) -> Option<Seg> {
         match self {
             SegmentEditPhase::Idle => None,
-            SegmentEditPhase::Focused { segment } | SegmentEditPhase::Typing { segment, .. } => {
-                Some(segment)
-            }
+            SegmentEditPhase::Focused { segment }
+            | SegmentEditPhase::AutoAdvanced { segment }
+            | SegmentEditPhase::Typing { segment, .. } => Some(segment),
         }
     }
 
@@ -163,6 +166,10 @@ pub enum SegmentEditEvent<Seg: Copy + Eq> {
     FieldBlurred,
     /// A non-typing edit (step, clear, programmatic set) settled any in-progress digit buffer.
     Settled(Seg),
+    /// Digit entry on the previous segment completed and auto-advanced focus into `segment`.
+    AutoAdvanced(Seg),
+    /// A segment separator keystroke was typed while `segment` has focus.
+    Separator(Seg),
     /// An ASCII digit (`0..=9`) was typed into `segment` with `max_digits` and range `[min, max]`.
     Digit { segment: Seg, digit: u32, max_digits: u8, min: u32, max: u32, zero_to_max: bool },
 }
@@ -172,6 +179,8 @@ pub enum SegmentEditEvent<Seg: Copy + Eq> {
 pub enum SegmentEditEffect<Seg: Copy + Eq> {
     /// Apply `value` to `segment`, and optionally advance focus to the next segment.
     ApplyDigit { segment: Seg, value: u32, advance: bool },
+    /// Advance focus from the current segment to the next segment.
+    AdvanceFocus,
     /// The field lost focus and should commit/normalize any out-of-range or partial draft.
     CommitField,
 }
@@ -201,10 +210,33 @@ pub fn step_segment_phase<Seg: Copy + Eq>(
     event: SegmentEditEvent<Seg>,
 ) -> Effects<SegmentEditEffect<Seg>> {
     match event {
-        SegmentEditEvent::SegmentFocused(seg) | SegmentEditEvent::Settled(seg) => {
+        SegmentEditEvent::SegmentFocused(seg) => {
+            if !matches!(*phase, SegmentEditPhase::AutoAdvanced { segment } if segment == seg) {
+                *phase = SegmentEditPhase::Focused { segment: seg };
+            }
+            Effects::none()
+        }
+        SegmentEditEvent::Settled(seg) => {
             *phase = SegmentEditPhase::Focused { segment: seg };
             Effects::none()
         }
+        SegmentEditEvent::AutoAdvanced(seg) => {
+            *phase = SegmentEditPhase::AutoAdvanced { segment: seg };
+            Effects::none()
+        }
+        SegmentEditEvent::Separator(seg) => match *phase {
+            SegmentEditPhase::AutoAdvanced { segment } if segment == seg => {
+                *phase = SegmentEditPhase::Focused { segment: seg };
+                Effects::none()
+            }
+            SegmentEditPhase::Focused { .. }
+            | SegmentEditPhase::Typing { .. }
+            | SegmentEditPhase::AutoAdvanced { .. } => {
+                *phase = SegmentEditPhase::Focused { segment: seg };
+                Effects::one(SegmentEditEffect::AdvanceFocus)
+            }
+            SegmentEditPhase::Idle => Effects::none(),
+        },
         SegmentEditEvent::SegmentBlurred(seg) => {
             if phase.active_segment() == Some(seg) {
                 *phase = SegmentEditPhase::Idle;
@@ -248,7 +280,7 @@ pub fn step_segment_phase<Seg: Copy + Eq>(
     }
 }
 
-/// Applies an effect-free phase transition (`SegmentFocused`, `SegmentBlurred`, or `Settled`).
+/// Applies an effect-free phase transition (`SegmentFocused`, `SegmentBlurred`, `Settled`, or `AutoAdvanced`).
 pub(crate) fn apply_no_effect<Seg: Copy + Eq>(
     phase: &mut SegmentEditPhase<Seg>,
     event: SegmentEditEvent<Seg>,

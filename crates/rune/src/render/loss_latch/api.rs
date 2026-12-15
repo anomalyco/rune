@@ -95,12 +95,12 @@ impl<S: 'static> crate::AppHandle<S> {
     /// ```no_run
     /// use rune::{App, AppSpec, GpuLossPolicy, el};
     ///
-    /// fn build_embedded_pipelines(_device: &wgpu::Device) {}
+    /// fn build_embedded_pipelines(_device: &rune::wgpu::Device) {}
     ///
     /// let spec = AppSpec::new("App", (960.0, 640.0), || (), |_, _| el());
     /// let app = App::new(spec).gpu_loss_policy(GpuLossPolicy::Terminal);
     /// let handle = app.handle();
-    /// handle.warm_gpu_with(wgpu::Features::empty(), |device| {
+    /// handle.warm_gpu_with(rune::wgpu::Features::empty(), |device| {
     ///     build_embedded_pipelines(device);
     /// });
     /// app.run();

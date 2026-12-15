@@ -28,13 +28,7 @@ fn attached_state() -> State {
             safe_area: [24.0, 0.0, 20.0, 0.0],
         },
     );
-    let _ = collect(
-        &mut s,
-        Event::FrameDone {
-            animating: false,
-            wake_after_secs: None,
-        },
-    );
+    let _ = collect(&mut s, Event::frame_done(false, None));
     assert_eq!(s.link, LinkState::Stopped);
     s
 }
@@ -428,7 +422,7 @@ fn machine_integrates_hardware_keys_repeat_and_background_keys_lost() {
     };
 
     // Settle frame so link stops; KeyRepeatTimer emits repeated Key + re-arms + wakes link.
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
     let rep = collect(&mut s, Event::KeyRepeatTimer(attempt));
     let attempt2 = match rep.as_slice() {
         [

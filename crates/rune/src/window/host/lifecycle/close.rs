@@ -175,6 +175,7 @@ impl Host {
         self.deferred_flash_close.clear();
         let window_existed = self.win.is_some();
         self.ends_app = false;
+        self.reset_minimized_gpu();
         self.reset_frame_hold();
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.recover_wake.disconnect();
@@ -317,6 +318,7 @@ impl Host {
         if let Some(window) = self.native_handle.native_window() {
             crate::taskbar::remove_window(&window);
         }
+        self.reset_minimized_gpu();
         self.life.finish();
         self.native_handle.mark_closed(None);
         self.app.close_shared();
@@ -429,6 +431,7 @@ impl Host {
         if rest_ran {
             self.clipboard.flush_core(self.app.rt_mut());
         }
+        self.cancel_minimized_gpu_wait();
         self.stop_showing();
         self.wind_down();
         let launcher = self.launcher();
@@ -439,6 +442,7 @@ impl Host {
             self.release();
         } else if is_wayland(event_loop) {
             // Wayland has no hidden toplevel: unmap by destroying, recreate on open.
+            self.reset_minimized_gpu();
             self.notify_window_released();
             self.reset_frame_presented();
             #[cfg(all(target_os = "linux", feature = "dbus"))]

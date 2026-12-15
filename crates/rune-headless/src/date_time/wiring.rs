@@ -73,9 +73,10 @@ use super::keys::{SegmentKey, SegmentOps, handle_segment_key};
 use super::labels::DateLabels;
 use super::machine::{
     Change, DateSegment, DateTimeSegment, FormattedSegment, SegmentEditEvent, SegmentEditPhase,
-    SegmentState, TimeSegment, apply_no_effect, decorate_segment, seg_key, step_segment_phase,
+    SegmentState, TimeSegment, apply_no_effect, decorate_segment, neighbor, seg_key,
+    step_segment_phase,
 };
-use crate::Lens;
+use crate::{Lens, StrHandler};
 
 pub(super) type RenderSegmentFn<Seg> = Box<dyn Fn(SegmentState<'_, Seg>) -> El>;
 
@@ -112,6 +113,7 @@ pub(super) struct FieldCommon<State, Value, Seg: Copy + Eq> {
     pub(super) lens: Option<Lens<State>>,
     pub(super) on_change: Option<ValueFn<Value>>,
     pub(super) on_commit: Option<ValueFn<Value>>,
+    pub(super) on_paste_rejected: Option<StrHandler>,
     pub(super) on_focus_change: Option<BoolHandler>,
     pub(super) on_key: Option<KeyHandler>,
     pub(super) container: Option<El>,
@@ -137,6 +139,7 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
             lens: None,
             on_change: None,
             on_commit: None,
+            on_paste_rejected: None,
             on_focus_change: None,
             on_key: None,
             container: None,
@@ -266,6 +269,10 @@ macro_rules! impl_segmented_field_builders {
         pub fn on_commit_tx<S: 'static>(self, f: impl Fn(&mut S, Option<$Value>, &mut rune::Tx) + 'static) -> Self { self.on_commit_handler($crate::date_time::bind::erase_notify(f)) }
         /// Installs a pre-erased commit callback.
         pub fn on_commit_handler(mut self, handler: $crate::Notify<Option<$Value>>) -> Self { self.common.on_commit = Some(handler); self }
+        /// Called with the raw clipboard text when a paste cannot be parsed or is rejected by a disabled-date constraint.
+        pub fn on_paste_rejected<S: 'static>(self, f: impl Fn(&mut S, &str, &mut rune::Tx) + 'static) -> Self { self.on_paste_rejected_handler($crate::date_time::bind::erase_str(f)) }
+        /// Installs a pre-erased [`crate::StrHandler`] invoked when a paste is rejected.
+        pub fn on_paste_rejected_handler(mut self, handler: $crate::StrHandler) -> Self { self.common.on_paste_rejected = Some(handler); self }
         /// Called with `true` when focus enters the field and `false` when focus leaves it.
         pub fn on_focus_change<S: 'static>(self, f: impl Fn(&mut S, bool, &mut rune::Tx) + 'static) -> Self { self.on_focus_change_handler($crate::date_time::bind::erase_bool(f)) }
         /// Installs a pre-erased [`rune::BoolHandler`] for field focus-within changes.
@@ -354,6 +361,9 @@ pub(super) trait FieldBackend: 'static {
     fn clear_segment(&self, state: &mut Self::State, seg: Self::Seg) -> Change<Self::Value>;
     fn apply_digit(&self, state: &mut Self::State, seg: Self::Seg, v: u32) -> Change<Self::Value>;
     fn is_separator(&self, seg: Self::Seg, text: &str) -> bool;
+    fn is_auto_advanced_separator(&self, seg: Self::Seg, text: &str) -> bool {
+        self.is_separator(seg, text)
+    }
     fn digit_bounds(&self, state: &Self::State, seg: Self::Seg) -> Option<(u8, u32, u32, bool)>;
     fn alt_down(&self, _: StateAccess<'_>, _: &Lens<Self::State>, _: bool, _: &mut Tx) -> bool {
         false
@@ -390,6 +400,7 @@ struct WiringInner<B: FieldBackend> {
     lens: Lens<B::State>,
     on_change: Option<ValueFn<B::Value>>,
     on_commit: Option<ValueFn<B::Value>>,
+    on_paste_rejected: Option<StrHandler>,
     on_key: Option<KeyHandler>,
     backend: B,
     prefix: Rc<str>,
@@ -420,6 +431,7 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
             lens,
             on_change: common.on_change.clone(),
             on_commit: common.on_commit.clone(),
+            on_paste_rejected: common.on_paste_rejected.clone(),
             on_key: common.on_key.clone(),
             backend,
             prefix: Rc::from(prefix),
@@ -510,8 +522,9 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
                             if B::state_id(state) != orig_id || !B::phase(state).is_focused() {
                                 return;
                             }
+                            let raw = content.text();
                             if let Some((changed, committed)) =
-                                latest.backend.apply_paste(state, content.text())
+                                latest.backend.apply_paste(state, raw)
                             {
                                 notify(
                                     s,
@@ -521,6 +534,8 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
                                     &latest.on_change,
                                     &latest.on_commit,
                                 );
+                            } else if let Some(cb) = &latest.on_paste_rejected {
+                                cb(s, raw, tx);
                             }
                         });
                     }
@@ -595,16 +610,23 @@ impl<B: FieldBackend> SegmentOps for FieldOps<'_, '_, B> {
     fn is_separator(&self, seg: B::Seg, text: &str) -> bool {
         self.w.backend.is_separator(seg, text)
     }
+    fn is_auto_advanced_separator(&self, seg: B::Seg, text: &str) -> bool {
+        self.w.backend.is_auto_advanced_separator(seg, text)
+    }
     fn digit_bounds(&mut self, seg: B::Seg) -> Option<(u8, u32, u32, bool)> {
         let state = (self.w.lens)(self.s.reborrow());
         self.w.backend.digit_bounds(state, seg)
     }
     fn apply_digit(&mut self, seg: B::Seg, value: u32, advance: bool, tx: &mut Tx) {
+        let next = advance.then(|| neighbor(&self.segments(), seg, 1)).flatten();
         let state = (self.w.lens)(self.s.reborrow());
         let changed = self.w.backend.apply_digit(state, seg, value);
+        if let Some(next) = next {
+            apply_no_effect(B::phase(state), SegmentEditEvent::AutoAdvanced(next));
+        }
         notify_change(self.s.reborrow(), tx, changed, &self.w.on_change);
-        if advance {
-            self.focus_neighbor(seg, 1, tx);
+        if let Some(next) = next {
+            tx.focus(seg_key(self.prefix(), next.key_suffix()), true);
         }
     }
     fn alt_down(&mut self, tx: &mut Tx) -> bool {

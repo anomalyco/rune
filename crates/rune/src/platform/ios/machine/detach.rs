@@ -3,6 +3,7 @@ use crate::machine::Effects;
 use crate::{KeyModifierState, Mods, TouchPhase};
 
 use super::super::keys::{self, RepeatEvent};
+use super::super::pacing::DEFAULT_REFRESH_PERIOD_SECS;
 use super::{Effect, LinkState, State, Surface};
 
 pub(super) fn ensure_link_running(state: &mut State, effects: &mut Effects<Effect>) {
@@ -71,6 +72,7 @@ pub(super) enum Detach {
 /// Tears down what a view holds on screen: in-flight touches and keys, the display link's parked
 /// wake, its visibility, and its surface. Callers set their own lifecycle flags first.
 pub(super) fn detach_everything(state: &mut State, effects: &mut Effects<Effect>, why: Detach) {
+    state.refresh_period_secs = DEFAULT_REFRESH_PERIOD_SECS;
     cancel_active_touches(state, effects);
     clear_hover(state, effects);
     cancel_hardware_keys(state, effects);

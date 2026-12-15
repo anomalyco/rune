@@ -1,7 +1,7 @@
 //! [`AudioClipPlayer`]: gapless, sample-accurate decoded-clip player layered on [`AudioOutput`].
 
 use super::bounds::PlaybackCursor;
-use super::gain::DEFAULT_DECLICK_RAMP;
+use super::gain::{DEFAULT_DECLICK_RAMP, GainTransition};
 use super::rate::{MAX_RATE, MIN_RATE};
 use super::{AudioClip, AudioClipError, AudioLoopBounds};
 use crate::audio::{
@@ -389,12 +389,7 @@ impl AudioClipPlayer {
         self.cursor.lock().unwrap_or_else(PoisonError::into_inner).rate()
     }
 
-    /// Sets post-render linear volume gain in `0.0..=1.0`. Non-finite values are ignored.
-    ///
-    /// While playing, transitions ramp linearly over 5 ms to prevent audible clicks; while paused
-    /// or ended, the new gain snaps immediately so pre-[`play`](Self::play) configuration has no
-    /// unintended fade.
-    pub fn set_volume(&self, volume: f32) {
+    fn queue_volume_transition(&self, volume: f32, transition: GainTransition) {
         if !volume.is_finite() {
             return;
         }
@@ -402,32 +397,67 @@ impl AudioClipPlayer {
         let heard = self.output.heard_frames();
         self.cursor.lock().unwrap_or_else(PoisonError::into_inner).queue_volume(
             volume,
-            DEFAULT_DECLICK_RAMP,
+            transition,
             !playing,
             heard,
         );
+    }
+
+    /// Sets post-render linear volume gain in `0.0..=1.0`. Non-finite values are ignored.
+    ///
+    /// While playing, transitions ramp linearly over 5 ms to prevent audible clicks; while paused
+    /// or ended, the new gain snaps immediately so pre-[`play`](Self::play) configuration has no
+    /// unintended fade. Volume ramps advance silently while muted.
+    pub fn set_volume(&self, volume: f32) {
+        self.queue_volume_transition(volume, GainTransition::Linear(DEFAULT_DECLICK_RAMP));
     }
 
     /// Sets post-render linear volume gain in `0.0..=1.0`, ramping linearly over `duration`
     /// while playing. Non-finite values are ignored; [`Duration::ZERO`] or calling while paused
     /// or ended snaps immediately so pre-[`play`](Self::play) setup has no unintended fade.
+    /// Volume ramps advance silently while muted.
     pub fn set_volume_ramped(&self, volume: f32, duration: Duration) {
-        if !volume.is_finite() {
-            return;
-        }
-        let playing = self.output.is_playing();
-        let heard = self.output.heard_frames();
-        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).queue_volume(
-            volume,
-            duration,
-            !playing,
-            heard,
-        );
+        self.queue_volume_transition(volume, GainTransition::Linear(duration));
     }
 
-    /// Current post-render linear volume gain in `0.0..=1.0`.
+    /// Sets post-render linear volume gain in `0.0..=1.0`, ramping exponentially (perceptually
+    /// constant dB/s) over `duration` while playing.
+    ///
+    /// Non-finite values are ignored; [`Duration::ZERO`] or calling while paused or ended snaps
+    /// immediately. Endpoints at `0.0` follow a `-80 dBFS` floor and settle to exact `0.0` with
+    /// zero DC leak. Volume ramps advance silently while muted.
+    pub fn set_volume_exponential(&self, volume: f32, duration: Duration) {
+        self.queue_volume_transition(volume, GainTransition::Exponential(duration));
+    }
+
+    /// Sets post-render linear volume gain in `0.0..=1.0`, approaching the target via an
+    /// exponential RC decay (`target + (start - target) * exp(-t / time_constant)`) while playing.
+    ///
+    /// Non-finite values are ignored; [`Duration::ZERO`] or calling while paused or ended snaps
+    /// immediately. Settles to exact `volume` after `ceil(ln(1e6) * tau_frames)` frames
+    /// (`-120 dBFS`). Volume ramps advance silently while muted.
+    pub fn set_volume_target(&self, volume: f32, time_constant: Duration) {
+        self.queue_volume_transition(volume, GainTransition::Target(time_constant));
+    }
+
+    /// Current configured post-render target volume gain in `0.0..=1.0`.
     pub fn volume(&self) -> f32 {
         self.cursor.lock().unwrap_or_else(PoisonError::into_inner).volume()
+    }
+
+    /// Current heard gain of the volume envelope track in `0.0..=1.0`, independent of mute state.
+    ///
+    /// Reflects active linear, exponential, and target-decay transitions at the current heard
+    /// output frame, including ramps advancing silently while muted.
+    pub fn envelope_gain(&self) -> f32 {
+        let heard = self.output.heard_frames();
+        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).envelope_gain(heard)
+    }
+
+    /// Current heard effective output gain in `0.0..=1.0` (`envelope_gain * mute_gain`).
+    pub fn effective_gain(&self) -> f32 {
+        let heard = self.output.heard_frames();
+        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).effective_gain(heard)
     }
 
     /// Mutes or unmutes playback without pausing or losing position.

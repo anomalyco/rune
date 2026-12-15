@@ -159,6 +159,14 @@ impl RuntimeCore {
         msg: "after_presented callbacks kept re-registering",
     }
 
+    /// Claims pending `after_presented` callback IDs inline with zero heap allocation in the
+    /// common 1–2 callback steady state.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn take_after_presented_inline(&mut self) -> crate::frame::after_presented::InlineU64s {
+        self.host.after_presented.take_pending_inline()
+    }
+
     /// Enqueues a pre-boxed callback (used by `OverlayHandle::after_presented`) for the next
     /// visible frame.
     #[cfg(not(target_arch = "wasm32"))]

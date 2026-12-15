@@ -129,6 +129,10 @@ impl SurfaceRenderer {
     pub fn draws_nothing(&self) -> bool {
         match self.0 {}
     }
+    #[doc(hidden)]
+    pub fn completion_spawned(&self) -> bool {
+        match self.0 {}
+    }
     pub fn timestamp_writes(&self) -> Option<rune_gpu::RenderPassTimestampWrites<'_>> {
         match self.0 {}
     }
@@ -380,7 +384,7 @@ pub struct SurfaceRenderer {
     pub(super) completion: completion::CompletionSlot,
     /// Timestamp resolves a completion callback couldn't submit yet (`completion::Parked`).
     #[cfg(not(target_arch = "wasm32"))]
-    resolves: Arc<completion::Parked<completion::Resolve>>,
+    pub(super) resolves: Arc<completion::Parked<completion::Resolve>>,
     #[cfg(not(target_arch = "wasm32"))]
     device: rune_gpu::Device,
     #[cfg(not(target_arch = "wasm32"))]
@@ -512,12 +516,24 @@ impl SurfaceRenderer {
                 p.binds.retain(|(tex, _, _)| !evicted.contains(&tex[0]));
             }
         }
+        if self.draws.is_empty() {
+            self.draws.shrink_to_fit();
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.draws.is_empty()
-            && !self.importer.has_pending_submit()
-            && self.resolves.is_empty()
-        {
+        if self.draws.is_empty() && !self.importer.has_pending_submit() {
             self.completion.retire_when_idle();
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn completion_spawned(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.completion.is_spawned()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
         }
     }
 

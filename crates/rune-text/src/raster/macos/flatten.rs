@@ -40,9 +40,10 @@ fn quad(p: [Point; 3], depth: u32, out: &mut Path) {
     }
 }
 
-/// `path` as moves, lines and closes only.
-pub(crate) fn flatten(path: &[Cmd]) -> Path {
-    let mut out = Vec::with_capacity(path.len() * 4);
+/// `path` as moves, lines and closes only, written into `out` after clearing it.
+pub(crate) fn flatten_into(path: &[Cmd], out: &mut Path) {
+    out.clear();
+    out.reserve(path.len().saturating_mul(4));
     let mut cur = [0.0; 2];
     let mut first = cur;
     for c in path {
@@ -57,11 +58,11 @@ pub(crate) fn flatten(path: &[Cmd]) -> Path {
                 out.push(Cmd::Line(cur));
             }
             Cmd::Cubic(a, b, p) => {
-                cubic([cur, f32p(a), f32p(b), f32p(p)], 0, &mut out);
+                cubic([cur, f32p(a), f32p(b), f32p(p)], 0, out);
                 cur = f32p(p);
             }
             Cmd::Quad(a, p) => {
-                quad([cur, f32p(a), f32p(p)], 0, &mut out);
+                quad([cur, f32p(a), f32p(p)], 0, out);
                 cur = f32p(p);
             }
             Cmd::Close => {
@@ -70,5 +71,11 @@ pub(crate) fn flatten(path: &[Cmd]) -> Path {
             }
         }
     }
+}
+
+/// `path` as moves, lines and closes only.
+pub(crate) fn flatten(path: &[Cmd]) -> Path {
+    let mut out = Vec::new();
+    flatten_into(path, &mut out);
     out
 }

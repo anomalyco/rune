@@ -163,7 +163,13 @@ impl DateSlots {
             ),
         };
         let shown = match typing {
-            Some((buf, digits)) => Some((i64::from(buf), pad_width.max(usize::from(digits)))),
+            Some((buf, digits)) => {
+                let width = match seg {
+                    DateSegment::Year => usize::from(digits).max(1),
+                    DateSegment::Month | DateSegment::Day => pad_width.max(usize::from(digits)),
+                };
+                Some((i64::from(buf), width))
+            }
             None => value.map(|v| (v, pad_width)),
         };
         match shown {

@@ -125,6 +125,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
                 rare.advance_in = None;
                 rare.live = None;
                 rare.live_reflow = false;
+                rare.copy_edit = None;
             }
         }
     }
@@ -137,7 +138,29 @@ pub(super) fn prepare_text(
     scale: f32,
     flow: Option<crate::el::Flow>,
     in_secure: bool,
+    defer_shape: bool,
 ) -> (Option<u64>, bool) {
+    // Fast path for plain text leaves inside previously `DEFERRED_OFFSCREEN` rows: canonicalize
+    // direction in O(1), skip `key_shape_with` byte hashing, and force-dirty Taffy measurement
+    // so entering the visible window always keys & measures cleanly while staying offscreen avoids
+    // hashing tens of thousands of unseen rows.
+    if defer_shape
+        && input.is_none()
+        && !in_secure
+        && let Some(t) = text
+        && !t.redacted
+        && t.spans.is_empty()
+        && t.cold.get().is_none()
+        && t.positioned().is_none()
+        && !t.has_display_projection()
+    {
+        let dir = crate::el::step_text_dir(t.dir(), crate::el::TextDirEvent::Flatten(flow));
+        if t.dir() != dir {
+            t.set_dir(dir);
+        }
+        t.defer_shape_at_scale(scale.to_bits());
+        return (Some(0), true);
+    }
     if in_secure && let Some(t) = text && !t.redacted {
         // Inherited `.secure()` container descendants keep their visual text on screen while
         // setting `redacted = true` so layout, elision, shape keys, and raster caches stay

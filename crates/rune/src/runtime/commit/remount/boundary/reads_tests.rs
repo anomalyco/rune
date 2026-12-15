@@ -91,6 +91,7 @@ fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
         layout_read::window_key("rows"),
         layout_read::anchor_key("rows"),
         layout_read::SELECTION.to_owned(),
+        layout_read::TOUCH_SELECTION.to_owned(),
     ] {
         let mut guarded = Vec::new();
         layout_read::note_read(&mut guarded, &key, Some(layout_read::Same::new(|r| r[2])));

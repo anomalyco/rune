@@ -527,7 +527,7 @@ impl super::VirtualList {
     /// Updates `self.anchor` to the first anchor-eligible visible row at `offset`, reusing any
     /// existing key `String` buffer so steady-state resize relayouts perform zero allocations.
     pub(crate) fn update_first_visible_anchor(&mut self, offset: f64) {
-        if self.no_anchor {
+        if !self.anchors_at(offset) {
             self.anchor = None;
             return;
         }

@@ -276,33 +276,45 @@ fn translates_custom_shaders_to_msl_hlsl_and_spirv_and_verifies_native_toolchain
         ("double_compute", DOUBLE_COMPUTE_SHADER),
     ];
 
-    for (name, src) in shaders {
-        let parsed = parse_and_validate(src)
-            .unwrap_or_else(|e| panic!("{name}: parse_and_validate failed: {e}"));
-        assert!(!parsed.entry_points().is_empty(), "{name}: missing entry points");
+    std::thread::scope(|s| {
+        let handles: Vec<_> = shaders
+            .into_iter()
+            .map(|(name, src)| {
+                s.spawn(move || {
+                    let parsed = parse_and_validate(src)
+                        .unwrap_or_else(|e| panic!("{name}: parse_and_validate failed: {e}"));
+                    assert!(!parsed.entry_points().is_empty(), "{name}: missing entry points");
 
-        // 1. MSL translation
-        let msl = compile_to_msl(src, &MslOptions::default())
-            .unwrap_or_else(|e| panic!("{name}: compile_to_msl failed: {e}"));
-        assert!(msl.source.contains("#include <metal_stdlib>"), "{name}: MSL missing header");
+                    // 1. MSL translation
+                    let msl = compile_to_msl(src, &MslOptions::default())
+                        .unwrap_or_else(|e| panic!("{name}: compile_to_msl failed: {e}"));
+                    assert!(msl.source.contains("#include <metal_stdlib>"), "{name}: MSL missing header");
 
-        // 2. HLSL SM 5.1 translation
-        let hlsl = compile_to_hlsl(src, &HlslOptions::default())
-            .unwrap_or_else(|e| panic!("{name}: compile_to_hlsl failed: {e}"));
-        assert!(!hlsl.entry_points.is_empty(), "{name}: HLSL missing entry points");
+                    // 2. HLSL SM 5.1 translation
+                    let hlsl = compile_to_hlsl(src, &HlslOptions::default())
+                        .unwrap_or_else(|e| panic!("{name}: compile_to_hlsl failed: {e}"));
+                    assert!(!hlsl.entry_points.is_empty(), "{name}: HLSL missing entry points");
 
-        // 3. SPIR-V 1.3 binary emission
-        let spv = compile_to_spv(src, &SpvOptions::default())
-            .unwrap_or_else(|e| panic!("{name}: compile_to_spv failed: {e}"));
-        assert!(spv.len() >= 10, "{name}: SPIR-V too short");
-        assert_eq!(spv[0], crate::builtin_spv::SPIRV_MAGIC, "{name}: bad SPIR-V magic");
-        assert_eq!(spv[1], crate::builtin_spv::SPIRV_VERSION_1_3, "{name}: bad SPIR-V version");
+                    // 3. SPIR-V 1.3 binary emission
+                    let spv = compile_to_spv(src, &SpvOptions::default())
+                        .unwrap_or_else(|e| panic!("{name}: compile_to_spv failed: {e}"));
+                    assert!(spv.len() >= 10, "{name}: SPIR-V too short");
+                    assert_eq!(spv[0], crate::builtin_spv::SPIRV_MAGIC, "{name}: bad SPIR-V magic");
+                    assert_eq!(spv[1], crate::builtin_spv::SPIRV_VERSION_1_3, "{name}: bad SPIR-V version");
 
-        // Differential native toolchain validation when available on the host OS:
-        verify_spirv_with_spirv_val(name, &spv);
-        verify_msl_with_xcrun(name, &msl.source);
-        verify_hlsl_with_fxc(name, &hlsl.source, &hlsl.entry_points);
-    }
+                    // Differential native toolchain validation when available on the host OS:
+                    verify_spirv_with_spirv_val(name, &spv);
+                    verify_msl_with_xcrun(name, &msl.source);
+                    verify_hlsl_with_fxc(name, &hlsl.source, &hlsl.entry_points);
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    });
 }
 
 #[test]
@@ -348,17 +360,25 @@ fn verify_spirv_with_spirv_val(label: &str, words: &[u32]) {
 fn verify_msl_with_xcrun(label: &str, msl_src: &str) {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
 
-    if !Command::new("xcrun")
-        .args(["-sdk", "macosx", "--find", "metal"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
+    static HAS_METAL: OnceLock<bool> = OnceLock::new();
+    if !*HAS_METAL.get_or_init(|| {
+        Command::new("xcrun")
+            .args(["-sdk", "macosx", "--find", "metal"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }) {
         return;
     }
-    let out_air = std::env::temp_dir().join(format!("rune_wgsl_{label}_{}.air", std::process::id()));
+    static AIR_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let out_air = std::env::temp_dir().join(format!(
+        "rune_wgsl_{label}_{}_{}.air",
+        std::process::id(),
+        AIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    ));
     let mut child = Command::new("xcrun")
         .args([
             "-sdk",

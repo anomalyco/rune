@@ -19,7 +19,7 @@
 //! with its layout, by each read's own test, and runs the view again where they differ, as it
 //! always did. So a seed from another state costs what no seed costs, and one for another
 //! window size or scale isn't used at all.
-use super::layout_read::SELECTION;
+use super::layout_read::{SELECTION, TOUCH_SELECTION};
 use super::*;
 
 /// What a window's first view read from layout, to give to the first view of its next launch
@@ -68,7 +68,7 @@ impl RuntimeCore {
         let mut rects: Vec<_> = seen
             .rects
             .iter()
-            .filter(|(k, _)| k.as_str() != SELECTION && seen.is_rect_in_last_reads(k))
+            .filter(|(k, _)| k.as_str() != SELECTION && k.as_str() != TOUCH_SELECTION && seen.is_rect_in_last_reads(k))
             .map(|(k, r)| (k.clone(), *r))
             .collect();
         if rects.is_empty() { return None; }

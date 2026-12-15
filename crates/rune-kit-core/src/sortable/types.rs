@@ -15,8 +15,57 @@ pub enum SortableKeyboardMode {
     /// Leaves bare `Space`/`Enter` untouched for item activation; `Alt+ArrowUp`/`Alt+ArrowDown`
     /// and AccessKit `"Move up"` / `"Move down"` actions reorder items directly.
     AltArrowsOnly,
+    /// Leaves bare `Space`/`Enter` and non-handle child inputs untouched; bare
+    /// `ArrowUp`/`ArrowDown` (no modifiers) on the focused handle/item, `Alt+ArrowUp`/`Alt+ArrowDown`,
+    /// and AccessKit `"Move up"` / `"Move down"` actions reorder items directly by one slot.
+    DirectArrows,
     /// Disables keyboard reordering (pointer drag only).
     Disabled,
+}
+
+/// Default layer opacity used by [`SortableLiftStyle::Flat`].
+pub const DEFAULT_FLAT_LIFT_OPACITY: f32 = 0.72;
+
+/// Visual surface treatment of the pointer-dragged item in
+/// [`SortableDragPresentation::Lift`](super::SortableDragPresentation::Lift).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub enum SortableLiftStyle {
+    /// Opaque elevated surface (`over(layer_02, bg_base)`) with `elevation.raised` shadow
+    /// (the default).
+    #[default]
+    Elevated,
+    /// Omits the elevated surface fill and shadow, dimming the item uniformly via
+    /// `layer_opacity(opacity)`.
+    Flat {
+        /// Layer opacity (`0.0..=1.0`, default [`DEFAULT_FLAT_LIFT_OPACITY`]).
+        opacity: f32,
+    },
+}
+
+impl SortableLiftStyle {
+    /// Creates [`Self::Flat`] with [`DEFAULT_FLAT_LIFT_OPACITY`] (`0.72`).
+    pub const fn flat() -> Self {
+        Self::Flat { opacity: DEFAULT_FLAT_LIFT_OPACITY }
+    }
+
+    /// Creates [`Self::Flat`] with custom `opacity`, clamped to `0.0..=1.0` (non-finite values
+    /// fall back to [`DEFAULT_FLAT_LIFT_OPACITY`]).
+    pub fn flat_with(opacity: f32) -> Self {
+        let alpha = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { DEFAULT_FLAT_LIFT_OPACITY };
+        Self::Flat { opacity: alpha }
+    }
+
+    pub(crate) fn flat_alpha(self) -> Option<f32> {
+        match self {
+            Self::Elevated => None,
+            Self::Flat { opacity } => Some(if opacity.is_finite() {
+                opacity.clamp(0.0, 1.0)
+            } else {
+                DEFAULT_FLAT_LIFT_OPACITY
+            }),
+        }
+    }
 }
 
 /// Pointer vertical hit-testing policy controlling when an active pointer drag crosses from one

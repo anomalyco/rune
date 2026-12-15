@@ -5,8 +5,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::runtime::layout_read::{
-    LayoutRects, SELECTION, Same, anchor_key, boxes_moved, field_selection_key,
-    field_selection_of, moved, note_read, seen_placement, seen_rect,
+    LayoutRects, SELECTION, Same, TOUCH_SELECTION, anchor_key, boxes_moved, field_selection_key,
+    field_selection_of, moved, note_read, seen_placement, seen_rect, touch_selection_moved,
 };
 
 use super::SCOPES;
@@ -16,11 +16,12 @@ mod dep_scratch;
 
 pub(crate) use api::{
     read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
+    read_external_generation,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
     read_network_status, read_popup_open, read_selection, read_shader_status,
-    read_shortcuts_inhibit_status, read_system_chrome, read_unoccluded_viewport_size,
-    read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
-    read_window_size, read_window_width,
+    read_shortcuts_inhibit_status, read_system_chrome, read_touch_selection,
+    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused,
+    read_window_height, read_window_size, read_window_width,
 };
 pub use api::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
@@ -42,6 +43,8 @@ pub(super) enum Read {
     Selection(Rc<[[f32; 4]]>),
     /// A `Cx::field_selection_rects` read: the key, and the boxes it returned.
     FieldSelection(String, Rc<[[f32; 4]]>),
+    /// A `Cx::touch_selection_snapshot` read, and the snapshot it returned.
+    TouchSelection(Option<crate::TouchSelectionSnapshot>),
     /// A `Cx::window_size` read, and the content size in view points it returned.
     WindowSize((f32, f32)),
     /// A `Cx::window_width` read, and the width in view points it returned.
@@ -68,6 +71,8 @@ pub(super) enum Read {
     NetworkStatus(Rc<Cell<crate::NetworkStatus>>, crate::NetworkStatus),
     /// A `Cx::clock_generation` read: its live shared generation cell and the value it returned.
     ClockGeneration(Rc<Cell<u64>>, u64),
+    /// An external `memo::track_generation` read: its live shared generation cell and the value it returned.
+    ExternalGeneration(Rc<Cell<u64>>, u64),
     /// A `Cx::wake_at_wall_time` / `Cx::wake_at_unix` request: the live wall-time cell and the
     /// armed wall-clock deadline (nanoseconds since `UNIX_EPOCH`). Holds until wall time reaches
     /// the deadline, and replays the deadline toward the enclosing view on memo reuse.
@@ -86,6 +91,7 @@ impl PartialEq for Read {
             (Read::AnchorPlacement(a, x), Read::AnchorPlacement(b, y)) => a == b && x == y,
             (Read::Selection(a), Read::Selection(b)) => a == b,
             (Read::FieldSelection(a, x), Read::FieldSelection(b, y)) => a == b && x == y,
+            (Read::TouchSelection(a), Read::TouchSelection(b)) => a == b,
             (Read::WindowSize(a), Read::WindowSize(b)) => a == b,
             (Read::WindowWidth(a), Read::WindowWidth(b)) => a == b,
             (Read::WindowHeight(a), Read::WindowHeight(b)) => a == b,
@@ -98,6 +104,7 @@ impl PartialEq for Read {
             (Read::ShaderStatus(a, ha, sa), Read::ShaderStatus(b, hb, sb)) => a.ptr_eq(b) && ha == hb && sa == sb,
             (Read::NetworkStatus(a, x), Read::NetworkStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::ClockGeneration(a, x), Read::ClockGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::ExternalGeneration(a, x), Read::ExternalGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::WallWake(a, x), Read::WallWake(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::SystemChrome(a, x), Read::SystemChrome(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::ShortcutsInhibitStatus(a, x), Read::ShortcutsInhibitStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
@@ -124,6 +131,7 @@ impl Seen {
             Read::AnchorPlacement(key, p) => seen_placement(&self.layout, key) == *p,
             Read::Selection(boxes) => !boxes_moved(boxes, &self.layout.selection),
             Read::FieldSelection(key, boxes) => !boxes_moved(boxes, field_selection_of(&self.layout.field_selection, key)),
+            Read::TouchSelection(snap) => !touch_selection_moved(snap.as_ref(), self.layout.touch_selection.as_deref()),
             Read::WindowSize(size) => self.window_size == *size,
             Read::WindowWidth(width) => self.window_size.0 == *width,
             Read::WindowHeight(height) => self.window_size.1 == *height,
@@ -136,6 +144,7 @@ impl Seen {
             Read::ShaderStatus(cell, hash, status) => cell.get(*hash) == *status,
             Read::NetworkStatus(cell, value) => cell.get() == *value,
             Read::ClockGeneration(cell, generation) => cell.get() == *generation,
+            Read::ExternalGeneration(cell, generation) => cell.get() == *generation,
             Read::WallWake(cell, deadline_ns) => cell.get() < *deadline_ns,
             Read::SystemChrome(cell, value) => cell.get() == *value,
             Read::ShortcutsInhibitStatus(cell, value) => cell.get() == *value,
@@ -162,6 +171,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::AnchorPlacement(k, _) => note_read(&mut replayed.layout, &anchor_key(k), None),
             Read::Selection(_) => note_read(&mut replayed.layout, SELECTION, None),
             Read::FieldSelection(k, _) => note_read(&mut replayed.layout, &field_selection_key(k), None),
+            Read::TouchSelection(_) => note_read(&mut replayed.layout, TOUCH_SELECTION, None),
             Read::WindowWidth(_) => replayed.window_size.width = true,
             Read::WindowHeight(_) => replayed.window_size.height = true,
             Read::WindowSize(_)
@@ -176,6 +186,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::ShaderStatus(_, hash, _) => crate::runtime::note_shader_read(&mut replayed.shader_statuses, *hash),
             Read::NetworkStatus(..) => replayed.network_status = true,
             Read::ClockGeneration(..) => replayed.clock_generation = true,
+            Read::ExternalGeneration(..) => {}
             Read::WallWake(_, deadline_ns) => {
                 replayed.wall_wake = Some(match replayed.wall_wake {
                     Some(cur) => cur.min(*deadline_ns),
@@ -366,6 +377,7 @@ impl Reads {
                     }
                 }
                 Read::Selection(_)
+                | Read::TouchSelection(_)
                 | Read::WindowSize(_)
                 | Read::WindowWidth(_)
                 | Read::WindowHeight(_)
@@ -378,6 +390,7 @@ impl Reads {
                 | Read::ShaderStatus(..)
                 | Read::NetworkStatus(..)
                 | Read::ClockGeneration(..)
+                | Read::ExternalGeneration(..)
                 | Read::WallWake(..)
                 | Read::SystemChrome(..)
                 | Read::ShortcutsInhibitStatus(..) => {}

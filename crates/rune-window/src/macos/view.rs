@@ -46,7 +46,9 @@ use crate::event::{
     DeviceEvent, ElementState, Modifiers, MouseScrollDelta, WindowEvent,
 };
 use crate::keyboard::Key;
-use crate::platform::macos::{MacosDragDestination, MacosImeDocument, OptionAsAlt};
+use crate::platform::macos::{
+    MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, OptionAsAlt,
+};
 
 #[derive(Debug)]
 pub(crate) struct CursorState {
@@ -87,6 +89,7 @@ pub(crate) struct ViewState {
     pub(crate) mouse_down_can_move_window: Cell<bool>,
     pub(crate) hit_test_filter: RefCell<Option<HitTestFilter>>,
     pub(crate) drag_destination: RefCell<Option<Rc<dyn MacosDragDestination>>>,
+    pub(crate) a11y_handler: RefCell<Option<(u64, Rc<dyn MacosA11yViewHandler>)>>,
     pub(crate) fn_tracking_enabled: Cell<bool>,
     pub(crate) fn_transitions: RefCell<Vec<bool>>,
     pub(crate) media_key_handler: RefCell<Option<MediaKeyHandler>>,
@@ -182,6 +185,18 @@ define_class!(
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drag_operation(&self, info: &AnyObject) -> bool { self.dispatch_perform_drag(info) }
+
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool { self.a11y_is_element() }
+
+        #[unsafe(method(accessibilityChildren))]
+        fn accessibility_children(&self) -> *mut NSArray<NSObject> { self.a11y_children() }
+
+        #[unsafe(method(accessibilityFocusedUIElement))]
+        fn accessibility_focused_ui_element(&self) -> *mut NSObject { self.a11y_focused_ui_element() }
+
+        #[unsafe(method(accessibilityHitTest:))]
+        fn accessibility_hit_test(&self, point: NSPoint) -> *mut NSObject { self.a11y_hit_test(point) }
 
         #[unsafe(method(viewDidMoveToWindow))]
         fn view_did_move_to_window(&self) {
@@ -624,6 +639,7 @@ impl RuneView {
             mouse_down_can_move_window: Cell::new(true),
             hit_test_filter: RefCell::new(None),
             drag_destination: RefCell::new(None),
+            a11y_handler: RefCell::new(None),
             fn_tracking_enabled: Cell::new(false),
             fn_transitions: RefCell::default(),
             media_key_handler: RefCell::new(None),

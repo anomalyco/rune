@@ -23,6 +23,42 @@ struct CachedWrapWidth {
     seq: u64,
 }
 
+/// Per-site wrap-width state shared between [`GutterCaches::wrap_widths`] and a mounted
+/// [`WrapWidthPin`].
+struct WrapSiteState {
+    cached: Cell<Option<CachedWrapWidth>>,
+    planned_pending: Cell<bool>,
+    layout_site: Cell<Option<u64>>,
+    model_site: Cell<Option<u64>>,
+    layout_ordinal: Cell<u32>,
+    generation: Rc<Cell<u64>>,
+}
+
+impl WrapSiteState {
+    fn new(cached: Option<CachedWrapWidth>) -> Self {
+        Self {
+            cached: Cell::new(cached),
+            planned_pending: Cell::new(false),
+            layout_site: Cell::new(None),
+            model_site: Cell::new(None),
+            layout_ordinal: Cell::new(0),
+            generation: Rc::new(Cell::new(0)),
+        }
+    }
+
+    #[inline]
+    fn bump_generation(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+}
+
+#[inline]
+fn same_cached_geometry(a: CachedWrapWidth, b: CachedWrapWidth) -> bool {
+    a.text_width.to_bits() == b.text_width.to_bits()
+        && a.gutter_width.to_bits() == b.gutter_width.to_bits()
+        && a.pad_x2.to_bits() == b.pad_x2.to_bits()
+}
+
 /// Per-call-site occupancy and single-instance fallback so replacing a bound `TextEdit` in place
 /// (`s.code = TextEdit::new(...)`) or switching `A -> B -> resize B -> restore A` preserves the
 /// newest settled wrap width on a single-editor screen without leaking widths across 2+ siblings.
@@ -32,7 +68,9 @@ struct CallSiteSlot {
     prev_count: u32,
     cleared_seq: u64,
     last_single: Option<CachedWrapWidth>,
-    last_pin: Option<Weak<Cell<Option<CachedWrapWidth>>>>,
+    last_pin: Option<Weak<WrapSiteState>>,
+    ordinal_entries: Vec<Option<(CachedWrapWidth, Weak<WrapSiteState>)>>,
+    generation: Rc<Cell<u64>>,
 }
 
 impl CallSiteSlot {
@@ -40,12 +78,23 @@ impl CallSiteSlot {
     fn is_single(&self) -> bool {
         self.current_count <= 1 && self.prev_count <= 1
     }
+
+    #[inline]
+    fn has_live_pin(&self) -> bool {
+        self.last_pin.as_ref().is_some_and(|w| w.strong_count() > 0)
+            || self.ordinal_entries.iter().any(|e| e.as_ref().is_some_and(|(_, w)| w.strong_count() > 0))
+    }
+
+    #[inline]
+    fn bump_generation(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
 }
 
 /// Strong-reference pin held by a mounted layout observer closure so [`GutterCaches::rest`] and
 /// `MAX_WRAP_WIDTHS` eviction drop only unmounted sites and never strand a mounted editor in
 /// `wrap_pending` when its layout rect stays unchanged.
-pub(crate) struct WrapWidthPin(#[allow(dead_code)] Rc<Cell<Option<CachedWrapWidth>>>);
+pub(crate) struct WrapWidthPin(#[allow(dead_code)] Rc<WrapSiteState>);
 
 #[inline]
 fn sanitize_chrome(v: f32) -> f32 {
@@ -63,7 +112,7 @@ fn adjust_for_chrome(entry: CachedWrapWidth, gutter_width: f32, pad_x2: f32) -> 
 }
 
 pub(crate) struct GutterCaches {
-    wrap_widths: HashMap<u64, Rc<Cell<Option<CachedWrapWidth>>>, BuildHasherDefault<rune_motion::Fx>>,
+    wrap_widths: HashMap<u64, Rc<WrapSiteState>, BuildHasherDefault<rune_motion::Fx>>,
     call_sites: HashMap<u64, CallSiteSlot, BuildHasherDefault<rune_motion::Fx>>,
     next_seq: u64,
     claim_gen: u64,
@@ -91,10 +140,33 @@ impl GutterCaches {
         self.next_seq
     }
 
+    fn ensure_site_state(&mut self, site: u64) -> Rc<WrapSiteState> {
+        if let Some(existing) = self.wrap_widths.get(&site) {
+            return Rc::clone(existing);
+        }
+        if self.wrap_widths.len() >= MAX_WRAP_WIDTHS {
+            self.wrap_widths.retain(|_, state| Rc::strong_count(state) > 1);
+        }
+        let state = Rc::new(WrapSiteState::new(None));
+        self.wrap_widths.insert(site, Rc::clone(&state));
+        state
+    }
+
     fn rest(&mut self, commit_gen: u64) {
-        self.wrap_widths.retain(|_, cell| Rc::strong_count(cell) > 1);
+        self.wrap_widths.retain(|_, state| Rc::strong_count(state) > 1);
         self.wrap_widths.shrink_to_fit();
-        self.call_sites.retain(|_, slot| slot.last_pin.as_ref().is_some_and(|w| w.strong_count() > 0));
+        for slot in self.call_sites.values_mut() {
+            for entry in &mut slot.ordinal_entries {
+                if entry.as_ref().is_some_and(|(_, w)| w.strong_count() == 0) {
+                    *entry = None;
+                }
+            }
+            while matches!(slot.ordinal_entries.last(), Some(None)) {
+                slot.ordinal_entries.pop();
+            }
+            slot.ordinal_entries.shrink_to_fit();
+        }
+        self.call_sites.retain(|_, slot| slot.has_live_pin());
         self.call_sites.shrink_to_fit();
         self.claim_gen = 0;
         self.claimed_ordinals.clear();
@@ -106,36 +178,13 @@ impl GutterCaches {
         self.wrap_rows.trim_unused_at(commit_gen);
     }
 
-    /// Assigns a per-instance site key within the current runtime commit and tracks per-call-site
-    /// occupancy so sibling editors/views never collide while single-editor `TextEdit` replacements
-    /// keep their settled width.
-    pub(crate) fn claim_site_key(&mut self, call_site: u64, base_site: u64) -> u64 {
+    /// Assigns a per-instance site key within the current runtime commit so sibling editors/views
+    /// sharing a helper call site never collide.
+    pub(crate) fn claim_site_key(&mut self, _call_site: u64, base_site: u64) -> u64 {
         let commit_gen = rune::runtime_commit_generation();
         if commit_gen == 0 {
             return base_site;
         }
-        if !self.call_sites.contains_key(&call_site) && self.call_sites.len() >= MAX_WRAP_WIDTHS {
-            self.call_sites.retain(|_, s| s.last_pin.as_ref().is_some_and(|w| w.strong_count() > 0));
-        }
-        let slot = self.call_sites.entry(call_site).or_insert(CallSiteSlot {
-            commit_gen,
-            current_count: 0,
-            prev_count: 0,
-            cleared_seq: 0,
-            last_single: None,
-            last_pin: None,
-        });
-        if slot.commit_gen != commit_gen {
-            slot.prev_count = slot.current_count;
-            slot.commit_gen = commit_gen;
-            slot.current_count = 0;
-        }
-        slot.current_count = slot.current_count.saturating_add(1);
-        if slot.current_count > 1 {
-            slot.last_single = None;
-            slot.last_pin = None;
-        }
-
         if commit_gen != self.claim_gen {
             self.claim_gen = commit_gen;
             self.claimed_ordinals.clear();
@@ -150,67 +199,210 @@ impl GutterCaches {
         }
     }
 
-    /// Pins `site` in the wrap-width table for the lifetime of a mounted layout observer, seeding
-    /// or freshening from the call site's newest single-instance observation when `call_site` has
-    /// at most one active instance.
-    pub(crate) fn pin_wrap_width_for_call_site(&mut self, site: u64, call_site: u64) -> WrapWidthPin {
-        let cell = if let Some(existing) = self.wrap_widths.get(&site) {
-            Rc::clone(existing)
-        } else {
-            if self.wrap_widths.len() >= MAX_WRAP_WIDTHS {
-                self.wrap_widths.retain(|_, cell| Rc::strong_count(cell) > 1);
+    fn touch_slot(&mut self, slot_key: u64, commit_gen: u64) -> u32 {
+        if !self.call_sites.contains_key(&slot_key) && self.call_sites.len() >= MAX_WRAP_WIDTHS {
+            self.call_sites.retain(|_, s| s.has_live_pin());
+        }
+        let slot = self.call_sites.entry(slot_key).or_insert_with(|| CallSiteSlot {
+            commit_gen,
+            current_count: 0,
+            prev_count: 0,
+            cleared_seq: 0,
+            last_single: None,
+            last_pin: None,
+            ordinal_entries: Vec::new(),
+            generation: Rc::new(Cell::new(0)),
+        });
+        if slot.commit_gen != commit_gen {
+            slot.prev_count = slot.current_count;
+            slot.commit_gen = commit_gen;
+            slot.current_count = 0;
+        }
+        let ordinal = slot.current_count;
+        slot.current_count = slot.current_count.saturating_add(1);
+        if slot.current_count > 1 {
+            if slot.last_single.take().is_some() {
+                slot.bump_generation();
             }
-            let c = Rc::new(Cell::new(None));
-            self.wrap_widths.insert(site, Rc::clone(&c));
-            c
-        };
-        if let Some(slot) = self.call_sites.get_mut(&call_site)
+            slot.last_pin = None;
+        }
+        ordinal
+    }
+
+    fn seed_from_single_slot(state: &Rc<WrapSiteState>, slot: &mut CallSiteSlot) {
+        let cur = state.cached.get().filter(|e| e.seq >= slot.cleared_seq);
+        match (cur, slot.last_single) {
+            (_, Some(fallback)) if cur.is_none_or(|e| fallback.seq > e.seq) => {
+                state.cached.set(Some(fallback));
+            }
+            (None, None) => state.cached.set(None),
+            _ => {}
+        }
+        slot.last_pin = Some(Rc::downgrade(state));
+    }
+
+    fn record_into_slot(
+        slot: &mut CallSiteSlot,
+        entry: CachedWrapWidth,
+        was_pending: bool,
+        pin: Option<Weak<WrapSiteState>>,
+        ordinal: Option<usize>,
+    ) {
+        if slot.is_single() {
+            let prev_single = slot.last_single.replace(entry);
+            let single_changed = prev_single.is_none_or(|p| !same_cached_geometry(p, entry));
+            if single_changed || was_pending {
+                slot.bump_generation();
+            }
+            slot.last_pin = pin.clone();
+        }
+        if let Some(ord) = ordinal {
+            if slot.ordinal_entries.len() <= ord {
+                slot.ordinal_entries.resize_with(ord + 1, || None);
+            }
+            let prev_ord = slot.ordinal_entries[ord].as_ref().map(|(e, _)| *e);
+            let ord_changed = prev_ord.is_none_or(|p| !same_cached_geometry(p, entry));
+            if let Some(w) = pin {
+                slot.ordinal_entries[ord] = Some((entry, w));
+            }
+            if !slot.is_single() && (ord_changed || was_pending) {
+                slot.bump_generation();
+            }
+        }
+    }
+
+    /// Associates `site` with its stable mounted `layout_site` (and optional `model_site`)
+    /// identity and tracks per-commit occupancy and ordinal so single-instance and sibling
+    /// `.cache_key()` swaps resolve their own observed widths without cross-contaminating peers.
+    pub(crate) fn bind_layout_site(&mut self, site: u64, layout_site: u64, model_site: Option<u64>) {
+        let state = self.ensure_site_state(site);
+        state.layout_site.set(Some(layout_site));
+        state.model_site.set(model_site);
+        let commit_gen = rune::runtime_commit_generation();
+        if commit_gen == 0 {
+            return;
+        }
+        let ordinal = self.touch_slot(layout_site, commit_gen);
+        state.layout_ordinal.set(ordinal);
+        if let Some(ms) = model_site {
+            let _ = self.touch_slot(ms, commit_gen);
+        }
+    }
+
+    /// Pins `site` in the wrap-width table for the lifetime of a mounted layout observer, seeding
+    /// or freshening from its mounted layout/model site's newest observation.
+    pub(crate) fn pin_wrap_width_for_call_site(&mut self, site: u64, call_site: u64) -> WrapWidthPin {
+        let state = self.ensure_site_state(site);
+        let fallback_site = state.layout_site.get().unwrap_or(call_site);
+        let model_site = state.model_site.get();
+        let ordinal = state.layout_ordinal.get() as usize;
+
+        let mut seeded_from_single = false;
+        if let Some(slot) = self.call_sites.get_mut(&fallback_site)
             && slot.is_single()
         {
-            if site != call_site {
-                let cur = cell.get().filter(|e| e.seq >= slot.cleared_seq);
-                match (cur, slot.last_single) {
-                    (_, Some(fallback)) if cur.is_none_or(|e| fallback.seq > e.seq) => cell.set(Some(fallback)),
-                    (None, None) => cell.set(None),
-                    _ => {}
-                }
-            }
-            slot.last_pin = Some(Rc::downgrade(&cell));
+            Self::seed_from_single_slot(&state, slot);
+            seeded_from_single = true;
         }
-        WrapWidthPin(cell)
+        if let Some(ms) = model_site
+            && let Some(slot) = self.call_sites.get_mut(&ms)
+            && slot.is_single()
+        {
+            Self::seed_from_single_slot(&state, slot);
+            seeded_from_single = true;
+        }
+        if !seeded_from_single
+            && let Some(slot) = self.call_sites.get_mut(&fallback_site)
+            && let Some(Some((entry, pin))) = slot.ordinal_entries.get_mut(ordinal)
+        {
+            state.cached.set(Some(*entry));
+            *pin = Rc::downgrade(&state);
+        }
+        WrapWidthPin(state)
     }
 
     /// Returns the cached text wrap width for `site`, adjusted in Taffy's exact subtraction order
     /// when `gutter_width` or `pad_x2` changed since the last layout observation.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn wrap_width_for_chrome(&self, site: u64, gutter_width: f32, pad_x2: f32) -> Option<f32> {
-        let entry = self.wrap_widths.get(&site)?.get()?;
+        let entry = self.wrap_widths.get(&site)?.cached.get()?;
         Some(adjust_for_chrome(entry, gutter_width, pad_x2))
     }
 
-    /// Like [`Self::wrap_width_for_chrome`], comparing `site`'s entry against `call_site`'s newest
-    /// single-instance observation (`max seq`) when `call_site` had at most one instance across the
-    /// prior and current commits.
+    /// Like [`Self::wrap_width_for_chrome`], consulting `site`'s own entry, single-instance
+    /// `layout_site` / `model_site` fallbacks (`max seq`), and on a multi-instance cache miss the
+    /// same ordinal's last observed width, while tracking memo/region generation dependencies.
     pub(crate) fn wrap_width_for_chrome_with_fallback(
-        &self,
+        &mut self,
         site: u64,
-        call_site: u64,
+        layout_site: u64,
+        model_site: Option<u64>,
         gutter_width: f32,
         pad_x2: f32,
     ) -> Option<f32> {
-        let single_slot = (site != call_site)
-            .then(|| self.call_sites.get(&call_site).filter(|s| s.is_single()))
-            .flatten();
-        let cleared_seq = single_slot.map_or(0, |s| s.cleared_seq);
-        let model_entry = self.wrap_widths.get(&site).and_then(|c| c.get()).filter(|e| e.seq >= cleared_seq);
-        let single_entry = single_slot.and_then(|s| s.last_single);
-        let entry = match (model_entry, single_entry) {
-            (Some(a), Some(b)) => if b.seq > a.seq { b } else { a },
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => return None,
+        let state = self.ensure_site_state(site);
+        rune::memo::track_generation(&state.generation);
+
+        let layout_slot = self.call_sites.get(&layout_site);
+        let single_layout = layout_slot.filter(|s| s.is_single());
+        if let Some(slot) = single_layout {
+            rune::memo::track_generation(&slot.generation);
+        }
+        let single_model = model_site
+            .and_then(|ms| self.call_sites.get(&ms))
+            .filter(|s| s.is_single());
+        if let Some(slot) = single_model {
+            rune::memo::track_generation(&slot.generation);
+        }
+
+        let cleared_seq = single_layout
+            .map_or(0, |s| s.cleared_seq)
+            .max(single_model.map_or(0, |s| s.cleared_seq));
+        let site_entry = state.cached.get().filter(|e| e.seq >= cleared_seq);
+        let single_fallback = match (
+            single_layout.and_then(|s| s.last_single),
+            single_model.and_then(|s| s.last_single),
+        ) {
+            (Some(a), Some(b)) => Some(if b.seq > a.seq { b } else { a }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let entry = if single_layout.is_none() && single_model.is_none() {
+            // Physical column width belongs to the mounted layout site/ordinal rather than the
+            // document cache_key: consult the mounted ordinal slot first (tracking its generation)
+            // and fall back to `site_entry` only when the ordinal has no observed width yet.
+            let ordinal = state.layout_ordinal.get() as usize;
+            if let Some(slot) = layout_slot {
+                rune::memo::track_generation(&slot.generation);
+                if let Some((e, _)) = slot.ordinal_entries.get(ordinal).and_then(|opt| opt.as_ref()) {
+                    *e
+                } else if let Some(a) = site_entry {
+                    a
+                } else {
+                    return None;
+                }
+            } else if let Some(a) = site_entry {
+                a
+            } else {
+                return None;
+            }
+        } else {
+            match (site_entry, single_fallback) {
+                (Some(a), Some(b)) => if b.seq > a.seq { b } else { a },
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return None,
+            }
         };
         Some(adjust_for_chrome(entry, gutter_width, pad_x2))
+    }
+
+    /// Latches or clears whether `site` was planned with an unsettled wrap width during the
+    /// current build so the layout observer forces a settling rebuild when a positive width lands.
+    pub(crate) fn set_planned_pending(&mut self, site: u64, pending: bool) {
+        let state = self.ensure_site_state(site);
+        state.planned_pending.set(pending);
     }
 
     /// Records the observed `text_width` together with the `(gutter_width, pad_x2)` chrome active
@@ -225,7 +417,7 @@ impl GutterCaches {
         text_width: f32,
         gutter_width: f32,
         pad_x2: f32,
-    ) -> Option<CachedWrapWidth> {
+    ) -> Option<(CachedWrapWidth, bool)> {
         if !text_width.is_finite() || text_width <= 0.0 {
             return None;
         }
@@ -236,19 +428,19 @@ impl GutterCaches {
             pad_x2: sanitize_chrome(pad_x2),
             seq,
         };
-        if let Some(cell) = self.wrap_widths.get(&site) {
-            cell.set(Some(entry));
-            return Some(entry);
+        let state = self.ensure_site_state(site);
+        let prev = state.cached.replace(Some(entry));
+        let was_pending = state.planned_pending.replace(false);
+        let changed = prev.is_none_or(|p| !same_cached_geometry(p, entry));
+        if changed || was_pending {
+            state.bump_generation();
         }
-        if self.wrap_widths.len() >= MAX_WRAP_WIDTHS {
-            self.wrap_widths.retain(|_, cell| Rc::strong_count(cell) > 1);
-        }
-        self.wrap_widths.insert(site, Rc::new(Cell::new(Some(entry))));
-        Some(entry)
+        Some((entry, was_pending))
     }
 
     /// Records an observed width for `site` and updates `call_site`'s single-instance fallback when
-    /// `call_site` has at most one active instance.
+    /// `call_site` has at most one active instance. Returns whether `site` had a pending wrap plan
+    /// awaiting layout confirmation.
     pub(crate) fn record_wrap_width_for_call_site(
         &mut self,
         site: u64,
@@ -256,36 +448,74 @@ impl GutterCaches {
         text_width: f32,
         gutter_width: f32,
         pad_x2: f32,
-    ) {
-        let Some(entry) = self.record_wrap_width_entry(site, text_width, gutter_width, pad_x2) else {
-            return;
+    ) -> bool {
+        let Some((entry, was_pending)) = self.record_wrap_width_entry(site, text_width, gutter_width, pad_x2) else {
+            return false;
         };
-        if let Some(slot) = self.call_sites.get_mut(&call_site)
-            && slot.is_single()
-        {
-            slot.last_single = Some(entry);
-            slot.last_pin = self.wrap_widths.get(&site).map(Rc::downgrade);
+        let (fallback_site, model_site, ordinal, pin) = match self.wrap_widths.get(&site) {
+            Some(s) => (
+                s.layout_site.get().unwrap_or(call_site),
+                s.model_site.get(),
+                s.layout_ordinal.get() as usize,
+                Some(Rc::downgrade(s)),
+            ),
+            None => (call_site, None, 0, None),
+        };
+        if let Some(slot) = self.call_sites.get_mut(&fallback_site) {
+            Self::record_into_slot(slot, entry, was_pending, pin.clone(), Some(ordinal));
         }
+        if let Some(ms) = model_site
+            && let Some(slot) = self.call_sites.get_mut(&ms)
+        {
+            Self::record_into_slot(slot, entry, was_pending, pin, None);
+        }
+        was_pending
     }
 
-    /// Clears any cached wrap width for `site` (and `call_site`'s single-instance fallback when
-    /// single-occupancy) while keeping the site's pin intact.
+    /// Clears any cached wrap width for `site` (and its mounted layout/model site fallback entry)
+    /// while keeping the site's pin intact.
     pub(crate) fn clear_wrap_width_for_call_site(&mut self, site: u64, call_site: u64) {
-        if let Some(cell) = self.wrap_widths.get(&site) {
-            cell.set(None);
-        }
+        let (fallback_site, model_site, ordinal) = if let Some(state) = self.wrap_widths.get(&site) {
+            if state.cached.replace(None).is_some() {
+                state.bump_generation();
+            }
+            (
+                state.layout_site.get().unwrap_or(call_site),
+                state.model_site.get(),
+                state.layout_ordinal.get() as usize,
+            )
+        } else {
+            (call_site, None, 0)
+        };
         let seq = self.bump_seq();
-        if let Some(slot) = self.call_sites.get_mut(&call_site)
+        if let Some(slot) = self.call_sites.get_mut(&fallback_site) {
+            if slot.is_single() {
+                if slot.last_single.take().is_some() {
+                    slot.bump_generation();
+                }
+                slot.cleared_seq = seq;
+            }
+            if let Some(entry) = slot.ordinal_entries.get_mut(ordinal)
+                && entry.take().is_some()
+                && !slot.is_single()
+            {
+                slot.bump_generation();
+            }
+        }
+        if let Some(ms) = model_site
+            && let Some(slot) = self.call_sites.get_mut(&ms)
             && slot.is_single()
         {
-            slot.last_single = None;
+            if slot.last_single.take().is_some() {
+                slot.bump_generation();
+            }
             slot.cleared_seq = seq;
         }
     }
 
     #[cfg(test)]
     pub(crate) fn wrap_width(&self, site: u64) -> Option<f32> {
-        self.wrap_widths.get(&site)?.get().map(|e| e.text_width)
+        self.wrap_widths.get(&site)?.cached.get().map(|e| e.text_width)
     }
 
     #[cfg(test)]
@@ -293,7 +523,7 @@ impl GutterCaches {
         if !width.is_finite() || width <= 0.0 {
             return false;
         }
-        let prev = self.wrap_widths.get(&site).and_then(|c| c.get()).map(|e| e.text_width.to_bits());
+        let prev = self.wrap_widths.get(&site).and_then(|s| s.cached.get()).map(|e| e.text_width.to_bits());
         self.record_wrap_width(site, width, 0.0, 0.0);
         prev != Some(width.to_bits())
     }

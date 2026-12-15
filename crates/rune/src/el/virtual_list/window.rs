@@ -99,7 +99,7 @@ impl VirtualList {
     pub fn hold(&mut self, offset: f64, pinned: bool) {
         let max = self.camera_max_offset();
         let offset = if pinned { max } else if self.passed { offset } else { offset.min(max) };
-        let disable = pinned || self.passed || self.no_anchor;
+        let disable = pinned || self.passed || !self.anchors_at(offset);
         self.anchor_offset = (!disable).then_some(offset);
         self.anchor = if disable { None } else { self.anchor_at(offset) };
         let rows = self.row_count();
@@ -118,7 +118,7 @@ impl VirtualList {
         self.range = next_range;
         (self.before_f64, self.after_f64) = (next_before, next_after);
         (self.before, self.after) = (self.before_f64 as f32, self.after_f64 as f32);
-        (self.layout_origin, self.tail_omitted) = if self.should_rebase() { (self.before_f64, self.after_f64) } else { (0.0, 0.0) };
+        (self.layout_origin, self.tail_omitted) = self.rebase_omissions();
         let next_pinned = if !self.horizontal { self.compute_pinned_headers() } else { PinnedHeaders::EMPTY };
         let pinned_changed = self.pinned_headers != next_pinned;
         self.pinned_headers = next_pinned;
@@ -128,7 +128,7 @@ impl VirtualList {
     }
 
     pub(super) fn anchor_at(&self, offset: f64) -> Option<(String, f64)> {
-        if self.no_anchor { return None; }
+        if !self.anchors_at(offset) { return None; }
         let pad = self.pad_start_f64();
         let range = self.visible_range(offset, false);
         range.clone().find(|&i| !self.is_row_no_anchor(i) && self.measured[self.row_of_item(i)].is_some())
@@ -170,12 +170,21 @@ impl VirtualList {
     pub fn needs_window(&self, offset: f64, pinned: bool) -> bool {
         let rows = self.row_count();
         if rows == 0 { return false; }
-        let cur = self.mounted_row_range();
-        if pinned {
-            return cur.end != rows || (self.viewport > 0.0 && self.has_deferred_overscan_fill());
-        }
         if self.viewport > 0.0 && self.has_deferred_overscan_fill() {
             return true;
+        }
+        self.needs_mounted_window(offset, pinned)
+    }
+
+    /// Geometric window-edge check over the currently mounted row interval, ignoring any pending
+    /// deferred offscreen overscan hydration so `VirtualWindowCertificate` can certify `PoseOnly`
+    /// scrolling while the viewport stays inside currently mounted rows.
+    pub fn needs_mounted_window(&self, offset: f64, pinned: bool) -> bool {
+        let rows = self.row_count();
+        if rows == 0 { return false; }
+        let cur = self.mounted_row_range();
+        if pinned {
+            return cur.end != rows;
         }
         // A shared-viewport list scrolled past its trailing overscan still holding mounted rows
         // (or a pinned header) must request a window pass so those offscreen rows evict cleanly.

@@ -1,7 +1,7 @@
 //! Numeric parsing, formatting, clamping, and stepping rules for [`super::NumberField`].
 
 use super::NumberFieldState;
-use super::draft::{self, DraftEvent};
+use super::draft::{self, DraftEvent, DraftState};
 use super::grouping::{
     GroupedInt, effective_grouping, format_grouped_number, is_decimal_sep, is_single_decimal_sep,
     strip_grouping_int, trim_for_draft,
@@ -309,6 +309,22 @@ impl NumberFieldSpec {
         force: bool,
         group: Option<char>,
     ) -> CommitOutcome {
+        self.commit_with_options(state, force, group, false)
+    }
+
+    /// Commits the current draft with optional grouping and invalid-draft preservation.
+    ///
+    /// When `preserve_invalid` is `true`, invalid, disallowed-empty, out-of-bounds,
+    /// excess-decimals, or non-committable intermediate (`"-"`, `"."`) drafts keep
+    /// `state.edit.text` untouched, mark `state.draft = DraftState::Invalid`, leave the last
+    /// accepted value intact, and suppress commit callbacks.
+    pub(super) fn commit_with_options(
+        &self,
+        state: &mut NumberFieldState,
+        force: bool,
+        group: Option<char>,
+        preserve_invalid: bool,
+    ) -> CommitOutcome {
         let pristine_value = state.is_pristine().then_some(state.value).flatten();
         if draft::step(&mut state.draft, DraftEvent::CommitAsked { force }).is_empty() {
             return CommitOutcome { changed: None, committed: None };
@@ -317,6 +333,9 @@ impl NumberFieldSpec {
         let (next, formatted) = if trimmed.is_empty() {
             if self.allow_empty {
                 (None, String::new())
+            } else if preserve_invalid {
+                draft::step(&mut state.draft, DraftEvent::Edited { invalid: true });
+                return CommitOutcome { changed: None, committed: None };
             } else {
                 let reverted = self.revert_value(state.value);
                 let fmt = reverted.map(|v| self.format_with_grouping(v, group)).unwrap_or_default();
@@ -325,16 +344,39 @@ impl NumberFieldSpec {
         } else if let Some((exact, fmt)) = self.preserved_formatted(state.value, trimmed, group) {
             (Some(exact), fmt)
         } else if let Some(exact) = pristine_value {
-            let v = if self.in_bounds(exact) { exact } else { self.finalize(exact) };
-            (Some(v), self.format_with_grouping(v, group))
+            if self.in_bounds(exact) {
+                (Some(exact), self.format_with_grouping(exact, group))
+            } else if preserve_invalid {
+                draft::step(&mut state.draft, DraftEvent::Edited { invalid: true });
+                return CommitOutcome { changed: None, committed: None };
+            } else {
+                let v = self.finalize(exact);
+                (Some(v), self.format_with_grouping(v, group))
+            }
         } else if let Some(parsed) = parse_commit_number_with_sep(
             trimmed,
             self.decimal_separator,
             self.alternate_decimal_separator,
             group,
         ) {
+            if preserve_invalid
+                && (!self.in_bounds(parsed)
+                    || !fits_decimals_with_sep(
+                        trimmed,
+                        self.decimals,
+                        self.decimal_separator,
+                        self.alternate_decimal_separator,
+                        group,
+                    ))
+            {
+                draft::step(&mut state.draft, DraftEvent::Edited { invalid: true });
+                return CommitOutcome { changed: None, committed: None };
+            }
             let v = self.finalize(parsed);
             (Some(v), self.format_with_grouping(v, group))
+        } else if preserve_invalid {
+            draft::step(&mut state.draft, DraftEvent::Edited { invalid: true });
+            return CommitOutcome { changed: None, committed: None };
         } else {
             let reverted = self.revert_value(state.value);
             let fmt = reverted.map(|v| self.format_with_grouping(v, group)).unwrap_or_default();
@@ -349,6 +391,36 @@ impl NumberFieldSpec {
         state.committed_text = next.map(|_| formatted);
         draft::step(&mut state.draft, DraftEvent::Settled);
         CommitOutcome { changed, committed: Some(next) }
+    }
+
+    /// Reverts an uncommitted or invalid live draft back to `committed_text` (or the formatted
+    /// accepted `value`) and settles [`DraftState`] without firing commit callbacks (used on
+    /// plain `Escape` while editing).
+    pub(super) fn cancel_draft_with_grouping(
+        &self,
+        state: &mut NumberFieldState,
+        group: Option<char>,
+    ) -> bool {
+        if state.draft == DraftState::Synced {
+            return false;
+        }
+        let fallback;
+        let display = match (&state.committed_text, state.value) {
+            (Some(c), _) => c.as_str(),
+            (None, Some(v)) => {
+                fallback = self.format_with_grouping(v, group);
+                fallback.as_str()
+            }
+            (None, None) => "",
+        };
+        if state.edit.text != display {
+            state.edit.replace_text(display.to_owned());
+        }
+        if state.committed_text.is_none() && state.value.is_some() {
+            state.committed_text = Some(display.to_owned());
+        }
+        draft::step(&mut state.draft, DraftEvent::Settled);
+        true
     }
 
     /// Steps the current number by `delta` (`±1` for single steps, `±10` for page steps).

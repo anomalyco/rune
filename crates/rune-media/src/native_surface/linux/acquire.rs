@@ -20,7 +20,7 @@ pub(super) fn import_sync_file_semaphore(
 /// Wraps producer `on_read` callbacks together with GPU-side `VkSemaphore` cleanup once
 /// `submission` completes, or falls back to a bounded wait if the read thread stopped.
 pub(super) fn finish_wait_semaphores(
-    reads: &ReadWorker<(rune_gpu::SubmissionIndex, OnRead)>,
+    reads: &mut ReadWorker<(rune_gpu::SubmissionIndex, OnRead)>,
     device: &rune_gpu::Device,
     timeout: Duration,
     submission: rune_gpu::SubmissionIndex,
@@ -64,7 +64,9 @@ pub(super) fn finish_wait_semaphores(
         pending.notify(&result);
     });
     let has_sems = dev_present;
-    if let Err((submission, f)) = reads.send((submission, on_read)) {
+    if let Err((submission, f)) = reads.send_or_respawn((submission, on_read), || {
+        ReadWorker::spawn_device("rune-dmabuf-read", device.clone(), timeout)
+    }) {
         let res = if has_sems
             && device
                 .poll(rune_gpu::PollType::Wait { submission_index: Some(submission), timeout: Some(timeout) })

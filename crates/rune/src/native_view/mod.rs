@@ -8,10 +8,17 @@
 //! slot's empty container obtained through [`winit::raw_window_handle::HasWindowHandle`].
 //!
 //! - **Ownership:** Rune owns only the empty host container. Every direct subview added to it is
-//!   automatically sized to the container's bounds. Unmounting the [`El`](crate::El) only hides
-//!   the container (preserving web view / GPU state and [`NativeView::in_window`]); dropping the
-//!   last clone detaches the container from its window and releases it. Closing a window detaches
-//!   containers from that window without destroying live [`NativeView`] slots.
+//!   automatically sized to the container's bounds. On Windows, same-process child `HWND`s resize
+//!   synchronously while cross-process `SetParent` children pass `SWP_ASYNCWINDOWPOS` so resizes
+//!   post asynchronously when the foreign thread runs on a separate unattached input queue
+//!   (preventing synchronous cross-process `SendMessage` stalls during `WM_SIZE` /
+//!   `WM_PARENTNOTIFY`, though Win32 input-queue attachment—explicit `AttachThreadInput` or
+//!   implicit cross-process parent/child input attachment—can still synchronize the two threads;
+//!   reparent or close cross-process children before dropping the host slot). Unmounting the
+//!   [`El`](crate::El) only hides the container (preserving web view / GPU state and
+//!   [`NativeView::in_window`]); dropping the last clone detaches the container from its window
+//!   and releases it. Closing a window detaches containers from that window without destroying
+//!   live [`NativeView`] slots.
 //! - **Synchronization:** On macOS, frame, rectangular scroll/ancestor clip, corner radius,
 //!   opacity, hit-test gating, paint order, and hide transitions commit inside the same
 //!   `CATransaction` as the Metal drawable (sharing `presentsWithTransaction` with
@@ -493,13 +500,20 @@ impl HasDisplayHandle for NativeView {
 }
 
 impl crate::El {
-    /// Hosts an app-owned platform view (`NSView` on macOS, `UIView` on iOS) at this element's
-    /// laid-out box using a cloneable [`NativeView`] slot.
+    /// Hosts an app-owned platform view (`NSView` on macOS, `UIView` on iOS, `HWND` on Windows,
+    /// X11/Wayland child on Linux, DOM `<div>` on web) at this element's laid-out box using a
+    /// cloneable [`NativeView`] slot.
     ///
     /// The slot's container is positioned, clipped to enclosing rectangular clips and the window,
     /// rounded to this element's corner radius, faded to its effective opacity, stacked above
     /// Rune's GPU content in paint order, hidden while unmounted or behind an active
     /// [`El::modal`](Self::modal), and made non-hit-testable inside [`El::inert`](Self::inert).
+    ///
+    /// On Windows, direct child `HWND`s auto-resize to fill the container: same-process children
+    /// resize synchronously, while cross-process `SetParent` children pass `SWP_ASYNCWINDOWPOS` so
+    /// resizes post asynchronously when the foreign thread runs on an unattached input queue
+    /// (Win32 input-queue attachment—explicit `AttachThreadInput` or implicit cross-process
+    /// parent/child input attachment—can still synchronize the two threads).
     ///
     /// Occupied hosts participate in Rune's Tab order: entering via `Tab`, `Shift+Tab`, or
     /// programmatic focus hands platform first responder to the hosted subview tree after the
@@ -507,9 +521,9 @@ impl crate::El {
     /// on iOS), leaving restores first responder to Rune's view, and tabbing past the hosted
     /// view's first/last key view advances back into Rune's Tab order.
     ///
-    /// On targets without native view hosting yet (Linux, Android, web) and in headless
-    /// runs, the element lays out normally, draws its own fill and border, and reports its
-    /// placement through [`Runtime::native_views`](crate::Runtime::native_views).
+    /// On unsupported targets (such as Android) and in headless runs, the element lays out
+    /// normally, draws its own fill and border, and reports its placement through
+    /// [`Runtime::native_views`](crate::Runtime::native_views).
     ///
     /// ```
     /// use rune::{NativeView, el};

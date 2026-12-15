@@ -44,7 +44,8 @@ impl RuntimeCore {
         };
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
         if self.paint.turn_scratch.is_empty() || self.turn_of(i).is_none() {
-            let [ox, oy] = self.presented_origin_for(i, d[0], d[1]); return [(x - ox) / k, (y - oy) / k];
+            let [ox, oy] = self.presented_origin_for(i, d[0], d[1]);
+            return if k == 1.0 { [x - ox, y - oy] } else { [(x - ox) / k, (y - oy) / k] };
         }
         let (b, ux, uy) = self.unturned_box_and_point(i, x, y);
         [(ux - b[0]) / k, (uy - b[1]) / k]
@@ -192,6 +193,7 @@ impl RuntimeCore {
             let b = if self.tree.has_hover_scale || self.tree.has_group_scale {
                 self.unscale_hover_rect_from(Some(i), b, turn_k)
             } else { b };
+            let b = self.unscale_press_xy_rect(i, b);
             let shown = intersect(b, lc);
             let Some([ux, uy]) = t.unturn([x * s, y * s]).map(|p| p.map(|v| v / s)) else { return false };
             return contains(shown, ux, uy) && slant_contains(b, self.tree.nodes[i].vis.slant, ux, uy);
@@ -224,6 +226,7 @@ impl RuntimeCore {
             let b = if self.tree.has_hover_scale || self.tree.has_group_scale {
                 self.unscale_hover_rect_from(Some(i), b, turn_k)
             } else { b };
+            let b = self.unscale_press_xy_rect(i, b);
             let shown = intersect(b, lc);
             let r = conservative_turned_bbox(t, shown, s);
             return (r[0] < r[2] && r[1] < r[3]).then_some((r, false));
@@ -434,7 +437,7 @@ impl RuntimeCore {
             if check_modal && !self.kbd.modal_member(i) { return None; }
             if (e.flags & HIT_PRIMARY_TARGET) == 0 {
                 if (e.flags & HIT_LINK_ONLY_PRIMARY) != 0 {
-                    if self.link_at(i, x, y).is_none() { return None; }
+                    self.link_at(i, x, y)?;
                 } else if !self.is_selectable(i) {
                     return None;
                 }

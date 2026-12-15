@@ -1,6 +1,6 @@
 //! Frame, background-poll, memory-trim, remote-notification, and termination turns on [`BoxedApp`].
 
-use crate::platform::embed::EmbedFrame;
+use crate::platform::embed_frame::FrameSummary;
 use crate::time::Instant;
 
 use super::BoxedApp;
@@ -37,7 +37,7 @@ impl<S: 'static> BoxedApp<S> {
         }
     }
 
-    pub(super) fn frame_at_impl(&mut self, at: Instant) -> Option<EmbedFrame> {
+    pub(super) fn frame_at_impl(&mut self, at: Instant) -> Option<FrameSummary> {
         self.drain_handle_events();
         let host = self.host.as_mut()?;
         let _ = host.receive_clipboard();
@@ -50,7 +50,7 @@ impl<S: 'static> BoxedApp<S> {
             menus.drain();
             menus.sync_app_menu_title(host.runtime_mut().core_mut());
         }
-        let out = host.frame_at(at);
+        let out = host.frame_summary_at(at);
         if out.drew {
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);

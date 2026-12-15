@@ -21,8 +21,3 @@ open-source projects:
   Copyright 2018 The kurbo Authors.
   Licensed under the Apache License, Version 2.0 or the MIT License, at your option.
   <https://github.com/linebender/kurbo>
-
-- **objc2** (Objective-C method type-encoding helper in `src/macos/patch.rs`) —
-  Copyright Mads Marquart and objc2 contributors.
-  Licensed under the MIT License.
-  <https://github.com/madsmtm/objc2>

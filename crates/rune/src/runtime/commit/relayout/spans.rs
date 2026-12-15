@@ -24,12 +24,14 @@ pub(in crate::runtime::commit) fn pixel_aspects_unchanged(tree: &types::TreeStat
 /// Partitions the moved nodes of a `relayout` pass into disjoint subtree [`ReusedSpan`]s so
 /// `clear_old_nodes` skips dropping every `moved_stub` and `clean_apply_spans` skips unchanged
 /// subtrees (such as fixed-width sidebars or blocks that did not rewrap).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_relayout_spans(
     old_nodes: &[Node],
     nodes: &[Node],
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     path_ids: &HashMap<types::NodePath, NodeId>,
     node_index: &NodeIndex,
+    prev_eager_culls: &[eager_scroll_cull::EagerCullViewport],
     split: &mut Vec<bool>,
     out: &mut Vec<memo_reuse::ReusedSpan>,
 ) {
@@ -69,11 +71,45 @@ pub(super) fn build_relayout_spans(
             split[i] = true;
         }
     }
+    let has_culls = !prev_eager_culls.is_empty();
     let mut i = 0usize;
     while i < len {
         if !old_nodes[i].is_moved_stub() {
             i += 1;
             continue;
+        }
+        if has_culls
+            && !split[i]
+            && let Some((list_idx, run_start, run_end)) = prev_eager_culls.iter().find_map(|c| {
+                c.unpinned_offscreen_run_at(nodes, i)
+                    .map(|(rs, re)| (c.list_idx(), rs, re))
+            })
+            && run_start == i
+            && run_end <= len
+        {
+            // Coalesce the maximal split-free prefix of complete rows in O(prefix) so a single
+            // split row near the tail never triggers O(N^2) re-scans across earlier rows.
+            let prefix_end = match split[run_start..run_end].iter().position(|&b| b) {
+                None => run_end,
+                Some(off) => {
+                    let mut back = run_start + off;
+                    while back > run_start && nodes[back].parent() != Some(list_idx) {
+                        back -= 1;
+                    }
+                    back
+                }
+            };
+            if prefix_end > run_start {
+                out.push(memo_reuse::ReusedSpan {
+                    new_start: run_start,
+                    old_start: run_start,
+                    len: prefix_end - run_start,
+                    same_path: true,
+                    moved: true,
+                });
+                i = prefix_end;
+                continue;
+            }
         }
         let span_len = if split[i] {
             1

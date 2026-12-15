@@ -38,11 +38,13 @@ macro_rules! style_setters {
     };
 }
 
-fn set_heading<T: Copy>(slots: &mut [T; 4], level: u8, v: T) {
-    let i = (level.clamp(1, 4) - 1) as usize;
+fn set_heading<T: Copy>(slots: &mut [T; 6], level: u8, v: T) {
+    let i = (level.clamp(1, 6) - 1) as usize;
     slots[i] = v;
     if i == 2 {
-        slots[3] = v;
+        slots[3..6].fill(v);
+    } else if i == 3 {
+        slots[4..6].fill(v);
     }
 }
 
@@ -74,6 +76,24 @@ impl MarkdownStyle {
         /// let _s = MarkdownStyle::neutral(false).code_block_radius(0.0);
         /// ```
         [pts] code_block_radius(radius: f32) => code_block_radius;
+        /// Corner radius in points of a table's outer outline or frame (6 by default; 0 for square
+        /// corners). Leaves any inner [`Self::table_body`] card radius unchanged.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).table_radius(0.0);
+        /// ```
+        [pts] table_radius(radius: f32) => table_radius;
+        /// Horizontal scroll bar style for fenced code blocks under [`Markdown::scroll_wide`]
+        /// (none by default). The style is oriented horizontally via
+        /// [`crate::ScrollBarStyle::horizontal`] when attached; toggling code wrap keeps the
+        /// scroll-area wrapper so selection stays intact.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::{MarkdownStyle, ScrollBarStyle};
+        /// let _s = MarkdownStyle::neutral(false).code_scroll_bar(ScrollBarStyle::neutral(false));
+        /// ```
+        [some] code_scroll_bar(style: crate::ScrollBarStyle) => code_bar;
         /// The column a list's markers sit centred in (32 by default), and the gap between its
         /// items (4).
         [pair] list(indent: f32, gap: f32) => (list_indent, list_gap);
@@ -275,14 +295,16 @@ impl MarkdownStyle {
         self.quote = QuoteLook { width: width.max(0.0), pad: pad.max(0.0), text: Some(text) };
         self
     }
-    /// The font of heading `level` (1 to 4; level 5 and deeper share 4). Level 3 sets 4 too,
-    /// so a style that sets levels 1 to 3 keeps 4 and deeper in level 3's font.
+    /// The font of heading `level` (1 to 6; out-of-range values clamp to `1..=6`). Level 3 sets
+    /// levels 4 through 6 too, and level 4 sets levels 5 and 6, so styles that configure levels
+    /// 1 to 3 or 1 to 4 cascade cleanly while levels 5 and 6 can be overridden independently.
     pub fn heading_font(mut self, level: u8, f: TextStyle) -> Self {
         set_heading(&mut self.headings, level, f);
         self
     }
-    /// The space above and below heading `level` (1 to 4; level 5 and deeper share 4). Defaults
-    /// are (28, 12), (24, 10), and (20, 8) for 3+; level 3 sets 4 too, matching [`Self::heading_font`].
+    /// The space above and below heading `level` (1 to 6; out-of-range values clamp to `1..=6`).
+    /// Defaults are (28, 12), (24, 10), and (20, 8) for 3+; level 3 cascades to 4 through 6 and
+    /// level 4 cascades to 5 and 6, matching [`Self::heading_font`].
     ///
     /// ```no_run
     /// # use rune_kit_core::MarkdownStyle;

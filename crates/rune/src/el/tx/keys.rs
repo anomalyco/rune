@@ -3,6 +3,43 @@
 
 use crate::Tx;
 
+/// What user or system action caused a text field's
+/// [`El::on_input_change`](crate::El::on_input_change) callback to run.
+///
+/// Read via [`Tx::input_cause`] inside `on_input_change`; returns `None` in every other handler
+/// (including [`El::on_input_selection`](crate::El::on_input_selection),
+/// [`El::on_input_key`](crate::El::on_input_key), [`El::on_key`](crate::El::on_key), and
+/// [`El::on_press`](crate::El::on_press)).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InputCause {
+    /// Ordinary character or text typing from keyboard input (including tab indentation in a
+    /// code block or list).
+    Typed,
+    /// Inserting a newline or line break (`Enter`, `Shift+Enter`, or a newline editing command).
+    LineBreak,
+    /// Deleting text (`Backspace`, `Delete`, word/line/paragraph delete, or `Ctrl+D`/`H`/`K`).
+    Delete,
+    /// Cutting the selection to the clipboard (`Cmd/Ctrl+X`, context menu Cut, or host `cut:`).
+    Cut,
+    /// Pasting from the clipboard (`Cmd/Ctrl+V`, context menu Paste, host `paste:`, or kill-ring
+    /// yank).
+    Paste,
+    /// Dropping dragged text into a field, or removing the moved source range after a drag move.
+    Drop,
+    /// Committing an IME composition (`Ime::Commit` or finalizing an active preedit).
+    ImeCommit,
+    /// Undoing an edit (`Cmd/Ctrl+Z` or host `undo:`).
+    Undo,
+    /// Redoing an edit (`Cmd/Ctrl+Shift+Z`, `Ctrl+Y`, or host `redo:`).
+    Redo,
+    /// Programmatic or system replacement (spellcheck suggestion, accessibility `SetValue` or
+    /// `ReplaceSelectedText`, or browser autofill / password-manager fill).
+    Replace,
+    /// Any other edit source (such as browser DOM mirror edits or platform transpose).
+    Other,
+}
+
 impl Tx {
     /// Whether the key a key handler is seeing is the OS auto-repeat of a held key: true for
     /// each repeat, false for the first press and outside key handlers. One-shot actions
@@ -131,6 +168,33 @@ impl Tx {
     /// start, a cache warm-up) waits, so the input's frame (including any same-frame follow-up
     /// `poll` after handlers) comes without it. False everywhere else.
     pub fn input_waiting(&self) -> bool { self.input_waiting }
+
+    /// Inside [`El::on_input_change`](crate::El::on_input_change), what user or system action
+    /// caused the field's text to change (typing, line break, delete, cut, paste, drop, IME
+    /// commit, undo/redo, or programmatic/system replacement).
+    ///
+    /// Returns `None` outside `on_input_change`—including inside
+    /// [`El::on_input_selection`](crate::El::on_input_selection),
+    /// [`El::on_input_key`](crate::El::on_input_key), [`El::on_key`](crate::El::on_key), and
+    /// [`El::on_press`](crate::El::on_press).
+    pub fn input_cause(&self) -> Option<InputCause> { self.input_cause }
+
+    /// Runs `f` with [`Tx::input_cause`] set to `Some(cause)`, restoring the previous value on
+    /// normal return or unwind.
+    pub(crate) fn with_input_cause<R>(&mut self, cause: InputCause, f: impl FnOnce(&mut Self) -> R) -> R {
+        struct Guard<'a> {
+            tx: &'a mut Tx,
+            prev: Option<InputCause>,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.tx.input_cause = self.prev;
+            }
+        }
+        let prev = self.input_cause.replace(cause);
+        let mut guard = Guard { tx: self, prev };
+        f(guard.tx)
+    }
 
     /// The key of the element that had focus when the event arrived, `None` when nothing had:
     /// in a key handler, when the key arrived; in a press handler, after the press moved focus (a
@@ -279,6 +343,22 @@ impl Tx {
         snap.matches(key).then(|| snap.at_visual_edge(top))
     }
 
+    /// Caret line `[x, y, w, h]` in window points of the currently focused mounted non-secure
+    /// text field when it matches `key` (bare key, full path, or keyed path suffix), read
+    /// synchronously during key dispatch.
+    ///
+    /// Matches [`Cx::caret`](crate::Cx::caret) (accounting for scroll, single-line horizontal
+    /// scroll, IME preedit, and [`El::text_geometry`](crate::El::text_geometry)), and stays
+    /// available at the active focus byte even while a non-empty selection is active (such as
+    /// `Shift+Up` / `Shift+Down`). Returns `None` when `key` is empty, does not match the
+    /// focused field, is secure, is not yet laid out, or is read outside key dispatch. Pair with
+    /// [`Tx::text_offset_on_edge_line`](crate::Tx::text_offset_on_edge_line) to preserve the
+    /// caret column across sibling text fields in one commit.
+    pub fn input_caret(&self, key: &str) -> Option<[f32; 4]> {
+        let snap = self.cold()?.input_visual.as_deref()?;
+        snap.matches(key).then_some(snap.caret_rect).flatten()
+    }
+
     pub(crate) fn replace_input_visual(
         &mut self,
         snapshot: Option<std::rc::Rc<InputVisualSnapshot>>,
@@ -301,6 +381,7 @@ pub(crate) struct InputVisualSnapshot {
     pub(crate) source: InputVisualSource,
     pub(crate) caret: usize,
     pub(crate) affinity: crate::text::Affinity,
+    pub(crate) caret_rect: Option<[f32; 4]>,
 }
 
 #[derive(Clone)]
@@ -316,6 +397,7 @@ impl std::fmt::Debug for InputVisualSnapshot {
             .field("key", &self.key)
             .field("caret", &self.caret)
             .field("affinity", &self.affinity)
+            .field("caret_rect", &self.caret_rect)
             .finish_non_exhaustive()
     }
 }

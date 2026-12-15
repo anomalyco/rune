@@ -148,11 +148,12 @@ impl Running {
         let idle = !paced && self.frame_cap.deadline(now).is_none();
         let primary = self.rest.wake_deadline(paced, idle, now);
         let in_canvas = self.in_canvas.manager.rest_wake_deadline(paced, idle, now);
-        let earliest = match (primary, in_canvas) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        earliest.map(|at| at.saturating_duration_since(wall_start).as_secs_f64())
+        let idle_surface = self.idle_surface_wake_deadline(paced, idle, now);
+        [primary, in_canvas, idle_surface]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|at| at.saturating_duration_since(wall_start).as_secs_f64())
     }
 
     /// Armed 30 s covered-wake sustained-trim deadline in seconds since `rt.wall_start`, if any.
@@ -524,6 +525,7 @@ impl Running {
             if all && super::super::gpu::unconfigure_surface(side) {
                 self.frame_touch.mark_full();
                 self.last_presented = None;
+                self.reset_idle_surface();
                 invalidated = true;
             }
         }
@@ -544,6 +546,7 @@ impl Running {
         let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Poll);
         self.reset_covered_trim();
         let rest_needs_redraw = self.step_rest(RestEvent::Woke { now });
+        let idle_reclaim_redraw = self.step_idle_surface_tick(now);
         let cap_due = self.frame_cap.take_due(now);
         let runtime_due = self.app.rt().wall_start.is_some_and(|start| {
             let elapsed = now.saturating_duration_since(start).as_secs_f64();
@@ -553,6 +556,7 @@ impl Running {
         let mut should_end = false;
         let mut urgent = false;
         let resting_poll = if !cap_due
+            && !idle_reclaim_redraw
             && !rest_needs_redraw
             && runtime_due
             && self.raf_wake.is_idle()
@@ -581,7 +585,7 @@ impl Running {
             self.frame_cap.arm_urgent();
         }
         match web_math::raf_wake::decide_web_timer_wake(
-            cap_due,
+            cap_due || idle_reclaim_redraw,
             rest_needs_redraw,
             runtime_due,
             resting_poll,

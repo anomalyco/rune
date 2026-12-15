@@ -28,6 +28,7 @@ pub(crate) struct PendingIsland {
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
     pub(super) rest_after: std::time::Duration,
+    pub(super) web_idle_surface_reconfigure: Option<std::time::Duration>,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) gpu: Option<crate::render::Gpu>,
@@ -104,6 +105,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let ambient_period = app.ambient_period;
     let unfocused_period = app.unfocused_period;
     let rest_after = app.window_options.rest_after_override().unwrap_or(app.rest_after);
+    let web_idle_surface_reconfigure = app.web_idle_surface_reconfigure;
     let cpu_first = app.cpu_first;
     let gpu_loss_policy = app.gpu_loss_policy;
     let gpu = app.gpu.take();
@@ -148,6 +150,7 @@ pub(crate) fn pending_from_app<S: 'static>(
         ambient_period,
         unfocused_period,
         rest_after,
+        web_idle_surface_reconfigure,
         cpu_first,
         gpu_loss_policy,
         gpu,
@@ -187,6 +190,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let preserve_host_focus = island.preserve_host_focus;
     let keep_awake = defaults.keep_awake;
     let inhibit_shortcuts = defaults.inhibit_shortcuts;
+    let web_idle_surface_reconfigure = island.web_idle_surface_reconfigure.unwrap_or(defaults.web_idle_surface_reconfigure);
     let cpu_first = super::super::web_math::cpu_canvas::resolve_island_cpu_first(island.cpu_first, defaults.cpu_first);
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
     let on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>> =
@@ -240,6 +244,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         ambient_period: None,
         unfocused_period: None,
         rest_after: crate::window::rest::REST_AFTER,
+        web_idle_surface_reconfigure,
         cpu_first,
         gpu_loss_policy: crate::GpuLossPolicy::Recover,
         gpu: None,

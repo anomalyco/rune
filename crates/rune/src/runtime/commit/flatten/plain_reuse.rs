@@ -119,6 +119,7 @@ fn plain_vis_eq(a: &Visual, b: &Visual) -> bool {
 fn plain_text_eq(
     new_t: &TextSpec,
     old_t: &TextSpec,
+    old_deferred: bool,
     scale_bits: u32,
     foreground: Option<Color>,
 ) -> bool {
@@ -166,7 +167,10 @@ fn plain_text_eq(
     let expected_dir =
         crate::el::step_text_dir(new_t.dir(), crate::el::TextDirEvent::Flatten(None));
     let mut expected_flags = *flags;
-    expected_flags.set(crate::el::TextFlags::SHAPE_KEYED, true);
+    // Offscreen deferred text leaves may omit `SHAPE_KEYED` while preserving `shape_scale == scale_bits`;
+    // active/visible leaves always require `SHAPE_KEYED == true`.
+    let expect_keyed = !old_deferred || old_t.flags.has(crate::el::TextFlags::SHAPE_KEYED);
+    expected_flags.set(crate::el::TextFlags::SHAPE_KEYED, expect_keyed);
     expected_flags.set_dir(expected_dir);
     let expected_color = match foreground {
         Some(fg) if !new_t.inked() => fg,
@@ -241,7 +245,7 @@ fn plain_node_matches(
     match (el.text.as_deref(), old.text()) {
         (None, None) => {}
         (Some(new_t), Some(old_t)) => {
-            if !plain_text_eq(new_t, old_t, scale_bits, foreground) {
+            if !plain_text_eq(new_t, old_t, old.deferred_offscreen(), scale_bits, foreground) {
                 return false;
             }
         }
@@ -262,10 +266,11 @@ struct MatchedPlainRoot {
 }
 
 /// Validates that `el` at `at` matches `t.memo_ctx.old_nodes[old_cursor]` using a pointer-free
-/// `NodeId` + inline `ElKey` path proof (falling back to positional tail verification only for
-/// non-first / virtual-list unkeyed siblings).
+/// `NodeId` + inline `ElKey` path proof, re-syncing via `path_ids` + `old_node_index` on keyed
+/// cursor mismatches (e.g. head insertions, removals, or swaps) so trailing unchanged siblings
+/// still plain-reuse with zero allocations.
 #[inline]
-fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<MatchedPlainRoot> {
+fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option<MatchedPlainRoot> {
     let parent_idx = at.parent?;
     if at.parent_sx.is_some()
         || !t.memo_ctx.committing
@@ -276,8 +281,7 @@ fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<Mat
         return None;
     }
     let old_limit = t.memo_ctx.old_present_len.min(t.memo_ctx.old_nodes.len());
-    let oi = t.memo_ctx.old_cursor;
-    if oi >= old_limit {
+    if old_limit == 0 {
         return None;
     }
     let parent_node = &t.nodes[parent_idx];
@@ -293,6 +297,48 @@ fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<Mat
     {
         return None;
     }
+    let key = el.key.as_deref();
+    let cursor_oi = t.memo_ctx.old_cursor;
+    let cursor_matches_key = |oi: usize, k: &str| -> bool {
+        if oi >= old_limit {
+            return false;
+        }
+        let r = &t.memo_ctx.old_nodes[oi];
+        if r.is_moved_stub() || r.cold.get().is_some() || r.key.as_deref() != Some(k) {
+            return false;
+        }
+        r.parent()
+            .and_then(|pi| t.memo_ctx.old_nodes.get(pi))
+            .is_some_and(|p| !p.is_moved_stub() && p.text().is_none() && p.id == parent_node.id)
+    };
+    let oi = match key {
+        Some(k) if cursor_matches_key(cursor_oi, k) => cursor_oi,
+        Some(k) => {
+            // Re-sync `oi` via `path_ids` + `old_node_index` with zero heap allocation using
+            // `t.path_buf` scratch so shifted/swapped keyed rows still hit `plain_reuse` and
+            // re-align `old_cursor` for all trailing siblings.
+            let prev_len = t.path_buf.len();
+            push_segment(t.path_buf, Some(k), at.index);
+            let found = t
+                .memo_ctx
+                .path_ids
+                .get(t.path_buf.as_str())
+                .and_then(|id| t.memo_ctx.old_node_index.get(id).copied())
+                .filter(|&idx| idx < old_limit);
+            t.path_buf.truncate(prev_len);
+            let resync_oi = found?;
+            if !cursor_matches_key(resync_oi, k) {
+                return None;
+            }
+            resync_oi
+        }
+        None => {
+            if cursor_oi >= old_limit {
+                return None;
+            }
+            cursor_oi
+        }
+    };
     let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
     let old_root = &old_nodes[oi];
     // `!old_root.cold.get().is_some()` also proves `old_root` was not a relocated portal root
@@ -311,7 +357,6 @@ fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<Mat
         return None;
     }
     debug_assert_eq!(old_parent.path.as_str(), t.path_buf.as_str());
-    let key = el.key.as_deref();
     match key {
         Some(k) => {
             if old_root.key.as_deref() != Some(k) {
@@ -475,12 +520,12 @@ pub(super) fn try_reuse_plain_same_slot(
     }
     let old_limit = t.memo_ctx.old_present_len.min(t.memo_ctx.old_nodes.len());
     let span_len = 1 + child_len;
-    let end = t.memo_ctx.old_cursor.checked_add(span_len)?;
+    let matched = match_plain_root(el, at, t)?;
+    let oi = matched.oi;
+    let end = oi.checked_add(span_len)?;
     if end > old_limit {
         return None;
     }
-    let matched = match_plain_root(el, at, t)?;
-    let oi = matched.oi;
     let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
     if end < old_limit && old_nodes[end].parent().is_some_and(|p| p >= oi) {
         return None;
@@ -539,9 +584,14 @@ pub(super) fn try_reuse_plain_same_slot(
     }
     let new_start = t.nodes.len();
     let root_taffy = t.memo_ctx.old_nodes[oi].taffy;
+    let mut batch = [SlotId(0); MAX_PLAIN_REUSE_CHILDREN + 1];
+    for (k, dst) in batch.iter_mut().take(span_len).enumerate() {
+        *dst = t.memo_ctx.old_nodes[oi + k].taffy;
+    }
+    t.taffy
+        .reuse_contiguous_slots(&batch[..span_len], new_start as u32);
     for k in 0..span_len {
         let slot = &mut t.memo_ctx.old_nodes[oi + k];
-        t.taffy.reuse_slot(slot.taffy, (new_start + k) as u32);
         let n = take_reused_node(
             slot,
             if k == 0 {

@@ -99,7 +99,7 @@ pub(crate) struct ActionButton {
 /// Shared inline action button (copy or clear) inside `TextInput` and `TextField`.
 pub(crate) fn action_button(k: &Kit, spec: ActionButton, disabled: bool, acts: Acts) -> El {
     let glyph = k.text_size(16.0);
-    let side = spec.side + glyph - 16.0;
+    let side = k.touch_floor(spec.side + glyph - 16.0);
     let mut b = row()
         .key(spec.key)
         .role("button")
@@ -389,9 +389,26 @@ macro_rules! rich_forwarders {
     };
 }
 
-/// Secondary-press and paste hooks every field forwards to its inner editor (skipped when disabled).
+/// Physical-input, secondary-press, and paste hooks every field forwards to its inner editor
+/// (skipped when disabled).
 macro_rules! field_hook_forwarders {
     ($ctor:literal) => {
+        hook_doctest_method!(
+            $ctor;
+            "Receives raw physical keyboard events on the focused inner editor before logical\nediting, app shortcuts, and focus navigation ([`El::on_physical_input`](rune::El::on_physical_input)).\nMatch `PhysicalInput::Key { pressed: true, .. }` for key presses and check\n`tx.key_fallback().is_none()` before returning `true` so pending window and menu\nfallback actions still fall through. Skipped when disabled.";
+            "# use rune::{PhysicalInput, PhysicalKeyCode};\n# struct App { edit: TextEdit, presses: usize }\n# let s = App { edit: TextEdit::default(), presses: 0 };";
+            ".on_edit(|s: &mut App| &mut s.edit).on_physical_input(|s: &mut App, ev, tx| { if tx.key_fallback().is_some() { return false; } if let PhysicalInput::Key { key: PhysicalKeyCode::KeyA, pressed: true, .. } = ev { s.presses += 1; return true; } false }).build(&k)";
+            on_physical_input<S>(f: impl Fn(&mut S, &rune::PhysicalInput, &mut Tx) -> bool + 'static) => physical_input
+        );
+        /// Installs a pre-erased [`PhysicalInputHandler`](rune::PhysicalInputHandler) on the
+        /// focused inner editor ([`El::on_physical_input_handler`](rune::El::on_physical_input_handler)).
+        /// Match `PhysicalInput::Key { pressed: true, .. }` for key presses and check
+        /// `tx.key_fallback().is_none()` before returning `true` so pending window and menu
+        /// fallback actions still fall through. Skipped when disabled.
+        pub fn on_physical_input_handler(mut self, handler: rune::PhysicalInputHandler) -> Self {
+            self.edits.physical_input_handler(handler);
+            self
+        }
         hook_doctest_method!(
             $ctor;
             "Secondary press (right-click, control-click, Menu, Shift+F10) on the inner editor in\nplace of the default field menu (`El::on_secondary_press`). Skipped when disabled.";

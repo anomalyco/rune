@@ -40,7 +40,7 @@ mod selection_toolbar;
 mod text_selection;
 mod runs;
 mod units;
-use bands::{group_bands, pick_band_text};
+pub(in crate::runtime) use bands::{group_bands, pick_band_text};
 pub(crate) use copy_join::CopyJoin;
 pub(crate) use selection_toolbar::OnPress;
 pub(crate) use text_selection::LazyVirtualSelection;

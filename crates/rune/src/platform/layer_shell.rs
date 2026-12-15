@@ -77,12 +77,13 @@ pub(crate) enum Input {
 }
 
 /// Which surface on this private seat the pointer currently occupies: the overlay's own
-/// surface (with its enter serial and cursor), the outside-press catcher surface, or neither.
+/// surface (with its enter serial, cursor, and last pointer-local position), the outside-press
+/// catcher surface, or neither.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Over {
     #[default]
     Outside,
-    Overlay { serial: u32, cursor: Option<crate::el::Cursor> },
+    Overlay { serial: u32, cursor: Option<crate::el::Cursor>, pos: (f32, f32) },
     Catcher(u32),
 }
 
@@ -690,6 +691,10 @@ mod shortcuts_inhibit_tests;
 #[cfg(test)]
 #[path = "layer_shell/pinch_tests.rs"]
 mod pinch_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/pointer_tests.rs"]
+mod pointer_tests;
 
 #[cfg(test)]
 #[path = "layer_shell/touch_tests.rs"]

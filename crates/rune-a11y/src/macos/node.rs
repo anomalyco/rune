@@ -26,7 +26,7 @@ mod actions;
 mod text;
 
 use actions::selector_allowed;
-pub(crate) use text::from_ns_point;
+pub(crate) use text::view_point_from_ns_point;
 use text::to_ns_rect;
 use super::roles::{
     NodeWrapper, Value, aria_current_str, can_be_focused, default_role_description, ns_role,
@@ -734,7 +734,7 @@ impl PlatformNode {
         }
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let context = self.ivars().context.upgrade()?;
-            super::subclass::note_ax_query(&context.last_ax_query_ms);
+            super::adapter::note_ax_query(&context.last_ax_query_ms);
             let tree = context.read_tree();
             let node = tree.node_by_id(self.ivars().node_id)?;
             Some(f(&node, &tree, &context))
