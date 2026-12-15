@@ -19,7 +19,7 @@ use raw_window_handle::{
     RawWindowHandle, WindowHandle,
 };
 
-use super::MainThreadBound;
+use super::{MainThreadBound, ffi};
 use super::app::RuneApplicationDelegate;
 use super::monitor::{flip_window_screen_coordinates, ns_screen_for_display_id};
 use super::view::RuneView;
@@ -568,4 +568,37 @@ impl PlatformWindow for MacOsWindow {
     fn macos_cancel_pending_hide(&self) {
         self.on_main(RuneWindowDelegate::cancel_pending_hide);
     }
+}
+impl RuneWindowDelegate {
+    pub(crate) fn set_title(&self, title: &str) {
+        self.window().setTitle(&NSString::from_str(title));
+    }
+
+    pub(crate) fn title(&self) -> String {
+        self.window().title().to_string()
+    }
+
+    pub(crate) fn set_transparent(&self, transparent: bool) {
+        self.window().setOpaque(!transparent);
+        let color = if transparent {
+            NSColor::clearColor()
+        } else {
+            NSColor::windowBackgroundColor()
+        };
+        self.window().setBackgroundColor(Some(&color));
+    }
+
+    pub(crate) fn set_blur(&self, blur: bool) {
+        let radius = if blur { 80 } else { 0 };
+        let win_num = self.window().windowNumber();
+        // SAFETY: Private CGS blur API on the main thread with valid `windowNumber`.
+        unsafe {
+            ffi::CGSSetWindowBackgroundBlurRadius(ffi::CGSMainConnectionID(), win_num, radius);
+        }
+    }
+
+    pub(crate) fn is_visible(&self) -> Option<bool> {
+        Some(self.window().isVisible())
+    }
+
 }

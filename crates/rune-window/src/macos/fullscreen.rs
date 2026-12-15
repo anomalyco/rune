@@ -1,4 +1,4 @@
-//! macOS fullscreen / simple-fullscreen / maximize / deferred-hide state machine and window state ops.
+//! macOS fullscreen (Borderless & Exclusive), simple-fullscreen, maximize, and deferred-hide FSM.
 
 #![allow(unsafe_code)]
 
@@ -8,13 +8,20 @@ use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSApplication, NSApplicationPresentationOptions, NSScreen,
     NSWindowLevel, NSWindowStyleMask,
 };
-use objc2_core_graphics::kCGNormalWindowLevel;
+use objc2_core_graphics::{
+    CGAcquireDisplayFadeReservation, CGDisplayCapture, CGDisplayFade, CGDisplayRelease,
+    CGDisplaySetDisplayMode, CGError, CGReleaseDisplayFadeReservation,
+    CGRestorePermanentDisplayConfiguration, CGShieldingWindowLevel, kCGDisplayBlendNormal,
+    kCGDisplayBlendSolidColor, kCGDisplayFadeReservationInvalidToken, kCGNormalWindowLevel,
+};
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, ns_string};
 
-use super::monitor::{self, monitor_for_screen, ns_screen_for_display_id};
+use super::monitor::{
+    self, find_native_display_mode, monitor_for_screen, ns_screen_for_display_id,
+};
 use super::window_delegate::RuneWindowDelegate;
 use crate::dpi::{LogicalSize, Size};
-use crate::monitor::{MonitorHandle, MonitorNativeId};
+use crate::monitor::{MonitorHandle, MonitorNativeId, VideoModeInfo};
 use crate::platform::macos::OptionAsAlt;
 use crate::window::{Fullscreen, Theme};
 
@@ -160,6 +167,28 @@ impl FullscreenHideState {
     }
 }
 
+/// Pure predicate gating a delayed initial-fullscreen retry callback so stale, hidden, closed,
+/// or superseded transitions never call `toggleFullScreen:`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_retry_initial_fullscreen(
+    active_gen: u64,
+    scheduled_gen: u64,
+    pending_gen: Option<u64>,
+    initial_fullscreen: bool,
+    is_visible: bool,
+    is_closing: bool,
+    already_fullscreen: bool,
+    in_transition: bool,
+) -> bool {
+    initial_fullscreen
+        && pending_gen == Some(scheduled_gen)
+        && active_gen == scheduled_gen
+        && is_visible
+        && !is_closing
+        && !already_fullscreen
+        && !in_transition
+}
+
 pub(crate) fn clamped_frame_preserving_top_left(
     frame: NSRect,
     content_size: NSSize,
@@ -176,7 +205,98 @@ pub(crate) fn clamped_frame_preserving_top_left(
     ))
 }
 
+pub(crate) fn restore_and_release_display(monitor: &MonitorHandle) {
+    let MonitorNativeId::MacOS { display_id } = *monitor.native_id_info() else {
+        return;
+    };
+    if monitor::available_monitors()
+        .iter()
+        .any(|m| matches!(*m.native_id_info(), MonitorNativeId::MacOS { display_id: id } if id == display_id))
+    {
+        CGRestorePermanentDisplayConfiguration();
+        let _ = CGDisplayRelease(display_id);
+    }
+}
+
+fn capture_and_set_exclusive_mode(display_id: u32, info: VideoModeInfo) -> bool {
+    let Some(native_mode) = find_native_display_mode(display_id, info) else {
+        return false;
+    };
+    let mut fade_token = kCGDisplayFadeReservationInvalidToken;
+    // SAFETY: CoreGraphics fade reservation and display capture on a valid `CGDirectDisplayID`.
+    unsafe {
+        if CGAcquireDisplayFadeReservation(5.0, &raw mut fade_token) == CGError::Success {
+            CGDisplayFade(
+                fade_token,
+                0.3,
+                kCGDisplayBlendNormal,
+                kCGDisplayBlendSolidColor,
+                0.0,
+                0.0,
+                0.0,
+                true,
+            );
+        }
+        if CGDisplayCapture(display_id) != CGError::Success {
+            if fade_token != kCGDisplayFadeReservationInvalidToken {
+                CGReleaseDisplayFadeReservation(fade_token);
+            }
+            return false;
+        }
+        let status = CGDisplaySetDisplayMode(display_id, Some(&native_mode), None);
+        if fade_token != kCGDisplayFadeReservationInvalidToken {
+            CGDisplayFade(
+                fade_token,
+                0.6,
+                kCGDisplayBlendSolidColor,
+                kCGDisplayBlendNormal,
+                0.0,
+                0.0,
+                0.0,
+                false,
+            );
+            CGReleaseDisplayFadeReservation(fade_token);
+        }
+        if status != CGError::Success {
+            CGRestorePermanentDisplayConfiguration();
+            let _ = CGDisplayRelease(display_id);
+            return false;
+        }
+    }
+    true
+}
+
 impl RuneWindowDelegate {
+    pub(crate) fn invalidate_fullscreen_retry(&self) -> u64 {
+        let next = self.state().fullscreen_retry_gen.get().wrapping_add(1);
+        self.state().fullscreen_retry_gen.set(next);
+        self.state().pending_fullscreen_retry_gen.set(None);
+        next
+    }
+
+    pub(crate) fn arm_fullscreen_retry(&self) -> u64 {
+        let token = self.invalidate_fullscreen_retry();
+        self.state().pending_fullscreen_retry_gen.set(Some(token));
+        token
+    }
+
+    pub(crate) fn retry_initial_fullscreen_if_current(&self, scheduled_gen: u64) {
+        let should = should_retry_initial_fullscreen(
+            self.state().fullscreen_retry_gen.get(),
+            scheduled_gen,
+            self.state().pending_fullscreen_retry_gen.get(),
+            self.state().initial_fullscreen.get(),
+            self.window().isVisible(),
+            self.state().closing.get(),
+            self.window().styleMask().contains(NSWindowStyleMask::FullScreen),
+            self.state().in_fullscreen_transition.get(),
+        );
+        self.state().pending_fullscreen_retry_gen.set(None);
+        if should {
+            self.window().toggleFullScreen(None);
+        }
+    }
+
     pub(crate) fn step_fullscreen_hide(&self, event: FullscreenHideEvent) -> FullscreenHideAction {
         let mut state = self.state().fullscreen_hide.get();
         let action = state.step(event);
@@ -190,6 +310,7 @@ impl RuneWindowDelegate {
             FullscreenHideAction::OrderOut => self.window().orderOut(None),
             FullscreenHideAction::ExitFullScreen => {
                 self.state().initial_fullscreen.set(false);
+                self.invalidate_fullscreen_retry();
                 self.state().target_fullscreen.replace(None);
                 if self.state().fullscreen.borrow().is_some() {
                     self.set_fullscreen(None);
@@ -216,6 +337,7 @@ impl RuneWindowDelegate {
             self.window().makeKeyAndOrderFront(None);
         } else {
             self.state().initial_fullscreen.set(false);
+            self.invalidate_fullscreen_retry();
             self.state().pending_fullscreen.replace(None);
             self.state().deferred_maximized.set(None);
             self.state().target_fullscreen.replace(None);
@@ -303,7 +425,10 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn restore_state_from_fullscreen(&self) {
-        self.state().fullscreen.replace(None);
+        let prev = self.state().fullscreen.replace(None);
+        if let Some(Fullscreen::Exclusive(mode)) = prev {
+            restore_and_release_display(&mode.monitor());
+        }
         self.state().deferred_maximized.set(None);
         let maximized = self.state().maximized.get();
         let mask = self.saved_style();
@@ -399,29 +524,27 @@ impl RuneWindowDelegate {
         {
             if fullscreen.is_none() {
                 self.state().initial_fullscreen.set(false);
+                self.invalidate_fullscreen_retry();
             }
             self.state().pending_fullscreen.replace(fullscreen);
             return;
         }
         self.state().pending_fullscreen.replace(None);
-
-        let normalized = fullscreen.map(|fs| match fs {
-            Fullscreen::Borderless(m) => Fullscreen::Borderless(m),
-            Fullscreen::Exclusive(mode) => Fullscreen::Borderless(Some(mode.monitor())),
-        });
+        self.invalidate_fullscreen_retry();
 
         let old_fullscreen = self.state().fullscreen.borrow().clone();
-        if normalized == old_fullscreen {
+        if fullscreen == old_fullscreen {
             return;
         }
 
-        if let Some(Fullscreen::Borderless(ref target_monitor)) = normalized {
-            let monitor = match target_monitor {
-                Some(m) => m.clone(),
-                None => match self.current_monitor() {
+        if let Some(ref target) = fullscreen {
+            let monitor = match target {
+                Fullscreen::Borderless(Some(m)) => m.clone(),
+                Fullscreen::Borderless(None) => match self.current_monitor() {
                     Some(m) => m,
                     None => return,
                 },
+                Fullscreen::Exclusive(mode) => mode.monitor(),
             };
             let screen = match *monitor.native_id_info() {
                 MonitorNativeId::MacOS { display_id } => ns_screen_for_display_id(display_id, mtm),
@@ -435,17 +558,34 @@ impl RuneWindowDelegate {
             }
         }
 
-        self.state().fullscreen.replace(normalized.clone());
+        if let Some(Fullscreen::Exclusive(ref video_mode)) = fullscreen {
+            let MonitorNativeId::MacOS { display_id } = *video_mode.monitor().native_id_info() else {
+                return;
+            };
+            if matches!(old_fullscreen, Some(Fullscreen::Borderless(_))) {
+                self.state().save_presentation_opts.set(Some(app.presentationOptions()));
+            }
+            let info = VideoModeInfo {
+                size: video_mode.size(),
+                bit_depth: video_mode.bit_depth(),
+                refresh_rate_millihertz: video_mode.refresh_rate_millihertz(),
+            };
+            if !capture_and_set_exclusive_mode(display_id, info) {
+                return;
+            }
+        }
 
-        match (old_fullscreen, normalized) {
-            (None, Some(_)) => {
+        self.state().fullscreen.replace(fullscreen.clone());
+
+        match (old_fullscreen, fullscreen) {
+            (None, Some(ref next)) => {
                 let curr = self.window().styleMask();
                 let required = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
                 if !curr.contains(required) {
                     self.set_style_mask(required);
                     self.state().saved_style.set(Some(curr));
                 }
-                if self.is_borderless_game() {
+                if self.is_borderless_game() && matches!(next, Fullscreen::Borderless(_)) {
                     app.setPresentationOptions(
                         NSApplicationPresentationOptions::HideDock
                             | NSApplicationPresentationOptions::HideMenuBar,
@@ -454,9 +594,34 @@ impl RuneWindowDelegate {
                 self.window().setLevel(kCGNormalWindowLevel as NSWindowLevel);
                 self.window().toggleFullScreen(None);
             }
-            (Some(_), None) => {
+            (Some(Fullscreen::Borderless(_)), None) => {
                 self.window().setLevel(kCGNormalWindowLevel as NSWindowLevel);
                 self.window().toggleFullScreen(None);
+            }
+            (Some(Fullscreen::Exclusive(ref mode)), None) => {
+                restore_and_release_display(&mode.monitor());
+                self.window().setLevel(kCGNormalWindowLevel as NSWindowLevel);
+                self.window().toggleFullScreen(None);
+            }
+            (Some(Fullscreen::Borderless(_)), Some(Fullscreen::Exclusive(_))) => {
+                self.state().save_presentation_opts.set(Some(app.presentationOptions()));
+                app.setPresentationOptions(
+                    NSApplicationPresentationOptions::FullScreen
+                        | NSApplicationPresentationOptions::HideDock
+                        | NSApplicationPresentationOptions::HideMenuBar,
+                );
+                let level = CGShieldingWindowLevel() as NSWindowLevel + 1;
+                self.window().setLevel(level);
+            }
+            (Some(Fullscreen::Exclusive(ref mode)), Some(Fullscreen::Borderless(_))) => {
+                let opts = self.state().save_presentation_opts.get().unwrap_or(
+                    NSApplicationPresentationOptions::FullScreen
+                        | NSApplicationPresentationOptions::AutoHideDock
+                        | NSApplicationPresentationOptions::AutoHideMenuBar,
+                );
+                app.setPresentationOptions(opts);
+                restore_and_release_display(&mode.monitor());
+                self.window().setLevel(kCGNormalWindowLevel as NSWindowLevel);
             }
             _ => {}
         }
@@ -512,8 +677,7 @@ impl RuneWindowDelegate {
         }
         true
     }
-}
-impl RuneWindowDelegate {
+
     pub(crate) fn current_monitor(&self) -> Option<MonitorHandle> {
         let screen = self.window().screen()?;
         monitor_for_screen(&screen)

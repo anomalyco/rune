@@ -169,7 +169,7 @@ pub trait EventLoopBuilderExtMacOS {
     fn with_init_before_finish_launching(&mut self, early: bool) -> &mut Self;
 }
 
-impl<T: 'static> EventLoopBuilderExtMacOS for EventLoopBuilder<T> {
+impl<T: Send + 'static> EventLoopBuilderExtMacOS for EventLoopBuilder<T> {
     fn with_activation_policy(&mut self, policy: ActivationPolicy) -> &mut Self { self.macos.activation_policy = policy; self.macos.activation_policy_explicit = true; self }
     fn with_default_menu(&mut self, enable: bool) -> &mut Self { self.macos.default_menu = enable; self }
     fn with_activate_ignoring_other_apps(&mut self, ignore: bool) -> &mut Self { self.macos.activate_ignoring_other_apps = ignore; self }

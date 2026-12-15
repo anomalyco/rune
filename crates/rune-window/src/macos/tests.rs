@@ -297,3 +297,62 @@ fn device_events_and_activation_hack_gating() {
     assert!(!should_activate_window_on_launch(true, false, false, true));
     assert!(!should_activate_window_on_launch(true, false, true, false));
 }
+#[test]
+fn event_loop_singleton_guard_rejects_second_creation() {
+    use std::sync::atomic::AtomicBool;
+    use super::event_loop::try_claim_event_loop;
+    use crate::event_loop::EventLoopError;
+
+    let slot = AtomicBool::new(false);
+    assert!(try_claim_event_loop(&slot).is_ok());
+    let err = try_claim_event_loop(&slot).unwrap_err();
+    assert!(matches!(err, EventLoopError::RecreationAttempt));
+}
+
+#[test]
+fn ime_utf16_of_clamps_mid_char_and_oob_byte_offsets_without_panicking() {
+    let text = "a🎉日本語";
+    // Mid-surrogate-pair UTF-8 byte indices inside '🎉' (bytes 1..5) clamp down safely.
+    assert_eq!(utf16_of(text, 2), 1);
+    assert_eq!(utf16_of(text, 3), 1);
+    assert_eq!(utf16_of(text, 4), 1);
+    assert_eq!(utf16_of(text, 5), 3);
+    // Mid-char byte indices inside '日' (bytes 5..8) clamp down safely.
+    assert_eq!(utf16_of(text, 6), 3);
+    assert_eq!(utf16_of(text, 7), 3);
+    assert_eq!(utf16_of(text, 8), 4);
+    // Out-of-bounds offset clamps to end.
+    assert_eq!(utf16_of(text, 999), text.encode_utf16().count());
+
+    // Round-trip via set_ime_text with intentionally invalid mid-char byte boundaries.
+    crate::platform::macos::set_ime_text(Some((text.to_owned(), 2..7)));
+    let (stored, range) = crate::platform::macos::hooks::read_ime_text().unwrap();
+    let start = utf16_of(&stored, range.start);
+    let end = utf16_of(&stored, range.end);
+    assert!(start <= end);
+    crate::platform::macos::set_ime_text(None);
+}
+
+#[test]
+fn fullscreen_retry_generation_cancels_when_hidden_closing_or_superseded() {
+    use super::fullscreen::should_retry_initial_fullscreen;
+
+    assert!(should_retry_initial_fullscreen(3, 3, Some(3), true, true, false, false, false));
+    // Superseded generation or cleared pending token cancels retry.
+    assert!(!should_retry_initial_fullscreen(4, 3, Some(3), true, true, false, false, false));
+    assert!(!should_retry_initial_fullscreen(3, 3, Some(4), true, true, false, false, false));
+    assert!(!should_retry_initial_fullscreen(3, 3, None, true, true, false, false, false));
+    // Hidden, closing, already fullscreen, or mid-transition cancels retry.
+    assert!(!should_retry_initial_fullscreen(3, 3, Some(3), false, true, false, false, false));
+    assert!(!should_retry_initial_fullscreen(3, 3, Some(3), true, false, false, false, false));
+    assert!(!should_retry_initial_fullscreen(3, 3, Some(3), true, true, true, false, false));
+    assert!(!should_retry_initial_fullscreen(3, 3, Some(3), true, true, false, true, false));
+    assert!(!should_retry_initial_fullscreen(3, 3, Some(3), true, true, false, false, true));
+}
+
+#[test]
+fn event_loop_proxy_send_sync_requires_send_payload() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<crate::event_loop::EventLoopProxy<u32>>();
+    assert_send_sync::<super::event_loop::MacOsProxy<u32>>();
+}

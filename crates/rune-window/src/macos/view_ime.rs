@@ -311,9 +311,11 @@ pub(crate) fn byte_of(text: &str, utf16: usize) -> usize {
     text.len()
 }
 
-/// Converts UTF-8 byte offset `byte` within `text` into UTF-16 code units.
+/// Converts UTF-8 byte offset `byte` within `text` into UTF-16 code units, clamping to a valid
+/// UTF-8 character boundary so arbitrary caller offsets never panic.
 pub(crate) fn utf16_of(text: &str, byte: usize) -> usize {
-    text[..byte.min(text.len())].encode_utf16().count()
+    let clamped = text.floor_char_boundary(byte.min(text.len()));
+    text[..clamped].encode_utf16().count()
 }
 
 /// Extracts marked-text clause byte ranges and target-clause flags from an `NSAttributedString`.
@@ -409,7 +411,8 @@ impl RuneView {
 
         let has_marked = self.hasMarkedText();
         if self.with_ime(|ime| ime.set_marked_text(has_marked)) {
-            *self.ivars().input_source.borrow_mut() = self.current_input_source();
+            let source = self.current_input_source();
+            *self.ivars().input_source.borrow_mut() = source;
             self.queue_event(WindowEvent::Ime(Ime::Enabled));
         }
 
@@ -517,13 +520,14 @@ impl RuneView {
 
     pub(crate) fn ime_handle_key_down(&self, event: &NSEvent) {
         if self.is_ime_enabled() {
-            let mut prev = self.ivars().input_source.borrow_mut();
+            // Query AppKit before borrowing `input_source` so re-entrant ObjC callbacks never
+            // collide with an active RefCell borrow.
             let current = self.current_input_source();
-            if *prev != current {
+            let changed = *self.ivars().input_source.borrow() != current;
+            if changed {
                 let has_marked = self.hasMarkedText();
                 if self.with_ime(|ime| ime.on_input_source_changed(has_marked)) {
-                    *prev = current;
-                    drop(prev);
+                    *self.ivars().input_source.borrow_mut() = current;
                     self.queue_event(WindowEvent::Ime(Ime::Disabled));
                 }
             }

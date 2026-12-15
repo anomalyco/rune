@@ -145,12 +145,12 @@ pub(crate) struct RunnerInner<T: 'static> {
 }
 
 /// Thread-safe handle waking a [`WebEventLoop`] with custom user events `T` via `queueMicrotask`.
-pub struct WebProxy<T: 'static> {
+pub struct WebProxy<T: Send + 'static> {
     loop_id: u64,
     _marker: PhantomData<fn(T)>,
 }
 
-impl<T: 'static> PlatformEventLoopProxy<T> for WebProxy<T> {
+impl<T: Send + 'static> PlatformEventLoopProxy<T> for WebProxy<T> {
     fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
         let Some(runner) = lookup_loop::<T>(self.loop_id) else {
             return Err(EventLoopClosed(event));
@@ -286,7 +286,7 @@ impl<T: 'static> WebEventLoop<T> {
     }
 }
 
-impl<T: 'static> PlatformEventLoop<T> for WebEventLoop<T> {
+impl<T: Send + 'static> PlatformEventLoop<T> for WebEventLoop<T> {
     fn create_proxy(&self) -> EventLoopProxy<T> {
         EventLoopProxy::new(Arc::new(WebProxy { loop_id: self.runner.loop_id, _marker: PhantomData }))
     }

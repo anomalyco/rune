@@ -14,7 +14,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSApplication, NSApplicationPresentationOptions,
-    NSColor, NSRequestUserAttentionType, NSWindow, NSWindowButton, NSWindowDelegate, NSWindowLevel,
+    NSRequestUserAttentionType, NSWindow, NSWindowButton, NSWindowDelegate, NSWindowLevel,
     NSWindowOcclusionState, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGFloat;
@@ -22,16 +22,15 @@ use objc2_core_graphics::{kCGFloatingWindowLevel, kCGNormalWindowLevel};
 use objc2_foundation::{
     NSDictionary, NSKeyValueChangeKey, NSKeyValueChangeNewKey, NSKeyValueChangeOldKey,
     NSKeyValueObservingOptions, NSNotification, NSObject, NSObjectNSDelayedPerforming,
-    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
-    ns_string,
+    NSNumber, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSString, ns_string,
 };
 
 use super::app::RuneApplicationDelegate;
 use super::event_loop::RunLoop;
-use super::ffi;
 use super::fullscreen::{
     FullscreenHideAction, FullscreenHideEvent, FullscreenHideState, appearance_to_theme,
-    theme_to_appearance,
+    restore_and_release_display, theme_to_appearance,
 };
 use super::monitor::flip_window_screen_coordinates;
 use super::view::RuneView;
@@ -69,6 +68,9 @@ pub(crate) struct DelegateState {
     pub(crate) is_borderless_game: Cell<bool>,
     pub(crate) initial_active: Cell<bool>,
     pub(crate) last_appearance: Cell<Option<Theme>>,
+    pub(crate) closing: Cell<bool>,
+    pub(crate) fullscreen_retry_gen: Cell<u64>,
+    pub(crate) pending_fullscreen_retry_gen: Cell<Option<u64>>,
 }
 
 define_class!(
@@ -89,6 +91,12 @@ define_class!(
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _: Option<&NSNotification>) {
+            self.ivars().closing.set(true);
+            self.ivars().initial_fullscreen.set(false);
+            self.invalidate_fullscreen_retry();
+            if let Some(Fullscreen::Exclusive(mode)) = self.ivars().fullscreen.replace(None) {
+                restore_and_release_display(&mode.monitor());
+            }
             self.ivars().pending_fullscreen.replace(None);
             self.ivars().deferred_maximized.set(None);
             self.ivars().fullscreen_hide.set(FullscreenHideState::Windowed);
@@ -145,18 +153,33 @@ define_class!(
 
         #[unsafe(method(windowWillEnterFullScreen:))]
         fn window_will_enter_fullscreen(&self, _: Option<&NSNotification>) {
+            self.invalidate_fullscreen_retry();
             let maximized =
                 self.ivars().deferred_maximized.take().unwrap_or_else(|| self.is_zoomed());
             self.ivars().maximized.set(maximized);
-            {
-                let mut fs = self.ivars().fullscreen.borrow_mut();
-                if fs.is_none() {
-                    *fs = Some(Fullscreen::Borderless(self.current_monitor()));
-                }
+            let needs_fs = self.ivars().fullscreen.borrow().is_none();
+            if needs_fs {
+                let monitor = self.current_monitor();
+                *self.ivars().fullscreen.borrow_mut() = Some(Fullscreen::Borderless(monitor));
             }
             self.ivars().in_fullscreen_transition.set(true);
             let action = self.step_fullscreen_hide(FullscreenHideEvent::WillEnterFullScreen);
             self.apply_fullscreen_hide_action(action);
+        }
+
+        #[unsafe(method(window:willUseFullScreenPresentationOptions:))]
+        fn window_will_use_fullscreen_presentation_options(
+            &self,
+            _: Option<&NSWindow>,
+            proposed_options: NSApplicationPresentationOptions,
+        ) -> NSApplicationPresentationOptions {
+            if matches!(*self.ivars().fullscreen.borrow(), Some(Fullscreen::Exclusive(_))) {
+                NSApplicationPresentationOptions::FullScreen
+                    | NSApplicationPresentationOptions::HideDock
+                    | NSApplicationPresentationOptions::HideMenuBar
+            } else {
+                proposed_options
+            }
         }
 
         #[unsafe(method(windowWillExitFullScreen:))]
@@ -169,6 +192,7 @@ define_class!(
         #[unsafe(method(windowDidEnterFullScreen:))]
         fn window_did_enter_fullscreen(&self, _: Option<&NSNotification>) {
             self.ivars().initial_fullscreen.set(false);
+            self.invalidate_fullscreen_retry();
             self.ivars().in_fullscreen_transition.set(false);
             let action = self.step_fullscreen_hide(FullscreenHideEvent::DidEnterFullScreen);
             if action != FullscreenHideAction::None {
@@ -203,16 +227,22 @@ define_class!(
             let action = self.step_fullscreen_hide(FullscreenHideEvent::DidFailToEnterFullScreen);
             if action != FullscreenHideAction::None {
                 self.ivars().initial_fullscreen.set(false);
+                self.invalidate_fullscreen_retry();
                 self.restore_state_from_fullscreen();
                 self.apply_fullscreen_hide_action(action);
                 return;
             }
-            if self.ivars().initial_fullscreen.get() {
-                // SAFETY: Retrying `toggleFullScreen:` after launch transition delay on main thread.
+            if self.ivars().initial_fullscreen.get()
+                && !self.ivars().closing.get()
+                && self.window().isVisible()
+            {
+                let token = NSNumber::new_u64(self.arm_fullscreen_retry());
+                // SAFETY: Schedules `retryInitialFullScreen:` on `self` (retaining the delegate)
+                // with a monotonic generation token checked before calling `toggleFullScreen:`.
                 unsafe {
-                    self.window().performSelector_withObject_afterDelay(
-                        sel!(toggleFullScreen:),
-                        None,
+                    self.performSelector_withObject_afterDelay(
+                        sel!(retryInitialFullScreen:),
+                        Some(&token),
                         0.5,
                     );
                 }
@@ -225,11 +255,11 @@ define_class!(
         fn window_did_fail_to_exit_fullscreen(&self, _: Option<&NSWindow>) {
             self.ivars().in_fullscreen_transition.set(false);
             self.ivars().target_fullscreen.replace(None);
-            if self.window().styleMask().contains(NSWindowStyleMask::FullScreen)
-                && self.ivars().fullscreen.borrow().is_none()
-            {
-                *self.ivars().fullscreen.borrow_mut() =
-                    Some(Fullscreen::Borderless(self.current_monitor()));
+            let needs_sync = self.window().styleMask().contains(NSWindowStyleMask::FullScreen)
+                && self.ivars().fullscreen.borrow().is_none();
+            if needs_sync {
+                let monitor = self.current_monitor();
+                *self.ivars().fullscreen.borrow_mut() = Some(Fullscreen::Borderless(monitor));
             }
             let action = self.step_fullscreen_hide(FullscreenHideEvent::DidFailToExitFullScreen);
             self.apply_fullscreen_hide_action(action);
@@ -251,8 +281,15 @@ define_class!(
         }
     }
 
-    // Key-Value Observing for `effectiveAppearance` (handles transient `NSNull` safely).
+    // Key-Value Observing & guarded fullscreen retry selector.
     impl RuneWindowDelegate {
+        #[unsafe(method(retryInitialFullScreen:))]
+        fn retry_initial_fullscreen(&self, token: Option<&AnyObject>) {
+            if let Some(num) = token.and_then(|obj| obj.downcast_ref::<NSNumber>()) {
+                self.retry_initial_fullscreen_if_current(num.as_u64());
+            }
+        }
+
         #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
         fn observe_value(
             &self,
@@ -354,6 +391,9 @@ impl RuneWindowDelegate {
             is_borderless_game: Cell::new(attrs.macos.borderless_game),
             initial_active: Cell::new(attrs.active),
             last_appearance: Cell::new(None),
+            closing: Cell::new(false),
+            fullscreen_retry_gen: Cell::new(0),
+            pending_fullscreen_retry_gen: Cell::new(None),
         });
         // SAFETY: Designated `-[NSObject init]` on freshly allocated `RuneWindowDelegate`.
         let delegate: Retained<Self> = unsafe { msg_send![super(delegate), init] };
@@ -477,37 +517,6 @@ impl RuneWindowDelegate {
 
     pub(crate) fn request_redraw(&self) {
         self.ivars().app_delegate.queue_redraw(self.id());
-    }
-
-    pub(crate) fn set_title(&self, title: &str) {
-        self.window().setTitle(&NSString::from_str(title));
-    }
-
-    pub(crate) fn title(&self) -> String {
-        self.window().title().to_string()
-    }
-
-    pub(crate) fn set_transparent(&self, transparent: bool) {
-        self.window().setOpaque(!transparent);
-        let color = if transparent {
-            NSColor::clearColor()
-        } else {
-            NSColor::windowBackgroundColor()
-        };
-        self.window().setBackgroundColor(Some(&color));
-    }
-
-    pub(crate) fn set_blur(&self, blur: bool) {
-        let radius = if blur { 80 } else { 0 };
-        let win_num = self.window().windowNumber();
-        // SAFETY: Private CGS blur API on the main thread with valid `windowNumber`.
-        unsafe {
-            ffi::CGSSetWindowBackgroundBlurRadius(ffi::CGSMainConnectionID(), win_num, radius);
-        }
-    }
-
-    pub(crate) fn is_visible(&self) -> Option<bool> {
-        Some(self.window().isVisible())
     }
 
     pub(crate) fn outer_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {

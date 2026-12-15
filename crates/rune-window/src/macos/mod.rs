@@ -33,7 +33,7 @@ use crate::platform::macos::MacOSEventLoopConfig;
 pub(crate) const DEVICE_ID: DeviceId = DeviceId(0);
 
 /// Builds a native macOS AppKit [`EventLoop<T>`] from `config`.
-pub(crate) fn build_event_loop<T: 'static>(
+pub(crate) fn build_event_loop<T: Send + 'static>(
     config: &MacOSEventLoopConfig,
 ) -> Result<EventLoop<T>, EventLoopError> {
     let inner = event_loop::MacOsEventLoop::new(config)?;

@@ -1,23 +1,27 @@
-//! macOS `NSScreen` and CoreGraphics `CGDirectDisplayID` monitor enumeration and coordinate flip.
+//! macOS `NSScreen` and CoreGraphics `CGDirectDisplayID` monitor and video-mode enumeration.
 
 #![allow(unsafe_code)]
 
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 use objc2::MainThreadMarker;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::NSScreen;
 use objc2_core_foundation::{CFRetained, CFUUID};
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode,
-    CGDisplayModelNumber, CGDisplayPixelsHigh, CGDisplayPixelsWide, CGError,
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode,
+    CGDisplayMode, CGDisplayModelNumber, CGDisplayPixelsHigh, CGDisplayPixelsWide, CGError,
     CGGetActiveDisplayList, CGMainDisplayID,
 };
 use objc2_foundation::{NSNumber, NSPoint, NSRect, ns_string};
 
 use super::{ffi, run_on_main};
 use crate::dpi::{LogicalPosition, PhysicalSize};
-use crate::monitor::{MonitorHandle, MonitorInfo, MonitorNativeId};
+use crate::monitor::{MonitorHandle, MonitorInfo, MonitorNativeId, VideoModeInfo};
+
+const IO_32_BIT_DIRECT_PIXELS: &str = "--------RRRRRRRRGGGGGGGGBBBBBBBB";
+const IO_16_BIT_DIRECT_PIXELS: &str = "-RRRRRGGGGGBBBBB";
+const K_IO_30_BIT_DIRECT_PIXELS: &str = "--RRRRRRRRRRGGGGGGGGGGBBBBBBBBBB";
 
 /// Enumerates all active macOS displays without panicking on transient/invalid display IDs.
 pub(crate) fn available_monitors() -> Vec<MonitorHandle> {
@@ -98,6 +102,7 @@ fn monitor_from_display_id_with_scale(
     let bounds = CGDisplayBounds(resolved_id);
     let position = LogicalPosition::new(bounds.origin.x, bounds.origin.y).to_physical(scale_factor);
     let refresh_rate_millihertz = refresh_rate_millihertz(resolved_id);
+    let video_modes = enumerate_video_modes(resolved_id, refresh_rate_millihertz.unwrap_or(0));
     let model = CGDisplayModelNumber(resolved_id);
 
     Some(MonitorHandle::new(MonitorInfo {
@@ -107,8 +112,80 @@ fn monitor_from_display_id_with_scale(
         scale_factor,
         refresh_rate_millihertz,
         native_id: MonitorNativeId::MacOS { display_id: resolved_id },
-        video_modes: Vec::new(),
+        video_modes,
     }))
+}
+
+fn display_mode_to_info(mode: &CGDisplayMode, fallback_refresh_mhz: u32) -> Option<VideoModeInfo> {
+    let cg_hz = CGDisplayMode::refresh_rate(Some(mode));
+    let refresh_rate_millihertz = if cg_hz > 0.0 {
+        (cg_hz * 1000.0).round() as u32
+    } else {
+        fallback_refresh_mhz
+    };
+
+    #[allow(deprecated)]
+    let encoding = CGDisplayMode::pixel_encoding(Some(mode))
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let bit_depth = if encoding.eq_ignore_ascii_case(IO_32_BIT_DIRECT_PIXELS) {
+        32
+    } else if encoding.eq_ignore_ascii_case(K_IO_30_BIT_DIRECT_PIXELS) {
+        30
+    } else if encoding.eq_ignore_ascii_case(IO_16_BIT_DIRECT_PIXELS) {
+        16
+    } else {
+        return None;
+    };
+
+    let width = u32::try_from(CGDisplayMode::pixel_width(Some(mode))).ok()?;
+    let height = u32::try_from(CGDisplayMode::pixel_height(Some(mode))).ok()?;
+    Some(VideoModeInfo {
+        size: PhysicalSize::new(width, height),
+        bit_depth,
+        refresh_rate_millihertz,
+    })
+}
+
+fn copy_native_display_modes(display_id: CGDirectDisplayID) -> Vec<CFRetained<CGDisplayMode>> {
+    // SAFETY: `CGDisplayCopyAllDisplayModes` returns an owned `CFArray` (or `None`) of
+    // `CGDisplayMode` entries; `CFRetained` releases the array on drop.
+    let Some(array) = (unsafe { CGDisplayCopyAllDisplayModes(display_id, None) }) else {
+        return Vec::new();
+    };
+    let count = array.count();
+    let mut modes = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for i in 0..count {
+        // SAFETY: `0 <= i < count`; entries of `CGDisplayCopyAllDisplayModes` are `CGDisplayModeRef`.
+        let ptr = unsafe { array.value_at_index(i) } as *mut CGDisplayMode;
+        if let Some(nn) = NonNull::new(ptr) {
+            // SAFETY: Retaining a live `CGDisplayMode` element while `array` is alive.
+            modes.push(unsafe { CFRetained::retain(nn) });
+        }
+    }
+    modes
+}
+
+fn enumerate_video_modes(
+    display_id: CGDirectDisplayID,
+    fallback_refresh_mhz: u32,
+) -> Vec<VideoModeInfo> {
+    copy_native_display_modes(display_id)
+        .into_iter()
+        .filter_map(|mode| display_mode_to_info(&mode, fallback_refresh_mhz))
+        .collect()
+}
+
+/// Resolves a pure-data [`VideoModeInfo`] back to a live `CFRetained<CGDisplayMode>` on
+/// `display_id` for `CGDisplaySetDisplayMode`.
+pub(crate) fn find_native_display_mode(
+    display_id: CGDirectDisplayID,
+    target: VideoModeInfo,
+) -> Option<CFRetained<CGDisplayMode>> {
+    let fallback_refresh = refresh_rate_millihertz(display_id).unwrap_or(0);
+    copy_native_display_modes(display_id)
+        .into_iter()
+        .find(|mode| display_mode_to_info(mode, fallback_refresh) == Some(target))
 }
 
 fn display_uuid(display_id: CGDirectDisplayID) -> Option<CFRetained<CFUUID>> {

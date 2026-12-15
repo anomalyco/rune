@@ -4,7 +4,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::mem;
-use std::rc::Weak;
+use std::panic::AssertUnwindSafe;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use rune_core::time::{self, Instant};
 
@@ -20,7 +21,7 @@ use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSProcessInfo
 use super::DEVICE_ID;
 use super::event_loop::{
     EventHandler, EventLoopWaker, PanicInfo, RunLoop, make_active_loop, notify_windows_of_exit,
-    stop_app_immediately,
+    stop_app_immediately, stop_app_on_panic,
 };
 use super::window_delegate::RuneWindowDelegate;
 use crate::event::{DeviceEvent, ElementState, Event, StartCause, WindowEvent};
@@ -48,6 +49,7 @@ pub(crate) struct AppState {
     waker: RefCell<EventLoopWaker>,
     start_time: Cell<Option<Instant>>,
     pending_redraw: RefCell<Vec<WindowId>>,
+    panic_info: Rc<PanicInfo>,
 }
 
 define_class!(
@@ -85,6 +87,7 @@ impl RuneApplicationDelegate {
         default_menu: bool,
         activate_ignoring_other_apps: bool,
         init_before_finish_launching: bool,
+        panic_info: Rc<PanicInfo>,
     ) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(AppState {
             activation_policy,
@@ -102,6 +105,7 @@ impl RuneApplicationDelegate {
             waker: RefCell::new(EventLoopWaker::new()),
             start_time: Cell::new(None),
             pending_redraw: RefCell::new(Vec::new()),
+            panic_info,
         });
         // SAFETY: Designated `-[NSObject init]` on freshly allocated `RuneApplicationDelegate`.
         unsafe { msg_send![super(this), init] }
@@ -184,7 +188,9 @@ impl RuneApplicationDelegate {
     }
 
     pub(crate) fn internal_exit(&self) {
-        self.handle_event(Event::LoopExiting);
+        if !self.ivars().panic_info.is_panicking() {
+            self.handle_event(Event::LoopExiting);
+        }
         self.set_is_running(false);
     }
 
@@ -266,8 +272,16 @@ impl RuneApplicationDelegate {
     }
 
     fn handle_event(&self, event: Event<()>) {
+        if self.ivars().panic_info.is_panicking() {
+            return;
+        }
+        let mtm = MainThreadMarker::from(self);
         let active = make_active_loop(self.retain());
-        self.ivars().event_handler.handle_event(event, &active);
+        let panic_info = Rc::downgrade(&self.ivars().panic_info);
+        let event_handler = &self.ivars().event_handler;
+        stop_app_on_panic(mtm, panic_info, AssertUnwindSafe(|| {
+            event_handler.handle_event(event, &active);
+        }));
     }
 
     pub(crate) fn dispatch_init_events(&self) {

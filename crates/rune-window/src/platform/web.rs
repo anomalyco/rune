@@ -208,7 +208,7 @@ pub trait EventLoopExtWebSys {
     fn wait_until_strategy(&self) -> WaitUntilStrategy;
 }
 
-impl<T: 'static> EventLoopExtWebSys for EventLoop<T> {
+impl<T: Send + 'static> EventLoopExtWebSys for EventLoop<T> {
     type UserEvent = T;
 
     fn spawn_app<A: ApplicationHandler<Self::UserEvent> + 'static>(self, app: A) {
@@ -257,7 +257,7 @@ pub trait EventLoopBuilderExtWebSys {
     fn with_wait_until_strategy(&mut self, strategy: WaitUntilStrategy) -> &mut Self;
 }
 
-impl<T: 'static> EventLoopBuilderExtWebSys for EventLoopBuilder<T> {
+impl<T: Send + 'static> EventLoopBuilderExtWebSys for EventLoopBuilder<T> {
     fn with_poll_strategy(&mut self, strategy: PollStrategy) -> &mut Self {
         self.web.poll_strategy = strategy;
         self

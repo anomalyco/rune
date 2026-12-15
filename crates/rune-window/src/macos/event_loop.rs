@@ -10,8 +10,8 @@ use std::mem;
 use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
 use std::rc::{Rc, Weak};
-use std::sync::{Arc, mpsc};
-use rune_core::time::{self, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
@@ -25,15 +25,14 @@ use objc2_core_foundation::{
 };
 use objc2_foundation::NSObjectProtocol;
 use raw_window_handle::{AppKitDisplayHandle, DisplayHandle, HandleError, RawDisplayHandle};
+use rune_core::time::{self, Instant};
 
-use super::app::{
-    RuneApplicationDelegate, install_default_menu_hook, override_send_event,
-};
+use super::app::{RuneApplicationDelegate, install_default_menu_hook, override_send_event};
+use super::fullscreen::appearance_to_theme;
+use super::gestures::current_event_is_first_mouse;
 use super::keyboard::dummy_event;
 use super::monitor;
-use super::gestures::current_event_is_first_mouse;
 use super::window::MacOsWindow;
-use super::fullscreen::appearance_to_theme;
 use crate::backend::{
     PlatformActiveLoop, PlatformDisplayHandle, PlatformEventLoop, PlatformEventLoopProxy,
     PlatformWindow,
@@ -48,11 +47,29 @@ use crate::monitor::MonitorHandle;
 use crate::platform::macos::{ActivationPolicy, MacOSEventLoopConfig, hooks};
 use crate::window::{Theme, WindowAttributes};
 
+static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
+
+/// Claims single-instance ownership of a process-wide event-loop slot, returning
+/// [`EventLoopError::RecreationAttempt`] if already claimed.
+pub(crate) fn try_claim_event_loop(slot: &AtomicBool) -> Result<(), EventLoopError> {
+    if slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        Err(EventLoopError::RecreationAttempt)
+    } else {
+        Ok(())
+    }
+}
+
 /// Captures a Rust panic across `CFRunLoop` / AppKit FFI callbacks so it unwinds cleanly once
 /// `-[NSApplication run]` returns.
 #[derive(Default)]
 pub(crate) struct PanicInfo {
     inner: Cell<Option<Box<dyn Any + Send + 'static>>>,
+}
+
+impl fmt::Debug for PanicInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PanicInfo").field("panicking", &self.is_panicking()).finish()
+    }
 }
 
 impl UnwindSafe for PanicInfo {}
@@ -110,7 +127,7 @@ pub(crate) fn stop_app_on_panic<F: FnOnce() -> R + UnwindSafe, R>(
     }
 }
 
-// --- CFRunLoop wrapper & observers ---
+// --- CFRunLoop wrapper & owned observers ---
 
 #[derive(Debug)]
 pub(crate) struct RunLoop(CFRetained<CFRunLoop>);
@@ -130,11 +147,13 @@ impl RunLoop {
         priority: CFIndex,
         handler: CFRunLoopObserverCallBack,
         context: *mut CFRunLoopObserverContext,
-    ) {
+    ) -> CFRetained<CFRunLoopObserver> {
         // SAFETY: Caller supplies valid `handler` and `context` pointers for `CFRunLoopObserver`.
-        let observer = unsafe { CFRunLoopObserver::new(None, flags, true, priority, handler, context) };
+        let observer = unsafe { CFRunLoopObserver::new(None, flags, true, priority, handler, context) }
+            .expect("failed to create CFRunLoopObserver");
         // SAFETY: `kCFRunLoopCommonModes` is a valid CoreFoundation mode constant.
-        self.0.add_observer(observer.as_deref(), unsafe { kCFRunLoopCommonModes });
+        self.0.add_observer(Some(&observer), unsafe { kCFRunLoopCommonModes });
+        observer
     }
 
     /// Queues a closure onto `kCFRunLoopDefaultMode` (avoiding re-entrancy during modals or live
@@ -153,11 +172,54 @@ impl RunLoop {
     }
 }
 
+/// Owned main-run-loop observers removed and invalidated on [`Drop`] so neither observers nor
+/// their `Weak<PanicInfo>` contexts leak when the event loop exits.
+pub(crate) struct RunLoopObservers {
+    run_loop: CFRetained<CFRunLoop>,
+    begin: CFRetained<CFRunLoopObserver>,
+    end: CFRetained<CFRunLoopObserver>,
+}
+
+impl Drop for RunLoopObservers {
+    fn drop(&mut self) {
+        // SAFETY: `kCFRunLoopCommonModes` is an immutable CoreFoundation mode constant; both
+        // observers were added to `self.run_loop` in `setup_control_flow_observers`.
+        let mode = unsafe { kCFRunLoopCommonModes };
+        self.run_loop.remove_observer(Some(&self.begin), mode);
+        self.run_loop.remove_observer(Some(&self.end), mode);
+        self.begin.invalidate();
+        self.end.invalidate();
+    }
+}
+
+unsafe extern "C-unwind" fn retain_panic_info(info: *const c_void) -> *const c_void {
+    if info.is_null() {
+        return info;
+    }
+    // SAFETY: `info` was created via `Weak::into_raw`; increment its weak reference count and
+    // return the retained raw pointer to CoreFoundation.
+    let weak = unsafe { Weak::from_raw(info.cast::<PanicInfo>()) };
+    let cloned = Weak::clone(&weak);
+    mem::forget(weak);
+    Weak::into_raw(cloned).cast::<c_void>()
+}
+
+unsafe extern "C-unwind" fn release_panic_info(info: *const c_void) {
+    if !info.is_null() {
+        // SAFETY: `info` was produced by `Weak::into_raw` (or `retain_panic_info`) and is dropped
+        // once per retain when CoreFoundation releases the observer context.
+        drop(unsafe { Weak::from_raw(info.cast::<PanicInfo>()) });
+    }
+}
+
 unsafe fn control_flow_handler<F>(panic_info: *mut c_void, f: F)
 where
     F: FnOnce(Weak<PanicInfo>) + UnwindSafe,
 {
-    // SAFETY: `panic_info` was created via `Weak::into_raw` when registering the observer.
+    if panic_info.is_null() {
+        return;
+    }
+    // SAFETY: `panic_info` is kept alive by the observer context until `release_panic_info`.
     let info_from_raw = unsafe { Weak::from_raw(panic_info.cast::<PanicInfo>()) };
     let cloned = AssertUnwindSafe(Weak::clone(&info_from_raw));
     mem::forget(info_from_raw);
@@ -207,37 +269,45 @@ unsafe extern "C-unwind" fn control_flow_end_handler(
     }
 }
 
-fn setup_control_flow_observers(mtm: MainThreadMarker, panic_info: Weak<PanicInfo>) {
+fn setup_control_flow_observers(mtm: MainThreadMarker, panic_info: Weak<PanicInfo>) -> RunLoopObservers {
     let run_loop = RunLoop::main(mtm);
+    let begin_raw = Weak::into_raw(Weak::clone(&panic_info));
+    let end_raw = Weak::into_raw(panic_info);
     let mut begin_ctx = CFRunLoopObserverContext {
         version: 0,
-        info: Weak::into_raw(Weak::clone(&panic_info)).cast_mut().cast(),
-        retain: None,
-        release: None,
+        info: begin_raw.cast_mut().cast(),
+        retain: Some(retain_panic_info),
+        release: Some(release_panic_info),
         copyDescription: None,
     };
     let mut end_ctx = CFRunLoopObserverContext {
         version: 0,
-        info: Weak::into_raw(panic_info).cast_mut().cast(),
-        retain: None,
-        release: None,
+        info: end_raw.cast_mut().cast(),
+        retain: Some(retain_panic_info),
+        release: Some(release_panic_info),
         copyDescription: None,
     };
-    // SAFETY: Observers stay registered on the main run loop with valid `Weak<PanicInfo>` contexts.
-    unsafe {
-        run_loop.add_observer(
+    // SAFETY: `CFRunLoopObserver::new` invokes `retain_panic_info` to take its own weak ref, so we
+    // release our initial `into_raw` refs right after creation; `release_panic_info` drops CF's
+    // refs when `RunLoopObservers` is dropped and invalidated.
+    let (begin, end) = unsafe {
+        let begin = run_loop.add_observer(
             CFRunLoopActivity::AfterWaiting.0,
             CFIndex::MIN,
             Some(control_flow_begin_handler),
             &raw mut begin_ctx,
         );
-        run_loop.add_observer(
+        let end = run_loop.add_observer(
             (CFRunLoopActivity::Exit | CFRunLoopActivity::BeforeWaiting).0,
             CFIndex::MAX,
             Some(control_flow_end_handler),
             &raw mut end_ctx,
         );
-    }
+        drop(Weak::from_raw(begin_raw));
+        drop(Weak::from_raw(end_raw));
+        (begin, end)
+    };
+    RunLoopObservers { run_loop: run_loop.0, begin, end }
 }
 
 // --- CFRunLoopTimer waker ---
@@ -388,25 +458,29 @@ impl PlatformDisplayHandle for MacOsDisplayHandle {
     }
 }
 
-struct SyncSender<T>(std::sync::Mutex<mpsc::Sender<T>>);
+/// Non-generic thread-safe wrapper around a `CFRunLoopSource` used to wake the main run loop.
+struct WakeSource(CFRetained<CFRunLoopSource>);
 
-pub(crate) struct MacOsProxy<T: 'static> {
-    sender: SyncSender<T>,
-    source: CFRetained<CFRunLoopSource>,
-}
+// SAFETY: `CFRunLoopSource::signal` and `CFRunLoopSource::invalidate` are documented thread-safe
+// by Apple; `WakeSource` holds no non-Send generic payload.
+unsafe impl Send for WakeSource {}
+// SAFETY: Shared references only call thread-safe `CFRunLoopSource::signal`.
+unsafe impl Sync for WakeSource {}
 
-// SAFETY: `Mutex<mpsc::Sender<T>>` serializes sends and `CFRunLoopSource::signal` is thread-safe.
-unsafe impl<T: 'static> Send for MacOsProxy<T> {}
-// SAFETY: `Mutex<mpsc::Sender<T>>` serializes sends and `CFRunLoopSource::signal` is thread-safe.
-unsafe impl<T: 'static> Sync for MacOsProxy<T> {}
-
-impl<T: 'static> Drop for MacOsProxy<T> {
+impl Drop for WakeSource {
     fn drop(&mut self) {
-        self.source.invalidate();
+        self.0.invalidate();
     }
 }
 
-impl<T: 'static> MacOsProxy<T> {
+/// Thread-safe proxy waking the macOS main `CFRunLoop`; derives `Send + Sync` automatically iff
+/// `T: Send` via `Mutex<mpsc::Sender<T>>` + `WakeSource`.
+pub(crate) struct MacOsProxy<T: Send + 'static> {
+    sender: Mutex<mpsc::Sender<T>>,
+    source: WakeSource,
+}
+
+impl<T: Send + 'static> MacOsProxy<T> {
     fn new(sender: mpsc::Sender<T>) -> Self {
         unsafe extern "C-unwind" fn proxy_perform(_: *mut c_void) {}
         let rl = CFRunLoop::main().expect("main CFRunLoop must exist");
@@ -428,16 +502,16 @@ impl<T: 'static> MacOsProxy<T> {
         // SAFETY: `kCFRunLoopCommonModes` is a valid CoreFoundation mode constant.
         rl.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
         rl.wake_up();
-        Self { sender: SyncSender(std::sync::Mutex::new(sender)), source }
+        Self { sender: Mutex::new(sender), source: WakeSource(source) }
     }
 }
 
-impl<T: 'static> PlatformEventLoopProxy<T> for MacOsProxy<T> {
+impl<T: Send + 'static> PlatformEventLoopProxy<T> for MacOsProxy<T> {
     fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
-        let guard = self.sender.0.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.sender.lock().unwrap_or_else(|e| e.into_inner());
         guard.send(event).map_err(|mpsc::SendError(ev)| EventLoopClosed(ev))?;
         drop(guard);
-        self.source.signal();
+        self.source.0.signal();
         if let Some(rl) = CFRunLoop::main() {
             rl.wake_up();
         }
@@ -527,19 +601,21 @@ impl PlatformActiveLoop for MacOsActiveLoop {
     }
 }
 
-pub(crate) struct MacOsEventLoop<T: 'static> {
+pub(crate) struct MacOsEventLoop<T: Send + 'static> {
     app: Retained<NSApplication>,
     delegate: Retained<RuneApplicationDelegate>,
     sender: mpsc::Sender<T>,
     receiver: Rc<mpsc::Receiver<T>>,
     panic_info: Rc<PanicInfo>,
+    _observers: RunLoopObservers,
 }
 
-impl<T: 'static> MacOsEventLoop<T> {
+impl<T: Send + 'static> MacOsEventLoop<T> {
     pub(crate) fn new(config: &MacOSEventLoopConfig) -> Result<Self, EventLoopError> {
         let mtm = MainThreadMarker::new().ok_or_else(|| {
             EventLoopError::Os(OsError::new("on macOS, EventLoop must be created on the main thread"))
         })?;
+        try_claim_event_loop(&EVENT_LOOP_CREATED)?;
 
         hooks::register_default_menu_installer(install_default_menu_hook);
         hooks::register_first_mouse_query(current_event_is_first_mouse);
@@ -555,27 +631,35 @@ impl<T: 'static> MacOsEventLoop<T> {
             None
         };
 
+        let panic_info = Rc::new(PanicInfo::default());
         let delegate = RuneApplicationDelegate::new(
             mtm,
             policy,
             config.default_menu,
             config.activate_ignoring_other_apps,
             config.init_before_finish_launching,
+            Rc::clone(&panic_info),
         );
         autoreleasepool(|_| {
             app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         });
         override_send_event(&app);
 
-        let panic_info = Rc::new(PanicInfo::default());
-        setup_control_flow_observers(mtm, Rc::downgrade(&panic_info));
+        let observers = setup_control_flow_observers(mtm, Rc::downgrade(&panic_info));
 
         let (sender, receiver) = mpsc::channel();
-        Ok(Self { app, delegate, sender, receiver: Rc::new(receiver), panic_info })
+        Ok(Self {
+            app,
+            delegate,
+            sender,
+            receiver: Rc::new(receiver),
+            panic_info,
+            _observers: observers,
+        })
     }
 }
 
-impl<T: 'static> PlatformEventLoop<T> for MacOsEventLoop<T> {
+impl<T: Send + 'static> PlatformEventLoop<T> for MacOsEventLoop<T> {
     fn create_proxy(&self) -> EventLoopProxy<T> {
         EventLoopProxy::new(Arc::new(MacOsProxy::new(self.sender.clone())))
     }

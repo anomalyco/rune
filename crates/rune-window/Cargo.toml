@@ -108,6 +108,7 @@ objc2-core-graphics = { workspace = true, features = [
     "libc",
     "CGDirectDisplay",
     "CGDisplayConfiguration",
+    "CGDisplayFade",
     "CGError",
     "CGRemoteOperation",
     "CGWindowLevel",
