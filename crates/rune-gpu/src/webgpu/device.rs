@@ -17,7 +17,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::types::{
     AdapterInfo, AllocatorReport, Backend, Backends, CreateSurfaceError, DeviceDescriptor,
     DeviceLostReason, DeviceType, DownlevelCapabilities, Error, ErrorFilter, Features,
-    InstanceDescriptor, InternalCounters, Limits, MAXIMUM_SUBGROUP_MAX_SIZE,
+    InstanceDescriptor, InternalCounters, Label, Limits, MAXIMUM_SUBGROUP_MAX_SIZE,
     MINIMUM_SUBGROUP_MIN_SIZE, PollError, PollStatus, PollType, PresentationTimestamp,
     RequestAdapterError, RequestAdapterOptions, RequestDeviceError, SurfaceTarget, TextureFormat,
     TextureFormatFeatures, WgslLanguageFeatures,
@@ -31,9 +31,9 @@ use super::bindings::{
 use super::resources::{QueueInner, WebGpuQueue};
 use super::surface::WebGpuSurface;
 use super::{
-    clamp_limits_for_webgpu, error_filter_to_webgpu, features_from_webgpu_names,
-    features_to_webgpu_names, intersect_webgpu_features, next_device_identity,
-    power_preference_to_webgpu,
+    classify_adapter_device_type, error_filter_to_webgpu, features_from_webgpu_names,
+    features_to_webgpu_names, next_device_identity, power_preference_to_webgpu,
+    validate_webgpu_device_request,
 };
 
 /// Callback trait matching `wgpu::UncapturedErrorHandler` for browser `uncapturederror` events.
@@ -50,13 +50,16 @@ impl fmt::Display for JsErrorMessage {
 }
 impl core::error::Error for JsErrorMessage {}
 
-/// Classifies a browser `GPUError` (or JS rejection) into a typed [`Error`].
+/// Classifies a browser `GPUError`, `GPUPipelineError`, or JS rejection into a typed [`Error`].
 pub(crate) fn classify_gpu_error(err: &JsValue) -> Error {
     let name = get_string(err, "name")
         .or_else(|| get_prop(err, "constructor").and_then(|ctor| get_string(&ctor, "name")))
         .unwrap_or_default();
     let description = get_string(err, "message").unwrap_or_else(|| js_error_message(err));
     let source = Box::new(JsErrorMessage(description.clone()));
+    if name == "GPUPipelineError" && get_string(err, "reason").as_deref() == Some("internal") {
+        return Error::Internal { source, description };
+    }
     match name.as_str() {
         "GPUOutOfMemoryError" => Error::OutOfMemory { source },
         "GPUInternalError" => Error::Internal { source, description },
@@ -85,14 +88,21 @@ pub struct WebGpuInstance {
 
 impl Default for WebGpuInstance {
     fn default() -> Self {
-        Self::new(&InstanceDescriptor::new_without_display_handle())
+        Self::new(InstanceDescriptor::new_without_display_handle())
     }
 }
 
 impl WebGpuInstance {
+    /// Creates an instance probing `navigator.gpu` on the active `Window` or `WorkerGlobalScope`,
+    /// matching `wgpu::Instance::new(InstanceDescriptor)` by value.
     #[must_use]
-    pub fn new(_desc: &InstanceDescriptor) -> Self {
+    pub fn new(_desc: InstanceDescriptor) -> Self {
         Self { gpu: discover_navigator_gpu() }
+    }
+
+    #[must_use]
+    pub const fn enabled_backend_features() -> Backends {
+        Backends::BROWSER_WEBGPU
     }
 
     #[must_use]
@@ -208,38 +218,39 @@ pub struct WebGpuAdapter {
 }
 
 impl WebGpuAdapter {
-    #[must_use]
-    pub fn features(&self) -> Features { self.features }
-    #[must_use]
-    pub fn limits(&self) -> Limits { self.limits.clone() }
-    #[must_use]
-    pub fn get_info(&self) -> AdapterInfo { self.info.clone() }
-    #[must_use]
-    pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
-    #[must_use]
-    pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
+    #[must_use] pub fn features(&self) -> Features { self.features }
+    #[must_use] pub fn limits(&self) -> Limits { self.limits.clone() }
+    #[must_use] pub fn get_info(&self) -> AdapterInfo { self.info.clone() }
+    #[must_use] pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
+    #[must_use] pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
         format.guaranteed_format_features(self.features)
     }
-    #[must_use]
-    pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
+    #[must_use] pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
         PresentationTimestamp::INVALID_TIMESTAMP
     }
-    #[must_use]
-    pub fn is_surface_supported(&self, _surface: &WebGpuSurface<'_>) -> bool { true }
+    #[must_use] pub fn is_surface_supported(&self, _surface: &WebGpuSurface<'_>) -> bool { true }
 
-    /// Requests a logical [`WebGpuDevice`] and [`WebGpuQueue`] with feature and limit intersection.
+    /// Requests a logical [`WebGpuDevice`] and [`WebGpuQueue`], rejecting unsupported required
+    /// features or limits cleanly instead of silently downgrading required capabilities.
     pub fn request_device(
         &self,
-        desc: &DeviceDescriptor<crate::types::Label<'_>>,
+        desc: &DeviceDescriptor<Label<'_>>,
     ) -> impl Future<Output = Result<(WebGpuDevice, WebGpuQueue), RequestDeviceError>> + 'static
     {
         let raw_adapter = self.raw.clone();
         let adapter_info = self.info.clone();
         let label = desc.label.map(str::to_owned);
-        let requested_features = intersect_webgpu_features(desc.required_features, self.features);
-        let requested_limits = clamp_limits_for_webgpu(&desc.required_limits, &self.limits);
+        let validated = validate_webgpu_device_request(
+            desc.required_features,
+            self.features,
+            &desc.required_limits,
+            &self.limits,
+        );
+        let requested_limits = desc.required_limits.clone();
 
         async move {
+            let requested_features = validated.map_err(RequestDeviceError::from_message)?;
+
             let js_desc = js_obj();
             set_label(&js_desc, label.as_deref());
             let feature_names = features_to_webgpu_names(requested_features);
@@ -299,7 +310,9 @@ pub(crate) struct DeviceInner {
 
 impl Drop for DeviceInner {
     fn drop(&mut self) {
-        if let Some(listener) = self.uncaptured_listener.borrow_mut().take() {
+        // Take the listener out of RefCell before calling into JS removeEventListener.
+        let listener = self.uncaptured_listener.borrow_mut().take();
+        if let Some(listener) = listener {
             let target: &web_sys::EventTarget = self.raw.as_ref();
             let _ignore = target.remove_event_listener_with_callback(
                 "uncapturederror",
@@ -406,29 +419,15 @@ impl WebGpuDevice {
         Self { inner }
     }
 
-    #[inline]
-    #[must_use]
-    pub fn identity(&self) -> NonZeroU64 { self.inner.identity }
-    #[inline]
-    #[must_use]
-    pub fn key(&self) -> NonZeroU64 { self.inner.identity }
-    #[inline]
-    #[must_use]
-    pub fn is_lost(&self) -> bool { self.inner.lost.get() }
-    #[inline]
-    #[must_use]
-    pub fn error_gen(&self) -> u64 { self.inner.error_gen.get() }
-    #[inline]
-    #[must_use]
-    pub fn as_js_value(&self) -> &JsValue { self.inner.raw.as_ref() }
-    #[inline]
-    pub(crate) fn raw(&self) -> &GpuDevice { &self.inner.raw }
-    #[must_use]
-    pub fn features(&self) -> Features { self.inner.features }
-    #[must_use]
-    pub fn limits(&self) -> Limits { self.inner.limits.clone() }
-    #[must_use]
-    pub fn adapter_info(&self) -> AdapterInfo { self.inner.info.clone() }
+    #[inline] #[must_use] pub fn identity(&self) -> NonZeroU64 { self.inner.identity }
+    #[inline] #[must_use] pub fn key(&self) -> NonZeroU64 { self.inner.identity }
+    #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.inner.lost.get() }
+    #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.inner.error_gen.get() }
+    #[inline] #[must_use] pub fn as_js_value(&self) -> &JsValue { self.inner.raw.as_ref() }
+    #[inline] pub(crate) fn raw(&self) -> &GpuDevice { &self.inner.raw }
+    #[must_use] pub fn features(&self) -> Features { self.inner.features }
+    #[must_use] pub fn limits(&self) -> Limits { self.inner.limits.clone() }
+    #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.inner.info.clone() }
 
     pub fn on_uncaptured_error(&self, handler: Arc<dyn UncapturedErrorHandler>) {
         *self.inner.uncaptured_handler.borrow_mut() = Some(handler);
@@ -438,7 +437,9 @@ impl WebGpuDevice {
         &self,
         callback: impl FnOnce(DeviceLostReason, String) + 'static,
     ) {
-        if let Some((reason, message)) = self.inner.lost_detail.borrow_mut().take() {
+        // Release `lost_detail` RefMut before invoking `callback` so re-entrant registration works.
+        let already_lost = self.inner.lost_detail.borrow_mut().take();
+        if let Some((reason, message)) = already_lost {
             callback(reason, message);
             return;
         }
@@ -463,10 +464,8 @@ impl WebGpuDevice {
         self.inner.raw.destroy();
     }
 
-    #[must_use]
-    pub fn get_internal_counters(&self) -> InternalCounters { InternalCounters::default() }
-    #[must_use]
-    pub fn generate_allocator_report(&self) -> Option<AllocatorReport> { None }
+    #[must_use] pub fn get_internal_counters(&self) -> InternalCounters { InternalCounters::default() }
+    #[must_use] pub fn generate_allocator_report(&self) -> Option<AllocatorReport> { None }
 }
 
 /// Borrows the raw browser `GPUDevice` handle as `&JsValue`.
@@ -522,12 +521,11 @@ fn read_feature_set(set: &js_sys::Set) -> Features {
 
 fn read_adapter_info(adapter: &GpuAdapter) -> AdapterInfo {
     let mut info = AdapterInfo::new(DeviceType::Other, Backend::BrowserWebGpu);
-    if adapter.is_fallback_adapter().as_bool() == Some(true) {
-        info.device_type = DeviceType::Cpu;
-    }
     let raw_info = adapter.info();
+    let mut fallback_flag = None;
     if !raw_info.is_null() && !raw_info.is_undefined() {
         let gpu_info: GpuAdapterInfo = raw_info.unchecked_into();
+        fallback_flag = gpu_info.is_fallback_adapter().as_bool();
         let (vendor, arch, device, desc) =
             (gpu_info.vendor(), gpu_info.architecture(), gpu_info.device(), gpu_info.description());
         info.name = if !desc.is_empty() {
@@ -546,6 +544,11 @@ fn read_adapter_info(adapter: &GpuAdapter) -> AdapterInfo {
         info.subgroup_max_size =
             get_u32(gpu_info.as_ref(), "subgroupMaxSize").unwrap_or(MAXIMUM_SUBGROUP_MAX_SIZE);
     }
+    // Fall back to legacy `GPUAdapter.isFallbackAdapter` only if `GPUAdapterInfo` omitted it.
+    let is_fallback = fallback_flag
+        .or_else(|| get_prop(adapter.as_ref(), "isFallbackAdapter").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    info.device_type = classify_adapter_device_type(is_fallback);
     info
 }
 

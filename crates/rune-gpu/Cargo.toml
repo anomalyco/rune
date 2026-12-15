@@ -10,12 +10,7 @@ default = ["gles", "metal-backend", "metal-ray-query", "metal-wgsl-compiler", "w
 # wasm32: opt-in direct static WebGPU backend (`cfg(direct_webgpu)`) speaking straight to the
 # browser's `navigator.gpu` via compact stable `#[wasm_bindgen]` bindings with zero `wgpu`,
 # zero `wgpu-core`, zero `wgpu-hal`, zero `glow`, zero `naga`, and zero unstable `web-sys` flags.
-direct-webgpu = [
-    "dep:js-sys",
-    "dep:wasm-bindgen",
-    "dep:wasm-bindgen-futures",
-    "dep:web-sys",
-]
+direct-webgpu = []
 # wasm32: wgpu WebGPU pass-through backend (on by default until callers complete migration to
 # `direct-webgpu`). Disabled when building `--no-default-features --features direct-webgpu`.
 wgpu-webgpu = ["dep:wgpu"]
@@ -76,10 +71,10 @@ rune-core = { workspace = true }
 wgpu = { workspace = true, features = ["std", "wgsl"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-js-sys = { workspace = true, optional = true }
-wasm-bindgen = { workspace = true, optional = true }
-wasm-bindgen-futures = { workspace = true, optional = true }
-web-sys = { workspace = true, optional = true, features = [
+js-sys = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+web-sys = { workspace = true, features = [
     "DomException",
     "Event",
     "EventTarget",
@@ -131,7 +126,7 @@ wgpu = { workspace = true, features = ["gles"] }
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rune-staging = { workspace = true }
 
 # `CFString`'s `Display`, which a surface test reads a color space's name with.

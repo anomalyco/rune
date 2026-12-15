@@ -82,6 +82,8 @@ pub use wgpu_backend::*;
 #[cfg(direct_webgpu)]
 pub use types::*;
 #[cfg(direct_webgpu)]
+pub use webgpu::exports::TextureDescriptor;
+#[cfg(direct_webgpu)]
 pub use webgpu::exports::*;
 
 /// A precompiled native Metal pipeline entry (`builtin_table.rs` / crate-local `metal_table.rs`):

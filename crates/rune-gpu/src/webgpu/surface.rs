@@ -1,6 +1,6 @@
 //! `GPUCanvasContext` surface wrapper supporting `HtmlCanvasElement` and `OffscreenCanvas`,
-//! preferred canvas format + `rgba16float` HDR extended tone-mapping, and error-scope-isolated
-//! `getCurrentTexture()` acquisition.
+//! canvas resize on `configure()`, preferred canvas format + encoded extended-range `rgba16float`
+//! tone mapping, and error-scope-isolated `getCurrentTexture()` acquisition.
 
 use core::cell::RefCell;
 use core::fmt;
@@ -25,8 +25,7 @@ use super::{
     webgpu_tone_mapping_mode,
 };
 
-/// Result of acquiring the next swapchain frame from [`WebGpuSurface::get_current_texture`],
-/// matching `wgpu::CurrentSurfaceTexture`.
+/// Result of acquiring the next swapchain frame from [`WebGpuSurface::get_current_texture`].
 #[derive(Debug)]
 pub enum CurrentSurfaceTexture {
     Success(WebGpuSurfaceTexture),
@@ -46,15 +45,35 @@ pub struct WebGpuSurfaceTexture {
 }
 
 impl WebGpuSurfaceTexture {
-    /// Finishes the frame; browser WebGPU automatically presents the swapchain texture at the end
-    /// of the current animation frame task.
+    /// Browser WebGPU automatically presents the swapchain texture at the end of the animation task.
     #[inline]
     pub fn present(self) {}
+}
+
+enum SurfaceCanvas {
+    Html(web_sys::HtmlCanvasElement),
+    Offscreen(web_sys::OffscreenCanvas),
+}
+
+impl SurfaceCanvas {
+    fn set_size(&self, width: u32, height: u32) {
+        match self {
+            Self::Html(c) => {
+                c.set_width(width);
+                c.set_height(height);
+            }
+            Self::Offscreen(c) => {
+                c.set_width(width);
+                c.set_height(height);
+            }
+        }
+    }
 }
 
 /// Concrete `GPUCanvasContext` surface bound to an `HtmlCanvasElement` or `OffscreenCanvas`.
 pub struct WebGpuSurface<'window> {
     gpu: Gpu,
+    canvas: SurfaceCanvas,
     context: GpuCanvasContext,
     config: RefCell<Option<SurfaceConfiguration>>,
     device: RefCell<Option<WebGpuDevice>>,
@@ -86,7 +105,7 @@ impl<'window> WebGpuSurface<'window> {
             .ok_or_else(|| {
                 CreateSurfaceError::from_message("canvas.getContext(\"webgpu\") returned null")
             })?;
-        Ok(Self::from_context(gpu, ctx_val.unchecked_into()))
+        Ok(Self::from_context(gpu, SurfaceCanvas::Html(canvas), ctx_val.unchecked_into()))
     }
 
     /// Creates a WebGPU surface directly from an `OffscreenCanvas`.
@@ -107,7 +126,7 @@ impl<'window> WebGpuSurface<'window> {
                     "OffscreenCanvas.getContext(\"webgpu\") returned null",
                 )
             })?;
-        Ok(Self::from_context(gpu, ctx_val.unchecked_into()))
+        Ok(Self::from_context(gpu, SurfaceCanvas::Offscreen(canvas), ctx_val.unchecked_into()))
     }
 
     pub(crate) fn from_target(
@@ -123,9 +142,10 @@ impl<'window> WebGpuSurface<'window> {
         }
     }
 
-    fn from_context(gpu: Gpu, context: GpuCanvasContext) -> Self {
+    fn from_context(gpu: Gpu, canvas: SurfaceCanvas, context: GpuCanvasContext) -> Self {
         Self {
             gpu,
+            canvas,
             context,
             config: RefCell::new(None),
             device: RefCell::new(None),
@@ -133,7 +153,7 @@ impl<'window> WebGpuSurface<'window> {
         }
     }
 
-    /// Queries preferred and supported WebGPU canvas formats, HDR color spaces, and alpha modes.
+    /// Queries preferred and supported WebGPU canvas formats, encoded HDR color spaces, and alpha modes.
     #[must_use]
     pub fn get_capabilities(&self, adapter: &WebGpuAdapter) -> SurfaceCapabilities {
         let preferred_name = self.gpu.get_preferred_canvas_format();
@@ -144,25 +164,17 @@ impl<'window> WebGpuSurface<'window> {
             _ => TextureFormat::Bgra8Unorm,
         };
 
+        // WebGPU has no linear canvas color space: fp16 + "extended" tone mapping holds encoded
+        // extended-range values (`EXTENDED_SRGB` and `EXTENDED_DISPLAY_P3`), not `EXTENDED_SRGB_LINEAR`
+        // (matching `vendor/wgpu/src/backend/webgpu.rs`).
         let formats = vec![preferred, alternate, TextureFormat::Rgba16Float];
         let sdr_spaces = SurfaceColorSpaces::SRGB | SurfaceColorSpaces::DISPLAY_P3;
-        let hdr_spaces = sdr_spaces
-            | SurfaceColorSpaces::EXTENDED_SRGB_LINEAR
-            | SurfaceColorSpaces::EXTENDED_SRGB
-            | SurfaceColorSpaces::EXTENDED_DISPLAY_P3;
+        let hdr_spaces =
+            sdr_spaces | SurfaceColorSpaces::EXTENDED_SRGB | SurfaceColorSpaces::EXTENDED_DISPLAY_P3;
         let format_capabilities = vec![
-            SurfaceFormatCapabilities {
-                format: preferred,
-                color_spaces: sdr_spaces,
-            },
-            SurfaceFormatCapabilities {
-                format: alternate,
-                color_spaces: sdr_spaces,
-            },
-            SurfaceFormatCapabilities {
-                format: TextureFormat::Rgba16Float,
-                color_spaces: hdr_spaces,
-            },
+            SurfaceFormatCapabilities { format: preferred, color_spaces: sdr_spaces },
+            SurfaceFormatCapabilities { format: alternate, color_spaces: sdr_spaces },
+            SurfaceFormatCapabilities { format: TextureFormat::Rgba16Float, color_spaces: hdr_spaces },
         ];
 
         let mut usages = TextureUsages::RENDER_ATTACHMENT
@@ -179,15 +191,11 @@ impl<'window> WebGpuSurface<'window> {
             formats,
             format_capabilities,
             present_modes: vec![PresentMode::Fifo],
-            alpha_modes: vec![
-                CompositeAlphaMode::Opaque,
-                CompositeAlphaMode::PreMultiplied,
-            ],
+            alpha_modes: vec![CompositeAlphaMode::Opaque, CompositeAlphaMode::PreMultiplied],
             usages,
         }
     }
 
-    /// Builds a default [`SurfaceConfiguration`] for `width x height`.
     #[must_use]
     pub fn get_default_config(
         &self,
@@ -210,9 +218,11 @@ impl<'window> WebGpuSurface<'window> {
         })
     }
 
-    /// Configures `GPUCanvasContext` with format, alpha mode, view formats, color space, and
-    /// extended HDR tone-mapping when `Rgba16Float` or an HDR color space is active.
+    /// Resizes the backing canvas to `config.width x config.height` and configures `GPUCanvasContext`.
+    /// If `ctx.configure(...)` throws, marks the surface unconfigured so acquisition reports `Lost`.
     pub fn configure(&self, device: &WebGpuDevice, config: &SurfaceConfiguration) {
+        self.canvas.set_size(config.width, config.height);
+
         let js_cfg = js_obj();
         set_prop(&js_cfg, "device", device.as_js_value());
         if let Some(fmt) = texture_format_to_webgpu(config.format) {
@@ -220,14 +230,9 @@ impl<'window> WebGpuSurface<'window> {
         }
         set_u32(&js_cfg, "usage", config.usage.bits());
         set_str(&js_cfg, "alphaMode", webgpu_alpha_mode(config.alpha_mode));
-        set_str(
-            &js_cfg,
-            "colorSpace",
-            webgpu_color_space(config.color_space),
-        );
+        set_str(&js_cfg, "colorSpace", webgpu_color_space(config.color_space));
 
-        let tone_mode = webgpu_tone_mapping_mode(config.format, config.color_space);
-        if tone_mode == "extended" {
+        if webgpu_tone_mapping_mode(config.format, config.color_space) == "extended" {
             let tm = js_obj();
             set_str(&tm, "mode", "extended");
             set_prop(&js_cfg, "toneMapping", tm.as_ref());
@@ -243,15 +248,23 @@ impl<'window> WebGpuSurface<'window> {
             set_prop(&js_cfg, "viewFormats", views.as_ref());
         }
 
-        let _configured = self.context.configure(&js_cfg);
-        *self.config.borrow_mut() = Some(config.clone());
-        *self.device.borrow_mut() = Some(device.clone());
+        match self.context.configure(&js_cfg) {
+            Ok(()) => {
+                *self.config.borrow_mut() = Some(config.clone());
+                *self.device.borrow_mut() = Some(device.clone());
+            }
+            Err(_) => {
+                *self.config.borrow_mut() = None;
+                *self.device.borrow_mut() = None;
+            }
+        }
     }
 
     /// Unconfigures the `GPUCanvasContext` and releases its swapchain association.
     pub fn unconfigure(&self) {
         self.context.unconfigure();
         *self.config.borrow_mut() = None;
+        *self.device.borrow_mut() = None;
     }
 
     /// Acquires the current frame's swapchain texture wrapped inside browser error scopes so
@@ -264,8 +277,6 @@ impl<'window> WebGpuSurface<'window> {
             return CurrentSurfaceTexture::Lost;
         };
 
-        // Wrap `getCurrentTexture()` in WebGPU error scopes when a configured device is known so
-        // transient Dawn/Vulkan swapchain errors do not escape as uncaught validation errors.
         let scopes = dev.as_ref().map(|d| {
             (
                 d.push_error_scope(ErrorFilter::Validation),
@@ -277,8 +288,6 @@ impl<'window> WebGpuSurface<'window> {
         let acquired = self.context.get_current_texture();
 
         if let Some((validation, oom, internal)) = scopes {
-            // Pop strictly in reverse (LIFO) push order on a background microtask so the browser
-            // scope stack is always balanced while keeping `get_current_texture` synchronous.
             let internal_fut = internal.pop();
             let oom_fut = oom.pop();
             let validation_fut = validation.pop();

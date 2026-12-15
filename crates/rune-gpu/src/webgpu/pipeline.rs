@@ -1,6 +1,7 @@
 //! Shader modules with UTF-16 -> UTF-8 `getCompilationInfo()` mapping, bind-group layouts, bind
-//! groups, pipeline layouts, synchronous render/compute pipelines, and first-class
-//! `create_render_pipeline_async` / `create_compute_pipeline_async`.
+//! groups (retaining referenced buffers for deferred `.destroy()`), pipeline layouts, synchronous
+//! render/compute pipelines, and first-class `create_render_pipeline_async` /
+//! `create_compute_pipeline_async`.
 
 use core::future::Future;
 use core::num::NonZeroU32;
@@ -21,8 +22,8 @@ use crate::types::{
 
 use super::bindings::{
     GpuBindGroup, GpuBindGroupLayout, GpuCompilationInfo, GpuCompilationMessage,
-    GpuComputePipeline, GpuPipelineLayout, GpuRenderPipeline, GpuShaderModule, js_obj, set_bool,
-    set_f64, set_i32, set_label, set_prop, set_str, set_u32,
+    GpuComputePipeline, GpuPipelineLayout, GpuRenderPipeline, GpuShaderModule, js_error_message,
+    js_obj, set_bool, set_f64, set_i32, set_label, set_prop, set_str, set_u32,
 };
 use super::device::{WebGpuDevice, classify_gpu_error};
 use super::resources::{WebGpuBuffer, WebGpuExternalTexture, WebGpuSampler, WebGpuTextureView};
@@ -35,23 +36,16 @@ use super::{
     vertex_step_mode_to_webgpu,
 };
 
-/// Browser WebGPU has no host-managed binary pipeline cache; kept as a zero-size handle for API
-/// symmetry with native backends.
+/// Browser WebGPU manages pipeline caching internally; kept as a zero-size handle for API symmetry.
 #[derive(Clone, Debug, Default)]
 pub struct PipelineCache;
 
 impl PipelineCache {
     #[must_use]
-    pub fn get_data(&self) -> Option<Vec<u8>> {
-        None
-    }
+    pub fn get_data(&self) -> Option<Vec<u8>> { None }
 }
 
 /// Concrete browser `GPUShaderModule` handle.
-///
-/// Retains the compact UTF-8 WGSL text solely while the `ShaderModule` itself is alive so
-/// [`Self::get_compilation_info`] can translate browser UTF-16 spans into UTF-8 byte offsets;
-/// compiled pipelines never retain the shader module or source text.
 #[derive(Clone, Debug)]
 pub struct WebGpuShaderModule {
     raw: Rc<GpuShaderModule>,
@@ -60,20 +54,28 @@ pub struct WebGpuShaderModule {
 
 impl WebGpuShaderModule {
     #[inline]
-    pub(crate) fn raw(&self) -> &GpuShaderModule {
-        &self.raw
-    }
+    pub(crate) fn raw(&self) -> &GpuShaderModule { &self.raw }
 
-    /// Queries browser shader compilation diagnostics and translates UTF-16 code-unit spans into
-    /// UTF-8 byte offsets.
+    /// Queries browser shader compilation diagnostics, translating UTF-16 spans into UTF-8 bytes
+    /// and surfacing rejected `getCompilationInfo()` promises as an error message.
     pub fn get_compilation_info(&self) -> impl Future<Output = CompilationInfo> + 'static {
         let promise = self.raw.get_compilation_info();
         let source = Rc::clone(&self.source);
         async move {
-            let Ok(val) = JsFuture::from(promise).await else {
-                return CompilationInfo {
-                    messages: Vec::new(),
-                };
+            let val = match JsFuture::from(promise).await {
+                Ok(v) => v,
+                Err(err) => {
+                    return CompilationInfo {
+                        messages: vec![CompilationMessage {
+                            message: format!(
+                                "GPUShaderModule.getCompilationInfo() rejected: {}",
+                                js_error_message(&err)
+                            ),
+                            message_type: CompilationMessageType::Error,
+                            location: None,
+                        }],
+                    };
+                }
             };
             let info: GpuCompilationInfo = val.unchecked_into();
             let raw_messages = info.messages();
@@ -90,9 +92,7 @@ impl WebGpuShaderModule {
                 let offset = msg.offset().max(0.0) as u32;
                 let length = msg.length().max(0.0) as u32;
                 let location = if line_num > 0 || offset > 0 || length > 0 {
-                    Some(map_compilation_location(
-                        &source, line_num, line_pos, offset, length,
-                    ))
+                    Some(map_compilation_location(&source, line_num, line_pos, offset, length))
                 } else {
                     None
                 };
@@ -112,25 +112,22 @@ impl WebGpuShaderModule {
 pub struct WebGpuBindGroupLayout {
     pub(crate) raw: Rc<GpuBindGroupLayout>,
 }
-
 impl WebGpuBindGroupLayout {
     #[inline]
-    pub(crate) fn raw(&self) -> &GpuBindGroupLayout {
-        &self.raw
-    }
+    pub(crate) fn raw(&self) -> &GpuBindGroupLayout { &self.raw }
 }
 
-/// Concrete browser `GPUBindGroup` handle.
+/// Concrete browser `GPUBindGroup` handle carrying referenced buffers for deferred `.destroy()`.
 #[derive(Clone, Debug)]
 pub struct WebGpuBindGroup {
     pub(crate) raw: Rc<GpuBindGroup>,
+    pub(crate) buffers: Rc<[WebGpuBuffer]>,
 }
-
 impl WebGpuBindGroup {
     #[inline]
-    pub(crate) fn raw(&self) -> &GpuBindGroup {
-        &self.raw
-    }
+    pub(crate) fn raw(&self) -> &GpuBindGroup { &self.raw }
+    #[inline]
+    pub(crate) fn buffers(&self) -> &[WebGpuBuffer] { &self.buffers }
 }
 
 /// Concrete browser `GPUPipelineLayout` handle.
@@ -138,12 +135,9 @@ impl WebGpuBindGroup {
 pub struct WebGpuPipelineLayout {
     pub(crate) raw: Rc<GpuPipelineLayout>,
 }
-
 impl WebGpuPipelineLayout {
     #[inline]
-    pub(crate) fn raw(&self) -> &GpuPipelineLayout {
-        &self.raw
-    }
+    pub(crate) fn raw(&self) -> &GpuPipelineLayout { &self.raw }
 }
 
 /// Concrete browser `GPURenderPipeline` handle (never retains shader IR).
@@ -151,18 +145,12 @@ impl WebGpuPipelineLayout {
 pub struct WebGpuRenderPipeline {
     pub(crate) raw: Rc<GpuRenderPipeline>,
 }
-
 impl WebGpuRenderPipeline {
     #[inline]
-    pub(crate) fn raw(&self) -> &GpuRenderPipeline {
-        &self.raw
-    }
-
+    pub(crate) fn raw(&self) -> &GpuRenderPipeline { &self.raw }
     #[must_use]
     pub fn get_bind_group_layout(&self, index: u32) -> WebGpuBindGroupLayout {
-        WebGpuBindGroupLayout {
-            raw: Rc::new(self.raw.get_bind_group_layout(index)),
-        }
+        WebGpuBindGroupLayout { raw: Rc::new(self.raw.get_bind_group_layout(index)) }
     }
 }
 
@@ -171,18 +159,12 @@ impl WebGpuRenderPipeline {
 pub struct WebGpuComputePipeline {
     pub(crate) raw: Rc<GpuComputePipeline>,
 }
-
 impl WebGpuComputePipeline {
     #[inline]
-    pub(crate) fn raw(&self) -> &GpuComputePipeline {
-        &self.raw
-    }
-
+    pub(crate) fn raw(&self) -> &GpuComputePipeline { &self.raw }
     #[must_use]
     pub fn get_bind_group_layout(&self, index: u32) -> WebGpuBindGroupLayout {
-        WebGpuBindGroupLayout {
-            raw: Rc::new(self.raw.get_bind_group_layout(index)),
-        }
+        WebGpuBindGroupLayout { raw: Rc::new(self.raw.get_bind_group_layout(index)) }
     }
 }
 
@@ -267,7 +249,6 @@ pub struct ComputePipelineDescriptor<'a> {
 }
 
 impl WebGpuDevice {
-    /// Compiles a WGSL shader module directly via `device.createShaderModule({ code, label })`.
     #[must_use]
     pub fn create_shader_module(&self, desc: ShaderModuleDescriptor<'_>) -> WebGpuShaderModule {
         let code = match &desc.source {
@@ -277,14 +258,12 @@ impl WebGpuDevice {
         let obj = js_obj();
         set_label(&obj, desc.label);
         set_str(&obj, "code", code);
-        let raw = self.raw().create_shader_module(&obj);
         WebGpuShaderModule {
-            raw: Rc::new(raw),
+            raw: Rc::new(self.raw().create_shader_module(&obj)),
             source: Rc::from(code),
         }
     }
 
-    /// Creates a `GPUBindGroupLayout`.
     #[must_use]
     pub fn create_bind_group_layout(
         &self,
@@ -297,23 +276,24 @@ impl WebGpuDevice {
             entries.set(i as u32, build_bgl_entry(entry).into());
         }
         set_prop(&obj, "entries", entries.as_ref());
-        WebGpuBindGroupLayout {
-            raw: Rc::new(self.raw().create_bind_group_layout(&obj)),
-        }
+        WebGpuBindGroupLayout { raw: Rc::new(self.raw().create_bind_group_layout(&obj)) }
     }
 
-    /// Creates a `GPUBindGroup`.
     #[must_use]
     pub fn create_bind_group(&self, desc: &BindGroupDescriptor<'_>) -> WebGpuBindGroup {
         let obj = js_obj();
         set_label(&obj, desc.label);
         set_prop(&obj, "layout", desc.layout.raw().as_ref());
         let entries = Array::new_with_length(desc.entries.len() as u32);
+        let mut buffers = Vec::new();
         for (i, entry) in desc.entries.iter().enumerate() {
             let e = js_obj();
             set_u32(&e, "binding", entry.binding);
             match &entry.resource {
                 BindingResource::Buffer(buf) => {
+                    if !buffers.iter().any(|b| b == buf.buffer) {
+                        buffers.push(buf.buffer.clone());
+                    }
                     let b = js_obj();
                     set_prop(&b, "buffer", buf.buffer.raw().as_ref());
                     set_f64(&b, "offset", buf.offset as f64);
@@ -331,10 +311,10 @@ impl WebGpuDevice {
         set_prop(&obj, "entries", entries.as_ref());
         WebGpuBindGroup {
             raw: Rc::new(self.raw().create_bind_group(&obj)),
+            buffers: Rc::from(buffers),
         }
     }
 
-    /// Creates a `GPUPipelineLayout`.
     #[must_use]
     pub fn create_pipeline_layout(
         &self,
@@ -350,25 +330,19 @@ impl WebGpuDevice {
             }
         }
         set_prop(&obj, "bindGroupLayouts", layouts.as_ref());
-        WebGpuPipelineLayout {
-            raw: Rc::new(self.raw().create_pipeline_layout(&obj)),
-        }
+        WebGpuPipelineLayout { raw: Rc::new(self.raw().create_pipeline_layout(&obj)) }
     }
 
-    /// Synchronous render pipeline creation via `device.createRenderPipeline`.
     #[must_use]
     pub fn create_render_pipeline(
         &self,
         desc: &RenderPipelineDescriptor<'_>,
     ) -> WebGpuRenderPipeline {
         let js_desc = build_render_pipeline_descriptor(desc);
-        WebGpuRenderPipeline {
-            raw: Rc::new(self.raw().create_render_pipeline(&js_desc)),
-        }
+        WebGpuRenderPipeline { raw: Rc::new(self.raw().create_render_pipeline(&js_desc)) }
     }
 
-    /// First-class asynchronous render pipeline compilation via `device.createRenderPipelineAsync`,
-    /// compiling off the browser main thread with zero JS monkey-patching.
+    /// First-class asynchronous render pipeline compilation via `device.createRenderPipelineAsync`.
     pub fn create_render_pipeline_async(
         &self,
         desc: &RenderPipelineDescriptor<'_>,
@@ -379,22 +353,17 @@ impl WebGpuDevice {
             let val = JsFuture::from(promise)
                 .await
                 .map_err(|err| classify_gpu_error(&err))?;
-            Ok(WebGpuRenderPipeline {
-                raw: Rc::new(val.unchecked_into()),
-            })
+            Ok(WebGpuRenderPipeline { raw: Rc::new(val.unchecked_into()) })
         }
     }
 
-    /// Synchronous compute pipeline creation via `device.createComputePipeline`.
     #[must_use]
     pub fn create_compute_pipeline(
         &self,
         desc: &ComputePipelineDescriptor<'_>,
     ) -> WebGpuComputePipeline {
         let js_desc = build_compute_pipeline_descriptor(desc);
-        WebGpuComputePipeline {
-            raw: Rc::new(self.raw().create_compute_pipeline(&js_desc)),
-        }
+        WebGpuComputePipeline { raw: Rc::new(self.raw().create_compute_pipeline(&js_desc)) }
     }
 
     /// First-class asynchronous compute pipeline compilation via `device.createComputePipelineAsync`.
@@ -408,9 +377,7 @@ impl WebGpuDevice {
             let val = JsFuture::from(promise)
                 .await
                 .map_err(|err| classify_gpu_error(&err))?;
-            Ok(WebGpuComputePipeline {
-                raw: Rc::new(val.unchecked_into()),
-            })
+            Ok(WebGpuComputePipeline { raw: Rc::new(val.unchecked_into()) })
         }
     }
 
@@ -431,11 +398,7 @@ fn build_bgl_entry(entry: &BindGroupLayoutEntry) -> Object {
     set_u32(&obj, "binding", entry.binding);
     set_u32(&obj, "visibility", entry.visibility.bits());
     match entry.ty {
-        BindingType::Buffer {
-            ty,
-            has_dynamic_offset,
-            min_binding_size,
-        } => {
+        BindingType::Buffer { ty, has_dynamic_offset, min_binding_size } => {
             let b = js_obj();
             set_str(&b, "type", buffer_binding_type_to_webgpu(ty));
             set_bool(&b, "hasDynamicOffset", has_dynamic_offset);
@@ -449,54 +412,32 @@ fn build_bgl_entry(entry: &BindGroupLayoutEntry) -> Object {
             set_str(&s, "type", sampler_binding_type_to_webgpu(ty));
             set_prop(&obj, "sampler", s.as_ref());
         }
-        BindingType::Texture {
-            sample_type,
-            view_dimension,
-            multisampled,
-        } => {
+        BindingType::Texture { sample_type, view_dimension, multisampled } => {
             let t = js_obj();
             set_str(&t, "sampleType", texture_sample_type_to_webgpu(sample_type));
-            set_str(
-                &t,
-                "viewDimension",
-                texture_view_dimension_to_webgpu(view_dimension),
-            );
+            set_str(&t, "viewDimension", texture_view_dimension_to_webgpu(view_dimension));
             set_bool(&t, "multisampled", multisampled);
             set_prop(&obj, "texture", t.as_ref());
         }
-        BindingType::StorageTexture {
-            access,
-            format,
-            view_dimension,
-        } => {
+        BindingType::StorageTexture { access, format, view_dimension } => {
             let st = js_obj();
             set_str(&st, "access", storage_texture_access_to_webgpu(access));
             if let Some(fmt) = texture_format_to_webgpu(format) {
                 set_str(&st, "format", fmt);
             }
-            set_str(
-                &st,
-                "viewDimension",
-                texture_view_dimension_to_webgpu(view_dimension),
-            );
+            set_str(&st, "viewDimension", texture_view_dimension_to_webgpu(view_dimension));
             set_prop(&obj, "storageTexture", st.as_ref());
         }
-        BindingType::ExternalTexture => {
-            set_prop(&obj, "externalTexture", js_obj().as_ref());
-        }
+        BindingType::ExternalTexture => set_prop(&obj, "externalTexture", js_obj().as_ref()),
         BindingType::AccelerationStructure { .. } => {}
     }
     obj
 }
 
 fn build_constants(opts: &PipelineCompilationOptions<'_>) -> Option<Object> {
-    if opts.constants.is_empty() {
-        return None;
-    }
+    if opts.constants.is_empty() { return None; }
     let obj = js_obj();
-    for &(name, value) in opts.constants {
-        set_f64(&obj, name, value);
-    }
+    for &(name, value) in opts.constants { set_f64(&obj, name, value); }
     Some(obj)
 }
 
@@ -513,9 +454,7 @@ fn build_compute_pipeline_descriptor(desc: &ComputePipelineDescriptor<'_>) -> Ob
     set_prop(&obj, "layout", &build_layout_value(desc.layout));
     let stage = js_obj();
     set_prop(&stage, "module", desc.module.raw().as_ref());
-    if let Some(ep) = desc.entry_point {
-        set_str(&stage, "entryPoint", ep);
-    }
+    if let Some(ep) = desc.entry_point { set_str(&stage, "entryPoint", ep); }
     if let Some(consts) = build_constants(&desc.compilation_options) {
         set_prop(&stage, "constants", consts.as_ref());
     }
@@ -536,9 +475,7 @@ fn build_render_pipeline_descriptor(desc: &RenderPipelineDescriptor<'_>) -> Obje
     }
     set_str(&prim, "frontFace", front_face_to_webgpu(desc.primitive.front_face));
     set_str(&prim, "cullMode", cull_mode_to_webgpu(desc.primitive.cull_mode));
-    if desc.primitive.unclipped_depth {
-        set_bool(&prim, "unclippedDepth", true);
-    }
+    if desc.primitive.unclipped_depth { set_bool(&prim, "unclippedDepth", true); }
     set_prop(&obj, "primitive", prim.as_ref());
 
     if let Some(ds) = &desc.depth_stencil {
@@ -560,9 +497,7 @@ fn build_render_pipeline_descriptor(desc: &RenderPipelineDescriptor<'_>) -> Obje
 fn build_vertex_state(v: &VertexState<'_>) -> Object {
     let obj = js_obj();
     set_prop(&obj, "module", v.module.raw().as_ref());
-    if let Some(ep) = v.entry_point {
-        set_str(&obj, "entryPoint", ep);
-    }
+    if let Some(ep) = v.entry_point { set_str(&obj, "entryPoint", ep); }
     if let Some(consts) = build_constants(&v.compilation_options) {
         set_prop(&obj, "constants", consts.as_ref());
     }
@@ -581,9 +516,7 @@ fn build_vertex_buffer_layout(layout: &VertexBufferLayout<'_>) -> Object {
     let attrs = Array::new_with_length(layout.attributes.len() as u32);
     for (i, attr) in layout.attributes.iter().enumerate() {
         let a = js_obj();
-        if let Some(fmt) = vertex_format_to_webgpu(attr.format) {
-            set_str(&a, "format", fmt);
-        }
+        if let Some(fmt) = vertex_format_to_webgpu(attr.format) { set_str(&a, "format", fmt); }
         set_f64(&a, "offset", attr.offset as f64);
         set_u32(&a, "shaderLocation", attr.shader_location);
         attrs.set(i as u32, a.into());
@@ -595,9 +528,7 @@ fn build_vertex_buffer_layout(layout: &VertexBufferLayout<'_>) -> Object {
 fn build_fragment_state(f: &FragmentState<'_>) -> Object {
     let obj = js_obj();
     set_prop(&obj, "module", f.module.raw().as_ref());
-    if let Some(ep) = f.entry_point {
-        set_str(&obj, "entryPoint", ep);
-    }
+    if let Some(ep) = f.entry_point { set_str(&obj, "entryPoint", ep); }
     if let Some(consts) = build_constants(&f.compilation_options) {
         set_prop(&obj, "constants", consts.as_ref());
     }
@@ -614,12 +545,8 @@ fn build_fragment_state(f: &FragmentState<'_>) -> Object {
 
 fn build_color_target(t: &ColorTargetState) -> Object {
     let obj = js_obj();
-    if let Some(fmt) = texture_format_to_webgpu(t.format) {
-        set_str(&obj, "format", fmt);
-    }
-    if let Some(blend) = &t.blend {
-        set_prop(&obj, "blend", build_blend_state(blend).as_ref());
-    }
+    if let Some(fmt) = texture_format_to_webgpu(t.format) { set_str(&obj, "format", fmt); }
+    if let Some(blend) = &t.blend { set_prop(&obj, "blend", build_blend_state(blend).as_ref()); }
     set_u32(&obj, "writeMask", t.write_mask.bits());
     obj
 }
@@ -641,15 +568,9 @@ fn build_blend_component(c: &BlendComponent) -> Object {
 
 fn build_depth_stencil(ds: &DepthStencilState) -> Object {
     let obj = js_obj();
-    if let Some(fmt) = texture_format_to_webgpu(ds.format) {
-        set_str(&obj, "format", fmt);
-    }
-    if let Some(write) = ds.depth_write_enabled {
-        set_bool(&obj, "depthWriteEnabled", write);
-    }
-    if let Some(cmp) = ds.depth_compare {
-        set_str(&obj, "depthCompare", compare_function_to_webgpu(cmp));
-    }
+    if let Some(fmt) = texture_format_to_webgpu(ds.format) { set_str(&obj, "format", fmt); }
+    if let Some(write) = ds.depth_write_enabled { set_bool(&obj, "depthWriteEnabled", write); }
+    if let Some(cmp) = ds.depth_compare { set_str(&obj, "depthCompare", compare_function_to_webgpu(cmp)); }
     set_prop(&obj, "stencilFront", build_stencil_face(&ds.stencil.front).as_ref());
     set_prop(&obj, "stencilBack", build_stencil_face(&ds.stencil.back).as_ref());
     set_u32(&obj, "stencilReadMask", ds.stencil.read_mask);

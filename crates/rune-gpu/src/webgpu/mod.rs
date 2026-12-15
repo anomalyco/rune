@@ -24,12 +24,13 @@ use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::types::{
-    AddressMode, AstcBlock, AstcChannel, BlendFactor, BlendOperation, BufferBindingType,
-    CompareFunction, CompositeAlphaMode, ErrorFilter, Face, Features, FilterMode, FrontFace,
-    IndexFormat, Limits, MipmapFilterMode, PowerPreference, PredefinedColorSpace,
-    PrimitiveTopology, QueryType, SamplerBindingType, SourceLocation, StencilOperation,
-    StorageTextureAccess, StoreOp, SurfaceColorSpace, TextureAspect, TextureDimension,
-    TextureFormat, TextureSampleType, TextureViewDimension, VertexFormat, VertexStepMode,
+    AddressMode, AstcBlock, AstcChannel, BlendFactor, BlendOperation, BufferAddress,
+    BufferBindingType, COPY_BUFFER_ALIGNMENT, CompareFunction, CompositeAlphaMode, DeviceType,
+    ErrorFilter, Face, Features, FilterMode, FrontFace, IndexFormat, Limits, MapRangeError,
+    MipmapFilterMode, PowerPreference, PredefinedColorSpace, PrimitiveTopology, QueryType,
+    SamplerBindingType, SourceLocation, StencilOperation, StorageTextureAccess, StoreOp,
+    SurfaceColorSpace, TextureAspect, TextureDimension, TextureFormat, TextureSampleType,
+    TextureViewDimension, VertexFormat, VertexStepMode,
 };
 
 #[cfg(direct_webgpu)]
@@ -37,7 +38,27 @@ pub use device::{WebGpuAdapter, WebGpuDevice, WebGpuInstance, raw_js_device};
 #[cfg(direct_webgpu)]
 pub use resources::WebGpuQueue;
 
+/// Write-only slice view matching `wgpu::WriteOnly` for mapped staging writes.
+pub struct WriteOnly<'a, T: ?Sized>(&'a mut T);
+
+impl<'a, T: ?Sized> WriteOnly<'a, T> {
+    #[inline] pub fn new(inner: &'a mut T) -> Self { Self(inner) }
+}
+
+impl<'a, T> WriteOnly<'a, [T]> {
+    #[inline] #[must_use] pub fn len(&self) -> usize { self.0.len() }
+    #[inline] #[must_use] pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    #[inline] pub fn slice<I: core::slice::SliceIndex<[T], Output = [T]>>(&mut self, bounds: I) -> WriteOnly<'_, [T]> { WriteOnly(&mut self.0[bounds]) }
+    #[inline] pub fn copy_from_slice(&mut self, src: &[T]) where T: Copy { self.0.copy_from_slice(src); }
+    #[inline] pub fn fill(&mut self, value: T) where T: Clone { self.0.fill(value); }
+    #[inline] pub fn into_chunks<const N: usize>(self) -> (WriteOnly<'a, [[T; N]]>, WriteOnly<'a, [T]>) {
+        let (chunks, rem) = self.0.as_chunks_mut::<N>();
+        (WriteOnly(chunks), WriteOnly(rem))
+    }
+}
+
 static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Allocates a process-unique monotonic non-zero device identity (`Device::identity()` / `key()`).
 #[inline]
@@ -47,6 +68,62 @@ pub fn next_device_identity() -> NonZeroU64 {
             return nz;
         }
     }
+}
+
+/// Allocates a process-unique monotonic non-zero encoder ID for `CommandEncoder: Hash`.
+#[inline]
+pub fn next_encoder_identity() -> NonZeroU64 {
+    loop {
+        if let Some(nz) = NonZeroU64::new(NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed)) {
+            return nz;
+        }
+    }
+}
+
+/// Computes the 4-byte-aligned size required for `create_buffer_init` `mappedAtCreation` buffers.
+#[inline]
+#[must_use]
+pub const fn padded_buffer_init_size(unpadded: BufferAddress) -> BufferAddress {
+    unpadded.div_ceil(COPY_BUFFER_ALIGNMENT) * COPY_BUFFER_ALIGNMENT
+}
+
+/// Classifies a WebGPU adapter's `DeviceType` from `GPUAdapterInfo.isFallbackAdapter`.
+#[inline]
+#[must_use]
+pub const fn classify_adapter_device_type(is_fallback_adapter: bool) -> DeviceType {
+    if is_fallback_adapter { DeviceType::Cpu } else { DeviceType::Other }
+}
+
+/// Validates a mapped subrange `[req_start..req_end]` against an active mapped region
+/// `[map_start..map_end]`, writability, and existing active view ranges.
+pub fn validate_mapped_subrange(
+    map_start: BufferAddress,
+    map_end: BufferAddress,
+    writable: bool,
+    req_start: BufferAddress,
+    req_end: BufferAddress,
+    want_mut: bool,
+    active_ranges: &[(BufferAddress, BufferAddress, bool)],
+) -> Result<(), MapRangeError> {
+    if want_mut && !writable {
+        return Err(MapRangeError("buffer is not mapped for writing".into()));
+    }
+    if req_start < map_start || req_end > map_end || req_start > req_end {
+        return Err(MapRangeError(format!(
+            "requested range {req_start}..{req_end} lies outside mapped range {map_start}..{map_end}"
+        )));
+    }
+    if req_start != req_end {
+        for &(s, e, is_mut) in active_ranges {
+            let overlaps = req_start < e && s < req_end;
+            if overlaps && (want_mut || is_mut) {
+                return Err(MapRangeError(format!(
+                    "requested range {req_start}..{req_end} overlaps active mapped view {s}..{e}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Converts a UTF-16 code-unit offset inside `source` into a clamped UTF-8 byte offset.
@@ -118,7 +195,6 @@ pub const WEBGPU_FEATURE_MAP: &[(Features, &str)] = &[
     (Features::TEXTURE_FORMAT_16BIT_NORM, "texture-formats-tier1"),
 ];
 
-/// Parses an iterator of WebGPU `GPUFeatureName` strings into a [`Features`] bitmask.
 #[must_use]
 pub fn features_from_webgpu_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Features {
     let mut mask = Features::empty();
@@ -130,7 +206,6 @@ pub fn features_from_webgpu_names<'a>(names: impl IntoIterator<Item = &'a str>) 
     mask
 }
 
-/// Converts a [`Features`] bitmask into the corresponding WebGPU `GPUFeatureName` strings.
 #[must_use]
 pub fn features_to_webgpu_names(features: Features) -> Vec<&'static str> {
     WEBGPU_FEATURE_MAP
@@ -139,46 +214,25 @@ pub fn features_to_webgpu_names(features: Features) -> Vec<&'static str> {
         .collect()
 }
 
-/// Intersects `requested` features with `supported` adapter features and strips native-only bits.
-#[must_use]
-pub fn intersect_webgpu_features(requested: Features, supported: Features) -> Features {
+/// Validates that every required feature and WebGPU limit is supported by the adapter instead of
+/// silently downgrading required capabilities.
+pub fn validate_webgpu_device_request(
+    required_features: Features,
+    supported_features: Features,
+    required_limits: &Limits,
+    supported_limits: &Limits,
+) -> Result<Features, String> {
     let known = WEBGPU_FEATURE_MAP
         .iter()
         .fold(Features::empty(), |acc, &(bit, _)| acc | bit);
-    (requested & supported) & known
-}
-
-/// Clamps requested limits against `supported` browser limits and clears native-only fields.
-#[must_use]
-pub fn clamp_limits_for_webgpu(requested: &Limits, supported: &Limits) -> Limits {
-    let mut out = requested.clone().or_worse_values_from(supported);
-    out.max_immediate_size = 0;
-    out.max_non_sampler_bindings = 0;
-    out.max_binding_array_elements_per_shader_stage = 0;
-    out.max_binding_array_acceleration_structure_elements_per_shader_stage = 0;
-    out.max_binding_array_sampler_elements_per_shader_stage = 0;
-    out.max_multiview_view_count = 0;
-    out.max_blas_primitive_count = 0;
-    out.max_blas_geometry_count = 0;
-    out.max_tlas_instance_count = 0;
-    out.max_acceleration_structures_per_shader_stage = 0;
-    out.max_buffers_and_acceleration_structures_per_shader_stage = 0;
-    out.max_ray_dispatch_count = 0;
-    out.max_ray_recursion_depth = 0;
-    out.max_task_workgroup_total_count = 0;
-    out.max_task_workgroups_per_dimension = 0;
-    out.max_mesh_workgroup_total_count = 0;
-    out.max_mesh_workgroups_per_dimension = 0;
-    out.max_task_invocations_per_workgroup = 0;
-    out.max_task_invocations_per_dimension = 0;
-    out.max_mesh_invocations_per_workgroup = 0;
-    out.max_mesh_invocations_per_dimension = 0;
-    out.max_task_payload_size = 0;
-    out.max_mesh_output_vertices = 0;
-    out.max_mesh_output_primitives = 0;
-    out.max_mesh_output_layers = 0;
-    out.max_mesh_multiview_view_count = 0;
-    out
+    let unsupported = required_features - (supported_features & known);
+    if !unsupported.is_empty() {
+        return Err(format!("adapter does not support required WebGPU features: {unsupported:?}"));
+    }
+    if !required_limits.check_limits(supported_limits) {
+        return Err("requested WebGPU limits exceed adapter capabilities".into());
+    }
+    Ok(required_features)
 }
 
 #[must_use]
@@ -199,12 +253,19 @@ pub const fn webgpu_color_space(space: SurfaceColorSpace) -> &'static str {
     }
 }
 
+/// Selects `"extended"` tone mapping for encoded extended-range fp16 surfaces (`Rgba16Float`,
+/// `ExtendedSrgb`, `ExtendedDisplayP3`); WebGPU canvases have no linear transfer space.
 #[must_use]
 pub const fn webgpu_tone_mapping_mode(
     format: TextureFormat,
     space: SurfaceColorSpace,
 ) -> &'static str {
-    if matches!(format, TextureFormat::Rgba16Float) || space.is_hdr() {
+    if matches!(format, TextureFormat::Rgba16Float)
+        || matches!(
+            space,
+            SurfaceColorSpace::ExtendedSrgb | SurfaceColorSpace::ExtendedDisplayP3
+        )
+    {
         "extended"
     } else {
         "standard"
@@ -395,17 +456,14 @@ pub const fn primitive_topology_to_webgpu(topo: PrimitiveTopology) -> &'static s
 pub const fn index_format_to_webgpu(fmt: IndexFormat) -> &'static str {
     match fmt { IndexFormat::Uint16 => "uint16", IndexFormat::Uint32 => "uint32" }
 }
-
 #[must_use]
 pub const fn front_face_to_webgpu(face: FrontFace) -> &'static str {
     match face { FrontFace::Ccw => "ccw", FrontFace::Cw => "cw" }
 }
-
 #[must_use]
 pub const fn cull_mode_to_webgpu(cull: Option<Face>) -> &'static str {
     match cull { None => "none", Some(Face::Front) => "front", Some(Face::Back) => "back" }
 }
-
 #[must_use]
 pub const fn address_mode_to_webgpu(mode: AddressMode) -> &'static str {
     match mode {
@@ -414,22 +472,18 @@ pub const fn address_mode_to_webgpu(mode: AddressMode) -> &'static str {
         AddressMode::MirrorRepeat => "mirror-repeat",
     }
 }
-
 #[must_use]
 pub const fn filter_mode_to_webgpu(mode: FilterMode) -> &'static str {
     match mode { FilterMode::Nearest => "nearest", FilterMode::Linear => "linear" }
 }
-
 #[must_use]
 pub const fn mipmap_filter_mode_to_webgpu(mode: MipmapFilterMode) -> &'static str {
     match mode { MipmapFilterMode::Nearest => "nearest", MipmapFilterMode::Linear => "linear" }
 }
-
 #[must_use]
 pub const fn texture_dimension_to_webgpu(dim: TextureDimension) -> &'static str {
     match dim { TextureDimension::D1 => "1d", TextureDimension::D2 => "2d", TextureDimension::D3 => "3d" }
 }
-
 #[must_use]
 pub const fn texture_view_dimension_to_webgpu(dim: TextureViewDimension) -> &'static str {
     match dim {
@@ -438,7 +492,6 @@ pub const fn texture_view_dimension_to_webgpu(dim: TextureViewDimension) -> &'st
         TextureViewDimension::CubeArray => "cube-array", TextureViewDimension::D3 => "3d",
     }
 }
-
 #[must_use]
 pub const fn texture_aspect_to_webgpu(aspect: TextureAspect) -> &'static str {
     match aspect {
@@ -447,17 +500,14 @@ pub const fn texture_aspect_to_webgpu(aspect: TextureAspect) -> &'static str {
         _ => "all",
     }
 }
-
 #[must_use]
 pub const fn store_op_to_webgpu(op: StoreOp) -> &'static str {
     match op { StoreOp::Store => "store", StoreOp::Discard => "discard" }
 }
-
 #[must_use]
 pub const fn vertex_step_mode_to_webgpu(mode: VertexStepMode) -> &'static str {
     match mode { VertexStepMode::Vertex => "vertex", VertexStepMode::Instance => "instance" }
 }
-
 #[must_use]
 pub const fn buffer_binding_type_to_webgpu(ty: BufferBindingType) -> &'static str {
     match ty {
@@ -466,7 +516,6 @@ pub const fn buffer_binding_type_to_webgpu(ty: BufferBindingType) -> &'static st
         BufferBindingType::Storage { read_only: false } => "storage",
     }
 }
-
 #[must_use]
 pub const fn sampler_binding_type_to_webgpu(ty: SamplerBindingType) -> &'static str {
     match ty {
@@ -475,7 +524,6 @@ pub const fn sampler_binding_type_to_webgpu(ty: SamplerBindingType) -> &'static 
         SamplerBindingType::Comparison => "comparison",
     }
 }
-
 #[must_use]
 pub const fn texture_sample_type_to_webgpu(ty: TextureSampleType) -> &'static str {
     match ty {
@@ -486,7 +534,6 @@ pub const fn texture_sample_type_to_webgpu(ty: TextureSampleType) -> &'static st
         TextureSampleType::Uint => "uint",
     }
 }
-
 #[must_use]
 pub const fn storage_texture_access_to_webgpu(access: StorageTextureAccess) -> &'static str {
     match access {
@@ -495,7 +542,6 @@ pub const fn storage_texture_access_to_webgpu(access: StorageTextureAccess) -> &
         StorageTextureAccess::ReadWrite | StorageTextureAccess::Atomic => "read-write",
     }
 }
-
 #[must_use]
 pub const fn query_type_to_webgpu(ty: QueryType) -> Option<&'static str> {
     match ty {
@@ -510,6 +556,11 @@ pub const fn query_type_to_webgpu(ty: QueryType) -> Option<&'static str> {
 pub mod exports {
     pub use raw_window_handle as rwh;
     pub use web_sys;
+    pub use super::WriteOnly;
+
+    /// Single-lifetime `TextureDescriptor<'a>` alias matching `wgpu::TextureDescriptor<'a>`.
+    pub type TextureDescriptor<'a> =
+        crate::types::TextureDescriptor<crate::types::Label<'a>, &'a [crate::types::TextureFormat]>;
 
     pub use super::command::{
         ComputePassDescriptor, ComputePassTimestampWrites, RenderBundleEncoderDescriptor,
@@ -546,6 +597,7 @@ pub mod exports {
     pub mod util {
         use crate::types::{BufferDescriptor, BufferUsages, Label};
 
+        use super::super::padded_buffer_init_size;
         use super::{Buffer, Device};
 
         #[derive(Clone, Debug)]
@@ -561,18 +613,20 @@ pub mod exports {
 
         impl DeviceExt for Device {
             fn create_buffer_init(&self, descriptor: &BufferInitDescriptor<'_>) -> Buffer {
-                let unpadded = descriptor.contents.len() as u64;
-                let align = crate::types::COPY_BUFFER_ALIGNMENT;
-                let padded = unpadded.div_ceil(align) * align;
+                let padded = padded_buffer_init_size(descriptor.contents.len() as u64);
                 let buffer = self.create_buffer(&BufferDescriptor {
                     label: descriptor.label,
                     size: padded,
                     usage: descriptor.usage,
                     mapped_at_creation: true,
                 });
-                if !descriptor.contents.is_empty() {
-                    let mut view = buffer.slice(..unpadded).get_mapped_range_mut();
-                    view.copy_from_slice(descriptor.contents);
+                if padded > 0 {
+                    let mut view = buffer
+                        .slice(..padded)
+                        .get_mapped_range_mut()
+                        .expect("mapped_at_creation buffer range must be mappable");
+                    view[..descriptor.contents.len()].copy_from_slice(descriptor.contents);
+                    view[descriptor.contents.len()..].fill(0);
                 }
                 buffer.unmap();
                 buffer

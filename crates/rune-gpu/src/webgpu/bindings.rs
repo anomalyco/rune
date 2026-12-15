@@ -29,8 +29,6 @@ extern "C" {
     pub fn limits(this: &GpuAdapter) -> Object;
     #[wasm_bindgen(method, getter)]
     pub fn info(this: &GpuAdapter) -> JsValue;
-    #[wasm_bindgen(method, getter, js_name = isFallbackAdapter)]
-    pub fn is_fallback_adapter(this: &GpuAdapter) -> JsValue;
     #[wasm_bindgen(method, js_name = requestDevice)]
     pub fn request_device_with_descriptor(this: &GpuAdapter, descriptor: &Object) -> Promise;
 
@@ -45,6 +43,8 @@ extern "C" {
     pub fn device(this: &GpuAdapterInfo) -> String;
     #[wasm_bindgen(method, getter)]
     pub fn description(this: &GpuAdapterInfo) -> String;
+    #[wasm_bindgen(method, getter, js_name = isFallbackAdapter)]
+    pub fn is_fallback_adapter(this: &GpuAdapterInfo) -> JsValue;
 
     #[derive(Clone, Debug)]
     #[wasm_bindgen(extends = web_sys::EventTarget, js_name = GPUDevice)]
@@ -125,8 +125,10 @@ extern "C" {
     pub type GpuBuffer;
     #[wasm_bindgen(method, js_name = mapAsync)]
     pub fn map_async(this: &GpuBuffer, mode: u32, offset: f64, size: f64) -> Promise;
-    #[wasm_bindgen(method, js_name = getMappedRange)]
-    pub fn get_mapped_range_with_offset_and_size(this: &GpuBuffer, offset: f64, size: f64) -> ArrayBuffer;
+    #[wasm_bindgen(method, catch, js_name = getMappedRange)]
+    pub fn get_mapped_range_with_offset_and_size(
+        this: &GpuBuffer, offset: f64, size: f64,
+    ) -> Result<ArrayBuffer, JsValue>;
     #[wasm_bindgen(method)]
     pub fn unmap(this: &GpuBuffer);
     #[wasm_bindgen(method)]
@@ -424,7 +426,7 @@ pub(crate) fn get_u64(obj: &JsValue, key: &str) -> Option<u64> { get_prop(obj, k
 pub(crate) fn get_string(obj: &JsValue, key: &str) -> Option<String> { get_prop(obj, key)?.as_string() }
 
 /// Returns the live WebAssembly linear memory `ArrayBuffer` (or `SharedArrayBuffer`) backing Rust
-/// slices for zero-copy `writeBuffer` / `writeTexture` uploads.
+/// slices for bounded `writeBuffer(buffer, offset, memory, ptr, len)` uploads.
 #[inline]
 pub(crate) fn wasm_memory_buffer() -> JsValue {
     let mem: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
@@ -440,4 +442,34 @@ pub(crate) fn js_error_message(err: &JsValue) -> String {
         return msg;
     }
     err.as_string().unwrap_or_else(|| format!("{err:?}"))
+}
+pub(crate) fn build_extent_3d(extent: crate::types::Extent3d) -> Object {
+    let obj = js_obj();
+    set_u32(&obj, "width", extent.width);
+    set_u32(&obj, "height", extent.height);
+    set_u32(&obj, "depthOrArrayLayers", extent.depth_or_array_layers);
+    obj
+}
+
+pub(crate) fn build_origin_2d(origin: crate::types::Origin2d) -> Object {
+    let obj = js_obj();
+    set_u32(&obj, "x", origin.x);
+    set_u32(&obj, "y", origin.y);
+    obj
+}
+
+pub(crate) fn build_origin_3d(origin: crate::types::Origin3d) -> Object {
+    let obj = js_obj();
+    set_u32(&obj, "x", origin.x);
+    set_u32(&obj, "y", origin.y);
+    set_u32(&obj, "z", origin.z);
+    obj
+}
+
+pub(crate) fn build_texel_copy_layout(layout: &crate::types::TexelCopyBufferLayout) -> Object {
+    let obj = js_obj();
+    set_f64(&obj, "offset", layout.offset as f64);
+    if let Some(bpr) = layout.bytes_per_row { set_u32(&obj, "bytesPerRow", bpr); }
+    if let Some(rpi) = layout.rows_per_image { set_u32(&obj, "rowsPerImage", rpi); }
+    obj
 }

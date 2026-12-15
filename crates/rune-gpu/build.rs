@@ -20,8 +20,9 @@ fn main() {
     let is_wasm32_unknown = std::env::var_os("CARGO_CFG_TARGET_ARCH").is_some_and(|v| v == "wasm32")
         && std::env::var_os("CARGO_CFG_TARGET_OS").is_some_and(|v| v == "unknown");
     let direct_webgpu = std::env::var_os("CARGO_FEATURE_DIRECT_WEBGPU").is_some();
+    let wgpu_webgpu = std::env::var_os("CARGO_FEATURE_WGPU_WEBGPU").is_some();
 
-    if is_wasm32_unknown && direct_webgpu {
+    if is_wasm32_unknown && (direct_webgpu || !wgpu_webgpu) {
         println!("cargo::rustc-cfg=direct_webgpu");
     } else {
         // Keep the `wgpu` pass-through surface active by default across all platforms until

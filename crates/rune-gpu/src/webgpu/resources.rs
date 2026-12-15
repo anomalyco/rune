@@ -1,12 +1,12 @@
-//! WebGPU buffers, textures, texture views, samplers, query sets, external textures,
-//! zero-copy WASM linear memory `write_buffer` / `write_texture`, external image uploads
-//! (`VideoFrame`, `ImageBitmap`, `HtmlCanvasElement`, `OffscreenCanvas`, `HtmlVideoElement`),
-//! and built-in deferred buffer `.destroy()`.
+//! WebGPU buffers (with cached `getMappedRange` backing, live-view tracking, `WriteOnly` slicing,
+//! and built-in deferred `.destroy()`), textures, views, samplers, query sets, external textures,
+//! bounded zero-copy `write_buffer` / `write_texture`, and external image uploads.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::num::NonZeroU64;
 use core::ops::{Bound, Deref, DerefMut, RangeBounds};
+use core::slice::SliceIndex;
 use std::rc::Rc;
 
 use js_sys::{Array, ArrayBuffer, Object, Uint8Array};
@@ -15,23 +15,26 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::types::{
     BufferAddress, BufferAsyncError, BufferDescriptor, BufferSize, BufferUsages,
-    CopyExternalImageDestInfo, Extent3d, ExternalTextureDescriptor, MapMode, Origin2d, Origin3d,
-    QuerySetDescriptor, SamplerDescriptor, SubmissionIndex, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-    TextureViewDescriptor,
+    CopyExternalImageDestInfo, Extent3d, ExternalTextureDescriptor, Label, MapMode, MapRangeError,
+    Origin2d, Origin3d, QuerySetDescriptor, SamplerDescriptor, SubmissionIndex,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDescriptor, TextureDimension,
+    TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
 use super::bindings::{
     GpuBuffer, GpuExternalTexture, GpuQuerySet, GpuQueue, GpuSampler, GpuTexture, GpuTextureView,
-    js_obj, set_bool, set_f64, set_label, set_prop, set_str, set_u32, wasm_memory_buffer,
+    build_extent_3d, build_origin_2d, build_origin_3d, build_texel_copy_layout, js_error_message,
+    js_obj, set_bool, set_f64, set_label, set_prop, set_str, set_u32,
+    wasm_memory_buffer,
 };
 use super::command::WebGpuCommandBuffer;
 use super::device::WebGpuDevice;
+use super::pipeline::{BindingResource, BufferBinding};
 use super::{
-    address_mode_to_webgpu, compare_function_to_webgpu, filter_mode_to_webgpu,
+    WriteOnly, address_mode_to_webgpu, compare_function_to_webgpu, filter_mode_to_webgpu,
     mipmap_filter_mode_to_webgpu, predefined_color_space_to_webgpu, query_type_to_webgpu,
     texture_aspect_to_webgpu, texture_dimension_to_webgpu, texture_format_to_webgpu,
-    texture_view_dimension_to_webgpu, webgpu_to_texture_format,
+    texture_view_dimension_to_webgpu, validate_mapped_subrange, webgpu_to_texture_format,
 };
 
 const MAP_READ_BIT: u32 = 1;
@@ -48,15 +51,7 @@ pub enum ExternalImageSource {
 }
 
 impl ExternalImageSource {
-    fn as_js_value(&self) -> &JsValue {
-        match self {
-            Self::VideoFrame(v) => v.as_ref(),
-            Self::ImageBitmap(v) => v.as_ref(),
-            Self::HTMLCanvasElement(v) => v.as_ref(),
-            Self::OffscreenCanvas(v) => v.as_ref(),
-            Self::HTMLVideoElement(v) => v.as_ref(),
-        }
-    }
+    fn as_js_value(&self) -> &JsValue { match self { Self::VideoFrame(v) => v.as_ref(), Self::ImageBitmap(v) => v.as_ref(), Self::HTMLCanvasElement(v) => v.as_ref(), Self::OffscreenCanvas(v) => v.as_ref(), Self::HTMLVideoElement(v) => v.as_ref() } }
 }
 
 /// Source descriptor for [`WebGpuQueue::copy_external_image_to_texture`].
@@ -67,6 +62,20 @@ pub struct CopyExternalImageSourceInfo {
     pub flip_y: bool,
 }
 
+struct MappedSession {
+    offset: BufferAddress,
+    size: BufferAddress,
+    writable: bool,
+    backing: Option<ArrayBuffer>,
+}
+
+#[derive(Default)]
+struct MapTracking {
+    session: Option<MappedSession>,
+    active_views: u32,
+    active_ranges: Vec<(BufferAddress, BufferAddress, bool)>,
+}
+
 pub(crate) struct BufferInner {
     pub(crate) raw: GpuBuffer,
     size: BufferAddress,
@@ -74,18 +83,13 @@ pub(crate) struct BufferInner {
     in_use: Cell<u32>,
     pending_destroy: Cell<bool>,
     destroyed: Cell<bool>,
+    map: RefCell<MapTracking>,
 }
 
 impl BufferInner {
-    fn destroy_now(&self) {
-        if !self.destroyed.replace(true) {
-            self.raw.destroy();
-        }
-    }
+    fn destroy_now(&self) { if !self.destroyed.replace(true) { self.map.borrow_mut().session = None; self.raw.destroy(); } }
 
-    pub(crate) fn acquire_use(&self) {
-        self.in_use.set(self.in_use.get().saturating_add(1));
-    }
+    pub(crate) fn acquire_use(&self) { self.in_use.set(self.in_use.get().saturating_add(1)); }
 
     pub(crate) fn release_use(&self) {
         let next = self.in_use.get().saturating_sub(1);
@@ -94,9 +98,84 @@ impl BufferInner {
             self.destroy_now();
         }
     }
+
+    fn acquire_view(
+        &self,
+        req_start: BufferAddress,
+        req_len: BufferAddress,
+        want_mut: bool,
+    ) -> Result<Uint8Array, MapRangeError> {
+        if self.destroyed.get() {
+            return Err(MapRangeError("buffer has been destroyed".into()));
+        }
+        let req_end = req_start
+            .checked_add(req_len)
+            .ok_or_else(|| MapRangeError("mapped range overflow".into()))?;
+        let mut tracking = self.map.borrow_mut();
+        let (map_start, map_end, writable, has_backing) = {
+            let Some(session) = tracking.session.as_ref() else {
+                return Err(MapRangeError(
+                    "tried to call get_mapped_range(_mut) on an unmapped buffer".into(),
+                ));
+            };
+            (
+                session.offset,
+                session.offset.saturating_add(session.size),
+                session.writable,
+                session.backing.is_some(),
+            )
+        };
+        validate_mapped_subrange(
+            map_start,
+            map_end,
+            writable,
+            req_start,
+            req_end,
+            want_mut,
+            &tracking.active_ranges,
+        )?;
+        if !has_backing {
+            let ab = self
+                .raw
+                .get_mapped_range_with_offset_and_size(map_start as f64, (map_end - map_start) as f64)
+                .map_err(|err| MapRangeError(js_error_message(&err)))?;
+            if let Some(session) = tracking.session.as_mut() {
+                session.backing = Some(ab);
+            }
+        }
+        let ab = tracking
+            .session
+            .as_ref()
+            .and_then(|s| s.backing.as_ref())
+            .ok_or_else(|| MapRangeError("missing mapped ArrayBuffer backing".into()))?;
+        let rel_offset = u32::try_from(req_start - map_start)
+            .map_err(|_| MapRangeError("mapped offset exceeds u32".into()))?;
+        let byte_len = u32::try_from(req_len)
+            .map_err(|_| MapRangeError("mapped length exceeds u32".into()))?;
+        let view = Uint8Array::new_with_byte_offset_and_length(ab, rel_offset, byte_len);
+        tracking.active_views = tracking.active_views.saturating_add(1);
+        tracking.active_ranges.push((req_start, req_end, want_mut));
+        Ok(view)
+    }
+
+    fn release_view(&self, range: (BufferAddress, BufferAddress), is_mut: bool) {
+        let mut tracking = self.map.borrow_mut();
+        tracking.active_views = tracking.active_views.saturating_sub(1);
+        if let Some(pos) = tracking
+            .active_ranges
+            .iter()
+            .position(|&(s, e, m)| s == range.0 && e == range.1 && m == is_mut)
+        {
+            tracking.active_ranges.swap_remove(pos);
+        }
+    }
+
+    fn can_flush_mut(&self) -> bool {
+        !self.destroyed.get() && self.map.borrow().session.as_ref().is_some_and(|s| s.writable)
+    }
 }
 
-/// Concrete browser `GPUBuffer` handle with built-in deferred `.destroy()`.
+/// Concrete browser `GPUBuffer` handle with cached `getMappedRange` backing and deferred `.destroy()`.
 #[derive(Clone)]
 pub struct WebGpuBuffer {
     pub(crate) inner: Rc<BufferInner>,
@@ -112,46 +191,47 @@ impl fmt::Debug for WebGpuBuffer {
     }
 }
 
-impl PartialEq for WebGpuBuffer {
-    fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.inner, &other.inner) }
-}
+impl PartialEq for WebGpuBuffer { fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.inner, &other.inner) } }
 impl Eq for WebGpuBuffer {}
-impl core::hash::Hash for WebGpuBuffer {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) { Rc::as_ptr(&self.inner).hash(state); }
-}
+impl core::hash::Hash for WebGpuBuffer { fn hash<H: core::hash::Hasher>(&self, state: &mut H) { Rc::as_ptr(&self.inner).hash(state); } }
 
 impl WebGpuBuffer {
     #[inline] pub(crate) fn raw(&self) -> &GpuBuffer { &self.inner.raw }
     #[inline] #[must_use] pub fn size(&self) -> BufferAddress { self.inner.size }
     #[inline] #[must_use] pub fn usage(&self) -> BufferUsages { self.inner.usage }
 
-    #[must_use]
-    pub fn slice<S: RangeBounds<BufferAddress>>(&self, bounds: S) -> WebGpuBufferSlice<'_> {
+    #[inline] #[must_use] pub fn as_entire_buffer_binding(&self) -> BufferBinding<'_> { BufferBinding { buffer: self, offset: 0, size: None } }
+
+    #[inline] #[must_use] pub fn as_entire_binding(&self) -> BindingResource<'_> { BindingResource::Buffer(self.as_entire_buffer_binding()) }
+
+    #[must_use] pub fn slice<S: RangeBounds<BufferAddress>>(&self, bounds: S) -> WebGpuBufferSlice<'_> {
         let (offset, size) = clamp_buffer_range(bounds, self.inner.size);
         WebGpuBufferSlice { buffer: self, offset, size }
     }
 
-    pub fn map_async(
-        &self,
-        mode: MapMode,
-        bounds: impl RangeBounds<BufferAddress>,
-        callback: impl FnOnce(Result<(), BufferAsyncError>) + 'static,
-    ) {
-        self.slice(bounds).map_async(mode, callback);
-    }
+    pub fn map_async(&self, mode: MapMode, bounds: impl RangeBounds<BufferAddress>, callback: impl FnOnce(Result<(), BufferAsyncError>) + 'static) { self.slice(bounds).map_async(mode, callback); }
 
-    #[inline]
-    pub fn unmap(&self) { self.inner.raw.unmap(); }
+    pub fn get_mapped_range<S: RangeBounds<BufferAddress>>(&self, bounds: S) -> Result<WebGpuBufferView, MapRangeError> { self.slice(bounds).get_mapped_range() }
+
+    pub fn get_mapped_range_mut<S: RangeBounds<BufferAddress>>(&self, bounds: S) -> Result<WebGpuBufferViewMut, MapRangeError> { self.slice(bounds).get_mapped_range_mut() }
+
+    /// Unmaps the buffer after verifying zero live [`WebGpuBufferView`] / [`WebGpuBufferViewMut`]
+    /// views remain open, matching `wgpu::Buffer::unmap`.
+    pub fn unmap(&self) {
+        {
+            let mut tracking = self.inner.map.borrow_mut();
+            assert_eq!(
+                tracking.active_views, 0,
+                "cannot call Buffer::unmap() while a BufferView/BufferViewMut is still live"
+            );
+            tracking.session = None;
+        }
+        self.inner.raw.unmap();
+    }
 
     /// Destroys the underlying `GPUBuffer`, automatically deferring `.destroy()` until any active
     /// encoder or in-flight submission referencing this buffer retires on `onSubmittedWorkDone()`.
-    pub fn destroy(&self) {
-        if self.inner.in_use.get() == 0 {
-            self.inner.destroy_now();
-        } else {
-            self.inner.pending_destroy.set(true);
-        }
-    }
+    pub fn destroy(&self) { if self.inner.in_use.get() == 0 { self.inner.destroy_now(); } else { self.inner.pending_destroy.set(true); } }
 
     pub(crate) fn acquire_use(&self) { self.inner.acquire_use(); }
     pub(crate) fn release_use(&self) { self.inner.release_use(); }
@@ -187,7 +267,9 @@ pub struct WebGpuBufferSlice<'a> {
 impl<'a> WebGpuBufferSlice<'a> {
     #[inline] #[must_use] pub fn buffer(&self) -> &'a WebGpuBuffer { self.buffer }
     #[inline] #[must_use] pub fn offset(&self) -> BufferAddress { self.offset }
-    #[inline] #[must_use] pub fn size(&self) -> BufferSize { NonZeroU64::new(self.size).expect("BufferSlice size must be non-zero") }
+    #[inline] #[must_use] pub fn size(&self) -> BufferSize {
+        NonZeroU64::new(self.size).expect("BufferSlice size must be non-zero")
+    }
     #[inline] #[must_use] pub fn byte_len(&self) -> BufferAddress { self.size }
 
     pub fn map_async(
@@ -197,67 +279,85 @@ impl<'a> WebGpuBufferSlice<'a> {
     ) {
         let mode_bits = match mode { MapMode::Read => MAP_READ_BIT, MapMode::Write => MAP_WRITE_BIT };
         let promise = self.buffer.raw().map_async(mode_bits, self.offset as f64, self.size as f64);
+        let inner = Rc::clone(&self.buffer.inner);
+        let (offset, size, writable) = (self.offset, self.size, mode == MapMode::Write);
         spawn_local(async move {
-            let outcome = JsFuture::from(promise).await.map(|_| ()).map_err(|_| BufferAsyncError);
+            let outcome = match JsFuture::from(promise).await {
+                Ok(_) => {
+                    if !inner.destroyed.get() {
+                        inner.map.borrow_mut().session =
+                            Some(MappedSession { offset, size, writable, backing: None });
+                    }
+                    Ok(())
+                }
+                Err(_) => Err(BufferAsyncError),
+            };
             callback(outcome);
         });
     }
 
-    #[must_use]
-    pub fn get_mapped_range(&self) -> WebGpuBufferView<'a> {
-        let ab: ArrayBuffer = self
-            .buffer
-            .raw()
-            .get_mapped_range_with_offset_and_size(self.offset as f64, self.size as f64);
-        let u8_view = Uint8Array::new(&ab);
+    pub fn get_mapped_range(&self) -> Result<WebGpuBufferView, MapRangeError> {
+        let u8_view = self.buffer.inner.acquire_view(self.offset, self.size, false)?;
         let mut data = vec![0u8; u8_view.length() as usize];
         u8_view.copy_to(&mut data);
-        WebGpuBufferView { data, _marker: core::marker::PhantomData }
+        Ok(WebGpuBufferView {
+            buffer: self.buffer.clone(),
+            range: (self.offset, self.offset.saturating_add(self.size)),
+            data,
+        })
     }
 
-    #[must_use]
-    pub fn get_mapped_range_mut(&self) -> WebGpuBufferViewMut<'a> {
-        let ab: ArrayBuffer = self
-            .buffer
-            .raw()
-            .get_mapped_range_with_offset_and_size(self.offset as f64, self.size as f64);
-        let u8_view = Uint8Array::new(&ab);
+    pub fn get_mapped_range_mut(&self) -> Result<WebGpuBufferViewMut, MapRangeError> {
+        let u8_view = self.buffer.inner.acquire_view(self.offset, self.size, true)?;
         let mut data = vec![0u8; u8_view.length() as usize];
         u8_view.copy_to(&mut data);
-        WebGpuBufferViewMut { target: u8_view, data, _marker: core::marker::PhantomData }
+        Ok(WebGpuBufferViewMut {
+            buffer: self.buffer.clone(),
+            range: (self.offset, self.offset.saturating_add(self.size)),
+            target: u8_view,
+            data,
+        })
     }
 }
 
-/// Immutable host view over a mapped browser `GPUBuffer` range.
+/// Owned immutable host view over a mapped browser `GPUBuffer` range.
 #[derive(Debug)]
-pub struct WebGpuBufferView<'a> {
+pub struct WebGpuBufferView {
+    buffer: WebGpuBuffer,
+    range: (BufferAddress, BufferAddress),
     data: Vec<u8>,
-    _marker: core::marker::PhantomData<&'a WebGpuBuffer>,
-}
-impl Deref for WebGpuBufferView<'_> {
-    type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] { &self.data }
 }
 
-/// Mutable host view over a mapped browser `GPUBuffer` range; writes back to JS on [`Drop`].
+impl Deref for WebGpuBufferView { type Target = [u8]; #[inline] fn deref(&self) -> &[u8] { &self.data } }
+
+impl Drop for WebGpuBufferView { fn drop(&mut self) { self.buffer.inner.release_view(self.range, false); } }
+
+/// Owned mutable host view over a mapped browser `GPUBuffer` range; writes back to JS on [`Drop`].
 #[derive(Debug)]
-pub struct WebGpuBufferViewMut<'a> {
+pub struct WebGpuBufferViewMut {
+    buffer: WebGpuBuffer,
+    range: (BufferAddress, BufferAddress),
     target: Uint8Array,
     data: Vec<u8>,
-    _marker: core::marker::PhantomData<&'a WebGpuBuffer>,
 }
-impl Deref for WebGpuBufferViewMut<'_> {
-    type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] { &self.data }
+
+impl WebGpuBufferViewMut {
+    #[inline] pub fn slice<I: SliceIndex<[u8], Output = [u8]>>(&mut self, bounds: I) -> WriteOnly<'_, [u8]> { WriteOnly::new(&mut self.data[bounds]) }
+
+    #[inline] pub fn copy_from_slice(&mut self, src: &[u8]) { self.data.copy_from_slice(src); }
 }
-impl DerefMut for WebGpuBufferViewMut<'_> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [u8] { &mut self.data }
-}
-impl Drop for WebGpuBufferViewMut<'_> {
-    fn drop(&mut self) { self.target.copy_from(&self.data); }
+
+impl Deref for WebGpuBufferViewMut { type Target = [u8]; #[inline] fn deref(&self) -> &[u8] { &self.data } }
+
+impl DerefMut for WebGpuBufferViewMut { #[inline] fn deref_mut(&mut self) -> &mut [u8] { &mut self.data } }
+
+impl Drop for WebGpuBufferViewMut {
+    fn drop(&mut self) {
+        if self.buffer.inner.can_flush_mut() {
+            self.target.copy_from(&self.data);
+        }
+        self.buffer.inner.release_view(self.range, true);
+    }
 }
 
 /// Staging write view returned by [`WebGpuQueue::write_buffer_with`].
@@ -267,18 +367,9 @@ pub struct QueueWriteBufferView<'a> {
     offset: BufferAddress,
     data: Vec<u8>,
 }
-impl Deref for QueueWriteBufferView<'_> {
-    type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] { &self.data }
-}
-impl DerefMut for QueueWriteBufferView<'_> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [u8] { &mut self.data }
-}
-impl Drop for QueueWriteBufferView<'_> {
-    fn drop(&mut self) { self.queue.write_buffer(&self.buffer, self.offset, &self.data); }
-}
+impl Deref for QueueWriteBufferView<'_> { type Target = [u8]; #[inline] fn deref(&self) -> &[u8] { &self.data } }
+impl DerefMut for QueueWriteBufferView<'_> { #[inline] fn deref_mut(&mut self) -> &mut [u8] { &mut self.data } }
+impl Drop for QueueWriteBufferView<'_> { fn drop(&mut self) { self.queue.write_buffer(&self.buffer, self.offset, &self.data); } }
 
 struct TextureInner {
     raw: GpuTexture,
@@ -292,9 +383,7 @@ struct TextureInner {
 
 /// Concrete browser `GPUTexture` handle.
 #[derive(Clone)]
-pub struct WebGpuTexture {
-    inner: Rc<TextureInner>,
-}
+pub struct WebGpuTexture { inner: Rc<TextureInner> }
 
 impl fmt::Debug for WebGpuTexture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -305,13 +394,9 @@ impl fmt::Debug for WebGpuTexture {
             .finish()
     }
 }
-impl PartialEq for WebGpuTexture {
-    fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.inner, &other.inner) }
-}
+impl PartialEq for WebGpuTexture { fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.inner, &other.inner) } }
 impl Eq for WebGpuTexture {}
-impl core::hash::Hash for WebGpuTexture {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) { Rc::as_ptr(&self.inner).hash(state); }
-}
+impl core::hash::Hash for WebGpuTexture { fn hash<H: core::hash::Hasher>(&self, state: &mut H) { Rc::as_ptr(&self.inner).hash(state); } }
 
 impl WebGpuTexture {
     pub(crate) fn from_raw(
@@ -344,11 +429,9 @@ impl WebGpuTexture {
         }
     }
 
-    #[inline]
-    pub(crate) fn raw(&self) -> &GpuTexture { &self.inner.raw }
+    #[inline] pub(crate) fn raw(&self) -> &GpuTexture { &self.inner.raw }
 
-    #[must_use]
-    pub fn create_view(&self, desc: &TextureViewDescriptor<crate::types::Label<'_>>) -> WebGpuTextureView {
+    #[must_use] pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> WebGpuTextureView {
         let obj = js_obj();
         set_label(&obj, desc.label);
         if let Some(fmt) = desc.format.and_then(texture_format_to_webgpu) { set_str(&obj, "format", fmt); }
@@ -362,8 +445,7 @@ impl WebGpuTexture {
         WebGpuTextureView { raw: Rc::new(self.inner.raw.create_view_with_descriptor(&obj)) }
     }
 
-    #[inline]
-    pub fn destroy(&self) { self.inner.raw.destroy(); }
+    #[inline] pub fn destroy(&self) { self.inner.raw.destroy(); }
     #[inline] #[must_use] pub fn size(&self) -> Extent3d { self.inner.size }
     #[inline] #[must_use] pub fn width(&self) -> u32 { self.inner.size.width }
     #[inline] #[must_use] pub fn height(&self) -> u32 { self.inner.size.height }
@@ -373,45 +455,32 @@ impl WebGpuTexture {
     #[inline] #[must_use] pub fn dimension(&self) -> TextureDimension { self.inner.dimension }
     #[inline] #[must_use] pub fn format(&self) -> TextureFormat { self.inner.format }
     #[inline] #[must_use] pub fn usage(&self) -> TextureUsages { self.inner.usage }
-    #[must_use]
-    pub fn as_image_copy(&self) -> TexelCopyTextureInfo<&Self> {
-        TexelCopyTextureInfo {
-            texture: self,
-            mip_level: 0,
-            origin: Origin3d::ZERO,
-            aspect: crate::types::TextureAspect::All,
-        }
-    }
+    #[must_use] pub fn as_image_copy(&self) -> TexelCopyTextureInfo<&Self> { TexelCopyTextureInfo { texture: self, mip_level: 0, origin: Origin3d::ZERO, aspect: crate::types::TextureAspect::All } }
 }
 
 #[derive(Clone, Debug)]
 pub struct WebGpuTextureView { pub(crate) raw: Rc<GpuTextureView> }
 impl WebGpuTextureView {
-    #[inline]
-    pub(crate) fn raw(&self) -> &GpuTextureView { &self.raw }
+    #[inline] pub(crate) fn raw(&self) -> &GpuTextureView { &self.raw }
 }
 
 #[derive(Clone, Debug)]
 pub struct WebGpuSampler { pub(crate) raw: Rc<GpuSampler> }
 impl WebGpuSampler {
-    #[inline]
-    pub(crate) fn raw(&self) -> &GpuSampler { &self.raw }
+    #[inline] pub(crate) fn raw(&self) -> &GpuSampler { &self.raw }
 }
 
 #[derive(Clone, Debug)]
 pub struct WebGpuQuerySet { pub(crate) raw: Rc<GpuQuerySet> }
 impl WebGpuQuerySet {
-    #[inline]
-    pub(crate) fn raw(&self) -> &GpuQuerySet { &self.raw }
-    #[inline]
-    pub fn destroy(&self) { self.raw.destroy(); }
+    #[inline] pub(crate) fn raw(&self) -> &GpuQuerySet { &self.raw }
+    #[inline] pub fn destroy(&self) { self.raw.destroy(); }
 }
 
 #[derive(Clone, Debug)]
 pub struct WebGpuExternalTexture { pub(crate) raw: Rc<GpuExternalTexture> }
 impl WebGpuExternalTexture {
-    #[inline]
-    pub(crate) fn raw(&self) -> &GpuExternalTexture { &self.raw }
+    #[inline] pub(crate) fn raw(&self) -> &GpuExternalTexture { &self.raw }
 }
 
 pub(crate) struct QueueInner {
@@ -428,9 +497,7 @@ impl QueueInner {
 
 /// Concrete browser `GPUQueue` handle.
 #[derive(Clone)]
-pub struct WebGpuQueue {
-    pub(crate) inner: Rc<QueueInner>,
-}
+pub struct WebGpuQueue { pub(crate) inner: Rc<QueueInner> }
 
 impl fmt::Debug for WebGpuQueue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -440,15 +507,12 @@ impl fmt::Debug for WebGpuQueue {
 
 impl WebGpuQueue {
     pub(crate) fn new(inner: QueueInner) -> Self { Self { inner: Rc::new(inner) } }
-    #[inline]
-    pub(crate) fn in_flight_submissions(&self) -> u32 { self.inner.in_flight.get() }
+    #[inline] pub(crate) fn in_flight_submissions(&self) -> u32 { self.inner.in_flight.get() }
 
-    /// Writes `data` directly from WASM linear memory via `queue.writeBuffer` (zero extra `Vec`
-    /// clone, zero `Uint8Array` wrapper allocation, zero `unsafe`).
+    /// Writes `data` directly from WASM linear memory via `queue.writeBuffer(buf, off, mem, ptr, len)`.
+    /// Bounded strictly to `[ptr..ptr + data.len()]` by the IDL `size` parameter with zero copy.
     pub fn write_buffer(&self, buffer: &WebGpuBuffer, offset: BufferAddress, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
+        if data.is_empty() { return; }
         let memory = wasm_memory_buffer();
         self.inner.raw.write_buffer_with_byte_offset_and_byte_length(
             buffer.raw(),
@@ -459,48 +523,28 @@ impl WebGpuQueue {
         );
     }
 
-    #[must_use]
-    pub fn write_buffer_with(
-        &self,
-        buffer: &WebGpuBuffer,
-        offset: BufferAddress,
-        size: BufferSize,
-    ) -> Option<QueueWriteBufferView<'_>> {
+    #[must_use] pub fn write_buffer_with(&self, buffer: &WebGpuBuffer, offset: BufferAddress, size: BufferSize) -> Option<QueueWriteBufferView<'_>> {
         let len = usize::try_from(size.get()).ok()?;
-        Some(QueueWriteBufferView {
-            queue: self,
-            buffer: buffer.clone(),
-            offset,
-            data: vec![0u8; len],
-        })
+        Some(QueueWriteBufferView { queue: self, buffer: buffer.clone(), offset, data: vec![0u8; len] })
     }
 
-    /// Writes texels directly from WASM linear memory into `texture` with zero intermediate copy.
-    pub fn write_texture(
-        &self,
-        texture: TexelCopyTextureInfo<&WebGpuTexture>,
-        data: &[u8],
-        mut data_layout: TexelCopyBufferLayout,
-        size: Extent3d,
-    ) {
-        let memory = wasm_memory_buffer();
-        data_layout.offset = (data.as_ptr() as usize as u64).saturating_add(data_layout.offset);
-        self.inner.raw.write_texture(
-            &build_texel_copy_texture(&texture),
-            &memory,
-            &build_texel_copy_layout(&data_layout),
-            &build_extent_3d(size),
-        );
+    /// Writes texels into `texture` using a strictly bounded `Uint8Array::view(data)` preserving
+    /// `data_layout.offset`, so a short slice can never read unrelated adjacent WASM memory.
+    #[allow(unsafe_code)]
+    pub fn write_texture(&self, texture: TexelCopyTextureInfo<&WebGpuTexture>, data: &[u8], data_layout: TexelCopyBufferLayout, size: Extent3d) {
+        let dst = build_texel_copy_texture(&texture);
+        let layout = build_texel_copy_layout(&data_layout);
+        let extent = build_extent_3d(size);
+        // SAFETY: `Uint8Array::view(data)` borrows `data` in WASM linear memory strictly bounded
+        // to `data.len()` bytes; no Rust allocations happen before `write_texture` finishes copying
+        // synchronously inside the browser WebGPU implementation, and `view` is dropped right after.
+        let view = unsafe { Uint8Array::view(data) };
+        self.inner.raw.write_texture(&dst, view.as_ref(), &layout, &extent);
     }
 
     /// Uploads a `VideoFrame`, `ImageBitmap`, `HtmlCanvasElement`, `OffscreenCanvas`, or
     /// `HtmlVideoElement` directly into `destination` with zero CPU pixel copy.
-    pub fn copy_external_image_to_texture(
-        &self,
-        source: &CopyExternalImageSourceInfo,
-        destination: CopyExternalImageDestInfo<&WebGpuTexture>,
-        copy_size: Extent3d,
-    ) {
+    pub fn copy_external_image_to_texture(&self, source: &CopyExternalImageSourceInfo, destination: CopyExternalImageDestInfo<&WebGpuTexture>, copy_size: Extent3d) {
         let src_obj = js_obj();
         set_prop(&src_obj, "source", source.source.as_js_value());
         set_prop(&src_obj, "origin", build_origin_2d(source.origin).as_ref());
@@ -515,16 +559,15 @@ impl WebGpuQueue {
             .copy_external_image_to_texture(&src_obj, &dst_obj, &build_extent_3d(copy_size));
     }
 
-    /// Submits command buffers, triggers deferred `map_buffer_on_submit` mappings, and retires
+    /// Submits command buffers, tracks in-flight queue completion accurately (including render-only
+    /// and texture-only submits), triggers deferred `map_buffer_on_submit` mappings, and retires
     /// deferred buffer `.destroy()` requests + `on_submitted_work_done` callbacks on completion.
-    pub fn submit<I: IntoIterator<Item = WebGpuCommandBuffer>>(
-        &self,
-        command_buffers: I,
-    ) -> SubmissionIndex {
+    pub fn submit<I: IntoIterator<Item = WebGpuCommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
         let js_arr = Array::new();
         let mut pending_maps = Vec::new();
         let mut work_done = Vec::new();
         let mut retained_buffers = Vec::new();
+        let mut cmd_count = 0u32;
 
         for mut cmd in command_buffers {
             let (raw, maps, callbacks, buffers) = cmd.take_for_submit();
@@ -532,6 +575,7 @@ impl WebGpuQueue {
             pending_maps.extend(maps);
             work_done.extend(callbacks);
             retained_buffers.extend(buffers);
+            cmd_count += 1;
         }
 
         self.inner.raw.submit(&js_arr);
@@ -545,19 +589,15 @@ impl WebGpuQueue {
         let seq = self.inner.next_submission.get();
         self.inner.next_submission.set(seq.wrapping_add(1));
 
-        if !retained_buffers.is_empty() || !work_done.is_empty() {
+        if cmd_count > 0 || !retained_buffers.is_empty() || !work_done.is_empty() {
             self.inner.in_flight.set(self.inner.in_flight.get().saturating_add(1));
             let inner = Rc::clone(&self.inner);
             let promise = self.inner.raw.on_submitted_work_done();
             spawn_local(async move {
                 let _settled = JsFuture::from(promise).await;
                 inner.in_flight.set(inner.in_flight.get().saturating_sub(1));
-                for buf in retained_buffers {
-                    buf.release_use();
-                }
-                for cb in work_done {
-                    cb();
-                }
+                for buf in retained_buffers { buf.release_use(); }
+                for cb in work_done { cb(); }
             });
         }
 
@@ -577,13 +617,17 @@ impl WebGpuQueue {
 }
 
 impl WebGpuDevice {
-    #[must_use]
-    pub fn create_buffer(&self, desc: &BufferDescriptor<crate::types::Label<'_>>) -> WebGpuBuffer {
+    #[must_use] pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> WebGpuBuffer {
         let obj = js_obj();
         set_label(&obj, desc.label);
         set_f64(&obj, "size", desc.size as f64);
         set_u32(&obj, "usage", desc.usage.bits());
         set_bool(&obj, "mappedAtCreation", desc.mapped_at_creation);
+        let initial_map = if desc.mapped_at_creation {
+            Some(MappedSession { offset: 0, size: desc.size, writable: true, backing: None })
+        } else {
+            None
+        };
         WebGpuBuffer {
             inner: Rc::new(BufferInner {
                 raw: self.raw().create_buffer(&obj),
@@ -592,14 +636,18 @@ impl WebGpuDevice {
                 in_use: Cell::new(0),
                 pending_destroy: Cell::new(false),
                 destroyed: Cell::new(false),
+                map: RefCell::new(MapTracking {
+                    session: initial_map,
+                    active_views: 0,
+                    active_ranges: Vec::new(),
+                }),
             }),
         }
     }
 
-    #[must_use]
-    pub fn create_texture(
+    #[must_use] pub fn create_texture(
         &self,
-        desc: &TextureDescriptor<crate::types::Label<'_>, &[TextureFormat]>,
+        desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>,
     ) -> WebGpuTexture {
         let obj = js_obj();
         set_label(&obj, desc.label);
@@ -612,9 +660,7 @@ impl WebGpuDevice {
         if !desc.view_formats.is_empty() {
             let arr = Array::new();
             for &vf in desc.view_formats {
-                if let Some(name) = texture_format_to_webgpu(vf) {
-                    arr.push(&JsValue::from_str(name));
-                }
+                if let Some(name) = texture_format_to_webgpu(vf) { arr.push(&JsValue::from_str(name)); }
             }
             set_prop(&obj, "viewFormats", arr.as_ref());
         }
@@ -631,8 +677,7 @@ impl WebGpuDevice {
         }
     }
 
-    #[must_use]
-    pub fn create_sampler(&self, desc: &SamplerDescriptor<crate::types::Label<'_>>) -> WebGpuSampler {
+    #[must_use] pub fn create_sampler(&self, desc: &SamplerDescriptor<Label<'_>>) -> WebGpuSampler {
         let obj = js_obj();
         set_label(&obj, desc.label);
         set_str(&obj, "addressModeU", address_mode_to_webgpu(desc.address_mode_u));
@@ -648,8 +693,7 @@ impl WebGpuDevice {
         WebGpuSampler { raw: Rc::new(self.raw().create_sampler(&obj)) }
     }
 
-    #[must_use]
-    pub fn create_query_set(&self, desc: &QuerySetDescriptor<crate::types::Label<'_>>) -> WebGpuQuerySet {
+    #[must_use] pub fn create_query_set(&self, desc: &QuerySetDescriptor<Label<'_>>) -> WebGpuQuerySet {
         let obj = js_obj();
         set_label(&obj, desc.label);
         set_str(&obj, "type", query_type_to_webgpu(desc.ty).unwrap_or("timestamp"));
@@ -657,13 +701,7 @@ impl WebGpuDevice {
         WebGpuQuerySet { raw: Rc::new(self.raw().create_query_set(&obj)) }
     }
 
-    #[must_use]
-    pub fn import_external_texture_js(
-        &self,
-        source: &JsValue,
-        color_space: crate::types::PredefinedColorSpace,
-        label: crate::types::Label<'_>,
-    ) -> WebGpuExternalTexture {
+    #[must_use] pub fn import_external_texture_js(&self, source: &JsValue, color_space: crate::types::PredefinedColorSpace, label: Label<'_>) -> WebGpuExternalTexture {
         let obj = js_obj();
         set_label(&obj, label);
         set_prop(&obj, "source", source);
@@ -671,45 +709,7 @@ impl WebGpuDevice {
         WebGpuExternalTexture { raw: Rc::new(self.raw().import_external_texture(&obj)) }
     }
 
-    #[must_use]
-    pub fn create_external_texture(
-        &self,
-        _desc: &ExternalTextureDescriptor<crate::types::Label<'_>>,
-        _planes: &[&WebGpuTextureView],
-    ) -> WebGpuExternalTexture {
-        panic!("WebGPU external textures must be imported via import_external_texture_js")
-    }
-}
-
-pub(crate) fn build_extent_3d(extent: Extent3d) -> Object {
-    let obj = js_obj();
-    set_u32(&obj, "width", extent.width);
-    set_u32(&obj, "height", extent.height);
-    set_u32(&obj, "depthOrArrayLayers", extent.depth_or_array_layers);
-    obj
-}
-
-pub(crate) fn build_origin_2d(origin: Origin2d) -> Object {
-    let obj = js_obj();
-    set_u32(&obj, "x", origin.x);
-    set_u32(&obj, "y", origin.y);
-    obj
-}
-
-pub(crate) fn build_origin_3d(origin: Origin3d) -> Object {
-    let obj = js_obj();
-    set_u32(&obj, "x", origin.x);
-    set_u32(&obj, "y", origin.y);
-    set_u32(&obj, "z", origin.z);
-    obj
-}
-
-pub(crate) fn build_texel_copy_layout(layout: &TexelCopyBufferLayout) -> Object {
-    let obj = js_obj();
-    set_f64(&obj, "offset", layout.offset as f64);
-    if let Some(bpr) = layout.bytes_per_row { set_u32(&obj, "bytesPerRow", bpr); }
-    if let Some(rpi) = layout.rows_per_image { set_u32(&obj, "rowsPerImage", rpi); }
-    obj
+    #[must_use] pub fn create_external_texture(&self, _desc: &ExternalTextureDescriptor<Label<'_>>, _planes: &[&WebGpuTextureView]) -> WebGpuExternalTexture { panic!("WebGPU external textures must be imported via import_external_texture_js") }
 }
 
 pub(crate) fn build_texel_copy_texture(info: &TexelCopyTextureInfo<&WebGpuTexture>) -> Object {
