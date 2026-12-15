@@ -550,6 +550,11 @@ fn table_scroll_fade_wide_below_sticky_and_end_only() {
     frames(&mut ert, 4);
     ert.update(|_, tx| tx.scroll_to_instant("grid/viewport", 120.0, 120.0));
     frames(&mut ert, 3);
+    let (sx, sy) = ert.scroll_offset_f64("grid/viewport").expect("grid/viewport scroll offset");
+    assert!(
+        (sx - 120.0).abs() < 0.5 && (sy - 120.0).abs() < 0.5,
+        "end_only viewport scrolled to (120, 120): ({sx}, {sy})",
+    );
 
     assert!(
         ert.instances().iter().all(|i| {
