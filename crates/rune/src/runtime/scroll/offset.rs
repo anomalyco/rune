@@ -358,7 +358,7 @@ impl RuntimeCore {
         let (list, index) = self.resolve_virtual_row(None, key)?;
         let v = *self.tree.node_index.get(self.tree.path_ids.get(list.scroll_path.as_str())?)?;
         let mid = if center { list.item_extent_f64(index) * 0.5 } else { 0.0 };
-        Some((v, (list.top + f64::from(list.pad_top) + list.prefix(index) + mid - at).max(0.0)))
+        Some((v, (list.top + f64::from(list.pad_top) + list.prefix(list.row_of_item(index)) + mid - at).max(0.0)))
     }
 
     /// Picks the target vertical scroll container for a system "scroll to top" gesture (such as

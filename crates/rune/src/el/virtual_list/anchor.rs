@@ -215,41 +215,73 @@ impl DirtyExtents {
 }
 
 impl VirtualList {
-    /// Returns the wide [`ScrollAnchor`] for a viewport scrolled to `scroll_offset` along this
-    /// list's axis (including `self.top`), skipping `El::no_scroll_anchor` rows.
-    pub(crate) fn scroll_anchor_wide(&self, scroll_offset: f64) -> Option<ScrollAnchor> {
+    /// Visits anchor-eligible visible items in leading-edge order for a viewport scrolled to
+    /// `scroll_offset` along this list's axis, stopping early when `visit` returns `false`.
+    fn visit_scroll_anchors_wide(
+        &self,
+        scroll_offset: f64,
+        mut visit: impl FnMut(ScrollAnchor) -> bool,
+    ) {
         if self.no_anchor
             || !scroll_offset.is_finite()
             || !self.viewport.is_finite()
             || self.viewport <= 0.0
         {
-            return None;
+            return;
         }
         let top = self.top;
         let list_offset = (scroll_offset - top).max(0.0);
-        let limit = scroll_offset + f64::from(self.viewport) - top;
-        if !limit.is_finite() || limit <= list_offset {
-            return None;
+        let viewport_limit = scroll_offset + f64::from(self.viewport) - top;
+        if !viewport_limit.is_finite() || viewport_limit <= list_offset {
+            return;
         }
         let pad = self.pad_start_f64();
         let rows = self.row_count();
         let first_row = self.extents.first_ending_after_with_pad(pad, list_offset);
         for r in first_row..rows {
             let row_start = pad + self.prefix(r);
-            if !row_start.is_finite() || row_start >= limit {
+            if !row_start.is_finite() || row_start >= viewport_limit {
                 break;
             }
-            if let Some(i) = self.row_item_range(r).find(|&i| !self.is_row_no_anchor(i)) {
-                let rel = top + row_start - scroll_offset;
-                if rel < f64::from(self.viewport) {
-                    return Some(ScrollAnchor::from_viewport_offset(
-                        self.keys[i].as_str(),
-                        rel,
-                    ));
+            let rel = top + row_start - scroll_offset;
+            if !rel.is_finite() || rel >= f64::from(self.viewport) {
+                continue;
+            }
+            for i in self.row_item_range(r) {
+                if self.is_row_no_anchor(i) {
+                    continue;
+                }
+                if !visit(ScrollAnchor::from_viewport_offset(self.keys[i].as_str(), rel)) {
+                    return;
                 }
             }
         }
-        None
+    }
+
+    /// Returns the wide [`ScrollAnchor`] for a viewport scrolled to `scroll_offset` along this
+    /// list's axis (including `self.top`), skipping `El::no_scroll_anchor` rows.
+    pub(crate) fn scroll_anchor_wide(&self, scroll_offset: f64) -> Option<ScrollAnchor> {
+        let mut first = None;
+        self.visit_scroll_anchors_wide(scroll_offset, |anchor| {
+            first = Some(anchor);
+            false
+        });
+        first
+    }
+
+    /// Returns up to `limit` wide [`ScrollAnchor`]s for anchor-eligible items visible in a
+    /// viewport scrolled to `scroll_offset` along this list's axis (including `self.top`),
+    /// ordered from the leading edge forward and skipping `El::no_scroll_anchor` items.
+    pub(crate) fn scroll_anchors_wide(&self, scroll_offset: f64, limit: usize) -> Vec<ScrollAnchor> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(limit.min(16));
+        self.visit_scroll_anchors_wide(scroll_offset, |anchor| {
+            out.push(anchor);
+            out.len() < limit
+        });
+        out
     }
 
     /// Synchronizes `self.extents` at `row` from `measured` / `known` / `estimates`.

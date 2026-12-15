@@ -15,6 +15,7 @@ pub(crate) type FrameDamageReadFn = Box<dyn FnOnce(crate::states::States<'_>, &c
 pub(crate) type LayoutReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<[f32; 4]>, &mut Tx)>;
 pub(crate) type PresentedReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<([f32; 4], f32)>, &mut Tx)>;
 pub(crate) type AnchorReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<(String, f32)>, &mut Tx)>;
+pub(crate) type AnchorsReadFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<crate::ScrollAnchor>, &mut Tx)>;
 pub(crate) type ScrollOffsetReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::ScrollPos>, &mut Tx)>;
 
 #[derive(Clone)]
@@ -60,6 +61,7 @@ pub(crate) enum PickRead {
     },
     RevealCaret { key: String, f: Rc<std::cell::Cell<Option<LayoutReadFn>>> },
     Anchor { key: String, f: Rc<std::cell::Cell<Option<AnchorReadFn>>> },
+    Anchors { key: String, limit: usize, f: Rc<std::cell::Cell<Option<AnchorsReadFn>>> },
     ScrollOffset { key: String, f: Rc<std::cell::Cell<Option<ScrollOffsetReadFn>>> },
     StaticHtml { opts: crate::StaticHtmlOptions, f: Rc<std::cell::Cell<Option<crate::runtime::web_export::StaticHtmlReadFn>>> },
 }
@@ -77,6 +79,7 @@ impl std::fmt::Debug for PickRead {
             Self::Presented { .. } => f.write_str("PickRead::Presented"),
             Self::RevealCaret { .. } => f.write_str("PickRead::RevealCaret"),
             Self::Anchor { .. } => f.write_str("PickRead::Anchor"),
+            Self::Anchors { .. } => f.write_str("PickRead::Anchors"),
             Self::ScrollOffset { .. } => f.write_str("PickRead::ScrollOffset"),
             Self::StaticHtml { .. } => f.write_str("PickRead::StaticHtml"),
         }
@@ -158,6 +161,11 @@ impl Tx {
     #[inline(never)]
     fn push_read_anchor(&mut self, key: String, f: AnchorReadFn) {
         self.cold_mut().pick_reads.push(PickRead::Anchor { key, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    #[inline(never)]
+    fn push_read_anchors(&mut self, key: String, limit: usize, f: AnchorsReadFn) {
+        self.cold_mut().pick_reads.push(PickRead::Anchors { key, limit, f: Rc::new(Cell::new(Some(f))) });
     }
 
     #[inline(never)]
@@ -461,6 +469,91 @@ impl Tx {
         f: impl FnOnce(StateAccess<'_>, Option<(String, f32)>, &mut Tx) + 'static,
     ) {
         self.push_read_anchor(list_key.into(), Box::new(move |s, anchor, tx| f(StateAccess::new(s), anchor, tx)));
+    }
+
+    /// Read up to `limit` anchor-eligible visible items of the live virtual list named `list_key`
+    /// (a bare key or scoped key path such as `"pane/rows"`), ordered from the viewport's leading
+    /// edge forward, as wide `f64` [`crate::ScrollAnchor`] values.
+    ///
+    /// Capturing several visible anchors (for example `limit = 8`) lets callers persist a fallback
+    /// chain and restore the next surviving row with [`Tx::scroll_to_anchor`](crate::Tx::scroll_to_anchor)
+    /// when the primary anchor row is deleted or filtered out before reload, preserving its exact
+    /// viewport-relative position (`anchor.viewport_relative_start()`) without snapping back to the
+    /// top.
+    ///
+    /// Covers [`El::virtual_rows`](crate::El::virtual_rows),
+    /// [`El::virtual_cols`](crate::El::virtual_cols),
+    /// [`El::virtual_grid`](crate::El::virtual_grid), and
+    /// [`El::virtualize`](crate::El::virtualize). Element `0` matches [`Self::read_anchor`]
+    /// whenever a visible anchor exists (at full `f64` precision); rows opted out with
+    /// [`El::no_scroll_anchor`](crate::El::no_scroll_anchor) are skipped, and in a 2D
+    /// `virtual_grid` all anchor-eligible items in each visible row are emitted in order up to
+    /// `limit`.
+    ///
+    /// Runs `f` after this handler, before its view commit, with zero per-frame scroll cost, so it
+    /// captures an outgoing list's anchors before a tab or view switch unmounts it and runs
+    /// synchronously inside [`App::on_close`](crate::App::on_close) and
+    /// [`App::on_quit`](crate::App::on_quit). `f` receives an empty `Vec` when `limit == 0`, or
+    /// when `list_key` is missing, exiting, not a virtual list, opted out of anchoring via
+    /// `El::no_scroll_anchor`, empty, or has no anchor-eligible visible row inside its viewport.
+    /// Call [`Tx::live_only`] inside `f` when nothing the view reads changed so the read does not
+    /// trigger a view commit. Queries queued by `f` itself wait until the next frame.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollAnchor, ScrollSpec, col, el};
+    ///
+    /// #[derive(Default)]
+    /// struct State { anchors: Vec<ScrollAnchor> }
+    ///
+    /// fn view(_: &State, _: &mut Cx<State>) -> El {
+    ///     col().key("scroll").size(120.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(
+    ///         col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
+    ///             20,
+    ///             80.0,
+    ///             |_: &State, i| format!("row-{i}").into(),
+    ///             |_: &State, _| el().w_full().h(80.0),
+    ///         ),
+    ///     )
+    /// }
+    ///
+    /// let mut rt = Runtime::new(State::default(), view, (120.0, 200.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 20.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| {
+    ///     tx.read_anchors("rows", 3, |s: &mut State, anchors, _| s.anchors = anchors);
+    /// });
+    /// assert_eq!(
+    ///     rt.state.anchors,
+    ///     vec![
+    ///         ScrollAnchor::from_viewport_offset("row-0", -20.0),
+    ///         ScrollAnchor::from_viewport_offset("row-1", 60.0),
+    ///         ScrollAnchor::from_viewport_offset("row-2", 140.0),
+    ///     ],
+    /// );
+    /// ```
+    pub fn read_anchors<S: 'static>(
+        &mut self,
+        list_key: impl Into<String>,
+        limit: usize,
+        f: impl FnOnce(&mut S, Vec<crate::ScrollAnchor>, &mut Tx) + 'static,
+    ) {
+        self.push_read_anchors(list_key.into(), limit, Box::new(move |s, anchors, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, anchors, tx); }
+        }));
+    }
+
+    /// [`Self::read_anchors`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can read a virtual list's visible scroll anchors without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn read_anchors_erased(
+        &mut self,
+        list_key: impl Into<String>,
+        limit: usize,
+        f: impl FnOnce(StateAccess<'_>, Vec<crate::ScrollAnchor>, &mut Tx) + 'static,
+    ) {
+        self.push_read_anchors(list_key.into(), limit, Box::new(move |s, anchors, tx| f(StateAccess::new(s), anchors, tx)));
     }
 
     /// Read the current scroll position ([`crate::ScrollPos`]) of the live scroll viewport named

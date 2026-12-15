@@ -420,9 +420,7 @@ impl RuntimeCore {
         self.layout_of(&self.tree.nodes, None, &crate::runtime::layout_read::window_key(key))
     }
 
-    /// Current scroll anchor `(raw_row_key, viewport_relative_offset)` of the live virtual list
-    /// named `key` (bare key or scoped key path), for [`Tx::read_anchor`](crate::Tx::read_anchor).
-    pub(super) fn virtual_anchor(&self, key: &str) -> Option<(String, f32)> {
+    fn live_virtual_with_scroll_offset(&self, key: &str) -> Option<(&crate::el::virtual_list::VirtualList, f64)> {
         if self.commit.virtuals.is_empty() { return None; }
         let i = self.live_named(None, key)?;
         let n = &self.tree.nodes[i];
@@ -431,7 +429,25 @@ impl RuntimeCore {
         let scroll_offset = self.tree.id_of_path(&v.scroll_path)
             .and_then(|id| self.scroll.scrolls.get(&id))
             .map_or(0.0, |s| if v.horizontal { s.x.offset } else { s.offset });
+        Some((v, scroll_offset))
+    }
+
+    /// Current scroll anchor `(raw_row_key, viewport_relative_offset)` of the live virtual list
+    /// named `key` (bare key or scoped key path), for [`Tx::read_anchor`](crate::Tx::read_anchor).
+    pub(super) fn virtual_anchor(&self, key: &str) -> Option<(String, f32)> {
+        let (v, scroll_offset) = self.live_virtual_with_scroll_offset(key)?;
         v.scroll_anchor(scroll_offset)
+    }
+
+    /// Up to `limit` visible wide scroll anchors of the live virtual list named `key` (bare key
+    /// or scoped key path), ordered from the leading edge forward, for
+    /// [`Tx::read_anchors`](crate::Tx::read_anchors).
+    pub(super) fn virtual_anchors(&self, key: &str, limit: usize) -> Vec<crate::ScrollAnchor> {
+        if limit == 0 { return Vec::new(); }
+        let Some((v, scroll_offset)) = self.live_virtual_with_scroll_offset(key) else {
+            return Vec::new();
+        };
+        v.scroll_anchors_wide(scroll_offset, limit)
     }
 }
 
