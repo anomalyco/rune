@@ -1,5 +1,5 @@
 use super::*;
-use crate::file_dialog::{DialogAnswer, DialogOutcome, DialogState, FileDialogError, FileDialogKind, FileDialogOptions, FileHandle, Pending, PhotoPickerOptions, Request, SaveFileChoice};
+use crate::file_dialog::{DialogAnswer, DialogOutcome, DialogState, FileDialogChoice, FileDialogError, FileDialogKind, FileDialogOptions, FileHandle, Pending, PhotoPickerOptions, Request, SaveFileChoice, normalize_checked_ids};
 
 impl RuntimeCore {
     /// The file dialog showing, or about to show, from [`Tx::open_file`], [`Tx::open_files`],
@@ -49,6 +49,26 @@ impl RuntimeCore {
             c
         });
         self.answer_file_dialog(id, Ok(DialogAnswer::Saved(normalized)));
+        Ok(())
+    }
+
+    /// Answers the pending file dialog with a [`FileDialogChoice`] (chosen path(s), optional Save
+    /// filter index, and checked checkbox IDs), or cancels with `None`. Out-of-range filter
+    /// indices (and filter indices on non-Save dialogs) are normalized to `None`, and `checked`
+    /// is normalized to known IDs declared in [`FileDialogOptions::checkboxes`]. Its callback runs
+    /// on the next frame.
+    pub fn resolve_file_dialog_choice(&mut self, choice: Option<FileDialogChoice>) -> Result<(), FileDialogError> {
+        let pending = self.host.file_dialog.pending().ok_or_else(|| FileDialogError("no file dialog is open".into()))?;
+        let filter_count = pending.options.filters.len();
+        let is_save = pending.kind == FileDialogKind::Save;
+        let checkboxes = pending.options.checkboxes.clone();
+        let id = pending.id;
+        let normalized = choice.map(|mut c| {
+            c.filter_index = is_save.then(|| c.filter_index.filter(|&i| i < filter_count)).flatten();
+            c.checked = normalize_checked_ids(&checkboxes, &c.checked);
+            c
+        });
+        self.answer_file_dialog(id, Ok(DialogAnswer::Choice(normalized)));
         Ok(())
     }
 

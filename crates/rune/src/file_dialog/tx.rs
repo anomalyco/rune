@@ -33,6 +33,26 @@ impl Tx {
         self.file_dialog(FileDialogKind::Open, options, on_answer);
     }
 
+    /// Show a file dialog configured by [`FileDialogRequest`] (Open, Folder, or Save, single or
+    /// multi-select, with optional checkboxes in [`FileDialogOptions::checkboxes`]). `on_answer`
+    /// runs on a later frame with [`FileDialogChoice`] (chosen path(s), optional Save filter
+    /// index, and checked checkbox IDs), `Ok(None)` when cancelled, or an error when no dialog
+    /// could show.
+    pub fn show_file_dialog<S: 'static>(
+        &mut self,
+        request: FileDialogRequest,
+        on_answer: impl FnOnce(&mut S, FileDialogChoiceResult, &mut Tx) + 'static,
+    ) {
+        let multiple = request.multiple && request.kind != FileDialogKind::Save;
+        let defaults = default_checked_ids(&request.options.checkboxes);
+        self.push_file_dialog(request.kind, multiple, false, request.options, Box::new(move |s, result, tx| {
+            // None once the playground has dropped the stage that asked.
+            if let Some(s) = s.cast::<S>() {
+                on_answer(s, result.map(|ans| ans.into_choice(&defaults)), tx);
+            }
+        }));
+    }
+
     #[inline(never)]
     fn push_file_dialog(
         &mut self,

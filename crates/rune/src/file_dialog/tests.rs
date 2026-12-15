@@ -760,3 +760,178 @@ fn tx_save_file_with_filter_and_headless_resolver_cover_index_oob_and_cancel() {
     assert_eq!(saved.into_handles().map(|v| v.len()), Some(1));
     assert!(!DialogAnswer::Saved(None).is_some());
 }
+
+#[test]
+fn file_dialog_checkbox_builders_choice_and_headless_round_trip() {
+    use std::pin::pin;
+    use std::task::{Context, Poll};
+
+    fn poll_ready<T>(fut: impl std::future::Future<Output = T>) -> T {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => val,
+            Poll::Pending => panic!("scripted file dialog must resolve immediately"),
+        }
+    }
+
+    // 1. Builders on FileDialogOptions and FileDialogRequest + FileDialogChoice::is_checked.
+    let opts = FileDialogOptions::new()
+        .checkbox("readonly", "Open read-only", false)
+        .checkbox("hidden", "Include hidden files", true);
+    assert_eq!(opts.checkboxes.len(), 2);
+    assert_eq!(
+        opts.checkboxes[0],
+        FileDialogCheckbox { id: "readonly".into(), label: "Open read-only".into(), checked: false }
+    );
+    let req_open = FileDialogRequest::open(opts.clone()).multiple(true);
+    assert_eq!(req_open.kind, FileDialogKind::Open);
+    assert!(req_open.multiple);
+    let req_files = FileDialogRequest::open_files(FileDialogOptions::new()).checkbox("a", "A", true);
+    assert_eq!((req_files.kind, req_files.multiple, req_files.options.checkboxes.len()), (FileDialogKind::Open, true, 1));
+    let req_folder = FileDialogRequest::open_folder(FileDialogOptions::new());
+    assert_eq!((req_folder.kind, req_folder.multiple), (FileDialogKind::Folder, false));
+    let req_folders = FileDialogRequest::open_folders(FileDialogOptions::new());
+    assert_eq!((req_folders.kind, req_folders.multiple), (FileDialogKind::Folder, true));
+    let req_save = FileDialogRequest::save(FileDialogOptions::new().filter("CSV", &["csv"]))
+        .checkbox("headers", "Include headers", true);
+    assert_eq!((req_save.kind, req_save.multiple), (FileDialogKind::Save, false));
+
+    let sample = FileDialogChoice::new(
+        vec![PathBuf::from("/exports/a.csv")],
+        Some(0),
+        vec!["headers".into()],
+    );
+    assert!(sample.is_checked("headers"));
+    assert!(!sample.is_checked("readonly"));
+
+    // 2. FileDialogs::show with scripted_choices and scripted fallback defaults.
+    let dialogs = FileDialogs::scripted_choices([
+        (
+            FileDialogKind::Save,
+            false,
+            Some(FileDialogChoice::new(
+                vec![PathBuf::from("/exports/out.csv")],
+                Some(0),
+                vec!["headers".into(), "unknown".into()],
+            )),
+        ),
+        (FileDialogKind::Save, false, None),
+    ]);
+    let save_ans = poll_ready(dialogs.show(req_save.clone())).unwrap().expect("choice");
+    assert_eq!(save_ans.paths, vec![PathBuf::from("/exports/out.csv")]);
+    assert_eq!(save_ans.filter_index, Some(0));
+    assert_eq!(save_ans.checked, vec!["headers".to_owned()]);
+    assert!(save_ans.is_checked("headers"));
+    assert!(!save_ans.is_checked("unknown"));
+    assert_eq!(poll_ready(dialogs.show(req_save.clone())).unwrap(), None);
+
+    let fallback = FileDialogs::scripted([ScriptedFileDialog {
+        kind: FileDialogKind::Open,
+        path: Some(PathBuf::from("/work/doc.txt")),
+    }]);
+    let default_ans = poll_ready(fallback.show(FileDialogRequest::open(opts.clone())))
+        .unwrap()
+        .expect("default choice");
+    assert_eq!(default_ans.paths, vec![PathBuf::from("/work/doc.txt")]);
+    assert_eq!(default_ans.checked, vec!["hidden".to_owned()]);
+    assert!(default_ans.is_checked("hidden"));
+    assert!(!default_ans.is_checked("readonly"));
+
+    // 3. Tx::show_file_dialog + --tree JSON checkboxes + Runtime::resolve_file_dialog_choice.
+    struct State {
+        answers: Vec<Result<Option<FileDialogChoice>, String>>,
+    }
+    let mut rt = Runtime::new(State { answers: Vec::new() }, |_: &State, _: &mut Cx<State>| el(), (100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.resolve_file_dialog_choice(None).is_err(), "no dialog open");
+
+    rt.update(|_, tx| {
+        let req = FileDialogRequest::save(
+            FileDialogOptions { title: "Export".into(), ..Default::default() }
+                .filter("CSV", &["csv"])
+                .filter("JSON", &["json"]),
+        )
+        .checkbox("headers", "Include headers", true)
+        .checkbox("compress", "Compress output", false);
+        tx.show_file_dialog(req, |s: &mut State, res, _| s.answers.push(res.map_err(|e| e.0)));
+    });
+    let tree = rt.file_dialog_json().expect("dialog visible in --tree");
+    assert_eq!(tree["kind"], "save");
+    assert_eq!(
+        tree["checkboxes"],
+        serde_json::json!([
+            { "id": "headers", "label": "Include headers", "checked": true },
+            { "id": "compress", "label": "Compress output", "checked": false },
+        ])
+    );
+
+    rt.resolve_file_dialog_choice(Some(FileDialogChoice::new(
+        vec![PathBuf::from("/exports/report.json")],
+        Some(1),
+        vec!["compress".into(), "bogus".into(), "compress".into()],
+    )))
+    .unwrap();
+    rt.frame(1.0 / 60.0);
+    let choice = rt.state.answers[0].as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(choice.paths, vec![PathBuf::from("/exports/report.json")]);
+    assert_eq!(choice.filter_index, Some(1));
+    assert_eq!(choice.checked, vec!["compress".to_owned()]);
+    assert!(choice.is_checked("compress"));
+    assert!(!choice.is_checked("headers"));
+
+    // 4. Out-of-range filter_index on Open is normalized to None; legacy resolve_file_dialog
+    // preserves initial checkbox defaults; None cancels.
+    rt.update(|_, tx| {
+        tx.show_file_dialog(FileDialogRequest::open(opts.clone()), |s: &mut State, res, _| {
+            s.answers.push(res.map_err(|e| e.0));
+        });
+    });
+    rt.resolve_file_dialog_choice(Some(FileDialogChoice::new(
+        vec![PathBuf::from("/work/a.txt")],
+        Some(0),
+        vec!["readonly".into()],
+    )))
+    .unwrap();
+    rt.frame(2.0 / 60.0);
+    let open_choice = rt.state.answers[1].as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(open_choice.filter_index, None);
+    assert_eq!(open_choice.checked, vec!["readonly".to_owned()]);
+
+    rt.update(|_, tx| {
+        tx.show_file_dialog(FileDialogRequest::open(opts.clone()), |s: &mut State, res, _| {
+            s.answers.push(res.map_err(|e| e.0));
+        });
+    });
+    rt.resolve_file_dialog(Some(PathBuf::from("/work/default.txt"))).unwrap();
+    rt.frame(3.0 / 60.0);
+    let legacy_choice = rt.state.answers[2].as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(legacy_choice.checked, vec!["hidden".to_owned()]);
+
+    rt.update(|_, tx| {
+        tx.show_file_dialog(FileDialogRequest::open_folder(opts.clone()), |s: &mut State, res, _| {
+            s.answers.push(res.map_err(|e| e.0));
+        });
+    });
+    rt.resolve_file_dialog_choice(None).unwrap();
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.answers[3], Ok(None));
+
+    // 5. Script JSON round-trip with optional "checked" field.
+    let parsed = crate::tooling::try_parse_script(serde_json::json!([
+        { "t": 0.1, "type": "file-dialog", "path": "/work/scripted.txt", "checked": ["readonly", "hidden"] }
+    ])).unwrap();
+    rt.update(|_, tx| {
+        tx.show_file_dialog(FileDialogRequest::open(opts.clone()), |s: &mut State, res, _| {
+            s.answers.push(res.map_err(|e| e.0));
+        });
+    });
+    let crate::tooling::Kind::FileDialogChoice(ref scripted_choice) = parsed[0].kind else {
+        panic!("expected Kind::FileDialogChoice");
+    };
+    rt.resolve_file_dialog_choice(Some(scripted_choice.clone())).unwrap();
+    rt.frame(5.0 / 60.0);
+    let round_trip = rt.state.answers[4].as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(round_trip.paths, vec![PathBuf::from("/work/scripted.txt")]);
+    assert_eq!(round_trip.checked, vec!["readonly".to_owned(), "hidden".to_owned()]);
+}
