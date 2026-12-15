@@ -18,7 +18,16 @@ use super::super::web_math::{
 impl WebFrameHost<'_> {
     pub(super) fn quiet_gate(&mut self) -> Gate {
         let kind = self.r.draw.kind();
-        if matches!(web_math::web_frame_gate(self.r.suspended, kind, false), Gate::Skip) {
+        if matches!(web_math::web_frame_gate(false, kind, false), Gate::Skip) {
+            return Gate::Skip;
+        }
+        if self.r.suspended || (!self.r.presented && self.r.is_covered_now()) {
+            if !self.r.presented {
+                let (_, should_end) = self.r.on_covered_frame_skipped(self.window, false);
+                if should_end {
+                    self.should_end = true;
+                }
+            }
             return Gate::Skip;
         }
         let touch = self.r.frame_touch.take();

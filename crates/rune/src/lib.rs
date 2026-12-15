@@ -171,7 +171,7 @@ pub use el::{
     EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler, FileDragId, FocusGroupAxis,
     FocusGroupMove, GestureArenaHandler, GridAutoFlow, GridRow, GridSection, GridSectionItem,
     GridTrack, GrowthSpec, HasPopup, HelpKey, HoverOffsetHandler,
-    ImePurpose, InlineIcon, InlineImage, InlineTextStr, InputCopyHandler, InputMode,
+    ImePurpose, InlineIcon, InlineImage, InlineTextStr, InputCause, InputCopyHandler, InputMode,
     InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, IntoTextStr, JustifyItems,
     JustifySelf, KeyHandler, KeyboardDismissMode, LargeContentSpec, LayoutHandler, LineFill,
     LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, LiveRegion,

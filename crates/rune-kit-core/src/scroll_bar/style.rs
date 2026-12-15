@@ -149,6 +149,7 @@ pub(super) struct Track {
     pub(super) gutter: bool,
     /// Along the viewport's bottom edge, for a viewport that scrolls sideways.
     pub(super) x: bool,
+    pub(super) start_edge: bool,
     /// ScrollView and MenuScroll install a pointer handler on the thumb, not the track.
     pub(super) thumb_only: bool,
     /// The pointer anywhere over the area shows an overlay bar, not only near its edge; only
@@ -190,6 +191,7 @@ pub(super) const KIT_TRACK: Track = Track {
     show: ShowMode::System,
     gutter: false,
     x: false,
+    start_edge: false,
     thumb_only: false,
     area_reveals: false,
     targeted: false,

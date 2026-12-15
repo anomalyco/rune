@@ -256,7 +256,7 @@ impl<S: 'static> DragHandlers<S> {
             SortableDragPresentation::Indicator => false,
         };
         if update_ghost {
-            self.measure.update_ghost_offset(st.ghost_position(), st.ghost_locked_x());
+            self.measure.update_ghost_offset(st.ghost_anchor());
         }
         if !visual_changed {
             tx.live_only();
@@ -366,7 +366,7 @@ impl<S: 'static> DragHandlers<S> {
         };
         if update_ghost {
             let st = self.access(s);
-            self.measure.update_ghost_offset(st.ghost_position(), st.ghost_locked_x());
+            self.measure.update_ghost_offset(st.ghost_anchor());
         }
     }
 }
@@ -402,6 +402,21 @@ pub(crate) fn alt_arrow_step(ev: &KeyEvent) -> Option<KeyboardStep> {
         Key::Down if alt_only => Some(KeyboardStep::Down),
         _ => None,
     }
+}
+
+pub(crate) fn direct_arrow_step(ev: &KeyEvent, mode: SortableKeyboardMode, self_focused: bool) -> Option<KeyboardStep> {
+    if let Some(step) = alt_arrow_step(ev) {
+        return Some(step);
+    }
+    let bare = !ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift && !ev.mods.logo;
+    if mode == SortableKeyboardMode::DirectArrows && self_focused && bare {
+        return match ev.key {
+            Key::Up => Some(KeyboardStep::Up),
+            Key::Down => Some(KeyboardStep::Down),
+            _ => None,
+        };
+    }
+    None
 }
 
 pub(crate) fn is_lift_trigger(ev: &KeyEvent, mode: SortableKeyboardMode, key_repeat: bool) -> bool {
@@ -573,7 +588,11 @@ fn attach_keyboard_and_a11y<S: 'static>(
                         Some(LiftedKey::Cancel) => Some(SortableEvent::Cancel),
                         Some(LiftedKey::PageUp | LiftedKey::PageDown) | None => None,
                     }
-                } else if let Some(step) = alt_arrow_step(ev) {
+                } else if let Some(step) = direct_arrow_step(
+                    ev,
+                    ctx.keyboard_mode,
+                    tx.focused() == Some(focus_key.as_deref().unwrap_or(&item_key(&ctx.list_key, &item.item_id))),
+                ) {
                     Some(item.direct_move(step))
                 } else if is_lift_trigger(ev, ctx.keyboard_mode, tx.key_repeat()) {
                     Some(SortableEvent::KeyboardLift {

@@ -486,12 +486,7 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
             || rt.has_pending_frame_captures()
             || rt.live_pending()
             || rt.text.async_fallbacks_ready();
-        self.summary = FrameSummary {
-            drew: false,
-            animating: keep_ticking,
-            wake_after_secs: embed_frame::wake_after_secs(rt),
-            cpu_us: t0.elapsed().as_micros() as u64,
-        };
+        self.summary = FrameSummary { drew: false, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us: t0.elapsed().as_micros() as u64 };
         self.frame_scope.end();
         self.frame_reports.unchanged(self.target);
     }
@@ -795,11 +790,6 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
             || rt.has_pending_frame_captures()
             || rt.live_pending()
             || rt.text.async_fallbacks_ready();
-        self.summary = FrameSummary {
-            drew: true,
-            animating: keep_ticking,
-            wake_after_secs: embed_frame::wake_after_secs(rt),
-            cpu_us,
-        };
+        self.summary = FrameSummary { drew: true, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us };
     }
 }

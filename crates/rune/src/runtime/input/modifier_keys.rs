@@ -459,6 +459,7 @@ impl RuntimeCore {
         };
         self.with_focused(
             app,
+            crate::InputCause::Other,
             |e| {
                 e.force_dir(flow);
                 crate::edit::EditOutcome::default()

@@ -19,6 +19,7 @@ pub(crate) mod platform_events;
 pub(crate) mod pointer_telemetry;
 pub(crate) mod present;
 pub(crate) mod raf_wake;
+pub(crate) mod ready;
 pub(crate) mod runtime_start;
 pub(crate) mod startup;
 pub(crate) mod touch_selection;

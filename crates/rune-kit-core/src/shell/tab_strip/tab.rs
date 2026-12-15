@@ -17,8 +17,6 @@ use slot::{dot_color, status_slot, status_words};
 pub(super) use heading::{intrinsic_width, title_font};
 pub(super) use press::{DragTarget, drag_down, drag_move, drag_up};
 
-/// The pill's corner radius (`rounded-[6px]`).
-const RADIUS: f32 = 6.0;
 /// 4 points in from the tab's end.
 const SLOT_END: f32 = 4.0;
 
@@ -118,9 +116,9 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
 
     // The keyboard ring goes on the pill, inside it: the strip scrolls and would clip a ring
     // drawn outside, and a vertical slot reaches into the gaps (`tabs.css`, opencode#64909).
-    let mut pill = row().key("pill").w_full().h(h).radius(RADIUS).center_y().focus_ring(2.0, -2.0, c.border_focus);
+    let mut pill = row().key("pill").w_full().h(h).radius(st.tab_radius).center_y().focus_ring(2.0, -2.0, c.border_focus);
     pill = if lifted {
-        grounded(pill, composite, RADIUS)
+        grounded(pill, composite, st.tab_radius)
     } else if drop_onto_target {
         pill.fill(overlay).border(DROP_TARGET_BORDER_WIDTH, c.border_focus)
     } else {
@@ -131,7 +129,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let washes = !at.active && !lifted && !editing && !item.marked && !drop_onto_target;
     if vertical {
         // Mounted whatever the state, so a press that lifts the tab doesn't cut it away.
-        pill = pill.child(hidden(el().key("hover").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(RADIUS).fill(c.hover).group_opacity(0.0, if washes { 1.0 } else { 0.0 })));
+        pill = pill.child(hidden(el().key("hover").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(st.tab_radius).fill(c.hover).group_opacity(0.0, if washes { 1.0 } else { 0.0 })));
     }
     pill = match (vertical, icon_only) {
         (true, _) => pill.px(st.link_inset).gap(if two_line { 6.0 } else { 8.0 }),
@@ -185,7 +183,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         pill = pill.child(
             el().key(format!("pulse-{}", item.pulse_seq))
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(RADIUS)
+                .radius(st.tab_radius)
                 .border(1.0, c.border_strong)
                 .sequence(Sequence::new(&PULSE))
                 .motion_intent(MotionIntent::PULSE)
@@ -238,7 +236,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         .offset(shift[0], shift[1])
         .transition(Transition::scale(0.95).springs(SpringPair::new(rune_motion::motion::SNAP, rune_motion::motion::SNAP_EXIT)).hold_layout());
     slot = match at.width {
-        Some(w) if washes => slot.w(w).h(h).radius(RADIUS).hover(c.hover),
+        Some(w) if washes => slot.w(w).h(h).radius(st.tab_radius).hover(c.hover),
         Some(w) => slot.w(w).h(h),
         None => slot.w_full().h(before + h + after).pt(before).pb(after),
     };
@@ -255,7 +253,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         slot = slot.child(hidden(around.child(line)));
     }
     // Lifted off the strip: a touch larger, floating. The one bounce in the strip.
-    let lift = |e: El| k.elevate(e.radius(RADIUS).scale(1.03).scale_motion(rune_motion::motion::MORPH).motion_intent(MotionIntent::OVERSHOOT), &k.elevation.floating);
+    let lift = |e: El| k.elevate(e.radius(st.tab_radius).scale(1.03).scale_motion(rune_motion::motion::MORPH).motion_intent(MotionIntent::OVERSHOOT), &k.elevation.floating);
     let ghost = if torn && st.layered && !st.drag.handed_off() {
         let w = at.width.or(st.drag.lifted_rect().map(|r| r[2])).unwrap_or_else(|| k.text_size(224.0));
         if group_torn {

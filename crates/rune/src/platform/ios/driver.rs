@@ -14,7 +14,8 @@ use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::file_dialog::DialogOutcome;
 use crate::open_url::incoming::Listeners;
-use crate::platform::embed::{EmbedFrame, LayerHost};
+use crate::platform::embed::LayerHost;
+use crate::platform::embed_frame::FrameSummary;
 #[cfg(feature = "accessibility")]
 use crate::runtime::RuntimeCore;
 use crate::popup_menu::Show as PopupShow;
@@ -611,7 +612,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit) { if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().queue_keyboard_edit(target, edit); } }
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget) { if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().queue_keyboard_closed(target); } }
 
-    fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame> {
+    fn frame_at(&mut self, at: Instant) -> Option<FrameSummary> {
         self.frame_at_impl(at)
     }
 

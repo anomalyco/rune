@@ -220,10 +220,11 @@ impl<'a> SemanticHost<'a> {
     pub(crate) fn with_focused(
         &mut self,
         app: &mut dyn AppDriver,
+        cause: crate::InputCause,
         f: impl FnOnce(&mut TextEdit) -> EditOutcome,
         tx: &mut Tx,
     ) -> bool {
-        self.core.with_focused(app, f, tx)
+        self.core.with_focused(app, cause, f, tx)
     }
 
     #[inline(always)]

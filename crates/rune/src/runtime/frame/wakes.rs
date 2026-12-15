@@ -335,7 +335,7 @@ impl RuntimeCore {
     }
 
     /// Host time on the logical clock.
-    pub(in crate::runtime) fn wall_clock(&self) -> Option<f64> {
+    pub(crate) fn wall_clock(&self) -> Option<f64> {
         #[cfg(test)]
         if let Some(now) = self.frame.test_clock_now() { return Some(now); }
         self.wall_start.map(|t0| t0.elapsed().as_secs_f64())

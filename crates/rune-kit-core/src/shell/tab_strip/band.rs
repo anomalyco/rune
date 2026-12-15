@@ -171,3 +171,55 @@ pub(super) fn wrap_vertical_scrims(scroll: El, scroll_key: &str, fade: f32, base
         .child(top_scrim)
         .child(bottom_scrim)
 }
+
+/// Wraps a vertical tab strip's scroll viewport with edge scrims and an optional scroll bar.
+pub(super) fn wrap_vertical_scroll(
+    scroll: El,
+    scroll_key: &str,
+    fade: f32,
+    base: Color,
+    bar: Option<crate::ScrollBarStyle>,
+) -> El {
+    let uses_scrim_wrapper = fade > 0.0 && base.a >= 1.0;
+    match (uses_scrim_wrapper, bar) {
+        (true, Some(style)) => crate::scroll_bar::attach_in_wrapper(style, scroll_key, scroll, |vp| {
+            wrap_vertical_scrims(vp, scroll_key, fade, base)
+        }),
+        (true, None) => wrap_vertical_scrims(scroll, scroll_key, fade, base),
+        (false, Some(style)) => {
+            crate::ScrollBar::scroll_bar_styled(wrap_vertical_scrims(scroll, scroll_key, fade, base), style)
+        }
+        (false, None) => wrap_vertical_scrims(scroll, scroll_key, fade, base),
+    }
+}
+
+/// Wraps a horizontal tab strip's scroll viewport with optional overflow chevrons and scroll bar.
+pub(super) fn wrap_horizontal_scroll(
+    scroll: El,
+    scroll_key: &str,
+    row_height: f32,
+    base: Color,
+    chevrons: bool,
+    bar: Option<crate::ScrollBarStyle>,
+    k: &crate::Kit,
+) -> El {
+    let bar = bar.map(|s| s.horizontal());
+    match (chevrons, bar) {
+        (true, Some(style)) => crate::scroll_bar::attach_in_wrapper(style, scroll_key, scroll, |vp| {
+            crate::ScrollOverflow::new(scroll_key.to_owned(), vp)
+                .fill(base)
+                .build(k)
+                .h(row_height)
+                .shrink()
+                .min_w(0.0)
+        }),
+        (true, None) => crate::ScrollOverflow::new(scroll_key.to_owned(), scroll)
+            .fill(base)
+            .build(k)
+            .h(row_height)
+            .shrink()
+            .min_w(0.0),
+        (false, Some(style)) => crate::ScrollBar::scroll_bar_styled(scroll, style),
+        (false, None) => scroll,
+    }
+}

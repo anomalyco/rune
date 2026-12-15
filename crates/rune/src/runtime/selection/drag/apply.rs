@@ -86,7 +86,7 @@ impl RuntimeCore {
             && access(app.states())
                 .is_some_and(|e| before_fp != Some(e.text_fingerprint()))
         {
-            change(app.states(), tx);
+            tx.with_input_cause(crate::InputCause::Drop, |tx| change(app.states(), tx));
             if let Some(edit) = access(app.states()) {
                 edit.mark_edited();
             }

@@ -551,6 +551,7 @@ unsafe fn run_event(
                     pending_pointer.sync_target = Some(crate::runtime::PointerTarget::default());
                 }
                 Effect::StartDisplayLink => {
+                    inner.wake_timer = None;
                     // SAFETY: main-thread display-link control.
                     unsafe { inner.display_link.set_paused(slot, false) };
                 }
@@ -677,6 +678,7 @@ unsafe fn run_event(
                         queue.push_back(Event::FrameDone {
                             animating: frame.animating,
                             wake_after_secs: frame.wake_after_secs,
+                            wake_from_clock_secs: frame.wake_from_clock_secs,
                         });
                     } else {
                         wake_deadline = None;
@@ -684,6 +686,7 @@ unsafe fn run_event(
                         queue.push_back(Event::FrameDone {
                             animating: false,
                             wake_after_secs: None,
+                            wake_from_clock_secs: None,
                         });
                     }
                 }
