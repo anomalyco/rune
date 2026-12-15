@@ -65,6 +65,29 @@ impl WindowHandle {
     pub(crate) fn set_keep_awake_state(&self, keep_awake: bool) {
         self.native.keep_awake.store(if keep_awake { 2 } else { 1 }, Ordering::Release);
     }
+    /// Requests (`true`) or releases (`false`) system keyboard shortcut inhibition while this
+    /// window is focused and visible, overriding [`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts).
+    ///
+    /// Safe to call from any thread; read the latest requested toggle immediately with
+    /// [`Self::inhibits_shortcuts`].
+    pub fn set_inhibit_shortcuts(&self, inhibit: bool) {
+        if self.is_closed() { return; }
+        self.set_inhibit_shortcuts_state(inhibit);
+        self.send(move |slot| WakeEvent::InhibitShortcuts(slot, inhibit));
+    }
+    /// Whether system keyboard shortcut inhibition is currently requested for this window
+    /// ([`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts), [`Self::set_inhibit_shortcuts`],
+    /// or [`crate::Tx::set_inhibit_shortcuts`]).
+    pub fn inhibits_shortcuts(&self) -> bool {
+        self.native.inhibit_shortcuts.load(Ordering::Acquire) == 2
+    }
+    pub(crate) fn seed_inhibit_shortcuts(&self, inhibit: bool) {
+        let encoded = if inhibit { 2 } else { 1 };
+        self.native.inhibit_shortcuts.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire).ok();
+    }
+    pub(crate) fn set_inhibit_shortcuts_state(&self, inhibit: bool) {
+        self.native.inhibit_shortcuts.store(if inhibit { 2 } else { 1 }, Ordering::Release);
+    }
     /// Physical desktop pixels; retained across recreation. On macOS, resolved against connected
     /// displays' backing scales; for unambiguous mixed-scale moves when physical display rects
     /// overlap, use [`Self::set_logical_position`]. Unsupported on Wayland.

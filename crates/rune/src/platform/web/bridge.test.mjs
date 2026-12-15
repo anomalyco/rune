@@ -6273,6 +6273,70 @@ test('syncMods forwards CapsLock, NumLock, ScrollLock, AltGraph, and Hyper from 
     }
 });
 
+test('syncInhibitShortcuts locks in fullscreen when focused, unlocks on blur/exit/disable/destroy, and reports unsupported', async () => {
+    const { win, doc, h, events } = setup();
+    doc.visibilityState = 'visible';
+    doc.hasFocus = () => true;
+    const root = doc.documentElement;
+    let lockCalls = 0;
+    let unlockCalls = 0;
+    const prevKeyboard = globalThis.navigator.keyboard;
+    try {
+        // Missing navigator.keyboard reports unsupported.
+        delete globalThis.navigator.keyboard;
+        bridge.syncInhibitShortcuts(h, true);
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit'), [{ kind: 'shortcuts_inhibit', status: 'unsupported' }]);
+        bridge.syncInhibitShortcuts(h, false);
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit').at(-1), { kind: 'shortcuts_inhibit', status: 'inactive' });
+
+        // With navigator.keyboard: stays inactive outside fullscreen, locks on fullscreen enter.
+        globalThis.navigator.keyboard = {
+            lock() { lockCalls++; return Promise.resolve(); },
+            unlock() { unlockCalls++; },
+        };
+        bridge.syncInhibitShortcuts(h, true);
+        await Promise.resolve();
+        assert.equal(lockCalls, 0, 'must not call keyboard.lock() outside fullscreen');
+
+        doc.fullscreenElement = root;
+        doc.dispatchEvent({ type: 'fullscreenchange' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(lockCalls, 1);
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit').at(-1), { kind: 'shortcuts_inhibit', status: 'active' });
+
+        // Blur unlocks immediately and reports inactive.
+        win.dispatchEvent({ type: 'blur' });
+        assert.equal(unlockCalls, 1);
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit').at(-1), { kind: 'shortcuts_inhibit', status: 'inactive' });
+
+        // Refocus re-locks while still in fullscreen.
+        win.dispatchEvent({ type: 'focus' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(lockCalls, 2);
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit').at(-1), { kind: 'shortcuts_inhibit', status: 'active' });
+
+        // Fullscreen exit unlocks immediately.
+        doc.fullscreenElement = null;
+        doc.dispatchEvent({ type: 'fullscreenchange' });
+        assert.equal(unlockCalls, 2);
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit').at(-1), { kind: 'shortcuts_inhibit', status: 'inactive' });
+
+        // Re-enter fullscreen and destroy unlocks cleanly.
+        doc.fullscreenElement = root;
+        doc.dispatchEvent({ type: 'fullscreenchange' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(lockCalls, 3);
+    } finally {
+        bridge.destroy(h);
+        if (prevKeyboard === undefined) delete globalThis.navigator.keyboard;
+        else globalThis.navigator.keyboard = prevKeyboard;
+    }
+    assert.equal(unlockCalls, 3);
+});
+
 test('syncKeepAwake acquires, stays idempotent, releases on disable, and releases on destroy', async () => {
     const { doc, h } = setup();
     doc.visibilityState = 'visible';

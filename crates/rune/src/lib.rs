@@ -564,6 +564,7 @@ pub use platform::scroll_bars::current_runtime_id;
 pub use platform::scroll_bars::{
     ScrollBars, system_scroll_bars, system_scroller_jumps, system_scroller_overlay,
 };
+pub use platform::shortcuts_inhibit::ShortcutsInhibitStatus;
 #[cfg(target_arch = "wasm32")]
 pub use platform::web;
 /// Windows: raises this process's threads whose name passes the filter to a priority floor, walking

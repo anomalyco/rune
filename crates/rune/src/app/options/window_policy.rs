@@ -50,6 +50,15 @@ impl<S: 'static> App<S> {
         ///     .run();
         /// ```
         keep_awake(keep_awake: bool) => keep_awake;
+        /// Requests that this focused window receive system keyboard shortcuts instead of the
+        /// desktop shell or compositor (default `false`). Toggle at runtime with
+        /// [`Tx::set_inhibit_shortcuts`](crate::Tx::set_inhibit_shortcuts) or
+        /// [`WindowHandle::set_inhibit_shortcuts`](crate::WindowHandle::set_inhibit_shortcuts),
+        /// and observe live state via
+        /// [`Cx::shortcuts_inhibit_status`](crate::Cx::shortcuts_inhibit_status).
+        ///
+        /// Released immediately on blur, hide, minimize, close, drop, or disabling.
+        inhibit_shortcuts(inhibit: bool) => inhibit_shortcuts;
         /// Initial mobile system chrome preferences (supported orientations, status bar visibility
         /// and style, home indicator auto-hide, and deferred screen-edge system gestures). Applied
         /// natively on iOS (`UIViewController`); stored as a zero-overhead no-op on desktop and

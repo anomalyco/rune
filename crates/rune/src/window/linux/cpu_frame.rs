@@ -210,7 +210,7 @@ impl Host {
         install_cpu_win(self, window, a11y, native, init);
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);
-        self.sync_keep_awake();
+        self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
         self.apply_placement(event_loop);
         if !self.announce_created(false) { return Ok(()); }
         sync_cpu_win_after_create(self, visible);

@@ -157,7 +157,7 @@ impl Measurement<'_> {
             primary_pointer_read: None,
             edr_headroom_read: None,
             shader_status_reads: None,
-            network_status_read: None,
+            network_status_read: None, shortcuts_inhibit_status_read: None,
             clock_generation_read: None,
             view_wall_wake: None,
             app_drag_read: None,

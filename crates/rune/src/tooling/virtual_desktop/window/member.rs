@@ -108,6 +108,10 @@ impl Member for Window {
                     if let Some(h) = &self.handle { h.set_keep_awake_state(on); }
                     self.app.rt_mut().set_keep_awake(on);
                 }
+                WakeEvent::InhibitShortcuts(_, on) => {
+                    if let Some(h) = &self.handle { h.set_inhibit_shortcuts_state(on); }
+                    self.app.rt_mut().set_inhibit_shortcuts(on);
+                }
                 WakeEvent::SystemChrome(_, chrome) => {
                     if let Some(h) = &self.handle { h.set_system_chrome_state(chrome); }
                     _ = self.app.rt_mut().set_system_chrome(chrome);
@@ -219,6 +223,11 @@ impl Member for Window {
                 && let Some(h) = &self.handle
             {
                 h.set_keep_awake_state(keep_awake);
+            }
+            if let Some(inhibit) = rt.host.window_inhibit_shortcuts.take()
+                && let Some(h) = &self.handle
+            {
+                h.set_inhibit_shortcuts_state(inhibit);
             }
             if let Some(chrome) = rt.host.system_chrome.take_change().copied()
                 && let Some(h) = &self.handle

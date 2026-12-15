@@ -42,6 +42,7 @@ pub(super) struct PendingApp {
     pub(super) preserve_host_focus: bool,
     pub(super) srgb_blend: bool,
     pub(super) keep_awake: bool,
+    pub(super) inhibit_shortcuts: bool,
     pub(super) confirm_leave: bool,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
@@ -388,6 +389,7 @@ impl<S: 'static> TypedWebApp<S> {
         window_key: Option<String>,
         automation: bool,
         keep_awake: bool,
+        inhibit_shortcuts: bool,
         #[cfg(debug_assertions)] restore_key: Option<String>,
     ) -> StartFn {
         let use_shared = super::web_math::islands::app_uses_shared_islands(&app);
@@ -423,6 +425,7 @@ impl<S: 'static> TypedWebApp<S> {
             rt.core_mut().set_window_key(window_key.as_deref());
             rt.core_mut().set_subtree_capture_hosted(true);
             rt.core_mut().host.keep_awake = keep_awake;
+            rt.core_mut().host.inhibit_shortcuts = inhibit_shortcuts;
             rt.core_mut().host.web_automation = automation;
             let menus = crate::native_menu::MenuGuard::attach(&shared, false);
             let shortcuts = crate::shortcuts::Guard::attach(&shared, wake, false, false);
@@ -435,6 +438,7 @@ impl<S: 'static> TypedWebApp<S> {
                     test_id_attribute,
                     web_automation: automation,
                     keep_awake,
+                    inhibit_shortcuts,
                     cpu_first,
                 };
                 let shared_rt = super::web_math::islands::SharedIslandRuntime::from_primary(
@@ -521,6 +525,7 @@ impl<S: 'static> TypedWebApp<S> {
         let preserve_host_focus = app.preserve_host_focus;
         let srgb_blend = app.runtime.srgb_blend;
         let keep_awake = app.keep_awake;
+        let inhibit_shortcuts = app.inhibit_shortcuts;
         let confirm_leave = app.confirm_leave;
         let ambient_period = app.ambient_period;
         let unfocused_period = app.unfocused_period;
@@ -548,6 +553,7 @@ impl<S: 'static> TypedWebApp<S> {
             Some(window_key.clone()),
             automation,
             keep_awake,
+            inhibit_shortcuts,
             #[cfg(debug_assertions)]
             restore_key,
         );
@@ -564,6 +570,7 @@ impl<S: 'static> TypedWebApp<S> {
             preserve_host_focus,
             srgb_blend,
             keep_awake,
+            inhibit_shortcuts,
             confirm_leave,
             ambient_period,
             unfocused_period,

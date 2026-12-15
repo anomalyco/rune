@@ -42,6 +42,8 @@ impl PendingInCanvasWindow {
         let on_active_trim = app.on_active_trim;
         let keep_awake = app.keep_awake;
         handle.seed_keep_awake(keep_awake);
+        let inhibit_shortcuts = app.inhibit_shortcuts;
+        handle.seed_inhibit_shortcuts(inhibit_shortcuts);
         let default_size = app.spec.size;
         let min_content = options
             .min_size

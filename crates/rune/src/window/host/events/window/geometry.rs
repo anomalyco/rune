@@ -346,6 +346,7 @@ impl Host {
             l.arm_frame_cap_urgent();
             app.rt_mut().settle_reveal();
         }
+        self.on_shortcuts_inhibit_minimized(minimized || size.width == 0 || size.height == 0);
         if size.width == 0 || size.height == 0 {
             self.secure_input.set(false);
             #[cfg(x11)]

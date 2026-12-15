@@ -207,6 +207,8 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         keep_awake(keep_awake: bool);
+        /// Deliver system keyboard shortcuts to this window while focused, like [`App::inhibit_shortcuts`].
+        inhibit_shortcuts(inhibit: bool);
         /// Initial mobile system chrome preferences, like [`App::system_chrome`].
         system_chrome(chrome: crate::SystemChrome);
         /// Preferred native light or dark chrome for this window, like [`App::color_scheme`].

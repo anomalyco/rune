@@ -189,6 +189,7 @@ impl Browser {
         let dev_state_key = pending.dev_state_key.take();
         let fit_height = pending.fit_height;
         let keep_awake = pending.keep_awake;
+        let inhibit_shortcuts = pending.inhibit_shortcuts;
         let confirm_leave = pending.confirm_leave;
         let ambient_period = pending.ambient_period;
         let unfocused_period = pending.unfocused_period;
@@ -457,6 +458,9 @@ impl Browser {
         }));
         if keep_awake {
             input::sync_keep_awake(&input.handle, true);
+        }
+        if inhibit_shortcuts {
+            input::sync_inhibit_shortcuts(&input.handle, true);
         }
         _ = app.set_network_status(network::current_status());
         let lifecycle =

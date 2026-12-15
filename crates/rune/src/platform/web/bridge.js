@@ -546,6 +546,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         selection: null, copyText: '', composing: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
+        inhibitShortcutsWanted: false, shortcutsLocked: false, shortcutsLockPending: false, shortcutsLockGen: 0, shortcutsInhibitStatus: 'inactive',
         fullScreen: false,
         touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, wheelMetaQueue: [], touchHoldConfirm: null, activeTouchId: null, activeTouchIds: new Set(), activePointerIds: new Set(), a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
@@ -1130,8 +1131,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         h.ctClientY = NaN;
         updateClickThrough(h, false);
     };
-    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession(); noteNativeViewIframeFocus(h); });
-    listen(window, 'focus', () => { if (h.key && h.domFocused && !isFieldFocused(h)) scheduleReconcile(false); });
+    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession(); noteNativeViewIframeFocus(h); releaseKeyboardLock(h, 'inactive'); });
+    listen(window, 'focus', () => { if (h.key && h.domFocused && !isFieldFocused(h)) scheduleReconcile(false); reconcileKeyboardLock(h); });
     listen(document, 'visibilitychange', () => {
         if (document.hidden) {
             h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession();
@@ -1182,6 +1183,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (active === h.fullScreen) return;
         h.fullScreen = active;
         send({ kind: 'fullscreen', active });
+        reconcileKeyboardLock(h);
     };
     listen(document, 'fullscreenchange', onFullScreenChange);
     listen(document, 'webkitfullscreenchange', onFullScreenChange);
@@ -2334,8 +2336,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     }
     listen(document, 'visibilitychange', () => {
         if (h.disposed) return;
-        if (document.visibilityState === 'visible' && h.keepAwakeWanted) {
-            requestWakeLock(h);
+        if (document.visibilityState === 'visible') {
+            if (h.keepAwakeWanted) requestWakeLock(h);
+            reconcileKeyboardLock(h);
+        } else {
+            releaseKeyboardLock(h, 'inactive');
         }
     });
     if (ctEnabled) {
@@ -3090,6 +3095,90 @@ export function syncKeepAwake(h, enabled) {
         return;
     }
     requestWakeLock(h);
+}
+
+function reportShortcutsInhibitStatus(h, status) {
+    if (h.shortcutsInhibitStatus === status) return;
+    h.shortcutsInhibitStatus = status;
+    if (!h.disposed && typeof h.send === 'function') {
+        h.send({ kind: 'shortcuts_inhibit', status });
+    }
+}
+
+function releaseKeyboardLock(h, reportStatus = 'inactive') {
+    h.shortcutsLockGen++;
+    h.shortcutsLockPending = false;
+    if (h.shortcutsLocked) {
+        h.shortcutsLocked = false;
+        try { globalThis.navigator?.keyboard?.unlock?.(); } catch {}
+    }
+    reportShortcutsInhibitStatus(h, reportStatus);
+}
+
+function reconcileKeyboardLock(h) {
+    if (h.disposed || !h.inhibitShortcutsWanted) {
+        releaseKeyboardLock(h, 'inactive');
+        return;
+    }
+    const kb = globalThis.navigator?.keyboard;
+    if (!kb || typeof kb.lock !== 'function') {
+        releaseKeyboardLock(h, 'unsupported');
+        return;
+    }
+    const focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+    const visible = typeof document.visibilityState === 'string' ? document.visibilityState === 'visible' : !document.hidden;
+    if (!focused || !visible || !isHandleFullScreen(h)) {
+        releaseKeyboardLock(h, 'inactive');
+        return;
+    }
+    if (h.shortcutsLocked || h.shortcutsLockPending) return;
+    const gen = ++h.shortcutsLockGen;
+    h.shortcutsLockPending = true;
+    let req;
+    try {
+        req = Promise.resolve(kb.lock());
+    } catch {
+        h.shortcutsLockPending = false;
+        reportShortcutsInhibitStatus(h, 'inactive');
+        return;
+    }
+    req.then(
+        () => {
+            const stillFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+            const stillVisible = typeof document.visibilityState === 'string' ? document.visibilityState === 'visible' : !document.hidden;
+            if (h.shortcutsLockGen !== gen || h.disposed || !h.inhibitShortcutsWanted || !stillFocused || !stillVisible || !isHandleFullScreen(h)) {
+                try { globalThis.navigator?.keyboard?.unlock?.(); } catch {}
+                if (h.shortcutsLockGen === gen) {
+                    h.shortcutsLockPending = false;
+                    h.shortcutsLocked = false;
+                    reportShortcutsInhibitStatus(h, 'inactive');
+                }
+                return;
+            }
+            h.shortcutsLockPending = false;
+            h.shortcutsLocked = true;
+            reportShortcutsInhibitStatus(h, 'active');
+        },
+        () => {
+            if (h.shortcutsLockGen === gen) {
+                h.shortcutsLockPending = false;
+                h.shortcutsLocked = false;
+                reportShortcutsInhibitStatus(h, 'inactive');
+            }
+        },
+    );
+}
+
+// Requests or releases the Keyboard Lock API (`navigator.keyboard.lock()`) while this handle is
+// focused and in fullscreen, releasing immediately on blur, fullscreen exit, hide, disable, or destroy.
+export function syncInhibitShortcuts(h, enabled) {
+    const want = !!enabled && !h.disposed;
+    h.inhibitShortcutsWanted = want;
+    if (!want) {
+        releaseKeyboardLock(h, 'inactive');
+        return;
+    }
+    reconcileKeyboardLock(h);
 }
 
 // Upgrades an already-active plain pointer lock to `{ unadjustedMovement: true }` in place
@@ -6835,6 +6924,7 @@ export async function writePickedFile(id, bytes) {
 }
 export function destroy(h) {
     syncKeepAwake(h, false);
+    syncInhibitShortcuts(h, false);
     h.cancelFilePicker?.();
     exitPointerLock(h);
     closeMenu(h, false);

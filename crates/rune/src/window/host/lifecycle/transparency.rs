@@ -504,7 +504,7 @@ impl Host {
     /// app state, and in-view keyboard focus intact. Fires `on_window_released` once; never runs
     /// `on_close`.
     fn teardown_native_window_keeping_gpu(&mut self, was_shown: bool) {
-        self.idle_inhibit.release();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
         self.assert_no_live_frame_texture();
         if was_shown {

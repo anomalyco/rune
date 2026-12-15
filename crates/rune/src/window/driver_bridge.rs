@@ -151,7 +151,7 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| rt.physical_with_fallback(app, event, key))
     }
 
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(not(target_arch = "wasm32"))]
     fn physical_with_modifier(&mut self, event: crate::PhysicalInput, key: Option<crate::KeyEvent>, logical_modifier: Option<crate::Modifier>) -> bool {
         self.driver(|rt, app| rt.physical_then_with_modifier(app, event, key, None, None, logical_modifier))
     }

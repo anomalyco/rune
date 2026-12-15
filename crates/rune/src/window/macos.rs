@@ -236,7 +236,7 @@ mod live {
             install_cpu_win(self, window, a11y, native, init);
             self.sync_window_backdrop(false);
             self.sync_macos_window_background();
-            self.sync_keep_awake();
+            self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
             self.sync_window_opacity_on_create();
             self.apply_placement(event_loop);
             if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }
