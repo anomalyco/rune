@@ -89,23 +89,40 @@ pub(in crate::paragraphs) fn reserve_paragraph_growth(v: &mut Vec<Paragraph>, ad
     }
 }
 
+const PAGE_BYTES: usize = 4096;
+
+const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+const fn page_align_records(elem_size: usize) -> usize {
+    PAGE_BYTES / gcd_usize(PAGE_BYTES, elem_size)
+}
+
+const PAGE_ALIGN_RECORDS: usize = page_align_records(size_of::<Paragraph>());
+const _: () = assert!((PAGE_ALIGN_RECORDS * size_of::<Paragraph>()) % PAGE_BYTES == 0);
+
+#[inline]
+fn large_paragraph_growth_target(len: usize, additional: usize, elem_size: usize) -> Option<usize> {
+    let growth = additional.max(len / 8);
+    let base = len.checked_add(growth)?;
+    let align_records = page_align_records(elem_size);
+    Some(base.checked_next_multiple_of(align_records).unwrap_or(base))
+}
+
 #[cold]
 #[inline(never)]
 fn reserve_paragraph_growth_large(v: &mut Vec<Paragraph>, additional: usize) {
-    const PAGE_BYTES: usize = 4096;
     let len = v.len();
-    let growth = additional.max(len / 8);
-    let Some(mut target) = len.checked_add(growth) else {
+    let Some(target) = large_paragraph_growth_target(len, additional, size_of::<Paragraph>()) else {
         v.reserve_exact(additional);
         return;
     };
-    let elem = size_of::<Paragraph>();
-    if let Some(raw_bytes) = target.checked_mul(elem)
-        && let Some(padded) = raw_bytes.checked_add(PAGE_BYTES - 1)
-    {
-        let aligned_bytes = padded & !(PAGE_BYTES - 1);
-        target = target.max(aligned_bytes / elem);
-    }
     if v.try_reserve_exact(target - len).is_err() {
         v.reserve_exact(additional);
     }

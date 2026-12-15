@@ -46,12 +46,13 @@ fn dummy_paragraph(empty: &Rc<Layout<Ink>>) -> Paragraph {
 }
 
 fn expected_large_cap(len: usize, additional: usize) -> usize {
-    const PAGE_BYTES: usize = 4096;
-    let growth = additional.max(len / 8);
-    let mut target = len + growth;
-    let elem = size_of::<Paragraph>();
-    let aligned_bytes = (target * elem + PAGE_BYTES - 1) & !(PAGE_BYTES - 1);
-    target = target.max(aligned_bytes / elem);
+    let min_target = len + additional.max(len / 8);
+    let target = min_target.div_ceil(PAGE_ALIGN_RECORDS) * PAGE_ALIGN_RECORDS;
+    assert_eq!(
+        (target * size_of::<Paragraph>()) % PAGE_BYTES,
+        0,
+        "target capacity {target} must be an exact 4 KiB page multiple"
+    );
     target
 }
 
@@ -139,6 +140,11 @@ fn reserve_paragraph_growth_below_at_and_above_pool_cap() {
         reserve_paragraph_growth(&mut v, 1);
         let expected = expected_large_cap(len, 1);
         assert_eq!(v.capacity(), expected, "len={len}: expected page-aligned +12.5% capacity");
+        assert_eq!(
+            (v.capacity() * size_of::<Paragraph>()) % PAGE_BYTES,
+            0,
+            "len={len}: allocated bytes must be an exact 4 KiB OS page multiple"
+        );
         assert!(v.capacity() < len * 2, "len={len}: must not double capacity");
         assert!(v.capacity() >= len + len / 8, "len={len}: must keep >= len/8 headroom");
 
@@ -159,8 +165,33 @@ fn reserve_paragraph_growth_below_at_and_above_pool_cap() {
     reserve_paragraph_growth(&mut burst, burst_add);
     let expected_burst = expected_large_cap(burst_len, burst_add);
     assert_eq!(burst.capacity(), expected_burst);
+    assert_eq!((burst.capacity() * size_of::<Paragraph>()) % PAGE_BYTES, 0);
     assert!(burst.capacity() >= burst_len + burst_add);
     assert!(burst.capacity() < burst_len * 2);
+
+    // Pure alignment check across both 64-bit (64 B) and 32-bit (56 B) Paragraph element sizes.
+    assert_eq!(page_align_records(64), 64);
+    assert_eq!(page_align_records(56), 512);
+    for (elem_size, len, add, want) in [
+        (64usize, 4_097usize, 1usize, 4_672usize),
+        (64, 5_001, 1, 5_632),
+        (64, 8_191, 1, 9_216),
+        (56, 4_097, 1, 5_120),
+        (56, 5_001, 1, 5_632),
+        (56, 5_632, 1, 6_656),
+        (56, 8_191, 1, 9_216),
+        (56, 5_000, 1_500, 6_656),
+    ] {
+        let target = large_paragraph_growth_target(len, add, elem_size).expect("no overflow");
+        assert_eq!(target, want, "elem_size={elem_size}, len={len}, add={add}");
+        assert_eq!(
+            (target * elem_size) % PAGE_BYTES,
+            0,
+            "elem_size={elem_size}, len={len}, add={add}: target={target} must align to 4 KiB"
+        );
+        assert!(target >= len + add.max(len / 8));
+        assert!(target < len * 2);
+    }
 }
 
 #[test]
@@ -276,7 +307,7 @@ fn owned_splice_caps_large_settled_doc_growth_with_cold_parity() {
     // Insert 650 single newlines, splitting unique lines `100..750` into `pXXXX` + `qXXXX`.
     for step in 0..650usize {
         let at = 100 * 11 + 5 + step * 12;
-        assert_eq!(&doc[at - 5..at + 5], format!("p{:04}q{:04}", 100 + step));
+        assert_eq!(&doc[at - 5..at + 5], format!("p{0:04}q{0:04}", 100 + step));
         doc.insert(at, '\n');
         hash = note_splice_edit(&doc, model, rev, hash, at, 0, 1);
         rev += 1;
