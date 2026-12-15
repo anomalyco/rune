@@ -11,7 +11,7 @@ mod source_copy;
 
 pub(crate) use blocks::WINDOW_BLOCKS_MIN;
 #[cfg(test)]
-pub(super) use blocks::{estimate_top_block_height, style_estimates_digest};
+pub(in crate::markdown) use blocks::{estimate_top_block_height, style_estimates_digest};
 pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};

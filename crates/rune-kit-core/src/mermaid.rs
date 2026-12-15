@@ -348,7 +348,8 @@ mod tests {
 
         let valid = "flowchart TD\n  A[Start] --> B[Next]\n";
         let over_limit = "flowchart TD\n  A[Start] --> B[Next]\n  B --> C[Done]\n";
-        let broken = "flowchart TD\n  not valid syntax\n";
+        let over_limit_more = "flowchart TD\n  A[Start] --> B[Next]\n  B --> C[Done]\n  not valid syntax\n";
+        let replaced = "flowchart TD\n  not valid syntax\n";
 
         // Verify re-exported standalone rendering helpers work with diagram_style/diagram_hover.
         assert!(prepare_drawing(valid, &ds, hover_mode, hover_color).is_some());
@@ -372,19 +373,32 @@ mod tests {
                 .expect("item limit overflow while open holds last good drawing");
         assert!(held_limit.held, "ItemLimitExceeded while open must hold last good drawing");
 
-        // Transient syntax failure while open also holds the last good drawing (`held == true`).
-        let held_err: FenceDrawing =
-            try_render_streaming_fence(broken, &ds, hover_mode, hover_color, fence)
-                .expect("transient syntax error while open holds last good drawing");
-        assert!(held_err.held, "transient parse failure while open must hold last good drawing");
+        // Appending a further bad line while preserving the valid prefix continues to hold (`held == true`).
+        let held_more: FenceDrawing =
+            try_render_streaming_fence(over_limit_more, &ds, hover_mode, hover_color, fence)
+                .expect("extended failing prefix while open keeps holding last good drawing");
+        assert!(held_more.held, "extended failing prefix must keep holding last good drawing");
 
         // Public `diagram(...)` honours the held fence while open, and forgets + falls back on close.
         assert!(diagram(over_limit, &md, FenceState::new(true, true), Some(fence)).is_some());
         assert!(diagram(over_limit, &md, FenceState::new(true, false), Some(fence)).is_none());
 
+        // Non-prefix replacement is never held: replacing the valid prefix surfaces the error.
+        let seeded = try_render_streaming_fence(valid, &ds, hover_mode, hover_color, fence)
+            .expect("re-seed fence for replacement check");
+        assert!(!seeded.held);
+        assert_eq!(
+            try_render_streaming_fence(replaced, &ds, hover_mode, hover_color, fence).err(),
+            Some(MermaidError::NoItems {
+                diagram: "flowchart".into(),
+                line: Some(2),
+                statement: Some("not valid syntax".into()),
+            }),
+        );
+
         // Direct `forget_fence` drops held state so the next failing draw surfaces the real error.
         let seeded = try_render_streaming_fence(valid, &ds, hover_mode, hover_color, fence)
-            .expect("re-seed fence");
+            .expect("re-seed fence for forget_fence check");
         assert!(!seeded.held);
         forget_fence(fence);
         assert_eq!(

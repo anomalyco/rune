@@ -425,9 +425,9 @@ fn h5_h6_heading_styles_and_margins_cascade_override_estimate_and_hash() {
     assert_ne!(hasher.hash_one(&base), hasher.hash_one(base.clone().heading_margin(5, 13.0, 4.0)));
     assert_ne!(hasher.hash_one(&base), hasher.hash_one(base.clone().heading_margin(6, 9.0, 2.0)));
 
-    let doc = "#### Four\n\n##### Five\n\n###### Six\n";
-    let md = Markdown::new(doc);
-    let (blocks, _, _, _, _, maps) = parse_doc(doc, true);
+    const DOC: &str = "#### Four\n\n##### Five\n\n###### Six\n";
+    let md = Markdown::new(DOC);
+    let (blocks, _, _, _, _, maps) = parse_doc(DOC, true);
     let big_h5 = base.clone().heading_font(5, rune::TextStyle { size: 28.0, weight: 600.0, line_height: 36.0, ..base.body });
     let big_h6 = base.clone().heading_font(6, rune::TextStyle { size: 32.0, weight: 600.0, line_height: 44.0, ..base.body });
     assert_ne!(style_estimates_digest(&md, &base), style_estimates_digest(&md, &big_h5));
@@ -445,7 +445,7 @@ fn h5_h6_heading_styles_and_margins_cascade_override_estimate_and_hash() {
     let mut rt = Runtime::new(
         distinct,
         |st: &MarkdownStyle, _: &mut Cx<MarkdownStyle>| {
-            col().w(480.0).child(Markdown::new(doc).render(st).key("md"))
+            col().w(480.0).child(Markdown::new(DOC).render(st).key("md"))
         },
         (480.0, 400.0),
         Env::new(false, 1.0),

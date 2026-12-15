@@ -11,7 +11,7 @@ use super::chunks::{BlockCursor, ChunkIndex};
 use super::{Renderer, collapsed_bottom, collapsed_top, rendered_keys};
 use stack::RenderFrame;
 #[cfg(test)]
-pub(super) use estimate::{estimate_top_block_height, style_estimates_digest};
+pub(in crate::markdown) use estimate::{estimate_top_block_height, style_estimates_digest};
 pub(crate) use window::WINDOW_BLOCKS_MIN;
 
 impl Renderer<'_> {
