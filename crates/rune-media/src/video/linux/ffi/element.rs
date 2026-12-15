@@ -12,7 +12,9 @@ use crate::video::linux::abi::{
     G_TYPE_STRING, GValue, GstApi, GstState, GstStateChange, has_property,
 };
 use crate::video::linux::lifecycle::MediaStreamSlot;
-use crate::video::linux::state::{format_missing_element_error, is_playsink_element_name};
+use crate::video::linux::state::{
+    GST_CLOCK_TIME_NONE, format_missing_element_error, is_playsink_element_name,
+};
 
 use super::{GstBusRef, GstCapsRef, GstSampleRef};
 
@@ -60,8 +62,28 @@ impl GstElementRef {
         GstStateChange::from_raw(ret)
     }
 
-    pub(in crate::video::linux) fn set_null(&self) {
-        let _state = self.set_state(GstState::Null);
+    /// Transitions this element to `GST_STATE_NULL` and returns `true` only when `GST_STATE_NULL`
+    /// is confirmed (`Success` / `NoPreroll`, or settled via `gst_element_get_state` if `Async`).
+    pub(in crate::video::linux) fn set_null(&self) -> bool {
+        match self.set_state(GstState::Null) {
+            GstStateChange::Success | GstStateChange::NoPreroll => true,
+            GstStateChange::Async => {
+                let Some(get_state) = self.api.gst_element_get_state else {
+                    return false;
+                };
+                let mut current: c_int = 0;
+                let mut pending: c_int = 0;
+                // SAFETY: `self.ptr` is a live `GstElement*`; `current` and `pending` are valid
+                // out-pointers. `GST_CLOCK_TIME_NONE` waits for the pending transition to settle.
+                let ret =
+                    unsafe { get_state(self.ptr, &mut current, &mut pending, GST_CLOCK_TIME_NONE) };
+                matches!(
+                    GstStateChange::from_raw(ret),
+                    GstStateChange::Success | GstStateChange::NoPreroll
+                ) && current == GstState::Null as c_int
+            }
+            GstStateChange::Failure => false,
+        }
     }
 
     /// Sends `GST_EVENT_FLUSH_START` to unblock streaming threads waiting downstream.

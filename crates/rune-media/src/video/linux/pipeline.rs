@@ -46,8 +46,9 @@ struct DetachedPlaybin {
 
 impl Drop for DetachedPlaybin {
     fn drop(&mut self) {
-        self.playbin.set_null();
-        if let Some(lc) = &self.dmabuf_lifecycle {
+        if self.playbin.set_null()
+            && let Some(lc) = &self.dmabuf_lifecycle
+        {
             lc.mark_pipeline_stopped();
         }
     }
@@ -99,7 +100,7 @@ impl GstPipeline {
         }
         if let Some(appsink) = self.appsink.take() {
             appsink.send_flush_start();
-            appsink.set_null();
+            let _ = appsink.set_null();
             drop(appsink);
         }
         let all_non_playsink_stopped =
@@ -136,8 +137,9 @@ impl GstPipeline {
                 }
             } else {
                 playbin.send_flush_start();
-                playbin.set_null();
-                if let Some(lc) = deferred_dmabuf {
+                if playbin.set_null()
+                    && let Some(lc) = deferred_dmabuf
+                {
                     lc.mark_pipeline_stopped();
                 }
                 drop(playbin);

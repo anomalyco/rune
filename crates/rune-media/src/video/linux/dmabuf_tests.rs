@@ -983,7 +983,7 @@ fn worker_handle_missing_file_fails_asynchronously_via_waker() {
     let (lock, cv) = &*woken;
     let guard = lock.lock().unwrap();
     let (guard, _) = cv
-        .wait_timeout_while(guard, Duration::from_secs(5), |&(waker, win)| !(waker && win))
+        .wait_timeout_while(guard, Duration::from_secs(5), |flags| !(flags.0 && flags.1))
         .unwrap();
     assert!(guard.0, "worker must wake Player::set_waker on async missing-file failure");
     assert!(guard.1, "worker must also wake registered windows");
