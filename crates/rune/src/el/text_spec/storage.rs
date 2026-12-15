@@ -23,29 +23,6 @@ pub(crate) struct TrailingLastLine {
     pub(crate) child: u32,
 }
 
-/// Rich-copy metadata kept on a demoted read-only `text_input` so selection copy preserves
-/// display-transformed model bytes, pre-evaluated `El::pill_copy_text` payloads (retaining no
-/// closures at rest), and rich HTML markup.
-#[derive(Clone)]
-pub(crate) struct RichCopySpec {
-    pub(crate) edit: crate::edit::TextEdit,
-    pub(crate) pill_replacements: Vec<(usize, usize, String)>,
-}
-
-impl RichCopySpec {
-    pub(crate) fn retained_bytes(&self) -> usize {
-        let mut bytes = self
-            .edit
-            .text
-            .capacity()
-            .saturating_add(vec_cap_bytes(&self.pill_replacements));
-        for (_, _, s) in &self.pill_replacements {
-            bytes = bytes.saturating_add(s.capacity());
-        }
-        bytes
-    }
-}
-
 /// Common cold scalars kept inline (<= 96 B) so texts that only set `selection_color`,
 /// `copy_breaks`, `copy_prefix`, or `span_radius` avoid allocating the ~1.2 KiB [`TextRare`] tables.
 /// Rare fields auto-deref through `rare: Cold<TextRare>` with zero allocation on reads.

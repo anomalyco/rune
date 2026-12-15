@@ -456,7 +456,8 @@ fn dynamic_readonly_toggle_drops_focus_cleanly_and_restores_without_stealing() {
         b: TextEdit,
     }
 
-    fn view(s: &State, _: &mut Cx<State>) -> El {
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.no_focus_rescue();
         col()
             .key("doc")
             .size(360.0, 180.0)
@@ -488,7 +489,7 @@ fn dynamic_readonly_toggle_drops_focus_cleanly_and_restores_without_stealing() {
     rt.frame(0.0);
 
     // Focus field `a` while editable.
-    rt.update(|_, tx| tx.focus("a"));
+    rt.update(|_, tx| tx.focus("a", false));
     rt.frame(0.0);
     assert!(rt.core().focused_input().is_some(), "editable `a` should be focused_input");
     assert!(elem(&rt, "a").focused);
@@ -506,7 +507,7 @@ fn dynamic_readonly_toggle_drops_focus_cleanly_and_restores_without_stealing() {
     assert_eq!(rt.copy_text().as_deref(), Some("Editable A"));
 
     // Focus `b`, then toggle `a` back to editable: `a` must become an editable input without stealing focus from `b`.
-    rt.update(|_, tx| tx.focus("b"));
+    rt.update(|_, tx| tx.focus("b", false));
     rt.frame(0.0);
     assert!(elem(&rt, "b").focused);
 
@@ -514,4 +515,125 @@ fn dynamic_readonly_toggle_drops_focus_cleanly_and_restores_without_stealing() {
     rt.frame(0.0);
     assert!(node_of(&rt, "a").input.is_some(), "`a` should restore InputSpec when read_only=false");
     assert!(elem(&rt, "b").focused, "`b` must retain focus when `a` toggles back to editable");
+}
+
+#[test]
+fn secure_ancestor_virtual_rows_never_demote_or_copy_mounted_or_pinned_inputs() {
+    struct State {
+        rows: Vec<TextEdit>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let f = style();
+        col()
+            .key("doc")
+            .w_full()
+            .h_full()
+            .selection_group(true)
+            .child(text("Header").key("hdr").font(f).selectable(true))
+            .child(
+                col().secure().child(
+                    col()
+                        .key("vp")
+                        .w(360.0)
+                        .h(60.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(
+                            col()
+                                .key("sec-list")
+                                .w_full()
+                                .growth(GrowthSpec::default())
+                                .virtual_overscan(0.0, 0.0)
+                                .virtual_rows(
+                                    s.rows.len(),
+                                    24.0,
+                                    |_: &State, i| Cow::Owned(format!("srow-{i}")),
+                                    move |st: &State, i| {
+                                        text_input(&st.rows[i], f)
+                                            .key("secret-cell")
+                                            .h(24.0)
+                                            .w(320.0)
+                                            .read_only(true)
+                                            .selectable(true)
+                                    },
+                                ),
+                        ),
+                ),
+            )
+            .child(text("Footer").key("ftr").font(f).selectable(true))
+    }
+
+    let rows = (0..10).map(|i| TextEdit::new(format!("secret-token-{i}"))).collect();
+    let mut rt = Runtime::new(State { rows }, view, (360.0, 140.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Mounted rows under `.secure()` ancestor stay `InputSpec` and never demote.
+    for n in rt.core().tree.nodes.iter().filter(|n| n.key.as_deref() == Some("secret-cell")) {
+        assert!(n.input.is_some(), "secure ancestor must prevent virtual-row input demotion");
+        assert!(!n.text().is_some_and(|t| t.selectable));
+    }
+
+    // Select all across doc, scroll the secure virtual list to exercise pinned/offscreen walks, and copy.
+    rt.update(|_, tx| tx.select_all_text("doc"));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_to_y("vp", 120.0));
+    settle(&mut rt);
+
+    let copied = rt.copy_text().expect("header and footer remain selectable");
+    assert_eq!(copied, "Header\nFooter");
+    assert!(!copied.contains("secret-token"), "secure virtual rows must never leak: {copied:?}");
+}
+
+#[test]
+fn rich_copy_preserves_authored_uncopied_exclusions_distinct_from_isolate_marks() {
+    // Direct authored `uncopied(1..2)` on `"abc"` must copy `"ac"`, never `"ab"`.
+    let mut spec = crate::el::TextSpec::new("abc".into());
+    spec.cold.uncopied.push((1, 2));
+    spec.cold.copy_edit = Some(Box::new(crate::el::RichCopySpec {
+        edit: TextEdit::new("abc").rich(),
+        pill_replacements: Vec::new(),
+        isolate_marks: Vec::new(),
+    }));
+    assert_eq!(spec.copy_slice(0, 3).as_deref(), Some("ac"));
+    assert_eq!(spec.copy_slice(1, 2).as_deref(), Some(""));
+    assert_eq!(spec.copy_slice(0, 1).as_deref(), Some("a"));
+    assert_eq!(spec.copy_slice(2, 3).as_deref(), Some("c"));
+    // Interior authored uncopied splits the slice so `copy_edit_model_range` falls back to inline HTML.
+    assert!(spec.copy_edit_model_range(0, 3).is_none());
+
+    // Combined pill isolate marks + authored uncopied exclusion: isolate marks align offsets
+    // while authored `uncopied` omits only the excluded byte.
+    let mut edit = TextEdit::new("See ").rich();
+    edit.set_selection(4, 4);
+    edit.insert_pill("url:7", "Doc");
+    edit.insert(" xyz");
+    let mut pill_spec = crate::el::TextSpec::new("See Doc xyz".into());
+    pill_spec.cold.pills.push(crate::text::PillChip {
+        start: 4,
+        end: 7,
+        icon: None,
+        icon_anim_rate: None,
+        icon_playback: None,
+        image: None,
+        bg: None,
+        fg: None,
+        ring: None,
+        radius: None,
+        pad_x: None,
+        margin_x: None,
+        bare: None,
+    });
+    // Exclude 'y' (byte 9..10 before isolate marks).
+    pill_spec.cold.uncopied.push((9, 10));
+    pill_spec.cold.copy_edit = Some(Box::new(crate::el::RichCopySpec {
+        edit,
+        pill_replacements: vec![(4, 7, "https://example.com/7".to_owned())],
+        isolate_marks: Vec::new(),
+    }));
+    pill_spec.apply_isolates();
+    let len = pill_spec.content.len() as u32;
+    assert_eq!(
+        pill_spec.copy_slice(0, len).as_deref(),
+        Some("See https://example.com/7 xz"),
+    );
 }

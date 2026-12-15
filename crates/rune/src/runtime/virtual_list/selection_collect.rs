@@ -157,7 +157,7 @@ impl RuntimeCore {
                     let _ = crate::input::key_diagnostics::repair_at(&mut row, &[list_path, "/", key.as_str()].concat());
                 }
                 let res = collect_virtual_row_selection_with_state(
-                    &row, list_path, key, r, group_path, inert, off, state, max_nested_rows, texts, providers,
+                    &row, list_path, key, r, group_path, inert, off, in_secure, state, max_nested_rows, texts, providers,
                 );
                 crate::runtime::hooks::apply_frozen_offscreen(&row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
                 res
@@ -165,7 +165,7 @@ impl RuntimeCore {
             Some(Source::Stored) => {
                 if let Some(row) = v.selection.stored.get(&r) {
                     let res = collect_virtual_row_selection_with_state(
-                        row, list_path, key, r, group_path, inert, off, state, max_nested_rows, texts, providers,
+                        row, list_path, key, r, group_path, inert, off, in_secure, state, max_nested_rows, texts, providers,
                     );
                     crate::runtime::hooks::apply_frozen_offscreen(row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
                     res

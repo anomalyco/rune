@@ -59,6 +59,19 @@ fn same_text_help(a: &crate::el::TextHelp, b: &crate::el::TextHelp) -> bool {
         && a.delay.map(f64::to_bits) == b.delay.map(f64::to_bits)
 }
 
+fn same_rich_copy_spec(a: &crate::el::RichCopySpec, b: &crate::el::RichCopySpec) -> bool {
+    a.pill_replacements == b.pill_replacements
+        && a.isolate_marks == b.isolate_marks
+        && a.edit.is_secure() == b.edit.is_secure()
+        && a.edit.text == b.edit.text
+        && a.edit.marks() == b.edit.marks()
+        && a.edit.blocks() == b.edit.blocks()
+        && a.edit.soft_breaks() == b.edit.soft_breaks()
+        && a.edit.concealed() == b.edit.concealed()
+        && a.edit.replacements() == b.edit.replacements()
+        && a.edit.forced_dir() == b.edit.forced_dir()
+}
+
 fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::Cold<crate::el::TextRare>) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
         return a.live.is_none() && a.advance_in.is_none();
@@ -74,7 +87,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         source_uncopied, a11y_replacements, source_a11y_replacements,
         span_styles, font_features, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
-        text_stroke, text_shadows, code_block_style, text_gradient, text_path,
+        text_stroke, text_shadows, code_block_style, text_gradient, text_path, copy_edit,
     } = &**b;
     // LiveText and run-measured cells never preserve epochs across rebuilds.
     opt_box_eq(&a.source, source)
@@ -140,6 +153,11 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         && match (&a.text_path, text_path) {
             (None, None) => true,
             (Some(pa), Some(pb)) => pa.eq_bits(pb),
+            _ => false,
+        }
+        && match (&a.copy_edit, copy_edit) {
+            (None, None) => true,
+            (Some(ca), Some(cb)) => same_rich_copy_spec(ca, cb),
             _ => false,
         }
 }

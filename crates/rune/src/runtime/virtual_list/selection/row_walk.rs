@@ -144,6 +144,7 @@ pub(crate) fn collect_virtual_row_selection_with_state(
     list_group: Option<&str>,
     list_inert: bool,
     list_selection_off: bool,
+    list_in_secure: bool,
     state: crate::states::StatesRef<'_>,
     max_nested_rows: usize,
     texts: &mut Vec<OffscreenText>,
@@ -159,7 +160,7 @@ pub(crate) fn collect_virtual_row_selection_with_state(
     };
     walk_row_el(
         row_el, list_path, row_key, row_index, &row_path, "",
-        list_group, list_inert, list_selection_off, false, &mut order_in_row, texts, copy_providers,
+        list_group, list_inert, list_selection_off, list_in_secure, &mut order_in_row, texts, copy_providers,
         Some(&mut nested),
     );
     (nested.built_rows, nested.truncated)
@@ -198,12 +199,13 @@ pub(crate) fn collect_row_into_pins_with_state(
     list_group: Option<&str>,
     list_inert: bool,
     list_selection_off: bool,
+    list_in_secure: bool,
     state: crate::states::StatesRef<'_>,
 ) {
     if let Some((texts, providers)) = pins.text_buffers() {
         let _ = collect_virtual_row_selection_with_state(
             row_el, list_path, row_key, row_index, list_group, list_inert, list_selection_off,
-            state, MAX_VIRTUAL_COPY_ROWS, texts, providers,
+            list_in_secure, state, MAX_VIRTUAL_COPY_ROWS, texts, providers,
         );
     }
 }

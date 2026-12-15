@@ -132,73 +132,6 @@ fn wipe_replacements(replacements: &mut Vec<(u32, u32, String)>) {
     replacements.clear();
 }
 
-/// Wipes the copied model text and pre-evaluated pill strings owned by a `RichCopySpec`.
-fn wipe_rich_copy_spec(spec: &mut super::RichCopySpec) {
-    wipe_string(&mut spec.edit.text);
-    for (_, _, rep) in &mut spec.pill_replacements {
-        wipe_string(rep);
-    }
-    spec.pill_replacements.clear();
-}
-
-/// Strips sorted `uncopied` byte ranges (such as isolate marks inserted by `apply_isolates`)
-/// strictly before display byte `d`, mapping `content` offsets back to `TextEdit` display bytes.
-fn strip_uncopied_offset(d: usize, uncopied: &[(u32, u32)]) -> usize {
-    let mut removed = 0usize;
-    let mut prev_end = 0usize;
-    for &(ua, ub) in uncopied {
-        let (ua, ub) = ((ua as usize).max(prev_end), ub as usize);
-        if ua >= d {
-            break;
-        }
-        if ub > ua {
-            let end = ub.min(d);
-            removed += end - ua;
-            prev_end = end;
-        }
-    }
-    d.saturating_sub(removed)
-}
-
-/// Serializes model byte range `range` of `rich` to plain text, substituting each wholly
-/// contained pre-evaluated pill payload and preserving display labels for partial or unmapped pills.
-fn serialize_rich_copy_plain(
-    rich: &super::RichCopySpec,
-    range: std::ops::Range<usize>,
-) -> String {
-    let text = rich.edit.text.as_str();
-    let len = text.len();
-    let a = text.floor_char_boundary(range.start.min(len));
-    let b = text.floor_char_boundary(range.end.min(len));
-    if b <= a {
-        return String::new();
-    }
-    if rich.pill_replacements.is_empty() {
-        return text[a..b].to_owned();
-    }
-    let mut out = String::with_capacity(b - a);
-    let mut at = a;
-    for (pa, pb, rep) in &rich.pill_replacements {
-        let (pa, pb) = (*pa, *pb);
-        if pb <= a {
-            continue;
-        }
-        if pa >= b {
-            break;
-        }
-        if pa < at || pb > b {
-            continue;
-        }
-        out.push_str(&text[at..pa]);
-        out.push_str(rep);
-        at = pb;
-    }
-    if at < b {
-        out.push_str(&text[at..b]);
-    }
-    out
-}
-
 impl Drop for TextSpec {
     fn drop(&mut self) {
         if self.redacted {
@@ -211,7 +144,7 @@ impl Drop for TextSpec {
                 wipe_replacements(&mut rare.a11y_replacements);
                 wipe_replacements(&mut rare.source_a11y_replacements);
                 if let Some(mut copy_edit) = rare.copy_edit.take() {
-                    wipe_rich_copy_spec(&mut copy_edit);
+                    super::wipe_rich_copy_spec(&mut copy_edit);
                 }
             }
         }
@@ -296,51 +229,6 @@ impl TextSpec {
         }
     }
 
-    /// Maps display byte range `start..end` in `self.content` onto model bytes of
-    /// `self.cold.copy_edit`, stripping any `uncopied` isolate marks and reversing display
-    /// transforms via `TextEdit::display_map_cow`.
-    pub(crate) fn copy_edit_model_range(
-        &self,
-        start: usize,
-        end: usize,
-    ) -> Option<(&super::RichCopySpec, std::ops::Range<usize>)> {
-        if self.redacted {
-            return None;
-        }
-        let rich = self.cold.copy_edit.as_deref()?;
-        let len = self.content_str().len();
-        let (a, b) = (start.min(len), end.min(len));
-        if b <= a {
-            return Some((rich, 0..0));
-        }
-        let (da, db) = if let Some(src) = &self.cold.source {
-            let (sa, sb) = src.source_range(a as u32, b as u32)?;
-            let uncopied = if !self.cold.source_uncopied.is_empty() {
-                &self.cold.source_uncopied
-            } else {
-                &self.cold.uncopied
-            };
-            (
-                strip_uncopied_offset(sa as usize, uncopied),
-                strip_uncopied_offset(sb as usize, uncopied),
-            )
-        } else if !self.cold.uncopied.is_empty() {
-            (
-                strip_uncopied_offset(a, &self.cold.uncopied),
-                strip_uncopied_offset(b, &self.cold.uncopied),
-            )
-        } else {
-            (a, b)
-        };
-        if db <= da {
-            return Some((rich, 0..0));
-        }
-        let dm = rich.edit.display_map_cow();
-        let ma = dm.display_to_model_start(da);
-        let mb = dm.display_to_model(db);
-        Some((rich, ma..mb.max(ma)))
-    }
-
     /// The authored text of `content[start..end]` as copying takes it, without its
     /// [`El::uncopied`](crate::El::uncopied) bytes.
     pub(crate) fn copy_slice(&self, start: u32, end: u32) -> Option<String> {
@@ -352,8 +240,8 @@ impl TextSpec {
         if end <= start {
             return Some(String::new());
         }
-        if let Some((rich, model_range)) = self.copy_edit_model_range(start as usize, end as usize) {
-            return Some(serialize_rich_copy_plain(rich, model_range));
+        if self.cold.copy_edit.is_some() {
+            return self.copy_edit_plain(start as usize, end as usize);
         }
         self.extract_slice(start, end, Extract::COPY).map(std::borrow::Cow::into_owned)
     }
@@ -567,7 +455,7 @@ impl TextCold {
         r.blocks.clear();
         r.soft_breaks.clear();
         if let Some(mut copy_edit) = r.copy_edit.take() && wipe_sensitive {
-            wipe_rich_copy_spec(&mut copy_edit);
+            super::wipe_rich_copy_spec(&mut copy_edit);
         }
     }
 }

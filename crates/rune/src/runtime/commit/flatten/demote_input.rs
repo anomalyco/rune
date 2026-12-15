@@ -40,6 +40,7 @@ fn build_rich_copy_spec(inp: &InputSpec) -> RichCopySpec {
     RichCopySpec {
         edit: inp.edit.clone(),
         pill_replacements,
+        isolate_marks: Vec::new(),
     }
 }
 
