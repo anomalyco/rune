@@ -183,7 +183,7 @@ fn frame_conversion_skips_root_scale_applies_scroll_transform_and_clips_offscree
     let focused_offscreen_id = NodeId(14);
 
     let mut scroller = Node::new(Role::ScrollView);
-    scroller.set_bounds(rect(0.0, 100.0, 300.0, 200.0));
+    scroller.set_bounds(rect(0.0, 150.0, 300.0, 200.0));
     scroller.set_transform(Affine::translate((0.0, -50.0)));
     scroller.set_clips_children();
     scroller.add_action(Action::ScrollUp);
