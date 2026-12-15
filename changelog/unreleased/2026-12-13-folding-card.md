@@ -1,0 +1,1 @@
+- Rounded growth cards now keep their lower corners through a fold and can fade only the content crossing the moving edge.

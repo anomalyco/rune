@@ -274,7 +274,7 @@ marked with `` `[cfg(...)]` ``. Search with e.g. `rg on_input_change docs/api-in
 - `El::group_scale(self, scale: f32) -> Self` — Grow (or shrink) to `scale` about the centre (or `Self::origin`) while the nearest ancestor `Self::hover_group` (or hover owner) is lit, or while keyboard focus is visible on… [crates/rune/src/el/visuals/interaction.rs:303]
 - `El::grow(self, g: f32) -> Self` — Take a `g` share of the free space along the parent's main axis (CSS `flex: g 1 0`). [crates/rune/src/el/layout/spacing.rs:21]
 - `El::growth(self, spec: GrowthSpec) -> Self` — Make this column a growth stack (see `GrowthSpec`). [crates/rune/src/el/growth.rs:16]
-- `El::growth_card(self, inset_bottom: f32, min_h: f32) -> Self` — Clamps this card's painted bottom to its enclosing streaming growth row's presented bottom minus `inset_bottom` (clamped above `min_h`), clearing the row's bottom feather on… [crates/rune/src/el/pixel_snap.rs:84]
+- `El::growth_card(self, inset_bottom: f32, min_h: f32) -> Self` — Clamps this card's painted bottom to its enclosing streaming or folding row's presented bottom minus `inset_bottom` (clamped above `min_h`), clearing the row's bottom feather… [crates/rune/src/el/pixel_snap.rs:84]
 - `El::h(self, h: f32) -> Self` [crates/rune/src/el/layout.rs:257]
 - `El::h_fit(self) -> Self` — Fit height to content without stretching across a row (CSS `height: fit-content`). [crates/rune/src/el/layout.rs:318]
 - `El::h_frac(self, f: f32) -> Self` — Height as a fraction of the parent's (CSS `height: 40%` is `.h_frac(0.4)`). [crates/rune/src/el/layout.rs:298]
