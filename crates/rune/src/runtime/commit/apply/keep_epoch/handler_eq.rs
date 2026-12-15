@@ -37,6 +37,7 @@ pub(super) fn same_focus(
         ring_except,
         default,
         press_on_return,
+        press_on_space_release,
         highlight,
         fill,
         border,
@@ -81,6 +82,7 @@ pub(super) fn same_focus(
         && a.ring_except == *ring_except
         && a.default == *default
         && a.press_on_return == *press_on_return
+        && a.press_on_space_release == *press_on_space_release
         && a.highlight == *highlight
         && a.fill == *fill
         && a.border == *border

@@ -563,6 +563,19 @@ impl<T: Send + 'static> EventLoopBuilder<T> {
             return crate::web::WebEventLoop::new(self.web.clone())
                 .map(|el| EventLoop::from_platform(Box::new(el)));
         }
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "redox",
+            )),
+            any(feature = "wayland", feature = "x11"),
+        ))]
+        {
+            return crate::unix::build_event_loop(&self.unix);
+        }
         #[allow(unreachable_code)]
         Err(EventLoopError::NotSupported(NotSupportedError::with_reason(
             "no platform event-loop backend enabled",
