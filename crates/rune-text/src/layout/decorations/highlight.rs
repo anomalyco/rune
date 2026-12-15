@@ -51,15 +51,25 @@ impl TextSystem {
             let radius = h.radius * scale;
             let vpad = h.vpad * scale;
             let ring = h.ring.map(|(c, rw)| (c, rw * scale));
-            let byte = (b as u32).saturating_sub(1);
             match flow {
-                TextFlow::Custom(c) => crate::measurer::push_highlight_boxes(c, a..b, rows.clone(), origin, pad, vpad, radius, h.bg, ring, byte, out),
+                TextFlow::Custom(c) => {
+                    let from = out.len();
+                    crate::measurer::push_highlight_boxes(c, a..b, rows.clone(), origin, pad, vpad, radius, h.bg, ring, a as u32, out);
+                    for d in &mut out[from..] {
+                        let (start, end) = c.measured.lines.get(d.line_index as usize).map_or((a, b), |line| {
+                            let s = line.bytes.start.max(a).min(b);
+                            (s, line.bytes.end.min(b).max(s))
+                        });
+                        d.byte = start as u32;
+                        d.end_byte = end as u32;
+                    }
+                }
                 TextFlow::Single(l) => {
                     let boxes = match box_cache.as_mut() {
                         Some(bc) => bc.range_boxes(l, 0, a, b),
                         None => range_boxes(l, a, b, false),
                     };
-                    push_highlight_boxes(l, 0, 0, cache.as_mut(), boxes, a..b, origin, pad, vpad, radius, h.bg, ring, byte, None, out);
+                    push_highlight_boxes(l, 0, 0, cache.as_mut(), boxes, a..b, origin, pad, vpad, radius, h.bg, ring, None, out);
                 }
                 TextFlow::Columns(cl) => {
                     let all_boxes = match box_cache.as_mut() {
@@ -76,7 +86,7 @@ impl TextSystem {
                         }
                         push_highlight_boxes(
                             &cl.layout, ci, 0, cache.as_mut(), col_boxes, a..b,
-                            [origin[0] + col.x, origin[1] + col.y_offset], pad, vpad, radius, h.bg, ring, byte, None, out,
+                            [origin[0] + col.x, origin[1] + col.y_offset], pad, vpad, radius, h.bg, ring, None, out,
                         );
                     }
                 }
@@ -93,7 +103,21 @@ impl TextSystem {
                         flow.push_newline_box(pl, &p, a, b, &mut boxes);
                         let (sa, sb) = clipped.unwrap_or((p.shaped(p.end), p.shaped(p.end)));
                         let base_line = pl.paragraph_line_offset(p.index);
-                        push_highlight_boxes(p.layout, p.index, base_line, cache.as_mut(), boxes, sa..sb, [origin[0] + p.x, origin[1] + p.y], pad, vpad, radius, h.bg, ring, byte, Some(pl.blank_box), out);
+                        let from = out.len();
+                        push_highlight_boxes(p.layout, p.index, base_line, cache.as_mut(), boxes, sa..sb, [origin[0] + p.x, origin[1] + p.y], pad, vpad, radius, h.bg, ring, Some(pl.blank_box), out);
+                        let includes_nl = p.index + 1 < pl.paragraphs.len() && a <= p.end && p.end < b;
+                        let last_line = base_line + p.layout.len().saturating_sub(1);
+                        for d in &mut out[from..] {
+                            let mut cs = p.content(d.byte as usize);
+                            let mut ce = p.content(d.end_byte as usize);
+                            if includes_nl && d.line_index as usize == last_line {
+                                ce = ce.max((p.end + 1).min(b));
+                            }
+                            cs = cs.max(a).min(b);
+                            ce = ce.max(cs).min(b);
+                            d.byte = cs as u32;
+                            d.end_byte = ce as u32;
+                        }
                     }
                 }
             }
@@ -201,7 +225,7 @@ fn push_highlight_boxes(
     layout: &Layout<Ink>, para_idx: usize, base_line: usize, mut cache: Option<&mut HighlightLineCache>,
     boxes: Vec<(parley::BoundingBox, usize)>, range: std::ops::Range<usize>, origin: [f32; 2],
     pad: f32, vpad: f32, radius: f32, color: Color, ring: Option<(Color, f32)>,
-    byte: u32, blank: Option<[f32; 3]>, out: &mut Vec<PaintedDeco>,
+    blank: Option<[f32; 3]>, out: &mut Vec<PaintedDeco>,
 ) {
     let mut last: Option<(usize, usize, f32)> = None;
     let mut last_line_metrics: Option<(usize, Option<(f32, f32)>)> = None;
@@ -239,6 +263,15 @@ fn push_highlight_boxes(
             Some(l) if pad > 0.0 => wrapped_edge_pads(l, range.start, range.end, layout.is_rtl(), pad),
             _ => (pad, pad),
         };
+        let (frag_start, frag_end) = match line.as_ref() {
+            Some(l) => {
+                let lr = l.text_range();
+                let s = lr.start.max(range.start).min(range.end);
+                let e = lr.end.min(range.end).max(s);
+                (s as u32, e as u32)
+            }
+            None => (range.start as u32, range.end as u32),
+        };
         let rect = [x0 - pad_l, top, w + pad_l + pad_r, (bot - top).max(0.0)];
         let merge_idx = last
             .filter(|&(li, _, prev_x1)| li == line_idx && (prev_x1 - x0).abs() < 1.0)
@@ -249,10 +282,17 @@ fn push_highlight_boxes(
                 (d.rect[1], d.rect[3]) = (rect[1], rect[3]);
             }
             d.rect[2] = rect[0] + rect[2] - d.rect[0];
+            out[idx].byte = out[idx].byte.min(frag_start);
+            out[idx].end_byte = out[idx].end_byte.max(frag_end);
             last = Some((line_idx, idx, x0 + w));
         } else {
             last = Some((line_idx, out.len(), x0 + w));
-            out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte).with_line((base_line + line_idx) as u32).as_highlight());
+            out.push(
+                PaintedDeco::new(Deco { rect, color, radius }, ring, frag_start)
+                    .with_end(frag_end)
+                    .with_line((base_line + line_idx) as u32)
+                    .as_highlight(),
+            );
         }
     }
 }

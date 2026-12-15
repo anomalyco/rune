@@ -147,7 +147,8 @@ fn emit_styled_box(
     color: Color,
     scale: f32,
     origin_y: f32,
-    byte: u32,
+    start_byte: u32,
+    end_byte: u32,
     line_idx: u32,
     out: &mut Vec<PaintedDeco>,
 ) {
@@ -217,11 +218,11 @@ fn emit_styled_box(
     };
 
     if let Some(pat) = pattern {
-        out.push(PaintedDeco::with_pattern(Deco { rect: [x0, y, w, quad_h], color, radius: 0.0 }, pat, byte).with_line(line_idx));
+        out.push(PaintedDeco::with_pattern(Deco { rect: [x0, y, w, quad_h], color, radius: 0.0 }, pat, start_byte).with_end(end_byte).with_line(line_idx));
     } else {
-        out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx).as_line());
+        out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, start_byte).with_end(end_byte).with_line(line_idx).as_line());
         if style == DecorationStyle::Double {
-            out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx).as_line());
+            out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, start_byte).with_end(end_byte).with_line(line_idx).as_line());
         }
     }
 }
@@ -317,8 +318,10 @@ impl TextSystem {
                     strike_offset: m.line_height * 0.25,
                     strike_size: 0.0,
                 });
-                let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
-                emit_styled_box(deco, rm, origin[0] + bb.x0 as f32, w, color, scale, origin[1], byte, line_idx as u32, out);
+                let lr = line.text_range();
+                let start = lr.start.max(a).min(b) as u32;
+                let end = lr.end.min(b).max(start as usize) as u32;
+                emit_styled_box(deco, rm, origin[0] + bb.x0 as f32, w, color, scale, origin[1], start, end, line_idx as u32, out);
             }
         }
     }
@@ -379,7 +382,8 @@ impl TextSystem {
                     strike_offset: line_h_px * 0.25,
                     strike_size: 0.0,
                 };
-                let byte = line.bytes.end.min(b).saturating_sub(1) as u32;
+                let start = line.bytes.start.max(a).min(b) as u32;
+                let end = line.bytes.end.min(b).max(start as usize) as u32;
                 emit_styled_box(
                     deco,
                     rm,
@@ -388,7 +392,8 @@ impl TextSystem {
                     color,
                     scale,
                     origin[1],
-                    byte,
+                    start,
+                    end,
                     line_idx as u32,
                     out,
                 );

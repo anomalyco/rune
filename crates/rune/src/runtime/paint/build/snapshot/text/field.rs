@@ -137,6 +137,63 @@ fn clamp_snapshot_selection_overlap(
     }
 }
 
+/// Clamps drawn-display byte range `a..b` to visual line `line_idx`'s UTF-8 byte range in `flow`.
+fn flow_line_text_bytes(
+    flow: crate::text::TextFlow<'_>,
+    line_idx: usize,
+    a: usize,
+    b: usize,
+) -> std::ops::Range<usize> {
+    let b = b.max(a);
+    let line_range = match flow {
+        crate::text::TextFlow::Single(l) => l.get(line_idx).map(|line| line.text_range()),
+        crate::text::TextFlow::Columns(cl) => cl.layout.get(line_idx).map(|line| line.text_range()),
+        crate::text::TextFlow::Custom(c) => c.measured.lines.get(line_idx).map(|line| line.bytes.clone()),
+        crate::text::TextFlow::Paragraphs(pl) => {
+            let n = pl.paragraphs.len();
+            let (mut lo, mut hi) = (0usize, n);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if pl.paragraph_line_offset(mid) <= line_idx {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo.checked_sub(1).and_then(|pi| {
+                let base_line = pl.paragraph_line_offset(pi);
+                let local_li = line_idx.saturating_sub(base_line);
+                let p = &pl.paragraphs[pi];
+                let piece = flow.piece_at(p.start_byte());
+                let includes_nl = pi + 1 < n && a <= p.end_byte() && p.end_byte() < b;
+                let last_local = p.layout.len().saturating_sub(1);
+                if piece.is_blank() {
+                    let end = if includes_nl { (p.end_byte() + 1).min(b) } else { p.end_byte() };
+                    Some(p.start_byte()..end)
+                } else {
+                    p.layout.get(local_li).map(|line| {
+                        let lr = line.text_range();
+                        let cs = piece.content(lr.start);
+                        let mut ce = piece.content(lr.end);
+                        if includes_nl && local_li == last_local {
+                            ce = ce.max((p.end_byte() + 1).min(b));
+                        }
+                        cs..ce
+                    })
+                }
+            })
+        }
+    };
+    match line_range {
+        Some(lr) => {
+            let start = lr.start.max(a).min(b);
+            let end = lr.end.min(b).max(start);
+            start..end
+        }
+        None => a..b,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_snapshot_selection_box(
     rec: &mut SnapshotRecorder,
@@ -149,6 +206,7 @@ fn push_snapshot_selection_box(
     role: &'static str,
     color: Color,
     line_idx: usize,
+    text_bytes: std::ops::Range<usize>,
 ) {
     if !selection::visibility::rect_in_clip(rect, clip) {
         return;
@@ -167,7 +225,9 @@ fn push_snapshot_selection_box(
         shape,
         color,
         text_line_index: Some(line_idx),
+        text_bytes: Some(text_bytes),
         decoration_style: None,
+        composition_target: false,
     });
 }
 
@@ -176,10 +236,12 @@ fn emit_snapshot_selection_boxes(
     rec: &mut SnapshotRecorder, flow: crate::text::TextFlow<'_>, a: usize, b: usize,
     origin: [f32; 2], tk: f32, s: f32, inv_s: f32, clip: [f32; 4],
     element_index: Option<usize>, key: &Option<Arc<str>>, hl_color: Color,
+    override_bytes: Option<std::ops::Range<usize>>,
 ) {
     for (bb, _, line_idx) in flow.range_boxes_with_lines(a, b, true) {
         let rect = selection::text_marks::pixel_rect(origin, bb, tk);
-        push_snapshot_selection_box(rec, rect, [2.0 * s * tk; 4], inv_s, clip, element_index, key, "selection", hl_color, line_idx);
+        let text_bytes = override_bytes.clone().unwrap_or_else(|| flow_line_text_bytes(flow, line_idx, a, b));
+        push_snapshot_selection_box(rec, rect, [2.0 * s * tk; 4], inv_s, clip, element_index, key, "selection", hl_color, line_idx, text_bytes);
     }
 }
 
@@ -433,7 +495,7 @@ impl RuntimeCore {
                 if a != b && e.preedit().is_none() {
                     let (da, db) = super::redacted::masked_selection_range(a, b, mask_len);
                     if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                        emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                        emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color, Some(da..db));
                     }
                 }
                 let masked_caret = || SnapshotCaret {
@@ -452,7 +514,7 @@ impl RuntimeCore {
                         if sa != sf {
                             let (da, db) = super::redacted::masked_selection_range(sa, sf, mask_len);
                             if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                                emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                                emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color, Some(da..db));
                             }
                         } else if input_caret.is_some() {
                             carets.secondary.push(masked_caret());
@@ -473,12 +535,16 @@ impl RuntimeCore {
                 .selection_style
                 .map_or((inp.selection, None), |st| st.pick(window_focused));
             let hl_color = scale_color_alpha(highlight, o);
+            let secure_sel_bytes = is_secure.then(|| {
+                let mask_len = if content.is_empty() { 0 } else { crate::edit::MULTILINE_SECURE_MASK.len() };
+                0..mask_len
+            });
             if a != b && e.preedit().is_none() {
                 let (da, db) = e.display_selection_range(a, b);
                 if let Some((shown_a, shown_b)) = shown_bytes {
                     let (sa, sb) = (da.max(shown_a), db.min(shown_b));
                     if sa < sb && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                        emit_snapshot_selection_boxes(rec, flow, sa, sb, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                        emit_snapshot_selection_boxes(rec, flow, sa, sb, origin, tk, s, inv_s, clip, Some(i), key, hl_color, secure_sel_bytes.clone());
                     }
                 }
                 if let Some(c) = ink {
@@ -501,7 +567,7 @@ impl RuntimeCore {
                             let (da, db) = e.display_selection_range(sa.min(sf), sa.max(sf));
                             let (ca, cb) = (da.max(shown_a), db.min(shown_b));
                             if ca < cb && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                                emit_snapshot_selection_boxes(rec, flow, ca, cb, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                                emit_snapshot_selection_boxes(rec, flow, ca, cb, origin, tk, s, inv_s, clip, Some(i), key, hl_color, secure_sel_bytes.clone());
                             }
                         }
                     } else if input_caret.is_some() {
@@ -527,8 +593,10 @@ impl RuntimeCore {
                 let pa = e.display_preedit_start();
                 let is_custom = matches!(flow, crate::text::TextFlow::Custom(_));
                 for clause in e.preedit_clauses() {
-                    let thick = if clause.is_target() { 2.0 } else { 1.0 };
-                    for (bb, _, line_idx) in flow.range_boxes_with_lines(pa + clause.range().start, pa + clause.range().end, false) {
+                    let is_target = clause.is_target();
+                    let thick = if is_target { 2.0 } else { 1.0 };
+                    let (ca, cb) = (pa + clause.range().start, pa + clause.range().end);
+                    for (bb, _, line_idx) in flow.range_boxes_with_lines(ca, cb, false) {
                         let (lx0, lx1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
                         let inset = if !is_custom && lx1 - lx0 > 4.0 * s { s } else { 0.0 };
                         let h = thick * s;
@@ -541,7 +609,9 @@ impl RuntimeCore {
                                 shape: rounded_box_pt(rect, [0.0; 4], inv_s),
                                 color: comp_c,
                                 text_line_index: Some(line_idx),
+                                text_bytes: Some(flow_line_text_bytes(flow, line_idx, ca, cb)),
                                 decoration_style: Some(crate::DecorationStyle::Solid),
+                                composition_target: is_target,
                             });
                         }
                     }
@@ -593,11 +663,13 @@ impl RuntimeCore {
                                     shape: rounded_box_pt(rect, [0.0; 4], inv_s),
                                     color: sp_c,
                                     text_line_index: Some(line_idx),
+                                    text_bytes: Some(flow_line_text_bytes(flow, line_idx, pa, pb)),
                                     decoration_style: Some(if cfg!(target_os = "macos") {
                                         crate::DecorationStyle::Dotted
                                     } else {
                                         crate::DecorationStyle::Wavy
                                     }),
+                                    composition_target: false,
                                 });
                             }
                         }
@@ -646,7 +718,8 @@ impl RuntimeCore {
                     let (from, to) = n.elided.map_or((at, trimmed), |e| e.range(at, trimmed));
                     for (bb, _, line_idx) in flow.range_boxes_with_lines(from, to, true) {
                         let rect = selection::text_marks::pixel_rect(base_origin, bb, tk);
-                        push_snapshot_selection_box(rec, rect, [0.0; 4], inv_s, clip, Some(i), key, "highlight", mark_hl, line_idx);
+                        let text_bytes = flow_line_text_bytes(flow, line_idx, from, to);
+                        push_snapshot_selection_box(rec, rect, [0.0; 4], inv_s, clip, Some(i), key, "highlight", mark_hl, line_idx, text_bytes);
                     }
                     at += line.len();
                 }
@@ -660,7 +733,7 @@ impl RuntimeCore {
                 .map_or((spec.cold.selection, None), |st| st.pick(window_focused));
             let hl_color = scale_color_alpha(highlight, o);
             if hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                emit_snapshot_selection_boxes(rec, flow, a, b, base_origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                emit_snapshot_selection_boxes(rec, flow, a, b, base_origin, tk, s, inv_s, clip, Some(i), key, hl_color, None);
             }
             if let Some(c) = ink {
                 *selected_ink = Some((a, b, c));
@@ -674,118 +747,4 @@ impl RuntimeCore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn snapshot_highlight_carets(
-        &mut self,
-        i: usize,
-        key: &Option<Arc<str>>,
-        r: [f32; 4],
-        s: f32,
-        inv_s: f32,
-        o: f32,
-        tk: f32,
-        gliding: bool,
-        origin: [f32; 2],
-        clip: [f32; 4],
-    ) {
-        if o <= 0.0 {
-            return;
-        }
-        let n = &self.tree.nodes[i];
-        let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else {
-            return;
-        };
-        if !spec.cold.highlights.iter().any(crate::text::TextHighlight::is_caret) {
-            return;
-        }
-        let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else {
-            return;
-        };
-        let flow = laid.view();
-        let content = spec.display_str(n.input.as_deref());
-        let content_len = content.len();
-        for h in &spec.cold.highlights {
-            if !h.is_caret() || h.bg.a <= 0.0 {
-                continue;
-            }
-            let clamped = content.floor_char_boundary((h.start as usize).min(content_len));
-            let Some(drawn_byte) = n.elided.map_or(Some(clamped), |e| e.caret_byte(clamped, content_len)) else {
-                continue;
-            };
-            let style = crate::runtime::paint::helpers::highlight_caret_style(h);
-            let rect = Self::caret_rect_for_flow(
-                flow,
-                spec,
-                drawn_byte,
-                h.caret_affinity(),
-                Some(style),
-                origin,
-                r[0],
-                tk,
-                s,
-                gliding,
-            );
-            let fc = scale_color_alpha(h.bg, o);
-            if fc.a > 0.0005 && Self::caret_rect_in_clip(rect, clip) {
-                let radius = crate::runtime::paint::helpers::caret_radius_px(rect, tk, s, Some(style));
-                rec.push(PaintCommand::Fill {
-                    element_index: Some(i),
-                    key: key.clone(),
-                    role: "highlight",
-                    shape: rounded_box_pt(rect, [radius; 4], inv_s),
-                    color: fc,
-                    text_line_index: None,
-                    decoration_style: None,
-                });
-            }
-        }
-    }
-
-    pub(super) fn snapshot_text_carets(
-        &mut self,
-        i: usize,
-        inv_s: f32,
-        o: f32,
-        color: Color,
-        clip: [f32; 4],
-        carets: SnapshotCarets,
-    ) {
-        let any_in_clip = carets.primary.is_some_and(|c| Self::caret_rect_in_clip(c.rect, clip))
-            || carets.secondary.iter().any(|c| Self::caret_rect_in_clip(c.rect, clip));
-        if !any_in_clip {
-            return;
-        }
-        let Some((c, blink_alpha, style)) = self.resolve_caret_paint_in_clip(i, color) else {
-            return;
-        };
-        let resolved_style = style.unwrap_or(crate::CaretStyle::DEFAULT);
-        let primary_kind = if self.tree.nodes[i].input.is_some() {
-            CaretKind::Primary
-        } else {
-            CaretKind::Browse
-        };
-        let cc = scale_color_alpha(c, o * blink_alpha);
-        if cc.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-            let mut emit = |caret: SnapshotCaret, kind: CaretKind| {
-                if Self::caret_rect_in_clip(caret.rect, clip) {
-                    rec.push(PaintCommand::Caret {
-                        element_index: Some(i),
-                        rect: xywh_pt(caret.rect, inv_s),
-                        color: cc,
-                        style: resolved_style,
-                        kind,
-                        line_index: caret.line_index,
-                        byte_offset: caret.byte_offset,
-                        anchor_x: caret.anchor_x,
-                    });
-                }
-            };
-            if let Some(primary) = carets.primary {
-                emit(primary, primary_kind);
-            }
-            for secondary in carets.secondary {
-                emit(secondary, CaretKind::Secondary);
-            }
-        }
-    }
 }

@@ -160,6 +160,7 @@ impl RuntimeCore {
                     let base_line = flow.piece_line_offset(&piece) as u32;
                     for d in &mut self.paint.deco_scratch[from..] {
                         d.byte = piece.content(d.byte as usize) as u32;
+                        d.end_byte = piece.content(d.end_byte as usize) as u32;
                         d.line_index += base_line;
                     }
                     for pi in &mut self.paint.pill_icons_scratch[icons_from..] {
@@ -363,6 +364,7 @@ impl RuntimeCore {
                         let base_line = flow.piece_line_offset(&piece) as u32;
                         for d in &mut self.paint.deco_scratch[from..] {
                             d.byte = piece.content(d.byte as usize) as u32;
+                            d.end_byte = piece.content(d.end_byte as usize) as u32;
                             d.line_index += base_line;
                         }
                     }
@@ -451,7 +453,7 @@ impl RuntimeCore {
         }
         let deco_time = self.scene.store().node_time(n.id);
         for d in &self.paint.deco_scratch {
-            let alpha = reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, deco_time));
+            let alpha = reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.reveal_byte(), deco_time));
             let c = premul(d.color, o * alpha, srgb);
             if let Some(pat) = d.pattern {
                 self.instances.push(deco_line_inst(d.rect, c, pat, clip, fade));

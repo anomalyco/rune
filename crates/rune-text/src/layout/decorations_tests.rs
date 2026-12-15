@@ -252,10 +252,10 @@ fn layout_span_indexes_do_not_collide_at_32768_or_overflow_at_65536() {
     assert_eq!((bold_inks64k[1].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 65_537);
 }
 
-type DecoSnap = ([f32; 4], Color, f32, Option<(Color, f32)>, u32, PaintedDecoKind);
+type DecoSnap = ([f32; 4], Color, f32, Option<(Color, f32)>, u32, u32, PaintedDecoKind);
 
 fn deco_snapshot(out: &[PaintedDeco]) -> Vec<DecoSnap> {
-    out.iter().map(|d| (d.rect, d.color, d.radius, d.ring, d.byte, d.kind)).collect()
+    out.iter().map(|d| (d.rect, d.color, d.radius, d.ring, d.byte, d.end_byte, d.kind)).collect()
 }
 
 fn reference_decorations_with_rings(
@@ -302,7 +302,8 @@ fn reference_decorations_with_rings(
                 };
                 let (l, r) = ((x0 - pad).round(), (x0 + w + pad).round());
                 let rect = [l, top, r - l, bot - top];
-                let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
+                let rr = gr.run().text_range();
+                let (b_start, b_end) = ((rr.start as u32).max(s.start).min(s.end), (rr.end as u32).min(s.end).max((rr.start as u32).max(s.start).min(s.end)));
                 let merge = last_bg.is_some_and(|i: usize| {
                     let (d, old_ring) = out[i].paint();
                     d.color == bg
@@ -319,18 +320,19 @@ fn reference_decorations_with_rings(
                         (d.rect[1], d.rect[3]) = (rect[1], rect[3]);
                     }
                     d.rect[2] = rect[0] + rect[2] - d.rect[0];
-                    painted.extend_to(byte);
+                    painted.extend_range(b_start, b_end);
                 } else {
                     last_bg = Some(out.len());
-                    out.push(PaintedDeco::new(Deco { rect, color: bg, radius }, ring, byte));
+                    out.push(PaintedDeco::new(Deco { rect, color: bg, radius }, ring, b_start).with_end(b_end));
                 }
             }
             if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
                 let y = (origin[1] + m.baseline + 2.0 * scale).round();
                 let end = *line_end.get_or_insert_with(|| super::super::underline::line_end(&line));
                 let (l, r) = super::super::underline::underline_edges_with_end(end, origin[0], gr.offset(), gr.offset() + w);
-                let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
-                out.push(PaintedDeco::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte).as_line());
+                let rr = gr.run().text_range();
+                let b_start = (rr.start as u32).max(s.start).min(s.end);
+                out.push(PaintedDeco::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, b_start).with_end((rr.end as u32).min(s.end).max(b_start)).as_line());
             }
         }
     }
@@ -388,8 +390,9 @@ fn reference_strike_decorations(
             }
             let x0 = origin[0] + bb.x0 as f32;
             let y = (origin[1] + m.baseline - strike_off).round();
-            let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
-            out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).as_line());
+            let lr = line.text_range();
+            let b_start = lr.start.max(a).min(b) as u32;
+            out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, b_start).with_end(lr.end.min(b).max(b_start as usize) as u32).as_line());
         }
     }
 }
@@ -405,7 +408,6 @@ fn reference_push_highlight_boxes(
     radius: f32,
     color: Color,
     ring: Option<(Color, f32)>,
-    byte: u32,
     blank: Option<[f32; 3]>,
     out: &mut Vec<PaintedDeco>,
 ) {
@@ -440,15 +442,17 @@ fn reference_push_highlight_boxes(
             Some(l) if pad > 0.0 => super::highlight::wrapped_edge_pads(l, range.start, range.end, layout.is_rtl(), pad),
             _ => (pad, pad),
         };
+        let (fs, fe) = line.as_ref().map_or((range.start as u32, range.end as u32), |l| { let lr = l.text_range(); let s = lr.start.max(range.start).min(range.end); (s as u32, lr.end.min(range.end).max(s) as u32) });
         let rect = [x0 - pad_l, top, w + pad_l + pad_r, (bot - top).max(0.0)];
         if let Some((_, idx, _)) = last.filter(|&(li, _, prev_x1)| li == line_idx && (prev_x1 - x0).abs() < 1.0) {
             let (d, _) = out[idx].paint();
             if rect[3] > d.rect[3] { (d.rect[1], d.rect[3]) = (rect[1], rect[3]); }
             d.rect[2] = rect[0] + rect[2] - d.rect[0];
+            (out[idx].byte, out[idx].end_byte) = (out[idx].byte.min(fs), out[idx].end_byte.max(fe));
             last = Some((line_idx, idx, x0 + w));
         } else {
             last = Some((line_idx, out.len(), x0 + w));
-            out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte).as_highlight());
+            out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, fs).with_end(fe).as_highlight());
         }
     }
 }
@@ -470,9 +474,8 @@ fn reference_highlight_decorations(
         let radius = h.radius * scale;
         let vpad = h.vpad * scale;
         let ring = h.ring.map(|(c, rw)| (c, rw * scale));
-        let byte = (b as u32).saturating_sub(1);
         let boxes = range_boxes(layout, a, b, false);
-        reference_push_highlight_boxes(layout, boxes, a..b, origin, pad, vpad, radius, h.bg, ring, byte, None, out);
+        reference_push_highlight_boxes(layout, boxes, a..b, origin, pad, vpad, radius, h.bg, ring, None, out);
     }
 }
 

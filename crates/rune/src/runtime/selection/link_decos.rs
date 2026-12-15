@@ -76,7 +76,14 @@ impl LinkFx {
                 let (bx0, bx1) = (bb.x0 as f32, bb.x1 as f32);
                 let (x0, w) = (origin[0] + bx0, (bb.x1 - bb.x0) as f32);
                 let l = layout.get(line);
-                let byte = l.as_ref().map_or(b, |l| (l.text_range().end as u32).min(b)).saturating_sub(1);
+                let bytes = match l.as_ref() {
+                    Some(l) => {
+                        let lr = l.text_range();
+                        let start = (lr.start as u32).max(a).min(b);
+                        (start, (lr.end as u32).min(b).max(start))
+                    }
+                    None => (a, b.max(a)),
+                };
                 if p.bg.is_some() || p.ring.is_some() {
                     let (mut y0, mut y1) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
                     if let Some(l) = &l {
@@ -119,9 +126,9 @@ impl LinkFx {
                         let rect = [x0 - pad_l, y0, w + pad_l + pad_r, y1 - y0];
                         if total_bg > 1 {
                             let idx = bg_index.get_or_insert_with(|| BgIndex::build(out, (y1 - y0).max(24.0 * s)));
-                            idx.apply(out, rect, p, ring, has_rings, s, byte, line as u32);
+                            idx.apply(out, rect, p, ring, has_rings, s, bytes, line as u32);
                         } else {
-                            apply_bg_single(out, rect, p, ring, has_rings, s, byte, line as u32);
+                            apply_bg_single(out, rect, p, ring, has_rings, s, bytes, line as u32);
                         }
                     }
                 }
@@ -152,7 +159,7 @@ impl LinkFx {
                         out[idx].color = c;
                     } else {
                         let idx = out.len();
-                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, ring_sides: None, corners: None, pattern: None, byte, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line });
+                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, ring_sides: None, corners: None, pattern: None, byte: bytes.0, end_byte: bytes.1, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line });
                         if let Some(index) = ul_index.as_mut() {
                             index.insert(idx, &out[idx]);
                         }

@@ -137,6 +137,7 @@ struct ChipGeom {
     bot: f32,
     chip_pm: PillMetrics,
     byte: u32,
+    end_byte: u32,
 }
 
 fn for_each_pill_geom(
@@ -186,7 +187,8 @@ fn for_each_pill_geom(
         let chip_pm = pm.for_chip(pill);
         let margin = chip_pm.margin * scale;
         let pad = chip_pm.pad * scale;
-        let byte = text.end.min(pill.end as usize).saturating_sub(1) as u32;
+        let byte = text.start.max(pill.start as usize).min(pill.end as usize) as u32;
+        let end_byte = text.end.min(pill.end as usize).max(byte as usize) as u32;
         let Some(lead) = lead else {
             // A label carried on from the line above: its chip runs from the line's start,
             // flush with the label (no room was made before it), to its trail, or on to the
@@ -200,7 +202,7 @@ fn for_each_pill_geom(
             let (top, bot) = ((base - asc - 1.0 * scale).round(), (base + desc + 1.0 * scale).round());
             let x0 = gr_x0.min(m.inline_min_coord + m.offset);
             let rect = [(origin[0] + x0).round(), top, (x1 - x0).max(0.0).round(), bot - top];
-            f(i, pill, false, ChipGeom { rect, rtl_lead: false, pad, top, bot, chip_pm, byte });
+            f(i, pill, false, ChipGeom { rect, rtl_lead: false, pad, top, bot, chip_pm, byte, end_byte });
             continue;
         };
         let lead_margin = margin.min(lead.width);
@@ -234,7 +236,7 @@ fn for_each_pill_geom(
         let top = (base - asc - 1.0 * scale).round();
         let bot = (base + desc + 1.0 * scale).round();
         let rect = [(origin[0] + x0).round(), top, (x1 - x0).max(0.0).round(), bot - top];
-        f(i, pill, true, ChipGeom { rect, rtl_lead, pad, top, bot, chip_pm, byte });
+        f(i, pill, true, ChipGeom { rect, rtl_lead, pad, top, bot, chip_pm, byte, end_byte });
     }
 }
 
@@ -300,7 +302,7 @@ fn pill_chips_into(
             let radius_pt = pill.radius.map_or(5.0, |r| if r.is_finite() && r > 0.0 { r } else { 0.0 });
             let ring = pill.ring.and_then(|(c, w)| (w > 0.0 && w.is_finite()).then_some((c, w * scale)));
             let radius = (radius_pt * scale).min(g.rect[2].min(g.rect[3]) * 0.5);
-            out.push(PaintedDeco::new(Deco { rect: g.rect, color: pill.bg.unwrap_or(bg), radius }, ring, g.byte).with_line(li as u32));
+            out.push(PaintedDeco::new(Deco { rect: g.rect, color: pill.bg.unwrap_or(bg), radius }, ring, g.byte).with_end(g.end_byte).with_line(li as u32));
             if has_lead && pill.has_lead_visual() {
                 let px = (g.chip_pm.icon * scale).round().max(1.0);
                 let ix = if g.rtl_lead { g.rect[0] + g.rect[2] - g.pad - px } else { g.rect[0] + g.pad };

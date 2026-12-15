@@ -66,7 +66,10 @@ pub struct PaintedDeco {
     pub corners: Option<[f32; 4]>,
     /// Optional analytic 1-quad line pattern (dotted/dashed/wavy) in device px.
     pub pattern: Option<DecoPattern>,
+    /// Inclusive start UTF-8 byte offset within the owning layout/piece.
     pub byte: u32,
+    /// Exclusive end UTF-8 byte offset within the owning layout/piece (`>= byte`).
+    pub end_byte: u32,
     /// 0-based visual line index within the owning layout/piece (adjusted by paragraph offset for
     /// multi-paragraph flows).
     pub line_index: u32,
@@ -77,12 +80,26 @@ pub struct PaintedDeco {
 impl PaintedDeco {
     #[doc(hidden)]
     pub fn with_corners(deco: Deco, ring: Option<(Color, f32)>, corners: [f32; 4], byte: u32) -> Self {
-        Self { deco, ring, ring_sides: None, corners: Some(corners), pattern: None, byte, line_index: 0, kind: PaintedDecoKind::SpanBackground }
+        Self { deco, ring, ring_sides: None, corners: Some(corners), pattern: None, byte, end_byte: byte, line_index: 0, kind: PaintedDecoKind::SpanBackground }
     }
 
     #[doc(hidden)]
     pub fn with_pattern(deco: Deco, pattern: DecoPattern, byte: u32) -> Self {
-        Self { deco, ring: None, ring_sides: None, corners: None, pattern: Some(pattern), byte, line_index: 0, kind: PaintedDecoKind::Line }
+        Self { deco, ring: None, ring_sides: None, corners: None, pattern: Some(pattern), byte, end_byte: byte, line_index: 0, kind: PaintedDecoKind::Line }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_end(mut self, end_byte: u32) -> Self {
+        self.end_byte = end_byte.max(self.byte);
+        self
+    }
+
+    /// Inclusive byte offset used for streaming reveal-fade lookups (trailing covered byte).
+    #[doc(hidden)]
+    #[inline]
+    pub fn reveal_byte(&self) -> u32 {
+        self.end_byte.saturating_sub(1).max(self.byte)
     }
 
     #[doc(hidden)]
@@ -136,31 +153,37 @@ impl std::ops::DerefMut for PaintedDeco {
 
 pub(crate) trait Decoration {
     fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self;
-    fn new_on_line(deco: Deco, ring: Option<(Color, f32)>, byte: u32, line_index: u32) -> Self where Self: Sized {
-        let mut this = Self::new(deco, ring, byte);
+    fn new_range_on_line(deco: Deco, ring: Option<(Color, f32)>, start: u32, end: u32, line_index: u32) -> Self where Self: Sized {
+        let mut this = Self::new(deco, ring, start);
+        this.set_end(end);
         this.set_line(line_index);
         this
     }
-    fn new_line_on_line(deco: Deco, byte: u32, line_index: u32) -> Self where Self: Sized {
-        let mut this = Self::new_on_line(deco, None, byte, line_index);
+    fn new_line_range_on_line(deco: Deco, start: u32, end: u32, line_index: u32) -> Self where Self: Sized {
+        let mut this = Self::new_range_on_line(deco, None, start, end, line_index);
         this.set_line_kind();
         this
     }
+    fn set_end(&mut self, _end_byte: u32) {}
     fn set_line(&mut self, _line_index: u32) {}
     fn set_line_kind(&mut self) {}
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>);
-    fn extend_to(&mut self, _byte: u32) {}
+    fn extend_range(&mut self, _start: u32, _end: u32) {}
 }
 impl Decoration for Deco {
     fn new(deco: Deco, _: Option<(Color, f32)>, _: u32) -> Self { deco }
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>) { (self, None) }
 }
 impl Decoration for PaintedDeco {
-    fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self { Self { deco, ring, ring_sides: None, corners: None, pattern: None, byte, line_index: 0, kind: PaintedDecoKind::SpanBackground } }
+    fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self { Self { deco, ring, ring_sides: None, corners: None, pattern: None, byte, end_byte: byte, line_index: 0, kind: PaintedDecoKind::SpanBackground } }
+    fn set_end(&mut self, end_byte: u32) { self.end_byte = end_byte.max(self.byte); }
     fn set_line(&mut self, line_index: u32) { self.line_index = line_index; }
     fn set_line_kind(&mut self) { self.kind = PaintedDecoKind::Line; }
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>) { (&mut self.deco, self.ring) }
-    fn extend_to(&mut self, byte: u32) { self.byte = self.byte.max(byte); }
+    fn extend_range(&mut self, start: u32, end: u32) {
+        self.byte = self.byte.min(start);
+        self.end_byte = self.end_byte.max(end);
+    }
 }
 
 macro_rules! impl_line_deco_pair {
@@ -264,7 +287,9 @@ impl TextSystem {
                     // split by style, or inline code and its padding spaces in the body font) share
                     // one rect, as tall as its widest run, so a thin run in another font doesn't
                     // poke out as a sliver.
-                    let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
+                    let rr = gr.run().text_range();
+                    let start = (rr.start as u32).max(s.start).min(s.end);
+                    let end = (rr.end as u32).min(s.end).max(start);
                     let merge_idx = last_bg.and_then(|(i, last_base, prev_x1)| {
                         let (d, old_ring) = out[i].paint();
                         ((last_base - run_base).abs() < 0.5
@@ -282,19 +307,21 @@ impl TextSystem {
                             (d.rect[1], d.rect[3]) = (rect[1], rect[3]);
                         }
                         d.rect[2] = rect[0] + rect[2] - d.rect[0];
-                        painted.extend_to(byte);
+                        painted.extend_range(start, end);
                         last_bg = Some((prev_idx, run_base, x0 + w));
                     } else {
                         last_bg = Some((out.len(), run_base, x0 + w));
-                        out.push(D::new_on_line(Deco { rect, color: bg, radius }, ring, byte, li as u32));
+                        out.push(D::new_range_on_line(Deco { rect, color: bg, radius }, ring, start, end, li as u32));
                     }
                 }
                 if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
                     let y = (origin[1] + run_base + 2.0 * scale).round();
                     let end = *line_end.get_or_insert_with(|| super::underline::line_end(&line));
                     let (l, r) = super::underline::underline_edges_with_end(end, origin[0], gr.offset(), gr.offset() + w);
-                    let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
-                    out.push(D::new_line_on_line(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, byte, li as u32));
+                    let rr = gr.run().text_range();
+                    let b_start = (rr.start as u32).max(s.start).min(s.end);
+                    let b_end = (rr.end as u32).min(s.end).max(b_start);
+                    out.push(D::new_line_range_on_line(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, b_start, b_end, li as u32));
                 }
             }
         }
@@ -403,10 +430,12 @@ impl TextSystem {
                 let (base, (off, h, gap)) = best.unwrap_or((m.baseline, fallback));
                 let x0 = origin[0] + bb.x0 as f32;
                 let y = (origin[1] + base - off).round();
-                let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
-                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx as u32).as_line());
+                let lr = line.text_range();
+                let start = lr.start.max(a).min(b) as u32;
+                let end = lr.end.min(b).max(start as usize) as u32;
+                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, start).with_end(end).with_line(line_idx as u32).as_line());
                 if gap > 0.0 {
-                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx as u32).as_line());
+                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, start).with_end(end).with_line(line_idx as u32).as_line());
                 }
             }
         }

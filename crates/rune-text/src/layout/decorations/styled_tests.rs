@@ -162,13 +162,14 @@ fn styled_decorations_order_overline_above_strike_above_underline_and_wrap() {
     assert!(wrapped.len() >= 2, "wrapped range emits 1 quad per visual line, got {}", wrapped.len());
 }
 
-fn painted_bits(out: &[PaintedDeco]) -> Vec<([u32; 4], [u32; 4], u32, u32, Option<[u32; 5]>)> {
+fn painted_bits(out: &[PaintedDeco]) -> Vec<([u32; 4], [u32; 4], u32, u32, u32, Option<[u32; 5]>)> {
     out.iter()
         .map(|d| {
             (
                 d.rect.map(f32::to_bits),
                 [d.color.r.to_bits(), d.color.g.to_bits(), d.color.b.to_bits(), d.color.a.to_bits()],
                 d.byte,
+                d.end_byte,
                 d.line_index,
                 d.pattern.map(|p| [p.mode.to_bits(), p.thickness.to_bits(), p.period.to_bits(), p.aux.to_bits(), p.phase.to_bits()]),
             )
