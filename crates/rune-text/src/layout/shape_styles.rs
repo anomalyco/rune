@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use parley::FontFamilyName;
-use parley::fontique::FamilyId;
+use crate::fonts::collection::{FamilyId, FontCollection};
 use rune_core::HashMap as FxHashMap;
 use rune_core::tok::Family;
 
@@ -612,7 +612,7 @@ impl FamilyStackCache {
 #[allow(clippy::too_many_arguments)]
 fn build_with_symbols(
     aliases: &crate::fonts::aliases::FamilyAliases,
-    collection: &mut parley::fontique::Collection,
+    collection: &FontCollection,
     primary: &str,
     system: &[String],
     sans: &str,
@@ -668,7 +668,7 @@ fn build_with_symbols(
 
 impl TextSystem {
     pub(crate) fn sync_family_stacks(&mut self) {
-        let collection_families = self.font_cx.collection.family_ids().count();
+        let collection_families = self.fonts.family_count();
         let full_faces_count = if self.isolated {
             self.faces_taken
         } else {
@@ -732,7 +732,7 @@ impl TextSystem {
             let system = ts.system_mono.as_deref().unwrap_or_default();
             let (out, had_alias) = build_with_symbols(
                 &ts.family_aliases,
-                &mut ts.font_cx.collection,
+                &ts.fonts,
                 ts.sans.as_str(),
                 system,
                 ts.sans.as_str(),
@@ -764,7 +764,7 @@ impl TextSystem {
             let mono_scripts = ts.mono_scripts.as_deref().unwrap_or(&[]);
             let (out, had_alias) = build_with_symbols(
                 &ts.family_aliases,
-                &mut ts.font_cx.collection,
+                &ts.fonts,
                 ts.mono.as_str(),
                 system,
                 ts.sans.as_str(),
@@ -800,7 +800,7 @@ impl TextSystem {
                     } else {
                         Vec::new()
                     };
-                    let named = self.family_aliases.resolve_family_names(&mut self.font_cx.collection, raw);
+                    let named = self.family_aliases.resolve_family_names(&self.fonts, raw);
                     let had_alias = !raw_snapshot.is_empty()
                         && named.iter().zip(&raw_snapshot).any(|(a, b)| a != b);
                     let mut out = Vec::with_capacity(named.len() + tail.as_slice().len());

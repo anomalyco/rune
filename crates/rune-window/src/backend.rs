@@ -38,7 +38,7 @@ pub trait PlatformSendSync {}
 impl<T: ?Sized> PlatformSendSync for T {}
 
 /// Backend-owned display connection handle exposed via [`OwnedDisplayHandle`].
-pub trait PlatformDisplayHandle: PlatformSendSync + Any {
+pub trait PlatformDisplayHandle: Send + Sync + Any {
     /// Borrows a raw display handle for graphics surface creation.
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError>;
 }
@@ -149,7 +149,7 @@ pub trait PlatformActiveLoop: Any {
 }
 
 /// Live OS window contract implemented by each platform backend.
-pub trait PlatformWindow: PlatformWindowHandle + PlatformSendSync + Any {
+pub trait PlatformWindow: PlatformWindowHandle + Send + Sync + Any {
     fn id(&self) -> WindowId;
     fn scale_factor(&self) -> f64;
     fn request_redraw(&self);

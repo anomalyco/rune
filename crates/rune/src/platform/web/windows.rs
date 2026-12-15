@@ -8,9 +8,9 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::EventLoopProxy;
-use winit::window::Window;
+use rune_window::event::{ElementState, WindowEvent};
+use rune_window::event_loop::EventLoopProxy;
+use rune_window::window::Window;
 
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::render::{Instance, Renderer};

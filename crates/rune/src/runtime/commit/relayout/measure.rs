@@ -154,6 +154,7 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: None,
             wm_state_read: None,
+            window_focused_read: None,
             primary_pointer_read: None,
             edr_headroom_read: None,
             shader_status_reads: None,

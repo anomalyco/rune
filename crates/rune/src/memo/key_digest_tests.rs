@@ -19,6 +19,7 @@ fn enter_cache(cache: MemoCache) -> Guard {
         [0; 6],
         (200.0, 200.0),
         crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+        false,
         None,
         LayoutRects::default(),
     )

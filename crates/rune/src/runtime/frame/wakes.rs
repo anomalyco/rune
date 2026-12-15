@@ -127,8 +127,12 @@ impl RuntimeCore {
         if focused { self.kbd.keys_lost = false; self.kbd.focus_lost_sent = false; }
         self.host.press_activation.on_focus(focused);
         self.sync_pointer_focus(focused);
+        let was_focused = self.host.window_focused == Some(true);
         let changed = self.host.window_focused != Some(focused);
         if changed {
+            if was_focused != focused && self.window_focused_read() {
+                self.commit.dirty = true;
+            }
             // Refocused, the pointer where it was hovers again; blurred, it waits for a move.
             if focused && self.host.window_focused == Some(false) { self.pointer.hover_paused = false; self.pointer.hover_dirty = true; }
             // A selection takes its active or inactive pair (`El::selection_style`): a focused
@@ -263,6 +267,13 @@ impl RuntimeCore {
         self.kbd.has_held_physical_keys()
     }
 
+    /// Whether the last committed view, reused memo/region, or mounted `RetainedRegion` read
+    /// `Cx::window_focused`.
+    #[inline]
+    pub(in crate::runtime) fn window_focused_read(&self) -> bool {
+        self.host.window_focused_read || self.commit.retained.window_focused_read()
+    }
+
     /// The last focus change the window reported was a gain.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn window_has_focus(&self) -> bool { self.host.window_focused == Some(true) }
@@ -272,7 +283,11 @@ impl RuntimeCore {
     /// suppresses any initial pre-focus `Focused(false)` until it actually gains focus.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn reset_window_focus(&mut self) {
+        let was_focused = self.host.window_focused == Some(true);
         self.host.window_focused = None;
+        if was_focused && self.window_focused_read() {
+            self.commit.dirty = true;
+        }
         self.pointer.hover_paused = false;
     }
 

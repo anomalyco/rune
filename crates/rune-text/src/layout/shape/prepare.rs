@@ -389,7 +389,7 @@ impl TextSystem {
         let mut weight_corr = if system {
             system_weight::corrections(
                 &mut self.system_faces,
-                &mut self.font_cx,
+                &self.fonts,
                 &self.font_files,
                 layout,
                 wanted,

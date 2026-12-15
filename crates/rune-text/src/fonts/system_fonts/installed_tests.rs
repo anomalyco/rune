@@ -291,12 +291,12 @@ fn count_mapped_chars_respects_ttc_face_index() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn collection_coverage_bundled_fonts_non_default_weight_and_partial_cmap() {
-    use std::sync::Arc;
-    use parley::fontique::{Blob, Collection, CollectionOptions};
+    use crate::fonts::blob::FontBlob as Blob;
+    use crate::fonts::collection::FontCollection as Collection;
 
-    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
-    collection.register_fonts(Blob::new(Arc::new(INTER_REGULAR)), None);
-    collection.register_fonts(Blob::new(Arc::new(PLEX_MONO)), None);
+    let mut collection = Collection::new();
+    collection.register_fonts(Blob::from_static(INTER_REGULAR), None);
+    collection.register_fonts(Blob::from_static(PLEX_MONO), None);
 
     // Partial logo font (`o m a r c h y` + explicit `.notdef` for `'x'`).
     let logo_sfnt = build_sfnt(vec![
@@ -316,7 +316,7 @@ fn collection_coverage_bundled_fonts_non_default_weight_and_partial_cmap() {
         ),
         (*b"name", build_name("OmarchyTest", "OmarchyTest-Regular")),
     ]);
-    collection.register_fonts(Blob::new(Arc::new(logo_sfnt)), None);
+    collection.register_fonts(Blob::from_vec(logo_sfnt), None);
 
     // Multi-face TTC registered into fontique: face 0 maps `'a'`, face 1 maps `'b'`.
     let ttc = build_ttc(vec![
@@ -331,28 +331,28 @@ fn collection_coverage_bundled_fonts_non_default_weight_and_partial_cmap() {
             (*b"name", build_name("TtcSecond", "TtcSecond-Regular")),
         ],
     ]);
-    collection.register_fonts(Blob::new(Arc::new(ttc)), None);
+    collection.register_fonts(Blob::from_vec(ttc), None);
 
     let letters = ascii_letters();
     // Case-insensitive lookup and full ASCII coverage on bundled fonts.
     for name in ["Inter", "inter", "INTER"] {
-        let face = default_face_in_collection(&mut collection, name).expect("Inter registered");
+        let face = default_face_in_collection(&collection, name).expect("Inter registered");
         assert_eq!(face.count_mapped(&letters), Some(letters.len()));
         assert_eq!(face.count_mapped(&[]), Some(0));
         // Partial Unicode coverage: Inter maps `'a'` and `'…'`, not CJK `'漢'` or emoji `'😀'`.
         assert_eq!(face.count_mapped(&['a', '\u{2026}', '\u{6F22}', '\u{1F600}']), Some(2));
     }
-    let plex = default_face_in_collection(&mut collection, "IBM Plex Mono").expect("IBM Plex Mono");
+    let plex = default_face_in_collection(&collection, "IBM Plex Mono").expect("IBM Plex Mono");
     assert_eq!(plex.count_mapped(&letters), Some(letters.len()));
 
     // Partial logo font via fontique's precomputed `CharmapIndex` path.
-    let logo = default_face_in_collection(&mut collection, "OmarchyTest").expect("OmarchyTest");
+    let logo = default_face_in_collection(&collection, "OmarchyTest").expect("OmarchyTest");
     assert_eq!(logo.count_mapped(&letters), Some(7));
     assert_eq!(logo.count_mapped(&['x']), Some(0), "fontique charmap gid 0 must be unmapped");
 
     // TTC face index inside fontique collection.
-    let first = default_face_in_collection(&mut collection, "TtcFirst").expect("TtcFirst");
-    let second = default_face_in_collection(&mut collection, "TtcSecond").expect("TtcSecond");
+    let first = default_face_in_collection(&collection, "TtcFirst").expect("TtcFirst");
+    let second = default_face_in_collection(&collection, "TtcSecond").expect("TtcSecond");
     assert_eq!(first.face_index(), 0);
     assert_eq!(second.face_index(), 1);
     assert_eq!(first.count_mapped(&['a', 'b']), Some(1));
@@ -361,26 +361,21 @@ fn collection_coverage_bundled_fonts_non_default_weight_and_partial_cmap() {
     assert_eq!(second.count_mapped(&['a']), Some(0));
 
     // Unknown / empty family names return None.
-    assert!(default_face_in_collection(&mut collection, "MissingFamily").is_none());
-    assert!(default_face_in_collection(&mut collection, "").is_none());
+    assert!(default_face_in_collection(&collection, "MissingFamily").is_none());
+    assert!(default_face_in_collection(&collection, "").is_none());
 
     // Non-default weight-only family (SemiBold 600, no Regular 400) still resolves cleanly.
-    let mut weight_only = Collection::new(CollectionOptions { shared: false, system_fonts: false });
-    weight_only.register_fonts(Blob::new(Arc::new(INTER_SEMIBOLD)), None);
-    let semi = default_face_in_collection(&mut weight_only, "Inter").expect("SemiBold-only Inter");
+    let mut weight_only = Collection::new();
+    weight_only.register_fonts(Blob::from_static(INTER_SEMIBOLD), None);
+    let semi = default_face_in_collection(&weight_only, "Inter").expect("SemiBold-only Inter");
     assert_eq!(semi.count_mapped(&letters), Some(letters.len()));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn collection_path_coverage_reuses_shared_blob_cache_and_selects_ttc_regular() {
-    use parley::fontique::{Collection, CollectionOptions};
-
     let inter_path = bundled_font_path("Inter-Regular.ttf");
-    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
-    collection.load_fonts_from_paths([inter_path.clone()]);
-
-    let face = default_face_in_collection(&mut collection, "Inter").expect("path-backed Inter");
+    let face = FamilyFace::from_path(inter_path.clone(), 0);
     assert_eq!(face.count_mapped(&ascii_letters()), Some(52));
     assert!(
         super::super::blobs::try_cached_blob(&inter_path).is_some_and(|b| b.is_some()),
@@ -461,7 +456,7 @@ fn default_face_cache_enforces_entry_and_byte_bounds_and_skips_memory_blobs() {
 
     // In-memory blobs are never retained in the face cache.
     let mem_face = FamilyFace {
-        source: FamilyFaceSource::Memory(parley::fontique::Blob::new(std::sync::Arc::new(vec![1u8, 2, 3]))),
+        source: FamilyFaceSource::Memory(crate::fonts::blob::FontBlob::from_vec(vec![1u8, 2, 3])),
         index: 0,
         charmap_index: None,
     };
