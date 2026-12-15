@@ -336,6 +336,10 @@ impl Host {
         let transient_outcome = self.transient.parent.as_ref().map(|_| crate::TransientOutcome::Unsupported);
         self.native_handle.set_transient_outcome(transient_outcome);
         #[cfg(x11)]
+        if !self.wayland && self.linux_window.skip_taskbar {
+            crate::platform::x11::skip_taskbar::apply_before_map(&window, true);
+        }
+        #[cfg(x11)]
         let x11_pending_show = if x11_defer_show && visible && self.recreating_for_transparency && !self.wayland {
             Some(crate::window::surface::native::X11PendingShow {
                 open_as,

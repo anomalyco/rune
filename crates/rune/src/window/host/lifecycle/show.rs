@@ -131,6 +131,13 @@ impl Host {
                     if reveal == Reveal::Open && let Some(w) = &self.win {
                         restore_maximized = crate::platform::win32::is_minimized_from_maximized(&w.window);
                     }
+                    #[cfg(x11)]
+                    if !self.wayland
+                        && self.linux_window.skip_taskbar
+                        && let Some(w) = &self.win
+                    {
+                        crate::platform::x11::skip_taskbar::apply_before_remap(&w.window, true);
+                    }
                     if let Some(w) = &mut self.win { w.show(focus); }
                     #[cfg(target_os = "windows")]
                     if let Some(w) = &self.win {

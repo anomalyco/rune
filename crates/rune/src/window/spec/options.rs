@@ -11,6 +11,7 @@ pub(crate) const DEFAULT_MIN_SIZE: (f32, f32) = (420.0, 400.0);
 pub(crate) struct WindowOptionsExtra {
     pub(crate) native: Option<MacWindowOptions>,
     pub(crate) windows: Option<WindowsWindowOptions>,
+    pub(crate) linux: Option<LinuxWindowOptions>,
     pub(crate) resize_edges: Option<super::ResizeEdges>,
     pub(crate) transient: super::TransientSpec,
     pub(crate) inspect_deny_input: bool,
@@ -96,6 +97,17 @@ impl WindowOptions {
         /// let _ = opts;
         /// ```
         windows(WindowsWindowOptions) => windows;
+        /// Amends Linux/BSD settings in place, preserving preset or prior `.linux(...)` calls. Ignored elsewhere.
+        ///
+        /// ```no_run
+        /// use rune::WindowOptions;
+        ///
+        /// let opts = WindowOptions::default()
+        ///     .borderless(true)
+        ///     .linux(|l| l.skip_taskbar(true));
+        /// let _ = opts;
+        /// ```
+        linux(LinuxWindowOptions) => linux;
     }
 
     /// A hidden, retained launcher. On macOS, prepares its first frame at alpha zero;
@@ -124,20 +136,23 @@ impl WindowOptions {
     pub(crate) fn extra_mut(&mut self) -> &mut WindowOptionsExtra { self.extra.get_or_insert_with(Default::default) }
     pub(crate) fn apply_to(
         mut self, target: &mut WindowOptions, mac: &mut MacWindowOptions,
-        win: &mut WindowsWindowOptions, edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
+        win: &mut WindowsWindowOptions, linux: &mut LinuxWindowOptions,
+        edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
     ) {
         *mac = MacWindowOptions::default();
         *win = WindowsWindowOptions::default();
-        self.apply_pending_extra(mac, win, edges, tr);
+        *linux = LinuxWindowOptions::default();
+        self.apply_pending_extra(mac, win, linux, edges, tr);
         *target = self;
     }
     pub(crate) fn apply_pending_extra(
         &mut self, mac: &mut MacWindowOptions, win: &mut WindowsWindowOptions,
-        edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
+        linux: &mut LinuxWindowOptions, edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
     ) {
         let Some(extra) = self.extra.as_mut() else { return };
         if let Some(n) = extra.native.take() { *mac = n; }
         if let Some(w) = extra.windows.take() { *win = w; }
+        if let Some(l) = extra.linux.take() { *linux = l; }
         if let Some(e) = extra.resize_edges.take() { *edges = e; }
         tr.merge_from(std::mem::take(&mut extra.transient));
         if !extra.inspect_deny_input { self.extra = None; }
@@ -681,7 +696,9 @@ pub(crate) fn represented_file_title(path: &std::path::Path) -> Option<String> {
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn represented_path_is_dir(path: &std::path::Path) -> bool { path.to_string_lossy().ends_with('/') }
 
+mod linux;
 mod windows;
+pub use linux::LinuxWindowOptions;
 pub use windows::WindowsWindowOptions;
 
 #[cfg(test)]
@@ -691,6 +708,9 @@ impl WindowOptions {
     }
     pub(crate) fn windows_options(&self) -> WindowsWindowOptions {
         self.extra.as_ref().and_then(|e| e.windows.clone()).unwrap_or_default()
+    }
+    pub(crate) fn linux_options(&self) -> LinuxWindowOptions {
+        self.extra.as_ref().and_then(|e| e.linux).unwrap_or_default()
     }
     pub(crate) fn resize_edges_override(&self) -> Option<super::ResizeEdges> {
         self.extra.as_ref().and_then(|e| e.resize_edges)
