@@ -8,7 +8,7 @@ use rune::{Direction, El, col, rich, text};
 
 use super::anchor::{CodeLayoutOptions, CodeLayoutSnapshot};
 use super::fold::{FoldMap, resolve_line_starts};
-use super::gutter::{GutterOptions, GutterPlan, active_line_bg, gutter_caches_slot};
+use super::gutter::{GutterOptions, GutterPlan, active_line_bg, gutter_caches_slot, project_line_fills};
 use super::highlight::HighlightSource;
 use super::view::{SurfaceBody, attach_layout_observer, build_surface_content};
 use super::{CodeSurfaceOpts, impl_code_surface_builders};
@@ -123,9 +123,11 @@ impl<'a> CodeView<'a> {
         let explicit_wrap_width = self.surface.wrap_width;
 
         let line_starts = self.line_starts.filter(|s| !s.is_empty());
-        let has_plan = self.surface.line_numbers || self.active_line.is_some();
+        let line_fills = std::mem::take(&mut self.surface.line_fills);
+        let project_line_fills_on = self.surface.line_fills_include_gutter && !line_fills.is_empty();
+        let has_plan = self.surface.line_numbers || self.active_line.is_some() || project_line_fills_on;
         let consumed_wrap = has_plan || self.surface.layout_handle.is_some();
-        let need_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some();
+        let need_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some() || project_line_fills_on;
         let line_count = if has_plan || need_meta {
             line_starts.map_or_else(|| self.source.bytes().filter(|&b| b == b'\n').count() + 1, <[usize]>::len)
         } else {
@@ -137,7 +139,7 @@ impl<'a> CodeView<'a> {
             FoldMap::empty(line_count)
         };
         let has_folds = fold_map.has_folds();
-        let resolved_starts = (fold_map.has_collapsed() || self.surface.layout_handle.is_some())
+        let resolved_starts = (fold_map.has_collapsed() || self.surface.layout_handle.is_some() || project_line_fills_on)
             .then(|| resolve_line_starts(self.source, line_starts));
         let byte_map = fold_map
             .has_collapsed()
@@ -190,6 +192,12 @@ impl<'a> CodeView<'a> {
             GutterPlan::default()
         };
 
+        let row_fills = if project_line_fills_on {
+            project_line_fills(&line_fills, resolved_starts.as_deref().unwrap_or(&[]), self.source.len(), &plan)
+        } else {
+            Vec::new()
+        };
+
         let spans = self.surface.take_merged_shared_spans(
             k,
             self.highlighter.as_ref(),
@@ -226,8 +234,7 @@ impl<'a> CodeView<'a> {
             consumed_wrap,
             self.surface.layout_handle.clone(),
         );
-        let line_fills = std::mem::take(&mut self.surface.line_fills);
-        if !line_fills.is_empty() {
+        if !self.surface.line_fills_include_gutter && !line_fills.is_empty() {
             code = code.line_fills(line_fills);
         }
         let text_highlights = std::mem::take(&mut self.surface.text_highlights);
@@ -282,6 +289,8 @@ impl<'a> CodeView<'a> {
                 min_inner,
                 wrap: self.wrap,
                 active_bg: self.active_line.map(|_| active_line_bg(k)),
+                row_fills,
+                gutter_line_fills: std::mem::take(&mut self.surface.gutter_line_fills),
                 stretch_body: true,
                 editor_select: None,
                 disabled: false,
