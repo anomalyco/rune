@@ -4,7 +4,7 @@
 //! target, as the GPU draws them into the layer's texture), and the layer's end composites that
 //! buffer turned, sampled as shader.wgsl's turned `KIND_LAYER` branch samples its texture.
 
-use super::super::bin::{Bins, Show, TILE_H, TILE_W};
+use super::super::bin::{Bins, Layer, Show, TILE_H, TILE_W};
 use super::super::effect::{CpuEffectHook, CpuEffectScratch};
 use super::super::shade::Clip;
 use super::super::{Scene, Target};
@@ -20,8 +20,45 @@ pub(in crate::render::cpu_boot) struct Turned {
     px: Vec<u8>,
 }
 
-/// Paints the contents of each turned layer whose end draws in `tiles`, by plan; empty when
-/// there are none. A turned layer inside another paints with that one's contents.
+/// Paints one turned layer's upright contents (used both ahead of phase 0 for non-effect turned
+/// layers and at `Barrier::EffectLayer` for turned layers containing `Kind::Effect`).
+pub(super) fn prerender_one(
+    scene: &Scene<'_>,
+    l: Layer,
+    exec: &dyn Exec,
+    wide: &dyn Exec,
+    effect_scratch: &mut CpuEffectScratch,
+    effect_hook: Option<&mut CpuEffectHook<'_>>,
+) -> Option<Turned> {
+    let turn = l.turn?;
+    let t = turn.target;
+    if t[2] <= t[0] || t[3] <= t[1] {
+        return None;
+    }
+    let (w, h) = ((t[2] - t[0]) as u32, (t[3] - t[1]) as u32);
+    let d = [-t[0] as f32, -t[1] as f32];
+    let moved: Vec<Instance> = scene.instances[l.begin as usize + 1..l.end as usize]
+        .iter()
+        .map(|i| shifted(i, d))
+        .collect();
+    let layer_origin = [scene.origin[0] + t[0] as f32, scene.origin[1] + t[1] as f32];
+    let part = scene.part_at(&moved, (w, h), l.begin + 1, layer_origin);
+    let part_bins = Bins::of(&part);
+    let mut px = vec![0u8; w as usize * h as usize * 4];
+    let all: Vec<u32> = (0..part_bins.tile_count() as u32).collect();
+    let ctx = RunScratch {
+        cached: None,
+        blur: None,
+        effect_scratch: Some(effect_scratch),
+        effect_hook,
+    };
+    super::run_with_cache(&part, &part_bins, &mut Target::new(&mut px, w, h), &all, exec, wide, ctx);
+    Some(Turned { target: t, px })
+}
+
+/// Paints the contents of each non-effect turned layer whose end draws in `tiles`, by plan; empty
+/// when there are none. Turned layers containing `Kind::Effect` (`l.cpu_effect`) defer to their
+/// `Barrier::EffectLayer` so effect hooks execute in strict painter order.
 pub(super) fn prerender(
     scene: &Scene<'_>,
     bins: &Bins,
@@ -29,12 +66,10 @@ pub(super) fn prerender(
     exec: &dyn Exec,
     wide: &dyn Exec,
     effect_scratch: &mut CpuEffectScratch,
-    mut effect_hook: Option<&mut CpuEffectHook<'_>>,
 ) -> Vec<Option<Turned>> {
     let mut out: Vec<Option<Turned>> = Vec::new();
-    for (p, l) in bins.layers.iter().enumerate() {
-        let Some(turn) = l.turn else { continue };
-        if l.show != Show::Render { continue; }
+    for (p, &l) in bins.layers.iter().enumerate() {
+        if l.turn.is_none() || l.cpu_effect || l.show != Show::Render { continue; }
         if bins.layers.iter().any(|o| (o.turn.is_some() || o.cpu_effect) && o.show == Show::Render && o.begin < l.begin && l.end < o.end) { continue; }
         let b = bins.bounds[l.end as usize];
         let shown = tiles.iter().any(|&t| {
@@ -42,24 +77,10 @@ pub(super) fn prerender(
             ((tx * TILE_W) as i32) < b[2] && (((tx + 1) * TILE_W) as i32) > b[0] && ((ty * TILE_H) as i32) < b[3] && (((ty + 1) * TILE_H) as i32) > b[1]
         });
         if !shown { continue; }
-        let t = turn.target;
-        let (w, h) = ((t[2] - t[0]) as u32, (t[3] - t[1]) as u32);
-        let d = [-t[0] as f32, -t[1] as f32];
-        let moved: Vec<Instance> = scene.instances[l.begin as usize + 1..l.end as usize].iter().map(|i| shifted(i, d)).collect();
-        let layer_origin = [scene.origin[0] + t[0] as f32, scene.origin[1] + t[1] as f32];
-        let part = scene.part_at(&moved, (w, h), l.begin + 1, layer_origin);
-        let part_bins = Bins::of(&part);
-        let mut px = vec![0u8; w as usize * h as usize * 4];
-        let all: Vec<u32> = (0..part_bins.tile_count() as u32).collect();
-        let ctx = RunScratch {
-            cached: None,
-            blur: None,
-            effect_scratch: Some(&mut *effect_scratch),
-            effect_hook: effect_hook.as_deref_mut(),
-        };
-        super::run_with_cache(&part, &part_bins, &mut Target::new(&mut px, w, h), &all, exec, wide, ctx);
-        if out.is_empty() { out.resize_with(bins.layers.len(), || None); }
-        out[p] = Some(Turned { target: t, px });
+        if let Some(turned) = prerender_one(scene, l, exec, wide, effect_scratch, None) {
+            if out.is_empty() { out.resize_with(bins.layers.len(), || None); }
+            out[p] = Some(turned);
+        }
     }
     out
 }

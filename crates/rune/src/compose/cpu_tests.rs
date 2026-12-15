@@ -301,3 +301,102 @@ fn headless_cpu_only_runs_cpu_capable_effect_registry_without_gpu() {
     let in_i = (16 * 48 + 16) * 4;
     assert_eq!(&rgba[in_i..in_i + 4], &[55, 195, 215, 255]);
 }
+
+#[test]
+fn target_mut_invalidates_retained_hashes_and_reports_full_damage() {
+    struct DirectOverlayCompositor {
+        draw_overlay: bool,
+    }
+
+    impl Compositor<()> for DirectOverlayCompositor {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            f.draw_ui();
+        }
+
+        fn supports_cpu(&self) -> bool {
+            true
+        }
+
+        fn render_cpu(&mut self, f: &mut CpuFrame<'_, ()>) {
+            let _ = f.draw_ui();
+            if self.draw_overlay {
+                let mut tgt = f.target_mut();
+                assert!(tgt.write_bgra(10, 10, [0, 255, 0, 255]));
+            }
+        }
+    }
+
+    let mut rt = Runtime::new(
+        (),
+        |_, _| el().w_full().h_full().fill(srgb(200, 60, 40, 255)),
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let mut comp = DirectOverlayCompositor { draw_overlay: false };
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; 64 * 64 * 4];
+
+    // Frame 1: plain UI fills retained buffer with [40, 60, 200, 255].
+    let out1 = crate::frame::compositor::render_cpu(
+        Some(&mut comp),
+        &mut rt,
+        crate::frame::compositor::CpuCompositorArgs {
+            painter: &mut painter,
+            pixels: &mut buf,
+            size: (64, 64),
+            stride: 64 * 4,
+            lcd: false,
+            degraded: false,
+            dt: 0.0,
+            update_ms: 0.0,
+        },
+    );
+    assert!(out1.painted.is_ok());
+
+    // Frame 2: UI is unchanged (0-tile idle inside `draw_ui()`), then `target_mut()` writes green
+    // at (10, 10). Returned damage must NOT be empty; it must widen to full frame and forget hashes.
+    comp.draw_overlay = true;
+    let out2 = crate::frame::compositor::render_cpu(
+        Some(&mut comp),
+        &mut rt,
+        crate::frame::compositor::CpuCompositorArgs {
+            painter: &mut painter,
+            pixels: &mut buf,
+            size: (64, 64),
+            stride: 64 * 4,
+            lcd: false,
+            degraded: false,
+            dt: 0.016,
+            update_ms: 0.0,
+        },
+    );
+    let p2 = out2.painted.expect("frame 2 painted");
+    assert_eq!(p2.rects, vec![[0, 0, 64, 64]], "target_mut() must widen damage to full frame");
+    assert!(p2.dirty_tiles > 0);
+    assert!(p2.scrolled.is_none());
+    let at = (10 * 64 + 10) * 4;
+    assert_eq!(&buf[at..at + 4], &[0, 255, 0, 255]);
+
+    // Frame 3: overlay turns off while UI instances stay identical. Because frame 2 called
+    // `painter.forget()`, frame 3 repaints over the stale green pixel instead of hitting 0-tile idle!
+    comp.draw_overlay = false;
+    let out3 = crate::frame::compositor::render_cpu(
+        Some(&mut comp),
+        &mut rt,
+        crate::frame::compositor::CpuCompositorArgs {
+            painter: &mut painter,
+            pixels: &mut buf,
+            size: (64, 64),
+            stride: 64 * 4,
+            lcd: false,
+            degraded: false,
+            dt: 0.016,
+            update_ms: 0.0,
+        },
+    );
+    let p3 = out3.painted.expect("frame 3 painted");
+    assert!(p3.dirty_tiles > 0, "post-target_mut() frame must repaint invalidated tiles");
+    assert_eq!(&buf[at..at + 4], &[40, 60, 200, 255]);
+}

@@ -26,13 +26,14 @@ const BIN_CHUNK: usize = 256;
 pub(in crate::render::cpu_boot) enum Barrier {
     Blur { at: u32, blur_idx: usize },
     Effect { at: u32, members: Range<usize> },
+    EffectLayer { at: u32, plan: u32 },
 }
 
 impl Barrier {
     #[inline]
     pub(in crate::render::cpu_boot) const fn at(&self) -> u32 {
         match *self {
-            Self::Blur { at, .. } | Self::Effect { at, .. } => at,
+            Self::Blur { at, .. } | Self::Effect { at, .. } | Self::EffectLayer { at, .. } => at,
         }
     }
 }
@@ -109,6 +110,9 @@ fn layer_step_at(
         Show::Hidden => Some(LayerStep::Skip { end: l.end }),
         Show::Flat | Show::InlineCutout(_) => Some(LayerStep::Inline),
         Show::Render => {
+            if l.cpu_effect {
+                return Some(LayerStep::Barrier);
+            }
             let b = l.bounds;
             if b[2] <= b[0] || b[3] <= b[1] {
                 Some(LayerStep::Skip { end: l.end })
@@ -415,6 +419,7 @@ pub(super) fn compute_bounds(
         rows,
         layers,
         scope,
+        bounds,
         blurs,
         quiet,
         effect_members,
@@ -432,6 +437,7 @@ fn plan_barriers(
     rows: u32,
     layers: &[Layer],
     scope: &FxHashMap<u32, u32>,
+    bounds: &[[i32; 4]],
     blurs: &[(u32, backdrop::Record)],
     quiet: &mut [bool],
     effect_members: &mut Vec<EffectMember>,
@@ -443,7 +449,35 @@ fn plan_barriers(
     for (blur_idx, &(at, _)) in blurs.iter().enumerate() {
         barriers.push(Barrier::Blur { at, blur_idx });
     }
-    if !scene.cpu_effects || !saw_effect_slot {
+    if !scene.cpu_effects {
+        return;
+    }
+    let mut added_effect_layers = false;
+    for (p, l) in layers.iter().enumerate() {
+        if !l.cpu_effect || l.show != Show::Render {
+            continue;
+        }
+        if layers
+            .iter()
+            .any(|o| (o.turn.is_some() || o.cpu_effect) && o.show == Show::Render && o.begin < l.begin && l.end < o.end)
+        {
+            continue;
+        }
+        let b = bounds[l.end as usize];
+        if b[2] <= b[0] || b[3] <= b[1] {
+            continue;
+        }
+        let r = [b[0] as u32, b[1] as u32, (b[2] - b[0]) as u32, (b[3] - b[1]) as u32];
+        for t in rect_tiles(r, cols, rows) {
+            quiet[t] = true;
+        }
+        barriers.push(Barrier::EffectLayer { at: l.end, plan: p as u32 });
+        added_effect_layers = true;
+    }
+    if !saw_effect_slot {
+        if added_effect_layers {
+            barriers.sort_unstable_by_key(Barrier::at);
+        }
         return;
     }
     let (w, h) = size;
@@ -495,6 +529,9 @@ fn plan_barriers(
         }
     }
     if candidates.is_empty() {
+        if added_effect_layers {
+            barriers.sort_unstable_by_key(Barrier::at);
+        }
         return;
     }
     let mut coalesce_map: Vec<usize> = Vec::new();

@@ -41,7 +41,7 @@ fn build_rt<S: 'static>(
     rt
 }
 
-fn scene_of(rt: &Runtime<impl 'static>, size: (u32, u32), clear: [f32; 4]) -> Scene<'_> {
+fn scene_of<S: 'static>(rt: &Runtime<S>, size: (u32, u32), clear: [f32; 4]) -> Scene<'_> {
     Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, clear)
         .srgb_blend(true)
         .fade_stops(rt.fade_stops())
@@ -560,4 +560,94 @@ fn retained_painter_soundness_partial_damage_idle_zero_tiles_and_memory_bounds()
     if procwatch::gauges_enabled() {
         assert_eq!(painter.effect_scratch_gauge_bytes(), 0);
     }
+}
+
+#[test]
+fn strict_painter_order_interleaves_top_level_and_isolated_layer_effect_hooks() {
+    let rt = build_rt(
+        (),
+        |_, _| {
+            el().w_full()
+                .h_full()
+                .fill(srgb(20, 40, 60, 255))
+                // Top-level slot 1 (even with coalesce=true, must NOT jump ahead of slot 2!).
+                .child(
+                    effect(1)
+                        .absolute(8.0, 8.0)
+                        .size(32.0, 32.0)
+                        .effect_backdrop(true)
+                        .effect_backdrop_bounded(true)
+                        .effect_backdrop_coalesce(true),
+                )
+                // Isolated opacity < 1.0 layer containing slot 2.
+                .child(
+                    el().absolute(56.0, 8.0)
+                        .size(32.0, 32.0)
+                        .opacity(0.5)
+                        .child(
+                            effect(2)
+                                .absolute(0.0, 0.0)
+                                .size(32.0, 32.0)
+                                .effect_backdrop(true),
+                        ),
+                )
+                // Top-level slot 3 overlapping slot 2's composited output AND opting into coalesce.
+                .child(
+                    effect(3)
+                        .absolute(56.0, 8.0)
+                        .size(32.0, 32.0)
+                        .effect_backdrop(true)
+                        .effect_backdrop_bounded(true)
+                        .effect_backdrop_coalesce(true),
+                )
+        },
+        (128, 64),
+    );
+
+    let scene = scene_of(&rt, (128, 64), [0.0, 0.0, 0.0, 1.0]);
+    let mut buf = vec![0u8; 128 * 64 * 4];
+    let mut order = Vec::new();
+    let mut slot3_saw_layer = [0u8; 4];
+
+    paint_with(&scene, &mut Target::new(&mut buf, 128, 64), 2, &mut |site| {
+        order.push(site.mark);
+        let [sx, sy, sw, sh] = site.scissor;
+        match site.mark {
+            1 => {
+                assert!(!site.in_layer);
+                for y in sy..sy + sh {
+                    for x in sx..sx + sw {
+                        site.target.write_bgra(x, y, [0, 0, 255, 255]);
+                    }
+                }
+            }
+            2 => {
+                assert!(site.in_layer);
+                assert_eq!(site.backdrop.expect("layer backdrop").get_bgra(4, 4), Some([0, 0, 0, 0]));
+                for y in sy..sy + sh {
+                    for x in sx..sx + sw {
+                        site.target.write_bgra(x, y, [0, 255, 0, 255]);
+                    }
+                }
+            }
+            3 => {
+                assert!(!site.in_layer);
+                slot3_saw_layer = site
+                    .backdrop
+                    .expect("slot 3 backdrop")
+                    .get_bgra(64, 16)
+                    .expect("slot 3 center");
+            }
+            other => panic!("unexpected mark {other}"),
+        }
+    })
+    .expect("strict painter-order paint_with");
+
+    assert_eq!(
+        order,
+        vec![1, 2, 3],
+        "top-level and isolated-layer CpuEffectHook callbacks must execute in strict painter order"
+    );
+    // Slot 3 must see slot 2's opacity=0.5 green layer composited over [60, 40, 20, 255]!
+    assert!(slot3_saw_layer[1] > 120, "slot 3 backdrop must include composited isolated layer 2: {slot3_saw_layer:?}");
 }

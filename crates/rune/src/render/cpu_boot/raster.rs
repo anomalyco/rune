@@ -90,16 +90,8 @@ pub(super) fn run_with_cache(
     if tiles.is_empty() { return report; }
     let mut local_effect = CpuEffectScratch::default();
     let effect_scratch = effect_scratch.unwrap_or(&mut local_effect);
-    let turned = turn::prerender(scene, bins, tiles, exec, wide, effect_scratch, effect_hook.as_deref_mut());
-    let effect_layers = effect::prerender_effect_layers(
-        scene,
-        bins,
-        tiles,
-        exec,
-        wide,
-        effect_scratch,
-        effect_hook.as_deref_mut(),
-    );
+    let mut turned = turn::prerender(scene, bins, tiles, exec, wide, effect_scratch);
+    let mut effect_layers: Vec<Option<CpuEffectLayer>> = Vec::new();
     let mut local_blur = backdrop::BlurScratch::default();
     let blur = blur.unwrap_or(&mut local_blur);
     // Scope multi-phase blur and effect barriers strictly to dirty tiles overlapping a barrier's
@@ -258,6 +250,41 @@ pub(super) fn run_with_cache(
                         );
                     }
                     from = at.saturating_add(1);
+                }
+                Barrier::EffectLayer { at, plan } => {
+                    let p = *plan as usize;
+                    let l = bins.layers[p];
+                    let b = bins.bounds[*at as usize];
+                    if effect::tiles_overlap_bounds(&barrier_tiles, bins.cols, b) {
+                        if l.turn.is_some() {
+                            if let Some(t) = turn::prerender_one(
+                                scene,
+                                l,
+                                exec,
+                                wide,
+                                effect_scratch,
+                                effect_hook.as_deref_mut(),
+                            ) {
+                                if turned.is_empty() {
+                                    turned.resize_with(bins.layers.len(), || None);
+                                }
+                                turned[p] = Some(t);
+                            }
+                        } else if let Some(layer) = effect::prerender_one_effect_layer(
+                            scene,
+                            l,
+                            exec,
+                            wide,
+                            effect_scratch,
+                            effect_hook.as_deref_mut(),
+                        ) {
+                            if effect_layers.is_empty() {
+                                effect_layers.resize_with(bins.layers.len(), || None);
+                            }
+                            effect_layers[p] = Some(layer);
+                        }
+                    }
+                    from = *at;
                 }
             }
         } else {

@@ -32,6 +32,7 @@ pub struct CpuFrame<'a, S: 'static> {
     lcd: bool,
     degraded: bool,
     effects_unchanged: bool,
+    target_mutated: bool,
     result: Option<Result<Painted, NeedsGpu>>,
 }
 
@@ -59,24 +60,40 @@ impl<'a, S: 'static> CpuFrame<'a, S> {
             lcd,
             degraded,
             effects_unchanged: false,
+            target_mutated: false,
             result: None,
         }
     }
 
     pub(crate) fn finish(self) -> Result<Painted, NeedsGpu> {
+        let full_rects = || {
+            if self.size.0 > 0 && self.size.1 > 0 {
+                vec![[0, 0, self.size.0, self.size.1]]
+            } else {
+                Vec::new()
+            }
+        };
         if let Some(res) = self.result {
-            return res;
+            if !self.target_mutated {
+                return res;
+            }
+            // Direct pixel mutations via `target_mut()` happened outside `CpuPainter`: invalidate
+            // retained tile hashes and widen reported damage to the full frame.
+            self.painter.forget();
+            return res.map(|mut painted| {
+                painted.rects = full_rects();
+                painted.scrolled = None;
+                if self.size.0 > 0 && self.size.1 > 0 {
+                    painted.dirty_tiles = painted.tiles.max(1);
+                }
+                painted
+            });
         }
         // Custom direct draw without `draw_ui`/`draw_ui_with`: invalidate retained tile hashes
         // and present the whole frame conservatively.
         self.painter.forget();
-        let rects = if self.size.0 > 0 && self.size.1 > 0 {
-            vec![[0, 0, self.size.0, self.size.1]]
-        } else {
-            Vec::new()
-        };
         Ok(Painted {
-            rects,
+            rects: full_rects(),
             size: self.size,
             stride: self.stride,
             ..Painted::default()
@@ -147,8 +164,12 @@ impl<'a, S: 'static> CpuFrame<'a, S> {
     }
 
     /// Mutable full-target pixel view for custom CPU drawing outside `draw_ui_with`.
+    ///
+    /// Invalidates retained tile hashes and expands reported frame damage to the full frame so
+    /// direct writes outside `CpuPainter` are always presented cleanly.
     #[inline]
     pub fn target_mut(&mut self) -> CpuEffectTarget<'_> {
+        self.target_mutated = true;
         CpuEffectTarget::new(self.pixels, self.stride, [0, 0, self.size.0, self.size.1])
     }
 
@@ -167,6 +188,7 @@ impl<'a, S: 'static> CpuFrame<'a, S> {
             lcd: self.lcd,
             degraded: self.degraded,
             effects_unchanged: &mut self.effects_unchanged,
+            target_mutated: &mut self.target_mutated,
             result: &mut self.result,
         }
     }
@@ -204,6 +226,7 @@ pub struct CpuPaintFrame<'a> {
     lcd: bool,
     degraded: bool,
     effects_unchanged: &'a mut bool,
+    target_mutated: &'a mut bool,
     result: &'a mut Option<Result<Painted, NeedsGpu>>,
 }
 
@@ -318,43 +341,31 @@ impl CpuPaintFrame<'_> {
     }
 
     /// Mutable full-target pixel view for custom CPU drawing outside `draw_ui_with`.
+    ///
+    /// Invalidates retained tile hashes and expands reported frame damage to the full frame so
+    /// direct writes outside `CpuPainter` are always presented cleanly.
     #[inline]
     pub fn target_mut(&mut self) -> CpuEffectTarget<'_> {
+        *self.target_mutated = true;
         CpuEffectTarget::new(self.pixels, self.stride, [0, 0, self.size.0, self.size.1])
-    }
-
-    fn build_scene(&self, has_compositor: bool) -> Scene<'_> {
-        let clear = self
-            .core
-            .clear_color_for([self.size.0 as f32, self.size.1 as f32]);
-        let mut scene = Scene::new(
-            &self.core.instances,
-            &self.core.text.atlas,
-            &self.core.images,
-            self.size,
-            clear,
-        )
-        .lcd(self.lcd)
-        .srgb_blend(self.core.srgb_blend())
-        .fade_stops(self.core.fade_stops())
-        .backdrop_filters(self.core.backdrop_filters())
-        .effect_backdrops(self.core.effect_backdrops())
-        .native_surfaces(!self.core.surfaces.is_empty())
-        .compositor(has_compositor)
-        .effects_unchanged(*self.effects_unchanged)
-        .font_smoothing(self.core.font_smoothing());
-        if self.degraded {
-            scene = scene.degraded(true);
-        }
-        scene
     }
 
     /// Paints Rune's default UI pass on the CPU with no effect hook.
     pub fn draw_ui(&mut self) -> Result<Painted, NeedsGpu> {
+        if *self.target_mutated {
+            self.painter.forget();
+        }
         if self.core.text.atlas.has_pending_fills() {
             self.painter.fill_masks(&mut self.core.text.atlas);
         }
-        let scene = self.build_scene(false);
+        let scene = build_cpu_scene(
+            self.core,
+            self.size,
+            self.lcd,
+            self.degraded,
+            *self.effects_unchanged,
+            false,
+        );
         let mut target = Target::with_stride(self.pixels, self.size.0, self.size.1, self.stride);
         let res = self.painter.paint(&scene, &mut target);
         *self.result = Some(res.clone());
@@ -364,13 +375,48 @@ impl CpuPaintFrame<'_> {
     /// Paints Rune's UI on the CPU, invoking `hook` at each visible `El::effect` slot in painter
     /// order (with `site.backdrop` populated when `El::effect_backdrop(true)` is set).
     pub fn draw_ui_with(&mut self, hook: &mut CpuEffectHook<'_>) -> Result<Painted, NeedsGpu> {
+        if *self.target_mutated {
+            self.painter.forget();
+        }
         if self.core.text.atlas.has_pending_fills() {
             self.painter.fill_masks(&mut self.core.text.atlas);
         }
-        let scene = self.build_scene(true);
+        let scene = build_cpu_scene(
+            self.core,
+            self.size,
+            self.lcd,
+            self.degraded,
+            *self.effects_unchanged,
+            true,
+        );
         let mut target = Target::with_stride(self.pixels, self.size.0, self.size.1, self.stride);
         let res = self.painter.paint_with(&scene, &mut target, hook);
         *self.result = Some(res.clone());
         res
     }
+}
+
+fn build_cpu_scene(
+    core: &RuntimeCore,
+    size: (u32, u32),
+    lcd: bool,
+    degraded: bool,
+    effects_unchanged: bool,
+    has_compositor: bool,
+) -> Scene<'_> {
+    let clear = core.clear_color_for([size.0 as f32, size.1 as f32]);
+    let mut scene = Scene::new(&core.instances, &core.text.atlas, &core.images, size, clear)
+        .lcd(lcd)
+        .srgb_blend(core.srgb_blend())
+        .fade_stops(core.fade_stops())
+        .backdrop_filters(core.backdrop_filters())
+        .effect_backdrops(core.effect_backdrops())
+        .native_surfaces(!core.surfaces.is_empty())
+        .compositor(has_compositor)
+        .effects_unchanged(effects_unchanged)
+        .font_smoothing(core.font_smoothing());
+    if degraded {
+        scene = scene.degraded(true);
+    }
+    scene
 }

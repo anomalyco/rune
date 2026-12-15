@@ -1,7 +1,7 @@
 //! CPU effect slot surface, backdrop snapshot scratch, barrier batch execution, and isolated
 //! effect-layer pre-rendering for `El::effect` / `El::effect_backdrop(true)` slots.
 
-use super::bin::{Bins, Show, TILE_H, TILE_W};
+use super::bin::{Bins, Layer, TILE_H, TILE_W};
 use super::blend;
 use super::raster::{self, Exec, RunScratch};
 use super::shade::{self, Clip};
@@ -644,75 +644,50 @@ pub(super) fn run_effect_batch(
     }
 }
 
-/// Pre-renders every outermost unturned isolated `Show::Render` layer containing `Kind::Effect`
-/// (`l.cpu_effect == true && l.turn.is_none()`) whose `LayerEnd` touches `tiles`, mirroring
-/// `raster::turn::prerender` with a cleared `[0.0; 4]` CSS Backdrop Root and layer-local `origin`.
-pub(super) fn prerender_effect_layers(
+/// Pre-renders one unturned isolated `Show::Render` layer containing `Kind::Effect` at its exact
+/// painter-order barrier (`Barrier::EffectLayer`), using a cleared `[0.0; 4]` CSS Backdrop Root
+/// and layer-local `origin`.
+pub(super) fn prerender_one_effect_layer(
     scene: &Scene<'_>,
-    bins: &Bins,
-    tiles: &[u32],
+    l: Layer,
     exec: &dyn Exec,
     wide: &dyn Exec,
     effect_scratch: &mut CpuEffectScratch,
-    mut effect_hook: Option<&mut CpuEffectHook<'_>>,
-) -> Vec<Option<CpuEffectLayer>> {
-    let mut out: Vec<Option<CpuEffectLayer>> = Vec::new();
-    if !scene.cpu_effects {
-        return out;
+    effect_hook: Option<&mut CpuEffectHook<'_>>,
+) -> Option<CpuEffectLayer> {
+    let t = l.bounds;
+    if t[2] <= t[0] || t[3] <= t[1] {
+        return None;
     }
-    for (p, l) in bins.layers.iter().enumerate() {
-        if !l.cpu_effect || l.turn.is_some() || l.show != Show::Render {
-            continue;
-        }
-        if bins
-            .layers
-            .iter()
-            .any(|o| (o.turn.is_some() || o.cpu_effect) && o.show == Show::Render && o.begin < l.begin && l.end < o.end)
-        {
-            continue;
-        }
-        let b = bins.bounds[l.end as usize];
-        if !tiles_overlap_bounds(tiles, bins.cols, b) {
-            continue;
-        }
-        let t = l.bounds;
-        if t[2] <= t[0] || t[3] <= t[1] {
-            continue;
-        }
-        let (w, h) = ((t[2] - t[0]) as u32, (t[3] - t[1]) as u32);
-        let d = [-t[0] as f32, -t[1] as f32];
-        let moved: Vec<Instance> = scene.instances[l.begin as usize + 1..l.end as usize]
-            .iter()
-            .map(|i| {
-                let mut m = *i;
-                m.translate(d[0], d[1]);
-                m
-            })
-            .collect();
-        let layer_origin = [scene.origin[0] + t[0] as f32, scene.origin[1] + t[1] as f32];
-        let part = scene.part_at(&moved, (w, h), l.begin + 1, layer_origin);
-        let part_bins = Bins::of(&part);
-        let mut px = vec![0u8; w as usize * h as usize * 4];
-        let all: Vec<u32> = (0..part_bins.tile_count() as u32).collect();
-        let ctx = RunScratch {
-            cached: None,
-            blur: None,
-            effect_scratch: Some(&mut *effect_scratch),
-            effect_hook: effect_hook.as_deref_mut(),
-        };
-        let _ = raster::run_with_cache(
-            &part,
-            &part_bins,
-            &mut Target::new(&mut px, w, h),
-            &all,
-            exec,
-            wide,
-            ctx,
-        );
-        if out.is_empty() {
-            out.resize_with(bins.layers.len(), || None);
-        }
-        out[p] = Some(CpuEffectLayer { bounds: t, px });
-    }
-    out
+    let (w, h) = ((t[2] - t[0]) as u32, (t[3] - t[1]) as u32);
+    let d = [-t[0] as f32, -t[1] as f32];
+    let moved: Vec<Instance> = scene.instances[l.begin as usize + 1..l.end as usize]
+        .iter()
+        .map(|i| {
+            let mut m = *i;
+            m.translate(d[0], d[1]);
+            m
+        })
+        .collect();
+    let layer_origin = [scene.origin[0] + t[0] as f32, scene.origin[1] + t[1] as f32];
+    let part = scene.part_at(&moved, (w, h), l.begin + 1, layer_origin);
+    let part_bins = Bins::of(&part);
+    let mut px = vec![0u8; w as usize * h as usize * 4];
+    let all: Vec<u32> = (0..part_bins.tile_count() as u32).collect();
+    let ctx = RunScratch {
+        cached: None,
+        blur: None,
+        effect_scratch: Some(effect_scratch),
+        effect_hook,
+    };
+    let _ = raster::run_with_cache(
+        &part,
+        &part_bins,
+        &mut Target::new(&mut px, w, h),
+        &all,
+        exec,
+        wide,
+        ctx,
+    );
+    Some(CpuEffectLayer { bounds: t, px })
 }
