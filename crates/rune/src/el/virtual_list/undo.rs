@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::heights::HeightsCache;
-use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, RowKey, RowKeySet, VirtualFill, VirtualList};
+use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, PinnedHeaders, RowKey, RowKeySet, StickyHeaderMeta, VirtualFill, VirtualList};
 use crate::el::virtual_rows::{EagerSetItems, RowHeights, RowLabels, RowSetPos};
 use crate::runtime::HashSet;
 use crate::runtime::selectable::virtual_selection::PinnedSelection;
@@ -132,6 +132,7 @@ pub(crate) struct VirtualListDelta {
     pad_left: f32,
     pad_right: f32,
     sticky_headers: Option<Rc<[(usize, u8)]>>,
+    sticky_meta: Option<Rc<[StickyHeaderMeta]>>,
     pinned_headers: PinnedHeaders,
     gap: f32,
     no_anchor: bool,
@@ -209,6 +210,7 @@ impl VirtualListDelta {
             pad_left: v.pad_left,
             pad_right: v.pad_right,
             sticky_headers: v.sticky_headers.clone(),
+            sticky_meta: v.sticky_meta.clone(),
             pinned_headers: v.pinned_headers.clone(),
             gap: v.gap,
             no_anchor: v.no_anchor,
@@ -354,6 +356,7 @@ impl VirtualListDelta {
         v.pad_left = self.pad_left;
         v.pad_right = self.pad_right;
         v.sticky_headers = self.sticky_headers;
+        v.sticky_meta = self.sticky_meta;
         v.pinned_headers = self.pinned_headers;
         v.gap = self.gap;
         v.no_anchor = self.no_anchor;

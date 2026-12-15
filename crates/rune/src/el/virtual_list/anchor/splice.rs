@@ -154,6 +154,7 @@ impl VirtualList {
                 .collect();
             (!remapped.is_empty()).then(|| Rc::from(remapped))
         });
+        self.sticky_meta = self.sticky_headers.as_deref().and_then(super::super::build_sticky_meta);
         self.pinned_headers = self.pinned_headers.retain_map(|h| {
             if range.contains(&h) {
                 None

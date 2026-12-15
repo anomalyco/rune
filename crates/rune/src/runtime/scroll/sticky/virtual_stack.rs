@@ -57,7 +57,7 @@ pub(super) fn virtual_sticky_stack_inset(
         {
             let target = matched + rel;
             for &skipped in &anc_slice[matched..target] {
-                sum += v.row_height(v.row_of_item(skipped)).max(0.0);
+                sum += v.item_extent(skipped).max(0.0);
             }
             let h = height_of(j).max(0.0);
             let own_inset = match scroll_tables
@@ -73,7 +73,7 @@ pub(super) fn virtual_sticky_stack_inset(
         j += 1;
     }
     for &rest in &anc_slice[matched..] {
-        sum += v.row_height(v.row_of_item(rest)).max(0.0);
+        sum += v.item_extent(rest).max(0.0);
     }
     sum
 }

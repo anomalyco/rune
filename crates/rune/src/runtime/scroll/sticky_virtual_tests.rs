@@ -236,7 +236,7 @@ fn nested_two_and_three_level_sticky_stacking_push_out_and_paint_order() {
     while rt.frame(1.0 / 120.0) {}
 
     let scroll_to = |rt: &mut Runtime<()>, y: f64| {
-        rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, y));
+        rt.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, y));
         rt.frame(1.0 / 120.0);
         while rt.frame(1.0 / 120.0) {}
     };

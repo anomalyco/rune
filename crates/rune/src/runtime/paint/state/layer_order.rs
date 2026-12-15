@@ -56,16 +56,16 @@ impl PaintState {
         let rank = |i: usize| {
             let nd = &tree.nodes[i];
             let paint_order = if tree.has_paint_order { i32::from(nd.vis.paint_order) } else { 0 };
-            let place = if !tree.has_sticky {
+            let place: u16 = if !tree.has_sticky {
                 0
             } else if (tree.has_above && nd.above.is_some())
                 || nd.handlers.get().is_some_and(|h| h.modal.is_some())
                 || (tree.has_portal && nd.portal_meta().is_some())
             {
-                u8::MAX
+                257
             } else if sticky_of(i) {
                 let depth = nd.sticky.as_deref().map_or(0, crate::el::Sticky::depth);
-                (u8::MAX - 1).saturating_sub(depth).max(1)
+                256 - u16::from(depth)
             } else {
                 0
             };
@@ -325,7 +325,7 @@ fn place_exit_slots(
     next: &mut [u32],
     tree: &types::TreeState,
     n: usize,
-    rank: &impl Fn(usize) -> (i32, u8),
+    rank: &impl Fn(usize) -> (i32, u16),
 ) {
     let mut placed: Vec<(u32, u32)> = Vec::with_capacity(tree.exit_slots.len());
     for (&exit_id, &before_id) in &tree.exit_slots {

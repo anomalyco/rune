@@ -503,13 +503,10 @@ pub(super) fn sync_scroll_viewports(
 }
 
 #[inline]
-fn node_sticky_place(n: &Node) -> u8 {
-    n.cold
-        .get()
-        .and_then(|c| c.rare.get())
-        .and_then(|r| r.sticky.as_deref())
+fn node_sticky_place(n: &Node) -> u16 {
+    n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.sticky.as_deref())
         .filter(|s| s.has_edge())
-        .map_or(0, |s| (u8::MAX - 1).saturating_sub(s.depth()).max(1))
+        .map_or(0, |s| 256 - u16::from(s.depth()))
 }
 
 #[inline]

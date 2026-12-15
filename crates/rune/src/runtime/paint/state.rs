@@ -138,7 +138,7 @@ pub(crate) struct PaintState {
     pub(super) lifted_anchors: Vec<u32>,
     pub(super) order_first: Vec<u32>,
     pub(super) order_next: Vec<u32>,
-    pub(super) order_ranks: Vec<((i32, u8), u32)>,
+    pub(super) order_ranks: Vec<((i32, u16), u32)>,
     pub(super) order_lifted: Vec<u32>,
     pub(super) order_lifted_pos: Vec<u32>,
     pub(super) order_base_rank: Vec<u32>,
