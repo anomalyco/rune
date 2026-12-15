@@ -748,7 +748,9 @@ fn disabled_recorder_skips_pipeline_and_layer_build_events_without_allocating() 
 
 #[test]
 fn window_monitor_records_pipeline_and_layer_events_into_chrome_trace() {
-    let mon = Rc::new(RefCell::new(WindowMonitor::new(MonitorConfig::default())));
+    let mon = Rc::new(RefCell::new(
+        WindowMonitor::new(MonitorConfig::default()).unwrap(),
+    ));
     let gate: FrameGate = mon.borrow().gate();
     let mon_obs = Rc::clone(&mon);
     let obs = HostObservability::new(
