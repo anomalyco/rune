@@ -162,7 +162,8 @@ pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, Scrol
 pub use el::motion::{MAX_MOTION_BLUR_RADIUS, MotionBlur, MotionIntent};
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, Align,
-    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autofill, BackdropBlur, BoolHandler,
+    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autofill, BackGestureHandler,
+    BackdropBlur, BoolHandler,
     ButtonHandler, CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
     DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
     DragPreviewHandler, DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler,
@@ -178,10 +179,11 @@ pub use el::{
     OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior, PasteContentHandler,
     PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler,
     PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler, PillStyle, PointerEvent,
-    PointerHandler, PointerKind, PointerMetrics, PointerPress, PressActivation, RadialRadius,
+    PointerHandler, PointerKind, PointerLockHandler, PointerMetrics, PointerPress, PressActivation,
+    RadialRadius,
     RevealUnit, RotateHandler, ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade,
     ScrollFling, ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
-    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionMenuBuildHandler,
+    ScrollSnapType, ScrollSpec, SecretEditLens, SelectionChangeHandler, SelectionMenuBuildHandler,
     SelectionMenuPickHandler, SelectionStyle, ShaderPending, ShaderSpec,
     ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
     SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
@@ -330,7 +332,8 @@ pub use message_dialog::{
     MessageButton, MessageButtonRole, MessageDialog, MessageKind, MessageResult,
 };
 pub use native_menu::{
-    AboutPanel, MenuError, MenuItem, MenuItemAction, MenuLocation, StandardEditAction,
+    AboutPanel, ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler, MenuError,
+    MenuItem, MenuItemAction, MenuLocation, StandardEditAction,
 };
 pub use native_view::{
     NativeView,

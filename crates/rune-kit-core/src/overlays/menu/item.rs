@@ -48,7 +48,7 @@ pub struct MenuItem {
     sub_min_width: f32,
     pub(super) sub_toggle: Option<SetOpen>,
     state: State,
-    selects: Vec<TxHandler>,
+    pub(super) selects: Vec<TxHandler>,
     hovers: Vec<BoolHandler>,
 }
 

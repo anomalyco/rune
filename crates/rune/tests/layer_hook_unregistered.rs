@@ -18,7 +18,10 @@
 
 use std::process::Command;
 
-use rune::{App, AppSpec, Color, Cx, El, Env, MenuItem, Tx, col, el, text};
+use rune::{
+    App, AppSpec, BackGestureHandler, Color, Cx, El, Env, ErasedMenuItem, MenuActionHandler,
+    MenuItem, PointerLockHandler, SecretEditLens, SecretInput, Tx, col, el, text,
+};
 use rune_render::Kind;
 use rune_render::layers::layer_effects_registered;
 
@@ -244,6 +247,41 @@ fn run_child_case(case: &str) {
                 "MenuItem::new must register LAYER_EFFECTS_HOOK"
             );
         }
+        "secret_edit_lens" => {
+            let _ = SecretEditLens::new(|s: &mut SecretInput| s);
+            assert!(
+                layer_effects_registered(),
+                "SecretEditLens::new must register LAYER_EFFECTS_HOOK"
+            );
+        }
+        "back_gesture_handler" => {
+            let _ = BackGestureHandler::any(|_, _| false);
+            assert!(
+                layer_effects_registered(),
+                "BackGestureHandler::any must register LAYER_EFFECTS_HOOK"
+            );
+        }
+        "pointer_lock_handler" => {
+            let _ = PointerLockHandler::any(|_, _| {});
+            assert!(
+                layer_effects_registered(),
+                "PointerLockHandler::any must register LAYER_EFFECTS_HOOK"
+            );
+        }
+        "menu_action_handler" => {
+            let _ = MenuActionHandler::any(|_| {});
+            assert!(
+                layer_effects_registered(),
+                "MenuActionHandler::any must register LAYER_EFFECTS_HOOK"
+            );
+        }
+        "erased_menu_separator" => {
+            let _ = ErasedMenuItem::separator();
+            assert!(
+                !layer_effects_registered(),
+                "ErasedMenuItem::separator must keep LAYER_EFFECTS_HOOK unregistered"
+            );
+        }
         other => panic!("unknown layer hook isolation case: {other}"),
     }
 }
@@ -274,6 +312,11 @@ fn layer_effects_hook_isolation_matrix() {
         "on_secondary_press",
         "on_key",
         "menu_item",
+        "secret_edit_lens",
+        "back_gesture_handler",
+        "pointer_lock_handler",
+        "menu_action_handler",
+        "erased_menu_separator",
     ];
     let exe = std::env::current_exe().expect("current test executable path");
     for case in cases {

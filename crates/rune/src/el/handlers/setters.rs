@@ -12,9 +12,10 @@ use crate::input::physical_input::Handler as PhysicalInputFn;
 use crate::states::StateAccess;
 
 use super::{
-    A11yActionHandler, AnimCompleteFn, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler,
-    MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler,
-    WheelHandler, merge_chain_flags, take_chain_flags,
+    A11yActionHandler, AnimCompleteFn, BackGestureHandler, BoolHandler, DragHandler, EditLens,
+    KeyHandler, LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler,
+    PointerLockHandler, SecretEditLens, StepHandler, TxHandler, ValueHandler, WheelHandler,
+    merge_chain_flags, take_chain_flags,
 };
 
 pub(super) fn chain_press_fn(slot: &mut Option<PressFn>, next: PressFn) -> bool {
@@ -342,6 +343,10 @@ impl El {
         [focus] on_set_value_handler(handler: ValueHandler) => set_value;
         /// [`El::on_edit`] / [`El::on_edit_opt`] accepting a pre-erased [`EditLens`] without an extra `Rc`.
         [input] on_edit_handler(lens: EditLens) => access;
+        /// [`El::on_secret_edit`] / [`El::on_secret_edit_opt`] accepting a pre-erased
+        /// [`SecretEditLens`] without an extra `Rc`. No-op (without allocating `ElCold`) when this
+        /// element is not a [`secret_input`](crate::secret_input) / [`text_input`](crate::text_input).
+        [input] on_secret_edit_handler(lens: SecretEditLens) => access;
         /// [`El::on_pointer_move_local`] accepting a pre-erased [`PointerHandler`] without an extra
         /// `Rc` allocation. Receives the full [`PointerEvent`](crate::PointerEvent) (local and
         /// `.window()` coordinates).
@@ -390,6 +395,12 @@ impl El {
         /// Composable [`El::on_a11y_action_handler`]: zero-allocation move when empty; otherwise runs
         /// the previous handler first, short-circuiting on `true` (retracting declined flags).
         [chain_handlers(chain_a11y_action_fn)] chain_on_a11y_action_handler(handler: A11yActionHandler) => on_a11y_action;
+        /// [`El::on_back_gesture`] accepting a pre-erased [`BackGestureHandler`] without an extra
+        /// `Rc` allocation.
+        [handlers] on_back_gesture_handler(handler: BackGestureHandler) => on_back_gesture;
+        /// [`El::pointer_lock`] accepting a pre-erased [`PointerLockHandler`] without an extra
+        /// `Rc` allocation.
+        [handlers_tracked(pointer_lock)] pointer_lock_handler(handler: PointerLockHandler) => pointer_lock;
     }
 
     /// [`El::modal_tx`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
