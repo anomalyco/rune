@@ -613,12 +613,16 @@ fn reference_dilate(path: &[Cmd], dx: f64, dy: f64) -> Path {
             }
             Cmd::Line(p) => d.emit(p, None),
             Cmd::Quad(q, p) => {
+                let cur = d.cur;
                 let qc = q.map(|x| (2.0 * x / 3.0) as f32);
-                let a = [(d.cur[0] as f32 / 3.0 + qc[0]) as f64, (d.cur[1] as f32 / 3.0 + qc[1]) as f64];
+                let a = [(cur[0] as f32 / 3.0 + qc[0]) as f64, (cur[1] as f32 / 3.0 + qc[1]) as f64];
                 let b = [p[0] / 3.0 + qc[0] as f64, p[1] / 3.0 + qc[1] as f64];
-                cubic(&mut d, [d.cur, a, b, p]);
+                cubic(&mut d, [cur, a, b, p]);
             }
-            Cmd::Cubic(a, b, p) => cubic(&mut d, [d.cur, a, b, p]),
+            Cmd::Cubic(a, b, p) => {
+                let cur = d.cur;
+                cubic(&mut d, [cur, a, b, p]);
+            }
             Cmd::Close => d.close(),
         }
     }
