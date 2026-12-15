@@ -499,7 +499,9 @@ fn worker_measurer_trims_accumulated_layouts_every_256_calls() {
         rest();
         assert!(MEASURER.with_borrow(Option::is_none));
 
-        // 255 distinct short measurements fit well below STALE_BYTES so end_commit() alone keeps all 255.
+        // 255 distinct short measurements span 3 `EVICT_EVERY` commits (`calls` 64, 128, 192);
+        // at call 192 `PROB_MAX_AGE_COMMITS = 1` ages out the initial 63-item commit, leaving
+        // 3 * 64 = 192 cached fallback layouts before the 256th call.
         for i in 0..255 {
             let _ = measure(&format!("worker item {i}"), &[], style, None);
         }
@@ -507,10 +509,10 @@ fn worker_measurer_trims_accumulated_layouts_every_256_calls() {
             let m = m.as_ref().expect("measurer initialized");
             (m.text.cached_layout_count(), m.calls)
         });
-        assert_eq!(count_before, 255, "all 255 fallback layouts accumulate before the 256th call");
+        assert_eq!(count_before, 192, "192 fallback layouts survive PROB_MAX_AGE_COMMITS before the 256th call");
         assert_eq!(calls_before, 255);
 
-        // Call 256 runs end_commit() + trim_unused_local(), dropping prior commits' 191 layouts and
+        // Call 256 runs end_commit() + trim_unused_local(), dropping prior commits' 128 layouts and
         // keeping only the latest 64-call commit plus call 256 itself (65 total).
         let _ = measure("worker item 255", &[], style, None);
         let (count_after, calls_after, shapes_valid) = MEASURER.with_borrow(|m| {
