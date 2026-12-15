@@ -240,19 +240,60 @@ pub(super) fn check_slack_text_leaf(
     let k = &rt.paint.keep;
     let prev_inst = r.inst(&k.prev_rec_extras);
     let mut inst_bounds: Option<[f32; 4]> = None;
-    for q in &k.instances[prev_inst[0] as usize..prev_inst[1] as usize] {
-        if q.params[1] == crate::render::KIND_LAYER_END {
-            continue;
+    if prev_inst[0] < prev_inst[1] {
+        // Every emitted instance's `shift::reach(q)` was already unioned into `sr.bounds` by
+        // `shift::note_painted`. When `sr.bounds` is already enclosed by both `new_bounds` and
+        // `ink_bounds` (with strict or non-zero bit-identical edges so `f32::{min,max}` cannot
+        // flip signed zero), both unions are bit-identical and `inside(ink_bounds, ...)` already
+        // guarantees `inside(inst_bounds, ...)` with zero 128-byte `Instance` reads.
+        let min_covers = |nb: f32, sb: f32| nb < sb || (nb != 0.0 && nb.to_bits() == sb.to_bits());
+        let max_covers = |nb: f32, sb: f32| nb > sb || (nb != 0.0 && nb.to_bits() == sb.to_bits());
+        let encloses = |outer: [f32; 4], inner: [f32; 4]| {
+            min_covers(outer[0], inner[0])
+                && min_covers(outer[1], inner[1])
+                && max_covers(outer[2], inner[2])
+                && max_covers(outer[3], inner[3])
+        };
+        let enclosed = encloses(new_bounds, sr.bounds) && encloses(ink_bounds, sr.bounds);
+        if enclosed {
+            #[cfg(debug_assertions)]
+            {
+                let (mut exp_bounds, mut exp_ink) = (new_bounds, ink_bounds);
+                for q in &k.instances[prev_inst[0] as usize..prev_inst[1] as usize] {
+                    if q.params[1] == crate::render::KIND_LAYER_END {
+                        continue;
+                    }
+                    let rq = shift::reach(q);
+                    exp_bounds = shift::union_bounds(exp_bounds, rq);
+                    exp_ink = shift::union_bounds(exp_ink, rq);
+                }
+                debug_assert_eq!(
+                    new_bounds.map(f32::to_bits),
+                    exp_bounds.map(f32::to_bits),
+                    "slack_text O(1) bounds fast path must match instance reach union bit-for-bit"
+                );
+                debug_assert_eq!(
+                    ink_bounds.map(f32::to_bits),
+                    exp_ink.map(f32::to_bits),
+                    "slack_text O(1) ink_bounds fast path must match instance reach union bit-for-bit"
+                );
+            }
+        } else {
+            for q in &k.instances[prev_inst[0] as usize..prev_inst[1] as usize] {
+                if q.params[1] == crate::render::KIND_LAYER_END {
+                    continue;
+                }
+                let rq = shift::reach(q);
+                new_bounds = shift::union_bounds(new_bounds, rq);
+                inst_bounds = Some(match inst_bounds {
+                    Some(b) => shift::union_bounds(b, rq),
+                    None => rq,
+                });
+            }
+            if let Some(ib) = inst_bounds {
+                ink_bounds = shift::union_bounds(ink_bounds, ib);
+            }
         }
-        let rq = shift::reach(q);
-        new_bounds = shift::union_bounds(new_bounds, rq);
-        inst_bounds = Some(match inst_bounds {
-            Some(b) => shift::union_bounds(b, rq),
-            None => rq,
-        });
-    }
-    if let Some(ib) = inst_bounds {
-        ink_bounds = shift::union_bounds(ink_bounds, ib);
     }
     Some(SlackTextPatch {
         new_drawn_w: cur_drawn0[2],
@@ -262,3 +303,7 @@ pub(super) fn check_slack_text_leaf(
         inst_bounds,
     })
 }
+
+#[cfg(test)]
+#[path = "slack_text_bounds_tests.rs"]
+mod slack_text_bounds_tests;

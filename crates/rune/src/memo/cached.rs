@@ -17,6 +17,16 @@ const SCOPE_TAG_RETAINED: u64 = 0x7265_7461_696e_6564;
 const SCOPE_TAG_NAMED: u64 = 0x6e61_6d65_645f_6d65;
 const SCOPE_TAG_DIGEST: u64 = 0x6469_6765_7374_5f6d;
 
+mod vrow;
+
+#[cfg(test)]
+use vrow::LAZY_VROW_HASHES;
+use vrow::current_virtual_row;
+pub(crate) use vrow::{in_virtual_row_lazy, virtual_list_seed};
+pub(super) use vrow::{
+    VirtualRowResetGuard, VirtualRowScope, in_virtual_row_eager, restore_active_virtual_row,
+};
+
 /// Active enclosing memo/cached frame on `Scope::path`.
 pub(super) enum ScopeFrame {
     Named {
@@ -130,7 +140,7 @@ fn finish_entry_reuse(
         &mut s.cache.nested_scratch,
         pass,
         s.cache.keep_epoch as u32,
-        s.virtual_row,
+        current_virtual_row(),
         s.retained_region,
     );
     finish_hit(&mut s.cache, pass);
@@ -323,6 +333,7 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
         };
         let version = version_for(&step_key, s.env);
         let pass = s.cache.pass;
+        let virtual_row = current_virtual_row();
         let mut store = true;
         let mut validate: Option<(EntryKey, u64)> = None;
         let mut reused: Option<(BuiltRc, Option<Rc<str>>)> = None;
@@ -332,7 +343,7 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
                     &mut s.cache.id_scratch,
                     &mut s.path,
                     s.retained_region,
-                    s.virtual_row,
+                    virtual_row,
                     key.as_str().len(),
                 );
                 let hit_entry = if prefixed {
@@ -361,7 +372,7 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
                                         &mut s.cache.nested_scratch,
                                         pass,
                                         s.cache.keep_epoch as u32,
-                                        s.virtual_row,
+                                        virtual_row,
                                         s.retained_region,
                                     ));
                                 }
@@ -403,12 +414,12 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
                 let occ = *s
                     .cache
                     .pure_counts
-                    .entry((scope, s.virtual_row, h1, h2))
+                    .entry((scope, virtual_row, h1, h2))
                     .and_modify(|c| *c += 1)
                     .or_insert(0);
                 let digest_key = DigestKey {
                     scope,
-                    virtual_row: s.virtual_row,
+                    virtual_row,
                     h1,
                     h2,
                     occ,
@@ -430,7 +441,7 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
                                 &mut s.cache.nested_scratch,
                                 pass,
                                 s.cache.keep_epoch as u32,
-                                s.virtual_row,
+                                virtual_row,
                                 s.retained_region,
                             ));
                         }
@@ -569,7 +580,7 @@ pub(super) fn finish_build(
             pass: s.cache.pass,
             cold_since: 0,
             cold_at_s: super::cold_age::UNSET,
-            virtual_row: s.virtual_row,
+            virtual_row: current_virtual_row(),
             retained_region: s.retained_region,
             depth,
             promoted: false,
@@ -716,7 +727,7 @@ pub fn build_scope_pass() -> Option<(u64, u64, u64)> {
         Some((
             s.cache.pass,
             current_scope_hash(&s.path, s.retained_region),
-            s.virtual_row,
+            current_virtual_row(),
         ))
     })
 }
@@ -749,3 +760,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
     };
     finish_build(el, id, version, true, false, false, Vec::new(), Vec::new())
 }
+
+#[cfg(test)]
+#[path = "lazy_vrow_tests.rs"]
+mod lazy_vrow_tests;
