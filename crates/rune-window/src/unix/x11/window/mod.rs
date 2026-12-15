@@ -579,7 +579,7 @@ impl PlatformWindow for X11Window {
             root,
             atoms._GTK_SHOW_WINDOW_MENU,
             EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            [0, (origin.x + pos.x) as u32, (origin.y + pos.y) as u32, 0, 0],
+            [2, (origin.x + pos.x) as u32, (origin.y + pos.y) as u32, 0, 0],
         );
         self.inner.xconn.xcb().flush().ok();
     }

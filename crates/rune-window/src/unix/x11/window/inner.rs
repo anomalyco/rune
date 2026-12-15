@@ -51,6 +51,7 @@ pub(crate) struct X11WindowState {
     pub(crate) max_inner_size: Option<Size>,
     pub(crate) resize_increments: Option<Size>,
     pub(crate) base_size: Option<Size>,
+    pub(crate) aspect_ratio: Option<(i32, i32)>,
     pub(crate) visibility: Visibility,
     pub(crate) has_focus: bool,
     pub(crate) pending_focus: bool,
@@ -247,6 +248,7 @@ impl X11WindowInner {
                 max_inner_size: attrs.max_inner_size,
                 resize_increments: attrs.resize_increments,
                 base_size: attrs.x11.base_size,
+                aspect_ratio: None,
                 visibility: if attrs.visible { Visibility::YesWait } else { Visibility::No },
                 has_focus: false,
                 pending_focus: attrs.visible && attrs.active,
@@ -326,6 +328,10 @@ impl X11WindowInner {
             hints.min_size = Some(sz);
             hints.max_size = Some(sz);
         }
+        hints.aspect = st.aspect_ratio.map(|(numerator, denominator)| {
+            let pair = x11rb::properties::AspectRatio { numerator, denominator };
+            (pair, pair)
+        });
         hints.size = Some((
             WmSizeHintsSpecification::ProgramSpecified,
             st.inner_size.width as i32,

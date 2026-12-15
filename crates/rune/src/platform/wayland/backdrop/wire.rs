@@ -14,9 +14,7 @@ use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
-use winit::raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
-};
+use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use super::policy::{BlurSync, SurfaceBlurTracker, WaylandBackdropInputs, WaylandBlurSeam};
 use super::region::{BlurRegion, RegionRect, RegionSpec, build_elements_region};
@@ -115,9 +113,21 @@ impl SurfaceBlur {
     /// binding the compositor's blur manager once per display. Returns `None` off Wayland or on
     /// display error.
     pub(crate) fn for_window(window: &winit::window::Window) -> Option<Self> {
-        let display = window.display_handle().ok()?.as_raw();
-        let handle = window.window_handle().ok()?.as_raw();
-        Self::from_raw_handles(display, handle)
+        use winit::platform::wayland::WindowExtWayland;
+        use raw_window_handle::WaylandDisplayHandle;
+        let display_ptr = window.wayland_display_ptr()?;
+        let wl_surface = window.wayland_surface()?;
+        let globals = SharedGlobals::acquire_display(WaylandDisplayHandle::new(display_ptr))?;
+        let surface = WlSurface::from_id(globals.conn(), wl_surface.id()).ok()?;
+        let last_capability_gen = globals.ensure_blur_bound();
+        Some(Self {
+            globals,
+            surface: Some(surface),
+            ext_surface: None,
+            kde_blur: None,
+            tracker: SurfaceBlurTracker::default(),
+            last_capability_gen,
+        })
     }
 
     /// Attaches to raw Wayland `(wl_display, wl_surface)` handles (used by both winit windows
