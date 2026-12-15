@@ -95,7 +95,7 @@ fn clear_live_text_conflict_cold(t: &mut crate::cold::SharedBox<TextSpec>, reaso
 fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
     // Rich links carry URLs and can expose them through hover, copy and tree children.
     let keep_revealed_deco = input.is_none() && t.cold.secure_revealed;
-    let keep_revealed_input_span_styles = input.is_some_and(|inp| !inp.edit.is_masked());
+    let keep_revealed_input_span_styles = input.is_some_and(|inp| !crate::runtime::hooks::input_prep_flags(inp).is_masked);
     t.selectable = false;
     if let Some(cold) = t.cold.get_mut_if_some() {
         cold.text_indent = 0.0;
@@ -133,6 +133,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
 pub(super) fn prepare_text(
     text: &mut Option<crate::cold::SharedBox<TextSpec>>,
     input: Option<&InputSpec>,
+    old_text: Option<&TextSpec>,
     scale: f32,
     flow: Option<crate::el::Flow>,
     in_secure: bool,
@@ -144,9 +145,7 @@ pub(super) fn prepare_text(
         t.redacted = true;
         t.clear_shape();
         if let Some(inp) = input {
-            if t.is_input_plain_content() {
-                t.replace_content(inp.edit.display().0.into());
-            }
+            crate::runtime::hooks::prepare_secure_input_text(t, inp);
         } else {
             t.cold.secure_revealed = true;
         }
@@ -157,7 +156,7 @@ pub(super) fn prepare_text(
         && let dir = if dir == crate::el::TextDir::ByteOrder {
             dir
         } else {
-            input.and_then(|i| i.edit.forced_dir()).map_or(dir, crate::el::TextDir::Fixed)
+            input.and_then(|i| crate::runtime::hooks::input_prep_flags(i).forced_dir).map_or(dir, crate::el::TextDir::Fixed)
         }
         && t.dir() != dir
     {
@@ -183,7 +182,7 @@ pub(super) fn prepare_text(
     if let Some(t) = text && t.redacted {
         scrub_redacted_text_cold(t, input);
     }
-    if input.is_some_and(|i| i.edit.is_hidden_multiline()) && let Some(t) = text {
+    if input.is_some_and(|i| crate::runtime::hooks::input_prep_flags(i).is_hidden_multiline) && let Some(t) = text {
         // The fixed mask stays one line even in a field narrower than twelve bullets.
         if t.wrap { t.wrap = false; }
     } else if input.is_none()
@@ -225,7 +224,28 @@ pub(super) fn prepare_text(
     if text.as_ref().is_some_and(|t| t.redacted || t.shape().is_none_or(|s| s.0 != scale.to_bits()))
         && let Some(t) = text
     {
-        t.key_shape_with(input, scale);
+        let scale_bits = scale.to_bits();
+        if input.is_none()
+            && !t.redacted
+            && t.spans.is_empty()
+            && t.cold.get().is_none()
+            && let Some(prev) = old_text
+            && !prev.redacted
+            && prev.spans.is_empty()
+            && prev.cold.get().is_none()
+            && let Some((prev_scale, prev_key)) = prev.shape()
+            && prev_scale == scale_bits
+            && TextSpec::style_ptr_eq(t, prev)
+            && t.dir() == prev.dir()
+            && t.wrap_anywhere() == prev.wrap_anywhere()
+            && t.total_fit() == prev.total_fit()
+            && t.content_str() == prev.content_str()
+        {
+            debug_assert_eq!(prev_key, t.fresh_shape_key_for(t.content_str(), scale));
+            t.set_shape(Some((prev_scale, prev_key)));
+        } else {
+            t.key_shape_with(input, scale);
+        }
     }
     text_measure_key(text.as_deref(), input, scale)
 }
@@ -245,7 +265,7 @@ pub(super) fn text_measure_key(
     }
     let measure = text.map(|t| t.shape().map_or(0, |s| s.1) ^ u64::from(t.wrap) ^ (u64::from(t.truncate || t.truncate_fade) << 1)
         ^ ((t.max_lines as u64) << 2)
-        ^ (u64::from(input.is_some_and(|i| i.edit.is_revealed()) || t.cold.secure_revealed) << 3)
+        ^ (u64::from(input.is_some_and(|i| crate::runtime::hooks::input_prep_flags(i).is_revealed) || t.cold.secure_revealed) << 3)
         ^ (u64::from(t.wrap_anywhere()) << 4) ^ (u64::from(t.greedy()) << 5) ^ (u64::from(t.by_line) << 6)
         ^ ((t.elide() as u64) << 7)
         ^ match t.cold.align_y { Align::Start => 0, Align::Center => 1u64 << 9, Align::End => 2u64 << 9 }
@@ -256,7 +276,17 @@ pub(super) fn text_measure_key(
         ^ crate::text::mix_line_widgets(0, &t.cold.line_widgets)
         ^ crate::text::mix_line_layouts(0, &t.cold.line_layouts)
         ^ t.text_path().map_or(0, |tp| tp.hash_bits() ^ 0x7465_7874_7061_7468)
-        ^ super::super::text_layout::placeholder_measure_key(input, t, scale).rotate_left(29));
+        ^ match t.cold.text_columns.hash_bits() {
+            (1, 0, 0, 1, 1) => 0,
+            (count, gap_bits, tag, orphans, widows) => {
+                (u64::from(gap_bits) | (u64::from(count) << 32) | (u64::from(tag) << 48))
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ (u64::from(orphans) | (u64::from(widows) << 16))
+                        .wrapping_mul(0x517c_c1b7_2722_0a95)
+                    ^ 0x7465_7874_636f_6c73
+            }
+        }
+        ^ input.map_or(0, |inp| crate::runtime::hooks::placeholder_measure_key(inp, t, scale)).rotate_left(29));
     // Secure leaves remeasure without retaining a content-derived dictionary oracle.
     let secure_measure = text.is_some_and(|t| t.redacted);
     let measure = if secure_measure { Some(0) } else { measure };

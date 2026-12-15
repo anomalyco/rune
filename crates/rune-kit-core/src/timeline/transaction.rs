@@ -353,9 +353,7 @@ fn validate_overlaps(
 ) -> Option<TimelineRejectReason> {
     if ripple_diffs.is_empty() {
         let track_id = &primary.after_track_id;
-        let Some(track) = tracks.iter().find(|t| &t.id == track_id) else {
-            return None;
-        };
+        let track = tracks.iter().find(|t| &t.id == track_id)?;
         if track.allow_overlap {
             return None;
         }

@@ -787,7 +787,7 @@ fn coalesced_sparse_uploads_batch_shelf_strips_without_clobbering_gaps_and_keep_
     assert_eq!(atlas.sparse.slab.capacity(), slab_cap);
     assert_eq!(atlas.sparse.entries.capacity(), entries_cap);
     for i in 0..12u8 {
-        atlas.put(10, 12, &vec![50 + i; 120], 0, 0).expect("refill glyph");
+        atlas.put(10, 12, &[50 + i; 120], 0, 0).expect("refill glyph");
     }
     assert_eq!(atlas.sparse.slab.as_ptr(), slab_ptr, "slab reused with zero realloc");
     assert_eq!(atlas.sparse.entries.as_ptr(), entries_ptr, "entries reused with zero realloc");

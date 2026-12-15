@@ -1,0 +1,220 @@
+//! Pure-Rust dmabuf lifecycle state (downgrade signal, sample quarantine) and preroll downgrade
+//! retry state machine for the Linux GStreamer backend.
+//!
+//! Kept free of `unsafe` and Linux-only FFI so every unit test runs on every host OS.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Maximum consecutive preroll pull/downgrade retries before waiting for the next bus
+/// `AsyncDone` renegotiation event.
+pub(super) const PREROLL_DOWNGRADE_RETRIES: usize = 4;
+
+/// Classification of a `Dmabuf::on_read` completion result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadCompletionKind {
+    /// Vulkan provably finished reading/copying the dmabuf (`Ok(())`): safe to return the
+    /// `GstSample` to the decoder's `GstBufferPool` immediately.
+    Completed,
+    /// Deferred Vulkan import failed before any GPU submission: safe to drop the `GstSample`
+    /// immediately and downgrade the pipeline to system-memory caps.
+    ImportFailed,
+    /// GPU wait timed out, device was lost, or the read thread stopped while a GPU copy was in
+    /// flight: quarantine the `GstSample` until the pipeline tears down to `GST_STATE_NULL` and
+    /// immediately request downgrade to system-memory caps.
+    IncompleteGpuRead,
+}
+
+/// Classifies a `Dmabuf::on_read` callback result into [`ReadCompletionKind`].
+pub(super) fn classify_read_result(result: &Result<(), String>) -> ReadCompletionKind {
+    match result {
+        Ok(()) => ReadCompletionKind::Completed,
+        Err(msg) if msg.starts_with("wait for the dmabuf copy:") => {
+            ReadCompletionKind::IncompleteGpuRead
+        }
+        Err(_) => ReadCompletionKind::ImportFailed,
+    }
+}
+
+struct QuarantineInner<T> {
+    stopped: bool,
+    samples: Vec<T>,
+}
+
+/// Per-pipeline dmabuf downgrade signal and live-pipeline sample quarantine.
+///
+/// Prevents a hardware decoder's `GstBufferPool` from overwriting any dmabuf whose GPU read timed
+/// out or was abandoned during read-thread shutdown:
+/// - Requests system-memory downgrade immediately upon the first timed-out/incomplete GPU read or
+///   deferred Vulkan import failure so the pipeline stops producing new dmabuf frames.
+/// - Retains every incomplete GPU-read sample in `quarantine` until [`Self::mark_pipeline_stopped`]
+///   runs strictly after `GST_STATE_NULL`, never prematurely dropping/evicting an in-flight dmabuf
+///   while the hardware decoder may still be active.
+pub(super) struct DmabufLifecycle<T> {
+    downgrade_requested: AtomicBool,
+    quarantine: Mutex<QuarantineInner<T>>,
+}
+
+impl<T> Default for DmabufLifecycle<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> DmabufLifecycle<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            downgrade_requested: AtomicBool::new(false),
+            quarantine: Mutex::new(QuarantineInner { stopped: false, samples: Vec::new() }),
+        }
+    }
+
+    pub(super) fn request_downgrade(&self) {
+        self.downgrade_requested.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_downgrade_requested(&self) -> bool {
+        self.downgrade_requested.load(Ordering::Acquire)
+    }
+
+    /// Processes a completed, failed, or timed-out `Dmabuf::on_read` callback for `sample`.
+    pub(super) fn handle_read_result(&self, sample: T, result: &Result<(), String>) {
+        match classify_read_result(result) {
+            ReadCompletionKind::Completed => drop(sample),
+            ReadCompletionKind::ImportFailed => {
+                self.request_downgrade();
+                drop(sample);
+            }
+            ReadCompletionKind::IncompleteGpuRead => {
+                self.request_downgrade();
+                let released = {
+                    let mut q = crate::lock::lock(&self.quarantine);
+                    if q.stopped {
+                        Some(sample)
+                    } else {
+                        q.samples.push(sample);
+                        None
+                    }
+                };
+                drop(released);
+            }
+        }
+    }
+
+    /// Called strictly AFTER the GStreamer pipeline has transitioned to `GST_STATE_NULL` so
+    /// quarantined samples release only once the hardware decoder is stopped.
+    pub(super) fn mark_pipeline_stopped(&self) {
+        let drained = {
+            let mut q = crate::lock::lock(&self.quarantine);
+            q.stopped = true;
+            std::mem::take(&mut q.samples)
+        };
+        drop(drained);
+    }
+
+    #[cfg(test)]
+    pub(super) fn quarantined_len(&self) -> usize {
+        crate::lock::lock(&self.quarantine).samples.len()
+    }
+}
+
+/// Outcome of pulling a preroll video frame across a dmabuf-to-system-memory downgrade.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PrerollPullOutcome<T> {
+    /// A usable video frame arrived (either directly or after downgrading to system memory).
+    Ready(T),
+    /// A dmabuf downgrade occurred and the replacement system-memory frame has not arrived yet:
+    /// the caller must keep `ready == false` / `seeking == true` until renegotiation finishes.
+    AwaitingRenegotiation,
+    /// No preroll sample was produced (without a downgrade) or EOS ended the stream.
+    Empty,
+    /// Fatal decode or bus error aborted preroll.
+    Error(String),
+}
+
+/// Pulls a preroll sample, automatically downgrading from dmabuf to system-memory caps and
+/// retrying up to [`PREROLL_DOWNGRADE_RETRIES`] times until a replacement frame arrives, EOS or a
+/// fatal error occurs, or renegotiation remains in flight.
+///
+/// Persists `*awaiting_cpu_replacement` across worker iterations:
+/// - Stays `true` if a replacement pull times out (preventing premature ready/seek-clear on
+///   subsequent `AsyncDone` messages while ensuring later iterations keep polling for the frame).
+/// - Fails cleanly with [`PrerollPullOutcome::Error`] if `on_downgrade` (e.g. flushing reseek)
+///   returns `Err`.
+/// - Clears `*awaiting_cpu_replacement` only when a usable replacement frame arrives, EOS ends the
+///   stream, or a fatal error occurs.
+pub(super) fn pull_preroll_with_downgrade<C, S, T>(
+    ctx: &mut C,
+    awaiting_cpu_replacement: &mut bool,
+    mut pull_next: impl FnMut(&mut C, bool) -> Option<S>,
+    mut unpack: impl FnMut(&mut C, S) -> Result<Option<T>, String>,
+    mut on_downgrade: impl FnMut(&mut C) -> Result<(), String>,
+    mut check_bus_abort: impl FnMut(&mut C, bool) -> Option<Result<(), String>>,
+) -> PrerollPullOutcome<T> {
+    let mut downgrade_triggered = *awaiting_cpu_replacement;
+    for attempt in 0..=PREROLL_DOWNGRADE_RETRIES {
+        if let Some(abort) = check_bus_abort(ctx, *awaiting_cpu_replacement) {
+            *awaiting_cpu_replacement = false;
+            return match abort {
+                Ok(()) => PrerollPullOutcome::Empty,
+                Err(err) => PrerollPullOutcome::Error(err),
+            };
+        }
+        let Some(sample) = pull_next(ctx, *awaiting_cpu_replacement) else {
+            return if *awaiting_cpu_replacement {
+                PrerollPullOutcome::AwaitingRenegotiation
+            } else {
+                PrerollPullOutcome::Empty
+            };
+        };
+        match unpack(ctx, sample) {
+            Ok(Some(frame)) => {
+                *awaiting_cpu_replacement = false;
+                return PrerollPullOutcome::Ready(frame);
+            }
+            Ok(None) => {
+                *awaiting_cpu_replacement = true;
+                if !downgrade_triggered {
+                    downgrade_triggered = true;
+                    if let Err(err) = on_downgrade(ctx) {
+                        *awaiting_cpu_replacement = false;
+                        return PrerollPullOutcome::Error(err);
+                    }
+                }
+                if attempt == PREROLL_DOWNGRADE_RETRIES {
+                    return PrerollPullOutcome::AwaitingRenegotiation;
+                }
+            }
+            Err(err) => {
+                *awaiting_cpu_replacement = false;
+                return PrerollPullOutcome::Error(err);
+            }
+        }
+    }
+    PrerollPullOutcome::AwaitingRenegotiation
+}
+
+/// Which `appsink` pull entry point supplies the replacement system-memory frame after a dmabuf
+/// downgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReplacementPullQueue {
+    /// Paused / initial preroll: pull from `appsink_try_pull_preroll`.
+    Preroll,
+    /// Active playback (`GST_STATE_PLAYING`): pull from `appsink_try_pull_sample` so a replacement
+    /// CPU frame arriving on the regular sample queue never stalls behind preroll.
+    Sample,
+}
+
+/// Selects the `appsink` pull queue for the current playback state.
+#[inline]
+pub(super) const fn replacement_pull_queue(applied_playing: bool) -> ReplacementPullQueue {
+    if applied_playing { ReplacementPullQueue::Sample } else { ReplacementPullQueue::Preroll }
+}
+
+/// Whether a live-pull dmabuf downgrade must persist `awaiting_cpu_replacement = true` so
+/// `AsyncDone` cannot prematurely clear `seeking` (for both paused and playing seeks) before the
+/// replacement system-memory frame lands.
+#[inline]
+pub(super) const fn should_await_replacement_on_live_downgrade(seeking: bool) -> bool {
+    seeking
+}

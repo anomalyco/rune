@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use rune::{
-    AutoComplete, EditLens, El, HasPopup, KeyHandler, TextStyle, TxHandler, col, row, text,
-    text_input,
+    AutoComplete, EditLens, El, HasPopup, KeyHandler, TextStyle, Transition, TxHandler, col, row,
+    text, text_input,
 };
 
 use super::{
@@ -25,6 +25,7 @@ mod facade;
 pub use facade::Combobox;
 
 type RenderOptionFn = Box<dyn Fn(ComboboxOptionState<'_>) -> El>;
+type WrapElFn = Box<dyn FnOnce(El) -> El>;
 
 /// Non-generic, type-erased companion to [`Combobox<S>`] driven by [`Lens<ComboboxState>`] and
 /// [`StrHandler`], allowing component libraries to assemble searchable comboboxes without
@@ -57,6 +58,8 @@ pub struct ErasedCombobox {
     render_option: Option<RenderOptionFn>,
     empty_content: Option<El>,
     footer: Option<El>,
+    transition: Option<Transition>,
+    wrap_anchored: Option<WrapElFn>,
     access: Lens<ComboboxState>,
     choose: Option<StrHandler>,
     remove: Option<StrHandler>,
@@ -110,6 +113,8 @@ impl ErasedCombobox {
             render_option: None,
             empty_content: None,
             footer: None,
+            transition: None,
+            wrap_anchored: None,
             access: lens,
             choose: None,
             remove: None,
@@ -125,7 +130,11 @@ impl ErasedCombobox {
         (set: filter_mode => filter: ComboboxFilter, has_popup => has_popup: Option<HasPopup>)
         (set(bool): disabled, modal_wheel_outside, controls, wire_trigger_role, multiple)
         (some(El): search_input, surface, list_container, empty_content, footer)
-        (boxed: render_option: impl Fn(ComboboxOptionState<'_>) -> El + 'static)
+        (some(Transition): transition)
+        (boxed:
+            render_option: impl Fn(ComboboxOptionState<'_>) -> El + 'static,
+            wrap_anchored: impl FnOnce(El) -> El + 'static
+        )
         (some:
             close_on_choose => close_on_choose: bool,
             on_choose_handler => choose: StrHandler,
@@ -478,7 +487,12 @@ impl ErasedCombobox {
                 close_access(s).close()
             }))
             .content(surface);
-        apply_opt!(pop; nonblank(name) => label, trigger => trigger);
+        apply_opt!(pop;
+            nonblank(name) => label,
+            trigger => trigger,
+            self.transition => transition,
+            self.wrap_anchored => wrap_anchored_boxed,
+        );
         pop
     }
 

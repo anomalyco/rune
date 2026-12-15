@@ -1,5 +1,8 @@
-use std::collections::VecDeque;
-use std::ops::ControlFlow;
+mod read_worker;
+
+#[allow(unused_imports)]
+pub(crate) use read_worker::*;
+
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -16,8 +19,15 @@ enum Signal {
     Stopped,
 }
 
+struct WorkerState {
+    signal: Signal,
+    /// When true, the worker exits cleanly instead of parking in `Signal::Idle` once the current
+    /// poll observes `PollStatus::QueueEmpty` with no pending rewake.
+    exit_when_idle: bool,
+}
+
 struct Shared {
-    state: Mutex<Signal>,
+    state: Mutex<WorkerState>,
     condvar: Condvar,
 }
 
@@ -29,20 +39,41 @@ pub(crate) struct CompletionWake {
 }
 
 impl CompletionWake {
+    /// Wakes the completion worker for a new submission, cancelling any pending idle retirement.
     pub(crate) fn wake(&self) {
+        self.wake_inner(true);
+    }
+
+    /// Wakes the completion worker from an in-flight GPU completion callback (e.g. a deferred
+    /// timestamp resolve) so it drains the follow-up work WITHOUT cancelling a pending
+    /// `exit_when_idle` retirement request.
+    pub(crate) fn wake_for_callback(&self) {
+        self.wake_inner(false);
+    }
+
+    fn wake_inner(&self, clear_exit: bool) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        match *state {
+        match state.signal {
             Signal::Idle => {
-                *state = Signal::Pending;
+                if clear_exit {
+                    state.exit_when_idle = false;
+                }
+                state.signal = Signal::Pending;
                 self.shared.condvar.notify_one();
             }
-            Signal::Polling { ref mut rewake } => {
-                if !*rewake {
-                    *rewake = true;
-                    self.shared.condvar.notify_one();
+            Signal::Polling { rewake: false } => {
+                if clear_exit {
+                    state.exit_when_idle = false;
+                }
+                state.signal = Signal::Polling { rewake: true };
+                self.shared.condvar.notify_one();
+            }
+            Signal::Polling { rewake: true } | Signal::Pending => {
+                if clear_exit {
+                    state.exit_when_idle = false;
                 }
             }
-            Signal::Pending | Signal::Stopped => {}
+            Signal::Stopped => {}
         }
     }
 
@@ -51,7 +82,7 @@ impl CompletionWake {
     #[cfg(test)]
     pub(crate) fn wait_stopped(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        while *state != Signal::Stopped {
+        while state.signal != Signal::Stopped {
             state = self
                 .shared
                 .condvar
@@ -80,6 +111,13 @@ impl<T> Default for Parked<T> {
 }
 
 impl<T> Parked<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     pub(crate) fn park(&self, work: T) {
         self.waiting
             .lock()
@@ -114,7 +152,7 @@ impl<T> Parked<T> {
 
 /// A frame's timestamp resolve and the queue it goes to, held weakly: a renderer that is gone
 /// resolves nothing.
-pub(crate) type Resolve = (std::sync::Weak<wgpu::Queue>, wgpu::CommandBuffer);
+pub(crate) type Resolve = (std::sync::Weak<rune_gpu::Queue>, rune_gpu::CommandBuffer);
 
 impl Parked<Resolve> {
     /// Submits the parked resolves unless a surface is being configured; true when none is left.
@@ -136,12 +174,12 @@ struct ExitGuard(Arc<Shared>);
 impl Drop for ExitGuard {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        *state = Signal::Stopped;
+        state.signal = Signal::Stopped;
         self.0.condvar.notify_all();
     }
 }
 
-/// Background thread that polls a `wgpu::Device` after video submissions so completion callbacks
+/// Background thread that polls a `rune_gpu::Device` after video submissions so completion callbacks
 /// fire even after the window goes idle, and stops cleanly before the device is torn down.
 pub(crate) struct CompletionWorker {
     wake: CompletionWake,
@@ -152,32 +190,35 @@ impl CompletionWorker {
     /// Polls `device` after each wakeup, and submits the resolves a surface configure kept
     /// back (`Parked`) once it may: while one is still parked the device counts as busy, so the
     /// worker comes back for it instead of going idle.
-    pub(crate) fn spawn(device: wgpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
+    pub(crate) fn spawn(device: rune_gpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
         Self::spawn_with(move || {
             let submitted = resolves.submit();
-            let status = rune_gpu::health::poll(&device, wgpu::PollType::Poll)?;
+            let status = rune_gpu::health::poll(&device, rune_gpu::PollType::Poll)?;
             Ok(if submitted {
                 status
             } else {
-                wgpu::PollStatus::Poll
+                rune_gpu::PollStatus::Poll
             })
         })
     }
 
     pub(crate) fn spawn_with(
-        mut poll: impl FnMut() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>
+        mut poll: impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>
         + Send
         + 'static,
     ) -> Self {
         let shared = Arc::new(Shared {
-            state: Mutex::new(Signal::Idle),
+            state: Mutex::new(WorkerState {
+                signal: Signal::Idle,
+                exit_when_idle: false,
+            }),
             condvar: Condvar::new(),
         });
         let worker_shared = shared.clone();
         let spawned = std::thread::Builder::new()
             .name("rune-video-completion".into())
             .spawn(move || {
-                // Declared first so `poll` (and the `wgpu::Device` it owns) drops before
+                // Declared first so `poll` (and the `rune_gpu::Device` it owns) drops before
                 // `ExitGuard::drop` transitions to `Stopped` and notifies waiters.
                 let _exit = ExitGuard(worker_shared.clone());
                 run_loop(&worker_shared, &mut poll);
@@ -189,7 +230,10 @@ impl CompletionWorker {
     #[cfg(test)]
     pub(crate) fn from_spawn_result_for_test(spawned: std::io::Result<JoinHandle<()>>) -> Self {
         let shared = Arc::new(Shared {
-            state: Mutex::new(Signal::Idle),
+            state: Mutex::new(WorkerState {
+                signal: Signal::Idle,
+                exit_when_idle: false,
+            }),
             condvar: Condvar::new(),
         });
         Self::from_spawn_result(shared, spawned)
@@ -204,7 +248,11 @@ impl CompletionWorker {
                 if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     eprintln!("rune: couldn't spawn video completion thread: {err}");
                 }
-                *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = Signal::Stopped;
+                shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .signal = Signal::Stopped;
                 None
             }
         };
@@ -216,6 +264,67 @@ impl CompletionWorker {
 
     pub(crate) fn wake(&self) {
         self.wake.wake();
+    }
+
+    /// Wakes the worker if it is still live; returns `false` if the thread has already stopped.
+    pub(crate) fn try_wake(&self) -> bool {
+        let mut state = self
+            .wake
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match state.signal {
+            Signal::Idle => {
+                state.exit_when_idle = false;
+                state.signal = Signal::Pending;
+                self.wake.shared.condvar.notify_one();
+                true
+            }
+            Signal::Polling { rewake: false } => {
+                state.exit_when_idle = false;
+                state.signal = Signal::Polling { rewake: true };
+                self.wake.shared.condvar.notify_one();
+                true
+            }
+            Signal::Polling { rewake: true } | Signal::Pending => {
+                state.exit_when_idle = false;
+                true
+            }
+            Signal::Stopped => false,
+        }
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.wake
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .signal
+            == Signal::Stopped
+    }
+
+    /// Transitions an idle worker to `Stopped` immediately (returning `true` so the caller can
+    /// join it without blocking), or marks an active worker to exit once its queue drains.
+    pub(crate) fn request_exit_when_idle(&self) -> bool {
+        let mut state = self
+            .wake
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match state.signal {
+            Signal::Idle | Signal::Stopped => {
+                state.signal = Signal::Stopped;
+                self.wake.shared.condvar.notify_all();
+                true
+            }
+            Signal::Pending | Signal::Polling { .. } => {
+                state.exit_when_idle = true;
+                false
+            }
+        }
     }
 
     pub(crate) fn waker(&self) -> CompletionWake {
@@ -232,7 +341,7 @@ impl CompletionWorker {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        while *state == Signal::Pending {
+        while state.signal == Signal::Pending {
             state = self
                 .wake
                 .shared
@@ -253,7 +362,7 @@ impl CompletionWorker {
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *state = Signal::Stopped;
+            state.signal = Signal::Stopped;
             self.wake.shared.condvar.notify_all();
         }
         if let Some(handle) = self.thread.take()
@@ -265,6 +374,118 @@ impl CompletionWorker {
 }
 
 impl Drop for CompletionWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Lazily-spawned [`CompletionWorker`] slot. Spawns `"rune-video-completion"` only on the first
+/// [`Self::wake`] or [`Self::waker`] call, and stops/joins the idle worker on
+/// [`Self::retire_when_idle`], [`Self::stop`], or [`Drop`].
+pub(crate) struct CompletionSlot {
+    device: rune_gpu::Device,
+    resolves: Arc<Parked<Resolve>>,
+    worker: Mutex<Option<CompletionWorker>>,
+}
+
+impl CompletionSlot {
+    pub(crate) fn new(device: rune_gpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
+        Self {
+            device,
+            resolves,
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        let dead = {
+            let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(worker) = slot.as_ref()
+                && worker.try_wake()
+            {
+                return;
+            }
+            let prev = slot.take();
+            let next = CompletionWorker::spawn(self.device.clone(), self.resolves.clone());
+            next.wake();
+            *slot = Some(next);
+            prev
+        };
+        drop(dead);
+    }
+
+    pub(crate) fn waker(&self) -> CompletionWake {
+        let (waker, dead) = {
+            let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(worker) = slot.as_ref()
+                && !worker.is_stopped()
+            {
+                return worker.waker();
+            }
+            let prev = slot.take();
+            let next = CompletionWorker::spawn(self.device.clone(), self.resolves.clone());
+            let waker = next.waker();
+            *slot = Some(next);
+            (waker, prev)
+        };
+        drop(dead);
+        waker
+    }
+
+    /// Stops and joins the completion thread when idle, or asks an in-flight poll to exit once
+    /// its GPU queue drains.
+    pub(crate) fn retire_when_idle(&self) {
+        let to_stop = {
+            let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                Some(worker) if worker.request_exit_when_idle() => slot.take(),
+                _ => None,
+            }
+        };
+        if let Some(mut worker) = to_stop {
+            worker.stop();
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        let worker = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(mut worker) = worker {
+            worker.stop();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_spawned(&self) -> bool {
+        self.worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|w| !w.is_stopped())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_polling(&self) {
+        let shared = {
+            let slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            slot.as_ref().map(|w| w.wake.shared.clone())
+        };
+        if let Some(shared) = shared {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while state.signal == Signal::Pending {
+                state = shared
+                    .condvar
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+impl Drop for CompletionSlot {
     fn drop(&mut self) {
         self.stop();
     }
@@ -318,7 +539,7 @@ pub(crate) fn step_backoff(state: &mut BackoffState, event: BackoffEvent) -> Bac
 
 fn run_loop(
     shared: &Shared,
-    poll: &mut impl FnMut() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
+    poll: &mut impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>,
 ) {
     // Nonblocking poll releases wgpu's snatch lock before sleeping. A fence wait here
     // would keep that read lock and serialize queue.present's write lock behind GPU work.
@@ -328,16 +549,16 @@ fn run_loop(
     loop {
         {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            while *state == Signal::Idle {
+            while state.signal == Signal::Idle {
                 state = shared
                     .condvar
                     .wait(state)
                     .unwrap_or_else(|e| e.into_inner());
             }
-            match *state {
+            match state.signal {
                 Signal::Stopped => return,
                 Signal::Pending => {
-                    *state = Signal::Polling { rewake: false };
+                    state.signal = Signal::Polling { rewake: false };
                     shared.condvar.notify_all();
                 }
                 Signal::Polling { .. } | Signal::Idle => unreachable!(),
@@ -346,17 +567,22 @@ fn run_loop(
         let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
         loop {
             match poll() {
-                Ok(wgpu::PollStatus::QueueEmpty) => {
+                Ok(rune_gpu::PollStatus::QueueEmpty) => {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    match *state {
+                    match state.signal {
                         Signal::Stopped => return,
                         Signal::Polling { rewake: true } => {
-                            *state = Signal::Polling { rewake: false };
+                            state.signal = Signal::Polling { rewake: false };
                             drop(state);
                             let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
                         }
                         Signal::Polling { rewake: false } => {
-                            *state = Signal::Idle;
+                            if state.exit_when_idle {
+                                state.signal = Signal::Stopped;
+                                shared.condvar.notify_all();
+                                return;
+                            }
+                            state.signal = Signal::Idle;
                             break;
                         }
                         Signal::Idle | Signal::Pending => unreachable!(),
@@ -364,10 +590,10 @@ fn run_loop(
                 }
                 Ok(_) => {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    match *state {
+                    match state.signal {
                         Signal::Stopped => return,
                         Signal::Polling { rewake: true } => {
-                            *state = Signal::Polling { rewake: false };
+                            state.signal = Signal::Polling { rewake: false };
                             drop(state);
                             let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
                             continue;
@@ -383,13 +609,13 @@ fn run_loop(
                     let (mut state, _) = shared
                         .condvar
                         .wait_timeout_while(state, wait_for, |s| {
-                            matches!(s, Signal::Polling { rewake: false })
+                            matches!(s.signal, Signal::Polling { rewake: false })
                         })
                         .unwrap_or_else(|e| e.into_inner());
-                    match *state {
+                    match state.signal {
                         Signal::Stopped => return,
                         Signal::Polling { rewake: true } => {
-                            *state = Signal::Polling { rewake: false };
+                            state.signal = Signal::Polling { rewake: false };
                             drop(state);
                             let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
                         }
@@ -399,235 +625,6 @@ fn run_loop(
                 }
                 Err(_) => return,
             }
-        }
-    }
-}
-
-/// Callback invoked once a queued GPU wait finishes (or fails).
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
-pub(crate) type OnRead = Box<dyn FnOnce(Result<(), String>) + Send>;
-
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
-enum QueueState<T> {
-    /// Worker is running and accepts queued items.
-    Running(VecDeque<T>),
-    /// Shutdown requested; no more items are accepted and the worker is finishing up.
-    Stopping,
-    /// Worker has released its closure, device, and queued items and is exiting.
-    Stopped,
-}
-
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
-struct ReadShared<T> {
-    state: Mutex<QueueState<T>>,
-    condvar: Condvar,
-}
-
-/// Marks a [`ReadWorker`] `Stopped` on every thread exit path (normal stop, lost device, or
-/// panic unwind) after its closure, device, and any queued items have been dropped.
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
-struct ReadExitGuard<T>(Arc<ReadShared<T>>);
-
-impl<T> Drop for ReadExitGuard<T> {
-    fn drop(&mut self) {
-        let pending = {
-            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            match std::mem::replace(&mut *state, QueueState::Stopping) {
-                QueueState::Running(queue) => queue,
-                QueueState::Stopping | QueueState::Stopped => VecDeque::new(),
-            }
-        };
-        // Drop any unpolled items outside the lock; catch panics so unwinding from a worker
-        // panic cannot double-panic and abort the process.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(pending))).ok();
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        *state = QueueState::Stopped;
-        self.0.condvar.notify_all();
-    }
-}
-
-/// Test-only probe for observing a [`ReadWorker`]'s shutdown transitions after the worker has
-/// been moved to another thread to drop.
-#[cfg(test)]
-pub(crate) struct ReadStopProbe<T>(Arc<ReadShared<T>>);
-
-#[cfg(test)]
-impl<T> ReadStopProbe<T> {
-    /// Waits until `ReadWorker::stop` or worker exit has moved the queue out of `Running`.
-    pub(crate) fn wait_stopping(&self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        while matches!(*state, QueueState::Running(_)) {
-            state = self
-                .0
-                .condvar
-                .wait(state)
-                .unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    /// Waits until the worker has transitioned to `Stopped` (after releasing its closure, device,
-    /// and queued items).
-    pub(crate) fn wait_stopped(&self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !matches!(*state, QueueState::Stopped) {
-            state = self
-                .0
-                .condvar
-                .wait(state)
-                .unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-/// Background thread that processes queued GPU waits in FIFO order and stops and joins cleanly
-/// before its `wgpu::Device` is torn down.
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
-pub(crate) struct ReadWorker<T: Send + 'static> {
-    shared: Arc<ReadShared<T>>,
-    thread: Option<JoinHandle<()>>,
-}
-
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
-impl<T: Send + 'static> ReadWorker<T> {
-    pub(crate) fn spawn(
-        name: &str,
-        run: impl FnMut(T) -> ControlFlow<()> + Send + 'static,
-    ) -> std::io::Result<Self> {
-        let shared = Arc::new(ReadShared {
-            state: Mutex::new(QueueState::Running(VecDeque::new())),
-            condvar: Condvar::new(),
-        });
-        let worker_shared = shared.clone();
-        let thread = std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                // Declared first so `run` (and any `wgpu::Device` it owns) drops before
-                // `ReadExitGuard::drop` transitions to `Stopped` and notifies waiters, on both
-                // normal exit and panic unwind.
-                let _exit = ReadExitGuard(worker_shared.clone());
-                let mut run = run;
-                run_queue(&worker_shared, &mut run);
-                drop(run);
-            })?;
-        Ok(Self {
-            shared,
-            thread: Some(thread),
-        })
-    }
-
-    pub(crate) fn send(&self, item: T) -> Result<(), T> {
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *state {
-            QueueState::Running(queue) => {
-                queue.push_back(item);
-                self.shared.condvar.notify_one();
-                Ok(())
-            }
-            QueueState::Stopping | QueueState::Stopped => Err(item),
-        }
-    }
-
-    /// Returns a test-only probe for observing this worker's shutdown transitions after it has
-    /// been moved to another thread to drop.
-    #[cfg(test)]
-    pub(crate) fn stop_probe(&self) -> ReadStopProbe<T> {
-        ReadStopProbe(self.shared.clone())
-    }
-
-    /// Waits until the worker has transitioned to `Stopped` (after releasing its closure and
-    /// device).
-    #[cfg(test)]
-    pub(crate) fn wait_stopped(&self) {
-        self.stop_probe().wait_stopped();
-    }
-
-    /// Signals the worker to stop, discards unpolled items, and joins the thread so no wait can
-    /// race device teardown. Idempotent, unwind-safe, and safe if dropped from a callback running
-    /// on the worker thread itself (in which case it signals stop without self-joining).
-    pub(crate) fn stop(&mut self) {
-        let pending = {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = match *state {
-                QueueState::Stopped => QueueState::Stopped,
-                QueueState::Running(_) | QueueState::Stopping => {
-                    std::mem::replace(&mut *state, QueueState::Stopping)
-                }
-            };
-            self.shared.condvar.notify_all();
-            prev
-        };
-        if let Some(handle) = self.thread.take()
-            && handle.thread().id() != std::thread::current().id()
-        {
-            handle.join().ok();
-        }
-        // Drop any unpolled items outside the lock and after joining; catch panics so caller
-        // unwinding cannot double-panic.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(pending))).ok();
-    }
-}
-
-impl<T: Send + 'static> Drop for ReadWorker<T> {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
-impl ReadWorker<(wgpu::SubmissionIndex, OnRead)> {
-    /// Spawns a worker named `name` that waits on `device` for each queued submission (up to
-    /// `timeout`) and calls its `OnRead` callback, exiting if the device is lost.
-    pub(crate) fn spawn_device(
-        name: &str,
-        device: wgpu::Device,
-        timeout: Duration,
-    ) -> std::io::Result<Self> {
-        Self::spawn(
-            name,
-            move |(submission, f): (wgpu::SubmissionIndex, OnRead)| {
-                let done = rune_gpu::health::poll(
-                    &device,
-                    wgpu::PollType::Wait {
-                        submission_index: Some(submission),
-                        timeout: Some(timeout),
-                    },
-                );
-                let lost = matches!(done, Err(rune_gpu::health::PollFailed::Lost));
-                f(done
-                    .map(|_| ())
-                    .map_err(|e| format!("wait for the dmabuf copy: {e}")));
-                if lost {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            },
-        )
-    }
-}
-
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
-fn run_queue<T>(shared: &ReadShared<T>, run: &mut impl FnMut(T) -> ControlFlow<()>) {
-    loop {
-        let item = {
-            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                match &mut *state {
-                    QueueState::Stopping | QueueState::Stopped => return,
-                    QueueState::Running(queue) => {
-                        if let Some(item) = queue.pop_front() {
-                            break item;
-                        }
-                        state = shared
-                            .condvar
-                            .wait(state)
-                            .unwrap_or_else(|e| e.into_inner());
-                    }
-                }
-            }
-        };
-        if run(item).is_break() {
-            return;
         }
     }
 }

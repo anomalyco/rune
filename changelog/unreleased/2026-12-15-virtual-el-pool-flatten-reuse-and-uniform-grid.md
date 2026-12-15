@@ -1,0 +1,1 @@
+- Virtualized lists and grids now recycle mounted child buffers through `EL_POOL` and take a zero-allocation single-list measurement fast path, flattening reuses unchanged keyed plain leaves and 1-level rows in place as `ReusedSpan`s, and uniform fixed-track `Display::Grid` layouts compute track geometry in `O(cols + rows)` while skipping clean cached cells.

@@ -2,10 +2,27 @@
 //! `RuntimeCore::paint_at_scale`, `RuntimeCore::paint_rect_at_scale`, and
 //! `RuntimeCore::paint_subtree_at_scale`.
 
+use super::super::subtree::WalkOrder;
 use super::{IsolatedScaleMode, WalkScope};
 use super::super::*;
 
 mod node;
+
+/// RAII guard returning the pooled `layers` stack to `PaintState` on return, error, or unwind.
+struct IsolatedPassGuard<'a> {
+    core: &'a mut RuntimeCore,
+    pass: PaintPass,
+}
+
+impl Drop for IsolatedPassGuard<'_> {
+    fn drop(&mut self) {
+        let mut layers = std::mem::take(&mut self.pass.layers);
+        layers.clear();
+        if self.core.paint.isolated_layers_scratch.capacity() < layers.capacity() {
+            self.core.paint.isolated_layers_scratch = layers;
+        }
+    }
+}
 
 /// State shared by all nodes of one isolated paint pass.
 struct PaintPass {
@@ -16,8 +33,8 @@ struct PaintPass {
     video_clock: super::super::finish::VideoClock,
     video_signature: u64,
     glyph_count: usize,
-    sel_ranges: Vec<(usize, usize, usize)>,
-    mark_ranges: Vec<(usize, usize, usize)>,
+    sel_ranges: paint_state::PooledRanges,
+    mark_ranges: paint_state::PooledRanges,
     default_ring: Option<usize>,
     emit_caret: bool,
     track_marks: bool,
@@ -90,13 +107,19 @@ struct IsolatedNode<'a> {
 impl RuntimeCore {
     pub(in crate::runtime::paint::build) fn paint_isolated_nodes(
         &mut self,
-        order: &[usize],
+        order: WalkOrder<'_>,
         mode: IsolatedScaleMode,
         scope: WalkScope<'_>,
     ) -> Result<([f32; 2], (u32, u32)), String> {
         let _blend = crate::theme::scope(self.paint.srgb_blend);
         let s = self.env.scale;
-        let mut pass = PaintPass {
+        let mut sel_ranges = paint_state::PooledRanges::take();
+        self.painted_selection_ranges_into(sel_ranges.as_mut_vec());
+        let mut mark_ranges = paint_state::PooledRanges::take();
+        self.mark_ranges_into(mark_ranges.as_mut_vec());
+        let mut layers = std::mem::take(&mut self.paint.isolated_layers_scratch);
+        layers.clear();
+        let pass = PaintPass {
             mode,
             scale: s,
             n_nodes: self.tree.nodes.len(),
@@ -107,27 +130,42 @@ impl RuntimeCore {
             video_clock: super::super::finish::VideoClock,
             video_signature: 0,
             glyph_count: 0,
-            sel_ranges: self.painted_selection_ranges(),
-            mark_ranges: self.mark_ranges(),
+            sel_ranges,
+            mark_ranges,
             default_ring: self.default_ring_owner(),
             emit_caret: !mode.is_live() && self.caret_window_focused(),
             track_marks: self.track_marks,
-            layers: Vec::new(),
+            layers,
             active_cache: None,
         };
+        let mut guard = IsolatedPassGuard { core: self, pass };
+        guard.core.paint_isolated_nodes_inner(&mut guard.pass, order, scope)
+    }
+
+    fn paint_isolated_nodes_inner(
+        &mut self,
+        pass: &mut PaintPass,
+        order: WalkOrder<'_>,
+        scope: WalkScope<'_>,
+    ) -> Result<([f32; 2], (u32, u32)), String> {
+        let mode = pass.mode;
+        let s = pass.scale;
         let flying = !self.motion.flying.is_empty();
         let tree_order = !self.paint.layer_paint_order.is_empty();
-        let base_root_inh = mode.base_root_inh(self.root_inh());
+        let root_inh = self.root_inh();
+        let base_root_inh = mode.base_root_inh(&mut self.paint.inh_mods, root_inh);
 
         let mut target = CaptureTarget::new(&scope);
         let (subtree_root, subtree_key, subtree_inh) = match scope {
             WalkScope::Window { .. } => (None, "", None),
-            WalkScope::Subtree { key, root_idx, root_pinh, root_pcold } => {
+            WalkScope::Subtree { key, root_idx, mut root_pinh, root_pmod, root_pcold } => {
+                root_pinh.mod_id = self.paint.store_inh_mod(0, root_pmod);
                 (Some(root_idx), key, Some((root_pinh, root_pcold)))
             }
         };
 
-        for (pos, &i) in order.iter().enumerate() {
+        for pos in 0..order.len() {
+            let i = order.at(pos, &self.paint.layer_paint_order);
             let is_sub_root = subtree_root == Some(i);
             let node_id = self.tree.nodes[i].id;
             let node_parent = self.tree.nodes[i].parent();
@@ -184,7 +222,7 @@ impl RuntimeCore {
                 if first_fade < 1.0 {
                     if n.parent().is_some_and(|pr| pr + 1 == i) {
                         pinh.opacity *= first_fade;
-                        pinh.paint_opacity *= first_fade;
+                        self.paint.update_inh_mod(&mut pinh, |m| m.paint_opacity *= first_fade);
                     }
                     let mut c = *self.paint.inh_cold_of(&pinh);
                     c.first_fade = 1.0;
@@ -202,7 +240,7 @@ impl RuntimeCore {
                 };
                 let shown = (held / span).clamp(0.0, 1.0);
                 pinh.opacity *= shown;
-                pinh.paint_opacity *= shown;
+                self.paint.update_inh_mod(&mut pinh, |m| m.paint_opacity *= shown);
             }
             let row_dy = (f64::from(self.paint.row_dy.get(i).copied().unwrap_or(0.0)) + self.virtual_growth_origin(i)) as f32;
             pinh.dy += row_dy;
@@ -217,12 +255,14 @@ impl RuntimeCore {
                     |idx| self.subtree_exiting(idx),
                 ) {
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                    if let Some(ratio) = mode.ratio() {
-                        self.anchored_inh_scaled(i, j, a, &p, ratio, &mut pinh, &mut pc);
+                    let new_scale = if let Some(ratio) = mode.ratio() {
+                        self.anchored_inh_scaled(i, j, a, &p, ratio, &mut pinh, &mut pc)
                     } else {
                         let saved = self.anchored_inh(i, j, a, &p, &mut pinh, &mut pc);
                         self.paint.last_anchor_targets.insert(node_id, saved);
-                    }
+                        saved.1
+                    };
+                    self.paint.update_inh_mod(&mut pinh, |m| m.scale = new_scale);
                     pcold_buf = Some(pc);
                 } else if self.subtree_exiting(i)
                     && let Some((mut target, mut k, mut bounds)) = self.paint.last_anchor_targets.get(&node_id).copied()
@@ -232,12 +272,12 @@ impl RuntimeCore {
                     }
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
                     self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, &p, &mut pinh, &mut pc);
+                    self.paint.update_inh_mod(&mut pinh, |m| m.scale = k);
                     pcold_buf = Some(pc);
                 } else {
                     pinh.set_anchor_hidden(true);
                     pinh.opacity = 0.0;
-                    pinh.paint_opacity = 0.0;
-                    pinh.hit_opacity = 0.0;
+                    self.paint.update_inh_mod(&mut pinh, |m| { m.paint_opacity = 0.0; m.hit_opacity = 0.0; });
                     self.paint.inh_scratch[i] = pinh;
                     continue;
                 }
@@ -265,7 +305,7 @@ impl RuntimeCore {
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
                 let (root_dy, target_y) = (self.root_y_offset(), self.tree.nodes[i].target[1]);
                 let dest = self.motion.flight_inh(
-                    &self.tree.nodes, &self.paint, &self.scene, self.commit.commit_gen(), node_id,
+                    &self.tree.nodes, &mut self.paint, &self.scene, self.commit.commit_gen(), node_id,
                     node_parent, !is_sub_root && !flight_in_place, presented_y, target_y, root_dy, s, mode.target_scale(s), self.viewport, false, &mut pinh, &mut pinh_clips, &mut pc,
                 );
                 pcold_buf = Some(pc);
@@ -280,7 +320,8 @@ impl RuntimeCore {
                 subtree_key: is_sub_root.then_some(subtree_key),
                 p, pinh, pinh_clips, pcold, parent_cold, parent_clip_id, kids_fade, snap_disabled, is_flight, flight_dest,
             };
-            self.paint_isolated_node(&mut pass, &mut target, node, order.get(pos + 1).copied())?;
+            let next = order.get(pos + 1, &self.paint.layer_paint_order);
+            self.paint_isolated_node(pass, &mut target, node, next)?;
         }
 
         self.close_layers(None, &mut pass.layers, &mut pass.active_cache, &mut pass.glyph_count);

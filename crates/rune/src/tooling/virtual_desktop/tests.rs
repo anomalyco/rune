@@ -107,6 +107,7 @@ impl Member for Fake {
     fn file_dialog_open(&self) -> bool { false }
     fn resolve_file_dialog(&mut self, _: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError> { Ok(()) }
     fn resolve_file_dialog_files(&mut self, _: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> { Ok(()) }
+    fn resolve_file_dialog_choice(&mut self, _: Option<crate::FileDialogChoice>) -> Result<(), crate::FileDialogError> { Ok(()) }
     fn user_presence_open(&self) -> bool { false }
     fn resolve_user_presence(&mut self, _: crate::UserPresenceResult) -> Result<(), crate::UserPresenceError> { Ok(()) }
     fn render(&mut self, _: &Gpu, _: &Slot, _: (u32, u32), _: f64, _: f64, _: Instant) -> Result<(), String> { Ok(()) }
@@ -600,9 +601,11 @@ fn virtual_desktop_validates_crops_and_runs_dynamic_window_on_ready() {
     assert_eq!(&*ready_log.borrow(), &["main".to_owned(), "child".to_owned()]);
 }
 
+#[cfg(feature = "keys-overlay")]
 #[test]
 fn feed_keycap_overlay_routes_keys_chords_physical_presses_and_clicks() {
     use crate::input::keycaps::{Corner, Overlay};
+    use crate::tooling::{Ev, Pos};
     use crate::{Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, PhysicalKeyCode, Shortcut};
 
     let mut ov = Overlay::new((400.0, 300.0), 1.0, Some(Corner::default()), Some(true), true);

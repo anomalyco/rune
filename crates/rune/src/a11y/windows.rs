@@ -12,8 +12,8 @@ use accesskit_windows::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_GETOBJECT, WM_KILLFOCUS,
-    WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+    GetForegroundWindow, IsIconic, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_GETOBJECT,
+    WM_KILLFOCUS, WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -22,9 +22,13 @@ use crate::machine::Effects;
 use super::{Actions, Activation, Inbox};
 
 const SUBCLASS_ID: usize = 0x5255_4e41; // "RUNA"
-/// Grace period after activation / most recent `WM_GETOBJECT` before checking whether a one-off
-/// UIA probe (`TextInputHost.exe`, Snap Assist, PowerToys, screen capture) left no live client.
+/// Grace period after activation / most recent `WM_GETOBJECT` before checking whether a traversed
+/// UIA client left no live listeners or COM references.
 const IDLE_DEACTIVATE_GRACE: Duration = Duration::from_secs(10);
+/// Shortened grace period for bare root-only `WM_GETOBJECT` probes (Windows Shell, Taskbar, Snap
+/// Assist, PowerToys) that never traversed children, hit-tested, inspected non-root nodes, or
+/// invoked actions/patterns.
+const PROBE_DEACTIVATE_GRACE: Duration = Duration::from_secs(2);
 /// Minimum spacing between lazy active-turn checks after the initial one-shot wake saw a live UIA
 /// client or external COM reference, so `UiaClientsAreListening` never runs per frame and an idle
 /// window with a real screen reader arms zero background timer wakes.
@@ -61,7 +65,7 @@ impl IdleProbe {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IdleProbeEvent {
-    GetObject { now: crate::time::Instant },
+    GetObject { now: crate::time::Instant, traversed: bool },
     Turn { now: crate::time::Instant },
     Deactivated,
     StillActive { now: crate::time::Instant },
@@ -74,8 +78,9 @@ enum IdleProbeEffect {
 
 fn step_idle_probe(state: &mut IdleProbe, event: IdleProbeEvent) -> Effects<IdleProbeEffect> {
     match event {
-        IdleProbeEvent::GetObject { now } => {
-            *state = IdleProbe::Armed { due: now + IDLE_DEACTIVATE_GRACE };
+        IdleProbeEvent::GetObject { now, traversed } => {
+            let grace = if traversed { IDLE_DEACTIVATE_GRACE } else { PROBE_DEACTIVATE_GRACE };
+            *state = IdleProbe::Armed { due: now + grace };
             Effects::none()
         }
         IdleProbeEvent::Deactivated => {
@@ -204,7 +209,7 @@ fn raise_events(events: accesskit_windows::QueuedEvents) {
 
 struct State {
     adapter: accesskit_windows::Adapter,
-    activation: Activation,
+    activation: rune_a11y::ak_compat::CompatActivation<Activation>,
     focus: HostFocus,
     idle_probe: IdleProbe,
 }
@@ -221,21 +226,35 @@ impl SharedState {
         let focus = HostFocus::from_native(native);
         let scroll_shared = std::sync::Arc::clone(&actions.0);
         let batch_shared = std::sync::Arc::clone(&actions.0);
-        let adapter = accesskit_windows::Adapter::new(HWND(hwnd as *mut _), focus.is_focused(), actions)
+        let adapter = accesskit_windows::Adapter::new(
+            HWND(hwnd as *mut _),
+            focus.is_focused(),
+            rune_a11y::ak_compat::CompatActions(actions),
+        )
             .with_scroll_offset_handler(move |offset| {
                 scroll_shared.push(|i| {
-                    i.push_partial_scroll_offset(offset.target_tree, offset.target_node, offset.x, offset.y);
+                    i.push_partial_scroll_offset(
+                        rune_a11y::ak_compat::from_ak_tree_id(offset.target_tree),
+                        rune_a11y::ak_compat::from_ak_node_id(offset.target_node),
+                        offset.x,
+                        offset.y,
+                    );
                 });
             })
             .with_action_batch_handler(move |requests| {
                 batch_shared.push(|i| {
                     for request in requests {
-                        i.push_action(request);
+                        i.push_action(rune_a11y::ak_compat::from_ak_action_request(request));
                     }
                 });
             });
         Self {
-            state: RefCell::new(State { adapter, activation, focus, idle_probe: IdleProbe::Inactive }),
+            state: RefCell::new(State {
+                adapter,
+                activation: rune_a11y::ak_compat::CompatActivation(activation),
+                focus,
+                idle_probe: IdleProbe::Inactive,
+            }),
             reconcile_pending: Cell::new(false),
         }
     }
@@ -305,7 +324,7 @@ fn handle_focus_message(
 fn update_with(
     shared: &SharedState,
     hwnd: isize,
-    update: accesskit::TreeUpdate,
+    update: rune_a11y::TreeUpdate,
     sample: &impl Fn(isize) -> NativeFocus,
     raise: &mut impl FnMut(accesskit_windows::QueuedEvents),
 ) {
@@ -320,7 +339,7 @@ fn update_with(
         if update.tree.is_none() && s.adapter.is_placeholder() {
             return None;
         }
-        s.adapter.update_if_active(|| update)
+        s.adapter.update_if_active(|| rune_a11y::ak_compat::to_ak_tree_update(update))
     });
     if let Some(events) = events { raise(events); }
     flush_pending_focus(shared, hwnd, sample, raise);
@@ -354,7 +373,7 @@ where
             match probe(&mut s.adapter) {
                 Some(disconnect) => {
                     let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Deactivated);
-                    Some((s.activation.0.clone(), disconnect))
+                    Some((s.activation.0.0.clone(), disconnect))
                 }
                 None => {
                     let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::StillActive { now });
@@ -442,6 +461,27 @@ pub(super) struct Adapter {
     win_events: Cell<RootWinEventState>,
 }
 
+fn handle_wm_getobject_with<F: FnOnce() -> bool>(
+    shared: &SharedState,
+    wparam: usize,
+    lparam: isize,
+    is_iconic: F,
+    now: crate::time::Instant,
+) -> Option<impl Into<LRESULT> + use<F>> {
+    shared.state.try_borrow_mut().ok().and_then(|mut s| {
+        let s = &mut *s;
+        if !s.adapter.is_active() && is_iconic() {
+            return None;
+        }
+        let res = s.adapter.handle_wm_getobject(WPARAM(wparam), LPARAM(lparam), &mut s.activation);
+        if res.is_some() {
+            let traversed = s.adapter.has_tree_traversed();
+            let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now, traversed });
+        }
+        res
+    })
+}
+
 unsafe extern "system" fn subclass(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, lparam: isize, _: usize, data: usize) -> isize {
     let ptr = data as *const SharedState;
     if message == WM_NCDESTROY {
@@ -465,14 +505,18 @@ unsafe extern "system" fn subclass(hwnd: windows_sys::Win32::Foundation::HWND, m
             flush_pending_focus(&shared, hwnd as isize, &sample_focus, &mut raise_events);
             // The answer calls into UIA (`UiaReturnRawElementProvider`), which may send a nested
             // `WM_GETOBJECT` or focus message: drop the `RefCell` borrow before converting it.
-            let result = shared.state.try_borrow_mut().ok().and_then(|mut s| {
-                let s = &mut *s;
-                let res = s.adapter.handle_wm_getobject(WPARAM(wparam), LPARAM(lparam), &mut s.activation);
-                if res.is_some() {
-                    let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now: crate::time::now() });
-                }
-                res
-            });
+            // Ignore `WM_GETOBJECT` probes while the window is minimized and inactive so taskbar /
+            // shell probes cannot wake `Placeholder` or build an `A11yTree`.
+            let result = handle_wm_getobject_with(
+                &shared,
+                wparam,
+                lparam,
+                move || {
+                    // SAFETY: `IsIconic` is a read-only Win32 query on this thread's live `HWND`.
+                    unsafe { IsIconic(hwnd) != 0 }
+                },
+                crate::time::now(),
+            );
             flush_pending_focus(&shared, hwnd as isize, &sample_focus, &mut raise_events);
             if let Some(result) = result {
                 let result: LRESULT = result.into();
@@ -483,7 +527,7 @@ unsafe extern "system" fn subclass(hwnd: windows_sys::Win32::Foundation::HWND, m
         // Reduced motion, a contrast theme or the system colours changed: the runtime reads them
         // again, without waiting for the window's next activation.
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
-            if let Ok(s) = shared.state.try_borrow() { s.activation.0.push(|i| i.settings = true); }
+            if let Ok(s) = shared.state.try_borrow() { s.activation.0.0.push(|i| i.settings = true); }
         }
         WM_SETFOCUS | WM_KILLFOCUS | WM_ACTIVATEAPP | WM_ACTIVATE => {
             handle_focus_message(&shared, hwnd as isize, message, wparam, &sample_focus, &mut raise_events);
@@ -556,7 +600,7 @@ impl Adapter {
         self.win_events.set(RootWinEventState::default());
     }
 
-    pub(super) fn update(&mut self, update: accesskit::TreeUpdate) {
+    pub(super) fn update(&mut self, update: rune_a11y::TreeUpdate) {
         update_with(&self.shared, self.hwnd, update, &sample_focus, &mut raise_events);
     }
 

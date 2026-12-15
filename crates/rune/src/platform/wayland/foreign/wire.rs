@@ -12,7 +12,7 @@ use raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
     WaylandWindowHandle,
 };
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::WlRegistry;
@@ -133,9 +133,7 @@ impl Export {
             let slot = match controllers.entry(display_ptr) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let Some(slot) = DisplayExporter::open(display.display.as_ptr().cast()) else {
-                        return None;
-                    };
+                    let slot = DisplayExporter::open(display.display.as_ptr().cast())?;
                     entry.insert(slot)
                 }
             };

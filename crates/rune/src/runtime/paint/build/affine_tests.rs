@@ -13,7 +13,7 @@ use crate::render::{
     invert_affine_2x3, unturn_point_2x3,
 };
 use crate::runtime::commit::memo_reuse::same_visual;
-use crate::{Color, Cx, El, Env, Runtime, Tx, el};
+use crate::{Color, Cx, El, Env, Ime, Runtime, TextEdit, TextGeometryLine, TextStyle, Tx, el, text_input};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
 const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
@@ -489,4 +489,277 @@ fn affine_layer_wgsl_validates_in_naga() {
         naga::valid::Capabilities::empty(),
     );
     validator.validate(&module).expect("validate affine_layer WGSL");
+}
+
+#[test]
+fn ime_area_follows_affine_transform_matrix_for_text_input_caret_and_preedit() {
+    struct State {
+        field: TextEdit,
+        matrix: Option<[f32; 6]>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let input = text_input(&s.field, TextStyle::new(14.0, 400.0))
+            .key("field")
+            .absolute(10.0, 10.0)
+            .size(160.0, 32.0)
+            .on_edit(|s: &mut State| &mut s.field);
+        let mut wrap = el().key("wrap").absolute(0.0, 0.0).size(200.0, 60.0);
+        if let Some(m) = s.matrix {
+            wrap = wrap.transform_matrix(m);
+        }
+        el().size(400.0, 300.0).child(wrap.child(input))
+    }
+
+    let shift = [1.0, 0.0, 0.0, 1.0, 80.0, 30.0];
+    for scale in [1.0_f32, 2.0] {
+        let make_rt = |matrix: Option<[f32; 6]>| {
+            let mut field = TextEdit::new("Hello".to_string());
+            field.set_selection(2, 2);
+            let mut rt = Runtime::new(State { field, matrix }, view, (400.0, 300.0), Env::new(true, scale));
+            rt.update(|s, _| s.field.focused = true);
+            rt.frame(0.0);
+            rt
+        };
+
+        let mut base = make_rt(None);
+        let mut moved = make_rt(Some(shift));
+
+        // Resting caret IME area translates by (+80, +30) logical points at both 1x and 2x.
+        let base_caret = base.ime_area.expect("base resting ime_area");
+        let moved_caret = moved.ime_area.expect("transformed resting ime_area");
+        let expected_caret = [base_caret[0] + 80.0, base_caret[1] + 30.0, base_caret[2], base_caret[3]];
+        for k in 0..4 {
+            assert!(
+                approx(moved_caret[k], expected_caret[k], 1e-3),
+                "resting scale={scale} comp {k}: got {moved_caret:?} vs {expected_caret:?}",
+            );
+        }
+
+        // Active IME preedit target clause transforms identically in logical points.
+        for rt in [&mut base, &mut moved] {
+            rt.ime(Ime::Enabled);
+            rt.ime(Ime::Preedit("world".into(), Some((2, 5)), Vec::new()));
+            rt.frame(0.0);
+        }
+        let base_pre = base.ime_area.expect("base preedit ime_area");
+        let moved_pre = moved.ime_area.expect("transformed preedit ime_area");
+        assert!(base_pre[2] > base_caret[2], "preedit clause spans multiple glyphs: {base_pre:?}");
+        let expected_pre = [base_pre[0] + 80.0, base_pre[1] + 30.0, base_pre[2], base_pre[3]];
+        for k in 0..4 {
+            assert!(
+                approx(moved_pre[k], expected_pre[k], 1e-3),
+                "preedit scale={scale} comp {k}: got {moved_pre:?} vs {expected_pre:?}",
+            );
+        }
+
+        // Singular transform keeps `ime_area` populated with finite zero-size bounds (entrance readiness).
+        moved.update(|s, tx| {
+            s.matrix = Some([0.0; 6]);
+            tx.instant();
+        });
+        moved.frame(0.0);
+        let singular = moved.ime_area.expect("singular transform preserves IME readiness");
+        assert!(singular.iter().all(|v| v.is_finite()), "scale={scale}: non-finite {singular:?}");
+        assert_eq!(singular[2], 0.0, "scale={scale}: singular width collapses to 0");
+        assert_eq!(singular[3], 0.0, "scale={scale}: singular height collapses to 0");
+    }
+}
+
+#[test]
+fn ime_area_follows_affine_transform_matrix_for_text_geometry_caret_and_preedit() {
+    struct State {
+        field: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let lines = vec![
+            TextGeometryLine {
+                range: 0..6,
+                rect: [10.0, 5.0, 60.0, 20.0],
+                carets: vec![10.0, 16.0, 22.0, 28.0, 34.0, 40.0, 46.0],
+            },
+            TextGeometryLine {
+                range: 6..11,
+                rect: [10.0, 25.0, 50.0, 20.0],
+                carets: vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
+            },
+        ];
+        let input = text_input(&s.field, TextStyle::new(14.0, 400.0))
+            .key("field")
+            .absolute(0.0, 0.0)
+            .size(200.0, 60.0)
+            .on_edit(|s: &mut State| &mut s.field)
+            .text_geometry(lines);
+        el().size(400.0, 300.0).child(
+            el().key("wrap")
+                .absolute(0.0, 0.0)
+                .size(200.0, 60.0)
+                .transform_matrix([1.0, 0.0, 0.0, 1.0, 80.0, 30.0])
+                .child(input),
+        )
+    }
+
+    for scale in [1.0_f32, 2.0] {
+        // Resting `El::text_geometry` caret after "w" on line 2: untransformed [20, 25, 2, 20].
+        let mut field = TextEdit::new("Hello world".to_string());
+        field.set_selection(7, 7);
+        let mut rt = Runtime::new(State { field }, view, (400.0, 300.0), Env::new(true, scale));
+        rt.update(|s, _| s.field.focused = true);
+        rt.frame(0.0);
+        let got = rt.ime_area.expect("text_geometry resting ime_area");
+        let expected = [100.0, 55.0, 2.0, 20.0];
+        for k in 0..4 {
+            assert!(
+                approx(got[k], expected[k], 1e-3),
+                "geometry resting scale={scale} comp {k}: got {got:?} vs {expected:?}",
+            );
+        }
+
+        // Preedit clause "Hello " before "world": untransformed [10, 5, 36, 20].
+        let mut pre_field = TextEdit::new("world".to_string());
+        pre_field.set_selection(0, 0);
+        let mut pre_rt = Runtime::new(State { field: pre_field }, view, (400.0, 300.0), Env::new(true, scale));
+        pre_rt.update(|s, _| s.field.focused = true);
+        pre_rt.frame(0.0);
+        pre_rt.ime(Ime::Enabled);
+        pre_rt.ime(Ime::Preedit("Hello ".into(), Some((0, 6)), Vec::new()));
+        pre_rt.frame(0.0);
+        let got_pre = pre_rt.ime_area.expect("text_geometry preedit ime_area");
+        let expected_pre = [90.0, 35.0, 36.0, 20.0];
+        for k in 0..4 {
+            assert!(
+                approx(got_pre[k], expected_pre[k], 1e-3),
+                "geometry preedit scale={scale} comp {k}: got {got_pre:?} vs {expected_pre:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn ime_cursor_inside_translated_scaled_rotated_ancestor_chain_matches_drawn_box() {
+    for scale in [1.0_f32, 2.0] {
+        let mut rt = Runtime::new(
+            (),
+            |(), _: &mut Cx<()>| {
+                el().size(400.0, 300.0).child(
+                    el().key("outer")
+                        .absolute(50.0, 40.0)
+                        .size(120.0, 80.0)
+                        .origin(0.0, 0.0)
+                        .transform_matrix([1.0, 0.0, 0.0, 1.0, 30.0, 20.0])
+                        .child(
+                            el().key("inner")
+                                .absolute(10.0, 10.0)
+                                .size(60.0, 40.0)
+                                .origin(0.0, 0.0)
+                                .scale_xy(2.0, 1.5)
+                                .rotate(FRAC_PI_4)
+                                .child(
+                                    el().key("caret")
+                                        .absolute(12.0, 8.0)
+                                        .size(2.0, 16.0)
+                                        .ime_cursor(),
+                                ),
+                        ),
+                )
+            },
+            (400.0, 300.0),
+            Env::new(true, scale),
+        );
+        rt.frame(0.0);
+        let idx = rt.core().tree.selects_index("outer/inner/caret").unwrap();
+        let drawn = rt.drawn_box(idx);
+        let area = rt.ime_area.expect("transformed ime_cursor publishes ime_area");
+        let expected = [drawn[0], drawn[1], drawn[2] - drawn[0], drawn[3] - drawn[1]];
+        for k in 0..4 {
+            assert!(
+                approx(area[k], expected[k], 1e-3),
+                "ime_cursor scale={scale} comp {k}: ime_area={area:?} vs drawn_box={expected:?}",
+            );
+        }
+        // Transformed bounds differ markedly from the untransformed upright rect [72, 58, 2, 16].
+        assert!(area[0] > 80.0 && area[1] > 90.0 && area[2] > 10.0, "scale={scale}: {area:?}");
+    }
+}
+
+#[test]
+fn ime_area_guards_zero_and_non_finite_display_scale() {
+    use crate::runtime::paint::build::{transform_ime_area, transform_ime_px};
+
+    let shift = [1.0, 0.0, 0.0, 1.0, 80.0, 30.0];
+    let turn = super::Turn::from_layer(LayerTransform::Affine(shift), [0.0, 0.0, 200.0, 60.0], NO_CLIP);
+    let non_finite_turn = super::Turn::from_layer(
+        LayerTransform::Affine([1.0, 0.0, 0.0, 1.0, f32::INFINITY, 0.0]),
+        [0.0, 0.0, 200.0, 60.0],
+        NO_CLIP,
+    );
+
+    // Direct helper checks: invalid scales and non-finite geometry always collapse to finite [0.0; 4].
+    for bad_scale in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(transform_ime_area([10.0, 20.0, 2.0, 16.0], None, bad_scale), [0.0; 4]);
+        assert_eq!(transform_ime_area([10.0, 20.0, 2.0, 16.0], Some(turn), bad_scale), [0.0; 4]);
+        assert_eq!(transform_ime_px([10.0, 20.0, 12.0, 36.0], None, bad_scale), [0.0; 4]);
+        assert_eq!(transform_ime_px([10.0, 20.0, 12.0, 36.0], Some(turn), bad_scale), [0.0; 4]);
+    }
+    assert_eq!(transform_ime_area([f32::NAN, 0.0, 2.0, 16.0], None, 1.0), [0.0; 4]);
+    assert_eq!(transform_ime_area([10.0, 20.0, 2.0, 16.0], Some(non_finite_turn), 1.0), [0.0; 4]);
+    assert_eq!(transform_ime_px([f32::INFINITY, 0.0, 12.0, 36.0], None, 1.0), [0.0; 4]);
+    assert_eq!(transform_ime_px([10.0, 20.0, 12.0, 36.0], Some(non_finite_turn), 1.0), [0.0; 4]);
+
+    // End-to-end `RuntimeCore::build()` checks for both `text_input` and `El::ime_cursor`.
+    struct State {
+        field: TextEdit,
+    }
+    fn input_view(s: &State, _: &mut Cx<State>) -> El {
+        el().size(400.0, 300.0).child(
+            el().key("wrap")
+                .absolute(0.0, 0.0)
+                .size(200.0, 60.0)
+                .transform_matrix([1.0, 0.0, 0.0, 1.0, 80.0, 30.0])
+                .child(
+                    text_input(&s.field, TextStyle::new(14.0, 400.0))
+                        .key("field")
+                        .absolute(10.0, 10.0)
+                        .size(160.0, 32.0)
+                        .on_edit(|s: &mut State| &mut s.field),
+                ),
+        )
+    }
+
+    for bad_scale in [0.0_f32, f32::NAN] {
+        let mut field = TextEdit::new("Hello".to_string());
+        field.set_selection(2, 2);
+        let mut input_rt = Runtime::new(State { field }, input_view, (400.0, 300.0), Env::new(true, 1.0));
+        input_rt.update(|s, _| s.field.focused = true);
+        input_rt.frame(0.0);
+        input_rt.env.scale = bad_scale;
+        input_rt.build();
+        assert_eq!(
+            input_rt.ime_area,
+            Some([0.0; 4]),
+            "text_input with scale={bad_scale} must stay finite Some([0.0; 4])",
+        );
+
+        let mut cursor_rt = Runtime::new(
+            (),
+            |(), _: &mut Cx<()>| {
+                el().size(400.0, 300.0).child(
+                    el().key("wrap")
+                        .absolute(0.0, 0.0)
+                        .size(200.0, 60.0)
+                        .transform_matrix([1.0, 0.0, 0.0, 1.0, 80.0, 30.0])
+                        .child(el().key("caret").absolute(12.0, 8.0).size(2.0, 16.0).ime_cursor()),
+                )
+            },
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        cursor_rt.frame(0.0);
+        cursor_rt.env.scale = bad_scale;
+        cursor_rt.build();
+        assert_eq!(
+            cursor_rt.ime_area,
+            Some([0.0; 4]),
+            "ime_cursor with scale={bad_scale} must stay finite Some([0.0; 4])",
+        );
+    }
 }

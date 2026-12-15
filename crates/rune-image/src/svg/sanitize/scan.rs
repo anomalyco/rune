@@ -337,7 +337,7 @@ fn is_xml_name(s: &str) -> bool {
 
 /// Walks `raw`'s entity references, handing each preceding literal run and its decoded character
 /// to `emit`, and returns the literal tail after the last reference.
-fn walk_entities<'r>(raw: &'r str, mut emit: impl FnMut(&str, char)) -> SanitizeResult<&'r str> {
+fn walk_entities(raw: &str, mut emit: impl FnMut(&str, char)) -> SanitizeResult<&str> {
     let mut rest = raw;
     while let Some(i) = rest.find('&') {
         let after = &rest[i + 1..];

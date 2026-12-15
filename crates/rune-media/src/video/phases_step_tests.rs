@@ -47,9 +47,11 @@ fn presented_time_tracks_frame_pts_distinct_from_paused_seek_target_and_survives
     assert_eq!(new.c.stage, Stage::Bare);
     assert!((new.c.presented.unwrap() - frame_959_pts).abs() < 1e-9);
 
-    // Failure clears presented_time (surface shows grey placeholder instead).
+    // Failure clears presented_time (surface stays empty instead of pushing a grey placeholder).
     new.run(Fail);
     assert_eq!(new.c.presented, None);
+    assert!(step(&mut new.c, Event::Drawn).is_empty());
+    assert!(matches!(new.c.run, Run::Failed { drawn: true, .. }));
 }
 
 #[test]

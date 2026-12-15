@@ -7,9 +7,28 @@ use super::limits::{LottieAnimation, LottieError, LottieLimits};
 use super::lower::parse_lottie_slice_with_resolver;
 use super::zip::{ZipEntries, read_zip_archive, validate_relative_path};
 
+#[cfg(feature = "json")]
 mod data_uri;
+#[cfg(feature = "json")]
 mod manifest;
+#[cfg(not(feature = "json"))]
+mod manifest {
+    use super::super::limits::LottieError;
+    use super::super::zip::ZipEntries;
+    use super::{DotLottieLimits, DotLottieManifest};
 
+    pub(super) fn parse_manifest(
+        _bytes: &[u8],
+        _entries: &ZipEntries,
+        _limits: &DotLottieLimits,
+    ) -> Result<DotLottieManifest, LottieError> {
+        Err(LottieError::InvalidJson(
+            "dotLottie manifest parsing requires the `json` feature".into(),
+        ))
+    }
+}
+
+#[cfg(feature = "json")]
 pub(super) use data_uri::{decode_data_uri_image, strip_utf8_bom};
 use manifest::parse_manifest;
 

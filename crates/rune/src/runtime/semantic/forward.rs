@@ -1,7 +1,7 @@
 //! Thin `RuntimeCore` accessibility forwarders delegating to `crate::a11y` through
 //! [`SemanticView`] and [`SemanticHost`].
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, Role, TreeUpdate};
+use rune_a11y::{Action as Ak, ActionData, ActionRequest, Role, TreeUpdate};
 
 use super::{SemanticHost, SemanticView};
 use crate::a11y::actions::A11yAct;
@@ -66,7 +66,7 @@ impl RuntimeCore {
     }
 
     /// Whether continuous scroll or drag motion is active (used to pace desktop AccessKit turns).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(any(test, all(feature = "accessibility", target_os = "windows"))), allow(dead_code))]
     #[inline]
     pub(crate) fn a11y_motion_active(&self) -> bool {
         self.semantic_view().motion_active()
@@ -74,7 +74,10 @@ impl RuntimeCore {
 
     /// Whether non-streaming motion (scroll, drag, layout springs, window move, or non-streaming
     /// animation tracks) is active.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) fn a11y_non_streaming_motion_active(&self) -> bool {
         self.semantic_view().non_streaming_motion_active()
@@ -86,14 +89,17 @@ impl RuntimeCore {
     }
 
     /// Whether streaming text growth/reveal (`AnimSource::GROWTH | AnimSource::REVEAL`) is active.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     pub(crate) fn a11y_streaming_active(&self) -> bool {
         crate::a11y::tree::streaming_active(self.semantic_view())
     }
 
     /// `O(1)` check for changes that must flush immediately even while scroll or drag motion runs.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) fn a11y_urgent(&self) -> bool {
         crate::a11y::tree::urgent(self.semantic_view())
@@ -131,6 +137,7 @@ impl RuntimeCore {
 
     /// [`Runtime::accessibility_tree`] as nested JSON, as `--tree` writes it under
     /// `"accessibility"`.
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline]
     pub fn accessibility_json(&self) -> serde_json::Value {
         crate::a11y::tree::accessibility_json(self.semantic_view())

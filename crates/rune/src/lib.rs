@@ -10,7 +10,212 @@ compile_error!(
     "web does not support Rune's hot or native-file-dialog features; disable them for wasm32"
 );
 
+#[cfg(any(
+    target_os = "macos",
+    target_arch = "wasm32",
+    all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
+))]
+extern crate rune_window as winit;
+
 mod app;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+#[path = "tooling/devtools.rs"]
+mod devtools;
+#[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
+#[allow(dead_code)]
+mod devtools_json_stubs {
+    #[doc(hidden)]
+    pub mod motion_gate {
+        /// Vertical thumb geometry attached via `El::data` for observer-driven scrollbars.
+        #[doc(hidden)]
+        pub struct VerticalThumbMetrics {
+            pub min_thumb: f32,
+            pub device_pixels: f32,
+            pub clear_border: f32,
+        }
+
+        pub(crate) mod check {
+            pub(crate) mod paint {
+                use std::sync::Arc;
+                use crate::color::Color;
+
+                #[derive(Clone, Debug, PartialEq)]
+                pub(crate) struct GlyphProbe {
+                    pub bounds: [f32; 4],
+                    pub origins: Arc<[[f32; 2]]>,
+                }
+
+                pub(crate) const COLORS: usize = 6;
+                pub(crate) const C_FILL: usize = 0;
+                pub(crate) const C_BORDER: usize = 1;
+                pub(crate) const C_TEXT: usize = 2;
+                pub(crate) const C_SHADOW: usize = 3;
+                pub(crate) const C_GRADIENT: usize = 4;
+                pub(crate) const C_OUTLINE: usize = 5;
+
+                pub(crate) const SIZES: usize = 5;
+                pub(crate) const S_RADIUS: usize = 0;
+                pub(crate) const S_BORDER: usize = 1;
+                pub(crate) const S_BLUR: usize = 2;
+                pub(crate) const S_BACKDROP: usize = 3;
+                pub(crate) const S_SHADOW: usize = 4;
+
+                #[derive(Clone, Debug, PartialEq)]
+                pub(crate) struct Paint {
+                    pub colors: [Color; COLORS],
+                    pub sizes: [f32; SIZES],
+                    pub corners: [f32; 4],
+                    pub gradient_end: Color,
+                    pub effect: Option<[f32; 4]>,
+                    pub image: Option<(u64, u64)>,
+                    pub rank: u32,
+                    pub intent: u16,
+                    pub own_intent: u16,
+                    pub instant: bool,
+                    pub at_once: u16,
+                    pub pointer: [f32; 2],
+                    pub exact_px: Option<[f32; 4]>,
+                    pub box_px: Option<[f32; 4]>,
+                    pub glyph_px: Option<GlyphProbe>,
+                }
+
+                pub(crate) fn at_once(_motion: bool, _blur: Option<bool>) -> u16 { 0 }
+            }
+
+            #[derive(Clone, Debug, PartialEq)]
+            pub(crate) struct FrameMeta {
+                pub timestamp_s: f64,
+                pub scale: f32,
+                pub script_step: Option<String>,
+                pub wake_sources: u16,
+                pub wake_reason: Option<String>,
+                pub wake_deadline_s: Option<f64>,
+                pub has_pending_wakes: bool,
+                pub animating: bool,
+                pub commit_why: u16,
+            }
+
+            #[derive(Clone, Copy, Debug)]
+            pub(crate) struct NodeMotionProbe {
+                pub ancestor_clip: [f32; 4],
+                pub eff_opacity: f32,
+                pub velocity: [f32; 4],
+                pub target_op: f32,
+                pub vel_op: f32,
+                pub spring_id: u32,
+            }
+
+            #[derive(Clone, Debug, PartialEq)]
+            pub(crate) struct ScrollSample {
+                pub path: String,
+                pub offset_y: f32,
+                pub max_y: f32,
+                pub pinned: bool,
+                pub raw_offset_y: f32,
+                pub slack_y: f32,
+                pub viewport_h: f32,
+                pub viewport_rect: [f32; 4],
+                pub input_delta_y: f32,
+                pub committed_keep_y: f32,
+                pub user_scrolling: bool,
+                pub painted_thumb: Option<[f32; 4]>,
+                pub painted_track: Option<[f32; 4]>,
+                pub thumb_spec: Option<(f32, f32, f32)>,
+            }
+        }
+    }
+
+    pub(crate) mod playground {
+        use std::convert::Infallible;
+        use std::marker::PhantomData;
+
+        pub(crate) const FILTER: &str = "playground-filter";
+
+        #[doc(hidden)]
+        pub struct Playground<S>(Infallible, PhantomData<fn(S)>);
+
+        impl<S> Playground<S> {
+            #[inline(always)]
+            pub(crate) fn is_enabled(&self) -> bool { match self.0 {} }
+            #[inline(always)]
+            pub(crate) fn into_never<T>(self) -> T { match self.0 {} }
+        }
+
+        pub(crate) struct Live<S> {
+            never: Infallible,
+            pub(crate) played: u64,
+            _s: PhantomData<fn(S)>,
+        }
+
+        impl<S: 'static> Live<S> {
+            #[inline(always)]
+            pub(crate) fn states_ref<'a>(&'a self, _: &'a S) -> crate::states::StatesRef<'a> { match self.never {} }
+            #[inline(always)]
+            pub(crate) fn view(&self, _: &S, _: fn(&S, &mut crate::Cx<S>) -> crate::El, _: &mut crate::Cx<S>, _: (f32, f32)) -> crate::El { match self.never {} }
+            #[inline(always)]
+            pub(crate) fn states<'a>(&'a mut self, _: &'a mut S) -> crate::states::States<'a> { match self.never {} }
+            #[inline(always)]
+            pub(crate) fn key_state<'a>(&'a mut self, _: &'a mut S) -> Option<&'a mut S> { match self.never {} }
+            #[inline(always)]
+            pub(crate) fn stage_hears(&self, _: &S) -> bool { match self.never {} }
+            #[inline(always)]
+            pub(crate) fn driver(&self) -> &dyn crate::runtime::driver::PlaygroundDriver { match self.never {} }
+            #[inline(always)]
+            pub(crate) fn driver_mut(&mut self) -> &mut dyn crate::runtime::driver::PlaygroundDriver { match self.never {} }
+            #[inline(always)]
+            pub(crate) fn apply(&mut self, _: f64, _: &mut S) -> bool { match self.never {} }
+            #[inline(always)]
+            pub(crate) fn typing(&self, _: &S) -> bool { match self.never {} }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Region { List, Stage, Side }
+
+        #[derive(Clone, Debug)]
+        pub(crate) enum Request { Trigger(char), Replay, Select(usize) }
+
+        pub(crate) enum Nav {
+            Pass,
+            Stay,
+            Request(Request),
+            IntoSide,
+            IntoStage,
+            Filter,
+            OutOfSide,
+            SideStep(isize),
+        }
+
+        pub(crate) enum Moved {
+            Give { region: Region, seen: Option<String> },
+            Focus { focus: Option<String>, region: Option<Region> },
+            Hold(Region),
+            Resume { region: Region, back: Option<String> },
+            Slot(bool),
+        }
+
+        pub(crate) type Attach<S> = fn(&mut crate::Runtime<S>, Option<Playground<S>>, &crate::AppSpec<S>, Option<Option<String>>, Option<String>, bool) -> Result<(), String>;
+
+        #[inline(always)]
+        pub(crate) fn call<X: 'static>(view: fn(&X, &mut crate::Cx<X>) -> crate::El, state: &X, cx: &mut crate::Cx<X>) -> crate::El { view(state, cx) }
+        #[inline(always)]
+        pub(crate) fn is_stage(_key: &str) -> bool { false }
+        #[inline(always)]
+        pub(crate) fn window_size_for_stage<S: 'static>(_: &crate::Runtime<S>, _: (f32, f32)) -> Option<(f32, f32)> { None }
+        #[inline(always)]
+        pub(crate) fn stage_element(_: &[crate::ElementInfo], _: &str) -> Option<usize> { None }
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn arg(argv: &[String], i: &mut usize) -> Option<String> {
+            let name = argv.get(*i + 1).filter(|v| !v.starts_with("--")).cloned();
+            if name.is_some() { *i += 1; }
+            name
+        }
+
+        impl crate::Tx {
+            pub(crate) fn close_playground(&mut self) {}
+            pub(crate) fn toggle_playground(&mut self) {}
+        }
+    }
+}
 mod flight;
 mod frame;
 mod haptics;
@@ -53,17 +258,33 @@ pub mod lazy;
 pub mod login_item;
 pub mod memo;
 pub mod message_dialog;
+#[cfg(any(feature = "devtools", test))]
 pub mod motion_gate;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+#[doc(hidden)]
+pub use devtools::motion_gate;
+#[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
+#[doc(hidden)]
+pub use devtools_json_stubs::motion_gate;
 pub mod native_view;
+#[cfg(any(feature = "devtools", test))]
 pub mod playground;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+pub(crate) use devtools::playground;
+#[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
+pub(crate) use devtools_json_stubs::playground;
 pub mod popup;
 pub mod power;
 pub mod present;
 pub mod print;
 pub mod render;
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod rewind;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+pub(crate) use devtools::rewind;
 pub mod runtime;
 pub mod share;
+pub mod split;
 pub mod spotlight;
 pub mod taskbar;
 pub mod text;
@@ -81,6 +302,7 @@ pub(crate) use rune_image::pixels;
 pub(crate) use rune_media::{audio, recorder, video};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use runtime::downcast_scene_windows;
+#[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(unused_imports))]
 pub(crate) use runtime::{
     SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows,
 };
@@ -89,7 +311,7 @@ pub(crate) use window::titlebar;
 
 /// AccessKit's types, for [`El::on_a11y_action`], [`Runtime::accessibility_tree`] and [`Runtime::accessibility_action`].
 pub use a11y::AccessibilityLink;
-pub use accesskit;
+pub use rune_a11y as accesskit;
 pub use app::{
     App, AppHandle, CloseResponse, FocusExit, GpuFallback, GpuFallbackStage, IslandHandle,
     IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES, QuitResponse,
@@ -101,8 +323,9 @@ pub use app_drag::{
     PayloadDragOutcome, PayloadHover, PayloadHoverPhase,
 };
 pub use clipboard::{
-    ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardSubscription, ClipboardWrite,
-    CopyError, CopyImageError, SecretCopy, SecretState, WebFile,
+    ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardReadKind, ClipboardReadRequest,
+    ClipboardSubscription, ClipboardWrite, CopyError, CopyImageError, SecretCopy, SecretState,
+    WebFile,
 };
 pub use clock::ClockChangeKind;
 pub use color::{Color, hex, oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapped, oklcha_wide};
@@ -146,23 +369,26 @@ pub use el::{
     PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler, PillStyle, PointerEvent,
     PointerHandler, PointerKind, PointerMetrics, PointerPress, PressActivation, RadialRadius,
     RevealUnit, RotateHandler, ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade,
-    ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
+    ScrollFling, ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
     ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionMenuBuildHandler,
     SelectionMenuPickHandler, SelectionStyle, ShaderPending, ShaderSpec,
     ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
     SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
     SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
-    TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualItems, VisibleRows,
+    TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualFill, VirtualItems,
+    VisibleRows,
     VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
     anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
-    canvas_with_live, col, edit_access, edit_access_opt, effect, el, grid, hairline, icon, lottie,
-    lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, rule, secret_edit_access,
-    secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
+    canvas_with_live, col, col_reverse, edit_access, edit_access_opt, effect, el, grid, hairline,
+    icon, lottie, lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, row_reverse,
+    rule, secret_edit_access, secret_edit_access_opt, secret_input, spacer, text, text_input,
+    text_static,
 };
 #[cfg(feature = "test-support")]
 pub use el::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use file_dialog::{
-    FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult,
+    FileDialogCheckbox, FileDialogChoice, FileDialogChoiceResult, FileDialogError,
+    FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogRequest, FileDialogResult,
     FileDialogs, FileHandle, FileHandleProvider, FileHandleResult, FileHandlesResult, PhotoFilter,
     PhotoPickerError, PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation, SaveFileChoice,
     SaveFileDialogResult, ScriptedFileDialog,
@@ -186,6 +412,8 @@ pub use frame::stage::FrameObservation;
 pub use frame::stage::FrameStage;
 pub use frame::stage::FrameStageEvent;
 pub use frame::stage::GpuMeta;
+pub use frame::stage::LayerTargetAllocEvent;
+pub use frame::stage::PipelineBuildEvent;
 pub use frame::stage::RemountBlockerCounts;
 pub use frame::stage::RemountFastPathSnapshot;
 pub use frame::stage::StageBoundary;
@@ -241,13 +469,18 @@ pub use image::SurfacePlace;
 pub use image::SvgDiagnostic;
 pub use image::SvgDiagnosticKind;
 pub use image::SvgLimits;
+pub use image::SvgRasterOptions;
 pub use image::admit_icon_svg;
+pub use image::downsample_rgba;
+pub use image::{encode_jpeg_rgb8, encode_webp_lossless};
 pub use image::heif_available;
 pub use image::heif_release;
 pub use image::probe_raster;
 pub use image::probe_raster_with_format;
+pub use image::raster_rgba_contain;
 pub use image::raster_rgba_cover;
 pub use image::sanitize_svg;
+pub use image::svg_rgba_with_options;
 pub use input::canvas_input::{
     GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,
 };
@@ -297,7 +530,10 @@ pub use native_view::{
 };
 pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
 pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
-pub use open_url::scheme::{RegisterUrlScheme, UrlSchemeError};
+pub use open_url::scheme::{
+    ClaimUrlScheme, RegisterUrlScheme, RestoreUrlScheme, UrlSchemeError, UrlSchemeHandler,
+    UrlSchemeRestore, UrlSchemeRestoreToken, UrlSchemeStatus, UrlSchemeStatusFuture,
+};
 pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};
 pub use overlay::options::{
     DisplayId, DisplayTarget, KeyPolicy, NativeDisplayId, OutsideArea, OutsideHoleFrame,
@@ -306,7 +542,7 @@ pub use overlay::options::{
 };
 pub use overlay::sizing::ContentSizing;
 pub use overlay::wayland_layer::{ExclusiveZone, WaylandLayer};
-pub use overlay::{Availability, OverlayHandle, OverlaySpec, ScreenEdge};
+pub use overlay::{Availability, CommittedOutcome, OverlayHandle, OverlaySpec, ScreenEdge};
 pub use pixels::Pixels;
 pub use platform::accent::{SystemAccent, system_accent};
 #[cfg(target_os = "android")]
@@ -320,6 +556,7 @@ pub use platform::app_icon::{AppIcon, set_app_icon, set_app_icon_choice};
 pub use platform::desktop_settings::{DesktopSetting, DesktopSettingWatch, desktop_setting};
 #[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
 pub use platform::embed;
+pub use platform::foreground::{ForegroundRequest, allow_foreground, bring_window_to_front};
 pub use platform::hour_cycle::system_hour_cycle;
 pub use platform::idle_inhibit::{
     KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported,
@@ -348,7 +585,13 @@ pub use platform::web;
 /// only this process's threads.
 #[cfg(target_os = "windows")]
 pub use platform::win32::raise_threads;
+#[cfg(any(feature = "devtools", test))]
 pub use playground::{Play, Playground, Stage, Step, Story};
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+pub(crate) use devtools::playground::Playground;
+#[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
+#[doc(hidden)]
+pub use devtools_json_stubs::playground::Playground;
 pub use popup::{
     CommitOrigin, DismissPhase, FrameRetryState, PopupAction, PopupActionSender, PopupAnchorEdge,
     PopupAnchorRect, PopupConstraintAdjustment, PopupContext, PopupDismissReason, PopupEffect,
@@ -382,8 +625,9 @@ pub use print::{
 pub use quit::exit_deadline;
 pub use quit::{
     QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, orderly_exit,
-    quit_reason, quitting, session_ending,
+    quit_reason, quitting, session_ending, spawn_relaunch,
 };
+pub use raw_window_handle;
 pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 pub use render::{
     ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
@@ -421,10 +665,11 @@ pub use rune_media::{
 };
 pub use rune_motion::{
     Anim, AnimExt, AnimLoop, AnimPlayback, AnimRate, Beat, Blend, Clock, CubicBezier, Curve, Decay,
-    Easing, Edge, Effect, LayoutAnim, LoopKind, LoopSpec, ManualClock, MotionEvent, NodeId,
-    Phase as PresencePhase, PlaybackClock, PlaybackSample, Presented, PropId, Reveal, Sequence,
-    ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom, StepPosition, TrackId,
-    Transition, Travel, Vec2, Velocity,
+    Easing, Edge, Effect, Keyframe, Keyframes, LayoutAnim, LoopKind, LoopSpec, ManualClock,
+    MotionEvent, NodeId, Phase as PresencePhase, PlaybackClock, PlaybackSample, Presented, PropId,
+    Reveal, Sequence, ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom,
+    StepPosition, TrackId, Transition, Travel, Vec2, Velocity, VelocityTracker, rubber_band,
+    rubber_band_clamp, rubber_band_with,
 };
 #[cfg(feature = "speech")]
 pub mod speech {
@@ -436,6 +681,8 @@ pub use rune_speech::{
     SpeechOptions, SpeechState, SpeechVoice, SpeechVoiceQuality, UtteranceId,
 };
 pub use rune_spell as spell;
+#[cfg(feature = "split")]
+pub use rune_split_macro::split;
 pub use runtime::elements::inspect::{
     FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage,
 };
@@ -463,13 +710,12 @@ pub use runtime::{
     VirtualEdgeScrollStatus, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry,
     VirtualSelectionAffinity, VirtualSelectionEndpoint, VirtualSelectionHit, VirtualSelectionQuery,
     VirtualSelectionRange, VirtualSelectionRect, Waker, WheelCurve, commit_generation,
-    gesture_arena, provided, scene_clock, scene_focus, scene_hover, scene_window,
+    gesture_arena, is_live_commit, provided, register_thread_rest_hook, register_thread_trim_hook,
+    runtime_commit_generation, runtime_slot, runtime_slot_with_trim, scene_clock, scene_focus,
+    scene_hover, scene_window,
 };
 #[doc(hidden)]
-pub use runtime::{
-    child_path, is_live_commit, path_segment, register_thread_rest_hook, register_thread_trim_hook,
-    runtime_commit_generation, runtime_slot, runtime_slot_with_trim, scroll_watch_state,
-};
+pub use runtime::{child_path, path_segment, scroll_watch_state};
 pub use session_lock::{SessionLockEvent, SessionLockHandle, session_lock_supported};
 pub use shape::{
     Area, DEFAULT_DIAGRAM_PATH_TOLERANCE, DEFAULT_MITER_LIMIT, DiagramPaintKind, DiagramPathKey,
@@ -531,11 +777,10 @@ pub use window::{
     WindowBackdrop, WindowHandle, spec as windows,
 };
 pub use windows::{
-    AnyWindowSpec, Display, MacColorSpace, MacTabbingMode, MacWindowOptions, ResizeAnchor,
-    ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome, TransientParent,
-    WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions, open_window,
+    AnyWindowSpec, Display, LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions,
+    ResizeAnchor, ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome,
+    TransientParent, WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions, open_window,
 };
-pub use winit::raw_window_handle;
 
 /// Exports the Android JNI entry point (`JNI_OnLoad`) for a Rune app compiled as a `cdylib`.
 ///
@@ -562,6 +807,10 @@ macro_rules! android_main {
         };
     };
 }
+
+#[cfg(test)]
+#[cfg(feature = "split")]
+extern crate self as rune;
 
 #[cfg(test)]
 mod color_reexport_tests {

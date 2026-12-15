@@ -34,6 +34,9 @@ impl NodeFlags {
     pub(in crate::runtime) const INERT: u32 = 1 << 17;
     /// Resolved layout direction is `Flow::Rtl` when set (`Flow::Ltr` when clear).
     const FLOW_RTL: u32 = 1 << 18;
+    /// Interior descendant of an offscreen definite-height scroll row whose inner layout and text
+    /// shaping are deferred until the row enters its scroll viewport's active window.
+    pub(in crate::runtime) const DEFERRED_OFFSCREEN: u32 = 1 << 19;
 
     pub(in crate::runtime) const IME_CURSOR: u32 = 1 << 20;
 
@@ -43,6 +46,8 @@ impl NodeFlags {
     /// Inside an `El::selection_enabled(false)` subtree (unless a descendant
     /// `El::selection_enabled(true)` reopens selection): its texts don't select.
     pub(in crate::runtime) const SELECTION_OFF: u32 = 1 << 23;
+    /// Inside an enclosing `.whole_rows()` column without crossing an overlay, portal, or scrollport.
+    pub(in crate::runtime) const IN_WHOLE_ROWS: u32 = 1 << 24;
 
     pub(in crate::runtime) const IN_FLOW: u32 = 1 << 25;
     pub(in crate::runtime) const COLLAPSING: u32 = 1 << 26;
@@ -57,6 +62,7 @@ impl NodeFlags {
     pub(in crate::runtime) const IN_SECURE: u32 = 1 << 31;
 
     const COMMIT_MARKS: u32 = Self::REBUILT | Self::REPAINTED;
+    const EPOCH_IGNORE: u32 = Self::COMMIT_MARKS | Self::VIRTUAL_MOUNT;
 
     const MOVED_STUB_KEEP: u32 = Self::INSTANT_CHANGES
         | Self::ANIMATED_CHANGES
@@ -67,6 +73,8 @@ impl NodeFlags {
         | Self::GROUP_FADE
         | Self::HIDDEN
         | Self::FLOW_RTL
+        | Self::DEFERRED_OFFSCREEN
+        | Self::IN_WHOLE_ROWS
         | Self::SELECTION_OFF
         | Self::IN_FLOW
         | Self::FREEZE_WHILE_SELECTED
@@ -93,7 +101,7 @@ impl NodeFlags {
 
     #[inline(always)]
     pub(in crate::runtime) const fn same_for_epoch(self, other: Self) -> bool {
-        (self.0 & !Self::COMMIT_MARKS) == (other.0 & !Self::COMMIT_MARKS)
+        (self.0 & !Self::EPOCH_IGNORE) == (other.0 & !Self::EPOCH_IGNORE)
     }
 
     #[inline(always)]
@@ -161,3 +169,45 @@ impl NodeFlags {
         self.0 = (self.0 & !Self::OPT_ALT_MASK) | (bits << Self::OPT_ALT_SHIFT);
     }
 }
+
+/// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` at flatten time so
+/// retired or post-compaction nodes never dereference unmounted Taffy slots.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct NodeLayoutFlags(u8);
+
+impl NodeLayoutFlags {
+    pub(in crate::runtime) const STACKS_VERTICALLY: u8 = 1 << 0;
+    pub(in crate::runtime) const STACKS_FORWARD_VERTICALLY: u8 = 1 << 1;
+
+    #[inline(always)]
+    pub(in crate::runtime) fn from_style(style: &rune_taffy::CompactStyle) -> Self {
+        let bits = match style.display() {
+            taffy::style::Display::Flex => match style.flex_direction() {
+                taffy::style::FlexDirection::Column => {
+                    Self::STACKS_VERTICALLY | Self::STACKS_FORWARD_VERTICALLY
+                }
+                taffy::style::FlexDirection::ColumnReverse => Self::STACKS_VERTICALLY,
+                _ => 0,
+            },
+            taffy::style::Display::Block => {
+                Self::STACKS_VERTICALLY | Self::STACKS_FORWARD_VERTICALLY
+            }
+            _ => 0,
+        };
+        Self(bits)
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn stacks_vertically(self) -> bool {
+        self.0 & Self::STACKS_VERTICALLY != 0
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn stacks_forward_vertically(self) -> bool {
+        self.0 & Self::STACKS_FORWARD_VERTICALLY != 0
+    }
+}
+
+#[cfg(test)]
+#[path = "flags_tests.rs"]
+mod tests;

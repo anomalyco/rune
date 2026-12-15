@@ -85,6 +85,7 @@ impl Host {
                 #[cfg(not(feature = "media"))]
                 { None }
             })
+            .chain(w.native.under_alpha.opaque_deadline())
             .min();
         compute_modal_demand(ModalDemandInputs {
             drawable,

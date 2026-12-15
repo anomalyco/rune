@@ -86,6 +86,8 @@ impl OverlayCore {
         let deadline = deadline.filter(|_| !self.waits_for_slot());
         #[cfg(target_os = "macos")]
         let deadline = deadline.filter(|_| !self.surface.live().and_then(|l| l.pacing.as_ref()).is_some_and(|p| p.paced()));
+        #[cfg(target_os = "windows")]
+        let deadline = deadline.filter(|_| !self.surface.live().is_some_and(|l| l.compositor_pace.paced()));
         #[cfg(target_os = "macos")]
         let deadline = deadline.into_iter().chain(self.panel.as_ref().and_then(|p| p.pointer_deadline(self.presence.occluded()))).min();
         // A Windows fade-out steps its alpha once a frame.
@@ -120,7 +122,7 @@ impl OverlayCore {
     }
 
     pub(in crate::overlay) fn connect(&mut self, app: &mut dyn OverlayApp, wake: Waker, _frame_wake: Waker, _slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         { self.frame_wake = Some(_frame_wake); }
         // All live sources (including Pixels) must share this registration: a second
         // set_live_waker call replaces the wake lane and resets its subscriptions.
@@ -183,6 +185,7 @@ impl OverlayCore {
         app.popup_cancel(&mut self.popup);
         app.driver(|rt, app| rt.cancel_frame_captures(app, crate::CaptureError::WindowClosed));
         self.close_after_presented(app);
+        self.close_after_committed(app);
         self.hide(app);
         self.release();
         crate::overlay::surface::clear_detached_render_tier(app.rt_mut());

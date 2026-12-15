@@ -15,6 +15,9 @@ impl SurfaceImporter {
         {
             let mut evicted = Vec::new();
             self.trim_unused_with(|_| false, None, &mut evicted);
+            if self.cache.is_empty() && !self.has_pending_submit() {
+                self.completion.retire_when_idle();
+            }
         }
     }
 
@@ -22,8 +25,8 @@ impl SurfaceImporter {
     pub(in crate::native_surface::pipeline) fn trim_unused_with(
         &mut self,
         is_shown: impl Fn(usize) -> bool,
-        completion: Option<&CompletionWorker>,
-        evicted_out: &mut Vec<wgpu::Texture>,
+        completion: Option<&CompletionSlot>,
+        evicted_out: &mut Vec<rune_gpu::Texture>,
     ) {
         #[cfg(target_os = "windows")]
         {
@@ -60,7 +63,7 @@ impl SurfaceImporter {
     ))]
     pub(in crate::native_surface::pipeline) fn is_cached_texture(
         &self,
-        tex: &wgpu::Texture,
+        tex: &rune_gpu::Texture,
     ) -> bool {
         self.cache.values().any(|e| &e.imported.textures[0] == tex)
     }
@@ -75,14 +78,14 @@ impl SurfaceImporter {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::native_surface::pipeline) fn import_for_draw_with_pool(
         &mut self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         staging: Option<&rune_staging::Staging>,
         byte_rings: &mut ByteRingPool,
         surface: &NativeSurface,
         frame: Arc<Frame>,
         revision: u64,
         byte_delta: Option<&ByteFrameDelta>,
-    ) -> Result<Option<(Arc<Imported>, u64, Option<wgpu::Texture>)>, String> {
+    ) -> Result<Option<(Arc<Imported>, u64, Option<rune_gpu::Texture>)>, String> {
         let key = surface.key();
         if !matches!(frame.source, Source::Bytes(_)) {
             byte_rings.remove(key);
@@ -92,6 +95,7 @@ impl SurfaceImporter {
             let actual_rev = if Arc::ptr_eq(&imported.frame, &frame) {
                 #[cfg(any(
                     target_os = "macos",
+                    target_os = "ios",
                     target_os = "linux",
                     target_os = "android",
                     target_os = "windows"
@@ -103,6 +107,7 @@ impl SurfaceImporter {
             } else {
                 #[cfg(any(
                     target_os = "macos",
+                    target_os = "ios",
                     target_os = "linux",
                     target_os = "android",
                     target_os = "windows"
@@ -112,6 +117,7 @@ impl SurfaceImporter {
                 }
                 #[cfg(not(any(
                     target_os = "macos",
+                    target_os = "ios",
                     target_os = "linux",
                     target_os = "android",
                     target_os = "windows"
@@ -126,7 +132,11 @@ impl SurfaceImporter {
         let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
         #[allow(irrefutable_let_patterns)]
         let staging_coherent = if let Source::Bytes(b) = &frame.source {
-            byte_rings.is_frame_valid(key, &frame, b, staging_lost)
+            if byte_rings.contains(key) {
+                byte_rings.is_frame_valid(key, &frame, b, staging_lost)
+            } else {
+                staging_lost == 0
+            }
         } else {
             true
         };
@@ -136,6 +146,7 @@ impl SurfaceImporter {
         {
             #[cfg(any(
                 target_os = "macos",
+                target_os = "ios",
                 target_os = "linux",
                 target_os = "android",
                 target_os = "windows"
@@ -163,6 +174,7 @@ impl SurfaceImporter {
                     not(target_arch = "wasm32"),
                     any(
                         target_os = "macos",
+                        target_os = "ios",
                         target_os = "linux",
                         target_os = "android",
                         target_os = "windows",
@@ -178,6 +190,7 @@ impl SurfaceImporter {
                         imported: imported.clone(),
                         #[cfg(any(
                             target_os = "macos",
+                            target_os = "ios",
                             target_os = "linux",
                             target_os = "android",
                             target_os = "windows"
@@ -198,6 +211,7 @@ impl SurfaceImporter {
             }
             #[cfg(any(
                 target_os = "macos",
+                target_os = "ios",
                 target_os = "linux",
                 target_os = "android",
                 target_os = "windows"
@@ -214,6 +228,7 @@ impl SurfaceImporter {
                     not(target_arch = "wasm32"),
                     any(
                         target_os = "macos",
+                        target_os = "ios",
                         target_os = "linux",
                         target_os = "android",
                         target_os = "windows",
@@ -235,12 +250,12 @@ impl SurfaceImporter {
     ))]
     pub(in crate::native_surface::pipeline) fn import_with_pool(
         &mut self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         staging: Option<&rune_staging::Staging>,
         byte_rings: &mut ByteRingPool,
-        retired_out: &mut Option<wgpu::Texture>,
+        retired_out: &mut Option<rune_gpu::Texture>,
         surface: &NativeSurface,
-        #[cfg(not(target_arch = "wasm32"))] completion: Option<&CompletionWorker>,
+        #[cfg(not(target_arch = "wasm32"))] completion: Option<&CompletionSlot>,
     ) -> Result<Option<ImportedSurface>, String> {
         #[cfg(not(target_arch = "wasm32"))]
         self.prune_stale_with(completion);
@@ -253,6 +268,7 @@ impl SurfaceImporter {
                 not(target_arch = "wasm32"),
                 any(
                     target_os = "macos",
+                    target_os = "ios",
                     target_os = "linux",
                     target_os = "android",
                     target_os = "windows",
@@ -272,7 +288,11 @@ impl SurfaceImporter {
         let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
         #[allow(irrefutable_let_patterns)]
         let staging_coherent = if let Source::Bytes(b) = &frame.source {
-            byte_rings.is_frame_valid(key, &frame, b, staging_lost)
+            if byte_rings.contains(key) {
+                byte_rings.is_frame_valid(key, &frame, b, staging_lost)
+            } else {
+                staging_lost == 0
+            }
         } else {
             true
         };
@@ -282,6 +302,7 @@ impl SurfaceImporter {
         {
             #[cfg(any(
                 target_os = "macos",
+                target_os = "ios",
                 target_os = "linux",
                 target_os = "android",
                 target_os = "windows"
@@ -326,6 +347,7 @@ impl SurfaceImporter {
                     not(target_arch = "wasm32"),
                     any(
                         target_os = "macos",
+                        target_os = "ios",
                         target_os = "linux",
                         target_os = "android",
                         target_os = "windows",
@@ -342,6 +364,7 @@ impl SurfaceImporter {
                         imported: imported.clone(),
                         #[cfg(any(
                             target_os = "macos",
+                            target_os = "ios",
                             target_os = "linux",
                             target_os = "android",
                             target_os = "windows"
@@ -371,6 +394,7 @@ impl SurfaceImporter {
             }
             #[cfg(any(
                 target_os = "macos",
+                target_os = "ios",
                 target_os = "linux",
                 target_os = "android",
                 target_os = "windows"
@@ -397,6 +421,7 @@ impl SurfaceImporter {
                     not(target_arch = "wasm32"),
                     any(
                         target_os = "macos",
+                        target_os = "ios",
                         target_os = "linux",
                         target_os = "android",
                         target_os = "windows",
@@ -417,7 +442,7 @@ impl SurfaceImporter {
 
     pub(super) fn import_frame(
         &mut self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         surface: usize,
         frame: Arc<Frame>,
         batch: bool,
@@ -439,10 +464,10 @@ impl SurfaceImporter {
     #[allow(clippy::too_many_arguments)]
     fn import_frame_inner(
         &mut self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         staging: Option<&rune_staging::Staging>,
         byte_rings: Option<&mut ByteRingPool>,
-        retired_out: &mut Option<wgpu::Texture>,
+        retired_out: &mut Option<rune_gpu::Texture>,
         surface: usize,
         frame: Arc<Frame>,
         byte_delta: Option<&ByteFrameDelta>,
@@ -503,12 +528,12 @@ impl SurfaceImporter {
                         && !supports_16bit_unorm(device)
                     {
                         return Err(
-                            "10-bit P010 upload requires wgpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices"
+                            "10-bit P010 upload requires rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices"
                                 .into(),
                         );
                     }
                     // Standalone `SurfaceImporter::import` exports `ImportedSurface` directly to
-                    // callers who may retain cloned `wgpu::Texture` handles after dropping
+                    // callers who may retain cloned `rune_gpu::Texture` handles after dropping
                     // `ImportedSurface`: allocate a fresh texture per new frame.
                     let (formats, biplanar, swizzle_bgra) = byte_plane_formats(b.format);
                     let (textures, _) =
@@ -556,9 +581,9 @@ impl SurfaceImporter {
                     }
                     None => {
                         let mut desc =
-                            super::super::descriptor(width, height, wgpu::TextureFormat::Rgba8Unorm);
+                            super::super::descriptor(width, height, rune_gpu::TextureFormat::Rgba8Unorm);
                         desc.usage |=
-                            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
+                            rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::RENDER_ATTACHMENT;
                         let tex = device.create_texture(&desc);
                         owned = Some(super::super::imported::OwnedPlanes::new(
                             [tex.clone(), tex.clone()],
@@ -568,20 +593,20 @@ impl SurfaceImporter {
                     }
                 };
                 queue.copy_external_image_to_texture(
-                    &wgpu::CopyExternalImageSourceInfo {
-                        source: wgpu::ExternalImageSource::HTMLVideoElement(video.clone()),
-                        origin: wgpu::Origin2d::ZERO,
+                    &rune_gpu::CopyExternalImageSourceInfo {
+                        source: rune_gpu::ExternalImageSource::HTMLVideoElement(video.clone()),
+                        origin: rune_gpu::Origin2d::ZERO,
                         flip_y: false,
                     },
-                    wgpu::CopyExternalImageDestInfo {
+                    rune_gpu::CopyExternalImageDestInfo {
                         texture: &tex,
                         mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                        color_space: wgpu::PredefinedColorSpace::Srgb,
+                        origin: rune_gpu::Origin3d::ZERO,
+                        aspect: rune_gpu::TextureAspect::All,
+                        color_space: rune_gpu::PredefinedColorSpace::Srgb,
                         premultiplied_alpha: false,
                     },
-                    wgpu::Extent3d {
+                    rune_gpu::Extent3d {
                         width,
                         height,
                         depth_or_array_layers: 1,
@@ -627,7 +652,7 @@ impl SurfaceImporter {
                     web::WebGpuUploadPath::StageVia2dCanvas => {
                         let canvas =
                             web::WebStagingCanvas::stage(&mut self.web_staging, img, live_size)?;
-                        wgpu::ExternalImageSource::HTMLCanvasElement(canvas)
+                        rune_gpu::ExternalImageSource::HTMLCanvasElement(canvas)
                     }
                 };
                 let tex = match action {
@@ -647,10 +672,10 @@ impl SurfaceImporter {
                         let mut desc = super::super::descriptor(
                             width,
                             height,
-                            wgpu::TextureFormat::Rgba8Unorm,
+                            rune_gpu::TextureFormat::Rgba8Unorm,
                         );
                         desc.usage |=
-                            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
+                            rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::RENDER_ATTACHMENT;
                         let tex = device.create_texture(&desc);
                         owned = Some(super::super::imported::OwnedPlanes::new(
                             [tex.clone(), tex.clone()],
@@ -660,20 +685,20 @@ impl SurfaceImporter {
                     }
                 };
                 queue.copy_external_image_to_texture(
-                    &wgpu::CopyExternalImageSourceInfo {
+                    &rune_gpu::CopyExternalImageSourceInfo {
                         source,
-                        origin: wgpu::Origin2d::ZERO,
+                        origin: rune_gpu::Origin2d::ZERO,
                         flip_y: img.flip_y(),
                     },
-                    wgpu::CopyExternalImageDestInfo {
+                    rune_gpu::CopyExternalImageDestInfo {
                         texture: &tex,
                         mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                        color_space: wgpu::PredefinedColorSpace::Srgb,
+                        origin: rune_gpu::Origin3d::ZERO,
+                        aspect: rune_gpu::TextureAspect::All,
+                        color_space: rune_gpu::PredefinedColorSpace::Srgb,
                         premultiplied_alpha: img.premultiplied_alpha(),
                     },
-                    wgpu::Extent3d {
+                    rune_gpu::Extent3d {
                         width,
                         height,
                         depth_or_array_layers: 1,
@@ -681,7 +706,7 @@ impl SurfaceImporter {
                 );
                 ([tex.clone(), tex], true, None)
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             Source::PixelBuffer(b) => {
                 if self.macos.is_none() {
                     self.macos = Some(macos::Importer::new(device)?);
@@ -745,6 +770,7 @@ pub(super) enum ImportResult {
     Ready(Imported),
     #[cfg(any(
         target_os = "macos",
+        target_os = "ios",
         target_os = "linux",
         target_os = "android",
         target_os = "windows"

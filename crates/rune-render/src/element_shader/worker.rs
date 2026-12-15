@@ -43,6 +43,7 @@ pub struct CompileJob {
     pub pipeline_layout: wgpu::PipelineLayout,
     pub spec: ShaderSpec,
     pub device_cache: Option<WeakCache>,
+    pub observer_id: Option<u64>,
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
@@ -80,7 +81,11 @@ pub struct CompileWorker {
 
 impl Drop for CompileWorker {
     fn drop(&mut self) {
-        self.detach_shared_watchers();
+        if self.watched_device_cache.is_some() || self.watched_wake.is_some() {
+            if let Some(h) = super::hooks::get() {
+                (h.detach_shared_watchers)(self);
+            }
+        }
     }
 }
 
@@ -134,7 +139,20 @@ impl CompileWorker {
     }
 
     /// Detaches any watcher registration held by this worker on its shared per-device cache.
+    #[inline]
     pub fn detach_shared_watchers(&mut self) {
+        if self.watched_device_cache.is_none() && self.watched_wake.is_none() {
+            return;
+        }
+        if let Some(h) = super::hooks::get() {
+            (h.detach_shared_watchers)(self);
+        } else {
+            self.watched_device_cache = None;
+            self.watched_wake = None;
+        }
+    }
+
+    pub(crate) fn detach_shared_watchers_impl(&mut self) {
         let cache = self.watched_device_cache.take().and_then(|w| w.upgrade());
         let wake = self.watched_wake.take().and_then(|w| w.upgrade());
         if let (Some(cache), Some(wake)) = (cache, wake) {
@@ -228,7 +246,9 @@ impl CompileWorker {
             pipeline_layout: pipeline_layout.clone(),
             spec: spec.clone(),
             device_cache,
+            observer_id: crate::build_obs::current_observer_id(),
         };
+        super::hooks::register_element_shader_render();
         #[cfg(any(test, feature = "test-hooks"))]
         let on_start = Arc::clone(&self.on_compile_start);
         self.core.enqueue(key, priority, wake, payload, move |job_key, job, cancel| {
@@ -249,6 +269,7 @@ impl CompileWorker {
                     return Err("element shader previously failed to compile on this device".into());
                 }
             }
+            let _warm_obs = crate::build_obs::enter_warm_thread_for(job.observer_id);
             let built = super::compile_pipeline_checked(
                 &job.device,
                 &job.pipeline_layout,
@@ -278,14 +299,24 @@ impl CompileWorker {
     /// Drops queued jobs and stale completed entries without blocking the UI thread (for example
     /// after `invalidate_layer_format` switches `layer_format()`), detaches shared watchers for
     /// the old format, and allows registered prewarm shaders to re-warm for the new format.
+    #[inline]
     pub fn cancel_pending(&mut self) {
-        self.detach_shared_watchers();
+        if let Some(h) = super::hooks::get() {
+            (h.cancel_worker_pending)(self);
+        }
+    }
+
+    pub(crate) fn cancel_pending_impl(&mut self) {
+        self.detach_shared_watchers_impl();
         self.core.cancel_pending();
         self.prewarm_dispatched_format = None;
     }
 
     pub fn set_prewarm_specs(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
         let deduped = super::dedup_prewarm_specs(specs);
+        if !deduped.is_empty() {
+            super::hooks::register_element_shader_render();
+        }
         if self.prewarm_specs == deduped {
             return;
         }
@@ -317,13 +348,23 @@ impl CompileWorker {
 
 #[cfg(target_arch = "wasm32")]
 impl CompileWorker {
+    #[inline]
     pub fn cancel_pending(&mut self) {
-        self.detach_shared_watchers();
+        if let Some(h) = super::hooks::get() {
+            (h.cancel_worker_pending)(self);
+        }
+    }
+
+    pub(crate) fn cancel_pending_impl(&mut self) {
+        self.detach_shared_watchers_impl();
         self.prewarm_dispatched_format = None;
     }
 
     pub fn set_prewarm_specs(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
         let deduped = super::dedup_prewarm_specs(specs);
+        if !deduped.is_empty() {
+            super::hooks::register_element_shader_render();
+        }
         if self.prewarm_specs == deduped {
             return;
         }

@@ -92,6 +92,7 @@ impl StableKey {
 
     /// Immutable 64-bit identifier exposed via `Clip::node_id` (`node_id` for empty-path/test
     /// keys and `secondary` for path-hashed keys).
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn legacy_id(self) -> u64 {
         self.secondary

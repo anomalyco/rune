@@ -185,6 +185,281 @@ fn windows_cancel_guard_requires_matching_non_null_focus_hwnd() {
     assert!(windows_should_cancel_ime(0x1010, 0x1010));
 }
 
+#[test]
+fn runtime_ime_queries_report_plain_focused_input_preedit_and_zoom_window_area() {
+    use crate::{Cx, El, Env, Ime, Runtime, TextEdit, TextStyle, col, text_input};
+
+    struct State {
+        edit: TextEdit,
+        zoom: f32,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.zoom(s.zoom);
+        col().size(300.0, 120.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("plain")
+                .size(200.0, 40.0)
+                .on_edit(|s: &mut State| &mut s.edit),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            edit: TextEdit::new("hello world"),
+            zoom: 1.5,
+        },
+        view,
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Unfocused: every public IME query returns None.
+    assert_eq!(rt.ime_area(), None);
+    assert_eq!(rt.window_ime_area(), None);
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), None);
+
+    // Focused plain input: view/window IME area, paragraph ImeText, and word_at work.
+    rt.update(|s, _| {
+        s.edit.focused = true;
+        s.edit.set_selection(6, 11);
+    });
+    rt.frame(0.0);
+
+    let view_area = rt.ime_area().expect("plain focused input publishes ime_area");
+    assert_eq!(Some(view_area), rt.ime_area);
+    assert!(view_area[2] > 0.0 && view_area[3] > 0.0);
+    let win_area = rt
+        .window_ime_area()
+        .expect("plain focused input publishes window_ime_area");
+    assert_eq!(win_area, rt.to_window(view_area));
+    for k in 0..4 {
+        assert!((win_area[k] - view_area[k] * 1.5).abs() < 1e-3);
+    }
+    let ime_text = rt.ime_text().expect("plain focused input publishes ime_text");
+    assert_eq!(
+        ime_text,
+        ImeText {
+            text: "hello world".to_owned(),
+            start: 0,
+            selection: 6..11,
+        }
+    );
+    assert_eq!(ime_text.word_at(0), 0..5);
+    assert_eq!(ime_text.word_at(6), 6..11);
+    assert_eq!(rt.focused_preedit(), None);
+
+    // Active IME preedit: area stays live, ime_text pauses (None), focused_preedit reports preedit.
+    rt.ime(Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
+    rt.frame(0.0);
+
+    let pre_area = rt.ime_area().expect("active preedit publishes ime_area");
+    assert_eq!(rt.window_ime_area(), Some(rt.to_window(pre_area)));
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), Some(("かな", Some((0, 6)))));
+
+    // Commit replaces selection, clears focused_preedit, and resumes ime_text.
+    rt.ime(Ime::Commit("仮名".into()));
+    rt.frame(0.0);
+
+    let committed_area = rt.ime_area().expect("post-commit input keeps ime_area");
+    assert_eq!(rt.window_ime_area(), Some(rt.to_window(committed_area)));
+    assert_eq!(rt.focused_preedit(), None);
+    let committed = rt.ime_text().expect("ime_text resumes after commit");
+    assert_eq!(committed.text, "hello 仮名");
+    assert_eq!(committed.start, 0);
+    assert_eq!(committed.selection, "hello 仮名".len().."hello 仮名".len());
+
+    // Blur returns every IME query to None.
+    rt.update(|s, _| s.edit.focused = false);
+    rt.frame(0.0);
+
+    assert_eq!(rt.ime_area(), None);
+    assert_eq!(rt.window_ime_area(), None);
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), None);
+}
+
+#[test]
+fn runtime_ime_queries_return_none_for_secure_edit_and_secure_ancestor() {
+    use crate::{Cx, El, Env, Ime, Runtime, TextEdit, TextStyle, col, text_input};
+
+    fn secure_edit_view(s: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        col().size(240.0, 80.0).child(
+            text_input(s, TextStyle::new(14.0, 400.0))
+                .single_line()
+                .secure()
+                .key("secret")
+                .size(200.0, 40.0)
+                .on_edit(|s: &mut TextEdit| s),
+        )
+    }
+
+    let mut secret = TextEdit::new("hunter2").secure();
+    secret.focused = true;
+    let mut rt = Runtime::new(secret, secure_edit_view, (240.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.has_secure_focus());
+    assert_eq!(rt.ime_area(), None);
+    assert_eq!(rt.window_ime_area(), None);
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), None);
+
+    rt.ime(Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
+    rt.frame(0.0);
+    assert_eq!(rt.ime_area(), None);
+    assert_eq!(rt.window_ime_area(), None);
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), None);
+
+    // Non-secure TextEdit inside an El::secure ancestor must also suppress all IME queries.
+    fn secure_ancestor_view(s: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        col().size(240.0, 80.0).secure().child(
+            text_input(s, TextStyle::new(14.0, 400.0))
+                .single_line()
+                .key("nested")
+                .size(200.0, 40.0)
+                .on_edit(|s: &mut TextEdit| s),
+        )
+    }
+
+    let mut nested = TextEdit::new("vault-token");
+    nested.focused = true;
+    let mut rt = Runtime::new(
+        nested,
+        secure_ancestor_view,
+        (240.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.state.is_secure(), "backing TextEdit itself is non-secure");
+    assert_eq!(rt.ime_area(), None);
+    assert_eq!(rt.window_ime_area(), None);
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), None);
+
+    rt.ime(Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.preedit(),
+        Some(("かな", Some((0, 6)))),
+        "backing non-secure TextEdit holds preedit while ancestor El::secure suppresses exposure",
+    );
+    assert_eq!(rt.ime_area(), None);
+    assert_eq!(rt.window_ime_area(), None);
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), None);
+}
+
+#[test]
+fn runtime_ime_queries_return_none_for_offscreen_secure_virtualized_input() {
+    use crate::{
+        Cx, El, Env, GrowthSpec, Ime, Runtime, ScrollSpec, TextEdit, TextStyle, col, el,
+        text_input,
+    };
+
+    struct State {
+        edit: TextEdit,
+        wrap_row_secure: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                100,
+                30.0,
+                |_: &State, i| std::borrow::Cow::Owned(format!("r{i}")),
+                |s: &State, i| {
+                    if i == 0 {
+                        let field = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                            .key("field")
+                            .w_full()
+                            .h(30.0)
+                            .on_edit(|s: &mut State| &mut s.edit);
+                        if s.wrap_row_secure {
+                            col().key("row-sec").w_full().h(30.0).secure().child(field)
+                        } else {
+                            field
+                        }
+                    } else {
+                        el().w_full().h(30.0)
+                    }
+                },
+            );
+        let list = col()
+            .key("viewport")
+            .size(240.0, 100.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(rows);
+        if s.wrap_row_secure {
+            col().key("outer").size(240.0, 120.0).child(list)
+        } else {
+            col().key("outer").size(240.0, 120.0).secure().child(list)
+        }
+    }
+
+    for wrap_row_secure in [false, true] {
+        let mut edit = TextEdit::new("offscreen-vault-secret");
+        edit.focused = true;
+        let mut rt = Runtime::new(
+            State {
+                edit,
+                wrap_row_secure,
+            },
+            view,
+            (240.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.core().focused_index().is_some(), "row 0 starts mounted");
+        assert!(!rt.state.edit.is_secure(), "backing TextEdit itself is non-secure");
+        assert_eq!(rt.ime_area(), None);
+        assert_eq!(rt.window_ime_area(), None);
+        assert_eq!(rt.ime_text(), None);
+        assert_eq!(rt.focused_preedit(), None);
+
+        // Scroll far down so row 0 unmounts into commit.virtual_inputs while staying focused.
+        rt.update(|_, tx| tx.scroll_to("viewport", 0.0, 2000.0));
+        rt.frame(0.0);
+        assert!(
+            rt.core().focused_index().is_none(),
+            "wrap_row_secure={wrap_row_secure}: row 0 input must scroll out of mounted nodes",
+        );
+        assert!(
+            rt.has_focus() && rt.core().paste_target().is_some(),
+            "wrap_row_secure={wrap_row_secure}: focused input must remain live in virtual_inputs",
+        );
+        assert!(rt.state.edit.ime_text().is_some());
+        assert_eq!(rt.ime_area(), None);
+        assert_eq!(rt.window_ime_area(), None);
+        assert_eq!(rt.ime_text(), None);
+        assert_eq!(rt.focused_preedit(), None);
+
+        // Populate an active preedit on the non-secure backing TextEdit while row 0 stays
+        // offscreen in virtual_inputs (mutating via rt.update avoids caret_follow remounting).
+        rt.update(|s, _| {
+            s.edit.ime(&Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
+        });
+        rt.frame(0.0);
+        assert!(rt.core().focused_index().is_none());
+        assert!(rt.has_focus() && rt.core().paste_target().is_some());
+        assert_eq!(
+            rt.state.edit.preedit(),
+            Some(("かな", Some((0, 6)))),
+            "wrap_row_secure={wrap_row_secure}: backing non-secure TextEdit holds preedit",
+        );
+        assert_eq!(rt.ime_area(), None);
+        assert_eq!(rt.window_ime_area(), None);
+        assert_eq!(rt.ime_text(), None);
+        assert_eq!(rt.focused_preedit(), None);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn windows_cancel_checks_get_focus_before_imm_get_context() {
@@ -222,7 +497,7 @@ fn vendored_winit_macos_mouse_down_flushes_marked_text_and_patch_matches() {
         let body = view
             .split(handler)
             .nth(1)
-            .and_then(|s| s.split("#[method(").next())
+            .and_then(|s| s.split("#[unsafe(method(").next())
             .unwrap_or_else(|| panic!("missing {handler}"));
         let finish_pos = body
             .find("self.finish_marked_text_on_mouse_down(event);")
@@ -243,7 +518,7 @@ fn vendored_winit_macos_mouse_down_flushes_marked_text_and_patch_matches() {
     for needle in [
         "ime.begin_mouse_down(has_marked)",
         "self.existing_input_context()",
-        "handleEvent: event",
+        "input_context.handleEvent(event)",
         "input_context.discardMarkedText()",
         "ime.finish_mouse_down(still_marked, &fallback)",
         "MouseDownAction::CommitUnmarked",

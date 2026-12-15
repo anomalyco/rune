@@ -11,7 +11,7 @@ use rune_present::{FrameExecPath, FramePacingCode};
 use crate::spans::{
     EXPORT_TOP_SPANS, HostAttribution, HostSpanEntry, nanos_to_us_round, nanos_to_us_round_u64,
 };
-use crate::stages::{EXPORT_STAGE_COUNT, KNOWN_STAGES, StageTimes};
+use crate::stages::{EXPORT_STAGE_COUNT, KNOWN_STAGES, StageAlloc, StageTimes};
 
 mod frame;
 
@@ -75,6 +75,7 @@ pub(crate) struct AttemptRecord {
     pub(crate) outcome: FrameOutcome,
     pub(crate) work: Option<Duration>,
     pub(crate) stages: Option<StageTimes>,
+    pub(crate) stage_alloc: Option<StageAlloc>,
     pub(crate) host_attr: HostAttribution,
     pub(crate) input_to_frame: Option<Duration>,
     pub(crate) ui_alloc: Option<ThreadTraffic>,
@@ -106,6 +107,11 @@ pub(crate) struct ExportRing {
     memo_cache: CacheCounts,
     paint_cache: CacheCounts,
     host_unavailable_count: u64,
+    /// Cumulative exclusive UI-thread TLS allocation traffic (`gross`, `net = alloc - dealloc`)
+    /// across all attempted frames since this ring started or last cleared (including omitted
+    /// quiet attempts and frames evicted by ring wrap-around, matching `outcome_counts` and
+    /// `memo_cache`/`paint_cache`). Reset to zero in [`Self::clear`].
+    stage_alloc: StageAlloc,
 }
 
 impl ExportRing {
@@ -131,12 +137,16 @@ impl ExportRing {
             memo_cache: CacheCounts::default(),
             paint_cache: CacheCounts::default(),
             host_unavailable_count: 0,
+            stage_alloc: StageAlloc::default(),
         })
     }
 
     pub(crate) fn record_attempt(&mut self, rec: AttemptRecord) -> (Option<HeldExportFrame>, bool) {
         let idx = outcome_index(rec.outcome);
         self.outcome_counts[idx] = self.outcome_counts[idx].saturating_add(1);
+        if let Some(sa) = rec.stage_alloc {
+            self.stage_alloc.merge(&sa);
+        }
         if let Some(c) = rec.cache {
             self.memo_cache = self
                 .memo_cache
@@ -181,15 +191,19 @@ impl ExportRing {
         if rec.trigger_hit {
             flags |= EXPORT_FLAG_TRIGGER_HIT;
         }
-        let (ui_alloc_bytes, ui_alloc_count) = match rec.ui_alloc {
+        let (ui_alloc_bytes, ui_alloc_count, ui_net_alloc_bytes) = match rec.ui_alloc {
             Some(a) => {
                 flags |= EXPORT_FLAG_HAS_ALLOC;
                 if a.requests > u64::from(u32::MAX) {
                     saturated = true;
                 }
-                (a.bytes, a.requests.min(u64::from(u32::MAX)) as u32)
+                (
+                    a.bytes,
+                    a.requests.min(u64::from(u32::MAX)) as u32,
+                    a.net_bytes(),
+                )
             }
-            None => (0, 0),
+            None => (0, 0, 0),
         };
         let mut stages_us = [0u32; EXPORT_STAGE_COUNT];
         let pacing_us = if let Some(st) = rec.stages {
@@ -273,6 +287,7 @@ impl ExportRing {
             flags,
             ui_alloc_bytes,
             ui_alloc_count,
+            ui_net_alloc_bytes,
             stages_us,
             host_spans,
             host_span_len,
@@ -421,15 +436,17 @@ impl ExportRing {
         (None, false)
     }
 
-    /// Backfills a post-encoded stage duration (such as `Host::a11y_turn`'s `FrameStage::A11y`)
-    /// and updated total main-thread work/breach flag onto the retained frame matching `seq` (or
-    /// the newest frame when `seq` is `None`).
+    /// Backfills a post-encoded stage duration (such as `Host::a11y_turn`'s `FrameStage::A11y`),
+    /// post-encoded UI-thread allocations, and updated total main-thread work/breach flag onto the
+    /// retained frame matching `seq` (or the newest frame when `seq` is `None`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn backfill_stage(
         &mut self,
         seq: Option<u64>,
         stage: rune::FrameStage,
         dur: std::time::Duration,
         new_work: Option<std::time::Duration>,
+        extra_alloc: Option<ThreadTraffic>,
         breached: bool,
         trigger_hit: bool,
     ) -> Option<HeldExportFrame> {
@@ -445,6 +462,10 @@ impl ExportRing {
                 self.items[idx].add_stage_us(stage_idx, add_us);
                 if let Some(work) = new_work {
                     self.items[idx].set_work_and_breach(work, breached, trigger_hit);
+                }
+                if let Some(alloc) = extra_alloc {
+                    self.items[idx].add_ui_alloc(alloc);
+                    self.stage_alloc.add_stage_traffic(stage, alloc);
                 }
                 let frame = self.items[idx];
                 let top_system = frame.top_system_from(&self.top_systems);
@@ -487,6 +508,7 @@ impl ExportRing {
         self.memo_cache = CacheCounts::default();
         self.paint_cache = CacheCounts::default();
         self.host_unavailable_count = 0;
+        self.stage_alloc = StageAlloc::default();
     }
 
     #[inline]
@@ -537,6 +559,10 @@ impl ExportRing {
     pub(crate) fn paint_cache(&self) -> CacheCounts { self.paint_cache }
     #[inline]
     pub(crate) fn host_unavailable_count(&self) -> u64 { self.host_unavailable_count }
+    /// Cumulative per-stage UI-thread TLS allocation traffic across all attempted frames since
+    /// this ring started or last cleared (scope: `"attempts"`, not bounded to retained `items`).
+    #[inline]
+    pub(crate) fn stage_alloc(&self) -> StageAlloc { self.stage_alloc }
 }
 
 /// Explicit lifecycle state machine for the lazily allocated export ring (zero heap bytes when

@@ -221,7 +221,7 @@ fn linux_clock_watch_detects_localtime_delete_and_move_away() {
     let tx = Mutex::new(tx);
     let watch = linux::LinuxClockWatch::new_in_dir(
         Arc::new(move |kind| {
-            drop(tx.lock().unwrap().send(kind));
+            let _ = tx.lock().unwrap().send(kind).ok();
         }),
         etc_dir.clone(),
         false,

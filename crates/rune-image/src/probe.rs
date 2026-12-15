@@ -151,7 +151,7 @@ pub fn probe_raster_with_format(
 ///
 /// Container-dependent formats (WebP, including animated WebP, ICO/CUR, AVIF, and JPEG XL) return
 /// `None` so web scaled loads fall back to browser sizing instead of forcing a resize box.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(crate) fn web_upright_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         let head = bytes.get(..24)?;
@@ -211,9 +211,7 @@ fn png_upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
         chunks += 1;
         let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
         let kind = &bytes[pos + 4..pos + 8];
-        let Some(end) = pos.checked_add(12).and_then(|n| n.checked_add(len)) else {
-            return None;
-        };
+        let end = pos.checked_add(12).and_then(|n| n.checked_add(len))?;
         if end > bytes.len() {
             break;
         }

@@ -47,12 +47,14 @@ impl Slot {
             return;
         }
         let is_global = std::ptr::eq(self, &GLOBAL);
-        if super::device::should_skip_macos_prewarm(
-            mode,
-            crate::env::var("RUNE_CPU_FIRST").as_deref(),
-            crate::gpu::pick::env_policy(),
-            crate::platform::macos::has_metal_device,
-        ) {
+        if cfg!(feature = "cpu-boot")
+            && super::device::should_skip_macos_prewarm(
+                mode,
+                crate::env::var("RUNE_CPU_FIRST").as_deref(),
+                crate::gpu::pick::env_policy(),
+                crate::platform::macos::has_metal_device,
+            )
+        {
             if is_global {
                 let generation = PREPARED.begin();
                 PREPARED.failed(generation);
@@ -68,6 +70,7 @@ impl Slot {
         let thread = std::thread::Builder::new()
             .name("rune-gpu-prewarm".into())
             .spawn(move || {
+                crate::platform::macos::launch::interactive();
                 struct ActiveGuard(bool);
                 impl Drop for ActiveGuard {
                     fn drop(&mut self) {
@@ -89,30 +92,43 @@ impl Slot {
                             PREPARED.failed(generation)
                         }
                     };
-                    let Ok(gpu) = Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty())
-                    else {
+                    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
+                    {
                         failed();
-                        return None;
-                    };
-                    #[cfg(test)]
-                    let loads_before = super::metallib::thread_loads();
-                    let Ok(mut renderer) = Renderer::try_new_warm(&gpu.device, FORMAT) else {
-                        failed();
-                        return None;
-                    };
-                    renderer.device_key = gpu.device_key();
-                    if is_global {
-                        PREPARED.made(generation, gpu.handle(gpu.device_key()));
+                        None
                     }
-                    #[cfg(test)]
-                    if super::metallib::metallib_enabled() {
-                        assert_eq!(
-                            super::metallib::thread_loads(),
-                            loads_before + 1,
-                            "prewarm_gpu loads the precompiled metallib"
-                        );
+                    #[cfg(any(not(target_vendor = "apple"), feature = "metal-backend", feature = "wgpu-metal-fallback"))]
+                    {
+                        #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+                        if !crate::gpu::metal::enabled() {
+                            failed();
+                            return None;
+                        }
+                        let Ok(gpu) = Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty())
+                        else {
+                            failed();
+                            return None;
+                        };
+                        #[cfg(test)]
+                        let loads_before = super::metallib::thread_loads();
+                        let Ok(mut renderer) = Renderer::try_new_warm(&gpu.device, FORMAT) else {
+                            failed();
+                            return None;
+                        };
+                        renderer.device_key = gpu.device_key();
+                        if is_global {
+                            PREPARED.made(generation, gpu.handle(gpu.device_key()));
+                        }
+                        #[cfg(test)]
+                        if super::metallib::metallib_enabled() {
+                            assert_eq!(
+                                super::metallib::thread_loads(),
+                                loads_before + 1,
+                                "prewarm_gpu loads the precompiled metallib"
+                            );
+                        }
+                        Some(Prewarmed { renderer, gpu })
                     }
-                    Some(Prewarmed { renderer, gpu })
                 })
             });
         *state = match thread {

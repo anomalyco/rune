@@ -32,7 +32,7 @@ fn a_touch_pan_moves_the_axis_its_first_direction_picks() {
     // tap lets it go or a sideways pan carries on from where it was caught.
     let held = |rt: &Runtime<()>| rt.pointer.touch_scroll().map(|t| (t.id(), t.horizontal(), !t.coasting(), t.origin()));
     rt.scroll.scrolls.get_mut(&strip).unwrap().x.offset = -20.0;
-    *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Coasting { id: strip, horizontal: true, touch_origin: true });
+    *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Coasting { id: strip, horizontal: true, touch_origin: true, curve: StretchCurve::Touch });
     let vertical = rt.touch_scroll_start(150.0, 50.0);
     assert_eq!(held(&rt), Some((strip, true, true, Some(inv_rubber_band(-20.0, 700.0)))), "caught, not handed to the page");
     rt.touch_scroll_end(vertical, 0.0);
@@ -68,65 +68,65 @@ fn a_down_holds_the_viewport_under_it_and_stops_its_motion() {
     let (page, strip) = (NodeId(1), NodeId(2));
     let mut state = None;
     let effects = run(&mut state, TouchEvent::Down { across: Some((strip, 5.0)), vertical: Some((page, 7.0)) });
-    assert_eq!(state, Some(TouchScroll::Held { id: page, origin: 7.0, horizontal: false }));
+    assert_eq!(state, Some(TouchScroll::Held { id: page, origin: 7.0, horizontal: false, curve: StretchCurve::Touch }));
     assert_eq!(effects, vec![TouchEffect::StopAcross(strip), TouchEffect::Halt(page)]);
 
     // A horizontal viewport still settling is caught where the finger lands on it.
-    let mut state = Some(TouchScroll::Coasting { id: strip, horizontal: true, touch_origin: true });
+    let mut state = Some(TouchScroll::Coasting { id: strip, horizontal: true, touch_origin: true, curve: StretchCurve::Touch });
     run(&mut state, TouchEvent::Down { across: Some((strip, -20.0)), vertical: Some((page, 7.0)) });
-    assert_eq!(state, Some(TouchScroll::Held { id: strip, origin: -20.0, horizontal: true }), "caught, not handed to the page");
+    assert_eq!(state, Some(TouchScroll::Held { id: strip, origin: -20.0, horizontal: true, curve: StretchCurve::Touch }), "caught, not handed to the page");
 
     // A touch outside every viewport leaves the settling one alone.
-    let mut state = Some(TouchScroll::Coasting { id: strip, horizontal: false, touch_origin: true });
+    let mut state = Some(TouchScroll::Coasting { id: strip, horizontal: false, touch_origin: true, curve: StretchCurve::Touch });
     run(&mut state, TouchEvent::Down { across: None, vertical: None });
-    assert_eq!(state, Some(TouchScroll::Coasting { id: strip, horizontal: false, touch_origin: true }));
+    assert_eq!(state, Some(TouchScroll::Coasting { id: strip, horizontal: false, touch_origin: true, curve: StretchCurve::Touch }));
 }
 
 #[test]
 fn a_pan_turns_a_held_viewport_into_a_drag_with_the_offset_it_was_caught_at() {
     let (page, strip) = (NodeId(1), NodeId(2));
-    let mut state = Some(TouchScroll::Held { id: page, origin: 7.0, horizontal: false });
+    let mut state = Some(TouchScroll::Held { id: page, origin: 7.0, horizontal: false, curve: StretchCurve::Touch });
     run(&mut state, TouchEvent::Pan { horizontal: false, across: None, vertical: Some((page, 9.0)) });
-    assert_eq!(state, Some(TouchScroll::Dragging { id: page, origin: 7.0, horizontal: false }), "keeps the offset the finger went down at");
+    assert_eq!(state, Some(TouchScroll::Dragging { id: page, origin: 7.0, horizontal: false, curve: StretchCurve::Touch }), "keeps the offset the finger went down at");
 
     // A horizontal pan takes the horizontal viewport under the finger, from its offset now.
-    let mut state = Some(TouchScroll::Held { id: page, origin: 7.0, horizontal: false });
+    let mut state = Some(TouchScroll::Held { id: page, origin: 7.0, horizontal: false, curve: StretchCurve::Touch });
     run(&mut state, TouchEvent::Pan { horizontal: true, across: Some((strip, 4.0)), vertical: Some((page, 9.0)) });
-    assert_eq!(state, Some(TouchScroll::Dragging { id: strip, origin: 4.0, horizontal: true }));
+    assert_eq!(state, Some(TouchScroll::Dragging { id: strip, origin: 4.0, horizontal: true, curve: StretchCurve::Touch }));
 
     // A finger down on a horizontal viewport with no vertical one still pans it.
     let mut state = None;
     run(&mut state, TouchEvent::Pan { horizontal: true, across: Some((strip, 4.0)), vertical: None });
-    assert_eq!(state, Some(TouchScroll::Dragging { id: strip, origin: 4.0, horizontal: true }));
+    assert_eq!(state, Some(TouchScroll::Dragging { id: strip, origin: 4.0, horizontal: true, curve: StretchCurve::Touch }));
 
     // A vertical pan lets a caught horizontal viewport go to the vertical one.
-    let mut state = Some(TouchScroll::Held { id: strip, origin: -20.0, horizontal: true });
+    let mut state = Some(TouchScroll::Held { id: strip, origin: -20.0, horizontal: true, curve: StretchCurve::Touch });
     run(&mut state, TouchEvent::Pan { horizontal: false, across: Some((strip, -20.0)), vertical: Some((page, 9.0)) });
-    assert_eq!(state, Some(TouchScroll::Dragging { id: page, origin: 9.0, horizontal: false }));
+    assert_eq!(state, Some(TouchScroll::Dragging { id: page, origin: 9.0, horizontal: false, curve: StretchCurve::Touch }));
     // With no vertical viewport under it, the horizontal one is left settling.
-    let mut state = Some(TouchScroll::Held { id: strip, origin: -20.0, horizontal: true });
+    let mut state = Some(TouchScroll::Held { id: strip, origin: -20.0, horizontal: true, curve: StretchCurve::Touch });
     run(&mut state, TouchEvent::Pan { horizontal: false, across: None, vertical: None });
-    assert_eq!(state, Some(TouchScroll::Coasting { id: strip, horizontal: true, touch_origin: true }));
+    assert_eq!(state, Some(TouchScroll::Coasting { id: strip, horizontal: true, touch_origin: true, curve: StretchCurve::Touch }));
 }
 
 #[test]
 fn a_lift_starts_the_coast_and_flings_only_the_viewport_it_held() {
     let (page, strip) = (NodeId(1), NodeId(2));
-    let mut state = Some(TouchScroll::Dragging { id: page, origin: 0.0, horizontal: false });
+    let mut state = Some(TouchScroll::Dragging { id: page, origin: 0.0, horizontal: false, curve: StretchCurve::Touch });
     let effects = run(&mut state, TouchEvent::Up { id: Some(page), velocity: -1200.0, touch_origin: true });
-    assert_eq!(state, Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true }));
+    assert_eq!(state, Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true, curve: StretchCurve::Touch }));
     assert_eq!(effects, vec![TouchEffect::Fling { id: page, horizontal: false, velocity: -1200.0, touch_origin: true }]);
 
     // A lift from another viewport still lets this one go, without a fling.
-    let mut state = Some(TouchScroll::Dragging { id: page, origin: 0.0, horizontal: false });
+    let mut state = Some(TouchScroll::Dragging { id: page, origin: 0.0, horizontal: false, curve: StretchCurve::Touch });
     assert_eq!(run(&mut state, TouchEvent::Up { id: Some(strip), velocity: 0.0, touch_origin: true }), vec![]);
-    assert_eq!(state, Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true }));
+    assert_eq!(state, Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true, curve: StretchCurve::Touch }));
 }
 
 #[test]
 fn a_move_and_a_frame_tick_go_through_step() {
     let page = NodeId(1);
-    let mut state = Some(TouchScroll::Dragging { id: page, origin: 5.0, horizontal: false });
+    let mut state = Some(TouchScroll::Dragging { id: page, origin: 5.0, horizontal: false, curve: StretchCurve::Touch });
     assert_eq!(
         run(&mut state, TouchEvent::Move { id: page, d: -30.0 }),
         vec![TouchEffect::Pan { id: page, origin: 5.0, horizontal: false, d: -30.0 }]
@@ -136,7 +136,7 @@ fn a_move_and_a_frame_tick_go_through_step() {
         vec![TouchEffect::Hold { id: page, horizontal: false, overflow: 40.0 }],
         "a held viewport only has its bounds set"
     );
-    let mut state = Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true });
+    let mut state = Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true, curve: StretchCurve::Touch });
     assert_eq!(
         run(&mut state, TouchEvent::Tick { id: page, horizontal: false, overflow: 40.0, dt: 1.0 / 60.0 }),
         vec![TouchEffect::Coast { id: page, horizontal: false, overflow: 40.0, dt: 1.0 / 60.0, touch_origin: true }],
@@ -144,7 +144,7 @@ fn a_move_and_a_frame_tick_go_through_step() {
     );
 
     // A move of a viewport the finger no longer drags, or a tick for another axis, asks for nothing.
-    let mut state = Some(TouchScroll::Held { id: page, origin: 5.0, horizontal: false });
+    let mut state = Some(TouchScroll::Held { id: page, origin: 5.0, horizontal: false, curve: StretchCurve::Touch });
     assert_eq!(run(&mut state, TouchEvent::Move { id: page, d: -30.0 }), vec![]);
     assert_eq!(run(&mut state, TouchEvent::Tick { id: page, horizontal: true, overflow: 40.0, dt: 0.1 }), vec![]);
 }
@@ -152,15 +152,15 @@ fn a_move_and_a_frame_tick_go_through_step() {
 #[test]
 fn a_coast_reaches_rest_and_nothing_else_is_cleared() {
     let page = NodeId(1);
-    let mut state = Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true });
+    let mut state = Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true, curve: StretchCurve::Touch });
     run(&mut state, TouchEvent::Settled { moving: true });
-    assert_eq!(state, Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true }), "still moving");
+    assert_eq!(state, Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true, curve: StretchCurve::Touch }), "still moving");
     run(&mut state, TouchEvent::Settled { moving: false });
     assert_eq!(state, None, "came to rest");
 
-    let mut state = Some(TouchScroll::Dragging { id: page, origin: 0.0, horizontal: false });
+    let mut state = Some(TouchScroll::Dragging { id: page, origin: 0.0, horizontal: false, curve: StretchCurve::Touch });
     run(&mut state, TouchEvent::Settled { moving: false });
-    assert_eq!(state, Some(TouchScroll::Dragging { id: page, origin: 0.0, horizontal: false }), "a drag never settles itself");
+    assert_eq!(state, Some(TouchScroll::Dragging { id: page, origin: 0.0, horizontal: false, curve: StretchCurve::Touch }), "a drag never settles itself");
 }
 
 #[test]
@@ -396,24 +396,24 @@ fn anchor_shift_during_active_touch_overscroll_keeps_origin_and_rubber_band_alig
 fn anchor_shift_event_updates_matching_held_or_dragging_origin_only() {
     let (page, strip) = (NodeId(1), NodeId(2));
 
-    let mut held = Some(TouchScroll::Held { id: page, origin: 10.0, horizontal: false });
+    let mut held = Some(TouchScroll::Held { id: page, origin: 10.0, horizontal: false, curve: StretchCurve::Touch });
     assert_eq!(run(&mut held, TouchEvent::AnchorShift { id: page, horizontal: false, delta: 25.0 }), vec![]);
-    assert_eq!(held, Some(TouchScroll::Held { id: page, origin: 35.0, horizontal: false }));
-    assert_eq!(TouchScroll::hold_for(held, page, false), TouchHold::Active);
+    assert_eq!(held, Some(TouchScroll::Held { id: page, origin: 35.0, horizontal: false, curve: StretchCurve::Touch }));
+    assert_eq!(TouchScroll::hold_for(held, page, false), TouchHold::Active(StretchCurve::Touch));
     assert_eq!(TouchScroll::hold_for(held, page, true), TouchHold::None);
 
-    let mut dragging = Some(TouchScroll::Dragging { id: strip, origin: -12.0, horizontal: true });
+    let mut dragging = Some(TouchScroll::Dragging { id: strip, origin: -12.0, horizontal: true, curve: StretchCurve::Touch });
     run(&mut dragging, TouchEvent::AnchorShift { id: strip, horizontal: false, delta: 50.0 });
-    assert_eq!(dragging, Some(TouchScroll::Dragging { id: strip, origin: -12.0, horizontal: true }), "other axis untouched");
+    assert_eq!(dragging, Some(TouchScroll::Dragging { id: strip, origin: -12.0, horizontal: true, curve: StretchCurve::Touch }), "other axis untouched");
     run(&mut dragging, TouchEvent::AnchorShift { id: page, horizontal: true, delta: 50.0 });
-    assert_eq!(dragging, Some(TouchScroll::Dragging { id: strip, origin: -12.0, horizontal: true }), "other viewport untouched");
+    assert_eq!(dragging, Some(TouchScroll::Dragging { id: strip, origin: -12.0, horizontal: true, curve: StretchCurve::Touch }), "other viewport untouched");
     run(&mut dragging, TouchEvent::AnchorShift { id: strip, horizontal: true, delta: 40.0 });
-    assert_eq!(dragging, Some(TouchScroll::Dragging { id: strip, origin: 28.0, horizontal: true }));
+    assert_eq!(dragging, Some(TouchScroll::Dragging { id: strip, origin: 28.0, horizontal: true, curve: StretchCurve::Touch }));
 
-    let mut coasting = Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true });
+    let mut coasting = Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true, curve: StretchCurve::Touch });
     assert_eq!(TouchScroll::hold_for(coasting, page, false), TouchHold::Coasting);
     run(&mut coasting, TouchEvent::AnchorShift { id: page, horizontal: false, delta: 40.0 });
-    assert_eq!(coasting, Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true }));
+    assert_eq!(coasting, Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true, curve: StretchCurve::Touch }));
 }
 
 #[test]

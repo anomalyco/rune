@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{AfterHiddenSlot, AfterPresentedSlot, OverlayApp, TypedOverlayApp};
+use super::{AfterCommittedSlot, AfterHiddenSlot, AfterPresentedSlot, OverlayApp, TypedOverlayApp};
 use crate::OverlaySpec;
 use crate::el::Tx;
 use crate::overlay::{
@@ -91,6 +91,7 @@ pub(crate) type OverlayBuilder =
 pub(crate) fn make_pending_overlay<T: 'static>(
     build: impl FnOnce() -> (OverlaySpec<T>, T) + Send + 'static,
 ) -> (OverlayBuilder, OverlayHandle<T>) {
+    crate::runtime::hooks::register_overlay();
     let (shared, handle) = OverlayHandle::<T>::pending();
     let builder: OverlayBuilder = Box::new(move |defaults| {
         if shared.core.is_closed() {
@@ -186,6 +187,7 @@ pub(super) fn build_parts<T: 'static>(
         wide_color_blend,
         wide_color_depth,
         vsync,
+        present_mode,
         keyboard_dispatch,
         pointer_dispatch,
         on_materials,
@@ -229,8 +231,9 @@ pub(super) fn build_parts<T: 'static>(
         in_window_popup_menus.unwrap_or(defaults.app.in_window_popup_menus);
 
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
-    let mut rt = Runtime::with_text(state, view, size, Env::default(), text);
+    let mut rt = Runtime::with_text_hosted(state, view, size, Env::default(), text);
     rt.configure(runtime);
+    rt.core_mut().set_host_trackpad_momentum(cfg!(target_os = "macos"));
     rt.track_marks = compositor.is_some();
     rt.on_key = on_key;
     // App and overlay may use different state types. Downcast the function pointer
@@ -275,6 +278,7 @@ pub(super) fn build_parts<T: 'static>(
     core.wide_color_depth = wide_color_depth;
     rt.core_mut().set_wide_color_depth(wide_color_depth);
     core.vsync = vsync;
+    core.present_mode = present_mode;
     core.keyboard_dispatch = keyboard_dispatch;
     core.pointer_dispatch = pointer_dispatch;
     core.on_materials = on_materials;
@@ -298,6 +302,7 @@ pub(super) fn build_parts<T: 'static>(
 
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
     let after_presented_slot = AfterPresentedSlot::new(shared.clone());
+    let after_committed_slot = AfterCommittedSlot::new(shared.clone());
     let typed = TypedOverlayApp {
         rt,
         compositor,
@@ -307,6 +312,7 @@ pub(super) fn build_parts<T: 'static>(
         shared,
         after_hidden_slot,
         after_presented_slot,
+        after_committed_slot,
         scenes,
     };
     (core, typed, inherited)
@@ -319,6 +325,7 @@ impl OverlayHost {
         app: &AppSpec<S>,
         app_defaults: AppOverlayDefaults,
     ) -> (Self, OverlayHandle<T>) {
+        crate::runtime::hooks::register_overlay();
         let defaults = OverlayDefaults::bare_from_spec(app, app_defaults);
         let (shared, handle) = OverlayHandle::<T>::pending();
         let host = Self::from_shared(spec, state, &defaults, shared);
@@ -331,6 +338,7 @@ impl OverlayHost {
         defaults: &OverlayDefaults,
         shared: Arc<Shared<T>>,
     ) -> Self {
+        crate::runtime::hooks::register_overlay();
         let (core, typed, inherited) = build_parts(spec, state, defaults, shared);
         OverlayHost {
             core,

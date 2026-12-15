@@ -5,12 +5,12 @@ use crate::render::{
 
 use super::super::occlude;
 use super::{
-    Area, Counts, MOST, Scratch, area_u64, bounds, checked_bounds, clip_bounds, intersect_rect,
-    join, primitive_clusters,
+    Area, Counts, Scratch, area_u64, bounds, checked_bounds, clip_bounds, intersect_rect, join,
+    max_area_px, primitive_clusters,
 };
 
 #[derive(Clone, Copy)]
-struct UnionCtx { size: (u32, u32), prefix_clip: Option<[u32; 4]>, max_area: f32, check_max: bool }
+struct UnionCtx { size: (u32, u32), prefix_clip: Option<[u32; 4]>, max_area: u64, check_max: bool }
 
 enum MiddleStep { Done(usize), Most, Unsafe }
 
@@ -89,7 +89,7 @@ fn step_union_inst(
         && let Some(r) = maybe_r.and_then(|r| clip_for_inst.map_or(Some(r), |c| intersect_rect(r, c)))
     {
         let u = acc.map_or(r, |a| join(a, r));
-        if ctx.check_max && area_u64(u) as f32 > ctx.max_area {
+        if ctx.check_max && area_u64(u) > ctx.max_area {
             return Some(MiddleStep::Most);
         }
         *acc = Some(u);
@@ -236,11 +236,11 @@ fn accumulate_unequal_union(
 /// Bounds a reordered or `> MANY` middle slice (plus any matching suffix layer tail) into tight
 /// disjoint clusters or one union rect, narrowing around static opaque suffix occluders when
 /// `allow_suffix_occlude` is true, and returning `Area::All` if unsafe or `fallback` if the
-/// remaining area exceeds `MOST` of `size`.
+/// remaining area exceeds `most_pct` percent of `size`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn middle_union_with_occlude(
     old_full: &[Instance], new_full: &[Instance], start: usize, end: usize,
-    size: (u32, u32), s: &mut Scratch, fallback: Area, allow_suffix_occlude: bool,
+    size: (u32, u32), s: &mut Scratch, fallback: Area, allow_suffix_occlude: bool, most_pct: u32,
 ) -> Area {
     let Some(prefix_clip) = prefix_layer_clip(&old_full[..start], size, &mut s.clip_stack) else { return Area::All; };
     let prefix_depth = s.clip_stack.len();
@@ -252,7 +252,7 @@ pub(super) fn middle_union_with_occlude(
     let ctx = UnionCtx {
         size,
         prefix_clip,
-        max_area: MOST * (u64::from(size.0) * u64::from(size.1)) as f32,
+        max_area: max_area_px(size, most_pct),
         check_max: s.suffix_occluders.is_empty(),
     };
     let (old_end, new_end) = (old_full.len() - end, new_full.len() - end);
@@ -292,7 +292,7 @@ pub(super) fn middle_union_with_occlude(
     if !s.suffix_occluders.is_empty() {
         let rects = occlude::subtract_occluders(vec![u], &s.suffix_occluders, &mut s.sub_scratch);
         let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
-        if total as f32 > ctx.max_area { return fallback; }
+        if total > ctx.max_area { return fallback; }
         return Area::Rects(rects);
     }
     Area::Rects(vec![u])
@@ -306,7 +306,7 @@ pub(in crate::window::surface::damage) fn middle_union(
     size: (u32, u32), clip_stack: &mut Vec<[u32; 4]>, fallback: Area,
 ) -> Area {
     let mut s = Scratch { clip_stack: std::mem::take(clip_stack), ..Scratch::default() };
-    let area = middle_union_with_occlude(old_full, new_full, start, end, size, &mut s, fallback, true);
+    let area = middle_union_with_occlude(old_full, new_full, start, end, size, &mut s, fallback, true, super::MOST_PCT);
     *clip_stack = s.clip_stack;
     area
 }
@@ -320,7 +320,7 @@ pub(super) fn step_layer_stack(inst: &Instance, h: u64, base_depth: &mut i32, st
 }
 
 #[inline]
-fn layer_is_spatial(inst: &Instance) -> bool {
+pub(super) fn layer_is_spatial(inst: &Instance) -> bool {
     !inst.rect.iter().all(|v| v.is_finite())
         || !inst.clip.iter().all(|v| v.is_finite())
         || !inst.params[2].is_finite()
@@ -328,6 +328,34 @@ fn layer_is_spatial(inst: &Instance) -> bool {
         || inst.layer_transform().is_some()
         || inst.params[3] == LAYER_MOTION_BLUR_PARAM
         || inst.params[3] == LAYER_DROP_SHADOW_PARAM
+}
+
+/// Returns `true` when `prefix` underflows a `Kind::LayerEnd` or leaves any spatial
+/// `Kind::Layer` open across the start of the differing middle slice.
+pub(super) fn prefix_has_open_spatial_layer(prefix: &[Instance]) -> bool {
+    let mut depth = 0usize;
+    let mut spatial_depth: Option<usize> = None;
+    for inst in prefix {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                if spatial_depth.is_none() && layer_is_spatial(inst) {
+                    spatial_depth = Some(depth);
+                }
+                depth += 1;
+            }
+            Some(Kind::LayerEnd) => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return true;
+                };
+                depth = next;
+                if spatial_depth == Some(depth) {
+                    spatial_depth = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    spatial_depth.is_some()
 }
 
 /// Adds the clipped bounds of every instance inside each changed `Kind::Layer` scope in

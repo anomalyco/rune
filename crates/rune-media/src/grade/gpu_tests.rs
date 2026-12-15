@@ -13,22 +13,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 static GPU_INIT: Mutex<()> = Mutex::new(());
 
 struct HeadlessGpu {
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    adapter: rune_gpu::Adapter,
+    device: rune_gpu::Device,
+    queue: rune_gpu::Queue,
 }
 
 fn headless_gpu() -> Option<HeadlessGpu> {
-    static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
+    static INSTANCE: OnceLock<rune_gpu::Instance> = OnceLock::new();
     let instance = INSTANCE.get_or_init(|| {
         let _guard = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
         #[cfg(target_os = "windows")]
         {
-            desc.backends = wgpu::Backends::DX12;
+            desc.backends = rune_gpu::Backends::DX12;
         }
-        desc.flags &= !wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
-        wgpu::Instance::new(desc)
+        desc.flags &= !rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+        rune_gpu::Instance::new(desc)
     });
     let _guard = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
     let pick = match rune_gpu::pick::pick(instance, None, false) {
@@ -39,116 +39,116 @@ fn headless_gpu() -> Option<HeadlessGpu> {
         }
     };
     let required_features = pick.adapter.features()
-        & (wgpu::Features::EXTERNAL_TEXTURE | rune_gpu::backend::free_features(&pick.adapter));
+        & (rune_gpu::Features::EXTERNAL_TEXTURE | rune_gpu::backend::free_features(&pick.adapter));
     let adapter_limits = pick.adapter.limits();
     let required_limits = if adapter_limits.max_inter_stage_shader_variables
-        < wgpu::Limits::default().max_inter_stage_shader_variables
-        || adapter_limits.max_color_attachments < wgpu::Limits::default().max_color_attachments
+        < rune_gpu::Limits::default().max_inter_stage_shader_variables
+        || adapter_limits.max_color_attachments < rune_gpu::Limits::default().max_color_attachments
         || adapter_limits.max_compute_workgroup_storage_size
-            < wgpu::Limits::default().max_compute_workgroup_storage_size
+            < rune_gpu::Limits::default().max_compute_workgroup_storage_size
     {
-        wgpu::Limits::downlevel_defaults()
+        rune_gpu::Limits::downlevel_defaults()
             .using_resolution(adapter_limits.clone())
             .using_alignment(adapter_limits)
     } else {
-        wgpu::Limits::default()
+        rune_gpu::Limits::default()
             .using_resolution(adapter_limits.clone())
             .using_alignment(adapter_limits)
     };
-    let (device, queue) = pollster::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = rune_core::task::block_on(pick.adapter.request_device(&rune_gpu::DeviceDescriptor {
         label: Some("rune-media-grade-test"),
         required_features,
         required_limits,
-        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        memory_hints: rune_gpu::MemoryHints::MemoryUsage,
         ..Default::default()
     }))
     .expect("request GPU device");
     Some(HeadlessGpu { adapter: pick.adapter, device, queue })
 }
 
-fn upload_f16_image(gpu: &HeadlessGpu, img: &RgbaImageF32) -> (wgpu::Texture, wgpu::TextureView) {
+fn upload_f16_image(gpu: &HeadlessGpu, img: &RgbaImageF32) -> (rune_gpu::Texture, rune_gpu::TextureView) {
     let mut bytes = Vec::with_capacity(img.pixels.len() * 8);
     for px in &img.pixels {
         for &c in px {
             bytes.extend_from_slice(&f32_to_f16(c).to_le_bytes());
         }
     }
-    let size = wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 };
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let size = rune_gpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 };
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("grade test src"),
         size,
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba16Float,
+        usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     gpu.queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
+        rune_gpu::TexelCopyTextureInfo {
             texture: &tex,
             mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
+            origin: rune_gpu::Origin3d::ZERO,
+            aspect: rune_gpu::TextureAspect::All,
         },
         &bytes,
-        wgpu::TexelCopyBufferLayout {
+        rune_gpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(img.width * 8),
             rows_per_image: Some(img.height),
         },
         size,
     );
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let view = tex.create_view(&rune_gpu::TextureViewDescriptor::default());
     (tex, view)
 }
 
-fn make_f16_target(gpu: &HeadlessGpu, width: u32, height: u32) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+fn make_f16_target(gpu: &HeadlessGpu, width: u32, height: u32) -> (rune_gpu::Texture, rune_gpu::TextureView) {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("grade test dst"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba16Float,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let view = tex.create_view(&rune_gpu::TextureViewDescriptor::default());
     (tex, view)
 }
 
-fn readback_f16(gpu: &HeadlessGpu, tex: &wgpu::Texture, width: u32, height: u32) -> RgbaImageF32 {
+fn readback_f16(gpu: &HeadlessGpu, tex: &rune_gpu::Texture, width: u32, height: u32) -> RgbaImageF32 {
     let row_bytes = width * 8;
     let padded_row = row_bytes.div_ceil(256) * 256;
-    let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("grade test readback"),
         size: u64::from(padded_row) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
+        rune_gpu::TexelCopyTextureInfo {
             texture: tex,
             mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
+            origin: rune_gpu::Origin3d::ZERO,
+            aspect: rune_gpu::TextureAspect::All,
         },
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout {
+            layout: rune_gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded_row),
                 rows_per_image: Some(height),
             },
         },
-        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
     );
     gpu.queue.submit([enc.finish()]);
     let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll readback");
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll readback");
     let pixels = {
         let data = slice.get_mapped_range().expect("mapped range");
         let mut out = Vec::with_capacity((width * height) as usize);
@@ -225,7 +225,7 @@ fn run_chain_gpu(
             chain,
             GradeOutput {
                 view: &dst_v,
-                format: wgpu::TextureFormat::Rgba16Float,
+                format: rune_gpu::TextureFormat::Rgba16Float,
                 size: [primary.width, primary.height],
             },
         )
@@ -474,10 +474,10 @@ fn gpu_single_turn_external_surface_and_rgba8_fallback() {
     let mut runner = GradeRunner::with_config(
         &gpu.device,
         GradeConfig::default()
-            .with_intermediate_format(wgpu::TextureFormat::Rgba8Unorm)
-            .with_lut_format(wgpu::TextureFormat::Rgba8Unorm),
+            .with_intermediate_format(rune_gpu::TextureFormat::Rgba8Unorm)
+            .with_lut_format(rune_gpu::TextureFormat::Rgba8Unorm),
     );
-    assert_eq!(runner.intermediate_format(), wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(runner.intermediate_format(), rune_gpu::TextureFormat::Rgba8Unorm);
 
     let (dst_t, dst_v) = make_f16_target(&gpu, 8, 8);
     let chain = GradeChain::new()
@@ -494,7 +494,7 @@ fn gpu_single_turn_external_surface_and_rgba8_fallback() {
             &chain,
             GradeOutput {
                 view: &dst_v,
-                format: wgpu::TextureFormat::Rgba16Float,
+                format: rune_gpu::TextureFormat::Rgba16Float,
                 size: [8, 8],
             },
         )

@@ -14,6 +14,7 @@ const _: fn() = || {
 
 impl Renderer {
     /// Attaches a `WarmRenderer` as a `Renderer` with no native surface renderer.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn from_warm(warm: WarmRenderer) -> Renderer {
         super::ensure_host_services();
         Renderer {
@@ -47,6 +48,13 @@ pub(crate) fn live_surface_gpu() -> Option<std::sync::Arc<super::Gpu>> {
     super::prewarm::live()
 }
 
+/// Takes any prewarmed or parked `(Gpu, Renderer)` pair from the startup prewarm slot without
+/// discarding it (used by `--first-pixels` headless runs when a prewarmed GPU is already in flight).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn take_prewarmed_gpu() -> Option<(super::Gpu, Renderer)> {
+    super::prewarm::take()
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn take_parked_gpu_for_test() -> Option<(super::Gpu, super::Renderer)> {
     #[cfg(not(target_os = "macos"))]
@@ -78,6 +86,7 @@ pub fn warm_gpu_with(
     features: wgpu::Features,
     prepare: impl FnOnce(&wgpu::Device) + Send + 'static,
 ) {
+    crate::gpu::register_metal_wgsl_compiler();
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     super::prewarm::warm(features, Some(Box::new(prepare)));
     #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
@@ -85,6 +94,7 @@ pub fn warm_gpu_with(
 }
 
 pub fn prewarm_gpu_with(prepare: impl FnOnce(crate::compose::GpuHandle) + Send + 'static) {
+    crate::gpu::register_metal_wgsl_compiler();
     #[cfg(target_os = "macos")]
     super::prewarm::prepare(Box::new(prepare));
     #[cfg(not(target_os = "macos"))]

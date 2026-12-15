@@ -1,7 +1,7 @@
 //! Select and register CJK and script fallback families in the text system.
 
 use crate::fonts::{aliases::FamilyAliases, language};
-use crate::{Collection, FallbackKey, FamilyId, FontFamilyName, Script, SourceCache, TextSystem};
+use crate::{Collection, FallbackKey, FamilyId, FontFamilyName, Script, TextSystem};
 
 use super::{css_or_named, slot_resolves};
 #[cfg(test)]
@@ -58,7 +58,7 @@ pub(super) fn is_cjk(ch: char) -> bool {
 
 /// Deduplicated family IDs resolved from a single slot CSS list (`sans` or `mono`).
 fn slot_family_ids(
-    collection: &mut Collection,
+    collection: &Collection,
     aliases: &FamilyAliases,
     slot: &str,
 ) -> Vec<FamilyId> {
@@ -78,7 +78,7 @@ fn slot_family_ids(
 /// tried before CJK script fallbacks on every text stack; a CJK family in `sans` alone must stay
 /// eligible for `cjk_families` so `Family::Mono` and inline `Span::mono()` runs can fall back to it.
 pub(super) fn shared_primary_family_ids(
-    collection: &mut Collection,
+    collection: &Collection,
     aliases: &FamilyAliases,
     sans: &str,
     mono: &str,
@@ -93,21 +93,14 @@ pub(super) fn shared_primary_family_ids(
 /// Whether family `id`'s default (or first) face maps any CJK codepoint (`is_cjk`) to a non-zero
 /// glyph ID. Used to share CJK-capable `sans` families with `mono` via `cjk_families` without
 /// adding Latin-only primary fonts to CJK fallback stacks.
-fn family_covers_cjk(
-    collection: &mut Collection,
-    source_cache: &mut SourceCache,
-    id: FamilyId,
-) -> bool {
+fn family_covers_cjk(collection: &Collection, id: FamilyId) -> bool {
     let Some(font) = collection
         .family(id)
         .and_then(|f| f.default_font().or_else(|| f.fonts().first()).cloned())
     else {
         return false;
     };
-    let Some(blob) = font.load(Some(source_cache)) else {
-        return false;
-    };
-    let Ok(face) = skrifa::FontRef::from_index(blob.as_ref(), font.index()) else {
+    let Ok(face) = skrifa::FontRef::from_index(font.blob().as_ref(), font.index()) else {
         return false;
     };
     use skrifa::MetadataProvider;
@@ -160,10 +153,10 @@ pub(in crate::fonts) fn register_system_cjk_ids(
 }
 
 fn append_unique_fallbacks(collection: &mut Collection, key: FallbackKey, ids: &[FamilyId]) {
-    let existing: Vec<FamilyId> = collection.fallback_families(key).collect();
+    let existing = collection.fallback_families(key);
     let fresh: Vec<FamilyId> = ids.iter().copied().filter(|id| !existing.contains(id)).collect();
     if !fresh.is_empty() {
-        collection.append_fallbacks(key, fresh.into_iter());
+        collection.append_fallbacks(key, fresh);
     }
 }
 
@@ -176,8 +169,7 @@ impl TextSystem {
     /// system fonts falls back to a bundled font instead of measuring as zero. Run where the slots
     /// are set.
     pub(crate) fn sync_cjk_fallbacks(&mut self) {
-        let collection = &mut self.font_cx.collection;
-        let source_cache = &mut self.font_cx.source_cache;
+        let collection = &self.fonts;
         let aliases = &self.family_aliases;
         let sans_ids = slot_family_ids(collection, aliases, &self.families.0);
         let mono_ids = slot_family_ids(collection, aliases, &self.families.1);
@@ -189,7 +181,7 @@ impl TextSystem {
             if !sans_ids.contains(&id) && !mono_ids.contains(&id) { push_unique(&mut next, id); }
         }
         for &id in &sans_ids {
-            if !mono_ids.contains(&id) && !next.contains(&id) && family_covers_cjk(collection, source_cache, id) {
+            if !mono_ids.contains(&id) && !next.contains(&id) && family_covers_cjk(collection, id) {
                 next.push(id);
             }
         }
@@ -219,10 +211,10 @@ impl TextSystem {
                 }
             }
             if global.len() > before {
-                language::register(&mut self.font_cx.collection, &global);
+                language::register(&mut self.fonts, &global);
             }
         } else {
-            language::register(&mut self.font_cx.collection, ids);
+            language::register(&mut self.fonts, ids);
         }
     }
 
@@ -240,13 +232,13 @@ impl TextSystem {
         // characters: after Latin text they join its run, which looks only at Latin fallbacks.
         if matches!(script, b"Arab" | b"Hebr") {
             append_unique_fallbacks(
-                &mut self.font_cx.collection,
+                &mut self.fonts,
                 FallbackKey::new(Script::from_bytes(*b"Latn"), None),
                 added,
             );
         }
         append_unique_fallbacks(
-            &mut self.font_cx.collection,
+            &mut self.fonts,
             FallbackKey::new(Script::from_bytes(*script), None),
             added,
         );
@@ -255,9 +247,8 @@ impl TextSystem {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Arc;
 
-    use parley::fontique::Blob;
+    use crate::fonts::blob::FontBlob as Blob;
 
     use super::fallback_retry_locales;
     use crate::TextSystem;
@@ -295,7 +286,7 @@ mod tests {
         }
         // Subsequent retry returning a real Arabic font registers and latches the bit.
         let arabic_bytes = make_test_font("TestArabicFallback", &['گ', 'ھ', 'ر', 'ں'], false);
-        let entry = (PathBuf::from("test-arabic-fallback.ttf"), Blob::new(Arc::new(arabic_bytes)));
+        let entry = (PathBuf::from("test-arabic-fallback.ttf"), Blob::from_vec(arabic_bytes));
         assert!(ts.register_script_entries(arab_idx, vec![entry]));
         assert_ne!(
             ts.scripts & (1u64 << arab_idx),

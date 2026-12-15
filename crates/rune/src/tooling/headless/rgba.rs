@@ -4,7 +4,7 @@ use std::io::Write;
 
 use crate::render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR};
 
-use super::frame::SETTLE_PASSES;
+use super::SETTLE_PASSES;
 use super::shutter::Shutter;
 
 /// Uncompressed raw sRGB RGBA8 pixel buffer read back directly from an offscreen GPU target
@@ -325,6 +325,7 @@ fn not_finite_positive_err(field: &str, got: &dyn std::fmt::Display) -> String {
 }
 
 /// Decodes raw offscreen readback bytes from `format` into linear-light `f32` RGBA channels.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(super) fn decode_raw_to_linear_f32(raw: &[u8], format: wgpu::TextureFormat) -> Vec<f32> {
     match format {
         wgpu::TextureFormat::Rgba16Float => {

@@ -5,7 +5,7 @@ use super::*;
 
 // Slot indices on shared headless/desktop variants are only read by the native event loop;
 // wasm32's virtual_desktop matches by variant.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) enum WakeEvent {
     #[cfg(not(target_arch = "wasm32"))]
     DisplayTick(usize),
@@ -76,6 +76,9 @@ pub(crate) enum WakeEvent {
     /// Windows: `WM_EXITSIZEMOVE` arrived on a window using `RUNE_RESIZE_SYNC` (`resize_sync`).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     ResizeSync(usize),
+    /// Windows: `WM_PASTE` (`0x0302`) arrived on a window (`platform::win32::wm_paste`).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    Paste(usize),
     /// Wayland: native `wl_data_device` drop events or pipe reads are ready for `Host::flush_files`.
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     FileDrop,
@@ -143,13 +146,13 @@ pub(crate) enum WakeEvent {
     #[cfg_attr(not(unix), allow(dead_code))]
     SaveDevStateAndExit,
     /// `--inspect-socket`: one or more JSON-RPC 2.0 requests are queued for the UI thread.
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     #[cfg_attr(not(unix), allow(dead_code))]
     InspectSocket,
 }
 
 /// What `Windows` needs of a host, whatever its state type: an app window or an overlay.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) trait AnyHost {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {}
     fn wake_deadline(&self) -> Option<Instant> { None }
@@ -209,13 +212,13 @@ pub(crate) trait AnyHost {
     /// Direct mutable access to a native window `Host` for `--inspect-socket` (overlays return `None`).
     fn as_inspect_host(&mut self) -> Option<&mut Host> { None }
     /// Direct shared access to a native window `Host` for `--inspect-socket` (overlays return `None`).
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     fn as_inspect_host_ref(&self) -> Option<&Host> { None }
     /// Direct mutable access to a live [`OverlayHost`] for `--inspect-socket` (windows return `None`).
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn as_inspect_overlay(&mut self) -> Option<&mut crate::overlay::OverlayHost> { None }
     /// Direct shared access to a live [`OverlayHost`] for `--inspect-socket` (windows return `None`).
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn as_inspect_overlay_ref(&self) -> Option<&crate::overlay::OverlayHost> { None }
     /// Whether overlays were queued through this host's `AppHandle::overlay`.
     fn has_pending_overlays(&self) -> bool { false }
@@ -281,9 +284,10 @@ pub(crate) trait AnyHost {
     /// Reconciles opt-in overlay suspension against whether any host in the app currently has an
     /// active file dialog. Regular windows are no-ops.
     fn sync_file_dialog_suspension(&mut self, _event_loop: &ActiveEventLoop, _active: bool) {}
-    /// Hard-stops an active or coasting macOS display link immediately when a panic is caught so
-    /// no further display ticks fire while the loop unwinds.
-    #[cfg(target_os = "macos")]
+    /// Hard-stops an active or coasting display link / Win11 compositor clock immediately when a
+    /// panic is caught so no further display ticks fire while the loop unwinds.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn stop_pacing(&mut self) {}
     /// False for hosts that must not keep the loop running alone (overlays).
     fn keeps_loop(&self) -> bool { true }
@@ -336,7 +340,7 @@ pub(crate) trait AnyHost {
 }
 
 /// Snapshot of a host's parked `(Arc<Gpu>, Renderer)` slot for multi-window reconciliation.
-#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ParkedGpuInfo {
     /// Raw pointer identity of the parked `Arc<Gpu>`.
@@ -367,7 +371,7 @@ impl WakeGate {
     }
 
     /// Returns whether a coalesced wake is currently in flight (sent and not yet cleared).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) fn is_pending(&self) -> bool {
         self.pending.load(Ordering::Acquire)
     }

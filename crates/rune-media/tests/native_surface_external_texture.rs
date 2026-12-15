@@ -25,23 +25,23 @@ fn public_external_texture_descriptor_and_types() {
     )
     .unwrap();
     assert_eq!([desc.width, desc.height], [8, 16]);
-    assert_eq!(desc.format, wgpu::ExternalTextureFormat::Nv12);
+    assert_eq!(desc.format, rune_gpu::ExternalTextureFormat::Nv12);
 
     // Compile-time signature check for every public entry point (no GPU required).
-    let _native: fn(&NativeSurface, &mut SurfaceImporter, &wgpu::Queue) -> Result<Option<ExternalSurface>, String> =
+    let _native: fn(&NativeSurface, &mut SurfaceImporter, &rune_gpu::Queue) -> Result<Option<ExternalSurface>, String> =
         NativeSurface::external_texture;
-    let _native_with: fn(&NativeSurface, &mut SurfaceImporter, &wgpu::Queue, ExternalTextureOptions) -> Result<Option<ExternalSurface>, String> =
+    let _native_with: fn(&NativeSurface, &mut SurfaceImporter, &rune_gpu::Queue, ExternalTextureOptions) -> Result<Option<ExternalSurface>, String> =
         NativeSurface::external_texture_with;
-    let _imp: fn(&mut SurfaceImporter, &wgpu::Queue, &NativeSurface) -> Result<Option<ExternalSurface>, String> =
+    let _imp: fn(&mut SurfaceImporter, &rune_gpu::Queue, &NativeSurface) -> Result<Option<ExternalSurface>, String> =
         SurfaceImporter::import_external;
-    let _imp_with: fn(&mut SurfaceImporter, &wgpu::Queue, &NativeSurface, ExternalTextureOptions) -> Result<Option<ExternalSurface>, String> =
+    let _imp_with: fn(&mut SurfaceImporter, &rune_gpu::Queue, &NativeSurface, ExternalTextureOptions) -> Result<Option<ExternalSurface>, String> =
         SurfaceImporter::import_external_with;
-    let _surf: fn(&ImportedSurface, &wgpu::Device) -> Result<ExternalSurface, String> =
+    let _surf: fn(&ImportedSurface, &rune_gpu::Device) -> Result<ExternalSurface, String> =
         ImportedSurface::external_texture;
-    let _surf_with: fn(&ImportedSurface, &wgpu::Device, ExternalTextureOptions) -> Result<ExternalSurface, String> =
+    let _surf_with: fn(&ImportedSurface, &rune_gpu::Device, ExternalTextureOptions) -> Result<ExternalSurface, String> =
         ImportedSurface::external_texture_with;
-    let _ren: fn(&mut SurfaceRenderer, &wgpu::Queue, &NativeSurface) -> Result<Option<ExternalSurface>, String> =
+    let _ren: fn(&mut SurfaceRenderer, &rune_gpu::Queue, &NativeSurface) -> Result<Option<ExternalSurface>, String> =
         SurfaceRenderer::surface_external_texture;
-    let _ren_with: fn(&mut SurfaceRenderer, &wgpu::Queue, &NativeSurface, ExternalTextureOptions) -> Result<Option<ExternalSurface>, String> =
+    let _ren_with: fn(&mut SurfaceRenderer, &rune_gpu::Queue, &NativeSurface, ExternalTextureOptions) -> Result<Option<ExternalSurface>, String> =
         SurfaceRenderer::surface_external_texture_with;
 }

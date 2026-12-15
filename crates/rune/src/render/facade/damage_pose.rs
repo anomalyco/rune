@@ -42,6 +42,14 @@ impl Renderer {
             rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat,
             copy_dst: bool
         );
+        #[allow(clippy::too_many_arguments)]
+        core_mut pub(crate) fn arm_damage_culled_with_synthetic(
+            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance],
+            rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat,
+            copy_dst: bool, synthetic_present: bool
+        );
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        core pub(crate) fn supports_first_instance(&self) -> bool;
         #[cfg(not(target_arch = "wasm32"))]
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_damage_scroll_culled(
@@ -82,6 +90,7 @@ impl Renderer {
         core pub(crate) fn draw_armed(
             &self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView
         ) -> bool;
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         core pub(crate) fn note_armed_dirty_image(
             &self, instances: &[Instance], first_dirty_image: Option<usize>
         );
@@ -134,6 +143,7 @@ impl Renderer {
         );
         #[cfg_attr(not(test), allow(dead_code))]
         core pub(crate) fn element_shaders_pending(&self) -> bool;
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         core pub(crate) fn async_pipelines_pending(&self) -> bool;
         #[cfg(target_os = "windows")]
         core_mut pub(crate) fn set_punched_surfaces(&mut self, keys: Vec<usize>);
@@ -171,6 +181,7 @@ impl Renderer {
         core pub fn uber_shader(&self) -> &'static str;
         core pub fn attach_text(&self, atlas: &mut Atlas);
         #[cfg(any(target_arch = "wasm32", test))]
+        #[cfg_attr(all(target_arch = "wasm32", not(feature = "webgl")), allow(dead_code))]
         core_mut pub(crate) fn mark_windfoil_unavailable(&mut self);
         core_mut pub(crate) fn set_frame_wake(&mut self, wake: &std::sync::Arc<crate::live::Wake>);
         #[doc(hidden)]
@@ -187,6 +198,9 @@ impl Renderer {
         ) -> Result<(), String>;
         #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
         core_mut pub(crate) fn wait_pinned(&mut self);
+        #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
+        core pub(crate) fn note_first_frame_submitted(&self);
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         core_mut pub(crate) fn warm_effects(&mut self, device: &wgpu::Device);
         core_mut pub fn set_prewarm_effects(&mut self, effects: impl Into<PrewarmEffects>);
         core pub fn prewarm_effects(&self) -> PrewarmEffects;
@@ -230,6 +244,11 @@ impl Renderer {
             &self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &Atlas
         ) -> FillDrift;
         #[doc(hidden)]
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub fn fill_drift_with_text(
+            &self, device: &wgpu::Device, queue: &wgpu::Queue, text: &crate::text::TextSystem
+        ) -> FillDrift;
+        #[doc(hidden)]
         core pub fn make_backdrop_blur(&self, device: &wgpu::Device);
         #[doc(hidden)]
         core pub fn make_blur_atlas(&self, device: &wgpu::Device);
@@ -248,6 +267,8 @@ impl Renderer {
         #[doc(hidden)]
         core pub fn first_use_ms(&self, device: &wgpu::Device) -> Vec<(&'static str, f64)>;
         core pub(crate) fn pose_epochs(&self) -> (u64, u64);
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        core pub(crate) fn armed_pose_image_binding_hash(&self) -> u64;
         core_mut pub(crate) fn disarm_pose(&mut self);
         core_mut pub(crate) fn clear_staged_pose(&mut self);
         core_mut pub(crate) fn stage_pose_op(
@@ -384,7 +405,7 @@ impl Renderer {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
     pub(crate) fn pipeline(
         device: &wgpu::Device,
         layout: &wgpu::PipelineLayout,

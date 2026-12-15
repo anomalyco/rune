@@ -1,86 +1,35 @@
 //! First-party interactive node graph editor ([`NodeGraph`], [`NodeGraphState`]) built on
-//! [`ZoomPan`](crate::ZoomPan) in unbounded mode, [`LiveShape`](rune::LiveShape) vector layers,
-//! typed input/output ports, cubic Bézier / straight / orthogonal edge routing, multi-selection,
-//! marquee box selection, cycle detection, and keyboard accessibility.
+//! [`rune_headless::node_graph`] and themed with semantic [`Kit`](crate::Kit) tokens via
+//! [`look_from_kit`].
 //!
-//! All colours, typography, radii, and elevation come from semantic [`Kit`](crate::Kit) tokens.
-//! Continuous interactions emit typed [`NodeGraphChange`] events tagged with [`ChangePhase`]
-//! (`Begin`, `Update`, `Commit`, `Cancel`) so applications own graph state and undo/redo history.
+//! All state, geometry, group derivation, validation, interaction stepping, culling, ARIA, and
+//! [`LiveShape`](rune::LiveShape) vector rendering come directly from [`rune_headless::node_graph`]
+//! (re-exported here alongside [`HeadlessNodeGraph`] and [`NodeGraphLook`]). Continuous
+//! interactions emit typed [`NodeGraphChange`] events tagged with [`ChangePhase`] (`Begin`,
+//! `Update`, `Commit`, `Cancel`) so applications own graph state and undo/redo history.
 
-mod card;
-mod geometry;
-mod groups;
-mod interaction;
-mod layers;
-mod machine;
-mod state;
-mod types;
-mod validation;
+mod cards;
 mod view;
 
 pub use crate::zoom_pan::WheelMode;
-pub use card::node_el_key;
-pub use card::port_el_key;
-pub use geometry::cubic_bezier_controls;
-pub use geometry::distance_to_edge;
-pub use geometry::distance_to_path;
-pub use geometry::distance_to_segment;
-pub use geometry::edge_midpoint;
-pub use geometry::edge_path;
-pub use geometry::eval_cubic;
-pub use geometry::normalize_rect;
-pub use geometry::path_midpoint;
-pub use geometry::port_local_anchor;
-pub use geometry::rects_intersect;
-pub use geometry::snap_point;
-pub use geometry::snap_point_xy;
-pub use geometry::step_edge_points;
-pub use machine::NodeGraphEffect;
-pub use machine::NodeGraphEvent;
-pub use machine::NodeGraphKeyAction;
-pub use machine::NodeGraphPhase;
-pub use machine::decode_node_graph_key;
-pub use machine::step_phase;
-pub use state::NodeGraphState;
-pub use types::COARSE_NUDGE_MULTIPLIER;
-pub use types::ChangePhase;
-pub use types::ConnectionError;
-pub use types::ConnectionRequest;
-pub use types::DEFAULT_EDGE_HIT_TOLERANCE;
-pub use types::DEFAULT_GRID_SPACING;
-pub use types::DEFAULT_GROUP_SIZE;
-pub use types::DEFAULT_NODE_SIZE;
-pub use types::DEFAULT_NUDGE_STEP;
-pub use types::DEFAULT_PORT_RADIUS;
-pub use types::DEFAULT_PORT_SNAP_RADIUS;
-pub use types::EdgeRouter;
-pub use types::EdgeStyle;
-pub use types::GraphEdge;
-pub use types::GraphEdgeId;
-pub use types::GraphNode;
-pub use types::GraphNodeId;
-pub use types::GraphPortId;
-pub use types::GridStyle;
-pub use types::GroupLayout;
-pub use types::GroupPadding;
-pub use types::NodeGraphChange;
-pub use types::NodeMove;
-pub use types::NodeRenderCtx;
-pub use types::PortDirection;
-pub use types::PortEndpoint;
-pub use types::PortSide;
-pub use types::PortSpec;
-pub use types::PortTone;
-pub use types::ViewportSnapshot;
-pub use validation::ConnectionRules;
-pub use validation::connection_count;
-pub use validation::has_cycle;
-pub use validation::validate_connection;
-pub use validation::would_create_cycle;
+pub use cards::look_from_kit;
+pub use rune_headless::node_graph::{
+    ArrowKeys, COARSE_NUDGE_MULTIPLIER, ChangePhase, ConnectionError, ConnectionRequest,
+    ConnectionRules, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_EDGE_WIDTH, DEFAULT_GRID_SPACING,
+    DEFAULT_GROUP_SIZE, DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PORT_HIT_SIZE,
+    DEFAULT_PORT_RADIUS, DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN, EdgeLabelCtx, EdgeRouter,
+    EdgeStroke, EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle,
+    GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraphChange, NodeGraphEffect,
+    NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook, NodeGraphPhase, NodeGraphState, NodeMove,
+    NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape, PortSide, PortSpec,
+    PortStyle, PortTone, ViewportSnapshot, connection_count, cubic_bezier_controls,
+    decode_node_graph_key, decode_node_graph_key_with, distance_to_edge, distance_to_path,
+    distance_to_segment, edge_el_key, edge_label_el_key, edge_midpoint, edge_path, eval_cubic,
+    has_cycle, node_el_key, normalize_rect, path_midpoint, port_el_key, port_local_anchor,
+    rects_intersect, snap_point, snap_point_xy, step_edge_points, step_phase, validate_connection,
+    would_create_cycle,
+};
 pub use view::NodeGraph;
-pub use view::edge_label_el_key;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod features_tests;
+mod kit_tests;

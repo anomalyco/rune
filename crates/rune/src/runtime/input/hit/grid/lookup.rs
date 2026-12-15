@@ -19,7 +19,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn grid_stamp<T>(&self, slice: &[T]) -> GridStamp {
+    pub(in crate::runtime::input::hit) fn grid_stamp<T>(&self, slice: &[T]) -> GridStamp {
         GridStamp {
             seq: self.hit.grid_seq(),
             len: slice.len(),
@@ -38,12 +38,15 @@ impl RuntimeCore {
         conservative_turned_bbox(t, r, self.env.scale)
     }
 
-    pub(in crate::runtime::input::hit) fn ensure_grid<T>(&self, kind: GridKind, slice: &[T], mut entry_of: impl FnMut(&T) -> (NodeId, [f32; 4])) {
-        let stamp = self.grid_stamp(slice);
-        let fresh = self.hit.grids.borrow().as_deref().is_some_and(|g| g.get(kind).is_fresh(stamp));
-        if fresh {
-            return;
-        }
+    #[cold]
+    #[inline(never)]
+    pub(in crate::runtime::input::hit) fn rebuild_grid<T>(
+        &self,
+        kind: GridKind,
+        stamp: GridStamp,
+        slice: &[T],
+        mut entry_of: impl FnMut(&T) -> (NodeId, [f32; 4]),
+    ) {
         let (vw, vh) = self.viewport;
         let turned = !self.paint.turn_scratch.is_empty();
         let mut slot = self.hit.grids.borrow_mut();
@@ -57,6 +60,15 @@ impl RuntimeCore {
                 self.conservative_hit_rect(id, r)
             });
         }
+    }
+
+    pub(in crate::runtime::input::hit) fn ensure_grid<T>(&self, kind: GridKind, slice: &[T], entry_of: impl FnMut(&T) -> (NodeId, [f32; 4])) {
+        let stamp = self.grid_stamp(slice);
+        let fresh = self.hit.grids.borrow().as_deref().is_some_and(|g| g.get(kind).is_fresh(stamp));
+        if fresh {
+            return;
+        }
+        self.rebuild_grid(kind, stamp, slice, entry_of);
     }
 
     /// Shared reverse-order query helper over `slice` backed by `SpatialGrid` when above threshold.
@@ -73,19 +85,22 @@ impl RuntimeCore {
         if !self.should_use_grid(slice.len(), x, y) {
             return slice.iter().enumerate().rev().find_map(|(k, e)| f(k, e));
         }
-        self.ensure_grid(kind, slice, entry_of);
-        let borrow = self.hit.grids.borrow();
-        let Some(slices) = borrow.as_deref().and_then(|g| g.get(kind).query_slices(x, y)) else {
+        let stamp = self.grid_stamp(slice);
+        let borrow = {
+            let b = self.hit.grids.borrow();
+            if b.as_deref().is_some_and(|g| g.get(kind).is_fresh(stamp)) {
+                b
+            } else {
+                drop(b);
+                self.rebuild_grid(kind, stamp, slice, entry_of);
+                self.hit.grids.borrow()
+            }
+        };
+        let Some(query) = borrow.as_deref().and_then(|g| g.get(kind).query_fast(x, y)) else {
             drop(borrow);
             return slice.iter().enumerate().rev().find_map(|(k, e)| f(k, e));
         };
-        let mut cur = RevCursor::Grid(slices);
-        while let Some(idx) = cur.next() {
-            if let Some(out) = f(idx, &slice[idx]) {
-                return Some(out);
-            }
-        }
-        None
+        find_rev_query(query, |idx| f(idx, &slice[idx]))
     }
 
     #[inline]
@@ -105,16 +120,35 @@ impl RuntimeCore {
             for &(id, r) in slice { f(id, r); }
             return;
         }
-        self.ensure_grid(GridKind::Hits, slice, |&e| e);
-        let borrow = self.hit.grids.borrow();
-        let Some(mut slices) = borrow.as_deref().and_then(|g| g.hits.query_slices(x, y)) else {
+        let stamp = self.grid_stamp(slice);
+        let borrow = {
+            let b = self.hit.grids.borrow();
+            if b.as_deref().is_some_and(|g| g.hits.is_fresh(stamp)) {
+                b
+            } else {
+                drop(b);
+                self.rebuild_grid(GridKind::Hits, stamp, slice, |&e| e);
+                self.hit.grids.borrow()
+            }
+        };
+        let Some(query) = borrow.as_deref().and_then(|g| g.hits.query_fast(x, y)) else {
             drop(borrow);
             for &(id, r) in slice { f(id, r); }
             return;
         };
-        while let Some(idx) = pop_min(&mut slices) {
-            let (id, r) = slice[idx];
-            f(id, r);
+        match query {
+            GridQuery::Single(indices) => {
+                for &idx in indices {
+                    let (id, r) = slice[idx as usize];
+                    f(id, r);
+                }
+            }
+            GridQuery::Multi(mut slices) => {
+                while let Some(idx) = pop_min(&mut slices) {
+                    let (id, r) = slice[idx];
+                    f(id, r);
+                }
+            }
         }
     }
 

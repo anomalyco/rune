@@ -97,8 +97,10 @@ fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main(mtm: 
     );
 
     // Open popover at [30, 30, 80, 60]: installs CAShapeLayer mask and passes hits in [30..110, 30..90] through.
-    rt.state.popover_open = true;
-    rt.invalidate();
+    rt.update(|s, tx| {
+        s.popover_open = true;
+        tx.instant();
+    });
     rt.frame(0.016);
     host.sync_into_view(&root, rt.native_views(), 1.0);
     // SAFETY: main-thread `CALayer` property query on live `ClipView`.
@@ -118,8 +120,10 @@ fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main(mtm: 
     );
 
     // Close popover: clears mask and restores hit-testing immediately.
-    rt.state.popover_open = false;
-    rt.invalidate();
+    rt.update(|s, tx| {
+        s.popover_open = false;
+        tx.instant();
+    });
     rt.frame(0.032);
     host.sync_into_view(&root, rt.native_views(), 1.0);
     // SAFETY: main-thread `CALayer` property query on live `ClipView`.

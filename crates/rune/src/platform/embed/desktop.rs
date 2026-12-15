@@ -12,7 +12,7 @@ use crate::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use crate::render::Gpu;
 use crate::runtime::{Env, RuntimeCore, Waker};
 use crate::time::Instant;
-use crate::tooling::{AppSpec, runtime_for, runtime_for_configured};
+use crate::tooling::{AppSpec, runtime_for_configured};
 
 use super::{EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 
@@ -262,7 +262,7 @@ impl LayerHostCore {
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
         frame_latency: Option<u32>,
-    ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
+    ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
         // SAFETY: caller guarantees `(display, window)` name a live window outliving this surface.
         let (gpu, surface) = unsafe { desktop_gpu_and_surface(display, window) }.map_err(EmbedError::Surface)?;
         Self::from_gpu_and_surface(
@@ -349,7 +349,7 @@ impl<S: 'static> LayerHost<S> {
         }
         .map_err(String::from)?;
         let host_wake = wake.clone();
-        let mut rt = runtime_for(spec, state, size, Env::new(dark, scale), wake);
+        let mut rt = runtime_for_configured(spec, Box::new(state), size, Env::new(dark, scale), wake, None);
         core.configure_runtime(rt.core_mut(), now);
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(host_wake.clone());
@@ -440,7 +440,7 @@ impl<S: 'static> LayerHost<S> {
         let (spec, state, _shared, runtime_config) = app.into_parts(None);
         let eff_dark = color_scheme.effective_dark(crate::ColorScheme::System, dark);
         let host_wake = wake.clone();
-        let mut rt = *runtime_for_configured(
+        let mut rt = runtime_for_configured(
             &spec,
             state,
             size,
@@ -453,10 +453,10 @@ impl<S: 'static> LayerHost<S> {
         core.configure_runtime(rt.core_mut(), now);
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(host_wake.clone());
-        let mut host = Self { core, compositor: None, clipboard: None, frame_capture, observability: Default::default(), stage_seq: 0, wake: host_wake, rt }
-            .with_observability(observability, None);
+        let mut host = Self { core, compositor: None, clipboard: None, frame_capture, observability: Default::default(), stage_seq: 0, wake: host_wake, rt };
+        host.set_observability(observability, None);
         if let Some(compositor) = compositor {
-            host = host.with_boxed_compositor(compositor);
+            host.set_boxed_compositor(compositor);
         }
         Ok(host)
     }

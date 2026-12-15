@@ -239,18 +239,25 @@ impl Client {
             }
         }
         for paste in pending.pastes { self.read_for(paste_queued_purpose(rt, paste)); }
-        for id in pending.reads { self.read_for(Purpose::Read(id)); }
-        for id in pending.format_lists {
-            if self.sender.send(Reply::Formats { id, formats: Vec::new() }).is_ok() { (self.wake)(); }
-        }
-        for (id, _mime) in pending.format_reads {
-            if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
-        }
-        for id in pending.primary_reads {
-            if self.sender.send(Reply::PrimaryText { id, text: None }).is_ok() { (self.wake)(); }
-        }
-        for (id, _mime) in pending.primary_format_reads {
-            if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
+        for req in pending.reads {
+            match req.kind {
+                ClipboardReadKind::Content => self.read_for(Purpose::Read(req.id)),
+                ClipboardReadKind::Formats => {
+                    if self.sender.send(Reply::Formats { id: req.id, formats: Vec::new() }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+                ClipboardReadKind::PrimarySelection => {
+                    if self.sender.send(Reply::PrimaryText { id: req.id, text: None }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+                ClipboardReadKind::Format { .. } | ClipboardReadKind::PrimarySelectionFormat { .. } => {
+                    if self.sender.send(Reply::FormatData { id: req.id, data: None }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+            }
         }
     }
 }

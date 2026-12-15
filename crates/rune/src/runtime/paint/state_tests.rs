@@ -339,11 +339,11 @@ fn scaled_capture_preserves_empty_drawn_scale_and_keep_copy_materializes_lazily(
 #[test]
 fn inh_size_and_indexed_clip_table_including_overflow_spill() {
     assert!(
-        std::mem::size_of::<Inh>() <= 56,
-        "Inh must stay <= 56 B, got {} B",
+        std::mem::size_of::<Inh>() <= 32,
+        "Inh must stay <= 32 B, got {} B",
         std::mem::size_of::<Inh>()
     );
-    assert_eq!(std::mem::size_of::<Inh>(), 52);
+    assert_eq!(std::mem::size_of::<Inh>(), 32);
 
     let mut paint = PaintState::new();
     let mut cold = InhCold::DEFAULT;
@@ -403,8 +403,8 @@ fn inh_size_and_indexed_clip_table_including_overflow_spill() {
     // and InhCold equality (clip_spill is excluded from default/hash checks).
     assert!(spill_cold.is_default_sans_clip_spill());
     assert!(spill_cold.eq_sans_clip_spill(&InhCold::DEFAULT));
-    let k_inline = inh::inh_keys(&Inh::default(), &InhCold::DEFAULT, true, (spill_c, spill_pc));
-    let k_spilled = inh::inh_keys(&h_spill, &spill_cold, false, (spill_c, spill_pc));
+    let k_inline = inh::inh_keys(&Inh::default(), &inh::InhMod::DEFAULT, &InhCold::DEFAULT, true, (spill_c, spill_pc));
+    let k_spilled = inh::inh_keys(&h_spill, &inh::InhMod::DEFAULT, &spill_cold, false, (spill_c, spill_pc));
     assert_eq!(k_inline, k_spilled, "clip_spill must not perturb inh_keys across spill boundary");
 
     // Resetting an overflowed Inh back to NO_CLIP clears the spill cleanly.
@@ -412,6 +412,91 @@ fn inh_size_and_indexed_clip_table_including_overflow_spill() {
     assert_eq!(h_spill.clip_id, inh::CLIP_DEFAULT);
     assert_eq!(paint.inh_clips_of(&h_spill), (NO_CLIP, NO_CLIP));
     assert_eq!(paint.inh_cold_of(&h_spill).clip_spill, None);
+
+    // Non-default InhMod interning deduplicates, preserves bit-exact fields, and tracks retained bytes.
+    assert_eq!(paint.store_inh_mod(0, inh::InhMod::DEFAULT), 0);
+    assert!(paint.inh_mods.is_empty());
+    let m1 = inh::InhMod { paint_opacity: 0.5, hit_opacity: 0.75, scale: 1.5, group: 0.25, mark: 9, turn: 2 };
+    let cap_m0 = paint.inh_mods.capacity();
+    let bytes_m0 = paint.scratch_retained_bytes();
+    let mid1 = paint.store_inh_mod(0, m1);
+    assert_eq!(mid1, 1);
+    assert_eq!(paint.store_inh_mod(mid1, m1), mid1, "parent mod_id O(1) inheritance");
+    assert_eq!(paint.store_inh_mod(0, m1), mid1, "tail dedup");
+    assert_eq!(paint.inh_mods.len(), 1);
+    let h_mod = Inh { mod_id: mid1, ..Inh::default() };
+    assert!(paint.inh_mod_of(&h_mod).eq_bits(&m1));
+    let cap_m1 = paint.inh_mods.capacity();
+    assert_eq!(
+        paint.scratch_retained_bytes() - bytes_m0,
+        (cap_m1 - cap_m0) * std::mem::size_of::<inh::InhMod>(),
+        "scratch_retained_bytes must track inh_mods capacity"
+    );
+    let k_def = inh::inh_keys(&Inh::default(), &inh::InhMod::DEFAULT, &InhCold::DEFAULT, true, (NO_CLIP, NO_CLIP));
+    let k_mod = inh::inh_keys(&h_mod, paint.inh_mod_of(&h_mod), &InhCold::DEFAULT, true, (NO_CLIP, NO_CLIP));
+    assert_ne!(k_def, k_mod, "non-default InhMod must distinguish inh_keys");
+}
+
+#[test]
+fn inh_mods_stays_bounded_across_500_animation_only_ticks() {
+    let mut paint = PaintState::new();
+    let shared_mod = inh::InhMod { paint_opacity: 0.8, hit_opacity: 0.8, scale: 1.0, group: 0.0, mark: 0, turn: 0 };
+    let shared_id = paint.store_inh_mod(0, shared_mod);
+    assert_eq!(shared_id, 1);
+    paint.inh_scratch = vec![
+        Inh { mod_id: shared_id, ..Inh::default() },
+        Inh { mod_id: shared_id, ..Inh::default() },
+        Inh { mod_id: 0, ..Inh::default() },
+    ];
+    for tick in 1..=500u32 {
+        let v = 0.1 + 0.8 * ((tick % 97) as f32 / 97.0);
+        paint.update_inh_mod_at_anim(1, |m| {
+            m.paint_opacity = v;
+            m.hit_opacity = v;
+        });
+        paint.update_inh_mod_at_anim(2, |m| {
+            m.hit_opacity = v * 0.5;
+            m.scale = 1.0 + v * 0.25;
+        });
+        assert_eq!(paint.inh_mod_of(&paint.inh_scratch[0]).paint_opacity.to_bits(), 0.8f32.to_bits());
+        assert_eq!(paint.inh_mod_of(&paint.inh_scratch[1]).paint_opacity.to_bits(), v.to_bits());
+        assert_eq!(paint.inh_mod_of(&paint.inh_scratch[2]).hit_opacity.to_bits(), (v * 0.5).to_bits());
+    }
+    assert_eq!(
+        paint.inh_mods.len(),
+        3,
+        "500 animation-only ticks across 2 animated nodes must stay bounded to build_len (1) + 2 slots, got {}",
+        paint.inh_mods.len(),
+    );
+
+    // End-to-end continuous LoopSpec::opacity ticks via animation-only loop_step stay strictly bounded.
+    let mut rt = crate::Runtime::new(
+        (),
+        |_, _| {
+            crate::col().size(200.0, 80.0).child(
+                crate::el()
+                    .key("pulse")
+                    .size(40.0, 20.0)
+                    .fill(crate::Color::WHITE)
+                    .looping(rune_motion::LoopSpec::opacity(1.0, 0.0, 0.2, 0.8)),
+            )
+        },
+        (200.0, 80.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    let base_len = rt.core().paint.inh_mods.len();
+    for _ in 0..500 {
+        if rt.core_mut().loop_step(1.0 / 120.0).is_err() {
+            rt.frame(1.0 / 120.0);
+        }
+    }
+    let after_len = rt.core().paint.inh_mods.len();
+    assert!(
+        after_len <= base_len + 4,
+        "500 continuous opacity ticks must keep inh_mods bounded: base={base_len}, after={after_len}",
+    );
 }
 
 #[test]
@@ -572,14 +657,17 @@ fn smooth_scroll_100_steps_keeps_inh_clips_bounded() {
 
     let mut fast = Runtime::new((), view, (340.0, 360.0), Env::new(true, 1.0));
     let mut ref_rt = Runtime::new((), view, (340.0, 360.0), Env::new(true, 1.0));
-    fast.set_system_reduced_motion(false);
+    for rt in [&mut fast, &mut ref_rt] {
+        rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+        rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
+        rt.set_system_reduced_motion(false);
+    }
     fast.wall_start = Some(crate::time::now());
-    ref_rt.set_system_reduced_motion(false);
     fast.frame(0.0);
     ref_rt.frame(0.0);
     assert!(fast.core().tree.has_sticky, "tree must exercise StickyFrameTable");
-    fast.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
-    ref_rt.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
+    fast.update(|_, tx| tx.scroll_to("scroller", 0.0, 16.0));
+    ref_rt.update(|_, tx| tx.scroll_to("scroller", 0.0, 16.0));
     fast.frame(DT);
     ref_rt.frame(DT);
 
@@ -620,4 +708,147 @@ fn smooth_scroll_100_steps_keeps_inh_clips_bounded() {
             "node {i}: loop_step clips {a:?} differed from fresh build {b:?}"
         );
     }
+}
+
+#[test]
+fn pooled_ranges_recycles_capacity_across_frames_and_clears_on_rest() {
+    clear_range_pool_for_test();
+    let ptr_before;
+    let cap_before;
+    {
+        let mut ranges = PooledRanges::take();
+        ranges.as_mut_vec().push((1, 0, 5));
+        ranges.as_mut_vec().push((2, 3, 9));
+        assert_eq!(&*ranges, &[(1, 0, 5), (2, 3, 9)]);
+        ptr_before = ranges.as_ptr();
+        cap_before = ranges.capacity();
+        assert!(cap_before >= 2);
+    }
+    let reused = PooledRanges::take();
+    assert!(reused.is_empty(), "recycled PooledRanges must start cleared");
+    assert_eq!(reused.capacity(), cap_before, "PooledRanges must retain capacity across frames");
+    assert_eq!(reused.as_ptr(), ptr_before, "PooledRanges must reuse the exact same buffer");
+    drop(reused);
+
+    clear_range_pool_for_test();
+    let fresh = PooledRanges::take();
+    assert_eq!(fresh.capacity(), 0, "idle rest clears cached PooledRanges capacity");
+}
+
+#[test]
+fn loop_step_into_reuses_caller_buffer_capacity_and_matches_loop_step() {
+    use crate::{Color, ScrollSpec, row};
+
+    const DT: f64 = 1.0 / 600.0;
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut content = col().key("content").w_full().gap(6.0);
+        content = content.child(el().size(200.0, 140.0));
+        for i in 0..4usize {
+            content = content.child(
+                el().key(format!("card-{i}"))
+                    .size(200.0, 20.0)
+                    .fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 }),
+            );
+        }
+        content = content.child(el().size(200.0, 500.0));
+        row()
+            .w_full()
+            .h_full()
+            .child(col().key("scroller").size(240.0, 360.0).scroll(ScrollSpec { stick_bottom: false }).child(content))
+    }
+
+    let mut rt_into = Runtime::new((), view, (240.0, 360.0), Env::new(true, 1.0));
+    let mut rt_alloc = Runtime::new((), view, (240.0, 360.0), Env::new(true, 1.0));
+    for rt in [&mut rt_into, &mut rt_alloc] {
+        rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+        rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
+        rt.set_system_reduced_motion(false);
+    }
+    let now = crate::time::now();
+    rt_into.wall_start = Some(now);
+    rt_alloc.wall_start = Some(now);
+    rt_into.frame(0.0);
+    rt_alloc.frame(0.0);
+    rt_into.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
+    rt_alloc.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
+    rt_into.frame(DT);
+    rt_alloc.frame(DT);
+
+    let mut scratch = Vec::with_capacity(64);
+    let ptr0 = scratch.as_ptr();
+    let cap0 = scratch.capacity();
+    for step in 0..10u32 {
+        rt_into
+            .core_mut()
+            .loop_step_into(DT, &mut scratch)
+            .unwrap_or_else(|why| panic!("step {step}: loop_step_into declined: {why}"));
+        let expected = rt_alloc
+            .core_mut()
+            .loop_step(DT)
+            .unwrap_or_else(|why| panic!("step {step}: loop_step declined: {why}"));
+        assert_eq!(scratch, expected, "step {step}: loop_step_into must match loop_step");
+        assert!(!scratch.is_empty());
+        assert_eq!(scratch.as_ptr(), ptr0, "step {step}: loop_step_into must not reallocate scratch");
+        assert_eq!(scratch.capacity(), cap0);
+    }
+}
+
+#[test]
+fn mark_ranges_into_and_painted_selection_ranges_into_reuse_capacity_in_node_order() {
+    use crate::{TextMark, text};
+
+    fn view(marks: &Vec<TextMark>, cx: &mut Cx<Vec<TextMark>>) -> El {
+        if !marks.is_empty() {
+            cx.mark_texts(marks.iter().cloned());
+        }
+        col()
+            .child(text("hello rune").key("first").size(120.0, 20.0).selectable(true))
+            .child(text("world text").key("second").size(120.0, 20.0).selectable(true))
+    }
+
+    let mut rt = Runtime::new(Vec::new(), view, (320.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let first_path = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("first"))
+        .unwrap()
+        .path
+        .to_string();
+    let second_path = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("second"))
+        .unwrap()
+        .path
+        .to_string();
+    rt.state = vec![
+        TextMark::new(second_path, 0..5, "world"),
+        TextMark::new(first_path.clone(), 0..5, "hello"),
+        TextMark::new(first_path, 6..10, "rune"),
+    ];
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    let expected_marks = rt.core().mark_ranges();
+    assert_eq!(expected_marks.len(), 3);
+    assert!(expected_marks[0].0 <= expected_marks[1].0 && expected_marks[1].0 <= expected_marks[2].0);
+
+    let mut buf = Vec::with_capacity(8);
+    let ptr = buf.as_ptr();
+    let cap = buf.capacity();
+    for _ in 0..4 {
+        rt.core().mark_ranges_into(&mut buf);
+        assert_eq!(buf, expected_marks);
+        assert_eq!(buf.as_ptr(), ptr, "mark_ranges_into must reuse caller Vec without realloc");
+        assert_eq!(buf.capacity(), cap);
+    }
+
+    rt.core().painted_selection_ranges_into(&mut buf);
+    assert!(buf.is_empty());
+    assert_eq!(buf.as_ptr(), ptr, "painted_selection_ranges_into must retain capacity when empty");
 }

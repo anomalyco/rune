@@ -1,0 +1,552 @@
+//! Lazy `OnceLock` dispatch table for selectable text, text/image/link context menus, pointer
+//! selection drags, caret browsing, `Cmd/Ctrl+A/C` selection keys, frozen-selection snapshots, and
+//! Linux primary selection (`El::selectable`, `El::selection_group`, `El::caret_browsing`,
+//! `El::selection_copy*`, `El::virtual_document_copy`, `El::on_selection_change`,
+//! `El::selection_menu*`, `El::keeps_text_selection`, `El::image_menu`, `ImageMenu::new`,
+//! `positioned_text`, `El::link`, `El::href`, `Tx::select_text*`, `Tx::offer_primary_selection`,
+//! and `EDIT_HOOK`).
+//!
+//! When an application never uses selectable text, inputs, links, or image menus, Thin LTO folds
+//! `SELECTION_HOOK.get()` to `None` and dead-strips `runtime::selection` (including
+//! `image_menu.rs`'s `PopupMenu`/`FileDialog`/`Clipboard` roots, `freeze.rs`, caret browsing, and
+//! selection paint/copy machinery) automatically with zero feature-flag friction.
+
+use super::HookSlot;
+use crate::KeyEvent;
+use crate::el::{SelectRequest, Tx};
+use crate::runtime::action::Action;
+use crate::runtime::{AppDriver, RuntimeCore, ViewDriver, paint, selectable, types};
+
+/// Dispatch table for selectable text, image/link/selection context menus, pointer drags,
+/// caret browsing, selection freezing, and Linux primary selection.
+#[allow(clippy::type_complexity)]
+pub(in crate::runtime) struct SelectionHooks {
+    pub(in crate::runtime) open_image_menu_at:
+        fn(&mut RuntimeCore, &dyn ViewDriver, &str, f32, f32) -> bool,
+    pub(in crate::runtime) selection_menu:
+        fn(&mut RuntimeCore, &dyn ViewDriver, &str, f32, f32, bool) -> bool,
+    pub(in crate::runtime) open_caret_browsing_selection_menu:
+        fn(&mut RuntimeCore, &dyn ViewDriver, usize, (f32, f32)) -> bool,
+    pub(in crate::runtime) open_link_menu:
+        fn(&mut RuntimeCore, &dyn ViewDriver, &str, usize, f32, f32, Option<(f32, f32)>) -> bool,
+    pub(in crate::runtime) selection_key:
+        fn(&mut RuntimeCore, &dyn ViewDriver, &KeyEvent, &mut Tx) -> bool,
+    pub(in crate::runtime) selection_extend_key:
+        fn(&mut RuntimeCore, &mut dyn AppDriver, &KeyEvent, &mut Tx) -> bool,
+    pub(in crate::runtime) caret_browse_key:
+        fn(&mut RuntimeCore, &mut dyn AppDriver, &KeyEvent, &mut Tx) -> bool,
+    pub(in crate::runtime) set_caret_browse_selection:
+        fn(&mut RuntimeCore, &mut dyn AppDriver, &str, String, usize, String, usize) -> bool,
+    pub(in crate::runtime) press_selection_for:
+        fn(&mut RuntimeCore, Option<usize>, f32, f32, bool),
+    pub(in crate::runtime) selection_drag: fn(&mut RuntimeCore, f32, f32),
+    pub(in crate::runtime) edge_scroll_moved: fn(&mut RuntimeCore, f32, f32),
+    pub(in crate::runtime) fire_edge_scroll: fn(&mut RuntimeCore),
+    pub(in crate::runtime) paint_selectable_text: fn(
+        &mut RuntimeCore,
+        &mut paint::content::TextLeaf,
+        &[(usize, usize, usize)],
+        &[(usize, usize, usize)],
+    ),
+    pub(in crate::runtime) apply_frozen_in_flatten: fn(
+        &selectable::freeze::FrozenMap,
+        &str,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        f32,
+        &mut Option<crate::cold::SharedBox<crate::el::TextSpec>>,
+    ) -> Option<(Option<Box<types::LivePlaceholder>>, Option<u128>)>,
+    pub(in crate::runtime) apply_frozen_offscreen: fn(
+        &crate::El,
+        &str,
+        &str,
+        bool,
+        bool,
+        &selectable::freeze::FrozenMap,
+        &mut [selectable::virtual_selection::OffscreenText],
+    ),
+    pub(in crate::runtime) apply_select_request:
+        fn(&mut RuntimeCore, &dyn ViewDriver, SelectRequest, bool),
+    pub(in crate::runtime) selection_changes: fn(&mut RuntimeCore, &dyn ViewDriver) -> Vec<Action>,
+    pub(in crate::runtime) drive_pending_caret: fn(&mut RuntimeCore, &mut dyn AppDriver),
+    pub(in crate::runtime) prune_text_selection: fn(&mut RuntimeCore),
+    pub(in crate::runtime) clear_text_selection: fn(&mut RuntimeCore),
+    pub(in crate::runtime) selection_ranges: fn(&RuntimeCore) -> Vec<(usize, usize, usize)>,
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::runtime) note_primary_selection: fn(&mut RuntimeCore, &mut dyn AppDriver),
+    #[cfg(any(
+        test,
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )
+    ))]
+    pub(in crate::runtime) serve_primary: fn(&mut RuntimeCore, &mut dyn AppDriver),
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(in crate::runtime) can_perform_selection_edit_action:
+        fn(&RuntimeCore, crate::runtime::field_menu::EditAction) -> bool,
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
+    pub(in crate::runtime) perform_selection_edit_action:
+        fn(&mut RuntimeCore, &mut dyn AppDriver, crate::runtime::field_menu::EditAction) -> bool,
+}
+
+static SELECTION_HOOK: HookSlot<SelectionHooks> = HookSlot::new();
+
+#[cfg(any(target_os = "ios", target_os = "windows", test))]
+fn can_perform_selection_edit_action_impl(
+    rt: &RuntimeCore,
+    action: crate::runtime::field_menu::EditAction,
+) -> bool {
+    match action {
+        crate::runtime::field_menu::EditAction::Copy => rt.has_nonempty_selection(),
+        crate::runtime::field_menu::EditAction::SelectAll => rt.can_select_all_text(),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "windows", test))]
+fn perform_selection_edit_action_impl(
+    rt: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    action: crate::runtime::field_menu::EditAction,
+) -> bool {
+    match action {
+        crate::runtime::field_menu::EditAction::Copy => {
+            if let Some((text, html)) = rt.copy_content(app) {
+                let mut tx = rt.transaction(app);
+                tx.copy_text_or_html(text, html);
+                rt.latch_requests(app, &mut tx);
+                true
+            } else {
+                false
+            }
+        }
+        crate::runtime::field_menu::EditAction::SelectAll => {
+            let ok = rt.select_all_key(app);
+            if ok {
+                rt.commit.dirty = true;
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+/// Registers the text-selection and image/link context-menu subsystem hooks on first use.
+#[inline]
+pub(crate) fn register_selection() {
+    if SELECTION_HOOK.get().is_some() {
+        return;
+    }
+    register_selection_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_selection_cold() {
+    crate::clipboard::register_clipboard();
+    crate::popup_menu::register_popup_menu();
+    SELECTION_HOOK.register(SelectionHooks {
+        open_image_menu_at: RuntimeCore::open_image_menu_at_impl,
+        selection_menu: RuntimeCore::selection_menu_impl,
+        open_caret_browsing_selection_menu: RuntimeCore::open_caret_browsing_selection_menu_impl,
+        open_link_menu: RuntimeCore::open_link_menu_impl,
+        selection_key: RuntimeCore::selection_key_impl,
+        selection_extend_key: RuntimeCore::selection_extend_key_impl,
+        caret_browse_key: RuntimeCore::caret_browse_key_impl,
+        set_caret_browse_selection: RuntimeCore::set_caret_browse_selection_impl,
+        press_selection_for: RuntimeCore::press_selection_for_impl,
+        selection_drag: RuntimeCore::selection_drag_impl,
+        edge_scroll_moved: RuntimeCore::edge_scroll_moved_impl,
+        fire_edge_scroll: RuntimeCore::fire_edge_scroll_impl,
+        paint_selectable_text: RuntimeCore::paint_selectable_text_impl,
+        apply_frozen_in_flatten: selectable::freeze::apply_frozen_in_flatten,
+        apply_frozen_offscreen: selectable::freeze::apply_frozen_offscreen,
+        apply_select_request: RuntimeCore::apply_select_request_impl,
+        selection_changes: RuntimeCore::selection_changes_impl,
+        drive_pending_caret: RuntimeCore::drive_pending_caret_impl,
+        prune_text_selection: RuntimeCore::prune_text_selection_impl,
+        clear_text_selection: RuntimeCore::clear_text_selection_impl,
+        selection_ranges: RuntimeCore::selection_ranges_impl,
+        #[cfg(any(target_os = "linux", test))]
+        note_primary_selection: RuntimeCore::note_primary_selection_impl,
+        #[cfg(any(
+            test,
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        ))]
+        serve_primary: RuntimeCore::serve_primary_impl,
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
+        can_perform_selection_edit_action: can_perform_selection_edit_action_impl,
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
+        perform_selection_edit_action: perform_selection_edit_action_impl,
+    });
+}
+
+/// Returns `true` if the selection subsystem hook has already been registered in this process.
+#[inline(always)]
+pub(crate) fn selection_registered() -> bool {
+    SELECTION_HOOK.get().is_some()
+}
+
+/// Returns the registered selection subsystem hooks, or `None` if no selectable text, input, link,
+/// or image-menu API has been used in this process.
+#[inline(always)]
+pub(in crate::runtime) fn selection() -> Option<&'static SelectionHooks> {
+    SELECTION_HOOK.get()
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::runtime) fn apply_frozen_in_flatten(
+    frozen_map: &selectable::freeze::FrozenMap,
+    path: &str,
+    freeze_enabled: bool,
+    in_secure: bool,
+    selection_off: bool,
+    inert: bool,
+    has_input: bool,
+    committing: bool,
+    scale: f32,
+    text: &mut Option<crate::cold::SharedBox<crate::el::TextSpec>>,
+) -> Option<(Option<Box<types::LivePlaceholder>>, Option<u128>)> {
+    if frozen_map.is_empty() {
+        return None;
+    }
+    let Some(h) = selection() else {
+        debug_assert!(
+            false,
+            "apply_frozen_in_flatten dispatched with non-empty frozen map without selection hook registered"
+        );
+        return None;
+    };
+    (h.apply_frozen_in_flatten)(
+        frozen_map,
+        path,
+        freeze_enabled,
+        in_secure,
+        selection_off,
+        inert,
+        has_input,
+        committing,
+        scale,
+        text,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::runtime) fn apply_frozen_offscreen(
+    row_el: &crate::El,
+    list_path: &str,
+    row_key: &str,
+    parent_freeze: bool,
+    parent_secure: bool,
+    frozen: &selectable::freeze::FrozenMap,
+    texts: &mut [selectable::virtual_selection::OffscreenText],
+) {
+    if frozen.is_empty() || texts.is_empty() {
+        return;
+    }
+    let Some(h) = selection() else {
+        debug_assert!(
+            false,
+            "apply_frozen_offscreen dispatched with non-empty frozen map without selection hook registered"
+        );
+        return;
+    };
+    (h.apply_frozen_offscreen)(
+        row_el,
+        list_path,
+        row_key,
+        parent_freeze,
+        parent_secure,
+        frozen,
+        texts,
+    );
+}
+
+impl RuntimeCore {
+    #[inline]
+    pub(in crate::runtime) fn open_image_menu_at(
+        &mut self,
+        app: &dyn ViewDriver,
+        path: &str,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.open_image_menu_at)(self, app, path, x, y)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn selection_menu(
+        &mut self,
+        app: &dyn ViewDriver,
+        path: &str,
+        x: f32,
+        y: f32,
+        from_touch: bool,
+    ) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.selection_menu)(self, app, path, x, y, from_touch)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn open_caret_browsing_selection_menu(
+        &mut self,
+        app: &dyn ViewDriver,
+        target: usize,
+        fallback: (f32, f32),
+    ) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.open_caret_browsing_selection_menu)(self, app, target, fallback)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn open_link_menu(
+        &mut self,
+        app: &dyn ViewDriver,
+        path: &str,
+        k: usize,
+        x: f32,
+        y: f32,
+        at: Option<(f32, f32)>,
+    ) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.open_link_menu)(self, app, path, k, x, y, at)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn selection_key(
+        &mut self,
+        app: &dyn ViewDriver,
+        ev: &KeyEvent,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.selection_key)(self, app, ev, tx)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn selection_extend_key(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        one: &mut Tx,
+    ) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.selection_extend_key)(self, app, ev, one)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn caret_browse_key(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        one: &mut Tx,
+    ) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.caret_browse_key)(self, app, ev, one)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn set_caret_browse_selection(
+        &mut self,
+        app: &mut dyn AppDriver,
+        host_path: &str,
+        anchor_path: String,
+        anchor: usize,
+        focus_path: String,
+        focus: usize,
+    ) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.set_caret_browse_selection)(
+            self,
+            app,
+            host_path,
+            anchor_path,
+            anchor,
+            focus_path,
+            focus,
+        )
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn press_selection_for(
+        &mut self,
+        target: Option<usize>,
+        x: f32,
+        y: f32,
+        touch: bool,
+    ) {
+        if let Some(h) = selection() {
+            (h.press_selection_for)(self, target, x, y, touch);
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn selection_drag(&mut self, x: f32, y: f32) {
+        if let Some(h) = selection() {
+            (h.selection_drag)(self, x, y);
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn edge_scroll_moved(&mut self, x: f32, y: f32) {
+        if let Some(h) = selection() {
+            (h.edge_scroll_moved)(self, x, y);
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn fire_edge_scroll(&mut self) {
+        if let Some(h) = selection() {
+            (h.fire_edge_scroll)(self);
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn paint_selectable_text(
+        &mut self,
+        leaf: &mut paint::content::TextLeaf,
+        sel_ranges: &[(usize, usize, usize)],
+        mark_ranges: &[(usize, usize, usize)],
+    ) {
+        if let Some(h) = selection() {
+            (h.paint_selectable_text)(self, leaf, sel_ranges, mark_ranges);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply_select_request(
+        &mut self,
+        app: &dyn ViewDriver,
+        request: SelectRequest,
+        from_change: bool,
+    ) {
+        let Some(h) = selection() else {
+            debug_assert!(
+                false,
+                "apply_select_request dispatched without selection hook registered"
+            );
+            return;
+        };
+        (h.apply_select_request)(self, app, request, from_change);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn selection_changes(&mut self, app: &dyn ViewDriver) -> Vec<Action> {
+        let Some(h) = selection() else {
+            return Vec::new();
+        };
+        (h.selection_changes)(self, app)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn drive_pending_caret(&mut self, app: &mut dyn AppDriver) {
+        if let Some(h) = selection() {
+            (h.drive_pending_caret)(self, app);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn prune_text_selection(&mut self) {
+        if let Some(h) = selection() {
+            (h.prune_text_selection)(self);
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_text_selection(&mut self) {
+        if let Some(h) = selection() {
+            (h.clear_text_selection)(self);
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn selection_ranges(&self) -> Vec<(usize, usize, usize)> {
+        let Some(h) = selection() else {
+            return Vec::new();
+        };
+        (h.selection_ranges)(self)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    #[inline]
+    pub(in crate::runtime) fn note_primary_selection(&mut self, app: &mut dyn AppDriver) {
+        if let Some(h) = selection() {
+            (h.note_primary_selection)(self, app);
+        }
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )
+    ))]
+    #[inline]
+    pub(crate) fn serve_primary(&mut self, app: &mut dyn AppDriver) {
+        if let Some(h) = selection() {
+            (h.serve_primary)(self, app);
+        }
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[inline]
+    pub(super) fn can_perform_selection_edit_action(
+        &self,
+        action: crate::runtime::field_menu::EditAction,
+    ) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.can_perform_selection_edit_action)(self, action)
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
+    #[inline]
+    pub(super) fn perform_selection_edit_action(
+        &mut self,
+        app: &mut dyn AppDriver,
+        action: crate::runtime::field_menu::EditAction,
+    ) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.perform_selection_edit_action)(self, app, action)
+    }
+}

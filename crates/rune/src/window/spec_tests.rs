@@ -949,19 +949,19 @@ fn app_and_window_spec_wide_color_defaults_false_and_retains_opt_in() {
 
 #[test]
 fn app_and_window_spec_vsync_defaults_true_and_retains_opt_out() {
+    use wgpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
     let spec = || AppSpec::new("low-latency", (960.0, 640.0), || (), |_, _| crate::el());
-    assert!(App::new(spec()).vsync);
-    assert!(!App::new(spec()).vsync(false).vsync);
-    assert!(App::new(spec()).vsync(false).vsync(true).vsync);
-
-    let from_app = WindowSpec::from_app("low-latency", App::new(spec()).vsync(false));
-    assert!(!from_app.app.vsync);
-
+    let def = App::new(spec()); assert_eq!((def.vsync, def.present_mode), (true, None));
+    assert!(!App::new(spec()).vsync(false).vsync && App::new(spec()).vsync(false).vsync(true).vsync);
+    let pm_mb = App::new(spec()).vsync(false).present_mode(Mailbox); assert_eq!((pm_mb.present_mode, pm_mb.vsync), (Some(Mailbox), true));
+    let pm_imm = App::new(spec()).present_mode(Immediate); assert_eq!((pm_imm.present_mode, pm_imm.vsync), (Some(Immediate), false));
+    assert_eq!((App::new(spec()).present_mode(AutoNoVsync).vsync, App::new(spec()).present_mode(Mailbox).vsync(true).present_mode), (false, None));
+    assert!(!WindowSpec::from_app("low-latency", App::new(spec()).vsync(false)).app.vsync);
     let via_spec = WindowSpec::new("low-latency", spec()).vsync(false);
-    assert!(!via_spec.app.vsync);
-    // Replacing WindowOptions keeps portable/window-level vsync intact.
-    assert!(!via_spec.options(WindowOptions::default()).app.vsync);
-    assert!(WindowSpec::new("low-latency", spec()).vsync(false).vsync(true).app.vsync);
+    assert!(!via_spec.app.vsync && !via_spec.options(WindowOptions::default()).app.vsync);
+    let pm_spec = WindowSpec::new("low-latency", spec()).present_mode(FifoRelaxed).options(WindowOptions::default());
+    assert_eq!((pm_spec.app.present_mode, pm_spec.app.vsync), (Some(FifoRelaxed), true));
+    let cl = WindowSpec::new("low-latency", spec()).present_mode(Immediate).vsync(true); assert_eq!((cl.app.present_mode, cl.app.vsync), (None, true));
 }
 
 #[test]

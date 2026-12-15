@@ -20,7 +20,9 @@ use crate::model::{
 };
 use crate::platform::{LastApplyFailure, Platform, Report};
 use crate::service::UpdaterService;
-use crate::store::{ApplyFailureKind, FileUpdateStore, MemoryUpdateStore, StoreData, UpdateStore};
+use crate::store::{
+    ApplyFailureKind, FileUpdateStore, InstalledRelease, MemoryUpdateStore, StoreData, UpdateStore,
+};
 use crate::transport::{HttpRequest, HttpResponse, Transport, TransportError};
 
 fn poll_until(svc: &mut UpdaterService, pred: impl Fn(&UpdaterService) -> bool) {
@@ -67,6 +69,134 @@ impl Transport for OfflineTransport {
         Err(TransportError::Policy("offline".into()))
     }
 }
+
+struct FailingLoadStore;
+impl UpdateStore for FailingLoadStore {
+    fn load(&self) -> Result<StoreData, UpdateError> {
+        Err(UpdateError::io("store temporarily unreadable"))
+    }
+    fn save(&self, _data: &StoreData) -> Result<(), UpdateError> {
+        panic!("save must never run when load fails")
+    }
+}
+
+fn manual_cfg(app: &str, ver: &str) -> UpdaterConfig {
+    let mut cfg = UpdaterConfig::new(app, ver);
+    cfg.auto_check = false;
+    cfg.initial_delay = Duration::ZERO;
+    cfg
+}
+
+fn start_svc(
+    cfg: &UpdaterConfig,
+    plat: Arc<dyn Platform>,
+    store: Arc<dyn UpdateStore>,
+) -> UpdaterService {
+    UpdaterService::start(
+        cfg,
+        Box::new(move || Some(plat)),
+        Some(store),
+        None,
+        None,
+        None,
+    )
+}
+
+fn tar_zst_cand(
+    target_key: &str,
+    primary_sha: &str,
+    size: u64,
+    fb_sha: Option<&str>,
+) -> FeedCandidate {
+    FeedCandidate {
+        offer: UpdateOffer {
+            version: "2.0.0".to_owned(),
+            channel: BuildChannel::Dev,
+            sequence: None,
+            notes: None,
+            delivery: DeliveryMode::InAppRestart,
+            payload: Some(Payload {
+                url: "https://example.test/acme-2.0.0.tar.zst".to_owned(),
+                checksum: Checksum::from_hex_sha256(primary_sha).unwrap(),
+                size,
+                format: PayloadFormat::TarZst,
+                signature: None,
+                deltas: Vec::new(),
+            }),
+        },
+        app: "acme".to_owned(),
+        artifact: "desktop".to_owned(),
+        channel: "dev".to_owned(),
+        target_key: target_key.to_owned(),
+        fallback: fb_sha.map(|sha| Payload {
+            url: "https://example.test/acme-2.0.0.zip".to_owned(),
+            checksum: Checksum::from_hex_sha256(sha).unwrap(),
+            size: 256,
+            format: PayloadFormat::Zip,
+            signature: None,
+            deltas: Vec::new(),
+        }),
+        fallback_target_key: fb_sha.map(|_| "linux-x64-zip".to_owned()),
+        alternate_sha256s: Vec::new(),
+        required: false,
+        rollout_percent: 100,
+    }
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "in-app",
+    feature = "tar-zst"
+))]
+mod tar_zst_fixtures {
+    use super::*;
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn pack_and_hash(src: &std::path::Path, out: &std::path::Path) -> (Vec<u8>, String) {
+        use sha2::{Digest as _, Sha256};
+        crate::tar_zst::pack_dir(src, out, &crate::tar_zst::PackOptions::default()).unwrap();
+        let bytes = std::fs::read(out).unwrap();
+        let sha = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        (bytes, sha)
+    }
+    pub(super) struct BytesTransport(pub Vec<u8>);
+    impl Transport for BytesTransport {
+        fn get(&self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Box::new(std::io::Cursor::new(self.0.clone())),
+            })
+        }
+    }
+    pub(super) struct FixedTarZstFeed {
+        pub target_key: &'static str,
+        pub ext_key: &'static str,
+        pub ext_url: &'static str,
+        pub expected_sha: String,
+        pub size: u64,
+    }
+    impl Feed for FixedTarZstFeed {
+        fn id(&self) -> &str {
+            "fixed-tar-zst-p1"
+        }
+        fn check(&self, _ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError> {
+            let cand = tar_zst_cand(self.target_key, &self.expected_sha, self.size, None);
+            Ok(FeedOutcome::Available(Box::new(cand)))
+        }
+        fn external_artifact_url(&self, _ctx: &CheckCtx<'_>, slug: &str) -> Option<String> {
+            (slug == self.ext_key).then(|| self.ext_url.to_owned())
+        }
+    }
+}
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "in-app",
+    feature = "tar-zst"
+))]
+use tar_zst_fixtures::{BytesTransport, FixedTarZstFeed};
 #[test]
 fn engine_stage_candidate_blocks_quarantined_fallback_and_allows_non_quarantined_fallback() {
     use crate::engine::UpdateEngine;
@@ -91,39 +221,7 @@ fn engine_stage_candidate_blocks_quarantined_fallback_and_allows_non_quarantined
         store,
     );
 
-    let make_cand = |fb_sha: &str| FeedCandidate {
-        offer: UpdateOffer {
-            version: "2.0.0".to_owned(),
-            channel: BuildChannel::Dev,
-            sequence: None,
-            notes: None,
-            delivery: DeliveryMode::InAppRestart,
-            payload: Some(Payload {
-                url: "https://example.test/acme-2.0.0.tar.zst".to_owned(),
-                checksum: Checksum::from_hex_sha256(&primary_sha).unwrap(),
-                size: 128,
-                format: PayloadFormat::TarZst,
-                signature: None,
-                deltas: Vec::new(),
-            }),
-        },
-        app: "acme".to_owned(),
-        artifact: "desktop".to_owned(),
-        channel: "dev".to_owned(),
-        target_key: "linux-x64-zst".to_owned(),
-        fallback: Some(Payload {
-            url: "https://example.test/acme-2.0.0.zip".to_owned(),
-            checksum: Checksum::from_hex_sha256(fb_sha).unwrap(),
-            size: 256,
-            format: PayloadFormat::Zip,
-            signature: None,
-            deltas: Vec::new(),
-        }),
-        fallback_target_key: Some("linux-x64-zip".to_owned()),
-        alternate_sha256s: Vec::new(),
-        required: false,
-        rollout_percent: 100,
-    };
+    let make_cand = |fb_sha: &str| tar_zst_cand("linux-x64-zst", &primary_sha, 128, Some(fb_sha));
 
     // 1. Quarantined fallback B MUST be refused (stage_one never called with B!).
     let seen_bad = Mutex::new(Vec::new());
@@ -210,20 +308,11 @@ fn same_version_rebuild_inside_single_service_restages_and_replaces_quarantined_
     });
     let plat_ref = plat.clone();
 
-    let mut cfg = UpdaterConfig::new("acme", "1.0.0");
-    cfg.auto_check = false;
-    cfg.initial_delay = Duration::ZERO;
+    let mut cfg = manual_cfg("acme", "1.0.0");
     cfg.auto_install_on_ready = true;
     cfg.install_on_quit = true;
 
-    let mut svc = UpdaterService::start(
-        &cfg,
-        Box::new(move || Some(plat)),
-        Some(store),
-        None,
-        None,
-        None,
-    );
+    let mut svc = start_svc(&cfg, plat, store);
     poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
 
     // 1. Stage lands on quarantined `digest-B`: auto-install & IOQ stay suppressed.
@@ -289,15 +378,6 @@ fn two_independent_file_update_stores_serialize_concurrent_modify_on_same_path()
 
 #[test]
 fn failed_store_load_retains_receipt_and_enforces_in_memory_quarantine_immediately() {
-    struct FailingLoadStore;
-    impl UpdateStore for FailingLoadStore {
-        fn load(&self) -> Result<StoreData, UpdateError> {
-            Err(UpdateError::io("store temporarily unreadable"))
-        }
-        fn save(&self, _data: &StoreData) -> Result<(), UpdateError> {
-            panic!("save must never run when load fails")
-        }
-    }
     struct ReceiptPlatform {
         cleared: AtomicBool,
         check_calls: AtomicUsize,
@@ -354,14 +434,7 @@ fn failed_store_load_retains_receipt_and_enforces_in_memory_quarantine_immediate
         stage_calls: AtomicUsize::new(0),
     });
     let plat_ref = plat.clone();
-    let mut svc = UpdaterService::start(
-        &cfg,
-        Box::new(move || Some(plat)),
-        Some(Arc::new(FailingLoadStore)),
-        None,
-        None,
-        None,
-    );
+    let mut svc = start_svc(&cfg, plat, Arc::new(FailingLoadStore));
     poll_until(&mut svc, |s| {
         plat_ref.check_calls.load(Ordering::SeqCst) >= 1 && s.snapshot().state == View::UpToDate
     });
@@ -392,14 +465,7 @@ fn failed_store_load_retains_receipt_and_enforces_in_memory_quarantine_immediate
     });
     let plat_ok_ref = plat_ok.clone();
     let good_store = Arc::new(MemoryUpdateStore::default());
-    let mut svc_ok = UpdaterService::start(
-        &cfg,
-        Box::new(move || Some(plat_ok)),
-        Some(good_store.clone()),
-        None,
-        None,
-        None,
-    );
+    let mut svc_ok = start_svc(&cfg, plat_ok, good_store.clone());
     poll_until(&mut svc_ok, |_| plat_ok_ref.cleared.load(Ordering::SeqCst));
     assert!(
         good_store
@@ -428,39 +494,7 @@ fn quarantined_fallback_stage_rejection_stays_stage_failed_and_never_download_re
         }
         fn stage(&self, _r: Report<'_>) -> Result<(), String> {
             self.allows_fallback.store(true, Ordering::Release);
-            let cand = FeedCandidate {
-                offer: UpdateOffer {
-                    version: "2.0.0".to_owned(),
-                    channel: BuildChannel::Dev,
-                    sequence: None,
-                    notes: None,
-                    delivery: DeliveryMode::InAppRestart,
-                    payload: Some(Payload {
-                        url: "https://example.test/acme-2.0.0.tar.zst".to_owned(),
-                        checksum: Checksum::from_hex_sha256(&self.primary_sha).unwrap(),
-                        size: 128,
-                        format: PayloadFormat::TarZst,
-                        signature: None,
-                        deltas: Vec::new(),
-                    }),
-                },
-                app: "acme".to_owned(),
-                artifact: "desktop".to_owned(),
-                channel: "dev".to_owned(),
-                target_key: "linux-x64-zst".to_owned(),
-                fallback: Some(Payload {
-                    url: "https://example.test/acme-2.0.0.zip".to_owned(),
-                    checksum: Checksum::from_hex_sha256(&self.fb_sha).unwrap(),
-                    size: 256,
-                    format: PayloadFormat::Zip,
-                    signature: None,
-                    deltas: Vec::new(),
-                }),
-                fallback_target_key: Some("linux-x64-zip".to_owned()),
-                alternate_sha256s: Vec::new(),
-                required: false,
-                rollout_percent: 100,
-            };
+            let cand = tar_zst_cand("linux-x64-zst", &self.primary_sha, 128, Some(&self.fb_sha));
             self.engine
                 .stage_candidate(&cand, None, None, |_p, _| {
                     Err::<(), UpdateError>(UpdateError::io("primary zst failed"))
@@ -496,9 +530,7 @@ fn quarantined_fallback_stage_rejection_stays_stage_failed_and_never_download_re
     initial.record_apply_failure("2.0.0", Some(&fb_sha), ApplyFailureKind::ReplacementCrashed);
     let store = Arc::new(MemoryUpdateStore::new(initial));
 
-    let mut cfg = UpdaterConfig::new("acme", "1.0.0");
-    cfg.auto_check = false;
-    cfg.initial_delay = Duration::ZERO;
+    let mut cfg = manual_cfg("acme", "1.0.0");
     cfg.trust.signature_mode = crate::trust::SignatureMode::Disabled;
     let engine = UpdateEngine::new(
         cfg.clone(),
@@ -512,14 +544,7 @@ fn quarantined_fallback_stage_rejection_stays_stage_failed_and_never_download_re
         fb_sha,
         allows_fallback: AtomicBool::new(true),
     });
-    let mut svc = UpdaterService::start(
-        &cfg,
-        Box::new(move || Some(plat)),
-        Some(store),
-        None,
-        None,
-        None,
-    );
+    let mut svc = start_svc(&cfg, plat, store);
     poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
     let _ = svc.check();
     poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Error(_)));
@@ -531,15 +556,6 @@ fn quarantined_fallback_stage_rejection_stays_stage_failed_and_never_download_re
 
 #[test]
 fn job_install_failed_store_retains_receipt_and_enforces_in_memory_quarantine() {
-    struct FailingLoadStore;
-    impl UpdateStore for FailingLoadStore {
-        fn load(&self) -> Result<StoreData, UpdateError> {
-            Err(UpdateError::io("store temporarily unreadable"))
-        }
-        fn save(&self, _data: &StoreData) -> Result<(), UpdateError> {
-            panic!("save must never run when load fails")
-        }
-    }
     struct InstallCrashReceiptPlatform {
         receipt: Mutex<Option<LastApplyFailure>>,
         cleared: AtomicBool,
@@ -581,23 +597,14 @@ fn job_install_failed_store_retains_receipt_and_enforces_in_memory_quarantine() 
         }
     }
 
-    let mut cfg = UpdaterConfig::new("acme", "1.0.0");
-    cfg.auto_check = false;
-    cfg.initial_delay = Duration::ZERO;
+    let mut cfg = manual_cfg("acme", "1.0.0");
     cfg.install_on_quit = true;
     let plat = Arc::new(InstallCrashReceiptPlatform {
         receipt: Mutex::new(None),
         cleared: AtomicBool::new(false),
     });
     let plat_ref = plat.clone();
-    let mut svc = UpdaterService::start(
-        &cfg,
-        Box::new(move || Some(plat)),
-        Some(Arc::new(FailingLoadStore)),
-        None,
-        None,
-        None,
-    );
+    let mut svc = start_svc(&cfg, plat, Arc::new(FailingLoadStore));
     poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
     let _ = svc.check();
     poll_until(&mut svc, |s| {
@@ -624,67 +631,10 @@ fn job_install_failed_store_retains_receipt_and_enforces_in_memory_quarantine() 
 #[cfg(all(target_os = "linux", feature = "in-app", feature = "tar-zst"))]
 #[test]
 fn linux_real_backend_verification_failure_disables_stage_fallback_in_service() {
-    use std::io::Cursor;
-
     use crate::hooks::DefaultHooks;
     use crate::linux::Linux;
     use crate::linux::detect::LinuxUpdateConfig;
     use crate::linux::unpacked::{INSTALL_SCHEMA, InstallReceipt, write_install_receipt};
-
-    struct BadBytesTransport(Vec<u8>);
-    impl Transport for BadBytesTransport {
-        fn get(&self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
-            Ok(HttpResponse {
-                status: 200,
-                headers: Vec::new(),
-                body: Box::new(Cursor::new(self.0.clone())),
-            })
-        }
-    }
-
-    struct RealLinuxFeed {
-        target_key: &'static str,
-        ext_key: &'static str,
-        payload_url: &'static str,
-        expected_sha: String,
-        size: u64,
-    }
-    impl Feed for RealLinuxFeed {
-        fn id(&self) -> &str {
-            "real-linux-ver-test"
-        }
-        fn check(&self, _ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError> {
-            Ok(FeedOutcome::Available(Box::new(FeedCandidate {
-                offer: UpdateOffer {
-                    version: "2.0.0".to_owned(),
-                    channel: BuildChannel::Dev,
-                    sequence: None,
-                    notes: None,
-                    delivery: DeliveryMode::InAppRestart,
-                    payload: Some(Payload {
-                        url: self.payload_url.to_owned(),
-                        checksum: Checksum::from_hex_sha256(&self.expected_sha).unwrap(),
-                        size: self.size,
-                        format: PayloadFormat::TarZst,
-                        signature: None,
-                        deltas: Vec::new(),
-                    }),
-                },
-                app: "acme".to_owned(),
-                artifact: "desktop".to_owned(),
-                channel: "dev".to_owned(),
-                target_key: self.target_key.to_owned(),
-                fallback: None,
-                fallback_target_key: None,
-                alternate_sha256s: Vec::new(),
-                required: false,
-                rollout_percent: 100,
-            })))
-        }
-        fn external_artifact_url(&self, _ctx: &CheckCtx<'_>, slug: &str) -> Option<String> {
-            (slug == self.ext_key).then(|| "https://example.test/acme-2.0.0.AppImage".to_owned())
-        }
-    }
 
     let root = tmp_dir("lin-real-ver");
     let updates = root.join("updates");
@@ -712,18 +662,16 @@ fn linux_real_backend_verification_failure_disables_stage_fallback_in_service() 
     } else {
         ("linux-x64-zst", "linux-x64-appimage")
     };
-    let mut u = UpdaterConfig::new("Acme", "1.0.0")
+    let mut u = manual_cfg("Acme", "1.0.0")
         .with_channels(BuildChannel::Dev, "dev")
         .with_updates_dir(&updates);
-    u.auto_check = false;
-    u.initial_delay = Duration::ZERO;
     u.trust.signature_mode = crate::trust::SignatureMode::Disabled;
     let cfg = LinuxUpdateConfig::from_updater(&u).with_package_name("acme");
     let store = Arc::new(MemoryUpdateStore::default());
-    let feed = Arc::new(RealLinuxFeed {
+    let feed = Arc::new(FixedTarZstFeed {
         target_key,
         ext_key,
-        payload_url: "https://example.test/acme-2.0.0.tar.zst",
+        ext_url: "https://example.test/acme-2.0.0.AppImage",
         expected_sha: "ff".repeat(32),
         size: tampered.len() as u64,
     });
@@ -732,7 +680,7 @@ fn linux_real_backend_verification_failure_disables_stage_fallback_in_service() 
             &exe,
             cfg,
             feed,
-            Arc::new(BadBytesTransport(tampered)),
+            Arc::new(BytesTransport(tampered)),
             store.clone(),
             Arc::new(DefaultHooks),
         )
@@ -741,14 +689,7 @@ fn linux_real_backend_verification_failure_disables_stage_fallback_in_service() 
     let plat_ref = plat.clone();
     assert!(plat_ref.fallback_download_url().is_some());
 
-    let mut svc = UpdaterService::start(
-        &u,
-        Box::new(move || Some(plat)),
-        Some(store),
-        None,
-        None,
-        None,
-    );
+    let mut svc = start_svc(&u, plat, store);
     poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
     let _ = svc.check();
     poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Error(_)));
@@ -768,66 +709,9 @@ fn linux_real_backend_verification_failure_disables_stage_fallback_in_service() 
 ))]
 #[test]
 fn macos_real_backend_version_and_checksum_verification_failures_disable_stage_fallback() {
-    use std::io::Cursor;
-
-    use sha2::{Digest as _, Sha256};
-
     use crate::engine::UpdateEngine;
     use crate::hooks::DefaultHooks;
     use crate::macos::{MacPlatform, MacUpdateConfig};
-
-    struct BytesTransport(Vec<u8>);
-    impl Transport for BytesTransport {
-        fn get(&self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
-            Ok(HttpResponse {
-                status: 200,
-                headers: Vec::new(),
-                body: Box::new(Cursor::new(self.0.clone())),
-            })
-        }
-    }
-
-    struct RealMacFeed {
-        ext_key: &'static str,
-        expected_sha: String,
-        size: u64,
-    }
-    impl Feed for RealMacFeed {
-        fn id(&self) -> &str {
-            "real-mac-ver-test"
-        }
-        fn check(&self, _ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError> {
-            Ok(FeedOutcome::Available(Box::new(FeedCandidate {
-                offer: UpdateOffer {
-                    version: "2.0.0".to_owned(),
-                    channel: BuildChannel::Dev,
-                    sequence: None,
-                    notes: None,
-                    delivery: DeliveryMode::InAppRestart,
-                    payload: Some(Payload {
-                        url: "https://example.test/acme-2.0.0.tar.zst".to_owned(),
-                        checksum: Checksum::from_hex_sha256(&self.expected_sha).unwrap(),
-                        size: self.size,
-                        format: PayloadFormat::TarZst,
-                        signature: None,
-                        deltas: Vec::new(),
-                    }),
-                },
-                app: "acme".to_owned(),
-                artifact: "desktop".to_owned(),
-                channel: "dev".to_owned(),
-                target_key: "macos-arm64-zst".to_owned(),
-                fallback: None,
-                fallback_target_key: None,
-                alternate_sha256s: Vec::new(),
-                required: false,
-                rollout_percent: 100,
-            })))
-        }
-        fn external_artifact_url(&self, _ctx: &CheckCtx<'_>, slug: &str) -> Option<String> {
-            (slug == self.ext_key).then(|| "https://example.test/acme-2.0.0.dmg".to_owned())
-        }
-    }
 
     let root = tmp_dir("mac-real-ver");
     let updates = root.join("updates");
@@ -857,18 +741,8 @@ fn macos_real_backend_version_and_checksum_verification_failures_disable_stage_f
     std::fs::create_dir_all(bad_app.join("Contents/MacOS")).unwrap();
     std::fs::write(bad_app.join("Contents/MacOS/Acme"), b"bin-v9").unwrap();
     std::fs::write(bad_app.join("Contents/Info.plist"), plist_xml("9.9.9")).unwrap();
-    let archive_path = root.join("bad-ver.tar.zst");
-    crate::tar_zst::pack_dir(
-        &src_tree,
-        &archive_path,
-        &crate::tar_zst::PackOptions::default(),
-    )
-    .unwrap();
-    let archive_bytes = std::fs::read(&archive_path).unwrap();
-    let valid_sha: String = Sha256::digest(&archive_bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let (archive_bytes, valid_sha) =
+        tar_zst_fixtures::pack_and_hash(&src_tree, &root.join("bad-ver.tar.zst"));
 
     let ext_key = if cfg!(target_arch = "aarch64") {
         "macos-arm64-dmg"
@@ -879,17 +753,17 @@ fn macos_real_backend_version_and_checksum_verification_failures_disable_stage_f
     // Case 1: valid checksum archive, but wrong bundle version ("9.9.9" vs expected "2.0.0") -> Error, NOT DownloadRequired!
     // Case 2: checksum mismatch -> Error, NOT DownloadRequired!
     for expected_sha in [valid_sha, "ee".repeat(32)] {
-        let mut cfg = UpdaterConfig::new("Acme", "1.0.0").with_updates_dir(&updates);
+        let mut cfg = manual_cfg("Acme", "1.0.0").with_updates_dir(&updates);
         cfg.bundle_id = "com.example.acme".to_owned();
-        cfg.auto_check = false;
-        cfg.initial_delay = Duration::ZERO;
         cfg.trust.signature_mode = crate::trust::SignatureMode::Disabled;
         cfg.trust.mac_team = crate::trust::MacTeamPolicy::Disabled;
         let store = Arc::new(MemoryUpdateStore::default());
         let engine = Arc::new(UpdateEngine::new(
             cfg.clone(),
-            Arc::new(RealMacFeed {
+            Arc::new(FixedTarZstFeed {
+                target_key: "macos-arm64-zst",
                 ext_key,
+                ext_url: "https://example.test/acme-2.0.0.dmg",
                 expected_sha,
                 size: archive_bytes.len() as u64,
             }),
@@ -912,14 +786,7 @@ fn macos_real_backend_version_and_checksum_verification_failures_disable_stage_f
         let plat_ref = plat.clone();
         assert!(plat_ref.fallback_download_url().is_some());
 
-        let mut svc = UpdaterService::start(
-            &cfg,
-            Box::new(move || Some(plat)),
-            Some(store),
-            None,
-            None,
-            None,
-        );
+        let mut svc = start_svc(&cfg, plat, store);
         poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
         let _ = svc.check();
         poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Error(_)));
@@ -930,4 +797,203 @@ fn macos_real_backend_version_and_checksum_verification_failures_disable_stage_f
         assert!(!matches!(svc.snapshot().state, View::DownloadRequired(_)));
     }
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(all(windows, feature = "in-app", feature = "tar-zst"))]
+#[test]
+fn windows_thin_bundle_missing_companion_dll_fails_closed_and_legacy_exe_passes() {
+    use crate::windows::{WindowsOptions, WindowsPlatform};
+
+    let root = tmp_dir("win-thin-dll");
+    let (app_root, updates, src_tree) =
+        (root.join("Acme"), root.join("updates"), root.join("src-v2"));
+    for d in [&app_root, &updates, &src_tree] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let exe = app_root.join("acme.exe");
+    for (p, b) in [
+        (exe.clone(), b"MZ-v1-thin".as_slice()),
+        (app_root.join("acme.dll"), b"MZ-v1-dll"),
+        (src_tree.join("acme.exe"), b"MZ-v2-thin"),
+        (src_tree.join("acme.dll"), b"MZ-v2-dll"),
+    ] {
+        std::fs::write(p, b).unwrap();
+    }
+
+    let (bytes, sha) = tar_zst_fixtures::pack_and_hash(&src_tree, &root.join("v2.tar.zst"));
+    let mut cfg = UpdaterConfig::new("Acme", "1.0.0")
+        .with_companion_dll("acme.dll")
+        .with_updates_dir(&updates);
+    cfg.trust.signature_mode = crate::trust::SignatureMode::Disabled;
+    cfg.trust.windows_publisher = crate::trust::WindowsPublisherPolicy::Disabled;
+    let (target_key, ext_key) = if cfg!(target_arch = "aarch64") {
+        ("windows-arm64-zst", "windows-arm64-setup")
+    } else {
+        ("windows-x64-zst", "windows-x64-setup")
+    };
+    let feed = Arc::new(FixedTarZstFeed {
+        target_key,
+        ext_key,
+        ext_url: "https://example.test/acme-2.0.0-setup.exe",
+        expected_sha: sha,
+        size: bytes.len() as u64,
+    });
+    let opts = WindowsOptions {
+        force_owned: true,
+        ..Default::default()
+    };
+    let plat = WindowsPlatform::build(
+        &exe,
+        cfg,
+        feed,
+        Arc::new(BytesTransport(bytes)),
+        Some(Arc::new(MemoryUpdateStore::default())),
+        None,
+        opts,
+    )
+    .expect("WindowsPlatform");
+    assert_eq!(
+        plat.check().unwrap(),
+        Some(Target::Restart("2.0.0".to_owned()))
+    );
+    plat.stage(&|_, _, _| ()).unwrap();
+    let staged_dir = plat.staged_dir().expect("staged_dir");
+    assert!(staged_dir.join("acme.dll").is_file());
+    std::fs::remove_file(staged_dir.join("acme.dll")).unwrap();
+
+    // (a) Deleting companion DLL from a thin bundle (< 4 MiB exe) fails closed before handoff.
+    let err = plat.install().unwrap_err();
+    assert!(err.contains("lost"), "expected 'lost' error, got: {err}");
+    assert!(
+        std::fs::read_dir(&updates).unwrap().next().is_none(),
+        "handoff must not spawn or stage a helper when companion DLL is lost"
+    );
+    assert!(plat.verify_quick(&staged_dir, false).is_err());
+
+    // (b) Legacy standalone single-file exe (>= 4 MiB, no companion DLL) passes verify_quick.
+    let legacy_dir = root.join("legacy-stage");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::File::create(legacy_dir.join("acme.exe"))
+        .unwrap()
+        .set_len(4 * 1024 * 1024)
+        .unwrap();
+    assert!(plat.verify_quick(&legacy_dir, false).is_ok());
+    assert!(plat.verify_quick(&legacy_dir, true).is_err());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn same_version_digest_rebuild_failure_quarantines_and_survives_startup() {
+    struct SameVerPlatform {
+        receipt: Mutex<Option<LastApplyFailure>>,
+        cleared: AtomicBool,
+    }
+    impl Platform for SameVerPlatform {
+        fn version(&self) -> &str {
+            "1.0.0"
+        }
+        fn check(&self) -> Result<Option<Target>, String> {
+            Ok(None)
+        }
+        fn stage(&self, _r: Report<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        fn install(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn peek_last_apply_failure(&self) -> Option<LastApplyFailure> {
+            self.receipt.lock().unwrap().clone()
+        }
+        fn clear_last_apply_failure(&self) {
+            self.cleared.store(true, Ordering::SeqCst);
+            *self.receipt.lock().unwrap() = None;
+        }
+    }
+
+    let sha_a = "aa".repeat(32);
+    let sha_b = "bb".repeat(32);
+    let store = Arc::new(MemoryUpdateStore::new(StoreData {
+        installed_release: Some(InstalledRelease {
+            version: "1.0.0".to_owned(),
+            sha256: sha_a.clone(),
+            sequence: None,
+        }),
+        ..Default::default()
+    }));
+    let cfg = manual_cfg("acme", "1.0.0");
+
+    // 1. Crashed same-version rebuild (1.0.0, SHA_B) persists into failed_apply & quarantines.
+    let mk = |r| {
+        Arc::new(SameVerPlatform {
+            receipt: Mutex::new(r),
+            cleared: AtomicBool::new(false),
+        })
+    };
+    let crash = LastApplyFailure {
+        version: "1.0.0".to_owned(),
+        digest: Some(sha_b.clone()),
+        kind: ApplyFailureKind::ReplacementCrashed,
+        message: "same-ver rebuild crashed".to_owned(),
+    };
+    let (p1, p2) = (mk(Some(crash)), mk(None));
+    let p1_ref = p1.clone();
+    let mut svc1 = start_svc(&cfg, p1, store.clone());
+    poll_until(&mut svc1, |s| {
+        p1_ref.cleared.load(Ordering::SeqCst) && matches!(s.snapshot().state, View::Error(_))
+    });
+    assert!(store.load().unwrap().is_quarantined("1.0.0", Some(&sha_b)));
+    assert!(
+        svc1.failed_apply()
+            .is_some_and(|f| f.is_quarantined("1.0.0", Some(&sha_b)))
+    );
+    drop(svc1);
+
+    // 2. Subsequent startup on (1.0.0, SHA_A) does NOT clear failed_apply for (1.0.0, SHA_B).
+    let mut svc2 = start_svc(&cfg, p2, store.clone());
+    poll_until(&mut svc2, |s| s.snapshot().state == View::Idle);
+    assert!(store.load().unwrap().is_quarantined("1.0.0", Some(&sha_b)));
+    assert!(
+        svc2.failed_apply()
+            .is_some_and(|f| f.is_quarantined("1.0.0", Some(&sha_b)))
+    );
+    drop(svc2);
+
+    // 3. Matching (1.0.0, SHA_A) IS treated as already running and cleared.
+    let mut data = store.load().unwrap();
+    assert!(!data.is_failure_already_running("1.0.0", "1.0.0", Some(&sha_b)));
+    assert!(!data.clear_failed_apply_if_succeeded("1.0.0"));
+    data.record_apply_failure("1.0.0", Some(&sha_a), ApplyFailureKind::ReplacementCrashed);
+    assert!(data.is_failure_already_running("1.0.0", "1.0.0", Some(&sha_a)));
+    assert!(data.clear_failed_apply_if_succeeded("1.0.0") && data.failed_apply.is_none());
+
+    #[cfg(all(windows, feature = "in-app"))]
+    {
+        use crate::windows::receipt::{
+            peek_apply_failure_info_with_digest as peek_win, record_apply_failure_classified as rec,
+        };
+        let updates = tmp_dir("win-same-ver-rcpt");
+        rec(
+            &updates,
+            "1.0.0",
+            Some(&sha_b),
+            ApplyFailureKind::ReplacementCrashed,
+            "crashed",
+        );
+        assert_eq!(
+            peek_win(&updates, "1.0.0", None, Some(&sha_a), None)
+                .unwrap()
+                .digest
+                .as_deref(),
+            Some(sha_b.as_str())
+        );
+        rec(
+            &updates,
+            "1.0.0",
+            Some(&sha_a),
+            ApplyFailureKind::ReplacementCrashed,
+            "crashed",
+        );
+        assert!(peek_win(&updates, "1.0.0", None, Some(&sha_a), None).is_none());
+        std::fs::remove_dir_all(&updates).ok();
+    }
 }

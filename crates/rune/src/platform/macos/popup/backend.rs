@@ -7,7 +7,7 @@ use std::rc::Rc;
 use objc2::MainThreadMarker;
 use objc2::rc::{Retained, Weak};
 use objc2_app_kit::{NSApplication, NSEventType, NSWindow};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::geometry::{
     MacScreenMetrics, ResolvedMacPopupFrame, parent_local_to_screen_top_left,

@@ -571,13 +571,13 @@ impl<S: 'static> TypedPage<S> {
             && let Some(on_rest) = self.on_rest
         {
             invoked_hook = true;
-            stale |= rt.update_if(|s, tx| on_rest(s, tx));
+            stale |= rt.update_if(on_rest);
         }
         if action.invoke_memory_warning()
             && let Some(on_memory_warning) = self.on_memory_warning
         {
             invoked_hook = true;
-            stale |= rt.update_if(|s, tx| on_memory_warning(s, tx));
+            stale |= rt.update_if(on_memory_warning);
         }
         if invoked_hook {
             #[cfg(target_os = "android")]
@@ -602,6 +602,7 @@ impl<S: 'static> TypedPage<S> {
         }
     }
 
+    #[cfg(target_os = "android")]
     pub(in super::super) fn notify_clock_change_inner(&mut self, kind: crate::ClockChangeKind) {
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
@@ -733,7 +734,7 @@ impl<S: 'static> TypedPage<S> {
         }
         self.clipboard.flush_core(rt.core_mut());
         if outcome.drew {
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.notify_ready_after_draw();
         }
@@ -755,7 +756,7 @@ impl<S: 'static> TypedPage<S> {
         }
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     pub(in super::super) fn inspect_with_driver_inner(
         &mut self,
         env: StackEnv,

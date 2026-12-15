@@ -24,7 +24,7 @@ fn elements_and_nodes_stay_small() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(el, 160, "El must stay packed at 160 bytes");
-        assert_eq!(node, 144, "Node must stay packed at 144 bytes");
+        assert_eq!(node, 136, "Node must stay packed at 136 bytes");
         assert_eq!(std::mem::size_of::<crate::el::Visual>(), 32, "Visual must stay packed at 32 bytes");
         assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 48, "CompactStyle must stay packed at 48 bytes");
         assert!(std::mem::size_of::<super::types::NodeCold>() <= 160, "NodeCold must stay compact (<= 160 bytes)");
@@ -34,7 +34,7 @@ fn elements_and_nodes_stay_small() {
         assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112, "TextSpec must stay packed at 112 bytes");
         assert!(std::mem::size_of::<super::paint::keep::PaintRec>() <= 64, "PaintRec must stay packed to <= 64 bytes");
     }
-    assert!(el <= 160 && node <= 144, "El is {el} bytes and Node {node}");
+    assert!(el <= 160 && node <= 136, "El is {el} bytes and Node {node}");
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn packed_node_interned_tables_preserve_inheritance_memo_reuse_and_gauge() {
         } else {
             Spring::new(0.42, 0.0)
         };
-        let memo_rows = memo("packed-rows", 0u32, || {
+        let memo_rows = memo("memo-root", 0u32, || {
             col().key("memo-root").padding(6.0).children((0..8).map(|i| {
                 el().key(format!("row-{i}")).size(40.0, 16.0).padding(6.0)
             }))
@@ -547,4 +547,93 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
             assert_eq!(got, expected_box, "{k} layout box must stay exact after relayout");
         }
     }
+}
+
+/// `LayerHost<S>` stores both `LayerHostCore` and `Runtime<S>` behind `Box`, so moving or
+/// returning `LayerHost<S>` across attach frames never puts `S` or `RuntimeCore` on the stack.
+#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
+#[test]
+fn layer_host_stays_compact_and_independent_of_state_size() {
+    let unit = std::mem::size_of::<crate::embed::LayerHost<()>>();
+    let large = std::mem::size_of::<crate::embed::LayerHost<[u8; 65_536]>>();
+    assert_eq!(large, unit, "LayerHost<S> size must not grow with state S");
+    #[cfg(target_pointer_width = "64")]
+    assert!(unit <= 256, "LayerHost<()> must stay compact on 64-bit (<= 256 bytes), got {unit}");
+}
+
+/// Passing a pre-boxed 512 KiB state `Box<S>` into `runtime_for_configured` on a 1 MB thread
+/// stack must succeed even at `opt-level = 0`, proving `runtime_for_configured` + `Runtime::boxed`
+/// + `RuntimeCore::init_at` never copy `S` or `RuntimeCore` through `S`-generic stack frames.
+#[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+#[test]
+fn debug_runtime_for_configured_keeps_512_kib_boxed_state_off_1_mb_stack() {
+    type HalfMeg = [u8; 512 * 1024];
+
+    let handle = std::thread::Builder::new()
+        .name("rune-512k-boxed-state-stack".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let state: Box<HalfMeg> = vec![1u8; 512 * 1024]
+                .into_boxed_slice()
+                .try_into()
+                .expect("512 KiB boxed slice converts to boxed array in place");
+            let spec = crate::AppSpec::new(
+                "half-meg-boxed",
+                (120.0, 80.0),
+                || unreachable!("runtime_for_configured uses caller-supplied Box<S>"),
+                |_: &HalfMeg, _: &mut crate::Cx<HalfMeg>| el(),
+            );
+            let rt = crate::tooling::runtime_for_configured(
+                &spec,
+                state,
+                spec.size,
+                Env::new(true, 1.0),
+                std::sync::Arc::new(|| {}),
+                None,
+            );
+            rt.state.iter().map(|&b| usize::from(b)).sum::<usize>()
+        })
+        .expect("spawn 1 MB stack thread");
+    assert_eq!(
+        handle.join().expect("512 KiB boxed state launch must not overflow 1 MB stack"),
+        512 * 1024
+    );
+}
+
+/// Full `AppSpec::new` -> `App::new` -> `into_parts` -> `runtime_for_configured` chain with a
+/// 64 KiB by-value `init` state (>5x the reported 11.8 KiB iOS state) fits comfortably on a 1 MB
+/// thread stack even at `opt-level = 0`.
+#[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+#[test]
+fn debug_app_into_parts_and_runtime_for_configured_fit_on_1_mb_stack() {
+    struct LargeState {
+        bytes: [u8; 64 * 1024],
+    }
+
+    let handle = std::thread::Builder::new()
+        .name("rune-64k-app-launch-stack".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let spec = crate::AppSpec::new(
+                "large-64k",
+                (120.0, 80.0),
+                || LargeState { bytes: [1; 64 * 1024] },
+                |_: &LargeState, _: &mut crate::Cx<LargeState>| el(),
+            );
+            let (spec, state, _shared, runtime_config) = crate::App::new(spec).into_parts(None);
+            let rt = crate::tooling::runtime_for_configured(
+                &spec,
+                state,
+                spec.size,
+                Env::new(true, 1.0),
+                std::sync::Arc::new(|| {}),
+                Some(runtime_config),
+            );
+            rt.state.bytes.iter().map(|&b| usize::from(b)).sum::<usize>()
+        })
+        .expect("spawn 1 MB stack thread");
+    assert_eq!(
+        handle.join().expect("64 KiB App::into_parts + runtime_for_configured must not overflow 1 MB stack"),
+        64 * 1024
+    );
 }

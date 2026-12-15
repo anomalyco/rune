@@ -9,7 +9,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Last pointer location observed on a Wayland Rune surface (a winit window or a layer-shell
 /// overlay/catcher).

@@ -6,7 +6,7 @@ use crate::render::{Gpu, Renderer, SurfaceSetupError};
 
 use super::{
     WideColorBlend, WideColorDepth, apply_wide_color_depth, blend_target, configure_checked,
-    effective_srgb_blend_for_config, surface_config_with_latency,
+    effective_srgb_blend_for_config, surface_config_with_present_mode,
 };
 
 /// What a host asks of every surface it configures and the renderer that draws into it.
@@ -19,6 +19,8 @@ pub(crate) struct SurfaceParams<'a> {
     pub(crate) wide_color_blend: WideColorBlend,
     pub(crate) wide_color_depth: WideColorDepth,
     pub(crate) vsync: bool,
+    /// Explicit swap-chain presentation mode override (`App::present_mode`, `OverlaySpec::present_mode`).
+    pub(crate) present_mode: Option<wgpu::PresentMode>,
     /// `desired_maximum_frame_latency` (`window::frame_latency`).
     pub(crate) frame_latency: u32,
     pub(crate) prewarm_effects: crate::PrewarmEffects,
@@ -38,9 +40,10 @@ pub(crate) fn configure_surface<T>(
     adjust: impl FnOnce(&mut wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>) -> Result<T, SurfaceSetupError>,
     refused: impl FnOnce() -> String,
 ) -> Result<(wgpu::SurfaceConfiguration, T), SurfaceSetupError> {
-    let (mut config, translucent) = surface_config_with_latency(
+    let (mut config, translucent) = surface_config_with_present_mode(
         surface, &gpu.adapter, size, params.srgb_blend, params.frame_callback_paced,
-        params.wide_color, params.wide_color_blend, params.vsync, params.frame_latency,
+        params.wide_color, params.wide_color_blend, params.vsync, params.present_mode,
+        params.frame_latency,
     )
     .ok_or_else(|| SurfaceSetupError::unsupported(unsupported))?;
     let answer = adjust(&mut config, translucent)?;
@@ -96,11 +99,11 @@ pub(crate) fn build_renderer(
     }
     renderer.attach_gpu(gpu);
     renderer.set_srgb_blend(effective_srgb_blend);
-    renderer.set_prewarm_effects(host_prewarm_effects(
+    renderer.core.set_prewarm_effects_if_hooked(host_prewarm_effects(
         params.prewarm_effects,
         gpu.adapter.get_info().device_type,
     ));
-    renderer.set_prewarm_shaders(params.prewarm_shaders.iter().cloned());
+    crate::runtime::hooks::set_prewarm_shaders(&mut renderer, params.prewarm_shaders);
     Ok(renderer)
 }
 

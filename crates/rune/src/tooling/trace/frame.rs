@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::io::Write;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 
 #[cfg(test)]

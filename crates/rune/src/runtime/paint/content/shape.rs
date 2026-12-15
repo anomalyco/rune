@@ -277,6 +277,7 @@ impl RuntimeCore {
         }
         self.note_atlas_miss_recovery();
         self.images.end_frame();
+        self.motion.or_non_text_fill_animating(build_anim);
         if was_idle && self.motion.flights().is_empty() {
             let sources = self.motion.anim_sources();
             let other_anim = self.animating
@@ -294,7 +295,7 @@ impl RuntimeCore {
     /// independent leaf slices outside captured/transformed/retained/cached layers, validates all
     /// dirty leaves before mutating any state, and triggers a race re-wake if a concurrent bump
     /// lands between snapshot, resolve, and publish.
-    pub(in crate::runtime) fn try_splice_active_shapes(&mut self) -> bool {
+    pub(in crate::runtime) fn try_splice_active_shapes_impl(&mut self) -> bool {
         struct ActivePatch {
             node_idx: usize,
             node_id: NodeId,
@@ -369,7 +370,7 @@ impl RuntimeCore {
                 || slot.isolate_sensitive
                 || slot.emit.direct_turn.is_some()
                 || !slot.emit.cover_is_none
-                || inh.turn != 0
+                || self.paint.inh_mod_of(&inh).turn != 0
                 || inh.in_cache()
                 || inh.skip_paint()
                 || inh.anchor_hidden()
@@ -437,6 +438,12 @@ impl RuntimeCore {
                 ok = false; break;
             }
             shape_patch::apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
+            let host_dots = self.paint.host_dot_cycles();
+            if shape_patch::slice_overlaps_host_dot_cycles(&self.instances[abs_start..abs_end], host_dots)
+                || shape_patch::slice_overlaps_host_dot_cycles(&scratch[scratch_start..scratch_end], host_dots)
+            {
+                ok = false; break;
+            }
             patches.push(ActivePatch {
                 node_idx: i,
                 node_id: n.id,
@@ -576,7 +583,7 @@ impl RuntimeCore {
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
             if let Some(shape) = resolved.as_deref() {
-                let flags = shape_patch::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
+                let flags = crate::runtime::hooks::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
                 if flags.unquantized_tri {
                     self.paint.keep.node_unquantized_tri = true;
                     if self.paint.has_open_retained_capture() {

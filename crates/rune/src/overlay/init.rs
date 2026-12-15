@@ -118,7 +118,7 @@ impl OverlayCore {
             backoff: Default::default(),
             hidden_pace: Default::default(),
             app_woken: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_wake: None,
             #[cfg(target_os = "windows")]
             slot_wake: None,
@@ -141,6 +141,7 @@ impl OverlayCore {
             wide_color_blend: crate::WideColorBlend::Linear,
             wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
+            present_mode: None,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,
             frame_hold: Default::default(),
@@ -159,6 +160,7 @@ impl OverlayCore {
             key_hold: keys::KeyHold::default(),
             after_hidden: after_hidden::AfterHiddenState::default(),
             after_presented: crate::frame::after_presented::AfterPresentedTracker::default(),
+            after_committed: committed::AfterCommittedState::default(),
             activation_tokens: requests::ActivationTokens::default(),
             outside_namespace: None,
             outside_all_outputs: false,
@@ -169,6 +171,12 @@ impl OverlayCore {
             closed: false,
             #[cfg(test)]
             layer_frame_pending: false,
+            #[cfg(test)]
+            test_presented_once: false,
+            #[cfg(test)]
+            test_present_mode: None,
+            #[cfg(test)]
+            test_layer_can_present: None,
             #[cfg(test)]
             test_window_backing: false,
             #[cfg(test)]

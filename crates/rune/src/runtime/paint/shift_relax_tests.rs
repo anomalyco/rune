@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, TextStyle, col, el, row, text};
+use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, TextStyle, WheelEvent, col, el, row, text};
 use crate::render::{KIND_LAYER, KIND_LAYER_END};
 
 fn rgb(r: f32, g: f32, b: f32) -> Color {
@@ -215,9 +215,9 @@ fn shift_reuses_clip_radius_corners_nested_and_dirty_child_bit_exact() {
         for _ in 0..90 { r.frame(1.0 / 120.0); }
     }
     rt.paint.keep.force_copy = true;
-    rt.wheel(200.0, 200.0, -8.0);
+    rt.wheel_event(WheelEvent::new(0.0, -8.0).at(200.0, 200.0).notch(true));
     rt.frame(1.0 / 120.0);
-    fresh.wheel(200.0, 200.0, -8.0);
+    fresh.wheel_event(WheelEvent::new(0.0, -8.0).at(200.0, 200.0).notch(true));
     fresh.paint.keep.off_once = true;
     fresh.frame(1.0 / 120.0);
     assert!(rt.paint.keep.last_kept > 0, "rounded cards must shift-reuse before child mutation");
@@ -302,7 +302,7 @@ fn shift_reclip_with_inner_layer_preserves_no_clip() {
         w_rt.set(next_w);
         w_fresh.set(next_w);
         for r in [&mut strict, &mut rt, &mut fresh] {
-            r.wheel(150.0, 150.0, -3.0);
+            r.wheel_event(WheelEvent::new(0.0, -3.0).at(150.0, 150.0).notch(true));
         }
         strict.frame(1.0 / 120.0);
         rt.frame(1.0 / 120.0);
@@ -594,7 +594,7 @@ fn shift_refuses_stationary_outer_group_rect_with_overflowing_group_hidden_child
         // while hidden-btn scrolls from 70..90 -> 65..85 across outer_group_rect's bottom edge 80.
         for step in 0..3 {
             for r in [&mut strict, &mut copy, &mut fresh] {
-                r.wheel(130.0, 100.0, -5.0);
+                r.wheel_event(WheelEvent::new(0.0, -5.0).at(130.0, 100.0).notch(true));
             }
             strict.frame(1.0 / 120.0);
             copy.frame(1.0 / 120.0);
@@ -822,7 +822,20 @@ fn shift_reuses_offscreen_rounded_and_isolated_rows_in_offscreen_mode() {
 
 #[test]
 fn reclip_fade_origin_gate_and_shift_rec_invariants() {
-    assert_eq!(std::mem::size_of::<ShiftRec>(), 64);
+    assert_eq!(std::mem::size_of::<ShiftRec>(), 48);
+    // ShiftRec deduplicated origin side-table preserves bit-exact [f32; 4] including -0.0.
+    let mut origins = Vec::new();
+    assert_eq!(super::intern_shift_origin(&mut origins, [0.0; 4]), 0);
+    assert!(origins.is_empty());
+    let neg_zero = [-0.0f32, 0.0, 0.0, 0.0];
+    let id_nz = super::intern_shift_origin(&mut origins, neg_zero);
+    assert_eq!(id_nz, 1, "-0.0 must not collapse onto +0.0 sentinel 0");
+    assert_eq!(super::resolve_shift_origin(&origins, id_nz).map(f32::to_bits), neg_zero.map(f32::to_bits));
+    let o1 = [12.5, -240.25, 12.5, -240.25];
+    let id1 = super::intern_shift_origin(&mut origins, o1);
+    assert_eq!(id1, 2);
+    assert_eq!(super::intern_shift_origin(&mut origins, o1), id1, "identical origin deduplicates");
+    assert_eq!(super::resolve_shift_origin(&origins, id1).map(f32::to_bits), o1.map(f32::to_bits));
     let existing = ANY_SEEN | SHIFT_VIS | SHIFT_OFF | INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_HIT
         | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE | SELF_LAYER;
     assert_eq!(existing & INNER_GROUP_HIDDEN, 0);

@@ -6,11 +6,11 @@
 use crate::drag_out::DragImage;
 
 /// Hard pixel dimension cap for a Wayland drag icon surface.
-#[cfg_attr(not(any(feature = "png", test)), allow(dead_code))]
+#[cfg(feature = "png")]
 pub(crate) const MAX_ICON_DIM: u32 = 4096;
 
 /// Hard decoded byte cap for a Wayland drag icon surface (64 MiB).
-#[cfg_attr(not(any(feature = "png", test)), allow(dead_code))]
+#[cfg(feature = "png")]
 pub(crate) const MAX_ICON_BYTES: usize = 64 * 1024 * 1024;
 
 /// How to apply the hotspot offset when attaching a buffer to a `wl_surface`.

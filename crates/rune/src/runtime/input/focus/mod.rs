@@ -322,17 +322,19 @@ fn landmark_of(nodes: &[Node], i: usize) -> Option<usize> {
 
 /// Window caption buttons and Linux frame resize edges stay outside modal isolation.
 fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
-    matches!(n.key.as_deref(), Some(crate::titlebar::BUTTONS_KEY | crate::titlebar::EDGES_KEY))
-        && n.parent().and_then(|p| nodes.get(p)).is_some_and(|p| p.key.as_deref() == Some(crate::titlebar::FRAME_KEY))
+    matches!(
+        n.key.as_deref(),
+        Some(crate::titlebar::BUTTONS_KEY | crate::titlebar::EDGES_KEY | crate::titlebar::HEADERBAR_KEY)
+    ) && n.parent().and_then(|p| nodes.get(p)).is_some_and(|p| p.key.as_deref() == Some(crate::titlebar::FRAME_KEY))
 }
 
 /// Whether `candidate` is `root` or a descendant of `root`.
-fn node_in_subtree(nodes: &[Node], candidate: usize, root: usize) -> bool {
+pub(in crate::runtime) fn node_in_subtree(nodes: &[Node], candidate: usize, root: usize) -> bool {
     ancestor_indices(nodes, Some(candidate)).any(|k| k == root)
 }
 
 /// Whether node `n` matches a modal scope selector `key` (key, path, or keyed suffix).
-fn matches_scope_key(n: &Node, key: &str, has_slash: bool) -> bool {
+pub(super) fn matches_scope_key(n: &Node, key: &str, has_slash: bool) -> bool {
     n.named(key)
         || (has_slash && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/'))
             || crate::runtime::element_path::keyed_suffix_matches(&n.path, key)))
@@ -380,7 +382,7 @@ fn resolve_modal_host(
 }
 
 /// Nearest enclosing [`El::portal`](crate::El::portal) root's live logical owner outside `cur`.
-fn portal_owner_in(
+pub(super) fn portal_owner_in(
     nodes: &[Node],
     cur: usize,
     is_exiting: &impl Fn(usize) -> bool,
@@ -733,8 +735,8 @@ mod keyboard_only_tests;
 
 #[cfg(test)]
 mod landmark_entry_tests;
-
-
+#[cfg(test)]
+mod step_in_tests;
 #[cfg(test)]
 mod group_ring_tests;
 

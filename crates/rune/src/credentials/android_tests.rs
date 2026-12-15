@@ -197,7 +197,7 @@ fn versioned_blob_framing_validates_bounds_versions_and_base64() {
     assert!(matches!(parse_blob(&[]), Err(CredentialError::Failed(_))));
     assert!(matches!(parse_blob(&[BLOB_VERSION]), Err(CredentialError::Failed(_))));
     assert!(matches!(
-        parse_blob(&vec![BLOB_VERSION; MIN_BLOB_LEN - 1]),
+        parse_blob(&[BLOB_VERSION; MIN_BLOB_LEN - 1]),
         Err(CredentialError::Failed(_))
     ));
     let mut oversized = vec![BLOB_VERSION; MAX_BLOB_LEN + 1];
@@ -329,7 +329,7 @@ impl FakeAndroidKeystore {
     }
 
     fn keystream_byte(epoch: u64, iv: &[u8; GCM_IV_LEN], idx: usize) -> u8 {
-        let mut h = blake3::Hasher::new();
+        let mut h = rune_core::blake3::Hasher::new();
         h.update(b"fake-keystore-stream");
         h.update(&epoch.to_le_bytes());
         h.update(iv);
@@ -338,7 +338,7 @@ impl FakeAndroidKeystore {
     }
 
     fn compute_tag(epoch: u64, iv: &[u8; GCM_IV_LEN], aad: &[u8], ct: &[u8]) -> [u8; GCM_TAG_LEN] {
-        let mut h = blake3::Hasher::new();
+        let mut h = rune_core::blake3::Hasher::new();
         h.update(b"fake-keystore-gcm-tag");
         h.update(&epoch.to_le_bytes());
         h.update(iv);

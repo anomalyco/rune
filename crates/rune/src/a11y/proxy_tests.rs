@@ -2,11 +2,11 @@
 
 use std::cell::Cell;
 
-use accesskit::{
+use rune_a11y::{
     Action as Ak, ActionData, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler,
     Node, NodeId, Point, Rect, TextDirection, Toggled, TreeId, TreeUpdate,
 };
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::tests_support::{ak_node, press_key};
 use super::{Actions, Activation, Deactivation};
@@ -35,7 +35,7 @@ impl TreeMirror {
             self.nodes.insert(id, node);
         }
         self.parent.clear();
-        let mut live = rustc_hash::FxHashSet::default();
+        let mut live = rune_core::fx::FxHashSet::default();
         let mut stack: Vec<NodeId> = self.root.into_iter().collect();
         while let Some(id) = stack.pop() {
             if !live.insert(id) { continue; }
@@ -339,8 +339,11 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
     assert!(clipped_x.iter().zip(original_rtl_x).all(|(a, b)| (a - b).abs() < 1e-4));
     assert_eq!(mirror.nodes[&grid_id].bounds(), Some(Rect::new(40.0, 85.0, 140.0, 100.0)));
 
-    // Unchanged repaint must skip the tree walk completely.
+    // Unchanged idle frame and unchanged paint-only repaint both skip the tree walk completely.
+    rt.frame(0.0);
+    assert!(rt.a11y_update().is_none());
     let paints = rt.paint_count();
+    rt.window_focus(false);
     rt.frame(0.0);
     assert!(rt.paint_count() > paints);
     assert!(rt.a11y_update().is_none());

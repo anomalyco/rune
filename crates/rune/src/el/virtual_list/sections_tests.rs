@@ -69,7 +69,7 @@ fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
 #[test]
 fn grid_row_map_and_virtual_list_section_bookkeeping() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain 144 bytes");
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
 
     // 3 sections: header 0 + 5 tiles (1..6), header 6 + 0 tiles (empty), header 7 + 3 tiles (8..11).
     let full_rows: Rc<[GridFullRow]> = Rc::from([

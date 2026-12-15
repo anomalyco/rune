@@ -259,31 +259,18 @@ pub(super) fn dispatch_with_target(
                         guard.host.native_window = incoming;
                     }
                     if !guard.host.native_window.is_null() {
-                        let srgb_blend = guard.host.stack.top_srgb_blend();
-                        let transparent = guard.host.stack.top_transparent();
+                        let (srgb_blend, transparent, present_mode) = (guard.host.stack.top_srgb_blend(), guard.host.stack.top_transparent(), guard.host.stack.top_present_mode());
                         let (res, gpu_replaced) = if let Some(surface) = &mut guard.host.surface {
                             let prev_gpu_gen = surface.gpu_generation();
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
                             let res = unsafe {
-                                surface.attach_native_window(
-                                    guard.host.native_window.cast::<c_void>(),
-                                    viewport,
-                                    scale,
-                                    srgb_blend,
-                                    transparent,
-                                )
+                                surface.attach_native_window(guard.host.native_window.cast::<c_void>(), viewport, scale, srgb_blend, transparent, present_mode)
                             };
                             (res, surface.gpu_generation() != prev_gpu_gen)
                         } else {
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
                             let res = unsafe {
-                                AndroidSurface::from_native_window(
-                                    guard.host.native_window.cast::<c_void>(),
-                                    viewport,
-                                    scale,
-                                    srgb_blend,
-                                    transparent,
-                                )
+                                AndroidSurface::from_native_window(guard.host.native_window.cast::<c_void>(), viewport, scale, srgb_blend, transparent, present_mode)
                             }
                             .map(|(surface, size, applied_scale)| {
                                 guard.host.surface = Some(surface);

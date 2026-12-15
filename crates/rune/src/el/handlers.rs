@@ -5,6 +5,8 @@ mod drag_drop;
 #[cfg(test)]
 mod erased_extra_tests;
 #[cfg(test)]
+mod erased_setters_tests;
+#[cfg(test)]
 mod erased_tests;
 mod handles;
 #[cfg(test)]
@@ -291,19 +293,30 @@ impl Drag {
     }
 }
 
-/// What a press on an element does to the window (`El::window_drag`, `El::no_window_drag`,
-/// `El::window_resize`).
+/// What a press on an element does to the window (`El::window_drag`, `El::window_drag_only`,
+/// `El::no_window_drag`, `El::window_resize`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WindowDrag {
     /// Nothing of its own: a press goes to what's under it.
     #[default]
     None,
-    /// A press moves the window, and a double press zooms it.
+    /// A press moves the window, and a double press zooms or minimises it.
     Drag,
-    /// A press stays here, inside a `Drag` or `Resize` element, and does nothing to the window.
+    /// A press moves the window, and a double press does not zoom or minimise it.
+    DragOnly,
+    /// A press stays here, inside a `Drag`, `DragOnly`, or `Resize` element, and does nothing to the window.
     NoDrag,
     /// A press starts an OS/compositor-driven window resize from this edge or corner.
     Resize(crate::ResizeEdge),
+}
+
+impl WindowDrag {
+    /// Whether this element moves the window on press (`El::window_drag` or
+    /// `El::window_drag_only`).
+    #[inline(always)]
+    pub(crate) const fn is_drag(self) -> bool {
+        matches!(self, Self::Drag | Self::DragOnly)
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<WindowDrag>() == 1);
@@ -327,7 +340,7 @@ pub(crate) fn merge_chain_flags(tx: &mut Tx, (prev_live, prev_local): (bool, boo
 }
 
 pub(crate) type A11yActionFn =
-    Rc<dyn Fn(crate::states::States<'_>, &str, accesskit::Action, &mut Tx) -> bool>;
+    Rc<dyn Fn(crate::states::States<'_>, &str, rune_a11y::Action, &mut Tx) -> bool>;
 pub(crate) type MagicTapFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx) -> bool>;
 pub(crate) type BackGestureFn = Rc<dyn Fn(crate::states::States<'_>, crate::BackGestureEvent, &mut Tx) -> bool>;
 pub(crate) type AnimCompleteFn = Rc<dyn Fn(crate::states::States<'_>, u64, bool, &mut Tx)>;

@@ -1,0 +1,354 @@
+use std::rc::Rc;
+
+use rune::{Cx, El, Env, Runtime, Transition, col, el, row, text};
+
+use crate::{
+    Combobox, ComboboxEvent, ComboboxOption, ComboboxState, DEFAULT_MARGIN, ErasedCombobox,
+    FloatingPlacement, HoverCard, Lens, Menu, MenuItem, Placement, Popover, Select, SelectOption,
+    Tooltip, pin_lens, root,
+};
+
+fn find_el<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        .unwrap_or_else(|| panic!("missing element keyed {key:?}"))
+}
+
+fn xywh_to_edges(r: [f32; 4]) -> [f32; 4] {
+    [r[0], r[1], r[0] + r[2], r[1] + r[3]]
+}
+
+#[test]
+fn floating_placement_apply_clamps_margin_and_matches_compute() {
+    #[derive(Clone, Copy)]
+    struct Case {
+        anchor_x: f32,
+        anchor_y: f32,
+        margin: f32,
+        fit: bool,
+    }
+
+    fn view(s: &Case, _: &mut Cx<Case>) -> El {
+        let fp = FloatingPlacement::new(Placement::BottomStart)
+            .margin(s.margin)
+            .fit(s.fit);
+        let panel = fp.apply(el().key("panel").size(100.0, 40.0), "anchor");
+        col()
+            .size(320.0, 240.0)
+            .child(el().key("anchor").absolute(s.anchor_x, s.anchor_y).size(40.0, 10.0))
+            .child(panel)
+    }
+
+    let run = |case: Case| {
+        let mut rt = Runtime::new(case, view, (320.0, 240.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.presented("panel").expect("panel presented").0
+    };
+
+    assert_eq!(FloatingPlacement::new(Placement::BottomStart).margin_points(), DEFAULT_MARGIN);
+    assert_eq!(FloatingPlacement::new(Placement::BottomStart).margin(24.0).margin_points(), 24.0);
+    assert_eq!(FloatingPlacement::new(Placement::BottomStart).margin(0.0).margin_points(), 0.0);
+    assert_eq!(FloatingPlacement::new(Placement::BottomStart).margin(-5.0).margin_points(), 0.0);
+    assert_eq!(FloatingPlacement::new(Placement::BottomStart).margin(f32::NAN).margin_points(), 0.0);
+    assert_eq!(FloatingPlacement::new(Placement::BottomStart).margin(f32::INFINITY).margin_points(), 0.0);
+
+    // Near top-left edge: margin(24.0) clamps both x and y to 24.0 pt and matches compute().
+    let fp24 = FloatingPlacement::new(Placement::BottomStart).margin(24.0);
+    let expected24 = fp24.compute([0.0, 0.0, 40.0, 10.0], (100.0, 40.0), (320.0, 240.0)).rect;
+    let r24 = run(Case { anchor_x: 0.0, anchor_y: 0.0, margin: 24.0, fit: true });
+    assert_eq!(r24, [24.0, 24.0, 100.0, 40.0]);
+    assert_eq!(xywh_to_edges(r24), expected24);
+
+    // Near top-right edge with fit(false): margin(24.0) clamps right edge to 320 - 24 = 296.
+    let expected_right = fp24.compute([280.0, 0.0, 320.0, 10.0], (100.0, 40.0), (320.0, 240.0)).rect;
+    let r_right = run(Case { anchor_x: 280.0, anchor_y: 0.0, margin: 24.0, fit: false });
+    assert_eq!(xywh_to_edges(r_right), expected_right);
+    assert_eq!(r_right[0] + r_right[2], 296.0);
+
+    // margin(0.0) allows flush 0.0 pt placement against the window edge.
+    let r0 = run(Case { anchor_x: 0.0, anchor_y: 0.0, margin: 0.0, fit: true });
+    assert_eq!(r0, [0.0, 14.0, 100.0, 40.0]);
+
+    // margin(f32::NAN) sanitizes to 0.0 pt (not default 8.0 pt).
+    let r_nan = run(Case { anchor_x: 0.0, anchor_y: 0.0, margin: f32::NAN, fit: true });
+    assert_eq!(r_nan, [0.0, 14.0, 100.0, 40.0]);
+}
+
+#[derive(Clone, Copy)]
+enum HookMode {
+    TransitionNoneOnly,
+    TransitionNoneThenWrapOpacity,
+    TransitionOpacityThenWrapNone,
+}
+
+fn assert_overlay_margin_and_hooks<S: 'static>(
+    init: S,
+    view: fn(&S, &mut Cx<S>) -> El,
+    set_open: fn(&mut S, bool),
+    content_key: &str,
+    expected_margin: f32,
+    mode: HookMode,
+) {
+    let mut rt = Runtime::new(init, view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        set_open(s, true);
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let (rect, opacity) = rt
+        .presented(content_key)
+        .unwrap_or_else(|| panic!("missing presented overlay {content_key:?}"));
+    assert_eq!(rect[0], expected_margin, "{content_key} left margin: {rect:?}");
+    assert_eq!(rect[1], expected_margin, "{content_key} top margin: {rect:?}");
+
+    let info = find_el(&rt, content_key);
+    match mode {
+        HookMode::TransitionNoneOnly => {
+            assert!((opacity - 1.0).abs() < 1e-3, "{content_key}: Transition::none must open at opacity 1.0, got {opacity}");
+            assert_eq!(info.test_id, None);
+        }
+        HookMode::TransitionNoneThenWrapOpacity => {
+            assert!(opacity < 1.0, "{content_key}: wrap_anchored Transition::opacity must override .transition(none), got {opacity}");
+            assert_eq!(info.test_id.as_deref(), Some("wrapped-opacity"));
+        }
+        HookMode::TransitionOpacityThenWrapNone => {
+            assert!((opacity - 1.0).abs() < 1e-3, "{content_key}: wrap_anchored Transition::none must override .transition(opacity), got {opacity}");
+            assert_eq!(info.test_id.as_deref(), Some("wrapped-none"));
+        }
+    }
+}
+
+#[test]
+fn popover_margin_and_transition_wrap_order() {
+    struct State {
+        open: bool,
+        mode: HookMode,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut pop = Popover::new("pop")
+            .open(s.open)
+            .margin(20.0)
+            .placement(Placement::BottomStart)
+            .trigger(row().size(40.0, 10.0))
+            .content(col().size(120.0, 40.0));
+        pop = match s.mode {
+            HookMode::TransitionNoneOnly => pop.transition(Transition::none()),
+            HookMode::TransitionNoneThenWrapOpacity => pop
+                .transition(Transition::none())
+                .wrap_anchored(|a| a.transition(Transition::opacity()).test_id("wrapped-opacity")),
+            HookMode::TransitionOpacityThenWrapNone => pop
+                .transition(Transition::opacity())
+                .wrap_anchored(|a| a.transition(Transition::none()).test_id("wrapped-none")),
+        };
+        let mut layer = Vec::new();
+        let trigger = pop.build(&mut layer);
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+
+    for mode in [
+        HookMode::TransitionNoneOnly,
+        HookMode::TransitionNoneThenWrapOpacity,
+        HookMode::TransitionOpacityThenWrapNone,
+    ] {
+        assert_overlay_margin_and_hooks(
+            State { open: false, mode },
+            view,
+            |s, open| s.open = open,
+            "pop-content",
+            20.0,
+            mode,
+        );
+    }
+}
+
+#[test]
+fn select_margin_and_transition_wrap_order_combined_and_split() {
+    struct State {
+        open: bool,
+        split: bool,
+        mode: HookMode,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let opts = [SelectOption::new("a", "Alpha")];
+        let mut sel = Select::new("sel")
+            .options(&opts)
+            .open(s.open)
+            .margin(20.0)
+            .trigger(row().size(40.0, 10.0))
+            .surface(col().size(120.0, 40.0))
+            .render_option(|o| row().size(100.0, 20.0).child(text(o.label).a11y_hidden()));
+        sel = match s.mode {
+            HookMode::TransitionNoneOnly => sel.transition(Transition::none()),
+            HookMode::TransitionNoneThenWrapOpacity => sel
+                .transition(Transition::none())
+                .wrap_anchored(|a| a.transition(Transition::opacity()).test_id("wrapped-opacity")),
+            HookMode::TransitionOpacityThenWrapNone => sel
+                .transition(Transition::opacity())
+                .wrap_anchored(|a| a.transition(Transition::none()).test_id("wrapped-none")),
+        };
+        let mut layer = Vec::new();
+        let trigger = if s.split {
+            let t = Select::new("sel")
+                .options(&opts)
+                .open(s.open)
+                .trigger(row().size(40.0, 10.0))
+                .build_trigger();
+            sel.build_overlay(&mut layer);
+            t
+        } else {
+            sel.build(&mut layer)
+        };
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+
+    for split in [false, true] {
+        for mode in [
+            HookMode::TransitionNoneOnly,
+            HookMode::TransitionNoneThenWrapOpacity,
+            HookMode::TransitionOpacityThenWrapNone,
+        ] {
+            assert_overlay_margin_and_hooks(
+                State { open: false, split, mode },
+                view,
+                |s, open| s.open = open,
+                "sel-content",
+                20.0,
+                mode,
+            );
+        }
+    }
+}
+
+#[test]
+fn combobox_and_erased_combobox_margin_and_transition_wrap_order() {
+    struct State {
+        combo: ComboboxState,
+        split: bool,
+        erased: bool,
+        mode: HookMode,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let opts = [ComboboxOption::new("a", "Alpha")];
+        let mut layer = Vec::new();
+        let trigger = if s.erased {
+            let lens: Lens<ComboboxState> =
+                Rc::new(pin_lens(|st| &mut st.downcast::<State>().combo));
+            let mut cb = ErasedCombobox::new("cb", &s.combo, &opts, Rc::clone(&lens))
+                .margin(20.0)
+                .trigger(row().size(40.0, 10.0))
+                .surface(col().size(120.0, 60.0));
+            cb = match s.mode {
+                HookMode::TransitionNoneOnly => cb.transition(Transition::none()),
+                HookMode::TransitionNoneThenWrapOpacity => cb
+                    .transition(Transition::none())
+                    .wrap_anchored(|a| a.transition(Transition::opacity()).test_id("wrapped-opacity")),
+                HookMode::TransitionOpacityThenWrapNone => cb
+                    .transition(Transition::opacity())
+                    .wrap_anchored(|a| a.transition(Transition::none()).test_id("wrapped-none")),
+            };
+            if s.split {
+                let t = ErasedCombobox::new("cb", &s.combo, &opts, lens)
+                    .trigger(row().size(40.0, 10.0))
+                    .build_trigger();
+                cb.build_overlay(&mut layer);
+                t
+            } else {
+                cb.build(&mut layer)
+            }
+        } else {
+            let mut cb = Combobox::new("cb", &s.combo, &opts, |st: &mut State| &mut st.combo)
+                .margin(20.0)
+                .trigger(row().size(40.0, 10.0))
+                .surface(col().size(120.0, 60.0));
+            cb = match s.mode {
+                HookMode::TransitionNoneOnly => cb.transition(Transition::none()),
+                HookMode::TransitionNoneThenWrapOpacity => cb
+                    .transition(Transition::none())
+                    .wrap_anchored(|a| a.transition(Transition::opacity()).test_id("wrapped-opacity")),
+                HookMode::TransitionOpacityThenWrapNone => cb
+                    .transition(Transition::opacity())
+                    .wrap_anchored(|a| a.transition(Transition::none()).test_id("wrapped-none")),
+            };
+            if s.split {
+                let t = Combobox::new("cb", &s.combo, &opts, |st: &mut State| &mut st.combo)
+                    .trigger(row().size(40.0, 10.0))
+                    .build_trigger();
+                cb.build_overlay(&mut layer);
+                t
+            } else {
+                cb.build(&mut layer)
+            }
+        };
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+
+    for erased in [false, true] {
+        for split in [false, true] {
+            for mode in [
+                HookMode::TransitionNoneOnly,
+                HookMode::TransitionNoneThenWrapOpacity,
+                HookMode::TransitionOpacityThenWrapNone,
+            ] {
+                assert_overlay_margin_and_hooks(
+                    State { combo: ComboboxState::default(), split, erased, mode },
+                    view,
+                    |s, open| {
+                        if open {
+                            s.combo.step(ComboboxEvent::Toggle { current: None });
+                        } else {
+                            s.combo.close();
+                        }
+                    },
+                    "cb-content",
+                    20.0,
+                    mode,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tooltip_hover_card_and_menu_propagate_margin() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut layer = Vec::new();
+        let tip = Tooltip::new("tip")
+            .open(true)
+            .placement(Placement::BottomStart)
+            .margin(20.0)
+            .trigger(row().size(40.0, 10.0))
+            .content(col().size(80.0, 20.0))
+            .build(&mut layer);
+        let card = HoverCard::new("hc")
+            .open(true)
+            .placement(Placement::BottomStart)
+            .margin(20.0)
+            .trigger(row().size(40.0, 10.0))
+            .content(col().size(80.0, 20.0))
+            .build(&mut layer);
+        let menu = Menu::new("mn")
+            .open(true)
+            .placement(Placement::BottomStart)
+            .margin(20.0)
+            .trigger(row().size(40.0, 10.0))
+            .container(col().size(80.0, 24.0))
+            .item(MenuItem::new("a", "Alpha"))
+            .build_anchored(&mut layer);
+        root(col().w_full().h_full().child(tip).child(card).child(menu), layer)
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    for key in ["tip-tooltip", "hc-card", "mn-content"] {
+        let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key:?}"));
+        assert_eq!(rect[0], 20.0, "{key} left margin must clamp to 20.0: {rect:?}");
+    }
+}

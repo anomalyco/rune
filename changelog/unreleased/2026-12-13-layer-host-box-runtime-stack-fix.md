@@ -1,0 +1,1 @@
+- Fixed a Debug-build 1 MB main-thread stack overflow when attaching `LayerHost` on iOS (and embedded Apple, Android, and desktop hosts) by boxing `LayerHostCore` and `Runtime<S>` inside `LayerHost<S>`, keeping `App` state boxed through `PendingApp` and attach helpers, and initializing `RuntimeCore` in place via `RuntimeCore::init_at` (#6905).

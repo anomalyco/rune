@@ -109,7 +109,7 @@ impl WindowMonitor {
 
         let epoch = *self.epoch.get_or_insert(at);
         self.activity.on_outcome(at, outcome);
-        let (stages, ui_alloc) = self.attempt.take_for_encoded(seq);
+        let (stages, stage_alloc, ui_alloc) = self.attempt.take_for_encoded(seq);
         let host_attr = self.spans.take_for_encoded(seq);
         self.last_host_attribution = Some(host_attr);
 
@@ -158,6 +158,7 @@ impl WindowMonitor {
                 outcome,
                 work,
                 stages,
+                stage_alloc,
                 host_attr,
                 input_to_frame,
                 ui_alloc,
@@ -242,7 +243,12 @@ impl WindowMonitor {
         }
     }
 
-    pub(crate) fn record_post_frame_a11y(&mut self, target_seq: Option<u64>, dur: Duration) {
+    pub(crate) fn record_post_frame_a11y(
+        &mut self,
+        target_seq: Option<u64>,
+        dur: Duration,
+        extra_alloc: Option<procwatch::alloc::ThreadTraffic>,
+    ) {
         if self.capture.is_frozen() {
             return;
         }
@@ -256,6 +262,7 @@ impl WindowMonitor {
                 super::LastAttempt::Undrawn(seq) => (Some(seq), false),
             },
         };
+        let extra_alloc = allow_drawn_mutation.then_some(extra_alloc).flatten();
 
         let mut matched_seq = effective_seq;
         let mut updated_sample: Option<FrameSample> = None;
@@ -272,6 +279,9 @@ impl WindowMonitor {
                 .stages
                 .get_or_insert_with(StageTimes::default)
                 .add_stage(rune::FrameStage::A11y, dur);
+            if let Some(extra) = extra_alloc {
+                sample.ui_alloc = merge_traffic(sample.ui_alloc, extra);
+            }
             if let Some(prev_work) = sample.work {
                 let was_breached = prev_work >= self.config.work_budget;
                 let total_work = prev_work.saturating_add(dur);
@@ -281,8 +291,12 @@ impl WindowMonitor {
                 new_work = Some(total_work);
                 self.latency.replace_latest(total_work);
                 sample.rolling_p995 = self.latency.quantile(Quantile::P995);
-                self.stats_window
-                    .add_latest_stage(rune::FrameStage::A11y, dur, now_breached);
+                self.stats_window.add_latest_stage(
+                    rune::FrameStage::A11y,
+                    dur,
+                    extra_alloc.map(|a| a.bytes),
+                    now_breached,
+                );
             }
             updated_sample = Some(*sample);
         }
@@ -295,6 +309,7 @@ impl WindowMonitor {
                 rune::FrameStage::A11y,
                 dur,
                 new_work,
+                extra_alloc,
                 now_breached,
                 trigger_hit,
             )
@@ -308,6 +323,9 @@ impl WindowMonitor {
                 br.stages
                     .get_or_insert_with(StageTimes::default)
                     .add_stage(rune::FrameStage::A11y, dur);
+                if let Some(extra) = extra_alloc {
+                    br.ui_alloc = merge_traffic(br.ui_alloc, extra);
+                }
                 if let Some(w) = new_work {
                     br.work = Some(w);
                     if let Some(s) = updated_sample {
@@ -327,6 +345,9 @@ impl WindowMonitor {
                     .stages
                     .get_or_insert_with(StageTimes::default)
                     .add_stage(rune::FrameStage::A11y, dur);
+                if let Some(extra) = extra_alloc {
+                    peak.sample.ui_alloc = merge_traffic(peak.sample.ui_alloc, extra);
+                }
                 if let Some(w) = new_work {
                     peak.sample.work = Some(w);
                     if let Some(s) = updated_sample {
@@ -340,6 +361,9 @@ impl WindowMonitor {
                     }
                     if let Some(w) = new_work {
                         held.frame.set_work_and_breach(w, now_breached, trigger_hit);
+                    }
+                    if let Some(extra) = extra_alloc {
+                        held.frame.add_ui_alloc(extra);
                     }
                 }
             } else if let Some(sample) = updated_sample
@@ -443,6 +467,18 @@ impl WindowMonitor {
     }
 }
 
+#[inline]
+fn merge_traffic(
+    prev: Option<procwatch::alloc::ThreadTraffic>,
+    extra: procwatch::alloc::ThreadTraffic,
+) -> Option<procwatch::alloc::ThreadTraffic> {
+    match prev {
+        Some(base) => Some(base.saturating_add(extra)),
+        None if extra.bytes > 0 || extra.dealloc_bytes > 0 || extra.requests > 0 => Some(extra),
+        None => None,
+    }
+}
+
 pub(super) fn frame_work_parts(
     update_ms: Option<f64>,
     encode_ms: Option<f64>,
@@ -453,4 +489,88 @@ pub(super) fn frame_work_parts(
         return None;
     }
     Duration::try_from_secs_f64(total_ms / 1000.0).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use procwatch::alloc::ThreadTraffic;
+    use rune::{FrameOutcome, FrameStage};
+    use rune_present::{FrameExecPath, FramePacingCode};
+
+    use crate::export_ring::{AttemptRecord, ExportRing};
+    use crate::spans::HostAttribution;
+
+    #[test]
+    fn backfill_stage_accumulates_post_frame_a11y_ui_alloc_bytes_and_count() {
+        let now = rune::time::now();
+        let mut ring = ExportRing::try_new(8).expect("ring");
+        let _ = ring.record_attempt(AttemptRecord {
+            seq: 7,
+            epoch: now,
+            at: now,
+            outcome: FrameOutcome::Drawn,
+            work: Some(Duration::from_millis(2)),
+            stages: None,
+            stage_alloc: None,
+            host_attr: HostAttribution::Unavailable(crate::spans::HostSpanInvalidReason::NoAttempt),
+            input_to_frame: None,
+            ui_alloc: Some(ThreadTraffic { requests: 10, bytes: 4_096, dealloc_bytes: 1_024 }),
+            cache: None,
+            gpu_stats: None,
+            exec_path: FrameExecPath::Commit,
+            pacing_code: FramePacingCode::Tick,
+            paint_passes: 1,
+            present_wait: None,
+            breached: false,
+            trigger_hit: false,
+            quiet_threshold_us: 0,
+        });
+        let delta = ThreadTraffic { requests: 45, bytes: 131_072, dealloc_bytes: 31_072 };
+        let held = ring
+            .backfill_stage(
+                Some(7),
+                FrameStage::A11y,
+                Duration::from_millis(12),
+                Some(Duration::from_millis(14)),
+                Some(delta),
+                true,
+                false,
+            )
+            .expect("backfilled export frame");
+        assert!(held.frame.has_alloc());
+        assert_eq!(held.frame.ui_alloc_bytes(), 4_096 + 131_072);
+        assert_eq!(held.frame.ui_alloc_count, 10 + 45);
+        assert_eq!(held.frame.ui_net_alloc_bytes(), 3_072 + 100_000);
+        assert_eq!(ring.stage_alloc().get(FrameStage::A11y), (131_072, 100_000));
+        assert!(!held.frame.is_saturated());
+
+        // Saturation clamps cleanly at u32::MAX and sets EXPORT_FLAG_SATURATED.
+        let sat = ring
+            .backfill_stage(
+                Some(7),
+                FrameStage::A11y,
+                Duration::from_millis(1),
+                None,
+                Some(ThreadTraffic {
+                    requests: u64::from(u32::MAX),
+                    bytes: u64::from(u32::MAX),
+                    dealloc_bytes: 0,
+                }),
+                true,
+                false,
+            )
+            .expect("saturated backfill");
+        assert_eq!(sat.frame.ui_alloc_bytes(), u64::from(u32::MAX));
+        assert_eq!(sat.frame.ui_alloc_count, u32::MAX);
+        assert!(sat.frame.is_saturated());
+
+        // StatsWindow also accumulates backfilled allocation bytes in its rolling mean.
+        let mut sw = crate::stats_window::StatsWindow::new();
+        sw.push(None, None, None, Some(4_096), false);
+        assert_eq!(sw.mean_alloc_bytes(), Some(4_096.0));
+        sw.add_latest_stage(FrameStage::A11y, Duration::from_millis(12), Some(131_072), true);
+        assert_eq!(sw.mean_alloc_bytes(), Some((4_096 + 131_072) as f64));
+    }
 }

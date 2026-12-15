@@ -13,6 +13,7 @@ pub use rune_present::timing::encoded::{
 };
 pub use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub use rune_present::timing::fast_paths::FrameFastPaths;
+#[cfg(not(target_arch = "wasm32"))]
 pub use rune_present::timing::fast_paths::PacingFastPathSnapshot;
 pub use rune_present::timing::fast_paths::PaintKeepFastPathSnapshot;
 pub use rune_present::timing::fast_paths::PaintKeepMissReason;
@@ -21,6 +22,7 @@ pub use rune_present::timing::fast_paths::RemountBlockerCounts;
 pub use rune_present::timing::fast_paths::RemountFastPathSnapshot;
 pub use rune_present::timing::fast_paths::UploadFastPathSnapshot;
 pub use rune_present::timing::fast_paths::UploadRejectCounts;
+pub use rune_present::timing::build::{LayerTargetAllocEvent, PipelineBuildEvent};
 pub use rune_present::timing::gpu::{
     CompletedGpuTime, DamageFastPathSnapshot, DamageWholeReasons, FrameGpuStats, GpuMeta,
     damage_area_pct,
@@ -36,14 +38,21 @@ pub(crate) use rune_present::timing::stage::{
     StageScopeGuard, WindowObservability, active, emit, mask_outer_scope, obs_active,
 };
 
-/// Creates a `HostObservability` and installs Rune's text-stage hook whenever stage or
-/// observation callbacks are registered.
+/// Installs Rune's text-stage and renderer pipeline/layer build-observation hooks, once per
+/// process.
+fn install_observability_hooks() {
+    crate::frame::profile::install_text_hook();
+    rune_render::build_obs::install_default();
+}
+
+/// Creates a `HostObservability` and installs Rune's text-stage and render build-observation
+/// hooks whenever stage or observation callbacks are registered.
 #[inline]
 pub(crate) fn new_host_observability(
     obs: WindowObservability,
     window: Option<&str>,
 ) -> HostObservability {
-    HostObservability::new_with_hook(obs, window, crate::frame::profile::install_text_hook)
+    HostObservability::new_with_hook(obs, window, install_observability_hooks)
 }
 
 #[inline(always)]

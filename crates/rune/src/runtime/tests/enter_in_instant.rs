@@ -296,7 +296,11 @@ fn settle_keep_scroll_lands_enter_in_instant_and_preserves_scrolled_up_virtual_a
     rt.frame(0.0);
     // Tab 0 starts pinned to bottom; scroll Tab 0 mid-history so row 20 sits at y = 32 pt.
     rt.update(|_, tx| tx.scroll_key_to("r-0-20", 32.0));
-    rt.frame(1.0 / 120.0);
+    for _ in 0..16 {
+        if !rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
     let y_before = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r-0-20")).unwrap().rect[1];
     assert!((y_before - 32.0).abs() <= 0.5, "anchored at 32 pt before switch: {y_before}");
 

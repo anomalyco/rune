@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;

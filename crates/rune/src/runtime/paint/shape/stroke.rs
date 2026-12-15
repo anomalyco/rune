@@ -420,7 +420,7 @@ fn hash_stroke_key(
     width_bits: u32,
     style: &StrokeStyle,
 ) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     closed.hash(&mut h);
     width_bits.hash(&mut h);
     style.cap().hash(&mut h);

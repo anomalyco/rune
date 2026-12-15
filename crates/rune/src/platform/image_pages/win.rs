@@ -79,10 +79,8 @@ unsafe extern "C" {
     static __ImageBase: u8;
 }
 
-#[allow(unsafe_code)]
 fn base_ptr() -> *const u8 {
-    // SAFETY: `__ImageBase` is the linker-synthesized byte 0 of this process's PE image.
-    unsafe { &raw const __ImageBase }
+    &raw const __ImageBase
 }
 
 pub(super) struct Config {

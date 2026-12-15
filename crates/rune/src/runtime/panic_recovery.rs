@@ -27,9 +27,10 @@ use crate::tok::TextStyle;
 use super::{AppDriver, CommitWhy, Env, RuntimeCore};
 
 mod location;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use location::in_recovery_scope;
 pub(crate) use location::{
-    LocationScopeGuard, RecoveryScopeGuard, format_panic_context, in_recovery_scope,
-    take_captured_location,
+    LocationScopeGuard, RecoveryScopeGuard, format_panic_context, take_captured_location,
 };
 #[cfg(test)]
 pub(crate) use location::{hook_install_attempts_on_this_thread, record_location_for_test, record_location_into_active_slot_for_test};
@@ -429,6 +430,12 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
     };
     let details = report.details();
     let copy_details = details.clone();
+    let mut details_el = text(details)
+        .key("rune-panic-details")
+        .font(TextStyle::new(13.0, 400.0).mono())
+        .color(muted)
+        .wrap();
+    details_el.set_selectable_if_hooked();
 
     col()
         .key("rune-panic-fallback")
@@ -453,14 +460,7 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
                         .color(fg)
                         .wrap(),
                 )
-                .child(
-                    text(details)
-                        .key("rune-panic-details")
-                        .font(TextStyle::new(13.0, 400.0).mono())
-                        .color(muted)
-                        .wrap()
-                        .selectable(true),
-                )
+                .child(details_el)
                 .child(
                     row()
                         .key("rune-panic-actions")
@@ -487,7 +487,7 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
                                 .radius(6.0)
                                 .fill(secondary_bg)
                                 .border(1.0, border)
-                                .on_press(TxHandler::any(move |tx| tx.copy(copy_details.clone())))
+                                .on_press(TxHandler::any(move |tx| tx.copy_if_registered(copy_details.clone())))
                                 .child(
                                     text("Copy details")
                                         .font(TextStyle::new(13.0, 500.0))

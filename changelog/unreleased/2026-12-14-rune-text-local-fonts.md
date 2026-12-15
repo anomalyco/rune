@@ -1,0 +1,1 @@
+- Move `rune-text`'s `embedded-fonts` `include_bytes!` paths and OFL-1.1 font assets inside `crates/rune-text/assets/` with `MIT AND OFL-1.1` crate metadata so versioned vendor directories and crates.io packages build without reaching into `../rune/assets/`.

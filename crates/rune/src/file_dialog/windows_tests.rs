@@ -26,6 +26,7 @@ fn dialog_options_opt_out_sets_fos_dont_add_to_recent_for_every_kind() {
         (FileDialogKind::Open, true),
         (FileDialogKind::Save, false),
         (FileDialogKind::Folder, false),
+        (FileDialogKind::Folder, true),
     ] {
         let flags = dialog_options(FOS_OVERWRITEPROMPT, kind, multiple, &options);
         assert_eq!(
@@ -54,9 +55,13 @@ fn dialog_options_sets_multiselect_and_pickfolders_only_when_applicable() {
     assert_eq!(open_many & FOS_ALLOWMULTISELECT, FOS_ALLOWMULTISELECT);
     assert_eq!(open_many & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
 
-    let folder = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Folder, true, &opts);
-    assert_eq!(folder & FOS_PICKFOLDERS, FOS_PICKFOLDERS);
-    assert_eq!(folder & FOS_ALLOWMULTISELECT, FILEOPENDIALOGOPTIONS(0));
+    let folder_single = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Folder, false, &opts);
+    assert_eq!(folder_single & FOS_PICKFOLDERS, FOS_PICKFOLDERS);
+    assert_eq!(folder_single & FOS_ALLOWMULTISELECT, FILEOPENDIALOGOPTIONS(0));
+
+    let folder_many = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Folder, true, &opts);
+    assert_eq!(folder_many & FOS_PICKFOLDERS, FOS_PICKFOLDERS);
+    assert_eq!(folder_many & FOS_ALLOWMULTISELECT, FOS_ALLOWMULTISELECT);
 
     let save = dialog_options(FOS_OVERWRITEPROMPT, FileDialogKind::Save, true, &opts);
     assert_eq!(save & FOS_OVERWRITEPROMPT, FOS_OVERWRITEPROMPT);
@@ -265,4 +270,36 @@ fn dropping_dialog_future_marks_slot_cancelled_and_skips_completed_slots() {
     assert!(matches!(Pin::new(&mut done_fut).poll(&mut cx), Poll::Ready(Ok(_))));
     drop(done_fut);
     assert!(!crate::sync::lock_unpoisoned(&done_slot).cancelled);
+}
+
+#[test]
+fn cancelled_answer_maps_single_multi_folder_and_save_variants() {
+    assert!(matches!(cancelled_answer(FileDialogKind::Open, false), DialogAnswer::Single(None)));
+    assert!(matches!(cancelled_answer(FileDialogKind::Open, true), DialogAnswer::Many(None)));
+    assert!(matches!(cancelled_answer(FileDialogKind::Folder, false), DialogAnswer::Single(None)));
+    assert!(matches!(cancelled_answer(FileDialogKind::Folder, true), DialogAnswer::Many(None)));
+    assert!(matches!(cancelled_answer(FileDialogKind::Save, false), DialogAnswer::Saved(None)));
+    assert!(matches!(cancelled_answer(FileDialogKind::Save, true), DialogAnswer::Saved(None)));
+}
+
+#[test]
+fn format_checkboxes_assigns_unique_nonzero_ids_and_skips_invalid_entries() {
+    let opts = FileDialogOptions::new()
+        .checkbox("", "Missing id", true)
+        .checkbox("blank", "   ", true)
+        .checkbox("nul\0id", "Bad id", true)
+        .checkbox("nul_label", "Bad\0label", true)
+        .checkbox("readonly", "Open read-only", false)
+        .checkbox("hidden", "Include hidden", true)
+        .checkbox("readonly", "Duplicate", true);
+    let formatted = format_checkboxes(&opts);
+    assert_eq!(formatted.len(), 2);
+    assert_eq!(formatted[0].0, 1000);
+    assert_eq!(formatted[0].1, "readonly");
+    assert_eq!(formatted[0].2, encode_wide_label(Some("Open read-only")).unwrap());
+    assert!(!formatted[0].3);
+    assert_eq!(formatted[1].0, 1001);
+    assert_eq!(formatted[1].1, "hidden");
+    assert_eq!(formatted[1].2, encode_wide_label(Some("Include hidden")).unwrap());
+    assert!(formatted[1].3);
 }

@@ -20,8 +20,8 @@ mod throttle_tests;
 mod bridge {
     use std::time::Duration;
 
-    use accesskit::{ActionHandler, ActionRequest, NodeId};
-    use accesskit_android::jni::JNIEnv;
+    use rune_a11y::{ActionHandler, ActionRequest, NodeId};
+    use accesskit_android::jni::Env;
     use accesskit_android::jni::objects::JObject;
     use accesskit_android::jni::sys::{jfloat, jint};
     use accesskit_android::{PlatformAction, QueuedEvents};
@@ -55,8 +55,8 @@ mod bridge {
     /// pacing.
     pub(crate) struct Adapter {
         link: AccessibilityLink,
-        activation: Activation,
-        actions: Actions,
+        activation: rune_a11y::ak_compat::CompatActivation<Activation>,
+        actions: rune_a11y::ak_compat::CompatActions<Actions>,
         inner: accesskit_android::Adapter,
         index: AndroidTreeIndex,
         throttle: State,
@@ -66,8 +66,8 @@ mod bridge {
     impl Adapter {
         pub(crate) fn new(wake: crate::Waker) -> Self {
             let link = AccessibilityLink::with_wake(wake);
-            let activation = Activation(link.shared.clone());
-            let actions = Actions(link.shared.clone());
+            let activation = rune_a11y::ak_compat::CompatActivation(Activation(link.shared.clone()));
+            let actions = rune_a11y::ak_compat::CompatActions(Actions(link.shared.clone()));
             Self {
                 link,
                 activation,
@@ -117,7 +117,7 @@ mod bridge {
                     Effect::SyncNow => {
                         if let Some(update) = self.link.update(rt) {
                             outcome.pane_events = self.index.apply_update_and_pane_events(&update);
-                            outcome.events = self.inner.update_if_active(|| update);
+                            outcome.events = self.inner.update_if_active(|| rune_a11y::ak_compat::to_ak_tree_update(update));
                         }
                     }
                     Effect::WakeAfter { attempt, delay } => {
@@ -132,17 +132,25 @@ mod bridge {
         /// `virtual_view_id` via a side-effect-free `ACTION_FOCUS` probe on `self.inner`.
         fn resolve_exact_node_id(
             &mut self,
-            env: &mut JNIEnv<'_>,
+            env: &mut Env<'_>,
             virtual_view_id: jint,
         ) -> Option<NodeId> {
             struct NodeIdProbe(Option<NodeId>);
-            impl ActionHandler for NodeIdProbe {
-                fn do_action(&mut self, request: ActionRequest) {
-                    self.0 = Some(request.target_node);
+            impl rune_a11y::ak_compat::upstream::ActionHandler for NodeIdProbe {
+                fn do_action(&mut self, request: rune_a11y::ak_compat::upstream::ActionRequest) {
+                    self.0 = Some(rune_a11y::ak_compat::from_ak_node_id(request.target_node));
                 }
             }
             let null = JObject::null();
-            let probe_action = PlatformAction::from_java(env, ACTION_FOCUS, &null)?;
+            let probe_action = match PlatformAction::from_java(env, ACTION_FOCUS, &null) {
+                Ok(action) => action?,
+                Err(_) => {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return None;
+                }
+            };
             let mut probe = NodeIdProbe(None);
             if let Some(events) =
                 self.inner.perform_action(&mut probe, virtual_view_id, &probe_action)
@@ -154,17 +162,25 @@ mod bridge {
 
         pub(crate) fn create_accessibility_node_info<'local>(
             &mut self,
-            env: &mut JNIEnv<'local>,
+            env: &mut Env<'local>,
             host: &JObject,
             virtual_view_id: jint,
         ) -> JObject<'local> {
-            let info = self.inner.create_accessibility_node_info(
+            let info = match self.inner.create_accessibility_node_info(
                 &mut self.activation,
                 env,
                 host,
                 virtual_view_id,
-            );
-            if !info.is_null()
+            ) {
+                Ok(info) => info,
+                Err(_) => {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return JObject::null();
+                }
+            };
+            if !info.as_raw().is_null()
                 && virtual_view_id >= 0
                 && let Some(node_id) = self.resolve_exact_node_id(env, virtual_view_id)
             {
@@ -175,7 +191,7 @@ mod bridge {
 
         pub(crate) fn find_focus<'local>(
             &mut self,
-            env: &mut JNIEnv<'local>,
+            env: &mut Env<'local>,
             host: &JObject,
             focus_type: jint,
         ) -> JObject<'local> {
@@ -184,8 +200,16 @@ mod bridge {
             if focus_type == FOCUS_INPUT && self.index.focus_is_root() {
                 return JObject::null();
             }
-            let info = self.inner.find_focus(&mut self.activation, env, host, focus_type);
-            if !info.is_null()
+            let info = match self.inner.find_focus(&mut self.activation, env, host, focus_type) {
+                Ok(info) => info,
+                Err(_) => {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return JObject::null();
+                }
+            };
+            if !info.as_raw().is_null()
                 && focus_type == FOCUS_ACCESSIBILITY
                 && let Some(vvid) = self.index.accessibility_focus()
                 && vvid >= 0
@@ -198,7 +222,7 @@ mod bridge {
 
         pub(crate) fn perform_custom_action(
             &mut self,
-            env: &mut JNIEnv<'_>,
+            env: &mut Env<'_>,
             virtual_view_id: jint,
             action: jint,
         ) -> bool {
@@ -211,13 +235,13 @@ mod bridge {
             let Some(request) = self.index.resolve_custom_action_for_node(node_id, action) else {
                 return false;
             };
-            self.actions.do_action(request);
+            self.actions.0.do_action(request);
             true
         }
 
         pub(crate) fn perform_action(
             &mut self,
-            env: &mut JNIEnv<'_>,
+            env: &mut Env<'_>,
             virtual_view_id: jint,
             raw_action: jint,
             action: &PlatformAction,
@@ -249,7 +273,7 @@ mod bridge {
 
         pub(crate) fn node_semantics_json(
             &mut self,
-            env: &mut JNIEnv<'_>,
+            env: &mut Env<'_>,
             virtual_view_id: Option<jint>,
             focus_type: jint,
             query: &NodeQuery<'_>,
@@ -278,3 +302,28 @@ mod bridge {
 
 #[cfg(all(feature = "accessibility", target_os = "android"))]
 pub(crate) use bridge::{Adapter, SyncOutcome};
+
+#[cfg_attr(
+    not(any(all(target_os = "android", feature = "accessibility"), test)),
+    allow(dead_code)
+)]
+pub(super) fn push_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < '\u{20}' => {
+                write!(out, "\\u{:04x}", c as u32).ok();
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}

@@ -19,7 +19,7 @@ use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::{msg_send, sel};
 use objc2_app_kit::{NSView, NSWindow, NSWindowButton, NSWindowStyleMask};
 use objc2_foundation::NSPoint;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 use winit::window::Window;
 
 use crate::platform::macos::ns_window;

@@ -1,4 +1,3 @@
-use crate::native_surface::Format;
 use crate::{PlayerState, Video};
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
 use crate::Player;
@@ -29,22 +28,27 @@ fn scrolled(v: &Video, _: &mut crate::Cx<Video>) -> crate::El {
 }
 
 #[test]
-fn failures_draw_a_placeholder_and_stop_drawing() {
+fn failures_leave_surface_empty_and_stop_drawing() {
     let v = Video::file("/nonexistent/clip.mp4");
     let mut rt = crate::Runtime::new(v.clone(), view, (32.0, 18.0), crate::Env::new(true, 2.0));
     rt.frame(0.0);
     let PlayerState::Failed(message) = v.state() else { panic!("{:?}", v.state()) };
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
     assert!(message.contains("no such file"), "{message}");
+    #[cfg(target_os = "ios")]
+    if crate::video::IOS_MEDIA_ENABLED {
+        assert!(message.contains("no such file"), "{message}");
+    } else {
+        assert_eq!(message, "video playback isn't supported on this platform yet");
+    }
     #[cfg(target_os = "linux")]
     assert!(
         message.contains("no such file") || message.contains("GStreamer runtime library"),
         "{message}",
     );
-    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media"), target_os = "linux")))]
     assert_eq!(message, "video playback isn't supported on this platform yet");
-    let frame = v.surface().latest().expect("placeholder frame");
-    assert_eq!((frame.size, frame.format), ([32, 18], Format::Bgra));
+    assert!(v.surface().latest().is_none(), "a failed video leaves its surface empty");
     rt.frame(0.1);
     assert!(!rt.frame(0.1), "a failed video requests no frames");
 }
@@ -75,22 +79,33 @@ fn seek_fast_and_is_seeking_work_through_rune_reexport_and_keep_idle_paused_wind
     v.seek_fast(0.6);
     assert!(!v.is_seeking(), "headless runs report is_seeking() == false");
     rt.frame(0.0);
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
     {
+        assert_eq!(v.state(), PlayerState::Ready);
+        assert!((v.time() - 0.6).abs() < 1e-6, "{}", v.time());
+        assert!(!rt.frame(0.2), "a paused clip after seek_fast requests no frames");
+    }
+    #[cfg(target_os = "ios")]
+    if crate::video::IOS_MEDIA_ENABLED {
         assert_eq!(v.state(), PlayerState::Ready);
         assert!((v.time() - 0.6).abs() < 1e-6, "{}", v.time());
         assert!(!rt.frame(0.2), "a paused clip after seek_fast requests no frames");
     }
     v.seek(0.3);
     rt.frame(0.0);
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
     {
+        assert!((v.time() - 0.3).abs() < 1e-6, "{}", v.time());
+        assert!(!v.is_seeking());
+    }
+    #[cfg(target_os = "ios")]
+    if crate::video::IOS_MEDIA_ENABLED {
         assert!((v.time() - 0.3).abs() < 1e-6, "{}", v.time());
         assert!(!v.is_seeking());
     }
 }
 
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media"), target_os = "linux"))]
 fn assert_ready_frame_step(v: &Video, rt: &mut crate::Runtime<Video>) {
     assert!((v.frame_duration().unwrap() - 0.25).abs() < 1e-3, "{:?}", v.frame_duration());
     assert!(v.presented_time().unwrap().abs() < 1e-3, "{:?}", v.presented_time());
@@ -110,7 +125,7 @@ fn assert_ready_frame_step(v: &Video, rt: &mut crate::Runtime<Video>) {
     assert!((v.presented_time().unwrap() - 0.5).abs() < 1e-3, "{:?}", v.presented_time());
 }
 
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"))))]
 fn assert_unavailable_frame_step(v: &Video) {
     assert_eq!(v.frame_duration(), None);
     assert_eq!(v.presented_time(), None);
@@ -125,8 +140,14 @@ fn frame_duration_presented_time_and_step_work_through_rune_reexport() {
     assert_eq!(v.presented_time(), None);
     let mut rt = crate::Runtime::new(v.clone(), view, (32.0, 18.0), crate::Env::new(true, 2.0));
     rt.frame(0.0);
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
     assert_ready_frame_step(&v, &mut rt);
+    #[cfg(target_os = "ios")]
+    if crate::video::IOS_MEDIA_ENABLED {
+        assert_ready_frame_step(&v, &mut rt);
+    } else {
+        assert_unavailable_frame_step(&v);
+    }
     #[cfg(target_os = "linux")]
     match v.state() {
         PlayerState::Ready => assert_ready_frame_step(&v, &mut rt),
@@ -142,7 +163,7 @@ fn frame_duration_presented_time_and_step_work_through_rune_reexport() {
         }
         other => panic!("unexpected Linux headless video state: {other:?}"),
     }
-    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media"), target_os = "linux")))]
     assert_unavailable_frame_step(&v);
 }
 
@@ -158,12 +179,22 @@ fn thumbnails_reexport_paints_via_pixels_fit_and_keeps_idle_window_still() {
     assert!(strip.is_done());
     assert_eq!(strip.len(), 2);
 
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
     for frame in strip.frames() {
         assert!(frame.is_ready(), "{:?}", frame.error());
         assert_eq!(frame.size(), Some((64, 36)));
     }
-    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
+    #[cfg(target_os = "ios")]
+    for frame in strip.frames() {
+        if crate::video::IOS_MEDIA_ENABLED {
+            assert!(frame.is_ready(), "{:?}", frame.error());
+            assert_eq!(frame.size(), Some((64, 36)));
+        } else {
+            assert!(!frame.is_ready());
+            assert!(frame.error().is_some());
+        }
+    }
+    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media"))))]
     for frame in strip.frames() {
         assert!(!frame.is_ready());
         assert!(frame.error().is_some());
@@ -449,4 +480,57 @@ fn a_new_runtime_starts_the_headless_clock_again() {
     a.play();
     rt.frame(0.1);
     assert!((a.time() - 0.1).abs() < 1e-6, "{}", a.time());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "invoked in a fresh child process by enable_video_playback_enables_live_playback_without_registering_video_hook"]
+fn enable_video_playback_decoupled_from_video_hook_child() {
+    assert!(!crate::video::playback_enabled(), "fresh process must start headless");
+    assert!(crate::runtime::hooks::video().is_none(), "VIDEO_HOOK must start unregistered");
+
+    crate::runtime::hooks::enable_video_playback();
+    assert!(
+        crate::video::playback_enabled(),
+        "enable_video_playback must enable live playback immediately without waiting for El::video",
+    );
+    assert!(
+        crate::runtime::hooks::video().is_none(),
+        "enable_video_playback must not register VIDEO_HOOK",
+    );
+
+    let clip = crate::Player::url("https://example.com/deferred.mp4");
+    clip.play();
+    assert!(crate::video::playback_enabled());
+    assert!(
+        crate::runtime::hooks::video().is_none(),
+        "constructing and playing a Player without rendering a surface must keep VIDEO_HOOK unregistered",
+    );
+
+    drop(crate::el().size(32.0, 18.0).video(&clip, crate::SurfaceFit::Fit));
+    assert!(
+        crate::runtime::hooks::video().is_some(),
+        "El::video must register VIDEO_HOOK once the surface is rendered",
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn enable_video_playback_enables_live_playback_without_registering_video_hook() {
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "runtime::video_tests::enable_video_playback_decoupled_from_video_hook_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn isolated video-playback hook probe");
+    assert!(
+        out.status.success(),
+        "isolated video-playback hook check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
 }

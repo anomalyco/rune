@@ -4,11 +4,14 @@ use crate::*;
 
 use super::{
     font_newline_width, line_clusters, line_for_cursor, line_stops, line_vertical_bounds,
-    primary_x_on_line, replaced_inline_cluster, run_start_x, snap_to_cluster, trailing_affinity,
+    primary_x_on_line, replaced_inline_cluster, snap_to_cluster, trailing_affinity,
 };
 
 #[cfg(test)]
-thread_local! { static RANGE_BOX_LINE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    static RANGE_BOX_LINE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RANGE_BOX_CLUSTER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 #[cfg(test)]
 #[inline]
 fn count_range_box_line_visit() { RANGE_BOX_LINE_VISITS.with(|c| c.set(c.get() + 1)); }
@@ -17,6 +20,14 @@ fn count_range_box_line_visit() { RANGE_BOX_LINE_VISITS.with(|c| c.set(c.get() +
 fn count_range_box_line_visit() {}
 #[cfg(test)]
 pub(crate) fn take_range_box_line_visits() -> usize { RANGE_BOX_LINE_VISITS.with(|c| c.replace(0)) }
+#[cfg(test)]
+#[inline]
+fn count_range_box_cluster_visit() { RANGE_BOX_CLUSTER_VISITS.with(|c| c.set(c.get() + 1)); }
+#[cfg(not(test))]
+#[inline]
+fn count_range_box_cluster_visit() {}
+#[cfg(test)]
+pub(crate) fn take_range_box_cluster_visits() -> usize { RANGE_BOX_CLUSTER_VISITS.with(|c| c.replace(0)) }
 
 pub(crate) type PillBoxLookup = FxHashMap<u64, (usize, bool)>;
 
@@ -88,7 +99,7 @@ pub(crate) fn clamp_adjacent_line_overlaps_by(
             if prev_max_y1 > curr_min_y0 {
                 let split = seam(prev_li, curr_li)
                     .filter(|&y| y.is_finite() && y > prev_min_y0 && y < curr_max_y1)
-                    .unwrap_or_else(|| 0.5 * (prev_max_y1 + curr_min_y0));
+                    .unwrap_or(0.5 * (prev_max_y1 + curr_min_y0));
                 for (bb, _) in &mut rects[prev_start..prev_end] {
                     bb.y1 = bb.y1.min(split).max(bb.y0);
                 }
@@ -128,17 +139,10 @@ pub fn range_boxes(layout: &Layout<Ink>, a: usize, b: usize, pill_boxes: bool) -
     rects
 }
 
-pub(crate) fn range_boxes_unclamped(layout: &Layout<Ink>, a: usize, b: usize, pill_boxes: bool) -> Vec<(parley::BoundingBox, usize)> {
-    use parley::BreakReason;
-    let n = layout.len();
-    if a >= b || n == 0 { return Vec::new(); }
-    let (range, plain, justified) = (a..b, layout.inline_boxes().next().is_none(), layout.alignment() == Some(Alignment::Justify));
-    let (mut pill_lookup, mut inline_lookup, mut rects) = (None, None, Vec::new());
-    // One interval scratch for every line, merged in place, instead of two fresh `Vec`s per line.
-    let mut intervals: Vec<(f64, f64, f64, f64)> = Vec::new();
-
-    // Binary-search the first line with `line.text_range().end > a` (probing past `usize::MAX..0` inline-only lines).
-    let (mut lo, mut hi) = (0usize, n);
+/// Binary-searches the first line with `line.text_range().end > a` (probing past `usize::MAX..0`
+/// inline-only lines).
+fn first_line_after(layout: &Layout<Ink>, a: usize) -> usize {
+    let (mut lo, mut hi) = (0usize, layout.len());
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         count_range_box_line_visit();
@@ -159,6 +163,77 @@ pub(crate) fn range_boxes_unclamped(layout: &Layout<Ink>, a: usize, b: usize, pi
             }
         }
     }
+    lo
+}
+
+/// Visits every `Run` on `line` in item order together with its exact `run_start_x` (`f32`),
+/// tracking running `offset` in a single `O(R + I)` pass instead of calling Parley's `O(R)`
+/// `Cluster::visual_offset()` per run.
+fn for_each_line_run_with_x<'a>(
+    line: &parley::Line<'a, Ink>,
+    plain: bool,
+    mut f: impl FnMut(parley::Run<'a, Ink>, f32),
+) {
+    let m = line.metrics();
+    let mut offset = m.offset;
+    if plain {
+        for run in line.runs() {
+            let adv = run.advance();
+            f(run, m.inline_min_coord + offset);
+            offset += adv;
+        }
+        return;
+    }
+    let mut ib_widths = line.items().filter_map(|it| match it {
+        PositionedLayoutItem::InlineBox(ib) => Some(ib.width),
+        _ => None,
+    });
+    let mut runs = line.runs().peekable();
+    for item_idx in 0..line.len() {
+        if runs.peek().is_some_and(|r| r.index() == item_idx) {
+            let run = runs.next().unwrap();
+            let adv = run.advance();
+            f(run, m.inline_min_coord + offset);
+            offset += adv;
+        } else if let Some(w) = ib_widths.next() {
+            offset += w;
+        }
+    }
+}
+
+#[inline]
+fn finish_line_intervals(
+    intervals: &mut Vec<(f64, f64, f64, f64)>,
+    line_ix: usize,
+    rects: &mut Vec<(parley::BoundingBox, usize)>,
+) {
+    // Unstable is exact here: intervals with bit-equal `x0` merge into one by commutative
+    // max/min whichever comes first, so their relative order never changes the boxes.
+    intervals.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+    // Merge in place: `dedup_by` hands each interval with the last one kept, which absorbs it.
+    intervals.dedup_by(|&mut (x0, x1, y0, y1), last| {
+        let touches = x0 <= last.1 + 0.5;
+        if touches {
+            last.1 = last.1.max(x1);
+            last.2 = last.2.min(y0);
+            last.3 = last.3.max(y1);
+        }
+        touches
+    });
+    for &(x0, x1, y0, y1) in intervals.iter() {
+        if x1 > x0 { rects.push((parley::BoundingBox::new(x0, y0, x1, y1), line_ix)); }
+    }
+}
+
+pub(crate) fn range_boxes_unclamped(layout: &Layout<Ink>, a: usize, b: usize, pill_boxes: bool) -> Vec<(parley::BoundingBox, usize)> {
+    use parley::BreakReason;
+    let n = layout.len();
+    if a >= b || n == 0 { return Vec::new(); }
+    let (range, plain, justified) = (a..b, layout.inline_boxes().next().is_none(), layout.alignment() == Some(Alignment::Justify));
+    let (mut pill_lookup, mut inline_lookup, mut rects) = (None, None, Vec::new());
+    // One interval scratch for every line, merged in place, instead of two fresh `Vec`s per line.
+    let mut intervals: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let lo = first_line_after(layout, a);
 
     for line_ix in lo..n {
         count_range_box_line_visit();
@@ -181,15 +256,18 @@ pub(crate) fn range_boxes_unclamped(layout: &Layout<Ink>, a: usize, b: usize, pi
         if plain && a <= lr.start && lr.end <= b {
             intervals.push((start, end, line_min, line_max));
         } else {
-            for run in line.runs() {
-                if is_hidden_size(run.font_size()) { continue; }
-                let mut cx = run_start_x(m, &run) as f64;
+            for_each_line_run_with_x(&line, plain, |run, run_x| {
+                if is_hidden_size(run.font_size()) { return; }
+                let rr = run.text_range();
+                if (rr.start < rr.end && rr.end <= a) || b <= rr.start { return; }
+                let mut cx = run_x as f64;
                 for cl in run.visual_clusters() {
+                    count_range_box_cluster_visit();
                     let adv = cl.advance() as f64;
                     if range.contains(&cl.text_range().start) && adv > 0.0 { intervals.push((cx, cx + adv, line_min, line_max)); }
                     cx += adv;
                 }
-            }
+            });
             for_each_pill_box_with_lookup(layout, &line, !pill_boxes, &mut pill_lookup, |ib, index, replaced_end| {
                 if let Some(end_idx) = replaced_end {
                     if index < b && a < end_idx {
@@ -219,24 +297,195 @@ pub(crate) fn range_boxes_unclamped(layout: &Layout<Ink>, a: usize, b: usize, pi
         if newline_ws > 0.0 {
             intervals.push(if newline_rtl { (start - newline_ws, start, line_min, line_max) } else { (end, end + newline_ws, line_min, line_max) });
         }
-        // Unstable is exact here: intervals with bit-equal `x0` merge into one by commutative
-        // max/min whichever comes first, so their relative order never changes the boxes.
-        intervals.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
-        // Merge in place: `dedup_by` hands each interval with the last one kept, which absorbs it.
-        intervals.dedup_by(|&mut (x0, x1, y0, y1), last| {
-            let touches = x0 <= last.1 + 0.5;
-            if touches {
-                last.1 = last.1.max(x1);
-                last.2 = last.2.min(y0);
-                last.3 = last.3.max(y1);
-            }
-            touches
-        });
-        for &(x0, x1, y0, y1) in &intervals {
-            if x1 > x0 { rects.push((parley::BoundingBox::new(x0, y0, x1, y1), line_ix)); }
-        }
+        finish_line_intervals(&mut intervals, line_ix, &mut rects);
     }
     rects
+}
+
+struct CachedBoxLine {
+    clusters: Vec<(usize, f64, f64)>,
+    replaced_images: Vec<(usize, usize, usize, f64, f64, f64, f64)>,
+    newline: Option<(usize, f64, f64)>,
+    start: f64,
+    end: f64,
+    line_min: f64,
+    line_max: f64,
+}
+
+impl CachedBoxLine {
+    fn new(
+        layout: &Layout<Ink>,
+        line: &parley::Line<'_, Ink>,
+        lr: &std::ops::Range<usize>,
+        plain: bool,
+        justified: bool,
+        pill_lookup: &mut Option<PillBoxLookup>,
+    ) -> Self {
+        let m = line.metrics();
+        let (line_min, line_max) = line_vertical_bounds(m);
+        let start = (m.inline_min_coord + m.offset) as f64;
+        let end = if justified && plain {
+            start + line.runs().map(|r| r.advance() as f64).sum::<f64>()
+        } else {
+            start + m.advance as f64
+        };
+        let newline = if line.break_reason() == parley::BreakReason::Explicit && lr.end > lr.start {
+            let nl_byte = lr.end - 1;
+            parley::Cluster::from_byte_index(layout, nl_byte).and_then(|c| {
+                let ws = font_newline_width(c.run().font_metrics());
+                (ws > 0.0).then(|| {
+                    let (x0, x1) = if c.is_rtl() { (start - ws, start) } else { (end, end + ws) };
+                    (nl_byte, x0, x1)
+                })
+            })
+        } else {
+            None
+        };
+        let mut clusters: Vec<(usize, f64, f64)> = Vec::new();
+        let (mut sorted, mut prev_bs) = (true, 0usize);
+        for_each_line_run_with_x(line, plain, |run, run_x| {
+            if is_hidden_size(run.font_size()) { return; }
+            let mut cx = run_x as f64;
+            for cl in run.visual_clusters() {
+                count_range_box_cluster_visit();
+                let adv = cl.advance() as f64;
+                if adv > 0.0 {
+                    let bs = cl.text_range().start;
+                    if bs < prev_bs { sorted = false; }
+                    prev_bs = bs;
+                    clusters.push((bs, cx, cx + adv));
+                }
+                cx += adv;
+            }
+        });
+        if !sorted {
+            clusters.sort_unstable_by_key(|&(bs, _, _)| bs);
+        }
+        let mut replaced_images: Vec<(usize, usize, usize, f64, f64, f64, f64)> = Vec::new();
+        for_each_pill_box_with_lookup(layout, line, true, pill_lookup, |ib, index, replaced_end| {
+            if let Some(end_idx) = replaced_end {
+                replaced_images.push((
+                    index,
+                    end_idx,
+                    end_idx,
+                    ib.x as f64,
+                    (ib.x + ib.width) as f64,
+                    ib.y as f64,
+                    (ib.y + ib.height) as f64,
+                ));
+            }
+        });
+        if replaced_images.len() > 1 {
+            replaced_images.sort_unstable_by_key(|img| img.0);
+            let mut max_end = 0usize;
+            for img in &mut replaced_images {
+                max_end = max_end.max(img.1);
+                img.2 = max_end;
+            }
+        }
+        Self { clusters, replaced_images, newline, start, end, line_min, line_max }
+    }
+}
+
+/// Per-pass cache for repeated `range_boxes(..., false)` queries across decorations on the same
+/// layout(s): builds each touched `(para_idx, line_ix)` once in `O(G)` and answers each `a..b`
+/// query in `O(log G + k)` with 0-ULP bit-exact parity.
+#[derive(Default)]
+pub(crate) struct RangeBoxCache {
+    lines: FxHashMap<(usize, usize), CachedBoxLine>,
+    pill_lookups: FxHashMap<usize, Option<PillBoxLookup>>,
+    intervals: Vec<(f64, f64, f64, f64)>,
+}
+
+impl RangeBoxCache {
+    pub(crate) fn range_boxes(
+        &mut self,
+        layout: &Layout<Ink>,
+        para_idx: usize,
+        a: usize,
+        b: usize,
+    ) -> Vec<(parley::BoundingBox, usize)> {
+        let mut rects = self.range_boxes_unclamped(layout, para_idx, a, b);
+        clamp_adjacent_line_overlaps(layout, &mut rects);
+        rects
+    }
+
+    fn range_boxes_unclamped(
+        &mut self,
+        layout: &Layout<Ink>,
+        para_idx: usize,
+        a: usize,
+        b: usize,
+    ) -> Vec<(parley::BoundingBox, usize)> {
+        let n = layout.len();
+        if a >= b || n == 0 { return Vec::new(); }
+        let plain = layout.inline_boxes().next().is_none();
+        let justified = layout.alignment() == Some(Alignment::Justify);
+        let lo = first_line_after(layout, a);
+        let mut rects = Vec::new();
+
+        for line_ix in lo..n {
+            count_range_box_line_visit();
+            let Some(line) = layout.get(line_ix) else { break };
+            let lr = line.text_range();
+            if lr.start > lr.end { continue; }
+            if lr.start >= b { break; }
+            if lr.end <= a { continue; }
+            self.intervals.clear();
+            if plain && a <= lr.start && lr.end <= b && !self.lines.contains_key(&(para_idx, line_ix)) {
+                let m = line.metrics();
+                let (line_min, line_max) = line_vertical_bounds(m);
+                let start = (m.inline_min_coord + m.offset) as f64;
+                let end = if justified {
+                    start + line.runs().map(|r| r.advance() as f64).sum::<f64>()
+                } else {
+                    start + m.advance as f64
+                };
+                self.intervals.push((start, end, line_min, line_max));
+                if line.break_reason() == parley::BreakReason::Explicit && lr.end > lr.start && a <= lr.end - 1 && lr.end - 1 < b
+                    && let Some(c) = parley::Cluster::from_byte_index(layout, lr.end - 1)
+                {
+                    let ws = font_newline_width(c.run().font_metrics());
+                    if ws > 0.0 {
+                        self.intervals.push(if c.is_rtl() {
+                            (start - ws, start, line_min, line_max)
+                        } else {
+                            (end, end + ws, line_min, line_max)
+                        });
+                    }
+                }
+            } else {
+                let pill_lookup = self.pill_lookups.entry(para_idx).or_default();
+                let cached = self.lines.entry((para_idx, line_ix)).or_insert_with(|| {
+                    CachedBoxLine::new(layout, &line, &lr, plain, justified, pill_lookup)
+                });
+                if plain && a <= lr.start && lr.end <= b {
+                    self.intervals.push((cached.start, cached.end, cached.line_min, cached.line_max));
+                } else {
+                    let lo_cl = cached.clusters.partition_point(|&(bs, _, _)| bs < a);
+                    for &(bs, x0, x1) in &cached.clusters[lo_cl..] {
+                        if bs >= b { break; }
+                        count_range_box_cluster_visit();
+                        self.intervals.push((x0, x1, cached.line_min, cached.line_max));
+                    }
+                    if !cached.replaced_images.is_empty() {
+                        let lo_img = cached.replaced_images.partition_point(|img| img.2 <= a);
+                        for &(start, end, _, x0, x1, y0, y1) in &cached.replaced_images[lo_img..] {
+                            if start >= b { break; }
+                            if a < end {
+                                self.intervals.push((x0, x1, y0, y1));
+                            }
+                        }
+                    }
+                }
+                if let Some((nl_byte, nx0, nx1)) = cached.newline && a <= nl_byte && nl_byte < b {
+                    self.intervals.push((nx0, nx1, cached.line_min, cached.line_max));
+                }
+            }
+            finish_line_intervals(&mut self.intervals, line_ix, &mut rects);
+        }
+        rects
+    }
 }
 
 /// One visual step left (`!right`) or right (`right`), by cluster or `word`, across the line

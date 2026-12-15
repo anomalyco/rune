@@ -295,7 +295,7 @@ fn hostile_and_edge_case_dash_inputs_are_bounded_and_safe() {
 
     // Microscopic dash interval would create 100k+ segments without MAX_DASH_SEGMENTS cap:
     // must finish cleanly (falling back to solid stroke) without stalling or panicking.
-    let mut pb = tiny_skia_path::PathBuilder::new();
+    let mut pb = crate::path_stroke::PathBuilder::new();
     pb.move_to(0.0, 12.0);
     pb.line_to(24.0, 12.0);
     let path = pb.finish().unwrap();
@@ -339,7 +339,7 @@ fn hostile_and_edge_case_dash_inputs_are_bounded_and_safe() {
 #[test]
 fn huge_curve_dash_measurement_respects_subdivision_budget() {
     let build_cubic = |mag: f32, count: usize| {
-        let mut pb = tiny_skia_path::PathBuilder::new();
+        let mut pb = crate::path_stroke::PathBuilder::new();
         pb.move_to(0.0, 0.0);
         for _ in 0..count {
             pb.cubic_to(0.0, mag, mag, mag, mag, 0.0);
@@ -374,7 +374,7 @@ fn huge_curve_dash_measurement_respects_subdivision_budget() {
     assert!(matches!(dash::apply_dash(&many_huge_cubics, &dash_spec, Cap::Butt, 1.0), DashOutcome::Solid));
 
     // Huge quadratic curve is also bounded by the same subdivision budget.
-    let mut qpb = tiny_skia_path::PathBuilder::new();
+    let mut qpb = crate::path_stroke::PathBuilder::new();
     qpb.move_to(0.0, 0.0);
     qpb.quad_to(4.5e9, 9e9, 9e9, 0.0);
     let huge_quad = qpb.finish().unwrap();
@@ -384,7 +384,7 @@ fn huge_curve_dash_measurement_respects_subdivision_budget() {
     assert!(matches!(dash::apply_dash(&huge_quad, &dash_spec, Cap::Butt, 1.0), DashOutcome::Solid));
 
     // Straight-line verb floods beyond MAX_DASH_SUBDIVISIONS abort cleanly too.
-    let mut lpb = tiny_skia_path::PathBuilder::new();
+    let mut lpb = crate::path_stroke::PathBuilder::new();
     lpb.move_to(0.0, 0.0);
     for i in 0..=dash::MAX_DASH_SUBDIVISIONS {
         lpb.line_to((i & 1) as f32, 0.0);
@@ -423,22 +423,42 @@ fn non_finite_overflowing_and_tiny_interval_dash_inputs_are_bounded() {
         path_length: None,
     };
 
-    // tiny-skia-path's PathBuilder can let NaN coordinates slip past Rect::from_points on
-    // 2-, 3-, and 4-point paths; dash measurement must reject them explicitly.
-    let mut nan_line_pb = tiny_skia_path::PathBuilder::new();
+    // PathBuilder::finish() rejects NaN coordinates directly on 2-, 3-, and 4-point paths,
+    // and dash measurement also rejects raw paths containing NaN coordinates explicitly.
+    let mut nan_line_pb = crate::path_stroke::PathBuilder::new();
     nan_line_pb.move_to(0.0, 0.0);
     nan_line_pb.line_to(f32::NAN, 0.0);
-    let nan_line = nan_line_pb.finish().unwrap();
+    assert!(nan_line_pb.finish().is_none());
 
-    let mut nan_quad_pb = tiny_skia_path::PathBuilder::new();
+    let mut nan_quad_pb = crate::path_stroke::PathBuilder::new();
     nan_quad_pb.move_to(f32::NAN, 0.0);
     nan_quad_pb.quad_to(1.0, 1.0, 2.0, 0.0);
-    let nan_quad = nan_quad_pb.finish().unwrap();
+    assert!(nan_quad_pb.finish().is_none());
 
-    let mut nan_cubic_pb = tiny_skia_path::PathBuilder::new();
+    let mut nan_cubic_pb = crate::path_stroke::PathBuilder::new();
     nan_cubic_pb.move_to(0.0, 0.0);
     nan_cubic_pb.cubic_to(f32::NAN, 0.0, 1.0, 1.0, 2.0, 2.0);
-    let nan_cubic = nan_cubic_pb.finish().unwrap();
+    assert!(nan_cubic_pb.finish().is_none());
+
+    use crate::path_stroke::{PathBuf, Verb};
+    use zeno::Point;
+    let nan_line = PathBuf::from_raw_for_test(
+        vec![Verb::Move, Verb::Line],
+        vec![Point::new(0.0, 0.0), Point::new(f32::NAN, 0.0)],
+    );
+    let nan_quad = PathBuf::from_raw_for_test(
+        vec![Verb::Move, Verb::Quad],
+        vec![Point::new(f32::NAN, 0.0), Point::new(1.0, 1.0), Point::new(2.0, 0.0)],
+    );
+    let nan_cubic = PathBuf::from_raw_for_test(
+        vec![Verb::Move, Verb::Cubic],
+        vec![
+            Point::new(0.0, 0.0),
+            Point::new(f32::NAN, 0.0),
+            Point::new(1.0, 1.0),
+            Point::new(2.0, 2.0),
+        ],
+    );
 
     for p in [&nan_line, &nan_quad, &nan_cubic] {
         assert_eq!(dash::measure_path_length(p, 1.0), None);
@@ -447,21 +467,21 @@ fn non_finite_overflowing_and_tiny_interval_dash_inputs_are_bounded() {
 
     // ±Inf path coordinates are rejected at PathBuilder::finish().
     for inf in [f32::INFINITY, f32::NEG_INFINITY] {
-        let mut pb = tiny_skia_path::PathBuilder::new();
+        let mut pb = crate::path_stroke::PathBuilder::new();
         pb.move_to(0.0, 0.0);
         pb.line_to(inf, 0.0);
         assert!(pb.finish().is_none());
     }
 
     // Finite extreme coordinates whose chord length or midpoint sum overflows f32 to +Inf.
-    let mut ov_line_pb = tiny_skia_path::PathBuilder::new();
+    let mut ov_line_pb = crate::path_stroke::PathBuilder::new();
     ov_line_pb.move_to(0.0, 0.0);
     ov_line_pb.line_to(3e38, 3e38);
     let ov_line = ov_line_pb.finish().unwrap();
     assert_eq!(dash::measure_path_length(&ov_line, 1.0), None);
     assert!(matches!(dash::apply_dash(&ov_line, &spec, Cap::Butt, 1.0), DashOutcome::Solid));
 
-    let mut ov_quad_pb = tiny_skia_path::PathBuilder::new();
+    let mut ov_quad_pb = crate::path_stroke::PathBuilder::new();
     ov_quad_pb.move_to(2e38, 0.0);
     ov_quad_pb.quad_to(3e38, 3e38, 2e38, 0.0);
     let ov_quad = ov_quad_pb.finish().unwrap();
@@ -469,7 +489,7 @@ fn non_finite_overflowing_and_tiny_interval_dash_inputs_are_bounded() {
     assert!(matches!(dash::apply_dash(&ov_quad, &spec, Cap::Butt, 1.0), DashOutcome::Solid));
 
     // Invalid, non-finite, subnormal-overflow, or extreme resolution scales on a normal cubic.
-    let mut cpb = tiny_skia_path::PathBuilder::new();
+    let mut cpb = crate::path_stroke::PathBuilder::new();
     cpb.move_to(0.0, 0.0);
     cpb.cubic_to(0.0, 16.0, 16.0, 16.0, 16.0, 0.0);
     let normal_cubic = cpb.finish().unwrap();
@@ -479,7 +499,7 @@ fn non_finite_overflowing_and_tiny_interval_dash_inputs_are_bounded() {
     }
 
     // Non-finite offset, non-finite/negative pathLength, and malformed DashArray fall back cleanly.
-    let mut line_pb = tiny_skia_path::PathBuilder::new();
+    let mut line_pb = crate::path_stroke::PathBuilder::new();
     line_pb.move_to(0.0, 0.0);
     line_pb.line_to(16.0, 0.0);
     let line = line_pb.finish().unwrap();
@@ -561,4 +581,44 @@ fn huge_and_off_canvas_dashed_svg_icons_render_safely() {
     // Legitimate curve whose control points extend slightly above the viewBox still renders.
     let arch = icon_coverage(&ARCH_NEAR_EDGE, 48);
     assert!(ink_sum(&arch) > 0, "arch with slightly off-canvas control points must still paint");
+
+    // Many short contours with a huge dash interval bypass per-length `est_segments` unless
+    // emitted segments are bounded globally across contour restarts.
+    let mut multi_pb = crate::path_stroke::PathBuilder::new();
+    for i in 0..=dash::MAX_DASH_SEGMENTS {
+        let x = (i * 2) as f32;
+        multi_pb.move_to(x, 0.0);
+        multi_pb.line_to(x + 1.0, 0.0);
+    }
+    let multi = multi_pb.finish().unwrap();
+    let huge_interval = StrokeDashSpec {
+        array: dash::parse_dash_array("65536 65536", 24.0, false).unwrap(),
+        offset: 0.0,
+        path_length: None,
+    };
+    assert!(matches!(dash::apply_dash(&multi, &huge_interval, Cap::Butt, 1.0), DashOutcome::Solid));
+
+    // A finite [0.0, f32::MAX] contour whose bounds span equals f32::MAX must not overflow
+    // `span as usize + 2` during AAA rasterization.
+    let mut max_span_out = vec![0u8; (px * px) as usize];
+    let max_els = [
+        super::convex::El::Move(super::convex::V::new(0.0, 0.0)),
+        super::convex::El::Line(super::convex::V::new(f32::MAX, 0.0)),
+        super::convex::El::Line(super::convex::V::new(0.0, 1.0)),
+        super::convex::El::Close,
+        super::convex::El::Move(super::convex::V::new(0.0, 2.0)),
+        super::convex::El::Line(super::convex::V::new(1.0, 2.0)),
+        super::convex::El::Line(super::convex::V::new(0.0, 3.0)),
+        super::convex::El::Close,
+    ];
+    super::area::render_aaa(
+        &super::area::Shape::Path(&max_els),
+        None,
+        zeno::Fill::NonZero,
+        zeno::Transform::IDENTITY,
+        zeno::Point::ZERO,
+        px,
+        &mut max_span_out,
+    );
+    assert_eq!(ink_sum(&max_span_out), 0);
 }

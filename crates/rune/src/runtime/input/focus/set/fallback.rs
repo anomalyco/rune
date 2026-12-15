@@ -75,7 +75,7 @@ impl RuntimeCore {
         if self.modal_containing(at).is_some() {
             return None;
         }
-        let new: rustc_hash::FxHashMap<&str, usize> = nodes
+        let new: rune_core::fx::FxHashMap<&str, usize> = nodes
             .iter()
             .enumerate()
             .map(|(j, n)| (n.path.as_str(), j))

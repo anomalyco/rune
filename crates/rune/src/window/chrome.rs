@@ -100,10 +100,15 @@ fn sync_chrome_with_wm_state(rt: &mut RuntimeCore, w: &Win, chrome: Chrome, titl
     let leading = place_chrome(&w.window, frame);
     rt.set_titlebar_inset(leading);
     let wm = rt.window_manager_state();
-    let caption = caption(w, resolved, wm);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    let (policy, borderless) = rt.resize_edges_config();
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    let borderless = false;
+    let caption = caption(w, resolved, borderless, wm);
     let scale = w.window.scale_factor() as f32;
     let height = resolved.filter(|_| custom_frame(w)).map_or(0.0, |t| t.height());
-    let buttons = caption.map_or(0.0, |c| c.width(scale));
+    // A system headerbar sits above the app's view, so the app's content needs zero chrome insets.
+    let buttons = caption.filter(|c| !c.system_bar).map_or(0.0, |c| c.width(scale));
     // The traffic lights' room is on the right in a right-to-left app on macOS, as the caption
     // buttons' is on the left on Windows.
     let (left, right) = if lights_right(w) { (0.0, leading) } else { (leading, 0.0) };
@@ -118,7 +123,6 @@ fn sync_chrome_with_wm_state(rt: &mut RuntimeCore, w: &Win, chrome: Chrome, titl
     rt.set_full_screen(full_screen);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
-        let (policy, borderless) = rt.resize_edges_config();
         let edges = server_resize_edges(w, wm.decoration_mode, policy, borderless, w.native.own_frame || caption.is_some());
         rt.set_server_resize_edges(edges);
     }
@@ -201,16 +205,45 @@ pub(in crate::window) fn linux_caption(
     crate::titlebar::Caption { hidden: caption.hidden || !titlebar.has_controls(), ..caption }
 }
 
-/// The caption buttons a custom frame draws for `titlebar`; hidden in full screen or when
-/// `Titlebar::controls(false)` is set.
+/// Builds Rune's compact 36 pt GPU system headerbar caption for a default Linux/Wayland window
+/// without custom `App::titlebar` on a compositor without server-side decorations.
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+pub(in crate::window) fn linux_system_caption(
+    layout: crate::titlebar::linux::ButtonLayout,
+    maximized: bool,
+    full_screen: bool,
+    resizable: bool,
+    wm: crate::WindowManagerState,
+) -> crate::titlebar::Caption {
+    let tiled = wm.tiled_edges.unwrap_or_default();
+    let window = crate::titlebar::linux::WindowState {
+        maximized,
+        full_screen,
+        resizable,
+        minimizable: wm.actions.minimize != Some(false),
+        maximizable: resizable && wm.actions.maximize != Some(false),
+        tiled: crate::titlebar::linux::Sides {
+            top: tiled.top,
+            right: tiled.right,
+            bottom: tiled.bottom,
+            left: tiled.left,
+        },
+    };
+    crate::titlebar::Caption::system_headerbar(layout, window)
+}
+
+/// The caption buttons a custom frame draws for `titlebar` (or Rune's compact system headerbar
+/// for default SSD-less Wayland windows); hidden in full screen or when `Titlebar::controls(false)`
+/// is set.
 fn caption(
     w: &Win,
     titlebar: Option<crate::Titlebar>,
+    borderless: bool,
     wm: crate::WindowManagerState,
 ) -> Option<crate::titlebar::Caption> {
     #[cfg(target_os = "windows")]
     {
-        let _ = wm;
+        let _ = (borderless, wm);
         w.native.frame.as_ref().map(|f| {
             if let Some(t) = titlebar {
                 f.set_height(t.height());
@@ -219,19 +252,29 @@ fn caption(
             f.caption(&w.window)
         })
     }
-    // Rune's own frame: the desktop's buttons, and resize edges while the window floats.
+    // Rune's own frame: overlay buttons for `App::titlebar`, or Rune's 36 pt GPU system headerbar
+    // for default SSD-less Wayland windows (never on borderless windows).
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
-        titlebar.filter(|_| w.native.own_frame).map(|t| {
-            #[cfg(all(target_os = "linux", not(feature = "dbus")))]
-            crate::titlebar::linux::ensure_fallback_layout();
-            let (layout, generation) = crate::titlebar::linux::desktop_layout_with_generation();
-            w.native.desktop_layout_gen.set(generation);
-            linux_caption(t, layout, w.is_maximized(), w.is_full_screen(), w.window.is_resizable(), wm)
+        if !w.native.own_frame || borderless {
+            return None;
+        }
+        #[cfg(all(target_os = "linux", not(feature = "dbus")))]
+        crate::titlebar::linux::ensure_fallback_layout();
+        let (layout, generation) = crate::titlebar::linux::desktop_layout_with_generation();
+        w.native.desktop_layout_gen.set(generation);
+        let (maximized, full_screen, resizable) = (w.is_maximized(), w.is_full_screen(), w.window.is_resizable());
+        let mut wm = wm;
+        if !can_maximize_window(resizable, w.window.enabled_buttons()) {
+            wm.actions.maximize = Some(false);
+        }
+        Some(match titlebar {
+            Some(t) => linux_caption(t, layout, maximized, full_screen, resizable, wm),
+            None => linux_system_caption(layout, maximized, full_screen, resizable, wm),
         })
     }
     #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
-    { let _ = (w, titlebar, wm); None }
+    { let _ = (w, titlebar, borderless, wm); None }
 }
 
 /// Interior resize bands for a Wayland `DecorationMode::Server` window.
@@ -294,6 +337,18 @@ pub(in crate::window) fn titlebar_double_click(window: &Window) {
     toggle_maximized(window);
 }
 
+/// Whether a non-maximized window may be maximized: requires both `resizable` and
+/// `WindowButtons::MAXIMIZE` (on Wayland, winit's `enabled_buttons()` always returns
+/// `WindowButtons::all()`, so checking `is_resizable()` prevents fixed-size windows from
+/// maximizing on double-click or programmatic toggle).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(in crate::window) const fn can_maximize_window(
+    resizable: bool,
+    enabled_buttons: winit::window::WindowButtons,
+) -> bool {
+    resizable && enabled_buttons.contains(winit::window::WindowButtons::MAXIMIZE)
+}
+
 /// Maximizes the window, or restores it when it is maximized. A window without a maximize
 /// button (one that isn't resizable) only restores. Adopted macOS panels ignore it.
 pub(in crate::window) fn toggle_maximized(window: &Window) {
@@ -302,7 +357,7 @@ pub(in crate::window) fn toggle_maximized(window: &Window) {
     #[cfg(not(target_os = "macos"))]
     {
         let maximized = window.is_maximized();
-        if maximized || window.enabled_buttons().contains(winit::window::WindowButtons::MAXIMIZE) {
+        if maximized || can_maximize_window(window.is_resizable(), window.enabled_buttons()) {
             window.set_maximized(!maximized);
         }
     }
@@ -421,7 +476,7 @@ fn is_wayland_window(window: &Window) -> bool {
 #[cfg_attr(
     all(
         target_os = "macos",
-        not(any(feature = "tooling", feature = "hot", debug_assertions, test)),
+        not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)),
     ),
     allow(dead_code)
 )]

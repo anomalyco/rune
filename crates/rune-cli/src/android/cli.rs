@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::CliError;
-use crate::android::AndroidAbi;
+use crate::android::{AndroidAbi, StripMode};
 use crate::args::{Command, split_flag, usage_fmt, value_or_next};
 
 pub(crate) const ANDROID_HELP: &str = "Build, sign, install, and run Android APKs for Rune apps without Gradle, Bash, or Python.
@@ -18,8 +18,11 @@ Build options (shared by `build` and `run`):
   -F, --features <a,b>            Extra Cargo features (repeatable or comma-separated)
   --no-default-features           Pass --no-default-features to Cargo
   --release                       Build native libraries in release profile
-  --keep-debug-symbols            Keep DWARF debug symbols in the packaged .so instead of
-                                  stripping the staged copy with llvm-strip --strip-debug
+  --strip <none|debuginfo|symbols>
+                                  Native .so strip mode for the packaged APK (default: debuginfo;
+                                  `symbols` runs llvm-strip --strip-all, `none` keeps symbols)
+  --keep-debug-symbols            Shorthand for `--strip none`; keep DWARF debug symbols in the
+                                  packaged .so instead of stripping the staged copy
   --compress-native-libs          Deflate lib/<abi>/*.so and classes*.dex (level 9) and set
                                   android:extractNativeLibs=\"true\" if omitted (opt-in)
   --minify                        Shrink/optimize DEX with R8 (falls back to d8 if unavailable)
@@ -68,6 +71,7 @@ pub struct AndroidBuildArgs {
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub release: bool,
+    pub strip: Option<StripMode>,
     pub keep_debug_symbols: bool,
     pub compress_native_libs: bool,
     pub minify: bool,
@@ -161,6 +165,10 @@ fn parse_build_or_run(args: &[String], is_run: bool) -> Result<Command, CliError
             "--release" => {
                 reject_inline(flag, inline)?;
                 build.release = true;
+            }
+            "--strip" => {
+                let v = value_or_next(args, &mut i, "--strip", inline)?;
+                build.strip = Some(StripMode::parse(v)?);
             }
             "--keep-debug-symbols" => {
                 reject_inline(flag, inline)?;
@@ -297,6 +305,17 @@ fn parse_build_or_run(args: &[String], is_run: bool) -> Result<Command, CliError
             }
         }
         i += 1;
+    }
+
+    if build.keep_debug_symbols
+        && let Some(strip) = build.strip
+        && strip != StripMode::None
+    {
+        return Err(usage_fmt(format_args!(
+            "`--keep-debug-symbols` conflicts with `--strip {}`; pass either `--keep-debug-symbols` / `--strip none` or `--strip {}`",
+            strip.as_str(),
+            strip.as_str()
+        )));
     }
 
     if is_run {

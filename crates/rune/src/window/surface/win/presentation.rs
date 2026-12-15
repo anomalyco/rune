@@ -106,6 +106,9 @@ impl Win {
             return;
         };
         self.window.set_visible(true);
+        if pending.window_level != winit::window::WindowLevel::Normal {
+            self.window.set_window_level(pending.window_level);
+        }
         let maximize_first = pending.open_as.maximizes() && !pending.open_as.full_screens();
         if maximize_first {
             self.window.set_maximized(true);
@@ -201,7 +204,7 @@ impl Win {
         Presented::is_valid(&self.presented)
     }
 
-    /// The display link's next tick after `now`, while actively driving redraws.
+    /// The display link or Win11 compositor clock's next tick after `now`, while actively driving redraws.
     pub(in crate::window) fn next_tick(&self, now: Instant) -> Option<Instant> {
         #[cfg(target_os = "macos")]
         return self
@@ -210,19 +213,23 @@ impl Win {
             .as_ref()
             .filter(|p| p.paced())
             .map(|p| p.tick_after(now));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        return self.native.compositor_pace.next_tick(now);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = now;
             None
         }
     }
 
-    /// Whether the display link actively drives redraws (false while coasting or stopped). Other
-    /// platforms redraw on request.
+    /// Whether a display link (macOS) or Win11 compositor clock actively drives redraws (false
+    /// while idle, coasting, paused for `FrameCap`, stopped, or degraded).
     pub(in crate::window) fn paced(&self) -> bool {
         #[cfg(target_os = "macos")]
         return self.native.pacing.as_ref().is_some_and(|p| p.paced());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        return self.native.compositor_pace.paced();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         false
     }
 
@@ -232,6 +239,8 @@ impl Win {
         if let Some(pacing) = &mut self.native.pacing {
             pacing.admit_once();
         }
+        #[cfg(target_os = "windows")]
+        self.native.compositor_pace.admit_once();
         #[cfg(any(
             target_os = "windows",
             all(
@@ -244,9 +253,12 @@ impl Win {
         self.admit_frame_cap_once();
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(in crate::window) fn has_urgent_admission(&self) -> bool {
-        self.native.pacing.as_ref().is_some_and(|p| p.is_urgent())
+        #[cfg(target_os = "macos")]
+        return self.native.pacing.as_ref().is_some_and(|p| p.is_urgent());
+        #[cfg(target_os = "windows")]
+        return self.native.compositor_pace.has_urgent_admission();
     }
 
     /// Consumes a macOS `RedrawRequested` on entry to `paint`, returning `true` when a prior
@@ -300,6 +312,10 @@ impl Win {
     pub(in crate::window) fn pacing_state(&self, moving: bool) -> Pacing {
         #[cfg(target_os = "macos")]
         return crate::platform::display_link::pacing(self.native.pacing.as_ref(), moving);
+        #[cfg(target_os = "windows")]
+        if moving && self.native.compositor_pace.paced() {
+            return Pacing::DisplayLink;
+        }
         #[cfg(not(target_os = "macos"))]
         surface::pacing_for_present_mode(moving, self.config.present_mode)
     }
@@ -321,17 +337,21 @@ impl Win {
         }
     }
 
-    /// Rolls back a tentative display-link claim when an unchanged quiet `DisplayTick` declined
-    /// to acquire or present a drawable.
-    #[cfg(target_os = "macos")]
+    /// Rolls back a tentative display-link or compositor-clock claim when an unchanged quiet
+    /// `DisplayTick` declined to acquire or present a drawable.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(in crate::window) fn unclaim_pacing(&mut self) {
+        #[cfg(target_os = "macos")]
         if let Some(pacing) = &mut self.native.pacing {
             pacing.unclaim();
         }
+        #[cfg(target_os = "windows")]
+        self.native.compositor_pace.unclaim_frame();
     }
 
-    /// Keeps the macOS display link coasting briefly (~150 ms) with zero draws and zero presents
-    /// when a visible window settles idle after presenting.
+    /// Keeps the macOS display link coasting briefly (~150 ms) with zero draws and zero presents,
+    /// or immediately unsubscribes the Win11 compositor clock (`CoastImmediate`, zero coasting
+    /// wakes), when a visible window settles idle after presenting.
     pub(in crate::window) fn coast_pacing(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(pacing) = &mut self.native.pacing {
@@ -339,6 +359,8 @@ impl Win {
         }
         #[cfg(target_os = "macos")]
         self.present_with_transaction(false);
+        #[cfg(target_os = "windows")]
+        self.native.compositor_pace.coast_immediate();
         #[cfg(any(
             target_os = "windows",
             all(
@@ -361,7 +383,10 @@ impl Win {
 
     pub(in crate::window) fn stop_pacing(&mut self) {
         #[cfg(target_os = "windows")]
-        self.reset_cpu_pacing();
+        {
+            self.native.compositor_pace.stop();
+            self.reset_cpu_pacing();
+        }
         #[cfg(target_os = "macos")]
         if let Some(pacing) = &mut self.native.pacing {
             pacing.stop();
@@ -401,11 +426,13 @@ impl Win {
             pacing.note_transactional_frame();
             return;
         }
-        if !hidden
-            && surface::present_mode_tracks_fifo_drain(self.config.present_mode)
-            && let (Some(seq), Some(target)) = (drawable, target)
-        {
-            pacing.note_submitted(seq, target, cpu_work);
+        if !hidden {
+            pacing.note_cpu_work(cpu_work);
+            if surface::present_mode_tracks_fifo_drain(self.config.present_mode)
+                && let (Some(seq), Some(target)) = (drawable, target)
+            {
+                pacing.note_submitted(seq, target, cpu_work);
+            }
         }
     }
 

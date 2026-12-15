@@ -257,9 +257,7 @@ fn over_mask_row_matches_scalar_oracle_across_gammas_sparse_and_widths() {
             for &w in widths {
                 let mut mask = pattern_bytes(w, 0x606 + w as u32);
                 for (idx, m) in mask.iter_mut().enumerate() {
-                    if idx < 8 && w >= 16 {
-                        *m = 0;
-                    } else if idx % 3 == 0 {
+                    if (idx < 8 && w >= 16) || idx % 3 == 0 {
                         *m = 0;
                     } else if idx % 5 == 0 {
                         *m = 255;
@@ -326,9 +324,7 @@ fn over_lcd_row_matches_scalar_oracle_across_epsilon_gammas_and_widths() {
                 let mut mask = pattern_bytes(w * 3, 0x808 + w as u32);
                 for px in 0..w {
                     let off = px * 3;
-                    if px < 8 && w >= 16 {
-                        mask[off..off + 3].fill(0);
-                    } else if px % 4 == 0 {
+                    if (px < 8 && w >= 16) || px % 4 == 0 {
                         mask[off..off + 3].fill(0);
                     } else if px % 5 == 0 {
                         // Tiny non-zero triplet that trips `mean < LCD_MEAN_EPSILON` at e=8.0.
@@ -409,9 +405,7 @@ fn over_mask_layer_row_matches_scalar_oracle_across_modes_gammas_and_widths() {
                 for &w in widths {
                     let mut mask = pattern_bytes(w, 0xA0A + w as u32);
                     for (idx, m) in mask.iter_mut().enumerate() {
-                        if idx < 8 && w >= 16 {
-                            *m = 0;
-                        } else if idx % 4 == 0 {
+                        if (idx < 8 && w >= 16) || idx % 4 == 0 {
                             *m = 0;
                         } else if idx % 5 == 0 {
                             *m = 255;

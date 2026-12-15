@@ -50,6 +50,25 @@ impl WakeFlag {
     }
 }
 
+/// Signals completion and wakes the host loop even if the client thread panics.
+struct DoneGuard {
+    done: Arc<AtomicBool>,
+    wake: Arc<WakeFlag>,
+}
+
+impl DoneGuard {
+    fn new(done: Arc<AtomicBool>, wake: Arc<WakeFlag>) -> Self {
+        Self { done, wake }
+    }
+}
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        self.wake.notify();
+    }
+}
+
 struct CounterApp {
     count: u32,
 }
@@ -97,7 +116,7 @@ impl MockMobileHost {
 
     fn step_frame(&mut self) {
         self.redraw_requested = false;
-        drop(self.rt.frame(1.0 / 60.0));
+        let _ = self.rt.frame(1.0 / 60.0);
         self.presented.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -215,6 +234,7 @@ fn loopback_tcp_roundtrip_matches_desktop_vocabulary_and_enforces_size_cap() {
     let wake_done = Arc::clone(&wake);
 
     let client = std::thread::spawn(move || {
+        let _done_guard = DoneGuard::new(done_client, wake_done);
         let mut writer = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
             .expect("connect loopback inspect socket");
         writer.set_read_timeout(Some(Duration::from_secs(5))).ok();
@@ -257,13 +277,13 @@ fn loopback_tcp_roundtrip_matches_desktop_vocabulary_and_enforces_size_cap() {
         assert_eq!(found["result"]["total"], 1);
         assert_eq!(found["result"]["matched"], true);
 
-        // 4. desktop `--script` tap input with awaitFrame
+        // 4. desktop `--script` tap input with awaitFrame ("tap" expands to Move, Down, Up)
         let tap = send_rpc_line(
             &mut writer,
             &mut reader,
             r#"{"jsonrpc":"2.0","id":4,"method":"input","params":{"type":"tap","key":"inc","awaitFrame":true}}"#,
         );
-        assert_eq!(tap["result"]["dispatched"], 1);
+        assert_eq!(tap["result"]["dispatched"], 3);
         assert_eq!(tap["result"]["presented"], true);
 
         // 5. wait for updated text + idle
@@ -325,23 +345,23 @@ fn loopback_tcp_roundtrip_matches_desktop_vocabulary_and_enforces_size_cap() {
         let too_big: Value = serde_json::from_str(&resp).expect("parse oversized reply");
         assert_eq!(too_big["error"]["code"], ERR_INVALID_REQUEST);
 
-        done_client.store(true, Ordering::Release);
-        wake_done.notify();
     });
 
     let mut host = MockMobileHost::new();
-    while !done.load(Ordering::Acquire) {
+    let deadline = crate::time::now() + Duration::from_secs(10);
+    while !done.load(Ordering::Acquire) && !client.is_finished() && crate::time::now() < deadline {
         let now = crate::time::now();
-        drop(bridge.drain_requests(&mut host, now));
+        let _ = bridge.drain_requests(&mut host, now);
         if host.redraw_requested {
             host.step_frame();
         }
         bridge.poll_waits(&mut host, crate::time::now());
-        if !done.load(Ordering::Acquire) {
-            drop(wake.wait(Duration::from_millis(20)));
+        if !done.load(Ordering::Acquire) && !client.is_finished() {
+            let _ = wake.wait(Duration::from_millis(20));
         }
     }
 
+    assert!(done.load(Ordering::Acquire) || client.is_finished(), "loopback client timed out");
     client.join().expect("client thread finished cleanly");
     bridge.shutdown_with_host(&mut host);
 }
@@ -377,8 +397,8 @@ fn loopback_listener_shutdown_is_deterministic_and_cancels_pending_waits() {
     // Wait until the `wait` request is parked on the bridge.
     let deadline = crate::time::now() + Duration::from_secs(2);
     while bridge.next_deadline().is_none() && crate::time::now() < deadline {
-        drop(wake.wait(Duration::from_millis(20)));
-        drop(bridge.drain_requests(&mut host, crate::time::now()));
+        let _ = wake.wait(Duration::from_millis(20));
+        let _ = bridge.drain_requests(&mut host, crate::time::now());
     }
     assert!(bridge.next_deadline().is_some(), "wait request should be parked");
 
@@ -413,7 +433,7 @@ fn android_page_stack_adapter_roundtrips_over_loopback_socket() {
         counter_view,
     ));
     stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
-    drop(stack.step_top_frame(1.0 / 60.0));
+    let _ = stack.step_top_frame(1.0 / 60.0);
 
     let ep = parse_loopback_endpoint("127.0.0.1:0").expect("ephemeral loopback");
     let mut bridge = MobileInspectBridge::bind(
@@ -429,6 +449,7 @@ fn android_page_stack_adapter_roundtrips_over_loopback_socket() {
     let done_c = Arc::clone(&done);
     let wake_c = Arc::clone(&wake);
     let client = std::thread::spawn(move || {
+        let _done_guard = DoneGuard::new(done_c, wake_c);
         let mut writer = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
             .expect("connect");
         writer.set_read_timeout(Some(Duration::from_secs(5))).ok();
@@ -440,7 +461,7 @@ fn android_page_stack_adapter_roundtrips_over_loopback_socket() {
             r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"type":"tap","key":"inc","awaitFrame":true}}"#,
         );
         assert_eq!(tap["result"]["window"], "main");
-        assert_eq!(tap["result"]["dispatched"], 1);
+        assert_eq!(tap["result"]["dispatched"], 3);
         assert_eq!(tap["result"]["presented"], true);
 
         let tree = send_rpc_line(
@@ -449,30 +470,29 @@ fn android_page_stack_adapter_roundtrips_over_loopback_socket() {
             r#"{"jsonrpc":"2.0","id":2,"method":"tree"}"#,
         );
         assert!(tree["result"]["tree"].to_string().contains("count:1"));
-
-        done_c.store(true, Ordering::Release);
-        wake_c.notify();
     });
 
-    while !done.load(Ordering::Acquire) {
+    let deadline = crate::time::now() + Duration::from_secs(10);
+    while !done.load(Ordering::Acquire) && !client.is_finished() && crate::time::now() < deadline {
         let now = crate::time::now();
         let redraw = {
             let mut adapter = PageStackInspect::new(&mut stack);
-            drop(bridge.drain_requests(&mut adapter, now));
+            let _ = bridge.drain_requests(&mut adapter, now);
             adapter.redraw_requested
         };
         if redraw {
-            drop(stack.step_top_frame(1.0 / 60.0));
+            let _ = stack.step_top_frame(1.0 / 60.0);
         }
         {
             let mut adapter = PageStackInspect::new(&mut stack);
             bridge.poll_waits(&mut adapter, crate::time::now());
         }
-        if !done.load(Ordering::Acquire) {
-            drop(wake.wait(Duration::from_millis(20)));
+        if !done.load(Ordering::Acquire) && !client.is_finished() {
+            let _ = wake.wait(Duration::from_millis(20));
         }
     }
 
+    assert!(done.load(Ordering::Acquire) || client.is_finished(), "android stack client timed out");
     client.join().expect("android stack client joined");
     let mut adapter = PageStackInspect::new(&mut stack);
     bridge.shutdown_with_host(&mut adapter);
@@ -520,7 +540,7 @@ fn android_page_stack_enforces_window_options_inspect_deny_input() {
                 .is_some()
         );
     }
-    drop(stack.step_top_frame(1.0 / 60.0));
+    let _ = stack.step_top_frame(1.0 / 60.0);
 
     let ep = parse_loopback_endpoint("127.0.0.1:0").expect("ephemeral loopback");
     let mut bridge = MobileInspectBridge::bind(
@@ -536,6 +556,7 @@ fn android_page_stack_enforces_window_options_inspect_deny_input() {
     let done_c = Arc::clone(&done);
     let wake_c = Arc::clone(&wake);
     let client = std::thread::spawn(move || {
+        let _done_guard = DoneGuard::new(done_c, wake_c);
         let mut writer =
             TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
         writer.set_read_timeout(Some(Duration::from_secs(5))).ok();
@@ -600,7 +621,7 @@ fn android_page_stack_enforces_window_options_inspect_deny_input() {
             r#"{"jsonrpc":"2.0","id":7,"method":"input","params":{"window":"allowed","type":"tap","key":"inc","awaitFrame":true}}"#,
         );
         assert_eq!(allowed_tap["result"]["window"], "allowed");
-        assert_eq!(allowed_tap["result"]["dispatched"], 1);
+        assert_eq!(allowed_tap["result"]["dispatched"], 3);
         assert_eq!(allowed_tap["result"]["presented"], true);
 
         let allowed_tree = send_rpc_line(
@@ -609,30 +630,32 @@ fn android_page_stack_enforces_window_options_inspect_deny_input() {
             r#"{"jsonrpc":"2.0","id":8,"method":"tree","params":{"window":"allowed"}}"#,
         );
         assert!(allowed_tree["result"]["tree"].to_string().contains("count:1"));
-
-        done_c.store(true, Ordering::Release);
-        wake_c.notify();
     });
 
-    while !done.load(Ordering::Acquire) {
+    let deadline = crate::time::now() + Duration::from_secs(10);
+    while !done.load(Ordering::Acquire) && !client.is_finished() && crate::time::now() < deadline {
         let now = crate::time::now();
         let redraw = {
             let mut adapter = PageStackInspect::new(&mut stack);
-            drop(bridge.drain_requests(&mut adapter, now));
+            let _ = bridge.drain_requests(&mut adapter, now);
             adapter.redraw_requested
         };
         if redraw {
-            drop(stack.step_top_frame(1.0 / 60.0));
+            let _ = stack.step_top_frame(1.0 / 60.0);
         }
         {
             let mut adapter = PageStackInspect::new(&mut stack);
             bridge.poll_waits(&mut adapter, crate::time::now());
         }
-        if !done.load(Ordering::Acquire) {
-            drop(wake.wait(Duration::from_millis(20)));
+        if !done.load(Ordering::Acquire) && !client.is_finished() {
+            let _ = wake.wait(Duration::from_millis(20));
         }
     }
 
+    assert!(
+        done.load(Ordering::Acquire) || client.is_finished(),
+        "android inspect_deny_input client timed out"
+    );
     client.join().expect("android inspect_deny_input client joined");
     let mut adapter = PageStackInspect::new(&mut stack);
     bridge.shutdown_with_host(&mut adapter);
@@ -664,6 +687,7 @@ fn abstract_unix_socket_roundtrips_and_shuts_down_cleanly() {
     let wake_c = Arc::clone(&wake);
     let name_c = name.clone();
     let client = std::thread::spawn(move || {
+        let _done_guard = DoneGuard::new(done_c, wake_c);
         let addr = UnixSocketAddr::from_abstract_name(name_c.as_bytes()).expect("abstract addr");
         let mut writer = UnixStream::connect_addr(&addr).expect("connect abstract socket");
         writer.set_read_timeout(Some(Duration::from_secs(5))).ok();
@@ -676,17 +700,17 @@ fn abstract_unix_socket_roundtrips_and_shuts_down_cleanly() {
         reader.read_line(&mut line).expect("read");
         let resp: Value = serde_json::from_str(&line).expect("json");
         assert_eq!(resp["result"]["transport"], "unix-abstract");
-        done_c.store(true, Ordering::Release);
-        wake_c.notify();
     });
 
     let mut host = MockMobileHost::new();
-    while !done.load(Ordering::Acquire) {
-        drop(bridge.drain_requests(&mut host, crate::time::now()));
-        if !done.load(Ordering::Acquire) {
-            drop(wake.wait(Duration::from_millis(20)));
+    let deadline = crate::time::now() + Duration::from_secs(10);
+    while !done.load(Ordering::Acquire) && !client.is_finished() && crate::time::now() < deadline {
+        let _ = bridge.drain_requests(&mut host, crate::time::now());
+        if !done.load(Ordering::Acquire) && !client.is_finished() {
+            let _ = wake.wait(Duration::from_millis(20));
         }
     }
+    assert!(done.load(Ordering::Acquire) || client.is_finished(), "abstract client timed out");
     client.join().expect("abstract client joined");
     bridge.shutdown_with_host(&mut host);
 

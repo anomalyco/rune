@@ -771,3 +771,128 @@ fn card_mode_append_keeps_prev_last_row_height_and_updates_vrows_estimate_cleanl
         r80.rect
     );
 }
+
+#[test]
+fn windowed_gfm_table_append_under_bottom_pinned_growth_all_variants() {
+    use rune::GrowthSpec;
+
+    struct State {
+        src: String,
+        style: MarkdownStyle,
+        with_tail: bool,
+    }
+
+    const VIEW_W: f32 = 480.0;
+    const VIEW_H: f32 = 240.0;
+    const DT: f64 = 1.0 / 60.0;
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut feed = col().key("feed").w_full().growth(GrowthSpec::default()).child(
+            col().key("msg").w_full().child(
+                Markdown::new(s.src.as_str()).key("md").windowed(true).render(&s.style),
+            ),
+        );
+        if s.with_tail {
+            feed = feed.child(el().key("tail").w_full().h(64.0));
+        }
+        col().key("vp").size(VIEW_W, VIEW_H).scroll(ScrollSpec { stick_bottom: true }).child(feed)
+    }
+
+    for card in [false, true] {
+        for with_tail in [false, true] {
+            let label = format!("table_card={card}_tail={with_tail}");
+            let style = if card {
+                let kit = crate::Kit::neutral(true);
+                MarkdownStyle::from_kit(&kit)
+                    .table_card(&kit)
+                    .table_full_width(true)
+                    .text_width(VIEW_W)
+            } else {
+                MarkdownStyle::neutral(true)
+                    .table_full_width(true)
+                    .text_width(VIEW_W)
+            };
+            let mut rt = Runtime::new(
+                State { src: make_table(2, "init-", false), style, with_tail },
+                view,
+                (VIEW_W, VIEW_H),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            for _ in 0..30 {
+                if !rt.frame(DT) {
+                    break;
+                }
+            }
+
+            rt.update(|s, tx| {
+                s.src = make_table(100, "grow-", false);
+                tx.animated();
+            });
+
+            for f in 0..660 {
+                let anim = rt.frame(DT);
+                let els = rt.elements();
+                let md_exiting = els.iter().filter(|e| e.exiting && e.path.contains("/md")).count();
+                assert_eq!(md_exiting, 0, "{label} frame {f}: expected 0 exiting ghosts under md");
+
+                let vrows = els
+                    .iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some("vrows"))
+                    .unwrap_or_else(|| panic!("{label} frame {f}: expected vrows mounted"));
+                let mounted_rows: Vec<_> = els
+                    .iter()
+                    .filter(|e| {
+                        !e.exiting
+                            && e.path
+                                .strip_prefix(&vrows.path)
+                                .and_then(|rest| rest.strip_prefix('/'))
+                                .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'))
+                    })
+                    .collect();
+                assert!(
+                    mounted_rows.len() <= 40,
+                    "{label} frame {f}: mounted vrows {} exceeded bound 40",
+                    mounted_rows.len()
+                );
+
+                if vrows.visible[3] > 1.0 {
+                    let vis_rows: Vec<_> = mounted_rows
+                        .iter()
+                        .copied()
+                        .filter(|e| e.visible[3] > 0.0 && e.opacity > 0.01)
+                        .collect();
+                    assert!(
+                        !vis_rows.is_empty(),
+                        "{label} frame {f}: blank table frame! vrows visible={:?} rect={:?}",
+                        vrows.visible,
+                        vrows.rect
+                    );
+                    if vrows.visible[3] >= 40.0 {
+                        let vis_top = vrows.visible[1];
+                        let vis_bot = vrows.visible[1] + vrows.visible[3];
+                        let rows_top = vis_rows.iter().map(|e| e.visible[1]).fold(f32::INFINITY, f32::min);
+                        let rows_bot = vis_rows
+                            .iter()
+                            .map(|e| e.visible[1] + e.visible[3])
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        assert!(
+                            rows_top <= vis_top + 28.0 && rows_bot >= vis_bot - 28.0,
+                            "{label} frame {f}: uncovered gap in vrows visible=[{vis_top:.1}..{vis_bot:.1}] rows=[{rows_top:.1}..{rows_bot:.1}]"
+                        );
+                    }
+                }
+                if !anim && f > 60 {
+                    break;
+                }
+            }
+
+            let final_key = if card { "r99" } else { "vr99" };
+            let els = rt.elements();
+            assert!(
+                els.iter().any(|e| !e.exiting && e.key.as_deref() == Some(final_key) && e.visible[3] > 0.0),
+                "{label}: settled bottom-pinned table must show final row {final_key}"
+            );
+        }
+    }
+}

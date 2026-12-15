@@ -594,8 +594,15 @@ fn every_window_destroy_path_notifies_window_released() {
             if trimmed.starts_with("//") { continue; }
             if trimmed.contains("self.win = None") || trimmed.contains("destroy_window_now(") {
                 destroy_files.push(format!("{rel}:{}", idx + 1));
-                let window_start = idx.saturating_sub(15);
-                let preceded = lines[window_start..idx]
+                let min_start = idx.saturating_sub(32);
+                let fn_start = (min_start..idx)
+                    .rev()
+                    .find(|&k| {
+                        let t = lines[k].trim_start();
+                        !t.starts_with("//") && (t.starts_with("fn ") || t.contains(" fn "))
+                    })
+                    .unwrap_or(min_start);
+                let preceded = lines[fn_start..idx]
                     .iter()
                     .any(|prev| prev.contains("self.notify_window_released()"));
                 assert!(

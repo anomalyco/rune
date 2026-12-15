@@ -202,7 +202,6 @@ fn ios_surface_config_propagates_frame_latency_and_wide_color_from_app_spec() {
 #[test]
 fn ios_frame_latency_maps_to_valid_metal_drawable_count_and_surface_config() {
     use super::host::IosSurfaceConfig;
-    use crate::WideColorBlend;
     use crate::window::{FRAME_LATENCY, effective_frame_latency, surface_config_from_caps};
 
     let make_spec = || AppSpec::new("IosMetalSurface", (390.0, 844.0), || (), |_, _| el());

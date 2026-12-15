@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,6 +11,7 @@ use std::time::Duration;
 use rune_core::Waker;
 use rune_core::time::{Instant, now};
 
+use crate::feed::{ChannelSwitch, Feed};
 use crate::hooks::UpdateHooks;
 use crate::machine::{Attempt, Event, Target, View};
 use crate::platform::{Platform, StageStep};
@@ -69,9 +70,29 @@ pub enum Answer {
     Installed(Result<(), String>),
 }
 
+pub(super) struct ChannelSwitchPayload {
+    pub(super) channel: String,
+    pub(super) previous_channel: String,
+    pub(super) switch: ChannelSwitch,
+    pub(super) feed: Option<Arc<dyn Feed>>,
+}
+
+pub(super) struct PendingChannelSwitch {
+    pub(super) ticket: Ticket,
+    pub(super) previous_channel: String,
+    pub(super) payload: ChannelSwitchPayload,
+}
+
 pub(super) enum Job {
     Init(MakePlatform),
     Check(Attempt),
+    SwitchChannel {
+        attempt: Attempt,
+        channel: String,
+        previous_channel: String,
+        switch: ChannelSwitch,
+        feed: Option<Arc<dyn Feed>>,
+    },
     Stage(Attempt),
     Install(Attempt, Option<String>),
     External(Attempt, String),
@@ -86,8 +107,9 @@ pub(super) enum Message {
         Option<FailedApply>,
         Option<String>,
     ),
-    CandidateDigest(String, Option<String>),
-    StagedDigest(Option<String>),
+    CandidateDigest(Attempt, String, Option<String>),
+    StagedDigest(Attempt, Option<String>),
+    ChannelSwitchFailed(Attempt, String, String),
     FailedApply(Option<FailedApply>),
     Tick,
     Event(Event),
@@ -154,6 +176,7 @@ pub(super) struct Worker {
     pub(super) progress: Arc<Mutex<Published>>,
     pub(super) observed: Arc<AtomicBool>,
     pub(super) stopped: Arc<AtomicBool>,
+    pub(super) cancelled_before: Arc<AtomicU64>,
     pub(super) store: Arc<dyn UpdateStore>,
     pub(super) hooks: Arc<dyn UpdateHooks>,
     pub(super) initial_delay: Duration,
@@ -163,6 +186,10 @@ pub(super) struct Worker {
 impl Worker {
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    fn is_cancelled(&self, attempt: Attempt) -> bool {
+        self.cancelled_before.load(Ordering::Acquire) >= attempt
     }
 
     /// Atomically persists an apply failure into `self.store` while retaining any on-disk receipt
@@ -181,7 +208,7 @@ impl Worker {
                 clear_running_success && data.clear_failed_apply_if_succeeded(platform.version());
             if let Some((ver, digest, kind)) = failure
                 && !ver.is_empty()
-                && ver != platform.version()
+                && !data.is_failure_already_running(platform.version(), ver, digest)
             {
                 data.record_apply_failure(ver, digest, kind);
                 if kind == ApplyFailureKind::ReplacementCrashed
@@ -207,7 +234,10 @@ impl Worker {
             Err(err) => {
                 eprintln!("updater: failed to load/update persisted state: {err}");
                 let in_mem = failure
-                    .filter(|(v, _, _)| !v.is_empty() && *v != platform.version())
+                    .filter(|(v, d, _)| {
+                        !v.is_empty()
+                            && (*v != platform.version() || d.is_some_and(|s| !s.trim().is_empty()))
+                    })
                     .map(|(v, d, kind)| FailedApply {
                         version: v.to_owned(),
                         digest: d
@@ -222,7 +252,12 @@ impl Worker {
         }
     }
 
-    pub(super) fn handle(&self, job: Job, slot: &mut Option<Arc<dyn Platform>>) -> ControlFlow<()> {
+    pub(super) fn handle(
+        &self,
+        job: Job,
+        slot: &mut Option<Arc<dyn Platform>>,
+        active_channel: &mut String,
+    ) -> ControlFlow<()> {
         // Always drain already-queued persistence jobs even during shutdown so pending store
         // writes are never dropped; skip network/staging/check work once stopped.
         match job {
@@ -293,16 +328,23 @@ impl Worker {
                 ControlFlow::Continue(())
             }
             Job::Check(a) => {
+                if self.is_cancelled(a) {
+                    return ControlFlow::Continue(());
+                }
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
-                let event = match platform.check() {
+                let check_res = platform.check();
+                if self.is_cancelled(a) {
+                    return ControlFlow::Continue(());
+                }
+                let event = match check_res {
                     Ok(target) => {
                         if let Some(Target::Restart(ref ver)) = target
                             && let Some((pv, digest)) = platform.pending_version_digest()
                             && pv == *ver
                         {
-                            let _ = self.send(Message::CandidateDigest(pv, digest));
+                            let _ = self.send(Message::CandidateDigest(a, pv, digest));
                         }
                         Event::CheckSucceeded(a, target)
                     }
@@ -317,26 +359,36 @@ impl Worker {
                 }
             }
             Job::Stage(a) => {
+                if self.is_cancelled(a) {
+                    return ControlFlow::Continue(());
+                }
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
-                let event =
-                    match platform.stage(&|step, done, total| self.staged(step, done, total)) {
-                        Ok(()) => {
-                            let _ = self.send(Message::StagedDigest(platform.staged_digest()));
-                            Event::StageSucceeded(a)
+                let stage_res = platform.stage(&|step, done, total| {
+                    if !self.is_cancelled(a) {
+                        self.staged(step, done, total);
+                    }
+                });
+                if self.is_cancelled(a) {
+                    return ControlFlow::Continue(());
+                }
+                let event = match stage_res {
+                    Ok(()) => {
+                        let _ = self.send(Message::StagedDigest(a, platform.staged_digest()));
+                        Event::StageSucceeded(a)
+                    }
+                    Err(e) => match platform
+                        .fallback_download_url()
+                        .map(|u| u.trim().to_owned())
+                        .filter(|u| !u.is_empty())
+                    {
+                        Some(url) if platform.stage_allows_external_fallback() => {
+                            Event::StageFallback(a, url, e)
                         }
-                        Err(e) => match platform
-                            .fallback_download_url()
-                            .map(|u| u.trim().to_owned())
-                            .filter(|u| !u.is_empty())
-                        {
-                            Some(url) if platform.stage_allows_external_fallback() => {
-                                Event::StageFallback(a, url, e)
-                            }
-                            _ => Event::StageFailed(a, e),
-                        },
-                    };
+                        _ => Event::StageFailed(a, e),
+                    },
+                };
                 let ok = self.send(Message::Event(event));
                 rune_core::task::idle();
                 if ok {
@@ -422,6 +474,67 @@ impl Worker {
                     Err(e) => Event::ExternalFailed(a, e),
                 };
                 if self.send(Message::Event(event)) {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            }
+            Job::SwitchChannel {
+                attempt,
+                channel,
+                switch,
+                feed,
+                ..
+            } => {
+                if self.is_cancelled(attempt) {
+                    return ControlFlow::Continue(());
+                }
+                let Some(platform) = slot.as_ref() else {
+                    return ControlFlow::Break(());
+                };
+                if let Err(err) = platform.set_feed_channel(&channel, switch, feed) {
+                    let ok = self.send(Message::ChannelSwitchFailed(
+                        attempt,
+                        active_channel.clone(),
+                        err,
+                    ));
+                    rune_core::task::idle();
+                    return if ok {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    };
+                }
+                if *active_channel != channel {
+                    if let Err(err) = self.store.clear_ready() {
+                        eprintln!(
+                            "updater: failed to clear persisted ready version on channel switch: {err}"
+                        );
+                    }
+                    *active_channel = channel;
+                }
+                if self.is_cancelled(attempt) {
+                    return ControlFlow::Continue(());
+                }
+                let check_res = platform.check();
+                if self.is_cancelled(attempt) {
+                    return ControlFlow::Continue(());
+                }
+                let event = match check_res {
+                    Ok(target) => {
+                        if let Some(Target::Restart(ref ver)) = target
+                            && let Some((pv, digest)) = platform.pending_version_digest()
+                            && pv == *ver
+                        {
+                            let _ = self.send(Message::CandidateDigest(attempt, pv, digest));
+                        }
+                        Event::CheckSucceeded(attempt, target)
+                    }
+                    Err(e) => Event::CheckFailed(attempt, e),
+                };
+                let ok = self.send(Message::Event(event));
+                rune_core::task::idle();
+                if ok {
                     ControlFlow::Continue(())
                 } else {
                     ControlFlow::Break(())

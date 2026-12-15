@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod step_in;
 mod tab;
 pub(in crate::runtime) use tab::FocusKeyOutcome;
 
@@ -266,7 +267,7 @@ impl RuntimeCore {
                 .any(|p| nodes[p].scroll.is_some())
         };
         cold.scroll_offsets.iter().any(|r| hits_ancestor_viewport(&r.key))
-            || cold.scroll_flings.iter().any(|(k, _)| hits_ancestor_viewport(k))
+            || cold.scroll_flings.iter().any(|(k, ..)| hits_ancestor_viewport(k))
             || cold.scroll_bottom.iter().any(|(k, _)| hits_ancestor_viewport(k))
             || cold.scroll_pages.iter().any(|(k, ..)| hits_ancestor_viewport(k))
             || cold.scroll_stops.iter().any(|k| hits_ancestor_viewport(k))
@@ -279,20 +280,28 @@ impl RuntimeCore {
     /// `Tx::restore_menu_return_focus`) or scrolls `target`'s viewport. Callback requests merge
     /// into `tx` so overrides take effect in the same frame, as Tab, F6 and arrow keys move focus.
     pub(in crate::runtime) fn focus_and_reveal(&mut self, app: &mut dyn AppDriver, target: usize, tx: &mut Tx) {
-        self.focus_and_reveal_inner(app, target, link_focus::LinkFocusEntry::None, tx);
+        self.focus_and_reveal_inner(app, target, true, link_focus::LinkFocusEntry::None, tx);
+    }
+
+    pub(in crate::runtime) fn focus_and_reveal_ring(&mut self, app: &mut dyn AppDriver, target: usize, ring: bool, tx: &mut Tx) {
+        self.focus_and_reveal_inner(app, target, ring, link_focus::LinkFocusEntry::None, tx);
     }
 
     /// Like [`Self::focus_and_reveal`], entering `target`'s inline links from the start
     /// (`backward == false`) or end (`backward == true`) before focus callbacks run.
     pub(in crate::runtime) fn focus_and_reveal_links(&mut self, app: &mut dyn AppDriver, target: usize, backward: bool, tx: &mut Tx) {
-        self.focus_and_reveal_inner(app, target, link_focus::LinkFocusEntry::Enter { backward }, tx);
+        self.focus_and_reveal_inner(app, target, true, link_focus::LinkFocusEntry::Enter { backward }, tx);
     }
 
-    fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, link_entry: link_focus::LinkFocusEntry, tx: &mut Tx) {
+    pub(in crate::runtime) fn focus_and_reveal_links_ring(&mut self, app: &mut dyn AppDriver, target: usize, backward: bool, ring: bool, tx: &mut Tx) {
+        self.focus_and_reveal_inner(app, target, ring, link_focus::LinkFocusEntry::Enter { backward }, tx);
+    }
+
+    pub(super) fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, ring: bool, link_entry: link_focus::LinkFocusEntry, tx: &mut Tx) -> (bool, bool) {
         let path = self.tree.nodes[target].path.clone();
         let key = self.tree.nodes[target].key.clone();
         let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-        let (_, _, cb_tx) = self.set_focus_collecting_with_links(app, Some(path.to_string()), true, true, link_entry);
+        let (changed, cb_changed, cb_tx) = self.set_focus_collecting_with_links(app, Some(path.to_string()), ring, true, link_entry);
         if let Some(mut cb_tx) = cb_tx {
             let cb_asked_focus = cb_tx.blur
                 || cb_tx.cold().is_some_and(|c| {
@@ -304,7 +313,7 @@ impl RuntimeCore {
             self.schedule_tx_wakes(&mut cb_tx);
             let redirected = (cb_asked_focus || self.kbd.focus_request != prev_req)
                 && match &self.kbd.focus_request {
-                    Some(focus_machine::FocusRequest::Blur) => true,
+                    Some(focus_machine::FocusRequest::Blur | focus_machine::FocusRequest::StepIn { .. }) => true,
                     Some(focus_machine::FocusRequest::Focus(scope, to, ..)) => {
                         let out_of_scope = scope.as_deref().is_some_and(|s| {
                             s.is_empty() || !self.tree.nodes.get(target).and_then(|n| n.parent()).is_some_and(|p| crate::runtime::element_path::in_scope(&self.tree.nodes[p].path, Some(s)))
@@ -321,6 +330,7 @@ impl RuntimeCore {
         } else if !reveal_caret {
             tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path.to_string()));
         }
+        (changed, cb_changed)
     }
 
     /// Preferred initial focus target inside landmark `mark` when F6 enters it with no live
@@ -393,20 +403,23 @@ impl RuntimeCore {
 
     /// `shown`: the focus highlight was visible before this key arrived.
     pub(in crate::runtime) fn focus_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, shown: bool, layer_scope: Option<usize>, tx: &mut Tx) -> FocusKeyOutcome {
-        use FocusKeyOutcome::{Handled, Ignored};
+        use FocusKeyOutcome::{Handled, Ignored, Local};
+        if tx.key_modifier_state.hyper() || tx.key_modifier_state.xkb_meta() {
+            return Ignored;
+        }
         // WAI-ARIA Select-Only Combobox: Alt+Down opens a focused combobox popup.
         if ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo || ev.mods.shift) && ev.key == Key::Down {
             let Some(i) = self.focused_index().filter(|&i| self.can_focus(i)) else { return Ignored; };
             if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() {
-                if tx.key_repeat { tx.local_only = true; return Handled; }
+                if tx.key_repeat { tx.local_only = true; return Local; }
                 self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
                     f(app.states(), tx);
                     if self.is_node_local_only(i) { tx.local_only = true; }
-                } else {
-                    tx.local_only = true;
+                    return Handled;
                 }
-                return Handled;
+                tx.local_only = true;
+                return Local;
             }
             return Ignored;
         }
@@ -423,20 +436,20 @@ impl RuntimeCore {
         // they reach nothing else; navigation below keeps repeating.
         let repeat = tx.key_repeat;
         if ev.key == Key::Escape && let Some(i) = self.escape_modal() {
-            if repeat { tx.local_only = true; return Handled; }
+            if repeat { tx.local_only = true; return Local; }
             if let Some(f) = self.tree.nodes[i].handlers.modal.as_ref().and_then(|m| m.dismiss.clone()) {
                 self.set_focus(app, None, self.kbd.focus.keyboard());
                 f(app.states(), tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
-            } else {
-                tx.local_only = true;
+                return Handled;
             }
-            return Handled;
+            tx.local_only = true;
+            return Local;
         }
         if ev.key == Key::Function(6) {
             if layer_scope.is_none() && self.cycle_landmark(app, ev.mods.shift, tx) {
                 tx.local_only = true;
-                return Handled;
+                return Local;
             }
             return Ignored;
         }
@@ -449,7 +462,7 @@ impl RuntimeCore {
                 && self.directional_focus_enter_unfocused(app, ev, layer_scope, tx)
             {
                 tx.local_only = true;
-                return Handled;
+                return Local;
             }
             return Ignored;
         };
@@ -534,22 +547,22 @@ impl RuntimeCore {
                     if let Some(f) = action {
                         f(app.states(), tx);
                         if self.is_node_local_only(target) { tx.local_only = true; }
-                    } else {
-                        tx.local_only = true;
+                        return Handled;
                     }
-                    return Handled;
+                    tx.local_only = true;
+                    return Local;
                 }
             }
         } else if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
             // A popup button opens on its arrows as well as Space (NSPopUpButton).
-            if repeat { tx.local_only = true; return Handled; }
+            if repeat { tx.local_only = true; return Local; }
             if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
                 f(app.states(), tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
-            } else {
-                tx.local_only = true;
+                return Handled;
             }
-            return Handled;
+            tx.local_only = true;
+            return Local;
         }
         if self.tree.nodes[i].input.is_none()
             && !self.is_caret_browsing_node(&self.tree.nodes[i])
@@ -557,15 +570,15 @@ impl RuntimeCore {
             && self.directional_focus_key(app, ev, i, layer_scope, tx)
         {
             tx.local_only = true;
-            return Handled;
+            return Local;
         }
         // Space presses the focused control. Return presses only rows and links; for a button
         // it goes on to the default button (`default_button_key`, which ran first) or `on_key`.
         let space = ev.key == Key::Text(" ".into()) && !self.scrolls_on_space(i);
         if self.tree.nodes[i].input.is_none() && (space || (ev.key == Key::Enter && self.takes_return(i))) {
             // A row the user cannot see highlighted (the pointer left it) chooses nothing.
-            if self.tree.nodes[i].focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); tx.local_only = true; return Handled; }
-            if repeat { tx.local_only = true; return Handled; }
+            if self.tree.nodes[i].focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); tx.local_only = true; return Local; }
+            if repeat { tx.local_only = true; return Local; }
             if self.link_key(app, i, tx) {
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
@@ -573,10 +586,10 @@ impl RuntimeCore {
             if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
                 f(app.states(), tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
-            } else {
-                tx.local_only = true;
+                return Handled;
             }
-            return Handled;
+            tx.local_only = true;
+            return Local;
         }
         Ignored
     }

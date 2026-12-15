@@ -7,12 +7,23 @@ use bytemuck::Zeroable;
 
 use crate::{Instance, KIND_GLYPH, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
 
+struct LiveHostHooks;
+
+impl crate::HostDeviceHooks for LiveHostHooks {
+    fn is_lost(&self) -> bool { false }
+    fn error_gen(&self) -> u64 { 0 }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_lost_or_terminal_failed(&self) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_live_device_for_trim(&self, _f: &mut dyn FnMut(&wgpu::Device)) {}
+}
+
 fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         && let Ok(pair) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     {
         return Some(pair);
     }
@@ -22,11 +33,11 @@ fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
         descriptor.backends = wgpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
         let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(
+        let adapter = rune_core::task::block_on(
             instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
         )
         .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }
     #[cfg(not(feature = "test-gpu-noop"))]
     {
@@ -62,6 +73,7 @@ fn glyph_free_layers_survive_atlas_content_gen_bump_while_glyph_layers_invalidat
     };
     let size = (256u32, 128u32);
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
     let target = Offscreen::new(&device, size.0, size.1);
     let mut atlas = rune_text::Atlas::new();
 

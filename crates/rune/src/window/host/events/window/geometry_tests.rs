@@ -116,7 +116,7 @@ fn sync_resize_guard_enables_and_restores_transactions_without_leaking_on_idle_o
     // Normal zoom frame step: enables transaction before draw, blocks re-entry, restores async
     // presentation immediately on drop.
     {
-        let mut guard = SyncResizeGuard::enter(&mut host).expect("first entry succeeds");
+        let guard = SyncResizeGuard::enter(&mut host).expect("first entry succeeds");
         assert!(guard.host.layer_tx, "presentsWithTransaction enabled during synchronous resize draw");
         assert!(guard.host.flag.written());
         assert!(guard.host.in_sync_resize_draw);
@@ -180,7 +180,7 @@ fn sync_resize_guard_preserves_transactions_needed_by_other_owners() {
     // on for the material rather than turning them off underneath it.
     let mut host = FakeSyncHost::new();
     {
-        let mut guard = SyncResizeGuard::enter(&mut host).expect("guard enters");
+        let guard = SyncResizeGuard::enter(&mut host).expect("guard enters");
         assert!(guard.host.layer_tx);
         let change = guard.host.flag.materials(true);
         assert_eq!(change, None, "already transactional during sync resize draw");
@@ -287,7 +287,7 @@ fn sync_resize_guard_clears_flag_even_when_surface_is_lost_mid_draw() {
         layer_writes: Vec::new(),
     };
     {
-        let mut guard = SyncResizeGuard::enter(&mut loss_host).expect("enter with surface");
+        let guard = SyncResizeGuard::enter(&mut loss_host).expect("enter with surface");
         assert!(guard.host.flag.written());
         assert_eq!(guard.host.layer_writes, vec![true]);
         // Simulate mid-draw surface teardown / failed recovery.
@@ -311,7 +311,7 @@ fn sync_resize_guard_clears_flag_even_when_surface_is_lost_mid_draw() {
     };
     assert_eq!(shared_host.flag.materials(true), Some(true));
     {
-        let mut guard = SyncResizeGuard::enter(&mut shared_host).expect("enter with materials");
+        let guard = SyncResizeGuard::enter(&mut shared_host).expect("enter with materials");
         assert!(guard.host.flag.written());
         guard.host.has_surface = false;
     }
@@ -378,4 +378,129 @@ fn scale_change_and_resize_paths_share_guard_predicate_and_macos_zoom_defers_off
             && chrome_mac_src.contains("crate::platform::macos::run_later(\"window zoom\""),
         "chrome/mac.rs must defer AppKit zoom calls via platform::macos::run_later"
     );
+}
+
+#[test]
+fn noop_occluded_false_preserves_presented_and_damage_while_genuine_uncover_clears() {
+    use super::cover_transition_uncovered;
+    use crate::window::state::{Cover, Life, Sight};
+    use crate::window::surface::Presented;
+    use crate::window::surface::damage::{Damage, GlyphAtlas};
+    use crate::{Env, Runtime, el};
+
+    let mut rt = Runtime::new((), |_, _| el().size(800.0, 500.0), (800.0, 500.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+    let cfg = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        width: 1600,
+        height: 1000,
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    let mut presented = None;
+    assert!(Presented::settle_core(&mut presented, rt.core(), &cfg, false, None, true, false));
+    assert!(Presented::is_valid(&presented));
+
+    let size = (1600, 1000);
+    let clear = [0.0; 4];
+    let mut damage = Damage::default();
+    damage.note_whole(size, clear, 1, GlyphAtlas::default(), [0.0; 2]);
+    assert!(damage.current(size, clear, 1));
+
+    // 1. Launch under PresumeShown: window is already Shown/Seen (`was == false`).
+    //    Initial `Occluded(false)` confirms visibility with no cover transition and must preserve
+    //    both `presented` and `damage`.
+    let mut life = Life::Shown { sight: Sight::Seen };
+    let was_covered = life.covered();
+    let was = life.cover(Cover::System, false);
+    assert!(!was && !life.covered());
+    if was != life.covered() {
+        presented = None;
+    }
+    if cover_transition_uncovered(was_covered, life.covered()) {
+        damage.reset();
+    }
+    assert!(Presented::is_valid(&presented), "no-op Occluded(false) must preserve Frame 1 Presented");
+    assert!(damage.current(size, clear, 1), "no-op Occluded(false) must preserve Frame 1 Damage");
+
+    // 2. Genuine occlusion (`was == false -> covered == true`): clears `presented`, keeps `damage`
+    //    until uncover.
+    let was_covered = life.covered();
+    let was = life.cover(Cover::System, true);
+    assert!(!was && life.covered());
+    if was != life.covered() {
+        presented = None;
+    }
+    if cover_transition_uncovered(was_covered, life.covered()) {
+        damage.reset();
+    }
+    assert!(!Presented::is_valid(&presented), "genuine Occluded(true) must clear Presented");
+    assert!(damage.current(size, clear, 1));
+
+    // Re-seed `presented` to prove genuine un-occlusion (`was == true -> covered == false`) clears
+    // BOTH `presented` and `damage` and triggers reveal redraw (`was == true`).
+    assert!(Presented::settle_core(&mut presented, rt.core(), &cfg, false, None, true, false));
+    let was_covered = life.covered();
+    let was = life.cover(Cover::System, false);
+    assert!(was && !life.covered());
+    if was != life.covered() {
+        presented = None;
+    }
+    if cover_transition_uncovered(was_covered, life.covered()) {
+        damage.reset();
+    }
+    assert!(!Presented::is_valid(&presented), "genuine un-occlusion must clear Presented");
+    assert!(!damage.current(size, clear, 1), "genuine un-occlusion must reset Damage");
+
+    // Verify `Host::set_cover` in `lifecycle.rs` guards `l.presented = None` on `was != self.life.covered()`.
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lifecycle_src = std::fs::read_to_string(manifest.join("src/window/host/lifecycle.rs"))
+        .expect("read lifecycle.rs");
+    let set_cover_start = lifecycle_src.find("fn set_cover(").expect("set_cover in lifecycle.rs");
+    let set_cover_end = lifecycle_src[set_cover_start..]
+        .find("fn rest_step(")
+        .map_or(lifecycle_src.len(), |off| set_cover_start + off);
+    let set_cover_body = &lifecycle_src[set_cover_start..set_cover_end];
+    assert!(
+        set_cover_body.contains("if was != self.life.covered()"),
+        "Host::set_cover must only invalidate l.presented on an actual cover transition"
+    );
+}
+
+#[test]
+fn noop_scale_factor_changed_preserves_damage_and_real_change_resets() {
+    use super::geometry::reset_damage_if_scale_changed;
+    use crate::window::surface::damage::{Damage, GlyphAtlas};
+
+    let size = (1600, 1000);
+    let clear = [0.0; 4];
+    let mut damage = Damage::default();
+    damage.note_whole(size, clear, 1, GlyphAtlas::default(), [0.0; 2]);
+    assert!(damage.current(size, clear, 1));
+
+    // Initial launch `ScaleFactorChanged { scale_factor: 2.0 }` when Frame 1 already rendered at
+    // 2.0x with the same viewport and unresized surface must be a clean no-op preserving `damage`.
+    assert!(
+        !reset_damage_if_scale_changed(&mut damage, false, (800.0, 500.0), (800.0, 500.0), 2.0, 2.0),
+        "no-op ScaleFactorChanged must report unchanged"
+    );
+    assert!(damage.current(size, clear, 1), "no-op ScaleFactorChanged must preserve Damage");
+
+    // Genuine scale change resets `damage`.
+    assert!(reset_damage_if_scale_changed(&mut damage, false, (800.0, 500.0), (800.0, 500.0), 1.0, 2.0));
+    assert!(!damage.current(size, clear, 1), "scale change must reset Damage");
+
+    // Genuine viewport change resets `damage`.
+    damage.note_whole(size, clear, 1, GlyphAtlas::default(), [0.0; 2]);
+    assert!(reset_damage_if_scale_changed(&mut damage, false, (900.0, 500.0), (800.0, 500.0), 2.0, 2.0));
+    assert!(!damage.current(size, clear, 1), "viewport change must reset Damage");
+
+    // Surface resize resets `damage` even if viewport/scale happen to match.
+    damage.note_whole(size, clear, 1, GlyphAtlas::default(), [0.0; 2]);
+    assert!(reset_damage_if_scale_changed(&mut damage, true, (800.0, 500.0), (800.0, 500.0), 2.0, 2.0));
+    assert!(!damage.current(size, clear, 1), "surface resize must reset Damage");
 }

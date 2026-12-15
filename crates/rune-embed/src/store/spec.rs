@@ -1,6 +1,6 @@
 //! Whole-tree validation and iterative insertion for [`TreeStore::replace_tree`].
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::props::{check_str, sanitize_props, validate_props};
 use crate::types::{NodeId, NodeKind, PatchError, TreeSpec};

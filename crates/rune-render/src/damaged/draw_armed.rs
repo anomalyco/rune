@@ -2,6 +2,23 @@
 
 use super::*;
 
+enum ScrollExec {
+    Copy {
+        blit: ScrollBlit,
+        back_texture: wgpu::Texture,
+        back_view: wgpu::TextureView,
+    },
+    RenderPass {
+        blit: ScrollBlit,
+        shift_packed: u32,
+        back_texture: wgpu::Texture,
+        back_view: wgpu::TextureView,
+        back_blit_bind: wgpu::BindGroup,
+        kept_offset_blit_bind: wgpu::BindGroup,
+        offset_blit_pipeline: wgpu::RenderPipeline,
+    },
+}
+
 impl Renderer {
     /// `draw`'s part, when armed: redraws the armed rectangles into the kept frame (all of it
     /// when it's behind) and copies or blits it to `dst_view`. False when `draw` should draw whole.
@@ -133,6 +150,15 @@ impl Renderer {
             let Some(quads) = self.clear_quad.get() else { d.scratch.stash_runs(runs); return false };
             Some(quads)
         };
+        if let Some(retired) = d.retained.promote_non_volatile_or_invalidate() {
+            d.copy_ring.reset();
+            d.scratch.stash_runs(runs);
+            d.drawn = Some(Err("purged"));
+            d.sync_gauge();
+            drop(guard);
+            drop(retired);
+            return false;
+        }
         let Some(kept) = d.retained.as_allocated() else { d.scratch.stash_runs(runs); return false };
         if (dst.width(), dst.height()) != (kept.texture.width(), kept.texture.height()) {
             d.scratch.stash_runs(runs);
@@ -140,19 +166,60 @@ impl Renderer {
             return false;
         }
         let scroll_targets = if partial && let Some(blit) = scroll_blit {
+            let target_size = (dst.width(), dst.height());
             let copy_both = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
-            let Some(back) = kept.scroll_back.as_ref().filter(|b| {
-                can_copy
-                    && !slots
-                    && blit.is_valid_for((dst.width(), dst.height()))
-                    && kept.texture.usage().contains(copy_both)
-                    && b.matches((dst.width(), dst.height()), kept.texture.format())
-            }) else {
+            let exec = if can_copy {
+                kept.scroll_back
+                    .as_ref()
+                    .filter(|b| {
+                        !slots
+                            && blit.is_valid_for(target_size)
+                            && kept.texture.usage().contains(copy_both)
+                            && b.matches(target_size, kept.texture.format(), self.format, false)
+                    })
+                    .map(|back| ScrollExec::Copy {
+                        blit,
+                        back_texture: back.texture.clone_handle(),
+                        back_view: back.view.clone(),
+                    })
+            } else if can_blit
+                && !slots
+                && self.supports_first_instance
+                && crate::pass::blit::supports_render_pass_blit(self.format)
+                && blit.is_valid_for(target_size)
+                && kept.texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            {
+                if let Some(shift_packed) = blit.pack_render_pass_offset()
+                    && let Some(offset_blit) =
+                        d.offset_blit.as_ref().filter(|b| b.format == self.format)
+                    && let Some(back) = kept
+                        .scroll_back
+                        .as_ref()
+                        .filter(|b| b.matches(target_size, kept.texture.format(), self.format, true))
+                    && let Some(back_blit_bind) = back.blit_bind.as_ref()
+                    && let Some(kept_offset_blit_bind) = back.kept_offset_blit_bind.as_ref()
+                {
+                    Some(ScrollExec::RenderPass {
+                        blit,
+                        shift_packed,
+                        back_texture: back.texture.clone_handle(),
+                        back_view: back.view.clone(),
+                        back_blit_bind: back_blit_bind.clone(),
+                        kept_offset_blit_bind: kept_offset_blit_bind.clone(),
+                        offset_blit_pipeline: offset_blit.pipeline.clone(),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(exec) = exec else {
                 d.scratch.stash_runs(runs);
                 d.drawn = Some(Err("scroll blit"));
                 return false;
             };
-            Some((blit, back.texture.clone_handle(), back.view.clone()))
+            Some(exec)
         } else {
             None
         };
@@ -160,7 +227,7 @@ impl Renderer {
         let cached_blur_epoch = if partial { kept.hazards.pyramid_epoch } else { None };
         let blur_epoch_before = (!partial).then(|| self.backdrop_blur_pyramid_epoch());
         let copy_plan = if can_copy {
-            if let Some((blit, _, _)) = &scroll_targets {
+            if let Some(ScrollExec::Copy { blit, .. }) = &scroll_targets {
                 let mut copy_rects = [[0u32; 4]; MAX_RECTS + 1];
                 copy_rects[0] = blit.dst_xywh();
                 copy_rects[1..1 + rect_count].copy_from_slice(rects);
@@ -227,7 +294,7 @@ impl Renderer {
                     },
                 )
             });
-            if let Some((blit, back_texture, _)) = &scroll_targets {
+            if let Some(ScrollExec::Copy { blit, back_texture, .. }) = &scroll_targets {
                 scroll_blit::encode_scroll_blit_copy(
                     encoder,
                     &kept_texture,
@@ -237,7 +304,13 @@ impl Renderer {
                     rects,
                 );
             }
-            let render_view = scroll_targets.as_ref().map_or(&kept_view, |(_, _, v)| v);
+            let (render_view, load_op) = match &scroll_targets {
+                Some(ScrollExec::Copy { back_view, .. }) => (back_view, wgpu::LoadOp::Load),
+                Some(ScrollExec::RenderPass { back_view, .. }) => {
+                    (back_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))
+                }
+                None => (&kept_view, wgpu::LoadOp::Load),
+            };
             if owns_ring {
                 self.frame_draw_counters.mark_timestamps_written();
             }
@@ -248,13 +321,32 @@ impl Renderer {
                     view: render_view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load: load_op, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: pass_ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if let Some(ScrollExec::RenderPass {
+                blit,
+                shift_packed,
+                kept_offset_blit_bind,
+                offset_blit_pipeline,
+                ..
+            }) = &scroll_targets
+            {
+                let draws = scroll_blit::encode_scroll_blit_pass(
+                    &mut pass,
+                    offset_blit_pipeline,
+                    kept_offset_blit_bind,
+                    *blit,
+                    *shift_packed,
+                    (dst.width(), dst.height()),
+                    rects,
+                );
+                self.frame_draw_counters.add_draws(draws);
+            }
             let size = [dst.width(), dst.height()];
             // frame-profile, `RUNE_LOOP_CHECK_SPOIL=1`: a loop-only frame skips its redraw, so the kept
             // picture goes stale and `RUNE_LOOP_CHECK=2` must find it (its failing row).
@@ -310,7 +402,13 @@ impl Renderer {
                 reused_blur_epoch = self.draw_load_inner(encoder, &kept_view, wgpu::LoadOp::Clear(clear_color), draw_ts, owns_ring, true);
             }
         }
-        let restore_texture = scroll_targets.as_ref().map_or(&kept_texture, |(_, t, _)| t);
+        let restore_texture = match &scroll_targets {
+            Some(
+                ScrollExec::Copy { back_texture, .. }
+                | ScrollExec::RenderPass { back_texture, .. },
+            ) => back_texture,
+            None => &kept_texture,
+        };
         // `RUNE_LOOP_CHECK=2`: this loop-only frame's picture, and the whole frame's beside it.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(c) = pixel.as_mut() { self.pixel_check_encode(encoder, c, restore_texture, clear, rects, slots.then_some(&mut *hook)); }
@@ -334,7 +432,10 @@ impl Renderer {
             }
         } else {
             let pipeline = blit_pipeline.as_ref().expect("checked");
-            let bind = blit_bind.as_ref().expect("checked");
+            let bind = match &scroll_targets {
+                Some(ScrollExec::RenderPass { back_blit_bind, .. }) => back_blit_bind,
+                _ => blit_bind.as_ref().expect("checked"),
+            };
             self.frame_draw_counters.add_pass();
             self.frame_draw_counters.add_draws(1);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -359,15 +460,23 @@ impl Renderer {
         }
         let mut d = lock(&self.damage);
         let mut retired_scroll = None;
-        if let Some((blit, _, _)) = &scroll_targets {
+        if let Some(exec) = &scroll_targets {
+            let (blit, is_render_pass) = match exec {
+                ScrollExec::Copy { blit, .. } => (*blit, false),
+                ScrollExec::RenderPass { blit, .. } => (*blit, true),
+            };
             if let Some((k, _)) = d.retained.as_allocated_mut()
                 && let Some(back) = k.scroll_back.as_mut()
             {
                 std::mem::swap(&mut k.texture, &mut back.texture);
                 std::mem::swap(&mut k.view, &mut back.view);
+                if is_render_pass {
+                    std::mem::swap(&mut k.blit_bind, &mut back.blit_bind);
+                    std::mem::swap(&mut back.kept_offset_blit_bind, &mut back.offset_blit_bind);
+                }
                 back.idle_frames = 0;
             }
-            d.last_scroll_blit.record(*blit);
+            d.last_scroll_blit.record(blit, is_render_pass);
         } else {
             // Keep `ScrollBack` across transient `!partial` catch-up whole draws while `Retained`
             // stays allocated at the matching `(size, format)` to avoid mid-scroll reallocation

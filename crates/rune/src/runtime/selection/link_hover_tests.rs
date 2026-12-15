@@ -635,12 +635,12 @@ fn link_hover_alone_exposes_link_a11y_role_and_web_mirror_without_click_action()
     let link_node = update
         .nodes
         .iter()
-        .find_map(|(_, n)| (n.role() == accesskit::Role::Link).then_some(n))
+        .find_map(|(_, n)| (n.role() == rune_a11y::Role::Link).then_some(n))
         .expect("AccessKit link node");
     assert_eq!(link_node.label(), Some("Rune docs"));
     assert_eq!(link_node.url(), Some("https://example.com/rune"));
-    assert!(link_node.supports_action(accesskit::Action::Focus));
-    assert!(!link_node.supports_action(accesskit::Action::Click));
+    assert!(link_node.supports_action(rune_a11y::Action::Focus));
+    assert!(!link_node.supports_action(rune_a11y::Action::Click));
 
     // Web accessibility mirror exposes the inline <a> run.
     let items = rt.core().web_a11y_items();
@@ -715,4 +715,208 @@ fn a_drag_inside_a_static_texts_link_does_not_open_it() {
         rt.frame(0.0);
         assert_eq!(rt.state.clicks, ["target"], "selectable={selectable}: touch drag opened the link");
     }
+}
+
+#[test]
+fn link_fx_recolors_square_span_bg_in_place_without_confusing_underline() {
+    let mut ts = crate::text::TextSystem::default();
+    let rest_bg = Color { r: 0.2, g: 0.2, b: 0.3, a: 1.0 };
+    let hov_bg = Color { r: 0.4, g: 0.5, b: 0.8, a: 1.0 };
+    let rest_ul = Color { r: 0.1, g: 0.6, b: 0.9, a: 1.0 };
+    let hov_ul = Color { r: 0.9, g: 0.2, b: 0.3, a: 1.0 };
+    let spans = [
+        crate::Span::new(0, 4).bg(rest_bg, 2.0).underline(rest_ul),
+        crate::Span::new(5, 9).bg(rest_bg, 2.0).underline(rest_ul),
+    ];
+    let layout = ts.layout_rich("link next", &spans, TextStyle::new(14.0, 400.0), 1.0, None);
+    let mut out = Vec::new();
+    ts.decorations_with_rings(&layout, &spans, &[], 0.0, 1.0, [0.0, 0.0], &mut out);
+    let paint = crate::text::LinkPaint::new().bg(hov_bg).underline(hov_ul);
+    LinkFx(vec![(0, 4, paint, 2.0, false), (5, 9, paint, 2.0, false)])
+        .decos(&layout, 9, 1.0, [0.0, 0.0], &mut out);
+    assert_eq!(out.len(), 4, "must recolor square bgs and underlines in place");
+    assert_eq!(out.iter().filter(|d| d.is_span_bg() && d.color == hov_bg && d.radius == 0.0).count(), 2);
+    assert_eq!(out.iter().filter(|d| d.is_line() && d.color == hov_ul).count(), 2);
+}
+
+#[test]
+fn link_hover_never_recolors_overlapping_square_text_highlight() {
+    use crate::{DecorationStyle, PaintCommand, TextHighlight};
+    const HL_C: Color = Color { r: 0.95, g: 0.85, b: 0.15, a: 0.5 };
+    const HOV_BG: Color = Color { r: 0.25, g: 0.45, b: 0.9, a: 1.0 };
+    const HOV_UL: Color = Color { r: 0.95, g: 0.25, b: 0.3, a: 1.0 };
+
+    let approx_c = |a: Color, b: Color| {
+        (a.r - b.r).abs() < 1e-4
+            && (a.g - b.g).abs() < 1e-4
+            && (a.b - b.b).abs() < 1e-4
+            && (a.a - b.a).abs() < 1e-4
+    };
+
+    // 1. End-to-end snapshot check (single-box apply_bg_single path): a square TextHighlight
+    // matching the link's byte range and pad=2.0 must keep its highlight color & role on hover.
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(240.0, 60.0).child(
+            text("open docs now")
+                .key("hl-link")
+                .font(TextStyle::new(14.0, 400.0))
+                .color(Color::WHITE)
+                .text_highlight(TextHighlight::new(5..9, HL_C).pad(2.0).radius(0.0))
+                .link(
+                    Link::new(5..9, "docs")
+                        .hover(crate::text::LinkPaint::new().bg(HOV_BG).underline(HOV_UL)),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (240.0, 60.0), Env::new(true, 1.0));
+    rt.frame_snapshot(0.0);
+    let (x, y) = rt.find("docs").expect("docs link");
+    rt.pointer_move(x, y);
+    let out = rt.frame_snapshot(1.0 / 60.0);
+
+    let fills: Vec<(&'static str, Color, Option<DecorationStyle>)> = out
+        .snapshot
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            PaintCommand::Fill { key: Some(k), role, color, decoration_style, .. }
+                if k.as_ref() == "hl-link" =>
+            {
+                Some((*role, *color, *decoration_style))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        fills.iter().any(|&(r, c, st)| r == "highlight" && approx_c(c, HL_C) && st.is_none()),
+        "overlapping TextHighlight must keep HL_C and highlight role: {fills:?}"
+    );
+    assert!(
+        !fills.iter().any(|&(r, c, _)| r == "highlight" && approx_c(c, HOV_BG)),
+        "link hover must never recolor a TextHighlight in place: {fills:?}"
+    );
+    assert!(
+        fills.iter().any(|&(r, c, st)| r == "span_background" && approx_c(c, HOV_BG) && st.is_none()),
+        "link hover must emit its own span_background fill: {fills:?}"
+    );
+    assert!(
+        fills.iter().any(|&(r, c, st)| r == "underline" && approx_c(c, HOV_UL) && st == Some(DecorationStyle::Solid)),
+        "link hover underline must remain distinct: {fills:?}"
+    );
+
+    // 2. Multi-box BgIndex path (total_bg > 1): square highlights must stay untouched.
+    let mut ts = crate::text::TextSystem::default();
+    let src = "link next";
+    let layout = ts.layout_rich(src, &[], TextStyle::new(14.0, 400.0), 1.0, None);
+    let hls = [
+        TextHighlight::new(0..4, HL_C).pad(2.0).radius(0.0),
+        TextHighlight::new(5..9, HL_C).pad(2.0).radius(0.0),
+    ];
+    let mut decos = Vec::new();
+    ts.highlight_decorations_flow(
+        crate::text::TextFlow::Single(&layout),
+        &hls,
+        src.len(),
+        1.0,
+        [0.0, 0.0],
+        f32::NEG_INFINITY..f32::INFINITY,
+        &mut decos,
+    );
+    let paint = crate::text::LinkPaint::new().bg(HOV_BG);
+    LinkFx(vec![(0, 4, paint, 2.0, false), (5, 9, paint, 2.0, false)])
+        .decos(&layout, src.len(), 1.0, [0.0, 0.0], &mut decos);
+    assert_eq!(
+        decos.iter().filter(|d| d.kind == crate::text::PaintedDecoKind::Highlight && d.color == HL_C).count(),
+        2,
+        "BgIndex must never mutate Highlight entries"
+    );
+    assert_eq!(
+        decos.iter().filter(|d| d.is_span_bg() && d.color == HOV_BG).count(),
+        2,
+        "BgIndex must push separate SpanBackground entries for hovered links"
+    );
+}
+
+#[test]
+fn wrapped_square_link_hover_recolors_in_place_without_duplicate_rounded_bg() {
+    use crate::{DecorationStyle, PaintCommand, Span, rich};
+    const REST_BG: Color = Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 };
+    const HOV_BG: Color = Color { r: 0.3, g: 0.45, b: 0.85, a: 1.0 };
+    const REST_UL: Color = Color { r: 0.2, g: 0.7, b: 0.9, a: 1.0 };
+    const HOV_UL: Color = Color { r: 0.95, g: 0.25, b: 0.3, a: 1.0 };
+    const BODY: &str = "Prefix alpha-beta-gamma-delta-epsilon suffix";
+    const START: usize = "Prefix ".len();
+    const END: usize = BODY.len() - " suffix".len();
+
+    let approx_c = |a: Color, b: Color| {
+        (a.r - b.r).abs() < 1e-4
+            && (a.g - b.g).abs() < 1e-4
+            && (a.b - b.b).abs() < 1e-4
+            && (a.a - b.a).abs() < 1e-4
+    };
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(180.0, 160.0).padding(10.0).child(
+            rich(BODY, vec![Span::new(START, END).bg(REST_BG, 3.0).underline(REST_UL)])
+                .key("wrap-sq")
+                .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                .color(Color::WHITE)
+                .wrap()
+                .w(120.0)
+                .span_radius(0.0)
+                .link(
+                    Link::new(START..END, "wrap-link")
+                        .hover(crate::text::LinkPaint::new().bg(HOV_BG).underline(HOV_UL)),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (180.0, 160.0), Env::new(true, 1.0));
+    let out0 = rt.frame_snapshot(0.0);
+    let node_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrap-sq")).unwrap();
+    let boxes = rt.core().link_boxes_for(node_i, 0, rt.core().drawn_box(node_i));
+    assert!(boxes.len() >= 2, "wrapped link must span >= 2 lines, got {}", boxes.len());
+
+    let collect_fills = |snap: &crate::FrameSnapshot| {
+        snap.commands
+            .iter()
+            .filter_map(|c| match c {
+                PaintCommand::Fill { key: Some(k), role, shape, color, decoration_style, .. }
+                    if k.as_ref() == "wrap-sq" =>
+                {
+                    Some((*role, *color, shape.radii, *decoration_style))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let rest = collect_fills(&out0.snapshot);
+    let rest_bgs: Vec<_> = rest.iter().filter(|&&(r, _, _, _)| r == "span_background").collect();
+    let rest_uls: Vec<_> = rest.iter().filter(|&&(r, _, _, _)| r == "underline").collect();
+    assert!(rest_bgs.len() >= 2, "expected >= 2 wrapped square bg fragments: {rest:?}");
+    assert!(rest_bgs.iter().all(|&&(_, c, rad, st)| approx_c(c, REST_BG) && rad == [0.0; 4] && st.is_none()));
+
+    let line0 = box_xywh(boxes[0].1);
+    rt.pointer_move(line0[0] + line0[2] * 0.5, line0[1] + line0[3] * 0.5);
+    let out1 = rt.frame_snapshot(1.0 / 60.0);
+    let hov = collect_fills(&out1.snapshot);
+    let hov_bgs: Vec<_> = hov.iter().filter(|&&(r, _, _, _)| r == "span_background").collect();
+    let hov_uls: Vec<_> = hov.iter().filter(|&&(r, _, _, _)| r == "underline").collect();
+
+    assert_eq!(
+        hov_bgs.len(),
+        rest_bgs.len(),
+        "wrapped square link hover must recolor every line in place without pushing duplicate rounded bgs: {hov:?}"
+    );
+    assert!(
+        hov_bgs.iter().all(|&&(_, c, rad, st)| approx_c(c, HOV_BG) && rad == [0.0; 4] && st.is_none()),
+        "every wrapped line bg must keep radius=0.0 and take HOV_BG: {hov_bgs:?}"
+    );
+    assert_eq!(hov_uls.len(), rest_uls.len());
+    assert!(
+        hov_uls.iter().all(|&&(_, c, _, st)| approx_c(c, HOV_UL) && st == Some(DecorationStyle::Solid)),
+        "every wrapped underline must take HOV_UL: {hov_uls:?}"
+    );
 }

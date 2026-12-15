@@ -195,6 +195,7 @@ fn try_run_windows_with_args_returns_err_for_outer_and_per_window_arg_errors() {
 #[test]
 fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
     std::thread::spawn(|| {
+        let _turn = crate::tooling::headless_run::test_turn();
         let dir = TempDir::new("scoped");
         rune_core::headless::set_headless_for_thread(Some(false));
         #[cfg(feature = "media")]
@@ -353,7 +354,7 @@ const CHILD_MODE_ENV: &str = "RUNE_TRY_RUN_CHILD_MODE";
 fn child_app_run_exit_codes() {
     let Some(mode) = std::env::var_os(CHILD_MODE_ENV) else { return };
     let _turn = crate::tooling::headless_run::test_turn();
-    match mode.to_string_lossy().as_ref() {
+    crate::tooling::with_process_exit_allowed(|| match mode.to_string_lossy().as_ref() {
         "help" => scene_app(None).args(["--help".into()]).run(),
         "bad-flag" => scene_app(None).args(["--size".into(), "bad".into()]).run(),
         "bad-scene" => {
@@ -369,7 +370,7 @@ fn child_app_run_exit_codes() {
             )));
         }
         other => panic!("unknown child mode: {other}"),
-    }
+    });
 }
 
 #[test]

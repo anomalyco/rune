@@ -105,7 +105,7 @@ fn layer_host_honors_frame_latency_across_resize_and_reattach_on_main(_mtm: Main
             LayerHost::from_core_animation_layer_configured_with(
                 Retained::as_ptr(&layer) as *mut c_void,
                 &s,
-                (),
+                Box::new(()),
                 (120.0, 80.0),
                 3.0,
                 true,
@@ -148,6 +148,104 @@ fn layer_host_honors_frame_latency_across_resize_and_reattach_on_main(_mtm: Main
     drop(opt_layer);
 }
 
+/// Attaching a 256 KiB app state on the UI/main thread (matching `CAMetalLayer`'s thread contract)
+/// must succeed and render cleanly through both public `from_core_animation_layer_app` and iOS's
+/// `from_core_animation_layer_configured_with` + in-place clipboard/observability/compositor setup.
+/// (1 MB spawned-thread stack bounds are verified on the pure-Rust `App::into_parts` +
+/// `runtime_for_configured` path in `runtime::size_tests`.)
+#[test]
+fn layer_host_attaches_large_state_on_main_thread() { crate::testing::on_main(); }
+
+fn layer_host_attaches_large_state_on_main_thread_on_main(_mtm: MainThreadMarker) {
+    struct BigState {
+        bytes: [u8; 256 * 1024],
+    }
+
+    struct PassThrough;
+    impl crate::compose::Compositor<BigState> for PassThrough {
+        fn render(&mut self, f: &mut crate::compose::Frame<'_, BigState>) {
+            f.draw_ui();
+        }
+    }
+
+    fn view(_: &BigState, _: &mut crate::Cx<BigState>) -> crate::El {
+        col().size(120.0, 80.0)
+    }
+
+    let make_layer = || -> Retained<AnyObject> {
+        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
+        unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] }
+    };
+
+    // 1. Public `from_core_animation_layer_app` path with a 256 KiB state.
+    let layer_app = make_layer();
+    let spec = AppSpec::new(
+        "embed-large-app",
+        (120.0, 80.0),
+        || BigState { bytes: [7; 256 * 1024] },
+        view,
+    );
+    // SAFETY: `layer_app` is a valid retained `CAMetalLayer` outliving `host`;
+    // `on_main` guarantees execution on the process's real main thread.
+    let mut host = unsafe {
+        LayerHost::from_core_animation_layer_app(
+            Retained::as_ptr(&layer_app) as *mut c_void,
+            App::new(spec),
+            (120.0, 80.0),
+            2.0,
+            true,
+            Arc::new(|| {}),
+        )
+    }
+    .expect("from_core_animation_layer_app with 256 KiB state");
+    assert_eq!(host.runtime().state.bytes[0], 7);
+    assert_eq!(host.runtime().state.bytes[256 * 1024 - 1], 7);
+    assert!(host.frame().drew, "from_core_animation_layer_app must render a frame");
+    drop(host);
+    drop(layer_app);
+
+    // 2. iOS `BoxedApp::attach_layer` path: `from_core_animation_layer_configured_with`
+    //    followed by in-place clipboard, observability, and compositor setup.
+    let layer_ios = make_layer();
+    let spec = AppSpec::new(
+        "embed-large-ios",
+        (120.0, 80.0),
+        || BigState { bytes: [9; 256 * 1024] },
+        view,
+    );
+    let (spec, state, _shared, runtime_config) = App::new(spec).into_parts(None);
+    // SAFETY: `layer_ios` is a valid retained `CAMetalLayer` outliving `host`;
+    // `on_main` guarantees execution on the process's real main thread.
+    let mut host = unsafe {
+        LayerHost::from_core_animation_layer_configured_with(
+            Retained::as_ptr(&layer_ios) as *mut c_void,
+            &spec,
+            state,
+            (120.0, 80.0),
+            2.0,
+            true,
+            Arc::new(|| {}),
+            Some(runtime_config),
+            false,
+            WideColorBlend::Linear,
+            WideColorDepth::Float16,
+            None,
+        )
+    }
+    .expect("from_core_animation_layer_configured_with with 256 KiB state");
+    host.enable_system_clipboard();
+    host.set_observability(crate::frame::stage::WindowObservability::default(), Some("ios-main"));
+    host.set_boxed_compositor(Box::new(PassThrough));
+    assert!(host.clipboard.is_some());
+    assert!(host.runtime().track_marks);
+    assert_eq!(host.runtime().state.bytes[0], 9);
+    assert_eq!(host.runtime().state.bytes[256 * 1024 - 1], 9);
+    assert!(host.frame().drew, "configured LayerHost must render a frame");
+    drop(host);
+    drop(layer_ios);
+}
+
 crate::testing::register_main_thread_tests! {
     layer_host_honors_frame_latency_across_resize_and_reattach => layer_host_honors_frame_latency_across_resize_and_reattach_on_main,
+    layer_host_attaches_large_state_on_main_thread => layer_host_attaches_large_state_on_main_thread_on_main,
 }

@@ -294,11 +294,81 @@ impl StageTimes {
     }
 }
 
+/// Exclusive UI-thread allocation traffic (`gross_bytes` allocated and signed
+/// `net_bytes = gross - dealloc`) accumulated per [`FrameStage`] across one frame attempt or an
+/// export ring horizon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StageAlloc {
+    known_gross: [u64; KNOWN_STAGES],
+    other_gross: u64,
+    known_net: [i64; KNOWN_STAGES],
+    other_net: i64,
+}
+
+impl StageAlloc {
+    #[inline]
+    pub(crate) fn add_stage(&mut self, stage: FrameStage, gross_bytes: u64, net_bytes: i64) {
+        if gross_bytes == 0 && net_bytes == 0 {
+            return;
+        }
+        match stage_index(stage) {
+            Some(idx) => {
+                self.known_gross[idx] = self.known_gross[idx].saturating_add(gross_bytes);
+                self.known_net[idx] = self.known_net[idx].saturating_add(net_bytes);
+            }
+            None => {
+                self.other_gross = self.other_gross.saturating_add(gross_bytes);
+                self.other_net = self.other_net.saturating_add(net_bytes);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_stage_traffic(&mut self, stage: FrameStage, traffic: ThreadTraffic) {
+        self.add_stage(stage, traffic.bytes, traffic.net_bytes());
+    }
+
+    #[inline]
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for (dst, &src) in self.known_gross.iter_mut().zip(other.known_gross.iter()) {
+            *dst = dst.saturating_add(src);
+        }
+        self.other_gross = self.other_gross.saturating_add(other.other_gross);
+        for (dst, &src) in self.known_net.iter_mut().zip(other.known_net.iter()) {
+            *dst = dst.saturating_add(src);
+        }
+        self.other_net = self.other_net.saturating_add(other.other_net);
+    }
+
+    #[inline]
+    pub(crate) fn slot(&self, idx: usize) -> (u64, i64) {
+        if idx < KNOWN_STAGES {
+            (self.known_gross[idx], self.known_net[idx])
+        } else if idx == KNOWN_STAGES {
+            (self.other_gross, self.other_net)
+        } else {
+            (0, 0)
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn get(&self, stage: FrameStage) -> (u64, i64) {
+        match stage_index(stage) {
+            Some(idx) => (self.known_gross[idx], self.known_net[idx]),
+            None => (self.other_gross, self.other_net),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct StackFrame {
     stage: FrameStage,
     start: Instant,
     child_elapsed: Duration,
+    start_traffic: Option<ThreadTraffic>,
+    child_gross: u64,
+    child_dealloc: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -309,16 +379,27 @@ enum AttemptPhase {
         seq: u64,
         depth: usize,
         times: StageTimes,
+        stage_alloc: StageAlloc,
         alloc_start: Option<ThreadTraffic>,
     },
     Closed {
         seq: u64,
         times: StageTimes,
+        stage_alloc: StageAlloc,
         ui_alloc: Option<ThreadTraffic>,
     },
     Invalid {
         seq: u64,
     },
+}
+
+/// Completed post-frame `FrameStage::A11y` timing and UI-thread allocation delta captured at the
+/// exact `A11y::Begin..End` stage boundaries.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PostFrameA11y {
+    pub(crate) seq: Option<u64>,
+    pub(crate) dur: Duration,
+    pub(crate) ui_alloc: Option<ThreadTraffic>,
 }
 
 /// Explicit per-attempt stage-unwinding state machine with an in-place reusable stack buffer
@@ -327,7 +408,7 @@ enum AttemptPhase {
 pub(crate) struct AttemptReducer {
     phase: AttemptPhase,
     stack: [Option<StackFrame>; MAX_STACK_DEPTH],
-    post_a11y_start: Option<(Instant, Option<u64>)>,
+    post_a11y_start: Option<(Instant, Option<u64>, Option<ThreadTraffic>)>,
 }
 
 impl Default for AttemptReducer {
@@ -356,7 +437,7 @@ impl AttemptReducer {
         };
     }
 
-    pub(crate) fn on_stage(&mut self, event: &FrameStageEvent) -> Option<(Option<u64>, Duration)> {
+    pub(crate) fn on_stage(&mut self, event: &FrameStageEvent) -> Option<PostFrameA11y> {
         self.on_stage_parts(event.at(), event.stage(), event.boundary(), event.seq())
     }
 
@@ -366,26 +447,46 @@ impl AttemptReducer {
         stage: FrameStage,
         boundary: StageBoundary,
         seq: Option<u64>,
-    ) -> Option<(Option<u64>, Duration)> {
+    ) -> Option<PostFrameA11y> {
         if stage == FrameStage::A11y && !matches!(self.phase, AttemptPhase::Collecting { .. }) {
             match boundary {
                 StageBoundary::Begin => {
-                    self.post_a11y_start = Some((at, seq));
+                    self.post_a11y_start = Some((at, seq, procwatch::alloc::thread_traffic()));
                     return None;
                 }
                 StageBoundary::End => {
-                    let (start, start_seq) = self.post_a11y_start.take()?;
+                    let (start, start_seq, alloc_start) = self.post_a11y_start.take()?;
                     if start_seq != seq || at < start {
                         return None;
                     }
                     let dur = at.saturating_duration_since(start);
-                    if let AttemptPhase::Closed { seq: closed_seq, times, .. } = &mut self.phase
+                    let alloc_end = procwatch::alloc::thread_traffic();
+                    let delta_alloc = alloc_start.zip(alloc_end).map(|(s, e)| e.delta_since(s));
+                    if let AttemptPhase::Closed {
+                        seq: closed_seq,
+                        times,
+                        stage_alloc,
+                        ui_alloc,
+                    } = &mut self.phase
                         && seq.is_none_or(|s| s == *closed_seq)
                     {
                         times.add_stage(FrameStage::A11y, dur);
+                        if let Some(extra) = delta_alloc {
+                            stage_alloc.add_stage_traffic(FrameStage::A11y, extra);
+                            *ui_alloc = match *ui_alloc {
+                                Some(prev) => Some(prev.saturating_add(extra)),
+                                None if extra.bytes > 0
+                                    || extra.dealloc_bytes > 0
+                                    || extra.requests > 0 =>
+                                {
+                                    Some(extra)
+                                }
+                                None => None,
+                            };
+                        }
                         return None;
                     }
-                    return Some((seq, dur));
+                    return Some(PostFrameA11y { seq, dur, ui_alloc: delta_alloc });
                 }
             }
         }
@@ -394,21 +495,32 @@ impl AttemptReducer {
 
         if stage == FrameStage::Redraw && boundary == StageBoundary::Begin {
             self.post_a11y_start = None;
+            let start_traffic = procwatch::alloc::thread_traffic();
             self.stack[0] = Some(StackFrame {
                 stage: FrameStage::Redraw,
                 start: at,
                 child_elapsed: Duration::ZERO,
+                start_traffic,
+                child_gross: 0,
+                child_dealloc: 0,
             });
             self.phase = AttemptPhase::Collecting {
                 seq,
                 depth: 1,
                 times: StageTimes::default(),
-                alloc_start: procwatch::alloc::thread_traffic(),
+                stage_alloc: StageAlloc::default(),
+                alloc_start: start_traffic,
             };
             return None;
         }
 
-        let AttemptPhase::Collecting { seq: cur_seq, depth, times, alloc_start } = &mut self.phase
+        let AttemptPhase::Collecting {
+            seq: cur_seq,
+            depth,
+            times,
+            stage_alloc,
+            alloc_start,
+        } = &mut self.phase
         else {
             return None;
         };
@@ -434,6 +546,9 @@ impl AttemptReducer {
                     stage,
                     start: at,
                     child_elapsed: Duration::ZERO,
+                    start_traffic: procwatch::alloc::thread_traffic(),
+                    child_gross: 0,
+                    child_dealloc: 0,
                 });
                 *depth += 1;
             }
@@ -458,22 +573,42 @@ impl AttemptReducer {
                 }
                 let exclusive = total.saturating_sub(top.child_elapsed);
                 times.add_stage(top.stage, exclusive);
+                let end_traffic = procwatch::alloc::thread_traffic();
+                if let (Some(start_t), Some(end_t)) = (top.start_traffic, end_traffic) {
+                    let total_delta = end_t.delta_since(start_t);
+                    let excl_gross = total_delta.bytes.saturating_sub(top.child_gross);
+                    let excl_dealloc = total_delta.dealloc_bytes.saturating_sub(top.child_dealloc);
+                    let excl_net = ThreadTraffic {
+                        requests: 0,
+                        bytes: excl_gross,
+                        dealloc_bytes: excl_dealloc,
+                    }
+                    .net_bytes();
+                    stage_alloc.add_stage(top.stage, excl_gross, excl_net);
+                    if *depth > 0
+                        && let Some(parent) = self.stack[*depth - 1].as_mut()
+                    {
+                        parent.child_gross = parent.child_gross.saturating_add(total_delta.bytes);
+                        parent.child_dealloc =
+                            parent.child_dealloc.saturating_add(total_delta.dealloc_bytes);
+                    }
+                }
                 if *depth > 0
                     && let Some(parent) = self.stack[*depth - 1].as_mut()
                 {
                     parent.child_elapsed = parent.child_elapsed.saturating_add(total);
                 }
                 if *depth == 0 {
-                    let alloc_end = procwatch::alloc::thread_traffic();
-                    let ui_alloc = alloc_start.zip(alloc_end).map(|(start, end)| ThreadTraffic {
-                        requests: end.requests.wrapping_sub(start.requests),
-                        bytes: end.bytes.wrapping_sub(start.bytes),
-                    });
+                    let ui_alloc = alloc_start
+                        .zip(end_traffic)
+                        .map(|(start, end)| end.delta_since(start));
                     let finished_seq = *cur_seq;
                     let finished_times = *times;
+                    let finished_stage_alloc = *stage_alloc;
                     self.phase = AttemptPhase::Closed {
                         seq: finished_seq,
                         times: finished_times,
+                        stage_alloc: finished_stage_alloc,
                         ui_alloc,
                     };
                 }
@@ -485,23 +620,23 @@ impl AttemptReducer {
     pub(crate) fn take_for_encoded(
         &mut self,
         seq: u64,
-    ) -> (Option<StageTimes>, Option<ThreadTraffic>) {
+    ) -> (Option<StageTimes>, Option<StageAlloc>, Option<ThreadTraffic>) {
         match self.phase {
-            AttemptPhase::Closed { seq: s, times, ui_alloc } if s == seq => {
+            AttemptPhase::Closed { seq: s, times, stage_alloc, ui_alloc } if s == seq => {
                 self.phase = AttemptPhase::Idle;
-                (Some(times), ui_alloc)
+                (Some(times), ui_alloc.map(|_| stage_alloc), ui_alloc)
             }
             AttemptPhase::Collecting { seq: s, .. } if s == seq => {
                 self.phase = AttemptPhase::Idle;
-                (None, None)
+                (None, None, None)
             }
             // Mismatched seq: keep the active/closed attempt intact for its own Encoded report.
-            AttemptPhase::Closed { .. } | AttemptPhase::Collecting { .. } => (None, None),
+            AttemptPhase::Closed { .. } | AttemptPhase::Collecting { .. } => (None, None, None),
             AttemptPhase::Invalid { seq: s } if s == seq => {
                 self.phase = AttemptPhase::Idle;
-                (None, None)
+                (None, None, None)
             }
-            AttemptPhase::Invalid { .. } | AttemptPhase::Idle => (None, None),
+            AttemptPhase::Invalid { .. } | AttemptPhase::Idle => (None, None, None),
         }
     }
 }

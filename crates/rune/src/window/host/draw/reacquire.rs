@@ -3,14 +3,10 @@
 
 use super::*;
 
-/// Explicit state for Windows GPU post-present IME deferral within a single frame.
 #[cfg(target_os = "windows")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum DeferredIme {
-    #[default]
-    None,
-    Pending,
-}
+mod ime;
+#[cfg(target_os = "windows")]
+pub(super) use ime::DeferredIme;
 
 impl WindowFrame<'_> {
     pub(super) fn post_step_check_inner(&mut self, info: &mut StepInfo) -> PostStepCheck {
@@ -62,7 +58,7 @@ impl WindowFrame<'_> {
                 .host
                 .gpu
                 .as_ref()
-                .map(|(gpu, _)| gpu.adapter.get_info().device_type);
+                .map(|(gpu, _)| gpu.device_type());
             let transparent = self.host.options.transparent;
             let window_backdrop = self.host.app.rt().window_backdrop();
             let found = !self.host.app.rt().paint.windows_material_draws().is_empty();
@@ -98,6 +94,52 @@ impl WindowFrame<'_> {
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        if !self.state.under_alpha_checked {
+            self.state.under_alpha_checked = true;
+            let has_under = crate::window::win32::alpha::draws_need_under_alpha(
+                self.host.app.rt().native_views(),
+            );
+            let vendor = self.host.gpu.as_ref().map_or(0, |(g, _)| g.vendor());
+            let transparent = self.host.options.transparent;
+            let now = self.state.now.unwrap_or_else(crate::time::now);
+            if let Some(l) = self.host.win.as_mut() {
+                let inputs = crate::window::win32::alpha::UnderAlphaInputs {
+                    has_under,
+                    has_handover: l.native.mode.handover().is_some(),
+                    rebinding: matches!(
+                        l.native.mode,
+                        crate::window::win32::handover::SurfaceMode::Rebinding { .. }
+                    ),
+                    is_premultiplied: l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                    fixed_premultiplied: crate::window::win32::handover::hold_premultiplied(
+                        transparent,
+                        vendor,
+                        l.config.alpha_mode,
+                    ),
+                    #[cfg(feature = "media")]
+                    external_premultiplied: l.native.video_layers.wants_premultiplied(),
+                    #[cfg(not(feature = "media"))]
+                    external_premultiplied: false,
+                    now,
+                };
+                let action = l.native.under_alpha.observe(inputs);
+                #[cfg(feature = "media")]
+                l.native.video_layers.hold_premultiplied(
+                    inputs.fixed_premultiplied || l.native.under_alpha.is_holding_premultiplied(),
+                );
+                match action {
+                    crate::window::win32::alpha::UnderAlphaAction::UpgradeToPremultiplied => {
+                        return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
+                    }
+                    crate::window::win32::alpha::UnderAlphaAction::DeferUntilHanded
+                    | crate::window::win32::alpha::UnderAlphaAction::RestoreOpaque => {
+                        l.request_redraw();
+                    }
+                    crate::window::win32::alpha::UnderAlphaAction::None => {}
+                }
+            }
+        }
         #[cfg(all(
             unix,
             not(target_os = "macos"),
@@ -106,7 +148,9 @@ impl WindowFrame<'_> {
         ))]
         if self.host.prepare_wayland_material_blur() {
             self.state.ran_loop_step = false;
-            self.state.looped = None;
+            if let Some(buf) = self.state.looped.take() {
+                super::quiet::recycle_loop_patched_scratch(buf);
+            }
             let more = self.host.app.frame(0.0);
             info.runtime_animating |= more;
             info.animating |= more;
@@ -127,13 +171,9 @@ impl WindowFrame<'_> {
         info: &mut StepInfo,
     ) -> bool {
         match reason {
-            #[cfg(any(
-                test,
-                target_os = "macos",
-                all(target_os = "windows", feature = "windows-system-material")
-            ))]
+            #[cfg(any(test, target_os = "macos", target_os = "windows"))]
             ReacquireReason::NativeMaterials => {
-                // Rebuild with the updated native-materials state before acquiring the replacement drawable.
+                // Rebuild with the updated native-materials / under-alpha state before acquiring the replacement drawable.
                 #[cfg(target_os = "macos")]
                 {
                     let native = self
@@ -159,10 +199,53 @@ impl WindowFrame<'_> {
                         .paint
                         .set_windows_acrylic_materials(native);
                 }
-                #[cfg(not(any(
-                    target_os = "macos",
-                    all(target_os = "windows", feature = "windows-system-material")
-                )))]
+                #[cfg(target_os = "windows")]
+                {
+                    let needs_upgrade = self.host.win.as_ref().is_some_and(|l| {
+                        matches!(
+                            l.native.under_alpha,
+                            crate::window::win32::alpha::WinUnderAlpha::Active
+                        ) && l.config.alpha_mode != wgpu::CompositeAlphaMode::PreMultiplied
+                            && l.native.mode.handover().is_some()
+                    });
+                    if needs_upgrade && let Err(error) = self.host.rebind_alpha(true) {
+                        if let Some(w) = self.host.win.as_mut() {
+                            w.native.under_alpha.on_rebind_failed(true);
+                        }
+                        let msg = format!(
+                            "the window's swap chain couldn't change its alpha for native_view_under: {error}"
+                        );
+                        eprintln!("rune: {msg}");
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                            Some(self.host.native_handle.key()),
+                            &msg,
+                        );
+                    }
+                    if let Some(l) = self.host.win.as_mut() {
+                        #[cfg(feature = "media")]
+                        {
+                            let vendor = self.host.gpu.as_ref().map_or(0, |(g, _)| g.vendor());
+                            let base = crate::window::win32::handover::hold_premultiplied(
+                                self.host.options.transparent,
+                                vendor,
+                                l.config.alpha_mode,
+                            );
+                            l.native.video_layers.hold_premultiplied(
+                                base || l.native.under_alpha.is_holding_premultiplied(),
+                            );
+                        }
+                        let suppress = crate::window::win32::alpha::should_suppress_under_punch(
+                            l.native.mode.handover().is_some(),
+                            l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                            l.native.under_alpha.is_refused(),
+                        );
+                        self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
+                    }
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 self.host.app.rt_mut().paint.set_native_materials(true);
                 self.state.ran_loop_step = false;
                 self.state.looped = None;
@@ -663,28 +746,5 @@ impl WindowFrame<'_> {
             .as_ref()
             .is_some_and(|l| l.native.metal_alpha.tracks_presented())
             && self.frame_needs_metal_alpha();
-    }
-
-    /// Flushes Win32 IME sync deferred out of `sync_after_step_inner` once presentation has
-    /// released the DX12 `SurfaceTexture` and exited `FrameStage::Redraw`, discarding it on
-    /// terminal or active GPU device loss.
-    #[cfg(target_os = "windows")]
-    pub(super) fn flush_deferred_win32_ime(&mut self) {
-        if self.state.win32_ime != DeferredIme::Pending {
-            return;
-        }
-        self.state.win32_ime = DeferredIme::None;
-        if self.host.poll_gpu_loss() || self.host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost())
-        {
-            return;
-        }
-        if let Some(l) = self.host.win.as_ref() {
-            crate::input::host_events::sync_ime(
-                &l.window,
-                self.host.app.rt_mut(),
-                &mut self.host.ime,
-                l.window.has_focus(),
-            );
-        }
     }
 }

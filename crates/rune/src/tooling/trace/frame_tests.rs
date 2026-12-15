@@ -120,11 +120,14 @@ fn headless_video_trace_records_decode_ms_and_scales_drawn_size() {
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgbw.mp4");
     let clip = Video::file(path);
+    // Wrap `clip` in a viewport-sized root so root sizing does not override its 32x18 frame-0 size.
     let view = |state: &(Video, f32, f32), _: &mut Cx<(Video, f32, f32)>| {
-        crate::el()
-            .key("clip")
-            .size(state.1, state.2)
-            .video(&state.0, SurfaceFit::Fit)
+        crate::el().w_full().h_full().child(
+            crate::el()
+                .key("clip")
+                .size(state.1, state.2)
+                .video(&state.0, SurfaceFit::Fit),
+        )
     };
     let mut rt = Runtime::new(
         (clip.clone(), 32.0, 18.0),

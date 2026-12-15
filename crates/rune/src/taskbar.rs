@@ -200,6 +200,7 @@ impl std::error::Error for AppBadgeError {}
 ///   - `Some(AppBadge::Count(0))` hides the Dock badge even while windows report non-zero counts
 ///     or dots.
 ///   - `None` clears the app-wide override and immediately restores the live per-window aggregate.
+///
 ///   Requires the main thread ([`AppBadgeError::NotMainThread`]) and an already initialized
 ///   `NSApplication` ([`AppBadgeError::NoApplication`]); it never creates a plain `NSApplication`
 ///   ahead of Rune's event loop.

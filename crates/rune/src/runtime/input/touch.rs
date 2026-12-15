@@ -194,7 +194,7 @@ impl RuntimeCore {
     pub(crate) fn touching(&self) -> bool { self.pointer.touching() }
 
     /// Whether a touch finger is active or a touch down/up event is being processed now.
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline]
     pub(crate) fn is_touch_input(&self) -> bool { self.pointer.is_touch_input() }
 
@@ -383,6 +383,7 @@ impl RuntimeCore {
                 TouchEffect::PointerLeave => self.pointer_leave(),
                 TouchEffect::ReleaseWithoutClick => {
                     self.pointer.note_button_up(crate::PointerButton::Primary);
+                    self.drop_press();
                     self.pointer_leave();
                 }
                 TouchEffect::ClaimDrag { node, horizontal, origin } => {

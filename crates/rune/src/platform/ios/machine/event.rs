@@ -32,6 +32,7 @@ pub(crate) enum Event {
     MemoryWarning,
     /// `NSSystemTimeZoneDidChangeNotification`, `NSSystemClockDidChangeNotification`, or
     /// `UIApplicationSignificantTimeChangeNotification`.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     ClockChanged(crate::ClockChangeKind),
     /// `UIApplicationWillTerminateNotification`.
     WillTerminate,
@@ -75,6 +76,7 @@ pub(crate) enum Event {
     /// `UIContentSizeCategoryDidChangeNotification` or `traitCollectionDidChange:` Dynamic Type.
     TextScaleChanged(f32),
     /// `NSCurrentLocaleDidChangeNotification`, `NSSystemClockDidChangeNotification`, or foreground sync.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     HourCycleChanged(crate::HourCycle),
     /// `UILargeContentViewerInteractionEnabledStatusDidChangeNotification` (or sync).
     LargeContentViewerEnabledChanged(bool),
@@ -87,6 +89,13 @@ pub(crate) enum Event {
         animating: bool,
         wake_after_secs: Option<f64>,
     },
+    /// Outcome of [`Effect::BackgroundTick`] (non-drawing background `poll` turn).
+    BackgroundTickDone {
+        dirty: bool,
+        wake_after_secs: Option<f64>,
+    },
+    /// UIKit's background-task expiration handler fired before returning to foreground or idling.
+    BackgroundTaskExpired,
     /// Background thread or `AppHandle` woke the runtime.
     Wake,
     /// One-shot delayed timer scheduled by [`Effect::ScheduleWakeAfter`] fired.
@@ -182,6 +191,7 @@ pub(crate) enum Effect {
         attempt: Attempt,
         secs: f64,
     },
+    CancelWakeTimer,
     Key {
         key: MappedKey,
         pressed: bool,
@@ -198,5 +208,7 @@ pub(crate) enum Effect {
     KeysLost,
     ClockChanged(crate::ClockChangeKind),
     DrawFrame { target_timestamp: Option<f64> },
+    BackgroundTick,
+    SetBackgroundTask(bool),
     Shutdown,
 }

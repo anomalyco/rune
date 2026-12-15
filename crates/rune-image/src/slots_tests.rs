@@ -71,17 +71,31 @@ fn live_slots_stay_exact_through_every_slot_change() {
     check(&atlas);
     assert!(atlas.pages.is_empty() && atlas.slots.is_empty());
 
-    // A full first page left undrawn starts over for a new icon, forgetting its slots in one go.
-    let full: Vec<Pixels> = (0..256).map(|i| icon(64, 100 + i)).collect();
-    for px in &full {
+    // Under IMAGE_ATLAS_MAX_PAGES, a full undrawn page stays warm while the next icon grows onto a
+    // fresh page; once at IMAGE_ATLAS_MAX_PAGES, an idle shelf page starts over in one go.
+    let full: Vec<Pixels> = (0..IMAGE_ATLAS_MAX_SLOTS).map(|i| icon(64, 100 + i)).collect();
+    for px in &full[..256] {
         atlas.place(px, [64.0; 2]).unwrap();
     }
     atlas.end_frame();
     atlas.end_frame();
     assert_eq!((atlas.pages.len(), atlas.pages[0].live_slots), (1, 256));
     check(&atlas);
-    assert_eq!(atlas.place(&icon(64, 999), [64.0; 2]).unwrap().page, 0);
-    assert_eq!((atlas.slots.len(), atlas.pages[0].live_slots), (1, 1));
+    assert_eq!(atlas.place(&full[256], [64.0; 2]).unwrap().page, 1);
+    assert_eq!((atlas.pages.len(), atlas.pages[0].live_slots, atlas.pages[1].live_slots), (2, 256, 1));
+    check(&atlas);
+    for px in &full[257..] {
+        atlas.place(px, [64.0; 2]).unwrap();
+    }
+    atlas.end_frame();
+    atlas.end_frame();
+    assert_eq!((atlas.pages.len(), atlas.pages[0].live_slots), (IMAGE_ATLAS_MAX_PAGES, 256));
+    check(&atlas);
+    assert_eq!(atlas.place(&icon(64, 9999), [64.0; 2]).unwrap().page, 0);
+    assert_eq!(
+        (atlas.slots.len(), atlas.pages[0].live_slots),
+        (IMAGE_ATLAS_MAX_SLOTS - 255, 1),
+    );
     check(&atlas);
 
     // A slot on a page past the bound relocates once an earlier page frees up.

@@ -484,3 +484,175 @@ fn popup_list_build_list_mounts_standalone_listbox_with_handlers_and_empty_state
     assert_eq!(empty.opacity, 1.0);
     assert!((empty.rect[3] - 28.0).abs() < 0.5);
 }
+
+#[test]
+fn auto_row_height_fits_wrapped_multiline_label_and_lower_half_click_keeps_composer_focus() {
+    #[derive(Default)]
+    struct MultiState {
+        composer: TextEdit,
+        active: Option<usize>,
+        hovered: Vec<usize>,
+        chosen: Vec<String>,
+    }
+
+    fn multi_view(s: &MultiState, _: &mut Cx<MultiState>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let field = TextInput::new(&s.composer)
+            .placeholder("Search…")
+            .on_edit(|s: &mut MultiState| &mut s.composer)
+            .build(&k)
+            .key("composer");
+        let items = [
+            PopupItem::new("wrapped", "Wrapped custom command").label_with(
+                text("A detailed custom command label that wraps onto two lines at 340 pt width without clipping its top or overlapping the next row.")
+                    .key("wrapped-label")
+                    .font(k.ty.ui_compact)
+                    .color(k.c.text_base)
+                    .wrap(),
+            ),
+            PopupItem::new("single", "Single-line command"),
+            PopupItem::new("tall", "Fixed 44 pt command").height(44.0),
+        ];
+        PopupList::new("multiline", "composer")
+            .anchored("composer", Side::Bottom, Align::Start, 4.0)
+            .width(340.0)
+            .max_height(240.0)
+            .auto_row_height(true)
+            .items(items)
+            .active(s.active)
+            .on_active(|s: &mut MultiState, i| {
+                s.active = Some(i);
+                s.hovered.push(i);
+            })
+            .on_choose(|s: &mut MultiState, id, _| s.chosen.push(id.to_owned()))
+            .build(&k, &mut layer);
+        root(col().padding(16.0).child(field), layer)
+    }
+
+    let mut composer = TextEdit::new("/wr");
+    composer.focused = true;
+    let mut rt = Runtime::new(
+        MultiState { composer, active: Some(1), hovered: Vec::new(), chosen: Vec::new() },
+        multi_view,
+        (480.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle(&mut rt, 1.0 / 60.0, 30);
+
+    let find = |rt: &Runtime<MultiState>, key: &str| {
+        rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(key))
+    };
+    let r0 = find(&rt, "multiline-option-wrapped").expect("wrapped option");
+    let r1 = find(&rt, "multiline-option-single").expect("single-line option");
+    let r2 = find(&rt, "multiline-option-tall").expect("44 pt option");
+    let lbl0 = find(&rt, "wrapped-label").expect("wrapped custom label");
+
+    assert!(r0.rect[3] > 28.0, "wrapped row must grow past 28 pt, got {}", r0.rect[3]);
+    assert!(
+        lbl0.rect[1] >= r0.rect[1] - 0.05 && lbl0.rect[1] + lbl0.rect[3] <= r0.rect[1] + r0.rect[3] + 0.05,
+        "wrapped label {:?} must not clip inside row {:?}",
+        lbl0.rect,
+        r0.rect,
+    );
+    assert!((r1.rect[3] - 28.0).abs() < 0.5, "single-line row stays 28 pt, got {}", r1.rect[3]);
+    assert!((r2.rect[3] - 44.0).abs() < 0.5, "explicit height(44.0) row stays at 44 pt floor, got {}", r2.rect[3]);
+    assert!(r0.rect[1] + r0.rect[3] <= r1.rect[1] + 0.05, "row 0 {:?} overlaps row 1 {:?}", r0.rect, r1.rect);
+    assert!(r1.rect[1] + r1.rect[3] <= r2.rect[1] + 0.05, "row 1 {:?} overlaps row 2 {:?}", r1.rect, r2.rect);
+
+    // Hover and click the lower half (> 28 pt) of the 44 pt row while keeping composer focus.
+    let (x2, y2) = (r2.rect[0] + 20.0, r2.rect[1] + 36.0);
+    rt.pointer_move(x2, y2);
+    rt.frame(0.0);
+    assert_eq!(rt.state.hovered, [2]);
+    assert_eq!(rt.state.active, Some(2));
+    rt.pointer_down(x2, y2);
+    rt.pointer_up(x2, y2);
+    rt.frame(0.0);
+    assert_eq!(rt.state.chosen, ["tall"]);
+    assert!(rt.state.composer.focused, "clicking lower half of tall row must keep composer focused");
+    rt.key(KeyEvent { key: Key::Text("ap".into()), mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.composer.text, "/wrap");
+}
+
+#[test]
+fn virtual_row_heights_with_from_count_scrolls_active_row_and_skips_steady_rescans() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct VirtualState {
+        active: Option<usize>,
+        version: u64,
+        tick: u32,
+        row_builds: Rc<Cell<usize>>,
+        height_calls: Rc<Cell<usize>>,
+    }
+
+    fn virtual_view(s: &VirtualState, _: &mut Cx<VirtualState>) -> El {
+        let _tick = s.tick;
+        let k = Kit::neutral(true);
+        let builds = s.row_builds.clone();
+        let list = PopupList::<VirtualState>::new("vlist", "")
+            .max_height(168.0)
+            .active(s.active)
+            .from_count(10_000, move |i| {
+                builds.set(builds.get() + 1);
+                PopupItem::new(format!("v-{i}"), format!("Entry {i}"))
+            })
+            .virtual_row_heights(|st: &VirtualState, i| {
+                st.height_calls.set(st.height_calls.get() + 1);
+                if i % 3 == 0 { 48.0 } else { 28.0 }
+            })
+            .virtual_row_heights_version(s.version)
+            .build_list(&k);
+        col().padding(12.0).w(340.0).child(list)
+    }
+
+    let row_builds = Rc::new(Cell::new(0));
+    let height_calls = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        VirtualState {
+            active: Some(0),
+            version: 1,
+            tick: 0,
+            row_builds: row_builds.clone(),
+            height_calls: height_calls.clone(),
+        },
+        virtual_view,
+        (420.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle(&mut rt, 1.0 / 60.0, 20);
+
+    let find = |rt: &Runtime<VirtualState>, key: &str| {
+        rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(key))
+    };
+    assert!(row_builds.get() < 200, "offscreen rows must stay unbuilt (got {})", row_builds.get());
+    assert!((find(&rt, "vlist-option-0").unwrap().rect[3] - 48.0).abs() < 0.5);
+    assert!((find(&rt, "vlist-option-1").unwrap().rect[3] - 28.0).abs() < 0.5);
+
+    // Steady frame skips 0..10_000 height scan.
+    height_calls.set(0);
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(height_calls.get() < 200, "steady frame rescanned heights ({} calls)", height_calls.get());
+
+    // Jumping active far down mounts and scrolls row 399 (48 pt) cleanly into the viewport.
+    row_builds.set(0);
+    rt.update(|s, _| s.active = Some(399));
+    settle(&mut rt, 1.0 / 60.0, 20);
+    assert!(row_builds.get() < 200, "jumping active must only build nearby window (got {})", row_builds.get());
+    let r399 = find(&rt, "vlist-option-399").expect("offscreen variable-height row 399 revealed");
+    let vp = find(&rt, "viewport").expect("viewport");
+    assert!((r399.rect[3] - 48.0).abs() < 0.5);
+    assert!(r399.visible[3] > 0.0);
+    assert!(
+        r399.rect[1] >= vp.rect[1] - 1.0 && r399.rect[1] + r399.rect[3] <= vp.rect[1] + vp.rect[3] + 1.0,
+        "revealed row 399 {:?} must lie inside viewport {:?}",
+        r399.rect,
+        vp.rect,
+    );
+}

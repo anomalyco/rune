@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender, bounded, unbounded};
 use futures_lite::{FutureExt, StreamExt};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Str, Value};
 use zbus::{Connection, Proxy};

@@ -77,16 +77,19 @@ gaXmma");
 beXa
 gaXma");
 
-    // History JSON roundtrip preserves secondary carets.
-    let json = e.history_json(128, 1024 * 1024).expect("history json");
-    let mut restored = TextEdit::new(&e.text);
-    restored.set_carets(Caret::caret(3), [Caret::caret(9), Caret::caret(14)]);
-    assert!(restored.restore_history_json(&json));
-    restored.undo();
-    assert_eq!(restored.text, "alXYpha
+    #[cfg(feature = "json")]
+    {
+        // History JSON roundtrip preserves secondary carets.
+        let json = e.history_json(128, 1024 * 1024).expect("history json");
+        let mut restored = TextEdit::new(&e.text);
+        restored.set_carets(Caret::caret(3), [Caret::caret(9), Caret::caret(14)]);
+        assert!(restored.restore_history_json(&json));
+        restored.undo();
+        assert_eq!(restored.text, "alXYpha
 beXYta
 gaXYmma");
-    assert_eq!(restored.carets(), vec![Caret::caret(4), Caret::caret(12), Caret::caret(19)]);
+        assert_eq!(restored.carets(), vec![Caret::caret(4), Caret::caret(12), Caret::caret(19)]);
+    }
 }
 
 #[test]
@@ -348,4 +351,211 @@ fn set_primary_with_saved_carets_snaps_collapsed_caret_off_horizontal_rules() {
     let base = e.snapshot_carets();
     e.set_primary_with_saved_carets(2, 9, parley::Affinity::Downstream, &base);
     assert_eq!(e.carets(), vec![Caret::selection(2, 9), Caret::caret(0)]);
+}
+
+#[test]
+fn saved_caret_accessors_return_anchor_focus_and_caret() {
+    let mut e = TextEdit::new("alpha beta gamma");
+    e.set_selection(5, 0);
+    assert!(e.add_caret(7));
+    assert!(e.add_selection(11, 16));
+
+    let saved = e.snapshot_carets();
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[0].anchor(), 5);
+    assert_eq!(saved[0].focus(), 0);
+    assert_eq!(saved[0].as_caret(), Caret::selection(5, 0));
+
+    assert_eq!(saved[1].anchor(), 7);
+    assert_eq!(saved[1].focus(), 7);
+    assert_eq!(saved[1].as_caret(), Caret::caret(7));
+
+    assert_eq!(saved[2].anchor(), 11);
+    assert_eq!(saved[2].focus(), 16);
+    assert_eq!(saved[2].as_caret(), Caret::selection(11, 16));
+
+    let as_carets: Vec<Caret> = saved.iter().map(SavedCaret::as_caret).collect();
+    assert_eq!(as_carets, e.carets());
+}
+
+#[test]
+fn restore_carets_empty_slice_is_noop() {
+    let mut e = TextEdit::new("alpha\nbeta\ngamma");
+    e.set_caret(3);
+    e.column = Column::Kept(42.0);
+    e.affinity = parley::Affinity::Upstream;
+    assert!(e.add_caret(8));
+    e.secondary[0].column = Column::Kept(18.5);
+    e.secondary[0].affinity = parley::Affinity::Upstream;
+
+    e.restore_carets(&[]);
+    assert_eq!(e.carets(), vec![Caret::caret(3), Caret::caret(8)]);
+    assert_eq!(e.column, Column::Kept(42.0));
+    assert_eq!(e.affinity, parley::Affinity::Upstream);
+    assert_eq!(e.secondary[0].column, Column::Kept(18.5));
+    assert_eq!(e.secondary[0].affinity, parley::Affinity::Upstream);
+
+    let mut sec = TextEdit::new("secret").secure();
+    sec.set_selection(1, 4);
+    sec.restore_carets(&[]);
+    assert_eq!(sec.carets(), vec![Caret::selection(1, 4)]);
+}
+
+#[test]
+fn restore_carets_round_trips_single_and_multi_caret_column_and_affinity() {
+    let mut e = TextEdit::new("alpha\nbeta\ngamma");
+
+    // Single-caret round-trip preserves preferred vertical column and bidi affinity.
+    e.set_caret(3);
+    e.column = Column::Kept(24.5);
+    e.affinity = parley::Affinity::Upstream;
+    let single = e.snapshot_carets();
+
+    e.set_selection(6, 10);
+    assert!(e.add_caret(12));
+    e.restore_carets(&single);
+    assert_eq!(e.carets(), vec![Caret::caret(3)]);
+    assert!(!e.has_extra_carets());
+    assert_eq!(e.column, Column::Kept(24.5));
+    assert_eq!(e.affinity, parley::Affinity::Upstream);
+
+    // Multi-caret round-trip preserves primary + secondary offsets, columns, and affinities.
+    e.set_caret(2);
+    e.column = Column::Kept(16.0);
+    e.affinity = parley::Affinity::Upstream;
+    assert!(e.add_caret(8));
+    assert!(e.add_selection(16, 11));
+    e.secondary[0].column = Column::Kept(32.0);
+    e.secondary[0].affinity = parley::Affinity::Upstream;
+    e.secondary[1].column = Column::Kept(64.0);
+    let multi = e.snapshot_carets();
+
+    e.set_caret(0);
+    e.column = Column::Free;
+    e.affinity = parley::Affinity::Downstream;
+    e.restore_carets(&multi);
+    assert_eq!(
+        e.carets(),
+        vec![Caret::caret(2), Caret::caret(8), Caret::selection(16, 11)]
+    );
+    assert_eq!(e.column, Column::Kept(16.0));
+    assert_eq!(e.affinity, parley::Affinity::Upstream);
+    assert_eq!(e.secondary.len(), 2);
+    assert_eq!(e.secondary[0].column, Column::Kept(32.0));
+    assert_eq!(e.secondary[0].affinity, parley::Affinity::Upstream);
+    assert_eq!(e.secondary[1].column, Column::Kept(64.0));
+    assert_eq!(e.snapshot_carets(), multi);
+}
+
+#[test]
+fn restore_carets_preserves_non_collapsed_primary_upstream_affinity() {
+    let mut e = TextEdit::new("alpha beta gamma");
+
+    // Single non-collapsed primary selection with Upstream affinity (e.g. wrapped line end).
+    e.set_selection(0, 6);
+    e.column = Column::Kept(48.0);
+    e.affinity = parley::Affinity::Upstream;
+    let single = e.snapshot_carets();
+
+    e.set_caret(0);
+    assert_eq!(e.affinity, parley::Affinity::Downstream);
+    e.restore_carets(&single);
+    assert_eq!(e.carets(), vec![Caret::selection(0, 6)]);
+    assert_eq!(e.column, Column::Kept(48.0));
+    assert_eq!(e.affinity, parley::Affinity::Upstream);
+    assert_eq!(e.snapshot_carets(), single);
+
+    // Multi-caret snapshot with a non-collapsed primary selection and secondary selection.
+    assert!(e.add_selection(11, 16));
+    e.secondary[0].affinity = parley::Affinity::Upstream;
+    let multi = e.snapshot_carets();
+
+    e.set_caret(2);
+    e.restore_carets(&multi);
+    assert_eq!(e.carets(), vec![Caret::selection(0, 6), Caret::selection(11, 16)]);
+    assert_eq!(e.column, Column::Kept(48.0));
+    assert_eq!(e.affinity, parley::Affinity::Upstream);
+    assert_eq!(e.secondary[0].affinity, parley::Affinity::Upstream);
+    assert_eq!(e.snapshot_carets(), multi);
+}
+
+#[test]
+fn restore_carets_on_secure_field_collapses_to_primary_only() {
+    let mut plain = TextEdit::new("0123456789abcdef");
+    plain.set_selection(1, 5);
+    assert!(plain.add_caret(9));
+    let multi = plain.snapshot_carets();
+
+    let mut sec = TextEdit::new("super secret").secure();
+    sec.set_caret(0);
+    sec.restore_carets(&multi);
+    assert_eq!(sec.carets(), vec![Caret::selection(1, 5)]);
+    assert!(!sec.has_extra_carets());
+    assert_eq!(sec.column, Column::Free);
+    assert_eq!(sec.affinity, parley::Affinity::Downstream);
+
+    // Stale primary offsets past the end of a shorter secure field clamp safely.
+    let mut short_sec = TextEdit::new("ab").secure();
+    short_sec.restore_carets(&multi);
+    assert_eq!(short_sec.carets(), vec![Caret::selection(1, 2)]);
+    assert!(!short_sec.has_extra_carets());
+}
+
+#[test]
+fn restore_carets_clamps_stale_offsets_snaps_utf8_and_rules() {
+    // Stale offsets after text shrink clamp to the new length and merge collisions.
+    let mut e = TextEdit::new("0123456789abcdef");
+    e.set_selection(2, 12);
+    assert!(e.add_caret(14));
+    assert!(e.add_caret(16));
+    let saved = e.snapshot_carets();
+
+    e.text = "01234".into();
+    e.restore_carets(&saved);
+    assert_eq!(e.carets(), vec![Caret::selection(2, 5)]);
+    assert!(!e.has_extra_carets());
+
+    // Two secondary carets past EOF collapse into one secondary caret at EOF.
+    let mut e2 = TextEdit::new("0123456789abcdef");
+    e2.set_caret(0);
+    assert!(e2.add_caret(14));
+    assert!(e2.add_caret(16));
+    let saved2 = e2.snapshot_carets();
+
+    e2.text = "01234".into();
+    e2.restore_carets(&saved2);
+    assert_eq!(e2.carets(), vec![Caret::caret(0), Caret::caret(5)]);
+
+    // Mid-UTF-8 offsets from ASCII text snap to char boundaries without panicking.
+    let mut ascii = TextEdit::new("01234567");
+    ascii.set_caret(1);
+    assert!(ascii.add_selection(5, 7));
+    let saved_utf8 = ascii.snapshot_carets();
+
+    // 'é' is 0..2, '🦀' is 2..6, '!' is 6..7.
+    let mut utf8 = TextEdit::new("é🦀!");
+    utf8.restore_carets(&saved_utf8);
+    assert_eq!(utf8.carets(), vec![Caret::caret(0), Caret::selection(2, 7)]);
+    for c in utf8.carets() {
+        assert!(c.anchor <= utf8.text.len() && utf8.text.is_char_boundary(c.anchor));
+        assert!(c.focus <= utf8.text.len() && utf8.text.is_char_boundary(c.focus));
+    }
+
+    // Restoring a collapsed caret onto a horizontal rule line snaps it off the rule.
+    let mut rich = TextEdit::new("above").rich();
+    rich.set_caret(5);
+    rich.insert_rule();
+    rich.insert("below");
+    assert_eq!(rich.text, "above\n\nbelow");
+    assert!(rich.on_rule(6));
+
+    let mut plain = TextEdit::new("above\n\nbelow");
+    plain.set_caret(6);
+    assert!(plain.add_caret(0));
+    let saved_on_rule = plain.snapshot_carets();
+
+    rich.set_caret(0);
+    rich.restore_carets(&saved_on_rule);
+    assert!(!rich.on_rule(rich.focus));
+    assert_eq!(rich.carets(), vec![Caret::caret(7), Caret::caret(0)]);
 }

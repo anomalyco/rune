@@ -7,7 +7,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::render::{INSTANCE_WORDS, Instance, Kind};
 
 use super::trim::trim_common_edges;
-use super::{Area, InlineArea, MANY, MOST, RECTS, RectList, SCRATCH_MIN_CAP, SCRATCH_SHRINK_FRAMES};
+use super::{
+    Area, InlineArea, MANY, MOST_PCT, RECTS, RectList, SCRATCH_MIN_CAP, SCRATCH_SHRINK_FRAMES,
+    exceeds_most_pct, max_area_px,
+};
 
 mod fast;
 pub(super) mod flat_rect;
@@ -16,9 +19,12 @@ mod many_flat;
 #[path = "primitive_clusters.rs"]
 mod primitive_clusters;
 
-use fast::try_same_len_fast_diff;
+use fast::{FastDiffOutcome, try_same_len_fast_diff};
 use flat_rect::{SymPair, finalize_with_holes_inline, middle_layers_safe, push_sym_diff_strips};
-use layers::{expand_changed_layers, middle_union_with_occlude, step_layer_stack};
+use layers::{
+    expand_changed_layers, middle_union_with_occlude, prefix_has_open_spatial_layer,
+    step_layer_stack,
+};
 pub(super) use layers::layer_is_in_place;
 #[cfg(test)]
 pub(super) use layers::middle_union;
@@ -65,7 +71,7 @@ pub(super) struct Scratch {
     old_layers: Vec<u64>,
     new_layers: Vec<u64>,
     pub(super) clip_stack: Vec<[u32; 4]>,
-    suffix_occluders: Vec<[u32; 4]>,
+    pub(super) suffix_occluders: Vec<[u32; 4]>,
     sub_scratch: Vec<[u32; 4]>,
     pub(super) sym_holes: Vec<[u32; 4]>,
     pub(super) sym_pairs: Vec<SymPair>,
@@ -148,9 +154,18 @@ pub(super) fn changed_with_occlude_inline(
     s: &mut Scratch,
     allow_suffix_occlude: bool,
     skip_prefix: usize,
+    most_pct: u32,
 ) -> (InlineArea, bool) {
-    let (area, raw_unchanged, used) =
-        changed_inner_inline(old_full, new_full, size, s, true, allow_suffix_occlude, skip_prefix);
+    let (area, raw_unchanged, used) = changed_inner_inline(
+        old_full,
+        new_full,
+        size,
+        s,
+        true,
+        allow_suffix_occlude,
+        skip_prefix,
+        most_pct,
+    );
     s.record_usage(used);
     (area, raw_unchanged)
 }
@@ -158,7 +173,7 @@ pub(super) fn changed_with_occlude_inline(
 /// What differs between `old_full` and `new_full`.
 #[cfg(test)]
 pub(super) fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
-    changed_with_occlude_inline(old_full, new_full, size, s, true, 0).0.into_area()
+    changed_with_occlude_inline(old_full, new_full, size, s, true, 0, MOST_PCT).0.into_area()
 }
 
 /// Test-only entry point exercising [`changed_with_occlude_inline`] with an explicit certified `skip_prefix`.
@@ -170,24 +185,40 @@ pub(super) fn changed_with_prefix(
     s: &mut Scratch,
     skip_prefix: usize,
 ) -> Area {
-    changed_with_occlude_inline(old_full, new_full, size, s, true, skip_prefix).0.into_area()
+    changed_with_occlude_inline(old_full, new_full, size, s, true, skip_prefix, MOST_PCT).0.into_area()
 }
 
 /// Test-only entry point exercising the general streaming multiset diff directly so unit tests
 /// can verify exact parity against the same-length fast path.
 #[cfg(test)]
 pub(super) fn changed_general(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
-    let (area, _, used) = changed_inner_inline(old_full, new_full, size, s, false, true, 0);
+    changed_general_with_most(old_full, new_full, size, s, MOST_PCT).0.into_area()
+}
+
+/// Test-only entry point exercising the general streaming multiset diff with an explicit `most_pct`.
+#[cfg(test)]
+pub(super) fn changed_general_with_most(
+    old_full: &[Instance],
+    new_full: &[Instance],
+    size: (u32, u32),
+    s: &mut Scratch,
+    most_pct: u32,
+) -> (InlineArea, bool) {
+    let (area, raw_unchanged, used) = changed_inner_inline(old_full, new_full, size, s, false, true, 0, most_pct);
     s.record_usage(used);
-    area.into_area()
+    (area, raw_unchanged)
 }
 
 pub(super) fn finalize_each_inline(each: &mut Vec<[u32; 4]>, size: (u32, u32)) -> InlineArea {
+    finalize_each_inline_with_most(each, size, MOST_PCT)
+}
+
+pub(super) fn finalize_each_inline_with_most(each: &mut Vec<[u32; 4]>, size: (u32, u32), most_pct: u32) -> InlineArea {
     // Past 256 changed rects, bin linearly into a coarse spatial grid and merge nearest clusters
     // into at most `RECTS` rectangles instead of sorting every rect or folding distant panes into
-    // one window-spanning box that falsely trips `MOST`.
+    // one window-spanning box that falsely trips `most_pct`.
     if each.len() > 256 {
-        return cluster_many_inline(each, size);
+        return cluster_many_inline(each, size, most_pct);
     }
     each.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
     let mut rects = RectList::new();
@@ -230,25 +261,32 @@ fn changed_inner_inline(
     allow_fast: bool,
     allow_suffix_occlude: bool,
     skip_prefix: usize,
+    most_pct: u32,
 ) -> (InlineArea, bool, usize) {
     let (start, end) = trim_common_edges(old_full, new_full, skip_prefix);
     let (old, new) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
     if old.is_empty() && new.is_empty() {
         return (InlineArea::Rects(RectList::new()), true, 0);
     }
-    if allow_fast && old.len() == new.len()
-        && let Some((area, used)) = try_same_len_fast_diff(&old_full[..start], old, new, size, s)
-    {
-        return match area {
-            InlineArea::Rects(r) if r.is_empty() => (InlineArea::Rects(r), true, used),
-            InlineArea::Rects(r) if allow_suffix_occlude => (narrow_with_suffix_inline(old_full, new_full, start, end, size, r, s), false, used),
-            InlineArea::Rects(r) => (InlineArea::Rects(r), false, used),
-            other => (other, false, used),
-        };
+    if allow_fast && old.len() == new.len() {
+        match try_same_len_fast_diff(&old_full[..start], old, new, size, s, most_pct) {
+            FastDiffOutcome::Done(area, used) => {
+                return match area {
+                    InlineArea::Rects(r) if r.is_empty() => (InlineArea::Rects(r), true, used),
+                    InlineArea::Rects(r) if allow_suffix_occlude => (narrow_with_suffix_inline(old_full, new_full, start, end, size, r, s), false, used),
+                    InlineArea::Rects(r) => (InlineArea::Rects(r), false, used),
+                    other => (other, false, used),
+                };
+            }
+            FastDiffOutcome::BulkShifted => {
+                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude, most_pct)), false, 0);
+            }
+            FastDiffOutcome::DelegateGeneral => {}
+        }
     }
     // Pigeonhole fast bail: adding or removing > MANY instances skips all hashing and map clears.
     if old.len().abs_diff(new.len()) > MANY {
-        return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude)), false, 0);
+        return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude, most_pct)), false, 0);
     }
     // Conservation (`removed - added == old.len() - new.len()`): crossing `max_added` guarantees
     // either `added > MANY` or `removed > MANY`.
@@ -277,7 +315,7 @@ fn changed_inner_inline(
                 added += 1;
                 if added > max_added {
                     let used = s.counts.len().max(s.old.len()).max(s.new.len());
-                    return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude)), false, used);
+                    return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude, most_pct)), false, used);
                 }
                 if entry.0 == 0 { entry.1 = old.len() + i; }
                 entry.0 -= 1;
@@ -286,7 +324,7 @@ fn changed_inner_inline(
             added += 1;
             if added > max_added {
                 let used = s.counts.len().max(s.old.len()).max(s.new.len());
-                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude)), false, used);
+                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude, most_pct)), false, used);
             }
             s.counts.insert(h, (-1, old.len() + i));
         }
@@ -326,7 +364,7 @@ fn changed_inner_inline(
             }
             while j < s.new.len() && counts[&s.new[j]].0 != 0 { j += 1; }
             if j >= s.new.len() || s.new[j] != h {
-                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude)), false, hash_used);
+                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude, most_pct)), false, hash_used);
             }
             if old_gap < i
                 && new_gap < j
@@ -342,7 +380,7 @@ fn changed_inner_inline(
             new_gap = j;
         }
         if s.new[j..].iter().any(|h| counts[h].0 == 0) {
-            return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude)), false, hash_used);
+            return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude, most_pct)), false, hash_used);
         }
         if old_gap < s.old.len()
             && new_gap < s.new.len()
@@ -370,7 +408,7 @@ fn changed_inner_inline(
             }
             if j >= s.new.len() || s.new[j] != h {
                 let used = hash_used.max(s.each.len());
-                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude)), false, used);
+                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude, most_pct)), false, used);
             }
             if old_gap < i
                 && new_gap < j
@@ -398,7 +436,7 @@ fn changed_inner_inline(
         for (k, &h) in s.new[j..].iter().enumerate() {
             if counts[&h].0 == 0 {
                 let used = hash_used.max(s.each.len());
-                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude)), false, used);
+                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude, most_pct)), false, used);
             }
             step_layer_stack(&new[j + k], h, &mut new_base, &mut s.new_layers);
         }
@@ -467,7 +505,7 @@ fn changed_inner_inline(
     }
     // A changed group marker composites its entire scope (including shadows, overflowing children,
     // and nested groups), which may extend past the trimmed middle slice into the common suffix.
-    if has_layer
+    if (has_layer || prefix_has_open_spatial_layer(&old_full[..start]))
         && (!expand_changed_layers(old_full, start, &s.old, counts, size, &mut s.clip_stack, &mut s.each)
             || !expand_changed_layers(new_full, start, &s.new, counts, size, &mut s.clip_stack, &mut s.each))
     {
@@ -475,7 +513,11 @@ fn changed_inner_inline(
     }
     let used = hash_used.max(s.each.len());
     let raw_unchanged = s.each.is_empty();
-    let area = match finalize_with_holes_inline(&mut s.each, &s.sym_holes, size) {
+    let area = match if s.sym_holes.is_empty() {
+        finalize_each_inline_with_most(&mut s.each, size, most_pct)
+    } else {
+        finalize_with_holes_inline(&mut s.each, &s.sym_holes, size)
+    } {
         InlineArea::Rects(r) if !raw_unchanged && allow_suffix_occlude => narrow_with_suffix_inline(old_full, new_full, start, end, size, r, s),
         other => other,
     };
@@ -516,7 +558,7 @@ fn push_near_stack<const N: usize>(rects: &mut [[u32; 4]; N], len: &mut usize, m
 }
 
 /// Stack-backed equivalent of [`cluster_many`] with zero heap allocations.
-pub(super) fn cluster_many_inline(each: &[[u32; 4]], size: (u32, u32)) -> InlineArea {
+pub(super) fn cluster_many_inline(each: &[[u32; 4]], size: (u32, u32), most_pct: u32) -> InlineArea {
     const GRID: usize = 8;
     const CELLS: usize = GRID * GRID;
     if size.0 == 0 || size.1 == 0 {
@@ -535,10 +577,9 @@ pub(super) fn cluster_many_inline(each: &[[u32; 4]], size: (u32, u32)) -> Inline
     for b in buckets.into_iter().flatten() {
         push_near_stack(&mut rects, &mut len, b);
     }
-    let max_area = MOST * (u64::from(size.0) * u64::from(size.1)) as f32;
     while len > RECTS {
         let total: u64 = rects[..len].iter().map(|&r| area_u64(r)).sum();
-        if total as f32 > max_area {
+        if exceeds_most_pct(total, size, most_pct) {
             return InlineArea::Rects(
                 rects[..len]
                     .iter()
@@ -575,9 +616,9 @@ pub(super) fn cluster_many_inline(each: &[[u32; 4]], size: (u32, u32)) -> Inline
 
 /// Clusters more than 256 dirty rectangles into at most `RECTS` non-overlapping, non-`near` bounds
 /// using an 8x8 spatial grid and minimum-waste greedy merging, returning a single union early when
-/// the disjoint cluster area already exceeds `MOST` of `size`.
-pub(super) fn cluster_many(each: &[[u32; 4]], size: (u32, u32)) -> Vec<[u32; 4]> {
-    match cluster_many_inline(each, size) {
+/// the disjoint cluster area already exceeds `most_pct` percent of `size`.
+pub(super) fn cluster_many(each: &[[u32; 4]], size: (u32, u32), most_pct: u32) -> Vec<[u32; 4]> {
+    match cluster_many_inline(each, size, most_pct) {
         InlineArea::Rects(r) => r.to_vec(),
         InlineArea::All | InlineArea::Many => each.iter().copied().reduce(join).into_iter().collect(),
     }

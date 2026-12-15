@@ -81,12 +81,12 @@ impl RuntimeCore {
                 return true;
             }
             if let Some(ft) = first_text {
-                self.focus_host_at_row_start(app, host, ft);
+                self.focus_host_at_row_start(app, host, ft, ctx.ring);
                 return true;
             }
         } else {
             if let Some(ft) = first_text {
-                self.focus_host_at_row_start(app, host, ft);
+                self.focus_host_at_row_start(app, host, ft, ctx.ring);
                 return true;
             }
             if let Some(&first_ctrl) = controls.first() {

@@ -89,7 +89,7 @@ fn stepper_capture_plan_and_rgb10a2_linear_decode() {
         .is_err()
     );
 
-    let packed = 1023u32 | (512u32 << 10) | (0u32 << 20) | (3u32 << 30);
+    let packed = 1023u32 | (512u32 << 10) | (3u32 << 30);
     let lin10 = decode_raw_to_linear_f32(&packed.to_le_bytes(), wgpu::TextureFormat::Rgb10a2Unorm);
     assert_eq!(lin10.len(), 4);
     assert!((lin10[0] - 1.0).abs() < 1e-4);
@@ -670,7 +670,7 @@ mod gpu_tests {
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         timer.read_buffer().destroy();
         assert!(timer.read_ms(&gpu.device).is_none());
-        drop(pollster::block_on(scope.pop()));
+        drop(rune_core::task::block_on(scope.pop()));
 
         let check = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mapped = Arc::new(Mutex::new(None));
@@ -683,7 +683,7 @@ mod gpu_tests {
         assert_eq!(*mapped.lock().unwrap(), Some(true));
         timer.read_buffer().unmap();
         assert!(
-            pollster::block_on(check.pop()).is_none(),
+            rune_core::task::block_on(check.pop()).is_none(),
             "recovered timestamp staging buffer must produce no validation errors",
         );
     }

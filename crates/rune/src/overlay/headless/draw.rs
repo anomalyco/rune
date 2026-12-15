@@ -32,10 +32,12 @@ pub(crate) fn draw_ui_faded(
         renderer.set_layer_scroll_fade_blurs(&[]);
         renderer.set_layer_drop_shadows(&[]);
         renderer.set_backdrop_filters(&[]);
+        renderer.set_effect_backdrops(&[]);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &[], size);
         renderer.draw(encoder, target, clear);
         return;
     }
+    rune_render::layers::register_layer_effects();
     let bounds = [0.0, 0.0, size.0 as f32, size.1 as f32];
     let mut wrapped = Vec::with_capacity(rt.instances.len() + 2);
     wrapped.push(Instance::begin_layer(
@@ -80,6 +82,12 @@ pub(crate) fn draw_ui_faded(
     } else {
         let shifted: Vec<_> = rt.backdrop_filters().iter().copied().map(|mut f| { f.instance = f.instance.saturating_add(1); f }).collect();
         renderer.set_backdrop_filters(&shifted);
+    }
+    if rt.effect_backdrops().is_empty() {
+        renderer.set_effect_backdrops(&[]);
+    } else {
+        let shifted: Vec<_> = rt.effect_backdrops().iter().copied().map(|mut e| { e.at = e.at.saturating_add(1); e }).collect();
+        renderer.set_effect_backdrops(&shifted);
     }
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &wrapped, size);
     renderer.draw(encoder, target, clear);

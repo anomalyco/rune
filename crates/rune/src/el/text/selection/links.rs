@@ -7,6 +7,7 @@ impl El {
     /// boxes take the pointer, which shows a hand over them; the rest of the text stays
     /// transparent to input. Each link is a Tab stop that Enter or Space presses.
     pub fn link(mut self, link: Link) -> Self {
+        crate::runtime::hooks::register_selection();
         if let Some(t) = &mut self.text {
             t.cold.links.push(link);
             if !self.cold.focus.opt_out && !self.cold.focus.disabled {
@@ -155,6 +156,9 @@ impl El {
     ///     .link_menu(false);
     /// ```
     pub fn link_menu(mut self, on: bool) -> Self {
+        if on {
+            crate::runtime::hooks::register_selection();
+        }
         if let Some(t) = &mut self.text {
             t.flags.set(crate::el::text_spec::TextFlags::NO_LINK_MENU, !on);
         }

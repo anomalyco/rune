@@ -91,6 +91,7 @@ pub(in crate::window) use crate::window::cpu_first::opens_on_cpu;
 #[derive(Clone, Copy)]
 pub(in crate::window) struct CpuOpen {
     pub(in crate::window) built: bool,
+    pub(in crate::window) visible: bool,
     pub(in crate::window) own_frame: bool,
 }
 
@@ -144,7 +145,7 @@ impl Host {
         open: CpuOpen,
         job: GpuJob,
     ) -> Result<(), HandoverRejected> {
-        let CpuOpen { built, own_frame } = open;
+        let CpuOpen { built, visible, own_frame } = open;
         let phys = window.inner_size();
         let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
         // A client-side frame's window keeps its pixels' alpha for the frame's corner arcs; a
@@ -194,12 +195,16 @@ impl Host {
             own_frame,
             // AT-SPI's adapter waits for the first frame, where the loop makes it
             // (`Host::a11y_after_frame`), so its D-Bus thread and session bus stay off launch.
-            a11y_start: native::A11yStart::AfterFirstFrame,
+            a11y_start: if crate::a11y::env_a11y_disabled() {
+                native::A11yStart::Made
+            } else {
+                native::A11yStart::AfterFirstFrame
+            },
             ..Default::default()
         };
         let init = CpuWinInit {
             size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            has_alpha, visible: true, settle_reveal: self.shown && !built, launcher: false,
+            has_alpha, visible, settle_reveal: self.shown && !built, launcher: false,
             render_tier,
         };
         install_cpu_win(self, window, a11y, native, init);
@@ -208,13 +213,14 @@ impl Host {
         self.sync_keep_awake();
         self.apply_placement(event_loop);
         if !self.announce_created(false) { return Ok(()); }
-        sync_cpu_win_after_create(self, true);
+        sync_cpu_win_after_create(self, visible);
         // The first frame comes with the loop's redraw, as a GPU window's does here: winit draws
         // a Wayland client-side frame (its title bar and shadow, on subsurfaces that show with
         // the window's next commit) just before it asks for that redraw, so the commit that
         // puts the window on screen carries them. Drawn here, the window stood without its
-        // title bar until its next frame.
-        if let Some(w) = &self.win { w.request_redraw(); }
+        // title bar until its next frame. Hidden X11 windows stay `Life::Unopened` with zero
+        // redraws until shown.
+        if visible && let Some(w) = &self.win { w.request_redraw(); }
         Ok(())
     }
 

@@ -1,13 +1,6 @@
-//! Linux and the BSDs: system font files found through fontconfig, in process (fontique's
-//! system collection over the dlopened `libfontconfig`, which reads fontconfig's own cache), as
-//! DirectWrite finds them on Windows (`direct_write`): no font folder is walked and no
-//! `fc-match` or `fc-list` is started. A character the app's fonts lack goes to fontconfig's
-//! match for its script and language, the font a GTK or Qt app falls back to.
-//!
-//! Resolved family and script file lists are kept in bounded process-wide caches alongside the
-//! shared memory-mapped blob cache (`blobs`). [`prewarm`] builds the fontconfig collection and
-//! preloads the common fallback families (symbols, emoji, CJK, monospace) on the same background
-//! worker so warmed apps hit memory with zero UI-thread fontconfig or file I/O.
+//! Linux and the BSDs: system font files found through fontconfig in process via runtime-dlopened
+//! `libfontconfig.so.1` (`fontconfig_ffi`), reading fontconfig's own cache without walking font
+//! directories or spawning `fc-match`/`fc-list`.
 
 use std::borrow::Borrow;
 use std::collections::VecDeque;
@@ -15,18 +8,21 @@ use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, GenericFamily, Language, Script, SourceKind};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
+#[cfg(test)]
+use crate::fonts::collection::FontCollection;
+use crate::fonts::locale::{Language, Script};
 
 use super::blobs;
 use super::coverage::{canonical_script_cache_key, script_tags};
+use super::fontconfig_ffi::FontconfigSystem;
 use super::warm::WarmSlot;
 
-/// Process-wide fontconfig system collection so building it on any thread (or via
+/// Process-wide fontconfig system catalog so building it on any thread (or via
 /// `prewarm_system_fonts`) serves every thread without repeating the fontconfig load.
-static SYSTEM: WarmSlot<Collection> = WarmSlot::new();
+static SYSTEM: WarmSlot<FontconfigSystem> = WarmSlot::new();
 
 const MAX_FAMILY_CACHE_ENTRIES: usize = 256;
 const MAX_SCRIPT_CACHE_ENTRIES: usize = 128;
@@ -106,24 +102,18 @@ fn set_system_gauge(bytes: usize) {
     }
 }
 
-fn build_system() -> Collection {
-    let mut col = Collection::new(CollectionOptions { shared: false, system_fonts: true });
+fn build_system() -> FontconfigSystem {
+    let sys = FontconfigSystem::load();
     if procwatch::gauges_enabled() {
-        // Estimate the system fontconfig collection's family-name and metadata heap footprint
-        // without forcing lazy per-family fontconfig resolution for unqueried families.
-        let families = col.family_ids().count();
-        set_system_gauge(families * 512);
+        set_system_gauge(sys.estimated_heap_bytes());
     }
-    col
+    sys
 }
 
-fn with_system<R>(f: impl FnOnce(&mut Collection) -> R) -> R {
+fn with_system<R>(f: impl FnOnce(&mut FontconfigSystem) -> R) -> R {
     SYSTEM.with(build_system, f)
 }
 
-/// Drops the process-wide fontconfig system `Collection` on idle rest once prewarming is no longer
-/// running; resolved family, script, emoji, and monospace paths stay in their small caches and
-/// `SYSTEM` rebuilds lazily only on a rare uncached fallback query.
 fn clear_system_gauge() {
     set_system_gauge(0);
 }
@@ -132,8 +122,6 @@ pub(super) fn rest() {
     SYSTEM.evict(clear_system_gauge);
 }
 
-/// Starts building fontconfig's process-wide system collection and preloading common fallback
-/// families (symbols, colour emoji, CJK, monospace) on a single background thread.
 pub(super) fn prewarm() {
     SYSTEM.prewarm_and_then(
         "rune-font-prewarm",
@@ -144,10 +132,7 @@ pub(super) fn prewarm() {
     );
 }
 
-/// Resolves and memory-maps the common Linux fallback families on the prewarm background worker,
-/// releasing `SYSTEM` between queries so concurrent callers are never blocked behind all steps.
 fn preload_common_fallbacks() {
-    // 1. Common symbol & emoji families (DejaVu Sans, Noto Sans, Noto Sans Symbols, Noto Color Emoji...).
     for &name in super::LINUX_SYMBOL_FAMILIES {
         if !super::system_fonts_enabled() {
             return;
@@ -161,10 +146,6 @@ fn preload_common_fallbacks() {
     if let Some((_, files)) = emoji() {
         let _ = blobs::preload_paths(files);
     }
-
-    // 2. Common CJK script fallbacks matching `language::of_text` and common UI locales
-    // (`zh-CN` canonicalizes `zh`/`zh-Hans`/`zh-CN`, `zh-TW` canonicalizes `zh-Hant`/`zh-TW`,
-    // plus `zh-HK`, `ja`, `ko`, and `None` for direct/untagged calls).
     for (sample, locale) in [
         ('\u{6F22}', Some("zh-CN")),
         ('\u{6F22}', None),
@@ -182,8 +163,6 @@ fn preload_common_fallbacks() {
         let files = fallback_family_files(&[sample], locale);
         let _ = blobs::preload_paths(files.into_iter().take(16));
     }
-
-    // 3. System monospace fallback.
     if !super::system_fonts_enabled() {
         return;
     }
@@ -199,18 +178,6 @@ fn preload_common_fallbacks() {
     }
 }
 
-/// Every file of family `id` in the system collection.
-fn files_of(system: &mut Collection, id: FamilyId, out: &mut Vec<PathBuf>) {
-    let Some(family) = system.family(id) else { return };
-    for font in family.fonts() {
-        if let SourceKind::Path(path) = &font.source().kind
-            && !out.iter().any(|f| f.as_path() == path.as_ref())
-        {
-            out.push(path.to_path_buf());
-        }
-    }
-}
-
 fn push_unique(out: &mut Vec<PathBuf>, paths: Vec<PathBuf>) {
     for path in paths {
         if !out.contains(&path) {
@@ -219,9 +186,6 @@ fn push_unique(out: &mut Vec<PathBuf>, paths: Vec<PathBuf>) {
     }
 }
 
-/// Non-blocking cache-only lookup for `family_files(names)`. Returns `Some(paths)` when every
-/// requested family name is already resolved in memory (zero fontconfig / lock contention on
-/// `SYSTEM`), or `None` on any miss.
 pub(super) fn try_cached_family_files(names: &[&str]) -> Option<Vec<PathBuf>> {
     if names.is_empty() {
         return Some(Vec::new());
@@ -235,7 +199,6 @@ pub(super) fn try_cached_family_files(names: &[&str]) -> Option<Vec<PathBuf>> {
     Some(out)
 }
 
-/// The files of the installed families `names` (any of their names, case aside), in order.
 pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
     if names.is_empty() {
         return Vec::new();
@@ -254,13 +217,7 @@ pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
         let paths = match cached {
             Some(paths) => paths,
             None => {
-                let resolved = with_system(|system| {
-                    let mut paths = Vec::new();
-                    if let Some(id) = system.family_id(name) {
-                        files_of(system, id, &mut paths);
-                    }
-                    paths
-                });
+                let resolved = with_system(|system| system.family_files(name));
                 family_cache()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -273,95 +230,74 @@ pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
     out
 }
 
-/// The default (regular, or first available) face of the installed family `name` from the shared
-/// process-wide fontconfig collection (`SYSTEM`), releasing the lock before any file is mapped.
 pub(super) fn default_face(name: &str) -> Option<super::installed::FamilyFace> {
-    with_system(|system| super::installed::default_face_in_collection(system, name))
+    with_system(|system| system.default_face(name))
+        .map(|(path, index)| super::installed::FamilyFace::from_path(path, index))
 }
 
-/// Every installed font family from fontconfig's system collection, without walking font folders.
 pub(super) fn installed_families() -> Vec<super::installed::RawFamily> {
-    with_system(installed_families_from_collection)
+    with_system(|system| system.installed_families())
 }
 
-pub(super) fn installed_families_from_collection(system: &mut Collection) -> Vec<super::installed::RawFamily> {
-    let ids: Vec<FamilyId> = system.family_ids().collect();
+#[cfg(test)]
+pub(super) fn installed_families_from_collection(
+    system: &FontCollection,
+) -> Vec<super::installed::RawFamily> {
+    let ids = system.family_ids();
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
-        let Some(family) = system.family(id) else { continue };
+        let Some(family) = system.family(id) else {
+            continue;
+        };
         let name = family.name().to_owned();
         if name.is_empty() || name.starts_with('.') {
             continue;
         }
-        // Every face pushes at least its own weight; a `wght` axis may add a few more.
         let mut weights = Vec::with_capacity(family.fonts().len());
         for font in family.fonts() {
             weights.push(super::installed::clamp_weight(font.weight().value()));
-            if let Some(axis) = font.axes().iter().find(|a| a.tag.to_be_bytes() == *b"wght") {
+            if let Some(axis) = font.axes().iter().find(|a| a.tag == *b"wght") {
                 super::installed::push_weight_range(&mut weights, axis.min, axis.max);
             }
         }
         let monospace = family
             .default_font()
             .or_else(|| family.fonts().first())
-            .is_some_and(font_is_monospace);
+            .is_some_and(|font| {
+                super::installed::reader_is_monospace(
+                    &mut std::io::Cursor::new(font.blob().as_ref()),
+                    font.index(),
+                )
+            });
         out.push(super::installed::RawFamily { name, monospace, weights });
     }
     out
 }
 
-fn font_is_monospace(font: &parley::fontique::FontInfo) -> bool {
-    match &font.source().kind {
-        SourceKind::Memory(blob) => {
-            super::installed::reader_is_monospace(&mut std::io::Cursor::new(blob.as_ref()), font.index())
-        }
-        SourceKind::Path(path) => std::fs::File::open(path)
-            .ok()
-            .is_some_and(|mut f| super::installed::reader_is_monospace(&mut f, font.index())),
-    }
-}
-
-/// Non-blocking cache-only lookup for `monospace()`.
 pub(super) fn try_cached_monospace() -> Option<Option<(String, Vec<PathBuf>)>> {
     MONO_CACHE.get().cloned()
 }
 
-/// The family fontconfig resolves `monospace` to, and its files.
 pub(super) fn monospace() -> Option<(String, Vec<PathBuf>)> {
     MONO_CACHE
-        .get_or_init(|| {
-            with_system(|system| {
-                let id = system.generic_families(GenericFamily::Monospace).next()?;
-                let name = system.family_name(id)?.to_owned();
-                let mut files = Vec::new();
-                files_of(system, id, &mut files);
-                Some((name, files))
-            })
-        })
+        .get_or_init(|| with_system(|system| system.monospace()))
         .clone()
 }
 
-/// Non-blocking cache-only lookup for `emoji()`.
 pub(super) fn try_cached_emoji() -> Option<Option<(String, Vec<PathBuf>)>> {
     EMOJI_CACHE.get().cloned()
 }
 
-/// The first colour emoji family fontconfig resolves `emoji` to, and its files.
 pub(super) fn emoji() -> Option<(String, Vec<PathBuf>)> {
     EMOJI_CACHE
-        .get_or_init(|| {
-            with_system(|system| {
-                let (id, name) = super::first_color_emoji_family(system)?;
-                let mut files = Vec::new();
-                files_of(system, id, &mut files);
-                Some((name, files))
-            })
-        })
+        .get_or_init(|| with_system(|system| system.emoji()))
         .clone()
 }
 
-/// Non-blocking cache-only lookup for `fallback_family_files(chars, locale)`.
-pub(super) fn try_cached_fallback_family_files(chars: &[char], locale: Option<&str>) -> Option<Vec<PathBuf>> {
+pub(super) fn try_cached_fallback_family_files(
+    chars: &[char],
+    locale: Option<&str>,
+) -> Option<Vec<PathBuf>> {
     let scripts = script_tags(chars);
     if scripts.is_empty() {
         return Some(Vec::new());
@@ -376,9 +312,6 @@ pub(super) fn try_cached_fallback_family_files(chars: &[char], locale: Option<&s
     Some(out)
 }
 
-/// The files of the fonts fontconfig matches for the scripts of `chars` in `locale`, each
-/// family whole (its bold and light faces too). A character in no script of its own (symbols,
-/// punctuation) or that no installed font covers adds nothing.
 pub(super) fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<PathBuf> {
     let scripts = script_tags(chars);
     if scripts.is_empty() {
@@ -398,15 +331,7 @@ pub(super) fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec
             Some(paths) => paths,
             None => {
                 let resolved = with_system(|system| {
-                    let mut paths = Vec::new();
-                    let ids: Vec<FamilyId> = system
-                        .fallback_families(FallbackKey::new(Script::from_bytes(script), key.1.as_ref()))
-                        .take(2)
-                        .collect();
-                    for id in ids {
-                        files_of(system, id, &mut paths);
-                    }
-                    paths
+                    system.fallback_family_files(Script::from_bytes(script), key.1)
                 });
                 script_cache()
                     .lock()

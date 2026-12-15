@@ -1,0 +1,1 @@
+- Prune replaced memo `Built::id` snapshots immediately on in-place cache overwrite, preserve enclosing flattened spans across virtual-list remounts so settled virtual regions park and warm-splice cleanly, and align memo/retained/parked test fixtures with deferred overscan hydration.

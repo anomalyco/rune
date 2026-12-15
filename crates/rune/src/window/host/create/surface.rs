@@ -52,6 +52,11 @@ impl Host {
                 let native = &mut w.native;
                 native.materials.on_device_loss(native.mode.handover_mut());
             }
+            {
+                let native = &mut w.native;
+                native.native_views.clear_under_visuals(native.mode.handover());
+                native.under_alpha.reset();
+            }
             #[cfg(feature = "media")]
             {
                 let native = &mut w.native;
@@ -73,6 +78,17 @@ impl Host {
         }
         drop(w.surface.take());
         self.frame_presented.reset();
+        let mut discarded_after_presented = Vec::new();
+        self.after_presented.on_surface_replaced(&mut discarded_after_presented);
+        #[cfg(target_os = "macos")]
+        if !self.app.rt().has_pending_present_confirmations()
+            && let Some(log) = w.native.present_log.as_ref()
+        {
+            log.set_after_presented_active(false);
+        }
+        if !discarded_after_presented.is_empty() {
+            self.deliver_window_after_presented(discarded_after_presented);
+        }
         if let Some(p) = self.app.rt_mut().paint.present.as_deref_mut() { p.notify_device_lost(); }
         self.recover_wake.disconnect();
         let mut lost_epoch = None;
@@ -171,6 +187,7 @@ impl Host {
         let wide_color_blend = self.wide_color_blend;
         let wide_color_depth = self.wide_color_depth;
         let vsync = self.vsync;
+        let present_mode = self.present_mode;
         let prewarm_effects = self.prewarm_effects;
         let prewarm_shaders = self.prewarm_shaders.clone();
         let frame_latency = crate::window::window_frame_latency(self.frame_latency, &window);
@@ -185,7 +202,7 @@ impl Host {
             }
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
-        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
+        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, present_mode, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| {
             let size = drawable_size(prev, raw_size, max_surface_dim(Some(gpu)));
             let (config, ()) = configure_surface(
@@ -328,8 +345,10 @@ impl Host {
                 gpu.adapter.get_info().vendor,
                 w.config.alpha_mode,
             ));
+            w.native.under_alpha.reset();
             w.native.slot.reset();
             w.native.dxgi_present.reset();
+            w.configure_compositor_pace(gpu.backend());
             w.native.lost_handover_topmost = None;
             if let Some(handover) = fresh_handover {
                 w.native.mode.install_rebinding(handover);
@@ -364,7 +383,7 @@ impl Host {
     /// same visual, committed once its first frame has presented (`SurfaceMode::rebind`), as for
     /// a lost device. Premultiplied costs DWM a blend of every region the UI presents, so it lasts
     /// only while a layer shows. Ok(false) when there's nothing to do.
-    #[cfg(all(target_os = "windows", feature = "media"))]
+    #[cfg(target_os = "windows")]
     #[allow(unsafe_code)]
     pub(in crate::window) fn rebind_alpha(&mut self, premultiplied: bool) -> Result<bool, String> {
         let Some((gpu, _)) = self.gpu.as_ref() else { return Ok(false) };
@@ -391,21 +410,33 @@ impl Host {
         w.damage.reset();
         drop(w.surface.take());
         self.frame_presented.reset();
-        // SAFETY: the window keeps the visual's `Handover` as long as it keeps this surface.
-        let surface = unsafe { gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual)) }.map_err(|e| e.to_string())?;
-        let mut config = w.config.clone();
-        config.alpha_mode = alpha;
-        configure(&surface, gpu, &config)?;
-        self.meter.configured();
-        w.surface = Some(surface);
-        w.config = config;
-        w.surface_ok = true;
-        w.bump_swap_generation();
-        w.presented = None;
-        w.damage.reset();
-        w.native.slot.reset();
-        w.native.mode.rebind();
-        Ok(true)
+        let mut discarded_after_presented = Vec::new();
+        self.after_presented.on_surface_replaced(&mut discarded_after_presented);
+        let meter = &mut self.meter;
+        let res = (|| -> Result<bool, String> {
+            // SAFETY: the window keeps the visual's `Handover` as long as it keeps this surface.
+            let surface = unsafe { gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual)) }.map_err(|e| e.to_string())?;
+            let mut config = w.config.clone();
+            config.alpha_mode = alpha;
+            configure(&surface, gpu, &config)?;
+            meter.configured();
+            w.surface = Some(surface);
+            w.config = config;
+            w.surface_ok = true;
+            w.bump_swap_generation();
+            w.presented = None;
+            w.damage.reset();
+            w.native.slot.reset();
+            let hz = w.cached_display_hz();
+            let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(&w.window);
+            w.native.compositor_pace.on_surface_reconfigured(hz, monitor);
+            w.native.mode.rebind();
+            Ok(true)
+        })();
+        if !discarded_after_presented.is_empty() {
+            self.deliver_window_after_presented(discarded_after_presented);
+        }
+        res
     }
 
     /// Replaces the window's surface and device when either can't draw a frame: a device that is

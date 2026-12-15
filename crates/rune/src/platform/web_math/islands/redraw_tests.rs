@@ -661,7 +661,7 @@ fn redraw_when_selector_evaluates_inside_turn_scope_with_island_key() {
         el().key("scoped").w(100.0).h(40.0).child(text(format!("b={}", s.b)))
     }
 
-    let mut now = crate::time::now();
+    let now = crate::time::now();
     let app = App::new(AppSpec::new("Scoped", (480.0, 320.0), ScopedState::default, scoped_view))
         .canvas_id("island")
         .turn_scope_with_key(enter, leave);

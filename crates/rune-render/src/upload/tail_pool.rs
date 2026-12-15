@@ -219,7 +219,7 @@ impl DeviceTailPool {
                 page.reclaim_completed_frees();
                 candidates.push((idx, page.live_slots));
             }
-            candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
             let mut found = None;
             for (idx, _) in candidates {
                 let page = &mut st.pages[idx];

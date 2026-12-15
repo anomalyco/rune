@@ -278,7 +278,7 @@ pub(crate) fn dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Resul
 
 /// Converts a linear alpha sample to an 8-bit straight alpha byte, mapping non-finite values
 /// (`NaN`, `±Inf`) safely to `0`.
-#[cfg(any(test, feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr"))))]
+#[cfg(any(test, all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
 #[inline]
 pub(crate) fn alpha_f32_to_u8(v: f32) -> u8 {
     if !v.is_finite() {
@@ -289,7 +289,7 @@ pub(crate) fn alpha_f32_to_u8(v: f32) -> u8 {
 
 /// Converts a linear `Rgb32F` buffer into straight-alpha sRGB RGBA8 (opaque alpha `255`),
 /// clamping finite channels to `[0, 1]` and mapping non-finite (`NaN`/`±Inf`) samples to `0`.
-#[cfg(any(test, feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr"))))]
+#[cfg(any(test, all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
 pub(crate) fn linear_rgb32f_to_srgb_rgba(w: u32, h: u32, raw: &[f32]) -> Result<Vec<u8>, ImageError> {
     let expected = (w as usize)
         .checked_mul(h as usize)
@@ -316,7 +316,7 @@ pub(crate) fn linear_rgb32f_to_srgb_rgba(w: u32, h: u32, raw: &[f32]) -> Result<
 
 /// Converts a linear `Rgba32F` buffer into straight-alpha sRGB RGBA8, clamping finite channels
 /// to `[0, 1]` and mapping non-finite (`NaN`/`±Inf`) samples to `0`.
-#[cfg(any(test, feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr"))))]
+#[cfg(any(test, all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
 pub(crate) fn linear_rgba32f_to_srgb_rgba(w: u32, h: u32, raw: &[f32]) -> Result<Vec<u8>, ImageError> {
     let expected = (w as usize)
         .checked_mul(h as usize)
@@ -339,7 +339,7 @@ pub(crate) fn linear_rgba32f_to_srgb_rgba(w: u32, h: u32, raw: &[f32]) -> Result
 
 /// Row-streams a linear `Rgb32F` image into `RowDownsampler` so downscaling allocates only a
 /// single row scratch buffer plus the final `(tw × th × 4)` sRGB RGBA8 output.
-#[cfg(any(test, feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr"))))]
+#[cfg(any(test, all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
 pub(crate) fn downsample_linear_rgb32f_to_srgb_rgba(
     w: u32,
     h: u32,
@@ -367,7 +367,7 @@ pub(crate) fn downsample_linear_rgb32f_to_srgb_rgba(
 
 /// Row-streams a linear `Rgba32F` image into `RowDownsampler` so downscaling allocates only a
 /// single row scratch buffer plus the final `(tw × th × 4)` sRGB RGBA8 output.
-#[cfg(any(test, feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr"))))]
+#[cfg(any(test, all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
 pub(crate) fn downsample_linear_rgba32f_to_srgb_rgba(
     w: u32,
     h: u32,

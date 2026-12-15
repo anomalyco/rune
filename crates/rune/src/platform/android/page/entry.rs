@@ -95,7 +95,8 @@ impl PageEntry {
         let handle = handle.unwrap_or_else(|| WindowHandle::new(&key));
         let start_visible = app.open && options.visible;
         let transparent = options.transparent;
-        #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        let present_mode = app.present_mode;
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         let inspect_deny_input = options.is_inspect_input_denied();
         let exclude_from_capture = app.exclude_from_capture.unwrap_or(false);
         let keep_running = app.keep_running || secondary;
@@ -151,7 +152,8 @@ impl PageEntry {
             keep_running,
             start_visible,
             transparent,
-            #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+            present_mode,
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
             inspect_deny_input,
             exclude_from_capture,
             color_scheme,
@@ -176,7 +178,7 @@ impl PageEntry {
             on_frame_drawn,
             frame_reports,
             observability,
-            #[cfg(any(target_os = "android", test))]
+            #[cfg(target_os = "android")]
             gpu_telemetry: None,
             saved_state,
             saved_state_delivered: false,
@@ -186,7 +188,7 @@ impl PageEntry {
             clipboard: crate::clipboard::Client::default(),
             #[cfg(target_os = "android")]
             frame_capture: crate::frame::capture::CaptureClient::default(),
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(target_os = "android")]
             ime_window: ImeWindow::default(),
@@ -217,7 +219,7 @@ impl PageEntry {
         let keep_running = spec.keep_running;
         let start_visible = spec.options.visible;
         let transparent = spec.options.transparent;
-        #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         let inspect_deny_input = spec.options.is_inspect_input_denied();
         let color_scheme = spec.color_scheme;
         let on_close_request = spec.on_close_request;
@@ -230,6 +232,11 @@ impl PageEntry {
             .on_ready
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
         let defaults = shared_state.defaults();
+        let present_mode = match (spec.present_mode, spec.vsync) {
+            (Some(mode), _) => Some(mode),
+            (None, Some(_)) => None,
+            (None, None) => defaults.present_mode,
+        };
         let prewarm_effects = defaults.prewarm_effects;
         let prewarm_effects_explicit = defaults.prewarm_effects_explicit;
         let prewarm_shaders = spec
@@ -275,7 +282,8 @@ impl PageEntry {
             keep_running,
             start_visible,
             transparent,
-            #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+            present_mode,
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
             inspect_deny_input,
             exclude_from_capture: false,
             color_scheme,
@@ -300,7 +308,7 @@ impl PageEntry {
             on_frame_drawn,
             frame_reports,
             observability,
-            #[cfg(any(target_os = "android", test))]
+            #[cfg(target_os = "android")]
             gpu_telemetry: None,
             saved_state: crate::app::SavedStateHooks::default(),
             saved_state_delivered: false,
@@ -317,7 +325,7 @@ impl PageEntry {
             clipboard: crate::clipboard::Client::default(),
             #[cfg(target_os = "android")]
             frame_capture: crate::frame::capture::CaptureClient::default(),
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(target_os = "android")]
             ime_window: ImeWindow::default(),
@@ -362,7 +370,9 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) keep_running: bool,
     pub(super) start_visible: bool,
     pub(super) transparent: bool,
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) present_mode: Option<wgpu::PresentMode>,
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     pub(super) inspect_deny_input: bool,
     pub(super) exclude_from_capture: bool,
     color_scheme: ColorScheme,
@@ -390,7 +400,7 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
     pub(super) frame_reports: crate::frame::encoded::FrameReports,
     pub(super) observability: crate::frame::stage::HostObservability,
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(target_os = "android")]
     pub(super) gpu_telemetry: Option<Box<crate::platform::android::surface::AndroidGpuTelemetry>>,
     pub(super) saved_state: crate::app::SavedStateHooks<S>,
     pub(super) saved_state_delivered: bool,
@@ -400,7 +410,7 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) clipboard: crate::clipboard::Client,
     #[cfg(target_os = "android")]
     pub(super) frame_capture: crate::frame::capture::CaptureClient,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) presented_frames: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(target_os = "android")]
     pub(super) ime_window: ImeWindow,

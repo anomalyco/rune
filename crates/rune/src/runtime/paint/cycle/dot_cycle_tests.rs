@@ -619,7 +619,7 @@ fn dot_cycle_ca_rejects_truncate_fade_text_and_out_of_rect_dots() {
                 .absolute(20.0, 10.0)
                 .size(16.0, 16.0)
                 .pixel_snap(false)
-                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: *dots, essential: false }),
+                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots, essential: false }),
         )
     }
     for dots in [OVERHANG_RIGHT, OVERHANG_LEFT] {

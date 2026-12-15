@@ -10,13 +10,13 @@ fn wgpu_metal() -> (wgpu::Device, wgpu::Queue) {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
     let instance = wgpu::Instance::new(descriptor);
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&Default::default())).unwrap();
     let desc = wgpu::DeviceDescriptor {
         required_features: adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8,
         required_limits: adapter.limits(),
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&desc)).unwrap()
+    rune_core::task::block_on(adapter.request_device(&desc)).unwrap()
 }
 
 fn tex(

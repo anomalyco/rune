@@ -506,7 +506,7 @@ fn paint_keep_repaints_rebuilt_nodes_on_every_change_kind() {
     assert_eq!(strict.core().paint.keep.check_mismatches, 0, "keyboard focus: strict check mismatch");
     assert_paint_matches(&copy, &fresh, "keyboard focus");
 
-    // Window resize must repaint cleanly (PaintKeep off across viewport change).
+    // Window resize keeps PaintKeep active and repaints cleanly with bit-exact parity.
     for rt in [&mut strict, &mut copy, &mut fresh] {
         rt.set_viewport((400.0, 360.0), 1.0);
     }
@@ -514,9 +514,12 @@ fn paint_keep_repaints_rebuilt_nodes_on_every_change_kind() {
     copy.frame(dt);
     fresh.core_mut().paint.keep.off_once = true;
     fresh.frame(dt);
-    assert!(!strict.core().paint.keep.on, "PaintKeep must be off across resize");
+    assert!(strict.core().paint.keep.on, "PaintKeep must stay on across resize");
     #[cfg(debug_assertions)]
-    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "resize: strict check mismatch");
+    {
+        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "resize: strict check mismatch");
+        assert_eq!(strict.core().paint.keep.verify_mismatches, 0, "resize: strict verify mismatch");
+    }
     assert_paint_matches(&copy, &fresh, "resize");
 }
 
@@ -707,10 +710,258 @@ fn paint_keep_repaints_children_inside_rotated_layer_and_preserves_unturned_draw
             "{label}: unturned_drawn differs",
         );
         let dot = idx_of(&copy, "dot");
-        assert_eq!(copy.core().paint.keep.recs[dot].keep, angle == 0.0, "{label}: dot keep flag");
+        assert_eq!(copy.core().paint.keep.recs[dot].keep(), angle == 0.0, "{label}: dot keep flag");
         if angle != 0.0 {
             assert_ne!(copy.core().paint.unturned_drawn[dot].0, [0.0; 4], "{label}: dot unturned_drawn zeroed");
         }
     }
     assert!(copy.core().paint.keep.last_kept >= 3, "upright bar, dot, and aside should be kept again");
+}
+
+#[test]
+fn viewport_resize_keeps_interior_and_repaints_edge_straddling_and_offscreen_scroll_rows() {
+    use crate::ScrollSpec;
+
+    struct State {
+        tick: u64,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let title_style = TextStyle::new(13.0, 500.0);
+        let meta_style = TextStyle::new(12.0, 400.0);
+        let bg = Color { r: 0.14, g: 0.16, b: 0.2, a: 1.0 };
+        let accent = Color { r: 0.25, g: 0.55, b: 0.95, a: 1.0 };
+
+        // Strictly-interior static card + text: stays clear of both 300 pt and 420 pt edges.
+        let interior = col()
+            .key("interior")
+            .size(140.0, 36.0)
+            .fill(bg)
+            .child(text("Interior label").key("interior-txt").font(title_style).color(Color::WHITE));
+
+        // Straddles the 300 pt viewport right edge within 3 px (`x = 298..354`): must repaint fresh
+        // on resize so newly exposed pixels/glyphs match fresh paint bit-for-bit.
+        let edge_box = el()
+            .key("edge-straddle")
+            .absolute(298.0, 4.0)
+            .size(56.0, 28.0)
+            .fill(accent)
+            .child(text("EdgeText").key("edge-txt").font(meta_style).color(Color::WHITE));
+
+        // Flex bar whose trailing badge shifts horizontally when viewport width oscillates.
+        let bar = row()
+            .key("flex-bar")
+            .w_full()
+            .h(28.0)
+            .px(8.0)
+            .justify_between()
+            .center_y()
+            .fill(bg)
+            .child(text("Left").key("bar-left").font(meta_style).color(Color::WHITE))
+            .child(
+                el().key("bar-right")
+                    .size(44.0, 18.0)
+                    .fill(accent)
+                    .child(text(format!("T{}", s.tick)).key("bar-tick").font(meta_style).color(Color::WHITE)),
+            );
+
+        // Eager clipped scrollport with 120 rows: ~110 rows sit strictly offscreen and exercise
+        // both dirty offscreen subtree fast-skip and clean `ShiftMode::Offscreen` reuse.
+        let list_rows = (0..120).map(|i| {
+            row()
+                .key(format!("row-{i}"))
+                .w_full()
+                .h(24.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .fill(Color::WHITE.alpha(if i % 2 == 0 { 0.04 } else { 0.07 }))
+                .child(
+                    text(format!("Row {i:03} resize parity item"))
+                        .font(title_style)
+                        .color(Color::WHITE)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(text(format!("c{i}")).font(meta_style).color(Color::WHITE.alpha(0.7)))
+        });
+        let scroller = col()
+            .key("scroller")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(col().key("rows").w_full().children(list_rows));
+
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .child(interior)
+            .child(edge_box)
+            .child(bar)
+            .child(scroller)
+    }
+
+    let assert_full_parity = |copy: &Runtime<State>, fresh: &Runtime<State>, label: &str| {
+        assert_paint_matches(copy, fresh, label);
+        assert_eq!(copy.core().paint.seen, fresh.core().paint.seen, "{label}: seen differs");
+        let n = copy.core().tree.nodes.len();
+        assert_eq!(n, fresh.core().tree.nodes.len(), "{label}: node count differs");
+        for idx in 0..n {
+            let ch = &copy.core().paint.inh_scratch[idx];
+            let fh = &fresh.core().paint.inh_scratch[idx];
+            let cc = copy.core().paint.inh_cold_of(ch);
+            let fc = fresh.core().paint.inh_cold_of(fh);
+            let ck = inh_keys(ch, copy.core().paint.inh_mod_of(ch), cc, cc.is_default_sans_clip_spill(), copy.core().paint.inh_clips_of(ch));
+            let fk = inh_keys(fh, fresh.core().paint.inh_mod_of(fh), fc, fc.is_default_sans_clip_spill(), fresh.core().paint.inh_clips_of(fh));
+            assert_eq!(ck, fk, "{label}: inh_scratch[{idx}] differs");
+        }
+    };
+
+    let dt = 1.0 / 60.0;
+    for scale in [1.0f32, 1.5] {
+        let make = || Runtime::new(State { tick: 0 }, view, (300.0, 260.0), Env::new(true, scale));
+        let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+        #[cfg(debug_assertions)]
+        strict.set_paint_keep_strict(true);
+        copy.core_mut().paint.keep.force_copy = true;
+        for rt in [&mut strict, &mut copy, &mut fresh] {
+            rt.frame(0.0);
+        }
+
+        // Exercise widening, narrowing, height change, and repeat oscillation with strict parity.
+        let sizes = [
+            ((420.0, 260.0), "widen"),
+            ((300.0, 260.0), "narrow"),
+            ((300.0, 340.0), "taller"),
+            ((420.0, 260.0), "widen+shorter"),
+            ((300.0, 260.0), "restore"),
+        ];
+        for (step, &(sz, tag)) in sizes.iter().enumerate() {
+            let label = format!("scale={scale} {tag}");
+            for rt in [&mut strict, &mut copy, &mut fresh] {
+                rt.set_viewport(sz, scale);
+                if step == 2 {
+                    rt.update(|s, tx| {
+                        s.tick += 1;
+                        tx.instant();
+                    });
+                }
+            }
+            strict.frame(dt);
+            copy.frame(dt);
+            fresh.core_mut().paint.keep.off_once = true;
+            fresh.frame(dt);
+
+            assert!(strict.core().paint.keep.on, "{label}: PaintKeep must stay active across resize");
+            assert!(copy.core().paint.keep.on, "{label}: copy PaintKeep must stay active across resize");
+            #[cfg(debug_assertions)]
+            {
+                assert_eq!(strict.core().paint.keep.check_mismatches, 0, "{label}: check mismatch");
+                assert_eq!(strict.core().paint.keep.verify_mismatches, 0, "{label}: verify mismatch");
+            }
+            assert_full_parity(&copy, &fresh, &label);
+            if step != 2 {
+                assert!(copy.core().paint.keep.last_kept > 0, "{label}: interior/offscreen subtrees must reuse PaintKeep");
+            }
+        }
+
+        // Scroll into previously offscreen rows that were fast-skipped during resize and verify parity.
+        for rt in [&mut strict, &mut copy, &mut fresh] {
+            rt.wheel(150.0, 180.0, -360.0);
+        }
+        strict.frame(dt);
+        copy.frame(dt);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(dt);
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(strict.core().paint.keep.check_mismatches, 0, "scale={scale} post-resize scroll check mismatch");
+            assert_eq!(strict.core().paint.keep.verify_mismatches, 0, "scale={scale} post-resize scroll verify mismatch");
+        }
+        assert_full_parity(&copy, &fresh, &format!("scale={scale} post-resize scroll"));
+    }
+}
+#[test]
+fn fractional_scale_1_8x_shifted_copy_preserves_bit_exact_drawn_width_on_resize() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let chip = el().key("chip").absolute(40.0, 12.0).size(26.0, 20.0).fill(Color { r: 0.25, g: 0.55, b: 0.95, a: 1.0 });
+        let strip = el().key("strip").size(400.0, 60.0).child(chip);
+        col().key("root").w_full().h_full().child(col().key("hscroll").w_full().h(60.0).scroll_x().child(strip))
+    }
+    let dt = 1.0 / 60.0;
+    let make = || { let mut rt = Runtime::new((), view, (200.0, 120.0), Env::new(true, 1.8)); rt.set_wheel_glide(false); rt };
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+    for rt in [&mut strict, &mut copy, &mut fresh] { rt.frame(0.0); }
+
+    // Scroll horizontally by -10 pt while widening viewport on the same frame at 1.8x:
+    // `(40, w=26) -> (30, w=26)` must fail closed to fresh paint so `drawn` width stays bit-exact.
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.wheel_xy(100.0, 30.0, -10.0, 0.0);
+        rt.set_viewport((220.0, 120.0), 1.8);
+    }
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(strict.core().paint.keep.on);
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "1.8x resize shift check mismatch");
+        assert_eq!(strict.core().paint.keep.verify_mismatches, 0, "1.8x resize shift verify mismatch");
+    }
+    assert_paint_matches(&copy, &fresh, "1.8x horizontal shift across viewport resize");
+}
+
+#[test]
+fn retained_dot_cycle_in_overscan_wakes_on_viewport_widen() {
+    use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
+    use crate::{Cycle, DotCycle, DotCycleDot, ScrollSpec};
+
+    const STOPS: &[(f32, f32)] = &[(0.0, 1.0), (0.5, 0.2), (1.0, 1.0)];
+    static DOTS: [DotCycleDot; 2] = [
+        DotCycleDot { x: 2.0, y: 2.0, size: 4.0, radius: 0.5, still: 0.5, cycle: Some(Cycle { period: 1.0, phase: 0.0, stops: STOPS, still: 0.5, fps: 30.0 }) },
+        DotCycleDot { x: 10.0, y: 2.0, size: 4.0, radius: 0.5, still: 0.5, cycle: Some(Cycle { period: 1.0, phase: 0.5, stops: STOPS, still: 0.5, fps: 30.0 }) },
+    ];
+    const BG: Color = Color { r: 0.08, g: 0.09, b: 0.12, a: 1.0 };
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(72))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0));
+        let dot_row = row().key("dot-row").size(200.0, 28.0).fill(BG).child(
+            el().key("dot-spinner").size(16.0, 16.0).pixel_snap(false)
+                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: &DOTS, essential: true }),
+        );
+        let list = col().key("dot-list").w_full()
+            .child(el().key("top-spacer").size(200.0, 180.0).fill(BG))
+            .child(dot_row)
+            .child(el().key("bot-spacer").size(200.0, 220.0).fill(BG));
+        el().w_full().h_full().fill(BG).child(
+            col().key("dot-scroller").absolute(0.0, 0.0).size(240.0, 260.0).fill(BG)
+                .scroll(ScrollSpec { stick_bottom: false }).child(list).retained_layer(spec),
+        )
+    }
+
+    let make = || { let mut rt = Runtime::new((), view, (260.0, 140.0), Env::new(true, 1.0)); rt.set_system_reduced_motion(false); rt };
+    let (mut copy, mut fresh) = (make(), make());
+    copy.core_mut().paint.keep.force_copy = true;
+    copy.frame(0.0);
+    fresh.frame(0.0);
+    assert_eq!(copy.core().paint.keep.cycles.dot_cycle_count, 0, "overscan dot-cycle below window vp starts asleep");
+
+    // Growing window height reveals `dot-row` (at y=180..208) inside the fixed 260 pt retained scrollport:
+    // retained copy must reject `dot-row` so it repaints fresh and arms its wake.
+    for rt in [&mut copy, &mut fresh] { rt.set_viewport((260.0, 300.0), 1.0); }
+    copy.frame(1.0 / 30.0);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(1.0 / 30.0);
+    assert!(copy.core().paint.keep.on);
+    assert_eq!(copy.core().paint.keep.cycles.dot_cycle_count, fresh.core().paint.keep.cycles.dot_cycle_count);
+    assert!(copy.core().paint.keep.cycles.dot_cycle_count > 0, "revealed retained dot-cycle must wake on viewport resize");
+    assert_paint_matches(&copy, &fresh, "retained dot-cycle wake on viewport resize");
 }

@@ -129,7 +129,7 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
     let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
     let (y0, y1) = (r[1] + ins[1], r[3] - ins[3]);
     // The text scales with its box, so the caret does too.
-    let mut x = text_x(spec, x0, x1, text_width(layout.full_width() * scale), layout.flow());
+    let mut x = text_x_flow(spec, x0, x1, text_width(layout.full_width() * scale), layout, scale);
     let y = text_y(spec, y0, y1, text_height(spec, layout, s) * scale);
     if input.single_line && (laid.single().is_some() || laid.custom().is_some()) {
         x -= single_line_scroll(scrolls, &n.path, input, content, layout, s, (x1 - x0) / scale.max(1e-4)) * scale;
@@ -143,15 +143,18 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
     let caret_rect = caret_pixel_rect(x, y, bb.x0 as f32, bb.y0 as f32, line_h, scale, s, glide_x, style);
     // The candidate window opens under the clause being converted, its left edge at the
     // clause's start, as it does in a native field; else at the caret.
-    let area = match (e.preedit_target(), e.range().0) {
-        (Some((ta, tb)), at) => {
-            let len = content.len();
-            let (a, b) = (layout.caret((at + ta).min(len), e.affinity, 0.0), layout.caret((at + tb).min(len), e.affinity, 0.0));
-            let (ax, ay) = (x + a.x0 as f32 * scale, y + a.y0 as f32 * scale);
-            let w = if (b.y0 - a.y0).abs() < 0.5 && b.x0 > a.x0 { (b.x0 - a.x0) as f32 * scale } else { 2.0 * scale * s };
-            [ax / s, ay / s, w / s, h / s]
-        }
-        (None, _) => [cx / s, cy / s, 2.0 * scale, h / s],
+    let area = if let Some((ta, tb)) = e.preedit_target() {
+        let len = content.len();
+        let start = e.display_preedit_start();
+        let (a, b) = (
+            layout.caret(start.saturating_add(ta).min(len), e.affinity, 0.0),
+            layout.caret(start.saturating_add(tb).min(len), e.affinity, 0.0),
+        );
+        let (ax, ay) = (x + a.x0 as f32 * scale, y + a.y0 as f32 * scale);
+        let w = if (b.y0 - a.y0).abs() < 0.5 && b.x0 > a.x0 { (b.x0 - a.x0) as f32 * scale } else { 2.0 * scale * s };
+        [ax / s, ay / s, w / s, h / s]
+    } else {
+        [cx / s, cy / s, 2.0 * scale, h / s]
     };
     Some((caret_rect, area))
 }
@@ -175,17 +178,36 @@ fn geometry_caret(
     // Under the clause being converted, its left edge at the clause's start, as in a native field.
     // The clause's end on the line it ends, even where that line breaks.
     let end = |b: usize| crate::el::TextGeometryLine::caret_end(g, content, b.min(content.len()));
-    let area = match e.preedit_target().map(|(ta, tb)| (at(e.range().0 + ta), if tb > ta { end(e.range().0 + tb) } else { at(e.range().0 + tb) })) {
+    let area = match e.preedit_target().map(|(ta, tb)| {
+        let start = e.display_preedit_start();
+        let (sa, sb) = (start.saturating_add(ta), start.saturating_add(tb));
+        (at(sa), if tb > ta { end(sb) } else { at(sb) })
+    }) {
         Some((Some(a), Some(b))) if (a[1] - b[1]).abs() < 0.5 && b[0] > a[0] => { let p = point(a); [p[0], p[1], (b[0] - a[0]) * scale, a[2] * scale] }
         Some((Some(a), _)) => { let p = point(a); [p[0], p[1], 2.0 * scale, a[2] * scale] }
         _ => [cx / s, cy / s, 2.0 * scale, h / s],
     };
+    Some((geometry_caret_pixel_rect(r, [gx, gy, gh], scale, s, style), area))
+}
+
+/// Computes the painted caret rectangle `[x, y, w, h]` in device pixels for an `El::text_geometry`
+/// caret metric `[gx, gy, gh]` (field-local logical points) inside field rect `r` (device px).
+#[inline]
+pub(in crate::runtime::paint) fn geometry_caret_pixel_rect(
+    r: [f32; 4],
+    caret: [f32; 3],
+    scale: f32,
+    s: f32,
+    style: Option<crate::CaretStyle>,
+) -> [f32; 4] {
+    let [gx, gy, gh] = caret;
+    let (px_x, cy, h) = (gx * scale * s, r[1] + gy * scale * s, gh * scale * s);
     let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
     let caret_w = (width_pt * s * scale).max(1.0);
     let half = caret_center_offset_px(style, caret_w);
-    let caret_x = if half > 0.0 { r[0] + (px(gx) - half).max(0.0) } else { cx };
+    let caret_x = if half > 0.0 { r[0] + (px_x - half).max(0.0) } else { r[0] + px_x };
     let (caret_y, caret_h) = caret_vertical_span(cy, h, scale, s, style);
-    Some(([caret_x, caret_y, caret_w, caret_h], area))
+    [caret_x, caret_y, caret_w, caret_h]
 }
 
 /// Whether `looping`'s sampled value multiplies the element's opacity.

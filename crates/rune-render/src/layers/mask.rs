@@ -439,6 +439,7 @@ impl MaskPipelines {
         bind_layout: &wgpu::BindGroupLayout,
         uber_key: crate::pipelines::cache::UberKey,
     ) -> Self {
+        rune_gpu::register_effects_metallib();
         let mask_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("linear mask bind layout"),
             entries: &mask_bind_entries(),
@@ -713,7 +714,7 @@ impl Renderer {
         target: &Target,
         mask_idx: usize,
     ) {
-        self.draw_masked_pass(&mut **pass, format, blend, target, mask_idx);
+        self.draw_masked_pass(pass, format, blend, target, mask_idx);
     }
 
     pub(crate) fn draw_masked_pass(

@@ -19,7 +19,7 @@ fn trim_unused_shrinks_4x_oversized_shelf_page_and_respects_hysteresis() {
         atlas.place(px, [256.0; 2]).unwrap();
     }
     atlas.end_frame();
-    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE, "page grew to 1024 rows (4 MiB)");
+    assert_eq!(atlas.pages[0].height, 896, "page grew in 128-row steps to 896 rows");
 
     // Active frame shows only the 18x18 pinned slot; trim_unused shrinks 1024 -> 64 (256 KiB).
     atlas.place(&pinned, [18.0; 2]).unwrap();
@@ -31,8 +31,8 @@ fn trim_unused_shrinks_4x_oversized_shelf_page_and_respects_hysteresis() {
     assert!(atlas.pages[0].full_upload);
     assert!(atlas.has_slot(&pinned, 0));
 
-    // 2x oversized (512 rows holding 160 used rows -> target_h 256) holds on the first sparse trim,
-    // then shrinks 512 -> 256 on the second consecutive sparse trim.
+    // 2x oversized (384 rows holding 160 used rows -> target_h 256) holds on the first sparse trim,
+    // then shrinks 384 -> 256 on the second consecutive sparse trim.
     let mut hyst = ImageAtlas::default();
     hyst.set_backing(Backing::Gpu);
     let kept = make_px(IMAGE_ATLAS_SIZE, 160, [20, 40, 60, 255]);
@@ -40,12 +40,12 @@ fn trim_unused_shrinks_4x_oversized_shelf_page_and_respects_hysteresis() {
     hyst.place(&kept, [IMAGE_ATLAS_SIZE as f32, 160.0]).unwrap();
     hyst.place(&drop_me, [IMAGE_ATLAS_SIZE as f32, 200.0]).unwrap();
     hyst.end_frame();
-    assert_eq!(hyst.pages[0].height, 512);
+    assert_eq!(hyst.pages[0].height, 384);
     hyst.place(&kept, [IMAGE_ATLAS_SIZE as f32, 160.0]).unwrap();
     hyst.end_frame();
     hyst.clear_page_uploads(0);
     hyst.trim_unused();
-    assert_eq!(hyst.pages[0].height, 512, "2x oversized page holds on first sparse trim");
+    assert_eq!(hyst.pages[0].height, 384, "2x oversized page holds on first sparse trim");
     assert_eq!(hyst.pages[0].dirty, None);
     hyst.trim_unused();
     assert_eq!(hyst.pages[0].height, 256, "2x oversized page shrinks on second consecutive sparse trim");
@@ -66,7 +66,7 @@ fn trim_unused_skips_gpu_shrink_when_surviving_shown_slot_owner_dropped() {
         atlas.place(px, [256.0; 2]).unwrap();
     }
     atlas.end_frame();
-    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+    assert_eq!(atlas.pages[0].height, 896);
 
     // Frame 2 shows only `transient` (zero deferred rects), then drops its `Pixels` owner.
     atlas.place(&transient, [18.0; 2]).unwrap();
@@ -79,7 +79,7 @@ fn trim_unused_skips_gpu_shrink_when_surviving_shown_slot_owner_dropped() {
     // GPU-backed page cannot re-upload a dropped owner, so trim_unused must NOT shrink it.
     atlas.trim_unused();
     assert!(atlas.slots.contains_key(&(transient_id, 0)), "shown slot stays intact");
-    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE, "must not drop GPU texture for dropped shown owner");
+    assert_eq!(atlas.pages[0].height, 896, "must not drop GPU texture for dropped shown owner");
     assert_eq!(atlas.pages[0].dirty, None);
 }
 
@@ -97,14 +97,14 @@ fn trim_unused_flags_sparse_high_y_slots_defers_old_rect_and_shrinks_on_next_tri
     let high = atlas.place(&keeper, [32.0; 2]).unwrap();
     assert_eq!(high.page, 0);
     assert_eq!(high.rect[1], 768, "keeper starts in high band above 768");
-    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+    assert_eq!(atlas.pages[0].height, 896);
     atlas.end_frame();
 
     // Next frame keeps only `keeper`: fillers evict during trim_unused, leaving a sparse tall page.
     atlas.place(&keeper, [32.0; 2]).unwrap();
     atlas.end_frame();
     atlas.trim_unused();
-    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE, "cannot shrink before high-y slot packs down");
+    assert_eq!(atlas.pages[0].height, 896, "cannot shrink before high-y slot packs down");
     assert!(
         atlas.slots.get(&(keeper.id, 0)).unwrap().relocate,
         "sparse high-y live slot must be flagged for downward relocation",
@@ -225,7 +225,7 @@ fn can_copy_rows_on_grow_clears_after_first_renderer_drains_growth() {
     atlas.place(&a, [64.0; 2]).unwrap();
     atlas.place(&b, [256.0; 2]).unwrap();
     atlas.end_frame();
-    assert_eq!(atlas.pages[0].height, 512);
+    assert_eq!(atlas.pages[0].height, 384);
     assert!(atlas.can_copy_rows_on_grow(0), "first renderer may GPU-copy 0..old_h on growth");
 
     // Once the first renderer drains the growth writes, resized clears so a second renderer
@@ -606,18 +606,18 @@ fn rest_compacts_crossfade_later_shelf_and_shrinks_page_preserving_pixels() {
         let img_b = make_px(640, 360, [30, 210, 60, 255]);
         let img_c = make_px(640, 360, [40, 90, 230, 255]);
 
-        // Frame 1: initial 640x360 image lands on shelf 0 (height 512).
+        // Frame 1: initial 640x360 image lands on shelf 0 (128-row quantized height 384).
         let p_a = atlas.place(&img_a, [640.0, 360.0]).unwrap();
         assert_eq!(p_a.rect, [0, 0, 640, 360]);
         atlas.end_frame();
-        assert_eq!(atlas.pages[0].height, 512);
+        assert_eq!(atlas.pages[0].height, 384);
 
-        // Frame 2 (crossfade A -> B): B lands on shelf 1, doubling page height 512 -> 1024.
+        // Frame 2 (crossfade A -> B): B lands on shelf 1, growing page height 384 -> 768.
         assert_eq!(atlas.place(&img_a, [640.0, 360.0]).unwrap(), p_a);
         let p_b = atlas.place(&img_b, [640.0, 360.0]).unwrap();
         assert_eq!(p_b.rect, [0, 360, 640, 360]);
         atlas.end_frame();
-        assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+        assert_eq!(atlas.pages[0].height, 768);
         assert_eq!(atlas.pages[0].shelves.used_rows(), 720);
 
         // Frame 3 (crossfade done): only B is drawn, sitting on shelf 1 above A's shelf 0.
@@ -630,43 +630,43 @@ fn rest_compacts_crossfade_later_shelf_and_shrinks_page_preserving_pixels() {
         let moved = atlas.rest_with_moves();
         assert_eq!(
             moved,
-            vec![RelocatedSlot { page: 0, old: [0, 360, 640, 360], new: [0, 0, 640, 360] }],
+            vec![RelocatedSlot { old_page: 0, new_page: 0, old: [0, 360, 640, 360], new: [0, 0, 640, 360] }],
             "{backing:?}: rest must slide shelf 1 to y = 0",
         );
         assert_eq!(atlas.layout_gen(), gen_before + 1);
         assert!(!atlas.has_slot(&img_a, 0));
         assert!(atlas.has_slot(&img_b, 0));
-        assert_eq!(atlas.pages[0].height, 512, "{backing:?}: page must shrink back 1024 -> 512");
+        assert_eq!(atlas.pages[0].height, 384, "{backing:?}: page must shrink back 768 -> 384");
         assert_eq!(atlas.pages[0].shelves.used_rows(), 360);
         assert!(atlas.pages[0].full_upload);
-        assert_eq!(atlas.pages[0].dirty, Some((0, 512)));
+        assert_eq!(atlas.pages[0].dirty, Some((0, 384)));
         if backing == Backing::Cpu {
-            assert_eq!(atlas.pages[0].data().len(), IMAGE_ATLAS_SIZE as usize * 512 * 4);
+            assert_eq!(atlas.pages[0].data().len(), IMAGE_ATLAS_SIZE as usize * 384 * 4);
             assert_eq!(&atlas.pages[0].data()[..4], &[35, 215, 65, 255]);
         }
 
         let rgba = atlas.read_page_rgba(0);
-        assert_eq!(rgba.len(), IMAGE_ATLAS_SIZE as usize * 512 * 4);
+        assert_eq!(rgba.len(), IMAGE_ATLAS_SIZE as usize * 384 * 4);
         assert_eq!(&rgba[..4], &[35, 215, 65, 255]);
         let mut uploads = Vec::new();
         atlas.drain_page_uploads(0, true, |x, y, w, h, bytes| {
             uploads.push(([x, y, w, h], [bytes[0], bytes[1], bytes[2], bytes[3]]));
         });
         assert!(!uploads.is_empty());
-        assert!(uploads.iter().all(|&(r, px)| r[1] + r[3] <= 512 && px == [35, 215, 65, 255]));
+        assert!(uploads.iter().all(|&(r, px)| r[1] + r[3] <= 384 && px == [35, 215, 65, 255]));
 
-        // Subsequent crossfade B -> C grows 512 -> 1024 and compacts cleanly back to 512 at rest.
+        // Subsequent crossfade B -> C grows 384 -> 768 and compacts cleanly back to 384 at rest.
         let p_b_now = atlas.place(&img_b, [640.0, 360.0]).unwrap();
         assert_eq!(p_b_now.rect, [0, 0, 640, 360]);
         let p_c = atlas.place(&img_c, [640.0, 360.0]).unwrap();
         assert_eq!(p_c.rect, [0, 360, 640, 360]);
         atlas.end_frame();
-        assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+        assert_eq!(atlas.pages[0].height, 768);
 
         assert_eq!(atlas.place(&img_c, [640.0, 360.0]).unwrap(), p_c);
         atlas.end_frame();
         atlas.rest();
-        assert_eq!(atlas.pages[0].height, 512);
+        assert_eq!(atlas.pages[0].height, 384);
         assert_eq!(atlas.place(&img_c, [640.0, 360.0]).unwrap().rect, [0, 0, 640, 360]);
         assert_eq!(&atlas.read_page_rgba(0)[..4], &[40, 90, 230, 255]);
     }
@@ -684,14 +684,14 @@ fn rest_repacks_fragmented_shelves_and_skips_when_height_cannot_shrink() {
     let p_new = band_atlas.place(&new_bg, [640.0, 360.0]).unwrap();
     assert_eq!(p_new.rect, [0, 392, 640, 360]);
     band_atlas.end_frame();
-    assert_eq!(band_atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+    assert_eq!(band_atlas.pages[0].height, 768);
 
     band_atlas.place(&icon, [32.0, 32.0]).unwrap();
     band_atlas.place(&new_bg, [640.0, 360.0]).unwrap();
     band_atlas.end_frame();
     let moved = band_atlas.rest_with_moves();
-    assert_eq!(moved, vec![RelocatedSlot { page: 0, old: [0, 392, 640, 360], new: [0, 32, 640, 360] }]);
-    assert_eq!(band_atlas.pages[0].height, 512);
+    assert_eq!(moved, vec![RelocatedSlot { old_page: 0, new_page: 0, old: [0, 392, 640, 360], new: [0, 32, 640, 360] }]);
+    assert_eq!(band_atlas.pages[0].height, 448);
     assert_eq!(band_atlas.place(&icon, [32.0, 32.0]).unwrap(), p_icon);
 
     // 2. Fragmented bands with a small sibling on band 0 coalesce via height-sorted repacking.
@@ -705,14 +705,14 @@ fn rest_repacks_fragmented_shelves_and_skips_when_height_cannot_shrink() {
     let p_b = frag.place(&b, [640.0, 360.0]).unwrap();
     assert_eq!(p_b.rect, [0, 360, 640, 360]);
     frag.end_frame();
-    assert_eq!(frag.pages[0].height, IMAGE_ATLAS_SIZE);
+    assert_eq!(frag.pages[0].height, 768);
 
     frag.place(&thumb, [200.0, 200.0]).unwrap();
     frag.place(&b, [640.0, 360.0]).unwrap();
     frag.end_frame();
     let moved = frag.rest_with_moves();
     assert!(!moved.is_empty());
-    assert_eq!(frag.pages[0].height, 512);
+    assert_eq!(frag.pages[0].height, 384);
     assert_eq!(frag.pages[0].shelves.used_rows(), 360);
     let rgba = frag.read_page_rgba(0);
     let b_now = frag.place(&b, [640.0, 360.0]).unwrap().rect;
@@ -752,11 +752,11 @@ fn trim_unused_relocates_crossfade_later_shelf_without_thrashing_during_active_f
     let p_b = atlas.place(&img_b, [640.0, 360.0]).unwrap();
     assert_eq!(p_b.rect, [0, 360, 640, 360]);
     atlas.end_frame();
-    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+    assert_eq!(atlas.pages[0].height, 768);
 
     // Active crossfade shows both A and B: trim_unused must NOT relocate or shrink.
     atlas.trim_unused();
-    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+    assert_eq!(atlas.pages[0].height, 768);
     assert!(!atlas.slots.get(&(img_b.id, 0)).unwrap().relocate);
 
     // Crossfade finishes (only B shown): trim_unused evicts A and flags B to pack down.
@@ -765,19 +765,19 @@ fn trim_unused_relocates_crossfade_later_shelf_without_thrashing_during_active_f
     atlas.trim_unused();
     assert!(!atlas.has_slot(&img_a, 0));
     assert!(atlas.slots.get(&(img_b.id, 0)).unwrap().relocate);
-    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+    assert_eq!(atlas.pages[0].height, 768);
 
-    // Next frame moves B to row 0 (deferring old rect until end_frame); two sparse trims shrink 1024 -> 512.
+    // Next frame moves B to row 0 (deferring old rect until end_frame); two sparse trims shrink 768 -> 384.
     let moved = atlas.place(&img_b, [640.0, 360.0]).unwrap();
     assert_eq!(moved.rect, [0, 0, 640, 360]);
     atlas.end_frame();
     assert_eq!(atlas.pages[0].shelves.used_rows(), 360);
 
     atlas.trim_unused();
-    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+    assert_eq!(atlas.pages[0].height, 768);
     assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::SparseOnce);
     atlas.trim_unused();
-    assert_eq!(atlas.pages[0].height, 512);
+    assert_eq!(atlas.pages[0].height, 384);
     assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::Active);
 }
 
@@ -852,14 +852,16 @@ fn multipage_unshown_grace_keeps_live_slots_across_pages_and_releases_on_rest_an
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn budgeted_unmanaged_multipage_grace_keeps_page1_live_and_releases_on_rest() {
-    struct ResetGuard(crate::gpu_upload::test_scope::ScopeGuard);
+    struct ResetGuard {
+        _scope: crate::gpu_upload::test_scope::ScopeGuard,
+    }
     impl Drop for ResetGuard {
         fn drop(&mut self) {
             crate::reset_residency_for_test();
         }
     }
 
-    let _guard = ResetGuard(crate::gpu_upload::test_scope::enter());
+    let _guard = ResetGuard { _scope: crate::gpu_upload::test_scope::enter() };
     crate::reset_residency_for_test();
     crate::ImageCache::set_gpu_budget(Some(crate::GpuBudget {
         resident: 64 * 1024 * 1024,
@@ -892,4 +894,101 @@ fn budgeted_unmanaged_multipage_grace_keeps_page1_live_and_releases_on_rest() {
         "budgeted rest() must immediately evict unshown unmanaged page-1 slot",
     );
     assert_eq!(atlas.pages.len(), 1);
+}
+
+#[test]
+fn slot_exposure_evicts_offscreen_reloadable_at_rest_and_keeps_non_reloadable() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut atlas = ImageAtlas::default();
+    let on_screen = Pixels::from_rgba_gpu_only(64, 64, [10, 20, 30, 255].repeat(64 * 64));
+    let off_reload = Pixels::from_rgba_gpu_only(64, 64, [40, 50, 60, 255].repeat(64 * 64));
+    let off_plain = make_px(64, 64, [70, 80, 90, 255]);
+    let reloads = Arc::new(AtomicUsize::new(0));
+    let r_cb = Arc::clone(&reloads);
+    off_reload.on_reload(move |_| { r_cb.fetch_add(1, Ordering::SeqCst); });
+
+    atlas.place(&on_screen, [64.0; 2]).unwrap();
+    atlas.place_offscreen(&off_reload, [64.0; 2]).unwrap();
+    atlas.place_offscreen(&off_plain, [64.0; 2]).unwrap();
+    atlas.end_frame();
+    // Active frames keep both off-screen overscan and on-screen slots warm.
+    assert!(atlas.has_slot(&on_screen, 0) && atlas.has_slot(&off_reload, 0) && atlas.has_slot(&off_plain, 0));
+
+    // At rest: off-screen reloadable RgbaGpuOnly evicts cleanly (no eager reload storm),
+    // while on-screen and non-reloadable user Pixels stay resident.
+    atlas.rest();
+    assert!(atlas.has_slot(&on_screen, 0), "on-screen slot must remain resident");
+    assert!(!atlas.has_slot(&off_reload, 0), "off-screen reloadable RgbaGpuOnly must evict at rest");
+    assert!(atlas.has_slot(&off_plain, 0), "non-reloadable user Pixels must never evict at rest");
+    assert_eq!(reloads.load(Ordering::SeqCst), 0, "off-screen rest eviction must not trigger eager reload");
+}
+
+#[test]
+fn cross_page_rest_compaction_moves_page2_onto_page0_and_truncates_trailing_pages() {
+    for backing in [Backing::Cpu, Backing::Gpu] {
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(backing);
+        // Page 0: A (row 0..512, dropped) + B (row 512..1024, kept -> slides intra-page 512->0).
+        // Page 1: 4 dropped tiles. Page 2: C (kept -> moves cross-page 2->0 beside B).
+        let p0_drop_top = make_px(1024, 512, [1, 2, 3, 255]);
+        let p0_keep_b = make_px(512, 512, [11, 22, 33, 255]);
+        let p0_drop_r = make_px(512, 512, [4, 5, 6, 255]);
+        let p1_drop: Vec<Pixels> = (0..4).map(|i| make_px(512, 512, [i as u8, 3, 4, 255])).collect();
+        let p2_keep_c = make_px(512, 512, [200, 100, 50, 255]);
+
+        assert_eq!(atlas.place(&p0_drop_top, [1024.0, 512.0]).unwrap().page, 0);
+        let b_orig = atlas.place(&p0_keep_b, [512.0; 2]).unwrap();
+        assert_eq!((b_orig.page, b_orig.rect), (0, [0, 512, 512, 512]));
+        assert_eq!(atlas.place(&p0_drop_r, [512.0; 2]).unwrap().page, 0);
+        for p in &p1_drop { assert_eq!(atlas.place(p, [512.0; 2]).unwrap().page, 1); }
+        let c_orig = atlas.place(&p2_keep_c, [512.0; 2]).unwrap();
+        assert_eq!(c_orig.page, 2);
+        atlas.end_frame();
+        assert_eq!(atlas.pages.len(), 3);
+        // Drain initial GPU uploads before dropping unused tiles so compaction must enqueue fresh non-disjoint writes.
+        for idx in 0..3 { atlas.drain_page_uploads(idx, false, |_, _, _, _, _| {}); }
+
+        atlas.place(&p0_keep_b, [512.0; 2]).unwrap();
+        atlas.place(&p2_keep_c, [512.0; 2]).unwrap();
+        atlas.end_frame();
+
+        let moved = atlas.rest_with_moves();
+        assert_eq!(atlas.pages.len(), 1, "{backing:?}: pages 1 & 2 must empty and truncate");
+        let mv_b = moved.iter().find(|m| m.old_page == 0 && m.new_page == 0).expect("B slides intra-page");
+        let mv_c = moved.iter().find(|m| m.old_page == 2 && m.new_page == 0).expect("C moves page 2 -> 0");
+        assert_eq!((mv_b.old, mv_c.old), (b_orig.rect, c_orig.rect));
+        if backing == Backing::Gpu {
+            assert!(!atlas.page_writes_all_disjoint(0), "compacted GPU writes must set disjoint = false");
+            for target in [mv_b.new, mv_c.new] {
+                assert!(
+                    atlas.pages[0].pending.iter().any(|p| p.slot_x == target[0] && p.slot_y == target[1] && !p.disjoint),
+                    "relocated rect {target:?} must be queued with disjoint = false",
+                );
+            }
+        }
+        let b_now = atlas.place(&p0_keep_b, [512.0; 2]).unwrap();
+        let c_now = atlas.place(&p2_keep_c, [512.0; 2]).unwrap();
+        assert_eq!((b_now.page, b_now.rect, c_now.page, c_now.rect), (0, mv_b.new, 0, mv_c.new));
+        let rgba = atlas.read_page_rgba(0);
+        let stride = IMAGE_ATLAS_SIZE as usize * 4;
+        assert_eq!(&rgba[b_now.rect[1] as usize * stride + b_now.rect[0] as usize * 4..][..4], &[11, 22, 33, 255]);
+        assert_eq!(&rgba[c_now.rect[1] as usize * stride + c_now.rect[0] as usize * 4..][..4], &[200, 100, 50, 255]);
+    }
+    // Released RgbaGpuOnly slot with NO on_reload callback must stay pinned (never relocated or dropped).
+    let mut gpu_pin = ImageAtlas::default();
+    gpu_pin.set_backing(Backing::Gpu);
+    let p0_drop = make_px(1024, 1024, [1, 1, 1, 255]);
+    let no_cb = Pixels::from_rgba_gpu_only(256, 256, [9, 8, 7, 255].repeat(256 * 256));
+    assert_eq!(gpu_pin.place(&p0_drop, [1024.0; 2]).unwrap().page, 0);
+    let orig = gpu_pin.place(&no_cb, [256.0; 2]).unwrap();
+    assert_eq!(orig.page, 1);
+    gpu_pin.end_frame();
+    for idx in 0..2 { gpu_pin.drain_page_uploads(idx, false, |_, _, _, _, _| {}); }
+    assert!(no_cb.with_rgba(|_, _, _| ()).is_none());
+    gpu_pin.place(&no_cb, [256.0; 2]).unwrap();
+    gpu_pin.end_frame();
+    assert!(gpu_pin.rest_with_moves().is_empty(), "non-reloadable released GPU-only slot must not relocate");
+    assert_eq!(gpu_pin.place(&no_cb, [256.0; 2]).unwrap(), orig);
 }

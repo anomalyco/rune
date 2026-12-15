@@ -109,7 +109,7 @@ impl FocusInbox {
     }
 
     /// Whether the inbox has no queued events.
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.events.borrow().is_empty()

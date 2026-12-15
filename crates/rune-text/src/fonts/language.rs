@@ -8,7 +8,10 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use parley::fontique::{Collection, FallbackKey, FamilyId, Language, Script};
+use parley::fontique::Language;
+
+use super::collection::{FamilyId, FontCollection as Collection};
+use super::locale::{FallbackKey, Language as RuneLanguage, Script};
 
 use crate::TextSystem;
 
@@ -41,7 +44,7 @@ fn current_epoch_and_choice() -> (u64, Option<Language>) {
             return pair;
         }
     }
-    let epoch = EPOCH.load(Ordering::Relaxed);
+    let epoch = EPOCH.load(Ordering::Acquire);
     let chosen = *CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
     (epoch, chosen)
 }
@@ -53,14 +56,21 @@ fn current_epoch_and_choice() -> (u64, Option<Language>) {
 pub struct ThreadLanguageGuard {
     prev_active: bool,
     prev_chosen: Option<Language>,
+    /// Marks this guard `!Send` and `!Sync` so it always drops on the thread whose TLS it overrode.
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl ThreadLanguageGuard {
     /// Installs a thread-local language override initially set to `None` until dropped.
     pub fn new() -> Self {
         LOCAL_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        super::families::enter_tls_font_override();
         LOCAL.with_borrow_mut(|l| {
-            let prev = Self { prev_active: l.active, prev_chosen: l.chosen };
+            let prev = Self {
+                prev_active: l.active,
+                prev_chosen: l.chosen,
+                _not_send: std::marker::PhantomData,
+            };
             l.active = true;
             l.epoch = l.epoch.wrapping_add(1);
             l.chosen = None;
@@ -96,6 +106,7 @@ impl Drop for ThreadLanguageGuard {
             }
         });
         LOCAL_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        super::families::exit_tls_font_override();
     }
 }
 
@@ -110,7 +121,8 @@ pub fn set_language(tag: Option<&str>) {
     let mut chosen = CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
     if *chosen != language {
         *chosen = language;
-        EPOCH.fetch_add(1, Ordering::Relaxed);
+        EPOCH.fetch_add(1, Ordering::Release);
+        super::families::bump_global_font_epoch();
     }
 }
 
@@ -120,6 +132,7 @@ pub(super) fn chosen_tag() -> Option<String> {
 }
 
 /// Changes with every new interface language.
+#[inline]
 pub(super) fn epoch() -> u64 {
     if LOCAL_ACTIVE.load(Ordering::Relaxed) != 0 {
         let local = LOCAL.with_borrow(|l| l.active.then_some(LOCAL_EPOCH_BIT | l.epoch));
@@ -127,7 +140,7 @@ pub(super) fn epoch() -> u64 {
             return ep;
         }
     }
-    EPOCH.load(Ordering::Relaxed)
+    EPOCH.load(Ordering::Acquire)
 }
 
 /// The language `text` shapes and falls back in: Japanese when it has kana, Korean when it has
@@ -141,6 +154,11 @@ pub(crate) fn of_text(text: &str, chosen: Option<Language>) -> Option<Language> 
     if text.is_ascii() {
         return chosen;
     }
+    of_text_non_ascii(text, chosen)
+}
+
+/// Like [`of_text`] for callers that have already confirmed `text` is non-ASCII.
+pub(crate) fn of_text_non_ascii(text: &str, chosen: Option<Language>) -> Option<Language> {
     let mut han = false;
     let tag = text.chars().find_map(|ch| match ch as u32 {
         0x3041..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => Some(b"ja" as &[u8]),
@@ -167,28 +185,26 @@ pub(crate) fn of_text(text: &str, chosen: Option<Language>) -> Option<Language> 
     }
 }
 
-/// Per-paragraph language detection for multi-paragraph text.
-///
-/// Returns `(default_language, overrides)` where `default_language` applies to the whole layout
-/// and `overrides` holds coalesced `(byte_range, language)` spans for paragraphs whose detected
-/// script language differs from `default_language`. Single-paragraph and ASCII texts return an
-/// empty `overrides` vector with zero allocations.
+/// Per-paragraph language detection for multi-paragraph text, writing coalesced
+/// `(byte_range, language)` overrides into caller-provided `out` and returning the default
+/// layout language.
 ///
 /// Detecting per paragraph (split on `\n`, `\r`, or `\u{2029}`, keeping `\r\n` as one break)
 /// prevents a single Japanese kana or Korean Hangul character in one paragraph from hijacking Han
 /// glyph selection in separate Simplified or Traditional Chinese paragraphs.
-pub(crate) fn paragraph_languages(
+pub(crate) fn paragraph_languages_into(
     text: &str,
     chosen: Option<Language>,
-) -> (Option<Language>, Vec<(std::ops::Range<usize>, Option<Language>)>) {
+    out: &mut Vec<(std::ops::Range<usize>, Option<Language>)>,
+) -> Option<Language> {
+    out.clear();
     if text.is_ascii() {
-        return (chosen, Vec::new());
+        return chosen;
     }
     if !text.contains(['\n', '\r', '\u{2029}']) {
-        return (of_text(text, chosen), Vec::new());
+        return of_text_non_ascii(text, chosen);
     }
     let mut default: Option<Option<Language>> = None;
-    let mut overrides: Vec<(std::ops::Range<usize>, Option<Language>)> = Vec::new();
     let bytes = text.as_bytes();
     let mut start = 0usize;
     while start < text.len() {
@@ -206,14 +222,24 @@ pub(crate) fn paragraph_languages(
         let lang = of_text(&text[start..end], chosen);
         let base = *default.get_or_insert(lang);
         if lang != base {
-            match overrides.last_mut() {
+            match out.last_mut() {
                 Some((last, prev)) if last.end == start && *prev == lang => last.end = end,
-                _ => overrides.push((start..end, lang)),
+                _ => out.push((start..end, lang)),
             }
         }
         start = end;
     }
-    (default.unwrap_or(chosen), overrides)
+    default.unwrap_or(chosen)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn paragraph_languages(
+    text: &str,
+    chosen: Option<Language>,
+) -> (Option<Language>, Vec<(std::ops::Range<usize>, Option<Language>)>) {
+    let mut overrides = Vec::new();
+    let default = paragraph_languages_into(text, chosen, &mut overrides);
+    (default, overrides)
 }
 impl TextSystem {
     /// The language this text system shapes in.
@@ -266,8 +292,8 @@ struct Writing {
 
 const JAPANESE: Writing = Writing {
     families: &["Hiragino Sans", "Hiragino Kaku Gothic", "ヒラギノ角ゴ", "Yu Gothic", "Meiryo", "CJK JP", "Noto Sans JP", "Source Han Sans JP"],
-    // Hiragino Sans GB is Chinese despite its name.
-    not: &[" GB"],
+    // Hiragino Sans GB is Simplified Chinese despite sharing the "Hiragino Sans" prefix.
+    not: &["Hiragino Sans GB", " GB"],
 };
 const KOREAN: Writing = Writing {
     families: &["SD Gothic", "Malgun", "CJK KR", "Noto Sans KR", " KR", "AppleGothic", "Nanum"],
@@ -286,12 +312,29 @@ const HONG_KONG: Writing = Writing {
     not: &[],
 };
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    if needle.is_ascii() {
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        haystack.contains(needle)
+    }
+}
+
 /// Where `name` stands in `writing`'s preference, if it draws it.
 fn draws(writing: &Writing, name: &str) -> Option<usize> {
-    if writing.not.iter().any(|part| name.contains(part)) {
+    if writing.not.iter().any(|part| contains_ascii_ci(name, part)) {
         return None;
     }
-    writing.families.iter().position(|part| name.contains(part))
+    writing.families.iter().position(|part| contains_ascii_ci(name, part))
 }
 
 /// `names` reordered for `writing`: its families first, in its order of preference, then
@@ -319,11 +362,11 @@ fn order(names: &[Option<String>], writing: &Writing) -> Vec<usize> {
 /// writing each script and language implies: Han by language (Simplified Chinese when none),
 /// kana for Japanese, Hangul for Korean, Bopomofo for Traditional Chinese.
 pub(super) fn register(collection: &mut Collection, fallbacks: &[FamilyId]) {
-    let names: Vec<Option<String>> = fallbacks.iter().map(|id| collection.family_name(*id).map(str::to_owned)).collect();
+    let names: Vec<Option<String>> = fallbacks.iter().map(|id| collection.family_name(*id).map(|s| s.to_string())).collect();
     let ordered = |writing: &Writing| order(&names, writing).into_iter().map(|i| fallbacks[i]).collect::<Vec<_>>();
     let mut add = |script: &[u8; 4], locale: Option<&str>, writing: &Writing| {
-        let locale = locale.and_then(|tag| Language::parse(tag).ok());
-        collection.set_fallbacks(FallbackKey::new(Script::from_bytes(*script), locale.as_ref()), ordered(writing).into_iter());
+        let locale = locale.and_then(|tag| RuneLanguage::parse(tag).ok());
+        collection.set_fallbacks(FallbackKey::new(Script::from_bytes(*script), locale.as_ref()), ordered(writing));
     };
     // `zh-CN` is Han's default key, the one text with no language uses.
     add(b"Hani", None, &SIMPLIFIED);
@@ -340,174 +383,5 @@ pub(super) fn register(collection: &mut Collection, fallbacks: &[FamilyId]) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn named(names: &[&str]) -> Vec<Option<String>> {
-        names.iter().map(|name| Some((*name).to_owned())).collect()
-    }
-
-    /// Each language's fonts come first, in its order, and the rest keep theirs.
-    #[test]
-    fn fallback_order_follows_the_language() {
-        let mac = named(&["PingFang SC", "PingFang TC", "PingFang HK", "Hiragino Sans GB", "Hiragino Sans", "Apple SD Gothic Neo"]);
-        assert_eq!(order(&mac, &JAPANESE)[0], 4, "Hiragino Sans, not Hiragino Sans GB");
-        assert_eq!(order(&mac, &KOREAN)[0], 5);
-        assert_eq!(order(&mac, &SIMPLIFIED)[..2], [0, 3]);
-        assert_eq!(order(&mac, &TRADITIONAL)[0], 1);
-        assert_eq!(order(&mac, &HONG_KONG)[..2], [2, 1]);
-        let windows = named(&["Microsoft YaHei", "Yu Gothic", "Meiryo", "Malgun Gothic", "Microsoft JhengHei"]);
-        assert_eq!(order(&windows, &JAPANESE), [1, 2, 0, 3, 4]);
-        assert_eq!(order(&windows, &KOREAN)[0], 3);
-        assert_eq!(order(&windows, &TRADITIONAL)[0], 4);
-        let linux = named(&["Noto Sans CJK SC", "Noto Sans CJK TC", "Noto Sans CJK HK", "Noto Sans CJK JP", "Noto Sans CJK KR"]);
-        assert_eq!(order(&linux, &JAPANESE)[0], 3);
-        assert_eq!(order(&linux, &KOREAN)[0], 4);
-        assert_eq!(order(&linux, &SIMPLIFIED)[0], 0);
-        assert_eq!(order(&linux, &TRADITIONAL)[0], 1);
-        assert_eq!(order(&linux, &HONG_KONG)[0], 2);
-        // A family with no name keeps its place among the rest.
-        assert_eq!(order(&[None, Some("Yu Gothic".into())], &JAPANESE), [1, 0]);
-    }
-
-    /// Setting the language it already shapes in changes nothing.
-    #[test]
-    fn a_text_system_changes_language_once() {
-        let mut ts = TextSystem::default();
-        let ja = Language::parse("ja").ok();
-        assert!(ts.set_language(ja));
-        assert!(!ts.set_language(ja));
-        assert_eq!(ts.language(), ja);
-        assert_eq!(ts.current_language(), ja);
-    }
-
-    /// A kana or Hangul paragraph must not hijack Han locale detection for separate Chinese
-    /// paragraphs under `zh`, `zh-Hant`, or `en`.
-    #[test]
-    fn mixed_script_paragraphs_isolate_han_language() {
-        let ja = Language::parse("ja").ok();
-        let ko = Language::parse("ko").ok();
-        let zh = Language::parse("zh").ok();
-        let zht = Language::parse("zh-Hant").ok();
-        let zh_cn = Language::parse("zh-CN").ok();
-        let en = Language::parse("en").ok();
-
-        let text = "日本語のテスト\n\n繁體中文：直骨角次令海\n\n한국어 漢字";
-        let zh_start = text.find("繁體中文").unwrap();
-        let ko_start = text.find("한국어").unwrap();
-
-        let lang_at = |default: Option<Language>, overrides: &[(std::ops::Range<usize>, Option<Language>)], byte: usize| {
-            overrides
-                .iter()
-                .find(|(r, _)| r.contains(&byte))
-                .map_or(default, |(_, l)| *l)
-        };
-
-        // Under Traditional Chinese (`zh-Hant`), only the kana paragraph becomes `ja`; the Han
-        // paragraph stays `zh-Hant` and the Hangul paragraph becomes `ko`.
-        let (def, ovs) = paragraph_languages(text, zht);
-        assert_eq!(lang_at(def, &ovs, 0), ja);
-        assert_eq!(lang_at(def, &ovs, zh_start), zht);
-        assert_eq!(lang_at(def, &ovs, ko_start), ko);
-
-        // Under Simplified Chinese (`zh`), the Han paragraph stays `zh`.
-        let (def, ovs) = paragraph_languages(text, zh);
-        assert_eq!(lang_at(def, &ovs, 0), ja);
-        assert_eq!(lang_at(def, &ovs, zh_start), zh);
-        assert_eq!(lang_at(def, &ovs, ko_start), ko);
-
-        // Under English (`en`), the Han-only paragraph falls back to `zh-CN`, not `ja`.
-        let (def, ovs) = paragraph_languages(text, en);
-        assert_eq!(lang_at(def, &ovs, 0), ja);
-        assert_eq!(lang_at(def, &ovs, zh_start), zh_cn);
-        assert_eq!(lang_at(def, &ovs, ko_start), ko);
-
-        // Lone CR (`\r`) splits paragraphs just like `\n` so kana before `\r` never selects
-        // Japanese forms for Han after `\r`.
-        let cr_text = "日本語のテスト\r繁體中文：直骨角次令海\r한국어 漢字";
-        let cr_zh = cr_text.find("繁體中文").unwrap();
-        let cr_ko = cr_text.find("한국어").unwrap();
-        let (def, ovs) = paragraph_languages(cr_text, zht);
-        assert_eq!(lang_at(def, &ovs, 0), ja);
-        assert_eq!(lang_at(def, &ovs, cr_zh), zht);
-        assert_eq!(lang_at(def, &ovs, cr_ko), ko);
-        let (def, ovs) = paragraph_languages(cr_text, en);
-        assert_eq!(lang_at(def, &ovs, 0), ja);
-        assert_eq!(lang_at(def, &ovs, cr_zh), zh_cn);
-        assert_eq!(lang_at(def, &ovs, cr_ko), ko);
-
-        // CRLF (`\r\n`) stays one atomic break with no spurious override on the `\n` byte.
-        let (def, ovs) = paragraph_languages("日本語のテスト\r\n日本語のテスト", zht);
-        assert_eq!(def, ja);
-        assert!(ovs.is_empty());
-
-        // Single-paragraph Japanese sentence stays unified with zero overrides.
-        let (def, ovs) = paragraph_languages("設定を開く", zht);
-        assert_eq!(def, ja);
-        assert!(ovs.is_empty());
-    }
-    /// End-to-end shaping: a Japanese kana paragraph above a Traditional Chinese Han paragraph
-    /// must keep the Japanese paragraph on a Japanese CJK family while shaping the Chinese
-    /// paragraph with the Traditional Chinese family.
-    #[test]
-    fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
-        use std::path::PathBuf;
-        use std::sync::Arc;
-
-        use parley::PositionedLayoutItem;
-        use parley::fontique::Blob;
-        use rune_core::tok::TextStyle;
-        use skrifa::MetadataProvider;
-        use skrifa::string::StringId;
-
-        let shared = ['日', '本', '語', 'の', '直', '骨', '角'];
-        let jp_bytes = crate::fonts::system_fonts::tests::make_test_font("Hiragino Sans", &shared, false);
-        let tc_bytes = crate::fonts::system_fonts::tests::make_test_font("PingFang TC", &shared, false);
-
-        let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
-        ts.set_language(Language::parse("zh-Hant").ok());
-        let jp_blob = Blob::new(Arc::new(jp_bytes));
-        let tc_blob = Blob::new(Arc::new(tc_bytes));
-        if crate::system_fonts_enabled() {
-            assert!(ts.register_cjk_entries(vec![
-                (PathBuf::from("test-hiragino-sans.ttf"), jp_blob),
-                (PathBuf::from("test-pingfang-tc.ttf"), tc_blob),
-            ]));
-        } else {
-            let mut ids = crate::fonts::system_fonts::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, jp_blob);
-            ids.extend(crate::fonts::system_fonts::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, tc_blob));
-            register(&mut ts.font_cx.collection, &ids);
-        }
-
-        let text = "日本語の\n直骨角";
-        let layout = ts.layout_rich(text, &[], TextStyle::new(14.0, 400.0), 2.0, None);
-
-        let mut para1_fam = None;
-        let mut para2_fam = None;
-        for line in layout.lines() {
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-                let run = gr.run();
-                let slice = &text[run.text_range()];
-                let font = run.font();
-                let fam = skrifa::FontRef::from_index(font.data.as_ref(), font.index)
-                    .ok()
-                    .and_then(|f| f.localized_strings(StringId::FAMILY_NAME).english_or_first())
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                if slice.contains('日') {
-                    para1_fam = Some(fam);
-                } else if slice.contains('直') {
-                    para2_fam = Some(fam);
-                }
-            }
-        }
-        let para1 = para1_fam.expect("Japanese paragraph run");
-        let para2 = para2_fam.expect("Traditional Chinese paragraph run");
-        assert!(draws(&JAPANESE, &para1).is_some(), "expected Japanese font for kana paragraph, got {para1:?}");
-        assert!(
-            draws(&TRADITIONAL, &para2).is_some() && draws(&JAPANESE, &para2).is_none(),
-            "Chinese paragraph must not be hijacked to Japanese font, got {para2:?}"
-        );
-    }
-}
+#[path = "language_tests.rs"]
+mod tests;

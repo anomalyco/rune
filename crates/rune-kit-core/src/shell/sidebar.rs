@@ -673,7 +673,8 @@ impl SidebarRow {
             r = r.child(t);
         }
         if self.status.is_some() || self.close.is_some() {
-            let dot = |color| el().size(7.0, 7.0).radius(3.5).fill(color);
+            let d = k.text_size(7.0);
+            let dot = |color| el().size(d, d).radius(d / 2.0).fill(color);
             let status = self.status.map(|s| match s {
                 RowStatus::Busy => Spinner::new().size(k.text_size(12.0)).color(c.icon_muted).essential(self.busy_essential).build(k),
                 RowStatus::Attention => dot(c.warning.icon),

@@ -32,7 +32,7 @@ impl Scene {
         offset: Vec2,
         anim: impl Into<LayoutAnim>,
     ) {
-        let Some(a) = self.slot(from) else { return };
+        let Some(a) = self.active_or_promote(from) else { return };
         let (mut start, mut vel) = self.exact_shown(a);
         for k in 0..4 {
             let (off, anc, anc_to) = if k % 2 == 0 {
@@ -58,7 +58,7 @@ impl Scene {
         radius_scale: f32,
         anim: impl Into<LayoutAnim>,
     ) {
-        let Some(a) = self.slot(from) else { return };
+        let Some(a) = self.active_or_promote(from) else { return };
         let (mut start, mut vel) = self.exact_shown(a);
         let mut travel = [D::c(1.0); 2];
         self.lanes_dual(a, prop::TRAVEL.id, &mut travel);
@@ -70,22 +70,68 @@ impl Scene {
     }
 
     fn finish_match(&mut self, from: NodeId, to: NodeId, start: [f32; 4], vel: [f32; 4], radius_scale: f32, anim: LayoutAnim) {
-        let (Some(a), Some(b)) = (self.slot(from), self.slot(to)) else { return };
+        let (Some(a), Some(b)) = (self.active_or_promote(from), self.active_or_promote(to)) else { return };
         if self.store.reduced_motion() && !anim.is_instant() {
             self.remove(from);
+            let token = if anim.y.token != 0 { anim.y.token } else { anim.x.token };
+            let sp_tid = self.store.track_id(to, prop::PRESENCE);
+            let fx_tid = self.store.track_id(to, prop::PRESENCE_OPACITY);
+            let sp_active = sp_tid.is_some_and(|t| self.store.is_active(t) && self.store.target(to, prop::PRESENCE) == Some(1.0));
+            let fx_active = fx_tid.is_some_and(|t| self.store.is_active(t) && self.store.target(to, prop::PRESENCE_OPACITY) == Some(1.0));
+            if self.presence_entering(b) && (sp_active || fx_active) {
+                // Keep an already-active entrance fade intact so `Land(0.0)` never cancels its
+                // completion token; only strip transient blur and bind `token` without duplicating.
+                if let PresenceSlot::Active(idx) = self.nodes[b].presence
+                    && let Presence::Entering { mut at0, mut at1 } = *self.presences.get(idx)
+                    && (at0[6] != 0.0 || at1[6] != 0.0)
+                {
+                    at0[6] = 0.0;
+                    at1[6] = 0.0;
+                    self.presences.set(idx, Presence::Entering { at0, at1 });
+                    self.mark_dirty(b);
+                }
+                self.bind_reduced_match_completion(to, token);
+                return;
+            }
+            if !self.presence_entering(b) && self.node_transition(b).insertion == Effect::IDENTITY {
+                if self.presence_exiting(b) {
+                    let acts = self.phase_step(b, PhaseEvent::Appear);
+                    self.apply(b, acts);
+                }
+                self.bind_reduced_match_completion(to, token);
+                return;
+            }
             let mut entrance = self.enter_anim(b);
             entrance.preserve_reduced_easing = false;
-            let fx_entrance = self
+            let mut fx_entrance = self
                 .enter_opacity_anim(b)
-                .or_else(|| self.presence_opacity_track(b).map(|_| entrance))
+                .or_else(|| self.presence_opacity_track(b).map(|_| Anim { token: 0, ..entrance }))
                 .map(|mut a| {
                     a.preserve_reduced_easing = false;
                     a
                 });
+            let mut emit_instant = false;
+            if token != 0 {
+                if entrance.token == token && fx_entrance.is_some_and(|fx| fx.token == token) {
+                    entrance.token = 0;
+                } else if entrance.token != token && fx_entrance.is_none_or(|fx| fx.token != token) {
+                    if let Some(fx) = fx_entrance.as_mut().filter(|fx| fx.token == 0) {
+                        fx.token = token;
+                    } else if entrance.token == 0 {
+                        entrance.token = token;
+                    } else {
+                        emit_instant = true;
+                    }
+                }
+            }
             // Reduce Motion's `FadeIn` plays only an opacity fade and strips transient blur.
             let allow_blur = !self.store.reduced_motion();
             let acts = self.phase_step(b, PhaseEvent::FadeIn { entrance, fx_entrance, allow_blur });
             self.apply(b, acts);
+            if emit_instant {
+                self.track_set(b, prop::TRAVEL, Vec2::ZERO);
+                self.track_animate(b, prop::TRAVEL, Vec2::new(1.0, 1.0), Anim { token, ..Anim::INSTANT });
+            }
             return;
         }
         let (from_base_radius, from_base_fill) = self.node_visual(a);
@@ -102,15 +148,54 @@ impl Scene {
             path.start_rotation = Some(from_rot);
         }
         self.track_set(b, prop::RADIUS, radius);
-        self.track_animate(b, prop::RADIUS, to_radius, anim.x);
+        self.track_animate(b, prop::RADIUS, to_radius, Anim { token: 0, ..anim.x });
         self.track_set(b, prop::FILL, fill);
-        self.track_animate(b, prop::FILL, to_fill, anim.y);
+        self.track_animate(b, prop::FILL, to_fill, Anim { token: 0, ..anim.y });
         self.intent(to, Intent::POSITION | Intent::SIZE | Intent::SHAPE, anim.y.curve.logical_duration());
         let start_rect = Rect::from_edges(start[0], start[1], start[2], start[3]);
         let own = self.current::<Vec2>(b, prop::OFFSET).unwrap_or(Vec2::ZERO);
         let end_rect = self.nodes[b].frame.translated(self.parent_target_origin(b)).translated(own);
         self.handovers.push(Handover { from, to, start: start_rect, end: end_rect });
         self.remove_now(a);
+    }
+
+    /// Binds a matched-geometry completion `token` onto `to` under Reduce Motion: deduplicates
+    /// split `PRESENCE` + `PRESENCE_OPACITY` tracks that both carry `token`, attaches `token` to
+    /// an active untokened presence fade (`PRESENCE_OPACITY` then `PRESENCE`), or emits once via
+    /// an instant zero-delay `prop::TRAVEL` animation when mounted instantly or already owning
+    /// distinct tokens on every active presence track.
+    #[doc(hidden)]
+    pub fn bind_reduced_match_completion(&mut self, to: NodeId, token: u64) {
+        if token == 0 {
+            return;
+        }
+        let Some(b) = self.active_or_promote(to) else { return };
+        if !self.presence_entering(b) && self.node_transition(b).insertion == Effect::IDENTITY {
+            self.track_set(b, prop::TRAVEL, Vec2::ZERO);
+            self.track_animate(b, prop::TRAVEL, Vec2::new(1.0, 1.0), Anim { token, ..Anim::INSTANT });
+            return;
+        }
+        let sp_tid = self.store.track_id(to, prop::PRESENCE);
+        let fx_tid = self.store.track_id(to, prop::PRESENCE_OPACITY);
+        let sp_active = sp_tid.is_some_and(|t| self.store.is_active(t) && self.store.target(to, prop::PRESENCE) == Some(1.0));
+        let fx_active = fx_tid.is_some_and(|t| self.store.is_active(t) && self.store.target(to, prop::PRESENCE_OPACITY) == Some(1.0));
+        let sp_tok = if sp_active { sp_tid.map_or(0, |t| self.store.active_token(t)) } else { 0 };
+        let fx_tok = if fx_active { fx_tid.map_or(0, |t| self.store.active_token(t)) } else { 0 };
+        if sp_tok == token && fx_tok == token {
+            self.store.clear_active_token(sp_tid.unwrap());
+            return;
+        }
+        if sp_tok == token || fx_tok == token {
+            return;
+        }
+        if fx_active && fx_tok == 0 {
+            self.store.attach_active_token(fx_tid.unwrap(), token);
+        } else if sp_active && sp_tok == 0 {
+            self.store.attach_active_token(sp_tid.unwrap(), token);
+        } else {
+            self.track_set(b, prop::TRAVEL, Vec2::ZERO);
+            self.track_animate(b, prop::TRAVEL, Vec2::new(1.0, 1.0), Anim { token, ..Anim::INSTANT });
+        }
     }
 
     /// Drains the matched-geometry handovers completed since the last call.
@@ -130,7 +215,7 @@ impl Scene {
     /// its own layout: [`match_geometry`](Self::match_geometry) from a place no node was.
     /// Under Reduce Motion it keeps its own entrance.
     pub fn launch(&mut self, id: NodeId, start: Rect, anim: impl Into<LayoutAnim>) {
-        let Some(i) = self.slot(id) else { return };
+        let Some(i) = self.active_or_promote(id) else { return };
         if self.store.reduced_motion() { return; }
         let anim = anim.into();
         let acts = self.phase_step(i, PhaseEvent::Appear);

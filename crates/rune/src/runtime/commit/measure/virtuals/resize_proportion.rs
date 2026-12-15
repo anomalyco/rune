@@ -68,13 +68,25 @@ pub(super) fn finish_measured(
     proportions: &mut ResizeProportions,
     scrolls: &mut HashMap<NodeId, ScrollState>,
     touch_scroll: &mut Option<scroll_touch::TouchScroll>,
-    forced: bool,
+    pass: Pass,
     v: &mut VirtualList,
     input: ConfirmInput<'_>,
 ) -> bool {
-    let scroll_id = input.nodes[input.scroll_idx].id;
-    let overscroll = input.nodes[input.scroll_idx].scroll_edges.overscroll(v.horizontal);
+    let forced = pass.forced();
+    let allow_eager_overscan_retry = matches!(pass, Pass::First | Pass::Retry { n: ..=6 });
+    let nodes = input.nodes;
+    let list_idx = input.list_idx;
+    let scroll_idx = input.scroll_idx;
+    let scroll_id = nodes[scroll_idx].id;
+    let overscroll = nodes[scroll_idx].scroll_edges.overscroll(v.horizontal);
     let (held, anchor_owned) = (input.held, input.anchor_owned);
+    let mode = crate::runtime::virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
+        tx: input.tx,
+        first: input.first,
+        reduced_motion: input.reduced_motion,
+        viewport: input.viewport,
+    };
+    let motion = input.motion;
     let outcome = if proportions.is_empty() {
         AfterLayout::Inactive
     } else {
@@ -92,12 +104,20 @@ pub(super) fn finish_measured(
             let off = scrolls.get(&scroll_id).map_or(0.0, |st| {
                 if v.horizontal { st.x.offset } else { st.offset }
             });
-            let (off, pinned) = v.locate(off, held);
+            let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
+                nodes, list_idx, scroll_idx, motion, v, off, held, mode,
+            );
             v.viewport_uncovered(off, pinned)
+                || (allow_eager_overscan_retry
+                    && v.indexed
+                    && v.fill_mode() == crate::el::VirtualFill::Eager
+                    && v.unfilled(off, pinned) > 0)
         }
         AfterLayout::Applied => {
             let off = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
-            let (off, pinned) = v.locate(off, false);
+            let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
+                nodes, list_idx, scroll_idx, motion, v, off, false, mode,
+            );
             v.viewport_uncovered(off, pinned) || (!forced && v.needs_window(off, pinned))
         }
         AfterLayout::Retry => true,
@@ -127,6 +147,7 @@ pub(super) struct PredictInput<'a> {
 pub(super) struct ConfirmInput<'a> {
     pub committing: bool,
     pub nodes: &'a [Node],
+    pub list_idx: usize,
     pub scroll_idx: usize,
     pub list_path: &'a str,
     pub held: bool,
@@ -134,6 +155,10 @@ pub(super) struct ConfirmInput<'a> {
     pub anchor_owned: bool,
     pub tx: Option<&'a Tx>,
     pub touch_scroll: Option<scroll_touch::TouchScroll>,
+    pub motion: Option<&'a tracks::MotionState>,
+    pub first: bool,
+    pub reduced_motion: bool,
+    pub viewport: (f32, f32),
 }
 
 impl ResizeProportions {
@@ -493,7 +518,7 @@ fn tx_targets_viewport_direct(tx: &Tx, scroll_path: &str) -> bool {
                 && r.anchor == ScrollKeyAnchor::None
                 && path_matches_selector(scroll_path, &r.key)
         })
-        || cold.scroll_flings.iter().any(|(k, [_, vy])| {
+        || cold.scroll_flings.iter().any(|(k, [_, vy], _)| {
             vy.is_finite() && *vy != 0.0 && path_matches_selector(scroll_path, k)
         })
 }

@@ -35,7 +35,7 @@ pub(super) struct OpenTrackLayer {
     pub(super) pinh_paint_opacity: f32,
     pub(super) pinh_opacity: f32,
     pub(super) painted_v: f32,
-    pub(super) counts: [usize; 13],
+    pub(super) counts: [usize; 14],
     pub(super) rect: [f32; 4],
     pub(super) disqualified: bool,
 }
@@ -119,11 +119,11 @@ fn decode_opacity_op(op: LatchOp) -> f32 {
 /// ordinary frame never copies instances mutated in place by `loop_step`.
 pub(super) fn invalidate_keep_chain(nodes: &[Node], recs: &mut [PaintRec], node: usize, end: usize) {
     if let Some(slice) = recs.get_mut(node..end) {
-        for rec in slice { rec.keep = false; }
+        for rec in slice { rec.set_keep(false); }
     }
     let mut cur = nodes.get(node).and_then(|n| n.parent());
     while let Some(p) = cur {
-        if let Some(rec) = recs.get_mut(p) { rec.keep = false; }
+        if let Some(rec) = recs.get_mut(p) { rec.set_keep(false); }
         cur = nodes[p].parent();
     }
 }
@@ -229,6 +229,7 @@ impl OpacityTrackSlot {
         if next.is_finite() { self.hit_scale = next; }
     }
 
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(super) fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;
@@ -263,7 +264,7 @@ impl paint_state::PaintState {
         let c = &self.keep.cycles;
         let now_counts = [
             c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.layer_drop_shadows.len(), self.backdrop_filters.len(),
+            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.layer_drop_shadows.len(), self.backdrop_filters.len(), self.effect_backdrops.len(),
         ];
         if ot.disqualified || now_counts != ot.counts { return; }
         let mut has_rewind_target = nodes[ot.node].key.is_some() || nodes[ot.node].trace_name.is_some();
@@ -276,11 +277,12 @@ impl paint_state::PaintState {
                 return;
             }
             let inh = self.inh_scratch[j];
-            if inh.in_cache() || inh.skip_paint() || inh.turn != 0 || self.inh_cold_of(&inh).blur != 0.0 {
+            let im = self.inh_mod_of(&inh);
+            if inh.in_cache() || inh.skip_paint() || im.turn != 0 || self.inh_cold_of(&inh).blur != 0.0 {
                 return;
             }
             let op_scale = inh.opacity / ot.painted_v;
-            let hit_scale = if inh.hit_opacity == inh.opacity { op_scale } else { inh.hit_opacity / ot.painted_v };
+            let hit_scale = if im.hit_opacity == inh.opacity { op_scale } else { im.hit_opacity / ot.painted_v };
             if !op_scale.is_finite() || !hit_scale.is_finite() { return; }
             has_rewind_target |= m.key.is_some() || m.trace_name.is_some();
             descendants.push((j, op_scale, hit_scale, !inh.anchor_hidden() && inh.opacity > 0.001));
@@ -313,7 +315,8 @@ impl paint_state::PaintState {
             (SlotKind::Layer { at: start, end: before, rect: ot.rect }, false)
         };
         let root_inh = self.inh_scratch[ot.node];
-        let hit_scale = if root_inh.hit_opacity == root_inh.opacity { ot.pinh_opacity } else { root_inh.hit_opacity / ot.painted_v };
+        let root_hit_op = self.inh_mod_of(&root_inh).hit_opacity;
+        let hit_scale = if root_hit_op == root_inh.opacity { ot.pinh_opacity } else { root_hit_op / ot.painted_v };
         if !hit_scale.is_finite() { return; }
         let rewind_exact = !has_rewind_target
             || (ot.pinh_opacity == 1.0
@@ -374,7 +377,7 @@ impl RuntimeCore {
         let c = &self.paint.keep.cycles;
         let counts = [
             c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(), self.paint.layer_drop_shadows.len(), self.paint.backdrop_filters.len(),
+            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(), self.paint.layer_drop_shadows.len(), self.paint.backdrop_filters.len(), self.paint.effect_backdrops.len(),
         ];
         self.paint.keep.cycles.open_track = Some(OpenTrackLayer {
             node: info.node, node_id: n.id, end, layer_start: info.layer_start, source,
@@ -571,7 +574,7 @@ impl RuntimeCore {
             }
         }
         if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty())
-            && self.motion.rewind().is_some_and(|r| !r.is_paused())
+            && self.motion.rewind_recording()
         {
             let slots = &self.paint.keep.cycles.track_slots;
             for &(idx, _) in plan.track_updates.iter().chain(&plan.live_updates) {
@@ -678,18 +681,21 @@ impl RuntimeCore {
         let s = &mut self.paint.keep.cycles.track_slots[idx];
         s.apply(v, &mut self.instances);
         s.push_indices(patched);
-        let (node, end) = (s.node, s.end);
-        let inh = &mut self.paint.inh_scratch[node];
-        inh.opacity = (v * s.pinh_opacity).clamp(0.0, 1.0);
-        if s.scales_paint_opacity { inh.paint_opacity = (v * s.pinh_paint_opacity).clamp(0.0, 1.0); }
-        inh.hit_opacity = (v * s.hit_scale).clamp(0.0, 1.0);
-        for &(child, op_scale, hit_scale, _) in &s.descendants {
-            let c_inh = &mut self.paint.inh_scratch[child];
-            c_inh.opacity = (v * op_scale).clamp(0.0, 1.0);
-            c_inh.hit_opacity = (v * hit_scale).clamp(0.0, 1.0);
-        }
+        let (node, end, pinh_op, scales_po, pinh_po, hit_sc) =
+            (s.node, s.end, s.pinh_opacity, s.scales_paint_opacity, s.pinh_paint_opacity, s.hit_scale);
         let need_inval = !s.invalidated_keep;
         s.invalidated_keep = true;
+        self.paint.inh_scratch[node].opacity = (v * pinh_op).clamp(0.0, 1.0);
+        self.paint.update_inh_mod_at_anim(node, |m| {
+            if scales_po { m.paint_opacity = (v * pinh_po).clamp(0.0, 1.0); }
+            m.hit_opacity = (v * hit_sc).clamp(0.0, 1.0);
+        });
+        let desc_len = self.paint.keep.cycles.track_slots[idx].descendants.len();
+        for di in 0..desc_len {
+            let (child, op_scale, hit_scale, _) = self.paint.keep.cycles.track_slots[idx].descendants[di];
+            self.paint.inh_scratch[child].opacity = (v * op_scale).clamp(0.0, 1.0);
+            self.paint.update_inh_mod_at_anim(child, |m| m.hit_opacity = (v * hit_scale).clamp(0.0, 1.0));
+        }
         if need_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.recs, node, end); }
     }
 }

@@ -852,3 +852,61 @@ fn can_skip_unchanged_before_acquire_requires_presented_non_compositor_healthy_s
     assert!(!can_skip_unchanged_before_acquire(true, true, false), "custom compositor always draws");
     assert!(!can_skip_unchanged_before_acquire(true, false, true), "lost GPU must not skip");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn android_present_mode_forwards_builder_and_ignores_env_and_no_vsync() {
+    use super::ANDROID_FRAME_CALLBACK_PACED;
+    use crate::platform::android::page::PageEntry;
+    use crate::runtime::{SharedState, SharedWindowDefaults};
+    use crate::window::{WindowHandle, resolve_present_mode};
+    use crate::{App, AppSpec, SharedWindowSpec, WindowSpec, el};
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    let mk_spec = || AppSpec::new("Test", (360.0, 800.0), || (), |_, _| el());
+
+    // 1. PageEntry preserves App/WindowSpec present_mode and SharedWindowSpec inheritance/clearing.
+    let default_entry = PageEntry::from_spec(WindowSpec::new("root", mk_spec()), None, false);
+    assert_eq!(default_entry.0.present_mode(), None);
+
+    let fifo_entry = PageEntry::from_spec(WindowSpec::new("fifo", mk_spec()).present_mode(Fifo), None, false);
+    assert_eq!(fifo_entry.0.present_mode(), Some(Fifo));
+
+    let app = App::new(mk_spec()).present_mode(Fifo);
+    let shared_state = SharedState::new(());
+    shared_state.set_defaults(SharedWindowDefaults::from_app(&app));
+
+    let inherited = PageEntry::from_shared_spec(
+        SharedWindowSpec::new("s1", "S1", (360.0, 800.0), |_: &(), _| el()),
+        std::rc::Rc::clone(&shared_state),
+        WindowHandle::new("s1"),
+    );
+    assert_eq!(inherited.0.present_mode(), Some(Fifo));
+
+    let cleared = PageEntry::from_shared_spec(
+        SharedWindowSpec::new("s2", "S2", (360.0, 800.0), |_: &(), _| el()).vsync(true),
+        std::rc::Rc::clone(&shared_state),
+        WindowHandle::new("s2"),
+    );
+    assert_eq!(cleared.0.present_mode(), None);
+
+    let overridden = PageEntry::from_shared_spec(
+        SharedWindowSpec::new("s3", "S3", (360.0, 800.0), |_: &(), _| el()).present_mode(Mailbox),
+        shared_state,
+        WindowHandle::new("s3"),
+    );
+    assert_eq!(overridden.0.present_mode(), Some(Mailbox));
+
+    // 2. Android surface policy (`ANDROID_FRAME_CALLBACK_PACED = true`, `allow_no_vsync = false`):
+    //    honors supported Fifo/Mailbox/AutoVsync builder requests, ignores env overrides and
+    //    Immediate/AutoNoVsync, and keeps default Mailbox when unset.
+    let modes = &[Mailbox, Fifo, Immediate][..];
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, None, None, None, false, 2), Mailbox);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, Some(Fifo), None, None, false, 2), Fifo);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, Some(Mailbox), None, None, false, 2), Mailbox);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, Some(AutoVsync), None, None, false, 2), AutoVsync);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, Some(FifoRelaxed), None, None, false, 2), AutoVsync);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, Some(Fifo), Some(Immediate), Some(false), false, 2), Fifo);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, false, Some(Immediate), Some(Fifo), Some(false), false, 2), Mailbox);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, false, Some(AutoNoVsync), None, None, false, 2), Mailbox);
+}

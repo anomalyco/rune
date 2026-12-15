@@ -5,7 +5,10 @@
 pub(crate) mod rng;
 
 mod handoff_machine_torture;
+mod mac_team_policy_tests;
 mod machine_torture;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+mod plist_version_key_tests;
 #[cfg(feature = "in-app")]
 mod schedule_torture;
 
@@ -32,6 +35,11 @@ mod durability_hooks_torture_extra;
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 mod durability_hooks_torture_p1;
+#[cfg(all(
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod durability_hooks_torture_p2;
 #[cfg(all(
     feature = "net",
     feature = "ed25519-sign",
@@ -60,6 +68,16 @@ mod loopback_server;
     feature = "in-app",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
+mod channel_receipt_tests;
+#[cfg(all(
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod channel_switch_tests;
+#[cfg(all(
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
 mod service_store_torture;
 
 #[cfg(all(
@@ -75,7 +93,10 @@ mod tar_zst_torture;
 mod delta_torture;
 
 #[cfg(all(
-    feature = "packaging",
+    feature = "manifest-sign",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 mod packaging_torture;
+
+#[cfg(all(windows, feature = "in-app"))]
+mod windows_recovery_torture;

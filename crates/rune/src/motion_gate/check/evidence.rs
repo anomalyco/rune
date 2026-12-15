@@ -148,13 +148,95 @@ const Z: f32 = 0.25;
 #[cfg(feature = "png")]
 const SWATCH: u32 = 10;
 
+/// RGB8 contact-sheet image returned by [`sheet`].
+#[cfg(feature = "png")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetImage {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
+#[cfg(feature = "png")]
+impl SheetImage {
+    fn from_pixel(width: u32, height: u32, rgb: [u8; 3]) -> Self {
+        let len = (width as usize).saturating_mul(height as usize).saturating_mul(3);
+        let mut data = vec![0u8; len];
+        for px in data.as_chunks_mut::<3>().0 {
+            *px = rgb;
+        }
+        Self { width, height, data }
+    }
+
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[inline]
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    #[inline]
+    pub fn as_raw(&self) -> &[u8] {
+        &self.data
+    }
+
+    #[inline]
+    pub fn into_raw(self) -> Vec<u8> {
+        self.data
+    }
+
+    #[inline]
+    pub fn get_pixel(&self, x: u32, y: u32) -> [u8; 3] {
+        let off = ((y as usize) * (self.width as usize) + (x as usize)) * 3;
+        [self.data[off], self.data[off + 1], self.data[off + 2]]
+    }
+
+    #[inline]
+    fn put_pixel(&mut self, x: u32, y: u32, rgb: [u8; 3]) {
+        let off = ((y as usize) * (self.width as usize) + (x as usize)) * 3;
+        self.data[off..off + 3].copy_from_slice(&rgb);
+    }
+
+    #[inline]
+    fn get_pixel_mut(&mut self, x: u32, y: u32) -> &mut [u8] {
+        let off = ((y as usize) * (self.width as usize) + (x as usize)) * 3;
+        &mut self.data[off..off + 3]
+    }
+
+    /// Writes this contact sheet as an 8-bit sRGB PNG to `path`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        let path = path.as_ref();
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut enc = png::Encoder::new(file, self.width, self.height);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        let mut writer = enc.write_header().map_err(std::io::Error::other)?;
+        writer.write_image_data(&self.data).map_err(std::io::Error::other)?;
+        writer.finish().map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+
 /// A contact strip of frames `at-4..=at+4`: the composited window (see `raster`), every
 /// element's visible rect as an outline over it, as strong as its opacity, `focus`'s in red.
 /// Under each frame, a swatch per colour `focus` paints (fill, border, text, shadow, gradient,
 /// outline), so the colour that broke shows frame by frame. Secondary evidence: the findings are
 /// the gate.
 #[cfg(feature = "png")]
-pub fn sheet(rec: &Recording, at: usize, focus: &str) -> ::image::RgbImage {
+pub fn sheet(rec: &Recording, at: usize, focus: &str) -> SheetImage {
     let (w, h) = ((rec.size.0 * Z) as u32, (rec.size.1 * Z) as u32);
     let frames: Vec<usize> = (at.saturating_sub(4)..=at + 4).filter(|&k| k < rec.frames).collect();
     let gap = 6;
@@ -169,8 +251,8 @@ pub fn sheet(rec: &Recording, at: usize, focus: &str) -> ::image::RgbImage {
         })
         .collect();
     let strip = used.len() as u32 * (SWATCH + 2);
-    let bg = ::image::Rgb([16, 18, 22]);
-    let mut img = ::image::RgbImage::from_pixel((w + gap) * frames.len() as u32, h + strip + 4, bg);
+    let bg = [16, 18, 22];
+    let mut img = SheetImage::from_pixel((w + gap) * frames.len() as u32, h + strip + 4, bg);
     let srgb = |c: crate::color::Color| {
         [c.r, c.g, c.b].map(|v| (crate::color::srgb_encode(v.clamp(0.0, 1.0)) * 255.0).round() as u8)
     };
@@ -184,14 +266,14 @@ pub fn sheet(rec: &Recording, at: usize, focus: &str) -> ::image::RgbImage {
                         ((py as f32 / Z) / super::raster::CELL) as usize,
                     );
                     if cx < g.w && cy < g.h {
-                        img.put_pixel(x0 + px, py, ::image::Rgb(srgb(g.color(cy * g.w + cx))));
+                        img.put_pixel(x0 + px, py, srgb(g.color(cy * g.w + cx)));
                     }
                 }
             }
         }
         if k == at {
             for x in x0..x0 + w {
-                img.put_pixel(x, 0, ::image::Rgb([255, 210, 80]));
+                img.put_pixel(x, 0, [255, 210, 80]);
             }
         }
         for t in &rec.tracks {
@@ -210,7 +292,7 @@ pub fn sheet(rec: &Recording, at: usize, focus: &str) -> ::image::RgbImage {
                         crate::color::Color::WHITE
                     };
                     let [r, g, b, _] = crate::color::over(p.colors[c].premul(1.0), under.premul(1.0));
-                    img.put_pixel(x0 + px, y + py, ::image::Rgb(srgb(crate::color::Color { r, g, b, a: 1.0 })));
+                    img.put_pixel(x0 + px, y + py, srgb(crate::color::Color { r, g, b, a: 1.0 }));
                 }
             }
         }
@@ -219,7 +301,7 @@ pub fn sheet(rec: &Recording, at: usize, focus: &str) -> ::image::RgbImage {
 }
 
 #[cfg(feature = "png")]
-fn outline(img: &mut ::image::RgbImage, x0: u32, (w, h): (u32, u32), s: &Snap, hot: bool) {
+fn outline(img: &mut SheetImage, x0: u32, (w, h): (u32, u32), s: &Snap, hot: bool) {
     let a = s.effective_op().clamp(0.0, 1.0) * if hot { 1.0 } else { 0.5 };
     let ink = if hot { [255.0, 70.0, 70.0] } else { [200.0, 205.0, 215.0] };
     let [x, y, rw, rh] = s.vis.map(|v| v * Z);
@@ -232,7 +314,7 @@ fn outline(img: &mut ::image::RgbImage, x0: u32, (w, h): (u32, u32), s: &Snap, h
             return;
         }
         let p = img.get_pixel_mut(x0 + px, py);
-        for (px, c) in p.0.iter_mut().zip(ink) {
+        for (px, c) in p.iter_mut().zip(ink) {
             *px = (*px as f32 * (1.0 - a) + c * a) as u8;
         }
     };

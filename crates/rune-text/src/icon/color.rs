@@ -170,11 +170,11 @@ impl ColorIcons {
 
     pub(crate) fn trim(&mut self) {
         let cap = self.images.len().saturating_mul(2).max(16);
-        if self.images.capacity() > cap {
+        if self.images.capacity() > crate::hash_usable_cap(cap) {
             self.images.shrink_to(cap);
         }
         let dcap = self.dynamic_kinds.len().saturating_mul(2).max(16);
-        if self.dynamic_kinds.capacity() > dcap {
+        if self.dynamic_kinds.capacity() > crate::hash_usable_cap(dcap) {
             self.dynamic_kinds.shrink_to(dcap);
         }
         self.sync_gauge();
@@ -254,7 +254,6 @@ impl TextSystem {
                     vac.insert((classified, true));
                     self.color_icons.sync_gauge();
                 } else {
-                    drop(vac);
                     self.color_icons.dynamic_kinds.retain(|_, (_, used)| *used);
                     if self.color_icons.dynamic_kinds.len() < MAX_DYNAMIC_KINDS {
                         self.color_icons.dynamic_kinds.insert(id, (classified, true));
@@ -436,7 +435,7 @@ fn rasterize(icon: IconData<'_>, px: u32, current: &str, one: Option<Color>, str
     Some(pixels)
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
 fn rasterize(icon: IconData<'_>, px: u32, current: &str, one: Option<Color>, stroke_scale: f32) -> Option<Pixels> {
     let mut rgba = super::color_canvas::rasterize_web(icon, px, current, stroke_scale)?;
     // One colour: the drawing's coverage in it; its alpha comes from the instance.
@@ -449,7 +448,7 @@ fn rasterize(icon: IconData<'_>, px: u32, current: &str, one: Option<Color>, str
     Some(pixels)
 }
 
-#[cfg(all(not(feature = "svg"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(not(feature = "svg"), not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))))]
 fn rasterize(_: IconData<'_>, _: u32, _: &str, _: Option<Color>, _: f32) -> Option<Pixels> {
     None
 }

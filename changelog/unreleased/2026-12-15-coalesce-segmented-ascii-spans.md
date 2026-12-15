@@ -1,0 +1,1 @@
+- **Text (`parley_engine`, `rune-text`):** Coalesce segmented ASCII shaping plans above 512 disjoint contextual spans (up to 8,192 raw spans) by retaining the 511 largest interior clean gaps before falling back to full-run shaping, and shrink oversized segmented glyph scratch back to 4,096 entries on rejected plans or after 32 quiet runs. (#7445)

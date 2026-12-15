@@ -52,6 +52,8 @@ pub struct StagedLinux {
     /// when `updates` is on a different volume or mounted `noexec`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     pub dev: u64,
     pub ino: u64,
     pub size: u64,
@@ -61,6 +63,15 @@ pub struct StagedLinux {
 }
 
 impl StagedLinux {
+    /// Returns `true` when this receipt is compatible with `active_channel` (accepting legacy
+    /// receipts with `channel: None` and refusing any receipt tagged for a different channel).
+    pub fn matches_channel(&self, active_channel: &str) -> bool {
+        match self.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(ch) => ch == active_channel.trim(),
+        }
+    }
+
     pub fn meta(&self) -> StagedMeta {
         StagedMeta {
             dev: self.dev,
@@ -703,19 +714,21 @@ pub(super) enum PersistedLookup {
 
 /// Inspects persisted `staged-linux.json` for `kind`, verifying integrity through pinned dirfds
 /// and discarding corrupt or tampered entries.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn inspect_persisted_stage(
     updates: &Path,
     kind: StagedKind,
     package_name: &str,
     want_version: &str,
     want_sha: &str,
+    active_channel: &str,
     skip_dir: Option<&Path>,
     uid: u32,
 ) -> PersistedLookup {
     let Some(r) = read_staged_receipt(updates) else {
         return PersistedLookup::None;
     };
-    if r.kind != kind {
+    if r.kind != kind || !r.matches_channel(active_channel) {
         return PersistedLookup::None;
     }
     let Some(ready_dir) = r.ready_dir(updates) else {
@@ -742,6 +755,7 @@ pub(super) fn inspect_persisted_stage(
                 sha256: r.sha256,
                 meta,
                 needs_extract_and_run: kind == StagedKind::AppImage && r.needs_extract_and_run,
+                channel: r.channel,
             })
         }
         Ok(()) => PersistedLookup::DeltaBase {

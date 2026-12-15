@@ -1,14 +1,15 @@
 use super::*;
-use crate::file_dialog::{DialogAnswer, DialogOutcome, DialogState, FileDialogError, FileDialogKind, FileDialogOptions, FileHandle, Pending, PhotoPickerOptions, Request, SaveFileChoice};
+use crate::file_dialog::{DialogAnswer, DialogOutcome, DialogState, FileDialogChoice, FileDialogError, FileDialogKind, FileDialogOptions, FileHandle, Pending, PhotoPickerOptions, Request, SaveFileChoice, normalize_checked_ids};
 
 impl RuntimeCore {
     /// The file dialog showing, or about to show, from [`Tx::open_file`], [`Tx::open_files`],
-    /// [`Tx::save_file`] or [`Tx::open_folder`].
+    /// [`Tx::save_file`], [`Tx::open_folder`] or [`Tx::open_folders`].
     pub fn file_dialog(&self) -> Option<(FileDialogKind, &FileDialogOptions)> {
         self.host.file_dialog.pending().map(|d| (d.kind, &d.options))
     }
 
-    /// True when the pending file dialog allows selecting multiple files ([`Tx::open_files`]).
+    /// True when the pending file dialog allows selecting multiple files or folders
+    /// ([`Tx::open_files`], [`Tx::open_folders`]).
     ///
     /// ```no_run
     /// # fn check(rt: &rune::Runtime<()>) {
@@ -51,6 +52,32 @@ impl RuntimeCore {
         Ok(())
     }
 
+    /// Answers the pending file dialog with a [`FileDialogChoice`] (chosen path(s), optional Save
+    /// filter index, and checked checkbox IDs), or cancels with `None`. Single-selection requests
+    /// (`!multiple` or Save) keep only the first path and treat an empty path list as `None`
+    /// (cancelled); out-of-range filter indices (and filter indices on non-Save dialogs) normalize
+    /// to `None`; `checked` normalizes to known IDs declared in [`FileDialogOptions::checkboxes`].
+    /// Its callback runs on the next frame.
+    pub fn resolve_file_dialog_choice(&mut self, choice: Option<FileDialogChoice>) -> Result<(), FileDialogError> {
+        let pending = self.host.file_dialog.pending().ok_or_else(|| FileDialogError("no file dialog is open".into()))?;
+        let filter_count = pending.options.filters.len();
+        let is_save = pending.kind == FileDialogKind::Save;
+        let single = !pending.multiple || is_save;
+        let checkboxes = pending.options.checkboxes.clone();
+        let id = pending.id;
+        let normalized = choice.and_then(|mut c| {
+            if single {
+                if c.paths.is_empty() { return None; }
+                c.paths.truncate(1);
+            }
+            c.filter_index = is_save.then(|| c.filter_index.filter(|&i| i < filter_count)).flatten();
+            c.checked = normalize_checked_ids(&checkboxes, &c.checked);
+            Some(c)
+        });
+        self.answer_file_dialog(id, Ok(DialogAnswer::Choice(normalized)));
+        Ok(())
+    }
+
     /// Answers the open file dialog as if the user chose `paths`, or cancelled with `None`.
     /// For a single-file dialog, the first path (if any) is delivered. Its callback runs on
     /// the next frame. For tests and headless drivers; native dialogs answer themselves.
@@ -76,7 +103,7 @@ impl RuntimeCore {
 
     /// Answers the pending file dialog with one or more [`FileHandle`]s, or cancels with `None`.
     /// Returns an error if no dialog is open, or if the dialog requires local paths (`open_file`,
-    /// `open_files`, `save_file`, `open_folder`) and any supplied handle has `path().is_none()`.
+    /// `open_files`, `save_file`, `open_folder`, `open_folders`) and any supplied handle has `path().is_none()`.
     pub fn resolve_file_dialog_handles(&mut self, handles: Option<Vec<FileHandle>>) -> Result<(), FileDialogError> {
         let pending = self.host.file_dialog.pending().ok_or_else(|| FileDialogError("no file dialog is open".into()))?;
         if !pending.handles && let Some(list) = &handles && list.iter().any(|h| h.path().is_none()) {
@@ -350,6 +377,7 @@ impl RuntimeCore {
         self.frame.queue.retain(|a| !matches!(a, Action::FileDialog(..)));
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn file_dialog_json(&self) -> Option<serde_json::Value> {
         self.host.file_dialog.pending().map(Pending::to_json)
     }

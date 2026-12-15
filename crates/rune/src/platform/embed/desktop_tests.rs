@@ -608,3 +608,51 @@ fn embed_frame_path_survives_view_panic_and_delivers_report_with_context_and_loc
     let _ = pacer.step(crate::embed::pacing::Event::Invalidate);
     assert_eq!(pacer.state(), crate::embed::pacing::State::Invalidated);
 }
+
+/// Pre-surface stack-usage regression for `LayerHost::from_window_handle_app` with a 256 KiB
+/// state `S` on a 1 MB thread stack: mismatched handles fail fast before `wgpu` surface creation
+/// or `App::init`, proving the entry frames and `Result<LayerHost<S>, EmbedError>` stay compact
+/// regardless of `S`. Full `App::new` + `into_parts` + `runtime_for_configured` launch on a 1 MB
+/// stack is verified separately in `runtime::size_tests`.
+#[cfg(debug_assertions)]
+#[test]
+fn from_window_handle_app_large_state_fits_on_1_mb_stack() {
+    struct BigState {
+        _bytes: [u8; 256 * 1024],
+    }
+
+    let handle = std::thread::Builder::new()
+        .name("rune-desktop-1mb-stack".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            #[cfg(target_pointer_width = "64")]
+            assert!(
+                std::mem::size_of::<LayerHost<BigState>>() <= 256,
+                "LayerHost<BigState> must stay compact"
+            );
+            let spec = AppSpec::new(
+                "desktop-embed-large-state",
+                (200.0, 120.0),
+                || BigState { _bytes: [3; 256 * 1024] },
+                |_: &BigState, _: &mut Cx<BigState>| el(),
+            );
+            let app = crate::App::new(spec);
+            let bad_display = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
+            let bad_window = RawWindowHandle::AppKit(AppKitWindowHandle::new(dummy_ptr(0x1000)));
+            // SAFETY: mismatched non-desktop handles are rejected before `wgpu` surface creation.
+            let res = unsafe {
+                LayerHost::from_window_handle_app(
+                    bad_display,
+                    bad_window,
+                    app,
+                    (200.0, 120.0),
+                    1.0,
+                    true,
+                    Arc::new(|| {}),
+                )
+            };
+            assert!(matches!(res, Err(super::EmbedError::Surface(_))));
+        })
+        .expect("spawn 1 MB stack thread");
+    handle.join().expect("large-state desktop LayerHost call must not overflow 1 MB stack");
+}

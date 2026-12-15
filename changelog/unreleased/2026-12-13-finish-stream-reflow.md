@@ -1,0 +1,1 @@
+- Closing a stream mid-reflow now lets horizontal scroll limits and diagram connectors follow their original motion through landing.

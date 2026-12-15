@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use objc2_metal::{MTLCommandBuffer, MTLSharedEvent};
 use wgpu::custom::BufferMapCallback;
 
-#[cfg(test)]
-use super::super::Obj;
-use super::super::Shared;
+use super::super::{Obj, Shared};
 use super::{Callback, Keep, Pending, SPARE_KEEPS, State, TextureUses, completed, failed};
 
 static SHARED_TEXTURE_WAITS: AtomicU64 = AtomicU64::new(0);
@@ -193,7 +191,7 @@ impl Shared {
             // Drop the completed command buffer before any object it referenced without retaining.
             drop(cb);
             drop(drawable);
-            keep.clear_for_reuse();
+            keep.clear_for_reuse_with_pool(Some(&self.pool));
             if keep.capacity() > 0 {
                 emptied = Some(keep);
             }
@@ -256,6 +254,7 @@ impl Shared {
                     Ok(())
                 }),
                 Callback::Done(f) => f(),
+                #[cfg(feature = "metal-ray-query")]
                 Callback::BlasCompact(blas, generation, f) => {
                     super::super::ray_query::finish_prepare_compact(&blas, generation, lost, f)
                 }
@@ -301,7 +300,11 @@ impl Shared {
                     self.trim_spares(false);
                     return Err(wgpu::PollError::Timeout);
                 }
-                self.trim_spares(submission_index.is_none());
+                let force_idle = submission_index.is_none();
+                self.trim_spares(force_idle);
+                if force_idle {
+                    self.trim_submit_pool();
+                }
                 let st = self.lock();
                 return Ok(if st.queue_empty() {
                     wgpu::PollStatus::QueueEmpty
@@ -321,7 +324,11 @@ impl Shared {
         // dropping resources on the event alone frees them while the command buffer still tracks them.
         self.wait_cbs_through(target);
         self.retire_inner(true, true);
-        self.trim_spares(submission_index.is_none());
+        let force_idle = submission_index.is_none();
+        self.trim_spares(force_idle);
+        if force_idle {
+            self.trim_submit_pool();
+        }
         let st = self.lock();
         Ok(if st.queue_empty() {
             wgpu::PollStatus::QueueEmpty
@@ -356,7 +363,6 @@ impl Shared {
     }
 
     /// Pending command buffers waiting for completion, for tests.
-    #[cfg(test)]
     pub(in super::super) fn pending_cbs(&self) -> Vec<(u64, Obj<dyn MTLCommandBuffer>)> {
         self.lock()
             .retire

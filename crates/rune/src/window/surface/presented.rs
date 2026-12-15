@@ -11,45 +11,50 @@ pub(in crate::window) fn composing<S: 'static>(comp: Option<&dyn Compositor<S>>)
 
 type DigestKey = (u64, u64, u64, usize);
 
+const DIGEST_K0: u64 = 0x9e37_79b9_7f4a_7c15;
+const DIGEST_K1: u64 = 0xbf58_476d_1ce4_e5b9;
+const DIGEST_K2: u64 = 0x94d0_49bb_1331_11eb;
+
+#[inline]
+fn mix_digest_chunk(h0: &mut u64, h1: &mut u64, chunk: &[u8; 16]) {
+    let a = u64::from_ne_bytes(chunk[..8].try_into().unwrap());
+    let b = u64::from_ne_bytes(chunk[8..].try_into().unwrap());
+    *h0 = (*h0 ^ a).rotate_left(27).wrapping_mul(DIGEST_K1).wrapping_add(b);
+    *h1 = (*h1 ^ b).rotate_left(31).wrapping_mul(DIGEST_K2).wrapping_add(a ^ DIGEST_K0);
+}
+
+#[inline]
+fn finish_digest(h0: u64, h1: u64) -> [u64; 2] {
+    let mix = |mut x: u64| {
+        x ^= x >> 30;
+        x = x.wrapping_mul(DIGEST_K1);
+        x ^= x >> 27;
+        x = x.wrapping_mul(DIGEST_K2);
+        x ^ (x >> 31)
+    };
+    [mix(h0 ^ h1.rotate_left(17)), mix(h1 ^ h0.rotate_left(43) ^ DIGEST_K0)]
+}
+
 /// Fast 128-bit digest of packed `Instance` bytes, avoiding a full-frame `Vec<Instance>` clone
 /// on every settled or presented frame while detecting any single-bit pixel/layout/colour change.
 fn instances_digest(instances: &[crate::render::Instance]) -> [u64; 2] {
-    const K0: u64 = 0x9e37_79b9_7f4a_7c15;
-    const K1: u64 = 0xbf58_476d_1ce4_e5b9;
-    const K2: u64 = 0x94d0_49bb_1331_11eb;
     let bytes = bytemuck::cast_slice::<_, u8>(instances);
-    let mut h0 = (bytes.len() as u64).wrapping_mul(K0) ^ K1;
-    let mut h1 = (bytes.len() as u64).wrapping_mul(K2) ^ K0;
-    let mix_chunk = |h0: &mut u64, h1: &mut u64, chunk: &[u8; 16]| {
-        let a = u64::from_ne_bytes(chunk[..8].try_into().unwrap());
-        let b = u64::from_ne_bytes(chunk[8..].try_into().unwrap());
-        *h0 = (*h0 ^ a).rotate_left(27).wrapping_mul(K1).wrapping_add(b);
-        *h1 = (*h1 ^ b)
-            .rotate_left(31)
-            .wrapping_mul(K2)
-            .wrapping_add(a ^ K0);
-    };
+    let mut h0 = (bytes.len() as u64).wrapping_mul(DIGEST_K0) ^ DIGEST_K1;
+    let mut h1 = (bytes.len() as u64).wrapping_mul(DIGEST_K2) ^ DIGEST_K0;
     let (chunks, rem) = bytes.as_chunks::<16>();
     for chunk in chunks {
-        mix_chunk(&mut h0, &mut h1, chunk);
+        mix_digest_chunk(&mut h0, &mut h1, chunk);
     }
     if !rem.is_empty() {
         let mut tail = [0u8; 16];
         tail[..rem.len()].copy_from_slice(rem);
-        mix_chunk(&mut h0, &mut h1, &tail);
+        mix_digest_chunk(&mut h0, &mut h1, &tail);
     }
-    let mix = |mut x: u64| {
-        x ^= x >> 30;
-        x = x.wrapping_mul(K1);
-        x ^= x >> 27;
-        x = x.wrapping_mul(K2);
-        x ^ (x >> 31)
-    };
-    [
-        mix(h0 ^ h1.rotate_left(17)),
-        mix(h1 ^ h0.rotate_left(43) ^ K0),
-    ]
+    finish_digest(h0, h1)
 }
+
+mod visible;
+use visible::{no_visible_dirty_image, visible_instances_digest};
 
 /// Host surface presentation state beyond `wgpu::SurfaceConfiguration` that changes output pixels
 /// or swap-chain identity even when `RuntimeCore::instances` are byte-identical.
@@ -151,6 +156,7 @@ pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
         && rt.layer_motion_blurs().is_empty()
         && rt.layer_drop_shadows().is_empty()
         && rt.backdrop_filters().is_empty()
+        && rt.effect_backdrops().is_empty()
         && rt.images.pages.iter().all(|p| p.dirty.is_none())
         && rt.images.all_shown_current()
 }
@@ -168,6 +174,7 @@ pub(crate) struct Presented {
     shown: bool,
     instances_len: usize,
     instances_digest: [u64; 2],
+    visible_snapshot: Option<(usize, [u64; 2])>,
     /// Single-entry per-frame digest cache keyed on `(build_gen, paint_count, loop_steps, len)` so
     /// `unchanged_tick_surface` and `settle_surface` hash each built frame's `rt.instances` at most once.
     digest_cache: std::cell::Cell<Option<(DigestKey, [u64; 2])>>,
@@ -183,6 +190,7 @@ pub(crate) struct Presented {
     layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
     layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
     backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
+    effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
     meta: PresentedMeta,
 }
 
@@ -240,14 +248,12 @@ impl PresentedMeta {
 impl Presented {
     /// Whether `this` currently holds a valid resting frame snapshot. An invalidated `Some(_)`
     /// keeps its stamp-vector heap capacity alive for the next idle settle.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline(always)]
     pub(crate) fn is_valid(this: &Option<Self>) -> bool {
         this.as_ref().is_some_and(|p| p.valid)
     }
 
     /// Whether `this` holds the digest of the most recently presented frame (resting or active).
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn has_shown(this: &Option<Self>) -> bool {
         this.as_ref().is_some_and(|p| p.shown)
@@ -255,7 +261,6 @@ impl Presented {
 
     /// Promotes an already-shown frame digest to resting (`valid = true`) after an unchanged quiet
     /// `DisplayTick` confirms all motion has settled.
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn mark_valid(this: &mut Option<Self>) {
         if let Some(p) = this.as_mut()
@@ -267,7 +272,6 @@ impl Presented {
 
     /// Clears `valid` while keeping any already-recorded `shown` digest alive when an unchanged
     /// frame stays active (e.g. active trackpad gesture, pending dirty/live work, or tracing).
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn clear_valid(this: &mut Option<Self>) {
         if let Some(p) = this.as_mut() {
@@ -314,6 +318,7 @@ impl Presented {
         self.layer_motion_blurs.clear();
         self.layer_drop_shadows.clear();
         self.backdrop_filters.clear();
+        self.effect_backdrops.clear();
     }
 
     /// Whether this snapshot is valid, uncomposed, and matches the live surface's swap-chain
@@ -336,8 +341,7 @@ impl Presented {
         if let Some(p) = this.as_mut() {
             p.valid = false;
             p.shown = false;
-            p.instances_len = 0;
-            p.instances_digest = [0; 2];
+            (p.instances_len, p.instances_digest, p.visible_snapshot) = (0, [0; 2], None);
             p.digest_cache.set(None);
             p.clear_stamps();
         }
@@ -517,6 +521,19 @@ impl Presented {
         Self::record_surface(this, rt, config, PresentedSurface::default(), composed);
     }
 
+    /// Records the shown frame digest (`shown = true, valid = false`) so an active tick whose
+    /// visible pixels are identical can still skip acquiring and presenting a duplicate surface.
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn record_shown_core(
+        this: &mut Option<Self>,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        composed: bool,
+    ) {
+        Self::record_surface_inner(this, rt, config, PresentedSurface::default(), composed, false);
+    }
+
     #[inline(always)]
     pub(crate) fn record_surface(
         this: &mut Option<Self>,
@@ -542,6 +559,7 @@ impl Presented {
             shown: true,
             instances_len: 0,
             instances_digest: [0; 2],
+            visible_snapshot: None,
             digest_cache: std::cell::Cell::new(None),
             #[cfg(test)]
             digest_computations: std::cell::Cell::new(0),
@@ -555,18 +573,19 @@ impl Presented {
             layer_motion_blurs: Vec::new(),
             layer_drop_shadows: Vec::new(),
             backdrop_filters: Vec::new(),
+            effect_backdrops: Vec::new(),
             meta,
         });
         p.valid = resting;
         p.shown = true;
         p.clear_stamps();
         if composed {
-            p.instances_len = 0;
-            p.instances_digest = [0; 2];
+            (p.instances_len, p.instances_digest, p.visible_snapshot) = (0, [0; 2], None);
             p.digest_cache.set(None);
         } else {
             p.instances_len = rt.instances.len();
             p.instances_digest = p.digest_for(rt);
+            p.visible_snapshot = visible_instances_digest(&rt.instances, config.width, config.height);
             #[cfg(feature = "media")]
             p.surfaces.extend(
                 rt.surfaces
@@ -588,6 +607,7 @@ impl Presented {
             p.layer_drop_shadows
                 .extend_from_slice(rt.layer_drop_shadows());
             p.backdrop_filters.extend_from_slice(rt.backdrop_filters());
+            p.effect_backdrops.extend_from_slice(rt.effect_backdrops());
         }
         p.meta = meta;
     }
@@ -652,7 +672,7 @@ impl Presented {
     /// Whether an active `DisplayTick` frame stepped before acquiring a drawable produced the exact
     /// same pixels already on screen (0 px movement, no pending work) and can skip acquiring and
     /// presenting a duplicate frame.
-    #[cfg(test)]
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn unchanged_tick_core(
         &self,
@@ -662,12 +682,30 @@ impl Presented {
         self.unchanged_tick_surface(rt, config, PresentedSurface::default())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Whether `rt.instances` matches the full recorded instance length and 128-bit digest.
+    #[inline]
+    pub(crate) fn exact_instances_match(&self, rt: &RuntimeCore) -> bool {
+        self.shown && self.instances_len == rt.instances.len() && self.instances_digest == self.digest_for(rt)
+    }
+
     pub(crate) fn unchanged_tick_surface(
         &self,
         rt: &RuntimeCore,
         config: &wgpu::SurfaceConfiguration,
         surface: PresentedSurface,
+    ) -> bool {
+        self.unchanged_tick_surface_with(rt, config, surface, false)
+    }
+
+    /// Like [`Self::unchanged_tick_surface`]; when `allow_sole_virtual_fill` is `true`, permits
+    /// viewport-visible-only equality for purely clipped off-screen `virtual_fill` batches with
+    /// clean glyph uploads and zero `Kind::Layer` markers.
+    pub(crate) fn unchanged_tick_surface_with(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        allow_sole_virtual_fill: bool,
     ) -> bool {
         self.shown
             && !rt.wants_pending_pose_arm()
@@ -681,7 +719,7 @@ impl Presented {
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
             && !rt.has_pending_after_presented()
-            && self.same_shown_surface(rt, config, surface)
+            && self.same_shown_surface(rt, config, surface, allow_sole_virtual_fill)
     }
 
     /// Whether `rt`'s built frame draws what this one did: the same instances, `SurfaceDraw`
@@ -711,7 +749,7 @@ impl Presented {
         config: &wgpu::SurfaceConfiguration,
         surface: PresentedSurface,
     ) -> bool {
-        self.valid && self.same_shown_surface(rt, config, surface)
+        self.valid && self.same_shown_surface(rt, config, surface, false)
     }
 
     fn same_shown_surface(
@@ -719,59 +757,49 @@ impl Presented {
         rt: &RuntimeCore,
         config: &wgpu::SurfaceConfiguration,
         surface: PresentedSurface,
+        allow_sole_virtual_fill: bool,
     ) -> bool {
         let atlas = &rt.text.atlas;
-        self.shown
-            && !self.meta.composed
-            && !self.meta.has_compositor_markers
-            && !rt.paint.has_compositor_markers()
+        let glyph_uploads_clean = atlas.dirty.is_none()
+            && atlas.pages.iter().all(|p| p.dirty.is_none())
+            && !atlas.has_pending_fills();
+        let stamps_ok = self.shown
+            && !self.meta.composed && !self.meta.has_compositor_markers && !rt.paint.has_compositor_markers()
             && self.meta == PresentedMeta::sample(rt, config, surface, false)
-            && !rt.paint.shader_clocks_active()
-            && !rt.paint.videos_active()
-            && !rt.paint.animated_icons()
+            && !rt.paint.shader_clocks_active() && !rt.paint.videos_active() && !rt.paint.animated_icons()
             && self.materials.as_slice() == rt.system_materials()
             && self.host_dot_cycles.as_slice() == rt.paint.host_dot_cycles()
             && self.native_views.len() == rt.native_views().len()
-            && self
-                .native_views
-                .iter()
-                .zip(rt.native_views())
-                .all(|(shown, draw)| *shown == draw.stamp())
+            && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| *shown == draw.stamp())
             && {
                 #[cfg(feature = "media")]
-                {
-                    self.surfaces.len() == rt.surfaces.len()
-                        && self
-                            .surfaces
-                            .iter()
-                            .zip(&rt.surfaces)
-                            .all(|(shown, draw)| *shown == draw.stamp())
-                }
+                { self.surfaces.len() == rt.surfaces.len() && self.surfaces.iter().zip(&rt.surfaces).all(|(s, d)| *s == d.stamp()) }
                 #[cfg(not(feature = "media"))]
-                {
-                    true
-                }
+                { true }
             }
             && self.element_shaders.len() == rt.element_shaders().len()
-            && self
-                .element_shaders
-                .iter()
-                .zip(rt.element_shaders())
-                .all(|(shown, draw)| same_element_shader(shown, draw))
+            && self.element_shaders.iter().zip(rt.element_shaders()).all(|(s, d)| same_element_shader(s, d))
             && self.layer_masks.as_slice() == rt.layer_masks()
             && self.layer_motion_blurs.as_slice() == rt.layer_motion_blurs()
             && self.layer_drop_shadows.as_slice() == rt.layer_drop_shadows()
             && self.backdrop_filters.as_slice() == rt.backdrop_filters()
-            && atlas.dirty.is_none()
-            && atlas.pages.iter().all(|p| p.dirty.is_none())
-            && !atlas.has_pending_fills()
-            && rt.images.pages.iter().all(|p| p.dirty.is_none())
-            && rt.images.all_shown_current()
+            && self.effect_backdrops.as_slice() == rt.effect_backdrops()
+            && glyph_uploads_clean
+            && rt.images.all_shown_current();
+        if !stamps_ok { return false; }
+        let exact = rt.images.pages.iter().all(|p| p.dirty.is_none())
             && self.instances_len == rt.instances.len()
-            && self.instances_digest == self.digest_for(rt)
+            && self.instances_digest == self.digest_for(rt);
+        if exact { return true; }
+        // Scoped strictly to sole `virtual_fill` batches with clean glyph uploads and zero layers.
+        allow_sole_virtual_fill
+            && !rt.has_active_scroll_coast()
+            && !rt.wheel_gesture_active()
+            && self.visible_snapshot.is_some()
+            && visible_instances_digest(&rt.instances, config.width, config.height) == self.visible_snapshot
+            && no_visible_dirty_image(rt, config.width, config.height)
     }
 }
-
 #[cfg(test)]
 #[path = "presented_surface_tests.rs"]
 mod surface_tests;

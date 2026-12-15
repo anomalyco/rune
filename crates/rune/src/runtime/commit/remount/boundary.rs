@@ -8,17 +8,17 @@
 //! construction. Any unknown or cross-boundary dependency fails closed to a full-root solve with
 //! ancestor layout caches dirtied before publish.
 
-use taffy::style::CoreStyle;
-
 use super::emit::{ListPlan, Plan};
 use super::*;
 
 mod overlay;
 mod reads;
 mod solve;
+mod text_spans;
 mod validation;
 pub(super) use solve::dirty_boundary_ancestors_to_root;
-pub(super) use validation::validate_interior_subtree;
+use validation::{fixed_box_edges_ok, is_auto_or_fixed_lpa, is_fixed_lpa};
+pub(super) use validation::{node_has_blocking_pixel_aspect, validate_interior_subtree};
 
 /// Runtime-level cross-boundary state captured before `Measurement` borrows `RuntimeCore`.
 #[derive(Clone, Debug, Default)]
@@ -235,8 +235,11 @@ impl EmitBoundary {
             ));
             return;
         }
-        if n.cold.get().is_some_and(|c| c.pixel_aspect.is_some()) {
+        if validation::node_has_blocking_pixel_aspect(n, None) {
             self.set_blocker(RemountBoundaryBlocker::SizingOrEpoch);
+            return;
+        }
+        if n.deferred_offscreen() {
             return;
         }
         if let Some(spec) = n.text_spec() {
@@ -342,55 +345,6 @@ pub(super) fn node_has_exterior_hazard(
     })
 }
 
-#[inline]
-fn is_fixed_lp(d: LengthPercentage) -> bool {
-    let raw = d.into_raw();
-    raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite()
-}
-
-#[inline]
-fn is_fixed_lpa(d: LengthPercentageAuto) -> bool {
-    let raw = d.into_raw();
-    raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite()
-}
-
-#[inline]
-fn is_auto_or_fixed_lpa(d: LengthPercentageAuto) -> bool {
-    let raw = d.into_raw();
-    raw.tag() == CompactLength::AUTO_TAG
-        || (raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite())
-}
-
-fn fixed_box_edges_ok(st: &CompactStyle) -> Option<(f32, f32)> {
-    let pad = st.padding();
-    let bdr = CoreStyle::border(st);
-    let mrg = CoreStyle::margin(st);
-    let ins = st.inset();
-    let all_ok = [pad.left, pad.right, pad.top, pad.bottom]
-        .into_iter()
-        .all(is_fixed_lp)
-        && [bdr.left, bdr.right, bdr.top, bdr.bottom]
-            .into_iter()
-            .all(is_fixed_lp)
-        && [mrg.left, mrg.right, mrg.top, mrg.bottom]
-            .into_iter()
-            .all(is_fixed_lpa)
-        && [ins.left, ins.right, ins.top, ins.bottom]
-            .into_iter()
-            .all(is_auto_or_fixed_lpa);
-    if !all_ok {
-        return None;
-    }
-    let hx = pad.left.into_raw().value()
-        + pad.right.into_raw().value()
-        + bdr.left.into_raw().value()
-        + bdr.right.into_raw().value();
-    let hy = pad.top.into_raw().value()
-        + pad.bottom.into_raw().value()
-        + bdr.top.into_raw().value()
-        + bdr.bottom.into_raw().value();
-    Some((hx, hy))
-}
 
 impl Measurement<'_> {
     pub(super) fn admit_pre_emit(
@@ -441,7 +395,13 @@ impl Measurement<'_> {
                     let Some(v) = self.virtuals.get(path) else {
                         return Err(Some(RemountBoundaryBlocker::MultiOrItems));
                     };
-                    if v.is_grid() {
+                    if v.is_grid()
+                        && !validation::grid_width_invariant_for_boundary(
+                            self.nodes,
+                            v,
+                            *old_list_idx,
+                        )
+                    {
                         return Err(Some(RemountBoundaryBlocker::MultiOrItems));
                     }
                     if *horizontal || v.horizontal {

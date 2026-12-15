@@ -177,7 +177,8 @@ pub(super) fn apply(
     recs: &mut [PaintRec],
     drawn_ctx: Option<MarqueeDrawn<'_>>,
     patched: &mut Vec<u32>,
-) {
+) -> bool {
+    let mut drawn_changed = false;
     if scene_offset_current {
         *scene_x = ow_x;
     }
@@ -192,7 +193,7 @@ pub(super) fn apply(
         // shifted in place if the marquee wraps back to the painted pose.
         if let Some(recs) = recs.get_mut(nodes_range.clone()) {
             for rec in recs {
-                rec.keep = false;
+                rec.set_keep(false);
             }
         }
     }
@@ -221,10 +222,14 @@ pub(super) fn apply(
                 nodes[j].local.w,
                 s,
             );
-            drawn[j][0] = dx0;
-            drawn[j][2] = dw;
+            if drawn[j][0].to_bits() != dx0.to_bits() || drawn[j][2].to_bits() != dw.to_bits() {
+                drawn[j][0] = dx0;
+                drawn[j][2] = dw;
+                drawn_changed = true;
+            }
         }
     }
+    drawn_changed
 }
 
 /// Verifies once per paint that every emitted instance of marquee `sl` shares the stationary
@@ -350,8 +355,9 @@ impl paint_state::PaintState {
         if !(s > 0.0 && s.is_finite()) || !(clip[2] > clip[0] && clip[3] > clip[1]) {
             return Err("a marquee out of sight");
         }
-        if !pose_ok || pinh.in_cache() || pinh.skip_paint() || pinh.turn != 0
-            || (pinh.scale - 1.0).abs() > 1e-5 || pcold.anchor != pcold.anchor_to
+        let pmod = self.inh_mod_of(&pinh);
+        if !pose_ok || pinh.in_cache() || pinh.skip_paint() || pmod.turn != 0
+            || (pmod.scale - 1.0).abs() > 1e-5 || pcold.anchor != pcold.anchor_to
             || pcold.snap_layer != 0 || pcold.rounded.is_some() || pcold.blur != 0.0
         {
             return Err("a marquee in a transformed or cached layer");

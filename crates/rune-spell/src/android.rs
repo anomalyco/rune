@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use rustc_hash::FxHashSet;
+use rune_core::fx::FxHashSet;
 
 /// Async checking is handled natively by Android's `SpellCheckerSession` binder service, not a
 /// Rust background worker thread.

@@ -434,9 +434,14 @@ impl SplitView {
                 let mut button = button.build(k).expanded(open);
                 if t.unread {
                     // A tween ends where it says; a spring's exit would run on unseen for a while.
-                    let dot = el().key("sidebar-toggle-unread").size(7.0, 7.0).radius(3.5).fill(c.bg_accent);
+                    let d = k.text_size(7.0);
+                    let dot = el().key("sidebar-toggle-unread").size(d, d).radius(d / 2.0).fill(c.bg_accent);
                     let fade = Curve::tween(DOT_FADE, Easing::EASE_IN_OUT);
-                    button = button.child(dot.absolute(side - 5.0, -2.0).opacity(if open { 0.0 } else { 1.0 }).opacity_motion(fade));
+                    button = button.child(
+                        dot.absolute(side - 1.5 - d / 2.0, 1.5 - d / 2.0)
+                            .opacity(if open { 0.0 } else { 1.0 })
+                            .opacity_motion(fade),
+                    );
                 }
                 let x = if open && t.in_header { s.width() - self.padding[1] - side } else { lights };
                 let toggle_ctx = NarrowToggleCtx {

@@ -8,7 +8,7 @@
 
 use std::rc::Rc;
 
-use crate::el::{el, row};
+use crate::el::{el, row, text};
 use crate::{Color, El, LineCap, ResizeEdge, Shape};
 
 use super::{Caption, CaptionButton, CaptionState, Titlebar, linux};
@@ -37,6 +37,30 @@ const ROUND_PAD: f32 = 7.0;
 const ROUND_ALPHA: f32 = 0.1;
 const ROUND_HOVER_ALPHA: f32 = 0.15;
 const ROUND_PRESSED_ALPHA: f32 = 0.3;
+/// Windows 11 caption button hover wash fade-out duration (`150 ms` linear; hover enter and
+/// press transitions snap immediately).
+const HOVER_FADE_SECS: f32 = 0.15;
+/// Windows 11 close symbol cross-fade duration when leaving hover or press (`100 ms` linear).
+const CLOSE_SYMBOL_FADE_SECS: f32 = 0.1;
+/// libadwaita's round window control transition: `200 ms` `ease-out-quad`, proportionally
+/// shortened on mid-flight reversal.
+const ROUND_MOTION: crate::Anim =
+    crate::Curve::tween_proportional(0.2, crate::Easing::cubic(0.25, 0.46, 0.45, 0.94));
+/// Compact GPU system headerbar fill in linear sRGB (dark `#282828`, light `#EBEBEB`).
+const SYSTEM_BAR_DARK: Color = Color { r: 0.021_2, g: 0.021_2, b: 0.021_2, a: 1.0 };
+const SYSTEM_BAR_LIGHT: Color = Color { r: 0.830_8, g: 0.830_8, b: 0.830_8, a: 1.0 };
+/// Bottom hairline divider and title text alpha over the system headerbar.
+const SYSTEM_BAR_BORDER_ALPHA: f32 = 0.12;
+const SYSTEM_BAR_TITLE_ALPHA: f32 = 0.92;
+const SYSTEM_BAR_TITLE_SIZE: f32 = 13.0;
+const SYSTEM_BAR_TITLE_WEIGHT: f32 = 600.0;
+const SYSTEM_BAR_TITLE_PAD: f32 = 12.0;
+
+/// Snapped height, in view points, of Rune's compact GPU system headerbar at backing
+/// `window_scale` and `zoom`, shared between `FRAME_KEY` padding and `Cx::window_size`.
+pub(crate) fn system_bar_height(height: f32, window_scale: f32, zoom: f32) -> f32 {
+    (height * window_scale).round().max(1.0) / window_scale / zoom
+}
 
 /// A button's width and height in points at `scale`, each a whole number of pixels.
 pub(super) fn size(height: f32, scale: f32) -> (f32, f32) {
@@ -60,10 +84,27 @@ pub(super) fn round_width(n: usize, scale: f32) -> f32 {
 /// is the view's (device pixels per view point) and `zoom` its `Cx::zoom`: the buttons keep the
 /// window's size at every zoom, as Electron's `titleBarOverlay` does. A Linux frame's
 /// resize edges lie over the view and under the buttons.
-pub(crate) fn frame(root: El, caption: &Caption, symbol: Color, (scale, zoom): (f32, f32), fit_height: bool) -> El {
+pub(crate) fn frame(
+    root: El,
+    caption: &Caption,
+    title: Option<&str>,
+    dark: bool,
+    symbol: Color,
+    (scale, zoom): (f32, f32),
+    fit_height: bool,
+) -> El {
     let root = if fit_height { root.w_full() } else { root.w_full().h_full() };
     let shown = !caption.buttons().is_empty();
-    el().key(FRAME_KEY).child(root).children(caption.edges.any().then(|| edges(EDGES_KEY, zoom, caption.edges))).children(shown.then(|| buttons(caption, symbol, scale, zoom)))
+    let show_bar = caption.system_bar && !caption.hidden;
+    let window = scale / zoom;
+    let bar_h = system_bar_height(caption.height, window, zoom);
+    let outer = el().key(FRAME_KEY);
+    let outer = if show_bar { outer.pt(bar_h) } else { outer };
+    outer
+        .child(root)
+        .children(show_bar.then(|| system_headerbar(caption, title, dark, symbol, bar_h, (scale, zoom))))
+        .children(caption.edges.any().then(|| edges(EDGES_KEY, zoom, caption.edges)))
+        .children(shown.then(|| buttons(caption, symbol, scale, zoom)))
 }
 
 /// Wraps the view's root in [`FRAME_KEY`] with interior resize bands ([`SERVER_EDGES_KEY`]) over
@@ -78,6 +119,8 @@ pub(crate) fn resize_edges_frame(root: El, sides: linux::Sides, zoom: f32, fit_h
 
 /// The frame `frame` puts around the view's root.
 pub(crate) const FRAME_KEY: &str = "rune-frame";
+/// Rune's compact GPU system headerbar strip in it (default SSD-less Wayland windows).
+pub(crate) const HEADERBAR_KEY: &str = "rune-headerbar";
 /// The row of caption buttons in it.
 pub(crate) const BUTTONS_KEY: &str = "rune-caption";
 /// A Linux own-frame's resize edges in it (kept in `ModalScope`).
@@ -119,6 +162,52 @@ fn edges(key: &'static str, zoom: f32, sides: linux::Sides) -> El {
     if se { parts.extend(arms("se-x", "se-y", SouthEast, [None, None, near, near])); }
     el().key(key).dir(crate::Direction::Ltr).pin(near, near, near, near).children(parts)
 }
+/// Rune's compact 36 pt GPU system headerbar strip for default Wayland windows on compositors
+/// without server-side decorations: draggable titlebar fill, centered truncated window title
+/// clear of the button cluster, and a 1-device-pixel bottom hairline.
+fn system_headerbar(
+    caption: &Caption,
+    title: Option<&str>,
+    dark: bool,
+    symbol: Color,
+    bar_h: f32,
+    (scale, zoom): (f32, f32),
+) -> El {
+    let window = scale / zoom;
+    let bg = if dark { SYSTEM_BAR_DARK } else { SYSTEM_BAR_LIGHT };
+    let border = symbol.alpha(symbol.a * SYSTEM_BAR_BORDER_ALPHA);
+    let inset_x = (caption.width(window) / zoom) + SYSTEM_BAR_TITLE_PAD / zoom;
+    let title_el = title.filter(|t| !t.is_empty()).map(|t| {
+        text(t)
+            .key("rune-headerbar-title")
+            .font(crate::TextStyle::new(SYSTEM_BAR_TITLE_SIZE / zoom, SYSTEM_BAR_TITLE_WEIGHT))
+            .color(symbol.alpha(symbol.a * SYSTEM_BAR_TITLE_ALPHA))
+            .truncate()
+            .a11y_hidden()
+    });
+    let hairline = el()
+        .key("rune-headerbar-divider")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .h(1.0 / scale)
+        .fill(border)
+        .a11y_hidden();
+    let bar = row()
+        .key(HEADERBAR_KEY)
+        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+        .h(bar_h)
+        .px(inset_x)
+        .center()
+        .fill(bg)
+        .preserve_focus_on_press(true)
+        .children(title_el)
+        .child(hairline);
+    if caption.maximized || caption.maximizable {
+        bar.window_drag()
+    } else {
+        bar.window_drag_only()
+    }
+}
+
 /// The buttons pinned to the frame's top-right corner (top-left mirrored), over everything the
 /// view drew.
 fn buttons(caption: &Caption, symbol: Color, scale: f32, zoom: f32) -> El {
@@ -136,23 +225,82 @@ fn buttons(caption: &Caption, symbol: Color, scale: f32, zoom: f32) -> El {
 
 fn caption_button(caption: &Caption, button: CaptionButton, symbol: Color, (w, h): (f32, f32), scales: (f32, f32)) -> El {
     let enabled = caption.enabled(button);
-    let (hovered, pressed) = match caption.state {
-        CaptionState::Pressed { button: b, over: true } if b == button => (true, true),
-        CaptionState::Hovered(b) if b == button => (true, false),
-        _ => (false, false),
+    if !enabled {
+        let ink = symbol.alpha(symbol.a * DISABLED_ALPHA);
+        return button_el(caption, button)
+            .size(w, h)
+            .child(symbol_el(button, caption.maximized, ink, (w, h), scales).key("symbol"));
+    }
+    let hovered_only = matches!(caption.state, CaptionState::Hovered(b) if b == button);
+    let pressed_over = matches!(caption.state, CaptionState::Pressed { button: b, over: true } if b == button);
+    let pressing = matches!(caption.state, CaptionState::Pressed { button: b, .. } if b == button);
+    let (hover_fill, press_fill) = match button {
+        CaptionButton::Close => (CLOSE_RED, CLOSE_RED.alpha(CLOSE_PRESSED_ALPHA)),
+        _ => (symbol.alpha(symbol.a * HOVER_ALPHA), symbol.alpha(symbol.a * PRESSED_ALPHA)),
     };
-    let (fill, ink) = match button {
-        _ if !enabled => (Color::TRANSPARENT, symbol.alpha(symbol.a * DISABLED_ALPHA)),
-        CaptionButton::Close if pressed => (CLOSE_RED.alpha(CLOSE_PRESSED_ALPHA), Color::WHITE),
-        CaptionButton::Close if hovered => (CLOSE_RED, Color::WHITE),
-        _ if pressed => (symbol.alpha(symbol.a * PRESSED_ALPHA), symbol),
-        _ if hovered => (symbol.alpha(symbol.a * HOVER_ALPHA), symbol),
-        _ => (Color::TRANSPARENT, symbol),
+    // Omit hover-wash while pressing (with Transition::none()) so pressing cancels any in-flight
+    // hover-leave fade on frame 0 — even alongside a simultaneous Tx::instant() commit — and never
+    // stacks behind press-wash.
+    let hover_wash = (!pressing).then(|| {
+        let hover_motion = if hovered_only {
+            crate::Anim::INSTANT
+        } else {
+            crate::Curve::tween_proportional(HOVER_FADE_SECS, crate::Easing::LINEAR)
+        };
+        el()
+            .key("hover-wash")
+            .absolute(0.0, 0.0)
+            .size(w, h)
+            .fill(hover_fill)
+            .opacity(if hovered_only { 1.0 } else { 0.0 })
+            .opacity_motion(hover_motion)
+            .transition(crate::Transition::none())
+            .a11y_hidden()
+    });
+    let press_wash = el()
+        .key("press-wash")
+        .absolute(0.0, 0.0)
+        .size(w, h)
+        .fill(press_fill)
+        .opacity(if pressed_over { 1.0 } else { 0.0 })
+        .opacity_motion(crate::Anim::INSTANT)
+        .a11y_hidden();
+    let symbol_node = if button == CaptionButton::Close {
+        let active = hovered_only || pressed_over;
+        let symbol_motion = if active {
+            crate::Anim::INSTANT
+        } else {
+            crate::Curve::tween_proportional(CLOSE_SYMBOL_FADE_SECS, crate::Easing::LINEAR)
+        };
+        el()
+            .key("symbols")
+            .absolute(0.0, 0.0)
+            .size(w, h)
+            .dissolve()
+            .a11y_hidden()
+            .child(
+                symbol_el(button, caption.maximized, symbol, (w, h), scales)
+                    .key("symbol")
+                    .opacity(if active { 0.0 } else { 1.0 })
+                    .opacity_motion(symbol_motion),
+            )
+            .child(
+                symbol_el(button, caption.maximized, Color::WHITE, (w, h), scales)
+                    .key("symbol-active")
+                    .opacity(if active { 1.0 } else { 0.0 })
+                    .opacity_motion(symbol_motion),
+            )
+    } else {
+        symbol_el(button, caption.maximized, symbol, (w, h), scales).key("symbol")
     };
-    let e = button_el(caption, button).size(w, h).fill(fill).child(symbol_el(button, caption.maximized, ink, (w, h), scales));
+    let e = button_el(caption, button)
+        .size(w, h)
+        .motion_intent(crate::MotionIntent::CUT | crate::MotionIntent::COMPOSITE)
+        .children(hover_wash)
+        .child(press_wash)
+        .child(symbol_node);
     // The mouse presses them through the window procedure; assistive technology invokes these.
-    // A dimmed button has nothing to invoke.
-    if enabled { acting(e, button) } else { e }
+    acting(e, button)
 }
 
 /// A Linux frame's buttons: round, in a row at the frame's top-right corner (top-left
@@ -180,7 +328,17 @@ fn round_button(caption: &Caption, button: CaptionButton, symbol: Color, d: f32,
     let ink = if enabled { symbol } else { wash(DISABLED_ALPHA) };
     let e = button_el(caption, button).size(d, d).radius(d / 2.0).fill(wash(ROUND_ALPHA))
         .child(symbol_el(button, caption.maximized, ink, (d, d), scales));
-    if enabled { acting(e.hover_fill(wash(ROUND_HOVER_ALPHA)).press_fill(wash(ROUND_PRESSED_ALPHA)), button) } else { e }
+    if enabled {
+        acting(
+            e.hover_fill(wash(ROUND_HOVER_ALPHA))
+                .press_fill(wash(ROUND_PRESSED_ALPHA))
+                .hover_motion(ROUND_MOTION, ROUND_MOTION)
+                .press_motion(ROUND_MOTION, ROUND_MOTION),
+            button,
+        )
+    } else {
+        e
+    }
 }
 
 /// A caption button's element, keyed and named for assistive technology: the same on both frames.

@@ -7,7 +7,7 @@ use super::storage::{
 };
 use super::{
     Anim, Animatable, Color, FxMap, Handover, NONE, Node, NodeId, Path, Presented, PropId, Rect,
-    Rest, Reveal, Scene, TrackId, Vec2, lanes, prop,
+    Rest, Reveal, Scene, SceneIndex, TrackId, Vec2, encode_resting, lanes, prop,
 };
 
 const IDLE_OUT_CAP: usize = 256;
@@ -58,17 +58,17 @@ impl Scene {
     /// idle and empty, their capacity shrinks down to at most 256 entries. Idempotent: a second
     /// call allocates and moves nothing.
     pub fn shrink_to_live(&mut self) {
-        let live = self.index.len();
-        let node_floor = if self.nodes.len() > live {
-            live.saturating_add(live / 2).max(64)
+        let total_live = self.index.len();
+        let active_live = self.materialized_len();
+        let node_floor = if self.nodes.len() > active_live {
+            active_live.saturating_add(active_live / 2).max(64)
         } else {
-            live.saturating_mul(2).max(64)
+            active_live.saturating_mul(2).max(64)
         };
-        let index_floor = live.saturating_mul(2).max(64);
 
         // 1. Always safe even during active loops: trim overshot transient and side buffers
         //    without ever erasing unread `out`/`paint_changed` entries.
-        let out_floor = live.clamp(16, IDLE_OUT_CAP);
+        let out_floor = active_live.clamp(16, IDLE_OUT_CAP);
         if !self.store.is_animating_any() {
             let out_target = self.out.len().max(out_floor);
             if self.out.capacity() > out_target {
@@ -99,7 +99,6 @@ impl Scene {
         let nodes_sparse = self.nodes.capacity() > node_floor
             || self.rests.capacity() > node_floor
             || self.free.capacity() > 64
-            || self.index.capacity() > index_floor
             || self.order.capacity() > node_floor
             || self.order_pos.capacity() > node_floor
             || self.dirty_slots.capacity() > node_floor;
@@ -107,8 +106,8 @@ impl Scene {
         if nodes_sparse {
             let old_len = self.nodes.len();
             let mut remap = vec![NONE; old_len];
-            let mut new_nodes = Vec::with_capacity(live);
-            let mut new_rests = Vec::with_capacity(live);
+            let mut new_nodes = Vec::with_capacity(active_live);
+            let mut new_rests = Vec::with_capacity(active_live);
             for (old_idx, (node, rest)) in self.nodes.drain(..).zip(self.rests.drain(..)).enumerate() {
                 if !node.is_alive() {
                     continue;
@@ -121,7 +120,24 @@ impl Scene {
             let map_slot = |slot: u32| -> u32 {
                 if slot == NONE { NONE } else { remap[slot as usize] }
             };
-            let mut new_index = FxMap::with_capacity_and_hasher(live, Default::default());
+            let dense_cap = SceneIndex::dense_cap_for(total_live);
+            let mut max_dense_plus_one = 0usize;
+            let mut sparse_count = 0usize;
+            for node in &new_nodes {
+                match usize::try_from(node.id.0) {
+                    Ok(idx) if idx < dense_cap => max_dense_plus_one = max_dense_plus_one.max(idx + 1),
+                    _ => sparse_count += 1,
+                }
+            }
+            for rn in &self.resting.nodes {
+                if rn.is_alive() {
+                    match usize::try_from(rn.id.0) {
+                        Ok(idx) if idx < dense_cap => max_dense_plus_one = max_dense_plus_one.max(idx + 1),
+                        _ => sparse_count += 1,
+                    }
+                }
+            }
+            let mut new_index = SceneIndex::with_exact_parts(max_dense_plus_one, sparse_count);
             for (i, node) in new_nodes.iter_mut().enumerate() {
                 node.parent = map_slot(node.parent);
                 node.first_child = map_slot(node.first_child);
@@ -130,13 +146,19 @@ impl Scene {
                 node.prev_sibling = map_slot(node.prev_sibling);
                 new_index.insert(node.id.0, i as u32);
             }
+            for (ri, rn) in self.resting.nodes.iter().enumerate() {
+                if rn.is_alive() {
+                    new_index.insert(rn.id.0, encode_resting(ri));
+                }
+            }
             self.root_head = map_slot(self.root_head);
             self.root_tail = map_slot(self.root_tail);
             self.nodes = new_nodes;
             self.rests = new_rests;
             self.index = new_index;
             self.free = Vec::new();
-            let dense_floor = live.max(16);
+            self.remap_resting_active_parents(&remap);
+            let dense_floor = active_live.max(16);
             if self.order_dirty {
                 self.order.clear();
                 if self.order.capacity() > node_floor {
@@ -209,9 +231,14 @@ impl Scene {
         shrink_map(&mut self.ride_verticals, 16);
         shrink_map(&mut self.presented_extras, 16);
 
+        // 2b. Compact lazy resting storage, trim sparse resting buffers, and shrink the hybrid
+        //     node index (demoting any surviving high dense keys above dense_cap into sparse).
+        self.compact_resting();
+        self.index.shrink_to_live();
+
         // 3. Compact interned transitions, base visuals, and dense active presence slab.
-        self.transitions.compact(&mut self.nodes);
-        self.visuals.compact(&mut self.nodes);
+        self.transitions.compact_with_resting(&mut self.nodes, &mut self.resting.nodes);
+        self.visuals.compact_with_resting(&mut self.nodes, &mut self.resting.nodes);
         self.presences.compact(&mut self.nodes);
 
         // 4. Retire settled built-in tracks that have returned to each resting `Present` node's
@@ -404,7 +431,7 @@ impl Scene {
             self.nodes.capacity().saturating_mul(size_of::<Node>()),
             self.rests.capacity().saturating_mul(size_of::<Rest>()),
             self.free.capacity().saturating_mul(size_of::<u32>()),
-            self.index.capacity().saturating_mul(size_of::<(u64, u32)>() + 1),
+            self.index.estimated_bytes(),
             self.order.capacity().saturating_mul(size_of::<u32>()),
             self.order_pos.capacity().saturating_mul(size_of::<u32>()),
             self.dirty_slots.capacity().saturating_mul(size_of::<u32>()),
@@ -430,6 +457,7 @@ impl Scene {
             self.transition_motion.capacity().saturating_mul(size_of::<(u64, (Anim, Anim))>() + 1),
             self.transition_opacity_motion.capacity().saturating_mul(size_of::<(u64, (Anim, Anim))>() + 1),
             self.presence_opacity_tracks.capacity().saturating_mul(size_of::<(u64, TrackId)>() + 1),
+            self.resting.estimated_bytes(),
         ]
         .into_iter()
         .fold(0usize, usize::saturating_add)

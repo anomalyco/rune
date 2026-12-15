@@ -1,0 +1,1 @@
+- Fixed `Tx::live_only` being ignored in `App::on_ime` (including `Ime::*`, `finish_composition`, and iOS soft-keyboard `App` targets) while keeping focused `text_input` IME commits and press/drag composition handoff isolated (#7083).

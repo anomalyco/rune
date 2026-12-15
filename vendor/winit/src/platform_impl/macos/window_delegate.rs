@@ -5,26 +5,33 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use core_graphics::display::{CGDisplay, CGPoint};
 use monitor::VideoModeHandle;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAppKitVersionNumber, NSAppKitVersionNumber10_12, NSAppearance, NSAppearanceCustomization,
     NSAppearanceNameAqua, NSApplication, NSApplicationPresentationOptions, NSBackingStoreType,
-    NSColor, NSDraggingDestination, NSFilenamesPboardType, NSPasteboard,
-    NSRequestUserAttentionType, NSScreen, NSView, NSWindowButton, NSWindowDelegate,
+    NSColor, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSFilenamesPboardType,
+    NSRequestUserAttentionType, NSScreen, NSView, NSWindow, NSWindowButton, NSWindowDelegate,
     NSWindowFullScreenButton, NSWindowLevel, NSWindowOcclusionState, NSWindowOrderingMode,
     NSWindowSharingType, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
+use objc2_core_foundation::{CGFloat, CGPoint};
+use objc2_core_graphics::{
+    kCGDisplayBlendNormal, kCGDisplayBlendSolidColor, kCGDisplayFadeReservationInvalidToken,
+    kCGFloatingWindowLevel, kCGNormalWindowLevel, CGAcquireDisplayFadeReservation,
+    CGAssociateMouseAndMouseCursorPosition, CGDisplayCapture, CGDisplayFade, CGDisplayRelease,
+    CGDisplaySetDisplayMode, CGError, CGReleaseDisplayFadeReservation,
+    CGRestorePermanentDisplayConfiguration, CGShieldingWindowLevel, CGWarpMouseCursorPosition,
+};
 use objc2_foundation::{
-    ns_string, CGFloat, MainThreadMarker, NSArray, NSCopying, NSDictionary, NSKeyValueChangeKey,
-    NSKeyValueChangeNewKey, NSKeyValueChangeOldKey, NSKeyValueObservingOptions, NSObject,
+    ns_string, NSArray, NSDictionary, NSKeyValueChangeKey, NSKeyValueChangeNewKey,
+    NSKeyValueChangeOldKey, NSKeyValueObservingOptions, NSNotification, NSObject,
     NSObjectNSDelayedPerforming, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint,
     NSRect, NSSize, NSString,
 };
-use tracing::{trace, warn};
+use crate::tracing::{trace, warn};
 
 use super::app_state::ApplicationDelegate;
 use super::cursor::cursor_from_icon;
@@ -100,6 +107,9 @@ pub(crate) struct State {
     decorations: Cell<bool>,
     resizable: Cell<bool>,
     maximized: Cell<bool>,
+    /// Explicit `set_maximized` request deferred while fullscreen is active or pending,
+    /// preserved across `windowWillEnterFullScreen:` so exiting fullscreen restores it.
+    deferred_maximized: Cell<Option<bool>>,
 
     /// Presentation options saved before entering `set_simple_fullscreen`, and
     /// restored upon exiting it. Also used when transitioning from Borderless to
@@ -113,6 +123,9 @@ pub(crate) struct State {
     /// This field tracks the current fullscreen state of the window
     /// (as seen by `WindowDelegate`).
     fullscreen: RefCell<Option<Fullscreen>>,
+    /// Fullscreen request deferred while the window is hidden (`!isVisible()`),
+    /// flushed right before the window is ordered front.
+    pending_fullscreen: RefCell<Option<Fullscreen>>,
     // If it is attempted to toggle fullscreen when in_fullscreen_transition is true,
     // Set target_fullscreen and do after fullscreen transition is end.
     target_fullscreen: RefCell<Option<Option<Fullscreen>>>,
@@ -127,34 +140,33 @@ pub(crate) struct State {
     is_simple_fullscreen: Cell<bool>,
     saved_style: Cell<Option<NSWindowStyleMask>>,
     is_borderless_game: Cell<bool>,
+    /// Whether this window requested initial focus (`WindowAttributes::active` or a later
+    /// `set_visible(true)` / `focus_window()` call) before `applicationDidFinishLaunching:`.
+    initial_active: Cell<bool>,
 }
 
-declare_class!(
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "WinitWindowDelegate"]
+    #[ivars = State]
     pub(crate) struct WindowDelegate;
-
-    unsafe impl ClassType for WindowDelegate {
-        type Super = NSObject;
-        type Mutability = mutability::MainThreadOnly;
-        const NAME: &'static str = "WinitWindowDelegate";
-    }
-
-    impl DeclaredClass for WindowDelegate {
-        type Ivars = State;
-    }
 
     unsafe impl NSObjectProtocol for WindowDelegate {}
 
     unsafe impl NSWindowDelegate for WindowDelegate {
-        #[method(windowShouldClose:)]
-        fn window_should_close(&self, _: Option<&AnyObject>) -> bool {
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _: Option<&NSWindow>) -> bool {
             trace_scope!("windowShouldClose:");
             self.queue_event(WindowEvent::CloseRequested);
             false
         }
 
-        #[method(windowWillClose:)]
-        fn window_will_close(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _: Option<&NSNotification>) {
             trace_scope!("windowWillClose:");
+            self.ivars().pending_fullscreen.replace(None);
+            self.ivars().deferred_maximized.set(None);
             self.ivars().fullscreen_hide.set(FullscreenHideState::Windowed);
             // `setDelegate:` retains the previous value and then autoreleases it
             autoreleasepool(|_| {
@@ -165,36 +177,36 @@ declare_class!(
             self.queue_event(WindowEvent::Destroyed);
         }
 
-        #[method(windowDidResize:)]
-        fn window_did_resize(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidResize:");
             // NOTE: WindowEvent::Resized is reported in frameDidChange.
             self.emit_move_event();
         }
 
-        #[method(windowWillStartLiveResize:)]
-        fn window_will_start_live_resize(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowWillStartLiveResize:))]
+        fn window_will_start_live_resize(&self, _: Option<&NSNotification>) {
             trace_scope!("windowWillStartLiveResize:");
 
             let increments = self.ivars().resize_increments.get();
             self.set_resize_increments_inner(increments);
         }
 
-        #[method(windowDidEndLiveResize:)]
-        fn window_did_end_live_resize(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowDidEndLiveResize:))]
+        fn window_did_end_live_resize(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidEndLiveResize:");
             self.set_resize_increments_inner(NSSize::new(1., 1.));
         }
 
         // This won't be triggered if the move was part of a resize.
-        #[method(windowDidMove:)]
-        fn window_did_move(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowDidMove:))]
+        fn window_did_move(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidMove:");
             self.emit_move_event();
         }
 
-        #[method(windowDidChangeBackingProperties:)]
-        fn window_did_change_backing_properties(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowDidChangeBackingProperties:))]
+        fn window_did_change_backing_properties(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidChangeBackingProperties:");
             let scale_factor = self.scale_factor();
             if scale_factor == self.ivars().previous_scale_factor.get() {
@@ -209,16 +221,16 @@ declare_class!(
             });
         }
 
-        #[method(windowDidBecomeKey:)]
-        fn window_did_become_key(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidBecomeKey:");
             // TODO: center the cursor if the window had mouse grab when it
             // lost focus
             self.queue_event(WindowEvent::Focused(true));
         }
 
-        #[method(windowDidResignKey:)]
-        fn window_did_resign_key(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidResignKey:");
             // It happens rather often, e.g. when the user is Cmd+Tabbing, that the
             // NSWindowDelegate will receive a didResignKey event despite no event
@@ -233,11 +245,15 @@ declare_class!(
         }
 
         /// Invoked when before enter fullscreen
-        #[method(windowWillEnterFullScreen:)]
-        fn window_will_enter_fullscreen(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowWillEnterFullScreen:))]
+        fn window_will_enter_fullscreen(&self, _: Option<&NSNotification>) {
             trace_scope!("windowWillEnterFullScreen:");
 
-            self.ivars().maximized.set(self.is_zoomed());
+            let maximized = fullscreen_entry_maximized(
+                self.ivars().deferred_maximized.take(),
+                || self.is_zoomed(),
+            );
+            self.ivars().maximized.set(maximized);
             let mut fullscreen = self.ivars().fullscreen.borrow_mut();
             match &*fullscreen {
                 // Exclusive mode sets the state in `set_fullscreen` as the user
@@ -261,8 +277,8 @@ declare_class!(
         }
 
         /// Invoked when before exit fullscreen
-        #[method(windowWillExitFullScreen:)]
-        fn window_will_exit_fullscreen(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowWillExitFullScreen:))]
+        fn window_will_exit_fullscreen(&self, _: Option<&NSNotification>) {
             trace_scope!("windowWillExitFullScreen:");
 
             self.ivars().in_fullscreen_transition.set(true);
@@ -270,10 +286,10 @@ declare_class!(
             self.apply_fullscreen_hide_action(action);
         }
 
-        #[method(window:willUseFullScreenPresentationOptions:)]
+        #[unsafe(method(window:willUseFullScreenPresentationOptions:))]
         fn window_will_use_fullscreen_presentation_options(
             &self,
-            _: Option<&AnyObject>,
+            _: Option<&NSWindow>,
             proposed_options: NSApplicationPresentationOptions,
         ) -> NSApplicationPresentationOptions {
             trace_scope!("window:willUseFullScreenPresentationOptions:");
@@ -288,17 +304,17 @@ declare_class!(
             let mut options = proposed_options;
             let fullscreen = self.ivars().fullscreen.borrow();
             if let Some(Fullscreen::Exclusive(_)) = &*fullscreen {
-                options = NSApplicationPresentationOptions::NSApplicationPresentationFullScreen
-                    | NSApplicationPresentationOptions::NSApplicationPresentationHideDock
-                    | NSApplicationPresentationOptions::NSApplicationPresentationHideMenuBar;
+                options = NSApplicationPresentationOptions::FullScreen
+                    | NSApplicationPresentationOptions::HideDock
+                    | NSApplicationPresentationOptions::HideMenuBar;
             }
 
             options
         }
 
         /// Invoked when entered fullscreen
-        #[method(windowDidEnterFullScreen:)]
-        fn window_did_enter_fullscreen(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn window_did_enter_fullscreen(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidEnterFullScreen:");
             self.ivars().initial_fullscreen.set(false);
             self.ivars().in_fullscreen_transition.set(false);
@@ -314,8 +330,8 @@ declare_class!(
         }
 
         /// Invoked when exited fullscreen
-        #[method(windowDidExitFullScreen:)]
-        fn window_did_exit_fullscreen(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_fullscreen(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidExitFullScreen:");
 
             self.restore_state_from_fullscreen();
@@ -347,8 +363,8 @@ declare_class!(
         /// due to being in the midst of handling some other animation or user gesture.
         /// This method indicates that there was an error, and you should clean up any
         /// work you may have done to prepare to enter full-screen mode.
-        #[method(windowDidFailToEnterFullScreen:)]
-        fn window_did_fail_to_enter_fullscreen(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowDidFailToEnterFullScreen:))]
+        fn window_did_fail_to_enter_fullscreen(&self, _: Option<&NSWindow>) {
             trace_scope!("windowDidFailToEnterFullScreen:");
             self.ivars().in_fullscreen_transition.set(false);
             self.ivars().target_fullscreen.replace(None);
@@ -373,8 +389,8 @@ declare_class!(
         }
 
         /// Invoked when fail to exit fullscreen
-        #[method(windowDidFailToExitFullScreen:)]
-        fn window_did_fail_to_exit_fullscreen(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowDidFailToExitFullScreen:))]
+        fn window_did_fail_to_exit_fullscreen(&self, _: Option<&NSWindow>) {
             trace_scope!("windowDidFailToExitFullScreen:");
             self.ivars().in_fullscreen_transition.set(false);
             self.ivars().target_fullscreen.replace(None);
@@ -391,15 +407,15 @@ declare_class!(
         }
 
         // Invoked when the occlusion state of the window changes
-        #[method(windowDidChangeOcclusionState:)]
-        fn window_did_change_occlusion_state(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion_state(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidChangeOcclusionState:");
             let visible = self.window().occlusionState().contains(NSWindowOcclusionState::Visible);
             self.queue_event(WindowEvent::Occluded(!visible));
         }
 
-        #[method(windowDidChangeScreen:)]
-        fn window_did_change_screen(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(windowDidChangeScreen:))]
+        fn window_did_change_screen(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidChangeScreen:");
             let is_simple_fullscreen = self.ivars().is_simple_fullscreen.get();
             if is_simple_fullscreen {
@@ -412,73 +428,80 @@ declare_class!(
 
     unsafe impl NSDraggingDestination for WindowDelegate {
         /// Invoked when the dragged image enters destination bounds or frame
-        #[method(draggingEntered:)]
-        fn dragging_entered(&self, sender: &NSObject) -> bool {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
             trace_scope!("draggingEntered:");
 
             use std::path::PathBuf;
 
-            let pb: Retained<NSPasteboard> = unsafe { msg_send_id![sender, draggingPasteboard] };
-            let filenames = match pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
-                Some(filenames) => filenames,
-                None => return false.into(),
-            };
-            let filenames: Retained<NSArray<NSString>> = unsafe { Retained::cast(filenames) };
+            let pb = sender.draggingPasteboard();
+            #[allow(deprecated)]
+            if let Some(filenames) = pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
+                let filenames: Retained<NSArray<NSString>> =
+                    unsafe { Retained::cast_unchecked(filenames) };
 
-            filenames.into_iter().for_each(|file| {
-                let path = PathBuf::from(file.to_string());
-                self.queue_event(WindowEvent::HoveredFile(path));
-            });
+                filenames.into_iter().for_each(|file| {
+                    let path = PathBuf::from(file.to_string());
+                    self.queue_event(WindowEvent::HoveredFile(path));
+                });
 
-            true
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::None
+            }
         }
 
         /// Invoked when the image is released
-        #[method(prepareForDragOperation:)]
-        fn prepare_for_drag_operation(&self, _sender: &NSObject) -> bool {
+        #[unsafe(method(prepareForDragOperation:))]
+        fn prepare_for_drag_operation(
+            &self,
+            _sender: &ProtocolObject<dyn NSDraggingInfo>,
+        ) -> bool {
             trace_scope!("prepareForDragOperation:");
             true
         }
 
         /// Invoked after the released image has been removed from the screen
-        #[method(performDragOperation:)]
-        fn perform_drag_operation(&self, sender: &NSObject) -> bool {
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
             trace_scope!("performDragOperation:");
 
             use std::path::PathBuf;
 
-            let pb: Retained<NSPasteboard> = unsafe { msg_send_id![sender, draggingPasteboard] };
-            let filenames = match pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
-                Some(filenames) => filenames,
-                None => return false.into(),
-            };
-            let filenames: Retained<NSArray<NSString>> = unsafe { Retained::cast(filenames) };
+            let pb = sender.draggingPasteboard();
+            #[allow(deprecated)]
+            if let Some(filenames) = pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
+                let filenames: Retained<NSArray<NSString>> =
+                    unsafe { Retained::cast_unchecked(filenames) };
 
-            filenames.into_iter().for_each(|file| {
-                let path = PathBuf::from(file.to_string());
-                self.queue_event(WindowEvent::DroppedFile(path));
-            });
+                filenames.into_iter().for_each(|file| {
+                    let path = PathBuf::from(file.to_string());
+                    self.queue_event(WindowEvent::DroppedFile(path));
+                });
 
-            true
+                true
+            } else {
+                false
+            }
         }
 
         /// Invoked when the dragging operation is complete
-        #[method(concludeDragOperation:)]
-        fn conclude_drag_operation(&self, _sender: Option<&NSObject>) {
+        #[unsafe(method(concludeDragOperation:))]
+        fn conclude_drag_operation(&self, _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
             trace_scope!("concludeDragOperation:");
         }
 
         /// Invoked when the dragging operation is cancelled
-        #[method(draggingExited:)]
-        fn dragging_exited(&self, _sender: Option<&NSObject>) {
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
             trace_scope!("draggingExited:");
             self.queue_event(WindowEvent::HoveredFileCancelled);
         }
     }
 
     // Key-Value Observing
-    unsafe impl WindowDelegate {
-        #[method(observeValueForKeyPath:ofObject:change:context:)]
+    impl WindowDelegate {
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
         fn observe_value(
             &self,
             key_path: Option<&NSString>,
@@ -491,28 +514,23 @@ declare_class!(
             // in the future we might want to observe other key paths.
             if key_path == Some(ns_string!("effectiveAppearance")) {
                 let change = change.expect("requested a change dictionary in `addObserver`, but none was provided");
-                let old = change.get(unsafe { NSKeyValueChangeOldKey }).expect("requested change dictionary did not contain `NSKeyValueChangeOldKey`");
-                let new = change.get(unsafe { NSKeyValueChangeNewKey }).expect("requested change dictionary did not contain `NSKeyValueChangeNewKey`");
+                let old = change.objectForKey(unsafe { NSKeyValueChangeOldKey }).expect("requested change dictionary did not contain `NSKeyValueChangeOldKey`");
+                let new = change.objectForKey(unsafe { NSKeyValueChangeNewKey }).expect("requested change dictionary did not contain `NSKeyValueChangeNewKey`");
 
-                // SAFETY: The value of `effectiveAppearance` is `NSAppearance`
-                let old: *const AnyObject = old;
-                let old: *const NSAppearance = old.cast();
-                let old: &NSAppearance = unsafe { &*old };
-                let new: *const AnyObject = new;
-                let new: *const NSAppearance = new.cast();
-                let new: &NSAppearance = unsafe { &*new };
+                let old = old.downcast::<NSAppearance>().expect("effectiveAppearance old value must be NSAppearance");
+                let new = new.downcast::<NSAppearance>().expect("effectiveAppearance new value must be NSAppearance");
 
-                trace!(old = %unsafe { old.name() }, new = %unsafe { new.name() }, "effectiveAppearance changed");
+                trace!(old = %old.name(), new = %new.name(), "effectiveAppearance changed");
 
                 // Ignore the change if the window's theme is customized by the user (since in that
                 // case the `effectiveAppearance` is only emitted upon said customization, and then
                 // it's triggered directly by a user action, and we don't want to emit the event).
-                if unsafe { self.window().appearance() }.is_some() {
+                if self.window().appearance().is_some() {
                     return;
                 }
 
-                let old = appearance_to_theme(old);
-                let new = appearance_to_theme(new);
+                let old = appearance_to_theme(&old);
+                let new = appearance_to_theme(&new);
                 // Check that the theme changed in Winit's terms (the theme might have changed on
                 // other parameters, such as level of contrast, but the event should not be emitted
                 // in those cases).
@@ -613,11 +631,11 @@ fn new_window(
         }
 
         let window: Option<Retained<WinitWindow>> = unsafe {
-            msg_send_id![
-                super(mtm.alloc().set_ivars(())),
+            msg_send![
+                super(mtm.alloc::<WinitWindow>().set_ivars(())),
                 initWithContentRect: frame,
                 styleMask: masks,
-                backing: NSBackingStoreType::NSBackingStoreBuffered,
+                backing: NSBackingStoreType::Buffered,
                 defer: false,
             ]
         };
@@ -637,22 +655,22 @@ fn new_window(
         }
 
         if attrs.content_protected {
-            window.setSharingType(NSWindowSharingType::NSWindowSharingNone);
+            window.setSharingType(NSWindowSharingType::None);
         }
 
         if attrs.platform_specific.titlebar_transparent {
             window.setTitlebarAppearsTransparent(true);
         }
         if attrs.platform_specific.title_hidden {
-            window.setTitleVisibility(NSWindowTitleVisibility::NSWindowTitleHidden);
+            window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         }
         if attrs.platform_specific.titlebar_buttons_hidden {
             for titlebar_button in &[
                 #[allow(deprecated)]
                 NSWindowFullScreenButton,
-                NSWindowButton::NSWindowMiniaturizeButton,
-                NSWindowButton::NSWindowCloseButton,
-                NSWindowButton::NSWindowZoomButton,
+                NSWindowButton::MiniaturizeButton,
+                NSWindowButton::CloseButton,
+                NSWindowButton::ZoomButton,
             ] {
                 if let Some(button) = window.standardWindowButton(*titlebar_button) {
                     button.setHidden(true);
@@ -664,7 +682,7 @@ fn new_window(
         }
 
         if !attrs.enabled_buttons.contains(WindowButtons::MAXIMIZE) {
-            if let Some(button) = window.standardWindowButton(NSWindowButton::NSWindowZoomButton) {
+            if let Some(button) = window.standardWindowButton(NSWindowButton::ZoomButton) {
                 button.setEnabled(false);
             }
         }
@@ -705,14 +723,12 @@ fn new_window(
         if attrs.transparent {
             window.setOpaque(false);
             // See `set_transparent` for details on why we do this.
-            window.setBackgroundColor(unsafe { Some(&NSColor::clearColor()) });
+            window.setBackgroundColor(Some(&NSColor::clearColor()));
         }
 
         // register for drag and drop operations.
-        window
-            .registerForDraggedTypes(&NSArray::from_id_slice(&[
-                unsafe { NSFilenamesPboardType }.copy()
-            ]));
+        #[allow(deprecated)]
+        window.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSFilenamesPboardType }]));
 
         Some(window)
     })
@@ -742,7 +758,7 @@ impl WindowDelegate {
                 // place in `winit` where we allow making a window a child window is
                 // right here, just after it's been created.
                 unsafe {
-                    parent.addChildWindow_ordered(&window, NSWindowOrderingMode::NSWindowAbove)
+                    parent.addChildWindow_ordered(&window, NSWindowOrderingMode::Above)
                 };
             },
             Some(raw) => panic!("invalid raw window handle {raw:?} on macOS"),
@@ -760,7 +776,7 @@ impl WindowDelegate {
         let scale_factor = window.backingScaleFactor() as _;
 
         if let Some(appearance) = theme_to_appearance(attrs.preferred_theme) {
-            unsafe { window.setAppearance(Some(&appearance)) };
+            window.setAppearance(Some(&appearance));
         }
 
         let delegate = mtm.alloc().set_ivars(State {
@@ -772,9 +788,11 @@ impl WindowDelegate {
             decorations: Cell::new(attrs.decorations),
             resizable: Cell::new(attrs.resizable),
             maximized: Cell::new(attrs.maximized),
+            deferred_maximized: Cell::new(None),
             save_presentation_opts: Cell::new(None),
             initial_fullscreen: Cell::new(attrs.fullscreen.is_some()),
             fullscreen: RefCell::new(None),
+            pending_fullscreen: RefCell::new(None),
             target_fullscreen: RefCell::new(None),
             in_fullscreen_transition: Cell::new(false),
             fullscreen_hide: Cell::new(FullscreenHideState::Windowed),
@@ -782,8 +800,9 @@ impl WindowDelegate {
             is_simple_fullscreen: Cell::new(false),
             saved_style: Cell::new(None),
             is_borderless_game: Cell::new(attrs.platform_specific.borderless_game),
+            initial_active: Cell::new(attrs.active),
         });
-        let delegate: Retained<WindowDelegate> = unsafe { msg_send_id![super(delegate), init] };
+        let delegate: Retained<WindowDelegate> = unsafe { msg_send![super(delegate), init] };
 
         if scale_factor != 1.0 {
             let delegate = delegate.clone();
@@ -800,8 +819,8 @@ impl WindowDelegate {
             window.addObserver_forKeyPath_options_context(
                 &delegate,
                 ns_string!("effectiveAppearance"),
-                NSKeyValueObservingOptions::NSKeyValueObservingOptionNew
-                    | NSKeyValueObservingOptions::NSKeyValueObservingOptionOld,
+                NSKeyValueObservingOptions::New
+                    | NSKeyValueObservingOptions::Old,
                 ptr::null_mut(),
             )
         };
@@ -835,7 +854,7 @@ impl WindowDelegate {
         }
 
         // Set fullscreen mode after we setup everything
-        delegate.set_fullscreen(attrs.fullscreen.map(Into::into));
+        delegate.set_fullscreen_inner(attrs.fullscreen.map(Into::into), attrs.visible);
 
         // Setting the window as key has to happen *after* we set the fullscreen
         // state, since otherwise we'll briefly see the window at normal size
@@ -859,7 +878,7 @@ impl WindowDelegate {
     #[track_caller]
     pub(super) fn view(&self) -> Retained<WinitView> {
         // SAFETY: The view inside WinitWindow is always `WinitView`
-        unsafe { Retained::cast(self.window().contentView().unwrap()) }
+        unsafe { Retained::cast_unchecked(self.window().contentView().unwrap()) }
     }
 
     #[track_caller]
@@ -935,9 +954,9 @@ impl WindowDelegate {
         // the background color. As such, to allow the window to be transparent, we must also set
         // the background color to one with an empty alpha channel.
         let color = if transparent {
-            unsafe { NSColor::clearColor() }
+            NSColor::clearColor()
         } else {
-            unsafe { NSColor::windowBackgroundColor() }
+            NSColor::windowBackgroundColor()
         };
 
         self.window().setBackgroundColor(Some(&color));
@@ -947,7 +966,7 @@ impl WindowDelegate {
         // NOTE: in general we want to specify the blur radius, but the choice of 80
         // should be a reasonable default.
         let radius = if blur { 80 } else { 0 };
-        let window_number = unsafe { self.window().windowNumber() };
+        let window_number = self.window().windowNumber();
         unsafe {
             ffi::CGSSetWindowBackgroundBlurRadius(
                 ffi::CGSMainConnectionID(),
@@ -975,26 +994,36 @@ impl WindowDelegate {
                 if has_winit_fullscreen {
                     self.set_fullscreen(None);
                 } else {
-                    self.window().setLevel(ffi::kCGNormalWindowLevel as NSWindowLevel);
+                    self.window().setLevel(kCGNormalWindowLevel as NSWindowLevel);
                     self.window().toggleFullScreen(None);
                 }
             },
         }
     }
 
+    pub(super) fn wants_initial_activation(&self) -> bool {
+        self.ivars().initial_active.get()
+    }
+
     pub fn cancel_pending_hide(&self) {
         let action = self.step_fullscreen_hide(FullscreenHideEvent::Show);
         self.apply_fullscreen_hide_action(action);
+        if let Some(fullscreen) = self.ivars().pending_fullscreen.take() {
+            self.set_fullscreen_inner(Some(fullscreen), true);
+        }
     }
 
     pub fn set_visible(&self, visible: bool) {
         match visible {
             true => {
+                self.ivars().initial_active.set(true);
                 self.cancel_pending_hide();
                 self.window().makeKeyAndOrderFront(None);
             },
             false => {
                 self.ivars().initial_fullscreen.set(false);
+                self.ivars().pending_fullscreen.replace(None);
+                self.ivars().deferred_maximized.set(None);
                 self.ivars().target_fullscreen.replace(None);
                 let style_mask_fullscreen =
                     self.window().styleMask().contains(NSWindowStyleMask::FullScreen);
@@ -1037,7 +1066,7 @@ impl WindowDelegate {
             NSPoint::new(position.x, position.y),
             self.window().frame().size,
         ));
-        unsafe { self.window().setFrameOrigin(point) };
+        self.window().setFrameOrigin(point);
     }
 
     #[inline]
@@ -1062,23 +1091,55 @@ impl WindowDelegate {
         None
     }
 
+    fn clamp_inner_size_if_restored(&self, clamp: impl FnOnce(NSSize) -> NSSize) {
+        let window = self.window();
+        if window.isMiniaturized()
+            || window.isZoomed()
+            || self.ivars().maximized.get()
+            || window.styleMask().contains(NSWindowStyleMask::FullScreen)
+            || self.ivars().fullscreen.borrow().is_some()
+            || self.ivars().pending_fullscreen.borrow().is_some()
+            || self.ivars().initial_fullscreen.get()
+            || self.ivars().in_fullscreen_transition.get()
+            || self.ivars().is_simple_fullscreen.get()
+        {
+            return;
+        }
+
+        let frame = window.frame();
+        let content_size = window.contentRectForFrameRect(frame).size;
+        let clamped_content = clamp(content_size);
+        if clamped_content == content_size {
+            return;
+        }
+        let clamped_outer = window
+            .frameRectForContentRect(NSRect::new(NSPoint::new(0.0, 0.0), clamped_content))
+            .size;
+        if let Some(new_frame) =
+            clamped_frame_preserving_top_left(frame, content_size, clamped_content, clamped_outer)
+        {
+            window.setFrame_display(new_frame, window.isVisible());
+        }
+    }
+
     pub fn set_min_inner_size(&self, dimensions: Option<Size>) {
         let dimensions =
             dimensions.unwrap_or(Size::Logical(LogicalSize { width: 0.0, height: 0.0 }));
         let min_size = dimensions.to_logical::<CGFloat>(self.scale_factor());
 
         let min_size = NSSize::new(min_size.width, min_size.height);
-        unsafe { self.window().setContentMinSize(min_size) };
+        self.window().setContentMinSize(min_size);
 
         // If necessary, resize the window to match constraint
-        let mut current_size = self.window().contentRectForFrameRect(self.window().frame()).size;
-        if current_size.width < min_size.width {
-            current_size.width = min_size.width;
-        }
-        if current_size.height < min_size.height {
-            current_size.height = min_size.height;
-        }
-        self.window().setContentSize(current_size);
+        self.clamp_inner_size_if_restored(|mut current_size| {
+            if current_size.width < min_size.width {
+                current_size.width = min_size.width;
+            }
+            if current_size.height < min_size.height {
+                current_size.height = min_size.height;
+            }
+            current_size
+        });
     }
 
     pub fn set_max_inner_size(&self, dimensions: Option<Size>) {
@@ -1090,17 +1151,18 @@ impl WindowDelegate {
         let max_size = dimensions.to_logical::<CGFloat>(scale_factor);
 
         let max_size = NSSize::new(max_size.width, max_size.height);
-        unsafe { self.window().setContentMaxSize(max_size) };
+        self.window().setContentMaxSize(max_size);
 
         // If necessary, resize the window to match constraint
-        let mut current_size = self.window().contentRectForFrameRect(self.window().frame()).size;
-        if max_size.width < current_size.width {
-            current_size.width = max_size.width;
-        }
-        if max_size.height < current_size.height {
-            current_size.height = max_size.height;
-        }
-        self.window().setContentSize(current_size);
+        self.clamp_inner_size_if_restored(|mut current_size| {
+            if max_size.width < current_size.width {
+                current_size.width = max_size.width;
+            }
+            if max_size.height < current_size.height {
+                current_size.height = max_size.height;
+            }
+            current_size
+        });
     }
 
     pub fn resize_increments(&self) -> Option<PhysicalSize<u32>> {
@@ -1177,7 +1239,7 @@ impl WindowDelegate {
         // We edit the button directly instead of using `NSResizableWindowMask`,
         // since that mask also affect the resizability of the window (which is
         // controllable by other means in `winit`).
-        if let Some(button) = self.window().standardWindowButton(NSWindowButton::NSWindowZoomButton)
+        if let Some(button) = self.window().standardWindowButton(NSWindowButton::ZoomButton)
         {
             button.setEnabled(buttons.contains(WindowButtons::MAXIMIZE));
         }
@@ -1191,7 +1253,7 @@ impl WindowDelegate {
         }
         if self
             .window()
-            .standardWindowButton(NSWindowButton::NSWindowZoomButton)
+            .standardWindowButton(NSWindowButton::ZoomButton)
             .map(|b| b.isEnabled())
             .unwrap_or(true)
         {
@@ -1230,8 +1292,12 @@ impl WindowDelegate {
         };
 
         // TODO: Do this for real https://stackoverflow.com/a/40922095/5435443
-        CGDisplay::associate_mouse_and_mouse_cursor_position(associate_mouse_cursor)
-            .map_err(|status| ExternalError::Os(os_error!(OsError::CGError(status))))
+        let status = CGAssociateMouseAndMouseCursorPosition(associate_mouse_cursor);
+        if status == CGError::Success {
+            Ok(())
+        } else {
+            Err(ExternalError::Os(os_error!(OsError::CGError(status))))
+        }
     }
 
     #[inline]
@@ -1258,10 +1324,14 @@ impl WindowDelegate {
             x: logical_cursor_position.x + window_position.x,
             y: logical_cursor_position.y + window_position.y,
         };
-        CGDisplay::warp_mouse_cursor_position(point)
-            .map_err(|e| ExternalError::Os(os_error!(OsError::CGError(e))))?;
-        CGDisplay::associate_mouse_and_mouse_cursor_position(true)
-            .map_err(|e| ExternalError::Os(os_error!(OsError::CGError(e))))?;
+        let status = CGWarpMouseCursorPosition(point);
+        if status != CGError::Success {
+            return Err(ExternalError::Os(os_error!(OsError::CGError(status))));
+        }
+        let status = CGAssociateMouseAndMouseCursorPosition(true);
+        if status != CGError::Success {
+            return Err(ExternalError::Os(os_error!(OsError::CGError(status))));
+        }
 
         Ok(())
     }
@@ -1325,6 +1395,7 @@ impl WindowDelegate {
     /// `toggleFullScreen:`
     pub(crate) fn restore_state_from_fullscreen(&self) {
         self.ivars().fullscreen.replace(None);
+        self.ivars().deferred_maximized.set(None);
 
         let maximized = self.ivars().maximized.get();
         let mask = self.saved_style();
@@ -1343,7 +1414,7 @@ impl WindowDelegate {
         if minimized {
             self.window().miniaturize(Some(self));
         } else {
-            unsafe { self.window().deminiaturize(Some(self)) };
+            self.window().deminiaturize(Some(self));
         }
     }
 
@@ -1355,8 +1426,34 @@ impl WindowDelegate {
     #[inline]
     pub fn set_maximized(&self, maximized: bool) {
         let mtm = MainThreadMarker::from(self);
+        let deferred = self.ivars().fullscreen.borrow().is_some()
+            || self.ivars().pending_fullscreen.borrow().is_some();
+        if deferred {
+            if maximized
+                && self.ivars().fullscreen.borrow().is_none()
+                && !self.window().isZoomed()
+            {
+                self.ivars().standard_frame.set(Some(self.window().frame()));
+            }
+            self.ivars().maximized.set(maximized);
+            self.ivars().deferred_maximized.set(Some(maximized));
+            // Handle it in window_did_exit_fullscreen
+            return;
+        }
+
+        let resizable = self.window().styleMask().contains(NSWindowStyleMask::Resizable);
+        let non_resizable_maximize_rect = if !resizable && maximized {
+            let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm)) else {
+                return;
+            };
+            Some(screen.visibleFrame())
+        } else {
+            None
+        };
+
         let is_zoomed = self.is_zoomed();
         if is_zoomed == maximized {
+            self.ivars().deferred_maximized.set(None);
             return;
         };
 
@@ -1366,30 +1463,27 @@ impl WindowDelegate {
         }
 
         self.ivars().maximized.set(maximized);
+        self.ivars().deferred_maximized.set(None);
 
-        if self.ivars().fullscreen.borrow().is_some() {
-            // Handle it in window_did_exit_fullscreen
-            return;
-        }
-
-        if self.window().styleMask().contains(NSWindowStyleMask::Resizable) {
+        if resizable {
             // Just use the native zoom if resizable
             self.window().zoom(None);
         } else {
             // if it's not resizable, we set the frame directly
-            let new_rect = if maximized {
-                let screen = NSScreen::mainScreen(mtm).expect("no screen found");
-                screen.visibleFrame()
-            } else {
+            let new_rect = non_resizable_maximize_rect.unwrap_or_else(|| {
                 self.ivars().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME)
-            };
+            });
             self.window().setFrame_display(new_rect, false);
         }
     }
 
     #[inline]
     pub(crate) fn fullscreen(&self) -> Option<Fullscreen> {
-        self.ivars().fullscreen.borrow().clone()
+        self.ivars()
+            .fullscreen
+            .borrow()
+            .clone()
+            .or_else(|| self.ivars().pending_fullscreen.borrow().clone())
     }
 
     #[inline]
@@ -1399,6 +1493,10 @@ impl WindowDelegate {
 
     #[inline]
     pub(crate) fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
+        self.set_fullscreen_inner(fullscreen, false);
+    }
+
+    fn set_fullscreen_inner(&self, fullscreen: Option<Fullscreen>, allow_while_hidden: bool) {
         let mtm = MainThreadMarker::from(self);
         let app = NSApplication::sharedApplication(mtm);
 
@@ -1411,6 +1509,17 @@ impl WindowDelegate {
             self.ivars().target_fullscreen.replace(Some(fullscreen));
             return;
         }
+        if !allow_while_hidden
+            && !self.window().isVisible()
+            && self.ivars().fullscreen.borrow().is_none()
+        {
+            if fullscreen.is_none() {
+                self.ivars().initial_fullscreen.set(false);
+            }
+            self.ivars().pending_fullscreen.replace(fullscreen);
+            return;
+        }
+        self.ivars().pending_fullscreen.replace(None);
         let old_fullscreen = self.ivars().fullscreen.borrow().clone();
         if fullscreen == old_fullscreen {
             return;
@@ -1420,7 +1529,7 @@ impl WindowDelegate {
         // to that monitor before we toggle fullscreen (as `toggleFullScreen`
         // does not take a screen parameter, but uses the current screen)
         if let Some(ref fullscreen) = fullscreen {
-            let new_screen = match fullscreen {
+            let monitor = match fullscreen {
                 Fullscreen::Borderless(Some(monitor)) => monitor.clone(),
                 Fullscreen::Borderless(None) => {
                     if let Some(monitor) = self.current_monitor_inner() {
@@ -1430,13 +1539,13 @@ impl WindowDelegate {
                     }
                 },
                 Fullscreen::Exclusive(video_mode) => video_mode.monitor(),
-            }
-            .ns_screen(mtm)
-            .unwrap();
+            };
+            let Some(new_screen) = monitor.ns_screen(mtm) else {
+                return;
+            };
 
-            let old_screen = self.window().screen().unwrap();
-            if old_screen != new_screen {
-                unsafe { self.window().setFrameOrigin(new_screen.frame().origin) };
+            if self.window().screen().as_deref() != Some(&*new_screen) {
+                self.window().setFrameOrigin(new_screen.frame().origin);
             }
         }
 
@@ -1455,7 +1564,7 @@ impl WindowDelegate {
 
             let display_id = video_mode.monitor().native_identifier();
 
-            let mut fade_token = ffi::kCGDisplayFadeReservationInvalidToken;
+            let mut fade_token = kCGDisplayFadeReservationInvalidToken;
 
             if matches!(old_fullscreen, Some(Fullscreen::Borderless(_))) {
                 self.ivars().save_presentation_opts.replace(Some(app.presentationOptions()));
@@ -1464,46 +1573,46 @@ impl WindowDelegate {
             unsafe {
                 // Fade to black (and wait for the fade to complete) to hide the
                 // flicker from capturing the display and switching display mode
-                if ffi::CGAcquireDisplayFadeReservation(5.0, &mut fade_token)
-                    == ffi::kCGErrorSuccess
+                if CGAcquireDisplayFadeReservation(5.0, &mut fade_token)
+                    == CGError::Success
                 {
-                    ffi::CGDisplayFade(
+                    CGDisplayFade(
                         fade_token,
                         0.3,
-                        ffi::kCGDisplayBlendNormal,
-                        ffi::kCGDisplayBlendSolidColor,
+                        kCGDisplayBlendNormal,
+                        kCGDisplayBlendSolidColor,
                         0.0,
                         0.0,
                         0.0,
-                        ffi::TRUE,
+                        true,
                     );
                 }
 
-                assert_eq!(ffi::CGDisplayCapture(display_id), ffi::kCGErrorSuccess);
+                assert_eq!(CGDisplayCapture(display_id), CGError::Success);
             }
 
             unsafe {
-                let result = ffi::CGDisplaySetDisplayMode(
+                let result = CGDisplaySetDisplayMode(
                     display_id,
-                    video_mode.native_mode.0,
-                    std::ptr::null(),
+                    Some(&video_mode.native_mode.0),
+                    None,
                 );
-                assert!(result == ffi::kCGErrorSuccess, "failed to set video mode");
+                assert!(result == CGError::Success, "failed to set video mode");
 
                 // After the display has been configured, fade back in
                 // asynchronously
-                if fade_token != ffi::kCGDisplayFadeReservationInvalidToken {
-                    ffi::CGDisplayFade(
+                if fade_token != kCGDisplayFadeReservationInvalidToken {
+                    CGDisplayFade(
                         fade_token,
                         0.6,
-                        ffi::kCGDisplayBlendSolidColor,
-                        ffi::kCGDisplayBlendNormal,
+                        kCGDisplayBlendSolidColor,
+                        kCGDisplayBlendNormal,
                         0.0,
                         0.0,
                         0.0,
-                        ffi::FALSE,
+                        false,
                     );
-                    ffi::CGReleaseDisplayFadeReservation(fade_token);
+                    CGReleaseDisplayFadeReservation(fade_token);
                 }
             }
         }
@@ -1514,7 +1623,7 @@ impl WindowDelegate {
             // Window level must be restored from `CGShieldingWindowLevel()
             // + 1` back to normal in order for `toggleFullScreen` to do
             // anything
-            window.setLevel(ffi::kCGNormalWindowLevel as NSWindowLevel);
+            window.setLevel(kCGNormalWindowLevel as NSWindowLevel);
             window.toggleFullScreen(None);
         }
 
@@ -1535,8 +1644,8 @@ impl WindowDelegate {
                 // `window:willUseFullScreenPresentationOptions` because for some reason
                 // the menu bar remains interactable despite being hidden.
                 if self.is_borderless_game() && matches!(fullscreen, Fullscreen::Borderless(_)) {
-                    let presentation_options = NSApplicationPresentationOptions::NSApplicationPresentationHideDock
-                            | NSApplicationPresentationOptions::NSApplicationPresentationHideMenuBar;
+                    let presentation_options = NSApplicationPresentationOptions::HideDock
+                            | NSApplicationPresentationOptions::HideMenuBar;
                     app.setPresentationOptions(presentation_options);
                 }
 
@@ -1562,19 +1671,19 @@ impl WindowDelegate {
                 self.ivars().save_presentation_opts.set(Some(app.presentationOptions()));
 
                 let presentation_options =
-                    NSApplicationPresentationOptions::NSApplicationPresentationFullScreen
-                        | NSApplicationPresentationOptions::NSApplicationPresentationHideDock
-                        | NSApplicationPresentationOptions::NSApplicationPresentationHideMenuBar;
+                    NSApplicationPresentationOptions::FullScreen
+                        | NSApplicationPresentationOptions::HideDock
+                        | NSApplicationPresentationOptions::HideMenuBar;
                 app.setPresentationOptions(presentation_options);
 
-                let window_level = unsafe { ffi::CGShieldingWindowLevel() } as NSWindowLevel + 1;
+                let window_level = CGShieldingWindowLevel() as NSWindowLevel + 1;
                 self.window().setLevel(window_level);
             },
             (Some(Fullscreen::Exclusive(ref video_mode)), Some(Fullscreen::Borderless(_))) => {
                 let presentation_options = self.ivars().save_presentation_opts.get().unwrap_or(
-                    NSApplicationPresentationOptions::NSApplicationPresentationFullScreen
-                        | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideDock
-                        | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideMenuBar
+                    NSApplicationPresentationOptions::FullScreen
+                        | NSApplicationPresentationOptions::AutoHideDock
+                        | NSApplicationPresentationOptions::AutoHideMenuBar
                 );
                 app.setPresentationOptions(presentation_options);
 
@@ -1582,7 +1691,7 @@ impl WindowDelegate {
 
                 // Restore the normal window level following the Borderless fullscreen
                 // `CGShieldingWindowLevel() + 1` hack.
-                self.window().setLevel(ffi::kCGNormalWindowLevel as NSWindowLevel);
+                self.window().setLevel(kCGNormalWindowLevel as NSWindowLevel);
             },
             _ => {},
         };
@@ -1630,9 +1739,9 @@ impl WindowDelegate {
     #[inline]
     pub fn set_window_level(&self, level: WindowLevel) {
         let level = match level {
-            WindowLevel::AlwaysOnTop => ffi::kCGFloatingWindowLevel as NSWindowLevel,
-            WindowLevel::AlwaysOnBottom => (ffi::kCGNormalWindowLevel - 1) as NSWindowLevel,
-            WindowLevel::Normal => ffi::kCGNormalWindowLevel as NSWindowLevel,
+            WindowLevel::AlwaysOnTop => kCGFloatingWindowLevel as NSWindowLevel,
+            WindowLevel::AlwaysOnBottom => (kCGNormalWindowLevel - 1) as NSWindowLevel,
+            WindowLevel::Normal => kCGNormalWindowLevel as NSWindowLevel,
         };
         self.window().setLevel(level);
     }
@@ -1676,6 +1785,7 @@ impl WindowDelegate {
         let is_visible = self.window().isVisible();
 
         if !is_minimized && is_visible {
+            self.ivars().initial_active.set(true);
             #[allow(deprecated)]
             NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
             self.window().makeKeyAndOrderFront(None);
@@ -1686,8 +1796,8 @@ impl WindowDelegate {
     pub fn request_user_attention(&self, request_type: Option<UserAttentionType>) {
         let mtm = MainThreadMarker::from(self);
         let ns_request_type = request_type.map(|ty| match ty {
-            UserAttentionType::Critical => NSRequestUserAttentionType::NSCriticalRequest,
-            UserAttentionType::Informational => NSRequestUserAttentionType::NSInformationalRequest,
+            UserAttentionType::Critical => NSRequestUserAttentionType::CriticalRequest,
+            UserAttentionType::Informational => NSRequestUserAttentionType::InformationalRequest,
         });
         if let Some(ty) = ns_request_type {
             NSApplication::sharedApplication(mtm).requestUserAttention(ty);
@@ -1720,8 +1830,7 @@ impl WindowDelegate {
 
     #[inline]
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
-        let monitor = monitor::primary_monitor();
-        Some(monitor)
+        monitor::primary_monitor()
     }
 
     #[cfg(feature = "rwh_04")]
@@ -1773,7 +1882,7 @@ impl WindowDelegate {
     }
 
     pub fn theme(&self) -> Option<Theme> {
-        unsafe { self.window().appearance() }
+        self.window().appearance()
             .map(|appearance| appearance_to_theme(&appearance))
             .or_else(|| {
                 let mtm = MainThreadMarker::from(self);
@@ -1788,15 +1897,15 @@ impl WindowDelegate {
     }
 
     pub fn set_theme(&self, theme: Option<Theme>) {
-        unsafe { self.window().setAppearance(theme_to_appearance(theme).as_deref()) };
+        self.window().setAppearance(theme_to_appearance(theme).as_deref());
     }
 
     #[inline]
     pub fn set_content_protected(&self, protected: bool) {
         self.window().setSharingType(if protected {
-            NSWindowSharingType::NSWindowSharingNone
+            NSWindowSharingType::None
         } else {
-            NSWindowSharingType::NSWindowSharingReadOnly
+            NSWindowSharingType::ReadOnly
         })
     }
 
@@ -1812,10 +1921,8 @@ impl WindowDelegate {
 fn restore_and_release_display(monitor: &MonitorHandle) {
     let available_monitors = monitor::available_monitors();
     if available_monitors.contains(monitor) {
-        unsafe {
-            ffi::CGRestorePermanentDisplayConfiguration();
-            assert_eq!(ffi::CGDisplayRelease(monitor.native_identifier()), ffi::kCGErrorSuccess);
-        };
+        CGRestorePermanentDisplayConfiguration();
+        assert_eq!(CGDisplayRelease(monitor.native_identifier()), CGError::Success);
     } else {
         warn!(
             monitor = monitor.name(),
@@ -1847,6 +1954,10 @@ impl WindowExtMacOS for WindowDelegate {
         }
 
         if fullscreen {
+            let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm)) else {
+                return false;
+            };
+
             // Remember the original window's settings
             // Exclude title bar
             self.ivars()
@@ -1860,11 +1971,11 @@ impl WindowExtMacOS for WindowDelegate {
 
             // Simulate pre-Lion fullscreen by hiding the dock and menu bar
             let presentation_options = if self.is_borderless_game() {
-                NSApplicationPresentationOptions::NSApplicationPresentationHideDock
-                    | NSApplicationPresentationOptions::NSApplicationPresentationHideMenuBar
+                NSApplicationPresentationOptions::HideDock
+                    | NSApplicationPresentationOptions::HideMenuBar
             } else {
-                NSApplicationPresentationOptions::NSApplicationPresentationAutoHideDock
-                    | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideMenuBar
+                NSApplicationPresentationOptions::AutoHideDock
+                    | NSApplicationPresentationOptions::AutoHideMenuBar
             };
             app.setPresentationOptions(presentation_options);
 
@@ -1872,7 +1983,6 @@ impl WindowExtMacOS for WindowDelegate {
             self.toggle_style_mask(NSWindowStyleMask::Titled, false);
 
             // Set the window frame to the screen frame size
-            let screen = self.window().screen().expect("expected screen to be available");
             self.window().setFrame_display(screen.frame(), true);
 
             // Fullscreen windows can't be resized, minimized, or moved
@@ -1925,15 +2035,15 @@ impl WindowExtMacOS for WindowDelegate {
 
     #[inline]
     fn select_previous_tab(&self) {
-        unsafe { self.window().selectPreviousTab(None) }
+        self.window().selectPreviousTab(None)
     }
 
     #[inline]
     fn select_tab_at_index(&self, index: usize) {
         if let Some(group) = self.window().tabGroup() {
-            if let Some(windows) = unsafe { self.window().tabbedWindows() } {
+            if let Some(windows) = self.window().tabbedWindows() {
                 if index < windows.len() {
-                    group.setSelectedWindow(Some(&windows[index]));
+                    group.setSelectedWindow(Some(&windows.objectAtIndex(index)));
                 }
             }
         }
@@ -1941,7 +2051,7 @@ impl WindowExtMacOS for WindowDelegate {
 
     #[inline]
     fn num_tabs(&self) -> usize {
-        unsafe { self.window().tabbedWindows() }.map(|windows| windows.len()).unwrap_or(1)
+        self.window().tabbedWindows().map(|windows| windows.len()).unwrap_or(1)
     }
 
     fn is_document_edited(&self) -> bool {
@@ -1977,15 +2087,38 @@ impl WindowExtMacOS for WindowDelegate {
 const DEFAULT_STANDARD_FRAME: NSRect =
     NSRect::new(NSPoint::new(50.0, 50.0), NSSize::new(800.0, 600.0));
 
+fn fullscreen_entry_maximized(
+    deferred_maximized: Option<bool>,
+    is_zoomed: impl FnOnce() -> bool,
+) -> bool {
+    deferred_maximized.unwrap_or_else(is_zoomed)
+}
+
+fn clamped_frame_preserving_top_left(
+    frame: NSRect,
+    content_size: NSSize,
+    clamped_content: NSSize,
+    clamped_outer_size: NSSize,
+) -> Option<NSRect> {
+    if clamped_content == content_size {
+        return None;
+    }
+    let top = frame.origin.y + frame.size.height;
+    Some(NSRect::new(
+        NSPoint::new(frame.origin.x, top - clamped_outer_size.height),
+        clamped_outer_size,
+    ))
+}
+
 fn dark_appearance_name() -> &'static NSString {
     // Don't use the static `NSAppearanceNameDarkAqua` to allow linking on macOS < 10.14
     ns_string!("NSAppearanceNameDarkAqua")
 }
 
 pub fn appearance_to_theme(appearance: &NSAppearance) -> Theme {
-    let best_match = appearance.bestMatchFromAppearancesWithNames(&NSArray::from_id_slice(&[
-        unsafe { NSAppearanceNameAqua.copy() },
-        dark_appearance_name().copy(),
+    let best_match = appearance.bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[
+        unsafe { NSAppearanceNameAqua },
+        dark_appearance_name(),
     ]));
     if let Some(best_match) = best_match {
         if *best_match == *dark_appearance_name() {
@@ -2002,7 +2135,7 @@ pub fn appearance_to_theme(appearance: &NSAppearance) -> Theme {
 
 fn theme_to_appearance(theme: Option<Theme>) -> Option<Retained<NSAppearance>> {
     let appearance = match theme? {
-        Theme::Light => unsafe { NSAppearance::appearanceNamed(NSAppearanceNameAqua) },
+        Theme::Light => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }),
         Theme::Dark => NSAppearance::appearanceNamed(dark_appearance_name()),
     };
     if let Some(appearance) = appearance {
@@ -2011,5 +2144,63 @@ fn theme_to_appearance(theme: Option<Theme>) -> Option<Retained<NSAppearance>> {
         warn!(?theme, "could not find appearance for theme");
         // Assume system appearance in this case
         None
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    #[test]
+    fn clamped_frame_returns_none_when_content_already_within_constraints() {
+        let frame = NSRect::new(NSPoint::new(120.0, 200.0), NSSize::new(800.0, 628.0));
+        let content = NSSize::new(800.0, 600.0);
+        assert_eq!(
+            clamped_frame_preserving_top_left(frame, content, content, frame.size),
+            None
+        );
+    }
+
+    #[test]
+    fn clamped_frame_preserves_top_left_when_growing_or_shrinking_height() {
+        // Titlebar height = 28 pt, top edge = 200 + 628 = 828 pt.
+        let frame = NSRect::new(NSPoint::new(120.0, 200.0), NSSize::new(800.0, 628.0));
+        let content = NSSize::new(800.0, 600.0);
+
+        let grown = clamped_frame_preserving_top_left(
+            frame,
+            content,
+            NSSize::new(900.0, 700.0),
+            NSSize::new(900.0, 728.0),
+        )
+        .expect("growth must return updated frame");
+        assert_eq!(grown.origin.x, 120.0);
+        assert_eq!(grown.origin.y + grown.size.height, 828.0);
+        assert_eq!(grown.origin.y, 100.0);
+        assert_eq!(grown.size, NSSize::new(900.0, 728.0));
+
+        let shrunk = clamped_frame_preserving_top_left(
+            frame,
+            content,
+            NSSize::new(640.0, 480.0),
+            NSSize::new(640.0, 508.0),
+        )
+        .expect("shrink must return updated frame");
+        assert_eq!(shrunk.origin.x, 120.0);
+        assert_eq!(shrunk.origin.y + shrunk.size.height, 828.0);
+        assert_eq!(shrunk.origin.y, 320.0);
+        assert_eq!(shrunk.size, NSSize::new(640.0, 508.0));
+    }
+
+    #[test]
+    fn fullscreen_entry_maximized_preserves_deferred_request_over_native_zoom() {
+        assert!(fullscreen_entry_maximized(Some(true), || {
+            panic!("deferred maximize must not query native is_zoomed")
+        }));
+        assert!(!fullscreen_entry_maximized(Some(false), || {
+            panic!("deferred unmaximize must not query native is_zoomed")
+        }));
+        assert!(fullscreen_entry_maximized(None, || true));
+        assert!(!fullscreen_entry_maximized(None, || false));
     }
 }

@@ -46,7 +46,16 @@ pub(in super::super) fn relayout_text_node(
             inline::place_inline_children(taffy, text, nodes, tables, i, scale);
         }
     };
+    let expected_para_wrap = spec.wrap.then_some(new_w * scale + text_layout::FIT_SLACK);
+    let expected_para_align = text_layout::line_alignment(spec);
+    let para_layout_stale = matches!(
+        nodes[i].text_layout(),
+        Some(TextLayout::Paragraphs(p))
+            if p.max_width() != expected_para_wrap || p.align() != expected_para_align
+    );
     if nodes[i].text_layout().is_some()
+        && released_prior.is_none()
+        && !para_layout_stale
         && !epoch_stale
         && !seq_cols_h_changed
         && (!width_sensitive || new_w == old_w)

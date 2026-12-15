@@ -27,10 +27,10 @@ pub(crate) mod unix;
 #[cfg(windows)]
 mod windows;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) mod mobile;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) mod writer;
 
 #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
@@ -76,13 +76,13 @@ pub(crate) const MAX_INFLIGHT_PER_CLIENT: usize = 8;
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub(crate) const MAX_INFLIGHT_GLOBAL: usize = 64;
 /// Maximum deferred `wait` / `awaitFrame` entries parked on the UI coordinator.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) const MAX_PENDING_WAITS: usize = 64;
 /// Maximum concurrent paced `input` batches parked on the UI coordinator.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) const MAX_PACED_BATCHES: usize = 16;
 /// Maximum concurrent in-flight `snap` GPU readback callbacks across all windows.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) const MAX_PENDING_SNAPS: usize = 32;
 /// Maximum UTF-16 code units allowed in a Win32 named pipe path (`\\.\pipe\<name>`).
 pub(crate) const MAX_WINDOWS_PIPE_UNITS: usize = 256;
@@ -104,7 +104,7 @@ pub(crate) const MAX_PACED_INPUT_SPAN_S: f64 = 60.0;
 
 /// Error returned when `--inspect-socket` is requested without dev tooling enabled.
 pub(crate) const TOOLING_DISABLED_ERROR: &str =
-    "--inspect-socket requires a debug build or the rune/tooling feature (run with --features rune/tooling)";
+    "--inspect-socket requires a debug build with the default rune/json feature or the rune/tooling feature (run with --features rune/tooling)";
 
 /// Error returned on targets lacking both Unix domain sockets and Windows named pipes.
 #[cfg_attr(any(unix, windows), allow(dead_code))]
@@ -220,7 +220,7 @@ pub(crate) struct VirtualClock {
     pending_dt: f64,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 impl VirtualClock {
     /// Whether this window is currently driven by manual virtual clock steps instead of wall time.
     #[inline]
@@ -274,7 +274,7 @@ impl VirtualClock {
 }
 
 /// Per-window state maintained for live inspector socket commands (`Host::inspect`).
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 #[derive(Debug, Default)]
 pub(crate) struct HostInspectState {
     pub(crate) last_down: (f32, f32),
@@ -291,7 +291,7 @@ pub(crate) struct HostInspectState {
     pub(crate) offscreen_presents: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 impl HostInspectState {
     #[inline]
     pub(crate) const fn virtual_clock_enabled(&self) -> bool {
@@ -324,5 +324,163 @@ impl HostInspectState {
     #[inline]
     pub(crate) fn offscreen_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         std::sync::Arc::clone(&self.offscreen_presents)
+    }
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    debug_assertions,
+    feature = "json",
+    not(any(feature = "devtools", test))
+))]
+#[allow(dead_code)]
+mod live_helpers {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use serde_json::json;
+
+    use crate::frame::capture::{CaptureKind, CapturedData};
+    use crate::runtime::RuntimeCore;
+
+    use super::protocol::{ERR_GUARD_REQUIRED, ERR_RECORDING, WaitCondition};
+    use super::query::AppearancePatch;
+    use super::recording::{LiveRecorder, MAX_ACTIVE_RECORDINGS};
+    use super::transport::ReplyHandle;
+
+    impl WaitCondition {
+        pub(crate) fn next_frame(before_frame: u64) -> Self {
+            Self { frame: Some(before_frame.saturating_add(1)), ..Default::default() }
+        }
+    }
+
+    impl AppearancePatch {
+        pub(crate) fn apply_appearance_patch_to_runtime<H>(
+            &self,
+            target: &mut H,
+            rt_mut: impl Fn(&mut H) -> &mut RuntimeCore,
+            set_scheme: impl FnOnce(&mut H, crate::ColorScheme),
+        ) {
+            if let Some(scheme) = self.scheme {
+                let cs = scheme.to_color_scheme();
+                rt_mut(target).host.set_theme_override(match cs {
+                    crate::ColorScheme::System => None,
+                    other => Some(other),
+                });
+                set_scheme(target, cs);
+                match cs {
+                    crate::ColorScheme::Dark => rt_mut(target).set_system_dark(true),
+                    crate::ColorScheme::Light => rt_mut(target).set_system_dark(false),
+                    crate::ColorScheme::System => {}
+                }
+            }
+            self.prefer.apply_to(rt_mut(target));
+            if let Some(ts) = self.text_scale {
+                let _changed = rt_mut(target).set_system_text_scale(ts);
+            }
+        }
+    }
+
+    impl ReplyHandle {
+        pub(crate) fn window_resize_immediate_json(
+            frame: u64,
+            window: &str,
+            width: f32,
+            height: f32,
+        ) -> serde_json::Value {
+            json!({ "frame": frame, "window": window, "width": width, "height": height, "presented": false })
+        }
+
+        pub(crate) fn send_window_resize_immediate(self, frame: u64, window: &str, width: f32, height: f32) {
+            self.send_ok(Self::window_resize_immediate_json(frame, window, width, height));
+        }
+
+        pub(crate) fn send_window_appearance_immediate(self, frame: u64, window: &str, dark: bool) {
+            self.send_ok(json!({ "frame": frame, "window": window, "dark": dark, "presented": false }));
+        }
+
+        pub(crate) fn confirm_quit(self, confirm: bool) -> bool {
+            if !confirm {
+                self.send_err(
+                    ERR_GUARD_REQUIRED,
+                    "quit requires {\"confirm\": true} to terminate the application",
+                    None,
+                );
+                return false;
+            }
+            self.send_ok(json!({ "quitting": true }));
+            true
+        }
+
+        pub(crate) fn check_record_slot(self, already_active: bool, active_count: usize, key: &str) -> Option<Self> {
+            if already_active {
+                self.send_err(
+                    ERR_RECORDING,
+                    format!("recording is already active for window {key:?}"),
+                    Some(json!({ "window": key })),
+                );
+                return None;
+            }
+            if active_count >= MAX_ACTIVE_RECORDINGS {
+                self.send_err(
+                    ERR_RECORDING,
+                    format!("maximum of {MAX_ACTIVE_RECORDINGS} concurrent recordings reached"),
+                    Some(json!({ "window": key })),
+                );
+                return None;
+            }
+            Some(self)
+        }
+    }
+
+    impl LiveRecorder {
+        pub(crate) fn enqueue_srgb_capture(
+            &mut self,
+            rt: &mut RuntimeCore,
+            capture_in_flight: &Arc<AtomicBool>,
+        ) -> bool {
+            if capture_in_flight.swap(true, Ordering::AcqRel) {
+                self.repeat_last_frame();
+                return false;
+            }
+            let Some(sink) = self.frame_sender() else {
+                capture_in_flight.store(false, Ordering::Release);
+                return false;
+            };
+            let in_flight = Arc::clone(capture_in_flight);
+            rt.host.frame_captures.enqueue_raw(
+                None,
+                CaptureKind::Srgb8,
+                Box::new(move |_states, result, _tx| {
+                    in_flight.store(false, Ordering::Release);
+                    if let Ok(CapturedData::Srgb8(pixels)) = result {
+                        sink.push(pixels);
+                    }
+                }),
+            );
+            true
+        }
+
+        pub(crate) fn stop_by_key<T>(
+            recordings: &mut Vec<T>,
+            target_key: Option<String>,
+            rec_of: impl Fn(&T) -> &Self,
+            into_rec: impl FnOnce(T) -> Self,
+            reply: ReplyHandle,
+        ) {
+            let Some(target_key) = target_key else {
+                reply.send_err(ERR_RECORDING, "no active recording found", None);
+                return;
+            };
+            let Some(pos) = recordings.iter().position(|r| rec_of(r).window == target_key) else {
+                reply.send_err(
+                    ERR_RECORDING,
+                    format!("no active recording for window {target_key:?}"),
+                    Some(json!({ "window": target_key })),
+                );
+                return;
+            };
+            into_rec(recordings.remove(pos)).stop_async(reply);
+        }
     }
 }

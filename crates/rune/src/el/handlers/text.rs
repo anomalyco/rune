@@ -234,6 +234,7 @@ impl El {
         build: FieldMenuBuildHandler,
         on_pick: FieldMenuPickHandler,
     ) -> Self {
+        crate::runtime::hooks::register_edit();
         if let Some(inp) = self
             .cold
             .get_mut_if_some()
@@ -265,6 +266,7 @@ impl El {
     /// [`El::on_paste`] accepting a pre-erased [`PasteHandler`] without an extra `Rc` allocation.
     #[inline]
     pub fn on_paste_handler(mut self, handler: PasteHandler) -> Self {
+        crate::clipboard::register_clipboard();
         self.handlers.on_paste = Some(PasteFn {
             rich: false,
             call: handler.0,
@@ -276,6 +278,7 @@ impl El {
     /// `Rc` allocation. Replaces any prior `on_paste` / `on_paste_handler` on the same element.
     #[inline]
     pub fn on_paste_content_handler(mut self, handler: PasteContentHandler) -> Self {
+        crate::clipboard::register_clipboard();
         self.handlers.on_paste = Some(PasteFn {
             rich: true,
             call: handler.0,

@@ -1,0 +1,1 @@
+- support crates (`rune-cli`, `rune-core`, `rune-edit`, `rune-gpu`, `rune-headless`, `rune-image`, `rune-kit-core`, `rune-media`, `rune-mermaid`, `rune-present`, `rune-render`, `rune-speech`, `rune-spell`, `rune-text`, `rune-transfer`, `rune-update`): resolve all 63 compiler and clippy warnings across 53 files without changing behavior.

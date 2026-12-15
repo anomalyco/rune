@@ -13,6 +13,8 @@ pub mod backdrop_blur;
 mod blend;
 #[doc(hidden)]
 pub mod breaker;
+#[doc(hidden)]
+pub mod build_obs;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod csd_corners;
@@ -22,6 +24,8 @@ pub mod damaged;
 pub mod draw;
 #[doc(hidden)]
 pub mod dxbc;
+#[doc(hidden)]
+pub mod effect_backdrop;
 #[doc(hidden)]
 pub mod effect_warm;
 #[doc(hidden)]
@@ -59,6 +63,10 @@ pub mod pipelines;
 pub mod pixel_check;
 #[doc(hidden)]
 pub mod pose;
+#[cfg(test)]
+mod precompiled_check;
+#[cfg(test)]
+mod precompiled_check_tests;
 #[doc(hidden)]
 pub mod renderer_kind;
 pub mod residency;
@@ -103,6 +111,8 @@ pub use damaged::MAX_RECTS;
 pub use damaged::{CopyPlan, CopyRing, CopyRingTarget, ScrollBlit, scroll_blit_fits};
 #[cfg(not(target_arch = "wasm32"))]
 pub use damaged::restore_via_copy as damage_restore_via_copy;
+#[cfg(not(target_arch = "wasm32"))]
+pub use damaged::supports_scroll_blit as damage_supports_scroll_blit;
 pub use damaged::supports_clear;
 pub use draw::{
     COMPACT_GLYPH_BYTES, COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_MAX_STYLES,
@@ -111,6 +121,7 @@ pub use draw::{
     GlyphPackRejectReasons, GlyphPackStats, LogicalGlyphStats, MIN_COMPACT_GLYPH_RUN,
     WIDE_INSTANCE_BYTES, classify_logical_instances,
 };
+pub use effect_backdrop::{EffectBackdropDraw, MAX_EFFECT_BACKDROP_BATCH};
 pub use effect_warm::PrewarmEffects;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
@@ -157,10 +168,11 @@ pub use layers::motion_blur::{LAYER_MOTION_BLUR_PARAM, LayerMotionBlurDraw, MAX_
 pub use layers::scroll_fade_blur::{LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, MIN_SCROLL_FADE_BLUR_PX, ScrollFadeBlurEdge, ScrollFadeExemptRange};
 pub use layers::{LayerStats, MAX_CACHE_DIM, can_tile_cache_bounds, tiled_cache_resident};
 pub use offscreen::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
+pub use pass::SplitFailure;
 pub use pass::blit::should_prefer_blit as should_prefer_backdrop_blit;
 #[cfg(target_arch = "wasm32")]
 pub use pipelines::cache::evict_by_id;
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
 pub use pipelines::cache::flush_pipeline_cache_async;
 #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
 pub use pipelines::cache::without_cache as without_pipeline_cache;
@@ -215,15 +227,10 @@ pub fn backdrop_blur_visible(instance: &Instance, viewport: (u32, u32)) -> bool 
 /// atlas shrinks reclaim page 0 down to this floor.
 pub const ATLAS_START_ROWS: u32 = 256;
 
-/// Initial rows for glyph atlas page 0 on the GPU.
-///
-/// Desktop GPU targets pre-size page 0 to `1024` rows (`2048 × 1024` `R8Unorm` = `2.0 MiB`) so
-/// opening dense code/diff views with monospace, bold, and italic glyphs avoids `256 -> 512 -> 1024`
-/// page-0 reallocations and `rebind_all` storms. Mobile (`ios`, `android`) and `wasm32` keep
-/// `ATLAS_START_ROWS` (`256` rows = `512 KiB`) for tighter memory headroom.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub const ATLAS_PAGE0_START_ROWS: u32 = 1024;
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+/// Initial rows for glyph atlas page 0 on the GPU (`256` rows = `512 KiB`, matching
+/// [`ATLAS_START_ROWS`]). Power-of-two growth (`256 -> 512 -> 1024 -> 2048`) expands page 0 on
+/// demand when dense views fill more rows, saving `1.5 MiB` of upfront Frame-1 VRAM and reducing
+/// first-frame allocation cost across desktop, mobile, and web targets.
 pub const ATLAS_PAGE0_START_ROWS: u32 = ATLAS_START_ROWS;
 
 /// `RUNE_LOOP_CHECK=2` found a picture that differed from the whole frame's (`pixel_check`), so
@@ -246,7 +253,7 @@ pub fn pinned_wgsl_blake3(kind: u32) -> Option<String> {
     variant::pinned_wgsl(kind).map(|wgsl| {
         // `wgsl` is owned: copy it only when it has a `\r` to normalize, else hash it as it is.
         let lf = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n") } else { wgsl };
-        blake3::hash(lf.as_bytes()).to_hex().to_string()
+        rune_core::blake3::hash(lf.as_bytes()).to_hex().to_string()
     })
 }
 
@@ -373,6 +380,7 @@ macro_rules! def_renderer {
             $vis device_key: DeviceKey,
             $vis is_software_adapter: bool,
             $vis prefer_backdrop_blit: bool,
+            $vis supports_first_instance: bool,
             $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
             $vis max_texture_dim: u32,
             $vis clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
@@ -394,6 +402,18 @@ impl Renderer {
     #[inline]
     pub fn device_key(&self) -> DeviceKey {
         self.device_key
+    }
+
+    #[inline]
+    pub(crate) fn first_frame_submitted(&self) -> bool {
+        self.first_frame_submitted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Marks that the first frame has been submitted on this renderer (used when a secondary or
+    /// overlay renderer encodes into a command buffer submitted by the primary renderer).
+    #[inline]
+    pub fn note_first_frame_submitted(&self) {
+        self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
     }
 
     #[doc(hidden)]
@@ -424,6 +444,18 @@ impl Renderer {
 
     #[doc(hidden)]
     #[inline]
+    pub fn supports_first_instance(&self) -> bool {
+        self.supports_first_instance
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_supports_first_instance(&mut self, supported: bool) {
+        self.supports_first_instance = supported;
+    }
+
+    #[doc(hidden)]
+    #[inline]
     pub fn set_retained_damage_policy(&mut self, policy: damaged::RetainedDamagePolicy) {
         self.damage.get_mut().unwrap_or_else(|e| e.into_inner()).policy = policy;
     }
@@ -435,6 +467,12 @@ impl Renderer {
     pub(crate) fn forget_instances(&mut self) {
         self.uploads.forget_instances();
         self.forget_compact_glyphs();
+    }
+
+    pub(crate) fn rotate_compact_glyphs(&mut self) {
+        if let Some(cg) = self.compact_glyphs.active_mut() {
+            cg.mark_force_recreate();
+        }
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -604,31 +642,64 @@ impl Renderer {
     /// Makes and drops the 5x4 color-matrix filtered backdrop composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         backdrop_blur::filter::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the affine/perspective layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_affine_layer(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         layers::affine::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the linear-mask layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_layer_mask(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         layers::mask::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the `ScrollFade::blur` Pass 1 pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_scroll_fade_blur_pass1(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         layers::scroll_fade_blur::compile_pass1_wgsl_now(device, self.layer_format());
     }
 
     /// Makes and drops the `ScrollFade::blur` Pass 2 composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         layers::scroll_fade_blur::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the drop-shadow `R8Unorm` alpha blur pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_drop_shadow_alpha_blur(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
+        layers::drop_shadow::compile_blur_wgsl_now(device);
+    }
+
+    /// Makes and drops the drop-shadow composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_drop_shadow_composite(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
+        layers::drop_shadow::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the inline leaf cutout pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_cutout(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
+        layers::cutout::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the motion-blur layer composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_motion_blur(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
+        layers::motion_blur::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 }
 

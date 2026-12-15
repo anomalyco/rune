@@ -1,26 +1,28 @@
 //! Regression checks for macOS NSAccessibility role mappings in `vendor/accesskit_macos`
 //! alongside Rune's scroll-viewport AccessKit output.
 
-use accesskit::{Action as Ak, Role};
+use rune_a11y::{Action as Ak, Role};
 
 use crate::{Cx, El, Env, Runtime, ScrollSpec, col, el, row, text};
 
-const MACOS_NODE_RS: &str = include_str!("../../../../vendor/accesskit_macos/src/node.rs");
-const MACOS_SUBCLASS_RS: &str = include_str!("../../../../vendor/accesskit_macos/src/subclass.rs");
-const MACOS_PATCH: &str = include_str!("../../../../vendor/accesskit_macos.patch");
+const MACOS_ROLES_RS: &str = include_str!("../../../rune-a11y/src/macos/roles.rs");
+const MACOS_NODE_RS: &str = include_str!("../../../rune-a11y/src/macos/node.rs");
+const MACOS_NODE_ACTIONS_RS: &str = include_str!("../../../rune-a11y/src/macos/node/actions.rs");
+const MACOS_TABLE_RS: &str = include_str!("../../../rune-a11y/src/macos/table.rs");
+const MACOS_SUBCLASS_RS: &str = include_str!("../../../rune-a11y/src/macos/subclass.rs");
 const SYSTEM_MATERIAL_MACOS_RS: &str = include_str!("../system_material/macos.rs");
 
 #[path = "macos/roles_tests.rs"]
 mod roles_tests;
 
 fn ns_role_body() -> &'static str {
-    let start = MACOS_NODE_RS
+    let start = MACOS_ROLES_RS
         .find("fn ns_role(")
-        .expect("fn ns_role present in vendor/accesskit_macos/src/node.rs");
-    let end = MACOS_NODE_RS[start..]
+        .expect("fn ns_role present in crates/rune-a11y/src/macos/roles.rs");
+    let end = MACOS_ROLES_RS[start..]
         .find("fn label_is_exposed_in_value(")
         .expect("fn label_is_exposed_in_value follows fn ns_role");
-    &MACOS_NODE_RS[start..start + end]
+    &MACOS_ROLES_RS[start..start + end]
 }
 
 fn ns_role_arm(role_variant: &str) -> &'static str {
@@ -98,69 +100,48 @@ fn scroll_viewports_emit_scroll_view_and_map_to_ax_scroll_area_on_macos() {
 }
 
 #[test]
-fn vendored_accesskit_macos_maps_scroll_view_to_scroll_area_and_patch_preserves_it() {
+fn rune_a11y_macos_maps_scroll_view_to_scroll_area() {
     assert_eq!(
         ns_role_arm("ScrollView"),
         "Role::ScrollView => NSAccessibilityScrollAreaRole,",
-        "vendor/accesskit_macos/src/node.rs must map Role::ScrollView to NSAccessibilityScrollAreaRole"
-    );
-    assert!(
-        MACOS_PATCH.contains("-            Role::ScrollView => NSAccessibilityUnknownRole,")
-            && MACOS_PATCH.contains("+            Role::ScrollView => NSAccessibilityScrollAreaRole,"),
-        "vendor/accesskit_macos.patch must carry the ScrollView -> NSAccessibilityScrollAreaRole mapping"
+        "crates/rune-a11y/src/macos/roles.rs must map Role::ScrollView to NSAccessibilityScrollAreaRole"
     );
 }
 
 #[test]
-fn vendored_accesskit_macos_exposes_ax_aria_current_and_patch_preserves_it() {
+fn rune_a11y_macos_exposes_ax_aria_current() {
     assert!(
         MACOS_NODE_RS.contains("ns_string!(\"AXARIACurrent\")")
-            && MACOS_NODE_RS.contains("aria_current_str(node).is_some()"),
-        "vendor/accesskit_macos/src/node.rs must expose AXARIACurrent via accessibilityAttributeValue:"
+            && MACOS_NODE_ACTIONS_RS.contains("aria_current_str(node).is_some()"),
+        "crates/rune-a11y/src/macos must expose AXARIACurrent via accessibilityAttributeValue:"
     );
     for token in ["\"page\"", "\"step\"", "\"location\"", "\"date\"", "\"time\"", "\"true\""] {
         assert!(
-            MACOS_NODE_RS.contains(token),
-            "vendor/accesskit_macos/src/node.rs must map AriaCurrent token {token}"
+            MACOS_ROLES_RS.contains(token),
+            "crates/rune-a11y/src/macos/roles.rs must map AriaCurrent token {token}"
         );
     }
-    assert!(
-        MACOS_PATCH.contains("+                } else if attr == ns_string!(\"AXARIACurrent\") {")
-            && MACOS_PATCH.contains("+                        || aria_current_str(node).is_some()"),
-        "vendor/accesskit_macos.patch must carry the AXARIACurrent mapping"
-    );
 }
 
 #[test]
-fn vendored_accesskit_macos_exposes_native_child_views_and_patch_preserves_it() {
-    // children: merges AppKit's unignored native subviews after AccessKit's children,
-    // after releasing the adapter borrow.
+fn rune_a11y_macos_exposes_native_child_views() {
     assert!(
         MACOS_SUBCLASS_RS.contains("arrayByAddingObjectsFromArray: native_children")
             && MACOS_SUBCLASS_RS.contains("msg_send![super(this, prev), accessibilityChildren]"),
-        "vendor/accesskit_macos/src/subclass.rs must append native subview accessibilityChildren"
+        "crates/rune-a11y/src/macos/subclass.rs must append native subview accessibilityChildren"
     );
-    // hit_test: asks AppKit's subview hit-test first and rejects self/ancestor fallbacks (e.g. NSWindow).
     assert!(
         MACOS_SUBCLASS_RS.contains("fn is_self_or_ancestor(")
             && MACOS_SUBCLASS_RS.contains("msg_send![super(this, prev), accessibilityHitTest: point]")
             && MACOS_SUBCLASS_RS.contains("is_self_or_ancestor(this, native_hit.cast::<AnyObject>())"),
-        "vendor/accesskit_macos/src/subclass.rs must delegate accessibilityHitTest: to native subviews while filtering self/ancestors"
+        "crates/rune-a11y/src/macos/subclass.rs must delegate accessibilityHitTest: to native subviews while filtering self/ancestors"
     );
-    // focus: forwards accessibilityFocusedUIElement to a focused descendant NSView with a re-entrancy guard.
     assert!(
         MACOS_SUBCLASS_RS.contains("fn focused_native_subview(")
             && MACOS_SUBCLASS_RS.contains("window.firstResponder()")
             && MACOS_SUBCLASS_RS.contains("responder_view.isDescendantOf(view)")
             && MACOS_SUBCLASS_RS.contains("IN_NATIVE_FOCUS"),
-        "vendor/accesskit_macos/src/subclass.rs must forward accessibilityFocusedUIElement to focused descendant NSViews"
-    );
-    // Patch file must carry all three changes so scripts/vendor-accesskit-macos.sh reproduces them.
-    assert!(
-        MACOS_PATCH.contains("+unsafe fn is_self_or_ancestor(")
-            && MACOS_PATCH.contains("+unsafe fn focused_native_subview(")
-            && MACOS_PATCH.contains("+    unsafe { msg_send![ak_children, arrayByAddingObjectsFromArray: native_children] }"),
-        "vendor/accesskit_macos.patch must carry the native child view accessibility hooks"
+        "crates/rune-a11y/src/macos/subclass.rs must forward accessibilityFocusedUIElement to focused descendant NSViews"
     );
 }
 
@@ -180,7 +161,8 @@ fn macos_material_host_hides_backdrop_views_from_accessibility() {
     }
 }
 
-const MACOS_EVENT_RS: &str = include_str!("../../../../vendor/accesskit_macos/src/event.rs");
+const MACOS_EVENT_RS: &str = include_str!("../../../rune-a11y/src/macos/event.rs");
+const MACOS_TEXT_CHANGE_RS: &str = include_str!("../../../rune-a11y/src/macos/text_change.rs");
 
 #[test]
 fn outline_treegrid_and_disclosure_emit_accesskit_state_for_macos_ax_attributes() {
@@ -251,14 +233,21 @@ fn outline_treegrid_and_disclosure_emit_accesskit_state_for_macos_ax_attributes(
 }
 
 #[test]
-fn vendored_accesskit_macos_exposes_outline_row_ax_attributes_and_patch_preserves_them() {
+fn rune_a11y_macos_exposes_outline_row_ax_attributes() {
     for snippet in [
-        "#[method(accessibilityIndex)]",
-        "#[method(accessibilityDisclosureLevel)]",
-        "#[method(isAccessibilityDisclosed)]",
-        "#[method(setAccessibilityDisclosed:)]",
-        "#[method(isAccessibilityExpanded)]",
-        "#[method_id(accessibilityVisibleRows)]",
+        "#[unsafe(method(accessibilityIndex))]",
+        "#[unsafe(method(accessibilityDisclosureLevel))]",
+        "#[unsafe(method(isAccessibilityDisclosed))]",
+        "#[unsafe(method(setAccessibilityDisclosed:))]",
+        "#[unsafe(method(isAccessibilityExpanded))]",
+        "#[unsafe(method_id(accessibilityVisibleRows))]",
+    ] {
+        assert!(
+            MACOS_NODE_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/node.rs must include {snippet}"
+        );
+    }
+    for snippet in [
         "if selector == sel!(accessibilityIndex)",
         "if selector == sel!(accessibilityDisclosureLevel)",
         "if selector == sel!(isAccessibilityDisclosed)",
@@ -267,35 +256,25 @@ fn vendored_accesskit_macos_exposes_outline_row_ax_attributes_and_patch_preserve
         "if selector == sel!(accessibilityVisibleRows)",
     ] {
         assert!(
-            MACOS_NODE_RS.contains(snippet),
-            "vendor/accesskit_macos/src/node.rs must include {snippet}"
-        );
-        assert!(
-            MACOS_PATCH.contains(&format!("+{snippet}"))
-                || MACOS_PATCH.contains(snippet),
-            "vendor/accesskit_macos.patch must preserve {snippet}"
+            MACOS_NODE_ACTIONS_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/node/actions.rs must include {snippet}"
         );
     }
-
     for notif in [
         "NSAccessibilityRowExpandedNotification",
         "NSAccessibilityRowCollapsedNotification",
     ] {
         assert!(
             MACOS_EVENT_RS.contains(notif),
-            "vendor/accesskit_macos/src/event.rs must post {notif}"
-        );
-        assert!(
-            MACOS_PATCH.contains(notif),
-            "vendor/accesskit_macos.patch must preserve {notif}"
+            "crates/rune-a11y/src/macos/event.rs must post {notif}"
         );
     }
 }
 
-const MACOS_ADAPTER_RS: &str = include_str!("../../../../vendor/accesskit_macos/src/adapter.rs");
+const MACOS_ADAPTER_RS: &str = include_str!("../../../rune-a11y/src/macos/adapter.rs");
 
 #[test]
-fn vendored_accesskit_macos_exposes_host_activation_and_deactivation_and_patch_preserves_them() {
+fn rune_a11y_macos_exposes_host_activation_and_deactivation() {
     for snippet in [
         "pub fn activate_placeholder(&mut self) -> bool",
         "pub(crate) fn take_active_state(&mut self) -> Option<Rc<Context>>",
@@ -303,14 +282,9 @@ fn vendored_accesskit_macos_exposes_host_activation_and_deactivation_and_patch_p
     ] {
         assert!(
             MACOS_ADAPTER_RS.contains(snippet),
-            "vendor/accesskit_macos/src/adapter.rs must include {snippet}"
-        );
-        assert!(
-            MACOS_PATCH.contains(snippet),
-            "vendor/accesskit_macos.patch must preserve {snippet}"
+            "crates/rune-a11y/src/macos/adapter.rs must include {snippet}"
         );
     }
-
     for snippet in [
         "pub fn activate_placeholder(&mut self) -> bool",
         "pub fn deactivate(&mut self) -> bool",
@@ -318,11 +292,7 @@ fn vendored_accesskit_macos_exposes_host_activation_and_deactivation_and_patch_p
     ] {
         assert!(
             MACOS_SUBCLASS_RS.contains(snippet),
-            "vendor/accesskit_macos/src/subclass.rs must include {snippet}"
-        );
-        assert!(
-            MACOS_PATCH.contains(snippet),
-            "vendor/accesskit_macos.patch must preserve {snippet}"
+            "crates/rune-a11y/src/macos/subclass.rs must include {snippet}"
         );
     }
 }
@@ -613,32 +583,51 @@ fn table_and_grid_headers_emit_accesskit_roles_indices_and_spans_for_macos() {
 }
 
 #[test]
-fn vendored_accesskit_macos_exposes_table_header_ax_attributes_and_patch_preserves_them() {
+fn rune_a11y_macos_exposes_table_header_ax_attributes() {
     for snippet in [
-        "#[method_id(accessibilityColumnHeaderUIElements)]",
-        "#[method_id(accessibilityRowHeaderUIElements)]",
-        "#[method_id(accessibilityHeader)]",
+        "#[unsafe(method_id(accessibilityColumnHeaderUIElements))]",
+        "#[unsafe(method_id(accessibilityRowHeaderUIElements))]",
+        "#[unsafe(method_id(accessibilityHeader))]",
+    ] {
+        assert!(
+            MACOS_NODE_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/node.rs must include {snippet}"
+        );
+    }
+    for snippet in [
         "if selector == sel!(accessibilityColumnHeaderUIElements)",
         "|| selector == sel!(accessibilityRowHeaderUIElements)",
         "if selector == sel!(accessibilityHeader)",
+    ] {
+        assert!(
+            MACOS_NODE_ACTIONS_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/node/actions.rs must include {snippet}"
+        );
+    }
+    for snippet in [
         "fn table_headers_for_node<'a>(",
         "fn table_header<'a>(",
     ] {
         assert!(
-            MACOS_NODE_RS.contains(snippet),
-            "vendor/accesskit_macos/src/node.rs must include {snippet}"
-        );
-        assert!(
-            MACOS_PATCH.contains(&format!("+{snippet}")) || MACOS_PATCH.contains(snippet),
-            "vendor/accesskit_macos.patch must preserve {snippet}"
+            MACOS_TABLE_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/table.rs must include {snippet}"
         );
     }
 }
 
 #[test]
-fn vendored_accesskit_macos_posts_text_selection_changed_user_info_and_patch_preserves_it() {
+fn rune_a11y_macos_posts_text_selection_changed_user_info() {
     for snippet in [
         "TextSelectionChanged {",
+        "NSAccessibilityPostNotificationWithUserInfo(",
+        "NSAccessibilitySelectedTextChangedNotification",
+    ] {
+        assert!(
+            MACOS_EVENT_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/event.rs must include {snippet}"
+        );
+    }
+    for snippet in [
         "AX_TEXT_STATE_CHANGE_TYPE_KEY: &str = \"AXTextStateChangeType\"",
         "AX_TEXT_SELECTION_DIRECTION_KEY: &str = \"AXTextSelectionDirection\"",
         "AX_TEXT_SELECTION_GRANULARITY_KEY: &str = \"AXTextSelectionGranularity\"",
@@ -648,16 +637,10 @@ fn vendored_accesskit_macos_posts_text_selection_changed_user_info_and_patch_pre
         "AX_TEXT_EDIT_TYPE_KEY: &str = \"AXTextEditType\"",
         "fn build_text_selection_user_info(",
         "fn derive_text_selection_change(",
-        "NSAccessibilityPostNotificationWithUserInfo(",
-        "NSAccessibilitySelectedTextChangedNotification",
     ] {
         assert!(
-            MACOS_EVENT_RS.contains(snippet),
-            "vendor/accesskit_macos/src/event.rs must include {snippet}"
-        );
-        assert!(
-            MACOS_PATCH.contains(&format!("+{snippet}")) || MACOS_PATCH.contains(snippet),
-            "vendor/accesskit_macos.patch must preserve {snippet}"
+            MACOS_TEXT_CHANGE_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/text_change.rs must include {snippet}"
         );
     }
 
@@ -671,7 +654,7 @@ fn vendored_accesskit_macos_posts_text_selection_changed_user_info_and_patch_pre
 
 #[test]
 fn text_input_selection_navigation_and_edits_emit_accesskit_transitions_for_macos_userinfo() {
-    use accesskit::{ActionData, ActionRequest, TextPosition, TextSelection, TreeId};
+    use rune_a11y::{ActionData, ActionRequest, TextPosition, TextSelection, TreeId};
 
     use crate::{TextEdit, text_input};
 

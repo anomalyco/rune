@@ -10,8 +10,8 @@ use crate::present::{LayerTraits, RetainedLayerId, RetainedLayerSpec};
 use crate::render::{KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_TRIANGLE, NO_CLIP, STOP_FADE_BIAS, pack_fade};
 use crate::shape::Gradient;
 use crate::{
-    Color, Cx, El, Env, GrowthSpec, LineCap, Runtime, ScrollSpec, Shape, TextStyle, canvas,
-    canvas_with, col, el, row, text,
+    Color, Cx, El, Env, FontSmoothing, GrowthSpec, LineCap, Runtime, ScrollSpec, Shape, TextStyle,
+    WheelEvent, canvas, canvas_with, col, el, row, text,
 };
 
 fn rgb(r: f32, g: f32, b: f32) -> Color { Color { r, g, b, a: 1.0 } }
@@ -23,7 +23,7 @@ fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
-    for _ in 0..8 { if !rt.frame(1.0 / 120.0) { break; } }
+    for _ in 0..24 { if !rt.frame(1.0 / 120.0) { break; } }
 }
 
 fn step_trio<S: 'static>(strict: &mut Runtime<S>, copy: &mut Runtime<S>, fresh: &mut Runtime<S>, x: f32, y: f32, delta: f32) {
@@ -83,7 +83,7 @@ fn canvas_with_vector_thumbnails_reuse_paint_keep_across_fractional_scroll_and_m
         strict.set_paint_keep_strict(true);
         let mut copy = Runtime::new(State { calls: Rc::clone(&copy_calls) }, view, (240.0, 220.0), Env::new(true, scale));
         let mut fresh = Runtime::new(State { calls: Rc::clone(&fresh_calls) }, view, (240.0, 220.0), Env::new(true, scale));
-        for r in [&mut strict, &mut copy, &mut fresh] { r.set_system_reduced_motion(false); r.frame(0.0); }
+        for r in [&mut strict, &mut copy, &mut fresh] { r.set_system_reduced_motion(false); r.set_font_smoothing(FontSmoothing::WindfoilChromium); r.frame(0.0); }
         copy.paint.keep.force_copy = true;
 
         let thumb_idx = node_idx_by_key(&copy, "thumb-2");
@@ -141,7 +141,7 @@ fn canvas_with_view_box_rect_and_radial_gradient_glide_and_reuse_paint_keep_on_f
         strict.set_paint_keep_strict(true);
         let mut copy = Runtime::new((), view, (240.0, 220.0), Env::new(true, scale));
         let mut fresh = Runtime::new((), view, (240.0, 220.0), Env::new(true, scale));
-        for r in [&mut strict, &mut copy, &mut fresh] { r.set_system_reduced_motion(false); r.frame(0.0); }
+        for r in [&mut strict, &mut copy, &mut fresh] { r.set_system_reduced_motion(false); r.set_font_smoothing(FontSmoothing::WindfoilChromium); r.frame(0.0); }
         copy.paint.keep.force_copy = true;
 
         let vb_idx = node_idx_by_key(&copy, "vb-2");
@@ -422,6 +422,7 @@ fn retained_fallback_replays_canvas_with_vector_shapes_without_retry_and_matches
         );
         for r in [&mut rt, &mut fresh] {
             r.set_system_reduced_motion(false);
+            r.set_font_smoothing(FontSmoothing::WindfoilChromium);
             r.frame(0.0);
         }
 
@@ -730,6 +731,7 @@ fn canvas_with_vector_thumbnails_hit_loop_step_scroll_fast_path_on_fractional_gl
     for scale in [1.0f32, 1.5] {
         let mut checked = Runtime::new((), view, (320.0, 360.0), Env::new(true, scale));
         checked.set_system_reduced_motion(false);
+        checked.set_font_smoothing(FontSmoothing::WindfoilChromium);
         checked.frame(0.0);
         checked.update(|_, tx| tx.scroll_to("vp", 0.0, 36.0));
         checked.frame(DT);
@@ -826,9 +828,10 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
     let mut fresh = Runtime::new((), view, (260.0, 240.0), Env::new(true, scale));
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.set_system_reduced_motion(false);
+        r.set_wheel_glide(false);
         settle(r);
-        // Jump past 8,192 pt at 1.25x so `deep_scroll_y` engages `has_scroll_err && recompute_drawn_y`.
-        r.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 10_000.0));
+        // Jump to 10,000.2 pt (12,500.25 px at 1.25x) so non-zero `scroll_dy_err` engages `has_scroll_err && recompute_drawn_y`.
+        r.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 10_000.2));
         settle(r);
     }
     copy.paint.keep.force_copy = true;
@@ -838,7 +841,28 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
     // `unboxed-leaf-*` fresh while clean sibling subtrees (`clean-body-*`) shift-copy!
     let mut saw_sibling_shift = false;
     for step in 0..4 {
-        step_trio(&mut strict, &mut copy, &mut fresh, 130.0, 120.0, -16.0);
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.wheel_event(WheelEvent::new(0.0, -16.0).at(130.0, 120.0).notch(true));
+        }
+        strict.frame(1.0 / 120.0);
+        copy.frame(1.0 / 120.0);
+        fresh.paint.keep.off_once = true;
+        fresh.frame(1.0 / 120.0);
+        let vp_idx = strict
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("scroll"))
+            .unwrap();
+        assert_eq!(
+            strict.paint.keep.recorded_unboxed_shape(vp_idx, strict.tree.nodes_gen()),
+            Some(true),
+            "step={step}: scroll viewport must retain HAS_UNBOXED_SHAPE in PaintKeep shift flags"
+        );
+        assert!(
+            !strict.tree.has_retained_layer,
+            "step={step}: virtual viewport with HAS_UNBOXED_SHAPE must not arm auto-pose"
+        );
         assert_eq!(strict.paint_keep_mismatches(), 0, "step={step}: strict mismatch");
         assert_matches_fresh(&mut copy, &mut fresh, &format!("unboxed-siblings step={step}"));
         if copy.paint.keep.last_kept > 0 {
@@ -876,4 +900,81 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
         saw_sibling_shift,
         "clean siblings inside a row containing an unshiftable shape must shift-copy under has_scroll_err"
     );
+}
+
+#[test]
+fn cold_generation_rebuild_introducing_unboxed_shape_blocks_auto_pose_immediately() {
+    #[derive(Default)]
+    struct S {
+        show_unboxed: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let show = s.show_unboxed;
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                40.0,
+                |_: &S, i| format!("row-{i}").into(),
+                move |_: &S, i| {
+                    let mut r = row().w_full().h(40.0).px(8.0).gap(8.0).child(
+                        text(format!("Row #{i}"))
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(Color::WHITE),
+                    );
+                    if show {
+                        r = r.child(
+                            canvas_with(|_, _| {
+                                Shape::new().rect([1.25, 2.25, 14.0, 10.0], Color::WHITE)
+                            })
+                            .key(format!("cold-unboxed-{i}"))
+                            .size(20.0, 16.0),
+                        );
+                    }
+                    r
+                },
+            );
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h(240.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (260.0, 240.0), Env::new(true, 1.25));
+    rt.set_paint_keep_strict(true);
+    rt.set_system_reduced_motion(false);
+    rt.set_wheel_glide(false);
+    settle(&mut rt);
+
+    // Rebuild to introduce an unboxed `canvas_with` during active wheel scrolling: before shift
+    // flags exist for the new `nodes_gen`, the cold-generation fallback must keep auto-pose off.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.show_unboxed = true;
+    });
+    rt.wheel_event(WheelEvent::new(0.0, -16.0).at(130.0, 120.0).notch(true));
+    rt.frame(1.0 / 120.0);
+    let vp_idx = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("scroll"))
+        .unwrap();
+    assert!(
+        !rt.tree.has_retained_layer,
+        "cold-generation rebuild with unboxed shape must not arm auto-pose before shift flags record"
+    );
+    assert_eq!(
+        rt.paint.keep.recorded_unboxed_shape(vp_idx, rt.tree.nodes_gen()),
+        Some(true),
+        "first paint after rebuild must record HAS_UNBOXED_SHAPE for the new nodes_gen"
+    );
+    assert_eq!(rt.paint_keep_mismatches(), 0);
 }

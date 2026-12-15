@@ -92,6 +92,7 @@ pub(crate) struct Context {
     pending_scroll_offsets: Mutex<HashMap<FullNodeId, (Option<f64>, Option<f64>)>>,
     pub(crate) is_placeholder: AtomicBool,
     disconnected: AtomicBool,
+    tree_traversed: AtomicBool,
     platform_nodes: Mutex<HashMap<FullNodeId, ComObject<PlatformNode>>>,
     placeholder_root: Mutex<Option<ComObject<PlatformNode>>>,
 }
@@ -135,6 +136,7 @@ impl Context {
             pending_scroll_offsets: Mutex::new(HashMap::new()),
             is_placeholder: AtomicBool::new(is_placeholder),
             disconnected: AtomicBool::new(false),
+            tree_traversed: AtomicBool::new(false),
             platform_nodes: Mutex::new(HashMap::new()),
             placeholder_root: Mutex::new(None),
         })
@@ -181,6 +183,19 @@ impl Context {
         self.disconnected.store(true, Ordering::Release);
     }
 
+    /// Rune (vendor/accesskit_windows.patch): records that a UIA client navigated or interacted
+    /// beyond bare root-only shell probes (`WM_GETOBJECT` + root `ProviderOptions` /
+    /// `HostRawElementProvider` / root `GetPropertyValue` / `GetFocus`).
+    #[inline]
+    pub(crate) fn mark_tree_traversed(&self) {
+        self.tree_traversed.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn has_tree_traversed(&self) -> bool {
+        self.tree_traversed.load(Ordering::Acquire)
+    }
+
     pub(crate) fn read_tree(&self) -> RwLockReadGuard<'_, Tree> {
         self.tree.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -190,10 +205,14 @@ impl Context {
     }
 
     pub(crate) fn do_action(&self, request: ActionRequest) {
+        self.mark_tree_traversed();
         self.action_handler.do_action(request);
     }
 
     pub(crate) fn do_actions(&self, requests: Vec<ActionRequest>) {
+        if !requests.is_empty() {
+            self.mark_tree_traversed();
+        }
         match (&self.action_batch_handler, requests.len()) {
             (_, 0) => {}
             (Some(handler), 2..) => handler.call(requests),
@@ -282,6 +301,17 @@ impl Context {
     pub(crate) fn try_take_if_unreferenced(
         self: &Arc<Self>,
     ) -> Option<Vec<ComObject<PlatformNode>>> {
+        self.try_take_if_unreferenced_when(true)
+    }
+
+    /// Variant of [`Self::try_take_if_unreferenced`] that also aborts (without disconnecting or
+    /// draining any provider) when `!allow_traversed && self.has_tree_traversed()` after proving
+    /// zero external strong/COM/weak references remain, closing the MTA race where a real AT
+    /// client traverses the tree right before probe-grace disconnect commits.
+    pub(crate) fn try_take_if_unreferenced_when(
+        self: &Arc<Self>,
+        allow_traversed: bool,
+    ) -> Option<Vec<ComObject<PlatformNode>>> {
         let mut placeholder_root = self
             .placeholder_root
             .lock()
@@ -311,6 +341,12 @@ impl Context {
         // upgraded Weak<Context> and then dropped its PlatformNode/PlatformTextRange before
         // our weak_count check ran.
         if Arc::strong_count(self) != 1 {
+            return None;
+        }
+        // Now no concurrent thread can hold a reference or call `mark_tree_traversed()`: re-check
+        // before committing `mark_disconnected()` so probe-grace disconnect can never race with
+        // an AT traversal that just completed.
+        if !allow_traversed && self.has_tree_traversed() {
             return None;
         }
         self.mark_disconnected();

@@ -8,15 +8,26 @@ mod options;
 mod values;
 
 pub use options::is_headless;
-pub(crate) use values::{
-    Length, LivePrefs, PreferPrefs, TreeTime, parse_prefer, parse_size, parse_stage,
-};
+pub(crate) use values::{Length, PreferPrefs, TreeTime};
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+pub(crate) use values::LivePrefs;
+#[cfg(any(
+    not(all(target_arch = "wasm32", not(feature = "tooling"))),
+    feature = "devtools",
+    all(debug_assertions, feature = "json"),
+    test,
+))]
+pub(crate) use values::{parse_prefer, parse_size, parse_stage};
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) use values::{
     mark_time, parse_font_smoothing, parse_scale, parse_scroll_bars, parse_text_scale,
     parse_tree_at, try_num,
 };
 
+#[cfg_attr(
+    not(any(feature = "tooling", feature = "devtools", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Default, Debug)]
 pub struct Args {
     #[cfg(feature = "hot")]
@@ -144,7 +155,7 @@ pub struct Args {
 /// and in release builds compiled with Rune's `tooling` (or `hot`) feature.
 #[inline]
 pub(crate) const fn dev_tooling_enabled() -> bool {
-    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions)))
+    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -403,7 +414,7 @@ impl Args {
         }
         a.validate().map_err(|e| StartError::Headless(e.into()))?;
         // Parsed here, before any window opens: an unreadable or malformed file ends the run now.
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
         if a.window_script.is_some() {
             super::try_read_window_script(&a).map_err(StartError::Headless)?;
         }
@@ -466,7 +477,33 @@ pub(crate) fn die(msg: &str) -> ! {
 }
 
 #[cfg(test)]
+thread_local! {
+    static ALLOW_PROCESS_EXIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Temporarily lets [`exit_process`] call `std::process::exit` on the current test thread.
+///
+/// Only explicit child-process exit-code test entry points enter this guard so an inherited
+/// environment variable can never cause unrelated in-process unit tests to terminate the runner.
+#[cfg(test)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn with_process_exit_allowed<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ALLOW_PROCESS_EXIT.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = ALLOW_PROCESS_EXIT.with(|flag| flag.replace(true));
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(test)]
 fn exit_process(code: i32, msg: &str) -> ! {
+    if ALLOW_PROCESS_EXIT.with(std::cell::Cell::get) {
+        std::process::exit(code);
+    }
     panic!("tooling args exit({code}): {msg}")
 }
 

@@ -257,6 +257,7 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
     rt_cont.set_system_reduced_motion(false);
     rt_cont.set_wheel_glide(true);
     rt_cont.set_wheel_curve(WheelCurve::Chromium);
+    rt_cont.set_font_smoothing(FontSmoothing::WindfoilChromium);
     rt_cont.frame(0.0);
     rt_cont.pointer_move(120.0, 120.0);
     rt_cont.frame(1.0 / 120.0);
@@ -301,7 +302,7 @@ fn consecutive_chromium_notches_hold_fast_snap_across_hysteresis_band_without_ch
             .size(280.0, 240.0)
             .scroll(ScrollSpec { stick_bottom: false })
             .children((0..64).map(|i| {
-                let alpha = if i == 10 { 0.85 } else { 0.25 };
+                let alpha = if i == 6 { 0.85 } else { 0.25 };
                 el().key(format!("row-{i}"))
                     .size(260.0, 26.0)
                     .fill(Color { r: 0.2, g: 0.3, b: 0.4, a: alpha })
@@ -486,6 +487,7 @@ fn fast_fallback_wheel_ease_snaps_only_active_axis_on_scroll_xy() {
     rt.set_system_reduced_motion(false);
     rt.set_wheel_glide(true);
     rt.set_wheel_curve(WheelCurve::Chromium);
+    rt.set_font_smoothing(FontSmoothing::WindfoilChromium);
     rt.frame(0.0);
     rt.pointer_move(110.0, 110.0);
     rt.frame(1.0 / 120.0);
@@ -560,6 +562,8 @@ fn wheel_ease_loop_step_checked_bails_and_matches_across_slow_to_fast_and_fast_t
     rt.set_system_reduced_motion(false);
     rt.set_wheel_glide(true);
     rt.set_wheel_curve(WheelCurve::Chromium);
+    rt.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    rt.text.atlas.outlines.set_support(Support::Drawn);
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
     rt.pointer_move(150.0, 150.0);
@@ -773,7 +777,7 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
 
         let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
         let (mut snapped_frames, mut snapped_atlas, mut kept_frames) = (0usize, 0usize, 0usize);
-        for step in 1..=140 {
+        for step in 1..=520 {
             let moving = rt.frame(1.0 / 120.0);
             if !rt.paint.inh_cold_of(&rt.paint.inh_scratch[scroll_idx]).rigid_gliding[1] {
                 snapped_frames += 1;
@@ -827,7 +831,8 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
 
     let scroll_idx = fast.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
     let scroll_id = fast.tree.nodes[scroll_idx].id;
-    let (mut snapped_frames, mut kept_frames) = (0usize, 0usize);
+    let (mut snapped_frames, mut landed_atlas_frames, mut kept_frames) = (0usize, 0usize, 0usize);
+    let mut prev_gliding = false;
     for step in 0..14 {
         let phase = if step == 0 { GesturePhase::Began } else { GesturePhase::Moved };
         fast.wheel_event(WheelEvent::new(0.0, -14.5).at(120.0, 120.0).precise(true).phase(phase));
@@ -837,12 +842,24 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
         if !gliding {
             snapped_frames += 1;
             assert!(whole(fill_coord_by_alpha(&fast, 0.85, 1)), "step={step}: fast direct pan must snap to whole px");
-            assert!(fast.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0));
+            let glyphs: Vec<_> = fast.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+            assert!(!glyphs.is_empty(), "step={step}: fast direct pan must emit glyphs");
+            // Only the immediate `gliding -> !gliding` transition frame runs `RasterPath::Landing`
+            // (`PlaceMasks`); every subsequent snapped frame must stay strictly on `Emit::Atlas`.
+            if !prev_gliding {
+                assert!(
+                    glyphs.iter().all(|g| g.radii[3] == 0.0),
+                    "step={step}: fast direct pan after RasterPath::Landing must stay on Emit::Atlas"
+                );
+                landed_atlas_frames += 1;
+            }
         }
+        prev_gliding = gliding;
         if fast.paint_keep_last_kept() > 0 { kept_frames += 1; }
         assert_eq!(fast.paint_keep_mismatches(), 0, "fast pan step={step}");
     }
     assert!(snapped_frames >= 8, "fast direct pan must engage FastSnap::Active (got {snapped_frames})");
+    assert!(landed_atlas_frames >= 7, "fast direct pan must verify post-landing Emit::Atlas frames (got {landed_atlas_frames})");
     assert!(kept_frames >= 6, "fast direct pan must reuse PaintKeep (got {kept_frames})");
 
     // 2. 60 Hz trackpad cadence on a 120 Hz display (interleaved 0-delta frames within 50 ms)
@@ -858,21 +875,33 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
     mixed.frame(1.0 / 120.0);
 
     let mixed_idx = mixed.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let mut mixed_snapped = 0usize;
+    let (mut mixed_snapped, mut mixed_landed_atlas) = (0usize, 0usize);
+    let mut mixed_prev_gliding = false;
     for tick in 0..24 {
         if tick % 2 == 0 {
             let phase = if tick == 0 { GesturePhase::Began } else { GesturePhase::Moved };
             mixed.wheel_event(WheelEvent::new(0.0, -14.5).at(120.0, 120.0).precise(true).phase(phase));
         }
         mixed.frame(1.0 / 120.0);
-        if !mixed.paint.inh_cold_of(&mixed.paint.inh_scratch[mixed_idx]).rigid_gliding[1] {
+        let gliding = mixed.paint.inh_cold_of(&mixed.paint.inh_scratch[mixed_idx]).rigid_gliding[1];
+        if !gliding {
             mixed_snapped += 1;
             assert!(whole(fill_coord_by_alpha(&mixed, 0.85, 1)), "tick={tick}: 60Hz-on-120Hz fast pan must snap");
-            assert!(mixed.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0));
+            let glyphs: Vec<_> = mixed.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+            assert!(!glyphs.is_empty(), "tick={tick}: 60Hz-on-120Hz fast pan must emit glyphs");
+            if !mixed_prev_gliding {
+                assert!(
+                    glyphs.iter().all(|g| g.radii[3] == 0.0),
+                    "tick={tick}: 60Hz-on-120Hz fast pan after RasterPath::Landing must stay on Emit::Atlas"
+                );
+                mixed_landed_atlas += 1;
+            }
         }
+        mixed_prev_gliding = gliding;
         assert_eq!(mixed.paint_keep_mismatches(), 0, "mixed pan tick={tick}");
     }
     assert!(mixed_snapped >= 12, "60Hz trackpad on 120Hz display must engage and hold FastSnap (got {mixed_snapped})");
+    assert!(mixed_landed_atlas >= 11, "60Hz-on-120Hz fast pan must verify post-landing Emit::Atlas frames (got {mixed_landed_atlas})");
 
     // 3. Slow direct trackpad pan (< 200 px/s) preserves continuous sub-pixel gliding and cleanly
     //    lands through PlaceMasks (reusing glyph_scratch) back onto Emit::Atlas.

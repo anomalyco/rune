@@ -180,6 +180,7 @@ impl<S: 'static> TypedWindowApp<S> {
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker.clone(), Some(runtime));
         rt.core_mut().set_window_key(Some(&window_key));
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
+        rt.core_mut().set_host_trackpad_momentum(cfg!(target_os = "macos"));
         let mut rt = match shared_state {
             Some(ss) => HostRuntime::from_owned_with_shared(rt, ss, waker.clone(), shared_defaults.clone()),
             None => HostRuntime::Owned(rt),
@@ -195,12 +196,47 @@ impl<S: 'static> TypedWindowApp<S> {
 
     /// Hands the first view's layout reads to `App::layout_seed`'s keeper when they aren't the
     /// ones it last had. Before the app's own close, quit and rest hooks, which save.
+    #[inline]
     fn keep_layout(&mut self) {
-        let Some(keep) = self.keep_layout.as_mut() else { return };
-        let Some(seed) = self.rt.core().first_layout_seed() else { return };
-        if self.kept_layout.as_ref() == Some(seed) { return; }
-        keep(seed.clone());
-        self.kept_layout = Some(seed.clone());
+        super::keep_layout_core(self.rt.core(), self.keep_layout.as_mut(), &mut self.kept_layout);
+    }
+
+    #[inline(never)]
+    fn run_turn_scope(&mut self, scope: TurnScope<S>, key: Option<&str>, enter: bool) {
+        let invoke = |state: &mut S| {
+            if enter {
+                scope.enter(state, key);
+            } else {
+                scope.leave(state, key);
+            }
+        };
+        if self.rt.core().panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
+                self.rt.core().panic_location_capture_enabled(),
+            );
+            let mut payload = crate::runtime::shared_state::catch_unwind_erased(&mut || {
+                self.rt.with_state_mut(invoke);
+            });
+            if payload.is_some() {
+                self.rt.with_driver(&mut |core, driver| {
+                    crate::runtime::shared_state::report_caught_update_panic(core, driver, &mut payload);
+                });
+            }
+        } else {
+            self.rt.with_state_mut(invoke);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pending_shared_windows_cold(&mut self) -> Vec<crate::AnyWindowSpec> {
+        let from_handle = self.shared.take_shared_windows();
+        let waker = self.shared_waker.clone();
+        let specs = self.rt.take_pending_shared_windows(waker, self.shared_defaults.as_ref(), from_handle);
+        if let Some(scope) = self.turn_scope {
+            self.rt.set_shared_turn_scope(scope);
+        }
+        specs
     }
 }
 
@@ -217,46 +253,14 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         let Some(scope) = self.turn_scope else { return false };
         let key = self.rt.core().window_key_rc();
         self.turn_scope_key = key.clone();
-        let key_ref = key.as_deref();
-        if self.rt.core().panic_recovery_enabled() {
-            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.rt.core().panic_location_capture_enabled());
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.rt.with_state_mut(|state| scope.enter(state, key_ref));
-            }));
-            if let Err(payload) = res {
-                let mut payload = Some(payload);
-                self.rt.with_driver(&mut |core, driver| {
-                    if let Some(payload) = payload.take() {
-                        core.handle_caught_panic(driver, crate::PanicPhase::Update, payload);
-                    }
-                });
-            }
-        } else {
-            self.rt.with_state_mut(|state| scope.enter(state, key_ref));
-        }
+        self.run_turn_scope(scope, key.as_deref(), true);
         true
     }
 
     fn leave_turn(&mut self) {
         let key = self.turn_scope_key.take();
         if let Some(scope) = self.turn_scope {
-            let key_ref = key.as_deref();
-            if self.rt.core().panic_recovery_enabled() {
-                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.rt.core().panic_location_capture_enabled());
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.rt.with_state_mut(|state| scope.leave(state, key_ref));
-                }));
-                if let Err(payload) = res {
-                    let mut payload = Some(payload);
-                    self.rt.with_driver(&mut |core, driver| {
-                        if let Some(payload) = payload.take() {
-                            core.handle_caught_panic(driver, crate::PanicPhase::Update, payload);
-                        }
-                    });
-                }
-            } else {
-                self.rt.with_state_mut(|state| scope.leave(state, key_ref));
-            }
+            self.run_turn_scope(scope, key.as_deref(), false);
         }
     }
 
@@ -494,38 +498,41 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             menus.drain();
         });
         if let Some(hook) = self.on_open_args.as_ref() {
-            let _receiving = shortcuts.receiving();
-            for launch in self.shared.core.take_open_args() {
+            let items = self.shared.core.take_open_args();
+            super::drain_startup_queue(shortcuts, menus, items, &mut |launch| {
                 self.rt.update(|s, tx| hook(s, launch, tx));
-                menus.drain();
-            }
+                true
+            });
         }
         if let Some(hook) = self.on_spotlight_open.as_ref() {
-            let _receiving = shortcuts.receiving();
-            for id in self.shared.core.take_spotlight_opens() {
+            let items = self.shared.core.take_spotlight_opens();
+            super::drain_startup_queue(shortcuts, menus, items, &mut |id| {
                 self.rt.update(|s, tx| hook(s, id, tx));
-                menus.drain();
-            }
+                true
+            });
         }
         if !self.on_services.is_empty() {
-            let _receiving = shortcuts.receiving();
-            for req in self.shared.core.take_services() {
-                if self.on_services.has(&req.message) {
-                    let on_services = &mut self.on_services;
-                    self.rt.update(|s, tx| on_services.dispatch(&req.message, s, &req.input, tx));
-                    menus.drain();
+            let items = self.shared.core.take_services();
+            let on_services = &mut self.on_services;
+            let rt = &mut self.rt;
+            super::drain_startup_queue(shortcuts, menus, items, &mut |req| {
+                if on_services.has(&req.message) {
+                    rt.update(|s, tx| on_services.dispatch(&req.message, s, &req.input, tx));
+                    true
+                } else {
+                    false
                 }
-            }
+            });
         }
         if let Some(hook) = self.on_share.as_ref() {
-            let _receiving = shortcuts.receiving();
-            for content in self.shared.core.take_shares() {
+            let items = self.shared.core.take_shares();
+            super::drain_startup_queue(shortcuts, menus, items, &mut |content| {
                 self.rt.update(|s, tx| hook(s, content, tx));
-                menus.drain();
-            }
+                true
+            });
         }
         #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
-        self.rt.core_mut().set_has_native_menubar(menus.has_native_menubar());
+        super::sync_native_menubar_startup(self.rt.core_mut(), menus);
     }
 
     fn drain_window(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool) {
@@ -539,12 +546,8 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             menus.drain();
         });
         #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
-        {
-            let before = self.rt.core().needs_commit();
-            self.rt.core_mut().set_has_native_menubar(menus.has_native_menubar());
-            if !before && self.rt.core().needs_commit() {
-                updated = true;
-            }
+        if super::sync_native_menubar_after_drain(self.rt.core_mut(), menus) {
+            updated = true;
         }
         if self.rt.sync_shared_revision() {
             updated = true;
@@ -561,13 +564,10 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     }
 
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
-        let from_handle = self.shared.take_shared_windows();
-        let waker = self.shared_waker.clone();
-        let specs = self.rt.take_pending_shared_windows(waker, self.shared_defaults.as_ref(), from_handle);
-        if let Some(scope) = self.turn_scope {
-            self.rt.set_shared_turn_scope(scope);
+        if !self.has_pending_shared_windows() {
+            return Vec::new();
         }
-        specs
+        self.take_pending_shared_windows_cold()
     }
 
     fn close_shared(&mut self) {
@@ -594,7 +594,10 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
 
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
         let Some(comp) = self.comp.as_deref_mut() else { return false };
-        self.rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
+        let Some(hooks) = comp.__rune_compositor_hooks().downcast_ref::<crate::compose::CompositorHooks<S>>() else {
+            return false;
+        };
+        (hooks.render)(comp, &mut self.rt, args)
     }
 
     fn compositor_offscreen_pending(&self) -> bool {
@@ -602,13 +605,16 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     }
 
     fn compositor_offscreen_wake(&mut self, gpu: Option<(&crate::render::Gpu, &mut crate::render::Renderer)>) -> Option<crate::compose::OffscreenUpdate> {
-        let comp = self.comp.as_mut()?;
-        self.rt.with_runtime_mut(|rt| comp.offscreen_wake(rt, gpu))
+        let comp = self.comp.as_deref_mut()?;
+        let hooks = comp.__rune_compositor_hooks().downcast_ref::<crate::compose::CompositorHooks<S>>()?;
+        (hooks.offscreen_wake)(comp, &mut self.rt, gpu)
     }
 
     fn compositor_offscreen_wake_finished(&mut self) {
-        if let Some(c) = self.comp.as_mut() {
-            self.rt.with_runtime_mut(|rt| c.offscreen_wake_finished(rt));
+        if let Some(comp) = self.comp.as_deref_mut()
+            && let Some(hooks) = comp.__rune_compositor_hooks().downcast_ref::<crate::compose::CompositorHooks<S>>()
+        {
+            (hooks.offscreen_wake_finished)(comp, &mut self.rt);
         }
     }
 

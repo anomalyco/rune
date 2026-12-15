@@ -30,13 +30,16 @@ pub use widths::line_starts;
 pub use widths::{
     MeasuredLineMetrics, advance, content_widths, content_widths_styled, content_widths_with, measure,
     measure_byte_x_with, measure_byte_x_with_measurer, measure_inline, measure_inline_with,
-    measure_line_metrics, measure_line_metrics_with, measure_lines, measure_lines_with, measure_styled,
-    measure_with,
+    measure_line_metrics, measure_line_metrics_styled, measure_line_metrics_with, measure_lines,
+    measure_lines_styled, measure_lines_with, measure_styled, measure_with,
 };
 use rune_core::tok::TextStyle;
 
-/// The primary font's `(ascent, descent)` per em for `style`, or `None` if unavailable.
-#[doc(hidden)]
+/// The primary resolved font face's `(ascent, descent)` normalized per em for `style`, or `None`
+/// if no face resolves.
+///
+/// Both values are positive fractions of the face's units-per-em (ascent above the baseline and
+/// descent below it), matching the face that shapes `style` on this thread's active text system.
 pub fn primary_extents(style: TextStyle) -> Option<(f32, f32)> {
     with_text(|t| t.primary_extents(style.family, style.weight, style.italic))
 }

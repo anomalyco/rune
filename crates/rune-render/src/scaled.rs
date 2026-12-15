@@ -9,6 +9,7 @@ use rune_media::native_surface::SurfaceDraw;
 use rune_text::{Atlas, FontSmoothing};
 
 use crate::backdrop_blur::BackdropFilterDraw;
+use crate::effect_backdrop::EffectBackdropDraw;
 use crate::{
     EffectBackdropHook, ElementShaderDraw, Globals, Instance, Kind, LayerDropShadowDraw,
     LayerMaskDraw, LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerSpec, NO_CLIP,
@@ -84,6 +85,7 @@ pub struct ScaledPaintParts {
     pub layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
     pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
     pub backdrop_filters: Vec<BackdropFilterDraw>,
+    pub effect_backdrops: Vec<EffectBackdropDraw>,
     pub backdrop_pad: [u32; 4],
 }
 
@@ -141,6 +143,8 @@ pub struct ScaledPaint {
     pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
     #[doc(hidden)]
     pub backdrop_filters: Vec<BackdropFilterDraw>,
+    #[doc(hidden)]
+    pub effect_backdrops: Vec<EffectBackdropDraw>,
     /// Optional `[left, top, right, bottom]` device-pixel halo preserved around a cropped region so
     /// edge-adjacent `El::backdrop_blur` passes sample real outside-crop background pixels.
     #[doc(hidden)]
@@ -168,6 +172,7 @@ impl ScaledPaint {
             layer_scroll_fade_blurs: parts.layer_scroll_fade_blurs,
             layer_drop_shadows: parts.layer_drop_shadows,
             backdrop_filters: parts.backdrop_filters,
+            effect_backdrops: parts.effect_backdrops,
             backdrop_pad: parts.backdrop_pad,
         }
     }
@@ -205,6 +210,9 @@ impl ScaledPaint {
         shift_draws!(out.layer_motion_blurs);
         shift_draws!(out.layer_scroll_fade_blurs);
         shift_draws!(out.layer_drop_shadows);
+        for d in &mut out.effect_backdrops {
+            d.translate(dx, dy);
+        }
         out
     }
 
@@ -243,6 +251,7 @@ pub struct SubtreeCapture {
     pub layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
     pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
     pub backdrop_filters: Vec<BackdropFilterDraw>,
+    pub effect_backdrops: Vec<EffectBackdropDraw>,
 }
 
 impl Renderer {
@@ -273,6 +282,7 @@ impl Renderer {
         self.set_layer_scroll_fade_blurs(&scaled.layer_scroll_fade_blurs);
         self.set_layer_drop_shadows(&scaled.layer_drop_shadows);
         self.set_backdrop_filters(&scaled.backdrop_filters);
+        self.set_effect_backdrops(&scaled.effect_backdrops);
         self.prepare_inner_impl(
             device,
             queue,
@@ -358,9 +368,12 @@ impl Renderer {
                 );
                 self.add_format(device, format);
                 self.add_layer_format(device, format);
+                // Match `Renderer::globals` sizing (`globals_target_offset + 16`) so
+                // `Self::bind_group(..., None)` binds the trailing 16-byte fallback slot at
+                // `blit_globals.size() - 16` with proper uniform-buffer offset alignment.
                 let blit_globals = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("scaled backdrop blit globals"),
-                    size: std::mem::size_of::<Globals>() as u64,
+                    size: self.globals.size(),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -431,6 +444,7 @@ impl Renderer {
         let prev_scroll_fade_blurs = std::mem::take(&mut self.layers.pending_scroll_fade_blurs);
         let prev_drop_shadows = std::mem::take(&mut self.layers.pending_drop_shadows);
         let prev_backdrop_filters = std::mem::take(&mut self.layers.pending_backdrop_filters);
+        let prev_effect_backdrops = std::mem::take(&mut self.layers.effect_backdrops.pending);
         let prev_lcd = self.lcd_frame;
 
         self.set_srgb_blend(scaled.srgb_blend);
@@ -441,6 +455,7 @@ impl Renderer {
         self.set_layer_scroll_fade_blurs(&scaled.layer_scroll_fade_blurs);
         self.set_layer_drop_shadows(&scaled.layer_drop_shadows);
         self.set_backdrop_filters(&scaled.backdrop_filters);
+        self.set_effect_backdrops(&scaled.effect_backdrops);
         self.forget_instances();
         self.upload_images(device, queue, images);
         #[cfg(feature = "media")]
@@ -478,6 +493,7 @@ impl Renderer {
         self.layers.pending_scroll_fade_blurs = prev_scroll_fade_blurs;
         self.layers.pending_drop_shadows = prev_drop_shadows;
         self.layers.pending_backdrop_filters = prev_backdrop_filters;
+        self.layers.effect_backdrops.pending = prev_effect_backdrops;
         self.lcd_frame = prev_lcd;
         self.forget_instances();
     }
@@ -554,6 +570,7 @@ impl Renderer {
         let prev_scroll_fade_blurs = std::mem::take(&mut self.layers.pending_scroll_fade_blurs);
         let prev_drop_shadows = std::mem::take(&mut self.layers.pending_drop_shadows);
         let prev_backdrop_filters = std::mem::take(&mut self.layers.pending_backdrop_filters);
+        let prev_effect_backdrops = std::mem::take(&mut self.layers.effect_backdrops.pending);
         let prev_lcd = self.lcd_frame;
         let prev_sync = self.layers.sync_element_shaders;
 
@@ -566,6 +583,7 @@ impl Renderer {
         self.set_layer_scroll_fade_blurs(&capture.layer_scroll_fade_blurs);
         self.set_layer_drop_shadows(&capture.layer_drop_shadows);
         self.set_backdrop_filters(&capture.backdrop_filters);
+        self.set_effect_backdrops(&capture.effect_backdrops);
         self.forget_instances();
         self.upload_images(device, queue, images);
         let byte_source = capture.srgb_blend
@@ -629,6 +647,7 @@ impl Renderer {
         self.layers.pending_scroll_fade_blurs = prev_scroll_fade_blurs;
         self.layers.pending_drop_shadows = prev_drop_shadows;
         self.layers.pending_backdrop_filters = prev_backdrop_filters;
+        self.layers.effect_backdrops.pending = prev_effect_backdrops;
         self.lcd_frame = prev_lcd;
         self.layers.sync_element_shaders = prev_sync;
         self.forget_instances();

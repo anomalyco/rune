@@ -1,4 +1,4 @@
-//! Per-surface pooled `wgpu::Texture` ring (2 slots in synchronous steady state, growing lazily to
+//! Per-surface pooled `rune_gpu::Texture` ring (2 slots in synchronous steady state, growing lazily to
 //! at most 3 when pipelined GPU submissions or `ImportedSurface` leases overlap) and optional
 //! dirty-rectangle sub-uploads for [`Source::Bytes`](super::super::Source::Bytes) frames.
 
@@ -24,7 +24,7 @@ struct FrameDelta {
 }
 
 struct ByteSlot {
-    textures: [wgpu::Texture; 2],
+    textures: [rune_gpu::Texture; 2],
     frame: Weak<Frame>,
     plane_ptrs: [usize; 2],
     plane_lens: [usize; 2],
@@ -61,15 +61,15 @@ struct ByteSurfaceRing {
 }
 
 pub(in crate::native_surface::pipeline) struct UploadedByteSlot {
-    pub(in crate::native_surface::pipeline) textures: [wgpu::Texture; 2],
+    pub(in crate::native_surface::pipeline) textures: [rune_gpu::Texture; 2],
     pub(in crate::native_surface::pipeline) lease: Option<Arc<()>>,
     pub(in crate::native_surface::pipeline) reusable: bool,
-    pub(in crate::native_surface::pipeline) retired_texture: Option<wgpu::Texture>,
+    pub(in crate::native_surface::pipeline) retired_texture: Option<rune_gpu::Texture>,
     #[cfg(target_arch = "wasm32")]
     pub(in crate::native_surface::pipeline) owned: Option<Arc<super::imported::OwnedPlanes>>,
 }
 
-/// Per-renderer `wgpu::Texture` ring pool and sub-rectangle packing scratch for [`ByteFrame`]
+/// Per-renderer `rune_gpu::Texture` ring pool and sub-rectangle packing scratch for [`ByteFrame`]
 /// uploads.
 #[derive(Default)]
 pub(in crate::native_surface::pipeline) struct ByteRingPool {
@@ -116,6 +116,11 @@ impl ByteRingPool {
         self.scratch = Vec::new();
     }
 
+    /// True iff `surface` has an initialized ring in this pool.
+    pub(in crate::native_surface::pipeline) fn contains(&self, surface: usize) -> bool {
+        self.rings.iter().any(|r| r.surface == surface)
+    }
+
     /// True iff `surface`'s ring currently holds an uploaded slot matching `frame`'s exact
     /// allocation, plane buffers, and `staging_lost` counter.
     pub(in crate::native_surface::pipeline) fn is_frame_valid(
@@ -138,7 +143,7 @@ impl ByteRingPool {
     pub(in crate::native_surface::pipeline) fn mark_exported(
         &mut self,
         surface: usize,
-        tex0: &wgpu::Texture,
+        tex0: &rune_gpu::Texture,
     ) {
         if let Some(ring) = self.rings.iter_mut().find(|r| r.surface == surface) {
             for slot in &mut ring.slots {
@@ -154,7 +159,7 @@ impl ByteRingPool {
     pub(in crate::native_surface::pipeline) fn is_exported(
         &self,
         surface: usize,
-        tex0: &wgpu::Texture,
+        tex0: &rune_gpu::Texture,
     ) -> bool {
         self.rings
             .iter()
@@ -173,8 +178,8 @@ impl ByteRingPool {
         &mut self,
         current_frame_gen: u64,
         is_shown: impl Fn(usize) -> bool,
-        mut is_cached_tex: impl FnMut(&wgpu::Texture) -> bool,
-        evicted_out: &mut Vec<wgpu::Texture>,
+        mut is_cached_tex: impl FnMut(&rune_gpu::Texture) -> bool,
+        evicted_out: &mut Vec<rune_gpu::Texture>,
     ) {
         self.scratch = Vec::new();
         for ring in &mut self.rings {
@@ -234,8 +239,8 @@ impl ByteRingPool {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::native_surface::pipeline) fn upload_frame(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         staging: Option<&rune_staging::Staging>,
         current_frame_gen: u64,
         surface: usize,
@@ -247,7 +252,7 @@ impl ByteRingPool {
         if matches!(b.format, Format::P010Video | Format::P010Full) && !supports_16bit_unorm(device)
         {
             return Err(
-                "10-bit P010 upload requires wgpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices"
+                "10-bit P010 upload requires rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices"
                     .into(),
             );
         }

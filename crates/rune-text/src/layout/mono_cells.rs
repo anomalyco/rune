@@ -229,7 +229,7 @@ impl TextSystem {
         italic: bool,
     ) -> Option<f32> {
         let font = self.primary_font(family, weight, italic)?;
-        let face = FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
+        let face = FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
         let charmap = face.charmap();
         let gid = ['0', ' ', 'M', 'A'].into_iter().find_map(|c| charmap.map(c))?;
         let vars = font.synthesis.variation_settings();
@@ -238,7 +238,7 @@ impl TextSystem {
         } else {
             let loc = face
                 .axes()
-                .location(vars.iter().map(|&(tag, val)| (Tag::from_be_bytes(tag.to_be_bytes()), val)));
+                .location(vars.iter().map(|&(tag, val)| (Tag::from_be_bytes(tag), val)));
             face.glyph_metrics(Size::new(font_px), LocationRef::new(loc.coords())).advance_width(gid)?
         };
         (adv.is_finite() && adv > 0.0).then_some(adv)

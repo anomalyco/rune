@@ -55,6 +55,19 @@ impl RuntimeCore {
         }
     }
 
+    /// Initializes a fresh `RuntimeCore` directly at `dst` inside non-generic code so
+    /// `Runtime::<S>::boxed` never passes a ~58 KB `RuntimeCore` value through `S`-generic stack
+    /// frames.
+    ///
+    /// # Safety
+    /// `dst` must be valid for writes of `RuntimeCore`, properly aligned, and point to
+    /// uninitialized (or previously dropped) storage.
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn init_at(dst: *mut Self, viewport: (f32, f32), env: Env, text: TextSystem) {
+        // SAFETY: caller guarantees `dst` is valid for writes and properly aligned for `RuntimeCore`.
+        unsafe { dst.write(Self::new(viewport, env, text)) };
+    }
+
     pub(crate) fn configure_core(&mut self, core: crate::app::config::CoreConfig) {
         let crate::app::config::CoreConfig {
             in_window_popup_menus,

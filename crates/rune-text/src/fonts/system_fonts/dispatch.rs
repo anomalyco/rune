@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
-use parley::fontique::Attributes;
+use crate::fonts::locale::Attributes;
 
 use crate::TextSystem;
 use crate::fonts::fallback;
@@ -72,6 +72,8 @@ pub(super) fn empty_fallback_result(job: &FallbackJob) -> FallbackResult {
             }))
         }
         FallbackJob::SystemMono => FallbackResult::SystemMono { preferred_family: None, entries: Vec::new() },
+        #[cfg(target_vendor = "apple")]
+        FallbackJob::SlotFallback => FallbackResult::SlotFallback { entries: Vec::new() },
         FallbackJob::InstalledFamily { name } => FallbackResult::InstalledFamily { name: name.clone(), entries: Vec::new() },
     }
 }
@@ -129,11 +131,11 @@ pub(super) fn collect_system_mono_paths() -> (Option<(String, Vec<PathBuf>)>, Ve
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn try_cached_family_entries(names: &[&str]) -> Option<Vec<PreloadedFont>> {
+pub(super) fn try_cached_family_entries(names: &[&str]) -> Option<Vec<PreloadedFont>> {
     blobs::try_cached_paths(&platform::try_cached_family_files(names)?)
 }
 #[cfg(target_arch = "wasm32")]
-fn try_cached_family_entries(_: &[&str]) -> Option<Vec<PreloadedFont>> { Some(Vec::new()) }
+pub(super) fn try_cached_family_entries(_: &[&str]) -> Option<Vec<PreloadedFont>> { Some(Vec::new()) }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn try_cached_fallback_entries(chars: &[char], locale: Option<&str>, cap: usize) -> Option<Vec<PreloadedFont>> {
@@ -177,7 +179,7 @@ fn try_cached_system_mono() -> Option<(Option<String>, Vec<PreloadedFont>)> {
 fn try_cached_system_mono() -> Option<(Option<String>, Vec<PreloadedFont>)> { Some((None, Vec::new())) }
 
 impl TextSystem {
-    fn is_slot_pending(&mut self, slot: FallbackSlot) -> bool {
+    pub(super) fn is_slot_pending(&mut self, slot: FallbackSlot) -> bool {
         let pending = self.fallbacks.async_load.is_pending(slot);
         if pending { self.has_unresolved_fallback = true; }
         pending
@@ -185,14 +187,17 @@ impl TextSystem {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn begin_async(&mut self, slot: Option<FallbackSlot>) -> Option<bool> {
-        if !self.fallbacks.async_load.is_enabled() { return None; }
+        if !self.fallbacks.async_load.is_enabled() {
+            let waker = crate::fonts::face_weights::boot_async_fallback_waker()?;
+            self.set_async_fallback_waker(Some(waker));
+        }
         self.has_unresolved_fallback = true;
         Some(slot.is_none_or(|s| self.fallbacks.async_load.mark_pending(s)))
     }
 
     /// Runs the shared 3-tier fallback pipeline: memory cache hit -> async worker enqueue ->
     /// synchronous platform load, invalidating unresolved shaped layouts on change.
-    fn resolve_three_tier<A, T>(
+    pub(super) fn resolve_three_tier<A, T>(
         &mut self,
         slot: Option<FallbackSlot>,
         arg: A,
@@ -319,7 +324,7 @@ impl TextSystem {
         for name in SYSTEM_MONO_FAMILIES {
             if !names.iter().any(|n| n == name) { names.push((*name).to_owned()); }
         }
-        names.retain(|name| self.family_aliases.resolve_id(&mut self.font_cx.collection, name).is_some());
+        names.retain(|name| self.family_aliases.resolve_id(&self.fonts, name).is_some());
         let changed = !names.is_empty();
         self.system_mono = Some(names);
         self.fallbacks.async_load.mark_loaded(FallbackSlot::SystemMono);
@@ -330,13 +335,13 @@ impl TextSystem {
         let added = self.load_preloaded_fonts(entries);
         let mut names = Vec::new();
         if let Some(family) = preferred {
-            self.family_aliases.record_requested(&mut self.font_cx.collection, &family, &added);
+            self.family_aliases.record_requested(&self.fonts, &family, &added);
             names.push(family);
         }
         #[cfg(target_os = "android")]
         for id in added {
-            if let Some(name) = self.font_cx.collection.family_name(id) && !names.iter().any(|n| n == name) {
-                names.push(name.to_owned());
+            if let Some(name) = self.fonts.family_name(id) && !names.iter().any(|n| n == name.as_ref()) {
+                names.push(name.to_string());
             }
         }
         #[cfg(not(target_os = "android"))]
@@ -347,7 +352,7 @@ impl TextSystem {
     pub(super) fn finish_installed_family(&mut self, name: &str, source: FontSource) -> (bool, bool) {
         let files_before = self.font_files.len();
         let added = self.load_font_source(source);
-        let aliased = self.family_aliases.record_requested(&mut self.font_cx.collection, name, &added);
+        let aliased = self.family_aliases.record_requested(&self.fonts, name, &added);
         let registered = !added.is_empty() || aliased;
         (registered, registered || self.font_files.len() > files_before)
     }
@@ -659,13 +664,13 @@ impl TextSystem {
                     let mut names = Vec::new();
                     if let Some((family, files)) = preferred {
                         let added = ts.load_font_files(files);
-                        ts.family_aliases.record_requested(&mut ts.font_cx.collection, &family, &added);
+                        ts.family_aliases.record_requested(&ts.fonts, &family, &added);
                         names.push(family);
                     }
                     #[cfg(target_os = "android")]
                     for id in ts.load_font_files(fallback_paths) {
-                        if let Some(name) = ts.font_cx.collection.family_name(id) && !names.iter().any(|n| n == name) {
-                            names.push(name.to_owned());
+                        if let Some(name) = ts.fonts.family_name(id) && !names.iter().any(|n| n == name.as_ref()) {
+                            names.push(name.to_string());
                         }
                     }
                     #[cfg(not(target_os = "android"))]
@@ -674,6 +679,26 @@ impl TextSystem {
                 }
             },
         ) {
+            // While `FallbackJob::SystemMono` loads bold/italic/fallback monospace faces off-thread,
+            // map only the 1 primary upright face on Apple/Windows so Frame 1 renders real monospace
+            // immediately; `finish_system_mono_preloaded` merges the full stack once it arrives.
+            #[cfg(any(target_vendor = "apple", windows))]
+            if let Some(primary) = super::platform::primary_mono_file(SYSTEM_MONO_FAMILIES) {
+                let _fb = crate::profile::TextStageScope::enter(crate::profile::TextStage::SystemFallback);
+                let added = self.load_font_files(vec![primary]);
+                let mut names: Vec<String> = SYSTEM_MONO_FAMILIES
+                    .iter()
+                    .filter(|n| self.family_aliases.resolve_id(&self.fonts, n).is_some())
+                    .map(|n| (*n).to_owned())
+                    .collect();
+                if names.is_empty() {
+                    names.extend(added.into_iter().filter_map(|id| self.fonts.family_name(id).map(|s| s.to_string())));
+                }
+                if !names.is_empty() {
+                    self.system_mono = Some(names);
+                    return self.system_mono.as_deref().unwrap_or_default();
+                }
+            }
             return &[];
         }
         self.system_mono.as_deref().unwrap_or_default()
@@ -690,7 +715,7 @@ impl TextSystem {
         }).collect();
         let mut changed = false;
         for name in names {
-            if self.family_aliases.resolve_id(&mut self.font_cx.collection, &name).is_some()
+            if self.family_aliases.resolve_id(&self.fonts, &name).is_some()
                 || crate::fonts::aliases::with_lowercase(&name, |lower| self.installed.contains(lower))
             {
                 continue;

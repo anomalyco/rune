@@ -14,10 +14,15 @@
 //! `Rgba16Float` into `Renderer::extra` ahead of time) ensures glass-only frames never allocate
 //! an extra window-sized `Rgba16Float` backdrop texture.
 
+pub mod hooks;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pace;
 pub mod set;
 pub mod worker;
+
+pub use hooks::{register_effect_warm, register_for_effects};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use hooks::effect_warm_registered;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -301,6 +306,7 @@ pub struct WarmJob {
     pub rest: (std::time::Duration, std::time::Duration),
     pub sender: mpsc::Sender<WarmedEffects>,
     pub timing: Arc<Mutex<Option<(f64, f64)>>>,
+    pub observer_id: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub refuse: Option<breaker::Feature>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -372,19 +378,11 @@ impl Default for EffectWarm {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for EffectWarm {
     fn drop(&mut self) {
-        for effect in step(&mut self.state, Event::Shutdown) {
-            match effect {
-                Effect::JoinNow(thread) | Effect::Drain(thread) => {
-                    // A worker still waiting for the window to rest ends at once; one inside the
-                    // driver ends after the pipeline it is compiling.
-                    thread.thread().unpark();
-                    thread.join().ok();
-                }
-                Effect::SpawnWorker => {}
-            }
+        if matches!(self.state, State::Idle | State::Consumed) && self.draining.is_empty() {
+            return;
         }
-        for thread in self.draining.drain(..) {
-            thread.join().ok();
+        if let Some(h) = hooks::get() {
+            (h.drop_active)(self);
         }
     }
 }
@@ -428,18 +426,45 @@ impl EffectWarm {
         spawn
     }
 
+    pub(crate) fn drop_active_impl(&mut self) {
+        for effect in step(&mut self.state, Event::Shutdown) {
+            match effect {
+                Effect::JoinNow(thread) | Effect::Drain(thread) => {
+                    // A worker still waiting for the window to rest ends at once; one inside the
+                    // driver ends after the pipeline it is compiling.
+                    thread.thread().unpark();
+                    thread.join().ok();
+                }
+                Effect::SpawnWorker => {}
+            }
+        }
+        for thread in self.draining.drain(..) {
+            thread.join().ok();
+        }
+    }
+
     pub fn set_wanted(&mut self, wanted: PrewarmEffects) {
         if self.wanted == wanted { return; }
         self.wanted = wanted;
         // Cancel any in-flight worker and drop unharvested pipelines without blocking the UI
         // thread; the next finished frame plans again from the new set.
-        self.startup_shader_drop.step(StartupShaderDropEvent::ShaderChanged);
-        let effects = step(&mut self.state, Event::ShaderChanged);
-        self.apply_effects(effects);
+        self.shader_changed();
     }
 
+    #[inline]
     pub fn shader_changed(&mut self) {
         self.startup_shader_drop.step(StartupShaderDropEvent::ShaderChanged);
+        if matches!(self.state, State::Idle) && self.draining.is_empty() {
+            return;
+        }
+        if let Some(h) = hooks::get() {
+            (h.shader_changed)(self);
+        } else {
+            self.state = State::Idle;
+        }
+    }
+
+    pub(crate) fn shader_changed_impl(&mut self) {
         let effects = step(&mut self.state, Event::ShaderChanged);
         self.apply_effects(effects);
     }
@@ -655,28 +680,52 @@ impl Renderer {
             }
         }
         if effects.contains(PrewarmEffects::BACKDROP_BLUR) {
-            let mut blur = backdrop_blur::WarmedBackdropBlur::new(
-                device,
-                &self.bind_layout,
-                self.uber_key,
-                layer_fmt,
-            );
-            blur.ensure_composite(device, self.format);
-            if layer_fmt != self.format {
-                blur.ensure_composite(device, layer_fmt);
+            backdrop_blur::register_backdrop_blur();
+            if let Some(h) = backdrop_blur::hooks::get() {
+                (h.prewarm_backdrop_blur_for_cache)(self, device);
             }
-            blur.drop_shader_module();
         }
         if effects.contains(PrewarmEffects::LAYER_BLUR) {
-            let _ = layer_blur::Pipeline::new(device, layer_fmt);
+            layers::register_layer_effects();
+            if let Some(h) = layers::hooks::get() {
+                (h.prewarm_layer_blur_for_cache)(self, device);
+            }
         }
+    }
+
+    pub(crate) fn prewarm_backdrop_blur_for_cache_impl(&mut self, device: &wgpu::Device) {
+        let layer_fmt = self.layer_format();
+        let mut blur = backdrop_blur::WarmedBackdropBlur::new(
+            device,
+            &self.bind_layout,
+            self.uber_key,
+            layer_fmt,
+        );
+        blur.ensure_composite(device, self.format);
+        if layer_fmt != self.format {
+            blur.ensure_composite(device, layer_fmt);
+        }
+        blur.drop_shader_module();
+    }
+
+    pub(crate) fn prewarm_layer_blur_for_cache_impl(&mut self, device: &wgpu::Device) {
+        let layer_fmt = self.layer_format();
+        let _ = layer_blur::Pipeline::new(device, layer_fmt);
     }
 
     /// Builds `BlurAtlasPipelines` for this renderer's layer and surface formats; when `install`
     /// is true (Pass-2 replay), attaches them directly onto `self.layers.blur_atlas.pipelines`
     /// so the first blurred frame skips synchronous compilation.
     #[doc(hidden)]
+    #[inline]
     pub fn prewarm_blur_atlas_for_cache(&mut self, device: &wgpu::Device, install: bool) {
+        layers::register_layer_effects();
+        if let Some(h) = layers::hooks::get() {
+            (h.prewarm_blur_atlas_for_cache)(self, device, install);
+        }
+    }
+
+    pub(crate) fn prewarm_blur_atlas_for_cache_impl(&mut self, device: &wgpu::Device, install: bool) {
         let layer_fmt = self.layer_format();
         let mut ba = layers::blur_atlas::BlurAtlasPipelines::new(device, &self.bind_layout);
         ba.ensure_blur(device, layer_fmt);
@@ -694,7 +743,19 @@ impl Renderer {
     /// pipeline cache without allocating `Backdrop` copy or `Pyramid` textures, for handover
     /// `warm_frame`.
     #[doc(hidden)]
+    #[inline]
     pub fn warm_backdrop_blur_pipelines(&mut self, device: &wgpu::Device, include_filter: bool) {
+        if let Some(h) = backdrop_blur::hooks::get() {
+            (h.warm_backdrop_blur_pipelines)(self, device, include_filter);
+        } else {
+            debug_assert!(
+                false,
+                "warm_backdrop_blur_pipelines called without BACKDROP_BLUR_HOOK registered"
+            );
+        }
+    }
+
+    pub(crate) fn warm_backdrop_blur_pipelines_impl(&mut self, device: &wgpu::Device, include_filter: bool) {
         let layer_fmt = self.layer_format();
         let mut blur = backdrop_blur::WarmedBackdropBlur::new(
             device,

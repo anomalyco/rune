@@ -468,6 +468,8 @@ impl Markdown {
 #[cfg(test)]
 mod block_window_tests;
 #[cfg(test)]
+mod growth_window_tests;
+#[cfg(test)]
 mod hard_breaks_tests;
 #[cfg(test)]
 mod html_as_text_tests;

@@ -559,6 +559,7 @@ impl Renderer<'_> {
             .key("vrows")
             .w_full()
             .role("rowgroup")
+            .transition(rune::Transition::none())
             .growth(rune::GrowthSpec::default())
             .virtual_selection_skip_eager(true)
             .virtual_rows_erased(
@@ -586,6 +587,6 @@ impl Renderer<'_> {
 
         // Plain non-growth wrapper prevents `RemountBlocker::DirectInGrowth` even when `live_cols`
         // or an enclosing growth container wraps the table.
-        col().w_full().child(vrows)
+        col().w_full().transition(rune::Transition::none()).child(vrows)
     }
 }

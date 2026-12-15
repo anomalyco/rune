@@ -228,6 +228,7 @@ fn paced_link_coalesces_back_to_back_poll_commits_without_reveal_and_flushes_urg
                     .role("dialog")
                     .label("Alert")
                     .size(200.0, 100.0)
+                    .transition(crate::Transition::none())
                     .modal(true, |s: &mut PollStreamApp| s.modal_open = false),
             );
         }
@@ -520,6 +521,7 @@ fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_moti
                     .role("dialog")
                     .label("Proxy Modal")
                     .a11y_modal()
+                    .transition(crate::Transition::none())
                     .size(200.0, 80.0),
             );
         }
@@ -631,9 +633,19 @@ fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_moti
     );
     assert_eq!(throttle, State::Rest);
 
-    rt.touch(1, TouchPhase::Started, 140.0, 200.0, 0.0);
+    let sc_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("scroller"))
+        .expect("scroller")
+        .rect;
+    let (sx, sy) = (
+        sc_rect[0] + sc_rect[2] * 0.5,
+        sc_rect[1] + sc_rect[3] * 0.8,
+    );
+    rt.touch(1, TouchPhase::Started, sx, sy, 0.0);
     rt.frame(1.0 / 60.0);
-    rt.touch(1, TouchPhase::Moved, 140.0, 160.0, 0.016);
+    rt.touch(1, TouchPhase::Moved, sx, sy - 40.0, 0.016);
     rt.frame(1.0 / 60.0);
     assert!(rt.core().a11y_scroll_active());
     assert!(
@@ -649,7 +661,7 @@ fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_moti
 
     // Hold scroll updates in Defer with only the 1000 ms safety cap, then end scroll and let
     // motion settle while a poll commit also lands.
-    rt.touch(1, TouchPhase::Moved, 140.0, 130.0, 0.032);
+    rt.touch(1, TouchPhase::Moved, sx, sy - 70.0, 0.032);
     rt.frame(1.0 / 60.0);
     assert!(
         link.update_paced(
@@ -667,7 +679,7 @@ fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_moti
     );
     assert_eq!(throttle.deadline(), Some(t_scroll + MOTION_MAX_DEFER));
 
-    rt.touch(1, TouchPhase::Ended, 140.0, 130.0, 0.048);
+    rt.touch(1, TouchPhase::Ended, sx, sy - 70.0, 0.048);
     for _ in 0..360 {
         rt.frame(1.0 / 60.0);
         if !rt.core().a11y_motion_active() {

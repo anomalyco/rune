@@ -21,20 +21,20 @@ pub(super) type RenderSegmentFn<Seg> = Box<dyn Fn(SegmentState<'_, Seg>) -> El>;
 
 pub(super) trait FieldSegment: SegmentKey + 'static {
     fn seg_label(self) -> &'static str;
-    fn seg_label_with<'a>(self, labels: &'a DateLabels) -> &'a str;
+    fn seg_label_with(self, labels: &DateLabels) -> &str;
 }
 
 impl FieldSegment for DateSegment {
     fn seg_label(self) -> &'static str { self.label() }
-    fn seg_label_with<'a>(self, labels: &'a DateLabels) -> &'a str { labels.date_segment_label(self) }
+    fn seg_label_with(self, labels: &DateLabels) -> &str { labels.date_segment_label(self) }
 }
 impl FieldSegment for TimeSegment {
     fn seg_label(self) -> &'static str { self.label() }
-    fn seg_label_with<'a>(self, labels: &'a DateLabels) -> &'a str { labels.time_segment_label(self) }
+    fn seg_label_with(self, labels: &DateLabels) -> &str { labels.time_segment_label(self) }
 }
 impl FieldSegment for DateTimeSegment {
     fn seg_label(self) -> &'static str { self.label() }
-    fn seg_label_with<'a>(self, labels: &'a DateLabels) -> &'a str { labels.date_time_segment_label(self) }
+    fn seg_label_with(self, labels: &DateLabels) -> &str { labels.date_time_segment_label(self) }
 }
 
 pub(super) struct FieldCommon<State, Value, Seg: Copy + Eq> {

@@ -218,6 +218,8 @@ impl Walk {
             if !self.rt.frame(1.0 / 60.0) { break; }
         }
         self.rt.clock = 0.0;
+        self.rt.present_shutdown();
+        self.rt.frame(0.0);
     }
 
     fn scroll(&mut self, top: bool) {
@@ -233,6 +235,8 @@ impl Walk {
         self.rt.frame.queue.retain(|_| false);
         if !self.top { self.scroll(true); }
         self.rt.clock = 0.0;
+        self.rt.present_shutdown();
+        self.rt.frame(0.0);
         self.dev = Dev::new();
         self.at = Spot::HiStart;
     }
@@ -260,6 +264,7 @@ impl Walk {
             Letter::Lost => {
                 self.rt.cancel_pointer();
                 self.dev.dragging = false;
+                self.dev.presses = None;
             }
             Letter::Down => self.scroll(false),
             Letter::Top => self.scroll(true),

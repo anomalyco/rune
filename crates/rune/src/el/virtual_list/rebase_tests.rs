@@ -140,7 +140,7 @@ fn two_sibling_virtual_lists_do_not_rebase_or_overlap() {
         rt.scroll_max_f64("scroll"),
         Some((0.0, 2.0 * expected_list_h - 200.0))
     );
-    assert_eq!(vlist(&rt, "second").top, expected_list_h as f32);
+    assert_eq!(vlist(&rt, "second").top, expected_list_h);
 }
 
 #[test]
@@ -692,9 +692,23 @@ fn rebased_accesskit_tree_keeps_distinct_one_pt_bounds_and_wide_transform_past_3
         .expect("scroller transform")
         .as_coeffs();
     assert_eq!(
-        feed_tf[5],
-        -(BASE_Y + 1.0),
-        "scroller transform must keep exact f64 -offset"
+        feed_tf,
+        [1.0, 0.0, 0.0, 1.0, 0.0, -(BASE_Y + 1.0)],
+        "scroller transform must be a pure translation with exact f64 -offset"
+    );
+    let rows_tf = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("rows"))
+        .expect("missing AccessKit rows container")
+        .1
+        .transform()
+        .expect("rows container transform")
+        .as_coeffs();
+    assert_eq!(
+        rows_tf,
+        [1.0, 0.0, 0.0, 1.0, 0.0, BASE_Y],
+        "rows container transform must be a pure translation with exact f64 BASE_Y origin"
     );
 
     let b1 = find_label("item-10001")
@@ -706,11 +720,20 @@ fn rebased_accesskit_tree_keeps_distinct_one_pt_bounds_and_wide_transform_past_3
     let b3 = find_label("item-10003")
         .bounds()
         .expect("item-10003 bounds");
-    assert_eq!(b1.y0, BASE_Y + 1.0);
-    assert_eq!(b2.y0, BASE_Y + 2.0);
-    assert_eq!(b3.y0, BASE_Y + 3.0);
+    assert_eq!((b1.y0, b2.y0, b3.y0), (1.0, 2.0, 3.0));
+    assert_eq!(rows_tf[5] + b1.y0, BASE_Y + 1.0);
+    assert_eq!(rows_tf[5] + b2.y0, BASE_Y + 2.0);
+    assert_eq!(rows_tf[5] + b3.y0, BASE_Y + 3.0);
     assert_eq!(b2.y0 - b1.y0, 1.0);
     assert_eq!(b3.y0 - b2.y0, 1.0);
+    assert_eq!(
+        (
+            feed_tf[5] + rows_tf[5] + b1.y0,
+            feed_tf[5] + rows_tf[5] + b2.y0,
+            feed_tf[5] + rows_tf[5] + b3.y0,
+        ),
+        (0.0, 1.0, 2.0),
+    );
 }
 
 #[test]
@@ -766,4 +789,129 @@ fn bulk_height_and_estimate_sync_matches_exact_sums_and_splice_remaps_sticky_hea
         "expected shrink_hysteresis after deleting 1900/2000 rows, got cap {}",
         v.keys.capacity()
     );
+}
+
+#[test]
+fn nested_virtual_list_stays_mounted_when_outer_rebases() {
+    const BANDS: usize = 128;
+    const BAND_H: f32 = 32.0;
+    const TAIL_H: f32 = 480.0;
+
+    #[derive(Clone, Copy)]
+    struct State {
+        lead_count: usize,
+        lead_h: f32,
+        last_lead_h: f32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let total_rows = s.lead_count + 2;
+        let mid_idx = s.lead_count;
+        let tail_idx = s.lead_count + 1;
+        let lead_h = s.lead_h;
+        let last_lead_h = s.last_lead_h;
+        let outer = col()
+            .key("outer")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .instant_changes()
+            .virtual_overscan(0.0, 0.0)
+            .virtual_fill(VirtualFill::Eager)
+            .virtual_rows_version(1u32)
+            .virtual_row_heights_version(1u32)
+            .virtual_row_heights(move |st: &State, i| {
+                if i + 1 < st.lead_count {
+                    Some(st.lead_h)
+                } else if i + 1 == st.lead_count {
+                    Some(st.last_lead_h)
+                } else if i == st.lead_count {
+                    Some(BANDS as f32 * BAND_H)
+                } else {
+                    Some(TAIL_H)
+                }
+            })
+            .virtual_rows(
+                total_rows,
+                lead_h,
+                move |_: &State, i| {
+                    if i == mid_idx {
+                        Cow::Borrowed("mid")
+                    } else if i == tail_idx {
+                        Cow::Borrowed("tail")
+                    } else {
+                        Cow::Owned(format!("lead-{i}"))
+                    }
+                },
+                move |_: &State, i| {
+                    if i == mid_idx {
+                        col().key("mid").w_full().child(
+                            col()
+                                .key("inner")
+                                .w_full()
+                                .growth(GrowthSpec::default())
+                                .instant_changes()
+                                .virtual_overscan(0.0, 0.0)
+                                .virtual_fill(VirtualFill::Eager)
+                                .virtual_rows_version(1u32)
+                                .virtual_rows(
+                                    BANDS,
+                                    BAND_H,
+                                    |_: &State, b| Cow::Owned(format!("band-{b}")),
+                                    |_: &State, _| el().w_full().h(BAND_H),
+                                ),
+                        )
+                    } else if i == tail_idx {
+                        el().key("tail").w_full().h(TAIL_H)
+                    } else {
+                        let h = if i + 1 == mid_idx { last_lead_h } else { lead_h };
+                        el().w_full().h(h)
+                    }
+                },
+            );
+        col()
+            .key("vp")
+            .size(400.0, 480.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(outer)
+    }
+
+    for (lead_count, lead_h, last_lead_h, expect_rebased) in [
+        (1_024usize, 128.0f32, 128.0f32, false),       // 131_072.0 control
+        (1_024usize, 128.0f32, 129.0f32, true),        // 131_073.0 threshold + 1
+        (20_000usize, 1_000.0f32, 1_001.0f32, true),   // 20_000_001.0 > 2^24 pt
+    ] {
+        let expected_top =
+            (lead_count - 1) as f64 * f64::from(lead_h) + f64::from(last_lead_h);
+        let mut rt = Runtime::new(
+            State { lead_count, lead_h, last_lead_h },
+            view,
+            (400.0, 480.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        rt.update(move |_, tx| tx.scroll_to_instant_f64("vp", 0.0, expected_top + 16.0));
+        settle(&mut rt);
+
+        let outer = vlist(&rt, "outer");
+        assert_eq!(
+            outer.is_rebased(),
+            expect_rebased,
+            "top={expected_top}: unexpected outer rebase state"
+        );
+        let inner = vlist(&rt, "inner");
+        assert_eq!(
+            inner.top, expected_top,
+            "top={expected_top}: nested top must preserve exact f64 offset"
+        );
+        assert_eq!(
+            inner.tail,
+            f64::from(TAIL_H),
+            "top={expected_top}: nested tail must match logical trailing scrollport extent"
+        );
+        assert!(
+            !inner.passed() && inner.range.start == 0 && inner.range.end >= 16,
+            "top={expected_top}: all 16 visible nested bands must stay mounted, got {:?}",
+            inner.range
+        );
+    }
 }

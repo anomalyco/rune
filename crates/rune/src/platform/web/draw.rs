@@ -31,6 +31,8 @@ pub(super) struct HandingOver {
     pub(super) side: GpuSide,
     pub(super) seq: crate::machine::Seq,
     pub(super) state: HandoverState,
+    /// `Gpu::error_gen` snapshot when hand-over began; any increment fails hand-over closed.
+    pub(super) baseline_error_gen: u64,
     /// Keeps WebGL2's rAF sync poll alive until the active barrier resolves or is dropped.
     pub(super) barrier: Option<DoneBarrier>,
 }
@@ -69,11 +71,13 @@ impl Draw {
         side: GpuSide,
         barrier: Option<DoneBarrier>,
     ) -> Self {
+        let baseline_error_gen = side.gpu.error_gen();
         Self::HandingOver(Box::new(HandingOver {
             cpu,
             side,
             seq: crate::machine::Seq::default(),
             state: HandoverState::default(),
+            baseline_error_gen,
             barrier,
         }))
     }
@@ -186,8 +190,9 @@ impl Draw {
         }
     }
 
-    /// Transitions any draw state to `Draw::TerminalFailed`, destroying any live GPU device.
-    pub(super) fn enter_terminal_failed(&mut self) {
+    /// Transitions any draw state to `Draw::TerminalFailed`, unconfiguring any live WebGPU
+    /// surface and destroying the GPU device only when `destroy_device` is true.
+    pub(super) fn enter_terminal_failed(&mut self, destroy_device: bool) {
         let mut mode = self.mode();
         let release = mode
             .step(WebDrawEvent::TerminalLatch)
@@ -196,12 +201,18 @@ impl Draw {
         let old = std::mem::replace(self, Draw::TerminalFailed);
         if release {
             match old {
-                Draw::Gpu(side) => {
-                    side.gpu.device.destroy();
+                Draw::Gpu(mut side) => {
+                    let _ = super::gpu::unconfigure_surface(&mut side);
+                    if destroy_device {
+                        side.gpu.device.destroy();
+                    }
                     drop(side);
                 }
-                Draw::HandingOver(h) => {
-                    h.side.gpu.device.destroy();
+                Draw::HandingOver(mut h) => {
+                    let _ = super::gpu::unconfigure_surface(&mut h.side);
+                    if destroy_device {
+                        h.side.gpu.device.destroy();
+                    }
                     drop(h);
                 }
                 _ => {}

@@ -9,25 +9,12 @@ use super::{ABI_MATCHES, Shaders, TrackedShader, WGSL, emit_precompiled_fallback
 // would, and the BLAKE3 of the WGSL each came from (`uber/pass_dxbc_hash.rs`).
 include!("../uber/pass_dxbc_hash.rs");
 
-pub const ALPHA_VERTEX: &[u8] = include_bytes!("../../shaders/dxbc/alpha.vs.dxbc");
-pub const ALPHA_FRAGMENT: &[u8] = include_bytes!("../../shaders/dxbc/alpha.fs.dxbc");
-pub const LAYER_BLUR_VERTEX: &[u8] = include_bytes!("../../shaders/dxbc/layer_blur.vs.dxbc");
-pub const BACKDROP_BLUR: [&[u8]; 3] = [
-    include_bytes!("../../shaders/dxbc/backdrop_blur.vs.dxbc"),
-    include_bytes!("../../shaders/dxbc/backdrop_blur.fs_down.dxbc"),
-    include_bytes!("../../shaders/dxbc/backdrop_blur.fs_up.dxbc"),
-];
-pub const BACKDROP_COMPOSITE: [&[u8]; 2] = [
-    include_bytes!("../../shaders/dxbc/backdrop_composite.vs.dxbc"),
-    include_bytes!("../../shaders/dxbc/backdrop_composite.fs.dxbc"),
-];
-pub const LAYER_BLUR_FRAGMENTS: [&[u8]; 5] = [
-    include_bytes!("../../shaders/dxbc/layer_blur.fs0.dxbc"),
-    include_bytes!("../../shaders/dxbc/layer_blur.fs1.dxbc"),
-    include_bytes!("../../shaders/dxbc/layer_blur.fs2.dxbc"),
-    include_bytes!("../../shaders/dxbc/layer_blur.fs3.dxbc"),
-    include_bytes!("../../shaders/dxbc/layer_blur.fs4.dxbc"),
-];
+pub const ALPHA_VERTEX: &[u8] = crate::uber_wgsl::ALPHA_DXBC_BYTES[0];
+pub const ALPHA_FRAGMENT: &[u8] = crate::uber_wgsl::ALPHA_DXBC_BYTES[1];
+pub const LAYER_BLUR_VERTEX: &[u8] = crate::uber_wgsl::LAYER_BLUR_VS_DXBC_BYTES;
+pub const BACKDROP_BLUR: [&[u8]; 3] = crate::uber_wgsl::BACKDROP_BLUR_DXBC_BYTES;
+pub const BACKDROP_COMPOSITE: [&[u8]; 2] = crate::uber_wgsl::BACKDROP_COMPOSITE_DXBC_BYTES;
+pub const LAYER_BLUR_FRAGMENTS: [&[u8]; 5] = crate::uber_wgsl::LAYER_BLUR_FS_DXBC_BYTES;
 /// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`): `[vs_glyph_compact, fs_glyph_compact]`.
 pub const GLYPH_COMPACT: [&[u8]; 2] = crate::uber_wgsl::GLYPH_COMPACT_DXBC_BYTES;
 /// Standalone SIMD32 unfaded 24 B compact gray-glyph pass (`shaders/glyph_compact_unfaded.wgsl`).
@@ -67,6 +54,16 @@ pub const SCROLL_FADE_BLUR_PASS1: [&[u8]; 2] =
 /// `ScrollFade::blur` Pass 2 cross-axis Gaussian + fade composite (`layers::scroll_fade_blur`): `[vs, fs]`.
 pub const SCROLL_FADE_BLUR_COMPOSITE: [&[u8]; 2] =
     crate::uber_wgsl::SCROLL_FADE_BLUR_COMPOSITE_DXBC_BYTES;
+/// Alpha-cast drop-shadow `R8Unorm` separable Gaussian pass (`layers::drop_shadow`): `[vs, fs]`.
+pub const DROP_SHADOW_ALPHA_BLUR: [&[u8]; 2] =
+    crate::uber_wgsl::DROP_SHADOW_ALPHA_BLUR_DXBC_BYTES;
+/// Alpha-cast drop-shadow composite pass (`layers::drop_shadow`): `[vs, fs]`.
+pub const DROP_SHADOW_COMPOSITE: [&[u8]; 2] =
+    crate::uber_wgsl::DROP_SHADOW_COMPOSITE_DXBC_BYTES;
+/// Inline leaf circular cutout pass (`layers::cutout`): `[vs, fs]`.
+pub const CUTOUT: [&[u8]; 2] = crate::uber_wgsl::CUTOUT_DXBC_BYTES;
+/// Shutter motion-blur layer composite pass (`layers::motion_blur`): `[vs, fs]`.
+pub const MOTION_BLUR: [&[u8]; 2] = crate::uber_wgsl::MOTION_BLUR_DXBC_BYTES;
 
 /// The straight-alpha pass (render/surface_alpha.rs) from its precompiled stages, when they were
 /// compiled from `wgsl` and the driver takes them.
@@ -91,7 +88,7 @@ fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
     // Copy the source only when it has a `\r` to normalize; LF-only WGSL hashes as it is.
     let lf: std::borrow::Cow<'_, str> =
         if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
-    let now = blake3::hash(lf.as_bytes()).to_hex();
+    let now = rune_core::blake3::hash(lf.as_bytes()).to_hex();
     if now.as_str() == recorded {
         return true;
     }
@@ -206,13 +203,13 @@ pub fn glyph_compact_fresh_for(
     }
     let lf: std::borrow::Cow<'_, str> =
         if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
-    blake3::hash(lf.as_bytes()).to_hex().as_str() == recorded_wgsl
-        && blake3::hash(vs).to_hex().as_str() == recorded_vs
-        && blake3::hash(fs).to_hex().as_str() == recorded_fs
+    rune_core::blake3::hash(lf.as_bytes()).to_hex().as_str() == recorded_wgsl
+        && rune_core::blake3::hash(vs).to_hex().as_str() == recorded_vs
+        && rune_core::blake3::hash(fs).to_hex().as_str() == recorded_fs
 }
 
 fn stage_matches(blob: &[u8], recorded: &str, what: &str, stage: &str) -> bool {
-    let now = blake3::hash(blob).to_hex();
+    let now = rune_core::blake3::hash(blob).to_hex();
     if now.as_str() == recorded {
         return true;
     }
@@ -291,6 +288,15 @@ macro_rules! paired_dxbc_pass {
         rec_abi = $rec_abi:ident $(,)?
     ) => {
         pub const $abi_const: bool = ($abi_fn) == $rec_abi;
+        #[cfg(rune_require_precompiled_shaders)]
+        const _: () = assert!(
+            $abi_const,
+            concat!(
+                "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
+                $what,
+                " shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
+            )
+        );
         pub const $fresh_const: bool = {
             use crate::uber_wgsl::same;
             glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)
@@ -538,6 +544,15 @@ macro_rules! paired_inline_dxbc_pass {
         rec_abi = $rec_abi:ident $(,)?
     ) => {
         pub const $abi_const: bool = ($abi_fn) == $rec_abi;
+        #[cfg(rune_require_precompiled_shaders)]
+        const _: () = assert!(
+            $abi_const,
+            concat!(
+                "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
+                $what,
+                " shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
+            )
+        );
         pub const $fresh_const: bool = {
             use crate::uber_wgsl::same;
             glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)
@@ -644,3 +659,71 @@ paired_inline_dxbc_pass!(
     rec_fs = SCROLL_FADE_BLUR_COMPOSITE_DXBC_FS_BLAKE3,
     rec_abi = SCROLL_FADE_BLUR_COMPOSITE_DXBC_ABI_FNV64,
 );
+
+paired_inline_dxbc_pass!(
+    /// Alpha-cast drop-shadow `R8Unorm` separable Gaussian pass (`layers::drop_shadow`).
+    drop_shadow_alpha_blur,
+    blobs = DROP_SHADOW_ALPHA_BLUR,
+    abi_const = DROP_SHADOW_ALPHA_BLUR_ABI_MATCHES,
+    fresh_const = DROP_SHADOW_ALPHA_BLUR_FRESH,
+    abi_fn = crate::layers::drop_shadow::drop_shadow_alpha_blur_abi_hash(),
+    what = "drop shadow alpha blur",
+    build_vs = crate::uber_wgsl::DROP_SHADOW_ALPHA_BLUR_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::DROP_SHADOW_ALPHA_BLUR_FS_BLAKE3,
+    rec_wgsl = DROP_SHADOW_ALPHA_BLUR_DXBC_WGSL_BLAKE3,
+    rec_vs = DROP_SHADOW_ALPHA_BLUR_DXBC_VS_BLAKE3,
+    rec_fs = DROP_SHADOW_ALPHA_BLUR_DXBC_FS_BLAKE3,
+    rec_abi = DROP_SHADOW_ALPHA_BLUR_DXBC_ABI_FNV64,
+);
+
+paired_inline_dxbc_pass!(
+    /// Alpha-cast drop-shadow composite pass (`layers::drop_shadow`).
+    drop_shadow_composite,
+    blobs = DROP_SHADOW_COMPOSITE,
+    abi_const = DROP_SHADOW_COMPOSITE_ABI_MATCHES,
+    fresh_const = DROP_SHADOW_COMPOSITE_FRESH,
+    abi_fn = crate::layers::drop_shadow::drop_shadow_composite_abi_hash(),
+    what = "drop shadow composite",
+    build_vs = crate::uber_wgsl::DROP_SHADOW_COMPOSITE_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::DROP_SHADOW_COMPOSITE_FS_BLAKE3,
+    rec_wgsl = DROP_SHADOW_COMPOSITE_DXBC_WGSL_BLAKE3,
+    rec_vs = DROP_SHADOW_COMPOSITE_DXBC_VS_BLAKE3,
+    rec_fs = DROP_SHADOW_COMPOSITE_DXBC_FS_BLAKE3,
+    rec_abi = DROP_SHADOW_COMPOSITE_DXBC_ABI_FNV64,
+);
+
+paired_inline_dxbc_pass!(
+    /// Inline leaf circular cutout pass (`layers::cutout`).
+    cutout,
+    blobs = CUTOUT,
+    abi_const = CUTOUT_ABI_MATCHES,
+    fresh_const = CUTOUT_FRESH,
+    abi_fn = crate::layers::cutout::cutout_abi_hash(),
+    what = "inline cutout leaf",
+    build_vs = crate::uber_wgsl::CUTOUT_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::CUTOUT_FS_BLAKE3,
+    rec_wgsl = CUTOUT_DXBC_WGSL_BLAKE3,
+    rec_vs = CUTOUT_DXBC_VS_BLAKE3,
+    rec_fs = CUTOUT_DXBC_FS_BLAKE3,
+    rec_abi = CUTOUT_DXBC_ABI_FNV64,
+);
+
+paired_inline_dxbc_pass!(
+    /// Shutter motion-blur layer composite pass (`layers::motion_blur`).
+    motion_blur,
+    blobs = MOTION_BLUR,
+    abi_const = MOTION_BLUR_ABI_MATCHES,
+    fresh_const = MOTION_BLUR_FRESH,
+    abi_fn = crate::layers::motion_blur::motion_blur_abi_hash(),
+    what = "motion blur layer composite",
+    build_vs = crate::uber_wgsl::MOTION_BLUR_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::MOTION_BLUR_FS_BLAKE3,
+    rec_wgsl = MOTION_BLUR_DXBC_WGSL_BLAKE3,
+    rec_vs = MOTION_BLUR_DXBC_VS_BLAKE3,
+    rec_fs = MOTION_BLUR_DXBC_FS_BLAKE3,
+    rec_abi = MOTION_BLUR_DXBC_ABI_FNV64,
+);
+
+#[cfg(test)]
+#[path = "passes_tests.rs"]
+mod passes_tests;

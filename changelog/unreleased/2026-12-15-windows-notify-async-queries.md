@@ -1,0 +1,1 @@
+- Windows: `rune_notify::permission` and `rune_notify::delivered` now enqueue their WinRT queries asynchronously on the persistent MTA worker instead of blocking the calling UI thread, while guaranteeing callbacks still fire once with a fallback value if the worker is unavailable.

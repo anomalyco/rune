@@ -49,6 +49,12 @@ impl Renderer {
         self.core.set_device_key(key);
         self.core
             .set_prefer_backdrop_blit(rune_render::should_prefer_backdrop_blit(Some(&gpu.adapter)));
+        self.core.set_supports_first_instance(
+            gpu.adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::BASE_VERTEX),
+        );
         self.core.set_retained_damage_policy(
             rune_render::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
         );
@@ -234,6 +240,11 @@ impl Renderer {
     }
 
     #[inline]
+    pub(crate) fn set_effect_backdrops(&mut self, draws: &[EffectBackdropDraw]) {
+        self.core.set_effect_backdrops(draws);
+    }
+
+    #[inline]
     pub(crate) fn set_presence_blur_cohort(&mut self, cohort: &[crate::render::BlurCohortSlot]) {
         self.core.set_presence_blur_cohort(cohort);
     }
@@ -267,7 +278,7 @@ impl Renderer {
         self.core.try_set_format(device, format)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
     #[inline]
     pub(crate) fn is_windfoil(&self) -> bool {
         self.core.is_windfoil()
@@ -330,6 +341,16 @@ impl Renderer {
     }
 
     #[inline]
+    pub fn draw_over_with(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        hook: &mut EffectHook<'_>,
+    ) {
+        self.core.draw_over_with(encoder, view, hook);
+    }
+
+    #[inline]
     pub fn draw_with_backdrop(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -338,6 +359,28 @@ impl Renderer {
         hook: &mut EffectBackdropHook<'_>,
     ) {
         self.core.draw_with_backdrop(encoder, view, clear, hook);
+    }
+
+    #[inline]
+    pub fn draw_over_with_backdrop(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        self.core.draw_over_with_backdrop(encoder, view, hook);
+    }
+
+    #[inline]
+    pub fn draw_with_backdrop_load(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        load: wgpu::LoadOp<wgpu::Color>,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        self.core
+            .draw_with_backdrop_load(encoder, view, load, hook);
     }
 
     #[inline]
@@ -445,7 +488,7 @@ impl Renderer {
     }
 
     #[inline]
-    pub(crate) fn draw_over(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    pub fn draw_over(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
         self.core.draw_over(encoder, view);
     }
 

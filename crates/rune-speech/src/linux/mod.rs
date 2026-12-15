@@ -116,7 +116,7 @@ mod client {
     }
 
     impl LinuxBackend {
-        pub(crate) fn new(sink: SpeechSink) -> Arc<dyn SpeechBackend> {
+        pub(crate) fn new(sink: SpeechSink) -> Arc<Self> {
             Arc::new(Self {
                 sink,
                 voices: Arc::new(Mutex::new(Arc::from([]))),

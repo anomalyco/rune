@@ -51,7 +51,7 @@ fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
     floor: usize,
 ) {
     let cap = m.len().saturating_mul(2).max(floor);
-    if m.capacity() > cap {
+    if m.capacity() > crate::hash_usable_cap(cap) {
         m.shrink_to(cap);
     }
 }
@@ -148,9 +148,9 @@ impl Atlas {
         }
     }
 
-    /// Minimum used rows on `page 0` (`1024 × 2048 = 2 MiB` CPU shadow) before an idle,
+    /// Minimum used rows on `page 0` (`512 × 2048 = 1 MiB` CPU shadow) before an idle,
     /// low-density page 0 is compacted/reset on `ColdTrim` or `GiveBackUnused`.
-    pub(crate) const PAGE0_RECLAIM_MIN_ROWS: u32 = 1024;
+    pub(crate) const PAGE0_RECLAIM_MIN_ROWS: u32 = 512;
 
     fn page_busy_for_reclaim(&self, page: usize) -> bool {
         if self.fills.get(page).is_some_and(|q| !q.is_empty()) {
@@ -175,7 +175,7 @@ impl Atlas {
     /// - Evicts any `Use::Idle` overflow page (`page >= 1`) with zero dirty rows, pending fills,
     ///   or external writes, and pops all trailing empty `Use::Idle` overflow pages so their GPU
     ///   textures and 4 MiB CPU shadows release immediately.
-    /// - Resets `Use::Idle` `page 0` when `used_rows >= 1024`, live density is `< 12.5%`, and
+    /// - Resets `Use::Idle` `page 0` when `used_rows >= 512`, live density is `< 12.5%`, and
     ///   zero dirty rows, pending fills, or external writes exist.
     pub(crate) fn reclaim_idle_pages(&mut self) -> bool {
         let mut reclaimed = false;
@@ -326,7 +326,7 @@ impl Atlas {
         self.page0_drained_rev = 0;
         self.map = GlyphMap::default();
         self.gpu_only_counts = [0; super::MAX_OVERFLOW_PAGES];
-        self.outline_fills = false;
+        self.set_outline_fills(false);
         self.step_outline_epoch(super::fill::OutlineEpochEvent::Cleared);
         self.fills = Vec::new();
         self.icons = HashMap::new();
@@ -343,3 +343,7 @@ impl Atlas {
         self.icons.keys().any(|k| k.icon == key)
     }
 }
+
+#[cfg(test)]
+#[path = "trim_tests.rs"]
+mod tests;

@@ -112,6 +112,7 @@ pub struct CompactGlyphGpu {
     pub(super) style_bgl: wgpu::BindGroupLayout,
     style_block_stride: u64,
     style_capacity_blocks: u32,
+    force_recreate: bool,
     pub(super) pipeline_format: wgpu::TextureFormat,
     pub pipeline: wgpu::RenderPipeline,
     /// Optional SIMD32 unfaded gray-glyph pipeline (`glyph_compact_unfaded.wgsl`) for `pipeline_format`.
@@ -215,6 +216,7 @@ impl CompactGlyphGpu {
             style_bgl,
             style_block_stride,
             style_capacity_blocks,
+            force_recreate: false,
             pipeline_format,
             pipeline,
             unfaded_pipeline,
@@ -234,6 +236,9 @@ impl CompactGlyphGpu {
             CompactSyncEffect::ClearShadow => {
                 self.prev_glyphs = Vec::new();
                 self.prev_styles = Vec::new();
+                if self.sync == CompactGpuSync::SyncedIdle {
+                    self.plan.release_cpu_payload();
+                }
             }
             CompactSyncEffect::ClearPlanAndShadow => {
                 self.wide_skipped.clear();
@@ -290,14 +295,17 @@ impl CompactGlyphGpu {
             return (0, 0);
         }
 
-        if self.vertex_buffer.ensure(device, self.plan.glyphs.len()) {
+        let force_recreate = std::mem::take(&mut self.force_recreate);
+        if self.vertex_buffer.ensure_or_recreate(device, self.plan.glyphs.len(), force_recreate) {
             self.apply_sync(CompactSyncEvent::BuffersRecreated);
         }
         let needed_blocks = self.plan.style_blocks.max(1);
-        if needed_blocks > self.style_capacity_blocks {
-            self.style_capacity_blocks = needed_blocks
-                .checked_next_power_of_two()
-                .unwrap_or(needed_blocks);
+        if force_recreate || needed_blocks > self.style_capacity_blocks {
+            if needed_blocks > self.style_capacity_blocks {
+                self.style_capacity_blocks = needed_blocks
+                    .checked_next_power_of_two()
+                    .unwrap_or(needed_blocks);
+            }
             let (sb, bg) = Self::style_buffer_and_bind(
                 device,
                 &self.style_bgl,
@@ -386,11 +394,19 @@ impl CompactGlyphGpu {
         self.sync_gauge();
     }
 
+    /// Marks the compact vertex and style GPU buffers for mandatory reallocation on the next
+    /// non-empty upload so held unsubmitted encoders retain sole ownership of the prior buffers.
+    #[inline]
+    pub fn mark_force_recreate(&mut self) {
+        self.force_recreate = true;
+        self.forget();
+    }
+
     /// Logical GPU buffer residency: `(vb_alloc, vb_used, sb_alloc, sb_used)`.
     #[inline]
     pub fn buffer_residency(&self) -> (u64, u64, u64, u64) {
         let vb_alloc = self.vertex_buffer.buffer().size();
-        let vb_used = (self.plan.glyphs.len() as u64)
+        let vb_used = (self.plan.uploaded_glyph_count() as u64)
             .saturating_mul(COMPACT_GLYPH_BYTES)
             .min(vb_alloc);
         let sb_alloc = self.style_buffer.size();
@@ -448,7 +464,8 @@ impl CompactGlyphGpu {
     /// Shrinks oversized GPU vertex and style buffers with 4x hysteresis. Returns `true` when
     /// any GPU buffer was replaced (caller must forget upload baselines).
     pub fn shrink_gpu_buffers_if_oversized(&mut self, device: &wgpu::Device) -> bool {
-        let used_glyph_bytes = (self.plan.glyphs.len() as u64).saturating_mul(COMPACT_GLYPH_BYTES);
+        let used_glyph_bytes =
+            (self.plan.uploaded_glyph_count() as u64).saturating_mul(COMPACT_GLYPH_BYTES);
         let mut gpu_replaced = self.vertex_buffer.shrink_if_oversized(
             device,
             used_glyph_bytes,
@@ -536,4 +553,65 @@ fn glyph_eq(a: &CompactGlyphInstance, b: &CompactGlyphInstance) -> bool {
 #[inline]
 fn style_eq(a: &CompactGlyphStyle, b: &CompactGlyphStyle) -> bool {
     bytemuck::bytes_of(a) == bytemuck::bytes_of(b)
+}
+
+#[cfg(test)]
+mod idle_payload_tests {
+    use bytemuck::Zeroable;
+
+    use super::*;
+    use crate::{Instance, KIND_GLYPH, NO_CLIP};
+
+    fn gray_glyph(x: f32, page: u32) -> Instance {
+        Instance {
+            rect: [x, 10.0, 8.0, 14.0],
+            uv: [4.0, 8.0, 0.0, 0.0],
+            fill: [1.0, 1.0, 1.0, 1.0],
+            clip: NO_CLIP,
+            params: [0.0, KIND_GLYPH, page as f32, 1.0],
+            ..Instance::zeroed()
+        }
+    }
+
+    #[test]
+    fn synced_idle_payload_release_preserves_uploaded_count_and_repacks_cleanly() {
+        // Two distinct runs (`0..12` on page 0 and `12..24` on page 1) so an edit at index 18
+        // has `keep_runs == 1` (`runs[0].wide_end < first_dirty < runs[1].wide_end`) and genuinely
+        // exercises the `retained_glyphs > self.glyphs.len()` fallback in `pack_from_with_lcd`.
+        let mut instances: Vec<Instance> = (0..12)
+            .map(|i| gray_glyph(i as f32 * 9.0, 0))
+            .chain((12..24).map(|i| gray_glyph(i as f32 * 9.0, 1)))
+            .collect();
+        let mut plan = CompactGlyphPlan::default();
+        plan.pack_with_lcd(&instances, false);
+        assert_eq!(plan.runs.len(), 2);
+        assert_eq!(plan.runs[0].wide_range(), 0..12);
+        assert_eq!(plan.runs[1].wide_range(), 12..24);
+        assert_eq!(plan.uploaded_glyph_count(), 24);
+        assert_eq!(plan.glyphs.len(), 24);
+        assert_eq!(plan.styles.len(), 1);
+
+        let before_bytes = plan.heap_bytes();
+        plan.release_cpu_payload();
+        assert_eq!(plan.uploaded_glyph_count(), 24, "uploaded_glyph_count must stay exact when idle");
+        assert_eq!(plan.glyphs.capacity(), 0);
+        assert_eq!(plan.styles.capacity(), 0);
+        assert!(plan.heap_bytes() < before_bytes);
+
+        // Mutate inside run 1 (`first_dirty = 18`, strictly past `runs[0].wide_end == 12` and
+        // strictly inside `runs[1].wide_end == 24`): must detect empty `glyphs`, fall back to
+        // `pack_with_lcd`, return `retained == 0`, and restore full bit-identical arrays.
+        let first_dirty = 18usize;
+        assert!((plan.runs[0].wide_end as usize) < first_dirty);
+        assert!(first_dirty < (plan.runs[1].wide_end as usize));
+        instances[first_dirty].rect[0] += 1.5;
+        let retained = plan.pack_from_with_lcd(&instances, first_dirty, false);
+        assert_eq!(retained, 0, "released CPU payload with kept prefix must force full repack");
+        let mut fresh = CompactGlyphPlan::default();
+        fresh.pack_with_lcd(&instances, false);
+        assert_eq!(plan.runs, fresh.runs);
+        assert_eq!(plan.glyphs, fresh.glyphs);
+        assert_eq!(plan.styles, fresh.styles);
+        assert_eq!(plan.uploaded_glyph_count(), 24);
+    }
 }

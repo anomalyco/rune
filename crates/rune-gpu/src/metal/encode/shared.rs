@@ -13,7 +13,7 @@ use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 use super::super::Shared;
 use super::super::resource::TextureRaw;
 use super::super::write_check::Span;
-use super::{ZEROS, Zeros, extent, layers, origin, texture_block_copy_size};
+use super::{ZEROS, Zeros, extent, layers, origin, texture_block_copy_size, zero_page};
 
 /// Walks every `(slice, z, y)` strip of one `(mip, layer)` subresource that fits in `ZEROS` bytes.
 fn for_each_zero_strip_subresource(
@@ -64,19 +64,18 @@ pub(in crate::metal) fn zero_texture(blit: &ProtocolObject<dyn MTLBlitCommandEnc
 /// Zeroes one `(mip, layer)` subresource of an `MTLStorageMode::Shared` texture on the CPU via
 /// `replaceRegion`, never opening a blit command encoder (#3806, #6101).
 pub(in crate::metal) fn zero_shared_subresource(shared: &Shared, texture: &TextureRaw, sub: Subresource) {
-    static ZERO_BYTES: [u8; ZEROS] = [0; ZEROS];
     if texture.raw.is_none() || sub.mip >= texture.mips || sub.layer >= texture.layers { return }
     shared.note_shared_texture_zero();
     texture.note_zeroed();
     let one_d = texture.dimension == wgpu::TextureDimension::D1;
-    let zero_ptr = NonNull::new(ZERO_BYTES.as_slice().as_ptr().cast_mut())
-        .expect("static slice pointer is non-null")
+    let zero_ptr = NonNull::new(zero_page().as_ptr().cast_mut())
+        .expect("zero page pointer is non-null")
         .cast::<core::ffi::c_void>();
     for_each_zero_strip_subresource(texture, sub.mip, sub.layer, |raw, mip, slice, z, y, w, rows, row, bh, three| {
         let region = MTLRegion { origin: MTLOrigin { x: 0, y, z }, size: MTLSize { width: w, height: rows, depth: 1 } };
         let (bpr, bpi) = (if one_d { 0 } else { row }, if three { row * rows.div_ceil(bh) } else { 0 });
         // SAFETY: each strip is within the mip and reads at most `ZEROS` bytes; `zero_ptr` carries
-        // shared read provenance over the entire `ZERO_BYTES` slice.
+        // shared read provenance over the entire `zero_page()` slice.
         unsafe { raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip, slice, zero_ptr, bpr, bpi); }
     });
 }

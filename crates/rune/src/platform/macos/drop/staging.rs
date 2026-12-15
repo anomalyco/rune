@@ -1,20 +1,25 @@
-//! Pasteboard UTI inspection, temporary image staging, and asynchronous file-promise join state
-//! for macOS window drag-and-drop (`platform/macos/drop.rs`).
+//! Pasteboard UTI inspection, temporary image/ephemeral-file staging, and asynchronous file-promise
+//! join state for macOS window drag-and-drop (`platform/macos/drop.rs`).
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{class, msg_send};
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem};
 use objc2_foundation::{NSArray, NSString, NSURL};
 
 use crate::window::FileStep;
 
+#[link(name = "UniformTypeIdentifiers", kind = "framework")]
+unsafe extern "C" {}
+
 pub(super) const FILE_URL: &str = "public.file-url";
 pub(super) const UTF8_TEXT: &str = "public.utf8-plain-text";
 pub(super) const PLAIN_TEXT: &str = "public.plain-text";
 pub(super) const PROMISED_TYPE: &str = "com.apple.pasteboard.promised-file-content-type";
+pub(super) const PROMISED_NAME: &str = "com.apple.pasteboard.promised-file-name";
 /// Image data a drop writes to a file, by pasteboard type, with the file's extension. TIFF, what
 /// most Mac apps drag, is written as PNG.
 const IMAGES: [(&str, &str); 6] = [
@@ -27,7 +32,7 @@ const IMAGES: [(&str, &str); 6] = [
 pub(super) enum Item {
     File(PathBuf),
     /// A file the source writes when asked, with its type's extension when known.
-    Promise(Option<&'static str>),
+    Promise(Option<String>),
     /// Image data: its pasteboard type and file extension.
     Image(&'static str, &'static str),
 }
@@ -98,7 +103,64 @@ fn promise_types() -> Vec<Retained<NSString>> {
     }
 }
 
+fn uttype_preferred_extension(uti: &str) -> Option<String> {
+    if matches!(uti, "" | "public.data" | "public.item") {
+        return None;
+    }
+    let ut_cls = AnyClass::get(c"UTType")?;
+    let uti_ns = NSString::from_str(uti);
+    // SAFETY: `UTType` is a UniformTypeIdentifiers class; `+typeWithIdentifier:` and
+    // `-preferredFilenameExtension` return autoreleased objects or nil.
+    unsafe {
+        let ut_obj: Option<Retained<AnyObject>> = msg_send![ut_cls, typeWithIdentifier: &*uti_ns];
+        let ut_obj = ut_obj?;
+        let ext: Option<Retained<NSString>> = msg_send![&*ut_obj, preferredFilenameExtension];
+        ext.map(|s| s.to_string()).filter(|s| !s.is_empty())
+    }
+}
+
+fn clean_extension(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('.');
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':')) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn path_extension(path: &Path) -> Option<String> {
+    path.extension().and_then(|e| e.to_str()).and_then(clean_extension)
+}
+
+fn promised_extension(
+    item: &NSPasteboardItem,
+    promised_type: &NSString,
+    promised_name: &NSString,
+    file_url: &NSString,
+) -> Option<String> {
+    if let Some(uti) = item.stringForType(promised_type).map(|s| s.to_string()) {
+        if let Some(ext) = extension(&uti) {
+            return Some(ext.to_owned());
+        }
+        if let Some(ext) = uttype_preferred_extension(&uti).and_then(|e| clean_extension(&e)) {
+            return Some(ext);
+        }
+    }
+    if let Some(name) = item.stringForType(promised_name).map(|s| s.to_string())
+        && let Some(ext) = path_extension(Path::new(&name))
+    {
+        return Some(ext);
+    }
+    item.stringForType(file_url)
+        .and_then(|u| file_path(&u))
+        .and_then(|p| path_extension(&p))
+}
+
 /// What each item of `pb` gives a drop, in order. An item that gives nothing is left out.
+///
+/// File promises take precedence over `public.file-url` so sources like `screencaptureui`, Photos,
+/// and browsers that advertise both a file promise and a transient temp URL are received through
+/// `NSFilePromiseReceiver`. Missing or unreadable `public.file-url` strings fall through cleanly
+/// to bare image representations instead of dropping the item.
 pub(super) fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)> {
     let Some(list) = pb.pasteboardItems() else { return Vec::new() };
     if list.is_empty() {
@@ -107,21 +169,24 @@ pub(super) fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)
     let promises = promise_types();
     let file_url = NSString::from_str(FILE_URL);
     let promised_type = NSString::from_str(PROMISED_TYPE);
+    let promised_name = NSString::from_str(PROMISED_NAME);
     let image_types = IMAGES.map(|(t, ext)| (NSString::from_str(t), t, ext));
     list.iter()
         .filter_map(|item| {
             let types = item.types();
             let has = |needle: &NSString| types.iter().any(|x| &*x == needle);
-            let found = if has(&file_url) {
-                file_path(&*item.stringForType(&file_url)?).map(Item::File)
-            } else if types.iter().any(|t| promises.iter().any(|p| &*t == &**p)) {
-                let uti = item.stringForType(&promised_type).map(|s| s.to_string());
-                Some(Item::Promise(uti.as_deref().and_then(extension)))
+            let found = if types.iter().any(|t| promises.iter().any(|p| &*t == &**p)) {
+                Some(Item::Promise(promised_extension(&item, &promised_type, &promised_name, &file_url)))
             } else {
-                image_types
-                    .iter()
-                    .find(|(ns, _, _)| has(ns))
-                    .map(|&(_, t, ext)| Item::Image(t, ext))
+                has(&file_url)
+                    .then(|| item.stringForType(&file_url).and_then(|u| file_path(&u)).map(Item::File))
+                    .flatten()
+                    .or_else(|| {
+                        image_types
+                            .iter()
+                            .find(|(ns, _, _)| has(ns))
+                            .map(|&(_, t, ext)| Item::Image(t, ext))
+                    })
             };
             found.map(|f| (item, f))
         })
@@ -150,6 +215,46 @@ pub(super) fn extension(uti: &str) -> Option<&'static str> {
     })
 }
 
+/// Returns `true` when `path` points into a macOS ephemeral staging directory whose files the drag
+/// source (for example `screencaptureui`, Preview, or Mail) may unlink immediately once
+/// `-performDragOperation:` returns.
+pub(super) fn is_ephemeral_drop_path(path: &Path) -> bool {
+    let parent_comps: Vec<&str> = path
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    if parent_comps.iter().any(|&c| c == "rune-drops") {
+        return false;
+    }
+    if parent_comps.iter().any(|&c| {
+        c == "TemporaryItems"
+            || c == ".TemporaryItems"
+            || c == "Mail Downloads"
+            || c.starts_with("NSIRD_")
+            || c.starts_with("(A Document Being Saved By ")
+    }) {
+        return true;
+    }
+    if path.starts_with("/var/folders") || path.starts_with("/private/var/folders") {
+        return true;
+    }
+    let temp_dir = std::env::temp_dir();
+    if temp_dir != Path::new("/tmp")
+        && temp_dir != Path::new("/private/tmp")
+        && path.starts_with(&temp_dir)
+    {
+        return true;
+    }
+    parent_comps.windows(5).any(|w| {
+        w[0] == "Library" && w[1] == "Containers" && !w[2].is_empty() && w[3] == "Data" && w[4] == "tmp"
+    })
+}
+
 /// A new folder for one drop's files under the system's temporary folder.
 pub(super) fn drop_dir() -> Option<PathBuf> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -161,21 +266,54 @@ pub(super) fn drop_dir() -> Option<PathBuf> {
 
 /// `stem.ext` in `dir`, numbered when the name is taken.
 pub(super) fn free_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    let mut name = String::with_capacity(stem.len() + ext.len() + 8);
-    write!(name, "{stem}.{ext}").ok();
+    free_name_opt(dir, stem, (!ext.is_empty()).then_some(ext))
+}
+
+/// `stem` (with optional `.ext`) in `dir`, numbered when the name is taken.
+pub(super) fn free_name_opt(dir: &Path, stem: &str, ext: Option<&str>) -> PathBuf {
+    let ext = ext.filter(|e| !e.is_empty());
+    let mut name = String::with_capacity(stem.len() + ext.map_or(0, |e| e.len() + 1) + 8);
+    match ext {
+        Some(ext) => { write!(name, "{stem}.{ext}").ok(); }
+        None => name.push_str(stem),
+    }
     let mut path = dir.join(&name);
     if !path.exists() {
         return path;
     }
     for i in 2u64.. {
         name.clear();
-        write!(name, "{stem} {i}.{ext}").ok();
+        match ext {
+            Some(ext) => { write!(name, "{stem} {i}.{ext}").ok(); }
+            None => { write!(name, "{stem} {i}").ok(); }
+        }
         path.set_file_name(&name);
         if !path.exists() {
             return path;
         }
     }
     path
+}
+
+/// Sanitizes an ephemeral source filename into `(stem, ext)`, stripping leading dots (so hidden
+/// screenshot scratch files like `.Screenshot 2026-12-14.png` become visible) and control / path
+/// separator characters.
+pub(super) fn snapshot_stem_and_ext(path: &Path) -> (String, Option<String>) {
+    let raw = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ':' | '\\' | '/'))
+        .collect();
+    let visible = cleaned.trim_start_matches('.');
+    if visible.is_empty() {
+        return ("File".into(), None);
+    }
+    match visible.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            (stem.chars().take(180).collect(), Some(ext.chars().take(32).collect()))
+        }
+        _ => (visible.trim_end_matches('.').chars().take(180).collect(), None),
+    }
 }
 
 /// The name an image takes from the URL it came from, if the item has one (a browser's image).
@@ -215,11 +353,28 @@ pub(super) struct StagedImage {
     pub(super) bytes: Vec<u8>,
 }
 
+/// Open file descriptor pinning an ephemeral source file's inode synchronously during
+/// `-performDragOperation:` so its contents can be streamed into `drop_dir()` off the UI thread
+/// even if the source unlinks the temporary path immediately after the drag ends.
+#[derive(Debug)]
+pub(super) struct StagedSnapshot {
+    pub(super) file: std::fs::File,
+    pub(super) stem: String,
+    pub(super) ext: Option<String>,
+}
+
 /// One drop item captured on the main thread while the drag pasteboard is live.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum StagedEntry {
     File(PathBuf),
     Image(StagedImage),
+    Snapshot(StagedSnapshot),
+}
+
+impl StagedEntry {
+    pub(super) fn needs_background_write(&self) -> bool {
+        matches!(self, StagedEntry::Image(_) | StagedEntry::Snapshot(_))
+    }
 }
 
 /// Copies an image item's pasteboard bytes and URL-derived stem on the main thread while the drag
@@ -231,6 +386,67 @@ pub(super) unsafe fn stage_image(item: &NSPasteboardItem, kind: &'static str, ex
     Some(StagedImage { kind, ext, stem: image_stem(item), bytes })
 }
 
+/// Stages the first available image representation from `IMAGES` on a live `NSPasteboardItem`.
+pub(super) unsafe fn stage_first_image(item: &NSPasteboardItem) -> Option<StagedImage> {
+    let types = item.types();
+    for (kind, ext) in IMAGES {
+        let ns = NSString::from_str(kind);
+        if types.iter().any(|t| &*t == &*ns) {
+            // SAFETY: caller guarantees `item` is a live `NSPasteboardItem` on the main thread.
+            if let Some(staged) = unsafe { stage_image(item, kind, ext) } {
+                return Some(staged);
+            }
+        }
+    }
+    None
+}
+
+/// Opens an ephemeral drop file with `O_NOFOLLOW | O_NONBLOCK` to pin its inode synchronously on
+/// the main thread without copying file bytes. Directories pass through as `StagedEntry::File`;
+/// regular files become `StagedEntry::Snapshot`; vanished/unreadable/special files return `None`.
+pub(super) fn stage_ephemeral_file(path: &Path) -> Option<StagedEntry> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.is_dir() {
+        return Some(StagedEntry::File(path.to_path_buf()));
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let (stem, ext) = snapshot_stem_and_ext(path);
+    Some(StagedEntry::Snapshot(StagedSnapshot { file, stem, ext }))
+}
+
+/// Stages a `public.file-url` item synchronously on the main thread. Persistent paths pass through
+/// untouched; ephemeral paths are pinned via `stage_ephemeral_file`, falling back to `IMAGES` on
+/// the live pasteboard item if the temporary file already vanished.
+pub(super) unsafe fn stage_file_item(item: &NSPasteboardItem, path: &Path) -> Option<StagedEntry> {
+    if !is_ephemeral_drop_path(path) {
+        return Some(StagedEntry::File(path.to_path_buf()));
+    }
+    stage_ephemeral_file(path).or_else(|| {
+        // SAFETY: caller guarantees `item` is a live `NSPasteboardItem` on the main thread.
+        unsafe { stage_first_image(item) }.map(StagedEntry::Image)
+    })
+}
+
+/// Rebuilds a fallback `StagedEntry` from non-promise representations (`public.file-url`, then
+/// `IMAGES`) when `NSFilePromiseReceiver` setup fails.
+pub(super) unsafe fn stage_promise_fallback(item: &NSPasteboardItem) -> Option<StagedEntry> {
+    let file_url = NSString::from_str(FILE_URL);
+    if let Some(path) = item.stringForType(&file_url).and_then(|u| file_path(&u)) {
+        // SAFETY: caller guarantees `item` is a live `NSPasteboardItem` on the main thread.
+        return unsafe { stage_file_item(item, &path) };
+    }
+    // SAFETY: caller guarantees `item` is a live `NSPasteboardItem` on the main thread.
+    unsafe { stage_first_image(item) }.map(StagedEntry::Image)
+}
+
 /// Transcodes (when TIFF) and writes one staged image into a directory obtained from `ensure_dir`,
 /// calling `ensure_dir` only once bytes are ready to write so an undecodable TIFF leaves no empty
 /// folder behind. Runs off the UI thread.
@@ -239,7 +455,7 @@ pub(super) fn write_staged_image_with<'a>(
 ) -> Option<PathBuf> {
     let png;
     let bytes: &[u8] = if image.kind == "public.tiff" {
-        png = crate::clipboard::tiff_to_png(&image.bytes)?;
+        png = crate::clipboard::tiff_to_png_via_hook(&image.bytes)?;
         png.png()
     } else {
         &image.bytes
@@ -248,8 +464,23 @@ pub(super) fn write_staged_image_with<'a>(
     std::fs::write(&path, bytes).ok().map(|_| path)
 }
 
-/// Materializes staged files and images off the UI thread in original item order, lazily creating
-/// one temporary drop directory only when an image actually has bytes ready to write.
+/// Streams a pinned ephemeral file snapshot into a directory obtained from `ensure_dir`, deleting
+/// the partial destination file if copying fails. Runs off the UI thread.
+pub(super) fn write_staged_snapshot_with<'a>(
+    snap: &mut StagedSnapshot, ensure_dir: impl FnOnce() -> Option<&'a Path>,
+) -> Option<PathBuf> {
+    let dest = free_name_opt(ensure_dir()?, &snap.stem, snap.ext.as_deref());
+    let mut out = std::fs::File::create(&dest).ok()?;
+    if std::io::copy(&mut snap.file, &mut out).is_err() {
+        drop(out);
+        std::fs::remove_file(&dest).ok();
+        return None;
+    }
+    Some(dest)
+}
+
+/// Materializes staged files, snapshots, and images off the UI thread in original item order,
+/// lazily creating one temporary drop directory only when bytes are actually ready to write.
 pub(super) fn materialize_entries(entries: Vec<StagedEntry>) -> Vec<PathBuf> {
     let mut dir: Option<Option<PathBuf>> = None;
     let mut paths = Vec::with_capacity(entries.len());
@@ -261,6 +492,11 @@ pub(super) fn materialize_entries(entries: Vec<StagedEntry>) -> Vec<PathBuf> {
                     paths.push(path);
                 }
             }
+            StagedEntry::Snapshot(mut snap) => {
+                if let Some(path) = write_staged_snapshot_with(&mut snap, || dir.get_or_insert_with(drop_dir).as_deref()) {
+                    paths.push(path);
+                }
+            }
         }
     }
     paths
@@ -269,7 +505,7 @@ pub(super) fn materialize_entries(entries: Vec<StagedEntry>) -> Vec<PathBuf> {
 pub(super) fn plain_file_paths(entries: &[StagedEntry]) -> Vec<PathBuf> {
     entries.iter().filter_map(|e| match e {
         StagedEntry::File(path) => Some(path.clone()),
-        StagedEntry::Image(_) => None,
+        StagedEntry::Image(_) | StagedEntry::Snapshot(_) => None,
     }).collect()
 }
 
@@ -277,8 +513,8 @@ pub(super) fn drop_step(paths: Vec<PathBuf>, at: (f32, f32)) -> FileStep {
     if paths.is_empty() { FileStep::Leave } else { FileStep::Drop(paths, Some(at)) }
 }
 
-/// Offloads staged image transcoding and disk writes onto a background thread, then calls
-/// `deliver` with the resulting `FileStep`.
+/// Offloads staged image transcoding and snapshot/image disk writes onto a background thread, then
+/// calls `deliver` with the resulting `FileStep`.
 pub(super) fn spawn_image_drop_with(
     entries: Vec<StagedEntry>, at: (f32, f32), deliver: impl FnOnce(FileStep) + Send + 'static,
 ) -> bool {
@@ -303,7 +539,7 @@ enum Join {
     Delivered,
 }
 
-/// Joins concurrent asynchronous drop work (a background image-writer task and/or
+/// Joins concurrent asynchronous drop work (a background image/snapshot-writer task and/or
 /// `NSFilePromiseReceiver` callbacks) into one `FileStep::Drop` preserving item order. It hands
 /// the paths on once: a callback after that, or one more than expected, is ignored.
 pub(super) struct PendingDrop {

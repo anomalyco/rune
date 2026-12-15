@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use unicode_segmentation::UnicodeSegmentation;
+use crate::segmenter::grapheme_indices;
 
 /// Why a byte range is routed ahead of the style's own fonts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,7 +264,7 @@ pub(crate) fn routes_into(text: &str, out: &mut Vec<(Range<usize>, Route)>) {
             cursor += 1;
         };
         // Whole graphemes, so a ZWJ sequence with `FE0F` or a keyboard glyph with `FE0E` keeps one font.
-        for (i, g) in text[chunk_start..chunk_end].grapheme_indices(true) {
+        for (i, g) in grapheme_indices(&text[chunk_start..chunk_end]) {
             if g.is_ascii() {
                 continue;
             }

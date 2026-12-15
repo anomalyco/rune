@@ -32,12 +32,12 @@ fn resolve_scroll_pose_y_single_slot_lookup_matches_override_and_custom_anchor()
         for origin in [None, Some([0.5, 0.25])] {
             let a = resolve_scroll_pose_y(
                 &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, origin,
-                [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
+                [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
                 None, 1.0, 1.0, true, snap_disabled, false, 1.5,
             );
             let b = resolve_scroll_pose_y(
                 &scene, child, Some(exact), r_exact, raw_edges_px, [0.0, -16.5], -1.0, origin,
-                [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
+                [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
                 None, 1.0, 1.0, true, snap_disabled, false, 1.5,
             );
             assert_eq!(a.r_paint_exact.map(f32::to_bits), b.r_paint_exact.map(f32::to_bits));
@@ -52,12 +52,12 @@ fn resolve_scroll_pose_y_single_slot_lookup_matches_override_and_custom_anchor()
     // Verify custom scene anchor (y = 0.8) actually drives `pivot_y_px` when `origin` is None.
     let sp_custom = resolve_scroll_pose_y(
         &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, None,
-        [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
+        [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
         None, 1.0, 1.0, true, false, false, 1.5,
     );
     let sp_mid = resolve_scroll_pose_y(
         &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, Some([0.5, 0.5]),
-        [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
+        [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
         None, 1.0, 1.0, true, false, false, 1.5,
     );
     assert_ne!(sp_custom.pivot_y_px, sp_mid.pivot_y_px, "custom scene anchor_frac.y must be preserved");
@@ -229,6 +229,7 @@ fn growth_row_snapped_bottom_matches_shared_sibling_top_edge() {
 
     // Frame 6 of 64 pt fold expand at 1x: fold top 423.453125 + row_h 80.546875 == 504.0,
     // matching the next sibling row's snapped top 504.0 (never 504.453125).
+    #[allow(clippy::excessive_precision)]
     let scroll = -1176.546875_f32;
     let pinh = Inh { dy: scroll, rigid: [0.0, scroll], ..Inh::default() };
     let pcold = InhCold {
@@ -253,4 +254,117 @@ fn growth_row_snapped_bottom_matches_shared_sibling_top_edge() {
         1.0,
     );
     assert_eq!(bottom, Some(504.0));
+}
+
+#[test]
+fn causal_fold_phase_quad_cancels_stationary_suffix_across_fractional_scales() {
+    use crate::runtime::scroll::drawn::grid_f64;
+
+    let scales = [1.1_f32, 1.25, 1.3333334, 1.5, 1.75, 1.8, 1.8125, 1.98, 2.0, 2.25];
+    let folds = [17.0_f64, 33.5, 56.0, 83.25, 164.0];
+    for scale in scales {
+        let s64 = f64::from(scale);
+        let base_scroll = 1128.3_f64;
+        let base_drawn = grid_f64(base_scroll, scale);
+        let base_rigid = quantize_rigid_y(
+            -(base_drawn as f32),
+            -base_drawn - f64::from(-(base_drawn as f32)),
+            0.0,
+            0.0,
+            scale,
+        );
+        let suffix_y0 = 1632.0_f64;
+        let base_u0 = quantize_px_f64(suffix_y0 * s64);
+        let base_r1 = (base_u0 + 0.5).floor() + (base_rigid + 0.5).floor();
+
+        for dh in folds {
+            for step in 0..=64 {
+                let cur_dh = dh * (step as f64 / 64.0);
+                let exact_now = base_scroll + cur_dh;
+                let drawn_now = grid_f64(exact_now, scale);
+                let rdy_exact = cur_dh - dh;
+                let mut pinh_rigid = -(drawn_now as f32);
+                let mut rigid_err = -drawn_now - f64::from(pinh_rigid);
+                add_f64_err(&mut pinh_rigid, &mut rigid_err, rdy_exact);
+
+                let quant_cancel = drawn_now - exact_now;
+                let quad = wrap_phase_quad((dh + quant_cancel) * s64, dh * s64, 0);
+                let mut cold = InhCold { in_scroll: true, ..InhCold::DEFAULT };
+                combine_phase_quad(&mut cold, quad);
+
+                let rigid_now = quantize_rigid_y(pinh_rigid, rigid_err, cold.snap_phase, cold.snap_phase_err, scale);
+                let u0_now = quantize_px_f64((suffix_y0 + dh) * s64 - cold.snap_phase_exact);
+                let r1_now = (u0_now + 0.5).floor() + (rigid_now + 0.5).floor();
+                assert_eq!(
+                    r1_now.to_bits(),
+                    base_r1.to_bits(),
+                    "scale={scale} dh={dh} step={step}: causal phase quad drifted {base_r1} -> {r1_now}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn growth_row_snapped_bottom_uses_post_after_delta_corr_instead_of_stale_pre_corr() {
+    let mut scene = Scene::new();
+    scene.set_pixel_scale(1.0);
+    let row_id = NodeId(42);
+    scene.insert(row_id, NodeSpec::new(Rect::new(0.0, 100.0, 400.0, 500.4375)), Mount::Initial);
+    scene.frame_at(0.0);
+
+    // Pre-after_delta pcold carries stale rigid_corr[1] = -0.4375 px (from row top phase).
+    // Post-after_delta tail target sits at exact integer grid (after_corr = Some(0.0)).
+    let scroll = -180.0_f32;
+    let pinh = Inh { dy: scroll, rigid: [0.0, scroll], ..Inh::default() };
+    let pcold = InhCold {
+        in_scroll: true,
+        rigid_gliding: [false, true],
+        rigid_corr: [0.0, -0.4375],
+        ..InhCold::DEFAULT
+    };
+    let row_h = 500.0_f32;
+    let rest_h = 500.4375_f32;
+    let after_delta = 0.4375_f64;
+
+    let without_after_corr = growth_row_snapped_bottom_with(
+        &scene,
+        row_id,
+        None,
+        None,
+        100.0,
+        420.0,
+        row_h,
+        rest_h,
+        0.0,
+        &pinh,
+        &pcold,
+        scroll,
+        Some((after_delta, 0.0, false, None)),
+        1.0,
+    )
+    .unwrap();
+    let with_after_corr = growth_row_snapped_bottom_with(
+        &scene,
+        row_id,
+        None,
+        None,
+        100.0,
+        420.0,
+        row_h,
+        rest_h,
+        0.0,
+        &pinh,
+        &pcold,
+        scroll,
+        Some((after_delta, 0.0, false, Some(0.0))),
+        1.0,
+    )
+    .unwrap();
+
+    assert!(
+        (with_after_corr - without_after_corr - 0.4375).abs() <= 1e-4,
+        "after_corr must eliminate the stale -0.4375 px pre-after_delta dip ({without_after_corr} -> {with_after_corr})"
+    );
+    assert_eq!(with_after_corr, 420.0, "post-after_delta bottom must land cleanly at 420.0");
 }

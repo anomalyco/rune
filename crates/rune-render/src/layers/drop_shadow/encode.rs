@@ -168,7 +168,7 @@ impl Renderer {
         target: &Target,
         layer_index: usize,
     ) {
-        self.draw_drop_shadow_pass(&mut **pass, format, blend, target, layer_index);
+        self.draw_drop_shadow_pass(pass, format, blend, target, layer_index);
     }
 
     pub(crate) fn draw_drop_shadow_pass(
@@ -177,6 +177,18 @@ impl Renderer {
         format: wgpu::TextureFormat,
         blend: BlendMode,
         target: &Target,
+        layer_index: usize,
+    ) {
+        self.draw_drop_shadow_pass_with_bind(pass, format, blend, target, &target.composite, layer_index);
+    }
+
+    pub(in crate::layers) fn draw_drop_shadow_pass_with_bind(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        blend: BlendMode,
+        target: &Target,
+        group0_bind: &wgpu::BindGroup,
         layer_index: usize,
     ) {
         let Some(pipes) = self.layers.drop_shadow.pipelines.as_ref() else {
@@ -207,7 +219,7 @@ impl Renderer {
             return;
         };
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &target.composite, &[]);
+        pass.set_bind_group(0, group0_bind, &[]);
         pass.set_bind_group(1, comp_bind, &[pipes.comp_offset(active.comp_uniform_idx)]);
         pass.set_vertex_buffer(0, quad);
         pass.draw(0..4, 0..1);

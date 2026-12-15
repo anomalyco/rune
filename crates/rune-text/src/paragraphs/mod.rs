@@ -19,21 +19,51 @@ use crate::Block;
 use crate::{Direction, Flow, TextInput};
 
 #[cfg(test)]
+mod blank_tests;
+#[cfg(test)]
 mod certified_tests;
+#[cfg(test)]
+mod classified_splice_tests;
+mod fallback_retain;
+#[cfg(test)]
+mod fallback_retain_tests;
+#[cfg(test)]
+mod fill_reuse_tests;
 mod flow;
 mod keying;
 mod layout;
 mod lazy;
 #[cfg(test)]
+mod lazy_burst_tests;
+#[cfg(test)]
+mod lazy_splice_tests;
+#[cfg(test)]
 mod nowrap_tests;
 #[cfg(test)]
 mod piece_tests;
 #[cfg(test)]
+mod rebreak_transfer_tests;
+#[cfg(test)]
+mod rebreak_waiting_tests;
+#[cfg(test)]
+mod reflow_keys_tests;
+#[cfg(test)]
+mod settled_cost_tests;
+#[cfg(test)]
+mod settled_ime_tests;
+mod splice;
+#[cfg(test)]
+mod splice_tests;
+#[cfg(test)]
 mod tests;
 mod types;
 
-use keying::{Found, Keyed, Runs, count_newlines, flow_of, key_paragraphs, next_line_start, reuse_keys, with_isolates};
+use keying::{EditHint, Found, Keyed, ReuseBounds, Runs, count_newlines, flow_of, key_paragraphs, lookup_edit_hint, next_line_start, with_isolates};
+#[cfg(test)]
+use keying::reuse_bounds;
 pub(crate) use keying::LineScan;
+pub(crate) use layout::clear_paragraph_scratch;
+pub(crate) use types::clear_paragraph_vec_pool;
 pub use keying::{common_end, common_start};
 pub use lazy::AsciiLine;
 pub(crate) use lazy::Lazy;

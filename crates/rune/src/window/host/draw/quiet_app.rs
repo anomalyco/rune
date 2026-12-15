@@ -19,6 +19,19 @@ pub(in crate::window) const fn allows_quiet_app_platform(is_x11: bool) -> bool {
     !is_x11
 }
 
+/// Runtime-side pre-acquire guard shared by `WindowFrame::quiet_gate_eligible` (`QuietOrigin::Timer`
+/// and `QuietOrigin::App`): declines `Gate::QuietTimer` while scroll coasting is active so timer
+/// wakes route straight to `Gate::Draw` instead of paying quiet-step + digest overhead.
+#[inline]
+pub(super) fn quiet_gate_runtime_eligible(rt: &crate::runtime::RuntimeCore) -> bool {
+    !rt.has_active_scroll_coast()
+        && !rt.paint.has_compositor_markers()
+        && rt.live_visible()
+        && !rt.has_pending_frame_captures()
+        && !rt.has_pending_subtree_captures()
+        && !rt.has_pending_after_presented()
+}
+
 /// Snapshots the live surface identity and pixel-affecting surface state owned by `win`.
 #[inline]
 pub(super) fn presented_surface(win: &Win, corners: f32) -> PresentedSurface {
@@ -153,6 +166,8 @@ impl Host {
         let video_ok = !w.native.video_layers.needs_frame();
         #[cfg(not(all(target_os = "windows", feature = "media")))]
         let video_ok = true;
+        #[cfg(target_os = "windows")]
+        let video_ok = video_ok && !w.native.under_alpha.opaque_due(now);
         #[cfg(x11)]
         let resize_ok = !w.has_pending_surface_resize();
         #[cfg(not(x11))]
@@ -225,14 +240,10 @@ impl WindowFrame<'_> {
             && Presented::is_valid(&l.presented)
             && !self.host.app.compositor_animating()
             && !self.host.app.compositor_draws_own()
-            && !rt.paint.has_compositor_markers()
             && !tracing
-            && rt.live_visible()
             && !window_frame_pending
             && !frame_moving
-            && !rt.has_pending_frame_captures()
-            && !rt.has_pending_subtree_captures()
-            && !rt.has_pending_after_presented()
+            && quiet_gate_runtime_eligible(rt)
             && renderer.srgb_blend() == rt.srgb_blend()
             && !(self.host.wide_color_depth != rt.wide_color_depth()
                 && crate::window::is_wide_color_config(&l.config))
@@ -290,6 +301,10 @@ impl WindowFrame<'_> {
         if l.native.video_layers.needs_frame() {
             return false;
         }
+        #[cfg(target_os = "windows")]
+        if l.native.under_alpha.opaque_due(self.state.now.unwrap_or_else(crate::time::now)) {
+            return false;
+        }
         #[cfg(target_os = "macos")]
         if macos_native_blocking(
             self.state.shown.is_some(),
@@ -340,7 +355,9 @@ impl WindowFrame<'_> {
             &mut *self.host.app,
             info,
         ) {
-            self.state.looped = None;
+            if let Some(buf) = self.state.looped.take() {
+                super::quiet::recycle_loop_patched_scratch(buf);
+            }
             self.state.ran_loop_step = false;
         }
     }

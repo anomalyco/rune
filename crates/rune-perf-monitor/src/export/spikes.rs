@@ -124,15 +124,19 @@ fn export_frame_from_sample(
     if sample.work.is_some_and(|w| w >= budget) {
         flags |= EXPORT_FLAG_BREACH;
     }
-    let (ui_alloc_bytes, ui_alloc_count) = match sample.ui_alloc {
+    let (ui_alloc_bytes, ui_alloc_count, ui_net_alloc_bytes) = match sample.ui_alloc {
         Some(a) => {
             flags |= EXPORT_FLAG_HAS_ALLOC;
             if a.requests > u64::from(u32::MAX) {
                 saturated = true;
             }
-            (a.bytes, a.requests.min(u64::from(u32::MAX)) as u32)
+            (
+                a.bytes,
+                a.requests.min(u64::from(u32::MAX)) as u32,
+                a.net_bytes(),
+            )
         }
-        None => (0, 0),
+        None => (0, 0, 0),
     };
     let pacing_us = if let Some(st) = sample.stages {
         flags |= EXPORT_FLAG_STAGE_VALID;
@@ -163,6 +167,7 @@ fn export_frame_from_sample(
         flags,
         ui_alloc_bytes,
         ui_alloc_count,
+        ui_net_alloc_bytes,
         stages_us,
         host_spans: [HostSpanEntry::default(); EXPORT_TOP_SPANS],
         host_span_len: 0,

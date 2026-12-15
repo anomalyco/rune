@@ -11,7 +11,6 @@ All workspace members live in the root [`Cargo.toml`](Cargo.toml). Apps depend o
 ### Zero-Rune-dependency base crates
 
 - `crates/rune-motion`: analytic springs, tweens, decay, presence transitions, and `Scene`.
-- `crates/rune-staging`: reused per-frame GPU upload staging chunks and GPU health polling.
 - `crates/rune-taffy`: compact retained layout store (`CompactStyle`, `LayoutStore`) driving Taffy's Flexbox, Grid, and Block solvers.
 - `crates/rune-justify`: total-fit (Knuth–Plass style) paragraph line breaking and word spacing from measured widths.
 - `crates/procwatch`: process footprint, per-thread CPU, counting allocator, byte gauges, and loopback JSON (depends on `libc` only).
@@ -23,11 +22,11 @@ All workspace members live in the root [`Cargo.toml`](Cargo.toml). Apps depend o
 ### Core stack beneath `rune`
 
 ```text
-rune-motion   rune-justify   rune-staging   rune-taffy   rune-preview   procwatch
-    │              │              │              │             │            │
-    ▼              │              │              │             │            │
-rune-core ─────────┼──────────────┼──► rune-gpu (also depends on rune-staging)
-  │   │   │        │              │       │                    │            │
+rune-motion   rune-justify   rune-taffy   rune-preview   procwatch
+    │              │             │             │            │
+    ▼              │             │             │            │
+rune-core ─────────┼─────────────┼──► rune-gpu ──► rune-staging
+  │   │   │        │             │       │                  │
   │   │   ▼        │              │       │                    │            │
   │   │ rune-image │              │       │                    │            │
   │   │     │      │              │       │                    │            │
@@ -61,10 +60,10 @@ rune-core ─────────┼─────────────�
 
 ### Crates above and beside `rune`
 
-- Above `rune`: `crates/rune-headless` (design-system-agnostic headless WAI-ARIA behavioural primitives; depends on `rune`, depended on by `rune-kit-core`), `crates/rune-kit-core` (canonical themable component implementation; depends on `rune`, `rune-headless`, `rune-motion`, and `procwatch`, with optional `studio`, `markdown`, `mermaid`, `math`, and `syntax` features), `crates/rune-kit` (backwards-compatible re-export facade over `rune-kit-core` that always enables `studio`), `crates/rune-mermaid` (17 native Mermaid diagram types: flowcharts, sequence, state, class, ER, gantt, pie, mindmap, timeline, user journey, git graph, quadrant, XY chart, sankey, block, requirement, and C4; depends on `rune` and `procwatch`), `crates/rune-knobs` (live tuning knobs and panel), `crates/rune-embed` (external-runtime embedding API for driving a retained Rune element tree via incremental patches, controlled text inputs, events, and layout rects on desktop and `wasm32`; depends on `rune`; excluded from default workspace members), `crates/rune-perf-monitor` (opt-in per-window live performance monitor and demand-driven process memory sampler; depends on `rune`, `rune-perf`, and `procwatch`), `crates/rune-psychoscript` (pure-Rust sandboxed JavaScript UI scripting via `psychoscript`; optional `rune` dependency, excluded from default workspace members), `themes/opencode` (`rune-theme-opencode`), and `crates/rune-ref` (scalar CPU reference renderer for differential testing; optional `gpu` feature, excluded from default workspace members).
-- Beside `rune`: `crates/rune-i18n` (compile-time-checked message catalogs, CLDR plurals/numbers/lists, and system locale discovery; depends on `rune-core`; excluded from default workspace members), `crates/rune-fx` (special-effects passes; depends on `rune-motion`, `rune-staging`), `crates/rune-light` (real-time SDF lighting and glass; depends on `rune-staging`), `crates/rune-mac` (macOS window-frame helpers; depends on `rune-notify`; excluded from default workspace members), and `crates/rune-perf` (bounded local performance recording and portable `live` reducers; depends on `procwatch`).
+- Above `rune`: `crates/rune-headless` (design-system-agnostic headless WAI-ARIA behavioural primitives; depends on `rune`, depended on by `rune-kit-core`), `crates/rune-kit-core` (canonical themable component implementation; depends on `rune`, `rune-headless`, `rune-motion`, and `procwatch`, with optional `studio`, `markdown`, `mermaid`, `math`, and `syntax` features), `crates/rune-kit` (backwards-compatible re-export facade over `rune-kit-core` that enables `syntax` and `studio` by default and allows opting out via `default-features = false`), `crates/rune-mermaid` (17 native Mermaid diagram types: flowcharts, sequence, state, class, ER, gantt, pie, mindmap, timeline, user journey, git graph, quadrant, XY chart, sankey, block, requirement, and C4; depends on `rune` and `procwatch`), `crates/rune-knobs` (live tuning knobs and panel), `crates/rune-embed` (external-runtime embedding API for driving a retained Rune element tree via incremental patches, controlled text inputs, events, and layout rects on desktop and `wasm32`; depends on `rune`; excluded from default workspace members), `crates/rune-perf-monitor` (opt-in per-window live performance monitor and demand-driven process memory sampler; depends on `rune`, `rune-perf`, and `procwatch`), `crates/rune-psychoscript` (pure-Rust sandboxed JavaScript UI scripting via `psychoscript`; optional `rune` dependency, excluded from default workspace members), `themes/opencode` (`rune-theme-opencode`), and `crates/rune-ref` (scalar CPU reference renderer for differential testing; optional `gpu` feature, excluded from default workspace members).
+- Beside `rune`: `crates/rune-i18n` (compile-time-checked message catalogs, CLDR plurals/numbers/lists, and system locale discovery; depends on `rune-core`; excluded from default workspace members), `crates/rune-fx` (special-effects passes; depends on `rune-gpu`, `rune-motion`, `rune-staging`), `crates/rune-light` (real-time SDF lighting and glass; depends on `rune-gpu`, `rune-staging`), `crates/rune-mac` (macOS window-frame helpers; depends on `rune-notify`; excluded from default workspace members), and `crates/rune-perf` (bounded local performance recording and portable `live` reducers; depends on `procwatch`).
 - Workspace CLI: `crates/rune-cli` (`rune` binary for project scaffolding, Rune pin verification, checks, story previews, and guarded hot-reload dev loops; depends on `rune-preview`).
-- Vendored patched crates under `vendor/`: `wgpu-hal`, `naga`, `winit`, `sctk-adwaita` and `parley_engine` are patched via `[patch.crates-io]` in the root `Cargo.toml`; `tiny-skia-path` is a direct path dependency of `crates/rune-text`, and the AccessKit adapters (`accesskit_windows`, `accesskit_macos`, `accesskit_atspi_common`, `accesskit_unix`) are renamed `rune-accesskit-*` path dependencies of `crates/rune` (and of each other) rather than patches, so an app that builds Rune patches nothing of AccessKit.
+- Vendored patched crates under `vendor/`: `wgpu-hal`, `naga`, `winit` and `parley_engine` are patched via `[patch.crates-io]` in the root `Cargo.toml`; `tiny-skia-path` is a direct path dependency of `crates/rune-text`, and the remaining AccessKit adapters (`accesskit_windows`, `accesskit_atspi_common`, `accesskit_unix`) are renamed `rune-accesskit-*` path dependencies (macOS now uses Rune's owned `crates/rune-a11y` bridge directly) of `crates/rune` (and of each other) rather than patches, so an app that builds Rune patches nothing of AccessKit.
 
 ## Single-thread frame model and background work
 

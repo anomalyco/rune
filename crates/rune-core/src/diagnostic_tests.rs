@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::sync::lock_unpoisoned;
 
-/// Serializes tests that mutate the process-global `on_diagnostic` slot so parallel test threads
-/// inside `rune-core` never race on it.
+/// Serializes tests that touch the process-global diagnostic registry (`on_diagnostic`,
+/// `tap_diagnostics`, `emit`, and `reset_code`) so parallel test threads never pollute another
+/// test's per-code deduplication counters or cap state.
 static GLOBAL_HOOK_LOCK: Mutex<()> = Mutex::new(());
 
 fn collect_current_thread() -> (Arc<Mutex<Vec<Diagnostic>>>, DiagnosticGuard) {
@@ -166,6 +167,7 @@ fn on_diagnostic_replaces_previous_hook_and_clears_cleanly() {
 
 #[test]
 fn scoped_taps_isolate_dedup_and_drop_out_of_order_without_colliding() {
+    let _lock = lock_unpoisoned(&GLOBAL_HOOK_LOCK);
     let (seen_a, guard_a) = collect_current_thread();
     let (seen_b, guard_b) = collect_current_thread();
 
@@ -216,6 +218,7 @@ fn scoped_taps_isolate_dedup_and_drop_out_of_order_without_colliding() {
 
 #[test]
 fn panicking_hook_is_caught_and_sibling_taps_still_receive_diagnostic() {
+    let _lock = lock_unpoisoned(&GLOBAL_HOOK_LOCK);
     let tid = std::thread::current().id();
     let panic_guard = tap_diagnostics(move |_| {
         if std::thread::current().id() == tid {
@@ -303,6 +306,7 @@ fn reentrant_emit_is_dropped_and_reentrant_hook_replace_does_not_deadlock() {
 
 #[test]
 fn bounded_dedup_mutes_after_max_distinct_per_code_without_muting_other_codes() {
+    let _lock = lock_unpoisoned(&GLOBAL_HOOK_LOCK);
     let (seen, _guard) = collect_current_thread();
 
     // Emit duplicate before cap: delivered once.
@@ -376,6 +380,7 @@ fn bounded_dedup_mutes_after_max_distinct_per_code_without_muting_other_codes() 
 
 #[test]
 fn emit_captures_monotonic_timestamp_and_normalizes_blank_window_and_message() {
+    let _lock = lock_unpoisoned(&GLOBAL_HOOK_LOCK);
     let (seen, _guard) = collect_current_thread();
     let before = crate::time::now();
     emit(
@@ -400,6 +405,7 @@ fn emit_captures_monotonic_timestamp_and_normalizes_blank_window_and_message() {
 
 #[test]
 fn cross_thread_tap_receives_worker_thread_emission() {
+    let _lock = lock_unpoisoned(&GLOBAL_HOOK_LOCK);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
     let tag = "cross-thread-unique-4057";
@@ -451,6 +457,7 @@ fn dropping_hook_that_reenters_registry_does_not_deadlock() {
 
 #[test]
 fn discrete_device_lost_delivers_identical_repeats_and_resets_without_disturbing_other_codes() {
+    let _lock = lock_unpoisoned(&GLOBAL_HOOK_LOCK);
     let (seen, _guard) = collect_current_thread();
 
     // Prime an ordinary deduplicated code so we verify `reset_code` is scoped to the target code.
@@ -509,6 +516,7 @@ fn discrete_device_lost_delivers_identical_repeats_and_resets_without_disturbing
 
 #[test]
 fn reset_code_for_window_unmutes_recovered_window_without_clearing_sibling_dedup() {
+    let _lock = lock_unpoisoned(&GLOBAL_HOOK_LOCK);
     let (seen, _guard) = collect_current_thread();
 
     emit(

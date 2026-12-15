@@ -10,7 +10,7 @@
 
 use std::cell::{OnceCell, RefCell};
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::node::{self, A11yModalMask};
 use super::text;

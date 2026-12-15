@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use winit::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
-use winit::window::Window;
+use rune_window::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
+use rune_window::window::Window;
 
 use super::{performance_now, sync_key, sync_secondary, sync_tab_exit, sync_wheel};
 use crate::platform::web::{Running, pointer_telemetry};
@@ -60,7 +60,12 @@ impl Running {
                 return self.frame_touch.mark_full_if(self.app.sync_modifiers(&mut self.input.mods, mods.state()));
             }
             WindowEvent::CursorMoved { position, .. } if !self.app.rt().touching() => {
-                let changed = pointer_telemetry::observe_cursor(&mut *self.app, &self.input.handle, position.x, position.y);
+                let (x, y) = web_math::viewport_keyboard::scale_winit_physical_point(
+                    (position.x, position.y),
+                    window.scale_factor(),
+                    self.app.rt().window_scale(),
+                );
+                let changed = pointer_telemetry::observe_cursor(&mut *self.app, &self.input.handle, x, y);
                 if !self.app.rt().pointer_locked() {
                     let on = self.app.rt().pointer().is_some() && !self.app.rt().pointer_left();
                     self.cursor.apply(window, if on { self.app.rt().cursor() } else { crate::el::Cursor::Default }, on);
@@ -153,7 +158,7 @@ impl Running {
             }
             // A page's Tab is the browser's, through the mirror's links and buttons.
             WindowEvent::KeyboardInput { event, .. }
-                if self.input.document && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Tab) => return false,
+                if self.input.document && event.logical_key == rune_window::keyboard::Key::Named(rune_window::keyboard::NamedKey::Tab) => return false,
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 self.observability.report_key(
                     event.state == ElementState::Pressed,
@@ -204,7 +209,16 @@ impl Running {
                     touch_end_range_before = Some((had_range, before.map(|s| s.revision), was_select_drag));
                 }
                 let suppress_activate = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_suppresses_activation();
-                self.app.touch_at_with(touch, event_time, telemetry);
+                let (tx, ty) = web_math::viewport_keyboard::scale_winit_physical_point(
+                    (touch.location.x, touch.location.y),
+                    window.scale_factor(),
+                    self.app.rt().window_scale(),
+                );
+                let scaled_touch = rune_window::event::Touch {
+                    location: rune_window::dpi::PhysicalPosition::new(tx, ty),
+                    ..*touch
+                };
+                self.app.touch_at_with(&scaled_touch, event_time, telemetry);
                 self.sync_touch_hold();
                 let now_select_drag = self.app.rt().touch_in_select_drag();
                 if !was_select_drag && now_select_drag {

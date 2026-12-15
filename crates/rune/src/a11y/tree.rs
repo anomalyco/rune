@@ -9,7 +9,7 @@
 //! pixels. A scroll viewport carries its offset as its own transform, so scrolling changes one
 //! node, not every row under it.
 
-use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate};
+use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind};
 use rune_motion::NodeId;
 
 use super::key_index::{Relations, ResolvedRels};
@@ -33,6 +33,8 @@ use stamp::{Stamp, StampKey};
 
 #[cfg(test)]
 pub(crate) use cache::A11yWalkStats;
+pub(crate) use cache::input_focus_hash_impl;
+pub(crate) use stamp::focused_input_hash_impl;
 pub(super) use scroll::is_transform_container;
 pub(super) use update::update_with_revision;
 pub(crate) use walk::virtual_set_pos;
@@ -78,7 +80,7 @@ pub(super) const fn is_top_sent_id(id: u64) -> bool {
 #[derive(Default)]
 pub(crate) struct A11yTree {
     /// Compact metadata per sent node: its fingerprint, pass, children, bounds, rare scroll/live
-    /// fields, and lazy 128-bit content hash (without retaining cloned `accesskit::Node` payloads).
+    /// fields, and lazy 128-bit content hash (without retaining cloned `rune_a11y::Node` payloads).
     sent: HashMap<u64, Sent>,
     /// Incrementally maintained sum of `Sent::heap_bytes()` across `sent` for O(1) `sync_gauge`.
     sent_heap_bytes: usize,
@@ -117,9 +119,11 @@ pub(crate) struct A11yTree {
     /// Cached across turns matching `stamp_key`: avoids scanning nodes when no `El::a11y_clip` exists.
     has_a11y_clip: bool,
     stamp: Option<Stamp>,
-    /// Signature of `drawn` bounds/scale/zero-opacity/exiting at the last emitted update, used to
-    /// skip full walks when `Stamp::animating` flips without any geometry or visibility change.
-    drawn_sig: u64,
+    /// `PaintState::drawn_gen()` at the last emitted update, used to skip full walks in `O(1)`
+    /// when `Stamp::animating` flips without any drawn geometry or scale change.
+    drawn_gen: u64,
+    /// Single-turn cache shared between `dirty_state_for_turn` and `stamp::compute`.
+    urgent_cache: std::cell::Cell<Option<(stamp::UrgentPropsKey, u64, u64)>>,
     proxy_focus: Option<AkId>,
     /// The next update must hold the whole tree (activation, or the adapter asked again).
     full: bool,
@@ -143,7 +147,6 @@ pub(crate) struct A11yTree {
     kept_boxes_scratch: Vec<AkId>,
     sub_stack: Vec<u64>,
     hash_nids_scratch: Vec<(u64, u8)>,
-    reused_subs_scratch: Vec<AkId>,
     gauge: cache::A11yGauge,
     #[cfg(test)]
     last_stats: cache::A11yWalkStats,
@@ -183,7 +186,12 @@ impl A11yTree {
     }
 
     #[inline]
-    pub(super) fn sent_insert(&mut self, id: u64, sent: Sent) {
+    pub(crate) fn prev_walk_nodes_gen(&self) -> u64 {
+        self.cache.prev_nodes_gen()
+    }
+
+    #[inline]
+    fn sent_insert(&mut self, id: u64, sent: Sent) {
         let new_bytes = sent.heap_bytes();
         if let Some(prev) = self.sent.insert(id, sent) {
             self.sent_heap_bytes = self.sent_heap_bytes - prev.heap_bytes() + new_bytes;
@@ -196,7 +204,7 @@ impl A11yTree {
     }
 
     #[inline]
-    pub(super) fn sent_remove(&mut self, id: u64) -> Option<Sent> {
+    fn sent_remove(&mut self, id: u64) -> Option<Sent> {
         let removed = self.sent.remove(&id)?;
         self.sent_heap_bytes -= removed.heap_bytes();
         if is_top_sent_id(id) {
@@ -206,7 +214,7 @@ impl A11yTree {
     }
 
     #[inline]
-    pub(super) fn sent_retain(&mut self, mut keep: impl FnMut(&u64, &mut Sent) -> bool) {
+    fn sent_retain(&mut self, mut keep: impl FnMut(&u64, &mut Sent) -> bool) {
         let heap = &mut self.sent_heap_bytes;
         let top = &mut self.sent_top_count;
         self.sent.retain(|id, sent| {
@@ -245,7 +253,6 @@ impl A11yTree {
         self.kept_boxes_scratch.clear(); if self.kept_boxes_scratch.capacity() > 16 { self.kept_boxes_scratch.shrink_to(16); }
         self.sub_stack.clear(); if self.sub_stack.capacity() > 32 { self.sub_stack.shrink_to(32); }
         self.hash_nids_scratch.clear(); if self.hash_nids_scratch.capacity() > 32 { self.hash_nids_scratch.shrink_to(32); }
-        self.reused_subs_scratch.clear(); if self.reused_subs_scratch.capacity() > 32 { self.reused_subs_scratch.shrink_to(32); }
     }
 
     /// Reclaims oversized `A11yTree` and `WalkCache` buffers with 2x capacity hysteresis
@@ -286,7 +293,6 @@ impl A11yTree {
             + self.kept_boxes_scratch.capacity() * std::mem::size_of::<AkId>()
             + self.sub_stack.capacity() * std::mem::size_of::<u64>()
             + self.hash_nids_scratch.capacity() * std::mem::size_of::<(u64, u8)>()
-            + self.reused_subs_scratch.capacity() * std::mem::size_of::<AkId>()
             + self.name.capacity();
         self.gauge.set(sent_table + sent_nodes + own + self.cache.heap_bytes());
     }
@@ -303,7 +309,7 @@ impl A11yTree {
             }
             return;
         }
-        let mut keep = rustc_hash::FxHashSet::default();
+        let mut keep = rune_core::fx::FxHashSet::default();
         for &(id, _) in found.modal_hidden_live {
             match self.live_modal.get(&id).copied() {
                 Some(ModalLive::Hidden(_)) => { keep.insert(id); }
@@ -450,7 +456,7 @@ thread_local! {
 
 pub(super) fn hash_str(s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     s.hash(&mut h);
     h.finish()
 }
@@ -469,6 +475,7 @@ pub(super) fn rect(r: [f32; 4], shift: [f64; 2]) -> AkRect {
 /// On the first activation while the last frame is out of date or unbuilt, record that one
 /// covered wake must build the view once so the initial tree is current.
 pub(crate) fn activate(host: &mut SemanticHost<'_>, name: &str) {
+    host.materialize_eager_scroll_culls();
     let view = host.view();
     let first = view.a11y().is_none();
     let stale = view.needs_commit() || view.commits() == 0;
@@ -476,7 +483,8 @@ pub(crate) fn activate(host: &mut SemanticHost<'_>, name: &str) {
     tree.full = true;
     tree.stamp = None;
     tree.stamp_key = None;
-    tree.drawn_sig = 0;
+    tree.drawn_gen = 0;
+    tree.urgent_cache.set(None);
     if first && stale { tree.activation_build = true; }
     name.clone_into(&mut tree.name);
     if view_changed(host.view()) { host.invalidate(); }
@@ -532,6 +540,16 @@ pub(crate) fn streaming_active(view: SemanticView<'_>) -> bool {
     view.anim_sources() & STREAMING_ANIM_SOURCES != 0
 }
 
+/// Whether a runtime view commit arrived since the last published accessibility stamp (or no
+/// baseline stamp has been published yet).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(super) fn has_pending_commit(view: SemanticView<'_>) -> bool {
+    view.a11y()
+        .and_then(|t| t.stamp.as_ref())
+        .is_none_or(|last| last.commits != view.commits())
+}
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 fn is_streaming_commit(view: SemanticView<'_>) -> bool {
@@ -557,17 +575,13 @@ pub(super) fn is_background_poll_commit(view: SemanticView<'_>) -> bool {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn urgent_non_commit(view: SemanticView<'_>, last: &Stamp) -> bool {
     let ann = view.announcement();
-    if last.live_texts != view.live_text_gen()
+    last.live_texts != view.live_text_gen()
         || last.announced != ann.said()
         || ann.has_queued()
         || last.focus != stamp::focus_hash(view)
         || last.modal != view.modal_signature()
         || last.caret_sel != stamp::caret_sel_hash(view)
         || last.input_edit != stamp::focused_input_hash(view)
-    {
-        return true;
-    }
-    last.commits != view.commits() && last.urgent_props != stamp::urgent_a11y_props_hash(view)
 }
 
 /// Classification of pending accessibility dirtiness for desktop sync pacing.
@@ -608,17 +622,24 @@ pub(super) fn dirty_state_for_turn(view: SemanticView<'_>, dragging: bool) -> Di
     let Some(last) = tree.stamp.as_ref() else {
         return DirtyState { urgent_semantic_dirty: true, geometry_dirty: false };
     };
-    let discrete_input_semantic = !dragging
-        && last.commits != view.commits()
-        && (view.a11y_commit_why() & CommitWhy::INPUT) != 0
-        && last.semantic_content != stamp::semantic_content_hash(view);
-    if urgent_non_commit(view, last) || discrete_input_semantic {
+    if urgent_non_commit(view, last) {
         return DirtyState { urgent_semantic_dirty: true, geometry_dirty: false };
+    }
+    if last.commits != view.commits() {
+        let (urgent_props, semantic_content) = stamp::urgent_and_semantic_hashes(view);
+        let discrete_input_semantic = !dragging
+            && (view.a11y_commit_why() & CommitWhy::INPUT) != 0
+            && last.semantic_content != semantic_content;
+        if last.urgent_props != urgent_props || discrete_input_semantic {
+            return DirtyState { urgent_semantic_dirty: true, geometry_dirty: false };
+        }
     }
     let vp = view.viewport();
     let vp_bits = (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits());
     let geometry_dirty = view.motion_active()
         || last.commits != view.commits()
+        || last.nodes_gen != view.nodes_gen()
+        || last.exiting_len != view.exiting_len()
         || last.live_layout != view.live_layout_gen()
         || last.animating != view.animating()
         || last.viewport != vp_bits;
@@ -701,10 +722,11 @@ pub(crate) fn accessibility_tree(view: SemanticView<'_>) -> TreeUpdate {
     for &(i, w, _) in &found.long_fields {
         nodes.extend(text::build_lines_box(view, i, &w));
     }
-    TreeUpdate { nodes, tree: Some(tree_info()), tree_id: TreeId::ROOT, focus: found.focus }
+    TreeUpdate { nodes, tree: Some(tree_info()), tree_id: TreeId::ROOT, focus: found.focus, kind: UpdateKind::Full }
 }
 
 /// [`accessibility_tree`] as nested JSON, as `--tree` writes it under `"accessibility"`.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn accessibility_json(view: SemanticView<'_>) -> serde_json::Value {
     super::dump::json(&accessibility_tree(view), false)
 }
@@ -741,4 +763,9 @@ pub(crate) fn sent_and_cache_capacity(view: SemanticView<'_>) -> (usize, usize) 
 #[cfg(test)]
 pub(super) fn last_scroll_built_key_index(view: SemanticView<'_>) -> bool {
     view.a11y().is_some_and(|t| t.last_scroll_built_key_index)
+}
+
+#[cfg(test)]
+pub(super) fn cache_by_id_capacity(view: SemanticView<'_>) -> usize {
+    view.a11y().map_or(0, |t| t.cache.by_id_capacity())
 }

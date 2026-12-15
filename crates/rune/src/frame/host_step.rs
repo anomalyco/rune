@@ -293,15 +293,15 @@ pub(crate) fn prepare_gpu_resources_with(
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     #[cfg(feature = "media")]
     if async_surfaces {
-        renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
+        crate::runtime::hooks::build_gpu_surfaces(renderer, &gpu.device, rt);
     }
     before_surfaces(renderer, rt);
     #[cfg(feature = "media")]
-    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
+    crate::runtime::hooks::prepare_gpu_surfaces(renderer, &gpu.device, &gpu.queue, rt, size);
     #[cfg(not(feature = "media"))]
     let _ = size;
     sync_effect_slices(renderer, rt);
-    renderer.set_sync_element_shaders(rt.has_pending_frame_captures());
+    crate::runtime::hooks::set_sync_element_shaders(renderer, rt.has_pending_frame_captures());
     if async_surfaces {
         renderer.set_frame_wake(rt.live_wake());
     }
@@ -317,9 +317,7 @@ pub(crate) fn flush_element_shader_statuses(
     gpu: &Gpu,
     rt: &mut RuntimeCore,
 ) -> bool {
-    rt.sync_shader_statuses_from(|watched, report| {
-        renderer.sync_element_shader_statuses(&gpu.device, watched, report);
-    })
+    crate::runtime::hooks::flush_element_shader_statuses(renderer, gpu, rt)
 }
 
 /// Registers `rt`'s watched shader hashes on `renderer` so queued or in-flight background
@@ -331,12 +329,7 @@ pub(crate) fn watch_element_shaders(
     gpu: &Gpu,
     rt: &mut RuntimeCore,
 ) {
-    let changed = rt.sync_shader_statuses_from(|watched, report| {
-        renderer.watch_element_shaders(&gpu.device, watched, report);
-    });
-    if changed {
-        rt.live_wake().notify();
-    }
+    crate::runtime::hooks::watch_element_shaders(renderer, gpu, rt);
 }
 
 /// Syncs per-frame shader, mask, motion-blur, scroll-fade-blur, and backdrop-filter slices from
@@ -352,6 +345,7 @@ pub(crate) fn sync_effect_slices(renderer: &mut Renderer, rt: &RuntimeCore) {
         rt.backdrop_filters(),
     );
     renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
+    renderer.set_effect_backdrops(rt.effect_backdrops());
 }
 
 /// Uploads dirty images and prepares native surfaces (with async build and frame wake when
@@ -414,26 +408,6 @@ pub(crate) const fn encoder_poll_order(backend: wgpu::Backend, vendor: u32, lost
     }
 }
 
-/// Caches the PCI vendor ID for a D3D12 adapter by its boot-unique `LUID` (no per-frame alloc).
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn cached_adapter_vendor(gpu: &Gpu) -> u32 {
-    thread_local! {
-        static LAST: std::cell::Cell<Option<(i32, u32, u32)>> = const { std::cell::Cell::new(None) };
-    }
-    // SAFETY: `as_hal` borrows the live D3D12 device; `GetAdapterLuid` reads its immutable LUID.
-    let luid = unsafe { gpu.device.as_hal::<wgpu::hal::api::Dx12>().map(|h| h.raw_device().GetAdapterLuid()) };
-    if let Some(l) = luid && let Some((hi, lo, v)) = LAST.get() && hi == l.HighPart && lo == l.LowPart {
-        return v;
-    }
-    let vendor = gpu.adapter.get_info().vendor;
-    if let Some(l) = luid { LAST.set(Some((l.HighPart, l.LowPart, vendor))); }
-    vendor
-}
-
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
-fn cached_adapter_vendor(gpu: &Gpu) -> u32 { gpu.adapter.get_info().vendor }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn create_frame_encoder_with<E>(
@@ -479,7 +453,7 @@ fn create_frame_encoder_with<E>(
 #[inline]
 pub(crate) fn create_frame_encoder(gpu: &Gpu) -> wgpu::CommandEncoder {
     let (backend, lost) = (gpu.backend(), gpu.is_lost());
-    let vendor = if !lost && matches!(backend, wgpu::Backend::Dx12) { cached_adapter_vendor(gpu) } else { 0 };
+    let vendor = gpu.vendor();
     create_frame_encoder_with(
         backend,
         vendor,

@@ -35,6 +35,10 @@ impl Renderer {
         {
             let view_mip = meta.mip_level - uploaded.base_mip;
             images.mark_standalone_page_uploaded(index);
+            if !images.is_gpu_budget_active() {
+                let active = images.active_gpu_slot_ptrs();
+                crate::upload::worker::touch_active_for_device(dev_key, &active, rune_core::time::now());
+            }
             self.ensure_shared_standalone_entry(
                 meta.source_id,
                 uploaded.texture.clone(),
@@ -106,7 +110,7 @@ impl Renderer {
                 images.request_standalone_reload(index);
                 return true;
             };
-            let total_mips = if rune_image::gpu_budget_active() {
+            let total_mips = if images.is_gpu_budget_active() {
                 upload.mip_count().min(meta.mip_count as usize)
             } else {
                 upload.mip_count()
@@ -158,10 +162,10 @@ impl Renderer {
                     );
                 }
             }
-            if rune_image::gpu_budget_active() {
+            if images.is_gpu_budget_active() {
                 let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
                 let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-                let control = crate::upload::head_control::ManagedHeadTexture::new(
+                let control = crate::upload::head_control::ManagedHeadTexture::new_control(
                     texture.clone(),
                     None,
                     self.device_key.as_u64(),

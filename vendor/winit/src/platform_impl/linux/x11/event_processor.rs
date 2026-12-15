@@ -135,7 +135,7 @@ impl EventProcessor {
 
         if handled {
             if let Err(err) = Self::window_target(&self.target).xconn.flush_requests() {
-                tracing::warn!("failed to flush X11 IME requests: {err:?}");
+                crate::tracing::warn!("failed to flush X11 IME requests: {err:?}");
             }
         }
 
@@ -940,7 +940,18 @@ impl EventProcessor {
         // The purpose of it is to deliver initial focused state of the newly created
         // window, given that we can't rely on `CreateNotify`, due to it being not
         // sent.
-        let focus = self.with_window(window, |window| window.has_focus()).unwrap_or_default();
+        let focus = if let Some(window) = self.with_window(window, Arc::clone) {
+            let (has_focus, pending_focus) = {
+                let mut shared_state = window.shared_state_lock();
+                (shared_state.has_focus, std::mem::take(&mut shared_state.pending_focus))
+            };
+            if pending_focus {
+                window.request_x11_focus();
+            }
+            has_focus
+        } else {
+            false
+        };
         let event = Event::WindowEvent { window_id, event: WindowEvent::Focused(focus) };
 
         callback(&self.target, event);
@@ -1397,6 +1408,10 @@ impl EventProcessor {
         // Set the timestamp.
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
+        if ignores_xinput2_focus(xev.mode, xev.detail) {
+            return;
+        }
+
         if let Some(ime) = wt.ime.as_ref() {
             ime.borrow_mut().focus(xev.event).expect("Failed to focus input context");
         }
@@ -1454,6 +1469,10 @@ impl EventProcessor {
 
         // Set the timestamp.
         Self::window_target(&self.target).xconn.set_timestamp(xev.time as xproto::Timestamp);
+
+        if ignores_xinput2_focus(xev.mode, xev.detail) {
+            return;
+        }
 
         if !self.window_exists(window) {
             return;
@@ -2023,4 +2042,29 @@ fn is_first_touch(first: &mut Option<u64>, num: &mut u32, id: u64, phase: TouchP
     }
 
     *first == Some(id)
+}
+
+pub(super) const fn ignores_xinput2_focus(mode: i32, detail: i32) -> bool {
+    matches!(mode, xinput2::XINotifyGrab | xinput2::XINotifyUngrab)
+        || detail == xinput2::XINotifyPointer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xinput2_focus_filter_ignores_grab_ungrab_and_pointer_but_keeps_normal_and_while_grabbed() {
+        assert!(ignores_xinput2_focus(xinput2::XINotifyGrab, xinput2::XINotifyAncestor));
+        assert!(ignores_xinput2_focus(xinput2::XINotifyUngrab, xinput2::XINotifyNonlinear));
+        assert!(ignores_xinput2_focus(xinput2::XINotifyNormal, xinput2::XINotifyPointer));
+        assert!(ignores_xinput2_focus(xinput2::XINotifyWhileGrabbed, xinput2::XINotifyPointer));
+
+        assert!(!ignores_xinput2_focus(xinput2::XINotifyNormal, xinput2::XINotifyAncestor));
+        assert!(!ignores_xinput2_focus(xinput2::XINotifyNormal, xinput2::XINotifyNonlinear));
+        assert!(!ignores_xinput2_focus(xinput2::XINotifyNormal, xinput2::XINotifyVirtual));
+        assert!(!ignores_xinput2_focus(xinput2::XINotifyNormal, xinput2::XINotifyInferior));
+        assert!(!ignores_xinput2_focus(xinput2::XINotifyWhileGrabbed, xinput2::XINotifyAncestor));
+        assert!(!ignores_xinput2_focus(xinput2::XINotifyWhileGrabbed, xinput2::XINotifyNonlinear));
+    }
 }

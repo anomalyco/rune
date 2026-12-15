@@ -31,7 +31,7 @@ pub fn sample_translation_px(
     let dx_pt = sample.snapped_translation.x - scroll_dx;
     let dy_pt = sample.snapped_translation.y - scroll_dy;
     if !sample.has_active_motion {
-        ((dx_pt * s).round(), (dy_pt * s).round())
+        ((dx_pt * s + 0.5).floor(), (dy_pt * s + 0.5).floor())
     } else {
         (dx_pt * s, dy_pt * s)
     }
@@ -167,7 +167,7 @@ fn push_transformed_instances(
     }
     if clip_run_open {
         out.push(Instance::end_layer());
-        if let Some(m) = out_marks.as_deref_mut() {
+        if let Some(m) = out_marks {
             m.push(clip_run_mark);
         }
     }

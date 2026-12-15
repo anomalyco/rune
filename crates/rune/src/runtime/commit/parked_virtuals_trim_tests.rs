@@ -164,8 +164,8 @@ fn recent_virtuals_trim_unused_shrinks_deque_slack_partially_and_when_empty() {
     recent.trim_unused(MemoCache::COLD_MAX_AGE_SECS);
     assert_eq!(recent.len(), 2);
     assert_eq!(recent.total_keys(), 20);
-    assert!(recent.contains_key("tab-14"));
-    assert!(recent.contains_key("tab-15"));
+    assert!(recent.contains_key(&format!("tab-{}", RECENT_VIRTUALS_CAP - 2)));
+    assert!(recent.contains_key(&format!("tab-{}", RECENT_VIRTUALS_CAP - 1)));
     assert!(
         recent.capacity() < peak_cap,
         "partial expiry must shrink VecDeque slack: cap={} peak={peak_cap}",

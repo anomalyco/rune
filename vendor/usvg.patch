@@ -1,0 +1,1214 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 4ecf4b7..16d7cf9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,7 +12,7 @@
+ [package]
+ edition = "2024"
+ rust-version = "1.85.0"
+-name = "usvg"
++name = "rune-usvg"
+ version = "0.50.0"
+ build = false
+ exclude = ["tests"]
+@@ -36,9 +36,14 @@ default = [
+     "text",
+     "system-fonts",
+     "memmap-fonts",
++    "raster-images",
+     "writer",
+ ]
+ memmap-fonts = ["fontdb/memmap"]
++raster-images = [
++    "dep:data-url",
++    "dep:imagesize",
++]
+ svgz = ["flate2"]
+ system-fonts = [
+     "fontdb/fs",
+@@ -62,23 +67,13 @@ writer = [
+ name = "usvg"
+ path = "src/lib.rs"
+ 
+-[[bin]]
+-name = "usvg"
+-path = "src/main.rs"
+-required-features = [
+-    "svgz",
+-    "text",
+-    "system-fonts",
+-    "memmap-fonts",
+-    "writer",
+-]
+-
+ [dependencies.base64]
+ version = "0.23"
+ optional = true
+ 
+ [dependencies.data-url]
+ version = "0.3"
++optional = true
+ 
+ [dependencies.flate2]
+ version = "1.1"
+@@ -92,11 +87,12 @@ optional = true
+ default-features = false
+ 
+ [dependencies.harfrust]
+-version = "0.15.0"
++version = "0.12.0"
+ optional = true
+ 
+ [dependencies.imagesize]
+ version = "0.15.0"
++optional = true
+ 
+ [dependencies.kurbo]
+ version = "0.13.0"
+@@ -104,10 +100,6 @@ version = "0.13.0"
+ [dependencies.log]
+ version = "0.4"
+ 
+-[dependencies.pico-args]
+-version = "0.5"
+-features = ["eq-separator"]
+-
+ [dependencies.roxmltree]
+ version = "0.21.1"
+ 
+@@ -118,13 +110,14 @@ version = "0.2"
+ version = "1.0"
+ 
+ [dependencies.skrifa]
+-version = "0.49.0"
++version = "0.44"
+ features = ["std"]
+ optional = true
+ default-features = false
+ 
+ [dependencies.strict-num]
+ version = "0.1.1"
++default-features = false
+ 
+ [dependencies.svgtypes]
+ version = "0.16.2"
+diff --git a/src/parser/image.rs b/src/parser/image.rs
+index 97a8365..6d2802e 100644
+--- a/src/parser/image.rs
++++ b/src/parser/image.rs
+@@ -64,6 +64,7 @@ impl ImageHrefResolver<'_> {
+                 "image/gif" => Some(ImageKind::GIF(data)),
+                 "image/webp" => Some(ImageKind::WEBP(data)),
+                 "image/svg+xml" => load_sub_svg(&data, opts),
++                #[cfg(feature = "raster-images")]
+                 "text/plain" => match get_image_data_format(&data) {
+                     Some(ImageFormat::JPEG) => Some(ImageKind::JPEG(data)),
+                     Some(ImageFormat::PNG) => Some(ImageKind::PNG(data)),
+@@ -71,6 +72,8 @@ impl ImageHrefResolver<'_> {
+                     Some(ImageFormat::WEBP) => Some(ImageKind::WEBP(data)),
+                     _ => load_sub_svg(&data, opts),
+                 },
++                #[cfg(not(feature = "raster-images"))]
++                "text/plain" => load_sub_svg(&data, opts),
+                 _ => None,
+             },
+         )
+@@ -97,9 +100,13 @@ impl ImageHrefResolver<'_> {
+                 };
+ 
+                 match get_image_file_format(&path, &data) {
++                    #[cfg(feature = "raster-images")]
+                     Some(ImageFormat::JPEG) => Some(ImageKind::JPEG(Arc::new(data))),
++                    #[cfg(feature = "raster-images")]
+                     Some(ImageFormat::PNG) => Some(ImageKind::PNG(Arc::new(data))),
++                    #[cfg(feature = "raster-images")]
+                     Some(ImageFormat::GIF) => Some(ImageKind::GIF(Arc::new(data))),
++                    #[cfg(feature = "raster-images")]
+                     Some(ImageFormat::WEBP) => Some(ImageKind::WEBP(Arc::new(data))),
+                     Some(ImageFormat::SVG) => load_sub_svg(&data, opts),
+                     _ => {
+@@ -123,9 +130,13 @@ impl std::fmt::Debug for ImageHrefResolver<'_> {
+ 
+ #[derive(Clone, Copy, PartialEq, Debug)]
+ enum ImageFormat {
++    #[cfg(feature = "raster-images")]
+     PNG,
++    #[cfg(feature = "raster-images")]
+     JPEG,
++    #[cfg(feature = "raster-images")]
+     GIF,
++    #[cfg(feature = "raster-images")]
+     WEBP,
+     SVG,
+ }
+@@ -303,6 +314,7 @@ pub(crate) fn convert_inner(
+ }
+ 
+ pub(crate) fn get_href_data(href: &str, state: &converter::State) -> Option<ImageKind> {
++    #[cfg(feature = "raster-images")]
+     if let Ok(url) = data_url::DataUrl::process(href) {
+         let (data, _) = url.decode_to_vec().ok()?;
+ 
+@@ -312,12 +324,135 @@ pub(crate) fn get_href_data(href: &str, state: &converter::State) -> Option<Imag
+             url.mime_type().subtype.as_str()
+         );
+ 
+-        (state.opt.image_href_resolver.resolve_data)(&mime, Arc::new(data), state.opt)
++        return (state.opt.image_href_resolver.resolve_data)(&mime, Arc::new(data), state.opt);
++    }
++
++    #[cfg(not(feature = "raster-images"))]
++    if let Some(after_colon) = strip_data_url_scheme(href) {
++        let data = decode_svg_data_url(after_colon)?;
++        return (state.opt.image_href_resolver.resolve_data)(
++            "image/svg+xml",
++            Arc::new(data),
++            state.opt,
++        );
++    }
++
++    (state.opt.image_href_resolver.resolve_string)(href, state.opt)
++}
++
++#[cfg(not(feature = "raster-images"))]
++fn strip_data_url_scheme(href: &str) -> Option<&str> {
++    let trimmed = href.trim_matches(|ch: char| ch <= ' ');
++    if trimmed.get(..5)?.eq_ignore_ascii_case("data:") {
++        Some(&trimmed[5..])
+     } else {
+-        (state.opt.image_href_resolver.resolve_string)(href, state.opt)
++        None
+     }
+ }
+ 
++#[cfg(not(feature = "raster-images"))]
++fn decode_svg_data_url(after_colon: &str) -> Option<Vec<u8>> {
++    let (header, body_and_frag) = after_colon.split_once(',')?;
++    if header.contains('#') {
++        return None;
++    }
++    let body = body_and_frag
++        .split_once('#')
++        .map_or(body_and_frag, |(b, _)| b);
++
++    let mut parts = header.split(';');
++    if !parts.next()?.trim().eq_ignore_ascii_case("image/svg+xml") {
++        return None;
++    }
++    let is_base64 = parts
++        .next_back()
++        .is_some_and(|p| p.trim().eq_ignore_ascii_case("base64"));
++
++    let decoded = percent_decode(body.as_bytes());
++    if is_base64 {
++        decode_base64(&decoded)
++    } else {
++        Some(decoded)
++    }
++}
++
++#[cfg(not(feature = "raster-images"))]
++fn percent_decode(input: &[u8]) -> Vec<u8> {
++    fn hex(b: u8) -> Option<u8> {
++        match b {
++            b'0'..=b'9' => Some(b - b'0'),
++            b'a'..=b'f' => Some(b - b'a' + 10),
++            b'A'..=b'F' => Some(b - b'A' + 10),
++            _ => None,
++        }
++    }
++    let mut out = Vec::with_capacity(input.len());
++    let mut i = 0;
++    while i < input.len() {
++        if input[i] == b'%' && i + 2 < input.len() {
++            if let (Some(hi), Some(lo)) = (hex(input[i + 1]), hex(input[i + 2])) {
++                out.push((hi << 4) | lo);
++                i += 3;
++                continue;
++            }
++        }
++        out.push(input[i]);
++        i += 1;
++    }
++    out
++}
++
++#[cfg(not(feature = "raster-images"))]
++fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
++    let mut out = Vec::with_capacity((input.len() / 4) * 3);
++    let mut buf = [0u8; 4];
++    let mut len = 0usize;
++    let mut padding = 0usize;
++
++    for &b in input {
++        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
++            continue;
++        }
++        if b == b'=' {
++            padding += 1;
++            if padding > 2 {
++                return None;
++            }
++            continue;
++        }
++        if padding > 0 {
++            return None;
++        }
++        let val = match b {
++            b'A'..=b'Z' => b - b'A',
++            b'a'..=b'z' => b - b'a' + 26,
++            b'0'..=b'9' => b - b'0' + 52,
++            b'+' => 62,
++            b'/' => 63,
++            _ => return None,
++        };
++        buf[len] = val;
++        len += 1;
++        if len == 4 {
++            out.push((buf[0] << 2) | (buf[1] >> 4));
++            out.push((buf[1] << 4) | (buf[2] >> 2));
++            out.push((buf[2] << 6) | buf[3]);
++            len = 0;
++        }
++    }
++
++    match (len, padding) {
++        (0, 0) => {}
++        (2, 0 | 2) => out.push((buf[0] << 2) | (buf[1] >> 4)),
++        (3, 0 | 1) => {
++            out.push((buf[0] << 2) | (buf[1] >> 4));
++            out.push((buf[1] << 4) | (buf[2] >> 2));
++        }
++        _ => return None,
++    }
++    Some(out)
++}
++
+ /// Checks that file has a PNG, a GIF, a JPEG or a WebP magic bytes.
+ /// Or an SVG(Z) extension.
+ fn get_image_file_format(path: &std::path::Path, data: &[u8]) -> Option<ImageFormat> {
+@@ -330,6 +465,7 @@ fn get_image_file_format(path: &std::path::Path, data: &[u8]) -> Option<ImageFor
+ }
+ 
+ /// Checks that file has a PNG, a GIF, a JPEG or a WebP magic bytes.
++#[cfg(feature = "raster-images")]
+ fn get_image_data_format(data: &[u8]) -> Option<ImageFormat> {
+     match imagesize::image_type(data).ok()? {
+         imagesize::ImageType::Gif => Some(ImageFormat::GIF),
+@@ -340,6 +476,11 @@ fn get_image_data_format(data: &[u8]) -> Option<ImageFormat> {
+     }
+ }
+ 
++#[cfg(not(feature = "raster-images"))]
++fn get_image_data_format(_data: &[u8]) -> Option<ImageFormat> {
++    None
++}
++
+ /// Tries to load the `ImageData` content as an SVG image or emits a warning and returns `None`.
+ pub(crate) fn load_sub_svg(data: &[u8], opt: &Options) -> Option<ImageKind> {
+     match Tree::from_data_nested(data, opt) {
+diff --git a/src/text/cache.rs b/src/text/cache.rs
+index d7d6fbc..485253b 100644
+--- a/src/text/cache.rs
++++ b/src/text/cache.rs
+@@ -5,12 +5,14 @@ use std::collections::HashMap;
+ use std::sync::Arc;
+ 
+ use fontdb::{Database, ID};
+-use skrifa::font::Variation;
+-use skrifa::font::glyph::bitmap::{BitmapSource, Pixels};
+-use skrifa::font::glyph::outline::{DrawOptions, PathSink};
++use skrifa::bitmap::{BitmapData, BitmapFormat};
++use skrifa::instance::{Location, LocationRef, Size as SkrifaSize};
++use skrifa::outline::{DrawSettings, OutlinePen};
+ use skrifa::raw::TableProvider as _;
+-use skrifa::raw::types::{Matrix, NameId};
+-use skrifa::{DrawMemory, Tag};
++use skrifa::raw::types::Matrix;
++use skrifa::setting::VariationSetting;
++use skrifa::string::StringId;
++use skrifa::{MetadataProvider as _, Tag};
+ use svgtypes::Color;
+ use tiny_skia_path::{NonZeroRect, Size, Transform};
+ use xmlwriter::XmlWriter;
+@@ -32,15 +34,32 @@ pub(crate) struct FontCache {
+     loaded: HashMap<ID, Option<LoadedFont>>,
+ }
+ 
++enum FontData {
++    Shared(Arc<dyn AsRef<[u8]> + Send + Sync>),
++    Owned(Vec<u8>),
++}
++
++impl AsRef<[u8]> for FontData {
++    fn as_ref(&self) -> &[u8] {
++        match self {
++            Self::Shared(data) => (**data).as_ref(),
++            Self::Owned(data) => data.as_slice(),
++        }
++    }
++}
++
+ pub(crate) struct LoadedFont {
+-    font: skrifa::Font,
++    data: FontData,
++    face_index: u32,
++    shaper_data: harfrust::ShaperData,
+     instances: HashMap<Vec<FontVariation>, FontInstance>,
+     svg: HashMap<GlyphId, Option<Node>>,
+     raster: HashMap<GlyphId, Option<BitmapImage>>,
+ }
+ 
+ pub(crate) struct FontInstance {
+-    pub(crate) font: skrifa::Font,
++    pub(crate) location: Location,
++    pub(crate) shaper_instance: Option<harfrust::ShaperInstance>,
+     pub(crate) plans: Vec<harfrust::ShapePlan>,
+     outlines: HashMap<GlyphId, Option<tiny_skia_path::Path>>,
+     colr: HashMap<GlyphId, Option<Tree>>,
+@@ -80,11 +99,12 @@ impl FontCache {
+         glyph: GlyphId,
+         variations: impl IntoIterator<Item = FontVariation>,
+     ) -> Option<tiny_skia_path::Path> {
+-        let instance = self.load(id)?.instance(variations);
++        let (font_ref, _, instance) = self.load(id)?.shaper_parts(variations)?;
++        let location = &instance.location;
+         instance
+             .outlines
+             .entry(glyph)
+-            .or_insert_with(|| outline(&instance.font, glyph))
++            .or_insert_with(|| outline(&font_ref, location, glyph))
+             .clone()
+     }
+ 
+@@ -95,43 +115,44 @@ impl FontCache {
+         variations: impl IntoIterator<Item = FontVariation>,
+     ) -> Option<Tree> {
+         let loaded = self.load(id)?;
+-        if loaded.font.color_glyphs().is_empty() {
++        if loaded.font_ref()?.colr().is_err() {
+             return None;
+         }
+ 
+-        let instance = loaded.instance(variations);
++        let (font_ref, _, instance) = loaded.shaper_parts(variations)?;
++        let location = &instance.location;
+         instance
+             .colr
+             .entry(glyph)
+-            .or_insert_with(|| colr(&instance.font, glyph))
++            .or_insert_with(|| colr(&font_ref, location, glyph))
+             .clone()
+     }
+ 
+     pub(crate) fn svg(&mut self, id: ID, glyph: GlyphId) -> Option<Node> {
+         let loaded = self.load(id)?;
+-        if loaded.font.tables().svg().is_err() {
++        let font_ref = skrifa::FontRef::from_index(loaded.data.as_ref(), loaded.face_index).ok()?;
++        if font_ref.svg().is_err() {
+             return None;
+         }
+ 
+-        let font = &loaded.font;
+         loaded
+             .svg
+             .entry(glyph)
+-            .or_insert_with(|| svg(font, glyph))
++            .or_insert_with(|| svg(&font_ref, glyph))
+             .clone()
+     }
+ 
+     pub(crate) fn raster(&mut self, id: ID, glyph: GlyphId) -> Option<BitmapImage> {
+         let loaded = self.load(id)?;
+-        if loaded.font.bitmap_strikes().is_empty() {
++        let font_ref = skrifa::FontRef::from_index(loaded.data.as_ref(), loaded.face_index).ok()?;
++        if font_ref.bitmap_strikes().is_empty() {
+             return None;
+         }
+ 
+-        let font = &loaded.font;
+         loaded
+             .raster
+             .entry(glyph)
+-            .or_insert_with(|| raster(font, glyph))
++            .or_insert_with(|| raster(&font_ref, glyph))
+             .clone()
+     }
+ }
+@@ -139,59 +160,82 @@ impl FontCache {
+ impl LoadedFont {
+     fn new(id: ID, fontdb: &Database) -> Option<Self> {
+         // Share the font data if it is already in memory, otherwise copy it.
+-        let font = match fontdb.face_source(id)? {
+-            (fontdb::Source::Binary(data), face_index) => skrifa::Font::new(data, face_index),
+-            #[cfg(feature = "memmap-fonts")]
++        let (data, face_index) = match fontdb.face_source(id)? {
++            (fontdb::Source::Binary(data), face_index) => (FontData::Shared(data), face_index),
++            #[cfg(all(feature = "system-fonts", feature = "memmap-fonts"))]
+             (fontdb::Source::SharedFile(_, data), face_index) => {
+-                skrifa::Font::new(data, face_index)
++                (FontData::Shared(data), face_index)
+             }
+             #[allow(unreachable_patterns)]
+             _ => fontdb.with_face_data(id, |data, face_index| {
+-                skrifa::Font::new(data.to_vec(), face_index)
++                (FontData::Owned(data.to_vec()), face_index)
+             })?,
+-        }?;
++        };
++        let font_ref = skrifa::FontRef::from_index(data.as_ref(), face_index).ok()?;
++        let shaper_data = harfrust::ShaperData::new(&font_ref);
+ 
+         Some(Self {
+-            font,
++            data,
++            face_index,
++            shaper_data,
+             instances: HashMap::new(),
+             svg: HashMap::new(),
+             raster: HashMap::new(),
+         })
+     }
+ 
+-    pub(crate) fn instance(
++    fn font_ref(&self) -> Option<skrifa::FontRef<'_>> {
++        skrifa::FontRef::from_index(self.data.as_ref(), self.face_index).ok()
++    }
++
++    pub(crate) fn shaper_parts(
+         &mut self,
+         variations: impl IntoIterator<Item = FontVariation>,
+-    ) -> &mut FontInstance {
+-        let key: Vec<FontVariation> = self
+-            .font
++    ) -> Option<(
++        skrifa::FontRef<'_>,
++        &harfrust::ShaperData,
++        &mut FontInstance,
++    )> {
++        let font_ref = skrifa::FontRef::from_index(self.data.as_ref(), self.face_index).ok()?;
++        let key: Vec<FontVariation> = font_ref
+             .axes()
+             .filter(variations.into_iter().map(to_skrifa_variation))
+-            .map(|v| FontVariation::new(v.tag.to_be_bytes(), v.value))
++            .map(|v| FontVariation::new(v.selector.to_be_bytes(), v.value))
+             .collect();
+ 
+-        let font = &self.font;
+-        self.instances.entry(key).or_insert_with_key(|key| {
+-            let font = if key.is_empty() {
+-                font.clone()
+-            } else {
+-                font.instance_builder()
+-                    .variations(key.iter().copied().map(to_skrifa_variation))
+-                    .build()
+-            };
++        let instance = self.instances.entry(key).or_insert_with_key(|key| {
++            let location = font_ref
++                .axes()
++                .location(key.iter().copied().map(to_skrifa_variation));
++            let shaper_instance = (!key.is_empty()).then(|| {
++                harfrust::ShaperInstance::from_variations(
++                    &font_ref,
++                    key.iter().copied().map(to_harfrust_variation),
++                )
++            });
+ 
+             FontInstance {
+-                font,
++                location,
++                shaper_instance,
+                 plans: Vec::new(),
+                 outlines: HashMap::new(),
+                 colr: HashMap::new(),
+             }
+-        })
++        });
++
++        Some((font_ref, &self.shaper_data, instance))
+     }
+ }
+ 
+-fn to_skrifa_variation(v: FontVariation) -> Variation {
+-    Variation::new(Tag::from_be_bytes(v.tag), v.value)
++fn to_skrifa_variation(v: FontVariation) -> VariationSetting {
++    VariationSetting::new(Tag::from_be_bytes(v.tag), v.value)
++}
++
++fn to_harfrust_variation(v: FontVariation) -> harfrust::Variation {
++    harfrust::Variation {
++        tag: harfrust::Tag::from_be_bytes(v.tag),
++        value: v.value,
++    }
+ }
+ 
+ /// Adds the `opsz` value that `font-optical-sizing: auto` implies, like browsers do.
+@@ -212,7 +256,7 @@ struct PathBuilder {
+     builder: tiny_skia_path::PathBuilder,
+ }
+ 
+-impl PathSink for PathBuilder {
++impl OutlinePen for PathBuilder {
+     fn move_to(&mut self, x: f32, y: f32) {
+         self.builder.move_to(x, y);
+     }
+@@ -235,67 +279,185 @@ impl PathSink for PathBuilder {
+ }
+ 
+ #[inline(never)]
+-fn outline(font: &skrifa::Font, glyph_id: GlyphId) -> Option<tiny_skia_path::Path> {
++fn outline(
++    font: &skrifa::FontRef<'_>,
++    location: &Location,
++    glyph_id: GlyphId,
++) -> Option<tiny_skia_path::Path> {
+     let outline = font.outline_glyphs().get(glyph_id.into())?;
+ 
+     let mut builder = PathBuilder::default();
+     outline
+-        .draw(&DrawOptions::default(), DrawMemory::Scratch, &mut builder)
++        .draw(
++            DrawSettings::unhinted(SkrifaSize::unscaled(), location),
++            &mut builder,
++        )
+         .ok()?;
+ 
+     builder.builder.finish()
+ }
+ 
+-fn raster(font: &skrifa::Font, glyph_id: GlyphId) -> Option<BitmapImage> {
+-    // No size selects the largest image available.
+-    let image = font.bitmap_strikes().select_bitmap(glyph_id.into(), None)?;
++fn raster(font: &skrifa::FontRef<'_>, glyph_id: GlyphId) -> Option<BitmapImage> {
++    let bitmap_strikes = font.bitmap_strikes();
++    if bitmap_strikes.format() == Some(BitmapFormat::Sbix) {
++        return sbix_raster(font, glyph_id);
++    }
++
++    // Unscaled selects the largest image available.
++    let image = bitmap_strikes.glyph_for_size(SkrifaSize::unscaled(), glyph_id.into())?;
+ 
+     // Follows vello:
+     // https://github.com/linebender/vello/blob/717a485dabd16249fae739a755a3da3ea4a8f69a/glifo/src/glyph.rs#L1322-L1367
+     let (bearing_x, bearing_y) = if is_apple_color_emoji(font) {
+-        (0.0, -(font.metrics().units_per_em as f32) / 8.0)
++        let upem = font
++            .metrics(SkrifaSize::unscaled(), LocationRef::default())
++            .units_per_em;
++        (0.0, -(upem as f32) / 8.0)
+     } else {
+-        (image.x_bearing() as f32, image.y_bearing() as f32)
++        (image.bearing_x, image.bearing_y)
+     };
+ 
+-    match image.pixels() {
+-        Pixels::Png(data) => Some(BitmapImage {
++    match image.data {
++        BitmapData::Png(data) => Some(BitmapImage {
+             image: Image {
+                 id: String::new(),
+                 visible: true,
+-                size: Size::from_wh(image.width() as f32, image.height() as f32)?,
++                size: Size::from_wh(image.width as f32, image.height as f32)?,
+                 rendering_mode: ImageRendering::OptimizeQuality,
+                 kind: ImageKind::PNG(Arc::new(data.to_vec())),
+                 abs_transform: Transform::default(),
+                 abs_bounding_box: NonZeroRect::from_xywh(
+                     0.0,
+                     0.0,
+-                    image.width() as f32,
+-                    image.height() as f32,
++                    image.width as f32,
++                    image.height as f32,
+                 )?,
+             },
+-            x: image.inner_x_bearing() as i16,
+-            y: image.inner_y_bearing() as i16,
+-            pixels_per_em: image.ppem_x(),
++            x: image.inner_bearing_x as i16,
++            y: image.inner_bearing_y as i16,
++            pixels_per_em: image.ppem_x as u16,
+             bearing_x,
+             bearing_y,
+-            is_sbix: image.source() == BitmapSource::Sbix,
++            is_sbix: false,
+         }),
+         // TODO: implement other bitmap formats
+-        Pixels::Bgra(_) | Pixels::Mask(_) => None,
++        BitmapData::Bgra(_) | BitmapData::Mask(_) => None,
+     }
+ }
+ 
+-fn is_apple_color_emoji(font: &skrifa::Font) -> bool {
+-    font.names()
+-        .get(NameId::POSTSCRIPT_NAME)
+-        .is_some_and(|name| {
+-            name.iter()
+-                .any(|name| name.name().chars().eq("AppleColorEmoji".chars()))
+-        })
++/// Resolves the largest `sbix` PNG strike for `glyph_id`, following up to
++/// `MAX_SBIX_DUPES` `dupe` indirections (which `skrifa 0.44`'s `BitmapStrikes`
++/// skips) while keeping bearings from the originally requested glyph.
++fn sbix_raster(font: &skrifa::FontRef<'_>, glyph_id: GlyphId) -> Option<BitmapImage> {
++    const MAX_SBIX_DUPES: usize = 8;
++    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
++
++    let sbix = font.sbix().ok()?;
++    let requested: skrifa::raw::types::GlyphId = glyph_id.into();
++    let strikes = sbix.strikes();
++    let mut best: Option<(u16, i16, i16, u32, u32, &[u8])> = None;
++
++    for idx in 0..strikes.len() {
++        let Ok(strike) = strikes.get(idx) else {
++            continue;
++        };
++        let ppem = strike.ppem();
++        if best.is_some_and(|(best_ppem, ..)| ppem <= best_ppem) {
++            continue;
++        }
++
++        let mut cur = requested;
++        for _ in 0..=MAX_SBIX_DUPES {
++            let Some(entry) = strike.glyph_data(cur).ok().flatten() else {
++                break;
++            };
++            let tag = entry.graphic_type();
++            if tag == Tag::new(b"dupe") {
++                let Some(bytes) = entry
++                    .data()
++                    .get(..2)
++                    .and_then(|s| <[u8; 2]>::try_from(s).ok())
++                else {
++                    break;
++                };
++                cur = skrifa::raw::types::GlyphId::new(u32::from(u16::from_be_bytes(bytes)));
++                continue;
++            }
++            if tag == Tag::new(b"png ") {
++                let data = entry.data();
++                if data.get(..8) != Some(&PNG_SIGNATURE[..]) {
++                    break;
++                }
++                let Some(width) = data
++                    .get(16..20)
++                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
++                    .map(u32::from_be_bytes)
++                else {
++                    break;
++                };
++                let Some(height) = data
++                    .get(20..24)
++                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
++                    .map(u32::from_be_bytes)
++                else {
++                    break;
++                };
++                if width >= 1 << 16 || height >= 1 << 16 {
++                    break;
++                }
++                best = Some((
++                    ppem,
++                    entry.origin_offset_x(),
++                    entry.origin_offset_y(),
++                    width,
++                    height,
++                    data,
++                ));
++            }
++            break;
++        }
++    }
++
++    let (ppem, x, y, width, height, data) = best?;
++    let (bearing_x, bearing_y) = if is_apple_color_emoji(font) {
++        let upem = font
++            .metrics(SkrifaSize::unscaled(), LocationRef::default())
++            .units_per_em;
++        (0.0, -(upem as f32) / 8.0)
++    } else {
++        let glyph_metrics = font.glyph_metrics(SkrifaSize::unscaled(), LocationRef::default());
++        let lsb = glyph_metrics
++            .left_side_bearing(requested)
++            .unwrap_or_default();
++        let y_min = glyph_metrics.bounds(requested).unwrap_or_default().y_min;
++        (lsb, y_min)
++    };
++
++    Some(BitmapImage {
++        image: Image {
++            id: String::new(),
++            visible: true,
++            size: Size::from_wh(width as f32, height as f32)?,
++            rendering_mode: ImageRendering::OptimizeQuality,
++            kind: ImageKind::PNG(Arc::new(data.to_vec())),
++            abs_transform: Transform::default(),
++            abs_bounding_box: NonZeroRect::from_xywh(0.0, 0.0, width as f32, height as f32)?,
++        },
++        x,
++        y,
++        pixels_per_em: ppem,
++        bearing_x,
++        bearing_y,
++        is_sbix: true,
++    })
++}
++
++fn is_apple_color_emoji(font: &skrifa::FontRef<'_>) -> bool {
++    font.localized_strings(StringId::POSTSCRIPT_NAME)
++        .any(|name| name.chars().eq("AppleColorEmoji".chars()))
+ }
+ 
+-fn svg(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Node> {
++fn svg(font: &skrifa::FontRef<'_>, glyph_id: GlyphId) -> Option<Node> {
+     // SEE: https://docs.rs/read-fonts/latest/read_fonts/tables/svg/type.Svg.html
+ 
+     // TODO: Technically not 100% accurate because the SVG format in a OTF font
+@@ -304,8 +466,8 @@ fn svg(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Node> {
+ 
+     // TODO: Glyph records can contain the data for multiple glyphs. We should
+     // add a cache so we don't need to reparse the data every time.
+-    let svg_table = font.tables().svg().ok()?;
+-    let image_data = svg_table.glyph_data(glyph_id.into())?;
++    let svg_table = font.svg().ok()?;
++    let image_data = svg_table.glyph_data(glyph_id.into()).ok()??;
+     let tree = Tree::from_data(image_data, &Options::default()).ok()?;
+ 
+     // Twitter Color Emoji seems to always have one SVG record per glyph,
+@@ -328,7 +490,11 @@ fn svg(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Node> {
+     Some(node)
+ }
+ 
+-fn colr(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Tree> {
++fn colr<'a>(
++    font: &'a skrifa::FontRef<'a>,
++    location: &'a Location,
++    glyph_id: GlyphId,
++) -> Option<Tree> {
+     let color_glyph = font.color_glyphs().get(glyph_id.into())?;
+ 
+     let mut svg = XmlWriter::new(xmlwriter::Options::default());
+@@ -343,6 +509,7 @@ fn colr(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Tree> {
+ 
+     let mut glyph_painter = GlyphPainter {
+         font,
++        location: LocationRef::from(location),
+         svg: &mut svg,
+         path_buf: &mut path_buf,
+         gradient_index: 1,
+@@ -354,7 +521,7 @@ fn colr(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Tree> {
+         clip_stack: Vec::new(),
+     };
+ 
+-    color_glyph.paint(&mut glyph_painter).ok()?;
++    color_glyph.paint(location, &mut glyph_painter).ok()?;
+     svg.end_element();
+ 
+     Tree::from_data(svg.end_document().as_bytes(), &Options::default()).ok()
+diff --git a/src/text/colr.rs b/src/text/colr.rs
+index 26f5081..878640a 100644
+--- a/src/text/colr.rs
++++ b/src/text/colr.rs
+@@ -2,9 +2,11 @@
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+ use crate::parser::OptionLog;
+-use skrifa::DrawMemory;
+-use skrifa::font::glyph::color::{Brush, ColorStop, CompositeMode, Extend, PaintSink};
+-use skrifa::font::glyph::outline::{DrawOptions, PathSink};
++use skrifa::MetadataProvider as _;
++use skrifa::color::{Brush, ColorPainter, ColorStop, CompositeMode, Extend};
++use skrifa::instance::LocationRef;
++use skrifa::outline::{DrawSettings, OutlinePen};
++use skrifa::prelude::Size;
+ use skrifa::raw::types::{BoundingBox, GlyphId, Matrix, Point};
+ use std::fmt::Write as _;
+ use svgtypes::Color;
+@@ -53,7 +55,7 @@ impl<'a> Builder<'a> {
+     }
+ }
+ 
+-impl PathSink for Builder<'_> {
++impl OutlinePen for Builder<'_> {
+     fn move_to(&mut self, x: f32, y: f32) {
+         self.add_point(x, y);
+         write!(self.path, "M {} {} ", x, y).unwrap();
+@@ -125,7 +127,9 @@ impl XmlWriterExt for xmlwriter::XmlWriter {
+ 
+ // NOTE: This is only a best-effort translation of COLR into SVG.
+ pub(crate) struct GlyphPainter<'a> {
+-    pub(crate) font: &'a skrifa::Font,
++    pub(crate) font: &'a skrifa::FontRef<'a>,
++    /// The variation location to draw outlines at.
++    pub(crate) location: LocationRef<'a>,
+     pub(crate) svg: &'a mut xmlwriter::XmlWriter,
+     pub(crate) path_buf: &'a mut String,
+     pub(crate) gradient_index: usize,
+@@ -333,7 +337,10 @@ impl GlyphPainter<'_> {
+         let outlined = if let Some(outliner) = self.font.outline_glyphs().get(glyph_id) {
+             let mut builder = Builder::new(self.path_buf);
+             let ok = outliner
+-                .draw(&DrawOptions::default(), DrawMemory::Scratch, &mut builder)
++                .draw(
++                    DrawSettings::unhinted(Size::unscaled(), self.location),
++                    &mut builder,
++                )
+                 .is_ok();
+             if ok {
+                 builder.finish();
+@@ -393,7 +400,7 @@ impl GlyphPainter<'_> {
+         let lookup = || -> Option<Color> {
+             // We always use the first palette. `ColorPalettes` handles
+             // per-palette record offsets internally.
+-            let palettes = self.font.palettes();
++            let palettes = self.font.color_palettes();
+             let palette = palettes.get(0)?;
+             let color = palette.colors().get(palette_index as usize)?;
+             Some(Color {
+@@ -417,7 +424,7 @@ impl GlyphPainter<'_> {
+     }
+ }
+ 
+-impl PaintSink for GlyphPainter<'_> {
++impl ColorPainter for GlyphPainter<'_> {
+     fn push_transform(&mut self, transform: Matrix<f32>) {
+         self.transforms_stack.push(self.transform);
+         self.transform = self.transform * transform;
+diff --git a/src/text/layout.rs b/src/text/layout.rs
+index 61cd686..5b44a80 100644
+--- a/src/text/layout.rs
++++ b/src/text/layout.rs
+@@ -1221,22 +1221,26 @@ fn resolve_font(
+     variations: &[crate::FontVariation],
+     fonts: &mut FontCache,
+ ) -> Option<ResolvedFont> {
+-    let font = &fonts.load(id)?.instance(variations.iter().copied()).font;
+-    let metrics = font.metrics();
++    use skrifa::MetadataProvider as _;
++    use skrifa::prelude::Size;
++    use skrifa::raw::TableProvider as _;
++
++    let (font, _, instance) = fonts.load(id)?.shaper_parts(variations.iter().copied())?;
++    let location = &instance.location;
++    let coords = location.coords();
++    let metrics = font.metrics(Size::unscaled(), location);
+ 
+     // Reject fonts with an out-of-range unitsPerEm, like `ttf-parser` did.
+-    if !(16..=16384).contains(&metrics.raw_units_per_em) {
++    if !(16..=16384).contains(&metrics.units_per_em) {
+         return None;
+     }
+-    let units_per_em = NonZeroU16::new(metrics.raw_units_per_em)?;
++    let units_per_em = NonZeroU16::new(metrics.units_per_em)?;
+ 
+-    let line = metrics.h_line().unwrap_or_default();
+-    let ascent = line.ascender.to_f32();
+-    let descent = line.descender.to_f32();
++    let ascent = metrics.ascent;
++    let descent = metrics.descent;
+ 
+     let x_height = metrics
+         .x_height
+-        .map(|x| x.to_f32())
+         .filter(|x| *x > 0.0)
+         .and_then(|x| u16::try_from(x.round() as i32).ok())
+         .and_then(NonZeroU16::new);
+@@ -1251,21 +1255,20 @@ fn resolve_font(
+         }
+     };
+ 
+-    let style_metrics = font.style_metrics();
+-
+-    let line_through_position = match style_metrics.strike_through {
+-        Some(metrics) => metrics.position.to_f32().round() as i16,
++    let line_through_position = match metrics.strikeout {
++        Some(metrics) => metrics.offset.round() as i16,
+         None => x_height.get() as i16 / 2,
+     };
+ 
+-    let (underline_position, underline_thickness) = match style_metrics.underline {
++    let (underline_position, underline_thickness) = match metrics.underline {
+         Some(metrics) => {
+-            let thickness = u16::try_from(metrics.thickness.to_f32().round() as i32)
++            let thickness = u16::try_from(metrics.thickness.round() as i32)
+                 .ok()
+                 .and_then(NonZeroU16::new)
++                // `skrifa` guarantees that units_per_em is > 0
+                 .unwrap_or_else(|| NonZeroU16::new(units_per_em.get() / 12).unwrap());
+ 
+-            (metrics.position.to_f32().round() as i16, thickness)
++            (metrics.offset.round() as i16, thickness)
+         }
+         None => (
+             -(units_per_em.get() as i16) / 9,
+@@ -1274,14 +1277,24 @@ fn resolve_font(
+     };
+ 
+     // 0.2 and 0.4 are generic offsets used by some applications (Inkscape/librsvg).
+-    let subscript_offset = match style_metrics.subscript {
+-        Some(metrics) => metrics.y_offset.to_f32().round() as i16,
+-        None => (units_per_em.get() as f32 / 0.2).round() as i16,
+-    };
+-    let superscript_offset = match style_metrics.superscript {
+-        Some(metrics) => metrics.y_offset.to_f32().round() as i16,
+-        None => (units_per_em.get() as f32 / 0.4).round() as i16,
+-    };
++    let mut subscript_offset = (units_per_em.get() as f32 / 0.2).round() as i32;
++    let mut superscript_offset = (units_per_em.get() as f32 / 0.4).round() as i32;
++
++    if let Ok(os2) = font.os2() {
++        subscript_offset = i32::from(os2.y_subscript_y_offset());
++        superscript_offset = i32::from(os2.y_superscript_y_offset());
++    }
++    if let (Ok(mvar), true) = (font.mvar(), !coords.is_empty()) {
++        use skrifa::raw::tables::mvar::tags::*;
++        let metric_delta = |tag| mvar.metric_delta(tag, coords).unwrap_or_default().to_f32();
++
++        subscript_offset = subscript_offset.saturating_add(metric_delta(SBYO).round() as i32);
++        superscript_offset = superscript_offset.saturating_add(metric_delta(SPYO).round() as i32);
++    }
++
++    let subscript_offset = subscript_offset.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
++    let superscript_offset =
++        superscript_offset.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+ 
+     Some(ResolvedFont {
+         id,
+@@ -1409,13 +1422,17 @@ fn shape_text_with_font(
+     variations: impl IntoIterator<Item = crate::FontVariation>,
+     fonts: &mut FontCache,
+ ) -> Option<Vec<Glyph>> {
+-    use harfrust::{Buffer, Feature, ShapePlan, ShapePlanKey, ShaperFont, Tag};
+-
+-    let FontInstance {
+-        font: hr_font,
+-        plans,
+-        ..
+-    } = fonts.load(font.id)?.instance(variations);
++    use harfrust::{Feature, ShapePlan, ShapePlanKey, Tag, UnicodeBuffer};
++
++    let (
++        hr_font,
++        shaper_data,
++        FontInstance {
++            shaper_instance,
++            plans,
++            ..
++        },
++    ) = fonts.load(font.id)?.shaper_parts(variations)?;
+ 
+     let bidi_info = unicode_bidi::BidiInfo::new(text, Some(unicode_bidi::Level::ltr()));
+     let paragraph = &bidi_info.paragraphs[0];
+@@ -1423,7 +1440,10 @@ fn shape_text_with_font(
+ 
+     let mut glyphs = Vec::new();
+ 
+-    let shaper = ShaperFont::new(hr_font);
++    let shaper = shaper_data
++        .shaper(&hr_font)
++        .instance(shaper_instance.as_ref())
++        .build();
+ 
+     let mut features = Vec::new();
+     if small_caps {
+@@ -1447,41 +1467,42 @@ fn shape_text_with_font(
+             harfrust::Direction::RightToLeft
+         };
+ 
+-        let mut buffer = Buffer::new();
++        let mut buffer = UnicodeBuffer::new();
+         buffer.push_str(sub_text);
+         buffer.set_direction(direction);
+ 
+         // TODO: explicitly set language?
+         buffer.guess_segment_properties();
+ 
+-        let key = ShapePlanKey::new(hr_font, buffer.script(), direction)
+-            .language(buffer.language())
++        let script = Some(buffer.script());
++        let language = buffer.language();
++        let key = ShapePlanKey::new(script, direction)
++            .language(language.as_ref())
++            .instance(shaper_instance.as_ref())
+             .features(&features);
+         let plan = match plans.iter().position(|plan| key.matches(plan)) {
+             Some(index) => &plans[index],
+             None => {
+                 plans.push(ShapePlan::new(
+-                    hr_font,
++                    &shaper,
+                     direction,
+-                    buffer.script(),
+-                    buffer.language(),
++                    script,
++                    language.as_ref(),
+                     &features,
+                 ));
+                 plans.last()?
+             }
+         };
+ 
+-        harfrust::shape(
+-            &shaper,
+-            &mut buffer,
++        let output = shaper.shape(
++            buffer,
+             ShapeOptions::new().features(&features).plan(Some(plan)),
+-        )
+-        .ok()?;
++        );
+ 
+-        let positions = buffer.glyph_positions();
+-        let infos = buffer.glyph_infos();
++        let positions = output.glyph_positions();
++        let infos = output.glyph_infos();
+ 
+-        for i in 0..buffer.len() {
++        for i in 0..output.len() {
+             let pos = positions[i];
+             let info = infos[i];
+             let idx = run.start + info.cluster as usize;
+diff --git a/src/tree/geom.rs b/src/tree/geom.rs
+index c291370..d0a9b66 100644
+--- a/src/tree/geom.rs
++++ b/src/tree/geom.rs
+@@ -1,23 +1,98 @@
+ // Copyright 2018 the Resvg Authors
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+-use strict_num::ApproxEqUlps;
+ use svgtypes::{Align, AspectRatio};
+ pub use tiny_skia_path::{NonZeroRect, Rect, Size, Transform};
+ 
++/// Approximate equality comparisons within ULPs (Units in the Last Place).
++pub trait ApproxEqUlps {
++    /// Signed integer type representing ULP counts.
++    type Ulps: Copy;
++
++    /// Tests whether `self` and `other` are within `ulps` ULPs.
++    fn approx_eq_ulps(&self, other: &Self, ulps: Self::Ulps) -> bool;
++
++    /// Tests whether `self` and `other` are not within `ulps` ULPs.
++    #[inline]
++    fn approx_ne_ulps(&self, other: &Self, ulps: Self::Ulps) -> bool {
++        !self.approx_eq_ulps(other, ulps)
++    }
++}
++
++impl ApproxEqUlps for f32 {
++    type Ulps = i32;
++
++    #[inline]
++    fn approx_eq_ulps(&self, other: &f32, ulps: i32) -> bool {
++        if *self == *other {
++            return true;
++        }
++        if self.is_sign_positive() != other.is_sign_positive() {
++            return false;
++        }
++        let diff = (self.to_bits() as i32).wrapping_sub(other.to_bits() as i32);
++        diff >= -ulps && diff <= ulps
++    }
++}
++
++impl ApproxEqUlps for f64 {
++    type Ulps = i64;
++
++    #[inline]
++    fn approx_eq_ulps(&self, other: &f64, ulps: i64) -> bool {
++        if *self == *other {
++            return true;
++        }
++        if self.is_sign_positive() != other.is_sign_positive() {
++            return false;
++        }
++        let diff = (self.to_bits() as i64).wrapping_sub(other.to_bits() as i64);
++        diff >= -ulps && diff <= ulps
++    }
++}
++
++impl ApproxEqUlps for strict_num::PositiveF32 {
++    type Ulps = i32;
++
++    #[inline]
++    fn approx_eq_ulps(&self, other: &Self, ulps: i32) -> bool {
++        self.get().approx_eq_ulps(&other.get(), ulps)
++    }
++}
++
++impl ApproxEqUlps for strict_num::NonZeroPositiveF32 {
++    type Ulps = i32;
++
++    #[inline]
++    fn approx_eq_ulps(&self, other: &Self, ulps: i32) -> bool {
++        self.get().approx_eq_ulps(&other.get(), ulps)
++    }
++}
++
++impl ApproxEqUlps for strict_num::NormalizedF32 {
++    type Ulps = i32;
++
++    #[inline]
++    fn approx_eq_ulps(&self, other: &Self, ulps: i32) -> bool {
++        self.get().approx_eq_ulps(&other.get(), ulps)
++    }
++}
++
+ /// Approximate zero equality comparisons.
+ pub trait ApproxZeroUlps: ApproxEqUlps {
+     /// Checks if the number is approximately zero.
+-    fn approx_zero_ulps(&self, ulps: <Self::Flt as strict_num::Ulps>::U) -> bool;
++    fn approx_zero_ulps(&self, ulps: Self::Ulps) -> bool;
+ }
+ 
+ impl ApproxZeroUlps for f32 {
++    #[inline]
+     fn approx_zero_ulps(&self, ulps: i32) -> bool {
+         self.approx_eq_ulps(&0.0, ulps)
+     }
+ }
+ 
+ impl ApproxZeroUlps for f64 {
++    #[inline]
+     fn approx_zero_ulps(&self, ulps: i64) -> bool {
+         self.approx_eq_ulps(&0.0, ulps)
+     }
+diff --git a/src/tree/mod.rs b/src/tree/mod.rs
+index fd0a806..bd5750e 100644
+--- a/src/tree/mod.rs
++++ b/src/tree/mod.rs
+@@ -8,13 +8,14 @@ mod text;
+ use std::fmt::Display;
+ use std::sync::{Arc, OnceLock};
+ 
+-pub use strict_num::{self, ApproxEqUlps, NonZeroPositiveF32, NormalizedF32, PositiveF32};
++pub use strict_num::{self, NonZeroPositiveF32, NormalizedF32, PositiveF32};
+ 
+ pub use tiny_skia_path;
+ 
+ pub use self::geom::*;
+ pub use self::text::*;
+ 
++#[cfg(feature = "raster-images")]
+ use crate::OptionLog;
+ 
+ /// An alias to `NormalizedF32`.
+@@ -1536,6 +1537,7 @@ pub enum ImageKind {
+ impl ImageKind {
+     pub(crate) fn actual_size(&self) -> Option<Size> {
+         match self {
++            #[cfg(feature = "raster-images")]
+             ImageKind::JPEG(data)
+             | ImageKind::PNG(data)
+             | ImageKind::GIF(data)
+@@ -1543,6 +1545,11 @@ impl ImageKind {
+                 .ok()
+                 .and_then(|size| Size::from_wh(size.width as f32, size.height as f32))
+                 .log_none(|| log::warn!("Image has an invalid size. Skipped.")),
++            #[cfg(not(feature = "raster-images"))]
++            ImageKind::JPEG(_) | ImageKind::PNG(_) | ImageKind::GIF(_) | ImageKind::WEBP(_) => {
++                log::warn!("Images decoding was disabled by a build feature.");
++                None
++            }
+             ImageKind::SVG(svg) => Some(svg.size),
+         }
+     }

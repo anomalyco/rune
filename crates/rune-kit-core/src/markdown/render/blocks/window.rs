@@ -720,6 +720,7 @@ impl Renderer<'_> {
         let mut vblocks = col()
             .key("vblocks")
             .w_full()
+            .transition(rune::Transition::none())
             .growth(rune::GrowthSpec::default())
             .virtual_selection_skip_eager(true)
             .virtual_rows_erased(
@@ -740,7 +741,11 @@ impl Renderer<'_> {
 
         // Plain non-growth wrapper prevents `RemountBlocker::DirectInGrowth` even when an
         // enclosing growth container wraps the Markdown document.
-        let wrapper = col().w_full().child(vblocks);
+        let wrapper = col()
+            .w_full()
+            .transition(rune::Transition::none())
+            .child_exit(rune::Transition::none())
+            .child(vblocks);
         self.append_unattached_trailing(wrapper, blocks)
     }
 }

@@ -199,7 +199,7 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             "{label}: virtual window at {path:?}"
         );
         assert_eq!(
-            [
+            (
                 va.viewport.to_bits(),
                 va.top.to_bits(),
                 va.tail.to_bits(),
@@ -207,8 +207,8 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
                 va.pad_end().to_bits(),
                 va.taffy_before().to_bits(),
                 va.taffy_after().to_bits(),
-            ],
-            [
+            ),
+            (
                 vb.viewport.to_bits(),
                 vb.top.to_bits(),
                 vb.tail.to_bits(),
@@ -216,7 +216,7 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
                 vb.pad_end().to_bits(),
                 vb.taffy_before().to_bits(),
                 vb.taffy_after().to_bits(),
-            ],
+            ),
             "{label}: virtual padding/extents at {path:?}"
         );
         assert_eq!(
@@ -604,12 +604,30 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                 rt_bounded.stats.bounded_remounts,
                 rt_bounded.stats.remounts,
             );
+            let scrollport_text_ids = |rt: &Runtime<WorkspaceApp>| -> std::collections::HashSet<u64> {
+                let nodes = &rt.core().tree.nodes;
+                let Some(vp_idx) = nodes.iter().position(|n| n.key.as_deref() == Some("timeline-vp")) else {
+                    return std::collections::HashSet::new();
+                };
+                let mut vp_end = vp_idx + 1;
+                while vp_end < nodes.len() && nodes[vp_end].parent().is_some_and(|p| p >= vp_idx) {
+                    vp_end += 1;
+                }
+                nodes[(vp_idx + 1)..vp_end]
+                    .iter()
+                    .filter(|n| n.text().is_some())
+                    .map(|n| n.id.0)
+                    .collect()
+            };
             let (mut max_b_visits, mut max_b_placed, mut max_b_text) = (0usize, 0usize, 0usize);
             let (mut max_r_placed, mut max_r_text) = (0usize, 0usize);
+            let mut seen_vp_text = scrollport_text_ids(&rt_bounded);
+            let mut exact_new_only_remounts = 0usize;
 
             for step in 0..36 {
                 let delta = if step < 24 { -140.0 } else { 140.0 };
                 let c_before = rt_bounded.stats.commits;
+                let prev_vp_text = scrollport_text_ids(&rt_bounded);
 
                 rt_bounded.wheel(450.0, 300.0, delta);
                 rt_bounded.frame(DT);
@@ -624,6 +642,27 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                         rt_bounded.stats.layout_nodes,
                         rt_bounded.stats.layout_total_nodes
                     );
+                    let cur_vp_text = scrollport_text_ids(&rt_bounded);
+                    let newly_mounted_text = cur_vp_text.difference(&prev_vp_text).count();
+                    let reused_vp_text = cur_vp_text.intersection(&prev_vp_text).count();
+                    let all_previously_measured = cur_vp_text.is_subset(&seen_vp_text);
+                    // On every zero-retry bounded remount where all mounted rows were already
+                    // measured, bounded remount visits strictly the 1 exterior text_input
+                    // (`composer`) plus newly mounted row text nodes, skipping every clean reused
+                    // scrollport row in O(1).
+                    if all_previously_measured
+                        && reused_vp_text >= 8
+                        && rt_bounded.stats.layout_commit_kind == Some("remount_bounded")
+                        && rt_bounded.stats.commits == c_before + 1
+                    {
+                        assert_eq!(
+                            rt_bounded.stats.layout_text_visited_nodes,
+                            newly_mounted_text + 1,
+                            "{mode_name} rtl={rtl} scale={scale} step={step}: bounded remount must visit strictly composer + newly mounted text nodes (reused={reused_vp_text})"
+                        );
+                        exact_new_only_remounts += 1;
+                    }
+                    seen_vp_text.extend(cur_vp_text.iter().copied());
                     max_b_visits = max_b_visits.max(rt_bounded.stats.layout_solver_visits);
                     max_b_placed = max_b_placed.max(rt_bounded.stats.layout_placed_nodes);
                     max_b_text = max_b_text.max(rt_bounded.stats.layout_text_visited_nodes);
@@ -688,7 +727,14 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                     max_b_placed > 0 && max_b_placed * 4 < max_r_placed,
                     "{max_b_placed} vs {max_r_placed}"
                 );
-                assert!(max_b_text * 4 < max_r_text, "{max_b_text} vs {max_r_text}");
+                assert!(
+                    max_b_text > 0 && max_b_text * 4 < max_r_text,
+                    "{max_b_text} vs {max_r_text}"
+                );
+                assert!(
+                    exact_new_only_remounts > 0,
+                    "{mode_name} rtl={rtl} scale={scale}: expected clean reused scrollport rows skipped in O(1) (max_b_text={max_b_text})"
+                );
             }
 
             rt_bounded.click("composer");
@@ -795,5 +841,73 @@ fn stick_bottom_pinned_and_unpinned_virtual_remount_preserves_clamp_and_notifica
     if rt_b.core().commit.layout.supports_subtree_layout() {
         assert!(rt_b.stats.bounded_remounts > 0);
         assert_eq!(rt_b.stats.remount_boundary_blocked_total(), 0);
+    }
+}
+
+#[test]
+fn virtual_grid_and_definite_sized_images_admit_remount_layout_boundary() {
+    use crate::pixels::Pixels;
+
+    fn view(_: &Pixels, _: &mut Cx<Pixels>) -> El {
+        let grid = el().key("shelf").w_full().virtual_grid(
+            240,
+            (96.0, 96.0),
+            |_: &Pixels, i| Cow::Owned(format!("card-{i}")),
+            |thumb: &Pixels, i| {
+                el().size(96.0, 96.0)
+                    .pixels_fit(thumb, crate::SurfaceFit::Fill)
+                    .child(text(format!("{i}")).font(TextStyle::new(11.0, 400.0)))
+            },
+        );
+        col()
+            .size(400.0, 300.0)
+            .child(row().key("hdr").size(400.0, 40.0).child(text("Shelf")))
+            .child(
+                col()
+                    .key("vp")
+                    .size(400.0, 260.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(grid),
+            )
+    }
+
+    let thumb = Pixels::new();
+    thumb.set(320, 320, vec![128u8; 320 * 320 * 4]);
+    let mut rt_cand = Runtime::new(thumb.clone(), view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new(thumb, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.set_wheel_glide(false);
+    rt_ref.set_wheel_glide(false);
+
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    rt_cand.stats.bounded_remounts = 0;
+    let remounts0 = rt_cand.stats.remounts;
+
+    for step in 0..10 {
+        rt_cand.wheel(200.0, 180.0, -140.0);
+        rt_ref.wheel(200.0, 180.0, -140.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (400.0, 300.0),
+            1.0,
+            &format!("virtual-grid boundary step {step}"),
+        );
+    }
+
+    assert!(rt_cand.stats.remounts > remounts0, "virtual_grid must remount");
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.bounded_remounts > 0,
+            "uniform virtual_grid + definite pixels_fit cards must admit LayoutBoundary: {:?}",
+            rt_cand.stats
+        );
     }
 }

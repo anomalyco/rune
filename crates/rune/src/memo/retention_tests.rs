@@ -139,6 +139,7 @@ fn cold_memos_evict_after_grace_window_and_lru_when_over_cap() {
             [0; 6],
             (200.0, 200.0),
             crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
             None,
             LayoutRects::default(),
         )
@@ -353,6 +354,7 @@ fn cold_memos_evict_oldest_and_oversized_entries_under_byte_budget() {
             [0; 6],
             (200.0, 200.0),
             crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
             None,
             LayoutRects::default(),
         )
@@ -506,6 +508,7 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
             [0; 6],
             (200.0, 200.0),
             crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
             None,
             LayoutRects::default(),
         )
@@ -611,6 +614,7 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
             [0; 6],
             (200.0, 200.0),
             crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
             None,
             LayoutRects::default(),
         )
@@ -677,11 +681,12 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         + 2 * std::mem::size_of::<usize>()
         + std::mem::size_of::<crate::el::ElRare>()
         + std::mem::size_of::<crate::el::virtual_rows::RowSource>()
-        + 2 * CLOSURE_BOX_BYTES) as u64;
+        + 2 * CLOSURE_BOX_BYTES
+        + std::mem::size_of::<super::deferred::Deferred>()) as u64;
     assert_eq!(
         with_virtual_rows - plain_el,
         expected_virtual_rows,
-        "ElCold + RowSource + 2 virtual_rows closures must be accounted exactly",
+        "ElCold + RowSource + 2 virtual_rows closures + Deferred read slot must be accounted exactly",
     );
 
     let with_reads = measure_cold(|| {
@@ -762,6 +767,7 @@ fn default_cold_max_bytes_enforces_target_ceiling() {
             [0; 6],
             (200.0, 200.0),
             crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
             None,
             LayoutRects::default(),
         )
@@ -832,6 +838,7 @@ fn sealed_memo_reads_and_nested_have_zero_slack_and_tight_map_shrink() {
             [0; 6],
             (200.0, 200.0),
             crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
             None,
             LayoutRects::default(),
         )

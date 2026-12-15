@@ -4,7 +4,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeUpdate};
+use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeUpdate, UpdateKind};
 
 use super::super::key_index::Relations;
 use super::super::semantic::SemanticRevision;
@@ -204,7 +204,10 @@ pub(super) fn scrolled(
     #[cfg(test)]
     let built_key_index = rels.is_built();
     let revision = host.next_semantic_revision();
-    let focus = focus_now(host.view());
+    let (focus, drawn_gen) = {
+        let view = host.view();
+        (focus_now(view), view.drawn_gen())
+    };
     let tree = host.a11y_mut()?;
     tree.scrollers = scrollers;
     tree.sticky_nodes = sticky_nodes;
@@ -213,9 +216,10 @@ pub(super) fn scrolled(
     #[cfg(test)]
     { tree.last_scroll_built_key_index = built_key_index; }
     tree.stamp = Some(stamp);
+    tree.drawn_gen = drawn_gen;
     tree.changes = Changes { structure, moved };
     tree.revision = revision;
-    Some((TreeUpdate { nodes: changed, tree: None, tree_id: TreeId::ROOT, focus }, revision))
+    Some((TreeUpdate { nodes: changed, tree: None, tree_id: TreeId::ROOT, focus, kind: UpdateKind::ScrolledOnly }, revision))
 }
 
 /// Rebuilds the non-`lines_box_id` text sub-nodes (runs, heading blocks, inline links, named
@@ -468,9 +472,20 @@ pub(super) fn scroll_shift(view: SemanticView<'_>, i: usize) -> Option<[f64; 2]>
 /// clip, an `El::a11y_clip` viewport, a transform-origin container's local frame, and a
 /// scroller's shift.
 pub(super) fn enter(view: SemanticView<'_>, p: usize, p_role: Option<Role>, w: &mut Walk) {
+    let p_subtree_exiting = view.has_exiting() && view.subtree_exiting(p);
+    enter_with_exiting(view, p, p_role, p_subtree_exiting, w);
+}
+
+pub(super) fn enter_with_exiting(
+    view: SemanticView<'_>,
+    p: usize,
+    p_role: Option<Role>,
+    p_subtree_exiting: bool,
+    w: &mut Walk,
+) {
     let pn = &view.nodes()[p];
     let is_tf = p_role.is_some_and(|r| is_transform_container(view, p, r, w));
-    if !view.allowed(p) || (view.has_exiting() && view.subtree_exiting(p)) {
+    if !view.allowed(p) || p_subtree_exiting {
         w.delegated_a11y = false;
     } else if !pn.a11y.disabled && pn.handlers.get().is_some_and(|h| h.on_a11y_action.is_some()) {
         w.delegated_a11y = true;

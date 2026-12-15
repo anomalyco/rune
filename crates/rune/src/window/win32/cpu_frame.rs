@@ -579,10 +579,13 @@ impl Host {
                     handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
                 }))
             };
+            let compositor_pace =
+                super::compositor_pace::CompositorPace::with_wake(self.frame_wake.clone());
             Native {
                 cloak,
                 frame,
                 aspect_ratio,
+                compositor_pace,
                 slot,
                 mode,
                 a11y_start,

@@ -270,7 +270,7 @@ fn pool_enforces_byte_cap_zero_min_cap_and_rejects_oversized_buffers_for_tiny_la
         "declined large buffer stays pooled for large sibling layers"
     );
 
-    // Retiring 6 x 2,000-instance (~1.5 MiB) layers must stay strictly within MAX_POOL_BYTES (512 KiB).
+    // Retiring 6 x 2,000-instance (~1.5 MiB) layers must stay strictly within MAX_POOL_BYTES.
     for i in 1..=6u64 {
         push_pooled_capture(&mut bridge, RetainedLayerId(i), i as usize, 2_000, 1, false);
     }
@@ -287,27 +287,88 @@ fn pool_enforces_byte_cap_zero_min_cap_and_rejects_oversized_buffers_for_tiny_la
     }
     let _ = bridge.commit_captures(vp, 1.0, 0.048);
     assert!(
-        bridge.capture_pool.approx_heap_bytes() <= (512 << 10) + 4096,
-        "pool retained bytes ({}) must stay bounded by MAX_POOL_BYTES (512 KiB)",
-        bridge.capture_pool.approx_heap_bytes()
+        bridge.capture_pool.approx_heap_bytes() <= super::pool::MAX_POOL_BYTES + 4096,
+        "pool retained bytes ({}) must stay bounded by MAX_POOL_BYTES ({})",
+        bridge.capture_pool.approx_heap_bytes(),
+        super::pool::MAX_POOL_BYTES,
     );
     assert!(
         bridge.pooled_instance_arc_count() <= 2,
-        "at most two buffers fit inside MAX_POOLED_BUFFERS / 512 KiB cap (got {})",
+        "at most two buffers fit inside MAX_POOLED_BUFFERS cap (got {})",
         bridge.pooled_instance_arc_count()
     );
 
-    // A single buffer larger than 512 KiB (5,000 instances = 640 KiB) must be dropped, not pooled.
+    // A single buffer exceeding MAX_POOL_BYTES must be dropped immediately, not pooled.
+    let over_cap_instances = super::pool::MAX_POOL_BYTES / core::mem::size_of::<Instance>() + 128;
     let mut big_bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
-    push_pooled_capture(&mut big_bridge, RetainedLayerId(99), 0, 5_000, 1, false);
+    push_pooled_capture(
+        &mut big_bridge,
+        RetainedLayerId(99),
+        0,
+        over_cap_instances,
+        1,
+        false,
+    );
     let _ = big_bridge.commit_captures(vp, 1.0, 0.064);
-    push_pooled_capture(&mut big_bridge, RetainedLayerId(99), 1, 5_000, 1, false);
+    push_pooled_capture(
+        &mut big_bridge,
+        RetainedLayerId(99),
+        1,
+        over_cap_instances,
+        1,
+        false,
+    );
     let _ = big_bridge.commit_captures(vp, 1.0, 0.080);
     assert_eq!(
         big_bridge.pooled_instance_arc_count(),
         0,
-        "buffers exceeding MAX_POOL_BYTES (512 KiB) must be released immediately"
+        "buffers exceeding MAX_POOL_BYTES must be released immediately"
     );
+}
+
+#[test]
+fn timeline_5000_instance_buffer_recycles_without_reallocating_and_clears_on_rest() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    {
+        assert_eq!(super::pool::MAX_POOL_BYTES, 4 << 20);
+        let epoch = rune_core::time::now();
+        let vp = PresentRect::new(0.0, 0.0, 1200.0, 800.0);
+        let mut bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
+        let id = RetainedLayerId(42);
+        let mut inst_ptrs = HashSet::new();
+
+        for frame in 0..10 {
+            push_pooled_capture(&mut bridge, id, frame, 5_000, 8, false);
+            let emitted = bridge.commit_captures(vp, 1.0, frame as f64 * 0.016);
+            assert!(emitted.is_some());
+            if frame >= 2 {
+                inst_ptrs.insert(bridge.contents[0].instances.as_ptr() as usize);
+                assert_eq!(
+                    bridge.pooled_instance_arc_count(),
+                    1,
+                    "5,000-instance (~640 KiB) timeline buffer must recycle on native desktop",
+                );
+            }
+        }
+        assert_eq!(
+            inst_ptrs.len(),
+            2,
+            "5,000-instance scroll frames must ping-pong across 2 warm buffers without reallocating (got {})",
+            inst_ptrs.len(),
+        );
+
+        let bytes_before_rest = bridge.approx_heap_bytes();
+        assert!(!bridge.rest(false));
+        assert_eq!(
+            bridge.pooled_instance_arc_count(),
+            0,
+            "rest() must release recycled 5,000-instance buffer back to 0 B",
+        );
+        assert_eq!(bridge.capture_pool.approx_heap_bytes(), 0);
+        assert!(bridge.approx_heap_bytes() < bytes_before_rest);
+    }
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert_eq!(super::pool::MAX_POOL_BYTES, 512 << 10);
 }
 
 #[test]
@@ -343,4 +404,48 @@ fn displaced_same_owner_timeline_recycles_immediately_and_heap_bytes_include_com
         bridge.approx_heap_bytes() > before_aux,
         "approx_heap_bytes must account for base_overlay_hits and chrome_paint_spans"
     );
+}
+
+#[test]
+fn commit_captures_retains_frame_captures_and_scratch_vec_capacities_across_commits() {
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, rune_core::time::now());
+
+    // Frame 0 (snapshot): warms frame_captures, scratch_eligible, scratch_next_order.
+    push_pooled_capture(&mut bridge, RetainedLayerId(1), 0, 32, 4, false);
+    push_pooled_capture(&mut bridge, RetainedLayerId(2), 0, 32, 4, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.0);
+    let cap_captures = bridge.frame_captures.capacity();
+    let cap_eligible = bridge.capture_pool.scratch_eligible.capacity();
+    let cap_order = bridge.capture_pool.scratch_next_order.capacity();
+    assert!(cap_captures >= 2, "frame_captures must retain capacity via drain(..)");
+    assert!(cap_eligible >= 2, "scratch_eligible must retain capacity");
+    assert!(cap_order >= 2 || bridge.committed_order.capacity() >= 2);
+
+    // Frame 1 (patch): warms scratch_live_ids and reuses existing capacities.
+    push_pooled_capture(&mut bridge, RetainedLayerId(1), 1, 32, 4, false);
+    push_pooled_capture(&mut bridge, RetainedLayerId(2), 1, 32, 4, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.016);
+    let cap_live = bridge.capture_pool.scratch_live_ids.capacity();
+    assert!(cap_live >= 2, "scratch_live_ids must retain capacity");
+    assert_eq!(bridge.frame_captures.capacity(), cap_captures);
+    assert_eq!(bridge.capture_pool.scratch_eligible.capacity(), cap_eligible);
+
+    // Frame 2 (steady patch): capacities remain warm with zero drops or reallocations.
+    let cap_order_before = bridge.capture_pool.scratch_next_order.capacity();
+    push_pooled_capture(&mut bridge, RetainedLayerId(1), 2, 32, 4, false);
+    push_pooled_capture(&mut bridge, RetainedLayerId(2), 2, 32, 4, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.032);
+    assert_eq!(bridge.frame_captures.capacity(), cap_captures);
+    assert_eq!(bridge.capture_pool.scratch_eligible.capacity(), cap_eligible);
+    assert_eq!(bridge.capture_pool.scratch_live_ids.capacity(), cap_live);
+    assert!(cap_order_before >= 2 && bridge.capture_pool.scratch_next_order.capacity() >= 2);
+
+    // Full idle rest releases all pooled commit scratch back to zero.
+    bridge.contents.clear();
+    bridge.committed.clear();
+    let _ = bridge.rest(true);
+    assert_eq!(bridge.capture_pool.scratch_eligible.capacity(), 0);
+    assert_eq!(bridge.capture_pool.scratch_live_ids.capacity(), 0);
+    assert_eq!(bridge.capture_pool.scratch_next_order.capacity(), 0);
 }

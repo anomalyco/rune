@@ -18,6 +18,8 @@
 
 #[cfg(all(target_os = "ios", feature = "accessibility"))]
 mod accessibility;
+#[cfg(test)]
+mod background_poll_tests;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod chrome;
 #[cfg(test)]
@@ -106,6 +108,9 @@ mod view {
     mod scale;
     mod scale_tests;
 }
+pub(crate) mod wake_timer;
+#[cfg(test)]
+mod wake_timer_tests;
 
 #[cfg(target_os = "ios")]
 pub use host::app_delegate_class;

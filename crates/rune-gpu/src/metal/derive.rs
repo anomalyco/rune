@@ -5,23 +5,51 @@
 //! that failed to parse or an entry point it doesn't have is an `Err`, which the caller reports
 //! to the error scope as an explicit layout's failure would be, rather than a panic.
 
+#[cfg(feature = "metal-wgsl-compiler")]
 use std::collections::BTreeMap;
+#[cfg(feature = "metal-wgsl-compiler")]
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use wgpu::naga;
-
-use super::layout::{BindGroupLayout, LayoutRaw, PipelineLayout};
+use super::layout::LayoutRaw;
+#[cfg(feature = "metal-wgsl-compiler")]
+use super::layout::{BindGroupLayout, PipelineLayout};
+use super::shader::{ShaderStage, WgslCompilerHooks, missing_wgsl_compiler_error, wgsl_compiler_hooks};
+#[cfg(feature = "metal-wgsl-compiler")]
 use super::shader::ShaderModule;
 
 /// An entry point a layout is derived from.
+#[cfg_attr(not(feature = "metal-wgsl-compiler"), allow(dead_code))]
 pub(super) struct Use<'a> {
     pub(super) module: &'a wgpu::ShaderModule,
     pub(super) entry: Option<&'a str>,
-    pub(super) kind: naga::ShaderStage,
+    pub(super) kind: ShaderStage,
 }
 
 pub(super) fn layout(
+    uses: &[Use<'_>],
+    device_features: wgpu::Features,
+    device_limits: crate::binding_array::BindingArrayLimits,
+    ray_query_limits: crate::ray_query::RayQueryLimits,
+) -> Result<Arc<LayoutRaw>, String> {
+    layout_with_hooks(uses, device_features, device_limits, ray_query_limits, wgsl_compiler_hooks())
+}
+
+pub(super) fn layout_with_hooks(
+    uses: &[Use<'_>],
+    device_features: wgpu::Features,
+    device_limits: crate::binding_array::BindingArrayLimits,
+    ray_query_limits: crate::ray_query::RayQueryLimits,
+    hooks: Option<&WgslCompilerHooks>,
+) -> Result<Arc<LayoutRaw>, String> {
+    let Some(hooks) = hooks else {
+        return Err(missing_wgsl_compiler_error("derived pipeline layout"));
+    };
+    (hooks.derive_layout)(uses, device_features, device_limits, ray_query_limits)
+}
+
+#[cfg(feature = "metal-wgsl-compiler")]
+pub(super) fn derive_layout_naga(
     uses: &[Use<'_>],
     device_features: wgpu::Features,
     device_limits: crate::binding_array::BindingArrayLimits,
@@ -35,14 +63,15 @@ pub(super) fn layout(
                 "a layout derived from a precompiled library's entry points"
             )));
         };
-        let (module, info) = ir.try_parsed()?;
+        let parsed = ir.try_parsed()?;
+        let super::wgsl_compiler::NagaParsed { module, info } =
+            super::wgsl_compiler::parsed_module(parsed)?;
         let index = entry(module, point)?;
         let used = info.get_entry_point(index);
         let visibility = match point.kind {
-            naga::ShaderStage::Vertex => wgpu::ShaderStages::VERTEX,
-            naga::ShaderStage::Fragment => wgpu::ShaderStages::FRAGMENT,
-            naga::ShaderStage::Compute => wgpu::ShaderStages::COMPUTE,
-            other => return Err(super::unsupported_message(format_args!("{other:?} shaders"))),
+            ShaderStage::Vertex => wgpu::ShaderStages::VERTEX,
+            ShaderStage::Fragment => wgpu::ShaderStages::FRAGMENT,
+            ShaderStage::Compute => wgpu::ShaderStages::COMPUTE,
         };
         for (handle, var) in module.global_variables.iter() {
             if used[handle].is_empty() { continue }
@@ -112,6 +141,7 @@ pub(super) fn layout(
 }
 
 /// Formats a layout derivation failure out of line: only a rejected pipeline pays for it.
+#[cfg(feature = "metal-wgsl-compiler")]
 #[cold]
 #[inline(never)]
 fn derive_err(args: std::fmt::Arguments<'_>) -> String {
@@ -119,8 +149,10 @@ fn derive_err(args: std::fmt::Arguments<'_>) -> String {
 }
 
 /// The index of `point`'s entry point: the named one, or the module's only one of its kind.
+#[cfg(feature = "metal-wgsl-compiler")]
 fn entry(module: &naga::Module, point: &Use<'_>) -> Result<usize, String> {
-    let mut of_kind = module.entry_points.iter().enumerate().filter(|(_, e)| e.stage == point.kind);
+    let kind = super::wgsl_compiler::to_naga_stage(point.kind);
+    let mut of_kind = module.entry_points.iter().enumerate().filter(|(_, e)| e.stage == kind);
     match point.entry {
         Some(name) => of_kind.find(|(_, e)| e.name == name).map(|(i, _)| i).ok_or_else(|| derive_err(format_args!("no entry point {name}"))),
         None => match (of_kind.next(), of_kind.next()) {
@@ -132,6 +164,7 @@ fn entry(module: &naga::Module, point: &Use<'_>) -> Result<usize, String> {
 
 /// The binding type and optional array count `var`'s declaration implies, or a validation error
 /// if unsupported, unbounded, or missing a device feature.
+#[cfg(feature = "metal-wgsl-compiler")]
 fn binding_type(
     module: &naga::Module,
     var: &naga::GlobalVariable,

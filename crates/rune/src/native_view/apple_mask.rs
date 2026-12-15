@@ -171,7 +171,7 @@ fn add_rounded_rect(path: &OwnedCgPath, rect: [f64; 4], radii: [f64; 4]) {
 ///
 /// # Safety
 /// Must be called on the UI main thread with a live `CALayer` (`clip_layer`).
-pub(super) unsafe fn apply_clip_mask(
+pub(crate) unsafe fn apply_clip_mask(
     clip_layer: &AnyObject,
     clip_w: f64,
     clip_h: f64,

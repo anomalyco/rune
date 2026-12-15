@@ -337,6 +337,7 @@ fn give_way_fractional_height_125x_no_post_settle_jump() {
                     (420.0, 560.0),
                     Env::new(true, SCALE),
                 );
+                rt.set_font_smoothing(rune::FontSmoothing::WindfoilChromium);
                 if scroll_up_pt > 0.0 {
                     rt.frame(0.0);
                     let target_y = 1942.0 + extra_body_h - scroll_up_pt;

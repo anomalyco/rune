@@ -22,6 +22,9 @@ mod abi_tests;
 pub mod cpu;
 pub mod glass;
 mod gpu;
+mod metal;
+#[cfg(test)]
+mod metal_tests;
 mod prim;
 mod render;
 mod resolve;
@@ -142,7 +145,7 @@ pub struct Scene<'a> {
     pub settings: Settings,
     /// Extra linear emission at output resolution (effect layers such as electric arcs) that enters the GI as
     /// glowing medium. Mark where it can be with [`Prim::gi_hint`] rects.
-    pub emission: Option<&'a wgpu::TextureView>,
+    pub emission: Option<&'a rune_gpu::TextureView>,
 }
 
 /// GPU time per pass in milliseconds (needs `Features::TIMESTAMP_QUERY`).
@@ -211,38 +214,38 @@ pub struct LightRenderer {
     pub height: u32,
     field_size: (u32, u32),
     gi_size: (u32, u32),
-    frame: wgpu::Buffer,
+    frame: rune_gpu::Buffer,
     prims: rune_staging::GrowBuffer,
-    lights: wgpu::Buffer,
-    cascade_u: Vec<wgpu::Buffer>,
-    own_u: Vec<wgpu::Buffer>,
-    sampler: wgpu::Sampler,
-    gbuf_pipe: wgpu::RenderPipeline,
-    gbuf_bgl: wgpu::BindGroupLayout,
-    gbuf_bg: wgpu::BindGroup,
-    field_pipe: wgpu::ComputePipeline,
-    field_bgl: wgpu::BindGroupLayout,
-    shadow_pipe: wgpu::ComputePipeline,
-    gi_bg0: wgpu::BindGroup,
-    scene_pipe: wgpu::ComputePipeline,
-    scene_bgl: wgpu::BindGroupLayout,
-    cascade_pipe: wgpu::ComputePipeline,
-    cascade_bgl: wgpu::BindGroupLayout,
-    fluence_pipe: wgpu::ComputePipeline,
-    fluence_bgl: wgpu::BindGroupLayout,
-    comp_pipe: wgpu::RenderPipeline,
-    noop_pipe: wgpu::ComputePipeline,
-    comp_bgl: wgpu::BindGroupLayout,
-    black: wgpu::TextureView,
+    lights: rune_gpu::Buffer,
+    cascade_u: Vec<rune_gpu::Buffer>,
+    own_u: Vec<rune_gpu::Buffer>,
+    sampler: rune_gpu::Sampler,
+    gbuf_pipe: rune_gpu::RenderPipeline,
+    gbuf_bgl: rune_gpu::BindGroupLayout,
+    gbuf_bg: rune_gpu::BindGroup,
+    field_pipe: rune_gpu::ComputePipeline,
+    field_bgl: rune_gpu::BindGroupLayout,
+    shadow_pipe: rune_gpu::ComputePipeline,
+    gi_bg0: rune_gpu::BindGroup,
+    scene_pipe: rune_gpu::ComputePipeline,
+    scene_bgl: rune_gpu::BindGroupLayout,
+    cascade_pipe: rune_gpu::ComputePipeline,
+    cascade_bgl: rune_gpu::BindGroupLayout,
+    fluence_pipe: rune_gpu::ComputePipeline,
+    fluence_bgl: rune_gpu::BindGroupLayout,
+    comp_pipe: rune_gpu::RenderPipeline,
+    noop_pipe: rune_gpu::ComputePipeline,
+    comp_bgl: rune_gpu::BindGroupLayout,
+    black: rune_gpu::TextureView,
     /// One black view per cascade, for `inspect` before GI runs.
-    blacks: Vec<wgpu::TextureView>,
+    blacks: Vec<rune_gpu::TextureView>,
     t: Targets,
     /// Keyed on the prim buffer and the extra emission.
-    scene_bg: BindCache<(wgpu::Buffer, Option<wgpu::TextureView>)>,
+    scene_bg: BindCache<(rune_gpu::Buffer, Option<rune_gpu::TextureView>)>,
     /// Keyed on the prim buffer, base, text and fluence.
-    comp_bg: BindCache<(wgpu::Buffer, [wgpu::TextureView; 3])>,
+    comp_bg: BindCache<(rune_gpu::Buffer, [rune_gpu::TextureView; 3])>,
     /// Made on the first timed frame.
-    query: Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>,
+    query: Option<(rune_gpu::QuerySet, rune_gpu::Buffer, rune_gpu::Buffer)>,
     /// The device has `Features::TIMESTAMP_QUERY`.
     timestamps: bool,
     /// Record pass times: set by [`LightRenderer::set_timing`] or the first [`LightRenderer::read_timings`].
@@ -259,7 +262,7 @@ pub struct LightRenderer {
     /// dither to store linear light; other non-sRGB formats receive manual sRGB encode + dither. Dynamic-range
     /// tone mapping and alpha default to [`OutputResolve::SDR_OPAQUE`] (opaque `alpha = 1.0`, `0.8 -> 1.0` soft
     /// shoulder) even on float targets; configure with [`LightRenderer::set_output_resolve`].
-    pub output_format: wgpu::TextureFormat,
+    pub output_format: rune_gpu::TextureFormat,
     output_resolve: OutputResolve,
     /// Also trace every cascade's own interval without the merge, for inspection ([`LightRenderer::inspect`]).
     pub inspect: bool,
@@ -268,18 +271,18 @@ pub struct LightRenderer {
 /// The GI pass's intermediate buffers, for inspection and visualisation. All are `Rgba16Float`.
 pub struct Inspect<'a> {
     /// Half resolution: x occluder distance, y/z nearest occluder's z range, w distance to anything the GI sees.
-    pub field: &'a wgpu::TextureView,
+    pub field: &'a rune_gpu::TextureView,
     /// gi resolution: rgb σ·L of emitters, a σ.
-    pub emission: &'a wgpu::TextureView,
+    pub emission: &'a rune_gpu::TextureView,
     /// gi resolution: rgb coverage × bounce radiance, a card coverage.
-    pub occluders: &'a wgpu::TextureView,
+    pub occluders: &'a rune_gpu::TextureView,
     /// Per level, merged with every level above: probe (px, py) direction d at texel (px·b + d mod b, py·b + d / b),
     /// b = 2^(n+1); rgb radiance, a transmittance.
-    pub merged: &'a [wgpu::TextureView],
+    pub merged: &'a [rune_gpu::TextureView],
     /// Per level, its own interval only (valid when `inspect` was on for the frame).
-    pub own: &'a [wgpu::TextureView],
+    pub own: &'a [rune_gpu::TextureView],
     /// gi resolution fluence (cascade 0's directions averaged).
-    pub fluence: &'a wgpu::TextureView,
+    pub fluence: &'a rune_gpu::TextureView,
     /// Probe grid of cascade 0 in gi texels.
     pub gi_size: (u32, u32),
     /// Output px per gi texel.
@@ -290,75 +293,76 @@ pub struct Inspect<'a> {
 impl LightRenderer {
     /// `width`×`height` device px output in `output_format`. Pass times are recorded only once timing is on
     /// ([`LightRenderer::set_timing`]) and the device has `Features::TIMESTAMP_QUERY`.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, output_format: wgpu::TextureFormat) -> LightRenderer {
-        use wgpu::ShaderStages as S;
+    pub fn new(device: &rune_gpu::Device, queue: &rune_gpu::Queue, width: u32, height: u32, output_format: rune_gpu::TextureFormat) -> LightRenderer {
+        crate::metal::register_builtin_library();
+        use rune_gpu::ShaderStages as S;
         let c = S::COMPUTE;
         let f = S::FRAGMENT;
         let vf = S::VERTEX_FRAGMENT;
-        let frame = device.create_buffer(&wgpu::BufferDescriptor {
+        let frame = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("light frame"),
             size: std::mem::size_of::<FrameU>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let prims = rune_staging::GrowBuffer::new(
             device,
             "light prims",
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
             std::mem::size_of::<Prim>(),
             256,
             0,
         );
-        let lights = device.create_buffer(&wgpu::BufferDescriptor {
+        let lights = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("lights"),
             size: (MAX_LIGHTS * std::mem::size_of::<Light>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let cascade_buf = |n: u32, merge: u32| {
-            let b = device.create_buffer(&wgpu::BufferDescriptor {
+            let b = device.create_buffer(&rune_gpu::BufferDescriptor {
                 label: Some("cascade"),
                 size: std::mem::size_of::<Cascade>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let c = Cascade { n, count: CASCADES, merge, pad1: 0 };
             queue.write_buffer(&b, 0, bytemuck::bytes_of(&c));
             b
         };
-        let cascade_u: Vec<wgpu::Buffer> = (0..CASCADES).map(|n| cascade_buf(n, 1)).collect();
-        let own_u: Vec<wgpu::Buffer> = (0..CASCADES).map(|n| cascade_buf(n, 0)).collect();
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let cascade_u: Vec<rune_gpu::Buffer> = (0..CASCADES).map(|n| cascade_buf(n, 1)).collect();
+        let own_u: Vec<rune_gpu::Buffer> = (0..CASCADES).map(|n| cascade_buf(n, 0)).collect();
+        let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("light linear"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: rune_gpu::FilterMode::Linear,
+            min_filter: rune_gpu::FilterMode::Linear,
             ..Default::default()
         });
 
         let gbuf_bgl = layout(device, "gbuf", &[bgl::uniform(0, vf), bgl::storage(1, vf)]);
         let gm = module(device, "light gbuffer", include_str!("shaders/gbuffer.wgsl"));
-        let gpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&gbuf_bgl)], immediate_size: 0 });
-        let gbuf_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let gpl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&gbuf_bgl)], immediate_size: 0 });
+        let gbuf_pipe = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("light gbuffer"),
             layout: Some(&gpl),
-            vertex: wgpu::VertexState { module: &gm, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            vertex: rune_gpu::VertexState { module: &gm, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: rune_gpu::PrimitiveState { topology: rune_gpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(rune_gpu::FragmentState {
                 module: &gm,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[
-                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba16Float, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Uint, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                    Some(rune_gpu::ColorTargetState { format: rune_gpu::TextureFormat::Rgba16Float, blend: None, write_mask: rune_gpu::ColorWrites::ALL }),
+                    Some(rune_gpu::ColorTargetState { format: rune_gpu::TextureFormat::R32Uint, blend: None, write_mask: rune_gpu::ColorWrites::ALL }),
                 ],
             }),
             multiview_mask: None,
             cache: None,
         });
 
-        let field_bgl = layout(device, "field", &[bgl::uniform(0, c), bgl::storage(1, c), bgl::store(2, wgpu::TextureViewDimension::D2)]);
+        let field_bgl = layout(device, "field", &[bgl::uniform(0, c), bgl::storage(1, c), bgl::store(2, rune_gpu::TextureViewDimension::D2)]);
         let fm = module(device, "light field", include_str!("shaders/field.wgsl"));
         let field_pipe = compute(device, "light field", &fm, "main", &[&field_bgl]);
 
@@ -371,8 +375,8 @@ impl LightRenderer {
                 bgl::f2(2, c),
                 bgl::sampler(3, c),
                 bgl::f2(4, c),
-                bgl::store(5, wgpu::TextureViewDimension::D2Array),
-                bgl::store(6, wgpu::TextureViewDimension::D2Array),
+                bgl::store(5, rune_gpu::TextureViewDimension::D2Array),
+                bgl::store(6, rune_gpu::TextureViewDimension::D2Array),
             ],
         );
         let sm = module(device, "light shadow", include_str!("shaders/shadow.wgsl"));
@@ -388,8 +392,8 @@ impl LightRenderer {
                 bgl::f2a(2, c),
                 bgl::f2(3, c),
                 bgl::sampler(4, c),
-                bgl::store(5, wgpu::TextureViewDimension::D2),
-                bgl::store(6, wgpu::TextureViewDimension::D2),
+                bgl::store(5, rune_gpu::TextureViewDimension::D2),
+                bgl::store(6, rune_gpu::TextureViewDimension::D2),
             ],
         );
         let scene_pipe = compute(device, "gi scene", &gi_module(device, "gi scene", "scene"), "scene", &[&gi_bgl0, &scene_bgl]);
@@ -403,13 +407,13 @@ impl LightRenderer {
                 bgl::f2(3, c),
                 bgl::sampler(4, c),
                 bgl::f2(5, c),
-                bgl::store(6, wgpu::TextureViewDimension::D2),
+                bgl::store(6, rune_gpu::TextureViewDimension::D2),
                 bgl::f2(7, c),
             ],
         );
         let cascade_pipe =
             compute(device, "gi cascade", &gi_module(device, "gi cascade", "cascades"), "cascade", &[&gi_bgl0, &cascade_bgl]);
-        let fluence_bgl = layout(device, "gi fluence", &[bgl::f2(0, c), bgl::store(1, wgpu::TextureViewDimension::D2)]);
+        let fluence_bgl = layout(device, "gi fluence", &[bgl::f2(0, c), bgl::store(1, rune_gpu::TextureViewDimension::D2)]);
         let fluence_pipe =
             compute(device, "gi fluence", &gi_module(device, "gi fluence", "fluence"), "fluence", &[&gi_bgl0, &fluence_bgl]);
 
@@ -432,19 +436,19 @@ impl LightRenderer {
             ],
         );
         let cm = module(device, "light composite", include_str!("shaders/composite.wgsl"));
-        let cpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&comp_bgl)], immediate_size: 0 });
-        let comp_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let cpl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&comp_bgl)], immediate_size: 0 });
+        let comp_pipe = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("light composite"),
             layout: Some(&cpl),
-            vertex: wgpu::VertexState { module: &cm, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState::default(),
+            vertex: rune_gpu::VertexState { module: &cm, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: rune_gpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(rune_gpu::FragmentState {
                 module: &cm,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: output_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(rune_gpu::ColorTargetState { format: output_format, blend: None, write_mask: rune_gpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
             cache: None,
@@ -453,12 +457,12 @@ impl LightRenderer {
         let noop_pipe = compute(device, "light ts marker", &module(device, "noop", "@compute @workgroup_size(1) fn noop() {}"), "noop", &[]);
         let gbuf_bg = bind(device, &gbuf_bgl, [frame.as_entire_binding(), prims.as_entire_binding()]);
         let gi_bg0 = bind(device, &gi_bgl0, [frame.as_entire_binding()]);
-        let black = texture(device, "light black", 1, 1, 1, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        let black = texture(device, "light black", 1, 1, 1, rune_gpu::TextureFormat::Rgba16Float, rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST);
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &black, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            rune_gpu::TexelCopyTextureInfo { texture: &black, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
             &[0u8; 8],
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) },
-            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) },
+            rune_gpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
         let black = black.create_view(&Default::default());
 
@@ -498,7 +502,7 @@ impl LightRenderer {
             scene_bg: BindCache::new(),
             comp_bg: BindCache::new(),
             query: None,
-            timestamps: device.features().contains(wgpu::Features::TIMESTAMP_QUERY),
+            timestamps: device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY),
             timing: AtomicBool::new(false),
             timed: false,
             timed_gi: false,
@@ -512,7 +516,7 @@ impl LightRenderer {
     }
 
     /// The half-resolution visibility texture (2 layers × 4 lights), for debugging and the CPU reference check.
-    pub fn visibility_texture(&self) -> &wgpu::Texture {
+    pub fn visibility_texture(&self) -> &rune_gpu::Texture {
         &self.t.vis_tex
     }
 

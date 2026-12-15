@@ -208,6 +208,7 @@ pub(crate) enum Event {
     /// Network reachability or path properties changed (`ConnectivityManager`).
     NetworkStatusChanged(crate::NetworkStatus),
     /// System 12/24-hour preference changed (`DateFormat.is24HourFormat(context)`).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     HourCycleChanged(crate::HourCycle),
     /// System Back button or gesture pressed (API < 34).
     BackPressed,
@@ -246,6 +247,7 @@ pub(crate) enum Event {
     /// `TRIM_MEMORY_COMPLETE`).
     TrimMemory(i32),
     /// Android `ACTION_TIMEZONE_CHANGED`, `ACTION_TIME_CHANGED`, or `ACTION_DATE_CHANGED`.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     ClockChanged(crate::ClockChangeKind),
     /// Activity destroyed permanently (`isChangingConfigurations == false`, or parked host abandoned).
     Destroy,

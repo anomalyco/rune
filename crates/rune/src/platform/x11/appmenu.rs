@@ -6,13 +6,13 @@
 //! read/write/delete runs under `#[cfg(x11)]` on the shared `X11Connection`.
 
 /// X11 window property holding the `com.canonical.dbusmenu` D-Bus service name.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(x11), allow(dead_code))]
 pub(crate) const PROP_SERVICE_NAME: &[u8] = b"_KDE_NET_WM_APPMENU_SERVICE_NAME";
 /// X11 window property holding the `com.canonical.dbusmenu` D-Bus object path.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(x11), allow(dead_code))]
 pub(crate) const PROP_OBJECT_PATH: &[u8] = b"_KDE_NET_WM_APPMENU_OBJECT_PATH";
 /// X11 `UTF8_STRING` property type atom name.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(x11), allow(dead_code))]
 pub(crate) const ATOM_UTF8_STRING: &[u8] = b"UTF8_STRING";
 
 /// Interned X11 atoms for KDE/Canonical AppMenu window properties, cached once per
@@ -93,6 +93,13 @@ impl X11AppMenuState {
         if self.announced.take().is_some() {
             delete(self.window_id);
         }
+    }
+
+    /// Drops local announcement tracking without issuing X11 `DeleteProperty` calls (used when
+    /// the X11 window has already been destroyed externally).
+    #[cfg(x11)]
+    pub(crate) fn discard_announced(&mut self) {
+        self.announced = None;
     }
 }
 
@@ -208,6 +215,11 @@ mod native {
         /// Deletes `_KDE_NET_WM_APPMENU_*` properties from the X11 window if previously written.
         pub(crate) fn clear_address(&mut self) {
             self.state.clear_with(delete_properties);
+        }
+
+        /// Marks the X11 window already destroyed so `clear_address` / `Drop` skip `DeleteProperty`.
+        pub(crate) fn mark_window_destroyed(&mut self) {
+            self.state.discard_announced();
         }
     }
 

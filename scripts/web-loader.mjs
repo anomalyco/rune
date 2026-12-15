@@ -8,6 +8,8 @@ export const FALLBACK_ATTEMPTED_KEY = 'rune:gpu-fallback-webgl-attempted';
 export const FORCE_WEBGL_GLOBAL = '__runeForceWebGL';
 export const WEBGPU_READY_GLOBAL = '__runeWebGpuReady';
 
+const BUILD_VERSIONS = null;
+
 function safeSessionStorage(storage) {
     if (storage !== undefined) return storage;
     try {
@@ -136,16 +138,24 @@ export async function selectGpuVariant(options = {}) {
 /**
  * Returns the JS module and wasm binary paths for a chosen variant.
  */
-export function variantPaths(variant, { baseUrl = '.', cacheBust } = {}) {
+export function variantPaths(variant, { baseUrl = '.', cacheBust, versions = BUILD_VERSIONS } = {}) {
     const base = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
-    const stem = variant === 'webgl' ? 'app-webgl' : 'app';
-    const suffix = cacheBust !== undefined && cacheBust !== null && cacheBust !== ''
-        ? `?v=${encodeURIComponent(String(cacheBust))}`
+    const key = variant === 'webgl' ? 'webgl' : 'webgpu';
+    const stem = key === 'webgl' ? 'app-webgl' : 'app';
+    const hasCacheBust = cacheBust !== undefined && cacheBust !== null && cacheBust !== '';
+    const entry = !hasCacheBust && versions && typeof versions === 'object' ? versions[key] : null;
+    const jsVersion = hasCacheBust ? cacheBust : entry?.js;
+    const wasmVersion = hasCacheBust ? cacheBust : entry?.wasm;
+    const jsSuffix = jsVersion !== undefined && jsVersion !== null && jsVersion !== ''
+        ? `?v=${encodeURIComponent(String(jsVersion))}`
+        : '';
+    const wasmSuffix = wasmVersion !== undefined && wasmVersion !== null && wasmVersion !== ''
+        ? `?v=${encodeURIComponent(String(wasmVersion))}`
         : '';
     return {
-        variant: variant === 'webgl' ? 'webgl' : 'webgpu',
-        js: `${base}/${stem}.js${suffix}`,
-        wasm: `${base}/${stem}_bg.wasm${suffix}`,
+        variant: key,
+        js: `${base}/${stem}.js${jsSuffix}`,
+        wasm: `${base}/${stem}_bg.wasm${wasmSuffix}`,
     };
 }
 
@@ -184,6 +194,13 @@ export function attachInitFallbackReload(options = {}) {
     return () => target.removeEventListener?.('runegpufallback', onFallback);
 }
 
+function resolveWasmUrl(wasmPath) {
+    if (wasmPath.startsWith('/') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(wasmPath)) {
+        return wasmPath;
+    }
+    return new URL(wasmPath, import.meta.url).href;
+}
+
 async function loadVariant(variant, options) {
     applyRendererHint(variant, options);
     const paths = variantPaths(variant, options);
@@ -193,8 +210,7 @@ async function loadVariant(variant, options) {
     if (typeof init !== 'function') {
         throw new Error(`Rune variant ${paths.js} did not export a default init function`);
     }
-    const hasCacheBust = options.cacheBust !== undefined && options.cacheBust !== null && options.cacheBust !== '';
-    await (hasCacheBust ? init({ module_or_path: paths.wasm }) : init());
+    await (paths.wasm.includes('?v=') ? init({ module_or_path: resolveWasmUrl(paths.wasm) }) : init());
     return paths;
 }
 

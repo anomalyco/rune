@@ -35,6 +35,7 @@ impl OverlayCore {
         self.carry_out(app, effects);
         if was_drawing && !self.presence.drawing() {
             self.discard_after_presented_on_hide(app);
+            self.fail_after_committed(app);
         }
     }
 
@@ -47,6 +48,7 @@ impl OverlayCore {
         self.carry_out(app, effects);
         if was_drawing && !self.presence.drawing() {
             self.discard_after_presented_on_hide(app);
+            self.fail_after_committed(app);
         }
         #[cfg(target_os = "windows")]
         if let Presence::FadingOut { until, length, .. } = self.presence {
@@ -90,6 +92,8 @@ impl OverlayCore {
             live.reset_damage();
             #[cfg(target_os = "macos")]
             if let Some(pacing) = &mut live.pacing { pacing.stop(); }
+            #[cfg(target_os = "windows")]
+            live.compositor_pace.stop();
         }
         app.set_live_visible(false);
         self.backoff_step(crate::window::BackoffEvent::Lapsed);
@@ -109,6 +113,8 @@ impl OverlayCore {
     /// Records a visible frame reaching the screen so unused pools are given back once the
     /// overlay rests.
     pub(in crate::overlay) fn note_presented(&mut self, now: Instant) {
+        #[cfg(target_os = "macos")]
+        crate::window::rest::note_active_frame_at(now);
         self.note_presented_with(now, crate::window::rest::low_memory());
     }
 

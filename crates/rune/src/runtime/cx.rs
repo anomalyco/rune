@@ -128,6 +128,7 @@ pub(crate) struct CxCore {
     pub(super) system_reduced_motion: bool,
     pub(super) double_click_interval: f64,
     pub(super) pointer_locked: bool,
+    pub(super) window_focused: bool, pub(super) window_focused_read: std::cell::Cell<bool>,
     pub(super) pointer_mode: crate::PointerMode,
     pub(super) reduced_motion: bool,
     pub(crate) time_scale: f32,
@@ -235,7 +236,7 @@ impl CxCore {
         for (dst, src) in [
             (&self.a11y_read, &other.a11y_read),
             (&self.caret_read, &other.caret_read),
-            (&self.wm_state_read, &other.wm_state_read),
+            (&self.wm_state_read, &other.wm_state_read), (&self.window_focused_read, &other.window_focused_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
             (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read),
@@ -350,11 +351,31 @@ impl CxCore {
     pub(crate) fn reduced_motion(&mut self, on: bool) { self.reduced_motion = on; }
     pub(crate) fn time_scale(&mut self, scale: f32) { self.time_scale = if scale.is_nan() { 1.0 } else { scale.clamp(0.0, 8.0) }; }
     pub(crate) fn zoom(&mut self, k: f32) { self.zoom = super::zoom::clamp(k); }
+    pub(crate) fn window_focused(&self) -> bool {
+        self.window_focused_read.set(true);
+        crate::memo::read_window_focused(self.window_focused);
+        self.window_focused
+    }
     pub(crate) fn caret(&self, key: &str) -> Option<[f32; 4]> {
         self.caret_read.set(true);
         let rect = caret_of(&self.caret, key);
         crate::memo::read_caret(key, rect);
         rect
+    }
+    #[inline(never)]
+    pub(crate) fn a11y_active(&self) -> bool {
+        self.a11y_read.set(true);
+        self.a11y_active
+    }
+    #[inline(never)]
+    pub(crate) fn is_app_dragging(&self) -> bool {
+        self.app_drag_read.set(self.app_drag_read.get() | APP_DRAG_READ_STATE);
+        crate::app_drag::is_globally_active()
+    }
+    #[inline(never)]
+    pub(crate) fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
+        self.app_drag_read.set(self.app_drag_read.get() | APP_DRAG_READ_STATE | APP_DRAG_READ_POINTER);
+        crate::app_drag::active_info_at(self.app_drag_pointer)
     }
 }
 
@@ -385,10 +406,7 @@ impl<S> Cx<S> {
     /// Check before building accessibility-only proxy elements, and include it in the version
     /// of any memo that depends on it. The view rebuilds when the active state changes.
     #[inline(always)]
-    pub fn a11y_active(&self) -> bool {
-        self.core.a11y_read.set(true);
-        self.core.a11y_active
-    }
+    pub fn a11y_active(&self) -> bool { self.core.a11y_active() }
 
     cx_core_forwarders! { @mut
         pub(crate) fn set_env(env: Env);
@@ -702,6 +720,14 @@ impl<S> Cx<S> {
         /// assert!(rt.pointer_locked());
         /// ```
         pub fn pointer_locked() -> bool;
+        /// Whether this window currently has OS focus (matching
+        /// [`Runtime::window_focused`](crate::Runtime::window_focused)).
+        ///
+        /// Lazy read-tracked: views, `memo`, `region`, and
+        /// [`RetainedRegion`](crate::RetainedRegion) builders that read this rebuild
+        /// automatically when focus changes, while non-reading views and sibling memos
+        /// incur zero extra commits.
+        pub fn window_focused() -> bool;
         /// The programmatic pointer mode currently applied by this window
         /// ([`PointerMode`](crate::PointerMode), requested via
         /// [`Tx::set_pointer_mode`](crate::Tx::set_pointer_mode)).
@@ -747,10 +773,7 @@ impl<S> Cx<S> {
     /// A view that reads this re-runs when a drag starts or ends without rebuilding on every
     /// pointer move.
     #[inline]
-    pub fn is_app_dragging(&self) -> bool {
-        self.core.app_drag_read.set(self.core.app_drag_read.get() | APP_DRAG_READ_STATE);
-        crate::app_drag::is_globally_active()
-    }
+    pub fn is_app_dragging(&self) -> bool { self.core.is_app_dragging() }
 
     /// Read-only snapshot of the currently active in-app payload drag session (including
     /// [`ActiveAppDragInfo::pointer`](crate::ActiveAppDragInfo::pointer) in this window's logical
@@ -759,10 +782,7 @@ impl<S> Cx<S> {
     /// A view that reads this re-runs when a drag starts, ends, or moves in this window so apps
     /// can react to drag state or render custom overlays alongside Rune's built-in drag preview.
     #[inline]
-    pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
-        self.core.app_drag_read.set(self.core.app_drag_read.get() | APP_DRAG_READ_STATE | APP_DRAG_READ_POINTER);
-        crate::app_drag::active_info_at(self.core.app_drag_pointer)
-    }
+    pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> { self.core.active_app_drag() }
 }
 
 /// [`Cx::caret`] for the caret `caret` (the focused field's path and rect).

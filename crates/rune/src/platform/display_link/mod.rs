@@ -21,6 +21,7 @@
 mod backend;
 mod callback;
 mod slots;
+mod stats;
 #[cfg(test)]
 mod tests;
 mod timing;
@@ -34,11 +35,12 @@ use winit::window::Window;
 
 use self::backend::{NativeBackend, create_backend, host_clock_frequency, power_state};
 use self::callback::{Callback, INITIAL_PERIOD_NS};
+pub(crate) use self::stats::DisplayLinkStats;
 use self::timing::millihertz_period_ns;
 pub(crate) use super::display_link_machine::Opportunity;
 use super::display_link_machine::{
-    ClaimRollback, DisplayLinkCore, LinkEffect, PacingSkip, PromotionWatchdog,
-    PromotionWatchdogEvent, pacing_of, step_promotion_watchdog,
+    ClaimRollback, DisplayLinkCore, LinkEffect, PromotionWatchdog, PromotionWatchdogEvent,
+    pacing_of, step_promotion_watchdog,
 };
 use super::macos::display_link_recovery::{
     AttachmentEffect, AttachmentEvent, AttachmentState, DisplayWakeObserver, WakeSignal, retry_due,
@@ -52,184 +54,15 @@ use crate::time::Instant;
 
 static NEXT_DISPLAY_LINK_ID: AtomicU64 = AtomicU64::new(1);
 
-#[inline]
-const fn skip_to_pacing_code(skip: PacingSkip) -> crate::frame::stage::FramePacingCode {
-    match skip {
-        PacingSkip::Stale => crate::frame::stage::FramePacingCode::SkipStale,
-        PacingSkip::SubmitGap => crate::frame::stage::FramePacingCode::SkipSubmitGap,
-        PacingSkip::TargetGap => crate::frame::stage::FramePacingCode::SkipTargetGap,
-        PacingSkip::Drain => crate::frame::stage::FramePacingCode::SkipDrain,
-    }
-}
-
-#[inline]
-const fn duration_us_u32(d: Duration) -> u32 {
-    let us = d.as_micros();
-    if us > u32::MAX as u128 {
-        u32::MAX
-    } else {
-        us as u32
-    }
-}
-
-/// Zero-allocation monotonic display-link admission, unclaim, skip, and transactional counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DisplayLinkStats {
-    pub admitted_tick: u64,
-    pub admitted_rested: u64,
-    pub admitted_urgent: u64,
-    pub admitted_slot_retry: u64,
-    pub quiet_unclaimed: u64,
-    pub display_link_skips_stale: u64,
-    pub display_link_skips_submit_gap: u64,
-    pub display_link_skips_target_gap: u64,
-    pub display_link_skips_drain: u64,
-    pub transactional_presents: u64,
-    pub last_pacing_code: crate::frame::stage::FramePacingCode,
-    pending_gate_skips: [u32; 4],
-}
-
-impl DisplayLinkStats {
-    pub(crate) fn record_claim(
-        &mut self,
-        opp: Opportunity,
-        skip: Option<PacingSkip>,
-        slot_retry: bool,
-        observe_gate_skips: bool,
-    ) {
-        if let Some(reason) = skip {
-            match reason {
-                PacingSkip::Stale => {
-                    self.display_link_skips_stale = self.display_link_skips_stale.saturating_add(1);
-                    if observe_gate_skips {
-                        self.pending_gate_skips[0] = self.pending_gate_skips[0].saturating_add(1);
-                    }
-                }
-                PacingSkip::SubmitGap => {
-                    self.display_link_skips_submit_gap =
-                        self.display_link_skips_submit_gap.saturating_add(1);
-                    if observe_gate_skips {
-                        self.pending_gate_skips[1] = self.pending_gate_skips[1].saturating_add(1);
-                    }
-                }
-                PacingSkip::TargetGap => {
-                    self.display_link_skips_target_gap =
-                        self.display_link_skips_target_gap.saturating_add(1);
-                    if observe_gate_skips {
-                        self.pending_gate_skips[2] = self.pending_gate_skips[2].saturating_add(1);
-                    }
-                }
-                PacingSkip::Drain => {
-                    self.display_link_skips_drain = self.display_link_skips_drain.saturating_add(1);
-                    if observe_gate_skips {
-                        self.pending_gate_skips[3] = self.pending_gate_skips[3].saturating_add(1);
-                    }
-                }
-            }
-        }
-        match opp {
-            Opportunity::Wait => {
-                self.last_pacing_code = skip.map_or(
-                    crate::frame::stage::FramePacingCode::Unknown,
-                    skip_to_pacing_code,
-                );
-            }
-            Opportunity::Tick(_) | Opportunity::Now | Opportunity::UrgentNow if slot_retry => {
-                self.admitted_slot_retry = self.admitted_slot_retry.saturating_add(1);
-                self.last_pacing_code = crate::frame::stage::FramePacingCode::SlotRetry;
-            }
-            Opportunity::Tick(_) => {
-                self.admitted_tick = self.admitted_tick.saturating_add(1);
-                self.last_pacing_code = crate::frame::stage::FramePacingCode::Tick;
-            }
-            Opportunity::Now => {
-                self.admitted_rested = self.admitted_rested.saturating_add(1);
-                self.last_pacing_code = crate::frame::stage::FramePacingCode::RestedNow;
-            }
-            Opportunity::UrgentNow => {
-                self.admitted_urgent = self.admitted_urgent.saturating_add(1);
-                self.last_pacing_code = crate::frame::stage::FramePacingCode::UrgentNow;
-            }
-        }
-    }
-
-    pub(crate) fn record_unclaim(&mut self) {
-        self.quiet_unclaimed = self.quiet_unclaimed.saturating_add(1);
-        self.last_pacing_code = crate::frame::stage::FramePacingCode::QuietUnclaimed;
-    }
-
-    pub(crate) fn record_transactional(&mut self) {
-        self.transactional_presents = self.transactional_presents.saturating_add(1);
-    }
-
-    pub(crate) fn drain_gate_skips(
-        &mut self,
-        mut emit: impl FnMut(crate::frame::stage::FramePacingCode),
-    ) {
-        let codes = [
-            crate::frame::stage::FramePacingCode::SkipStale,
-            crate::frame::stage::FramePacingCode::SkipSubmitGap,
-            crate::frame::stage::FramePacingCode::SkipTargetGap,
-            crate::frame::stage::FramePacingCode::SkipDrain,
-        ];
-        for (slot, code) in self.pending_gate_skips.iter_mut().zip(codes) {
-            let count = std::mem::take(slot);
-            for _ in 0..count {
-                emit(code);
-            }
-        }
-    }
-
-    pub(crate) const fn saturating_add(self, other: Self) -> Self {
-        Self {
-            admitted_tick: self.admitted_tick.saturating_add(other.admitted_tick),
-            admitted_rested: self.admitted_rested.saturating_add(other.admitted_rested),
-            admitted_urgent: self.admitted_urgent.saturating_add(other.admitted_urgent),
-            admitted_slot_retry: self
-                .admitted_slot_retry
-                .saturating_add(other.admitted_slot_retry),
-            quiet_unclaimed: self.quiet_unclaimed.saturating_add(other.quiet_unclaimed),
-            display_link_skips_stale: self
-                .display_link_skips_stale
-                .saturating_add(other.display_link_skips_stale),
-            display_link_skips_submit_gap: self
-                .display_link_skips_submit_gap
-                .saturating_add(other.display_link_skips_submit_gap),
-            display_link_skips_target_gap: self
-                .display_link_skips_target_gap
-                .saturating_add(other.display_link_skips_target_gap),
-            display_link_skips_drain: self
-                .display_link_skips_drain
-                .saturating_add(other.display_link_skips_drain),
-            transactional_presents: self
-                .transactional_presents
-                .saturating_add(other.transactional_presents),
-            last_pacing_code: other.last_pacing_code,
-            pending_gate_skips: [0; 4],
-        }
-    }
-
-    pub(crate) const fn to_snapshot(
-        self,
-        producer_id: u64,
-        hw_period: Duration,
-        effective_period: Duration,
-    ) -> crate::frame::stage::PacingFastPathSnapshot {
-        let mut snap = crate::frame::stage::PacingFastPathSnapshot::new().with_producer(producer_id);
-        snap.hw_period_us = duration_us_u32(hw_period);
-        snap.effective_period_us = duration_us_u32(effective_period);
-        snap.admitted_tick = self.admitted_tick;
-        snap.admitted_rested = self.admitted_rested;
-        snap.admitted_urgent = self.admitted_urgent;
-        snap.admitted_slot_retry = self.admitted_slot_retry;
-        snap.quiet_unclaimed = self.quiet_unclaimed;
-        snap.display_link_skips_stale = self.display_link_skips_stale;
-        snap.display_link_skips_submit_gap = self.display_link_skips_submit_gap;
-        snap.display_link_skips_target_gap = self.display_link_skips_target_gap;
-        snap.display_link_skips_drain = self.display_link_skips_drain;
-        snap.transactional_presents = self.transactional_presents;
-        snap
-    }
+/// Saved pre-claim state so an unchanged quiet `DisplayTick` can release its vsync slot without
+/// advancing `last_target`, shifting `CADisplayLink` phase, losing the tick/interval, or dropping
+/// the prior frame's CPU measurement.
+pub(super) struct LastClaim {
+    pub(super) rollback: ClaimRollback,
+    pub(super) consumed: Option<(u64, u64)>,
+    pub(super) claimed_interval: Option<Duration>,
+    pub(super) ca_phase_shift: bool,
+    pub(super) consumed_cpu_work: Option<Duration>,
 }
 
 pub(crate) struct DisplayLink {
@@ -246,8 +79,9 @@ pub(crate) struct DisplayLink {
     screen_max_hz: Option<f64>,
     last_power_check: Option<Instant>,
     /// Saved rollback for the most recent `next_frame_with_retry` claim so an unchanged quiet
-    /// `DisplayTick` can release the vsync slot without advancing `last_target` or losing the tick.
-    last_claim: Option<(ClaimRollback, Option<(u64, u64)>)>,
+    /// `DisplayTick` can release the vsync slot without advancing `last_target` or losing the tick
+    /// or its delivered interval.
+    last_claim: Option<LastClaim>,
     /// True only once the host explicitly configures/updates window focus (`with_focused` or
     /// `set_focused`), keeping unfocused non-activating overlays out of watchdog rebuilds.
     focus_tracked: bool,
@@ -259,6 +93,9 @@ pub(crate) struct DisplayLink {
     stats: DisplayLinkStats,
     cadence_watchdog: ProMotionWatchdog,
     last_cpu_work: Option<Duration>,
+    ca_phase_shift: bool,
+    pub(super) last_tick_interval: Option<Duration>,
+    pub(super) unclaimed_tick_interval: Option<(u64, Duration)>,
 }
 
 static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -403,6 +240,9 @@ impl DisplayLink {
             stats: DisplayLinkStats::default(),
             cadence_watchdog: ProMotionWatchdog::new(),
             last_cpu_work: None,
+            ca_phase_shift: false,
+            last_tick_interval: None,
+            unclaimed_tick_interval: None,
         };
         pacing.apply_display(window);
         Some(pacing)
@@ -432,6 +272,7 @@ impl DisplayLink {
         }
         self.callback.reset();
         self.prev_watchdog_tick = None;
+        self.unclaimed_tick_interval = None;
         self.wake_signal.set_hw_running(false);
     }
 
@@ -439,6 +280,9 @@ impl DisplayLink {
         self.last_claim = None;
         self.prev_watchdog_tick = None;
         self.last_cpu_work = None;
+        self.ca_phase_shift = false;
+        self.last_tick_interval = None;
+        self.unclaimed_tick_interval = None;
         self.cadence_watchdog.reset_streak();
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
@@ -450,6 +294,8 @@ impl DisplayLink {
 
     fn record_attachment_failure(&mut self, what: &str, status: i32) {
         self.last_claim = None;
+        self.last_tick_interval = None;
+        self.unclaimed_tick_interval = None;
         let now = crate::time::now();
         for effect in step_attachment(&mut self.attachment, AttachmentEvent::Failed { status }) {
             match effect {
@@ -657,6 +503,13 @@ impl DisplayLink {
         self.sync_promotion(at);
     }
 
+    /// Records the most recent non-transactional frame's post-acquire CPU work so
+    /// `ProMotionWatchdog` retains CPU-budget evidence even after `Opportunity::Now` or
+    /// `Opportunity::UrgentNow` submissions that do not enter FIFO drain tracking.
+    pub(crate) fn note_cpu_work(&mut self, cpu_work: Duration) {
+        self.last_cpu_work = Some(cpu_work);
+    }
+
     pub(crate) fn note_submitted(
         &mut self,
         drawable_seq: u64,
@@ -664,8 +517,10 @@ impl DisplayLink {
         cpu_work: Duration,
     ) {
         self.last_cpu_work = Some(cpu_work);
+        let tick_interval = self.last_tick_interval.take();
         self.sync_period();
-        self.core.note_submitted(drawable_seq, target, cpu_work);
+        self.core
+            .note_submitted_with_interval(drawable_seq, target, cpu_work, tick_interval);
     }
 
     pub(crate) fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) {
@@ -675,6 +530,7 @@ impl DisplayLink {
 
     pub(crate) fn note_transactional_frame(&mut self) {
         self.last_cpu_work = None;
+        self.last_tick_interval = None;
         self.cadence_watchdog.reset_streak();
         self.core.note_transactional_frame();
         self.stats.record_transactional();
@@ -691,7 +547,9 @@ impl DisplayLink {
 
     #[inline]
     pub(crate) fn stats(&self) -> DisplayLinkStats {
-        self.stats
+        let mut stats = self.stats;
+        stats.drain = self.core.drain_diagnostics();
+        stats
     }
 
     #[inline]
@@ -723,7 +581,7 @@ impl DisplayLink {
     #[inline]
     pub(crate) fn pacing_snapshot(&self, now: Instant) -> crate::frame::stage::PacingFastPathSnapshot {
         let core = self.synced_core();
-        self.stats
+        self.stats()
             .to_snapshot(self.id, core.hw_period(), core.frame_period_at(now))
     }
 }

@@ -23,6 +23,8 @@ use report::{
     report_device_lost, should_log_uncaptured,
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use report::DIAGNOSTIC_TEST_LOCK;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use report::{PRINTED, enable_uncaptured_logging_for_test, print_once};
 
 /// Shared callback state owned by a [`Gpu`] and cloned into a [`super::Renderer`]'s [`GpuHost`].
@@ -144,6 +146,8 @@ pub(crate) struct GpuCallbacks {
     recover: RecoverHooks,
     #[cfg(target_arch = "wasm32")]
     web: Arc<Mutex<Option<crate::platform::web::health::WebRestore>>>,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    web_canvas_profile: Arc<Mutex<crate::platform::web_math::WebGpuCanvasProfile>>,
 }
 
 /// Host GPU handles and callback state attached to a [`super::Renderer`] for [`crate::compose::Frame`].
@@ -213,6 +217,8 @@ impl GpuCallbacks {
             recover,
             #[cfg(target_arch = "wasm32")]
             web: Arc::default(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            web_canvas_profile: Arc::default(),
         };
         if draws_surfaces {
             callbacks.install_surface_error_policy(device);
@@ -334,9 +340,24 @@ impl GpuCallbacks {
         Arc::clone(&self.lost)
     }
 
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn error_gen_flag(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.error_gen)
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn set_web_restore(&self, restore: crate::platform::web::health::WebRestore) {
         *self.web.lock().unwrap_or_else(|e| e.into_inner()) = Some(restore);
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn web_canvas_profile(&self) -> crate::platform::web_math::WebGpuCanvasProfile {
+        *self.web_canvas_profile.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn set_web_canvas_profile(&self, profile: crate::platform::web_math::WebGpuCanvasProfile) {
+        *self.web_canvas_profile.lock().unwrap_or_else(|e| e.into_inner()) = profile;
     }
 
     /// Re-installs Rune's device-lost and (where enabled) uncaptured-error callbacks on `device`.

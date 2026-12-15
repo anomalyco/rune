@@ -407,7 +407,9 @@ impl Renderer<'_> {
             if !t.rows.is_empty() {
                 let mut rows = col().key("tbc").w_full().clip_rounded(body.radius);
                 if windowed_body {
-                    rows = rows.child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
+                    rows = rows
+                        .child_exit(rune::Transition::none())
+                        .child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
                 } else {
                     for i in 0..t.rows.len() {
                         rows = rows.child(data.body(self, &geom, i));
@@ -447,7 +449,9 @@ impl Renderer<'_> {
             let head = data.head(self, &geom);
             frame = frame.child(if windowed_body { head.row_index(1) } else { head });
             if windowed_body {
-                frame = frame.child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
+                frame = frame
+                    .child_exit(rune::Transition::none())
+                    .child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
             } else {
                 for i in 0..t.rows.len() {
                     frame = frame.child(self.table_rule(Some(i), false)).child(data.body(self, &geom, i));
@@ -477,7 +481,7 @@ impl Renderer<'_> {
             // Capped at the natural width either way, so a row still streaming in can't widen
             // the frame in the viewport's max-content pass and shift every column.
             let frame = if s.table_full_width { frame.max_w(prose_cap.unwrap_or(card)) } else { frame.w(card) };
-            let mut viewport = col().key("scroll").w_full();
+            let mut viewport = col().w_full();
             if let Some(cap) = prose_cap {
                 viewport = viewport.max_w(cap).self_center();
             } else if !s.table_full_width {

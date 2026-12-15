@@ -130,3 +130,242 @@ fn group_bands_keep_rounding_hair_overlaps_separate() {
     assert_eq!(touching_bands.len(), 1);
     assert_eq!(super::pick_band_text(&touching, &touching_bands, Some(2), 120.0, 110.0), Some(2));
 }
+
+#[test]
+fn copy_join_size_and_blank_line_joining() {
+    use super::CopyJoin;
+    use crate::el::TextSpec;
+
+    #[cfg(target_pointer_width = "64")]
+    assert!(
+        std::mem::size_of::<CopyJoin>() <= 48,
+        "CopyJoin grew past 48 bytes: {}",
+        std::mem::size_of::<CopyJoin>()
+    );
+
+    let spec = |s: &str, breaks: [u8; 2]| {
+        let mut t = TextSpec::new(s.into());
+        t.cold.copy_breaks = breaks;
+        t
+    };
+
+    // Single blank line between lines (default [1, 1]): "A\n\nB"
+    let mut j = CopyJoin::default();
+    let a = spec("A", [1, 1]);
+    let empty = spec("", [1, 1]);
+    let b = spec("B", [1, 1]);
+    assert!(!j.push(&a, 0..1, "A", false, usize::MAX));
+    j.push_empty(&empty, false);
+    assert!(!j.push(&b, 0..1, "B", false, usize::MAX));
+    assert_eq!(j.finish(), "A\n\nB");
+
+    // Multiple consecutive blank lines: ["A", "", "", "B"] -> "A\n\n\nB"
+    let mut j = CopyJoin::default();
+    assert!(!j.push(&a, 0..1, "A", false, usize::MAX));
+    j.push_empty(&empty, false);
+    j.push_empty(&empty, false);
+    assert!(!j.push(&b, 0..1, "B", false, usize::MAX));
+    assert_eq!(j.finish(), "A\n\n\nB");
+
+    // Leading and trailing empties never emit leading/trailing newlines; single partial piece still drops prefix.
+    let mut j = CopyJoin::default();
+    let mut prefixed = spec("hello", [1, 1]);
+    prefixed.cold.copy_prefix = Some("- ".into());
+    j.push_empty(&empty, false);
+    assert!(!j.push(&prefixed, 0..2, "he", false, usize::MAX));
+    j.push_empty(&empty, false);
+    assert_eq!(j.finish(), "he");
+
+    // Only empties produce empty output.
+    let mut j = CopyJoin::default();
+    j.push_empty(&empty, false);
+    j.push_empty(&empty, false);
+    assert_eq!(j.finish(), "");
+
+    // copy_breaks(0, 2) on every line: 1 empty row -> 2 newlines, 2 empty rows -> 3 newlines.
+    let a02 = spec("A", [0, 2]);
+    let e02 = spec("", [0, 2]);
+    let b02 = spec("B", [0, 2]);
+    let mut j = CopyJoin::default();
+    assert!(!j.push(&a02, 0..1, "A", false, usize::MAX));
+    j.push_empty(&e02, false);
+    assert!(!j.push(&b02, 0..1, "B", false, usize::MAX));
+    assert_eq!(j.finish(), "A\n\nB");
+
+    let mut j = CopyJoin::default();
+    assert!(!j.push(&a02, 0..1, "A", false, usize::MAX));
+    j.push_empty(&e02, false);
+    j.push_empty(&e02, false);
+    assert!(!j.push(&b02, 0..1, "B", false, usize::MAX));
+    assert_eq!(j.finish(), "A\n\n\nB");
+
+    // copy_breaks(0, 3) on row A with 1 empty row -> max(step_want=3, row_steps=2) == 3 newlines.
+    let a03 = spec("A", [0, 3]);
+    let mut j = CopyJoin::default();
+    assert!(!j.push(&a03, 0..1, "A", false, usize::MAX));
+    j.push_empty(&empty, false);
+    assert!(!j.push(&b, 0..1, "B", false, usize::MAX));
+    assert_eq!(j.finish(), "A\n\n\nB");
+
+    // Empty [2, 2] block between [2, 2] paragraphs stays "Before.\n\nAfter.".
+    let p0 = spec("Before.", [2, 2]);
+    let pe = spec("", [2, 2]);
+    let p1 = spec("After.", [2, 2]);
+    let mut j = CopyJoin::default();
+    assert!(!j.push(&p0, 0..7, "Before.", false, usize::MAX));
+    j.push_empty(&pe, false);
+    assert!(!j.push(&p1, 0..6, "After.", false, usize::MAX));
+    assert_eq!(j.finish(), "Before.\n\nAfter.");
+
+    // Table cells: paragraph [2, 2] + ["", "West", "Centre"] -> "Before.\n\nWest\tCentre".
+    let west = spec("West", [1, 1]);
+    let centre = spec("Centre", [1, 1]);
+    let mut j = CopyJoin::default();
+    assert!(!j.push(&p0, 0..7, "Before.", false, usize::MAX));
+    j.push_empty(&empty, false);
+    assert!(!j.push(&west, 0..4, "West", true, usize::MAX));
+    assert!(!j.push(&centre, 0..6, "Centre", true, usize::MAX));
+    assert_eq!(j.finish(), "Before.\n\nWest\tCentre");
+
+    // Table row with middle empty cell: ["North", "", "Centre"] -> "North\tCentre".
+    let north = spec("North", [1, 1]);
+    let mut j = CopyJoin::default();
+    assert!(!j.push(&north, 0..5, "North", false, usize::MAX));
+    j.push_empty(&empty, true);
+    assert!(!j.push(&centre, 0..6, "Centre", true, usize::MAX));
+    assert_eq!(j.finish(), "North\tCentre");
+
+    // All-empty table row between two populated rows: ["A", "B"], ["", "", ""], ["C", "D"] -> "A\tB\n\nC\tD".
+    let c = spec("C", [1, 1]);
+    let d = spec("D", [1, 1]);
+    let mut j = CopyJoin::default();
+    assert!(!j.push(&a, 0..1, "A", false, usize::MAX));
+    assert!(!j.push(&b, 0..1, "B", true, usize::MAX));
+    j.push_empty(&empty, false);
+    j.push_empty(&empty, true);
+    j.push_empty(&empty, true);
+    assert!(!j.push(&c, 0..1, "C", false, usize::MAX));
+    assert!(!j.push(&d, 0..1, "D", true, usize::MAX));
+    assert_eq!(j.finish(), "A\tB\n\nC\tD");
+
+    // Non-empty text whose entire range is stripped by .uncopied(...) must NOT insert a phantom blank line.
+    let mut uncopied = spec("hidden", [1, 1]);
+    uncopied.cold.uncopied = vec![(0, 6)];
+    let mut j = CopyJoin::default();
+    assert!(!j.push(&a, 0..1, "A", false, usize::MAX));
+    assert!(!j.push(&uncopied, 0..6, "", false, usize::MAX));
+    assert!(!j.push(&b, 0..1, "B", false, usize::MAX));
+    assert_eq!(j.finish(), "A\nB");
+
+    // Partial first piece with cap smaller than prefix.len() must never panic in finish().
+    for cap in [0usize, 1, 2, 3, 4] {
+        let mut j = CopyJoin::default();
+        let mut pref = spec("hello", [1, 1]);
+        pref.cold.copy_prefix = Some("• ".into()); // 4 UTF-8 bytes
+        assert!(j.push(&pref, 0..2, "he", false, cap));
+        let out = j.finish();
+        assert!(out.len() <= cap, "cap={cap} produced {out:?}");
+    }
+}
+
+#[test]
+fn copy_text_preserves_blank_lines_across_mounted_and_unmounted_paths() {
+    use crate::{
+        Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, SelectionCopyBudget, SelectionCopyStep,
+        TextStyle, VirtualSelectionEndpoint, col, text,
+    };
+
+    fn finish_copy<S: 'static>(rt: &Runtime<S>) -> String {
+        let mut job = rt.begin_selection_copy().expect("begin_selection_copy");
+        loop {
+            match rt.step_selection_copy(&mut job, SelectionCopyBudget::rows(2)) {
+                SelectionCopyStep::Pending(_) => {}
+                SelectionCopyStep::Complete(res) => return res.text().to_owned(),
+                SelectionCopyStep::Invalidated(why) => panic!("copy invalidated: {why:?}"),
+            }
+        }
+    }
+
+    // Mounted #7054 exact repro with auto-width .truncate() and rt.copy_text().
+    struct Mounted;
+    fn mounted_view(_: &Mounted, _: &mut Cx<Mounted>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col()
+            .key("root")
+            .size(400.0, 200.0)
+            .selection_group(true)
+            .child(text("Welcome. Read it.").key("l0").font(style).truncate().selectable(true))
+            .child(text("").key("l1").font(style).truncate().selectable(true))
+            .child(text("An unresolved link").key("l2").font(style).truncate().selectable(true))
+    }
+    let mut rt = Runtime::new(Mounted, mounted_view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_all_text("root"));
+    rt.frame(0.016);
+    let expected = "Welcome. Read it.\n\nAn unresolved link";
+    assert_eq!(rt.selected_text().as_deref(), Some(expected));
+    assert_eq!(rt.selection().unwrap().text(), expected);
+    assert_eq!(rt.copy_text().as_deref(), Some(expected));
+    assert_eq!(finish_copy(&rt), expected);
+
+    // Unmounted virtual_rows spanning mounted -> unmounted blank row(s) -> unmounted non-empty -> mounted end,
+    // exercising rt.selection(), rt.copy_text(), VirtualSpan incremental copy, and host virtual selection.
+    struct VirtApp {
+        lines: Vec<&'static str>,
+    }
+    fn virt_view(s: &VirtApp, _: &mut Cx<VirtApp>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().key("root").size(360.0, 100.0).child(
+            col()
+                .key("scroll")
+                .size(360.0, 100.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("rows")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .selection_group(true)
+                        .virtual_overscan(0.0, 0.0)
+                        .virtual_rows(
+                            s.lines.len(),
+                            24.0,
+                            |_: &VirtApp, i| format!("r{i:02}").into(),
+                            move |s, i| {
+                                col().w_full().h(24.0).child(
+                                    text(s.lines[i])
+                                        .key("t")
+                                        .font(style)
+                                        .truncate()
+                                        .selectable(true),
+                                )
+                            },
+                        ),
+                ),
+        )
+    }
+    let lines = vec![
+        "L0", "", "L2", "", "", "L5", "L6", "", "L8", "", "", "L11", "L12", "", "L14",
+    ];
+    let mut vrt = Runtime::new(VirtApp { lines }, virt_view, (360.0, 100.0), Env::new(true, 1.0));
+    vrt.frame(0.0);
+    vrt.update(|_, tx| tx.select_all_text("rows"));
+    vrt.frame(0.016);
+    let expected_virt = "L0\n\nL2\n\n\nL5\nL6\n\nL8\n\n\nL11\nL12\n\nL14";
+    assert_eq!(vrt.selected_text().as_deref(), Some(expected_virt));
+    assert_eq!(vrt.selection().unwrap().text(), expected_virt);
+    assert_eq!(vrt.copy_text().as_deref(), Some(expected_virt));
+    assert_eq!(finish_copy(&vrt), expected_virt);
+
+    // Host virtual selection (set_virtual_selection + virtual_selection_text + HostVirtual incremental copy).
+    let list_path = "root/scroll/rows";
+    let anchor = VirtualSelectionEndpoint::new(list_path, "r00", "t", 0);
+    let focus = VirtualSelectionEndpoint::new(list_path, "r14", "t", 3);
+    assert_eq!(vrt.virtual_selection_text(&anchor, &focus).as_deref(), Some(expected_virt));
+    assert!(vrt.set_virtual_selection(anchor, focus));
+    vrt.frame(0.016);
+    assert_eq!(vrt.selected_text().as_deref(), Some(expected_virt));
+    assert_eq!(vrt.selection().unwrap().text(), expected_virt);
+    assert_eq!(vrt.copy_text().as_deref(), Some(expected_virt));
+    assert_eq!(finish_copy(&vrt), expected_virt);
+}

@@ -1,7 +1,7 @@
 //! TextInput and Textarea (`@opencode/ui` forms/text-input, forms/textarea), and the older
 //! TextField (`components/text-field`).
 
-use rune::{Color, El, Icon, RichStyle, TextEdit, TextStyle, icon, row, text_input};
+use rune::{Color, El, Icon, RichStyle, TextEdit, TextStyle, icon, row};
 
 use crate::{Acts, Kit, State};
 
@@ -63,16 +63,17 @@ pub(crate) fn field_shell(k: &Kit, e: El, plain: bool, state: State, invalid: bo
     shell(k, e, state, invalid && !disabled, focused && !disabled)
 }
 
-/// Shared inner `text_input` setup for `TextInput`, `TextArea` and `TextField`.
-pub(crate) fn editor_input(
+/// Shared inner `text_input` setup for `TextInput`, `TextArea`, `TextField`, and `CodeEditor`:
+/// moves an already-detached `TextEdit::view_snapshot` into `El` without a second clone or wipe.
+pub(crate) fn editor_input_owned(
     k: &Kit,
-    edit: &TextEdit,
+    edit: TextEdit,
     style: TextStyle,
     ink: Color,
     placeholder: String,
     hint: Color,
 ) -> El {
-    text_input(edit, style)
+    El::text_input_owned(edit, style)
         .key("input")
         .color(ink)
         .rich_style(kit_rich_style(k))
@@ -228,9 +229,24 @@ macro_rules! common_field_setters {
             /// ([`El::text_replacement`](rune::El::text_replacement)).
             [vis] text_replacement(on: bool);
             [edit_unit] animate_edit_layout => animate_edit_layout;
+            /// Virtual keyboard Enter/Return key action hint
+            /// ([`El::enter_key_hint`](rune::El::enter_key_hint), HTML `enterkeyhint`).
+            [vis] enter_key_hint(hint: rune::EnterKeyHint);
             [edit S] on_change(f: impl Fn(&mut S, &mut Tx) + 'static) => change;
             [edit S] on_key(f: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static) => key;
             [set] invalid(i: bool) => invalid;
+            /// Marks the inner editable node as required before submitting (ARIA
+            /// `aria-required`, [`El::required`](rune::El::required)). Unset by default.
+            [some] required(required: bool) => required;
+            /// How typing in this field suggests or completes values
+            /// ([`El::auto_complete`](rune::El::auto_complete), ARIA `aria-autocomplete`).
+            /// Leave unset for ARIA's implicit `none` default.
+            [some] auto_complete(mode: rune::AutoComplete) => auto_complete;
+            /// The suggestion this field's arrow keys highlight, by its key
+            /// ([`El::active_descendant`](rune::El::active_descendant), ARIA
+            /// `aria-activedescendant`): focus stays in the field while a screen reader reads
+            /// the highlighted row. Passing `None` or `Some("")` clears the reference.
+            [val] active_descendant(key: Option<impl Into<String>>) => active = key.map(Into::into);
         }
         #[doc = concat!(
             "Scroll enclosing scroll viewports to bring this field's caret into view when it gains\n",
@@ -466,6 +482,8 @@ use rune_headless::EditActs;
 #[cfg(feature = "code-editor")]
 pub(crate) use rune_headless::name_field;
 
+#[cfg(test)]
+mod a11y_state_tests;
 #[cfg(test)]
 mod builder_tests;
 #[cfg(test)]

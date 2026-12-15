@@ -139,6 +139,7 @@ impl SparseBlocks {
     }
 
     /// Whether every stored run ends at or before `line_count`.
+    #[cfg(feature = "json")]
     pub(crate) fn fits_lines(&self, line_count: usize) -> bool {
         self.0.last().is_none_or(|r| (r.end as usize) <= line_count)
     }

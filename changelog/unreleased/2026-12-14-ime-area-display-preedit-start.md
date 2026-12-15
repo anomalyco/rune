@@ -1,0 +1,1 @@
+- Fix IME candidate window positioning in `text_input` and `El::text_geometry` fields with concealed or replaced display transforms so the candidate area aligns with the active preedit clause's displayed span (`display_preedit_start()`) instead of raw model byte offsets.

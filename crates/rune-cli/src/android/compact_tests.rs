@@ -417,7 +417,7 @@ fn r8_args_aapt2_proguard_metadata_and_d8_fallback() {
     assert!(r8.contains(&OsString::from("--release")));
     let pg_confs: Vec<&OsString> = r8
         .windows(2)
-        .filter(|w| w[0] == OsString::from("--pg-conf"))
+        .filter(|w| w[0] == "--pg-conf")
         .map(|w| &w[1])
         .collect();
     assert_eq!(

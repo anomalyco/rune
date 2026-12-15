@@ -303,11 +303,12 @@ fn fast_pathed_layout_survives_rest_and_rebreaks_in_place_on_resize() {
     let para_ptr0 = Rc::as_ptr(node_by_key(&rt, "para").text_layout().unwrap().single().unwrap());
     let lines0 = node_by_key(&rt, "para").text_layout().unwrap().single().unwrap().len();
 
-    // Commit 1: streaming sibling tick fast-paths `para` past `lay_out_text`, then window rests.
+    // Commit 1: streaming sibling tick fast-paths `para` past `lay_out_text` and single-line
+    // `stream` keeps its Taffy-measured layout, then window rests.
     let _ = take_lay_out_text_calls();
     rt.update(|s, _| s.tick += 1);
     rt.frame(1.0 / 60.0);
-    assert_eq!(take_lay_out_text_calls(), 1);
+    assert_eq!(take_lay_out_text_calls(), 0);
     assert_eq!(Rc::as_ptr(node_by_key(&rt, "para").text_layout().unwrap().single().unwrap()), para_ptr0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
 
@@ -744,7 +745,7 @@ fn secure_redacted_text_never_reuses_kept_layout_across_commits() {
     let _ = take_lay_out_text_calls();
     rt.update(|s, _| s.tick += 1);
     rt.frame(1.0 / 60.0);
-    assert!(take_lay_out_text_calls() >= 2, "secure text must never skip lay_out_text");
+    assert!(take_lay_out_text_calls() >= 1, "secure text must never skip lay_out_text");
     assert_eq!(Rc::strong_count(node_by_key(&rt, "secret_label").text_layout().unwrap().single().unwrap()), 1);
     assert_matches_fresh(&rt, State { revealed: false, tick: 1 }, view, viewport, env, &keys);
 

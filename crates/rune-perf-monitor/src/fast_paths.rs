@@ -186,6 +186,19 @@ pub struct PacingFastPathsReport {
     pub timer_oversleeps_minor: u64,
     pub timer_oversleeps_major: u64,
     pub transactional_presents: u64,
+    pub watchdog_rebuilds: u64,
+    pub ca_target_phase_shifts: u64,
+    pub last_tick_age_us: u32,
+    pub last_raw_lead_us: i32,
+    pub last_tick_interval_us: u32,
+    pub drain_floor_us: u32,
+    pub drain_plateau_us: u32,
+    pub drain_last_pre_skip_lag_us: u32,
+    pub drain_last_post_skip_lag_us: u32,
+    pub drain_probes_improved: u64,
+    pub drain_probes_unchanged: u64,
+    pub drain_probes_inconclusive: u64,
+    pub drain_floor_latches: u64,
 }
 
 /// Optional per-window cumulative fast-path and blocker interval aggregate exported under
@@ -392,6 +405,19 @@ impl PacingInterval {
             timer_oversleeps_minor: d.timer_oversleeps_minor,
             timer_oversleeps_major: d.timer_oversleeps_major,
             transactional_presents: d.transactional_presents,
+            watchdog_rebuilds: d.watchdog_rebuilds,
+            ca_target_phase_shifts: d.ca_target_phase_shifts,
+            last_tick_age_us: d.last_tick_age_us,
+            last_raw_lead_us: d.last_raw_lead_us,
+            last_tick_interval_us: d.last_tick_interval_us,
+            drain_floor_us: d.drain_floor_us,
+            drain_plateau_us: d.drain_plateau_us,
+            drain_last_pre_skip_lag_us: d.drain_last_pre_skip_lag_us,
+            drain_last_post_skip_lag_us: d.drain_last_post_skip_lag_us,
+            drain_probes_improved: d.drain_probes_improved,
+            drain_probes_unchanged: d.drain_probes_unchanged,
+            drain_probes_inconclusive: d.drain_probes_inconclusive,
+            drain_floor_latches: d.drain_floor_latches,
         }
     }
 }

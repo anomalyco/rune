@@ -178,10 +178,10 @@ fn fires_periodically_during_continuous_activity_without_on_rest_and_stops_clean
     // Deadline is always the idle rest deadline, never the 30 s soft trim deadline.
     assert_eq!(rest.deadline(), Some(t0 + REST_AFTER));
 
-    // Continuous frames every 5 s across 95 s keep pushing out REST_AFTER so on_rest never fires,
+    // Continuous frames every 1 s across 95 s keep pushing out REST_AFTER so on_rest never fires,
     // while on_active_trim runs at 30 s, 60 s, and 90 s.
     let mut trim_secs = Vec::new();
-    for sec in (5..=95).step_by(5) {
+    for sec in 1..=95 {
         let now = t0 + Duration::from_secs(sec);
         let before = win.rt.with_state_ref(|s| s.trims);
         let redraws = dispatch_rest(&mut rest, RestEvent::Woke { now }, &mut win);
@@ -306,7 +306,7 @@ fn stopping_just_before_soft_due_never_wakes_for_trim_and_only_fires_on_rest() {
 
     let t0 = crate::time::now();
     let mut rest = Rest::default();
-    for sec in [0, 5, 10, 15, 20, 25, 29] {
+    for sec in 0..=29 {
         let now = t0 + Duration::from_secs(sec);
         dispatch_rest(&mut rest, RestEvent::Woke { now }, &mut win);
         dispatch_rest(&mut rest, RestEvent::Drew { now, low: false }, &mut win);
@@ -369,8 +369,8 @@ fn timer_resets_after_idle_rest_and_after_unseen_and_handles_sleep_jump() {
     assert_eq!(rest.deadline(), None);
     assert_eq!(win.rt.with_state_ref(|s| (s.trims, s.rests)), (0, 1));
 
-    // Resuming at t0 + 25 s starts a fresh 30 s window (must not fire at t0 + 30 s).
-    let resume = t0 + Duration::from_secs(25);
+    // Resuming at t0 + 29 s starts a fresh 30 s window (must not fire at t0 + 30 s).
+    let resume = t0 + Duration::from_secs(29);
     dispatch_rest(
         &mut rest,
         RestEvent::Drew {
@@ -389,7 +389,7 @@ fn timer_resets_after_idle_rest_and_after_unseen_and_handles_sleep_jump() {
     assert_eq!(win.rt.with_state_ref(|s| s.trims), 0);
 
     // Keep drawing until 1 ms before resume + 30 s: still 0 trims.
-    for sec in [8, 16, 24] {
+    for sec in 1..30 {
         let t = resume + Duration::from_secs(sec);
         dispatch_rest(&mut rest, RestEvent::Woke { now: t }, &mut win);
         dispatch_rest(&mut rest, RestEvent::Drew { now: t, low: false }, &mut win);
@@ -436,7 +436,7 @@ fn timer_resets_after_idle_rest_and_after_unseen_and_handles_sleep_jump() {
         },
         &mut win,
     );
-    for sec in [9, 18, 27] {
+    for sec in 1..30 {
         let t = resume2 + Duration::from_secs(sec);
         dispatch_rest(&mut rest, RestEvent::Woke { now: t }, &mut win);
         dispatch_rest(&mut rest, RestEvent::Drew { now: t, low: false }, &mut win);
@@ -585,7 +585,7 @@ fn per_window_isolation_and_shared_window_opt_in_and_drop() {
         &mut resting,
     );
 
-    for sec in (5..=35).step_by(5) {
+    for sec in 1..=35 {
         let now = t0 + Duration::from_secs(sec);
         dispatch_rest(&mut rest_a, RestEvent::Woke { now }, &mut active);
         dispatch_rest(&mut rest_b, RestEvent::Woke { now }, &mut resting);
@@ -752,7 +752,7 @@ fn cpu_frame_rest_arms_on_visible_present_and_ignores_hidden_or_noop() {
     );
 
     // Continued visible draws push `due` out while preserving the earliest `soft_due`.
-    for sec in [8u64, 16, 24] {
+    for sec in 1u64..=29 {
         let now = t0 + Duration::from_secs(sec);
         assert!(note_cpu_frame_rest(&mut rest, false, true, now, false));
         assert_eq!(
@@ -770,8 +770,8 @@ fn cpu_frame_rest_arms_on_visible_present_and_ignores_hidden_or_noop() {
     painter.trim_unused(&mut win.rt_mut().text.atlas.resident_caches);
     assert_eq!(win.rt.with_state_ref(|s| (s.trims, s.rests)), (1, 0));
 
-    // After 10 s idle past the last draw at t=24s (t=34s), `GiveBackUnused` fires once.
-    let t34 = t0 + Duration::from_secs(24) + REST_AFTER;
+    // After REST_AFTER idle past the last draw at t=29s, `GiveBackUnused` fires once.
+    let t34 = t0 + Duration::from_secs(29) + REST_AFTER;
     let effects: Vec<_> = step(&mut rest, RestEvent::Woke { now: t34 }).into_iter().collect();
     assert_eq!(effects, vec![RestEffect::GiveBackUnused]);
     assert_eq!(rest, Rest::Idle);

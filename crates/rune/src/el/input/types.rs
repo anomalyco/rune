@@ -228,6 +228,23 @@ impl TextGeometryLine {
         }
     }
 
+    /// Resolves `(visual_line_index, [x, y, h])` for display byte `at` with `side` affinity in
+    /// field-local logical points, using the visual line chosen by [`Self::visual_line`] so a
+    /// shared soft-wrap boundary returns the preceding line's end X for `Affinity::Upstream` and
+    /// the following line's start X for `Affinity::Downstream`.
+    pub(crate) fn caret_with_affinity(
+        lines: &[TextGeometryLine],
+        content: &str,
+        at: usize,
+        side: crate::text::parley::Affinity,
+    ) -> Option<(usize, [f32; 3])> {
+        let (li, _) = Self::visual_line(lines, content, at, side)?;
+        let l = lines.get(li)?;
+        let clamped = at.clamp(l.range.start, l.range.end).min(content.len());
+        let caret = l.line_caret(content, clamped)?;
+        Some((li, caret))
+    }
+
     /// 0-based visual line `(line, total)` holding display byte `at` with `side` affinity.
     /// At a soft-wrap boundary (preceding line does not end with `\n`), `Affinity::Upstream`
     /// resolves to the preceding line and `Affinity::Downstream` to the following line.
@@ -307,7 +324,7 @@ pub struct InputSpec {
     pub(crate) concealed_override: Option<Vec<std::ops::Range<usize>>>,
     pub(crate) replacements_override: Option<Vec<(std::ops::Range<usize>, String)>>,
     pub(crate) byte_order_override: Option<bool>,
-    pub(crate) decorations: Vec<Span>,
+    pub(crate) decorations: SharedSpans,
     /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_strikes: Vec<(u32, u32, Option<Color>)>,
     /// [`El::double_strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
@@ -371,6 +388,8 @@ pub struct InputSpec {
     pub(crate) read_only: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
     pub(crate) local_only: bool,
+    /// `El::secure`: mirrors inherited secure ancestry onto offscreen virtual inputs.
+    pub(crate) secure: bool,
     /// [`El::selection_style`]: the selection's highlight and ink, by window focus, over `selection`.
     pub(crate) selection_style: Option<SelectionStyle>,
     /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
@@ -508,6 +527,163 @@ impl From<bool> for MultiCaretClick {
     #[inline]
     fn from(on: bool) -> Self {
         if on { Self::Primary } else { Self::Off }
+    }
+}
+
+impl InputSpec {
+    pub(crate) fn new(edit: TextEdit, model_flags: InputModelFlags) -> Self {
+        crate::runtime::hooks::register_edit();
+        Self {
+            animate_layout: false,
+            edit,
+            placeholder: String::new(),
+            placeholder_color: Color::WHITE.alpha(0.4),
+            placeholder_style: None,
+            caret: Color::WHITE,
+            selection: DEFAULT_SELECTION,
+            single_line: false,
+            input_budget: None,
+            placeholder_inked: false,
+            caret_inked: false,
+            caret_blink: true,
+            caret_style: None,
+            selection_inked: false,
+            model_flags,
+            revealed_override: None,
+            line_home_end_override: None,
+            return_inserts_newline_override: None,
+            concealed_override: None,
+            replacements_override: None,
+            byte_order_override: None,
+            decorations: SharedSpans::EMPTY,
+            decoration_strikes: Vec::new(),
+            decoration_double_strikes: Vec::new(),
+            decoration_double_underlines: Vec::new(),
+            decoration_overlines: Vec::new(),
+            decoration_lines: Vec::new(),
+            highlights: Vec::new(),
+            line_fills: Vec::new(),
+            line_widgets: Vec::new(),
+            line_layouts: Vec::new(),
+            no_wrap_ranges: Vec::new(),
+            span_styles: Vec::new(),
+            rich_style: crate::edit::RichStyle::default(),
+            code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
+            pill_icon: None,
+            pill_image: None,
+            pill_inline_image: None,
+            pill_style: None,
+            pill_copy_text: None,
+            on_pill_press: None,
+            on_pill_secondary: None,
+            on_input_press: None,
+            access: None,
+            submit: None,
+            key: None,
+            change: None,
+            selection_change: None,
+            paste: None,
+            copy: None,
+            field_menu: None,
+            field_menu_disabled: false,
+            spellcheck: false,
+            spellcheck_skip: Vec::new(),
+            reveal_caret_on_focus: false,
+            select_all_on_focus: false,
+            drag_selection: true,
+            accepts_text_drop: true,
+            multi_caret_click: MultiCaretClick::Off,
+            read_only: false,
+            local_only: false,
+            secure: false,
+            selection_style: None,
+            input_mode: InputMode::Text,
+            enter_key_hint: None,
+            autofill: None,
+            substitutions_override: None,
+            text_replacements: None,
+            geometry: None,
+        }
+    }
+}
+
+impl InputSpec {
+    /// Resets every non-`edit` field to match [`InputSpec::new`], dropping all closures, vectors,
+    /// and overrides strictly outside any pool borrow while keeping `edit.text`'s heap capacity.
+    /// Returns `false` if `self.edit.is_secure()` so secure specs drop and wipe immediately.
+    pub(crate) fn reset_for_pool(&mut self) -> bool {
+        if self.secure || !self.edit.reset_for_non_secure_pool() {
+            return false;
+        }
+        self.animate_layout = false;
+        self.placeholder = String::new();
+        self.placeholder_color = Color::WHITE.alpha(0.4);
+        self.placeholder_style = None;
+        self.caret = Color::WHITE;
+        self.selection = DEFAULT_SELECTION;
+        self.single_line = false;
+        self.input_budget = None;
+        self.placeholder_inked = false;
+        self.caret_inked = false;
+        self.caret_blink = true;
+        self.caret_style = None;
+        self.selection_inked = false;
+        self.model_flags = InputModelFlags::default();
+        self.revealed_override = None;
+        self.line_home_end_override = None;
+        self.return_inserts_newline_override = None;
+        self.concealed_override = None;
+        self.replacements_override = None;
+        self.byte_order_override = None;
+        self.decorations = SharedSpans::EMPTY;
+        self.decoration_strikes = Vec::new();
+        self.decoration_double_strikes = Vec::new();
+        self.decoration_double_underlines = Vec::new();
+        self.decoration_overlines = Vec::new();
+        self.decoration_lines = Vec::new();
+        self.highlights = Vec::new();
+        self.line_fills = Vec::new();
+        self.line_widgets = Vec::new();
+        self.line_layouts = Vec::new();
+        self.no_wrap_ranges = Vec::new();
+        self.span_styles = Vec::new();
+        self.rich_style = crate::edit::RichStyle::default();
+        self.code_block_style = crate::edit::CodeBlockStyle::DEFAULT;
+        self.pill_icon = None;
+        self.pill_image = None;
+        self.pill_inline_image = None;
+        self.pill_style = None;
+        self.pill_copy_text = None;
+        self.on_pill_press = None;
+        self.on_pill_secondary = None;
+        self.on_input_press = None;
+        self.access = None;
+        self.submit = None;
+        self.key = None;
+        self.change = None;
+        self.selection_change = None;
+        self.paste = None;
+        self.copy = None;
+        self.field_menu = None;
+        self.field_menu_disabled = false;
+        self.spellcheck = false;
+        self.spellcheck_skip = Vec::new();
+        self.reveal_caret_on_focus = false;
+        self.select_all_on_focus = false;
+        self.drag_selection = true;
+        self.accepts_text_drop = true;
+        self.multi_caret_click = MultiCaretClick::Off;
+        self.read_only = false;
+        self.local_only = false;
+        self.secure = false;
+        self.selection_style = None;
+        self.input_mode = InputMode::Text;
+        self.enter_key_hint = None;
+        self.autofill = None;
+        self.substitutions_override = None;
+        self.text_replacements = None;
+        self.geometry = None;
+        true
     }
 }
 

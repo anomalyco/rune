@@ -330,7 +330,7 @@ impl RuntimeCore {
         let (id, r, has_drag) = (
             self.tree.nodes[i].id,
             self.tree.nodes[i].target,
-            is_drag && self.drags_with(i, button),
+            is_drag && !self.node_disabled(i) && self.drags_with(i, button),
         );
         // A hit rect is where the element was drawn (after scrolling); `target` is its
         // unscrolled layout rect, kept only for elements that were never drawn. Only the
@@ -436,7 +436,7 @@ impl RuntimeCore {
         {
             return true;
         }
-        let known_top = if self.pointer.left() || self.pointer.pos.is_none() {
+        let known_top = if !self.pointer.hovers() || self.pointer.pos.is_none() {
             Some(None)
         } else if !self.paint.has_active_retained_layers()
             && self.pointer.pos == Some((x, y))
@@ -646,7 +646,7 @@ impl RuntimeCore {
                 let Some(h) = self.paint.inh_scratch.get(i) else {
                     continue;
                 };
-                if h.anchor_hidden() || (h.opacity <= 0.001 && h.hit_opacity <= 0.001) {
+                if h.anchor_hidden() || (h.opacity <= 0.001 && self.paint.inh_mod_of(h).hit_opacity <= 0.001) {
                     continue;
                 }
                 if let Some((rect, _)) = self.node_conservative_screen_rect(i) {

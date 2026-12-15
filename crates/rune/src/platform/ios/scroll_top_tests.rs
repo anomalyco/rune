@@ -154,3 +154,51 @@ fn status_bar_scroll_to_top_ignores_horizontal_only_scrollers() {
     rt.frame(0.0);
     assert!(!rt.scroll_to_top());
 }
+
+#[test]
+fn status_bar_scroll_to_top_glides_back_to_zero_on_repeated_taps() {
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| list_view("feed", 390.0, 400.0, 40),
+        (390.0, 400.0),
+        Env::new(true, 3.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+
+    for (tap, start_y) in [(1usize, 600.0f32), (2usize, 720.0f32)] {
+        rt.update(move |_, tx| tx.scroll_to_instant("feed", 0.0, start_y));
+        rt.frame(0.0);
+        assert!(
+            (scroll_y(&rt, "feed") - f64::from(start_y)).abs() < 1.0,
+            "tap {tap}: expected feed at {start_y}, got {}",
+            scroll_y(&rt, "feed")
+        );
+
+        assert!(
+            rt.scroll_to_top(),
+            "tap {tap}: expected scroll_to_top to engage"
+        );
+        rt.frame(1.0 / 60.0);
+        let mid = scroll_y(&rt, "feed");
+        assert!(
+            mid < f64::from(start_y),
+            "tap {tap}: expected glide toward 0 from {start_y}, got {mid}"
+        );
+
+        for _ in 0..180 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(
+            scroll_y(&rt, "feed").abs() < 0.5,
+            "tap {tap}: expected feed to land at 0, got {}",
+            scroll_y(&rt, "feed")
+        );
+        assert!(
+            !rt.scroll_to_top(),
+            "tap {tap}: expected false once already at top"
+        );
+    }
+}

@@ -489,6 +489,50 @@ fn overlay_vsync_defaults_true_and_retains_opt_out() {
 }
 
 #[test]
+fn overlay_present_mode_defaults_none_and_coordinates_with_vsync() {
+    use wgpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
+    let app = AppSpec::new("overlay-pm", (120.0, 80.0), || (), view);
+
+    let default_cfg = OverlaySpec::new("default", app.size, view).options(Default::default());
+    assert_eq!(default_cfg.present_mode, None);
+    assert!(default_cfg.vsync);
+    let (default_overlay, _) = Overlay::new(default_cfg, (), &app);
+    assert_eq!(default_overlay.core.present_mode, None);
+    assert!(default_overlay.core.vsync);
+
+    let mailbox_cfg = OverlaySpec::new("mailbox", app.size, view)
+        .options(Default::default())
+        .vsync(false)
+        .present_mode(Mailbox);
+    assert_eq!((mailbox_cfg.present_mode, mailbox_cfg.vsync), (Some(Mailbox), true));
+    let (mailbox_overlay, _) = Overlay::new(mailbox_cfg, (), &app);
+    assert_eq!((mailbox_overlay.core.present_mode, mailbox_overlay.core.vsync), (Some(Mailbox), true));
+
+    let immediate_cfg = OverlaySpec::new("immediate", app.size, view)
+        .options(Default::default())
+        .present_mode(Immediate);
+    assert_eq!((immediate_cfg.present_mode, immediate_cfg.vsync), (Some(Immediate), false));
+    let (host, _) = OverlayHost::new(immediate_cfg, (), &app, Default::default());
+    assert_eq!((host.core.present_mode, host.core.vsync), (Some(Immediate), false));
+
+    let no_vsync_cfg = OverlaySpec::new("auto-no-vsync", app.size, view)
+        .options(Default::default())
+        .present_mode(AutoNoVsync);
+    assert_eq!((no_vsync_cfg.present_mode, no_vsync_cfg.vsync), (Some(AutoNoVsync), false));
+
+    // Calling `.vsync(bool)` after `.present_mode(...)` resets `present_mode = None`.
+    let cleared = OverlaySpec::new("cleared", app.size, view)
+        .options(Default::default())
+        .present_mode(FifoRelaxed)
+        .vsync(true);
+    assert_eq!((cleared.present_mode, cleared.vsync), (None, true));
+    let (cleared_overlay, _) = Overlay::new(cleared, (), &app);
+    assert_eq!((cleared_overlay.core.present_mode, cleared_overlay.core.vsync), (None, true));
+}
+
+#[test]
 fn overlay_setup_measures_use_overlay_text_system_and_stay_warm_for_first_frame() {
     use std::cell::Cell;
     use std::rc::Rc;

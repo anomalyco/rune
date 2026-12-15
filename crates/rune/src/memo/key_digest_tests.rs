@@ -19,6 +19,7 @@ fn enter_cache(cache: MemoCache) -> Guard {
         [0; 6],
         (200.0, 200.0),
         crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+        false,
         None,
         LayoutRects::default(),
     )
@@ -50,7 +51,7 @@ fn el_key_el_and_node_sizes_stay_pinned_and_flatten_shares_rc_key() {
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
         assert_eq!(std::mem::size_of::<Option<El>>(), 160);
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
     }
 
     // Passing `Rc<str>` to `El::key` and flattening into `Node::key` moves/shares the exact `Rc`.
@@ -62,7 +63,7 @@ fn el_key_el_and_node_sizes_stay_pinned_and_flatten_shares_rc_key() {
         0,
         "El::key(Rc<str>) must perform 0 heap allocations",
     );
-    assert!(Rc::ptr_eq(e.key.rc().unwrap(), &shared));
+    assert!(Rc::ptr_eq(&e.key.shared_rc().unwrap(), &shared));
 
     let mut rt = Runtime::new(
         Rc::clone(&shared),
@@ -78,7 +79,7 @@ fn el_key_el_and_node_sizes_stay_pinned_and_flatten_shares_rc_key() {
         .find(|n| n.key.as_deref() == Some("shared-node-key"))
         .expect("flattened node");
     assert!(
-        Rc::ptr_eq(node.key.as_ref().unwrap(), &shared),
+        Rc::ptr_eq(&node.key.shared_rc().unwrap(), &shared),
         "Node::key must share the Rc<str> moved from ElKey without copying",
     );
 }
@@ -146,10 +147,10 @@ fn into_memo_key_supports_all_string_types_and_skips_conversion_on_hits() {
     assert_eq!(mh2.key.as_deref(), Some("k-hash"));
     assert_eq!(r2.key.as_deref(), Some("k-region"));
     assert_eq!(rw2.key.as_deref(), Some("k-region-w"));
-    assert!(Rc::ptr_eq(m1.key.rc().unwrap(), m2.key.rc().unwrap()));
-    assert!(Rc::ptr_eq(mh1.key.rc().unwrap(), mh2.key.rc().unwrap()));
-    assert!(Rc::ptr_eq(r1.key.rc().unwrap(), r2.key.rc().unwrap()));
-    assert!(Rc::ptr_eq(rw1.key.rc().unwrap(), rw2.key.rc().unwrap()));
+    assert!(Rc::ptr_eq(&m1.key.shared_rc().unwrap(), &m2.key.shared_rc().unwrap()));
+    assert!(Rc::ptr_eq(&mh1.key.shared_rc().unwrap(), &mh2.key.shared_rc().unwrap()));
+    assert!(Rc::ptr_eq(&r1.key.shared_rc().unwrap(), &r2.key.shared_rc().unwrap()));
+    assert!(Rc::ptr_eq(&rw1.key.shared_rc().unwrap(), &rw2.key.shared_rc().unwrap()));
     assert_eq!(cache.hits, 4);
 }
 

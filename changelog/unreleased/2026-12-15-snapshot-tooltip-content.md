@@ -1,0 +1,1 @@
+- `frame_snapshot` now emits tooltip text runs, keycap fills, keycap text labels, and keycap icons without glyph or image atlas uploads, reserving `UnsupportedPaint("tooltip")` for arrow pointers and redacting tooltips on `.secure()` elements both while active and during fade-out.

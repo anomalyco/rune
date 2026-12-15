@@ -21,7 +21,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
 fn copy_cmd<S: 'static>(rt: &mut Runtime<S>) -> String {
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
-    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods::CMD });
     rt.frame(1.0 / 60.0);
     clipboard.text().expect("clipboard text").to_string()
 }
@@ -138,9 +138,22 @@ fn windowed_false_and_small_docs_stay_eager_while_large_docs_window_and_remount(
     );
     settle(&mut win_rt);
     let els0 = win_rt.elements();
-    assert!(els0.iter().any(|e| e.key.as_deref() == Some("vblocks")), "vblocks must mount");
-    assert!(els0.iter().any(|e| e.key.as_deref() == Some("b0")), "first block must mount");
-    assert!(!els0.iter().any(|e| e.key.as_deref() == Some("b119")), "tail block must stay unmounted");
+    let vblocks_path = els0
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("vblocks"))
+        .expect("vblocks must mount")
+        .path
+        .clone();
+    fn top_block_key<'a>(e: &'a rune::runtime::ElementInfo, vblock_prefix: &str) -> Option<&'a str> {
+        if e.exiting {
+            return None;
+        }
+        let rest = e.path.strip_prefix(vblock_prefix)?;
+        (!rest.contains('/')).then_some(rest)
+    }
+    let vblock_prefix = format!("{vblocks_path}/");
+    assert!(els0.iter().any(|e| top_block_key(e, &vblock_prefix) == Some("b0")), "first block must mount");
+    assert!(!els0.iter().any(|e| top_block_key(e, &vblock_prefix) == Some("b119")), "tail block must stay unmounted");
 
     let views_before = views.get();
     let rebuilds_before = win_rt.stats.rebuilds;
@@ -157,10 +170,10 @@ fn windowed_false_and_small_docs_stay_eager_while_large_docs_window_and_remount(
     assert!(win_rt.stats.remounts > remounts_before, "wheel scroll must advance via CommitKind::Remount");
 
     let els1 = win_rt.elements();
-    assert!(!els1.iter().any(|e| e.key.as_deref() == Some("b0")), "b0 must evict after scrolling down");
+    assert!(!els1.iter().any(|e| top_block_key(e, &vblock_prefix) == Some("b0")), "b0 must evict after scrolling down");
     assert!(
         els1.iter().any(|e| {
-            e.key.as_deref().is_some_and(|k| {
+            top_block_key(e, &vblock_prefix).is_some_and(|k| {
                 k.strip_prefix('b').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n >= 20)
             })
         }),

@@ -17,7 +17,7 @@ pub(crate) unsafe fn create_android_surface(
     instance: &wgpu::Instance,
     native_window: *mut c_void,
 ) -> Result<wgpu::Surface<'static>, String> {
-    use winit::raw_window_handle::{
+    use raw_window_handle::{
         AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle,
     };
     let window = NonNull::new(native_window)
@@ -46,7 +46,7 @@ impl LayerHostCore {
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
         frame_latency: Option<u32>,
-    ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
+    ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
         let mut last_embed_err: Option<EmbedError> = None;
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
         let acquired = unsafe {
@@ -162,7 +162,7 @@ impl LayerHostCore {
             crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         }
         self.wide_color_depth = wide_color_depth;
-        self.surface = Some(AttachedSurface { surface: acquired.surface, config });
+        self.surface = Some(AttachedSurface { surface: acquired.surface, config, pending_resize_px: None });
         self.damage.reset();
         self.surface_health.step(EmbedSurfaceEvent::Resized);
         self.suspended = vp.suspended;
@@ -188,7 +188,7 @@ impl<S: 'static> LayerHost<S> {
         wake: Waker,
     ) -> Result<Self, String> {
         // SAFETY: caller upholds `from_native_window`'s safety contract.
-        unsafe { Self::from_native_window_configured(native_window, spec, state, viewport, scale, dark, wake, None) }
+        unsafe { Self::from_native_window_configured(native_window, spec, Box::new(state), viewport, scale, dark, wake, None) }
     }
 
     /// Attaches a configured [`App`](crate::App) and GPU surface to an Android `ANativeWindow *`,
@@ -269,7 +269,7 @@ impl<S: 'static> LayerHost<S> {
         let mut host = Self::finish_android_host(
             core,
             &spec,
-            *state,
+            state,
             size,
             scale,
             eff_dark,
@@ -279,9 +279,9 @@ impl<S: 'static> LayerHost<S> {
             now,
         );
         host.rt.core_mut().host.set_color_scheme(color_scheme);
-        host = host.with_observability(observability, None);
+        host.set_observability(observability, None);
         if let Some(compositor) = compositor {
-            host = host.with_boxed_compositor(compositor);
+            host.set_boxed_compositor(compositor);
         }
         Ok(host)
     }
@@ -290,7 +290,7 @@ impl<S: 'static> LayerHost<S> {
     pub(crate) unsafe fn from_native_window_configured(
         native_window: *mut c_void,
         spec: &AppSpec<S>,
-        state: S,
+        state: Box<S>,
         viewport: (f32, f32),
         scale: f32,
         dark: bool,
@@ -327,9 +327,9 @@ impl<S: 'static> LayerHost<S> {
 
     #[allow(clippy::too_many_arguments)]
     fn finish_android_host(
-        mut core: LayerHostCore,
+        mut core: Box<LayerHostCore>,
         spec: &AppSpec<S>,
-        state: S,
+        state: Box<S>,
         size: (f32, f32),
         scale: f32,
         dark: bool,
@@ -339,7 +339,7 @@ impl<S: 'static> LayerHost<S> {
         now: Instant,
     ) -> Self {
         let host_wake = wake.clone();
-        let mut rt = *runtime_for_configured(spec, Box::new(state), size, Env::new(dark, scale), wake, config);
+        let mut rt = runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, config);
         rt.set_touch_controls(true);
         rt.core_mut().host.open_urls_natively = true;
         rt.core_mut().host.text_menus = true;

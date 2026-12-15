@@ -24,8 +24,8 @@ fn noop_gpu(instance: &wgpu::Instance) -> (Gpu, wgpu::Surface<'static>) {
         })
     }
     .unwrap();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
     (Gpu::from_device(instance.clone(), adapter, device, queue), surface)
 }
 
@@ -190,8 +190,8 @@ fn a_lost_device_is_reported_and_never_drawn_with() {
 #[test]
 fn a_new_gpus_device_equals_the_old_one_but_its_key_differs() {
     let device = || {
-        let adapter = pollster::block_on(noop_instance().request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap().0
+        let adapter = rune_core::task::block_on(noop_instance().request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap().0
     };
     let (old, new) = (device(), device());
     assert!(old == new, "wgpu tells devices of separate instances apart by now: device equality may do");
@@ -761,8 +761,8 @@ fn configure_and_acquire_checked_skip_zero_sized_surface_without_calling_wgpu() 
         })
     }
     .unwrap();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
     let gpu = Gpu::from_device(instance, adapter, device, queue);
 
     let mut meter = SurfaceMeter::new("zero-noop", Arc::default());

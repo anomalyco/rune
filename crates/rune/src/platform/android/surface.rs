@@ -28,7 +28,7 @@ use crate::window::Missed;
 mod draw;
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod telemetry;
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 pub(crate) use telemetry::AndroidGpuTelemetry;
 
 /// Emits a log line and degraded GPU diagnostic when Android falls back to another backend.
@@ -445,11 +445,12 @@ impl AndroidSurface {
         scale: f32,
         srgb_blend: bool,
         transparent: bool,
+        present_mode: Option<wgpu::PresentMode>,
     ) -> Result<(Self, (f32, f32), f32), String> {
         // SAFETY: caller upholds `from_native_window`'s safety contract.
         let acquired = unsafe {
             super::prewarm::gpu_and_surface_configured(native_window, transparent, |gpu, surface| {
-                Self::configure_surface_on(gpu, surface, viewport, scale, srgb_blend, transparent)
+                Self::configure_surface_on(gpu, surface, viewport, scale, srgb_blend, transparent, present_mode)
             })
         }?;
         let (config, alpha, effective_transparent, size, scale) = acquired.configured;
@@ -501,26 +502,15 @@ impl AndroidSurface {
         scale: f32,
         srgb_blend: bool,
         transparent: bool,
-    ) -> Result<
-        (
-            wgpu::SurfaceConfiguration,
-            Option<crate::render::surface_alpha::AlphaSurface>,
-            bool,
-            (f32, f32),
-            f32,
-        ),
-        String,
-    > {
+        present_mode: Option<wgpu::PresentMode>,
+    ) -> Result<(wgpu::SurfaceConfiguration, Option<crate::render::surface_alpha::AlphaSurface>, bool, (f32, f32), f32), String> {
         let scale = scale.max(1.0);
         let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
         let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
         let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
-        let (mut config, translucent) = crate::window::surface_config(
-            surface,
-            &gpu.adapter,
-            (px_w, px_h),
-            srgb_blend,
-            ANDROID_FRAME_CALLBACK_PACED,
+        let (mut config, translucent) = crate::window::surface_config_with_present_mode(
+            surface, &gpu.adapter, (px_w, px_h), srgb_blend, ANDROID_FRAME_CALLBACK_PACED,
+            false, crate::WideColorBlend::Linear, true, present_mode, crate::window::FRAME_LATENCY,
         )
         .ok_or_else(|| "Android ANativeWindow has no supported wgpu surface configuration".to_owned())?;
         let alpha = select_surface_alpha(
@@ -603,6 +593,7 @@ impl AndroidSurface {
         scale: f32,
         srgb_blend: bool,
         transparent: bool,
+        present_mode: Option<wgpu::PresentMode>,
     ) -> Result<((f32, f32), f32), String> {
         self.wait_present();
         self.surface = None;
@@ -618,7 +609,7 @@ impl AndroidSurface {
                 native_window,
                 transparent,
                 |gpu, surface| {
-                    Self::configure_surface_on(gpu, surface, viewport, scale, srgb_blend, transparent)
+                    Self::configure_surface_on(gpu, surface, viewport, scale, srgb_blend, transparent, present_mode)
                 },
             )
         }?;

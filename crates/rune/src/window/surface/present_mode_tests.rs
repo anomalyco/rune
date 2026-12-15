@@ -510,3 +510,396 @@ fn present_drain_arms_and_drains_for_auto_vsync_and_fifo_only() {
         );
     }
 }
+
+#[test]
+fn env_present_mode_parser_recognizes_spellings_and_warns_on_invalid() {
+    use super::policy::{parse_present_mode_env, parse_present_mode_env_with_warn, parse_vsync_env};
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    let cases = [
+        ("auto_vsync", AutoVsync),
+        ("autovsync", AutoVsync),
+        ("auto-vsync", AutoVsync),
+        ("  AUTO_VSYNC ", AutoVsync),
+        ("AutoVsync", AutoVsync),
+        ("auto_no_vsync", AutoNoVsync),
+        ("autonovsync", AutoNoVsync),
+        ("auto-no-vsync", AutoNoVsync),
+        ("AUTO-NO-VSYNC", AutoNoVsync),
+        ("fifo", Fifo),
+        ("FIFO", Fifo),
+        ("fifo_relaxed", FifoRelaxed),
+        ("fiforelaxed", FifoRelaxed),
+        ("fifo-relaxed", FifoRelaxed),
+        ("adaptive", FifoRelaxed),
+        ("  ADAPTIVE\t", FifoRelaxed),
+        ("mailbox", Mailbox),
+        ("Mailbox", Mailbox),
+        ("immediate", Immediate),
+        ("IMMEDIATE", Immediate),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(parse_present_mode_env(raw), Ok(Some(expected)), "raw={raw:?}");
+        let mut warned = false;
+        assert_eq!(
+            parse_present_mode_env_with_warn(raw, |_| warned = true),
+            Some(expected),
+            "valid spelling {raw:?} must not warn"
+        );
+        assert!(!warned, "valid spelling {raw:?} must not trigger warning");
+    }
+
+    // Empty / whitespace-only values are silently ignored without warning.
+    for empty in ["", "   ", "\t\n"] {
+        assert_eq!(parse_present_mode_env(empty), Ok(None), "empty={empty:?}");
+        let mut warned = false;
+        assert_eq!(parse_present_mode_env_with_warn(empty, |_| warned = true), None);
+        assert!(!warned, "empty value {empty:?} must not warn");
+    }
+
+    // Unrecognized non-empty values return Err / None and invoke the warning hook with trimmed text.
+    for bad in ["bogus", "  vsync  ", "---", "_fifo_", "triple_buffer"] {
+        assert_eq!(parse_present_mode_env(bad), Err(()), "bad={bad:?}");
+        let mut seen = None;
+        let parsed = parse_present_mode_env_with_warn(bad, |raw| seen = Some(raw.to_owned()));
+        assert_eq!(parsed, None, "unrecognized value {bad:?} must return None");
+        assert_eq!(seen.as_deref(), Some(bad.trim()), "warning must report trimmed invalid value");
+    }
+
+    // RUNE_VSYNC spellings.
+    for off in ["0", "false", "FALSE", "off", "Off", "no", "  NO "] {
+        assert_eq!(parse_vsync_env(off), Some(false), "off={off:?}");
+    }
+    for on in ["1", "true", "TRUE", "on", "On", "yes", "  YeS "] {
+        assert_eq!(parse_vsync_env(on), Some(true), "on={on:?}");
+    }
+    for ignored in ["", "   ", "2", "maybe", "auto", "mailbox"] {
+        assert_eq!(parse_vsync_env(ignored), None, "ignored={ignored:?}");
+    }
+}
+
+#[test]
+fn resolve_present_mode_enforces_precedence_and_mobile_suppression() {
+    use super::policy::resolve_present_mode;
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    let vulkan_all = &[Fifo, Mailbox, FifoRelaxed, Immediate][..];
+
+    // 1. Default (no env, no builder present_mode, vsync=true) stays 100% unchanged.
+    assert_eq!(resolve_present_mode(vulkan_all, false, true, None, None, None, true, 2), AutoVsync);
+    assert_eq!(resolve_present_mode(vulkan_all, true, true, None, None, None, true, 2), Mailbox);
+    assert_eq!(resolve_present_mode(vulkan_all, true, true, None, None, None, true, 1), Fifo);
+
+    // 2. Full desktop precedence: RUNE_PRESENT_MODE > RUNE_VSYNC > builder present_mode > builder vsync.
+    assert_eq!(
+        resolve_present_mode(vulkan_all, false, false, Some(Immediate), Some(Mailbox), Some(false), true, 2),
+        Mailbox,
+        "RUNE_PRESENT_MODE must beat RUNE_VSYNC, builder present_mode, and builder vsync"
+    );
+    assert_eq!(
+        resolve_present_mode(vulkan_all, false, true, Some(Fifo), None, Some(false), true, 2),
+        AutoNoVsync,
+        "RUNE_VSYNC=0 must beat builder present_mode(Fifo) and builder vsync(true)"
+    );
+    assert_eq!(
+        resolve_present_mode(vulkan_all, false, false, Some(Immediate), None, Some(true), true, 2),
+        AutoVsync,
+        "RUNE_VSYNC=1 must beat builder present_mode(Immediate) and builder vsync(false)"
+    );
+    assert_eq!(
+        resolve_present_mode(vulkan_all, true, false, Some(Immediate), None, Some(true), true, 2),
+        Mailbox,
+        "RUNE_VSYNC=1 on Wayland paced surface restores default tear-free Mailbox policy"
+    );
+    assert_eq!(
+        resolve_present_mode(vulkan_all, false, false, Some(FifoRelaxed), None, None, true, 2),
+        FifoRelaxed,
+        "explicit builder present_mode beats builder vsync"
+    );
+    assert_eq!(
+        resolve_present_mode(vulkan_all, false, false, None, None, None, true, 2),
+        AutoNoVsync,
+        "builder vsync(false) selects AutoNoVsync on desktop when no higher override is set"
+    );
+
+    // 3. Mobile suppression (`allow_no_vsync = false`): env overrides and non-vsync requests ignored.
+    for env_mode in [Some(Immediate), Some(AutoNoVsync), Some(Mailbox), Some(FifoRelaxed)] {
+        assert_eq!(
+            resolve_present_mode(vulkan_all, false, true, None, env_mode, Some(false), false, 2),
+            AutoVsync,
+            "mobile unpaced surface must ignore desktop env overrides ({env_mode:?})"
+        );
+        assert_eq!(
+            resolve_present_mode(vulkan_all, true, true, None, env_mode, Some(false), false, 2),
+            Mailbox,
+            "mobile paced surface must ignore desktop env overrides ({env_mode:?})"
+        );
+    }
+    for non_vsync in [Immediate, AutoNoVsync] {
+        assert_eq!(
+            resolve_present_mode(vulkan_all, false, false, Some(non_vsync), None, None, false, 2),
+            AutoVsync,
+            "mobile unpaced surface must ignore non-vsync builder request {non_vsync:?}"
+        );
+        assert_eq!(
+            resolve_present_mode(vulkan_all, true, false, Some(non_vsync), None, None, false, 2),
+            Mailbox,
+            "mobile paced surface must ignore non-vsync builder request {non_vsync:?}"
+        );
+    }
+}
+
+#[test]
+fn capability_fallback_matrix_never_selects_unsupported_mode_across_backends() {
+    use super::policy::resolve_explicit_present_mode;
+    use super::surface_config_from_caps_with_policy;
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use wgpu::TextureFormat as F;
+
+    let backends: &[(&str, wgpu::Backend, &[wgpu::PresentMode])] = &[
+        ("DX12", wgpu::Backend::Dx12, &[Mailbox, Fifo, Immediate]),
+        ("DX12-no-mailbox", wgpu::Backend::Dx12, &[Fifo, Immediate]),
+        ("Metal-desktop", wgpu::Backend::Metal, &[Fifo, Immediate]),
+        ("Metal-iOS", wgpu::Backend::Metal, &[Fifo]),
+        ("Vulkan-full", wgpu::Backend::Vulkan, &[Fifo, Mailbox, FifoRelaxed, Immediate]),
+        ("Vulkan-mailbox", wgpu::Backend::Vulkan, &[Fifo, Mailbox]),
+        ("Vulkan-relaxed", wgpu::Backend::Vulkan, &[Fifo, FifoRelaxed]),
+        ("Empty", wgpu::Backend::Vulkan, &[]),
+    ];
+
+    for &(label, backend, modes) in backends {
+        assert_eq!(resolve_explicit_present_mode(modes, AutoVsync), AutoVsync, "{label}");
+        assert_eq!(resolve_explicit_present_mode(modes, AutoNoVsync), AutoNoVsync, "{label}");
+        assert_eq!(
+            resolve_explicit_present_mode(modes, Immediate),
+            if modes.contains(&Immediate) { Immediate } else { AutoNoVsync },
+            "{label}: Immediate fallback"
+        );
+        assert_eq!(
+            resolve_explicit_present_mode(modes, Mailbox),
+            if modes.contains(&Mailbox) { Mailbox } else { AutoVsync },
+            "{label}: Mailbox fallback"
+        );
+        assert_eq!(
+            resolve_explicit_present_mode(modes, FifoRelaxed),
+            if modes.contains(&FifoRelaxed) { FifoRelaxed } else { AutoVsync },
+            "{label}: FifoRelaxed fallback"
+        );
+        assert_eq!(
+            resolve_explicit_present_mode(modes, Fifo),
+            if modes.contains(&Fifo) { Fifo } else { AutoVsync },
+            "{label}: Fifo fallback"
+        );
+
+        let caps = wgpu::SurfaceCapabilities {
+            formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm],
+            format_capabilities: vec![
+                wgpu::SurfaceFormatCapabilities {
+                    format: F::Bgra8UnormSrgb,
+                    color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+                },
+                wgpu::SurfaceFormatCapabilities {
+                    format: F::Bgra8Unorm,
+                    color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+                },
+            ],
+            present_modes: modes.to_vec(),
+            alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+        };
+        // Default (unset) unpaced DX12/Metal/Vulkan keeps AutoVsync even when Mailbox is offered.
+        let default_cfg = surface_config_from_caps_with_policy(
+            &caps, backend, (800, 600), true, false, false, WideColorBlend::Linear,
+            true, None, None, None, true, 2,
+        )
+        .expect("default surface config");
+        assert_eq!(default_cfg.present_mode, AutoVsync, "{label}: default unpaced keeps AutoVsync");
+        for requested in [AutoVsync, AutoNoVsync, Immediate, Mailbox, FifoRelaxed, Fifo] {
+            let cfg = surface_config_from_caps_with_policy(
+                &caps, backend, (800, 600), true, false, false, WideColorBlend::Linear,
+                true, Some(requested), None, None, true, 2,
+            )
+            .expect("surface config");
+            assert_eq!(
+                cfg.present_mode,
+                resolve_explicit_present_mode(modes, requested),
+                "{label}: surface_config_from_caps_with_policy for {requested:?}"
+            );
+            assert!(
+                matches!(cfg.present_mode, AutoVsync | AutoNoVsync)
+                    || modes.contains(&cfg.present_mode),
+                "{label}: resolved mode {:?} must be auto or advertised in {modes:?}",
+                cfg.present_mode
+            );
+        }
+    }
+}
+
+#[test]
+fn reblend_format_update_preserves_present_mode_and_frame_latency() {
+    use super::apply_sdr_reblend_format;
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use wgpu::TextureFormat as F;
+
+    let caps = wgpu::SurfaceCapabilities {
+        formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm],
+        format_capabilities: vec![
+            wgpu::SurfaceFormatCapabilities {
+                format: F::Bgra8UnormSrgb,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            },
+            wgpu::SurfaceFormatCapabilities {
+                format: F::Bgra8Unorm,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            },
+        ],
+        present_modes: vec![Fifo, Mailbox, FifoRelaxed, Immediate],
+        alpha_modes: vec![wgpu::CompositeAlphaMode::PreMultiplied],
+        usages: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    };
+
+    for mode in [AutoVsync, AutoNoVsync, Fifo, FifoRelaxed, Mailbox, Immediate] {
+        for latency in [1u32, 2] {
+            let mut config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: F::Bgra8UnormSrgb,
+                width: 640,
+                height: 480,
+                present_mode: mode,
+                desired_maximum_frame_latency: latency,
+                alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+                view_formats: Vec::new(),
+                color_space: wgpu::SurfaceColorSpace::Auto,
+            };
+            assert_eq!(apply_sdr_reblend_format(&mut config, &caps, true), Some(true));
+            assert_eq!(config.format, F::Bgra8Unorm);
+            assert_eq!(config.present_mode, mode, "sRGB reblend must never clobber present_mode");
+            assert_eq!(config.desired_maximum_frame_latency, latency, "sRGB reblend must preserve frame latency");
+            assert_eq!(config.alpha_mode, wgpu::CompositeAlphaMode::PreMultiplied);
+
+            assert_eq!(apply_sdr_reblend_format(&mut config, &caps, false), Some(true));
+            assert_eq!(config.format, F::Bgra8UnormSrgb);
+            assert_eq!(config.present_mode, mode, "linear reblend must never clobber present_mode");
+            assert_eq!(config.desired_maximum_frame_latency, latency, "linear reblend must preserve frame latency");
+        }
+    }
+}
+
+#[test]
+fn dx12_copy_ring_target_fails_closed_for_non_fifo_present_modes() {
+    use super::damage::{copy_ring_present_mode_eligible, copy_ring_target_with_count};
+    use crate::render::CopyRingTarget;
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    for mode in [AutoVsync, Fifo] {
+        assert!(copy_ring_present_mode_eligible(mode), "{mode:?} preserves FIFO flip ring");
+        assert_eq!(
+            copy_ring_target_with_count(Some(3), 7, mode, true),
+            CopyRingTarget::Preserving { generation: 7, buffer_count: 3 },
+            "{mode:?} with eligible=true and valid buffer_count must enable Preserving copy ring"
+        );
+        assert_eq!(
+            copy_ring_target_with_count(Some(3), 7, mode, false),
+            CopyRingTarget::NonPreserving,
+            "ineligible frame must still fail closed"
+        );
+        assert_eq!(
+            copy_ring_target_with_count(Some(3), 0, mode, true),
+            CopyRingTarget::NonPreserving,
+            "zero swap generation must fail closed"
+        );
+        assert_eq!(
+            copy_ring_target_with_count(Some(1), 7, mode, true),
+            CopyRingTarget::NonPreserving,
+            "buffer_count < 2 must fail closed"
+        );
+    }
+
+    for mode in [Mailbox, Immediate, AutoNoVsync, FifoRelaxed] {
+        assert!(!copy_ring_present_mode_eligible(mode), "{mode:?} must fail closed for DX12 copy ring");
+        assert_eq!(
+            copy_ring_target_with_count(Some(3), 7, mode, true),
+            CopyRingTarget::NonPreserving,
+            "{mode:?} must always fail closed to NonPreserving even when eligible=true"
+        );
+    }
+}
+
+#[test]
+fn win32_compositor_clock_precedence_latency_and_copy_ring_matrix() {
+    use super::damage::copy_ring_target_with_count_and_pacing;
+    use super::policy::{
+        Win32ClockKind::{self, DcompCompositorClock, DxgiVblankFallback},
+        parse_compositor_clock_env, resolve_present_mode_with_compositor_clock,
+        resolve_win32_pacer_clock, select_win32_clock_kind, should_use_win32_compositor_pacer,
+        win32_compositor_clock_default_mailbox,
+    };
+    use crate::render::CopyRingTarget;
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    for truthy in ["1", "true", "TRUE", "on", "yes"] {
+        assert_eq!(parse_compositor_clock_env(truthy), Some(true));
+    }
+    for falsy in ["0", "false", "FALSE", "off", "no"] {
+        assert_eq!(parse_compositor_clock_env(falsy), Some(false));
+    }
+    assert_eq!(parse_compositor_clock_env(""), None);
+    assert_eq!(parse_compositor_clock_env("maybe"), None);
+
+    // Backend selection: Win11 DComp > Win10 DXGI WaitForVBlank fallback > None.
+    assert_eq!(select_win32_clock_kind(true, true), DcompCompositorClock);
+    assert_eq!(select_win32_clock_kind(true, false), DcompCompositorClock);
+    assert_eq!(select_win32_clock_kind(false, true), DxgiVblankFallback);
+    assert_eq!(select_win32_clock_kind(false, false), Win32ClockKind::None);
+
+    // Default (None) keeps AutoVsync on both Win10 and Win11; =1 promotes DX12 on Win10 & Win11.
+    for kind in [DcompCompositorClock, DxgiVblankFallback] {
+        assert!(!win32_compositor_clock_default_mailbox(None, kind, wgpu::Backend::Dx12));
+        assert!(!win32_compositor_clock_default_mailbox(Some(false), kind, wgpu::Backend::Dx12));
+        assert!(!win32_compositor_clock_default_mailbox(Some(true), kind, wgpu::Backend::Vulkan));
+        assert!(win32_compositor_clock_default_mailbox(Some(true), kind, wgpu::Backend::Dx12));
+    }
+    assert!(!win32_compositor_clock_default_mailbox(Some(true), Win32ClockKind::None, wgpu::Backend::Dx12));
+
+    let dx12 = &[Mailbox, Fifo, Immediate][..];
+    let dx12_no_mailbox = &[Fifo, Immediate][..];
+
+    // Precedence: RUNE_PRESENT_MODE > RUNE_VSYNC > builder present_mode > RUNE_WIN32_COMPOSITOR_CLOCK=1 > AutoVsync.
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 2, false), AutoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 2, true), Mailbox);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 1, true), AutoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12_no_mailbox, false, true, None, None, None, true, 2, true), AutoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, Some(Fifo), None, None, true, 2, true), Fifo);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, Some(false), true, 2, true), AutoNoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, Some(true), true, 2, true), AutoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, Some(Fifo), Some(false), true, 2, true), Fifo);
+
+    // Pacer backend resolution: Win11 DComp & Win10 DXGI vblank engage on DX12 Mailbox unless =0.
+    assert_eq!(resolve_win32_pacer_clock(Mailbox, wgpu::Backend::Dx12, DcompCompositorClock, None), DcompCompositorClock);
+    assert_eq!(resolve_win32_pacer_clock(Mailbox, wgpu::Backend::Dx12, DxgiVblankFallback, None), DxgiVblankFallback);
+    assert_eq!(resolve_win32_pacer_clock(Mailbox, wgpu::Backend::Dx12, DxgiVblankFallback, Some(true)), DxgiVblankFallback);
+    assert_eq!(resolve_win32_pacer_clock(Mailbox, wgpu::Backend::Dx12, DxgiVblankFallback, Some(false)), Win32ClockKind::None);
+    assert!(!should_use_win32_compositor_pacer(Mailbox, wgpu::Backend::Dx12, DcompCompositorClock, Some(false)));
+    assert!(!should_use_win32_compositor_pacer(Mailbox, wgpu::Backend::Dx12, Win32ClockKind::None, Some(true)));
+    assert!(!should_use_win32_compositor_pacer(AutoVsync, wgpu::Backend::Dx12, DxgiVblankFallback, None));
+    assert!(!should_use_win32_compositor_pacer(Fifo, wgpu::Backend::Dx12, DcompCompositorClock, Some(true)));
+
+    // CopyRingTarget: Win11 DComp allows Preserving; Win10 scanout WaitForVBlank forces NonPreserving.
+    assert_eq!(
+        copy_ring_target_with_count_and_pacing(Some(3), 9, Mailbox, true, DcompCompositorClock.allows_preserving_copy_ring()),
+        CopyRingTarget::Preserving { generation: 9, buffer_count: 3 }
+    );
+    assert_eq!(
+        copy_ring_target_with_count_and_pacing(Some(3), 9, Mailbox, true, DxgiVblankFallback.allows_preserving_copy_ring()),
+        CopyRingTarget::NonPreserving
+    );
+    for mode in [Immediate, AutoNoVsync, FifoRelaxed] {
+        assert_eq!(
+            copy_ring_target_with_count_and_pacing(Some(3), 9, mode, true, true),
+            CopyRingTarget::NonPreserving,
+            "{mode:?} must stay NonPreserving even when flag is true"
+        );
+    }
+}

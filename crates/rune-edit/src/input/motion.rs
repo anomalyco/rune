@@ -46,29 +46,51 @@ impl TextEdit {
         })
     }
 
-    /// Target byte offset for `Key::Home` (`!end`) or `Key::End` (`end`) with modifiers `m` on
-    /// `macos`: document start/end by default on macOS, or visual line start/end when
-    /// `line_home_end` is enabled and neither Cmd nor Ctrl is held.
-    pub(crate) fn home_end_target(&self, layout: Option<TextFlow<'_>>, end: bool, m: Mods, macos: bool) -> usize {
+    /// Target byte offset and caret affinity for `Key::Home` (`!end`) or `Key::End` (`end`) with
+    /// modifiers `m` on `macos`: document start/end by default on macOS, or visual line start/end
+    /// when `line_home_end` is enabled and neither Cmd nor Ctrl is held.
+    pub(crate) fn home_end_target_with_affinity(
+        &self,
+        layout: Option<TextFlow<'_>>,
+        end: bool,
+        m: Mods,
+        macos: bool,
+    ) -> (usize, parley::Affinity) {
         if crate::caret_motion::home_end_is_doc(m, macos, self.line_home_end) {
-            if end { self.text.len() } else { 0 }
+            (if end { self.text.len() } else { 0 }, parley::Affinity::Downstream)
         } else {
-            self.line_edge(layout, end)
+            self.line_edge_with_affinity(layout, end)
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn home_end_target(&self, layout: Option<TextFlow<'_>>, end: bool, m: Mods, macos: bool) -> usize {
+        self.home_end_target_with_affinity(layout, end, m, macos).0
+    }
+
     pub(crate) fn line_edge(&self, layout: Option<TextFlow<'_>>, end: bool) -> usize {
+        self.line_edge_with_affinity(layout, end).0
+    }
+
+    pub(crate) fn line_edge_with_affinity(
+        &self,
+        layout: Option<TextFlow<'_>>,
+        end: bool,
+    ) -> (usize, parley::Affinity) {
         if self.is_masked() {
-            return if end { self.text.len() } else { 0 };
+            return (if end { self.text.len() } else { 0 }, parley::Affinity::Downstream);
         }
         if let Some(l) = layout {
-            return self.model_index(l.line_edge(self.display_index(self.focus), end));
+            let (d, side) = l.line_edge_with_affinity(self.display_index(self.focus), self.affinity, end);
+            return (self.model_index(d), side);
         }
-        if self.has_display_transforms() {
+        let byte = if self.has_display_transforms() {
             let disp = self.display_plain();
             let d = self.transform_model_to_display(self.focus);
-            return self.transform_display_to_model(str_line_edge(&disp, d, end));
-        }
-        str_line_edge(&self.text, self.focus, end)
+            self.transform_display_to_model(str_line_edge(&disp, d, end))
+        } else {
+            str_line_edge(&self.text, self.focus, end)
+        };
+        (byte, parley::Affinity::Downstream)
     }
 }

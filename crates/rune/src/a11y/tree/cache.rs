@@ -3,7 +3,7 @@
 //! announcements while reusing scratch `Vec` buffers and maintaining bit-exact parity with a fresh
 //! full-tree [`super::walk::walk`].
 
-use accesskit::NodeId as AkId;
+use rune_a11y::NodeId as AkId;
 use rune_motion::NodeId;
 
 use super::super::key_index::NodeIx;
@@ -15,9 +15,11 @@ use crate::runtime::{HashMap, Node};
 mod buf;
 mod hash;
 mod incremental;
+mod skip;
 
 pub(super) use buf::SpokenCache;
 use buf::{CachedNode, WalkBuf, remap_slot};
+pub(crate) use hash::input_focus_hash_impl;
 pub(super) use hash::{A11yGauge, target_cap};
 use hash::{InhState, clear_cap, input_focus_hash, live_geom_hash, shrink_vec, vec_bytes};
 
@@ -34,6 +36,28 @@ const F_VIRTUAL_LIST: u16 = 1 << 4;
 const F_VIRTUAL_ROW: u16 = 1 << 5;
 const F_HAD_TAIL_CHILD: u16 = 1 << 6;
 const F_SUBTREE_GONE: u16 = 1 << 7;
+/// Subtree contains any input/help-cut/live-geometry watch or `F_DYNAMIC` node.
+const F_SUB_WATCH_OR_DYN: u16 = 1 << 8;
+/// Subtree contains any scroll container (`n.scroll.is_some()`).
+const F_SUB_SCROLLER: u16 = 1 << 9;
+/// Subtree contains any anchored/sticky node or `El::a11y_clip`.
+const F_SUB_STICKY_OR_CLIP: u16 = 1 << 10;
+/// Subtree contains any `F_HAS_RELATION` node.
+const F_SUB_REL: u16 = 1 << 11;
+/// Subtree contains any `F_CARET_BROWSE` node.
+const F_SUB_CARET: u16 = 1 << 12;
+/// Subtree contains any `F_VIRTUAL_LIST` or `F_VIRTUAL_ROW` node.
+const F_SUB_VIRTUAL: u16 = 1 << 13;
+/// Node itself is a transform-origin container (`is_tf`).
+const F_IS_TF: u16 = 1 << 14;
+/// Strict descendant is a transform-origin container (`is_tf`).
+const F_SUB_INNER_TF: u16 = 1 << 15;
+const F_SUB_MASK: u16 = F_SUB_WATCH_OR_DYN
+    | F_SUB_SCROLLER
+    | F_SUB_STICKY_OR_CLIP
+    | F_SUB_REL
+    | F_SUB_CARET
+    | F_SUB_VIRTUAL;
 
 /// Deterministic walk counters for unit tests verifying clean-subtree skipping.
 #[cfg(test)]
@@ -71,7 +95,13 @@ pub(super) struct WalkCache {
     web_focus: bool,
     prev_commits: u64,
     prev_live_text_gen: u64,
+    prev_live_layout_gen: u64,
     prev_nodes_gen: u64,
+    prev_drawn_gen: u64,
+    prev_text_fill_gen: u64,
+    prev_drawn: Vec<[f32; 4]>,
+    prev_drawn_scale: Vec<f32>,
+    skipped_ranges_scratch: Vec<(usize, usize)>,
     prev_caret_sel_hash: u64,
     prev_modal_active: bool,
     prev_has_exiting: bool,
@@ -119,8 +149,12 @@ impl WalkCache {
             view.node_help_text(i as usize)
                 .and_then(|s| NodeIx::from_usize(s.len()))
                 == prev_len
-        }) && self
-            .live_geom_watch
+        }) && self.live_geom_clean(view)
+    }
+
+    #[inline]
+    pub(super) fn live_geom_clean(&self, view: SemanticView<'_>) -> bool {
+        self.live_geom_watch
             .iter()
             .all(|&(i, s0, s1, prev)| live_geom_hash(view, i, s0, s1) == prev)
     }
@@ -132,6 +166,45 @@ impl WalkCache {
     #[inline]
     pub(super) fn matches_nodes_gen(&self, nodes_gen: u64) -> bool {
         !self.prev.nodes.is_empty() && self.prev_nodes_gen == nodes_gen
+    }
+
+    #[inline]
+    pub(super) fn prev_nodes_gen(&self) -> u64 {
+        self.prev_nodes_gen
+    }
+
+    /// Slots produced by the walk immediately preceding the current `self.prev` (stored in
+    /// `self.next.slots` after `walk_cached` swaps `prev` and `next`).
+    #[inline]
+    pub(super) fn prev_walk_slots(&self) -> &[super::Slot] {
+        &self.next.slots
+    }
+
+    /// Reuses `CachedNode::own_content` from the last walk for non-input nodes inside a
+    /// `same_path` `A11yReusedSpan` whose `id` and `epoch` still match.
+    #[inline]
+    pub(super) fn cached_own_content(
+        &self,
+        idx: usize,
+        n: &Node,
+        reused: &[crate::runtime::memo_reuse::A11yReusedSpan],
+        span_cursor: &mut usize,
+    ) -> Option<u64> {
+        if n.input.is_some() || self.prev.nodes.is_empty() || reused.is_empty() {
+            return None;
+        }
+        while *span_cursor < reused.len()
+            && (reused[*span_cursor].new_start + reused[*span_cursor].len) as usize <= idx
+        {
+            *span_cursor += 1;
+        }
+        let sp = reused.get(*span_cursor)?;
+        if idx < sp.new_start as usize {
+            return None;
+        }
+        let oi = sp.old_start as usize + (idx - sp.new_start as usize);
+        let r = self.prev.nodes.get(oi)?;
+        (r.id == n.id && r.epoch == n.epoch()).then_some(r.own_content)
     }
 
     pub(super) fn as_view(&self) -> WalkView<'_> {
@@ -173,6 +246,9 @@ impl WalkCache {
             + vec_bytes(&self.child_inh)
             + vec_bytes(&self.kid_prints)
             + vec_bytes(&self.slot_is_new)
+            + vec_bytes(&self.prev_drawn)
+            + vec_bytes(&self.prev_drawn_scale)
+            + vec_bytes(&self.skipped_ranges_scratch)
             + self.spoken.heap_bytes()
     }
 
@@ -187,12 +263,20 @@ impl WalkCache {
             || self.child_inh.capacity() > n_thresh
             || self.geom_hashes.capacity() > n_thresh
             || self.by_id.capacity() > n_thresh
+            || self.prev_drawn.capacity() > n_thresh
+            || self.prev_drawn_scale.capacity() > n_thresh
     }
 
     #[cfg(test)]
     #[inline]
     pub(super) fn nodes_capacity(&self) -> usize {
         self.prev.nodes.capacity()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn by_id_capacity(&self) -> usize {
+        self.by_id.capacity()
     }
 
     #[cfg(test)]
@@ -229,6 +313,7 @@ impl WalkCache {
         clear_cap(&mut self.kids_tmp, 32);
         clear_cap(&mut self.kid_prints, max_s_cap);
         clear_cap(&mut self.slot_is_new, max_s_cap);
+        clear_cap(&mut self.skipped_ranges_scratch, 32);
         self.by_id.clear();
         if self.by_id.capacity() > max_n_cap {
             self.by_id.shrink_to(max_n_cap);
@@ -263,6 +348,8 @@ impl WalkCache {
         shrink_vec(&mut self.input_watch, 16);
         shrink_vec(&mut self.help_cut_watch, 16);
         shrink_vec(&mut self.live_geom_watch, 16);
+        shrink_vec(&mut self.prev_drawn, 64);
+        shrink_vec(&mut self.prev_drawn_scale, 16);
         self.release_scan_scratch(0, 0);
     }
 
@@ -293,6 +380,7 @@ impl WalkCache {
         self.input_watch.clear();
         self.help_cut_watch.clear();
         self.live_geom_watch.clear();
+        self.skipped_ranges_scratch.clear();
     }
 
     /// Reuses a clean cached subtree rooted at `o` into `self.next` starting at `i`, remapping
@@ -338,6 +426,14 @@ impl WalkCache {
                     copied.walk.shift[0] + shift_delta[0],
                     copied.walk.shift[1] + shift_delta[1],
                 ];
+                if !zero_shift
+                    && let Some(ref mut clip) = copied.walk.clip
+                {
+                    clip.x0 -= shift_delta[0];
+                    clip.y0 -= shift_delta[1];
+                    clip.x1 -= shift_delta[0];
+                    clip.y1 -= shift_delta[1];
+                }
                 self.next.slots.push(copied);
                 self.kid_prints.push(0);
                 self.slot_is_new.push(false);
@@ -375,6 +471,14 @@ impl WalkCache {
                     copied_w.shift[0] + shift_delta[0],
                     copied_w.shift[1] + shift_delta[1],
                 ];
+                if !zero_shift
+                    && let Some(ref mut clip) = copied_w.clip
+                {
+                    clip.x0 -= shift_delta[0];
+                    clip.y0 -= shift_delta[1];
+                    clip.x1 -= shift_delta[0];
+                    clip.y1 -= shift_delta[1];
+                }
                 self.next.scrollers.push((i + (old_elem - o), copied_w));
             }
         }

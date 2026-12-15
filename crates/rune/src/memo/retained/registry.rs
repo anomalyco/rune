@@ -158,6 +158,11 @@ impl RetainedRegistry {
     }
 
     #[inline]
+    pub(crate) fn window_focused_read(&self) -> bool {
+        self.region_reads.window_focused
+    }
+
+    #[inline]
     pub(crate) fn clock_generation_read(&self) -> bool {
         self.region_reads.clock_generation
     }
@@ -191,6 +196,7 @@ impl RetainedRegistry {
         self.staging_pass = true;
         if let Some(existing) = self.staged.iter_mut().find(|s| s.id == staged.id) {
             existing.duplicate_in_pass = true;
+            existing.region_reads = existing.region_reads.merge(staged.region_reads);
             return;
         }
         self.staged_path_to_id.insert(staged.path.clone(), staged.id);
@@ -265,6 +271,22 @@ impl RetainedRegistry {
             return false;
         }
         self.ingress.has_live(|id, gen_id| self.is_entry_live(id, gen_id))
+    }
+
+    /// Whether `path` lies at or under any queued live dirty region.
+    pub(crate) fn path_under_pending_live(&self, path: &str) -> bool {
+        if self.mounted.is_empty() {
+            return false;
+        }
+        self.ingress.has_live(|id, gen_id| {
+            self.is_entry_live(id, gen_id)
+                && self.mounted.get(&id).is_some_and(|e| {
+                    path == e.path
+                        || path
+                            .strip_prefix(e.path.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        })
     }
 
     /// Drops stale/unmounted entries from the ingress queue (updating `stale_dropped`) and returns
@@ -352,9 +374,7 @@ impl RetainedRegistry {
             if let Some(&id) = map.get(cur) {
                 return Some(id);
             }
-            let Some((parent, _)) = cur.rsplit_once('/') else {
-                return None;
-            };
+            let (parent, _) = cur.rsplit_once('/')?;
             cur = parent;
         }
     }

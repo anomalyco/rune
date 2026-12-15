@@ -7,11 +7,11 @@ mod queue;
 pub(in crate::runtime) use queue::action_path;
 pub(crate) use queue::merge;
 pub(in crate::runtime) use queue::{
-    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler, nodes_local_only,
+    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler_for, nodes_local_only,
     order_drag_ends,
 };
 #[cfg(debug_assertions)]
-use queue::{handler_name, stall_path};
+use queue::{handler_name_for, stall_path};
 
 /// Target verification policy carried by a queued [`Action::Paste`].
 pub(in crate::runtime) enum PasteTarget {
@@ -150,7 +150,7 @@ pub(in crate::runtime) enum Action {
     /// A `Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, or
     /// `Tx::copy_image_then` callback and what came of the copy.
     CopyImageDone(crate::el::CopyImageFn, Result<(), crate::CopyImageError>),
-    /// A `Tx::open_file`, `Tx::open_files`, `Tx::save_file` or `Tx::open_folder` callback's id
+    /// A `Tx::open_file`, `Tx::open_files`, `Tx::save_file`, `Tx::open_folder` or `Tx::open_folders` callback's id
     /// and the dialog's answer.
     FileDialog(u64, crate::file_dialog::DialogOutcome),
     /// A `Tx::share` callback and what the share sheet answered.
@@ -174,15 +174,16 @@ pub(in crate::runtime) enum Action {
     /// A `Tx::capture_subtree` callback's id and the captured pixels or error.
     SubtreeCapture(u64, Result<crate::Pixels, String>),
     Focus(String, f32, f32),
-    /// A text field's menu: the field, the window point it opens at, and the window point where a
-    /// press asked for it (none from the keyboard).
-    FieldMenu(String, (f32, f32), Option<(f32, f32)>),
+    /// A text field's menu: the field, the window point it opens at, the window point where a
+    /// press asked for it (none from the keyboard), and whether it came from a touch long-press.
+    FieldMenu(String, (f32, f32), Option<(f32, f32)>, bool),
     /// A native touch selection handle drag step queued by edge scroll for a focused text field.
     HandleDrag(f32, f32),
     /// An in-window text selection drag-and-drop commit (same-field or cross-field move/copy).
     TextDrag(Box<crate::runtime::selection::drag::TextDragDrop>),
     Blur,
     /// External host blur (web canvas/field blur), clearing `tab_start` and optionally firing `on_focus_exit`.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     HostBlur(Option<crate::FocusExit>),
     /// What assistive technology asked of an element (`a11y/actions.rs`).
     A11y(String, crate::a11y::actions::A11yAct),
@@ -272,11 +273,14 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> ActionResult {
         #[cfg(debug_assertions)]
-        let (name, path, at) = (
-            handler_name(&action),
-            stall_path(&action).map(str::to_owned),
-            self.handler_location(&action),
-        );
+        let (name, path, at) = {
+            let app_ime = self.action_targets_app_ime(app, &action);
+            (
+                handler_name_for(&action, app_ime),
+                stall_path(&action).map(str::to_owned),
+                self.handler_location(&action),
+            )
+        };
         let stall = crate::tooling::perf_warn::Stall::start();
         let timed = self
             .interaction_note(&action)
@@ -352,14 +356,15 @@ impl RuntimeCore {
         });
         let mut one = self.transaction(app);
         one.press_activation = press_activation;
+        let app_ime = self.action_targets_app_ime(app, &action);
         // Debug builds name the element too, for the stale-view warning.
         #[cfg(debug_assertions)]
-        let live_label = live_only_handler(&action).map(|h| match action_path(&action) {
+        let live_label = live_only_handler_for(&action, app_ime).map(|h| match action_path(&action) {
             Some(path) => format!("{h} on {path:?}"),
             None => h.to_owned(),
         });
         #[cfg(not(debug_assertions))]
-        let live_label = live_only_handler(&action);
+        let live_label = live_only_handler_for(&action, app_ime);
         let element_local = self.action_local_only(&action);
         let is_physical = matches!(action, Action::Physical(..));
         let panic_el = self
@@ -421,6 +426,10 @@ impl RuntimeCore {
             };
         }
         if is_physical {
+            if live_only {
+                // A handler that asks for no commit cannot change another handler's animation.
+                one.strip_live_only_motion();
+            }
             merge(tx, one);
             if ran && live_only {
                 return ActionResult {
@@ -437,10 +446,7 @@ impl RuntimeCore {
         }
         if live_only && live_label.is_some() {
             // A handler that asks for no commit cannot change another handler's animation.
-            one.commit = Commit::Animate;
-            one.motion = None;
-            one.follow_edge = false;
-            one.color_motion = None;
+            one.strip_live_only_motion();
         }
         merge(tx, one);
         if ran

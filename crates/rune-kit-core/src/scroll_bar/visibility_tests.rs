@@ -868,3 +868,84 @@ fn custom_hold_and_fade_drive_overlay_runtime_lifecycle() {
     frames(&mut rt_delayed, 12); // +200 ms -> ~683 ms total: fade complete
     assert_eq!(opacity(&rt_delayed, "scroll-bar"), 0.0, "delayed leave finishes cleanly at 0.0");
 }
+
+#[test]
+fn active_scroll_gesture_suppresses_length_glide_while_idle_growth_still_glides() {
+    use super::visibility::{
+        BarState, Effect, Event, Follow, Glide, Phase, step, with_glide_suppressed,
+    };
+
+    let follow_len = |now: f64, overlay: bool| {
+        Event::Follow(Follow {
+            shows: true,
+            overlay,
+            scrolled: false,
+            instant: false,
+            resized: false,
+            lengthened: true,
+            extent_changed: true,
+            pressed: false,
+            revealed: true,
+            now,
+            hold: std::time::Duration::from_millis(800),
+            fade_tail: 0.2,
+        })
+    };
+
+    // During an active overlay scroll hold (`HeldScrolled` or `Pulsing`), virtual list `max`
+    // changes snap thumb length immediately instead of entering a 500 ms `Glide::Running`.
+    for init in [
+        BarState::Overlay {
+            phase: Phase::HeldScrolled { hold_until: 2.0 },
+            glide: Glide::Idle,
+        },
+        BarState::Overlay {
+            phase: Phase::Pulsing {
+                hold_until: 2.0,
+                until: 2.2,
+            },
+            glide: Glide::Idle,
+        },
+    ] {
+        let mut st = init;
+        let fx: Vec<_> = step(&mut st, follow_len(1.5, true)).into_iter().collect();
+        assert!(
+            fx.contains(&Effect::Glide {
+                glides: false,
+                cut: false,
+            }),
+            "active scroll hold must suppress 500 ms length glide: {fx:?}"
+        );
+        assert!(!st.gliding(1.5), "state must remain Glide::Idle: {st:?}");
+    }
+
+    // Explicit gesture / `wants_lazy_pose_arm` suppression snaps even on `Always` bars and cuts
+    // an already-running glide, while idle growth outside a gesture still glides normally.
+    let mut always = BarState::Always {
+        glide: Glide::Running { until: 2.0 },
+    };
+    let fx_cut: Vec<_> = with_glide_suppressed(true, || {
+        step(&mut always, follow_len(1.5, false)).into_iter().collect()
+    });
+    assert!(
+        fx_cut.contains(&Effect::Glide {
+            glides: false,
+            cut: true,
+        }),
+        "active scroll gesture must cut running glide: {fx_cut:?}"
+    );
+    assert_eq!(always, BarState::Always { glide: Glide::Idle });
+
+    let mut idle_always = BarState::Always { glide: Glide::Idle };
+    let fx_idle: Vec<_> = step(&mut idle_always, follow_len(1.5, false))
+        .into_iter()
+        .collect();
+    assert!(
+        fx_idle.contains(&Effect::Glide {
+            glides: true,
+            cut: false,
+        }),
+        "idle growth without active scroll gesture must preserve smooth glide: {fx_idle:?}"
+    );
+    assert!(idle_always.gliding(1.6));
+}

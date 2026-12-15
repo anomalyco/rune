@@ -194,7 +194,7 @@ impl FontConfig {
         if out.len() == before {
             for fam in &self.families {
                 for font in sans_fallback_fonts(fam) {
-                    if stems.iter().any(|s| &*font.base_stem == *s) {
+                    if stems.contains(&&*font.base_stem) {
                         push_unique(out, &font.path);
                     }
                 }

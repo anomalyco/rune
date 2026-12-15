@@ -242,6 +242,100 @@ fn quit_state_machine_session_end_closes_windows_and_survives_exiting_unknown() 
 }
 
 #[test]
+fn quit_state_machine_session_end_clamps_relaunch_and_cancel_restores_fresh_relaunch() {
+    // 1. macOS Start(Relaunch, User) followed by Start(ending: false, Exit, SessionEnd)
+    //    clamps After to Exit and emits no Effect::Relaunch on Exited.
+    let (s, eff) = step(
+        State::Running,
+        Event::Start { ending: false, after: After::Relaunch, reason: QuitReason::User },
+    );
+    assert_eq!(
+        s,
+        State::Quitting { hooks: Hooks::Owed, after: After::Relaunch, reason: QuitReason::User },
+    );
+    assert_eq!(eff, vec![Effect::RunHooks]);
+    let (s, eff) = step(
+        s,
+        Event::Start { ending: false, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    assert_eq!(
+        s,
+        State::Quitting { hooks: Hooks::Owed, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    assert_eq!(eff, vec![Effect::RunHooks]);
+    let (s, eff) = step(s, Event::Exited);
+    assert_eq!(s, State::Done { reason: QuitReason::SessionEnd });
+    assert!(eff.is_empty());
+
+    // 2. Start(ending: false, Exit, SessionEnd) followed by Start(ending: false, Relaunch, User)
+    //    stays clamped to After::Exit across both Hooks::Owed and Hooks::Ran, emitting vec![] on Exited.
+    let (s, _) = step(
+        State::Running,
+        Event::Start { ending: false, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    let (s, _) = step(
+        s,
+        Event::Start { ending: false, after: After::Relaunch, reason: QuitReason::User },
+    );
+    assert_eq!(
+        s,
+        State::Quitting { hooks: Hooks::Owed, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    let (s, _) = step(s, Event::HooksRan);
+    let (s, eff) = step(
+        s,
+        Event::Start { ending: false, after: After::Relaunch, reason: QuitReason::User },
+    );
+    assert_eq!(
+        s,
+        State::Quitting { hooks: Hooks::Ran, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    assert!(eff.is_empty());
+    let (s, eff) = step(s, Event::Exited);
+    assert_eq!(s, State::Done { reason: QuitReason::SessionEnd });
+    assert!(eff.is_empty());
+
+    // 3. Running -> Start(Relaunch, SessionEnd) clamps immediately, and Exited defense-in-depth
+    //    never emits Effect::Relaunch when reason is SessionEnd.
+    let (s, _) = step(
+        State::Running,
+        Event::Start { ending: false, after: After::Relaunch, reason: QuitReason::SessionEnd },
+    );
+    assert_eq!(
+        s,
+        State::Quitting { hooks: Hooks::Owed, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    let (s, eff) = step(
+        State::Quitting { hooks: Hooks::Ran, after: After::Relaunch, reason: QuitReason::SessionEnd },
+        Event::Exited,
+    );
+    assert_eq!(s, State::Done { reason: QuitReason::SessionEnd });
+    assert!(eff.is_empty());
+
+    // 4. Windows Event::Cancel after SessionEnd resets to Running so a later Start(Relaunch, User)
+    //    emits vec![Effect::Relaunch] on Exited.
+    let (s, _) = step(
+        State::Running,
+        Event::Start { ending: false, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    let (s, eff) = step(s, Event::Cancel);
+    assert_eq!(s, State::Running);
+    assert!(eff.is_empty());
+    let (s, eff) = step(
+        s,
+        Event::Start { ending: false, after: After::Relaunch, reason: QuitReason::User },
+    );
+    assert_eq!(
+        s,
+        State::Quitting { hooks: Hooks::Owed, after: After::Relaunch, reason: QuitReason::User },
+    );
+    assert_eq!(eff, vec![Effect::RunHooks]);
+    let (s, eff) = step(s, Event::Exited);
+    assert_eq!(s, State::Done { reason: QuitReason::User });
+    assert_eq!(eff, vec![Effect::Relaunch]);
+}
+
+#[test]
 fn scoped_quit_reports_request_and_quitting_and_restores_on_drop_or_panic() {
     assert!(!quitting());
     assert_eq!(quit_reason(), None);

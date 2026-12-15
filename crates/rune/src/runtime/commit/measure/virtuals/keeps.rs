@@ -1,5 +1,6 @@
 //! Keeping a virtual list's mounted rows with its memo across a commit: whether the rows still
 //! match, and replaying what they read so the memo holds.
+use crate::runtime::virtual_list::enclosing_growth as eg;
 
 /// Whether a window picked now keeps the rows the last commit mounted: the memo holds, the
 /// window is unchanged, and no focused or selected row is built off screen.
@@ -119,6 +120,7 @@ pub(super) struct OuterKeepMeta<'a> {
 /// leaves every `VirtualList` untouched before `window_tree` expands and re-windows it.
 pub(super) struct NestedSnapshot {
     path: String,
+    indices: Option<(usize, usize)>,
     raw_offset: f64,
     held: bool,
     passed: bool,
@@ -269,13 +271,14 @@ pub(super) fn verify_nested_lists(
             restore_all(m.virtuals, snapshots);
             return None;
         };
-        let Some((raw_offset, held)) = precheck_nested(m, inner_path, outer, env, tx) else {
+        let Some((raw_offset, held, inner_idx, scroll_idx)) = precheck_nested(m, inner_path, outer, env, tx) else {
             restore_all(m.virtuals, snapshots);
             return None;
         };
         let v = m.virtuals.get_mut(inner_path).expect("checked in precheck_nested");
         let snap = NestedSnapshot {
             path: inner_path.clone(),
+            indices: Some((inner_idx, scroll_idx)),
             raw_offset,
             held,
             passed: v.passed(),
@@ -291,9 +294,12 @@ pub(super) fn verify_nested_lists(
             anchor: v.anchor.take(),
             anchor_offset: v.anchor_offset,
         };
-        let (list_offset, list_pinned) = v.locate(raw_offset, held);
+        let (list_offset, list_pinned) = eg::locate_in_tree(
+            m.nodes, inner_idx, scroll_idx, m.motion, v, raw_offset, held, eg::TreeGrowthMode::Applied,
+        );
         let shown = std::mem::take(&mut v.shown);
-        let budget = if v.indexed && m.pass.spreads_rows() && !tx.commit.lands() {
+        let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
+        let budget = if v.indexed && m.pass.spreads_rows() && !tx.commit.lands() && !full_virtual_window && v.fill_mode() != crate::el::VirtualFill::Eager {
             crate::el::virtual_list::SelectBudget::Scroll(&shown)
         } else {
             crate::el::virtual_list::SelectBudget::None
@@ -303,6 +309,7 @@ pub(super) fn verify_nested_lists(
         } else {
             v.select_with(list_offset, list_pinned, budget, false);
         }
+        if held { v.anchor = None; v.anchor_offset = None; }
         v.shown = shown;
         let same_window = v.mounted == Some(crate::el::virtual_list::Mounted::of(v));
         if !same_window {
@@ -321,7 +328,7 @@ fn precheck_nested(
     outer: &OuterKeepMeta<'_>,
     env: crate::el::virtual_list::VirtualParkEnv,
     tx: &super::Tx,
-) -> Option<(f64, bool)> {
+) -> Option<(f64, bool, usize, usize)> {
     if m.windowed.contains_key(inner_path) {
         return None;
     }
@@ -448,7 +455,7 @@ fn precheck_nested(
     if !raw_offset.is_finite() {
         return None;
     }
-    Some((raw_offset, held))
+    Some((raw_offset, held, inner_idx, scroll_idx))
 }
 
 /// Validates the live ancestor chain from `inner_idx` up to `outer_idx`. Returns `Some(None)` when
@@ -528,13 +535,16 @@ fn ancestor_chain_valid(
 }
 
 fn finish_nested_keep(
-    v: &mut crate::el::virtual_list::VirtualList,
-    snap: &NestedSnapshot,
-    commits: u64,
-    tags: &mut Vec<u64>,
+    nodes: &[super::Node], motion: Option<&crate::runtime::tracks::MotionState>,
+    v: &mut crate::el::virtual_list::VirtualList, snap: &NestedSnapshot,
+    can_anchor: bool, commits: u64, tags: &mut Vec<u64>,
 ) -> Vec<bool> {
-    let (list_offset, list_pinned) = v.locate(snap.raw_offset, snap.held);
+    let (list_offset, list_pinned) = match snap.indices {
+        Some((li, si)) => eg::locate_in_tree(nodes, li, si, motion, v, snap.raw_offset, snap.held, eg::TreeGrowthMode::Applied),
+        None => v.locate(snap.raw_offset, snap.held),
+    };
     v.hold(list_offset, list_pinned);
+    if snap.held || !can_anchor { v.anchor = None; v.anchor_offset = None; }
     debug_assert_eq!(v.mounted, Some(crate::el::virtual_list::Mounted::of(v)));
     v.replay_heights_reads();
     let quiet: Vec<bool> = v.mounted_indices().map(|i| v.mounts_quietly(i, commits)).collect();
@@ -570,8 +580,9 @@ pub(super) fn commit_kept_memo(
         m.kept_lists.push((list_path, quiet));
     }
     for snap in nested {
+        let can_anchor = super::nested_anchor::list_may_own_anchor(m.virtuals, &snap.path, true, snap.raw_offset);
         let v = m.virtuals.get_mut(&snap.path).expect("verified nested list");
-        let quiet = finish_nested_keep(v, &snap, commits, &mut tags);
+        let quiet = finish_nested_keep(m.nodes, m.motion, v, &snap, can_anchor, commits, &mut tags);
         m.kept_lists.push((snap.path, quiet));
     }
     crate::memo::keep_rows(tags.into_iter());
@@ -597,8 +608,9 @@ pub(super) fn commit_kept_single(
     tags.extend(v.mounted_indices().map(|i| crate::memo::virtual_row_tag(path, &v.keys[i])));
     m.kept_lists.push((path.to_owned(), quiet));
     for snap in nested {
+        let can_anchor = super::nested_anchor::list_may_own_anchor(m.virtuals, &snap.path, true, snap.raw_offset);
         let v = m.virtuals.get_mut(&snap.path).expect("verified nested list");
-        let quiet = finish_nested_keep(v, &snap, commits, &mut tags);
+        let quiet = finish_nested_keep(m.nodes, m.motion, v, &snap, can_anchor, commits, &mut tags);
         m.kept_lists.push((snap.path, quiet));
     }
     crate::memo::keep_rows(tags.into_iter());
@@ -639,6 +651,7 @@ fn probe_parked_list(
     let Some(rows) = list_el.cold.virtual_rows.clone() else { return Err(None); };
     let w = m.window(list_el, list_path, estimate, scroll, el_bound_w, tx, force_all, flow);
     if !w.same { return Err(Some(w)); }
+    let prev_scroll = m.committed_node(meta.scroll_path.as_ref());
     let Some(v) = m.virtuals.get_mut(list_path) else { return Err(Some(w)); };
     if !v.is_restored_pending() || v.scroll_path.as_str() != meta.scroll_path.as_ref() || v.horizontal != meta.horizontal
         || v.grid_cols != meta.grid_cols || v.reveal_selected.is_some()
@@ -652,13 +665,21 @@ fn probe_parked_list(
     let raw_offset = if v.horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
     if !raw_offset.is_finite() { return Err(Some(w)); }
     let snap = NestedSnapshot {
-        path: list_path.to_owned(), raw_offset, held: pinned, passed: v.passed(), range: v.range.clone(),
+        path: list_path.to_owned(), indices: None, raw_offset, held: pinned, passed: v.passed(), range: v.range.clone(),
         before: v.before, after: v.after, before_f64: v.before_f64, after_f64: v.after_f64,
         layout_origin: v.layout_origin, tail_omitted: v.tail_omitted, pinned_header: v.pinned_header,
         overscan_fill: v.overscan_fill(), anchor: v.anchor.clone(), anchor_offset: v.anchor_offset,
     };
-    let (list_offset, list_pinned) = v.locate(raw_offset, pinned);
+    let enclosing = scroll.y.map_or(eg::EnclosingGrowth::Empty, |s| s.enclosing_growth);
+    let prior_list_extent = v.extent();
+    let (list_offset, list_pinned) = eg::locate_prelayout(
+        enclosing, list_path, None, prev_scroll, prior_list_extent, m.pass.trusts_estimates(),
+        m.nodes, m.path_ids, m.node_index, m.motion, m.virtuals, raw_offset, pinned,
+        tx, m.commits == 0, m.reduced_motion, m.viewport,
+    );
+    let v = m.virtuals.get_mut(list_path).expect("probed parked list");
     v.select_with(list_offset, list_pinned, crate::el::virtual_list::SelectBudget::None, m.committing);
+    if pinned { v.anchor = None; v.anchor_offset = None; }
     let ok = crate::el::virtual_list::Mounted::of(v) == meta.mounted
         && v.mounted_indices()
             .map(|i| v.keys[i].as_str())

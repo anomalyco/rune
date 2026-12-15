@@ -252,10 +252,10 @@ fn layout_span_indexes_do_not_collide_at_32768_or_overflow_at_65536() {
     assert_eq!((bold_inks64k[1].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 65_537);
 }
 
-type DecoSnap = ([f32; 4], Color, f32, Option<(Color, f32)>, u32);
+type DecoSnap = ([f32; 4], Color, f32, Option<(Color, f32)>, u32, PaintedDecoKind);
 
 fn deco_snapshot(out: &[PaintedDeco]) -> Vec<DecoSnap> {
-    out.iter().map(|d| (d.rect, d.color, d.radius, d.ring, d.byte)).collect()
+    out.iter().map(|d| (d.rect, d.color, d.radius, d.ring, d.byte, d.kind)).collect()
 }
 
 fn reference_decorations_with_rings(
@@ -330,7 +330,7 @@ fn reference_decorations_with_rings(
                 let end = *line_end.get_or_insert_with(|| super::super::underline::line_end(&line));
                 let (l, r) = super::super::underline::underline_edges_with_end(end, origin[0], gr.offset(), gr.offset() + w);
                 let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
-                out.push(PaintedDeco::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte));
+                out.push(PaintedDeco::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte).as_line());
             }
         }
     }
@@ -389,7 +389,7 @@ fn reference_strike_decorations(
             let x0 = origin[0] + bb.x0 as f32;
             let y = (origin[1] + m.baseline - strike_off).round();
             let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
-            out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte));
+            out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).as_line());
         }
     }
 }
@@ -448,7 +448,7 @@ fn reference_push_highlight_boxes(
             last = Some((line_idx, idx, x0 + w));
         } else {
             last = Some((line_idx, out.len(), x0 + w));
-            out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte));
+            out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte).as_highlight());
         }
     }
 }
@@ -971,4 +971,25 @@ fn strike_and_highlight_match_reference_for_unsorted_overlaps_bidi_and_paragraph
         ts.highlight_decorations_flow(laid.view(), std::slice::from_ref(h), multi.len(), scale, origin, f32::NEG_INFINITY..f32::INFINITY, &mut exp_multi);
     }
     assert_eq!(deco_snapshot(&got_multi), deco_snapshot(&exp_multi), "multi-paragraph cached highlights must match single-highlight output");
+}
+
+#[test]
+fn square_span_bg_is_not_line_while_line_strokes_are() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let bg = Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 };
+    let ul = Color { r: 0.9, g: 0.1, b: 0.2, a: 1.0 };
+    let spans = [Span::new(0, 5).bg(bg, 0.0).underline(ul)];
+    let layout = ts.layout_rich("hello world", &spans, style, 1.0, None);
+    let mut out = Vec::new();
+    ts.decorations_with_rings(&layout, &spans, &[], 0.0, 1.0, [0.0, 0.0], &mut out);
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().any(|d| d.color == bg && d.radius == 0.0 && d.is_span_bg()));
+    assert!(out.iter().any(|d| d.color == ul && d.is_line()));
+    let mut lines = Vec::new();
+    ts.strike_decorations(&layout, &spans, &[(0, 5, Some(ul))], Color::WHITE, 1.0, [0.0, 0.0], &mut lines);
+    ts.double_underline_decorations(&layout, &spans, &[(0, 5, Some(ul))], Color::WHITE, 1.0, [0.0, 0.0], &mut lines);
+    ts.overline_decorations(&layout, &spans, &[(0, 5, Some(ul))], Color::WHITE, 1.0, [0.0, 0.0], &mut lines);
+    ts.styled_decorations(&layout, &spans, &[TextDecoration::underline(0..5).wavy().color(ul)], Color::WHITE, 1.0, [0.0, 0.0], &mut lines);
+    assert!(!lines.is_empty() && lines.iter().all(PaintedDeco::is_line));
 }

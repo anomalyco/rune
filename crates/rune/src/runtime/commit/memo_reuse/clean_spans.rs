@@ -145,6 +145,7 @@ impl CommitState {
         if new_n.id != old_n.id
             || new_n.local != old_n.local
             || new_n.hidden() != old_n.hidden()
+            || new_n.deferred_offscreen() != old_n.deferred_offscreen()
             || old_n.group_fade()
             || new_n.vis_flags.ride_trailing()
         {
@@ -271,13 +272,18 @@ impl CommitState {
                 continue;
             }
             let (r_new, r_old) = (&nodes[span.new_start], &tree.nodes[span.old_start]);
-            if !scene.contains(r_new.id)
+            let span_assume_present =
+                assume_old_present && span.old_start + span.len <= prev_present_len;
+            if span_assume_present && r_new.id == r_old.id {
+                debug_assert!(
+                    scene.contains(r_new.id)
+                        && !matches!(scene.phase(r_new.id), Some(PresencePhase::Exiting { .. }))
+                );
+            } else if !scene.contains(r_new.id)
                 || matches!(scene.phase(r_new.id), Some(PresencePhase::Exiting { .. }))
             {
                 continue;
             }
-            let span_assume_present =
-                assume_old_present && span.old_start + span.len <= prev_present_len;
             let span_end = span.new_start + span.len;
             let span_has_matched_or_loop =
                 summary.is_none_or(|s| s.has_any_in_matched_or_loop(span.new_start, span_end));
@@ -294,35 +300,40 @@ impl CommitState {
                                 == Some(self.growth_scene_rect(nodes, p, first_sib.local))
                     })
                 });
-            let root_clean = Self::node_clean_for_apply(
-                tree,
-                scene,
-                motion,
-                live_rows,
-                entering_ids,
-                r_new,
-                r_old,
-                any_animating,
-                span_assume_present,
-                has_entering,
-                has_live_rows,
-                has_flights,
-                has_aspect_snap,
-                span_has_matched_or_loop,
-                span_has_reveal_text,
-            ) && parent_top_clean
-                && r_new.parent().map(|p| nodes[p].id) == r_old.parent().map(|p| tree.nodes[p].id)
+            let span_parent = r_new.parent();
+            let old_span_parent = r_old.parent();
+            let root_parent_same =
+                span_parent.map(|p| nodes[p].id) == old_span_parent.map(|p| tree.nodes[p].id);
+            let parent_replaced_view = !self.virtuals.is_empty()
+                && span_parent
+                    .filter(|&p| nodes[p].virtual_list())
+                    .and_then(|p| self.virtuals.get(nodes[p].path.as_str()))
+                    .is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
+            let root_clean = !parent_replaced_view
+                && parent_top_clean
+                && root_parent_same
+                && Self::node_clean_for_apply(
+                    tree,
+                    scene,
+                    motion,
+                    live_rows,
+                    entering_ids,
+                    r_new,
+                    r_old,
+                    any_animating,
+                    span_assume_present,
+                    has_entering,
+                    has_live_rows,
+                    has_flights,
+                    has_aspect_snap,
+                    span_has_matched_or_loop,
+                    span_has_reveal_text,
+                )
                 && (self.virtuals.is_empty()
                     || !r_new.virtual_list()
                     || !self.virtuals.contains_key(r_new.path.as_str()))
                 && scene.is_resting_at(r_new.id, scene_rect)
-                && (motion.stacks.is_empty() || reorder_jump(span.new_start) == 0.0)
-                && (self.virtuals.is_empty()
-                    || !r_new
-                        .parent()
-                        .filter(|&p| nodes[p].virtual_list())
-                        .and_then(|p| self.virtuals.get(nodes[p].path.as_str()))
-                        .is_some_and(crate::el::virtual_list::VirtualList::replaced_view));
+                && (motion.stacks.is_empty() || reorder_jump(span.new_start) == 0.0);
             // While any matched flight is active, avoid skipping ancestors of a flying node so
             // `slid[parent] -> slid[child]` propagation in `apply` stays intact.
             if has_flights {
@@ -344,23 +355,45 @@ impl CommitState {
             for k in 1..span.len {
                 let ni = span.new_start + k;
                 let oi = span.old_start + k;
-                if Self::node_clean_for_apply(
-                    tree,
-                    scene,
-                    motion,
-                    live_rows,
-                    entering_ids,
-                    &nodes[ni],
-                    &tree.nodes[oi],
-                    any_animating,
-                    span_assume_present,
-                    has_entering,
-                    has_live_rows,
-                    has_flights,
-                    has_aspect_snap,
-                    span_has_matched_or_loop,
-                    span_has_reveal_text,
-                ) {
+                // Coalesced multi-sibling spans have additional top-level sibling roots sharing
+                // `span_parent`; validate them with the same resting/replaced_view root guards.
+                let sib_root_ok = if nodes[ni].parent() == span_parent {
+                    !parent_replaced_view
+                        && parent_top_clean
+                        && root_parent_same
+                        && tree.nodes[oi].parent() == old_span_parent
+                        && (self.virtuals.is_empty()
+                            || !nodes[ni].virtual_list()
+                            || !self.virtuals.contains_key(nodes[ni].path.as_str()))
+                        && {
+                            let sib_rect = span_parent.map_or(nodes[ni].local, |p| {
+                                self.growth_scene_rect(nodes, p, nodes[ni].local)
+                            });
+                            scene.is_resting_at(nodes[ni].id, sib_rect)
+                        }
+                        && (motion.stacks.is_empty() || reorder_jump(ni) == 0.0)
+                } else {
+                    true
+                };
+                if sib_root_ok
+                    && Self::node_clean_for_apply(
+                        tree,
+                        scene,
+                        motion,
+                        live_rows,
+                        entering_ids,
+                        &nodes[ni],
+                        &tree.nodes[oi],
+                        any_animating,
+                        span_assume_present,
+                        has_entering,
+                        has_live_rows,
+                        has_flights,
+                        has_aspect_snap,
+                        span_has_matched_or_loop,
+                        span_has_reveal_text,
+                    )
+                {
                     run_start.get_or_insert(k);
                 } else {
                     if let Some(start) = run_start.take() {

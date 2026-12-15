@@ -1,7 +1,7 @@
 //! Android TalkBack node semantics derived from an AccessKit tree:
 //! - Custom accessibility actions (`El::a11y_action`) mapped into a non-colliding Android
 //!   `AccessibilityAction` ID range (`0x3F00_0000..=0x3FFF_FFFF`) and routed back to
-//!   `accesskit::Action::CustomAction`.
+//!   `rune_a11y::Action::CustomAction`.
 //! - Collection container metadata (`AccessibilityNodeInfo.CollectionInfo`) and item positions
 //!   (`AccessibilityNodeInfo.CollectionItemInfo`) from AccessKit `size_of_set`, `position_in_set`,
 //!   and table/grid row/column attributes.
@@ -13,8 +13,9 @@
     allow(dead_code)
 )]
 
-use accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Orientation, Role, TreeId};
-use serde_json::{Map, Value, json};
+use std::fmt::Write as _;
+
+use rune_a11y::{Action, ActionData, ActionRequest, Node, NodeId, Orientation, Role, TreeId};
 
 use crate::a11y::roles;
 use crate::runtime::HashMap;
@@ -131,37 +132,43 @@ impl AndroidNodeSemantics {
     /// Serializes non-empty semantics into the compact JSON payload consumed by `RuneView.kt`.
     /// Returns `None` when [`Self::is_empty`] is true so plain nodes allocate nothing.
     pub(crate) fn to_json(&self) -> Option<String> {
-        if self.is_empty() {
-            return None;
-        }
-        let mut obj = Map::new();
-        if self.flags != 0 {
-            obj.insert("f".to_owned(), Value::from(self.flags));
+        if self.is_empty() { return None; }
+        let mut out = String::with_capacity(64);
+        out.push('{');
+        let mut first = true;
+        let mut sep = |out: &mut String, key: &str| {
+            if !first { out.push(','); }
+            first = false;
+            out.push_str(key);
+        };
+        if !self.custom_actions.is_empty() {
+            sep(&mut out, "\"a\":[");
+            for (idx, a) in self.custom_actions.iter().enumerate() {
+                if idx > 0 { out.push(','); }
+                write!(out, "[{},", a.android_id).ok();
+                super::push_json_str(&mut out, &a.label);
+                out.push(']');
+            }
+            out.push(']');
         }
         if let Some(c) = self.collection {
-            obj.insert(
-                "c".to_owned(),
-                json!([c.row_count, c.column_count, c.hierarchical, c.selection_mode]),
-            );
+            sep(&mut out, "\"c\":");
+            write!(out, "[{},{},{},{}]", c.row_count, c.column_count, c.hierarchical, c.selection_mode).ok();
+        }
+        if self.flags != 0 {
+            sep(&mut out, "\"f\":");
+            write!(out, "{}", self.flags).ok();
         }
         if let Some(i) = self.collection_item {
-            obj.insert(
-                "i".to_owned(),
-                json!([i.row_index, i.row_span, i.column_index, i.column_span, i.heading, i.selected]),
-            );
+            sep(&mut out, "\"i\":");
+            write!(out, "[{},{},{},{},{},{}]", i.row_index, i.row_span, i.column_index, i.column_span, i.heading, i.selected).ok();
         }
         if let Some(ref title) = self.pane_title {
-            obj.insert("p".to_owned(), Value::from(title.as_str()));
+            sep(&mut out, "\"p\":");
+            super::push_json_str(&mut out, title);
         }
-        if !self.custom_actions.is_empty() {
-            let arr: Vec<Value> = self
-                .custom_actions
-                .iter()
-                .map(|a| json!([a.android_id, a.label.as_str()]))
-                .collect();
-            obj.insert("a".to_owned(), Value::Array(arr));
-        }
-        Some(Value::Object(obj).to_string())
+        out.push('}');
+        Some(out)
     }
 }
 

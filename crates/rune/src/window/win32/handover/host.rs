@@ -34,7 +34,9 @@ impl Host {
                 }
             }
             IdleHandover::Start { defer_software, direct_warp_hwnd } => {
-                self.start_gpu_with(true, false, defer_software, direct_warp_hwnd)
+                // Start `rune-gpu-window` directly at NORMAL priority so handover finishes
+                // promptly without racing a worker-side `lower_priority()` call.
+                self.start_gpu_with(false, false, defer_software, direct_warp_hwnd)
             }
         }
     }
@@ -144,7 +146,7 @@ impl Host {
         };
         let slot = Arc::new(Mutex::new(None));
         let frame_latency = crate::window::window_frame_latency(self.frame_latency, &w.window);
-        let (out, handle, srgb, wide_color, wide_color_blend, vsync, size) = (slot.clone(), self.native_handle.clone(), self.app.rt().srgb_blend(), self.wide_color, self.wide_color_blend, self.vsync, (w.config.width, w.config.height));
+        let (out, handle, srgb, wide_color, wide_color_blend, vsync, present_mode, size) = (slot.clone(), self.native_handle.clone(), self.app.rt().srgb_blend(), self.wide_color, self.wide_color_blend, self.vsync, self.present_mode, (w.config.width, w.config.height));
         // What the window draws, for the GPU thread's first frame of its own (`warm_frame`): each CPU
         // frame until then replaces it.
         let latest = Arc::new(Mutex::new(warm_instances(&self.app.rt().instances)));
@@ -153,7 +155,7 @@ impl Host {
         let hwnd = hwnd as isize;
         let spawned = std::thread::Builder::new().name("rune-gpu-window".into()).spawn(move || {
             if below { lower_priority(); }
-            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, frame_latency, features, &instances, defer_software, direct_warp_hwnd));
+            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, present_mode, frame_latency, features, &instances, defer_software, direct_warp_hwnd));
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             handle.send(WakeEvent::GpuReady);
         });
@@ -299,6 +301,7 @@ impl Host {
         w.config = config;
         w.surface_ok = true;
         w.bump_swap_generation();
+        w.configure_compositor_pace(gpu.backend());
         if gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
             w.surface_retries.note_software();
         }
@@ -309,11 +312,11 @@ impl Host {
         // warm worker, and while the GPU finishes that frame nothing is prepared: a frame it is
         // slow to finish would read to the worker as a window at rest.
         if !matches!(w.native.mode, SurfaceMode::HandingOver { .. }) {
-            renderer.set_prewarm_effects(crate::window::surface::setup::host_prewarm_effects(
+            renderer.core.set_prewarm_effects_if_hooked(crate::window::surface::setup::host_prewarm_effects(
                 self.prewarm_effects,
                 gpu.adapter.get_info().device_type,
             ));
-            renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned());
+            crate::runtime::hooks::set_prewarm_shaders(&mut renderer, &self.prewarm_shaders);
         }
         self.recover_wake.bind(self.life.shown(), &self.terminal_loss, &gpu);
         self.gpu = Some((gpu, renderer));
@@ -370,8 +373,8 @@ impl Host {
                 renderer.upload_images_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.images);
                 #[cfg(feature = "media")]
                 {
-                    renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
-                    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
+                    crate::runtime::hooks::build_gpu_surfaces(&mut *renderer, &gpu.device, rt);
+                    crate::runtime::hooks::prepare_gpu_surfaces(&mut *renderer, &gpu.device, &gpu.queue, rt, size);
                 }
                 renderer.set_frame_wake(rt.live_wake());
             }
@@ -393,12 +396,13 @@ impl Host {
             } else {
                 let rt = self.app.rt_mut();
                 renderer.set_fade_stops(rt.fade_stops());
-                renderer.set_element_shaders(rt.element_shaders());
+                crate::runtime::hooks::set_element_shaders(&mut *renderer, rt.element_shaders());
                 renderer.set_layer_masks(rt.layer_masks());
                 renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
                 renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
                 renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
                 renderer.set_backdrop_filters(rt.backdrop_filters());
+                renderer.set_effect_backdrops(rt.effect_backdrops());
                 renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
                 renderer.draw(&mut enc, &view, rt.clear_color_for([size.0 as f32, size.1 as f32]));
             }
@@ -485,11 +489,11 @@ impl Host {
                 crate::marks::mark("gpu.window.handed");
                 // The window is the GPU's: its effects are named now (`gpu_ready`), and the warm
                 // worker starts its rest from here.
-                renderer.set_prewarm_effects(crate::window::surface::setup::host_prewarm_effects(
+                renderer.core.set_prewarm_effects_if_hooked(crate::window::surface::setup::host_prewarm_effects(
                     self.prewarm_effects,
                     gpu.adapter.get_info().device_type,
                 ));
-                renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned());
+                crate::runtime::hooks::set_prewarm_shaders(renderer, &self.prewarm_shaders);
                 renderer.warm_effects(&gpu.device);
                 crate::platform::win32::unidle_d3d_threads_soon();
                 // A first frame only the GPU could draw showed cloaked: it comes on screen now.
@@ -565,6 +569,7 @@ impl Host {
         // From a hand-over: unregister waits and drop the swap chain before replacing `mode`,
         // which drops its DirectComposition `Handover`. DWM kept the window's own content, which
         // the CPU goes on drawing.
+        w.native.compositor_pace.disable();
         w.native.slot.reset();
         w.native.dxgi_present.reset();
         w.alpha = None;

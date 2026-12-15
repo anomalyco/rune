@@ -13,8 +13,9 @@ Try every component live in your browser at [anoma.ly/rune/components/](https://
 | Crate | Holds | Brand-specific? |
 |---|---|---|
 | `crates/rune` | Elements, layout, renderer, `Theme::from_json`, box shadows, gradients, `El::anchored` overlays. | No |
+| `crates/rune-headless` | Design-system-agnostic WAI-ARIA behavioural primitives, roving focus, floating placement, disclosure state machines, and overlay dismissal. | No |
 | `crates/rune-kit-core` | Canonical `Kit` token schema (`Palette`, `Elevation`, `Type`, `Radius`, `Motion`, `Glyphs`, `Metrics`), core components, `Kit::neutral`, and opt-in per-widget features (`ansi-log`, `chart`, `code-editor`, `media-viewer`, `node-graph`, `number-pad`, `sortable`, `swipe-row`, `timeline`, `wheel-picker`, `zoom-pan`, or the umbrella `studio` bundle). | No |
-| `crates/rune-kit` | 100%-compatible re-export facade over `rune-kit-core` with `studio` always enabled. | No |
+| `crates/rune-kit` | 100%-compatible re-export facade over `rune-kit-core` with `syntax` and `studio` enabled by default (opt out via `default-features = false`). | No |
 | `themes/opencode` (`rune-theme-opencode`) | OpenCode's resolved light/dark theme tokens (`assets/theme.json`), fonts, icons, and `Kit` mapping. | Yes (only here) |
 | `examples/kit-gallery` | One scene per story ID (`--kit neutral` renders on `Kit::neutral`). | Uses the theme |
 
@@ -108,6 +109,16 @@ or explicit `.label(..)` / `.help(..)` on icon buttons and editors), numeric/cho
 expanded/checked/selected/modal states, and live regions for errors, badges, and toasts.
 `tests/a11y` verifies component trees against goldens in `tests/a11y/golden/` (`RUNE_BLESS=1`
 updates them).
+
+## Third-party component libraries
+
+External component and theme crates can build on `rune`, `rune-headless`, and `rune-kit-core` without forking `Kit` or patching Rune:
+
+- **Pre-1.0 posture:** Rune is pre-1.0. Pin a `dev` git revision (recommended) or an exact `=0.0.0-dev.N` crates.io snapshot (`rune-ui`, `rune-ui-headless`, `rune-ui-kit-core`, `rune-ui-kit`, `rune-ui-register`) along with the matching workspace `[patch.crates-io]` block.
+- **Typed token extensions (`KitExt`):** Implement `rune_kit_core::KitExt` (re-exported as `rune_kit::KitExt`) on your library's token struct so components read defaults via `kit.ext::<MyTokens>()` and apps or themes override them via `kit.with_ext(...)`, `kit.set_ext(...)`, or `KitTheme::with_ext(...)`. Because `rune-kit` re-exports `rune-kit-core`'s canonical `Kit`, `TypeId`s match across both crates.
+- **Forward-compatible `Kit` construction:** `Kit` stays an open struct (no `#[non_exhaustive]`) so themes can set fields directly. Derive a complete kit with `Kit::from_palette(PaletteSeed { bg, fg, accent })` or use struct update syntax `Kit { c, radius, ..Kit::neutral(dark) }.with_ext(...)` so future fields added to `Kit` inherit sensible defaults without breaking external themes.
+- **CLI extensions (`rune-<name>`):** Like Cargo, `rune-cli` dispatches unknown subcommands to `rune-<name>` binaries on `PATH` (or `$CARGO_HOME/bin` / `~/.cargo/bin`), discovers them in `rune --list`, forwards arguments verbatim, and exports `RUNE_CLI_VERSION` and `RUNE_PINNED_REV`. Component registries and generators can ship as standalone `rune-<name>` tools.
+- **Headless testing:** Test component behaviour and accessibility without opening a GPU window by driving `rune::Runtime` off-screen (`rt.frame(...)`, `rt.accessibility_json()`, scripted pointer/keyboard input) alongside `rune-headless` state machines and placement primitives.
 
 ## Checking against Storybook
 

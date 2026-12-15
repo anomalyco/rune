@@ -5,6 +5,12 @@ use rune::{Cx, Env, Runtime, col};
 use super::render::{ParaJustify, capture_para_justifies, tail_para_closed};
 use super::*;
 
+pub(super) fn capture_frame<S: 'static>(rt: &mut Runtime<S>, dt: f64) -> (bool, Vec<(String, ParaJustify)>) {
+    let before = rt.stats.commits;
+    let (_, log) = capture_para_justifies(|| rt.frame(dt));
+    (rt.stats.commits > before, log)
+}
+
 const PARA: &str = "Locking lines while text streams in loses most of total-fit's advantage. Justification needs the whole paragraph, so finished text sets each paragraph with total-fit, and streaming text holds each paragraph until it ends, then reveals it line by line in its final positions.";
 
 const SETTLED_PARA: &str = "Earlier paragraphs already settled before the live tail began. Their line breaks come from the global total-fit solver and stay cached across subsequent streamed token appends.";
@@ -69,14 +75,21 @@ fn stream_view(s: &StreamState, _: &mut Cx<StreamState>) -> El {
     )
 }
 
+fn strip_isolates(s: &str) -> String {
+    s.chars().filter(|c| !('\u{2066}'..='\u{2069}').contains(c)).collect()
+}
+
 fn text_line_starts<S: 'static>(rt: &Runtime<S>, expected_text: &str, line_px: f32) -> (Vec<usize>, f32) {
-    let Some(info) = rt
-        .elements()
-        .into_iter()
-        .find(|e| !e.exiting && e.text.as_deref() == Some(expected_text))
-    else {
+    let expected_plain = strip_isolates(expected_text);
+    let Some(info) = rt.elements().into_iter().find(|e| {
+        !e.exiting
+            && e.text
+                .as_deref()
+                .is_some_and(|t| t == expected_text || strip_isolates(t) == expected_plain)
+    }) else {
         panic!("missing text element for {expected_text:?}");
     };
+    let actual_text = info.text.as_deref().unwrap_or("");
     let n = (info.rect[3] / line_px).round().max(1.0) as usize;
     let mut starts = Vec::with_capacity(n);
     for k in 0..n {
@@ -84,7 +97,8 @@ fn text_line_starts<S: 'static>(rt: &Runtime<S>, expected_text: &str, line_px: f
         let Some(at) = rt.text_offset_at(&info.path, info.rect[0], y) else {
             panic!("missing text_offset_at on line {k} of {:?}", info.path);
         };
-        starts.push(at);
+        let at = actual_text.floor_char_boundary(at.min(actual_text.len()));
+        starts.push(strip_isolates(&actual_text[..at]).len());
     }
     (starts, info.rect[3])
 }
@@ -365,7 +379,7 @@ fn streaming_justify_keeps_settled_blocks_memoized_and_chunked_tail_greedy() {
         (360.0, 2000.0),
         Env::new(true, 1.0),
     );
-    let (drew_initial, initial) = capture_para_justifies(|| rt.frame(0.0));
+    let (drew_initial, initial) = capture_frame(&mut rt, 0.0);
     assert!(drew_initial);
     assert_eq!(initial.len(), settled_count + 1);
     assert!(initial[..settled_count].iter().all(|(_, m)| *m == ParaJustify::TotalFit));
@@ -375,7 +389,7 @@ fn streaming_justify_keeps_settled_blocks_memoized_and_chunked_tail_greedy() {
         s.src.push_str(" three");
         tx.instant();
     });
-    let (drew_grown, grown) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew_grown, grown) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew_grown);
     assert_eq!(grown, vec![("Chunked justify live tail one two three".to_owned(), ParaJustify::Greedy)]);
 
@@ -383,7 +397,7 @@ fn streaming_justify_keeps_settled_blocks_memoized_and_chunked_tail_greedy() {
         s.src.push_str("\n\n");
         tx.instant();
     });
-    let (drew_closed, closed) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew_closed, closed) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew_closed);
     assert_eq!(closed, vec![("Chunked justify live tail one two three".to_owned(), ParaJustify::TotalFit)]);
 }
@@ -477,7 +491,10 @@ fn streaming_justify_keeps_atoms_whole_and_nested_tails_stable() {
     let atom_src = "Streamed line keeping `bun run check` and [the docs](https://example.com) whole while words keep arriving";
     let blocks = parse_streaming_with(atom_src, Dialect::default()).0;
     let [Block::Para(inl)] = blocks.as_slice() else { panic!("expected single para: {blocks:?}") };
-    let atoms = super::render::atoms_of(inl);
+    let atoms: Vec<_> = super::render::atoms_of(inl)
+        .into_iter()
+        .map(|r| strip_isolates(&inl.text[..r.start]).len()..strip_isolates(&inl.text[..r.end]).len())
+        .collect();
     assert_eq!(atoms.len(), 2);
 
     for width in [180.0f32, 210.0, 240.0, 270.0] {
@@ -595,7 +612,7 @@ fn streaming_to_settled_preserves_paragraph_breaks_height_and_code_clip_topology
         (WIDTH + 40.0, 2000.0),
         Env::new(true, 1.0),
     );
-    let (drew_stream, log_stream) = capture_para_justifies(|| rt.frame(0.0));
+    let (drew_stream, log_stream) = capture_frame(&mut rt, 0.0);
     assert!(drew_stream);
     assert_eq!(
         log_stream,
@@ -644,8 +661,8 @@ fn streaming_to_settled_preserves_paragraph_breaks_height_and_code_clip_topology
     let before = snapshot(&rt);
     assert!(!before.4.is_empty(), "expected painted code glyphs inside code card");
     assert!(
-        before.4.iter().all(|(_, f)| unpack_clip_radii(f[3]) == [CODE_RADIUS; 4]),
-        "streaming code block must clip glyphs with code_block_radius",
+        before.4.iter().all(|(_, f)| unpack_clip_radii(f[3]) == [(CODE_RADIUS - 1.0).max(0.0); 4]),
+        "streaming code block must clip glyphs with inner code_block_radius (1pt border inset)",
     );
 
     // Flipping streaming(true) -> streaming(false) must keep paragraph line breaks, heights,
@@ -654,7 +671,7 @@ fn streaming_to_settled_preserves_paragraph_breaks_height_and_code_clip_topology
         s.streaming = false;
         tx.instant();
     });
-    let (drew_settled, log_settled) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew_settled, log_settled) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew_settled);
     assert_eq!(
         log_settled,
@@ -694,7 +711,7 @@ fn streaming_to_settled_preserves_paragraph_breaks_height_and_code_clip_topology
         (WIDTH + 40.0, 2000.0),
         Env::new(true, 1.0),
     );
-    let (_, static_log) = capture_para_justifies(|| static_rt.frame(0.0));
+    let (_, static_log) = capture_frame(&mut static_rt, 0.0);
     assert_eq!(
         static_log,
         vec![
@@ -749,7 +766,7 @@ fn same_runtime_unrelated_static_markdown_never_inherits_greedy_wrapping() {
         (280.0, 2000.0),
         Env::new(true, 1.0),
     );
-    let (drew0, log0) = capture_para_justifies(|| rt.frame(0.0));
+    let (drew0, log0) = capture_frame(&mut rt, 0.0);
     assert!(drew0);
     assert_eq!(
         log0,
@@ -769,7 +786,7 @@ fn same_runtime_unrelated_static_markdown_never_inherits_greedy_wrapping() {
         s.show_late_static = true;
         tx.instant();
     });
-    let (drew1, log1) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew1, log1) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew1);
     assert_eq!(
         log1,
@@ -786,7 +803,7 @@ fn same_runtime_unrelated_static_markdown_never_inherits_greedy_wrapping() {
         s.stream_src = SETTLED_PARA.to_owned();
         tx.instant();
     });
-    let (drew2, log2) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew2, log2) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew2);
     assert_eq!(
         log2,

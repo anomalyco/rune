@@ -204,8 +204,28 @@ impl Gpu {
         self.callbacks.lost_flag()
     }
 
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn error_gen(&self) -> u64 {
+        self.callbacks.error_gen()
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn error_gen_flag(&self) -> Arc<AtomicU64> {
+        self.callbacks.error_gen_flag()
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn set_web_restore(&self, restore: crate::platform::web::health::WebRestore) {
         self.callbacks.set_web_restore(restore);
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn web_canvas_profile(&self) -> crate::platform::web_math::WebGpuCanvasProfile {
+        self.callbacks.web_canvas_profile()
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn set_web_canvas_profile(&self, profile: crate::platform::web_math::WebGpuCanvasProfile) {
+        self.callbacks.set_web_canvas_profile(profile);
     }
 }

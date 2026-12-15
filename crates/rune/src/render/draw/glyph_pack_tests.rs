@@ -642,6 +642,7 @@ fn renderer_records_emitted_and_upload_telemetry_across_shadow_hashes_and_empty_
     };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.set_compact_glyphs_enabled(false);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let target = Offscreen::new(device, 128, 64);
 
@@ -749,4 +750,145 @@ fn renderer_records_emitted_and_upload_telemetry_across_shadow_hashes_and_empty_
     assert_eq!(empty_stats.emitted_glyph_instances, 0);
     assert_eq!(empty_stats.unmeasured_shadow_absent_draws, 0);
     assert_eq!(empty_stats.eligible_glyph_pct(), None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn glyph_pack_upload_telemetry_matches_staging_across_skip_partial_repair_patched_and_toggle() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let size = (256u32, 128u32);
+    let target = Offscreen::new(device, size.0, size.1);
+
+    // 48 > MIN_COMPACT_GLYPH_RUN (8) and > NATIVE_WIDE_HOLE_COALESCE_MAX (32), so flanking rects
+    // split cleanly around the compact glyph run rather than coalescing across it.
+    const COMPACT_RUN: usize = 48;
+    let make_glyphs = |dx: f32| -> Vec<Instance> {
+        (0..COMPACT_RUN)
+            .map(|i| gray_glyph(i as f32 * 4.0 + dx, (i % 8) as f32 * 8.0, [1.0; 4]))
+            .collect()
+    };
+    let check_step = |label: &str, stats: &GlyphPackStats, before: u64, after: u64| {
+        let staged = after - before;
+        let accounted = stats.actual_upload_bytes
+            + stats.compact_upload_bytes
+            + stats.compact_style_upload_bytes;
+        assert_eq!(
+            accounted, staged,
+            "{label}: wide({}) + compact({}) + style({}) != staging delta({staged})",
+            stats.actual_upload_bytes, stats.compact_upload_bytes, stats.compact_style_upload_bytes
+        );
+        assert_eq!(stats.actual_upload_bytes, stats.actual_upload_instances * WIDE_INSTANCE_BYTES);
+        assert_eq!(stats.compact_upload_bytes, stats.compact_upload_glyphs * COMPACT_GLYPH_BYTES);
+    };
+    let run_ui = |r: &mut Renderer, atlas: &mut crate::text::Atlas, insts: &[Instance], label: &str| {
+        let before = r.uploads.stats().bytes;
+        r.prepare_ui(device, queue, atlas, insts, size);
+        let after = r.uploads.stats().bytes;
+        let stats = r.take_glyph_pack_stats();
+        check_step(label, &stats, before, after);
+        stats
+    };
+    let run_non_ui = |r: &mut Renderer, atlas: &mut crate::text::Atlas, insts: &[Instance], label: &str| {
+        let before = r.uploads.stats().bytes;
+        let _ = r.prepare_with_precision(device, queue, atlas, insts, size, true);
+        let after = r.uploads.stats().bytes;
+        let stats = r.take_glyph_pack_stats();
+        check_step(label, &stats, before, after);
+        stats
+    };
+
+    // Warm frame 0 (uploads Globals, sets first_frame_submitted, and activates compact glyphs).
+    let frame0 = make_glyphs(0.0);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0; 4]);
+    renderer.submit(queue, enc);
+    if !renderer.compact_glyphs.is_active() {
+        renderer.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
+        if renderer.compact_glyphs.is_building() {
+            renderer.wait_compact_glyphs();
+            renderer.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
+        }
+    }
+    assert!(renderer.compact_glyphs.is_active());
+    renderer.set_glyph_pack_telemetry(true);
+    let _ = renderer.take_glyph_pack_stats();
+
+    // (a) Pure-compact scroll: wide buffer writes skipped completely (0 spans, 0 B).
+    let stats = run_ui(&mut renderer, &mut text.atlas, &make_glyphs(4.0), "a: pure-compact scroll");
+    assert_eq!((stats.actual_upload_spans, stats.actual_upload_instances, stats.actual_upload_bytes), (0, 0, 0));
+    assert_eq!((stats.compact_upload_glyphs, stats.compact_style_upload_bytes), (COMPACT_RUN as u64, 0));
+
+    // (b) Partially skipped & split wide span: [rect, rect, <48 compact glyphs>, rect, rect].
+    let mut frame_b = Vec::with_capacity(COMPACT_RUN + 4);
+    frame_b.extend([rect_inst(0.0), rect_inst(16.0)]);
+    frame_b.extend(make_glyphs(10.0));
+    frame_b.extend([rect_inst(220.0), rect_inst(236.0)]);
+    let stats = run_ui(&mut renderer, &mut text.atlas, &frame_b, "b: partial skip split");
+    assert_eq!((stats.actual_upload_spans, stats.actual_upload_instances), (2, 4));
+    assert_eq!(stats.compact_upload_glyphs, COMPACT_RUN as u64);
+
+    // (c) Compact-exit repair: replacing slot 9 with a rect shrinks 2..9 below MIN_COMPACT_GLYPH_RUN
+    //     so 1 dirty slot + 7 repaired wide slots upload (2 spans, 8 wide instances).
+    let mut frame_c = frame_b;
+    frame_c[9] = rect_inst(90.0);
+    let stats = run_ui(&mut renderer, &mut text.atlas, &frame_c, "c: compact-exit repair");
+    assert_eq!((stats.actual_upload_spans, stats.actual_upload_instances), (2, 8));
+
+    // (d) Patched loop fast-path: non-compact slot writes wide; compact slot skips wide.
+    let mut frame_d = frame_c;
+    renderer.next_instances(7, None, &frame_d);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &frame_d, size);
+    let _ = renderer.take_glyph_pack_stats();
+
+    frame_d[0].rect[0] += 1.0;
+    renderer.next_instances(7, Some(vec![0]), &frame_d);
+    let stats = run_ui(&mut renderer, &mut text.atlas, &frame_d, "d1: patched non-compact");
+    assert!(renderer.uploads.patched);
+    assert_eq!((stats.actual_upload_spans, stats.actual_upload_instances), (1, 1));
+    assert_eq!((stats.compact_upload_glyphs, stats.compact_style_upload_bytes), (0, 0));
+
+    frame_d[20].rect[0] += 1.0;
+    renderer.next_instances(7, Some(vec![20]), &frame_d);
+    let stats = run_ui(&mut renderer, &mut text.atlas, &frame_d, "d2: patched compact skip");
+    assert!(renderer.uploads.patched);
+    assert_eq!((stats.actual_upload_spans, stats.actual_upload_instances), (0, 0));
+    assert_eq!((stats.compact_upload_glyphs, stats.compact_style_upload_bytes), (1, 0));
+
+    // (e) Non-UI `Baseline::Hashes` compact skip (`byte_source = true` avoids globals write).
+    let stats = run_non_ui(&mut renderer, &mut text.atlas, &make_glyphs(12.0), "e: non-UI Hashes compact skip");
+    assert!(renderer.last_instances().is_none());
+    assert_eq!((stats.actual_upload_spans, stats.actual_upload_bytes), (0, 0));
+    assert_eq!(stats.compact_upload_glyphs, COMPACT_RUN as u64);
+
+    // (f) Direct wide hash-diff paths (`diff_non_ui_with` and UI `Hashes` `diff_with_hashes_with`).
+    let mut rects_f: Vec<Instance> = (0..12).map(|i| rect_inst(i as f32 * 10.0)).collect();
+    let stats = run_non_ui(&mut renderer, &mut text.atlas, &rects_f, "f0: leave compact to rects");
+    assert_eq!((stats.actual_upload_spans, stats.actual_upload_instances, stats.compact_upload_glyphs), (1, 12, 0));
+
+    rects_f[0].rect[0] += 5.0;
+    let stats = run_non_ui(&mut renderer, &mut text.atlas, &rects_f, "f1: non-UI Hashes direct wide");
+    assert_eq!((stats.actual_upload_spans, stats.actual_upload_instances, stats.compact_upload_glyphs), (1, 12, 0));
+
+    rects_f[1].rect[0] += 5.0;
+    let stats = run_ui(&mut renderer, &mut text.atlas, &rects_f, "f2: UI Hashes direct wide");
+    assert_eq!((stats.actual_upload_spans, stats.actual_upload_instances, stats.compact_upload_glyphs), (1, 12, 0));
+
+    // (g) Toggle compact glyphs OFF (full wide upload) and back ON (full wide skip + compact).
+    let frame_g = make_glyphs(20.0);
+    renderer.set_compact_glyphs_enabled(false);
+    let stats = run_ui(&mut renderer, &mut text.atlas, &frame_g, "g1: compact toggled off");
+    assert_eq!((stats.actual_upload_spans, stats.actual_upload_instances), (1, COMPACT_RUN as u64));
+    assert_eq!((stats.compact_upload_glyphs, stats.compact_style_upload_bytes), (0, 0));
+
+    renderer.set_compact_glyphs_enabled(true);
+    let stats = run_ui(&mut renderer, &mut text.atlas, &frame_g, "g2: compact toggled back on");
+    assert!(renderer.compact_glyphs.is_active());
+    assert_eq!((stats.actual_upload_spans, stats.actual_upload_bytes), (0, 0));
+    assert_eq!((stats.compact_upload_glyphs, stats.compact_style_upload_bytes), (COMPACT_RUN as u64, COMPACT_STYLE_ENTRY_BYTES));
 }

@@ -1,0 +1,1 @@
+- Add `encode_webp_lossless` to `rune` and `rune-image` to encode in-memory straight-alpha RGBA8 pixels into lossless WebP (`VP8L`) bytes behind the default-on `webp` feature.

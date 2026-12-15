@@ -454,16 +454,24 @@ impl CyclePaint {
 }
 
 impl RuntimeCore {
-    fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f32>>) {
+    pub(in crate::runtime::paint) fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f64>>) {
         if !wakes || spec.held(self.reduced_motion) || !self.frame.live.visible() || !spec.has_animated_dots() { return; }
         self.paint.fast.had_painted_loop = true;
         if let Some(dt) = spec.frame_interval() {
-            let dt32 = dt as f32;
-            match ambient_slot {
-                Some(amb) => *amb = Some(amb.map_or(dt32, |a| a.min(dt32))),
-                None => self.paint.dot_cycle_ambient = Some(self.paint.dot_cycle_ambient.map_or(dt32, |a| a.min(dt32))),
+            if node_time_scale > 0.0 {
+                match ambient_slot {
+                    Some(amb) => *amb = Some(amb.map_or(dt, |a| a.min(dt))),
+                    None => self.paint.dot_cycle_ambient = Some(self.paint.dot_cycle_ambient.map_or(dt, |a| a.min(dt))),
+                }
+                let hz = f64::from(spec.effective_fps());
+                let next_clock = if self.clock >= 0.0 {
+                    (((self.clock * hz) + 1e-9).floor() + 1.0) / hz
+                } else {
+                    self.clock + dt
+                };
+                let wait = (next_clock - self.clock).max(1e-9);
+                self.motion.arm_loop_wake(next_clock, self.t + wait * f64::from(self.time_scale));
             }
-            self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
         } else if self.time_scale > 0.0 && node_time_scale > 0.0 {
             self.motion.mark_loops_active(true);
         }
@@ -497,7 +505,7 @@ impl RuntimeCore {
             && !p.in_open_layer && !p.isolate && !in_cached_subtree && !p.skip_paint
             && p.turn_index == 0 && p.direct_shape_turn.is_none() && p.cover.is_none() && (p.sc - 1.0).abs() <= 1e-5
             && p.effective_opacity >= 1.0 - 1e-4 && p.o >= 1.0 - 1e-4 && p.pinh.opacity >= 1.0 - 1e-4
-            && p.pinh.paint_opacity >= 1.0 - 1e-4 && n.vis.layer_opacity >= 1.0 - 1e-4
+            && self.paint.inh_mod_of(p.pinh).paint_opacity >= 1.0 - 1e-4 && n.vis.layer_opacity >= 1.0 - 1e-4
             && n.vis.paint_alpha >= 1.0 - 1e-4 && p.hairline_alpha >= 1.0 - 1e-4
             && p.pcold.blur == 0.0 && n.vis.blur == 0.0 && n.vis.backdrop_blur == 0.0
             && p.pcold.rounded.is_none() && n.vis.clip_radius.is_none() && n.vis.clip_corners.is_none()
@@ -555,7 +563,7 @@ impl RuntimeCore {
                     kind: KeptDotKind::Gpu(KeptGpuDot { slot: s, wakes, node_time_scale, steppable }),
                 });
             } else if wakes {
-                self.paint.keep.recs[p.i].keep = false;
+                self.paint.keep.recs[p.i].set_keep(false);
             }
         }
     }
@@ -611,7 +619,7 @@ impl RuntimeCore {
         k: &mut PaintKeep, start: usize, owner_slot: u8, layer_opacity: f32,
     ) {
         for kd in &mut k.dot_cycles {
-            if k.recs.get(kd.node).is_some_and(|r| r.capture_slot != owner_slot) { continue; }
+            if k.recs.get(kd.node).is_some_and(|r| r.capture_slot() != owner_slot) { continue; }
             match &mut kd.kind {
                 KeptDotKind::Gpu(g) if g.slot.first_inst > start => {
                     g.slot.first_inst -= 1;
@@ -629,7 +637,7 @@ impl RuntimeCore {
     ) {
         for kd in &mut k.dot_cycles {
             if kd.node < start_node || kd.node >= end_node { continue; }
-            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot != slot) { continue; }
+            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot() != slot) { continue; }
             if let KeptDotKind::Gpu(g) = &mut kd.kind {
                 g.slot.first_inst = g.slot.first_inst.saturating_sub(inst_start);
                 g.steppable = false;
@@ -676,7 +684,7 @@ impl RuntimeCore {
 
     /// Resolves pending macOS Core Animation dot-cycle candidates after all normal nodes, modals,
     /// popups, sticky headers, tooltips, and drag previews have emitted their instances.
-    pub(in crate::runtime::paint) fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f32>) {
+    pub(in crate::runtime::paint) fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
         if let Some(dt) = self.paint.dot_cycle_ambient.take() {
             *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
         }
@@ -734,6 +742,7 @@ impl RuntimeCore {
                 for sfb in &mut self.paint.layer_scroll_fade_blurs { sfb.shift_instances_from(at as u32, count as u32); }
                 for ds in &mut self.paint.layer_drop_shadows { ds.shift_instances_from(at as u32, count as u32); }
                 for bf in &mut self.paint.backdrop_filters { if bf.instance as usize >= at { bf.instance += count as u32; } }
+                for eb in &mut self.paint.effect_backdrops { if eb.at as usize >= at { eb.at += count as u32; } }
                 self.paint.keep.cycles.shift_after(at, count);
                 self.paint.shift_selection_rect_indices_from(at, count);
                 self.paint.keep.off_once = true;

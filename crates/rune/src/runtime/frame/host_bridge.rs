@@ -36,14 +36,17 @@ impl window_requests::HostState {
         crate::open_url::open_system_with_token(link, token)
     }
 
-    /// Claims each scheme with the system in a live window, or records it in a headless run.
-    pub(crate) fn claim_url_schemes(&mut self, claims: Vec<crate::open_url::scheme::Claim>) {
-        for crate::open_url::scheme::Claim { scheme, reply } in claims {
+    /// Handles URL scheme status, claim, register, and restore requests natively in a live window,
+    /// or against the headless in-memory handler map in headless runs and tests.
+    pub(crate) fn handle_url_scheme_requests(
+        &mut self,
+        requests: Vec<crate::open_url::scheme::Request>,
+    ) {
+        for request in requests {
             if self.open_urls_natively {
-                crate::open_url::scheme::register(scheme, reply);
+                crate::open_url::scheme::dispatch_native(request);
             } else {
-                self.push_url_scheme_request(scheme);
-                reply.send(Ok(()));
+                crate::open_url::scheme::dispatch_headless(self, request);
             }
         }
     }
@@ -179,11 +182,22 @@ impl RuntimeCore {
         self.motion.anim_sources()
     }
 
+    /// Whether the last frame stayed animating solely because deferred text shaping
+    /// (`AnimSource::TEXT_FILL`) still has waiting offscreen paragraphs, with no other flagged or
+    /// unflagged animation source active.
+    #[inline]
+    pub(crate) fn text_fill_only_animating(&self) -> bool {
+        self.animating
+            && self.motion.anim_sources() == AnimSource::TEXT_FILL
+            && !self.motion.non_text_fill_animating()
+    }
+
     #[inline]
     pub(crate) fn take_launch_trace_events(&mut self) -> Vec<flights::LaunchTraceEvent> {
         self.motion.take_launch_trace_events()
     }
 
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     #[inline]
     pub(crate) fn rewind(&self) -> Option<&crate::rewind::Rewind> {
         self.motion.rewind()
@@ -193,6 +207,25 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn text_flight_count(&self) -> usize {
         self.motion.text_flight_count()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_anim_state_for_test(
+        &mut self,
+        animating: bool,
+        sources: u16,
+        non_text_fill: bool,
+    ) {
+        self.animating = animating;
+        self.motion.set_anim_sources(sources);
+        self.motion.set_non_text_fill_animating(non_text_fill);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_relayout_for_test(&mut self, relayout: bool) {
+        self.commit.relayout = relayout;
     }
 
     // --- Keyboard state test accessor (`self.kbd` is private to `crate::runtime`) ---
@@ -296,11 +329,13 @@ impl RuntimeCore {
         self.paint.materials()
     }
 
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     #[inline]
     pub(crate) fn icon_aprons(&self) -> &[[u32; 3]] {
         self.paint.icon_aprons()
     }
 
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     #[inline]
     pub(crate) fn enable_paint_rank(&mut self) {
         self.paint.enable_paint_rank();

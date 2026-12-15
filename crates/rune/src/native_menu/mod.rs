@@ -28,6 +28,7 @@ mod about_panel;
 mod bar_wait;
 mod edit_actions;
 mod guard;
+pub(crate) mod hooks;
 mod hub;
 #[cfg(any(test, target_os = "ios"))]
 pub(crate) mod ios;
@@ -66,22 +67,21 @@ const NATIVE_SUPPORTED: bool = cfg!(any(
     all(target_os = "linux", feature = "dbus"),
 ));
 pub(crate) use hub::Hub;
-use hub::{Dispatch, HubCore, Presence, dispatch_typed, enqueue_core, validate};
+use hub::{HubCore, Presence, enqueue_core, validate};
 #[cfg(test)]
 pub(crate) use hub::fire;
 pub(crate) use guard::MenuGuard;
+pub(crate) use hooks::register_native_menu;
 #[cfg(target_os = "macos")]
-pub(crate) use guard::{
-    bar_ready, bar_waits, ensure_default_menu, list_window, promote_default_menu,
-};
+use guard::{bar_state, ensure_default_menu};
 #[cfg(target_os = "macos")]
-use guard::bar_state;
+pub(crate) use hooks::{adopt_standard_view, promote_default_menu};
 #[cfg(target_os = "macos")]
 pub(crate) use default_macos::set_layout_direction;
 #[cfg(target_os = "macos")]
-pub(crate) use standard_macos::{adopt as adopt_standard_view, install as install_standard_menus, settle as settle_standard_menus};
-#[cfg(target_os = "macos")]
 pub(crate) use key_equivalent::set_key_equivalent;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use hooks::shutdown;
 
 /// Where a [`MenuItem`] appears in a native menu bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,7 +122,7 @@ struct ItemMeta {
 
 impl ItemMeta {
     fn new(title: String) -> Self {
-        Self {
+        register_native_menu(); Self {
             id: title.clone(),
             title,
             location: Location::App,
@@ -475,7 +475,8 @@ impl<S: 'static> App<S> {
     /// `com.canonical.dbusmenu` to the desktop's global menu host (for example KDE Plasma) on all
     /// toplevel windows.
     pub fn menu_item(self, item: MenuItem<S>) -> Self {
-        self.shared.menus.push(item);
+        register_native_menu();
+        self.shared.menus.push(&self.shared, item);
         self
     }
 }
@@ -491,16 +492,18 @@ impl<S: 'static> AppHandle<S> {
     /// (except inside a headless run). Named top-level menus also take the app's current labels
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
+        register_native_menu();
         let items = items.into_iter();
         let mut actions = Vec::with_capacity(items.size_hint().0);
         let descriptions: Vec<_> = items.map(|i| i.split(&mut actions)).collect();
-        self.shared.menus.set(descriptions, actions)?;
+        self.shared.menus.set(&self.shared, descriptions, actions)?;
         self.shared.core.wake();
         Ok(())
     }
 
     #[inline]
     pub fn take_menu_errors(&self) -> Vec<MenuError> {
+        register_native_menu();
         self.shared.menus.core.take_errors()
     }
 }
@@ -508,23 +511,9 @@ impl<S: 'static> AppHandle<S> {
 /// The jump list as the Dock menu (`set_jump_list` on macOS).
 #[cfg(target_os = "macos")]
 pub(crate) fn set_jump_menu(list: &crate::jump_list::JumpList) {
+    register_native_menu();
     macos::set_jump_menu(list);
 }
 
-/// The window host, for a key press it maps to `key`: what to do if no handler takes it, when
-/// a menu item (a standard ⌘W or ⌘M, or `MenuItem::keys_first`) is handing Rune that key.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn take_unhandled(key: Option<&crate::KeyEvent>) -> Option<crate::runtime::Unhandled> {
-    #[cfg(target_os = "macos")]
-    { key.and_then(standard_macos::take_unhandled) }
-    #[cfg(not(target_os = "macos"))]
-    { let _ = key; None }
-}
-
-/// Tears down any process-wide native menu worker before exit (Linux `com.canonical.dbusmenu`
-/// session bus connection).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn shutdown() {
-    #[cfg(all(target_os = "linux", feature = "dbus"))]
-    linux::shutdown();
-}
+#[cfg(test)]
+pub(crate) use hooks::native_menu_hook_registered;

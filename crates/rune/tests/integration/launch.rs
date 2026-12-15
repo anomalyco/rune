@@ -1,6 +1,6 @@
 //! `Tx::launch`: a sent message's new row starts on the composer's text at its own size and
 //! travels one smooth path into its slot in the scroll view.
-use rune::{Cx, El, Env, GrowthSpec, Key, KeyEvent, Runtime, ScrollSpec, TextEdit, TextStyle, Transition, Tx, col, text, text_input};
+use rune::{Color, Cx, El, Env, GrowthSpec, Key, KeyEvent, Live, Runtime, ScrollSpec, TextEdit, TextStyle, Transition, Tx, col, text, text_input};
 
 struct State { draft: TextEdit, sent: Vec<String>, relaunch: bool, zoom: f32, ticks: u32, tray: bool, swap: bool, into_body: bool, tail: bool, gap: bool }
 
@@ -302,4 +302,87 @@ fn a_launch_is_judged_against_the_scroll_it_rides() {
         let landed = body(&rt);
         assert!(landed.scrolled[1] > 0.0, "landed, it rides the whole scroll: {:?}", landed.scrolled);
     }
+}
+
+struct Preview { sent: bool, seed: Option<Color>, goal: Color }
+
+fn preview(seed: Option<Color>, goal: Color) -> Runtime<Preview> {
+    let mut rt = Runtime::new(Preview { sent: false, seed, goal }, |s, _| {
+        if s.sent {
+            col().child(col().key("bubble").size(160.0, 40.0).fill(s.goal).child(text("hello")))
+        } else {
+            let source = col().key("preview").child(text("hello"));
+            col().pt(180.0).child(if let Some(c) = s.seed { source.launch_fill(c) } else { source })
+        }
+    }, (320.0, 240.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn launch_fill_leaves_with_the_source_and_lands_on_the_exact_destination_fill() {
+    let goal = Color::srgb(0x235cb0).alpha(0.4);
+    for (seed, gated) in [(Some(Color::WHITE), true), (Some(Color::BLACK), false), (None, false)] {
+        let mut rt = preview(seed, goal);
+        let gate = Live::new(1.0_f32);
+        rt.update(|s, tx| {
+            s.sent = true;
+            if gated { tx.launch_gated("preview", "bubble", gate.clone()); }
+            else { tx.launch("preview", "bubble"); }
+        });
+        let mut blended = false;
+        for k in 0..180 {
+            let moving = rt.frame(1.0 / 120.0);
+            let bubble = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("bubble")).unwrap();
+            let fill = bubble.fill;
+            if k == 0 {
+                assert!(bubble.rect[1] > 160.0);
+                if gated { assert_eq!(gate.get(), 0.0); }
+                if let Some(c) = seed {
+                    assert!(fill.a > 0.97 && (fill.r - c.r).abs() < 0.05, "{fill:?}");
+                    assert!(rt.instances().iter().any(|p| p.rect[2] == 160.0 && p.fill[3] > 0.97));
+                } else {
+                    assert!(fill.a < 0.03, "ordinary launches still fade in");
+                }
+            }
+            blended |= (fill.a - goal.a).abs() > 0.05 && (fill.a - seed.map_or(0.0, |c| c.a)).abs() > 0.05;
+            if !moving {
+                assert_eq!(bubble.rect, bubble.target);
+                assert_eq!(fill, goal);
+                assert_eq!(gate.get(), 1.0);
+                break;
+            }
+            assert!(k < 179, "launch never landed");
+        }
+        assert!(blended, "no intermediate fill");
+    }
+}
+
+#[test]
+fn a_missed_or_reduced_launch_never_applies_the_source_fill() {
+    for (reduced, target) in [(true, "bubble"), (false, "missing")] {
+        let mut rt = preview(Some(Color::WHITE), Color::BLACK);
+        rt.set_system_reduced_motion(reduced);
+        let gate = Live::new(1.0_f32);
+        rt.update(|s, tx| { s.sent = true; tx.launch_gated("preview", target, gate.clone()); });
+        rt.frame(1.0 / 120.0);
+        let bubble = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("bubble")).unwrap();
+        assert_eq!(bubble.fill, Color::BLACK);
+        assert_eq!(gate.get(), 1.0);
+    }
+}
+
+#[test]
+fn a_launch_fill_does_not_paint_a_transparent_layout_wrapper() {
+    let mut rt = preview(Some(Color::WHITE), Color::TRANSPARENT);
+    rt.update(|s, tx| { s.sent = true; tx.launch("preview", "bubble"); });
+    for k in 0..180 {
+        let moving = rt.frame(1.0 / 120.0);
+        let bubble = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("bubble")).unwrap();
+        if k == 0 { assert!(bubble.rect[1] > 160.0); }
+        assert_eq!(bubble.fill.a, 0.0, "frame {k}");
+        if !moving { return; }
+    }
+    panic!("launch never landed");
 }

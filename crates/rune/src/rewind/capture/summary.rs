@@ -78,7 +78,8 @@ pub(crate) fn changed_node_fields(a: &SemanticNode, b: &SemanticNode) -> Vec<Str
         (a.flags != b.flags, "flags"),
     ]
     .into_iter()
-    .filter_map(|(changed, field)| changed.then(|| field.into()))
+    .filter(|&(changed, _)| changed)
+    .map(|(_, field)| field.into())
     .collect()
 }
 

@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 use taffy::compute::{
-    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
-    compute_hidden_layout, compute_oof_layout,
+    compute_block_layout, compute_cached_layout, compute_grid_layout, compute_hidden_layout,
+    compute_oof_layout,
 };
 use taffy::geometry::Size;
 use taffy::style::{
@@ -27,6 +27,125 @@ use crate::store::{LayoutStore, RetainedSlot, SlotChildIter};
 use crate::style::CompactStyle;
 
 const NONE_DETAIL: DetailedLayoutInfo = DetailedLayoutInfo::None;
+
+type LeafMeasure<'m> =
+    &'m mut (dyn FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput + 'm);
+
+type BlockLayoutFn = fn(
+    &mut LayoutStoreView<'_, LeafMeasure<'_>>,
+    NodeId,
+    LayoutInput,
+    Option<&mut BlockContext<'_>>,
+) -> LayoutOutput;
+
+static BLOCK_LAYOUT_HOOK: std::sync::OnceLock<BlockLayoutFn> = std::sync::OnceLock::new();
+
+/// Registers the CSS Block / FlowRoot solver (`taffy::compute_block_layout`) on first
+/// `Display::Block` / `Display::FlowRoot` style construction so Flex-only apps never root
+/// block-layout codegen.
+#[inline]
+pub fn register_block_layout() {
+    if BLOCK_LAYOUT_HOOK.get().is_some() {
+        return;
+    }
+    register_block_layout_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_block_layout_cold() {
+    BLOCK_LAYOUT_HOOK
+        .set(compute_block_layout_hook as BlockLayoutFn)
+        .ok();
+}
+
+#[cfg(test)]
+pub(crate) fn block_layout_hook_registered() -> bool {
+    BLOCK_LAYOUT_HOOK.get().is_some()
+}
+
+fn compute_block_layout_hook(
+    view: &mut LayoutStoreView<'_, LeafMeasure<'_>>,
+    node_id: NodeId,
+    inputs: LayoutInput,
+    block_ctx: Option<&mut BlockContext<'_>>,
+) -> LayoutOutput {
+    compute_block_layout(view, node_id, inputs, block_ctx)
+}
+
+type GridLayoutFn =
+    fn(&mut LayoutStoreView<'_, LeafMeasure<'_>>, NodeId, LayoutInput) -> LayoutOutput;
+
+static CSS_GRID_HOOK: std::sync::OnceLock<GridLayoutFn> = std::sync::OnceLock::new();
+
+/// Registers the CSS Grid solver (`rune_taffy::grid` fast path + `taffy::compute_grid_layout`)
+/// on first CSS Grid style construction so Flex-only apps never root CSS Grid codegen.
+#[inline]
+pub fn register_css_grid_layout() {
+    if CSS_GRID_HOOK.get().is_some() {
+        return;
+    }
+    register_css_grid_layout_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_css_grid_layout_cold() {
+    CSS_GRID_HOOK
+        .set(compute_css_grid_layout as GridLayoutFn)
+        .ok();
+}
+
+#[cfg(test)]
+pub(crate) fn css_grid_hook_registered() -> bool {
+    CSS_GRID_HOOK.get().is_some()
+}
+
+#[cfg(test)]
+thread_local! {
+    static GRID_OOF_SCANNED_CHILDREN: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn grid_oof_scanned_children() -> u64 {
+    GRID_OOF_SCANNED_CHILDREN.with(core::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_grid_oof_scanned_children() {
+    GRID_OOF_SCANNED_CHILDREN.with(|c| c.set(0));
+}
+
+fn compute_css_grid_layout(
+    view: &mut LayoutStoreView<'_, LeafMeasure<'_>>,
+    node_id: NodeId,
+    inputs: LayoutInput,
+) -> LayoutOutput {
+    let has_oof = view.grid_has_oof_children(node_id);
+    let want_detail = view.store.retain_grid_info || has_oof;
+    if !want_detail && let Some(out) = crate::grid::try_compute_grid_layout(view, node_id, inputs) {
+        if out.oof_candidates.is_empty() {
+            out
+        } else {
+            let prev_keep = core::mem::replace(&mut view.keep_grid_info, true);
+            let out = compute_grid_layout(view, node_id, inputs);
+            view.keep_grid_info = prev_keep;
+            out
+        }
+    } else {
+        let prev_keep = core::mem::replace(&mut view.keep_grid_info, want_detail);
+        let out = compute_grid_layout(view, node_id, inputs);
+        view.keep_grid_info = prev_keep;
+        if !want_detail && !out.oof_candidates.is_empty() {
+            let prev_keep = core::mem::replace(&mut view.keep_grid_info, true);
+            let out = compute_grid_layout(view, node_id, inputs);
+            view.keep_grid_info = prev_keep;
+            out
+        } else {
+            out
+        }
+    }
+}
 
 /// Available border-box width to clamp an auto-width flex row against under CSS fit-content sizing.
 ///
@@ -108,7 +227,9 @@ where
 {
     pub(crate) store: &'s mut LayoutStore,
     pub(crate) measure_leaf: F,
+    pub(crate) leaf_parent_independent: bool,
     pub(crate) in_whole_rows_col: bool,
+    pub(crate) keep_grid_info: bool,
     pub(crate) container_ctx: Option<ContainerCtx>,
     pub(crate) computed_nodes: usize,
 }
@@ -120,6 +241,69 @@ where
     #[inline(always)]
     fn slot(&self, node_id: NodeId) -> &RetainedSlot {
         &self.store.slots[u64::from(node_id) as usize]
+    }
+
+    #[inline]
+    fn grid_has_oof_children(&mut self, node_id: NodeId) -> bool {
+        let node_key = u64::from(node_id);
+        let (start, child_len) = {
+            let s = self.slot(node_id);
+            (s.child_start as usize, s.child_len() as usize)
+        };
+        if !self.store.uniform_grids.is_empty()
+            && let Some(ug) = self.store.uniform_grids.get(&node_key)
+            && ug.sig.child_count == child_len
+            && let Some(dirty_slice) = ug.dirty.dirty_slice()
+        {
+            let mut has_oof = false;
+            for &ord in dirty_slice {
+                #[cfg(test)]
+                GRID_OOF_SCANNED_CHILDREN.with(|c| c.set(c.get().wrapping_add(1)));
+                let order = ord as usize;
+                if order >= child_len {
+                    has_oof = true;
+                    break;
+                }
+                let child = self.store.curr_children[start + order];
+                if self.store.slots[child as usize]
+                    .style
+                    .position()
+                    .is_out_of_flow()
+                {
+                    has_oof = true;
+                    break;
+                }
+            }
+            if has_oof {
+                self.store.uniform_grids.remove(&node_key);
+                return self.store.curr_children[start..start + child_len]
+                    .iter()
+                    .any(|&child| {
+                        self.store.slots[child as usize]
+                            .style
+                            .position()
+                            .is_out_of_flow()
+                    });
+            }
+            return false;
+        }
+        let mut has_oof = false;
+        for &child in &self.store.curr_children[start..start + child_len] {
+            #[cfg(test)]
+            GRID_OOF_SCANNED_CHILDREN.with(|c| c.set(c.get().wrapping_add(1)));
+            if self.store.slots[child as usize]
+                .style
+                .position()
+                .is_out_of_flow()
+            {
+                has_oof = true;
+                break;
+            }
+        }
+        if has_oof && !self.store.uniform_grids.is_empty() {
+            self.store.uniform_grids.remove(&node_key);
+        }
+        has_oof
     }
 
     #[inline(always)]
@@ -178,13 +362,42 @@ where
                     crate::stack::maybe_grow(|| {
                         view.container_ctx = Some(ContainerCtx::new(node_id, &inputs));
                         let mut output = match display_mode {
-                            Display::Block => {
-                                compute_block_layout(view, node_id, inputs, block_ctx)
+                            Display::Block | Display::FlowRoot => {
+                                let ctx = if display_mode == Display::Block {
+                                    block_ctx
+                                } else {
+                                    None
+                                };
+                                if let Some(block_fn) = BLOCK_LAYOUT_HOOK.get().copied() {
+                                    let mut block_view = LayoutStoreView {
+                                        store: &mut *view.store,
+                                        measure_leaf: &mut view.measure_leaf as LeafMeasure<'_>,
+                                        leaf_parent_independent: view.leaf_parent_independent,
+                                        in_whole_rows_col: view.in_whole_rows_col,
+                                        keep_grid_info: view.keep_grid_info,
+                                        container_ctx: view.container_ctx,
+                                        computed_nodes: view.computed_nodes,
+                                    };
+                                    let out = block_fn(&mut block_view, node_id, inputs, ctx);
+                                    view.keep_grid_info = block_view.keep_grid_info;
+                                    view.container_ctx = block_view.container_ctx;
+                                    view.computed_nodes = block_view.computed_nodes;
+                                    out
+                                } else {
+                                    debug_assert!(
+                                        false,
+                                        "Display::Block / Display::FlowRoot container laid out without rune_taffy::register_block_layout()"
+                                    );
+                                    LayoutOutput::from_outer_size(Size {
+                                        width: 0.0,
+                                        height: 0.0,
+                                    })
+                                }
                             }
-                            Display::FlowRoot => compute_block_layout(view, node_id, inputs, None),
                             Display::Flex => {
                                 view.in_whole_rows_col = whole_col;
-                                let mut r = compute_flexbox_layout(view, node_id, inputs);
+                                let mut r =
+                                    crate::flex::compute_flexbox_layout(view, node_id, inputs);
                                 if let Some(avail_w) = fit_row_avail
                                     && r.size.width > avail_w
                                 {
@@ -199,9 +412,11 @@ where
                                     };
                                     view.container_ctx =
                                         Some(ContainerCtx::new(node_id, &min_inputs));
-                                    let min_w = compute_flexbox_layout(view, node_id, min_inputs)
-                                        .size
-                                        .width;
+                                    let min_w = crate::flex::compute_flexbox_layout(
+                                        view, node_id, min_inputs,
+                                    )
+                                    .size
+                                    .width;
                                     let clamped_w = r.size.width.min(avail_w.max(min_w));
                                     if clamped_w < r.size.width {
                                         if inputs.run_mode == RunMode::ComputeSize
@@ -227,7 +442,7 @@ where
                                             };
                                             view.container_ctx =
                                                 Some(ContainerCtx::new(node_id, &clamped_inputs));
-                                            r = compute_flexbox_layout(
+                                            r = crate::flex::compute_flexbox_layout(
                                                 view,
                                                 node_id,
                                                 clamped_inputs,
@@ -238,7 +453,33 @@ where
                                 view.in_whole_rows_col = false;
                                 r
                             }
-                            Display::Grid => compute_grid_layout(view, node_id, inputs),
+                            Display::Grid => {
+                                if let Some(grid_fn) = CSS_GRID_HOOK.get().copied() {
+                                    let mut grid_view = LayoutStoreView {
+                                        store: &mut *view.store,
+                                        measure_leaf: &mut view.measure_leaf as LeafMeasure<'_>,
+                                        leaf_parent_independent: view.leaf_parent_independent,
+                                        in_whole_rows_col: view.in_whole_rows_col,
+                                        keep_grid_info: view.keep_grid_info,
+                                        container_ctx: view.container_ctx,
+                                        computed_nodes: view.computed_nodes,
+                                    };
+                                    let out = grid_fn(&mut grid_view, node_id, inputs);
+                                    view.keep_grid_info = grid_view.keep_grid_info;
+                                    view.container_ctx = grid_view.container_ctx;
+                                    view.computed_nodes = grid_view.computed_nodes;
+                                    out
+                                } else {
+                                    debug_assert!(
+                                        false,
+                                        "Display::Grid container laid out without rune_taffy::register_css_grid_layout()"
+                                    );
+                                    LayoutOutput::from_outer_size(Size {
+                                        width: 0.0,
+                                        height: 0.0,
+                                    })
+                                }
+                            }
                             Display::None => unreachable!(),
                         };
                         view.container_ctx = None;
@@ -324,7 +565,8 @@ where
 
     #[inline(always)]
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        self.store.set_box_layout(u64::from(node_id) as usize, layout);
+        self.store
+            .set_box_layout(u64::from(node_id) as usize, layout);
     }
 
     #[inline(always)]
@@ -380,7 +622,18 @@ where
         let idx = u64::from(node_id) as usize;
         let store = &mut *self.store;
         let slot = &mut store.slots[idx];
-        slot.cache.get(slot.cache_overflow, &store.cache_overflows, input)
+        // Custom leaf measurers receive the full `LayoutInput` (including `parent_size`), so
+        // leaf slots only mask parent axes when the caller opts in via `leaf_parent_independent`.
+        let allow_mask = slot.child_len() != 0 || self.leaf_parent_independent;
+        let ignore_parent_w = allow_mask && slot.style.ignores_parent_width();
+        let ignore_parent_h = allow_mask && slot.style.ignores_parent_height();
+        slot.cache.get_masked(
+            slot.cache_overflow,
+            &store.cache_overflows,
+            input,
+            ignore_parent_w,
+            ignore_parent_h,
+        )
     }
 
     #[inline(always)]
@@ -388,8 +641,17 @@ where
         let idx = u64::from(node_id) as usize;
         let store = &mut *self.store;
         let slot = &mut store.slots[idx];
-        slot.cache
-            .store(&mut slot.cache_overflow, &mut store.cache_overflows, input, layout_output);
+        let allow_mask = slot.child_len() != 0 || self.leaf_parent_independent;
+        let ignore_parent_w = allow_mask && slot.style.ignores_parent_width();
+        let ignore_parent_h = allow_mask && slot.style.ignores_parent_height();
+        slot.cache.store_masked(
+            &mut slot.cache_overflow,
+            &mut store.cache_overflows,
+            input,
+            layout_output,
+            ignore_parent_w,
+            ignore_parent_h,
+        );
     }
 
     #[inline(always)]
@@ -397,7 +659,8 @@ where
         let idx = u64::from(node_id) as usize;
         let store = &mut *self.store;
         let slot = &mut store.slots[idx];
-        slot.cache.clear(&mut slot.cache_overflow, &mut store.cache_overflows);
+        slot.cache
+            .clear(&mut slot.cache_overflow, &mut store.cache_overflows);
     }
 }
 
@@ -506,8 +769,13 @@ where
 
     #[inline(always)]
     fn set_detailed_grid_info(&mut self, node_id: NodeId, detailed_grid_info: DetailedGridInfo) {
-        self.store
-            .grid_infos
-            .insert(u64::from(node_id), DetailedLayoutInfo::Grid(Box::new(detailed_grid_info)));
+        if self.keep_grid_info || self.store.retain_grid_info {
+            self.store.grid_infos.insert(
+                u64::from(node_id),
+                DetailedLayoutInfo::Grid(Box::new(detailed_grid_info)),
+            );
+        } else if !self.store.grid_infos.is_empty() {
+            self.store.grid_infos.remove(&u64::from(node_id));
+        }
     }
 }

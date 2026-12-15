@@ -1,10 +1,10 @@
 //! Walks the mirrored tree in reading order and collects UIKit accessibility elements.
 
-use accesskit::{Action, Live, Node, NodeId, Role};
+use rune_a11y::{Action, Live, Node, NodeId, Role};
 
 use super::{IosTreeState, WalkAcc, WalkCtx};
 use crate::a11y::ios::{
-    IosCustomAction, IosElement, IosFrame, is_atomic_control, is_internal_text_node,
+    IosCustomAction, IosElement, IosFrame, IosTraits, is_atomic_control, is_internal_text_node,
     is_item_or_text_container, is_node_actionable, is_scroll_container, is_status_or_meter,
     mul_affine, non_blank, resolve_hint, resolve_value, scroll_axes_of, supports_activate,
     traits_for_node, transform_rect,
@@ -342,7 +342,7 @@ impl IosTreeState {
         }
     }
 
-    fn mark_subtree_reachable(&self, node: &Node, reachable: &mut rustc_hash::FxHashSet<u64>) {
+    fn mark_subtree_reachable(&self, node: &Node, reachable: &mut rune_core::fx::FxHashSet<u64>) {
         for &cid in node.children() {
             if reachable.insert(cid.0)
                 && let Some(child) = self.nodes.get(&cid.0)
@@ -356,7 +356,7 @@ impl IosTreeState {
         &self,
         id: u64,
         node: &Node,
-        cache: &mut rustc_hash::FxHashMap<u64, Option<bool>>,
+        cache: &mut rune_core::fx::FxHashMap<u64, Option<bool>>,
     ) -> bool {
         self.has_interactive_descendant_inner(id, node, cache).0
     }
@@ -365,7 +365,7 @@ impl IosTreeState {
         &self,
         id: u64,
         node: &Node,
-        cache: &mut rustc_hash::FxHashMap<u64, Option<bool>>,
+        cache: &mut rune_core::fx::FxHashMap<u64, Option<bool>>,
     ) -> (bool, bool) {
         match cache.get(&id).copied() {
             Some(Some(val)) => return (val, false),
@@ -440,6 +440,7 @@ impl IosTreeState {
         let adjustable = !disabled
             && (node.supports_action(Action::Increment)
                 || node.supports_action(Action::Decrement));
+        let editable = !disabled && !node.is_read_only() && traits.contains(IosTraits::TEXT_ENTRY);
 
         let custom_actions = if disabled {
             Vec::new()
@@ -477,6 +478,7 @@ impl IosTreeState {
             frame,
             activatable,
             adjustable,
+            editable,
             custom_actions,
             scroll_container,
             scroll_axes,

@@ -130,6 +130,14 @@ impl ImagePage {
         self.shared_tail.is_some()
     }
 
+    /// Whether a previous upload attempt saw missing `with_gpu_only(true)` CPU pixels and queued
+    /// an async reload, requiring a follow-up full upload once decoded pixels return.
+    #[doc(hidden)]
+    #[inline]
+    pub fn needs_upload_retry(&self) -> bool {
+        self.full_upload && !self.gpu_uploaded
+    }
+
     /// Logical GPU byte footprint of this fixed tail page (`0` if not a tail page or inactive).
     #[inline]
     pub(crate) fn tail_page_bytes(&self) -> u64 {

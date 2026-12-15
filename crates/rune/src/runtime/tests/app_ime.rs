@@ -805,6 +805,121 @@ fn right_click_middle_click_and_preserve_focus_finish_app_and_field_compositions
     assert!(rt.core().edit.ime_reset);
 }
 
+/// IME candidate area positioning in a standard `text_input` with display transforms
+/// (`.conceal` and expanding `.replace_range`) uses `display_preedit_start()`, not the raw
+/// model caret byte offset `range().0`.
+#[test]
+fn ime_area_uses_display_preedit_start_with_conceal_and_replace_range() {
+    struct S {
+        field: TextEdit,
+        expand: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let field = text_input(&s.field, TextStyle::new(14.0, 400.0))
+            .key("field")
+            .size(320.0, 30.0)
+            .on_edit(|s: &mut S| &mut s.field);
+        let field = if s.expand {
+            field.replace_range(0..1, "LONG_PREFIX")
+        } else {
+            field.conceal([0..2])
+        };
+        col().size(360.0, 120.0).child(field)
+    }
+
+    // 1. Concealed prefix ("AB" hidden from "ABCD", caret at model byte 4, preedit "xy" -> "CDxy").
+    let mut field = TextEdit::new("ABCD".to_string());
+    field.focused = true;
+    field.set_caret(4);
+    let mut rt = Runtime::new(S { field, expand: false }, view, (360.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.ime(Ime::Enabled);
+    rt.ime(Ime::Preedit("xy".into(), Some((0, 2)), vec![crate::Clause::new(0..2).target()]));
+    rt.frame(0.0);
+
+    let field_x = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("field")).unwrap().rect[0];
+    let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
+    let inp = node.input.as_ref().unwrap();
+    assert_eq!(node.text().unwrap().display_str(Some(inp)), "CDxy");
+    assert_eq!(inp.edit.display_preedit_start(), 2);
+    let layout = node.text_layout().unwrap().view();
+    let x_start = field_x + layout.caret(2, inp.edit.affinity, 0.0).x0 as f32;
+    let x_end = field_x + layout.caret(4, inp.edit.affinity, 0.0).x0 as f32;
+    let expected_w = x_end - x_start;
+    let area = rt.ime_area.expect("ime_area during concealed preedit");
+    assert!(expected_w > 4.0, "expected non-trivial clause width for \"xy\", got {expected_w}");
+    assert!(
+        (area[0] - x_start).abs() < 0.5,
+        "concealed ime_area.x must start at display byte 2 (after \"CD\"), got {area:?}, expected x={x_start}"
+    );
+    assert!(
+        (area[2] - expected_w).abs() < 0.5,
+        "concealed ime_area.w must span \"xy\" rather than fallback 2.0, got {area:?}, expected w={expected_w}"
+    );
+
+    // 2. Expanding replacement ("A" -> "LONG_PREFIX" in "ABCD", caret at model byte 4 -> "LONG_PREFIXBCDxy").
+    rt.update(|s, _| s.expand = true);
+    rt.frame(0.0);
+
+    let field_x = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("field")).unwrap().rect[0];
+    let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
+    let inp = node.input.as_ref().unwrap();
+    assert_eq!(node.text().unwrap().display_str(Some(inp)), "LONG_PREFIXBCDxy");
+    assert_eq!(inp.edit.display_preedit_start(), 14);
+    let layout = node.text_layout().unwrap().view();
+    let x_model = field_x + layout.caret(4, inp.edit.affinity, 0.0).x0 as f32;
+    let x_start = field_x + layout.caret(14, inp.edit.affinity, 0.0).x0 as f32;
+    let x_end = field_x + layout.caret(16, inp.edit.affinity, 0.0).x0 as f32;
+    let expected_w = x_end - x_start;
+    let area = rt.ime_area.expect("ime_area during replace_range preedit");
+    assert!(x_start > x_model, "display_preedit_start must sit past expanded replacement");
+    assert!(
+        (area[0] - x_start).abs() < 0.5,
+        "replace_range ime_area.x must start at display byte 14, got {area:?}, expected x={x_start}"
+    );
+    assert!(
+        (area[2] - expected_w).abs() < 0.5,
+        "replace_range ime_area.w must span \"xy\", got {area:?}, expected w={expected_w}"
+    );
+}
+
+/// IME candidate area positioning in an `El::text_geometry` field with concealed prefix bytes
+/// maps the target clause from `display_preedit_start()` onto the app's `TextGeometryLine` carets.
+#[test]
+fn ime_area_text_geometry_uses_display_preedit_start_with_conceal() {
+    struct S {
+        field: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        // Displayed text during composition is "CDxy" ("AB" concealed from "ABCD", caret at 4).
+        let lines = vec![crate::TextGeometryLine {
+            range: 0..4,
+            rect: [10.0, 5.0, 56.0, 20.0],
+            carets: vec![10.0, 20.0, 30.0, 48.0, 66.0],
+        }];
+        col().size(300.0, 120.0).child(
+            text_input(&s.field, TextStyle::new(14.0, 400.0))
+                .key("field")
+                .size(200.0, 40.0)
+                .conceal([0..2])
+                .on_edit(|s: &mut S| &mut s.field)
+                .text_geometry(lines),
+        )
+    }
+
+    let mut field = TextEdit::new("ABCD".to_string());
+    field.focused = true;
+    field.set_caret(4);
+    let mut rt = Runtime::new(S { field }, view, (300.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.ime(Ime::Enabled);
+    rt.ime(Ime::Preedit("xy".into(), Some((0, 2)), vec![crate::Clause::new(0..2).target()]));
+    rt.frame(0.0);
+
+    // Target clause "xy" sits at display bytes 2..4 -> carets[2]=30.0 to carets[4]=66.0 (width 36.0).
+    assert_eq!(rt.ime_area, Some([30.0, 5.0, 36.0, 20.0]));
+}
+
 /// A double-click's word as selected: on Windows with the space after it (`selectable::with_trailing_space`).
 fn w(word: &str) -> String {
     if cfg!(target_os = "windows") { format!("{word} ") } else { word.to_owned() }

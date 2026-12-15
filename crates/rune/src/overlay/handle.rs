@@ -17,10 +17,10 @@ pub(crate) struct SharedCore {
     /// What the overlay's meter last published.
     pub(in crate::overlay) stats: Arc<Mutex<crate::SurfaceStats>>,
     /// Bounded zero-allocation ring buffer of app-injected `PointerInput` events.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(in crate::overlay) pointers: Mutex<pointer_inject::PointerQueue>,
     /// Latest physical top-left origin and backing scale for `OverlayHandle::screen_to_local`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(in crate::overlay) screen_transform: Mutex<Option<((i32, i32), f32)>>,
     /// Latest requested `inhibit_idle` state (`OverlayOptions::inhibit_idle` or the most recent
     /// `OverlayHandle::set_inhibit_idle`), readable immediately before the event loop applies it.
@@ -77,7 +77,7 @@ impl SharedCore {
     }
 
     pub(crate) fn finish_close(&self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let pending = self
                 .requests
@@ -116,12 +116,19 @@ pub(crate) struct Shared<T> {
     pub(crate) updates: Mutex<requests::UpdateQueue<T>>,
     pub(crate) after_hidden: Mutex<requests::AfterHiddenQueue<T>>,
     pub(crate) after_presented: Mutex<requests::AfterPresentedQueue<T>>,
+    pub(crate) after_committed: Mutex<requests::AfterCommittedQueue<T>>,
 }
 
 #[cfg(test)]
 impl<T> Default for Shared<T> {
     fn default() -> Self {
-        Self { core: Arc::default(), updates: Mutex::default(), after_hidden: Mutex::default(), after_presented: Mutex::default() }
+        Self {
+            core: Arc::default(),
+            updates: Mutex::default(),
+            after_hidden: Mutex::default(),
+            after_presented: Mutex::default(),
+            after_committed: Mutex::default(),
+        }
     }
 }
 
@@ -143,6 +150,7 @@ impl<T: 'static> OverlayHandle<T> {
             updates: Mutex::default(),
             after_hidden: Mutex::default(),
             after_presented: Mutex::default(),
+            after_committed: Mutex::default(),
         });
         (shared.clone(), Self { shared })
     }
@@ -150,7 +158,7 @@ impl<T: 'static> OverlayHandle<T> {
     pub(crate) fn disconnected() -> Self {
         let core = Arc::new(SharedCore::default());
         core.closed.store(true, Ordering::Release);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         let _ = core.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tokens.close();
         Self {
             shared: Arc::new(Shared {
@@ -158,6 +166,7 @@ impl<T: 'static> OverlayHandle<T> {
                 updates: Mutex::new(requests::UpdateQueue::Closed),
                 after_hidden: Mutex::new(requests::AfterHiddenQueue::Closed),
                 after_presented: Mutex::new(requests::AfterPresentedQueue::Closed),
+                after_committed: Mutex::new(requests::AfterCommittedQueue::Closed),
             }),
         }
     }
@@ -261,10 +270,58 @@ impl<T: 'static> OverlayHandle<T> {
             self.shared.core.wake();
         }
     }
+
+    /// Runs `f` once on the UI thread once the overlay's latest state has been committed to its
+    /// native surface, or with
+    /// [`CommittedOutcome::NotCommitted`](crate::CommittedOutcome::NotCommitted) if the overlay
+    /// hides, closes, becomes occluded, loses its surface or GPU, or cannot commit without
+    /// blocking while covered on Wayland.
+    ///
+    /// If the overlay is already shown, clean, idle, and committed, `f` runs on the next
+    /// event-loop turn with [`CommittedOutcome::Committed`](crate::CommittedOutcome::Committed)
+    /// without forcing a redraw. On Wayland layer-shell surfaces whose compositor stops sending
+    /// `wl_surface.frame` callbacks while covered, `Mailbox` and `Immediate` surfaces perform one
+    /// non-blocking commit without keeping animations spinning, while blocking FIFO presentation
+    /// modes answer [`CommittedOutcome::NotCommitted`](crate::CommittedOutcome::NotCommitted)
+    /// immediately instead of stalling the event loop.
+    ///
+    /// ```no_run
+    /// # fn publish_hud(overlay: &rune::OverlayHandle<()>) {
+    /// overlay.update(|_state, _tx| {});
+    /// overlay.after_committed(|_state, outcome, _tx| {
+    ///     if outcome.is_committed() {
+    ///         // The latest overlay state has been committed to the native surface.
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    pub fn after_committed(
+        &self,
+        f: impl FnOnce(&mut T, crate::CommittedOutcome, &mut Tx) + Send + 'static,
+    ) {
+        if self.shared.core.is_closed() {
+            return;
+        }
+        let rejected = self
+            .shared
+            .after_committed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Box::new(f));
+        if let Some(f) = rejected {
+            drop(f);
+        } else {
+            self.shared.core.wake();
+        }
+    }
+
     /// Like `show`, fading the window's alpha in from zero over `duration` on macOS
     /// (AppKit's default ease). Elsewhere the overlay appears at once.
     #[inline(always)]
-    pub fn fade_in(&self, duration: Duration) { self.shared.core.fade_in(duration); }
+    pub fn fade_in(&self, duration: Duration) {
+        rune_render::layers::register_layer_effects();
+        self.shared.core.fade_in(duration);
+    }
 
     /// Like `hide`, fading the window's alpha out over `duration` on macOS and Windows before
     /// it goes. Input stops at once, but the overlay keeps drawing until the fade ends, so
@@ -273,7 +330,10 @@ impl<T: 'static> OverlayHandle<T> {
     /// given back while hidden goes only once the fade ends. Showing again cancels the fade,
     /// and that motion carries on from where it is. Elsewhere the overlay hides at once.
     #[inline(always)]
-    pub fn fade_out(&self, duration: Duration) { self.shared.core.fade_out(duration); }
+    pub fn fade_out(&self, duration: Duration) {
+        rune_render::layers::register_layer_effects();
+        self.shared.core.fade_out(duration);
+    }
 
     /// Change the overlay's state on the UI thread, in call order, shown or not.
     /// `Tx::wake_after` invokes the configured poll at its deadline, including while hidden.

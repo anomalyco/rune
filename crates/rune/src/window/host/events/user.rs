@@ -168,11 +168,26 @@ impl Host {
                         &w.window,
                     )
                 });
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "windows")]
+                let fallback_draw = self
+                    .win
+                    .as_mut()
+                    .is_some_and(Win::poll_compositor_clock_fallback);
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 let fallback_draw = false;
                 if fallback_draw || self.win.as_ref().is_some_and(Win::paced) {
+                    #[cfg(target_os = "windows")]
+                    let dm_keep_polling = self.flush_direct_manipulation();
                     self.redraw_display_tick();
                     self.shell(event_loop);
+                    #[cfg(target_os = "windows")]
+                    if dm_keep_polling
+                        && let Some(w) = &self.win
+                        && !w.waits_for_slot()
+                        && !w.paced()
+                    {
+                        w.request_redraw();
+                    }
                 } else {
                     #[cfg(target_os = "macos")]
                     if let Some(w) = &mut self.win {
@@ -294,6 +309,26 @@ impl Host {
             WakeEvent::ResizeSync(_) => self.handle_resize_sync_wake(),
             #[cfg(not(target_os = "windows"))]
             WakeEvent::ResizeSync(_) => {}
+            #[cfg(target_os = "windows")]
+            WakeEvent::Paste(_) => {
+                let n = self
+                    .win
+                    .as_ref()
+                    .map_or(0, |w| crate::platform::win32::wm_paste::take(&w.window));
+                if n > 0 && self.life.shown() && !self.native_handle.is_concealed() {
+                    let _ = self.run_immediate_dispatch(event_loop);
+                    if self.life.shown() && !self.native_handle.is_concealed() {
+                        self.app.driver(|rt, app| {
+                            for _ in 0..n {
+                                rt.perform_edit_action(app, crate::runtime::EditAction::Paste);
+                            }
+                        });
+                        self.clipboard.flush_core(self.app.rt_mut());
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            WakeEvent::Paste(_) => {}
             #[cfg(target_os = "macos")]
             WakeEvent::EdrChanged(_) => self.handle_edr_changed_wake(),
             #[cfg(not(target_os = "macos"))]
@@ -304,7 +339,7 @@ impl Host {
             WakeEvent::SessionRevalidate => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             WakeEvent::InspectSocket => {}
             WakeEvent::Reopen
             | WakeEvent::Turn

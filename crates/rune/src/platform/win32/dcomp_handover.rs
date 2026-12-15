@@ -115,6 +115,12 @@ impl Handover {
     /// The visual a wgpu surface goes on (`SurfaceTargetUnsafe::CompositionVisual`).
     pub(crate) fn visual(&self) -> *mut std::ffi::c_void { self.visual.as_raw() }
 
+    /// Raw `IDCompositionDevice*` pointer owning this handover's visuals.
+    pub(crate) fn device_raw(&self) -> *mut std::ffi::c_void { self.device.as_raw() }
+
+    /// Shared reference to the DirectComposition device owning this handover's visuals.
+    pub(crate) fn device(&self) -> &IDCompositionDevice { &self.device }
+
     /// Monotonic generation identifying this DirectComposition device/target pair.
     pub(crate) fn generation(&self) -> u64 { self.generation }
 
@@ -165,6 +171,19 @@ impl Handover {
             self.root.AddVisual(&visual, false, &self.visual).map_err(|e| com_err("AddVisual", e))?;
             Ok(visual)
         }
+    }
+
+    /// Inserts `visual` into `self.root` directly beneath `reference_above` (or beneath the UI's
+    /// swap-chain visual when `reference_above` is `None`), uncommitted.
+    pub(crate) fn insert_under_visual(
+        &self,
+        visual: &IDCompositionVisual,
+        reference_above: Option<&IDCompositionVisual>,
+    ) -> Result<(), String> {
+        let reference = reference_above.unwrap_or(&self.visual);
+        // SAFETY: COM call on our live root and reference visuals from this device.
+        unsafe { self.root.AddVisual(visual, false, reference) }
+            .map_err(|e| com_err("AddVisual", e))
     }
 
     /// Takes a visual `add_under` made out of the tree, uncommitted.

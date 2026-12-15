@@ -1,0 +1,473 @@
+//! Cached row-span & pin metadata for incremental [`super::EagerScrollCullState`] commits.
+//!
+//! When a subsequent commit preserves `nodes.len()` and `list_idx..list_end` (plus `list_align`
+//! and `web_focus`), [`resolve_list_rows`] reuses the previous commit's `Rc<[RowSpan]>` with zero
+//! reallocation and re-validates style eligibility and static pin status only for rows containing
+//! any `NodeFlags::REBUILT` node, merging dynamic focus / layout-read / external-target pins on
+//! top.
+
+use std::rc::Rc;
+
+use rune_taffy::MIN_SCROLL_CULL_ROWS;
+
+use super::super::*;
+use super::eligibility::{
+    PinContext, child_row_style_eligible, node_pins_row, row_contains_live_focus_target,
+};
+use super::{EagerCullViewport, subtree_end};
+
+const EMPTY_LAYOUT_READS: layout_read::LayoutReads = Vec::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RowSpan {
+    pub(super) start: u32,
+    pub(super) end: u32,
+}
+
+/// Structural and static-pin cache carried on [`EagerCullViewport`] across commits.
+#[derive(Clone, Debug)]
+pub(super) struct CachedRows {
+    pub(super) nodes_len: usize,
+    pub(super) list_idx: usize,
+    pub(super) list_end: usize,
+    pub(super) list_parent: Option<usize>,
+    pub(super) list_align: AlignItems,
+    pub(super) web_focus: bool,
+    pub(super) has_external_targets: bool,
+    pub(super) has_nested_virtual: bool,
+    pub(super) row_ids_hash: u64,
+    pub(super) rows: Rc<[RowSpan]>,
+    /// Row ordinals (`> 0`) pinned solely by node-intrinsic static properties.
+    pub(super) static_pinned: Rc<[u32]>,
+}
+
+impl CachedRows {
+    #[inline]
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.rows.len() * std::mem::size_of::<RowSpan>()
+            + self.static_pinned.len() * std::mem::size_of::<u32>()
+    }
+
+    #[inline]
+    fn matches_frame(
+        &self,
+        nodes_len: usize,
+        list_idx: usize,
+        list_end: usize,
+        list_parent: Option<usize>,
+        list_align: AlignItems,
+        web_focus: bool,
+    ) -> bool {
+        self.nodes_len == nodes_len
+            && self.list_idx == list_idx
+            && self.list_end == list_end
+            && self.list_parent == list_parent
+            && self.list_align == list_align
+            && self.web_focus == web_focus
+            && self.rows.len() >= MIN_SCROLL_CULL_ROWS
+    }
+}
+
+pub(super) struct ResolvedRows {
+    pub(super) rows: Rc<[RowSpan]>,
+    pub(super) static_pinned: Rc<[u32]>,
+    pub(super) pinned_children: Vec<u32>,
+    pub(super) row_ids_hash: u64,
+    pub(super) has_external_targets: bool,
+    pub(super) has_nested_virtual: bool,
+}
+
+#[inline(always)]
+fn mix_row_id(acc: u64, id: u64) -> u64 {
+    (acc ^ id)
+        .wrapping_mul(0x517c_c1b7_2722_0a95)
+        .rotate_left(17)
+}
+
+#[inline(always)]
+fn node_declares_external_target(n: &Node) -> bool {
+    n.cold
+        .get()
+        .and_then(|c| c.rare.get())
+        .is_some_and(|r| r.above.is_some() || r.above_boundary.is_some() || r.span_y_of.is_some())
+}
+
+#[inline]
+fn can_skip_external_target_scan(nodes: &[Node], p: &EagerCullViewport) -> bool {
+    let c = &p.cache;
+    if c.has_external_targets
+        || c.has_nested_virtual
+        || p.list_id == NodeId(0)
+        || c.nodes_len != nodes.len()
+        || c.list_idx >= c.list_end
+        || c.list_end > nodes.len()
+    {
+        return false;
+    }
+    let list_node = &nodes[c.list_idx];
+    if list_node.id != p.list_id || list_node.parent() != c.list_parent || list_node.rebuilt() {
+        return false;
+    }
+    let last_in_subtree = c.list_end == c.list_idx + 1
+        || nodes[c.list_end - 1]
+            .parent()
+            .is_some_and(|pr| pr >= c.list_idx);
+    let next_outside =
+        c.list_end == nodes.len() || nodes[c.list_end].parent().is_none_or(|pr| pr < c.list_idx);
+    last_in_subtree && next_outside
+}
+
+/// Collects all external anchor / span targets across `nodes`, skipping unchanged cached lists
+/// whose identity, parent, and subtree boundary match the previous commit and that had neither
+/// external targets nor nested virtual lists.
+pub(super) fn collect_external_targets<'a>(
+    nodes: &'a [Node],
+    prev_eager_culls: &[EagerCullViewport],
+) -> Vec<&'a str> {
+    let mut external_targets: Vec<&'a str> = Vec::new();
+    let has_skippable = prev_eager_culls
+        .iter()
+        .any(|p| can_skip_external_target_scan(nodes, p));
+    let mut i = 0usize;
+    while i < nodes.len() {
+        if has_skippable
+            && let Some(skip_end) = prev_eager_culls.iter().find_map(|p| {
+                (p.cache.list_idx == i && can_skip_external_target_scan(nodes, p))
+                    .then_some(p.cache.list_end)
+            })
+        {
+            i = skip_end;
+            continue;
+        }
+        if let Some(r) = nodes[i].cold.get().and_then(|c| c.rare.get()) {
+            if let Some(a) = r.above.as_ref() {
+                external_targets.push(a.key.as_str());
+            }
+            if let Some(b) = r.above_boundary.as_deref() {
+                external_targets.push(b);
+            }
+            if let Some(s) = r.span_y_of.as_deref() {
+                external_targets.push(s);
+            }
+        }
+        i += 1;
+    }
+    external_targets
+}
+
+#[inline]
+fn row_has_static_pin(nodes: &[Node], start: usize, end: usize, web_focus: bool) -> bool {
+    let static_ctx = PinContext {
+        focused: None,
+        web_focus,
+        layout_reads: &EMPTY_LAYOUT_READS,
+        external_targets: &[],
+    };
+    (start..end).any(|j| node_pins_row(nodes, start, j, &static_ctx))
+}
+
+#[inline]
+fn path_matches_focus(path: &str, focused: &str) -> bool {
+    path == focused
+        || (focused.len() > path.len()
+            && focused.starts_with(path)
+            && focused.as_bytes()[path.len()] == b'/')
+}
+
+fn merge_dynamic_pins(
+    nodes: &[Node],
+    list_idx: usize,
+    rows: &[RowSpan],
+    static_pinned: &[u32],
+    pin_ctx: &PinContext<'_>,
+) -> Vec<u32> {
+    if pin_ctx.layout_reads.is_empty() && pin_ctx.external_targets.is_empty() {
+        let list_path = nodes[list_idx].path.as_str();
+        let focus_in_list = pin_ctx
+            .focused
+            .filter(|fp| list_path.is_empty() || path_matches_focus(list_path, fp));
+        let Some(fp) = focus_in_list else {
+            return static_pinned.to_vec();
+        };
+        let mut pinned = static_pinned.to_vec();
+        for (ord, row) in rows.iter().enumerate().skip(1) {
+            let start = row.start as usize;
+            let end = row.end as usize;
+            if path_matches_focus(nodes[start].path.as_str(), fp)
+                && row_contains_live_focus_target(nodes, start, end, fp, pin_ctx.web_focus)
+            {
+                let ord_u32 = ord as u32;
+                if let Err(pos) = pinned.binary_search(&ord_u32) {
+                    pinned.insert(pos, ord_u32);
+                }
+            }
+        }
+        return pinned;
+    }
+
+    let mut pinned = static_pinned.to_vec();
+    let mut added = false;
+    for (ord, row) in rows.iter().enumerate().skip(1) {
+        let ord_u32 = ord as u32;
+        if static_pinned.binary_search(&ord_u32).is_ok() {
+            continue;
+        }
+        let start = row.start as usize;
+        let end = row.end as usize;
+        let dyn_pin = (start..end).any(|j| node_pins_row(nodes, start, j, pin_ctx));
+        if dyn_pin {
+            pinned.push(ord_u32);
+            added = true;
+        }
+    }
+    if added {
+        pinned.sort_unstable();
+    }
+    pinned
+}
+
+#[inline]
+fn list_has_external_targets(
+    nodes: &[Node],
+    list_idx: usize,
+    list_end: usize,
+    external_targets: &[&str],
+) -> bool {
+    !external_targets.is_empty()
+        && nodes[list_idx..list_end]
+            .iter()
+            .any(node_declares_external_target)
+}
+
+enum IncrementalTry {
+    Resolved(ResolvedRows),
+    Ineligible,
+    FallbackFullScan,
+}
+
+fn try_incremental_rows(
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    list_idx: usize,
+    list_end: usize,
+    list_align: AlignItems,
+    pin_ctx: &PinContext<'_>,
+    prev: &CachedRows,
+) -> IncrementalTry {
+    if prev.has_nested_virtual
+        || !prev.matches_frame(
+            nodes.len(),
+            list_idx,
+            list_end,
+            nodes[list_idx].parent(),
+            list_align,
+            pin_ctx.web_focus,
+        )
+    {
+        return IncrementalTry::FallbackFullScan;
+    }
+
+    // Fast path 1: list container itself was reused verbatim (`!rebuilt()`) and contains no nested
+    // virtual list or virtual items that `remount::emit` could splice inside an unrebuilt ancestor.
+    if !nodes[list_idx].rebuilt() {
+        let rows = Rc::clone(&prev.rows);
+        let static_pinned = Rc::clone(&prev.static_pinned);
+        let pinned_children = merge_dynamic_pins(nodes, list_idx, &rows, &static_pinned, pin_ctx);
+        let has_external_targets = if prev.has_external_targets {
+            list_has_external_targets(nodes, list_idx, list_end, pin_ctx.external_targets)
+        } else {
+            false
+        };
+        return IncrementalTry::Resolved(ResolvedRows {
+            rows,
+            static_pinned,
+            pinned_children,
+            row_ids_hash: prev.row_ids_hash,
+            has_external_targets,
+            has_nested_virtual: false,
+        });
+    }
+
+    // Fast path 2: container rebuilt (e.g. partial row mutation or same-shape rebuild). Verify
+    // row spans in place and re-validate style & static pins only on rows with any `REBUILT` node.
+    let prev_rows = &prev.rows;
+    let prev_pins = &prev.static_pinned;
+    let mut expected_start = list_idx + 1;
+    let mut cur_hash = 0u64;
+    let mut has_zero_id = false;
+    let mut all_rows_rebuilt = true;
+    let mut has_nested_virtual = false;
+    let mut pin_cursor = 0usize;
+    let mut new_static_pinned: Option<Vec<u32>> = None;
+
+    for (ord, span) in prev_rows.iter().enumerate() {
+        let start = span.start as usize;
+        let end = span.end as usize;
+        if start != expected_start
+            || start >= end
+            || end > list_end
+            || nodes[start].parent() != Some(list_idx)
+        {
+            return IncrementalTry::FallbackFullScan;
+        }
+        let mut row_rebuilt = nodes[start].rebuilt();
+        has_nested_virtual |= nodes[start].virtual_list() || nodes[start].virtual_items();
+        for n in &nodes[(start + 1)..end] {
+            if !n.parent().is_some_and(|p| p >= start) {
+                return IncrementalTry::FallbackFullScan;
+            }
+            row_rebuilt |= n.rebuilt();
+            has_nested_virtual |= n.virtual_list() || n.virtual_items();
+        }
+        expected_start = end;
+
+        let id = nodes[start].id;
+        has_zero_id |= id == NodeId(0);
+        cur_hash = mix_row_id(cur_hash, id.0);
+        all_rows_rebuilt &= row_rebuilt;
+
+        let ord_u32 = ord as u32;
+        while pin_cursor < prev_pins.len() && prev_pins[pin_cursor] < ord_u32 {
+            pin_cursor += 1;
+        }
+        let was_pinned = pin_cursor < prev_pins.len() && prev_pins[pin_cursor] == ord_u32;
+
+        if row_rebuilt {
+            if !child_row_style_eligible(nodes, taffy, start, end, list_align) {
+                return IncrementalTry::Ineligible;
+            }
+            let now_pinned =
+                ord_u32 != 0 && row_has_static_pin(nodes, start, end, pin_ctx.web_focus);
+            if let Some(ref mut v) = new_static_pinned {
+                if now_pinned {
+                    v.push(ord_u32);
+                }
+            } else if now_pinned != was_pinned {
+                let mut v = prev_pins[..pin_cursor].to_vec();
+                if now_pinned {
+                    v.push(ord_u32);
+                }
+                new_static_pinned = Some(v);
+            }
+        } else if let Some(ref mut v) = new_static_pinned
+            && was_pinned
+        {
+            v.push(ord_u32);
+        }
+    }
+    if expected_start != list_end {
+        return IncrementalTry::FallbackFullScan;
+    }
+
+    let rows = Rc::clone(&prev.rows);
+    let static_pinned = if !all_rows_rebuilt && (has_zero_id || cur_hash != prev.row_ids_hash) {
+        // Reused rows may have shifted or swapped ordinals without setting `REBUILT`: re-validate
+        // styles and static pins across `rows` while still reusing `Rc<[RowSpan]>`.
+        let mut rebuilt_pins = Vec::new();
+        for (ord, span) in rows.iter().enumerate() {
+            let start = span.start as usize;
+            let end = span.end as usize;
+            if !child_row_style_eligible(nodes, taffy, start, end, list_align) {
+                return IncrementalTry::Ineligible;
+            }
+            if ord != 0 && row_has_static_pin(nodes, start, end, pin_ctx.web_focus) {
+                rebuilt_pins.push(ord as u32);
+            }
+        }
+        if rebuilt_pins.as_slice() == prev.static_pinned.as_ref() {
+            Rc::clone(&prev.static_pinned)
+        } else {
+            Rc::from(rebuilt_pins)
+        }
+    } else {
+        match new_static_pinned {
+            Some(v) => Rc::from(v),
+            None => Rc::clone(&prev.static_pinned),
+        }
+    };
+
+    let pinned_children = merge_dynamic_pins(nodes, list_idx, &rows, &static_pinned, pin_ctx);
+    let has_external_targets =
+        list_has_external_targets(nodes, list_idx, list_end, pin_ctx.external_targets);
+    IncrementalTry::Resolved(ResolvedRows {
+        rows,
+        static_pinned,
+        pinned_children,
+        row_ids_hash: cur_hash,
+        has_external_targets,
+        has_nested_virtual,
+    })
+}
+
+/// Resolves row spans and pinned row ordinals for `list_idx..list_end`, reusing `prev`'s cached
+/// `RowSpan` table incrementally whenever the list structure matches.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_list_rows(
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    list_idx: usize,
+    list_end: usize,
+    list_align: AlignItems,
+    pin_ctx: &PinContext<'_>,
+    prev: Option<&EagerCullViewport>,
+) -> Option<ResolvedRows> {
+    if let Some(prev) = prev {
+        match try_incremental_rows(
+            nodes,
+            taffy,
+            list_idx,
+            list_end,
+            list_align,
+            pin_ctx,
+            &prev.cache,
+        ) {
+            IncrementalTry::Resolved(res) => return Some(res),
+            IncrementalTry::Ineligible => return None,
+            IncrementalTry::FallbackFullScan => {}
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut static_pinned = Vec::new();
+    let mut cur_hash = 0u64;
+    let mut has_nested_virtual = false;
+    let mut cur = list_idx + 1;
+    while cur < list_end {
+        if nodes[cur].parent() != Some(list_idx) {
+            return None;
+        }
+        let row_end = subtree_end(nodes, cur);
+        if !child_row_style_eligible(nodes, taffy, cur, row_end, list_align) {
+            return None;
+        }
+        cur_hash = mix_row_id(cur_hash, nodes[cur].id.0);
+        has_nested_virtual |= nodes[cur..row_end]
+            .iter()
+            .any(|n| n.virtual_list() || n.virtual_items());
+        let row_ord = rows.len() as u32;
+        if row_ord != 0 && row_has_static_pin(nodes, cur, row_end, pin_ctx.web_focus) {
+            static_pinned.push(row_ord);
+        }
+        rows.push(RowSpan {
+            start: cur as u32,
+            end: row_end as u32,
+        });
+        cur = row_end;
+    }
+    if rows.len() < MIN_SCROLL_CULL_ROWS {
+        return None;
+    }
+    let rows: Rc<[RowSpan]> = Rc::from(rows);
+    let static_pinned: Rc<[u32]> = Rc::from(static_pinned);
+    let pinned_children = merge_dynamic_pins(nodes, list_idx, &rows, &static_pinned, pin_ctx);
+    let has_external_targets =
+        list_has_external_targets(nodes, list_idx, list_end, pin_ctx.external_targets);
+    Some(ResolvedRows {
+        rows,
+        static_pinned,
+        pinned_children,
+        row_ids_hash: cur_hash,
+        has_external_targets,
+        has_nested_virtual,
+    })
+}

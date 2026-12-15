@@ -127,9 +127,7 @@ impl Layers {
                 mix_words(&mut h1, &mut h2, &words);
                 depth += 1;
             } else if let Disposition::InlineCutout(slot) = disp {
-                let Some(draw) = self.inline_cutouts.get(slot as usize) else {
-                    return None;
-                };
+                let draw = self.inline_cutouts.get(slot as usize)?;
                 if !draw.layer_clip.iter().all(|v| v.is_finite()) {
                     return None;
                 }

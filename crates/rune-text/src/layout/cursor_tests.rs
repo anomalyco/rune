@@ -671,3 +671,323 @@ fn inline_image_keeps_fractional_metrics_and_rise_and_covers_highlight_range_box
     );
 }
 
+#[test]
+fn unidirectional_cursor_geometry_matches_full_cluster_path_bit_for_bit() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(15.0, 400.0);
+    let samples = [
+        ("", Direction::Auto),
+        ("Hello, world!", Direction::Auto),
+        (
+            "The quick brown fox jumps over the lazy dog across multiple wrapped visual lines",
+            Direction::Auto,
+        ),
+        ("first line\n\nthird line\n", Direction::Auto),
+        ("alpha\r\nbeta\r\n", Direction::Auto),
+        ("café\u{301} naïve 👨‍👩‍👧‍👦 end", Direction::Auto),
+        ("تمام يا أستاذ", Direction::Auto),
+        (
+            "تمام يا أستاذ هذا نص عربي طويل يلتف على أكثر من سطر بدون فواصل صريحة",
+            Direction::Auto,
+        ),
+        ("سطر أول\n\nسطر ثالث\n", Direction::Auto),
+        ("Hello مرحبا 123 world\nو123 ب English\nسطر أول", Direction::Auto),
+        ("123و\nب", Direction::Rtl),
+    ];
+
+    for (text, dir) in samples {
+        let opts = RichLayoutOptions::new().direction(dir);
+        for max_w in [None, Some(1000.0), Some(180.0)] {
+            let l = ts.layout_rich_with(text, &[], style, 2.0, max_w, opts);
+            let base_rtl = l.is_rtl();
+            for byte in 0..=text.len() {
+                for aff in [Affinity::Downstream, Affinity::Upstream] {
+                    // Direct check of primary_x_unidirectional vs full line_clusters + primary_x_on_line.
+                    if let Some((_, line)) = line_for_cursor(&l, byte, aff) {
+                        let clusters = line_clusters(&line);
+                        let ref_x = primary_x_on_line(&clusters, base_rtl, &line, byte);
+                        let fast = primary_x_unidirectional(&line, base_rtl, byte);
+                        if line_has_mixed_dir(&line, base_rtl) {
+                            assert!(
+                                fast.is_none(),
+                                "mixed-bidi line must fall back to full cluster path: {text:?} byte={byte}"
+                            );
+                        } else {
+                            let got_x = fast.expect("unidirectional line must take zero-alloc path");
+                            assert_eq!(
+                                got_x.to_bits(),
+                                ref_x.to_bits(),
+                                "primary_x_unidirectional mismatch for {text:?} w={max_w:?} byte={byte} {aff:?}: fast={got_x} ref={ref_x}"
+                            );
+                        }
+                    }
+
+                    // Full cursor_geometry parity against line_clusters + primary_x_on_line.
+                    let cur = Cursor::from_byte_index(&l, byte, aff);
+                    let got = cursor_geometry(&cur, &l, 2.0);
+                    let expected = if let Some((_, line)) = line_for_cursor(&l, cur.index(), cur.affinity()) {
+                        let (y0, y1) = line_vertical_bounds(line.metrics());
+                        let clusters = line_clusters(&line);
+                        let ref_x = primary_x_on_line(&clusters, base_rtl, &line, cur.index());
+                        parley::BoundingBox::new(ref_x as f64, y0, (ref_x + 2.0) as f64, y1)
+                    } else {
+                        parley::BoundingBox::default()
+                    };
+                    assert_eq!(
+                        [got.x0.to_bits(), got.y0.to_bits(), got.x1.to_bits(), got.y1.to_bits()],
+                        [
+                            expected.x0.to_bits(),
+                            expected.y0.to_bits(),
+                            expected.x1.to_bits(),
+                            expected.y1.to_bits(),
+                        ],
+                        "cursor_geometry mismatch for {text:?} w={max_w:?} byte={byte} {aff:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_move_line_and_hit_line_middle_match_reference_across_ltr_rtl_wrapped_and_bidi() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(15.0, 400.0);
+
+    // 1. Direct hit_line_middle matches cursor_from_point across LTR, wrapped, blank, trailing-newline,
+    //    indented, and mixed-bidi lines.
+    let ltr_multi = "alpha beta\n\ngamma delta\n";
+    let wrapped = "one two three four five six seven eight nine ten eleven twelve";
+    let mixed = "Hello مرحبا 123\nو123 world\nend line\n";
+    let quoted_text = "Quoted first line\nQuoted second line\nQuoted third line\n";
+    let cases = [
+        ("ltr_multi", layout(&mut ts, ltr_multi, Some(600.0))),
+        ("wrapped", layout(&mut ts, wrapped, Some(160.0))),
+        ("mixed", layout(&mut ts, mixed, Some(600.0))),
+        (
+            "quoted",
+            ts.layout_blocks(
+                quoted_text,
+                &[],
+                &[Block::Quote, Block::Quote, Block::Quote, Block::Quote],
+                &[],
+                style,
+                2.0,
+                Some(600.0),
+                Alignment::Start,
+            ),
+        ),
+    ];
+
+    for (label, l) in &cases {
+        assert!(l.len() >= 2, "{label} must span multiple lines");
+        let max_x = l.full_width().max(l.width()) + 40.0;
+        for idx in 0..l.len() {
+            let m = *l.get(idx).unwrap().metrics();
+            let mid_y = (m.block_min_coord + m.block_max_coord) * 0.5;
+            for step in 0..=24 {
+                let x = -20.0 + (max_x + 20.0) * (step as f32 / 24.0);
+                let direct = hit_line_middle(l, idx, x).expect("valid line index");
+                let reference = cursor_from_point(l, x, mid_y);
+                assert_eq!(
+                    (direct.index(), direct.affinity()),
+                    (reference.index(), reference.affinity()),
+                    "{label} line={idx} x={x:.2}: cursor mismatch direct={direct:?} ref={reference:?}"
+                );
+            }
+        }
+    }
+
+    // Trailing empty line strictly preserves Parley's EOF Downstream affinity via move_line_strict.
+    let (eof_b, eof_aff, _) =
+        move_line_strict(&cases[0].1, 13, Affinity::Downstream, true, None).expect("move to trailing empty line");
+    assert_eq!((eof_b, eof_aff), (ltr_multi.len(), Affinity::Downstream));
+    let quoted_l = &cases[3].1;
+    let qm = *quoted_l.get(3).expect("quoted trailing line 3").metrics();
+    assert!(qm.inline_min_coord > 0.0);
+    let q_mid_y = (qm.block_min_coord + qm.block_max_coord) * 0.5;
+    for x in [0.0f32, qm.inline_min_coord + 8.0] {
+        let c = cursor_from_point(quoted_l, x, q_mid_y);
+        let h = hit_line_middle(quoted_l, 3, x).expect("quoted line 3");
+        assert_eq!((c.index(), c.affinity()), (quoted_text.len(), Affinity::Downstream));
+        assert_eq!((h.index(), h.affinity()), (quoted_text.len(), Affinity::Downstream));
+    }
+
+    // 2. move_line walks every explicit-newline line (including blank and trailing empty line)
+    //    down and back up while preserving goal_x bit-for-bit, clamping to byte 0 at line 0.
+    let ml = &cases[0].1;
+    assert_eq!(ml.len(), 4);
+    let mut byte = 4usize;
+    let mut goal: Option<f32> = None;
+    let mut visited = vec![line_for_cursor(ml, byte, Affinity::Downstream).unwrap().0];
+    while let Some((next_b, gx)) = move_line(ml, byte, true, goal) {
+        if let Some(prev_g) = goal {
+            assert_eq!(gx.to_bits(), prev_g.to_bits(), "goal_x must stay bit-exact across steps");
+        }
+        goal = Some(gx);
+        byte = next_b;
+        visited.push(line_for_cursor(ml, byte, Affinity::Downstream).unwrap().0);
+    }
+    assert_eq!(visited, vec![0, 1, 2, 3]);
+    for expected_line in (0..3).rev() {
+        let (prev_b, gx) = move_line(ml, byte, false, goal).expect("step up");
+        assert_eq!(gx.to_bits(), goal.unwrap().to_bits());
+        byte = prev_b;
+        assert_eq!(line_for_cursor(ml, byte, Affinity::Downstream).unwrap().0, expected_line);
+    }
+    let (clamped, gx) = move_line(ml, byte, false, goal).expect("top line clamps to 0");
+    assert_eq!((clamped, gx.to_bits()), (0, goal.unwrap().to_bits()));
+
+    // 3. move_line_strict preserves affinity across every soft-wrapped line down and back up.
+    let wl = &cases[1].1;
+    assert!(wl.len() >= 3);
+    let mut s_byte = 4usize;
+    let mut s_aff = Affinity::Downstream;
+    let mut s_goal: Option<f32> = None;
+    let mut s_lines = vec![line_for_cursor(wl, s_byte, s_aff).unwrap().0];
+    while let Some((next_b, next_aff, gx)) = move_line_strict(wl, s_byte, s_aff, true, s_goal) {
+        if let Some(prev_g) = s_goal {
+            assert_eq!(gx.to_bits(), prev_g.to_bits());
+        }
+        s_goal = Some(gx);
+        s_byte = next_b;
+        s_aff = next_aff;
+        s_lines.push(line_for_cursor(wl, s_byte, s_aff).unwrap().0);
+    }
+    assert_eq!(s_lines, (0..wl.len()).collect::<Vec<_>>());
+    for expected_line in (0..wl.len() - 1).rev() {
+        let (prev_b, prev_aff, gx) =
+            move_line_strict(wl, s_byte, s_aff, false, s_goal).expect("wrapped step up");
+        assert_eq!(gx.to_bits(), s_goal.unwrap().to_bits());
+        s_byte = prev_b;
+        s_aff = prev_aff;
+        assert_eq!(line_for_cursor(wl, s_byte, s_aff).unwrap().0, expected_line);
+    }
+    assert_eq!(move_line_strict(wl, s_byte, s_aff, false, s_goal), None);
+
+    // Soft-wrapped boundary byte: Upstream stays on line 0 (cannot move up), Downstream sits on line 1.
+    let wrap_edge = wl.get(0).unwrap().text_range().end;
+    assert_eq!(move_line_strict(wl, wrap_edge, Affinity::Upstream, false, Some(20.0)), None);
+    let (up_b, up_aff, up_gx) =
+        move_line_strict(wl, wrap_edge, Affinity::Downstream, false, Some(20.0)).expect("line 1 -> line 0");
+    assert_eq!(up_gx.to_bits(), 20.0f32.to_bits());
+    assert_eq!(line_for_cursor(wl, up_b, up_aff).unwrap().0, 0);
+
+    // 4. Pure RTL explicit-newline and wrapped vertical moves stay on the target line at both edges.
+    let rtl_nl = "تمام يا أستاذ\nالشحنة وصلت";
+    let rl = ts.layout_rich_with(
+        rtl_nl,
+        &[],
+        style,
+        2.0,
+        Some(1000.0),
+        RichLayoutOptions::new().direction(Direction::Auto),
+    );
+    assert!(rl.is_rtl() && rl.len() == 2);
+    let nl_pos = rtl_nl.find('\n').unwrap();
+    let line1_start = nl_pos + 1;
+    let (up_left_b, up_left_aff, _) =
+        move_line_strict(&rl, rtl_nl.len(), Affinity::Upstream, false, Some(0.0)).expect("RTL up at left edge");
+    assert_eq!(up_left_b, nl_pos, "left of RTL explicit-break line lands before newline");
+    assert_eq!(line_for_cursor(&rl, up_left_b, up_left_aff).unwrap().0, 0);
+    let (up_right_b, up_right_aff, _) =
+        move_line_strict(&rl, line1_start, Affinity::Downstream, false, Some(1000.0)).expect("RTL up at right edge");
+    assert_eq!(up_right_b, 0, "right of RTL line lands at line start (byte 0)");
+    assert_eq!(line_for_cursor(&rl, up_right_b, up_right_aff).unwrap().0, 0);
+
+    let rtl_wrap = "تمام يا أستاذ هذا نص عربي طويل يلتف على أكثر من سطر بدون فواصل صريحة";
+    let rwl = ts.layout_rich_with(
+        rtl_wrap,
+        &[],
+        style,
+        2.0,
+        Some(220.0),
+        RichLayoutOptions::new().direction(Direction::Auto),
+    );
+    assert!(rwl.is_rtl() && rwl.len() >= 2);
+    let (r_dn_b, r_dn_aff, r_gx) =
+        move_line_strict(&rwl, 0, Affinity::Downstream, true, None).expect("RTL wrapped down");
+    assert_eq!(line_for_cursor(&rwl, r_dn_b, r_dn_aff).unwrap().0, 1);
+    let (r_up_b, r_up_aff, r_gx2) =
+        move_line_strict(&rwl, r_dn_b, r_dn_aff, false, Some(r_gx)).expect("RTL wrapped up");
+    assert_eq!(r_gx2.to_bits(), r_gx.to_bits());
+    assert_eq!(line_for_cursor(&rwl, r_up_b, r_up_aff).unwrap().0, 0);
+}
+#[test]
+fn midpoint_rounding_and_pill_caret_width_match_original_arithmetic() {
+    // Pin the exact `x - cx <= adv * 0.5` rounding boundary where `x <= cx + adv * 0.5` differs.
+    assert!(
+        !cluster_leading_half(102.55_f32, 100.0f32, 5.1f32),
+        "x - cx (= 2.550003) > adv * 0.5 (= 2.55) must pick the trailing half"
+    );
+    assert!(
+        cluster_leading_half(102.549995f32, 100.0f32, 5.1f32),
+        "strictly left of midpoint must pick the leading half"
+    );
+
+    // Pin exact pill-caret width preservation: `w = (x + size) as f64 - x as f64`, `x1 = px as f64 + w`.
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let body = "ask @reviewer now";
+    let pills = [PillChip {
+        start: 4,
+        end: 13,
+        icon: None,
+        icon_anim_rate: None,
+        icon_playback: None,
+        image: None,
+        bg: None,
+        fg: None,
+        ring: None,
+        radius: None,
+        pad_x: None,
+        margin_x: None,
+        bare: None,
+    }];
+    let l = ts.layout_blocks_inner(body, &[], &[], &pills, style, 1.5, None, Alignment::Start, false, false);
+    let size = 1.7f32;
+    for (byte, aff) in [(4usize, Affinity::Downstream), (13usize, Affinity::Upstream)] {
+        let cur = Cursor::from_byte_index(&l, byte, aff);
+        let (_, line) = line_for_cursor(&l, cur.index(), cur.affinity()).unwrap();
+        let clusters = line_clusters(&line);
+        let orig_x = primary_x_on_line(&clusters, l.is_rtl(), &line, cur.index());
+        let px = pill_edge(&l, &line, cur.index()).expect("pill edge present");
+        let w = (orig_x + size) as f64 - orig_x as f64;
+        let expected_x0 = px as f64;
+        let expected_x1 = expected_x0 + w;
+        let got = cursor_geometry(&cur, &l, size);
+        assert_eq!(got.x0.to_bits(), expected_x0.to_bits(), "pill caret x0 mismatch at byte {byte}");
+        assert_eq!(got.x1.to_bits(), expected_x1.to_bits(), "pill caret x1 width rounding mismatch at byte {byte}");
+    }
+}
+
+#[test]
+fn trailing_empty_line_hit_test_handles_plain_and_inline_box_lines() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Trailing empty line without an inline box preserves EOF Downstream affinity.
+    let plain = layout(&mut ts, "alpha\n", Some(300.0));
+    let plain_last = plain.len() - 1;
+    let pm = *plain.get(plain_last).expect("trailing plain line").metrics();
+    let p_mid_y = (pm.block_min_coord + pm.block_max_coord) * 0.5;
+    for x in [-8.0f32, 0.0, 40.0] {
+        let c = cursor_from_point(&plain, x, p_mid_y);
+        let h = hit_line_middle(&plain, plain_last, x).expect("hit trailing plain line");
+        assert_eq!((c.index(), c.affinity()), (6, Affinity::Downstream));
+        assert_eq!((h.index(), h.affinity()), (6, Affinity::Downstream));
+    }
+
+    // Trailing line with an inline box at EOF still hit-tests the inline box cleanly.
+    let ib = [InlineBoxRun { at: 6, slot: InlineBox::new(40.0, 16.0), child: 0 }];
+    let boxed = ts.layout_inline_with("alpha\n", &[], &ib, style, 1.0, Some(300.0), RichLayoutOptions::default());
+    let box_last = boxed.len() - 1;
+    let bm = *boxed.get(box_last).expect("trailing inline-box line").metrics();
+    let b_mid_y = (bm.block_min_coord + bm.block_max_coord) * 0.5;
+    for x in [-8.0f32, 20.0, 80.0] {
+        let c = cursor_from_point(&boxed, x, b_mid_y);
+        let h = hit_line_middle(&boxed, box_last, x).expect("hit trailing inline-box line");
+        assert_eq!(c.index(), 6);
+        assert_eq!((h.index(), h.affinity()), (c.index(), c.affinity()));
+    }
+}

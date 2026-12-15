@@ -169,7 +169,7 @@ impl PaintFrame<'_> {
     /// Finds the first `El::effect` slot in this frame tagged `mark`, in painter order.
     #[inline]
     pub fn effect_slot(&self, mark: u32) -> Option<EffectSlot<'_>> {
-        self.effect_slots().find(|slot| slot.mark == mark)
+        super::find_effect_slot(self.core.instances(), mark)
     }
 
     /// Disjoint borrows of this frame's render buffers and atlases.
@@ -204,6 +204,7 @@ impl PaintFrame<'_> {
         self.core.frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.core.fade_stops());
+        self.ui.set_effect_backdrops(self.core.effect_backdrops());
         let (clock_before, outlines_before) = (
             self.core.text.atlas.clock(),
             self.core.text.atlas.outlines.generation(),
@@ -225,6 +226,7 @@ impl PaintFrame<'_> {
         self.core.frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.core.fade_stops());
+        self.ui.set_effect_backdrops(&[]);
         let (clock_before, outlines_before) = (
             self.core.text.atlas.clock(),
             self.core.text.atlas.outlines.generation(),
@@ -562,22 +564,25 @@ impl EffectRegistry {
     }
 
     /// Registers `painter` for `El::effect(mark)` slots, replacing any prior painter for `mark`.
+    #[inline]
     pub fn register(&mut self, mark: u32, painter: impl EffectPainter) {
-        self.painters.insert(mark, Box::new(painter));
+        self.register_boxed(mark, Box::new(painter));
     }
 
     /// Registers a pre-boxed [`EffectPainter`] for `El::effect(mark)` slots.
+    #[inline(never)]
     pub fn register_boxed(&mut self, mark: u32, painter: Box<dyn EffectPainter>) {
         self.painters.insert(mark, painter);
     }
 
     /// Registers a closure painting `El::effect(mark)` slots.
+    #[inline]
     pub fn register_fn(
         &mut self,
         mark: u32,
         draw: impl FnMut(&mut wgpu::RenderPass<'_>, &EffectSite<'_>) + 'static,
     ) {
-        self.register(mark, FnPainter(draw));
+        self.register_boxed(mark, Box::new(FnPainter(draw)));
     }
 
     /// Removes the painter registered for `mark`, returning `true` if one was present.

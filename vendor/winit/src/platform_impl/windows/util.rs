@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{io, mem, ptr};
 
 use crate::utils::Lazy;
-use windows_sys::core::{HRESULT, PCWSTR};
-use windows_sys::Win32::Foundation::{BOOL, HANDLE, HMODULE, HWND, POINT, RECT};
+use windows_sys::core::{BOOL, HRESULT, PCWSTR};
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE, HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, HMONITOR};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExA, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -22,8 +22,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ClipCursor, GetClientRect, GetClipCursor, GetCursorPos, GetSystemMetrics, GetWindowPlacement,
     GetWindowRect, IsIconic, ShowCursor, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP,
     IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE,
-    WINDOWPLACEMENT,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CXVIRTUALSCREEN, SM_CYFRAME, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SYSTEM_METRICS_INDEX, WINDOWPLACEMENT,
 };
 
 use crate::window::CursorIcon;
@@ -198,8 +198,9 @@ pub(super) fn get_function_impl(library: &str, function: &str) -> Option<*const 
 
     // Library names we will use are ASCII so we can use the A version to avoid string conversion.
     // Rune: load Windows system DLLs from System32 only, not the app directory or CWD.
-    let module = unsafe { LoadLibraryExA(library.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32) };
-    if module == 0 {
+    let module =
+        unsafe { LoadLibraryExA(library.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if module.is_null() {
         return None;
     }
 
@@ -236,6 +237,8 @@ pub type AdjustWindowRectExForDpi = unsafe extern "system" fn(
     dw_ex_style: u32,
     dpi: u32,
 ) -> BOOL;
+pub type GetSystemMetricsForDpi =
+    unsafe extern "system" fn(n_index: SYSTEM_METRICS_INDEX, dpi: u32) -> i32;
 
 pub type GetPointerFrameInfoHistory = unsafe extern "system" fn(
     pointer_id: u32,
@@ -281,3 +284,59 @@ pub(crate) static GET_POINTER_TOUCH_INFO: Lazy<Option<GetPointerTouchInfo>> =
     Lazy::new(|| get_function!("user32.dll", GetPointerTouchInfo));
 pub(crate) static GET_POINTER_PEN_INFO: Lazy<Option<GetPointerPenInfo>> =
     Lazy::new(|| get_function!("user32.dll", GetPointerPenInfo));
+pub(crate) static GET_SYSTEM_METRICS_FOR_DPI: Lazy<Option<GetSystemMetricsForDpi>> =
+    Lazy::new(|| get_function!("user32.dll", GetSystemMetricsForDpi));
+
+pub(crate) fn maximized_outer_rect(rc_work: RECT, frame_x: i32, frame_y: i32) -> RECT {
+    let frame_x = frame_x.max(0);
+    let frame_y = frame_y.max(0);
+    RECT {
+        left: rc_work.left - frame_x,
+        top: rc_work.top - frame_y,
+        right: rc_work.right + frame_x,
+        bottom: rc_work.bottom + frame_y,
+    }
+}
+
+pub(crate) fn maximized_frame_overhang(dpi: u32) -> (i32, i32) {
+    let metric = |index: SYSTEM_METRICS_INDEX| -> i32 {
+        if let Some(get_system_metrics_for_dpi) = *GET_SYSTEM_METRICS_FOR_DPI {
+            unsafe { get_system_metrics_for_dpi(index, dpi) }
+        } else {
+            unsafe { GetSystemMetrics(index) }
+        }
+    };
+    let pad = metric(SM_CXPADDEDBORDER);
+    (metric(SM_CXFRAME) + pad, metric(SM_CYFRAME) + pad)
+}
+
+#[cfg(test)]
+mod maximized_rect_tests {
+    use super::*;
+
+    #[test]
+    fn maximized_outer_rect_expands_work_area_by_frame_overhang() {
+        let rc_work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        let outer = maximized_outer_rect(rc_work, 8, 8);
+        assert_eq!(outer.left, -8);
+        assert_eq!(outer.top, -8);
+        assert_eq!(outer.right, 1928);
+        assert_eq!(outer.bottom, 1040);
+    }
+
+    #[test]
+    fn maximized_outer_rect_preserves_negative_secondary_monitor_and_clamps_negative_overhang() {
+        let rc_work = RECT { left: -2560, top: 0, right: 0, bottom: 1400 };
+        let outer = maximized_outer_rect(rc_work, 12, 12);
+        assert_eq!(outer.left, -2572);
+        assert_eq!(outer.top, -12);
+        assert_eq!(outer.right, 12);
+        assert_eq!(outer.bottom, 1412);
+
+        let clamped = maximized_outer_rect(rc_work, -4, -6);
+        assert_eq!(clamped.left, rc_work.left);
+        assert_eq!(clamped.top, rc_work.top);
+        assert_eq!(clamped.right, rc_work.right);
+        assert_eq!(clamped.bottom, rc_work.bottom);
+    }
+}

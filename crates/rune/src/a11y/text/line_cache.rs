@@ -9,7 +9,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use rustc_hash::FxHasher;
+use rune_core::fx::FxHasher;
 
 use super::runs::Line;
 use crate::a11y::tree::{Walk, round};
@@ -275,6 +275,79 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
 ///
 /// Returns `0` when `i` cannot reuse sub-nodes (secure nodes, list markers, `long_field`
 /// containers, or non-selectable text with no links or named inline icons).
+/// Hashes a terminal grid's visual sub-node inputs for incremental accessibility reuse.
+pub(crate) fn grid_sub_print(
+    view: SemanticView<'_>,
+    i: usize,
+    g: &crate::el::grid::Grid,
+    w: &Walk,
+) -> u64 {
+    let mut h = FxHasher::default();
+    1u8.hash(&mut h);
+    let d = view.drawn()[i];
+    let base = [
+        round(f64::from(d[0]) + w.shift[0]),
+        round(f64::from(d[1]) + w.shift[1]),
+    ];
+    (
+        base.map(f64::to_bits),
+        d[3].to_bits(),
+        g.cell.map(f32::to_bits),
+        g.cols,
+        g.rows.len(),
+        g.caret,
+    )
+        .hash(&mut h);
+    for row in &g.rows {
+        (std::rc::Rc::as_ptr(row) as usize).hash(&mut h);
+    }
+    w.hash_clip(&mut h);
+    let out = h.finish();
+    if out == 0 { 1 } else { out }
+}
+
+pub(crate) fn hash_input_line_cache_impl(
+    view: SemanticView<'_>,
+    i: usize,
+    input: &crate::el::InputSpec,
+    h: &mut FxHasher,
+) {
+    let n = &view.nodes()[i];
+    let e = &input.edit;
+    let read_only = view.is_node_read_only(i);
+    let effective_secure = view.node_is_secure(i);
+    (
+        e.anchor,
+        e.focus,
+        e.preedit().map(|p| (p.0.len(), p.1)),
+        input.single_line,
+        view.input_scroll(&n.path).map(f32::to_bits),
+        input.geometry.as_deref().map(|g| (g.as_ptr().addr(), g.len())),
+        input.spellcheck,
+        read_only,
+        effective_secure,
+    )
+        .hash(h);
+    if e.has_concealed() {
+        e.concealed().hash(h);
+    }
+    if e.has_replacements() {
+        e.replacements().hash(h);
+    }
+    if input.spellcheck && !read_only && !effective_secure {
+        input.spellcheck_skip.hash(h);
+        crate::runtime::hooks::spell_revision().hash(h);
+        if e.focused {
+            view.spell_pause_caret(&n.path, e.range()).hash(h);
+        }
+        if !e.is_plain() {
+            for (r, _) in e.pills() {
+                (r.start, r.end).hash(h);
+            }
+        }
+    }
+}
+
 pub(in crate::a11y) fn text_sub_print(
     view: SemanticView<'_>,
     i: usize,
@@ -287,28 +360,7 @@ pub(in crate::a11y) fn text_sub_print(
         return 0;
     }
     if let Some(g) = n.vis.grid.as_deref() {
-        let mut h = FxHasher::default();
-        1u8.hash(&mut h);
-        let d = view.drawn()[i];
-        let base = [
-            round(f64::from(d[0]) + w.shift[0]),
-            round(f64::from(d[1]) + w.shift[1]),
-        ];
-        (
-            base.map(f64::to_bits),
-            d[3].to_bits(),
-            g.cell.map(f32::to_bits),
-            g.cols,
-            g.rows.len(),
-            g.caret,
-        )
-            .hash(&mut h);
-        for row in &g.rows {
-            (std::rc::Rc::as_ptr(row) as usize).hash(&mut h);
-        }
-        w.hash_clip(&mut h);
-        let out = h.finish();
-        return if out == 0 { 1 } else { out };
+        return crate::runtime::hooks::a11y_grid_sub_print(view, i, g, w);
     }
     if long_field {
         return 0;
@@ -378,39 +430,7 @@ pub(in crate::a11y) fn text_sub_print(
         }
     }
     if let Some(input) = n.input.as_deref() {
-        let e = &input.edit;
-        let read_only = view.is_node_read_only(i);
-        let effective_secure = view.node_is_secure(i);
-        (
-            e.anchor,
-            e.focus,
-            e.preedit().map(|p| (p.0.len(), p.1)),
-            input.single_line,
-            view.input_scroll(&n.path).map(f32::to_bits),
-            input.geometry.as_deref().map(|g| (g.as_ptr().addr(), g.len())),
-            input.spellcheck,
-            read_only,
-            effective_secure,
-        )
-            .hash(&mut h);
-        if e.has_concealed() {
-            e.concealed().hash(&mut h);
-        }
-        if e.has_replacements() {
-            e.replacements().hash(&mut h);
-        }
-        if input.spellcheck && !read_only && !effective_secure {
-            input.spellcheck_skip.hash(&mut h);
-            crate::spell::revision().hash(&mut h);
-            if e.focused {
-                view.spell_pause_caret(&n.path, e.range()).hash(&mut h);
-            }
-            if !e.is_plain() {
-                for (r, _) in e.pills() {
-                    (r.start, r.end).hash(&mut h);
-                }
-            }
-        }
+        crate::runtime::hooks::a11y_hash_input_line_cache(view, i, input, &mut h);
     }
     if has_links || has_icons {
         let db = view.drawn_box(i);

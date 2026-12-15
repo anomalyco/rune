@@ -13,7 +13,6 @@ use crate::runtime::Waker;
 #[cfg(test)]
 use crate::runtime::RuntimeCore;
 use crate::window::WakeEvent;
-use crate::windows::AnyWindowSpec;
 #[cfg(target_os = "android")]
 use super::editor::EditorSnapshot;
 #[cfg(target_os = "android")]
@@ -37,7 +36,7 @@ use super::presence::PresenceStep;
 #[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
 pub(crate) mod inspect;
 mod lifecycle;
 mod saved_state;
@@ -120,13 +119,6 @@ impl PageStack {
         self.slots.iter().flatten().any(|p| p.key() == key)
     }
 
-    /// Replaces the stack with the initial windows from `App::run` or `run_windows`.
-    /// The first window becomes the root page (slot `0`); any additional windows from
-    /// `App::window` or the factory are registered behind or above it according to visibility.
-    pub(crate) fn set_initial(&mut self, specs: Vec<AnyWindowSpec>) {
-        self.set_initial_with_saved_state(specs, None);
-    }
-
     fn sync_top_env(&mut self) {
         let env = self.env.clone();
         if let Some(top) = self.top_page_mut() {
@@ -190,6 +182,7 @@ impl PageStack {
         self.sync_top_env();
     }
 
+    #[cfg(target_os = "android")]
     pub(crate) fn set_network_status(&mut self, status: crate::NetworkStatus) {
         self.env.network_status = Some(status.sanitized());
         self.sync_top_env();
@@ -382,9 +375,9 @@ impl PageStack {
     }
 
     #[cfg(any(target_os = "android", test))]
-    pub(crate) fn top_transparent(&self) -> bool {
-        self.top_page().is_some_and(AndroidPage::transparent)
-    }
+    pub(crate) fn top_transparent(&self) -> bool { self.top_page().is_some_and(AndroidPage::transparent) }
+    #[cfg(target_os = "android")]
+    pub(crate) fn top_present_mode(&self) -> Option<wgpu::PresentMode> { self.top_page().and_then(AndroidPage::present_mode) }
 
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn set_refresh_hz(&mut self, hz: f32) {
@@ -674,6 +667,7 @@ impl PageStack {
     }
 
     /// Delivers a system wall-clock or time-zone change notification to every initialized page.
+    #[cfg(target_os = "android")]
     pub(crate) fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
         for page in self.slots.iter_mut().flatten() {
             page.notify_clock_change(kind);

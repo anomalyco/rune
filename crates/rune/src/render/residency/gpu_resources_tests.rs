@@ -12,8 +12,8 @@ fn gpu_resource_kind_table_and_size_invariants_hold() {
     assert_eq!(std::mem::size_of::<crate::El>(), 160, "El must remain 160 bytes");
     assert_eq!(
         std::mem::size_of::<crate::runtime::Node>(),
-        144,
-        "Node must remain 144 bytes"
+        136,
+        "Node must remain 136 bytes"
     );
     assert!(
         std::mem::size_of::<crate::Tx>() <= 400,
@@ -191,6 +191,7 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
     };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
 
     // 1. Fresh renderer baseline: glyph atlas page 0, 1x1 image stand-in, instance + uniform buffers.
     let initial = renderer.gpu_resource_usage_for(11);
@@ -223,29 +224,34 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
         let mut root = el()
             .size(200.0, 200.0)
             .fill(Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 })
+            .pixels(&s.img)
             .child(text("GPU resource kind breakdown 0123456789"));
         if s.show_cached {
             root = root.child(
-                el().size(120.0, 80.0)
+                el().absolute(0.0, 24.0)
+                    .size(120.0, 80.0)
                     .fill(Color { r: 0.8, g: 0.2, b: 0.2, a: 1.0 })
                     .opacity(0.95)
                     .key("cached-box")
                     .cache()
-                    .child(el().size(64.0, 64.0).pixels(&s.img)),
+                    .child(el().size(64.0, 40.0).fill(Color::WHITE)),
             );
         }
         if s.show_transient {
             root = root.child(
-                el().size(80.0, 80.0)
+                el().absolute(0.0, 108.0)
+                    .size(80.0, 80.0)
                     .fill(Color { r: 0.2, g: 0.8, b: 0.3, a: 1.0 })
                     .opacity(0.5)
+                    .rotate(0.05)
                     .blur(4.0)
                     .child(el().size(40.0, 40.0).fill(Color::WHITE)),
             );
         }
         if s.show_blur {
             root = root.child(
-                el().size(100.0, 60.0)
+                el().absolute(90.0, 108.0)
+                    .size(100.0, 60.0)
                     .fill(Color { r: 1.0, g: 1.0, b: 1.0, a: 0.2 })
                     .backdrop_blur(12.0),
             );

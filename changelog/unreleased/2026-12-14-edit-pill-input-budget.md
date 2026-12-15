@@ -1,0 +1,1 @@
+- Fixed `TextEdit::insert_pill` and `TextEdit::replace_with_pill` in `rune-edit` to enforce `BudgetScope::AllEdits` input budgets atomically without partial truncation or side effects, while keeping `BudgetScope::UserInputOnly` unrestricted.

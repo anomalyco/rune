@@ -459,7 +459,7 @@ fn control_state_machine_rejects_stop_when_idle_and_double_start() {
     // `Recorder::supported()` reflects the active platform backend.
     let expected_supported = cfg!(any(
         all(target_os = "macos", feature = "macos-media"),
-        target_os = "windows",
+        all(target_os = "windows", feature = "windows-media"),
         target_os = "linux",
         all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
     ));

@@ -340,7 +340,8 @@ pub(super) fn scene_bytes(s: &Scene) -> usize {
         + s.title.as_ref().map_or(0, String::len)
         + s.pieces
             .iter()
-            .map(|p| std::mem::size_of_val(p) + p.key.len() + shape(&p.shape))
+            .map(|p| std::mem::size_of_val(p) + p.key.len() + shape(&p.shape)
+                + p.route.as_deref().map_or(0, std::mem::size_of_val))
             .sum::<usize>()
         + s.labels
             .iter()

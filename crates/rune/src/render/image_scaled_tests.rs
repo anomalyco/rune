@@ -23,6 +23,7 @@ fn encode_wide_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
 
 #[test]
 fn scaled_image_over_8192_source_side_renders_in_runtime_when_opted_in() {
+    let _image_lock = super::image_upload_offthread_tests::lock_gpu_image_test_shared();
     let dir = std::env::temp_dir().join(format!(
         "rune-scaled-image-{}",
         crate::time::system_now()
@@ -63,6 +64,7 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
         blend_state, cpu_boot, dxbc, variant,
     };
     use crate::{Color, Pixels};
+    let _image_lock = super::image_upload_offthread_tests::lock_gpu_image_test_shared();
 
     const W: u32 = 32;
     const H: u32 = 16;
@@ -124,6 +126,7 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
 
             // 2. GPU sRGB-blend frame (`OFFSCREEN_FORMAT`): uber shader + `image_fast.wgsl`.
             let mut ren_srgb = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("srgb renderer");
+            ren_srgb.attach_gpu(gpu);
             assert!(ren_srgb.srgb_blend());
             ren_srgb.pinned_building.cancel_and_join();
             ren_srgb.pinned = Some(Vec::new());
@@ -199,6 +202,7 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
 
                 let mut ren_lin = Renderer::try_create(device, OFFSCREEN_FORMAT_LINEAR, false)
                     .expect("linear renderer");
+                ren_lin.attach_gpu(gpu);
                 assert!(!ren_lin.srgb_blend());
                 ren_lin.pinned_building.cancel_and_join();
                 ren_lin.pinned = Some(Vec::new());
@@ -258,6 +262,7 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
         variant,
     };
     use crate::{Color, LineCap, Pixels, Shape};
+    let _image_lock = super::image_upload_offthread_tests::lock_gpu_image_test_shared();
 
     const DW: u32 = 256;
     const DH: u32 = 128;
@@ -333,6 +338,7 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
     let gpu = Gpu::test_headless();
     let vec_gpu_mean = gpu.as_ref().map(|gpu| {
         let mut ren = Renderer::try_create(&gpu.device, OFFSCREEN_FORMAT, false).expect("srgb renderer");
+        ren.attach_gpu(gpu);
         assert!(ren.srgb_blend());
         let target = Offscreen::new(&gpu.device, DW, DH);
         ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt_vec);
@@ -367,6 +373,7 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
         let (Some(gpu), Some(vec_gpu_mean)) = (&gpu, vec_gpu_mean) else { continue };
         let (device, queue) = (&gpu.device, &gpu.queue);
         let mut ren = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("srgb renderer");
+        ren.attach_gpu(gpu);
         ren.pinned_building.cancel_and_join();
         ren.pinned = Some(Vec::new());
         ren.upload_images(device, queue, &mut rt_img.images);

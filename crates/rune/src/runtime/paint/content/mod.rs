@@ -1,13 +1,16 @@
 //! Leaf content painting inside a box: vector shapes, images, icons and rich text.
 
 pub(in crate::runtime) mod clip;
-pub(in crate::runtime::paint) mod icon;
+pub(in crate::runtime) mod icon;
+pub(in crate::runtime) mod shader;
 mod shape;
 pub(in crate::runtime) mod shape_patch;
 mod text;
+#[cfg(feature = "media")]
+pub(in crate::runtime) mod video;
 
 pub(in crate::runtime) use text::GradientGlyphCache;
-pub(in crate::runtime::paint) use text::TextLeaf;
+pub(in crate::runtime) use text::TextLeaf;
 
 use super::*;
 
@@ -119,13 +122,24 @@ impl RuntimeCore {
         // A terminal's cell grid paints its rows itself (`grid.rs`).
         if let Some(g) = self.tree.nodes[i].vis.grid.as_deref() {
             let grid_s = if b.sc == 1.0 { s } else { s * b.sc };
-            self.paint.paint_grid(node_id, self.tree.nodes[i].flow(), grid_s, g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
+            crate::runtime::hooks::paint_grid(&mut self.paint, node_id, self.tree.nodes[i].flow(), grid_s, g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
         }
-        self.fill_visible_by_line(i, b.r, b.exact_off, b.sc, b.cover, b.scale_motion, b.rest, b.moving_to_one, b.gliding, b.shown);
+        self.fill_visible_by_line(
+            i,
+            b.r,
+            b.exact_off,
+            b.sc,
+            b.cover,
+            b.scale_motion,
+            b.rest,
+            b.moving_to_one,
+            (b.gliding || b.rigid_gliding[1]) && !b.rotated,
+            b.shown,
+        );
         let group = group_lit(&self.scene, &self.tree.nodes[i], b.group);
         self.paint_box_shape_and_pixels(i, &b);
         if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon.clone(), text_color) {
-            self.paint_leaf_icon(i, &b, &ic, group, tc);
+            crate::runtime::hooks::paint_leaf_icon(self, i, &b, &ic, group, tc);
             None
         } else if self.tree.nodes[i].text_spec().is_some_and(|t| t.positioned().is_some()) {
             let text_start = self.instances.len();

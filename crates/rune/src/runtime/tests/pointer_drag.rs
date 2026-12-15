@@ -511,7 +511,7 @@ fn rows_mounting_above_keep_a_still_pointers_hover() {
     rt.frame(1.0 / 120.0);
     let group = |rt: &Runtime<usize>| {
         let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("reveal")).unwrap();
-        rt.paint.inh_scratch[i].group
+        rt.paint.inh_mod_of(&rt.paint.inh_scratch[i]).group
     };
     assert_eq!(group(&rt), 1.0);
     for _ in 0..3 {

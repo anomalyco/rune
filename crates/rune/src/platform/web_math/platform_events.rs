@@ -97,6 +97,7 @@ pub(crate) fn apply_languages(rt: &mut RuntimeCore, event: &serde_json::Value) -
     rt.set_languages(parse_languages(&event["languages"]))
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn parse_clock_change(event: &serde_json::Value) -> Option<crate::ClockChangeKind> {
     match event["change"].as_str()? {
         "time_zone" => Some(crate::ClockChangeKind::TimeZoneChanged),
@@ -106,6 +107,7 @@ pub(crate) fn parse_clock_change(event: &serde_json::Value) -> Option<crate::Clo
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn apply_clock_change(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,

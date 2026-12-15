@@ -13,14 +13,19 @@
 //! rejected submissions, detached renderers, device loss, rebinds, `give_back`, and spare/tile
 //! recycling all fail closed and upload unconditionally.
 
+mod registry;
 mod slot;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::super::{Instance, LayerSpec, LayerTransform, Renderer};
 use super::{CompositeGlobalsState, Layers, Target};
 
+pub(crate) use registry::{
+    TrackedDescriptorRegistry, confirm_tracked_encoder, drop_tracked_encoder,
+    register_tracked_encoder,
+};
 pub use slot::{DescriptorSlot, SlotMeta, SlotSync};
 
 pub const PROJECTION_BYTES: usize = 16;
@@ -129,7 +134,6 @@ impl Drop for PendingBatch {
 
 static NEXT_RENDERER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) type TrackedDescriptorTable =
     Arc<Mutex<TrackedDescriptorRegistry<super::encode::EncoderKey>>>;
 
@@ -142,7 +146,6 @@ pub struct DescriptorCommit {
     renderer_id: u64,
     has_pending: AtomicBool,
     pending: Mutex<PendingBatch>,
-    #[cfg(not(target_arch = "wasm32"))]
     tracked: std::sync::OnceLock<TrackedDescriptorTable>,
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub writes: u64,
@@ -156,7 +159,6 @@ impl Default for DescriptorCommit {
             renderer_id: NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed),
             has_pending: AtomicBool::new(false),
             pending: Mutex::new(PendingBatch::default()),
-            #[cfg(not(target_arch = "wasm32"))]
             tracked: std::sync::OnceLock::new(),
             #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
             writes: 0,
@@ -175,7 +177,6 @@ impl DescriptorCommit {
 
     /// Returns this renderer's isolated tracked-encoder descriptor table, creating it lazily on
     /// first use so independent `wgpu::Instance`s / renderers can never collide on `EncoderKey`.
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn tracked_table(&self) -> TrackedDescriptorTable {
         Arc::clone(
@@ -248,8 +249,12 @@ impl DescriptorCommit {
     /// - On native, parks the [`BatchGuard`] on the active `TrackedEncoder` so
     ///   `Renderer::submit_tracked` confirms it synchronously after `Queue::submit` (and
     ///   `TrackedEncoder::drop` aborts it if dropped unsubmitted), avoiding per-frame
-    ///   `on_submitted_work_done` callbacks for `clear_quad` and layer slab writes. External
-    ///   raw `wgpu::CommandEncoder`s fall back to `encoder.on_submitted_work_done`.
+    ///   `on_submitted_work_done` callbacks for `clear_quad` and layer slab writes. Unregistered
+    ///   raw `wgpu::CommandEncoder`s record a `Weak` handle alongside their
+    ///   `encoder.on_submitted_work_done` callback so `Renderer::submit` still confirms them
+    ///   synchronously after `Queue::submit`, while dropping the encoder unsubmitted runs
+    ///   `BatchGuard::drop` immediately.
+    ///
     /// Steady frames with zero staged descriptor writes return after one atomic load.
     #[inline]
     pub fn attach_to_encoder(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -260,18 +265,50 @@ impl DescriptorCommit {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(guard) = self.take_pending() {
-            let parked = if let Some(table) = self.tracked.get() {
-                let key = super::encode::EncoderKey::from_encoder(encoder);
+            let key = super::encode::EncoderKey::from_encoder(encoder);
+            let table = self
+                .tracked
+                .get_or_init(|| Arc::new(Mutex::new(TrackedDescriptorRegistry::default())));
+            let shared = {
                 let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
-                reg.try_park(&key, guard)
-            } else {
-                Err(guard)
+                match reg.try_park(&key, guard) {
+                    Ok(()) => None,
+                    Err(guard) => Some(reg.park_raw(key, guard)),
+                }
             };
-            if let Err(mut guard) = parked {
+            if let Some(arc) = shared {
                 encoder.on_submitted_work_done(move || {
-                    guard.complete();
+                    arc.lock().unwrap_or_else(|e| e.into_inner()).complete();
                 });
             }
+        }
+    }
+
+    /// Tracks `encoder` in `counter` until submitted (`Renderer::submit*` /
+    /// `on_submitted_work_done`) or dropped unsubmitted so `Renderer::prepare` rotates GPU vertex
+    /// and style buffers whenever any drawn encoder is still held unsubmitted.
+    #[inline]
+    pub fn track_outstanding_encoder(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        counter: &Arc<AtomicUsize>,
+    ) {
+        let key = super::encode::EncoderKey::from_encoder(encoder);
+        let table = self
+            .tracked
+            .get_or_init(|| Arc::new(Mutex::new(TrackedDescriptorRegistry::default())));
+        let shared = {
+            let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
+            if reg.try_park_outstanding(&key, counter) {
+                None
+            } else {
+                reg.park_raw_outstanding(key, counter)
+            }
+        };
+        if let Some(arc) = shared {
+            encoder.on_submitted_work_done(move || {
+                arc.lock().unwrap_or_else(|e| e.into_inner()).release();
+            });
         }
     }
 
@@ -446,95 +483,6 @@ impl Renderer {
     }
 }
 
-/// Per-encoder table parking native [`BatchGuard`]s for live `TrackedEncoder` instances so
-/// `Renderer::submit_tracked` confirms them synchronously after `Queue::submit` (and
-/// `TrackedEncoder::drop` drops them unconfirmed on unwind or abandonment) without spawning
-/// `encoder.on_submitted_work_done` callbacks.
-#[cfg(any(not(target_arch = "wasm32"), test))]
-pub(crate) struct TrackedDescriptorRegistry<K> {
-    entries: Vec<(K, Vec<BatchGuard>)>,
-}
-
-#[cfg(any(not(target_arch = "wasm32"), test))]
-impl<K> Default for TrackedDescriptorRegistry<K> {
-    #[inline]
-    fn default() -> Self {
-        Self { entries: Vec::new() }
-    }
-}
-
-#[cfg(any(not(target_arch = "wasm32"), test))]
-impl<K: Eq> TrackedDescriptorRegistry<K> {
-    #[inline]
-    pub(crate) fn register(&mut self, key: K) {
-        if !self.entries.iter().any(|(k, _)| *k == key) {
-            self.entries.push((key, Vec::new()));
-        }
-    }
-
-    #[inline]
-    pub(crate) fn try_park(&mut self, key: &K, guard: BatchGuard) -> Result<(), BatchGuard> {
-        if let Some((_, guards)) = self.entries.iter_mut().find(|(k, _)| k == key) {
-            guards.push(guard);
-            Ok(())
-        } else {
-            Err(guard)
-        }
-    }
-
-    #[inline]
-    pub(crate) fn take(&mut self, key: &K) -> Vec<BatchGuard> {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
-            self.entries.swap_remove(pos).1
-        } else {
-            Vec::new()
-        }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(crate) fn register_tracked_encoder(
-    table: &TrackedDescriptorTable,
-    key: super::encode::EncoderKey,
-) {
-    let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
-    reg.register(key);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(crate) fn confirm_tracked_encoder(
-    table: &TrackedDescriptorTable,
-    key: &super::encode::EncoderKey,
-) {
-    let guards = {
-        let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
-        reg.take(key)
-    };
-    for mut guard in guards {
-        guard.complete();
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(crate) fn drop_tracked_encoder(
-    table: &TrackedDescriptorTable,
-    key: &super::encode::EncoderKey,
-) {
-    let guards = {
-        let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
-        reg.take(key)
-    };
-    drop(guards);
-}
 
 #[cfg(test)]
 #[path = "descriptor_tests.rs"]

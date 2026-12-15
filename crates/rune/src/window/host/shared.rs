@@ -13,6 +13,7 @@ use crate::window::WindowHandle;
 
 pub(super) struct SharedFrameConfig<S: 'static> {
     pub(super) vsync: bool,
+    pub(super) present_mode: Option<wgpu::PresentMode>,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
     pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
@@ -26,7 +27,17 @@ pub(super) fn take_shared_frame_config<S: 'static>(
     defaults: &SharedWindowDefaults,
     window_key: &str,
 ) -> SharedFrameConfig<S> {
-    let vsync = spec.vsync.unwrap_or(defaults.vsync);
+    let (vsync, present_mode) = match (spec.present_mode, spec.vsync) {
+        (Some(mode), _) => (
+            !matches!(
+                mode,
+                wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+            ),
+            Some(mode),
+        ),
+        (None, Some(vsync)) => (vsync, None),
+        (None, None) => (defaults.vsync, defaults.present_mode),
+    };
     let ambient_period = spec.ambient_period.unwrap_or(defaults.ambient_period);
     let unfocused_period = spec.unfocused_period.unwrap_or(defaults.unfocused_period);
     let on_frame_drawn = spec
@@ -63,6 +74,7 @@ pub(super) fn take_shared_frame_config<S: 'static>(
     );
     SharedFrameConfig {
         vsync,
+        present_mode,
         ambient_period,
         unfocused_period,
         on_frame_drawn,
@@ -83,7 +95,7 @@ impl Host {
         let defaults = shared_state.defaults();
         let mut empty_overlays = Vec::new();
         let dynamic = cx.dynamic;
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_socket = cx.inspect_socket;
         let (prepared, native_handle, slot, gpu_pool, wayland) = HostWaker::prepare(
             &spec.key,
@@ -97,10 +109,11 @@ impl Host {
         shared.core.connect(prepared.waker.clone());
         let shared_core = shared.core.clone();
         let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
-        let menus = crate::native_menu::MenuGuard::attach(&shared, false);
+        let menus = crate::native_menu::hooks::attach(&shared, false);
 
         let SharedFrameConfig {
             vsync,
+            present_mode,
             ambient_period,
             unfocused_period,
             on_frame_drawn,
@@ -143,6 +156,7 @@ impl Host {
             open_as,
             macos_window,
             windows_window,
+            linux_window,
             transient,
             chrome,
             titlebar,
@@ -244,6 +258,7 @@ impl Host {
                 centered,
                 macos_window,
                 windows_window,
+                linux_window,
                 exclude_from_capture: None,
                 keep_awake: false,
                 system_chrome: crate::SystemChrome::default(),
@@ -256,6 +271,7 @@ impl Host {
                 wide_color_blend: crate::WideColorBlend::Linear,
                 wide_color_depth: crate::WideColorDepth::Float16,
                 vsync,
+                present_mode,
                 native_handle,
                 hooks,
                 on_frame_encoded,
@@ -269,7 +285,7 @@ impl Host {
                 args,
                 keep_running,
                 dynamic,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 inspect_socket,
                 release_gpu: false,
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]

@@ -157,26 +157,37 @@ impl Staging {
     /// Frees retained oversized (> `KEEP_CHUNK_MAX`) chunks, resets the oversized pool, transitions
     /// the normal ring to `SmallActive`, invalidates in-flight `> IDLE_KEEP_BYTES` (256 KiB–2 MiB)
     /// returns so they drop on completion, and trims idle normal chunks down to
-    /// `IDLE_KEEP_CHUNKS` / `IDLE_KEEP_BYTES` (1 chunk, 128 KiB total), keeping one small chunk
-    /// warm so the next typical frame allocates nothing while releasing larger chunks.
+    /// `IDLE_KEEP_CHUNKS` / `IDLE_KEEP_BYTES` (1 chunk, 128 KiB total).
     pub fn trim_oversized(&self) {
+        self.trim_oversized_for(false);
+    }
+
+    /// Like [`Self::trim_oversized`], additionally dropping the final idle `128 KiB` chunk when
+    /// `shared_textures` is `true` for this device (Apple Silicon unified memory with in-place
+    /// shared-texture writes): idle free/returned chunks release to `0 B` immediately and
+    /// in-flight chunks drop once retired via `ring::Event::TrimAll`.
+    pub fn trim_oversized_for(&self, shared_textures: bool) {
+        let drop_idle_chunk = shared_textures;
         self.with_locked(|s, atomics, returned, retired| {
-            if matches!(
-                ring::step(&mut s.normal, ring::Event::SoftTrim),
-                Some(ring::Effect::InvalidateAboveIdle)
-            ) {
+            let event = if drop_idle_chunk { ring::Event::TrimAll } else { ring::Event::SoftTrim };
+            if matches!(ring::step(&mut s.normal, event), Some(ring::Effect::InvalidateAboveIdle)) {
                 returned.invalidate_normal_above_idle(atomics);
             }
             s.step_oversized_no_receive(atomics, returned, oversized::Event::Trim, retired);
-            for mut chunk in returned.take(atomics) {
-                if chunk.buffer.size() <= IDLE_KEEP_BYTES {
-                    chunk.used = 0;
-                    s.free.push(chunk);
-                } else {
-                    retired.push(chunk);
+            if drop_idle_chunk {
+                retired.extend(returned.take(atomics));
+                retired.append(&mut s.free);
+            } else {
+                for mut chunk in returned.take(atomics) {
+                    if chunk.buffer.size() <= IDLE_KEEP_BYTES {
+                        chunk.used = 0;
+                        s.free.push(chunk);
+                    } else {
+                        retired.push(chunk);
+                    }
                 }
+                ring::trim_free(&mut s.free, IDLE_KEEP_CHUNKS, IDLE_KEEP_BYTES, retired);
             }
-            ring::trim_free(&mut s.free, IDLE_KEEP_CHUNKS, IDLE_KEEP_BYTES, retired);
         });
     }
 }

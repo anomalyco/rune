@@ -88,7 +88,7 @@ fn hot_struct_sizes_stay_within_invariants() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(size_of::<crate::runtime::Node>(), 144, "Node must remain 144 bytes");
+        assert_eq!(size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
         assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", size_of::<Tx>());
     }
     assert_eq!(size_of::<ShaderPending>(), 1);
@@ -468,6 +468,7 @@ fn gpu_build_renderer_and_overlay_prewarm_shaders_warm_shared_cache_for_first_fr
         wide_color_blend: crate::WideColorBlend::Linear,
         wide_color_depth: crate::WideColorDepth::Float16,
         vsync: true,
+        present_mode: None,
         frame_latency: 2,
         prewarm_effects: crate::PrewarmEffects::NONE,
         prewarm_shaders: &specs,

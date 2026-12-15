@@ -151,26 +151,49 @@ mod native {
             .unwrap_or_default()
     }
 
-    /// Depth-capped fallback converter for `NSDictionary` trees containing non-JSON Foundation
-    /// values (such as `NSDate`, `NSData`, or `NSURL`) rejected by `NSJSONSerialization`.
-    fn ns_object_to_json_value(obj: &AnyObject, depth: usize) -> serde_json::Value {
-        if depth >= MAX_JSON_DEPTH {
-            return serde_json::Value::Null;
+    fn push_json_str(out: &mut String, s: &str) {
+        use std::fmt::Write as _;
+        out.push('"');
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\u{08}' => out.push_str("\\b"),
+                '\u{0c}' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c < '\u{20}' => {
+                    write!(out, "\\u{:04x}", c as u32).ok();
+                }
+                c => out.push(c),
+            }
         }
-        if obj.downcast_ref::<NSNull>().is_some() {
-            return serde_json::Value::Null;
+        out.push('"');
+    }
+
+    /// Depth-capped fallback writer for `NSDictionary` trees containing non-JSON Foundation
+    /// values (such as `NSDate`, `NSData`, or `NSURL`) rejected by `NSJSONSerialization`.
+    fn write_ns_object_json(obj: &AnyObject, depth: usize, out: &mut String) {
+        use std::fmt::Write as _;
+        if depth >= MAX_JSON_DEPTH || obj.downcast_ref::<NSNull>().is_some() {
+            out.push_str("null");
+            return;
         }
         if let Some(s) = obj.downcast_ref::<NSString>() {
-            return serde_json::Value::String(s.to_string());
+            push_json_str(out, &s.to_string());
+            return;
         }
         if let Some(num) = obj.downcast_ref::<NSNumber>() {
             let yes_num = NSNumber::numberWithBool(true);
             if ptr::eq(num, &*yes_num) {
-                return serde_json::Value::Bool(true);
+                out.push_str("true");
+                return;
             }
             let no_num = NSNumber::numberWithBool(false);
             if ptr::eq(num, &*no_num) {
-                return serde_json::Value::Bool(false);
+                out.push_str("false");
+                return;
             }
             // SAFETY: `NSValue::objCType` returns a non-null, NUL-terminated C type-encoding
             // string valid for the lifetime of `num`.
@@ -179,41 +202,66 @@ mod native {
                 .first()
                 .copied()
                 .unwrap_or(0);
-            return match tag {
-                b'B' => serde_json::Value::Bool(num.boolValue()),
-                b'c' | b's' | b'i' | b'l' | b'q' => serde_json::Value::from(num.longLongValue()),
-                b'C' | b'S' | b'I' | b'L' | b'Q' => {
-                    serde_json::Value::from(num.unsignedLongLongValue())
+            match tag {
+                b'B' => out.push_str(if num.boolValue() { "true" } else { "false" }),
+                b'c' | b's' | b'i' | b'l' | b'q' => {
+                    write!(out, "{}", num.longLongValue()).ok();
                 }
-                _ => serde_json::Number::from_f64(num.doubleValue())
-                    .map_or(serde_json::Value::Null, serde_json::Value::Number),
-            };
+                b'C' | b'S' | b'I' | b'L' | b'Q' => {
+                    write!(out, "{}", num.unsignedLongLongValue()).ok();
+                }
+                _ => {
+                    let v = num.doubleValue();
+                    if v.is_finite() {
+                        let start = out.len();
+                        write!(out, "{v}").ok();
+                        if !out[start..].contains('.') {
+                            out.push_str(".0");
+                        }
+                    } else {
+                        out.push_str("null");
+                    }
+                }
+            }
+            return;
         }
         if let Some(arr) = obj.downcast_ref::<NSArray>() {
             let count = arr.count();
-            let mut items = Vec::with_capacity(count.min(256));
+            out.push('[');
             for idx in 0..count {
+                if idx > 0 {
+                    out.push(',');
+                }
                 let item = arr.objectAtIndex(idx);
-                items.push(ns_object_to_json_value(&item, depth + 1));
+                write_ns_object_json(&item, depth + 1, out);
             }
-            return serde_json::Value::Array(items);
+            out.push(']');
+            return;
         }
         if let Some(dict) = obj.downcast_ref::<NSDictionary>() {
             let keys = dict.allKeys();
-            let mut map = serde_json::Map::with_capacity(keys.count().min(256));
+            let mut entries = std::collections::BTreeMap::new();
             for idx in 0..keys.count() {
                 let key = keys.objectAtIndex(idx);
-                let key_str = object_description(&key);
-                let val = dict
-                    .objectForKey(&key)
-                    .map_or(serde_json::Value::Null, |v| {
-                        ns_object_to_json_value(&v, depth + 1)
-                    });
-                map.insert(key_str, val);
+                entries.insert(object_description(&key), idx);
             }
-            return serde_json::Value::Object(map);
+            out.push('{');
+            for (pos, (key_str, idx)) in entries.into_iter().enumerate() {
+                if pos > 0 {
+                    out.push(',');
+                }
+                push_json_str(out, &key_str);
+                out.push(':');
+                let key = keys.objectAtIndex(idx);
+                match dict.objectForKey(&key) {
+                    Some(v) => write_ns_object_json(&v, depth + 1, out),
+                    None => out.push_str("null"),
+                }
+            }
+            out.push('}');
+            return;
         }
-        serde_json::Value::String(object_description(obj))
+        push_json_str(out, &object_description(obj));
     }
 
     /// Serializes UIKit's `userInfo` `NSDictionary` to a JSON string.
@@ -239,10 +287,12 @@ mod native {
         if let Some(data) = serialized {
             return normalize_payload_json_owned(data.to_vec());
         }
-        match ns_object_to_json_value(user_info, 0) {
-            serde_json::Value::Object(map) => serde_json::Value::Object(map).to_string(),
-            _ => EMPTY_PAYLOAD_JSON.to_owned(),
+        if user_info.downcast_ref::<NSDictionary>().is_none() {
+            return EMPTY_PAYLOAD_JSON.to_owned();
         }
+        let mut out = String::with_capacity(128);
+        write_ns_object_json(user_info, 0, &mut out);
+        out
     }
 
     /// Wraps UIKit's `void (^)(UIBackgroundFetchResult)` block in a linear, `Send + Sync`

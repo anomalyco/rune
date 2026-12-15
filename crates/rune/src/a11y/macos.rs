@@ -19,6 +19,13 @@ pub(crate) fn assistive_client_active() -> bool {
     app::workspace_at_active() || app::app_ax_active()
 }
 
+/// Whether macOS reports an active screen reader (`NSWorkspace` VoiceOver or Switch Control, or
+/// `AXEnhancedUserInterface`). Returns `false` when only `AXManualAccessibility` is set.
+#[cfg(all(feature = "accessibility", target_os = "macos"))]
+pub(crate) fn screen_reader_active() -> bool {
+    app::workspace_at_active() || app::enhanced_ui_active()
+}
+
 #[cfg(all(feature = "accessibility", target_os = "macos"))]
 #[allow(unsafe_code)]
 mod native {
@@ -36,15 +43,15 @@ mod native {
         direct_view_active: Arc<AtomicBool>,
     }
 
-    impl accesskit::ActivationHandler for MacActivation {
-        fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+    impl rune_a11y::ActivationHandler for MacActivation {
+        fn request_initial_tree(&mut self) -> Option<rune_a11y::TreeUpdate> {
             app::note_direct_view_activation(&self.direct_view_active);
             self.inner.request_initial_tree()
         }
     }
 
     pub(in super::super) struct Adapter {
-        adapter: accesskit_macos::SubclassingAdapter,
+        adapter: rune_a11y::macos::SubclassingAdapter,
         shared: Arc<Shared>,
         direct_view_active: Arc<AtomicBool>,
         workspace_options_dirty: Arc<AtomicBool>,
@@ -92,7 +99,7 @@ mod native {
             // SAFETY: `view` is a valid NSView that outlives the adapter (the window owns it, and
             // hosts drop the adapter before the window).
             let adapter =
-                unsafe { accesskit_macos::SubclassingAdapter::new(view, mac_activation, actions) };
+                unsafe { rune_a11y::macos::SubclassingAdapter::new(view, mac_activation, actions) };
             Some(Adapter {
                 adapter,
                 shared,
@@ -104,15 +111,15 @@ mod native {
             })
         }
 
-        pub(in super::super) fn update(&mut self, update: accesskit::TreeUpdate) {
+        pub(in super::super) fn update(&mut self, update: rune_a11y::TreeUpdate) {
             if let Some(events) = self.adapter.update_if_active(|| update) {
-                accesskit_macos::SubclassingAdapter::raise_events(events);
+                rune_a11y::macos::SubclassingAdapter::raise_events(events);
             }
         }
 
         pub(in super::super) fn focus(&mut self, focused: bool) {
             if let Some(events) = self.adapter.update_view_focus_state(focused) {
-                accesskit_macos::SubclassingAdapter::raise_events(events);
+                rune_a11y::macos::SubclassingAdapter::raise_events(events);
             }
         }
 

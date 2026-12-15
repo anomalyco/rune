@@ -54,6 +54,7 @@ const DEV_SETTLE_V: f32 = 1.5;
 #[derive(Clone, Copy, Debug, Default)]
 struct Dev {
     h: f32,
+    h_exact: f64,
     v: f32,
     target: f32,
     age: f32,
@@ -80,11 +81,20 @@ struct Dev {
 
 impl Dev {
     fn settled(h: f32) -> Dev {
-        Dev { h, v: 0.0, target: h, age: 0.0, mask: 0.0, streaming: false, whole: false, duration: 0.0, span: 0.0, glide: None, feather: None, limit: f32::INFINITY, stage: None, slide: None, riding: false, restore: 0.0, give: None, paced: false, rate: 0.0, ended: 0.0, restart: 0.0, shut: false }
+        Dev { h, h_exact: f64::from(h), v: 0.0, target: h, age: 0.0, mask: 0.0, streaming: false, whole: false, duration: 0.0, span: 0.0, glide: None, feather: None, limit: f32::INFINITY, stage: None, slide: None, riding: false, restore: 0.0, give: None, paced: false, rate: 0.0, ended: 0.0, restart: 0.0, shut: false }
+    }
+
+    fn exact_h(&self) -> f64 {
+        if self.h_exact as f32 == self.h { self.h_exact } else { f64::from(self.h) }
+    }
+
+    fn set_exact_h(&mut self, h: f64) {
+        self.h_exact = h;
+        self.h = h as f32;
     }
 
     fn moving(&self) -> bool {
-        !self.at_rest(self.target - self.h) || self.mask > 0.01
+        !self.at_rest((f64::from(self.target) - self.exact_h()) as f32) || self.mask > 0.01
     }
 
     fn at_rest(&self, remaining: f32) -> bool {
@@ -116,7 +126,7 @@ impl Dev {
             self.shut = self.glide.is_some() && target < self.h;
             if self.glide.is_some() {
                 if target < self.h && self.h > self.limit {
-                    self.h = self.limit.max(target);
+                    self.set_exact_h(f64::from(self.limit.max(target)));
                 } else if target > self.h && target > self.limit {
                     self.stage = Some(self.limit.max(self.h));
                 }
@@ -135,7 +145,7 @@ impl Dev {
     fn hide_above(&mut self, above: f32) -> f32 {
         let pinned = self.lift() + self.h;
         let cut = above.min(self.h - self.target).max(0.0);
-        self.h -= cut;
+        self.set_exact_h(self.exact_h() - f64::from(cut));
         self.span = (self.target - self.h).abs();
         self.slide = Some((pinned, -1.0));
         self.riding = true;
@@ -179,35 +189,41 @@ impl Dev {
         let dt = DEV_SUBSTEP;
         let spring = spring.with_duration(spring.duration.max(self.duration) * edge.duration.max(0.05));
         let aim = self.stage.unwrap_or(self.target);
-        let rem = aim - self.h;
-        if self.stage.is_some() && rem.abs() < 1.0 {
+        let (h64, aim64, target64) = (self.exact_h(), f64::from(aim), f64::from(self.target));
+        let rem64 = aim64 - h64;
+        let rem = rem64 as f32;
+        if self.stage.is_some() && rem.abs() < DEV_SETTLE {
             self.restore += self.lift();
             self.slide = None;
             self.riding = false;
-            self.h = self.target;
+            self.set_exact_h(target64);
             self.v = 0.0;
             self.stage = None;
-        } else if self.at_rest(rem) {
-            self.h = self.target;
+        } else if self.stage.is_none() && self.at_rest(rem) {
+            self.set_exact_h(target64);
             self.v = 0.0;
             if self.paced { self.age += dt; }
         } else if self.paced && rem > 0.0 {
             self.climb(rem, carrying_tail);
         } else if let Some(own) = self.glide.filter(|_| !self.streaming) {
-            let (x, v) = own.sample(self.h, self.v, aim, dt);
-            let landed = (rem >= 0.0 && x >= aim) || (rem <= 0.0 && x <= aim);
-            self.h = if landed { aim } else { x };
+            let (o, v) = own.sample((-rem64) as f32, self.v, 0.0, dt);
+            let next64 = aim64 + f64::from(o);
+            let landed = (rem64 >= 0.0 && next64 >= aim64) || (rem64 <= 0.0 && next64 <= aim64);
+            self.set_exact_h(if landed { aim64 } else { next64 });
             self.v = if landed { 0.0 } else { v };
             self.age += dt;
         } else if self.whole {
             let spring = spring.with_duration(spring.duration * (self.span / DEV_WHOLE_REACH).sqrt().max(1.0));
-            let (x, v) = spring.sample(self.h, self.v, self.target, dt);
-            let landed = (rem >= 0.0 && x >= self.target) || (rem <= 0.0 && x <= self.target);
-            self.h = if landed { self.target } else { x };
+            let rem_t = target64 - h64;
+            let (o, v) = spring.sample((-rem_t) as f32, self.v, 0.0, dt);
+            let next64 = target64 + f64::from(o);
+            let landed = (rem_t >= 0.0 && next64 >= target64) || (rem_t <= 0.0 && next64 <= target64);
+            self.set_exact_h(if landed { target64 } else { next64 });
             self.v = if landed { 0.0 } else { v };
             self.age += dt;
         } else {
-            let (x, _v) = spring.sample(self.h, self.v, self.target, dt);
+            let rem_t = target64 - h64;
+            let (o, _v) = spring.sample((-rem_t) as f32, self.v, 0.0, dt);
             let mut cap = if rem.abs() > devcaps::LONG_DISTANCE { devcaps::MAX_LONG } else { devcaps::MAX };
             if carrying_tail {
                 cap = cap.min(devcaps::CARRYING_TAIL);
@@ -219,15 +235,15 @@ impl Dev {
             let braking = (2.0 * devcaps::MAX_DECEL * rem.abs()).sqrt();
             cap = cap.max((self.v.abs() - devcaps::MAX_DECEL * dt).min(braking));
             cap = cap.min(devcaps::APPROACH * rem.abs() + devcaps::APPROACH_MIN);
-            let mut d = x - self.h;
-            let lim = cap * dt;
+            let mut d = target64 + f64::from(o) - h64;
+            let lim = f64::from(cap * dt);
             d = d.clamp(-lim, lim);
-            let landed = (rem >= 0.0 && d >= rem) || (rem <= 0.0 && d <= rem);
+            let landed = (rem_t >= 0.0 && d >= rem_t) || (rem_t <= 0.0 && d <= rem_t);
             if landed {
-                d = rem;
+                d = rem_t;
             }
-            self.h += d;
-            self.v = if landed { 0.0 } else { d / dt };
+            self.set_exact_h(h64 + d);
+            self.v = if landed { 0.0 } else { (d / f64::from(dt)) as f32 };
             self.age += dt;
         }
         let left = (self.target - self.h).max(0.0);
@@ -259,6 +275,14 @@ impl Dev {
         }
         self.rate *= (-dt / devpace::WINDOW).exp();
         if !self.moving() {
+            if self.stage.is_some() {
+                self.restore += self.lift();
+                self.slide = None;
+                self.riding = false;
+                self.stage = None;
+            }
+            self.set_exact_h(target64);
+            self.v = 0.0;
             if !self.shut {
                 self.slide = None;
                 self.riding = false;

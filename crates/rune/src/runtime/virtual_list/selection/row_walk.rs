@@ -1,10 +1,107 @@
 //! Collects selectable texts and `selection_copy` providers from built virtual rows,
 //! expanding nested `RowSource` lists on demand when walking an unmounted outer row.
 
-use taffy::style::{Display, FlexDirection};
+use taffy::style::{CompactLength, Display, FlexDirection};
 
 use super::{MAX_VIRTUAL_COPY_ROWS, OffscreenText, Pins};
-use crate::el::{El, SelectionCopy, TextSpec};
+use crate::el::{ClipAxes, El, SelectionCopy, TextSpec};
+
+/// True when a Taffy dimension or max-size is a definite non-positive length/percent (`<= 0`).
+#[inline]
+fn is_zero_dim(raw: CompactLength) -> bool {
+    matches!(raw.tag(), CompactLength::LENGTH_TAG | CompactLength::PERCENT_TAG) && raw.value() <= 0.0
+}
+
+/// True when a Taffy min-size is a definite strictly positive length (`> 0`).
+#[inline]
+fn is_positive_length(raw: CompactLength) -> bool {
+    raw.tag() == CompactLength::LENGTH_TAG && raw.value() > 0.0
+}
+
+/// True when `el`'s static or live-bound size along `vertical` is collapsed to `<= 0.0`,
+/// following CSS/Taffy precedence: `min` overrides `max`, `max` clamps base/live size, and a
+/// zero `WidthFrac`/`HeightFrac` post-layout paint scale collapses the presented box.
+fn axis_collapsed(el: &El, vertical: bool) -> bool {
+    let (dim, min_dim, max_dim, live_prop, frac_prop) = if vertical {
+        (
+            el.style.size().height.into_raw(),
+            el.style.min_size().height.into_raw(),
+            el.style.max_size().height.into_raw(),
+            crate::live::Property::Height,
+            crate::live::Property::HeightFrac,
+        )
+    } else {
+        (
+            el.style.size().width.into_raw(),
+            el.style.min_size().width.into_raw(),
+            el.style.max_size().width.into_raw(),
+            crate::live::Property::Width,
+            crate::live::Property::WidthFrac,
+        )
+    };
+    let mut live_dim: Option<f32> = None;
+    for b in &el.cold.live {
+        if b.property == frac_prop && b.peek_f32().is_some_and(|v| v <= 0.0) {
+            return true;
+        }
+        if b.property == live_prop {
+            live_dim = b.peek_f32().and_then(crate::runtime::commit::live_size::sanitize_live_size);
+        }
+    }
+    if is_positive_length(min_dim) {
+        return false;
+    }
+    if is_zero_dim(max_dim) {
+        return true;
+    }
+    if let Some(v) = live_dim {
+        return v <= 0.0;
+    }
+    is_zero_dim(dim)
+}
+
+/// True when `el` is hidden as a subtree (matching mounted `is_text_hidden` for ancestors):
+/// `display: none`, zero opacity/scale/singular affine, or a clipping container collapsed to zero
+/// along a clipped axis.
+fn is_offscreen_subtree_hidden(el: &El) -> bool {
+    if el.style.is_hidden()
+        || el.vis.opacity <= 0.001
+        || el.vis.cold.get().is_some_and(|c| c.layer_opacity <= 0.001)
+        || el.scale.abs() <= 1e-6
+        || el.vis.cold.get().and_then(|c| c.affine.as_deref()).is_some_and(crate::el::SubtreeTransform::is_singular)
+        || el.cold.live.iter().any(|b| match b.property {
+            crate::live::Property::Opacity => b.peek_f32().is_some_and(|v| v <= 0.001),
+            crate::live::Property::Scale => b.peek_f32().is_some_and(|v| v.abs() <= 1e-6),
+            _ => false,
+        })
+    {
+        return true;
+    }
+    let clip_axes = if el.vis.cold.get().is_some_and(|c| c.clip_radius.is_some()) || el.cold.scroll.is_some() {
+        Some(ClipAxes::Both)
+    } else {
+        el.vis.cold.get().and_then(|c| c.clip.map(|_| c.clip_axes))
+    };
+    clip_axes.is_some_and(|axes| (axes.x() && axis_collapsed(el, false)) || (axes.y() && axis_collapsed(el, true)))
+}
+
+/// True when a leaf selectable text element `el` clips itself out of sight (matching mounted
+/// `visibility.rs` `self_clips`, while keeping auto-width empty `.truncate()` / `.truncate_fade()`
+/// text rows selectable when height is positive).
+fn is_offscreen_self_clipped(el: &El, spec: &TextSpec) -> bool {
+    let has_clip_radius = el.vis.cold.get().is_some_and(|c| c.clip_radius.is_some());
+    let self_clips = has_clip_radius || spec.truncate || spec.truncate_fade;
+    if !self_clips {
+        return false;
+    }
+    if axis_collapsed(el, true) {
+        return true;
+    }
+    if axis_collapsed(el, false) {
+        return has_clip_radius || !spec.content_str().is_empty();
+    }
+    false
+}
 
 struct NestedWalk<'s> {
     state: crate::states::StatesRef<'s>,
@@ -14,6 +111,7 @@ struct NestedWalk<'s> {
 }
 
 /// Collects selectable texts and `selection_copy` providers from an offscreen row `row_el`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_virtual_row_selection(
     row_el: &El,
@@ -69,6 +167,7 @@ pub(crate) fn collect_virtual_row_selection_with_state(
 
 /// Collects one built row's selectable texts into `pins`. A row builder that panics before this
 /// leaves everything collected before it in the state, as dev wrote straight into its list did.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_row_into_pins(
     pins: &mut Pins,
@@ -125,13 +224,7 @@ fn walk_row_el<'a>(
     copy_providers: &mut Vec<(String, SelectionCopy)>,
     mut nested: Option<&mut NestedWalk<'_>>,
 ) {
-    if el.vis.opacity <= 0.001
-        || el.vis.cold.get().is_some_and(|c| c.layer_opacity <= 0.001)
-        || el.cold.live.iter().any(|b| {
-            b.property == crate::live::Property::Opacity
-                && b.peek_f32().is_some_and(|v| v <= 0.001)
-        })
-    {
+    if is_offscreen_subtree_hidden(el) {
         return;
     }
     let inert = parent_inert || el.flags.has(crate::el::ElFlags::INERT);
@@ -143,7 +236,7 @@ fn walk_row_el<'a>(
     let is_row = el.style.display() == Display::Flex
         && matches!(el.style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
     let mut had_child_text = false;
-    if !inert && !selection_off && el.cold.input.is_none() && let Some(t) = &el.text && t.selectable && !t.redacted {
+    if !inert && !selection_off && el.cold.input.is_none() && let Some(t) = &el.text && t.selectable && !t.redacted && !is_offscreen_self_clipped(el, t) {
         let mut spec = TextSpec::clone(t);
         if spec.positioned().is_none() {
             spec.apply_isolates();

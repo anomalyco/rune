@@ -1,0 +1,249 @@
+//! Web GPU quiet-frame gating, unchanged-frame skipping (resting and offscreen text-fill ticks),
+//! and `Running::last_presented` reconciliation extracted from `platform/web/frame.rs`.
+
+use crate::frame::host_step::{FrameHost, Gate, StepInfo};
+use crate::window::{Presented, RestEvent};
+
+use super::WebFrameHost;
+use super::super::gpu::Draw;
+use super::super::web_math::{
+    self,
+    present::{
+        WebFrameDecision, WebFrameTouch, WebPresentedRecord, WebPresentedRecordInput,
+        WebQuietGate, WebUnchangedInput, classify_web_presented_record, web_frame_unchanged,
+        web_quiet_candidate,
+    },
+};
+
+impl WebFrameHost<'_> {
+    pub(super) fn quiet_gate(&mut self) -> Gate {
+        let kind = self.r.draw.kind();
+        if matches!(web_math::web_frame_gate(self.r.suspended, kind, false), Gate::Skip) {
+            return Gate::Skip;
+        }
+        let touch = self.r.frame_touch.take();
+        self.touch = touch;
+        self.frame_decision = self.r.evaluate_pose_gate(touch);
+        let pose_only = self.frame_decision == WebFrameDecision::PoseOnly;
+        let quiet_candidate = match &self.r.draw {
+            Draw::Gpu(side) => {
+                let rt = self.r.app.rt();
+                web_quiet_candidate(WebQuietGate {
+                    draw: kind,
+                    touch,
+                    pose_only,
+                    has_valid_presented: Presented::is_valid(&self.r.last_presented),
+                    has_shown_presented: Presented::has_shown(&self.r.last_presented),
+                    text_fill_only_animating: rt.text_fill_only_animating(),
+                    frame_cap_urgent: self.r.frame_cap.is_urgent(),
+                    checking_gpu: side.renderer.checking_gpu(),
+                    compositor_draws_own: self.r.app.compositor_draws_own(),
+                    compositor_animating: self.r.app.compositor_animating(),
+                    in_canvas_dirty: self.r.in_canvas.manager.needs_composite_redraw(),
+                    in_canvas_visible: self.r.in_canvas.manager.has_visible(),
+                    has_pending_native_view_focus: self.r.native_views.has_pending_focus_events(),
+                    srgb_matches: side.renderer.srgb_blend() == rt.srgb_blend(),
+                    has_busy_retained: rt.has_busy_retained_layers(),
+                    wants_pending_pose_arm: rt.wants_pending_pose_arm(),
+                    has_pending_input: rt.has_pending_input(),
+                    keys_queued: rt.keys_queued(),
+                    drag_ends_pending: rt.drag_ends_pending(),
+                    live_pending: rt.live_pending(),
+                    urgent_frame: rt.host.urgent_frame,
+                    families_behind: rt.text.families_behind(),
+                    async_fallbacks_ready: rt.text.async_fallbacks_ready(),
+                    stale: rt.stale(),
+                    has_window_frame: rt.host.window_frame.is_some(),
+                    has_window_opacity: rt.host.window_opacity.is_some(),
+                    has_pending_captures: rt.has_pending_frame_captures()
+                        || rt.has_pending_subtree_captures(),
+                    has_pending_after_presented: rt.has_pending_after_presented(),
+                })
+            }
+            _ => false,
+        };
+        web_math::web_frame_gate(self.r.suspended, kind, quiet_candidate)
+    }
+
+    pub(super) fn quiet_is_unchanged(&mut self, info: &StepInfo) -> bool {
+        let Draw::Gpu(side) = &self.r.draw else { return false };
+        let rt = self.r.app.rt();
+        let touch = if self.r.frame_touch.is_untouched() {
+            self.touch
+        } else {
+            WebFrameTouch::Full
+        };
+        web_frame_unchanged(
+            self.r.last_presented.as_ref(),
+            rt,
+            &side.config,
+            WebUnchangedInput {
+                looped: self.looped.is_some(),
+                pose_only: self.frame_decision == WebFrameDecision::PoseOnly,
+                touch,
+                animating: info.animating,
+                in_canvas_animating: self.in_canvas_animating,
+                in_canvas_visible: self.r.in_canvas.manager.has_visible(),
+                in_canvas_dirty: self.r.in_canvas.manager.needs_composite_redraw(),
+                checking_gpu: side.renderer.checking_gpu(),
+                compositor_draws_own: self.r.app.compositor_draws_own(),
+                compositor_animating: self.r.app.compositor_animating(),
+                srgb_matches: side.renderer.srgb_blend() == rt.srgb_blend(),
+                urgent_frame: self.urgent_frame,
+                has_pending_native_view_focus: self.r.native_views.has_pending_focus_events(),
+            },
+        )
+    }
+
+    pub(super) fn quiet_on_unchanged(&mut self, info: &StepInfo) {
+        self.r.app.rt_mut().restore_unchanged_upload_prefix();
+        let mut info = *info;
+        self.sync_after_step(&mut info);
+        if let Draw::Gpu(side) = &mut self.r.draw {
+            crate::frame::host_step::watch_element_shaders(
+                &mut side.renderer,
+                &side.gpu,
+                self.r.app.rt_mut(),
+            );
+        }
+        let saved = self.frame_scope.saved_attempt();
+        self.frame_scope.end();
+        self.r.frame_reports.record_unchanged_no_report(saved);
+        self.r.sync_band(self.window);
+        self.r.sync_web_images();
+        self.r.sync_native_views();
+        if self.r.take_quit_or_consent() {
+            self.should_end = true;
+            return;
+        }
+        if self.r.app.rt_mut().apply_pending_cold_trim() {
+            if let Some(side) = self.r.draw.gpu_mut() {
+                side.renderer.trim_spare_to_warm();
+            }
+            self.r.publish_gpu_snapshots();
+        }
+        let now = self.now.unwrap_or_else(crate::time::now);
+        let comp_animating = self.r.app.compositor_animating();
+        let wants_frame = {
+            let rt = self.r.app.rt();
+            web_math::handover_machine::web_wants_frame(
+                info.animating,
+                rt.has_pending_input(),
+                rt.live_pending(),
+                comp_animating,
+            )
+        };
+        let urgent_redraw = self.urgent_frame
+            || self.r.app.rt_mut().take_urgent_frame()
+            || self.retry_handover
+            || self.r.app.rt().has_pending_frame_captures()
+            || self.r.app.rt().has_pending_after_presented();
+        let active = info.animating
+            || wants_frame
+            || urgent_redraw
+            || self.r.app.rt().retained_present_animating()
+            || self.r.in_canvas.wants_redraw()
+            || self.r.app.rt().has_pending_input()
+            || !self.r.frame_touch.is_untouched();
+        if active {
+            Presented::clear_valid(&mut self.r.last_presented);
+            self.r.frame_cap.note_unchanged_active(now);
+            let mut rest_redraw = self.r.step_rest(RestEvent::Woke { now });
+            rest_redraw |= self.r.step_rest(RestEvent::Drew { now, low: false });
+            let urgent_now = urgent_redraw
+                || self.r.app.rt_mut().take_urgent_frame()
+                || self.r.app.rt().has_pending_frame_captures()
+                || self.r.app.rt().has_pending_after_presented();
+            if urgent_now {
+                self.r.request_redraw_uncapped(self.window);
+            } else if wants_frame
+                || rest_redraw
+                || self.r.app.rt().retained_present_animating()
+                || self.r.in_canvas.wants_redraw()
+                || self.r.app.rt().has_pending_input()
+                || !self.r.frame_touch.is_untouched()
+            {
+                self.r.request_redraw_capped(self.window, now);
+            } else {
+                self.r.frame_cap.clear_deferred();
+            }
+        } else {
+            let checking = self.r.draw.gpu().is_some_and(|side| side.renderer.checking_gpu());
+            let rt = self.r.app.rt();
+            if !comp_animating
+                && !checking
+                && !rt.stale()
+                && rt.host.window_frame.is_none()
+                && !rt.has_busy_retained_layers()
+                && !self.r.app.compositor_draws_own()
+            {
+                Presented::mark_valid(&mut self.r.last_presented);
+            } else {
+                self.r.last_presented = None;
+            }
+            self.r.frame_cap.clear_deferred();
+        }
+        self.try_gpu_came = self.r.presented;
+    }
+
+    pub(super) fn reconcile_presented_on_settle(
+        &mut self,
+        info: &StepInfo,
+        comp_animating: bool,
+        checking_gpu: bool,
+    ) {
+        if let Draw::Gpu(side) = &self.r.draw {
+            let rt = self.r.app.rt();
+            let compositor_draws_own = self.r.app.compositor_draws_own();
+            match classify_web_presented_record(WebPresentedRecordInput {
+                drawn: self.drawn,
+                animating: info.animating,
+                text_fill_only_animating: rt.text_fill_only_animating(),
+                in_canvas_animating: self.in_canvas_animating,
+                in_canvas_visible: self.r.in_canvas.manager.has_visible(),
+                in_canvas_dirty: self.r.in_canvas.manager.needs_composite_redraw(),
+                comp_animating,
+                compositor_draws_own,
+                checking_gpu,
+                stale: rt.stale(),
+                has_window_frame: rt.host.window_frame.is_some(),
+                has_window_opacity: rt.host.window_opacity.is_some(),
+                pose_only: self.pose_only_drawn,
+                has_busy_retained: rt.has_busy_retained_layers(),
+                has_pending_input: rt.has_pending_input(),
+                keys_queued: rt.keys_queued(),
+                drag_ends_pending: rt.drag_ends_pending(),
+                live_pending: rt.live_pending(),
+                families_behind: rt.text.families_behind(),
+                async_fallbacks_ready: rt.text.async_fallbacks_ready(),
+                has_pending_captures: rt.has_pending_frame_captures()
+                    || rt.has_pending_subtree_captures(),
+                has_pending_after_presented: rt.has_pending_after_presented(),
+                has_pending_native_view_focus: self.r.native_views.has_pending_focus_events(),
+                wants_pending_pose_arm: rt.wants_pending_pose_arm(),
+            }) {
+                WebPresentedRecord::RecordResting => {
+                    Presented::record_core(
+                        &mut self.r.last_presented,
+                        rt,
+                        &side.config,
+                        compositor_draws_own,
+                    );
+                }
+                WebPresentedRecord::RecordTextFillShown => {
+                    Presented::record_shown_core(
+                        &mut self.r.last_presented,
+                        rt,
+                        &side.config,
+                        compositor_draws_own,
+                    );
+                }
+                WebPresentedRecord::Clear => {
+                    self.r.last_presented = None;
+                }
+            }
+        } else {
+            self.r.last_presented = None;
+        }
+    }
+}

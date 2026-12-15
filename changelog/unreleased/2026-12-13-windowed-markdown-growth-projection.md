@@ -1,0 +1,1 @@
+- Fixed windowed Markdown blocks and GFM table bodies rendering blank during bottom-pinned `.growth(...)` animations, streaming bursts, and stream finalization by projecting virtual list windows through unsettled enclosing growth stacks and cutting eager-to-windowed transitions cleanly (`#6903`).

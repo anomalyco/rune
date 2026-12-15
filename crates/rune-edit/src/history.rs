@@ -25,6 +25,7 @@ pub(super) struct Snapshot {
     pub(super) soft_breaks: SharedSlice<u32>,
 }
 
+#[cfg(feature = "json")]
 impl Snapshot {
     pub(super) fn from_text_and_meta(text: Arc<Wiped>, meta: Meta) -> Self {
         Self {
@@ -69,13 +70,63 @@ impl PartialEq for EditedTag {
     fn eq(&self, _: &Self) -> bool { true }
 }
 
+const RANGED_INLINE_CAP: usize = 16;
+
+/// Removed byte slice captured by [`TextEdit::ranged`]: stores up to 16 UTF-8 bytes inline
+/// (zero heap allocations for single-char edits and backspaces) and volatile-zeroizes on drop.
+pub(super) enum RangedBytes {
+    Inline { len: u8, buf: [u8; RANGED_INLINE_CAP] },
+    Heap(Wiped),
+}
+
+impl RangedBytes {
+    #[inline]
+    pub(super) fn from_str(s: &str) -> Self {
+        if s.len() <= RANGED_INLINE_CAP {
+            let mut buf = [0u8; RANGED_INLINE_CAP];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Self::Inline { len: s.len() as u8, buf }
+        } else {
+            Self::Heap(Wiped(s.to_owned()))
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, buf } => {
+                std::str::from_utf8(&buf[..usize::from(*len)]).expect("RangedBytes holds valid UTF-8")
+            }
+            Self::Heap(w) => w.as_str(),
+        }
+    }
+}
+
+impl std::ops::Deref for RangedBytes {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Drop for RangedBytes {
+    fn drop(&mut self) {
+        if let Self::Inline { len, buf } = self {
+            buf.zeroize();
+            *len = 0;
+        }
+    }
+}
+
 /// What an edit that replaces some bytes starts from (`TextEdit::ranged`): those bytes, where
 /// they were, the text's length and metadata (`None` when joining `history.undo.back()` in place),
 /// and what the history said of it.
 pub(super) struct Ranged {
     meta: Option<Meta>,
     at: usize,
-    removed: Wiped,
+    removed: RangedBytes,
     len: usize,
     prior: Prior,
 }
@@ -204,6 +255,7 @@ impl Change {
     }
 
     /// The step from `before` to `after`.
+    #[cfg(feature = "json")]
     pub(super) fn between(before: &Snapshot, after: &Snapshot) -> Change {
         Change::to_text(before, &after.text, Meta::of(after), &[])
     }
@@ -282,6 +334,11 @@ impl Change {
         self.join_parts(mid, next.at, &next.removed, &next.inserted, next.lens[1], &next.shifts);
         self.after = next.after;
     }
+}
+
+pub(super) fn empty_history() -> Arc<History> {
+    static EMPTY: OnceLock<Arc<History>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(History::default())))
 }
 
 fn empty_wiped() -> Arc<Wiped> {
@@ -500,3 +557,27 @@ pub(super) fn step(run: &mut Run, kind: EditKind, into_empty: bool) -> Record {
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ranged_bytes_tests {
+    use super::*;
+
+    #[test]
+    fn ranged_bytes_inline_up_to_16_and_heap_above_16() {
+        assert!(
+            std::mem::size_of::<RangedBytes>() <= 32,
+            "RangedBytes stays compact on the stack"
+        );
+        for s in ["", "a", "é", "漢", "👍", "0123456789abcdef"] {
+            let rb = RangedBytes::from_str(s);
+            assert!(matches!(rb, RangedBytes::Inline { .. }), "len {} must stay inline", s.len());
+            assert_eq!(rb.as_str(), s);
+            assert_eq!(&*rb, s);
+        }
+        let long = "0123456789abcdefg";
+        let rb = RangedBytes::from_str(long);
+        assert!(matches!(rb, RangedBytes::Heap(_)));
+        assert_eq!(rb.as_str(), long);
+        assert_eq!(&*rb, long);
+    }
+}

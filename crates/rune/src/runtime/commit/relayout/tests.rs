@@ -605,3 +605,379 @@ fn inline_children_inside_reflow_motion_text_track_live_line_breaks_and_settle_c
         );
     }
 }
+
+#[test]
+fn single_line_truncate_resize_reuse_elision_and_alignment_parity() {
+    fn start_only_view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = col().key("root").w_full().padding(8.0).gap(4.0);
+        for i in 0..8 {
+            list = list.child(
+                text(format!("Row {i}: single-line status label that fits wide and clips narrow"))
+                    .key(format!("lbl-{i}"))
+                    .font(body_font())
+                    .w_full()
+                    .truncate(),
+            );
+        }
+        list
+    }
+
+    let env = Env::new(true, 2.0);
+    let mut rt = Runtime::new((), start_only_view, (960.0, 400.0), env);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    let addrs0: Vec<usize> = (0..8)
+        .map(|i| {
+            let n = rt
+                .core()
+                .tree
+                .nodes
+                .iter()
+                .find(|n| n.key.as_deref() == Some(&format!("lbl-{i}")))
+                .unwrap();
+            assert!(n.elided.is_none());
+            n.text_layout().unwrap().address()
+        })
+        .collect();
+
+    // Oscillating 960 <-> 1280 keeps all un-elided Start labels with 0 lay_out_text calls.
+    let rebuilds0 = rt.stats.rebuilds;
+    for width in [1280.0, 960.0, 1280.0] {
+        let _ = super::take_lay_out_text_calls();
+        rt.set_viewport((width, 400.0), 2.0);
+        rt.frame(DT);
+        assert_eq!(rt.stats.rebuilds, rebuilds0, "resize must stay on CommitKind::Relayout");
+        assert_eq!(
+            super::take_lay_out_text_calls(),
+            0,
+            "un-elided single-line Start truncate labels must skip lay_out_text across {width}px resize"
+        );
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        for (i, &addr0) in addrs0.iter().enumerate() {
+            let n = rt
+                .core()
+                .tree
+                .nodes
+                .iter()
+                .find(|n| n.key.as_deref() == Some(&format!("lbl-{i}")))
+                .unwrap();
+            assert!(n.elided.is_none());
+            assert_eq!(n.text_layout().unwrap().address(), addr0);
+        }
+    }
+
+    // Shrinking below trunc_w MUST trigger ellipsis truncation identically to a fresh runtime.
+    let _ = super::take_lay_out_text_calls();
+    rt.set_viewport((140.0, 400.0), 2.0);
+    rt.frame(DT);
+    assert_eq!(super::take_lay_out_text_calls(), 8, "shrinking below trunc_w must elide all 8 labels");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    let mut fresh_narrow = Runtime::new((), start_only_view, (140.0, 400.0), env);
+    fresh_narrow.frame(0.0);
+    for i in 0..8 {
+        let key = format!("lbl-{i}");
+        let a = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let b = fresh_narrow.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        assert!(a.elided.is_some(), "{key} must be elided at 140pt");
+        assert_eq!(a.elided, b.elided, "{key} elision must match fresh layout");
+        assert_eq!(
+            a.text_layout().unwrap().view().full_width().to_bits(),
+            b.text_layout().unwrap().view().full_width().to_bits()
+        );
+    }
+
+    // Same-width height-only Relayout while elided must keep the ellipsis on every label.
+    rt.set_viewport((140.0, 480.0), 2.0);
+    rt.frame(DT);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    for i in 0..8 {
+        let key = format!("lbl-{i}");
+        let a = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let b = fresh_narrow.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        assert_eq!(a.elided, b.elided, "{key} must keep ellipsis across same-width Relayout");
+    }
+
+    // Expanding back from elided MUST un-elide identically to a fresh runtime.
+    let _ = super::take_lay_out_text_calls();
+    rt.set_viewport((960.0, 400.0), 2.0);
+    rt.frame(DT);
+    assert_eq!(super::take_lay_out_text_calls(), 8, "expanding from elided must un-elide all 8 labels");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    let mut fresh_wide = Runtime::new((), start_only_view, (960.0, 400.0), env);
+    fresh_wide.frame(0.0);
+    for i in 0..8 {
+        let key = format!("lbl-{i}");
+        let a = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let b = fresh_wide.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        assert!(a.elided.is_none(), "{key} must un-elide at 960pt");
+        assert_eq!(
+            a.text_layout().unwrap().view().full_width().to_bits(),
+            b.text_layout().unwrap().view().full_width().to_bits()
+        );
+    }
+
+    // Align::Center and Align::End must NEVER bypass re-layout on width change and must re-align
+    // identically to a fresh runtime.
+    fn aligned_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .w_full()
+            .gap(4.0)
+            .child(text("Start").key("start").font(body_font()).w_full().align(crate::Align::Start).truncate())
+            .child(text("Centered").key("center").font(body_font()).w_full().align(crate::Align::Center).truncate())
+            .child(text("Right").key("end").font(body_font()).w_full().align(crate::Align::End).truncate())
+    }
+
+    let origin_x = |rt: &Runtime<()>, key: &str| -> f32 {
+        let core = rt.core();
+        let n = core.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let ins = core.tree.tables.node_inset(n);
+        let (_, origin) = crate::runtime::commit::text_layout::text_extent(
+            ins,
+            n.text_spec().unwrap(),
+            n.text_layout().unwrap().view(),
+            n.target,
+            2.0,
+        );
+        origin[0]
+    };
+
+    let mut rt_align = Runtime::new((), aligned_view, (960.0, 200.0), env);
+    rt_align.set_paint_keep_strict(true);
+    rt_align.frame(0.0);
+    let center_x0 = origin_x(&rt_align, "center");
+    let end_x0 = origin_x(&rt_align, "end");
+
+    let _ = super::take_lay_out_text_calls();
+    rt_align.set_viewport((1280.0, 200.0), 2.0);
+    rt_align.frame(DT);
+    assert_eq!(
+        super::take_lay_out_text_calls(),
+        2,
+        "Center and End must not skip lay_out_text on width change, while Start skips"
+    );
+    assert_eq!(rt_align.paint_keep_mismatches(), 0);
+
+    let mut fresh_align = Runtime::new((), aligned_view, (1280.0, 200.0), env);
+    fresh_align.frame(0.0);
+    for key in ["start", "center", "end"] {
+        assert!(
+            (origin_x(&rt_align, key) - origin_x(&fresh_align, key)).abs() < 1e-3,
+            "{key} origin_x must match fresh runtime after resize"
+        );
+    }
+    assert!((origin_x(&rt_align, "center") - (center_x0 + 160.0)).abs() < 0.5);
+    assert!((origin_x(&rt_align, "end") - (end_x0 + 320.0)).abs() < 0.5);
+}
+
+#[test]
+fn non_memo_rebuild_carries_unchanged_single_line_text_layout_with_exact_epochs() {
+    #[derive(Clone)]
+    struct State {
+        tick: u32,
+        cell_w: f32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut grid = col().key("root").w_full().gap(2.0);
+        for i in 0..12 {
+            grid = grid.child(
+                row().key(format!("r-{i}")).size(s.cell_w, 24.0).px(4.0).center_y().child(
+                    text(format!("R0C{i}"))
+                        .key(format!("cell-{i}"))
+                        .font(TextStyle::new(11.0, 400.0))
+                        .truncate(),
+                ),
+            );
+        }
+        grid.child(text("Shared label").key("dup-keep").font(body_font()))
+            .child(
+                text(if s.tick == 0 { "Shared label" } else { "Shared label!" })
+                    .key("dup-edit")
+                    .font(body_font()),
+            )
+            .child(text(format!("tick {}", s.tick)).key("tick").font(body_font()))
+    }
+
+    let env = Env::new(true, 2.0);
+    let mut rt = Runtime::new(State { tick: 0, cell_w: 96.0 }, view, (320.0, 480.0), env);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    let before: Vec<(usize, Option<LayoutId>, u32, u64)> = (0..12)
+        .map(|i| {
+            let key = format!("cell-{i}");
+            let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+            (n.text_layout().unwrap().address(), single_layout_id(&rt, &key), n.epoch, n.text_epoch())
+        })
+        .collect();
+    let dup_keep_id0 = single_layout_id(&rt, "dup-keep").expect("dup-keep layout id");
+    let dup_keep_epoch0 = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("dup-keep"))
+        .unwrap()
+        .epoch;
+
+    // Non-memo Rebuild: unchanged cells carry their layout and PaintKeep epoch; dup-edit
+    // supersedes "Shared label" while dup-keep still pins and touches it cleanly.
+    let _ = super::take_lay_out_text_calls();
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(DT);
+    assert_eq!(
+        super::take_lay_out_text_calls(),
+        0,
+        "carried unchanged single-line layouts and Taffy-measured fresh single-line labels need 0 lay_out_text calls"
+    );
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    for (i, &(addr0, lid0, epoch0, te0)) in before.iter().enumerate() {
+        let key = format!("cell-{i}");
+        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        assert_eq!(n.text_layout().unwrap().address(), addr0, "{key} must carry exact layout Rc");
+        assert_eq!(single_layout_id(&rt, &key), lid0, "{key} must keep exact LayoutId");
+        assert_eq!(n.epoch, epoch0, "{key} must keep exact PaintKeep epoch");
+        assert_eq!(n.text_epoch(), te0, "{key} must keep exact text_epoch");
+    }
+    assert_eq!(
+        single_layout_id(&rt, "dup-keep"),
+        Some(dup_keep_id0),
+        "carried layout must survive sibling supersede of identical text"
+    );
+    assert_eq!(
+        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("dup-keep")).unwrap().epoch,
+        dup_keep_epoch0
+    );
+
+    // Must remain pinned in the text cache across rest() too.
+    rt.rest();
+    assert_eq!(single_layout_id(&rt, "dup-keep"), Some(dup_keep_id0));
+
+    // Non-memo Rebuild shrinking cell width below trunc_w must drop carried layout and truncate.
+    rt.update(|s, _| s.cell_w = 24.0);
+    rt.frame(DT);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    let mut fresh_narrow = Runtime::new(State { tick: 1, cell_w: 24.0 }, view, (320.0, 480.0), env);
+    fresh_narrow.frame(0.0);
+    for i in 0..12 {
+        let key = format!("cell-{i}");
+        let a = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let b = fresh_narrow.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        assert!(a.elided.is_some(), "{key} must truncate when rebuilt narrower");
+        assert_eq!(a.elided, b.elided);
+    }
+}
+
+#[test]
+fn relayout_scan_cache_gates_and_invalidates_across_rebuild() {
+    #[derive(Clone)]
+    struct State {
+        with_extras: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .gap(4.0)
+            .child(text("Plain status line").key("plain").w_full().truncate());
+        if s.with_extras {
+            root = root
+                .child(el().key("fit_box").aspect_fit(2.0).fill(Color::WHITE))
+                .child(
+                    text("Message with trailing badge")
+                        .key("trail_msg")
+                        .w_full()
+                        .wrap()
+                        .trailing_on_last_line(6.0, text("12:00").key("ts")),
+                );
+        }
+        root
+    }
+
+    let env = Env::new(true, 1.0);
+    let mut rt = Runtime::new(State { with_extras: false }, view, (400.0, 300.0), env);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    // Consecutive Relayouts populate and hit RelayoutScanCache with all scan flags false.
+    for w in [520.0, 440.0, 600.0] {
+        rt.set_viewport((w, 300.0), 1.0);
+        rt.frame(DT);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        let scan = rt.core().commit.reuse.layout_scan.expect("RelayoutScanCache populated");
+        assert!(!scan.has_aspect_fit && !scan.has_trailing && !scan.has_auto_line_widgets);
+    }
+
+    // Rebuild introducing aspect_fit + trailing_on_last_line must invalidate the cached scan
+    // explicitly even if public stats counters are mutated.
+    rt.update(|s, _| s.with_extras = true);
+    rt.frame(DT);
+    assert!(rt.core().commit.reuse.layout_scan.is_none(), "Rebuild must clear RelayoutScanCache");
+    rt.stats.rebuilds = 0;
+    rt.stats.remounts = 0;
+    rt.set_viewport((320.0, 240.0), 1.0);
+    rt.frame(DT);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    let scan = rt.core().commit.reuse.layout_scan.expect("RelayoutScanCache refreshed");
+    assert!(scan.has_aspect_fit && scan.has_trailing && !scan.has_auto_line_widgets);
+
+    let mut fresh = Runtime::new(State { with_extras: true }, view, (320.0, 240.0), env);
+    fresh.frame(0.0);
+    for key in ["fit_box", "trail_msg", "ts"] {
+        let a = rect_of(&rt, key);
+        let b = rect_of(&fresh, key);
+        for k in 0..4 {
+            assert!((a[k] - b[k]).abs() < 0.05, "{key} rect {a:?} != fresh {b:?}");
+        }
+    }
+}
+#[test]
+fn steady_state_virtual_relayout_reuses_anchor_buffer_and_marks_quiet_rows() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(400.0, 240.0)
+            .scroll(crate::ScrollSpec::default())
+            .child(
+                col().key("list").w_full().virtual_rows(
+                    200,
+                    24.0,
+                    |_: &(), i| std::borrow::Cow::Owned(format!("r{i:03}")),
+                    |_: &(), i| el().key(format!("r{i:03}")).w_full().h(24.0).child(text(format!("Row {i}"))),
+                ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 240.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    for _ in 0..8 {
+        rt.frame(DT);
+    }
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 120.0));
+    rt.frame(DT);
+
+    // Warm one Relayout resize so the anchor String buffer is established.
+    rt.set_viewport((440.0, 240.0), 1.0);
+    rt.frame(DT);
+    let anchor_ptr = rt.core().commit.virtuals.values().next().unwrap().anchor.as_ref().unwrap().0.as_ptr();
+    let rebuilds_before = rt.stats.rebuilds;
+    let relayouts_before = rt.stats.relayouts;
+
+    for w in [480.0, 420.0, 500.0] {
+        rt.set_viewport((w, 240.0), 1.0);
+        rt.frame(DT);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        let v = rt.core().commit.virtuals.values().next().unwrap();
+        assert_eq!(v.anchor.as_ref().unwrap().0.as_ptr(), anchor_ptr, "anchor buffer must not reallocate");
+    }
+    assert_eq!(rt.stats.rebuilds, rebuilds_before, "steady resize must stay on Relayout");
+    assert_eq!(rt.stats.relayouts, relayouts_before + 3);
+    let list_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("list")).unwrap();
+    let mounted_rows: Vec<_> = rt.core().tree.nodes.iter().filter(|n| n.parent() == Some(list_idx)).collect();
+    assert!(!mounted_rows.is_empty() && mounted_rows.iter().all(|n| n.virtual_mount()));
+}

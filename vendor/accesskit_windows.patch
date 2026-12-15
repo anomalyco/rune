@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index af3df80..f2db9c6 100644
+index af3df80..bcdcead 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -12,7 +12,7 @@
@@ -11,11 +11,18 @@ index af3df80..f2db9c6 100644
  version = "0.35.2"
  authors = ["The AccessKit contributors"]
  build = false
+@@ -66,6 +66,5 @@ features = [
+     "Win32_System_Ole",
+     "Win32_System_Variant",
+     "Win32_UI_Accessibility",
+-    "Win32_UI_Input_KeyboardAndMouse",
+     "Win32_UI_WindowsAndMessaging",
+ ]
 diff --git a/src/adapter.rs b/src/adapter.rs
-index 38044d3..b6ff3ac 100644
+index 38044d3..ac11c2f 100644
 --- a/src/adapter.rs
 +++ b/src/adapter.rs
-@@ -4,25 +4,358 @@
+@@ -4,25 +4,363 @@
  // the LICENSE-MIT file), at your option.
  
  use accesskit::{
@@ -67,6 +74,11 @@ index 38044d3..b6ff3ac 100644
 +) -> HRESULT;
 +
 +const LIVE_NOTIFICATION_KIND: NotificationKind = NotificationKind_Other;
++
++/// Rune (vendor/accesskit_windows.patch): shortened idle-deactivation grace for bare root-only
++/// `WM_GETOBJECT` probes (Windows Shell, Taskbar, Snap Assist, PowerToys) that never traversed
++/// children, hit-tested, inspected non-root nodes, or invoked actions/patterns.
++const PROBE_DEACTIVATE_GRACE: Duration = Duration::from_secs(2);
 +
 +fn notification_processing_for_live(live: Live) -> Option<NotificationProcessing> {
 +    match live {
@@ -381,7 +393,7 @@ index 38044d3..b6ff3ac 100644
  fn focus_event(context: &Arc<Context>, node_id: FullNodeId) -> QueuedEvent {
      let platform_node = context.get_or_create_platform_node(node_id);
      let element: IRawElementProviderSimple = platform_node.into_interface();
-@@ -52,7 +385,7 @@ impl<'a> AdapterChangeHandler<'a> {
+@@ -52,7 +390,7 @@ impl<'a> AdapterChangeHandler<'a> {
  
  impl AdapterChangeHandler<'_> {
      fn insert_text_change_if_needed_parent(&mut self, node: NodeRef) {
@@ -390,7 +402,7 @@ index 38044d3..b6ff3ac 100644
              return;
          }
          let id = node.id();
-@@ -74,7 +407,38 @@ impl AdapterChangeHandler<'_> {
+@@ -74,7 +412,38 @@ impl AdapterChangeHandler<'_> {
          self.text_changed.insert(id);
      }
  
@@ -429,7 +441,7 @@ index 38044d3..b6ff3ac 100644
          if node.role() != Role::TextRun {
              return;
          }
-@@ -253,13 +617,10 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
+@@ -253,13 +622,10 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
                  event_id: UIA_Window_WindowOpenedEventId,
              });
          }
@@ -447,7 +459,7 @@ index 38044d3..b6ff3ac 100644
          }
          if wrapper.is_selection_item_pattern_supported() && wrapper.is_selected() {
              self.handle_selection_state_change(node, true);
-@@ -292,6 +653,13 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
+@@ -292,6 +658,13 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
              }
              return;
          }
@@ -461,7 +473,7 @@ index 38044d3..b6ff3ac 100644
          let platform_node = self.context.get_or_create_platform_node(new_node.id());
          let element: IRawElementProviderSimple = platform_node.into_interface();
          let mut old_buffer = StringBuffer::acquire();
-@@ -310,17 +678,21 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
+@@ -310,17 +683,21 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
              &element,
              &mut old_wrapper,
          );
@@ -494,7 +506,7 @@ index 38044d3..b6ff3ac 100644
          }
          if old_node_was_filtered_out && new_node.is_dialog() {
              let platform_node = self.context.get_or_create_platform_node(new_node.id());
-@@ -379,8 +751,14 @@ enum State {
+@@ -379,8 +756,14 @@ enum State {
          is_window_focused: bool,
          action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
      },
@@ -511,7 +523,7 @@ index 38044d3..b6ff3ac 100644
  }
  
  impl Debug for State {
-@@ -396,8 +774,10 @@ impl Debug for State {
+@@ -396,8 +779,10 @@ impl Debug for State {
                  .field("is_window_focused", is_window_focused)
                  .field("action_handler", &"ActionHandler")
                  .finish(),
@@ -524,7 +536,7 @@ index 38044d3..b6ff3ac 100644
          }
      }
  }
-@@ -405,6 +785,8 @@ impl Debug for State {
+@@ -405,6 +790,8 @@ impl Debug for State {
  #[derive(Debug)]
  pub struct Adapter {
      state: State,
@@ -533,7 +545,7 @@ index 38044d3..b6ff3ac 100644
  }
  
  impl Adapter {
-@@ -445,7 +827,34 @@ impl Adapter {
+@@ -445,7 +832,34 @@ impl Adapter {
              is_window_focused,
              action_handler,
          };
@@ -569,7 +581,7 @@ index 38044d3..b6ff3ac 100644
      }
  
      /// If and only if the tree has been initialized, call the provided function
-@@ -466,23 +875,33 @@ impl Adapter {
+@@ -466,23 +880,33 @@ impl Adapter {
      ) -> Option<QueuedEvents> {
          match &self.state {
              State::Inactive { .. } => None,
@@ -608,7 +620,7 @@ index 38044d3..b6ff3ac 100644
                  handler.enqueue_selection_changes(&tree);
                  Some(QueuedEvents(handler.queue))
              }
-@@ -505,15 +924,15 @@ impl Adapter {
+@@ -505,15 +929,15 @@ impl Adapter {
                  *is_window_focused = is_focused;
                  None
              }
@@ -628,7 +640,7 @@ index 38044d3..b6ff3ac 100644
                  tree.update_host_focus_state_and_process_changes(is_focused, &mut handler);
                  Some(QueuedEvents(handler.queue))
              }
-@@ -546,7 +965,8 @@ impl Adapter {
+@@ -546,7 +970,8 @@ impl Adapter {
              return None;
          }
  
@@ -638,7 +650,7 @@ index 38044d3..b6ff3ac 100644
              State::Inactive {
                  hwnd,
                  is_window_focused,
-@@ -555,10 +975,20 @@ impl Adapter {
+@@ -555,10 +980,20 @@ impl Adapter {
                  Some(initial_state) => {
                      let hwnd = *hwnd;
                      let tree = Tree::new(initial_state, *is_window_focused);
@@ -661,7 +673,7 @@ index 38044d3..b6ff3ac 100644
                      (hwnd, platform_node)
                  }
                  None => {
-@@ -570,15 +1000,34 @@ impl Adapter {
+@@ -570,15 +1005,34 @@ impl Adapter {
                          focus: PLACEHOLDER_ROOT_ID,
                      };
                      let placeholder_tree = Tree::new(placeholder_update, *is_window_focused);
@@ -702,7 +714,7 @@ index 38044d3..b6ff3ac 100644
                  let node_id = context.read_tree().state().root_id();
                  (context.hwnd, context.get_or_create_platform_node(node_id))
              }
-@@ -591,6 +1040,150 @@ impl Adapter {
+@@ -591,6 +1045,187 @@ impl Adapter {
              el,
          })
      }
@@ -715,6 +727,27 @@ index 38044d3..b6ff3ac 100644
 +    /// Returns whether this adapter is waiting for a full initial tree (`State::Placeholder`).
 +    pub fn is_placeholder(&self) -> bool {
 +        matches!(self.state, State::Placeholder { .. })
++    }
++
++    /// Returns whether a UIA client has traversed children, hit-tested, inspected non-root nodes,
++    /// or invoked actions/patterns on the active UIA context (as opposed to a bare root-only
++    /// `WM_GETOBJECT` shell probe).
++    pub fn has_tree_traversed(&self) -> bool {
++        match &self.state {
++            State::Inactive { .. } => false,
++            State::Placeholder { context, .. } | State::Active { context, .. } => {
++                context.has_tree_traversed()
++            }
++        }
++    }
++
++    /// Deterministic test seam marking the active UIA context as traversed without requiring a
++    /// real Win32 HWND for `UiaReturnRawElementProvider`.
++    #[doc(hidden)]
++    pub fn mark_tree_traversed_for_test(&self) {
++        if let State::Placeholder { context, .. } | State::Active { context, .. } = &self.state {
++            context.mark_tree_traversed();
++        }
 +    }
 +
 +    /// Returns the number of cached COM `PlatformNode`s currently held by this adapter.
@@ -781,13 +814,29 @@ index 38044d3..b6ff3ac 100644
 +        else {
 +            return None;
 +        };
-+        if now.saturating_duration_since(*activated_at) < min_idle {
-+            return None;
-+        }
-+        if clients_listening() {
-+            return None;
-+        }
-+        let nodes = context.try_take_if_unreferenced()?;
++        let elapsed = now.saturating_duration_since(*activated_at);
++        let nodes = if !context.has_tree_traversed() {
++            if elapsed < min_idle.min(PROBE_DEACTIVATE_GRACE) {
++                return None;
++            }
++            match context.try_take_if_unreferenced_when(false) {
++                Some(nodes) => nodes,
++                None => {
++                    // Abort unless a concurrent AT traversal flipped `tree_traversed` to `true`
++                    // before disconnect committed; if it did, fall through to the full `min_idle`
++                    // + `UiaClientsAreListening()` path.
++                    if !context.has_tree_traversed() || elapsed < min_idle || clients_listening() {
++                        return None;
++                    }
++                    context.try_take_if_unreferenced()?
++                }
++            }
++        } else {
++            if elapsed < min_idle || clients_listening() {
++                return None;
++            }
++            context.try_take_if_unreferenced()?
++        };
 +        let hwnd = context.hwnd;
 +        let is_window_focused = context.read_tree().state().is_host_focused();
 +        let action_handler = Arc::clone(&context.action_handler);
@@ -853,7 +902,7 @@ index 38044d3..b6ff3ac 100644
  }
  
  fn init_uia() {
-@@ -662,6 +1255,28 @@ impl QueuedEvents {
+@@ -662,6 +1297,28 @@ impl QueuedEvents {
                      }
                      .unwrap();
                  }
@@ -882,7 +931,7 @@ index 38044d3..b6ff3ac 100644
              }
          }
      }
-@@ -671,3 +1286,630 @@ impl QueuedEvents {
+@@ -671,3 +1328,771 @@ impl QueuedEvents {
  // so implement Send even though windows-rs doesn't implement it for all
  // contained types. This is safe because we're not using COM threading.
  unsafe impl Send for QueuedEvents {}
@@ -1366,12 +1415,16 @@ index 38044d3..b6ff3ac 100644
 +        assert!(adapter.try_deactivate_idle_at(now + grace, grace, false).is_none());
 +
 +        // 1. WM_GETOBJECT transitions Inactive -> Placeholder; drop WmGetObjectResult so no
-+        //    external COM ref remains on placeholder_root.
++        //    external COM ref remains on placeholder_root. Mark tree traversed to exercise the
++        //    real-AT 10 s grace and UiaClientsAreListening() protection.
 +        let mut act = AsyncActivation;
 +        let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
 +        assert!(res.is_some());
 +        drop(res);
 +        assert!(adapter.is_active());
++        assert!(!adapter.has_tree_traversed());
++        adapter.mark_tree_traversed_for_test();
++        assert!(adapter.has_tree_traversed());
 +
 +        // 2. Before grace period: must refuse deactivation even when no UIA clients listen.
 +        let before_grace = Instant::now() + Duration::from_secs(5);
@@ -1415,6 +1468,143 @@ index 38044d3..b6ff3ac 100644
 +        assert!(adapter.is_active());
 +        let dbg = format!("{adapter:?}");
 +        assert!(dbg.contains("is_host_focused: true"), "focus preserved across reactivation: {dbg}");
++    }
++
++    #[test]
++    fn root_only_probe_deactivates_at_2s_while_traversed_client_stays_active() {
++        struct AsyncActivation;
++        impl ActivationHandler for AsyncActivation {
++            fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
++                None
++            }
++        }
++
++        // 1. Bare root probes (ProviderOptions, root GetPropertyValue, root GetPatternProvider,
++        //    GetFocus, Navigate(Parent)) must leave has_tree_traversed() == false, whereas
++        //    Navigate(FirstChild) / ElementProviderFromPoint / non-root queries mark it true.
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1)]);
++        let mut btn = Node::new(Role::Button);
++        btn.set_label("Run");
++        btn.set_bounds(accesskit::Rect::new(0.0, 0.0, 80.0, 24.0));
++        let context = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
++        let root_id = context.read_tree().state().root_id();
++        let root_simple: IRawElementProviderSimple =
++            context.get_or_create_platform_node(root_id).into_interface();
++        let root_frag: IRawElementProviderFragment = root_simple.cast().unwrap();
++        let root_froot: IRawElementProviderFragmentRoot = root_simple.cast().unwrap();
++        // SAFETY: calling our in-process COM provider methods directly in a unit test.
++        unsafe {
++            let _ = root_simple.ProviderOptions().unwrap();
++            let _ = root_simple.GetPropertyValue(UIA_NamePropertyId).unwrap();
++            let _ = root_simple.GetPatternProvider(UIA_WindowPatternId);
++            let _ = root_froot.GetFocus();
++            let _ = root_frag.Navigate(NavigateDirection_Parent);
++            let _ = root_frag.BoundingRectangle().unwrap();
++        }
++        assert!(
++            !context.has_tree_traversed(),
++            "bare root probes (including root BoundingRectangle) must not mark tree_traversed",
++        );
++
++        // Navigating to FirstChild marks tree_traversed == true.
++        // SAFETY: calling our in-process COM provider method directly in a unit test.
++        let child = unsafe { root_frag.Navigate(NavigateDirection_FirstChild) }.unwrap();
++        assert!(context.has_tree_traversed());
++        drop(child);
++
++        // ElementProviderFromPoint on a fresh context also marks tree_traversed == true.
++        let ctx_hit = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
++        let hit_root_id = ctx_hit.read_tree().state().root_id();
++        let hit_froot: IRawElementProviderFragmentRoot = ctx_hit
++            .get_or_create_platform_node(hit_root_id)
++            .into_interface::<IRawElementProviderSimple>()
++            .cast()
++            .unwrap();
++        // SAFETY: calling our in-process COM provider method directly in a unit test.
++        let _ = unsafe { hit_froot.ElementProviderFromPoint(10.0, 10.0) };
++        assert!(ctx_hit.has_tree_traversed());
++
++        // Non-root BoundingRectangle and GetPropertyValue mark tree_traversed == true.
++        let ctx_bounds = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
++        let child_id = ctx_bounds.read_tree().state().root().children().next().unwrap().id();
++        let child_frag: IRawElementProviderFragment = ctx_bounds
++            .get_or_create_platform_node(child_id)
++            .into_interface::<IRawElementProviderSimple>()
++            .cast()
++            .unwrap();
++        // SAFETY: calling our in-process COM provider method directly in a unit test.
++        let _ = unsafe { child_frag.BoundingRectangle() }.unwrap();
++        assert!(ctx_bounds.has_tree_traversed());
++        drop(child_frag);
++        // Probe-only try_take_if_unreferenced_when(false) must refuse without disconnecting!
++        assert!(ctx_bounds.try_take_if_unreferenced_when(false).is_none());
++        assert!(ctx_bounds.try_take_if_unreferenced().is_some());
++
++        // Generated scroll-pattern getter marks tree_traversed == true (even on root).
++        let mut scroll_root = Node::new(Role::ScrollView);
++        scroll_root.set_bounds(accesskit::Rect::new(0.0, 0.0, 200.0, 100.0));
++        scroll_root.set_scroll_y(10.0);
++        scroll_root.set_scroll_y_min(0.0);
++        scroll_root.set_scroll_y_max(100.0);
++        let ctx_scroll = make_context(vec![(NodeId(0), scroll_root)]);
++        let sroot_id = ctx_scroll.read_tree().state().root_id();
++        let scroll_prov: IScrollProvider = ctx_scroll
++            .get_or_create_platform_node(sroot_id)
++            .into_interface::<IRawElementProviderSimple>()
++            .cast()
++            .unwrap();
++        // SAFETY: calling our in-process COM provider method directly in a unit test.
++        let _ = unsafe { scroll_prov.VerticalScrollPercent() }.unwrap();
++        assert!(ctx_scroll.has_tree_traversed());
++
++        // Non-root GetPropertyValue on a fresh context also marks tree_traversed == true.
++        let ctx_prop = make_context(vec![(NodeId(0), root), (NodeId(1), btn)]);
++        let prop_child_id = ctx_prop.read_tree().state().root().children().next().unwrap().id();
++        let child_simple: IRawElementProviderSimple =
++            ctx_prop.get_or_create_platform_node(prop_child_id).into_interface();
++        // SAFETY: calling our in-process COM provider method directly in a unit test.
++        let _ = unsafe { child_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap();
++        assert!(ctx_prop.has_tree_traversed());
++
++        // 2. Untraversed root-only probe on Adapter: stays active at +1 s, disconnects at +2 s
++        //    even when clients_listening == true (process-wide UIA flag ignored for root probes).
++        let mut adapter = Adapter::with_wrapped_action_handler(
++            HWND::default(),
++            true,
++            Arc::new(DummyActionHandler),
++        );
++        let mut act = AsyncActivation;
++        let grace = Duration::from_secs(10);
++        let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
++        assert!(res.is_some());
++        drop(res);
++        assert!(adapter.is_active());
++        assert!(!adapter.has_tree_traversed());
++
++        let t_1s = Instant::now() + Duration::from_secs(1);
++        assert!(
++            adapter.try_deactivate_idle_at(t_1s, grace, true).is_none(),
++            "root-only probe must wait PROBE_DEACTIVATE_GRACE (2 s)",
++        );
++        let t_2s = Instant::now() + PROBE_DEACTIVATE_GRACE + Duration::from_millis(50);
++        let disconnect = adapter
++            .try_deactivate_idle_at(t_2s, grace, true)
++            .expect("untraversed root-only probe must deactivate at +2 s even with clients_listening = true");
++        assert!(!adapter.is_active());
++        disconnect();
++
++        // 3. Traversed client: stays active across +15 s when clients_listening == true.
++        let res2 = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
++        assert!(res2.is_some());
++        drop(res2);
++        adapter.mark_tree_traversed_for_test();
++        let t_15s = Instant::now() + Duration::from_secs(15);
++        assert!(
++            adapter.try_deactivate_idle_at(t_15s, grace, true).is_none(),
++            "traversed AT client with clients_listening = true must stay active across +15 s",
++        );
++        assert!(adapter.is_active());
 +    }
 +
 +    #[test]
@@ -1514,7 +1704,7 @@ index 38044d3..b6ff3ac 100644
 +    }
 +}
 diff --git a/src/context.rs b/src/context.rs
-index 54cd3ed..ef473cf 100644
+index 54cd3ed..8e4c978 100644
 --- a/src/context.rs
 +++ b/src/context.rs
 @@ -3,12 +3,15 @@
@@ -1595,7 +1785,7 @@ index 54cd3ed..ef473cf 100644
      }
  }
  
-@@ -34,8 +87,13 @@ pub(crate) struct Context {
+@@ -34,8 +87,14 @@ pub(crate) struct Context {
      pub(crate) hwnd: WindowHandle,
      pub(crate) tree: RwLock<Tree>,
      pub(crate) action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
@@ -1604,12 +1794,13 @@ index 54cd3ed..ef473cf 100644
 +    pending_scroll_offsets: Mutex<HashMap<FullNodeId, (Option<f64>, Option<f64>)>>,
      pub(crate) is_placeholder: AtomicBool,
 +    disconnected: AtomicBool,
++    tree_traversed: AtomicBool,
      platform_nodes: Mutex<HashMap<FullNodeId, ComObject<PlatformNode>>>,
 +    placeholder_root: Mutex<Option<ComObject<PlatformNode>>>,
  }
  
  impl Debug for Context {
-@@ -50,23 +108,81 @@ impl Debug for Context {
+@@ -50,23 +109,95 @@ impl Debug for Context {
  }
  
  impl Context {
@@ -1640,6 +1831,7 @@ index 54cd3ed..ef473cf 100644
 +            pending_scroll_offsets: Mutex::new(HashMap::new()),
              is_placeholder: AtomicBool::new(is_placeholder),
 +            disconnected: AtomicBool::new(false),
++            tree_traversed: AtomicBool::new(false),
              platform_nodes: Mutex::new(HashMap::new()),
 +            placeholder_root: Mutex::new(None),
          })
@@ -1686,17 +1878,37 @@ index 54cd3ed..ef473cf 100644
 +        self.disconnected.store(true, Ordering::Release);
 +    }
 +
++    /// Rune (vendor/accesskit_windows.patch): records that a UIA client navigated or interacted
++    /// beyond bare root-only shell probes (`WM_GETOBJECT` + root `ProviderOptions` /
++    /// `HostRawElementProvider` / root `GetPropertyValue` / `GetFocus`).
++    #[inline]
++    pub(crate) fn mark_tree_traversed(&self) {
++        self.tree_traversed.store(true, Ordering::Release);
++    }
++
++    #[inline]
++    pub(crate) fn has_tree_traversed(&self) -> bool {
++        self.tree_traversed.load(Ordering::Acquire)
++    }
++
      pub(crate) fn read_tree(&self) -> RwLockReadGuard<'_, Tree> {
 -        self.tree.read().unwrap()
 +        self.tree.read().unwrap_or_else(|e| e.into_inner())
      }
  
      pub(crate) fn client_top_left(&self) -> Point {
-@@ -77,11 +193,23 @@ impl Context {
+@@ -74,14 +205,30 @@ impl Context {
+     }
+ 
+     pub(crate) fn do_action(&self, request: ActionRequest) {
++        self.mark_tree_traversed();
          self.action_handler.do_action(request);
      }
  
 +    pub(crate) fn do_actions(&self, requests: Vec<ActionRequest>) {
++        if !requests.is_empty() {
++            self.mark_tree_traversed();
++        }
 +        match (&self.action_batch_handler, requests.len()) {
 +            (_, 0) => {}
 +            (Some(handler), 2..) => handler.call(requests),
@@ -1717,7 +1929,7 @@ index 54cd3ed..ef473cf 100644
          if let Some(result) = platform_nodes.get(&id) {
              return result.clone();
          }
-@@ -91,8 +219,114 @@ impl Context {
+@@ -91,8 +238,131 @@ impl Context {
          result
      }
  
@@ -1786,6 +1998,17 @@ index 54cd3ed..ef473cf 100644
 +    pub(crate) fn try_take_if_unreferenced(
 +        self: &Arc<Self>,
 +    ) -> Option<Vec<ComObject<PlatformNode>>> {
++        self.try_take_if_unreferenced_when(true)
++    }
++
++    /// Variant of [`Self::try_take_if_unreferenced`] that also aborts (without disconnecting or
++    /// draining any provider) when `!allow_traversed && self.has_tree_traversed()` after proving
++    /// zero external strong/COM/weak references remain, closing the MTA race where a real AT
++    /// client traverses the tree right before probe-grace disconnect commits.
++    pub(crate) fn try_take_if_unreferenced_when(
++        self: &Arc<Self>,
++        allow_traversed: bool,
++    ) -> Option<Vec<ComObject<PlatformNode>>> {
 +        let mut placeholder_root = self
 +            .placeholder_root
 +            .lock()
@@ -1815,6 +2038,12 @@ index 54cd3ed..ef473cf 100644
 +        // upgraded Weak<Context> and then dropped its PlatformNode/PlatformTextRange before
 +        // our weak_count check ran.
 +        if Arc::strong_count(self) != 1 {
++            return None;
++        }
++        // Now no concurrent thread can hold a reference or call `mark_tree_traversed()`: re-check
++        // before committing `mark_disconnected()` so probe-grace disconnect can never race with
++        // an AT traversal that just completed.
++        if !allow_traversed && self.has_tree_traversed() {
 +            return None;
 +        }
 +        self.mark_disconnected();
@@ -1854,7 +2083,7 @@ index 7aee09b..b3bc9e4 100644
  
  mod subclass;
  pub use subclass::SubclassingAdapter;
-diff --git a/patched/src/long_text.rs b/src/long_text.rs
+diff --git a/src/long_text.rs b/src/long_text.rs
 new file mode 100644
 index 0000000..b6bee33
 --- /dev/null
@@ -2805,7 +3034,7 @@ index 0000000..b6bee33
 +    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index f4a97e3..1bb8157 100644
+index f4a97e3..9a2326c 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -12,7 +12,7 @@
@@ -2951,14 +3180,23 @@ index f4a97e3..1bb8157 100644
      }
  
      fn node<'a>(&self, tree: &'a Tree) -> Result<NodeRef<'a>> {
-@@ -907,6 +961,18 @@ impl PlatformNode {
+@@ -898,6 +952,7 @@ impl PlatformNode {
+         for<'a> F: FnOnce(NodeRef<'a>, &Arc<Context>) -> Result<T>,
+     {
+         self.with_tree_and_context(|tree, context| {
++            context.mark_tree_traversed();
+             let node = self.node(tree)?;
+             if node.supports_text_ranges() {
+                 f(node, context)
+@@ -907,6 +962,19 @@ impl PlatformNode {
          })
      }
  
 +    /// Rune: if this node is a long field ([`long_text`]), its range `f` picks, in its value's
 +    /// bytes.
 +    fn long_range(&self, f: impl FnOnce(Text, &TextSelection) -> (usize, usize)) -> Result<Option<ITextRangeProvider>> {
-+        self.resolve(|node| {
++        self.resolve_with_context(|node, context| {
++            context.mark_tree_traversed();
 +            Ok(long_text(&node).map(|(text, selection)| {
 +                let (a, b) = f(text, selection);
 +                let (a, b) = (text.clamp(a.min(b)), text.clamp(a.max(b)));
@@ -2970,7 +3208,7 @@ index f4a97e3..1bb8157 100644
      fn resolve_for_text_pattern<F, T>(&self, f: F) -> Result<T>
      where
          for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
-@@ -918,17 +984,20 @@ impl PlatformNode {
+@@ -918,17 +986,20 @@ impl PlatformNode {
      where
          for<'a> F: FnOnce(NodeRef<'a>, NodeId, TreeId) -> Result<Option<ActionRequest>>,
      {
@@ -3002,7 +3240,7 @@ index f4a97e3..1bb8157 100644
      }
  
      fn do_action<F>(&self, f: F) -> Result<()>
-@@ -999,6 +1068,162 @@ impl PlatformNode {
+@@ -999,6 +1070,164 @@ impl PlatformNode {
          })
      }
  
@@ -3012,6 +3250,7 @@ index f4a97e3..1bb8157 100644
 +        let vert = scroll_amount_action(vertical_amount, Action::ScrollUp, Action::ScrollDown)?;
 +        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +            let context = self.upgrade_context()?;
++            context.mark_tree_traversed();
 +            if context.is_placeholder.load(Ordering::SeqCst) {
 +                return Err(element_not_enabled());
 +            }
@@ -3066,6 +3305,7 @@ index f4a97e3..1bb8157 100644
 +        let vert = validate_scroll_percent(vertical_percent)?;
 +        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +            let context = self.upgrade_context()?;
++            context.mark_tree_traversed();
 +            if context.is_placeholder.load(Ordering::SeqCst) {
 +                return Err(element_not_enabled());
 +            }
@@ -3165,7 +3405,63 @@ index f4a97e3..1bb8157 100644
      fn is_root(&self, state: &TreeState) -> bool {
          self.node_id.is_some_and(|id| id == state.root_id())
      }
-@@ -1272,7 +1497,10 @@ macro_rules! patterns {
+@@ -1016,6 +1245,9 @@ impl IRawElementProviderSimple_Impl for PlatformNode_Impl {
+ 
+     fn GetPropertyValue(&self, property_id: UIA_PROPERTY_ID) -> Result<VARIANT> {
+         self.resolve_with_tree_state_and_context(|node, state, context| {
++            if !node.is_root() {
++                context.mark_tree_traversed();
++            }
+             let mut buffer = StringBuffer::acquire();
+             let mut wrapper = NodeWrapper {
+                 node: &node,
+@@ -1073,6 +1305,15 @@ impl IRawElementProviderSimple_Impl for PlatformNode_Impl {
+ impl IRawElementProviderFragment_Impl for PlatformNode_Impl {
+     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
+         self.resolve_with_context(|node, context| {
++            if matches!(
++                direction,
++                NavigateDirection_FirstChild
++                    | NavigateDirection_LastChild
++                    | NavigateDirection_NextSibling
++                    | NavigateDirection_PreviousSibling
++            ) {
++                context.mark_tree_traversed();
++            }
+             let result = match direction {
+                 NavigateDirection_Parent => node.filtered_parent(&filter_with_root_exception),
+                 NavigateDirection_NextSibling => node.following_filtered_siblings(&filter).next(),
+@@ -1109,6 +1350,9 @@ impl IRawElementProviderFragment_Impl for PlatformNode_Impl {
+ 
+     fn BoundingRectangle(&self) -> Result<UiaRect> {
+         self.resolve_with_context(|node, context| {
++            if !node.is_root() {
++                context.mark_tree_traversed();
++            }
+             let rect = node.bounding_box().map_or(UiaRect::default(), |rect| {
+                 let client_top_left = context.client_top_left();
+                 UiaRect {
+@@ -1148,6 +1392,7 @@ impl IRawElementProviderFragment_Impl for PlatformNode_Impl {
+ impl IRawElementProviderFragmentRoot_Impl for PlatformNode_Impl {
+     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
+         self.resolve_with_context(|node, context| {
++            context.mark_tree_traversed();
+             let client_top_left = context.client_top_left();
+             let point = Point::new(x - client_top_left.x, y - client_top_left.y);
+             let point = node.transform().inverse() * point;
+@@ -1250,7 +1495,10 @@ macro_rules! patterns {
+     ))),+) => {
+         impl PlatformNode_Impl {
+             fn pattern_provider(&self, pattern_id: UIA_PATTERN_ID) -> Result<IUnknown> {
+-                self.resolve(|node| {
++                self.resolve_with_context(|node, context| {
++                    if !node.is_root() {
++                        context.mark_tree_traversed();
++                    }
+                     let mut buffer = StringBuffer::acquire();
+                     let wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
+                     match pattern_id {
+@@ -1272,7 +1520,10 @@ macro_rules! patterns {
                  old: &mut NodeWrapper,
              ) {
                  $(if self.$is_supported() && old.$is_supported() {
@@ -3177,7 +3473,19 @@ index f4a97e3..1bb8157 100644
                          let old_value = old.$getter();
                          let new_value = self.$getter();
                          if old_value != new_value {
-@@ -1326,10 +1554,481 @@ properties! {
+@@ -1291,7 +1542,10 @@ macro_rules! patterns {
+         $(#[allow(non_snake_case)]
+         impl $provider_interface_impl for PlatformNode_Impl {
+             $(fn $com_getter(&self) -> Result<$com_type> {
+-                self.resolve(|node| {
++                self.resolve_with_context(|node, context| {
++                    if !node.is_root() || matches!($pattern_id, UIA_ScrollPatternId) {
++                        context.mark_tree_traversed();
++                    }
+                     let mut buffer = StringBuffer::acquire();
+                     #[allow(unused_mut)]
+                     let mut wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
+@@ -1326,10 +1580,481 @@ properties! {
      (UIA_PositionInSetPropertyId, position_in_set),
      (UIA_SizeOfSetPropertyId, size_of_set),
      (UIA_AriaPropertiesPropertyId, aria_properties),
@@ -3660,7 +3968,7 @@ index f4a97e3..1bb8157 100644
      (UIA_TogglePatternId, IToggleProvider, IToggleProvider_Impl, is_toggle_pattern_supported, (
          (UIA_ToggleToggleStatePropertyId, ToggleState, toggle_state, ToggleState)
      ), (
-@@ -1367,6 +2066,22 @@ patterns! {
+@@ -1367,6 +2092,22 @@ patterns! {
              })
          }
      )),
@@ -3683,7 +3991,7 @@ index f4a97e3..1bb8157 100644
      (UIA_ScrollItemPatternId, IScrollItemProvider, IScrollItemProvider_Impl, is_scroll_item_pattern_supported, (), (
          fn ScrollIntoView(&self) -> Result<()> {
              self.do_complex_action(|_node, target_node, target_tree| {
-@@ -1431,6 +2146,9 @@ patterns! {
+@@ -1431,6 +2172,9 @@ patterns! {
      )),
      (UIA_TextPatternId, ITextProvider, ITextProvider_Impl, is_text_pattern_supported, (), (
          fn GetSelection(&self) -> Result<*mut SAFEARRAY> {
@@ -3693,12 +4001,13 @@ index f4a97e3..1bb8157 100644
              self.resolve_for_text_pattern(|node| {
                  if let Some(range) = node.text_selection() {
                      let platform_range: ITextRangeProvider = PlatformTextRange::new(&self.context, range).into();
-@@ -1455,6 +2173,21 @@ patterns! {
+@@ -1455,6 +2199,22 @@ patterns! {
          },
  
          fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
 +            let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +                self.resolve_with_context(|node, context| {
++                    context.mark_tree_traversed();
 +                    Ok(long_text(&node).map(|(text, s)| {
 +                        let client_top_left = context.client_top_left();
 +                        let pt = Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
@@ -3715,7 +4024,7 @@ index f4a97e3..1bb8157 100644
              self.resolve_with_context_for_text_pattern(|node, context| {
                  let client_top_left = context.client_top_left();
                  let point = Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
-@@ -1466,6 +2199,9 @@ patterns! {
+@@ -1466,6 +2226,9 @@ patterns! {
          },
  
          fn DocumentRange(&self) -> Result<ITextRangeProvider> {
@@ -3725,7 +4034,7 @@ index f4a97e3..1bb8157 100644
              self.resolve_for_text_pattern(|node| {
                  let range = node.document_range();
                  Ok(PlatformTextRange::new(&self.context, range).into())
-@@ -1473,6 +2209,9 @@ patterns! {
+@@ -1473,6 +2236,9 @@ patterns! {
          },
  
          fn SupportedTextSelection(&self) -> Result<SupportedTextSelection> {
@@ -3735,7 +4044,7 @@ index f4a97e3..1bb8157 100644
              self.resolve_for_text_pattern(|node| {
                  if node.has_text_selection() {
                      Ok(SupportedTextSelection_Single)
-@@ -1482,6 +2221,36 @@ patterns! {
+@@ -1482,6 +2248,37 @@ patterns! {
              })
          }
      )),
@@ -3746,7 +4055,8 @@ index f4a97e3..1bb8157 100644
 +
 +        fn GetCaretRange(&self, is_active: *mut BOOL) -> Result<ITextRangeProvider> {
 +            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-+                let long_caret = self.resolve(|node| {
++                let long_caret = self.resolve_with_context(|node, context| {
++                    context.mark_tree_traversed();
 +                    Ok(long_text(&node).map(|(text, s)| {
 +                        if !is_active.is_null() {
 +                            unsafe { *is_active = node.is_focused().into() };
@@ -3772,7 +4082,7 @@ index f4a97e3..1bb8157 100644
      (UIA_ExpandCollapsePatternId, IExpandCollapseProvider, IExpandCollapseProvider_Impl, is_expand_collapse_pattern_supported, (
          (UIA_ExpandCollapseExpandCollapseStatePropertyId, ExpandCollapseState, expand_collapse_state, ExpandCollapseState)
      ), (
-@@ -1537,3 +2306,1266 @@ fn platform_node_impl_send_sync() {
+@@ -1537,3 +2334,1266 @@ fn platform_node_impl_send_sync() {
      fn assert_send_sync<T: Send + Sync>() {}
      assert_send_sync::<PlatformNode>();
  }

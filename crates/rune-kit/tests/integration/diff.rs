@@ -257,10 +257,13 @@ fn annotations_sit_under_their_line_and_push_the_rest_down() {
 fn a_long_diff_builds_only_the_rows_in_view_and_measures_tall_ones() {
     let (old, new) = numbered(4000, 3);
     let mut d = DiffState::new(vec![FileDiff::from_texts("long.rs", &old, &new)]);
-    d.set_annotations((1..=40).map(|i| Annotation::new(0, LineRef::new(Side::New, i * 99), format!("n{i}"))).collect());
+    d.set_annotations((1..=40).map(|i| {
+        let line = if i == 40 { 3972 } else { i * 99 };
+        Annotation::new(0, LineRef::new(Side::New, line), format!("n{i}"))
+    }).collect());
     let mut rt = runtime(d, (800.0, 600.0));
     let built = rows(&rt).len();
-    assert!(built < 100, "{built} rows built for a 600pt view of 5300: the view and two below");
+    assert!(built < 100, "{built} rows built for a 600pt view of 5300: the view and its overscan");
     // To the end: the last line sits at the bottom of the view, under every tall row above.
     for _ in 0..40 {
         rt.wheel(400.0, 300.0, -100_000.0);
@@ -269,9 +272,9 @@ fn a_long_diff_builds_only_the_rows_in_view_and_measures_tall_ones() {
     settle(&mut rt);
     let last = find(&rt, "df0.c4000");
     assert!((bottom(&last) - 600.0).abs() < 1.0, "the last line ends the list: {:?}", last.rect);
-    assert!(rows(&rt).len() < 160, "at most five views of rows: the view and two either side");
+    assert!(rows(&rt).len() < 160, "at most the view and its 0.6x overscan either side");
     let note = find(&rt, "note-n40");
-    let line = find(&rt, "df0.n3960/line");
+    let line = find(&rt, "df0.n3972/line");
     assert_eq!(note.rect[1], bottom(&line));
     // And back to the top.
     for _ in 0..40 {

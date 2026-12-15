@@ -76,8 +76,8 @@ pub(crate) struct BlockImageState {
     /// Monotonic bind-group generation bumped by `Renderer::rebind_all` so parked ring spares
     /// lazily rebuild obsolete bind groups on rotation instead of restoring stale atlas/outline binds.
     pub(crate) bind_gen: u64,
-    pub(crate) textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
-    pub(crate) standalone_textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
+    pub(crate) textures: rune_core::fx::FxHashMap<u64, BlockGpuTexture>,
+    pub(crate) standalone_textures: rune_core::fx::FxHashMap<u64, BlockGpuTexture>,
     /// Dirty-page incremental sync cursor matching the last uploaded `ImageAtlas`.
     pub(crate) last_atlas_id: Option<u64>,
     pub(crate) last_full_sync_epoch: u64,
@@ -100,8 +100,8 @@ impl Default for BlockImageState {
             page_kinds: Vec::new(),
             page_rings: Vec::new(),
             bind_gen: 0,
-            textures: rustc_hash::FxHashMap::default(),
-            standalone_textures: rustc_hash::FxHashMap::default(),
+            textures: rune_core::fx::FxHashMap::default(),
+            standalone_textures: rune_core::fx::FxHashMap::default(),
             last_atlas_id: None,
             last_full_sync_epoch: 0,
             last_dirty_epoch: 0,
@@ -522,7 +522,7 @@ impl Renderer {
                 if rune_image::gpu_budget_active() {
                     let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
                     let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-                    let control = crate::upload::head_control::ManagedHeadTexture::new(
+                    let control = crate::upload::head_control::ManagedHeadTexture::new_control(
                         texture.clone(),
                         None,
                         self.device_key.as_u64(),
@@ -637,7 +637,7 @@ impl Renderer {
             if rune_image::gpu_budget_active() {
                 let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
                 let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-                let control = crate::upload::head_control::ManagedHeadTexture::new(
+                let control = crate::upload::head_control::ManagedHeadTexture::new_control(
                     texture.clone(),
                     None,
                     self.device_key.as_u64(),

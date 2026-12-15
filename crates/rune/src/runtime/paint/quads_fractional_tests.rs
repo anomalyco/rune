@@ -334,8 +334,8 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
         "guard-band min_half_dist must fail closed"
     );
 
-    // Proven clearance admits scrolling across `Y = 0` when no visible glyph lands on exact
-    // `y0 == 0.0`, while failing closed if a visible glyph lands on exact `y0 == 0.0` (`±0.0`).
+    // Proven clearance admits scrolling across `Y = 0`, including when a visible glyph lands on
+    // exact `y0 == 0.0`, because `CachedQuads::to_inst` canonicalizes `-0.0` to `+0.0`.
     let cross_glyph = make_glyph(
         [10.0, 15.0, 8.0, 12.0],
         [1.0; 4],
@@ -358,10 +358,19 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
         .get(NodeId(3), 0, layout_id, 9, [10.2, -9.8], clip, 1.0, 1.0)
         .expect("proven clearance crossing Y=0 away from exact y0==0 must hit");
     assert_eq!(cross_hit.delta, [0.0, -20.0]);
-    assert!(
-        tq.get(NodeId(3), 0, layout_id, 9, [10.2, -4.8], clip, 1.0, 1.0)
-            .is_none(),
-        "visible glyph landing on exact y0 == 0.0 must fail closed to preserve ±0.0 sign bits"
+    let zero_hit = tq
+        .get(NodeId(3), 0, layout_id, 9, [10.2, -4.8], clip, 1.0, 1.0)
+        .expect("visible glyph landing on exact y0 == 0.0 must hit and canonicalize to +0.0");
+    assert_eq!(zero_hit.delta, [0.0, -15.0]);
+    let mut emitted = Vec::new();
+    let mut cycles = crate::runtime::paint::keep::cycle::CyclePaint::default();
+    zero_hit.emit_into(&mut emitted, &mut cycles, clip, [0; 4]);
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].rect[1], 0.0);
+    assert_ne!(
+        emitted[0].rect[1].to_bits(),
+        (-0.0f32).to_bits(),
+        "visible glyph landing on exact y0 == 0.0 must emit +0.0 sign bits"
     );
 
     // Exact boundary checks for `y_half_dist` and `x_half_dist`.
@@ -470,6 +479,10 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
 /// and likewise match uncached output bit-for-bit.
 #[test]
 fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
+    const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let make_text = || crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     fn code_view(line_count: &usize, _: &mut Cx<usize>) -> El {
         let mut body = String::new();
         let mut spans = Vec::new();
@@ -511,12 +524,13 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
 
     for scale in [1.1f32, 1.8, 2.0] {
         // 48-line block (<= 64): whole-piece cache survives vis_lines shifts across scroll steps.
-        let mut cached = Runtime::new(48usize, code_view, (380.0, 200.0), Env::new(true, scale));
-        let mut uncached = Runtime::new(48usize, code_view, (380.0, 200.0), Env::new(true, scale));
+        let mut cached = Runtime::with_text(48usize, code_view, (380.0, 200.0), Env::new(true, scale), make_text());
+        let mut uncached = Runtime::with_text(48usize, code_view, (380.0, 200.0), Env::new(true, scale), make_text());
         uncached.paint.text_quads.set_limits(0, 0);
 
         for r in [&mut cached, &mut uncached] {
             r.set_font_smoothing(FontSmoothing::WindfoilChromium);
+            r.set_outline_gliding(false);
             r.set_wheel_glide(false);
             for _ in 0..10 {
                 if !r.frame(1.0 / 120.0) {
@@ -549,6 +563,15 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
                 &uncached,
                 &format!("48-line scale={scale} step={step}"),
             );
+            for (idx, inst) in cached.instances.iter().enumerate() {
+                if inst.params[1] == crate::render::KIND_GLYPH && inst.rect[1] == 0.0 {
+                    assert_eq!(
+                        inst.rect[1].to_bits(),
+                        0.0f32.to_bits(),
+                        "48-line scale={scale} step={step} inst[{idx}]: rect[1] == 0.0 must be +0.0"
+                    );
+                }
+            }
             assert_eq!(cached.stats.glyphs, uncached.stats.glyphs);
         }
         assert!(
@@ -572,10 +595,11 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
     assert!(!ring_tq.is_whole_uncacheable(lid));
 
     // 72-line block (> 64): stays on vis_lines keying and still matches uncached bit-for-bit.
-    let mut cached72 = Runtime::new(72usize, code_view, (380.0, 200.0), Env::new(true, 1.8));
-    let mut uncached72 = Runtime::new(72usize, code_view, (380.0, 200.0), Env::new(true, 1.8));
+    let mut cached72 = Runtime::with_text(72usize, code_view, (380.0, 200.0), Env::new(true, 1.8), make_text());
+    let mut uncached72 = Runtime::with_text(72usize, code_view, (380.0, 200.0), Env::new(true, 1.8), make_text());
     for r in [&mut cached72, &mut uncached72] {
         r.set_font_smoothing(FontSmoothing::WindfoilChromium);
+        r.set_outline_gliding(false);
         r.set_wheel_glide(false);
     }
     uncached72.paint.text_quads.set_limits(0, 0);

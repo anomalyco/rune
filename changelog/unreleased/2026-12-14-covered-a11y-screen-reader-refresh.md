@@ -1,0 +1,1 @@
+- Refresh covered windows' accessibility trees at a bounded 1 Hz cadence while an OS screen reader is active (macOS VoiceOver / Switch Control / `AXEnhancedUserInterface`, Windows `SPI_GETSCREENREADER`, Linux AT-SPI `ScreenReaderEnabled`) without drawing, while keeping non-screen-reader clients at zero covered rebuilds.

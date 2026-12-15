@@ -63,7 +63,7 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let stale_count = 300usize;
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    let stale_count = 80usize;
+    let stale_count = 56usize;
     let held = text.layout_rich(
         "Mounted memoized label from earlier commit",
         &[],
@@ -437,15 +437,22 @@ fn retain_shapes_is_amortised_below_threshold_and_flushes_at_threshold_or_trim()
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
-    // Populate a warm baseline of layouts, then supersede them one per commit below threshold.
+    // Populate and promote a warm baseline of layouts, then supersede them one per commit below threshold.
     let total = SHAPES_RETAIN_DEBT + 8;
-    let shapes: Vec<u64> = (0..total)
-        .map(|i| {
-            let s = format!("streaming line {i} with steady content");
-            drop(text.layout_rich(&s, &[], style, 1.0, Some(300.0)));
-            crate::shape_key(&s, &[], style, 1.0, false, &[])
+    let lines: Vec<String> = (0..total)
+        .map(|i| format!("streaming line {i} with steady content"))
+        .collect();
+    let shapes: Vec<u64> = lines
+        .iter()
+        .map(|s| {
+            drop(text.layout_rich(s, &[], style, 1.0, Some(300.0)));
+            crate::shape_key(s, &[], style, 1.0, false, &[])
         })
         .collect();
+    text.end_commit();
+    for s in &lines {
+        drop(text.layout_rich(s, &[], style, 1.0, Some(300.0)));
+    }
     text.end_commit();
     take_shapes_retains();
 
@@ -827,7 +834,7 @@ fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_prom
 
     // (P2 #5a) In-place rebreak must preserve the recycled buffer's retained capacity estimate.
     let mut ts = TextSystem::default();
-    let big = "Long streaming paragraph content ".repeat(60); // ~80 KB est
+    let big = "Long streaming paragraph content ".repeat(80); // > 64 KiB real heap bytes
     let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
     drop(ts.layout_rich(&big, &[], style, 1.0, Some(400.0)));
     ts.end_commit();
@@ -923,4 +930,31 @@ fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_prom
         fill_ts.paragraphs.values().next().unwrap().is_promoted(),
         "fill_paragraphs must preserve PROMOTED_BIT on partial-fill replacement",
     );
+}
+
+#[test]
+fn idle_rest_held_only_evicts_unheld_commit_probes_while_keeping_live_node_rcs() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Commit 0: one visible wrapped layout (Rc held by a node), an unreferenced MaxContent width
+    // probe, and an overscan layout whose Rc was dropped before idle rest.
+    let wrapped = "Visible wrapped paragraph that spans multiple lines at narrow width for probing";
+    let visible = text.layout_rich(wrapped, &[], style, 1.0, Some(120.0));
+    drop(text.layout_rich(wrapped, &[], style, 1.0, None));
+    drop(text.layout_rich("Deferred overscan row", &[], style, 1.0, Some(300.0)));
+    text.end_commit();
+    assert_eq!(text.cached_layout_count(), 3);
+
+    // Standalone rest() keeps last-commit entries; runtime rest_held_only() keeps only Rc > 1.
+    text.rest();
+    assert_eq!(text.cached_layout_count(), 3);
+    text.rest_held_only();
+    assert_eq!(
+        text.cached_layout_count(),
+        1,
+        "rest_held_only must retain live held Rc layouts and evict unheld probes/overscan",
+    );
+    assert!(text.layouts.values().any(|e| std::rc::Rc::ptr_eq(&e.value, &visible)));
+    drop(visible);
 }

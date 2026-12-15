@@ -333,7 +333,7 @@ fn pinned_virtual_rows_fresh_settle_defers_offscreen_overscan_to_frame_2_without
     let list_path = "scroll-1/rows-1";
     let (_, pinned1, range1, uncovered1, needs1) = {
         let v = &rt.core().commit.virtuals[list_path];
-        let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, v);
+        let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, list_path, v);
         (off, pin, v.range.clone(), v.viewport_uncovered(off, pin), v.needs_window(off, pin))
     };
     let vis_f1 = visible_rows(&rt, 1);
@@ -365,7 +365,7 @@ fn pinned_virtual_rows_fresh_settle_defers_offscreen_overscan_to_frame_2_without
 
     let (range2, needs2, unfilled2) = {
         let v = &rt.core().commit.virtuals[list_path];
-        let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, v);
+        let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, list_path, v);
         (v.range.clone(), v.needs_window(off, pin), v.unfilled(off, pin))
     };
     assert!(range2.len() > range1.len(), "Frame 2 expanded overscan: {range1:?} -> {range2:?}");
@@ -391,7 +391,7 @@ fn pinned_virtual_rows_fresh_settle_defers_offscreen_overscan_to_frame_2_without
     let path0 = "scroll-0/rows-0";
     let (range_r1, uncovered_r1, needs_r1) = {
         let v = &rt.core().commit.virtuals[path0];
-        let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, v);
+        let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, path0, v);
         (v.range.clone(), v.viewport_uncovered(off, pin), v.needs_window(off, pin))
     };
     let vis_r1 = visible_rows(&rt, 0);
@@ -596,7 +596,7 @@ fn pinned_virtual_rows_fresh_settle_retries_when_visible_rows_measure_short() {
     rt.frame(1.0 / 120.0);
 
     let v = &rt.core().commit.virtuals["scroll-1/rows-1"];
-    let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, v);
+    let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, "scroll-1/rows-1", v);
     assert!(pin);
     assert!(!v.viewport_uncovered(off, pin), "short-measuring rows must retry on Frame 1 with zero blank gap");
     let vis: Vec<_> = rt

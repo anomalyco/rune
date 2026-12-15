@@ -179,7 +179,7 @@ fn a_window_going_away_answers_every_waiting_menu_none_once() {
     rt.open_popup_headless();
     // The menu that was showing gives its answer only after the window went away.
     let showing = Rc::new(Session::default());
-    presenter.session = Some(showing.clone());
+    presenter.session = Some(Box::new(showing.clone()));
     presenter.cancel(&mut rt);
     assert_eq!(rt.state.picks, [None, None, None]);
     assert_eq!(rt.popup_menu(), None);

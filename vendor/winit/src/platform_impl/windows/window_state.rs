@@ -5,8 +5,8 @@ use crate::platform_impl::platform::{event_loop, util, Fullscreen, SelectedCurso
 use crate::window::{Theme, WindowAttributes};
 use bitflags::bitflags;
 use std::cell::RefCell;
-use std::io;
 use std::sync::MutexGuard;
+use std::{io, ptr};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{InvalidateRgn, MonitorFromRect, MONITOR_DEFAULTTONULL};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -388,7 +388,7 @@ impl WindowFlags {
                     0,
                     SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
-                InvalidateRgn(window, 0, false.into());
+                InvalidateRgn(window, ptr::null_mut(), false.into());
             }
         }
 
@@ -521,7 +521,7 @@ impl WindowFlags {
                 }
 
                 // Refresh the window frame
-                SetWindowPos(window, 0, 0, 0, 0, 0, flags);
+                SetWindowPos(window, ptr::null_mut(), 0, 0, 0, 0, flags);
                 SendMessageW(window, event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(), 0, 0);
             }
         }
@@ -552,7 +552,7 @@ impl WindowFlags {
             };
             (hwnd_after, 0)
         } else {
-            (0, SWP_NOZORDER)
+            (ptr::null_mut(), SWP_NOZORDER)
         };
 
         let (style, style_ex) = new.to_window_styles();
@@ -583,7 +583,7 @@ impl WindowFlags {
                 },
                 FullscreenBounds::Restore(saved) => {
                     let monitor_exists =
-                        MonitorFromRect(&saved.rect, MONITOR_DEFAULTTONULL) != 0;
+                        !MonitorFromRect(&saved.rect, MONITOR_DEFAULTTONULL).is_null();
                     if can_restore_rect_directly(
                         saved.placement.showCmd,
                         saved.rect,
@@ -640,7 +640,7 @@ impl WindowFlags {
             }
 
             util::win_to_err({
-                let b_menu = GetMenu(hwnd) != 0;
+                let b_menu = !GetMenu(hwnd).is_null();
                 if let (Some(get_dpi_for_window), Some(adjust_window_rect_ex_for_dpi)) =
                     (*util::GET_DPI_FOR_WINDOW, *util::ADJUST_WINDOW_RECT_EX_FOR_DPI)
                 {
@@ -670,14 +670,14 @@ impl WindowFlags {
             let (width, height): (u32, u32) = self.adjust_size(hwnd, size).into();
             SetWindowPos(
                 hwnd,
-                0,
+                ptr::null_mut(),
                 0,
                 0,
                 width as _,
                 height as _,
                 SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOREPOSITION | SWP_NOMOVE | SWP_NOACTIVATE,
             );
-            InvalidateRgn(hwnd, 0, false.into());
+            InvalidateRgn(hwnd, ptr::null_mut(), false.into());
         }
     }
 }
@@ -837,7 +837,7 @@ unsafe extern "system" fn cbt_no_activate_hook(
             return 1;
         }
     }
-    unsafe { CallNextHookEx(0, code, wparam, lparam) }
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
 
 struct NoActivateShowGuard {
@@ -858,7 +858,12 @@ impl NoActivateShowGuard {
         }
         NO_ACTIVATE_CBT_TARGETS.with(|targets| targets.borrow_mut().push(window));
         let hook = unsafe {
-            SetWindowsHookExW(WH_CBT, Some(cbt_no_activate_hook), 0, GetCurrentThreadId())
+            SetWindowsHookExW(
+                WH_CBT,
+                Some(cbt_no_activate_hook),
+                ptr::null_mut(),
+                GetCurrentThreadId(),
+            )
         };
         Self { window, added_no_activate, hook }
     }
@@ -866,7 +871,7 @@ impl NoActivateShowGuard {
 
 impl Drop for NoActivateShowGuard {
     fn drop(&mut self) {
-        if self.hook != 0 {
+        if !self.hook.is_null() {
             unsafe {
                 UnhookWindowsHookEx(self.hook);
             }

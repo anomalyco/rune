@@ -24,7 +24,7 @@ use objc2::{class, msg_send, sel};
 use objc2_app_kit::NSPasteboardItem;
 use objc2_app_kit::{NSPasteboard, NSView};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSPoint, NSString, NSURL};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::platform::macos::{has_subclass, kvo_observed};
 use crate::window::FileStep;
@@ -32,13 +32,13 @@ use crate::window::FileStep;
 pub(crate) use staging::file_path;
 #[cfg(test)]
 use staging::{
-    FILE_URL, PLAIN_TEXT, PROMISED_TYPE, StagedImage, UTF8_TEXT, extension, free_name, url_stem,
-    write_staged_image_with,
+    FILE_URL, PLAIN_TEXT, PROMISED_NAME, PROMISED_TYPE, StagedImage, UTF8_TEXT, extension,
+    free_name, is_ephemeral_drop_path, url_stem, write_staged_image_with,
 };
 use staging::{
     Item, PendingDrop, StagedEntry, drop_dir, drop_step, expected_promise_files, has_text_item,
     items, materialize_entries, plain_file_paths, registered_types, spawn_image_drop_with,
-    stage_image, text_from_pasteboard,
+    stage_file_item, stage_image, stage_promise_fallback, text_from_pasteboard,
 };
 
 struct Dest {
@@ -377,24 +377,48 @@ unsafe fn perform_drop(this: &AnyObject, info: &AnyObject) -> Bool {
             let (at, pb) = (location(view(this), info), pasteboard(info));
             let items = items(&pb);
             let mut entries = Vec::with_capacity(items.len());
-            let (mut has_images, mut promised) = (false, false);
+            let mut produced = Vec::with_capacity(items.len());
+            let (mut has_staged, mut promised) = (false, false);
             for (item, found) in &items {
-                match found {
-                    Item::File(path) => entries.push(StagedEntry::File(path.clone())),
-                    Item::Image(kind, ext) => if let Some(staged) = stage_image(item, kind, ext) {
-                        entries.push(StagedEntry::Image(staged));
-                        has_images = true;
-                    },
-                    Item::Promise(_) => promised = true,
+                let entry = match found {
+                    Item::File(path) => stage_file_item(item, path),
+                    Item::Image(kind, ext) => stage_image(item, kind, ext).map(StagedEntry::Image),
+                    Item::Promise(_) => {
+                        promised = true;
+                        None
+                    }
+                };
+                produced.push(entry.is_some());
+                if let Some(entry) = entry {
+                    has_staged |= entry.needs_background_write();
+                    entries.push(entry);
                 }
             }
             if promised && let Some(tok) = token(key) {
-                match receive(key, tok, &pb, entries, has_images, at) {
+                match receive(key, tok, &pb, entries, has_staged, at) {
                     Ok(()) => { clear_over(key); return Bool::YES; }
-                    Err(returned) => entries = returned,
+                    Err(returned) => {
+                        let mut kept = returned.into_iter();
+                        let mut rebuilt = Vec::with_capacity(items.len());
+                        has_staged = false;
+                        for ((item, found), had_entry) in items.iter().zip(produced) {
+                            let entry = if had_entry {
+                                kept.next()
+                            } else if matches!(found, Item::Promise(_)) {
+                                stage_promise_fallback(item)
+                            } else {
+                                None
+                            };
+                            if let Some(entry) = entry {
+                                has_staged |= entry.needs_background_write();
+                                rebuilt.push(entry);
+                            }
+                        }
+                        entries = rebuilt;
+                    }
                 }
             }
-            if has_images {
+            if has_staged {
                 let fallback_files = plain_file_paths(&entries);
                 if let Some(tok) = token(key) && spawn_image_drop(key, tok, entries, at) {
                     clear_over(key);
@@ -429,7 +453,7 @@ unsafe fn perform_drop(this: &AnyObject, info: &AnyObject) -> Bool {
 /// are also present, offloads their transcoding and disk writes onto a background thread. Once
 /// every asynchronous task finishes, all paths drop together at `at`.
 unsafe fn receive(
-    key: usize, token: u64, pb: &NSPasteboard, entries: Vec<StagedEntry>, has_images: bool, at: (f32, f32),
+    key: usize, token: u64, pb: &NSPasteboard, entries: Vec<StagedEntry>, has_staged: bool, at: (f32, f32),
 ) -> Result<(), Vec<StagedEntry>> {
     // SAFETY: called on the main thread with a live `NSPasteboard`; Objective-C selectors match
     // `NSPasteboard`/`NSFilePromiseReceiver`/`NSOperationQueue`, `keep` retains every receiver
@@ -449,9 +473,9 @@ unsafe fn receive(
         // is queued back on the main queue once every piece has finished, and not before every
         // receiver has been asked (a fast source can answer while the next is still being asked).
         let queue: Retained<AnyObject> = msg_send![class!(NSOperationQueue), new];
-        let leading = if has_images { Vec::new() } else { plain_file_paths(&entries) };
+        let leading = if has_staged { Vec::new() } else { plain_file_paths(&entries) };
         let pending = Arc::new(Mutex::new(PendingDrop::registering(leading)));
-        pending.lock().unwrap_or_else(|e| e.into_inner()).add_expected(usize::from(has_images));
+        pending.lock().unwrap_or_else(|e| e.into_inner()).add_expected(usize::from(has_staged));
         // The receivers live until the drop lands, and go on the main thread.
         let keep = Arc::new(Mutex::new(Some(Receivers { _held: receivers.clone() })));
         let destination = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir.to_string_lossy()), true);
@@ -468,7 +492,7 @@ unsafe fn receive(
             let files = expected_promise_files(names.map_or(0, |n| n.count()), types.map_or(0, |t| t.count()));
             pending.lock().unwrap_or_else(|e| e.into_inner()).add_expected(files);
         }
-        if has_images {
+        if has_staged {
             let fallback_files = plain_file_paths(&entries);
             let (pending_imgs, keep_imgs) = (pending.clone(), keep.clone());
             let spawned = std::thread::Builder::new().name("rune-drop-write".into()).spawn(move || {

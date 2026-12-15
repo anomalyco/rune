@@ -1,0 +1,161 @@
+//! Native Linux and BSD windowing backend (Wayland and X11).
+//!
+//! Connects directly to Wayland (`wayland-client` + `wayland-protocols`) and/or X11 (`x11rb` +
+//! optional `libloading` XIM) on a single `libc::poll` event loop with a wake pipe and
+//! `BinaryHeap` timer queue — zero `smithay-client-toolkit`, zero `calloop`, zero `x11-dl`.
+
+pub(crate) mod poll_loop;
+#[cfg(feature = "wayland")]
+pub mod wayland;
+#[cfg(feature = "x11")]
+pub mod x11;
+pub(crate) mod xkb;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use crate::dpi::PhysicalSize;
+use crate::event::{DeviceEvent, DeviceId, WindowEvent};
+#[cfg(not(all(feature = "wayland", feature = "x11")))]
+use crate::event_loop::NotSupportedError;
+#[cfg(all(feature = "wayland", feature = "x11"))]
+use crate::event_loop::OsError;
+use crate::event_loop::{EventLoop, EventLoopError};
+use crate::platform::{UnixBackendPreference, UnixEventLoopConfig};
+use crate::window::WindowId;
+
+/// Queued backend event waiting to be delivered to [`ApplicationHandler`].
+#[derive(Debug)]
+pub(crate) enum QueuedEvent {
+    Window { window_id: WindowId, event: WindowEvent },
+    Device { device_id: DeviceId, event: DeviceEvent },
+    /// Keeps `InnerSizeWriter`'s shared cell alive across `ScaleFactorChanged` delivery so the
+    /// event loop can apply any synchronous override before emitting `Resized`.
+    ScaleFactorChanged {
+        window_id: WindowId,
+        scale_factor: f64,
+        size_cell: Arc<Mutex<PhysicalSize<u32>>>,
+    },
+}
+
+/// FIFO queue of window and raw device events accumulated during protocol dispatch.
+#[derive(Debug, Default)]
+pub(crate) struct EventSink {
+    events: VecDeque<QueuedEvent>,
+}
+
+impl EventSink {
+    pub(crate) fn new() -> Self {
+        Self { events: VecDeque::new() }
+    }
+
+    pub(crate) fn push_window_event(&mut self, event: WindowEvent, window_id: WindowId) {
+        self.events.push_back(QueuedEvent::Window { window_id, event });
+    }
+
+    pub(crate) fn push_device_event(&mut self, event: DeviceEvent, device_id: DeviceId) {
+        self.events.push_back(QueuedEvent::Device { device_id, event });
+    }
+
+    pub(crate) fn push_scale_factor_changed(
+        &mut self,
+        window_id: WindowId,
+        scale_factor: f64,
+        initial_size: PhysicalSize<u32>,
+    ) {
+        self.events.push_back(QueuedEvent::ScaleFactorChanged {
+            window_id,
+            scale_factor,
+            size_cell: Arc::new(Mutex::new(initial_size)),
+        });
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    pub(crate) fn drain(&mut self) -> std::collections::vec_deque::Drain<'_, QueuedEvent> {
+        self.events.drain(..)
+    }
+}
+
+/// Resolves the desired Unix display server from builder preference and environment overrides.
+pub(crate) fn resolve_backend_preference(
+    preference: UnixBackendPreference,
+) -> UnixBackendPreference {
+    if preference != UnixBackendPreference::Auto {
+        return preference;
+    }
+    let env_val = rune_core::env::var("RUNE_UNIX_BACKEND")
+        .or_else(|| rune_core::env::var("WINIT_UNIX_BACKEND"));
+    match env_val.as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("x11") => UnixBackendPreference::X11,
+        Some(v) if v.eq_ignore_ascii_case("wayland") => UnixBackendPreference::Wayland,
+        _ => UnixBackendPreference::Auto,
+    }
+}
+
+/// Builds a native Unix [`EventLoop<T>`] honoring [`UnixEventLoopConfig`] and environment hints.
+pub(crate) fn build_event_loop<T: Send + 'static>(
+    config: &UnixEventLoopConfig,
+) -> Result<EventLoop<T>, EventLoopError> {
+    match resolve_backend_preference(config.backend) {
+        UnixBackendPreference::Wayland => build_wayland::<T>(),
+        UnixBackendPreference::X11 => build_x11::<T>(),
+        UnixBackendPreference::Auto => {
+            #[cfg(all(feature = "wayland", feature = "x11"))]
+            {
+                match wayland::WaylandEventLoop::<T>::new() {
+                    Ok(el) => Ok(EventLoop::from_platform(Box::new(el))),
+                    Err(wl_err) => {
+                        log::debug!("Wayland connection unavailable ({wl_err}); falling back to X11");
+                        x11::X11EventLoop::<T>::new()
+                            .map(|el| EventLoop::from_platform(Box::new(el)))
+                            .map_err(|x11_err| {
+                                EventLoopError::Os(OsError::new(format!(
+                                    "failed to connect to Wayland ({wl_err}) and X11 ({x11_err})"
+                                )))
+                            })
+                    }
+                }
+            }
+            #[cfg(all(feature = "wayland", not(feature = "x11")))]
+            {
+                build_wayland::<T>()
+            }
+            #[cfg(all(not(feature = "wayland"), feature = "x11"))]
+            {
+                build_x11::<T>()
+            }
+        }
+    }
+}
+
+fn build_wayland<T: Send + 'static>() -> Result<EventLoop<T>, EventLoopError> {
+    #[cfg(feature = "wayland")]
+    {
+        wayland::WaylandEventLoop::<T>::new().map(|el| EventLoop::from_platform(Box::new(el)))
+    }
+    #[cfg(not(feature = "wayland"))]
+    {
+        Err(EventLoopError::NotSupported(NotSupportedError::with_reason(
+            "rune-window was compiled without the `wayland` feature",
+        )))
+    }
+}
+
+fn build_x11<T: Send + 'static>() -> Result<EventLoop<T>, EventLoopError> {
+    #[cfg(feature = "x11")]
+    {
+        x11::X11EventLoop::<T>::new().map(|el| EventLoop::from_platform(Box::new(el)))
+    }
+    #[cfg(not(feature = "x11"))]
+    {
+        Err(EventLoopError::NotSupported(NotSupportedError::with_reason(
+            "rune-window was compiled without the `x11` feature",
+        )))
+    }
+}

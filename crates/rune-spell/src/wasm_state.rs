@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 /// Default URL from which browser `wasm32-unknown-unknown` builds fetch `spell.wasm`.
 pub(crate) const DEFAULT_WEB_SPELL_URL: &str = "spell.wasm";
@@ -44,7 +44,9 @@ pub(crate) const OP_SUGGEST: u8 = 4;
 pub(crate) const OP_ADD_WORD: u8 = 5;
 
 /// Worker error codes carried in payload byte 0 of a `WIRE_KIND_REPLY_ERR` frame.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 pub(crate) const ERR_REJECTED: u8 = 1;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 pub(crate) const ERR_TRAPPED: u8 = 2;
 
 /// Per-word status bytes returned by `OP_CHECK_WORDS`.
@@ -53,8 +55,10 @@ pub(crate) const WORD_CORRECT: u8 = 1;
 pub(crate) const WORD_SKIPPED: u8 = 2;
 
 /// Maximum words sent in one `OP_CHECK_WORDS` batch (well under the Worker's 16,384-word cap).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 pub(crate) const MAX_WORDS_PER_BATCH: usize = 4_096;
 /// Maximum total words tracked in flight concurrently across chunks before deferring the tail.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 pub(crate) const MAX_IN_FLIGHT_WORDS: usize = 16_384;
 /// Maximum words cached on the UI thread from off-thread `OP_CHECK_WORDS` replies.
 pub(crate) const MAX_WORKER_WORD_CACHE: usize = 16_384;
@@ -287,7 +291,7 @@ pub(crate) struct SpellWorkerMachine {
     next_worker_id: u64,
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 impl SpellWorkerMachine {
     pub(crate) fn state(&self) -> SpellWorkerState {
         self.state
@@ -395,14 +399,14 @@ impl SpellWorkerMachine {
 
 /// Decoded `OP_CHECK_WORDS` reply: per-word statuses plus inline suggestions for misspelled words.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 pub(crate) struct CheckWordsReply {
     pub(crate) statuses: Vec<u8>,
     pub(crate) suggestions: Vec<(usize, Vec<String>)>,
 }
 
 /// Encodes an `RW01` host->worker request frame (`request_id` must be non-zero).
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 pub(crate) fn encode_rw01_request(request_id: u32, payload: &[u8]) -> Option<Vec<u8>> {
     if request_id == 0 {
         return None;
@@ -420,7 +424,7 @@ pub(crate) fn encode_rw01_request(request_id: u32, payload: &[u8]) -> Option<Vec
 }
 
 /// Validates and decodes an `RW01` worker->host reply frame, returning `(kind, request_id, payload)`.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 pub(crate) fn decode_rw01_reply(bytes: &[u8], max_payload: usize) -> Option<(u8, u32, &[u8])> {
     if bytes.len() < WIRE_HEADER_BYTES || bytes[..4] != WIRE_MAGIC || bytes[4] != WIRE_VERSION {
         return None;
@@ -444,7 +448,7 @@ pub(crate) fn decode_rw01_reply(bytes: &[u8], max_payload: usize) -> Option<(u8,
     Some((kind, request_id, &bytes[WIRE_HEADER_BYTES..]))
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 pub(crate) fn encode_load_dict_payload(aff: &str, dic: &str, learned: &[String]) -> Option<Vec<u8>> {
     let aff_len = u32::try_from(aff.len()).ok()?;
     let dic_len = u32::try_from(dic.len()).ok()?;
@@ -468,7 +472,7 @@ pub(crate) fn encode_load_dict_payload(aff: &str, dic: &str, learned: &[String])
     Some(out)
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 pub(crate) fn decode_load_dict_reply(payload: &[u8]) -> Option<i32> {
     if payload.len() != 4 {
         return None;
@@ -477,7 +481,7 @@ pub(crate) fn decode_load_dict_reply(payload: &[u8]) -> Option<i32> {
     (id >= 0).then_some(id)
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 pub(crate) fn encode_free_dict_payload(dict_id: i32) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
     out.push(OP_FREE_DICT);
@@ -485,7 +489,7 @@ pub(crate) fn encode_free_dict_payload(dict_id: i32) -> Vec<u8> {
     out
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 pub(crate) fn encode_check_words_payload(
     dict_ids: &[i32],
     words: &[String],
@@ -516,7 +520,7 @@ pub(crate) fn encode_check_words_payload(
     Some(out)
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 pub(crate) fn decode_check_words_reply(payload: &[u8], expected_count: usize) -> Option<CheckWordsReply> {
     let statuses_end = 4usize.checked_add(expected_count)?;
     if payload.len() < statuses_end {
@@ -564,7 +568,7 @@ pub(crate) fn decode_check_words_reply(payload: &[u8], expected_count: usize) ->
     Some(CheckWordsReply { statuses: statuses.to_vec(), suggestions })
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 pub(crate) fn encode_suggest_payload(dict_ids: &[i32], max_per_dict: u32, word: &str) -> Option<Vec<u8>> {
     let dc = u32::try_from(dict_ids.len()).ok()?;
     let wlen = u32::try_from(word.len()).ok()?;
@@ -585,7 +589,7 @@ pub(crate) fn encode_suggest_payload(dict_ids: &[i32], max_per_dict: u32, word: 
     Some(out)
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 pub(crate) fn encode_add_word_payload(dict_ids: &[i32], word: &str) -> Option<Vec<u8>> {
     let dc = u32::try_from(dict_ids.len()).ok()?;
     let wlen = u32::try_from(word.len()).ok()?;
@@ -609,7 +613,7 @@ pub(crate) fn encode_add_word_payload(dict_ids: &[i32], word: &str) -> Option<Ve
 /// atomically via `dict_epoch` whenever active dictionaries, learned words, or worker instances
 /// change.
 #[derive(Default)]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 pub(crate) struct WorkerCache {
     pub(crate) dict_epoch: u64,
     /// `true` = accepted (correct), `false` = misspelled.
@@ -622,7 +626,7 @@ pub(crate) struct WorkerCache {
     retries: u8,
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 impl WorkerCache {
     pub(crate) fn invalidate(&mut self) {
         self.dict_epoch = self.dict_epoch.wrapping_add(1);

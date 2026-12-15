@@ -8,7 +8,7 @@ use crate::runtime::RuntimeCore;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod backoff;
 pub(in crate::window) mod configure;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod corners;
 pub(crate) mod damage;
 #[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
@@ -19,19 +19,21 @@ pub(in crate::window) mod hidden_drawable;
 pub(in crate::window) mod launch_display;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(in crate::window) mod launch_drawables;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod loop_frame;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(in crate::window) mod metal_alpha;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod native;
 pub(in crate::window) mod pacing;
 #[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) mod policy;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod poll_pace;
 pub(in crate::window) mod presented;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod redraw;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod retries;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod setup;
@@ -40,7 +42,7 @@ pub(in crate::window) mod slot_wake;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod usage;
 pub(in crate::window) mod wide_color;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod win;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,9 +62,9 @@ pub(crate) use launch_display::{
 };
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(crate) use launch_drawables::LaunchDrawables;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) use loop_frame::{FrameDecision, LoopFrame, LoopGate, PoseGate, TouchKind, decide_frame_path};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) use native::Native;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use pacing::{
@@ -71,6 +73,8 @@ pub(crate) use pacing::{
 };
 #[cfg(all(not(target_arch = "wasm32"), any(test, not(target_os = "macos"))))]
 pub(crate) use pacing::acquire;
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+pub(crate) use pacing::acquire_checked_capped;
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(
@@ -97,6 +101,25 @@ pub(crate) use presented::Presented;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use presented::{PresentedSurface, resting_app_runtime_eligible};
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use policy::{
+    ALLOW_NO_VSYNC, env_present_mode_override, env_vsync_override,
+    env_win32_compositor_clock_override, pacing_for_present_mode,
+    resolve_present_mode_with_compositor_clock, win32_compositor_clock_default_mailbox,
+    win32_compositor_clock_kind,
+};
+#[cfg(any(target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+pub(crate) use policy::Win32ClockKind;
+#[cfg(target_os = "windows")]
+pub(crate) use policy::resolve_win32_pacer_clock;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use policy::resolve_present_mode;
+#[cfg(target_os = "macos")]
+pub(crate) use policy::present_mode_implies_vsync;
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+pub(crate) use policy::present_mode_tracks_fifo_drain;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use policy::{present_mode, present_mode_with, present_mode_with_latency};
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use setup::{SurfaceParams, alpha_pass, build_renderer, configure_surface};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use usage::initial_surface_usage;
@@ -114,7 +137,7 @@ pub(crate) use usage::{
 pub(crate) use usage::COPY_SRC_IDLE_FRAMES;
 #[cfg(test)]
 pub(in crate::window) use presented::composing;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) use redraw::{Redraw, RedrawEffect, RedrawEvent};
 pub use wide_color::{WideColorBlend, WideColorDepth};
 #[cfg(not(target_arch = "wasm32"))]
@@ -129,7 +152,7 @@ pub(crate) use wide_color::{
     resolve_wide_color_reblend, select_surface_format, supports_wide_color,
     supports_wide_color_srgb,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) use win::{SurfaceRetries, SurfaceStep, SURFACE_TRIES, Win};
 
 #[cfg(test)]
@@ -222,7 +245,7 @@ pub(crate) fn window_frame_latency_if_known(_window: &winit::window::Window) -> 
 }
 
 /// Resolves `requested` for `window`'s surface on the current platform.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn window_frame_latency(requested: Option<u32>, _window: &winit::window::Window) -> u32 {
     frame_latency(requested)
 }
@@ -237,7 +260,7 @@ pub(in crate::window) const CPU_MAX_SURFACE_DIM: u32 = 16_384;
 /// attached yet.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn max_surface_dim(gpu: Option<&Gpu>) -> u32 {
-    gpu.map_or(CPU_MAX_SURFACE_DIM, |gpu| gpu.device.limits().max_texture_dimension_2d.max(1))
+    gpu.map_or(CPU_MAX_SURFACE_DIM, |gpu| gpu.max_texture_dimension_2d().max(1))
 }
 
 /// The physical drawable size for a platform-reported extent under `max_dim`.
@@ -259,123 +282,12 @@ pub(crate) fn drawable_size(current: Option<(u32, u32)>, reported: (u32, u32), m
     }
 }
 
-/// Whether the current target is a desktop platform that honours `vsync(false)`
-/// ([`wgpu::PresentMode::AutoNoVsync`]): macOS, Windows, and desktop Unix (Linux/BSD). Mobile
-/// platforms (iOS, Android) and the web ignore it.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const ALLOW_NO_VSYNC: bool = cfg!(any(
-    target_os = "macos",
-    target_os = "windows",
-    all(unix, not(target_os = "ios"), not(target_os = "android")),
-));
-
-/// What paces a non-display-link surface's frames for [`crate::SurfaceStats`].
-///
-/// An idle surface always reports [`crate::Pacing::Idle`] (it draws nothing). A moving surface
-/// configured with [`wgpu::PresentMode::AutoNoVsync`] or [`wgpu::PresentMode::Immediate`] reports
-/// [`crate::Pacing::Unpaced`] instead of [`crate::Pacing::Vsync`].
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-pub(crate) const fn pacing_for_present_mode(
-    moving: bool,
-    present_mode: wgpu::PresentMode,
-) -> crate::Pacing {
-    if !moving {
-        crate::Pacing::Idle
-    } else if matches!(present_mode, wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate) {
-        crate::Pacing::Unpaced
-    } else {
-        crate::Pacing::Vsync
-    }
-}
-
-/// Picks the swap-chain presentation mode from the surface's advertised `modes`, honouring an
-/// opt-in `vsync == false` request (`App::vsync(false)`) where `allow_no_vsync` is true (every
-/// desktop platform: macOS, Windows, and desktop Unix/Linux) and pairing an explicit
-/// `frame_latency <= 1` request on frame-callback-paced Wayland surfaces with
-/// [`wgpu::PresentMode::Fifo`].
-///
-/// When `!vsync && allow_no_vsync`, selects [`wgpu::PresentMode::AutoNoVsync`], which `wgpu`
-/// resolves against `modes` in `Immediate -> Mailbox -> Fifo` order (and disables
-/// `CAMetalLayer.displaySyncEnabled` on both Rune's native Metal backend and `wgpu-hal`'s Metal
-/// backend). When `vsync` is true (or on mobile where `allow_no_vsync` is false):
-/// - Frame-callback-paced surfaces (`wl_surface.frame` on Wayland) that opted into
-///   `frame_latency <= 1` prefer [`wgpu::PresentMode::Fifo`] (falling back to `AutoVsync`)
-///   instead of `Mailbox`, because Vulkan drivers typically allocate 3+ swapchain images under
-///   `Mailbox` even with `min_image_count = 2`; gating every present on `wl_surface.frame`
-///   means a FIFO slot is already free when the surface presents.
-/// - Default (`frame_latency >= 2`) frame-callback-paced surfaces (Wayland or Android's
-///   `Choreographer.FrameCallback`) prefer [`wgpu::PresentMode::Mailbox`] when offered so Vulkan
-///   WSI does not stack a blocking FIFO barrier on top of the frame callback.
-/// - All other surfaces keep [`wgpu::PresentMode::AutoVsync`].
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn present_mode_with_latency(
-    modes: &[wgpu::PresentMode],
-    frame_callback_paced: bool,
-    vsync: bool,
-    allow_no_vsync: bool,
-    frame_latency: u32,
-) -> wgpu::PresentMode {
-    if !vsync && allow_no_vsync {
-        wgpu::PresentMode::AutoNoVsync
-    } else if frame_callback_paced && frame_latency <= 1 {
-        if modes.contains(&wgpu::PresentMode::Fifo) {
-            wgpu::PresentMode::Fifo
-        } else {
-            wgpu::PresentMode::AutoVsync
-        }
-    } else if frame_callback_paced && modes.contains(&wgpu::PresentMode::Mailbox) {
-        wgpu::PresentMode::Mailbox
-    } else {
-        wgpu::PresentMode::AutoVsync
-    }
-}
-
-/// [`present_mode_with_latency`] using the default unset frame latency (`2`) for
-/// frame-callback-paced surfaces.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn present_mode_with(
-    modes: &[wgpu::PresentMode],
-    frame_callback_paced: bool,
-    vsync: bool,
-    allow_no_vsync: bool,
-) -> wgpu::PresentMode {
-    present_mode_with_latency(modes, frame_callback_paced, vsync, allow_no_vsync, 2)
-}
-
-/// Picks the default (vsync-enabled) swap-chain presentation mode from the surface's advertised
-/// `modes`: [`wgpu::PresentMode::Mailbox`] on Wayland frame-callback-paced surfaces when offered,
-/// otherwise [`wgpu::PresentMode::AutoVsync`].
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn present_mode(
-    modes: &[wgpu::PresentMode],
-    frame_callback_paced: bool,
-) -> wgpu::PresentMode {
-    present_mode_with(modes, frame_callback_paced, true, ALLOW_NO_VSYNC)
-}
-
-/// Whether `present_mode` maintains a display-synced FIFO presentation queue that should feed
-/// macOS `PresentDrain` lag recovery.
-///
-/// [`present_mode_with`] stores [`wgpu::PresentMode::AutoVsync`] in `wgpu::SurfaceConfiguration`
-/// by default; `wgpu` resolves `AutoVsync` to `Fifo` only inside `Surface::configure` (Metal
-/// advertises `Fifo` and `Immediate`), while `config.present_mode` keeps `AutoVsync`. Both `Fifo`
-/// and `AutoVsync` therefore accumulate a `CAMetalLayer` FIFO backlog after a slow frame, whereas
-/// `Immediate`, `AutoNoVsync`, `Mailbox`, and `FifoRelaxed` stay excluded.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-pub(crate) const fn present_mode_tracks_fifo_drain(present_mode: wgpu::PresentMode) -> bool {
-    matches!(present_mode, wgpu::PresentMode::Fifo | wgpu::PresentMode::AutoVsync)
-}
-
 /// A vsynced sRGB (or non-sRGB when `srgb_blend` is set) configuration for the surface, and the
 /// first alpha mode it supports that composites translucent pixels. `frame_callback_paced` is true
 /// when the surface paces every frame on Wayland's `wl_surface.frame` callback so
 /// [`present_mode`] can pick `Mailbox` when offered instead of stacking a `wp_fifo_v1` barrier on
 /// top of it.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(target_os = "android", all(test, target_os = "macos")))]
 pub(crate) fn surface_config(
     surface: &wgpu::Surface,
     adapter: &wgpu::Adapter,
@@ -395,7 +307,7 @@ pub(crate) fn surface_config(
 /// `vsync == false` selects `PresentMode::AutoNoVsync` (resolving `Immediate -> Mailbox -> Fifo`
 /// per surface capabilities, and disabling `CAMetalLayer.displaySyncEnabled` on macOS). Mobile
 /// platforms and the web keep default vsync pacing.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(target_os = "android", all(test, target_os = "macos")))]
 pub(crate) fn surface_config_with(
     surface: &wgpu::Surface,
     adapter: &wgpu::Adapter,
@@ -417,11 +329,12 @@ pub(crate) fn surface_config_with(
     )
 }
 
-/// Builds a [`wgpu::SurfaceConfiguration`] from queried surface capabilities `caps` using
-/// `frame_latency` for both `desired_maximum_frame_latency` and present-mode selection.
+/// Builds a [`wgpu::SurfaceConfiguration`] from queried surface capabilities `caps` using explicit
+/// present-mode policy inputs (builder mode + desktop env overrides + opt-in Win11 compositor
+/// clock) and `frame_latency`.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn surface_config_from_caps(
+pub(crate) fn surface_config_from_caps_with_compositor_clock(
     caps: &wgpu::SurfaceCapabilities,
     backend: wgpu::Backend,
     (width, height): (u32, u32),
@@ -430,7 +343,12 @@ pub(crate) fn surface_config_from_caps(
     wide_color: bool,
     wide_color_blend: WideColorBlend,
     vsync: bool,
+    requested_mode: Option<wgpu::PresentMode>,
+    env_present_mode: Option<wgpu::PresentMode>,
+    env_vsync: Option<bool>,
+    allow_no_vsync: bool,
     frame_latency: u32,
+    win32_compositor_clock_mailbox: bool,
 ) -> Option<wgpu::SurfaceConfiguration> {
     let (format, view_formats, color_space) =
         select_surface_format_with(caps, srgb_blend, wide_color, wide_color_blend)?;
@@ -446,23 +364,98 @@ pub(crate) fn surface_config_from_caps(
         width,
         height,
         desired_maximum_frame_latency: frame_latency,
-        present_mode: present_mode_with_latency(
+        present_mode: resolve_present_mode_with_compositor_clock(
             &caps.present_modes,
             frame_callback_paced,
             vsync,
-            ALLOW_NO_VSYNC,
+            requested_mode,
+            env_present_mode,
+            env_vsync,
+            allow_no_vsync,
             frame_latency,
+            win32_compositor_clock_mailbox,
         ),
         alpha_mode: wgpu::CompositeAlphaMode::Auto,
         view_formats,
     })
 }
 
-/// Like [`surface_config_with_blend`], using an explicit `frame_latency` so both
-/// `desired_maximum_frame_latency` and Wayland present-mode selection reflect it.
+/// Builds a [`wgpu::SurfaceConfiguration`] from queried surface capabilities `caps` using explicit
+/// present-mode policy inputs (builder mode + desktop env overrides) and `frame_latency`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn surface_config_from_caps_with_policy(
+    caps: &wgpu::SurfaceCapabilities,
+    backend: wgpu::Backend,
+    size: (u32, u32),
+    srgb_blend: bool,
+    frame_callback_paced: bool,
+    wide_color: bool,
+    wide_color_blend: WideColorBlend,
+    vsync: bool,
+    requested_mode: Option<wgpu::PresentMode>,
+    env_present_mode: Option<wgpu::PresentMode>,
+    env_vsync: Option<bool>,
+    allow_no_vsync: bool,
+    frame_latency: u32,
+) -> Option<wgpu::SurfaceConfiguration> {
+    surface_config_from_caps_with_compositor_clock(
+        caps,
+        backend,
+        size,
+        srgb_blend,
+        frame_callback_paced,
+        wide_color,
+        wide_color_blend,
+        vsync,
+        requested_mode,
+        env_present_mode,
+        env_vsync,
+        allow_no_vsync,
+        frame_latency,
+        false,
+    )
+}
+
+/// Builds a [`wgpu::SurfaceConfiguration`] from queried surface capabilities `caps` using
+/// `frame_latency` for both `desired_maximum_frame_latency` and present-mode selection.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn surface_config_from_caps(
+    caps: &wgpu::SurfaceCapabilities,
+    backend: wgpu::Backend,
+    size: (u32, u32),
+    srgb_blend: bool,
+    frame_callback_paced: bool,
+    wide_color: bool,
+    wide_color_blend: WideColorBlend,
+    vsync: bool,
+    frame_latency: u32,
+) -> Option<wgpu::SurfaceConfiguration> {
+    surface_config_from_caps_with_policy(
+        caps,
+        backend,
+        size,
+        srgb_blend,
+        frame_callback_paced,
+        wide_color,
+        wide_color_blend,
+        vsync,
+        None,
+        None,
+        None,
+        ALLOW_NO_VSYNC,
+        frame_latency,
+    )
+}
+
+/// Like [`surface_config_with_latency`], threading an explicit builder `present_mode` override and
+/// applying desktop `RUNE_PRESENT_MODE` / `RUNE_VSYNC` runtime environment overrides.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn surface_config_with_latency(
+pub(crate) fn surface_config_with_present_mode(
     surface: &wgpu::Surface,
     adapter: &wgpu::Adapter,
     (width, height): (u32, u32),
@@ -471,6 +464,7 @@ pub(crate) fn surface_config_with_latency(
     wide_color: bool,
     wide_color_blend: WideColorBlend,
     vsync: bool,
+    requested_mode: Option<wgpu::PresentMode>,
     frame_latency: u32,
 ) -> Option<(wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>)> {
     let (width, height) = drawable_size(None, (width, height), adapter.limits().max_texture_dimension_2d);
@@ -481,23 +475,64 @@ pub(crate) fn surface_config_with_latency(
     // such requests and 52 round trips; asked once, after 16 and 32. What follows is
     // `get_default_config`'s answer.
     let caps = surface.get_capabilities(adapter);
-    let config = surface_config_from_caps(
+    let backend = adapter.get_info().backend;
+    let win32_compositor_clock_mailbox = win32_compositor_clock_default_mailbox(
+        env_win32_compositor_clock_override(),
+        win32_compositor_clock_kind(),
+        backend,
+    );
+    let config = surface_config_from_caps_with_compositor_clock(
         &caps,
-        adapter.get_info().backend,
+        backend,
         (width, height),
         srgb_blend,
         frame_callback_paced,
         wide_color,
         wide_color_blend,
         vsync,
+        requested_mode,
+        env_present_mode_override(),
+        env_vsync_override(),
+        ALLOW_NO_VSYNC,
         frame_latency,
+        win32_compositor_clock_mailbox,
     )?;
     Some((config, crate::render::translucency::mode_of(&caps, adapter)))
 }
 
+/// Like `surface_config_with_blend`, using an explicit `frame_latency` so both
+/// `desired_maximum_frame_latency` and Wayland present-mode selection reflect it.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_vendor = "apple", target_os = "android", desktop_embed, test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn surface_config_with_latency(
+    surface: &wgpu::Surface,
+    adapter: &wgpu::Adapter,
+    size: (u32, u32),
+    srgb_blend: bool,
+    frame_callback_paced: bool,
+    wide_color: bool,
+    wide_color_blend: WideColorBlend,
+    vsync: bool,
+    frame_latency: u32,
+) -> Option<(wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>)> {
+    surface_config_with_present_mode(
+        surface,
+        adapter,
+        size,
+        srgb_blend,
+        frame_callback_paced,
+        wide_color,
+        wide_color_blend,
+        vsync,
+        None,
+        frame_latency,
+    )
+}
+
 /// Like [`surface_config_with`], selecting `ExtendedSrgb` when `wide_color` is set and
 /// `wide_color_blend == WideColorBlend::Srgb` (honouring `srgb_blend`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(target_os = "android", all(test, target_os = "macos")))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn surface_config_with_blend(
     surface: &wgpu::Surface,
@@ -530,6 +565,25 @@ pub(crate) fn blend_target(format: wgpu::TextureFormat, srgb_blend: bool) -> wgp
     if srgb_blend { format.remove_srgb_suffix() } else { format }
 }
 
+/// Updates only `config.format` and `config.view_formats` for an SDR blend switch while
+/// preserving `config.present_mode`, `config.desired_maximum_frame_latency`, `config.alpha_mode`,
+/// and `config.usage`. Returns `Some(true)` when the format or view formats changed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn apply_sdr_reblend_format(
+    config: &mut wgpu::SurfaceConfiguration,
+    caps: &wgpu::SurfaceCapabilities,
+    srgb_blend: bool,
+) -> Option<bool> {
+    let (format, view_formats, _) =
+        select_surface_format_with(caps, srgb_blend, false, WideColorBlend::Linear)?;
+    let changed = (config.format, &config.view_formats) != (format, &view_formats);
+    if changed {
+        config.format = format;
+        config.view_formats = view_formats;
+    }
+    Some(changed)
+}
+
 /// Follows a blend (`Tx::set_srgb_blend`) or wide-color depth (`Tx::set_wide_color_depth`)
 /// switch on a configured surface: reconfigures it for `rt`'s mode at its size and alpha mode,
 /// rebuilds `renderer` when its target format changes, and rebuilds the `alpha` pass (when there
@@ -549,15 +603,11 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
     }
     *wide_color_depth = rt.wide_color_depth();
     let srgb = rt.srgb_blend();
-    let Some((next, _)) = surface_config(
-        surface,
-        &gpu.adapter,
-        (config.width, config.height),
-        srgb,
-        config.present_mode == wgpu::PresentMode::Mailbox,
-    ) else { return false };
-    if (config.format, &config.view_formats) != (next.format, &next.view_formats) {
-        (config.format, config.view_formats) = (next.format, next.view_formats);
+    let caps = surface.get_capabilities(&gpu.adapter);
+    let Some(format_changed) = apply_sdr_reblend_format(config, &caps, srgb) else {
+        return false;
+    };
+    if format_changed {
         if let Err(error) = configure(surface, gpu, config) {
             let msg = format!("could not reconfigure a surface for a blend switch: {error}");
             eprintln!("rune: {msg}");

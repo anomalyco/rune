@@ -1,13 +1,36 @@
 //! Flat node positions by id. Sequential ids go straight to a slot without hashing. Size the
 //! table from the tree being placed, not the largest id ever issued: a virtual list can mint
 //! millions of ids with only a few dozen mounted. Old live ids sharing a slot go in `overflow`.
-use super::{HashMap, NodeId};
+use super::memo_reuse::ReusedSpan;
+use super::{HashMap, Node, NodeId};
+
+/// Committed tree-wide layout scan bits cached alongside a synchronized [`NodeIndex`].
+pub(in crate::runtime) const SCAN_VALID: u8 = 1 << 0;
+pub(in crate::runtime) const SCAN_ASPECT_FIT: u8 = 1 << 1;
+pub(in crate::runtime) const SCAN_TRAILING: u8 = 1 << 2;
+pub(in crate::runtime) const SCAN_AUTO_LINE_WIDGETS: u8 = 1 << 3;
 
 #[derive(Default)]
 pub(in crate::runtime) struct NodeIndex {
     slots: Vec<(NodeId, usize)>,
     overflow: HashMap<NodeId, usize>,
     len: usize,
+    /// `Some(len)` only when `slots`/`overflow` hold the exact bijection for the committed
+    /// `TreeState::nodes[..len]`, cleared on any `rebuild` or `insert` outside `finalize_apply`.
+    synced_len: Option<usize>,
+    /// Committed tree-wide presence bits (`SCAN_*`) for `TreeState::nodes`, valid when `synced_len`
+    /// matches and `SCAN_VALID` is set.
+    committed_scan_flags: u8,
+    /// Staged `SCAN_*` bits from the latest `solve_inner`, promoted by [`Self::mark_synced`].
+    pending_scan_flags: u8,
+    /// Taffy node visits recorded by the latest `solve_inner` (`None` before solve or after clear).
+    last_solve_taffy_visits: Option<usize>,
+    /// Whether the latest `solve_inner` bumped `epoch` on any node inside a `ReusedSpan`.
+    last_solve_bumped_reused_epoch: bool,
+    /// Single virtual grid container whose window stayed `w.same` with non-empty keys and `shown`
+    /// on this pass (cleared on multiple grids so multi-grid trees fall back conservatively).
+    same_grid_id: Option<NodeId>,
+    same_grid_multi: bool,
 }
 
 impl NodeIndex {
@@ -16,9 +39,13 @@ impl NodeIndex {
         self.slots.resize(nodes.next_power_of_two(), (NodeId(0), usize::MAX));
         self.overflow.clear();
         self.len = 0;
+        self.synced_len = None;
+        self.committed_scan_flags = 0;
+        self.clear_solve_meta();
     }
 
     pub(in crate::runtime) fn insert(&mut self, id: NodeId, i: usize) {
+        self.synced_len = None;
         if self.slots.is_empty() {
             self.slots.resize(1, (NodeId(0), usize::MAX));
         }
@@ -32,6 +59,160 @@ impl NodeIndex {
         } else if self.overflow.insert(id, i).is_none() {
             self.len += 1;
         }
+    }
+
+    /// Marks this index as synchronized with the newly committed `TreeState::nodes` of length
+    /// `len`, promoting any staged `solve_inner` scan summary flags.
+    #[inline]
+    pub(in crate::runtime) fn mark_synced(&mut self, len: usize) {
+        if self.len == len {
+            self.synced_len = Some(len);
+            self.committed_scan_flags = if (self.pending_scan_flags & SCAN_VALID) != 0 {
+                self.pending_scan_flags
+            } else {
+                0
+            };
+        } else {
+            self.synced_len = None;
+            self.committed_scan_flags = 0;
+        }
+        self.pending_scan_flags = 0;
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn is_synced_len(&self, len: usize) -> bool {
+        self.synced_len == Some(len) && self.len == len
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn committed_scan_flags_if_synced(&self, len: usize) -> Option<u8> {
+        (self.is_synced_len(len) && (self.committed_scan_flags & SCAN_VALID) != 0)
+            .then_some(self.committed_scan_flags)
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn set_pending_scan_flags(&mut self, flags: u8) {
+        self.pending_scan_flags = flags | SCAN_VALID;
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn set_last_solve_meta(
+        &mut self,
+        taffy_visits: usize,
+        bumped_reused_epoch: bool,
+    ) {
+        self.last_solve_taffy_visits = Some(taffy_visits);
+        self.last_solve_bumped_reused_epoch = bumped_reused_epoch;
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn last_solve_taffy_visits(&self) -> Option<usize> {
+        self.last_solve_taffy_visits
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn last_solve_bumped_reused_epoch(&self) -> bool {
+        self.last_solve_bumped_reused_epoch
+    }
+
+    /// Invalidates per-solve Taffy visit and virtual-grid identity tokens so post-commit
+    /// solves (such as `live_size`) never reuse a prior commit's `measure_grid_children` skip.
+    #[inline(always)]
+    pub(in crate::runtime) fn clear_solve_meta(&mut self) {
+        self.last_solve_taffy_visits = None;
+        self.same_grid_id = None;
+        self.same_grid_multi = false;
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn clear_same_grid(&mut self) {
+        self.same_grid_id = None;
+        self.same_grid_multi = false;
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn record_same_grid(&mut self, id: Option<NodeId>) {
+        if self.same_grid_multi {
+            return;
+        }
+        match (self.same_grid_id, id) {
+            (None, Some(gid)) => self.same_grid_id = Some(gid),
+            _ => {
+                self.same_grid_id = None;
+                self.same_grid_multi = true;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn is_same_grid(&self, id: NodeId) -> bool {
+        !self.same_grid_multi && self.same_grid_id == Some(id)
+    }
+
+    /// Returns `true` when this index is already synchronized with `old_nodes` and every node in
+    /// `nodes` maps to the exact same `(id, index)` pair, avoiding `rebuild` + `N` inserts.
+    /// Skips interior slots of in-place `same_path` [`ReusedSpan`]s whose ids were carried intact
+    /// from `old_nodes` at identical indices.
+    pub(in crate::runtime) fn reuse_if_same_ids(
+        &self,
+        old_nodes: &[Node],
+        nodes: &mut [Node],
+        reused: &[ReusedSpan],
+        mut resolve_id: impl FnMut(&str) -> NodeId,
+    ) -> bool {
+        let n = nodes.len();
+        if reused.is_empty() || !self.is_synced_len(n) || old_nodes.len() != n {
+            return false;
+        }
+        let mut cur = 0usize;
+        for span in reused {
+            if !span.same_path
+                || span.len == 0
+                || span.new_start != span.old_start
+                || span.new_start < cur
+                || span.new_start.checked_add(span.len).is_none_or(|e| e > n)
+            {
+                continue;
+            }
+            for j in cur..span.new_start {
+                let id = if nodes[j].id != NodeId(0) {
+                    nodes[j].id
+                } else {
+                    resolve_id(nodes[j].path.as_str())
+                };
+                nodes[j].id = id;
+                if id != old_nodes[j].id || self.get(&id).copied() != Some(j) {
+                    return false;
+                }
+            }
+            let r = span.new_start;
+            let rid = nodes[r].id;
+            if rid == NodeId(0) || rid != old_nodes[r].id || self.get(&rid).copied() != Some(r) {
+                return false;
+            }
+            cur = r + span.len;
+        }
+        for j in cur..n {
+            let id = if nodes[j].id != NodeId(0) {
+                nodes[j].id
+            } else {
+                resolve_id(nodes[j].path.as_str())
+            };
+            nodes[j].id = id;
+            if id != old_nodes[j].id || self.get(&id).copied() != Some(j) {
+                return false;
+            }
+        }
+        #[cfg(debug_assertions)]
+        for (j, (new_n, old_n)) in nodes.iter().zip(old_nodes).enumerate() {
+            debug_assert!(
+                new_n.id != NodeId(0)
+                    && new_n.id == old_n.id
+                    && self.get(&new_n.id).copied() == Some(j),
+                "reuse_if_same_ids mismatch at node {j}"
+            );
+        }
+        true
     }
 
     #[inline]
@@ -51,18 +232,24 @@ impl NodeIndex {
             + self.overflow.capacity() * size_of::<(NodeId, usize)>()
     }
 
-    pub(in crate::runtime) fn rest(&mut self, nodes: &[super::Node]) {
+    pub(in crate::runtime) fn rest(&mut self, nodes: &[Node]) {
         let target_slots = nodes.len().max(1).next_power_of_two();
         let slot_floor = (target_slots.saturating_mul(2)).max(64);
         let overflow_floor = (self.overflow.len().saturating_mul(2)).max(32);
         if self.slots.capacity() > slot_floor || self.overflow.capacity() > overflow_floor {
+            let was_synced = self.is_synced_len(nodes.len());
+            let saved_flags = self.committed_scan_flags;
             self.rebuild(nodes.len());
             for (i, n) in nodes.iter().enumerate() {
                 self.insert(n.id, i);
             }
+            if was_synced && self.len == nodes.len() {
+                self.synced_len = Some(nodes.len());
+                self.committed_scan_flags = saved_flags;
+            }
             self.slots.shrink_to(target_slots.max(64));
             let ov_cap = (self.overflow.len().saturating_mul(2)).max(16);
-            if self.overflow.capacity() > ov_cap {
+            if self.overflow.capacity() > crate::runtime::hash_usable_cap(ov_cap) {
                 self.overflow.shrink_to(ov_cap);
             }
         }

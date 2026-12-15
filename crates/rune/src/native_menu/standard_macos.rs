@@ -84,7 +84,7 @@ impl Drop for UnhandledGuard {
 
 /// The same keys-first route, before NSMenu handles a repeated key equivalent.
 pub(super) fn defer_event(event: &NSEvent, run: Arc<dyn Fn() + Send + Sync>) -> bool {
-    let (Some(mtm), Some(class)) = (MainThreadMarker::new(), AnyClass::get(c"WinitView")) else { return false };
+    let (Some(mtm), Some(class)) = (MainThreadMarker::new(), AnyClass::get(c"RuneView")) else { return false };
     // SAFETY: main thread; the event, window and view are retained.
     unsafe {
         let app = NSApplication::sharedApplication(mtm);
@@ -108,7 +108,7 @@ pub(crate) fn adopt() { hook_view_class(); }
 fn hook_view_class() {
     if !INSTALLED.with(Cell::get) || HOOKED.with(Cell::get) { return; }
     // Every Rune window's content view is a WinitView (or a per-instance subclass of it).
-    let Some(class) = AnyClass::get(c"WinitView") else { return };
+    let Some(class) = AnyClass::get(c"RuneView") else { return };
     for item in &ITEMS {
         let sel = Sel::register(&std::ffi::CString::new(item.action).expect("selector"));
         // SAFETY: runtime mutation on the main thread. The implementation has the exact

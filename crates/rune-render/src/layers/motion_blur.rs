@@ -16,6 +16,10 @@ use std::mem::{offset_of, size_of};
 use bytemuck::{Pod, Zeroable};
 use rune_core::BlendMode;
 
+pub use gpu::bind_entries;
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+pub use gpu::motion_blur_abi_hash;
+pub(crate) use gpu::compile_wgsl_now;
 pub use wgsl::{WGSL, source};
 
 /// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying shutter motion blur
@@ -345,9 +349,14 @@ const _: () = {
 /// Lazily compiled per-`(format, blend)` composite pipelines and dynamic-offset uniform slab for
 /// shutter motion-blurred layers.
 pub struct MotionBlurPipelines {
+    uber_key: Option<crate::pipelines::cache::UberKey>,
     layout: wgpu::PipelineLayout,
     mb_layout: wgpu::BindGroupLayout,
-    shader: Option<crate::dxbc::TrackedShader>,
+    shader: Option<crate::dxbc::Shaders>,
+    #[cfg(target_os = "windows")]
+    shaders_precompiled: bool,
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    last_built_precompiled: bool,
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,

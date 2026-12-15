@@ -127,7 +127,7 @@ impl RuntimeCore {
                 candidates.push((i, rank, pos, handler));
             }
         }
-        candidates.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+        candidates.sort_by_key(|c| std::cmp::Reverse((c.1, c.2)));
 
         let has_app = app.has_on_back_gesture();
         if candidates.is_empty() && !has_app {

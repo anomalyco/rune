@@ -952,6 +952,7 @@ impl PlatformNode {
         for<'a> F: FnOnce(NodeRef<'a>, &Arc<Context>) -> Result<T>,
     {
         self.with_tree_and_context(|tree, context| {
+            context.mark_tree_traversed();
             let node = self.node(tree)?;
             if node.supports_text_ranges() {
                 f(node, context)
@@ -964,7 +965,8 @@ impl PlatformNode {
     /// Rune: if this node is a long field ([`long_text`]), its range `f` picks, in its value's
     /// bytes.
     fn long_range(&self, f: impl FnOnce(Text, &TextSelection) -> (usize, usize)) -> Result<Option<ITextRangeProvider>> {
-        self.resolve(|node| {
+        self.resolve_with_context(|node, context| {
+            context.mark_tree_traversed();
             Ok(long_text(&node).map(|(text, selection)| {
                 let (a, b) = f(text, selection);
                 let (a, b) = (text.clamp(a.min(b)), text.clamp(a.max(b)));
@@ -1074,6 +1076,7 @@ impl PlatformNode {
         let vert = scroll_amount_action(vertical_amount, Action::ScrollUp, Action::ScrollDown)?;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let context = self.upgrade_context()?;
+            context.mark_tree_traversed();
             if context.is_placeholder.load(Ordering::SeqCst) {
                 return Err(element_not_enabled());
             }
@@ -1128,6 +1131,7 @@ impl PlatformNode {
         let vert = validate_scroll_percent(vertical_percent)?;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let context = self.upgrade_context()?;
+            context.mark_tree_traversed();
             if context.is_placeholder.load(Ordering::SeqCst) {
                 return Err(element_not_enabled());
             }
@@ -1241,6 +1245,9 @@ impl IRawElementProviderSimple_Impl for PlatformNode_Impl {
 
     fn GetPropertyValue(&self, property_id: UIA_PROPERTY_ID) -> Result<VARIANT> {
         self.resolve_with_tree_state_and_context(|node, state, context| {
+            if !node.is_root() {
+                context.mark_tree_traversed();
+            }
             let mut buffer = StringBuffer::acquire();
             let mut wrapper = NodeWrapper {
                 node: &node,
@@ -1298,6 +1305,15 @@ impl IRawElementProviderSimple_Impl for PlatformNode_Impl {
 impl IRawElementProviderFragment_Impl for PlatformNode_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
         self.resolve_with_context(|node, context| {
+            if matches!(
+                direction,
+                NavigateDirection_FirstChild
+                    | NavigateDirection_LastChild
+                    | NavigateDirection_NextSibling
+                    | NavigateDirection_PreviousSibling
+            ) {
+                context.mark_tree_traversed();
+            }
             let result = match direction {
                 NavigateDirection_Parent => node.filtered_parent(&filter_with_root_exception),
                 NavigateDirection_NextSibling => node.following_filtered_siblings(&filter).next(),
@@ -1334,6 +1350,9 @@ impl IRawElementProviderFragment_Impl for PlatformNode_Impl {
 
     fn BoundingRectangle(&self) -> Result<UiaRect> {
         self.resolve_with_context(|node, context| {
+            if !node.is_root() {
+                context.mark_tree_traversed();
+            }
             let rect = node.bounding_box().map_or(UiaRect::default(), |rect| {
                 let client_top_left = context.client_top_left();
                 UiaRect {
@@ -1373,6 +1392,7 @@ impl IRawElementProviderFragment_Impl for PlatformNode_Impl {
 impl IRawElementProviderFragmentRoot_Impl for PlatformNode_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
         self.resolve_with_context(|node, context| {
+            context.mark_tree_traversed();
             let client_top_left = context.client_top_left();
             let point = Point::new(x - client_top_left.x, y - client_top_left.y);
             let point = node.transform().inverse() * point;
@@ -1475,7 +1495,10 @@ macro_rules! patterns {
     ))),+) => {
         impl PlatformNode_Impl {
             fn pattern_provider(&self, pattern_id: UIA_PATTERN_ID) -> Result<IUnknown> {
-                self.resolve(|node| {
+                self.resolve_with_context(|node, context| {
+                    if !node.is_root() {
+                        context.mark_tree_traversed();
+                    }
                     let mut buffer = StringBuffer::acquire();
                     let wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
                     match pattern_id {
@@ -1519,7 +1542,10 @@ macro_rules! patterns {
         $(#[allow(non_snake_case)]
         impl $provider_interface_impl for PlatformNode_Impl {
             $(fn $com_getter(&self) -> Result<$com_type> {
-                self.resolve(|node| {
+                self.resolve_with_context(|node, context| {
+                    if !node.is_root() || matches!($pattern_id, UIA_ScrollPatternId) {
+                        context.mark_tree_traversed();
+                    }
                     let mut buffer = StringBuffer::acquire();
                     #[allow(unused_mut)]
                     let mut wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
@@ -2175,6 +2201,7 @@ patterns! {
         fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
             let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.resolve_with_context(|node, context| {
+                    context.mark_tree_traversed();
                     Ok(long_text(&node).map(|(text, s)| {
                         let client_top_left = context.client_top_left();
                         let pt = Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
@@ -2228,7 +2255,8 @@ patterns! {
 
         fn GetCaretRange(&self, is_active: *mut BOOL) -> Result<ITextRangeProvider> {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let long_caret = self.resolve(|node| {
+                let long_caret = self.resolve_with_context(|node, context| {
+                    context.mark_tree_traversed();
                     Ok(long_text(&node).map(|(text, s)| {
                         if !is_active.is_null() {
                             unsafe { *is_active = node.is_focused().into() };

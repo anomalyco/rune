@@ -83,6 +83,7 @@ mod native {
         use std::io::{self, Read, Write};
         use std::os::unix::io::FromRawFd;
         use std::os::unix::process::CommandExt;
+        #[cfg(target_os = "linux")]
         use std::path::PathBuf;
         use std::process::{Command, Stdio};
         use std::time::Duration;
@@ -92,7 +93,9 @@ mod native {
             take_prev_pid,
         };
 
-        use super::{CHILD_MODE, assert_single_threaded, scratch_dir};
+        #[cfg(target_os = "linux")]
+        use super::scratch_dir;
+        use super::{CHILD_MODE, assert_single_threaded};
 
         #[allow(unsafe_code)]
         fn make_pipe() -> (i32, i32) {

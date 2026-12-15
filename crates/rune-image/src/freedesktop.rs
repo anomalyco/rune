@@ -109,7 +109,7 @@ impl ImageCache {
         &self, names: &[&str], theme: Option<&str>, size_pt: f32, scale: f32, data_dirs: Vec<std::path::PathBuf>,
     ) -> Image {
         let (nominal_px, scale_int, raster_px) = themed_icon_dims(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(&themed_icon_id(names, theme, nominal_px, scale_int, raster_px));
         hash.update(b"\0dirs\0");
         for dir in &data_dirs { hash.update(dir.as_os_str().as_encoded_bytes()); hash.update(&[0]); }
@@ -148,7 +148,7 @@ pub(crate) fn themed_icon_dims(size_pt: f32, scale: f32) -> (u32, u32, u32) {
 }
 
 fn themed_icon_id(names: &[&str], theme: Option<&str>, nominal_px: u32, scale_int: u32, raster_px: u32) -> super::ImageId {
-    let mut hash = blake3::Hasher::new();
+    let mut hash = rune_core::blake3::Hasher::new();
     hash.update(b"rune-themed-icon\0");
     hash.update(&(names.len() as u64).to_le_bytes());
     for name in names { hash.update(name.as_bytes()); hash.update(&[0]); }

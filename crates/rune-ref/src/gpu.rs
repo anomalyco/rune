@@ -71,12 +71,12 @@ pub const DEFAULT_TOLERANCE: u8 = 2;
 /// draws into `Rgba8UnormSrgb` accumulate up to 3 LSB against the CPU oracle, whereas AMD Radeon
 /// DX12, WARP DX12, and Apple M4 Pro / Metal stay within 2 LSB. Single draws stay within 2 LSB on
 /// every measured adapter. NVIDIA under Vulkan is not measured and stays at 2 until measured.
-const MEASURED_COMPOSITE_TOLERANCE: [(wgpu::Backend, u32, u8); 1] =
-    [(wgpu::Backend::Dx12, 0x10DE, 3)];
+const MEASURED_COMPOSITE_TOLERANCE: [(rune_gpu::Backend, u32, u8); 1] =
+    [(rune_gpu::Backend::Dx12, 0x10DE, 3)];
 
 /// Composite per-channel tolerance for `info`: 3 for NVIDIA under DX12 (vendor `0x10DE`), and 2
 /// everywhere else. Single-primitive checks always stay at [`DEFAULT_TOLERANCE`] (2).
-pub fn composite_tolerance(info: &wgpu::AdapterInfo) -> u8 {
+pub fn composite_tolerance(info: &rune_gpu::AdapterInfo) -> u8 {
     MEASURED_COMPOSITE_TOLERANCE
         .iter()
         .find(|&&(backend, vendor, _)| backend == info.backend && vendor == info.vendor)
@@ -131,7 +131,7 @@ impl GpuRenderer {
         Gpu::test_headless().map(Self::from_gpu)
     }
 
-    pub fn adapter_info(&self) -> wgpu::AdapterInfo {
+    pub fn adapter_info(&self) -> rune_gpu::AdapterInfo {
         self.gpu.adapter.get_info()
     }
 

@@ -435,6 +435,8 @@ fn drop_onto_default_300ms_dwell_delays_latch_and_resets_across_targets() {
     assert!(rt.state.drag.tab_shift(1, None, false)[0] < 0.0, "sibling still shifts during quick sweep");
     rt.pointer_up(bx_mid, ay);
     rt.frame(DT);
+    rt.settle_all();
+    rt.frame(DT);
     assert!(rt.state.drops_onto.is_empty(), "early release must not fire on_drop_onto");
     assert_eq!(rt.state.reorders, [TabReorder { id: "a".into(), from: 0, to: 1 }]);
 
@@ -739,6 +741,8 @@ fn lazy_strip_over_band_past_respects_per_tab_allow_drop_onto_overrides() {
     rt.frame(DT);
     assert_eq!(rt.state.drag.drop_onto_target(), Some(2));
     rt.pointer_up(x2, y0);
+    rt.frame(DT);
+    rt.settle_all();
     rt.frame(DT);
     assert_eq!(rt.state.drops_onto.len(), 1);
     assert_eq!(rt.state.drops_onto[0].id, "t0");

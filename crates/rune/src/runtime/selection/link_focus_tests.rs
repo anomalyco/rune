@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Cx, El, Env, Key, KeyEvent, Link, LinkFocusHandler, Mods, Runtime, TextStyle, Transition,
-    accesskit, col, el, text,
+    col, el, text,
 };
 
 fn approx_rect(got: [f32; 4], want: [f32; 4], label: &str) {
@@ -246,14 +246,14 @@ fn link_focus_programmatic_tx_focus_blur_and_a11y_focus() {
 
     // 5. AccessKit Action::Focus lands on link 1 and switches directly to link 2.
     rt.state.log.clear();
-    assert!(rt.accessibility_action("l1", accesskit::Action::Focus, None));
+    assert!(rt.accessibility_action("l1", rune_a11y::Action::Focus, None));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.log.len(), 1);
     assert_eq!(rt.state.log[0].0.as_deref(), Some("l1"));
     approx_rect(rt.state.log[0].1.expect("a11y l1 rect"), r1, "a11y l1");
 
     rt.state.log.clear();
-    assert!(rt.accessibility_action("l2", accesskit::Action::Focus, None));
+    assert!(rt.accessibility_action("l2", rune_a11y::Action::Focus, None));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.log.len(), 1);
     assert_eq!(rt.state.log[0].0.as_deref(), Some("l2"));
@@ -374,7 +374,7 @@ fn link_focus_single_text_wrap_multiline_live_only_zero_cost_and_sizes() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
     }
     assert!(std::mem::size_of::<crate::el::TextCold>() <= 96);
     assert!(std::mem::size_of::<crate::el::Handlers>() <= 128);

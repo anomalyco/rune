@@ -40,13 +40,8 @@ impl<S: 'static> Runtime<S> {
     /// `dt` to all motion after).
     #[inline(always)]
     pub fn frame_after_gap(&mut self, gap: f64) -> bool {
-        let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
         self.drain_headless_handle_updates();
-        let out = self.with_scoped_driver(|core, app| {
-            let step = crate::frame::clock::split(gap, core.animating);
-            core.clock += (gap - step.total()).max(0.0);
-            core.frame_split(app, step.catch_up, step.dt)
-        });
+        let out = self.with_scoped_driver(|core, app| core.frame_after_gap(app, gap));
         self.drain_headless_shared_windows();
         self.run_headless_on_ready();
         self.poll_headless_quit_cleanup();
@@ -162,6 +157,9 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.core().backdrop_filters()
     }
+    pub(crate) fn effect_backdrops(&self) -> &[crate::render::EffectBackdropDraw] {
+        self.core().effect_backdrops()
+    }
     #[inline]
     pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] {
         self.core().presence_blur_cohort()
@@ -254,6 +252,12 @@ impl<S: 'static> Runtime<S> {
         self.core().animating
     }
 
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn text_fill_only_animating(&self) -> bool {
+        self.core().text_fill_only_animating()
+    }
+
     /// Whether the last frame's commit landed every track via [`Tx::settle`](crate::Tx::settle)
     /// (`Runtime::settled`).
     #[inline(always)]
@@ -268,19 +272,7 @@ impl<S: 'static> Runtime<S> {
     /// at once.
     #[inline(always)]
     pub fn next_wake(&self) -> Option<std::time::Duration> {
-        let deadline = self.wake_deadline()?;
-        if !deadline.is_finite() {
-            return None;
-        }
-        let left = deadline - self.clock();
-        if !left.is_finite() {
-            return None;
-        }
-        if left <= 0.0 {
-            return Some(std::time::Duration::ZERO);
-        }
-        let wait = std::time::Duration::try_from_secs_f64(left).unwrap_or(std::time::Duration::MAX);
-        Some(wait.max(std::time::Duration::from_nanos(1)))
+        self.core().next_wake_duration(self.wake_deadline())
     }
 
     /// The native window or overlay's frame counts; `None` headless.
@@ -497,6 +489,63 @@ impl<S: 'static> Runtime<S> {
 }
 
 impl crate::runtime::RuntimeCore {
+    #[inline(never)]
+    pub(crate) fn frame_after_gap(&mut self, app: &mut dyn AppDriver, gap: f64) -> bool {
+        let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+        let step = crate::frame::clock::split(gap, self.animating);
+        self.clock += (gap - step.total()).max(0.0);
+        self.frame_split(app, step.catch_up, step.dt)
+    }
+
+    #[inline(never)]
+    pub(crate) fn set_wall_time_core(&mut self, at: crate::time::SystemTime) {
+        let clock = self.clock;
+        self.frame.set_virtual_wall_time(at, clock);
+    }
+
+    #[inline(never)]
+    pub(crate) fn advance_wall_time_core(&mut self, by: std::time::Duration) {
+        let clock = self.clock;
+        self.frame.advance_virtual_wall_time(by, clock);
+    }
+
+    #[inline(never)]
+    pub(crate) fn wall_time_core(&self) -> crate::time::SystemTime {
+        self.frame.wall_now(self.clock)
+    }
+
+    #[inline(never)]
+    pub(crate) fn set_system_caret_blink_secs(&mut self, period: Option<(f64, f64)>) {
+        let timing = period.and_then(|(on, off)| {
+            crate::platform::caret_blink::CaretBlinkTiming::from_secs(on, off)
+        });
+        self.set_system_caret_blink(timing);
+    }
+
+    #[inline(never)]
+    pub(crate) fn system_caret_blink_secs(&self) -> Option<(f64, f64)> {
+        self.host
+            .system_caret_blink()
+            .map(crate::platform::caret_blink::CaretBlinkTiming::as_secs_pair)
+    }
+
+    #[inline(never)]
+    pub(crate) fn next_wake_duration(&self, deadline: Option<f64>) -> Option<std::time::Duration> {
+        let deadline = deadline?;
+        if !deadline.is_finite() {
+            return None;
+        }
+        let left = deadline - self.clock;
+        if !left.is_finite() {
+            return None;
+        }
+        if left <= 0.0 {
+            return Some(std::time::Duration::ZERO);
+        }
+        let wait = std::time::Duration::try_from_secs_f64(left).unwrap_or(std::time::Duration::MAX);
+        Some(wait.max(std::time::Duration::from_nanos(1)))
+    }
+
     /// Nondestructive cumulative `LayoutBoundary` remount admission and seven blocker counters
     /// tagged with this runtime's internal producer identity (excluding last-commit visit fields).
     #[cfg(any(test, not(target_arch = "wasm32")))]

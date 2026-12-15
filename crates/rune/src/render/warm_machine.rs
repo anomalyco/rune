@@ -347,7 +347,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             *state = State::NotStarted { draining: draining.saturating_sub(1) };
         }
         (State::Running { linger, discarded, workers }, Event::WorkerExited) => {
-            *state = State::Running { linger, discarded, workers: workers.saturating_sub(1) };
+            let remaining = workers.saturating_sub(1);
+            if remaining == 0 {
+                *state = State::NotStarted { draining: 0 };
+                fx.push(Effect::NotifyWaiters);
+            } else {
+                *state = State::Running { linger, discarded, workers: remaining };
+            }
         }
         (State::Parked { until, workers }, Event::WorkerExited) => {
             *state = State::Parked { until, workers: workers.saturating_sub(1) };

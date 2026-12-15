@@ -31,7 +31,7 @@ const PARTIAL_CLIP_EPS: f32 = 0.5;
 
 /// Active Linux display backend backing an attached [`NativeView`](super::super::NativeView) slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum LinuxBackendKind {
     X11,
     Wayland,
