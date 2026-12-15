@@ -744,9 +744,10 @@ impl Glides {
                 Glide { rest: m.rest, k: m.k, rest_px, from, to: from, span: m.by, seen: 0, self_origin, off_d: off_d_rest, follow, parent: parent_rest }
             }
         };
+        let rigid_sub = [(eff_shift[0] - round(rigid[0])).abs() > RIGID_EPS, (eff_shift[1] - round(rigid[1])).abs() > RIGID_EPS];
         let (out, rest) = snap_with_shift_cap(r, m.by, rigid, eff_shift, parent.map(|p| p.rest), cap_thin, |k, c| {
             g.to[k] = c;
-            g.at(k, c, m.by[k], follow[k])
+            if rigid_sub[k % 2] { g.from[k] = c; c } else { g.at(k, c, m.by[k], follow[k]) }
         });
         (g.seen, g.follow, g.parent) = (self.frame, follow, parent_rest);
         self.glides.insert(id, g);

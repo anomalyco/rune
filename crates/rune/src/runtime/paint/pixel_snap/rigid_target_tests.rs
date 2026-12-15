@@ -833,3 +833,30 @@ fn targeted_rigid_release_is_monotone_and_lands_at_rest_without_settling_tail() 
         assert!(!g.has_active_rigid(id), "case {idx}: rigid track must be idle at Rest");
     }
 }
+
+#[test]
+fn glides_under_subpixel_rigid_shift_stay_bit_exact_without_double_phase_ease() {
+    let id = NodeId(950);
+    let mut g = Glides::default();
+    let rest = [0.0, 517.0, 240.0, 545.0];
+    let r0 = [0.0, 35.0, 300.0, 70.0];
+
+    // Frame 0: layout starts animating by +13.75 px (11 pt @ 1.25x) from an integer starting grid.
+    g.begin_frame(0.0, [300.0, 320.0]);
+    let m0 = super::Motion { by: [0.0, 13.75, 0.0, 13.75], rest, k: 1.0 };
+    let (out0, _) = g.glide(id, m0, r0, super::RigidSnap::rigid_only([0.0, -625.0]), None);
+    assert_eq!(out0, r0);
+
+    // Bottom-clamped target-locked RigidGlide holds rigid_corr = +0.25 px while m.by decays.
+    // Stationary screen edges must stay bit-exact at [35.0, 70.0] with zero double phase drift,
+    // including across exact integer-crossing steps (by_y = 4.0 -> rigid_y = -615.25, eff = -615.0).
+    for (step, &by_y) in [10.5_f32, 7.25, 4.0, 2.25, 0.5, 0.0].iter().enumerate() {
+        g.begin_frame((step as f64 + 1.0) / 60.0, [300.0, 320.0]);
+        let rigid_y = -611.25 - by_y;
+        let eff_y = rigid_y + 0.25;
+        let m = super::Motion { by: [0.0, by_y, 0.0, by_y], rest, k: 1.0 };
+        let (out, _) = g.glide(id, m, r0, super::RigidSnap::with_shift([0.0, rigid_y], [0.0, eff_y]), None);
+        assert_eq!(out[1], 35.0, "step={step} by_y={by_y}: top edge drifted from 35.0 to {}", out[1]);
+        assert_eq!(out[3], 70.0, "step={step} by_y={by_y}: bottom edge drifted from 70.0 to {}", out[3]);
+    }
+}

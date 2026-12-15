@@ -502,7 +502,9 @@ impl RuntimeCore {
         swap_twin(&mut self.hit.drop_hits, &mut k.drop, false, 32);
         swap_twin(&mut self.paint.inh_clips, &mut k.inh_clips, true, 32);
         swap_twin(&mut self.paint.inh_cold, &mut k.inh_cold, true, 32);
-        swap_twin(&mut self.paint.inh_mods, &mut k.inh_mods, true, 32);
+        swap(&mut self.paint.inh_mods, &mut k.inh_mods); self.paint.inh_mods.clear();
+        let mod_need = k.inh_mods.len().max(usize::from(!self.tree.nodes.is_empty()));
+        reserve_twin_headroom(&mut self.paint.inh_mods, mod_need, 32);
         self.paint.inh_mods_anim_base = None;
         swap_twin(&mut k.shift_origins, &mut k.prev_shift_origins, true, 32);
         swap_twin(&mut k.pages, &mut k.prev_pages, true, 64);
@@ -531,7 +533,7 @@ impl RuntimeCore {
         k.clip_remap.resize(k.inh_clips.len(), 0);
         k.cold_remap.clear();
         k.cold_remap.resize(k.inh_cold.len(), 0);
-        k.mod_remap.clear();
+        k.mod_remap.clear(); reserve_twin_headroom(&mut k.mod_remap, mod_need, 32);
         k.mod_remap.resize(k.inh_mods.len(), 0);
         k.origin_remap.clear();
         k.origin_remap.resize(k.prev_shift_origins.len(), 0);
