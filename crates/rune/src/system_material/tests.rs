@@ -960,7 +960,7 @@ fn slots_match_draws_and_static_settle_flag_drop_transactions_on_static_material
         backdrop: None,
         backdrop_cutout_digest: 0,
     };
-    let resolve = |m| Mode::Legacy.resolve_with(m, true, false);
+    let resolve = |m, _| Mode::Legacy.resolve_with(m, true, false);
     assert!(slots_match_draws(&[slot, spare], &[draw], 2.0, resolve));
     assert!(!slots_match_draws(&[slot], &[draw], 1.0, resolve), "scale change updates points");
     assert!(!slots_match_draws(&[slot], &[MaterialDraw { rect: [22.0, 40.0, 200.0, 100.0], ..draw }], 2.0, resolve));

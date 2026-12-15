@@ -21,13 +21,13 @@ use crate::Color;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) use params::{BoundedMaskCache, build_fade_mask_pixels};
 #[cfg(any(test, all(target_os = "macos", feature = "macos-backdrop")))]
-pub(crate) use params::{
-    BackdropColorMatrix, BackdropCutout, backdrop_color_matrix, backdrop_tone_matrix,
-};
+pub(crate) use params::{BackdropColorMatrix, BackdropFilterSpec, backdrop_filter_plan};
 #[cfg(test)]
-pub(crate) use params::{DEFAULT_BACKDROP_BLUR, MAX_MATERIAL_BLUR, MAX_MATERIAL_BRIGHTNESS};
 pub(crate) use params::{
-    BackdropConfig, FadeMaskKey, backdrop_cutout_digest, compute_backdrop_cutouts,
+    DEFAULT_BACKDROP_BLUR, MAX_MATERIAL_BLUR, MAX_MATERIAL_BRIGHTNESS, backdrop_color_matrix,
+};
+pub(crate) use params::{
+    BackdropConfig, FadeMaskKey, backdrop_mask_digest, compute_backdrop_mask,
     visual_effect_config,
 };
 #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
@@ -332,7 +332,7 @@ pub(crate) fn slots_match_draws_by(
     slot_at: impl Fn(usize) -> MaterialSlotState,
     draws: &[MaterialDraw],
     scale: f32,
-    mut resolve: impl FnMut(SystemMaterial) -> SystemMaterial,
+    mut resolve: impl FnMut(SystemMaterial, MaterialParams) -> SystemMaterial,
 ) -> bool {
     let draws = &draws[..draws.len().min(MAX_NATIVE_MATERIALS_CAP)];
     if slot_count > 128 {
@@ -342,7 +342,8 @@ pub(crate) fn slots_match_draws_by(
     if shown_count != draws.len() {
         return false;
     }
-    let resolved: Vec<SystemMaterial> = draws.iter().map(|d| resolve(d.material)).collect();
+    let resolved: Vec<SystemMaterial> =
+        draws.iter().map(|d| resolve(d.material, d.params)).collect();
     let mut matched = 0u128;
     for (draw_idx, (draw, &material)) in draws.iter().zip(&resolved).enumerate() {
         let (frame, radius) = draw.points(scale);
@@ -365,8 +366,8 @@ pub(crate) fn slots_match_draws_by(
                     (uf, ur, ua)
                 })
                 .collect();
-            let cutouts = compute_backdrop_cutouts(frame, &upper);
-            backdrop_cutout_digest(&cutouts)
+            let mask = compute_backdrop_mask(frame, &upper);
+            backdrop_mask_digest(&mask)
         } else {
             0
         };
@@ -396,7 +397,7 @@ pub(crate) fn slots_match_draws(
     slots: &[MaterialSlotState],
     draws: &[MaterialDraw],
     scale: f32,
-    resolve: impl FnMut(SystemMaterial) -> SystemMaterial,
+    resolve: impl FnMut(SystemMaterial, MaterialParams) -> SystemMaterial,
 ) -> bool {
     slots_match_draws_by(slots.len(), |i| slots[i], draws, scale, resolve)
 }
@@ -592,6 +593,28 @@ impl Mode {
             }
             other => other,
         }
+    }
+
+    /// Resolves the native material for a specific draw `(material, params)`, falling back from
+    /// `Backdrop` to `Popover` if `params` requires tone roll-off filters (`highlights` /
+    /// `shadows`) and `has_backdrop_tone` is false.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn resolve_draw_with(
+        self,
+        material: SystemMaterial,
+        params: MaterialParams,
+        has_glass: bool,
+        has_backdrop: bool,
+        has_backdrop_tone: bool,
+    ) -> SystemMaterial {
+        let resolved = self.resolve_with(material, has_glass, has_backdrop);
+        if resolved == SystemMaterial::Backdrop
+            && BackdropConfig::from_params(params).needs_tone_filters()
+            && !has_backdrop_tone
+        {
+            return SystemMaterial::Popover;
+        }
+        resolved
     }
 }
 

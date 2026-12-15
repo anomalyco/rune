@@ -4,6 +4,7 @@
 
 use super::SystemMaterial;
 use crate::Color;
+use crate::native_view::cutout::{ClipCutout, ClipMask, MaskPlan};
 
 /// Maximum backdrop saturation multiplier supported by [`MaterialParams::saturation`].
 pub(crate) const MAX_MATERIAL_SATURATION: f32 = 4.0;
@@ -587,31 +588,18 @@ pub(crate) struct BackdropConfig {
 impl BackdropConfig {
     pub(crate) const fn from_params(params: MaterialParams) -> Self {
         Self {
-            blur: match params.blur {
-                Some(v) => v,
-                None => DEFAULT_BACKDROP_BLUR,
-            },
-            saturation: match params.saturation {
-                Some(v) => v,
-                None => 1.0,
-            },
-            brightness: match params.brightness {
-                Some(v) => v,
-                None => 1.0,
-            },
-            lift: match params.lift {
-                Some(v) => v,
-                None => 0.0,
-            },
-            highlights: match params.highlights {
-                Some(v) => v,
-                None => 1.0,
-            },
-            shadows: match params.shadows {
-                Some(v) => v,
-                None => 0.0,
-            },
+            blur: match params.blur { Some(v) => v, None => DEFAULT_BACKDROP_BLUR },
+            saturation: match params.saturation { Some(v) => v, None => 1.0 },
+            brightness: match params.brightness { Some(v) => v, None => 1.0 },
+            lift: match params.lift { Some(v) => v, None => 0.0 },
+            highlights: match params.highlights { Some(v) => v, None => 1.0 },
+            shadows: match params.shadows { Some(v) => v, None => 0.0 },
         }
+    }
+
+    /// Whether `config` requests selective highlight or shadow roll-off filters.
+    pub(crate) fn needs_tone_filters(self) -> bool {
+        self.highlights < 1.0 - 1e-6 || self.shadows > 1e-6
     }
 }
 
@@ -645,86 +633,158 @@ pub(crate) fn backdrop_color_matrix(config: BackdropConfig) -> Option<BackdropCo
     ]))
 }
 
-/// Builds the optional highlight/shadow dynamic-range roll-off `colorMatrix` mapping `[0, 1]`
-/// linearly into `[shadows, highlights]`, or `None` when both endpoints are unclamped
-/// (`shadows == 0` and `highlights == 1`).
+/// One declarative stage in a [`SystemMaterial::Backdrop`] QuartzCore `CAFilter` chain.
 #[cfg_attr(not(any(test, all(target_os = "macos", feature = "macos-backdrop"))), allow(dead_code))]
-pub(crate) fn backdrop_tone_matrix(config: BackdropConfig) -> Option<BackdropColorMatrix> {
-    let floor = config.shadows.clamp(0.0, 1.0);
-    let ceiling = config.highlights.clamp(0.0, 1.0);
-    if floor <= 1e-6 && (1.0 - ceiling).abs() <= 1e-6 {
-        return None;
-    }
-    let (lo, hi) = if floor <= ceiling {
-        (floor, ceiling)
-    } else {
-        let mid = 0.5 * (floor + ceiling);
-        (mid, mid)
-    };
-    let scale = hi - lo;
-    Some(BackdropColorMatrix([
-        scale, 0.0,   0.0,   0.0, lo,
-        0.0,   scale, 0.0,   0.0, lo,
-        0.0,   0.0,   scale, 0.0, lo,
-        0.0,   0.0,   0.0,   1.0, 0.0,
-    ]))
-}
-
-/// One overlapping upper [`SystemMaterial::Backdrop`] cutout rectangle expressed in a lower
-/// backdrop's local window-point coordinate space, with its corner radius in points.
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct BackdropCutout {
-    pub(crate) rect: [f64; 4],
-    pub(crate) radius: f64,
+pub(crate) enum BackdropFilterSpec {
+    /// Gaussian blur (`gaussianBlur`, `inputRadius` in window points, `inputNormalizeEdges`).
+    GaussianBlur { radius: f32 },
+    /// Rec. 709 saturation, brightness gain, and additive lift (`colorMatrix`).
+    ColorMatrix(BackdropColorMatrix),
+    /// Selective luminance peak compression (`compressLuminance`, `inputAmount` in `0.0..=1.0`)
+    /// rolling off highlights without linearly scaling dark regions.
+    CompressLuminance { amount: f32 },
+    /// Colour inversion (`colorInvert`) used to sandwich `CompressLuminance` around the shadow
+    /// end so deep shadows lift without blowing out highlights.
+    ColorInvert,
 }
 
-/// Computes local-space cutouts punched out of `lower_rect` (`[x, y, w, h]` in window points) by
-/// higher paint-order `Backdrop` draws `(rect, radius, alpha)` whose interior strictly intersects
-/// `lower_rect`.
+/// Builds the ordered QuartzCore filter chain for `config`:
+/// 1. `GaussianBlur` when `blur > 0`.
+/// 2. Rec. 709 `ColorMatrix` strictly for `saturation` + `brightness` + `lift` when non-identity.
+/// 3. Selective `highlights` roll-off via `CompressLuminance { amount: 1.0 - highlights }`.
+/// 4. Selective `shadows` lift via the `ColorInvert` -> `CompressLuminance { amount: shadows }`
+///    -> `ColorInvert` sandwich.
+#[cfg_attr(not(any(test, all(target_os = "macos", feature = "macos-backdrop"))), allow(dead_code))]
+pub(crate) fn backdrop_filter_plan(config: BackdropConfig) -> Vec<BackdropFilterSpec> {
+    let mut specs = Vec::with_capacity(6);
+    if config.blur > 0.0 {
+        specs.push(BackdropFilterSpec::GaussianBlur { radius: config.blur });
+    }
+    if let Some(mat) = backdrop_color_matrix(config) {
+        specs.push(BackdropFilterSpec::ColorMatrix(mat));
+    }
+    let hi_amount = (1.0 - config.highlights.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    if hi_amount > 1e-6 {
+        specs.push(BackdropFilterSpec::CompressLuminance { amount: hi_amount });
+    }
+    let sh_amount = config.shadows.clamp(0.0, 1.0);
+    if sh_amount > 1e-6 {
+        specs.push(BackdropFilterSpec::ColorInvert);
+        specs.push(BackdropFilterSpec::CompressLuminance { amount: sh_amount });
+        specs.push(BackdropFilterSpec::ColorInvert);
+    }
+    specs
+}
+
+/// Edge-trim tolerance in window points matching `native_view::cutout::CLIP_EDGE_EPS`.
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-pub(crate) fn compute_backdrop_cutouts(
+const BACKDROP_CLIP_EDGE_EPS: f64 = 0.01;
+
+/// Computes the union-aware [`ClipMask`] punched out of `lower_rect` (`[x, y, w, h]` in window
+/// points) by higher paint-order `Backdrop` draws `(rect, radius, alpha)` whose interior strictly
+/// intersects `lower_rect`.
+///
+/// Reuses `native_view::cutout::ClipMask`: pairwise-disjoint cutouts use even-odd rounded rects,
+/// while overlapping upper cutouts decompose via exact boolean rectangle subtraction
+/// (`MaskPlan::DisjointVisibleRects`, non-zero fill) so overlapping upper backdrops never cancel
+/// under even-odd parity and re-expose the lower backdrop.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn compute_backdrop_mask(
     lower_rect: [f64; 4],
     upper_backdrops: &[([f64; 4], f64, f64)],
-) -> Vec<BackdropCutout> {
+) -> ClipMask {
     let [lx, ly, lw, lh] = lower_rect;
-    if lw <= 0.0 || lh <= 0.0 {
-        return Vec::new();
+    if lw <= 0.0 || lh <= 0.0 || upper_backdrops.is_empty() {
+        return ClipMask::default();
     }
-    let lx1 = lx + lw;
-    let ly1 = ly + lh;
-    let mut out = Vec::new();
+    let mut cutouts = Vec::with_capacity(upper_backdrops.len());
     for &([ux, uy, uw, uh], ur, alpha) in upper_backdrops {
         if alpha <= 0.0 || uw <= 0.0 || uh <= 0.0 {
             continue;
         }
-        let ux1 = ux + uw;
-        let uy1 = uy + uh;
-        if ux < lx1 && ux1 > lx && uy < ly1 && uy1 > ly {
-            let radius = ur.max(0.0).min(uw.min(uh) * 0.5);
-            out.push(BackdropCutout { rect: [ux - lx, uy - ly, uw, uh], radius });
+        let raw_x0 = ux - lx;
+        let raw_y0 = uy - ly;
+        let raw_x1 = raw_x0 + uw;
+        let raw_y1 = raw_y0 + uh;
+        if !raw_x0.is_finite() || !raw_y0.is_finite() || !raw_x1.is_finite() || !raw_y1.is_finite()
+        {
+            continue;
         }
+        let x0 = raw_x0.max(0.0);
+        let y0 = raw_y0.max(0.0);
+        let x1 = raw_x1.min(lw);
+        let y1 = raw_y1.min(lh);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        let clip_l = x0 > raw_x0 + BACKDROP_CLIP_EDGE_EPS;
+        let clip_t = y0 > raw_y0 + BACKDROP_CLIP_EDGE_EPS;
+        let clip_r = x1 < raw_x1 - BACKDROP_CLIP_EDGE_EPS;
+        let clip_b = y1 < raw_y1 - BACKDROP_CLIP_EDGE_EPS;
+        let base_r = if ur.is_finite() { ur.max(0.0).min(uw.min(uh) * 0.5) } else { 0.0 };
+        let mut radii = [
+            if clip_l || clip_t { 0.0 } else { base_r },
+            if clip_r || clip_t { 0.0 } else { base_r },
+            if clip_r || clip_b { 0.0 } else { base_r },
+            if clip_l || clip_b { 0.0 } else { base_r },
+        ];
+        let mut f = 1.0_f64;
+        for (sum, span) in [
+            (radii[0] + radii[1], w),
+            (radii[3] + radii[2], w),
+            (radii[0] + radii[3], h),
+            (radii[1] + radii[2], h),
+        ] {
+            if sum > span && sum > 0.0 {
+                f = f.min(span / sum);
+            }
+        }
+        if f < 1.0 {
+            radii = radii.map(|v| v * f);
+        }
+        cutouts.push(ClipCutout { rect: [x0, y0, w, h], radii });
     }
-    out
+    ClipMask::new(lw, lh, cutouts)
 }
 
-/// Deterministic digest of a backdrop slot's active overlap cutouts (`0` when unmasked).
+/// Deterministic digest of a backdrop slot's resolved [`ClipMask`] (`0` when [`MaskPlan::None`]).
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-pub(crate) fn backdrop_cutout_digest(cutouts: &[BackdropCutout]) -> u64 {
-    if cutouts.is_empty() {
+pub(crate) fn backdrop_mask_digest(mask: &ClipMask) -> u64 {
+    if matches!(mask.plan, MaskPlan::None) {
         return 0;
     }
+    #[inline]
+    fn mix_u64(h: &mut u64, v: u64) {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    #[inline]
+    fn mix_f64(h: &mut u64, v: f64) {
+        mix_u64(h, if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() });
+    }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |v: f64| {
-        let bits = if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
-        h ^= bits;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    for c in cutouts {
-        for v in c.rect {
-            mix(v);
+    match &mask.plan {
+        MaskPlan::None => return 0,
+        MaskPlan::FullyOccluded => mix_u64(&mut h, 1),
+        MaskPlan::EvenOddCutouts => {
+            mix_u64(&mut h, 2);
+            for c in &mask.cutouts {
+                for v in c.rect.into_iter().chain(c.radii) {
+                    mix_f64(&mut h, v);
+                }
+            }
         }
-        mix(c.radius);
+        MaskPlan::DisjointVisibleRects(rects) => {
+            mix_u64(&mut h, 3);
+            for r in rects {
+                for v in *r {
+                    mix_f64(&mut h, v);
+                }
+            }
+        }
     }
     if h == 0 { 1 } else { h }
 }

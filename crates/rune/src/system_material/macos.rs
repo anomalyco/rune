@@ -36,7 +36,7 @@ use objc2::{msg_send, sel};
 use std::{cell::Cell, rc::Rc};
 #[cfg(test)]
 pub(super) use views::make_view;
-use views::{backdrop_available_runtime, glass_effect_class, metal_layer, retain_content_view};
+use views::{backdrop_availability_runtime, glass_effect_class, metal_layer, retain_content_view};
 
 /// The host view: flipped, so frames come straight from Rune's top-left points, never hit by
 /// pointer events, and hidden from AppKit accessibility so backdrop effect views neither appear
@@ -111,6 +111,9 @@ pub(crate) struct Materials {
     /// Consecutive frames where every shown native material kept the exact same geometry, corner
     /// radius/curve, alpha, visual-effect config, fade mask, and owner.
     static_frames: u8,
+    /// Latched true if runtime `CABackdropLayer` / `CAFilter` setup ever fails so subsequent
+    /// frames fall back cleanly to `SystemMaterial::Popover` without retrying a broken backdrop.
+    backdrop_failed: bool,
 }
 
 impl Materials {
@@ -131,6 +134,7 @@ impl Materials {
             slots: Vec::new(),
             masks: mask::MaskCache::new(),
             static_frames: 0,
+            backdrop_failed: false,
         }
     }
 
@@ -148,7 +152,11 @@ impl Materials {
         }
         let mode = self.mode;
         let has_glass = glass_effect_class().is_some();
-        let has_backdrop = backdrop_available_runtime();
+        let (has_backdrop, has_backdrop_tone) = if self.backdrop_failed {
+            (false, false)
+        } else {
+            backdrop_availability_runtime()
+        };
         slots_match_draws_by(
             self.slots.len(),
             |i| {
@@ -166,7 +174,7 @@ impl Materials {
             },
             draws,
             scale,
-            |m| mode.resolve_with(m, has_glass, has_backdrop),
+            |m, p| mode.resolve_draw_with(m, p, has_glass, has_backdrop, has_backdrop_tone),
         )
     }
 
