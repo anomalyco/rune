@@ -184,7 +184,7 @@ pub mod unix {
         }
     }
 
-    /// Configures `fd` as non-blocking (and `F_SETNOSIGPIPE` on macOS), writes `payload` up to
+    /// Configures `fd` as non-blocking (and `F_SETNOSIGPIPE` on Apple platforms), writes `payload` up to
     /// `max_bytes` within `timeout`, and closes `fd` when finished or aborted.
     #[allow(unsafe_code)]
     pub fn write_fd_bounded(
@@ -201,7 +201,7 @@ pub mod unix {
             if flags >= 0 {
                 libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             libc::fcntl(raw, libc::F_SETNOSIGPIPE, 1);
         }
         let mut driver = FdWriteDriver { fd: raw, cancel };
