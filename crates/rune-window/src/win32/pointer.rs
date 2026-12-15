@@ -31,7 +31,7 @@ use crate::event::{
 };
 
 use super::dll;
-use super::state::CursorFlags;
+use super::state::{CursorFlags, MouseProperties};
 use super::wndproc::{ProcResult, WindowData, update_modifiers};
 use super::{
     DEVICE_ID, get_x_lparam, get_xbutton_wparam, get_y_lparam, hwnd_to_window_id, loword,
@@ -52,36 +52,35 @@ pub(crate) unsafe fn handle_pointer_message(
             let y = i32::from(get_y_lparam(lparam.0 as u32));
             let position = PhysicalPosition::new(f64::from(x), f64::from(y));
 
-            let cursor_moved = {
-                let mut w = userdata.window_state_lock();
-                let was_inside = w.mouse.cursor_flags().contains(CursorFlags::IN_WINDOW);
-                match pointer_move_kind(window, was_inside, x, y) {
-                    PointerMoveKind::Enter => {
-                        crate::win32::ignore(w.mouse.set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, true)));
-                        drop(w);
-                        userdata.send_window_event(
-                            window_id,
-                            WindowEvent::CursorEntered { device_id: DEVICE_ID },
-                        );
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: window,
-                            dwHoverTime: HOVER_DEFAULT,
-                        };
-                        // SAFETY: requests `WM_MOUSELEAVE` delivery for `window`.
-                        crate::win32::ignore(unsafe { TrackMouseEvent(&mut tme) });
-                    }
-                    PointerMoveKind::Leave => {
-                        crate::win32::ignore(w.mouse.set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, false)));
-                        drop(w);
-                        userdata.send_window_event(
-                            window_id,
-                            WindowEvent::CursorLeft { device_id: DEVICE_ID },
-                        );
-                    }
-                    PointerMoveKind::None => drop(w),
+            let was_inside = userdata.window_state_lock().mouse.cursor_flags().contains(CursorFlags::IN_WINDOW);
+            match pointer_move_kind(window, was_inside, x, y) {
+                PointerMoveKind::Enter => {
+                    crate::win32::ignore(MouseProperties::set_cursor_flags_unlocked(
+                        &userdata.window_state,
+                        window,
+                        |f| f.set(CursorFlags::IN_WINDOW, true),
+                    ));
+                    userdata.send_window_event(window_id, WindowEvent::CursorEntered { device_id: DEVICE_ID });
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: window,
+                        dwHoverTime: HOVER_DEFAULT,
+                    };
+                    // SAFETY: requests `WM_MOUSELEAVE` delivery for `window`.
+                    crate::win32::ignore(unsafe { TrackMouseEvent(&mut tme) });
                 }
+                PointerMoveKind::Leave => {
+                    crate::win32::ignore(MouseProperties::set_cursor_flags_unlocked(
+                        &userdata.window_state,
+                        window,
+                        |f| f.set(CursorFlags::IN_WINDOW, false),
+                    ));
+                    userdata.send_window_event(window_id, WindowEvent::CursorLeft { device_id: DEVICE_ID });
+                }
+                PointerMoveKind::None => {}
+            }
+            let cursor_moved = {
                 let mut w = userdata.window_state_lock();
                 let moved = w.mouse.last_position != Some(position);
                 w.mouse.last_position = Some(position);
@@ -98,12 +97,11 @@ pub(crate) unsafe fn handle_pointer_message(
             Some(ProcResult::Value(0))
         }
         WM_MOUSELEAVE => {
-            crate::win32::ignore(
-                userdata
-                    .window_state_lock()
-                    .mouse
-                    .set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, false)),
-            );
+            crate::win32::ignore(MouseProperties::set_cursor_flags_unlocked(
+                &userdata.window_state,
+                window,
+                |f| f.set(CursorFlags::IN_WINDOW, false),
+            ));
             userdata.send_window_event(window_id, WindowEvent::CursorLeft { device_id: DEVICE_ID });
             Some(ProcResult::Value(0))
         }
@@ -176,7 +174,8 @@ pub(crate) unsafe fn handle_pointer_message(
             Some(ProcResult::Value(0))
         }
         WM_CAPTURECHANGED => {
-            if HWND(lparam.0 as *mut c_void) != window {
+            let gaining = HWND(std::ptr::with_exposed_provenance_mut::<c_void>(lparam.0 as usize));
+            if gaining != window {
                 userdata.window_state_lock().mouse.capture_count = 0;
             }
             Some(ProcResult::Value(0))
@@ -207,10 +206,10 @@ unsafe fn emit_button_down(window: HWND, userdata: &WindowData, button: MouseBut
     {
         let mut state = userdata.window_state_lock();
         state.mouse.capture_count = state.mouse.capture_count.saturating_add(1);
-        if !window.0.is_null() {
-            // SAFETY: retains mouse capture while any button is pressed.
-            let _ = unsafe { SetCapture(window) };
-        }
+    }
+    if !window.0.is_null() {
+        // SAFETY: retains mouse capture after releasing `window_state_lock`.
+        let _ = unsafe { SetCapture(window) };
     }
     update_modifiers(window, userdata);
     userdata.send_window_event(
@@ -258,7 +257,7 @@ fn pointer_move_kind(window: HWND, was_inside: bool, x: i32, y: i32) -> PointerM
 
 unsafe fn handle_wm_touch(window: HWND, wparam: WPARAM, lparam: LPARAM, userdata: &WindowData) {
     let count = usize::from(loword(wparam.0 as u32));
-    let htouch = HTOUCHINPUT(lparam.0 as *mut c_void);
+    let htouch = HTOUCHINPUT(std::ptr::with_exposed_provenance_mut::<c_void>(lparam.0 as usize));
     let mut inputs = vec![TOUCHINPUT::default(); count];
     // SAFETY: reads `count` `TOUCHINPUT` structs from `htouch` and closes the handle afterwards.
     let ok = unsafe {

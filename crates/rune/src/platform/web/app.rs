@@ -431,7 +431,8 @@ impl<S: 'static> TypedWebApp<S> {
             rt.core_mut().host.keep_awake = keep_awake;
             rt.core_mut().host.inhibit_shortcuts = inhibit_shortcuts;
             rt.core_mut().host.web_automation = automation;
-            let menus = crate::native_menu::MenuGuard::attach(&shared, false);
+            let mut menus = crate::native_menu::MenuGuard::attach(&shared, false);
+            menus.sync_app_menu_title(rt.core_mut());
             let shortcuts = crate::shortcuts::Guard::attach(&shared, wake, false, false);
             let mut boxed: Box<dyn WebApp> = if use_shared {
                 let shared_core = shared.core.clone();

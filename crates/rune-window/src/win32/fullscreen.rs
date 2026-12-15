@@ -5,13 +5,13 @@ use std::ffi::c_void;
 use std::mem;
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, S_FALSE, S_OK, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CDS_FULLSCREEN, ChangeDisplaySettingsExW, HMONITOR, InvalidateRgn, MONITOR_DEFAULTTONULL,
     MonitorFromRect,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Shell::{ITaskbarList, ITaskbarList2, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -33,68 +33,94 @@ use super::monitor::{
 use super::state::{FullscreenBounds, SavedWindow, WindowFlags, WindowState};
 use super::wndproc::WindowData;
 
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balances successful `CoInitializeEx` (`S_OK`/`S_FALSE`) on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 thread_local! {
-    static COM_INITIALIZED: RefCell<bool> = const { RefCell::new(false) };
+    static COM_GUARD: RefCell<Option<ComGuard>> = const { RefCell::new(None) };
     static TASKBAR_LIST: RefCell<Option<ITaskbarList>> = const { RefCell::new(None) };
     static TASKBAR_LIST2: RefCell<Option<ITaskbarList2>> = const { RefCell::new(None) };
 }
 
 fn ensure_com_initialized() {
-    COM_INITIALIZED.with(|init| {
-        if !*init.borrow() {
-            // SAFETY: initializes single-threaded COM on the UI thread (idempotent if already initialized).
-            crate::win32::ignore(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) });
-            *init.borrow_mut() = true;
+    let initialized = COM_GUARD.with(|slot| slot.borrow().is_some());
+    if initialized {
+        return;
+    }
+    // SAFETY: initializes single-threaded COM with no TLS `RefCell` borrow held.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let owned = hr == S_OK || hr == S_FALSE;
+    let redundant = COM_GUARD.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(ComGuard(owned));
+            false
+        } else {
+            owned
         }
+    });
+    if redundant {
+        // SAFETY: balances redundant re-entrant `CoInitializeEx` outside TLS borrow.
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// Restores default desktop display settings after leaving or dropping exclusive fullscreen.
+pub(crate) fn restore_exclusive_display_mode() {
+    // SAFETY: restores default desktop display settings.
+    crate::win32::ignore(unsafe {
+        ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_FULLSCREEN, None)
     });
 }
 
 /// Lazily initializes `ITaskbarList` and adds or removes `hwnd` from the Windows taskbar.
 pub(crate) unsafe fn set_skip_taskbar(hwnd: HWND, skip: bool) {
     ensure_com_initialized();
-    TASKBAR_LIST.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if guard.is_none() {
-            // SAFETY: standard COM activation of `CLSID_TaskbarList` on the UI thread.
+    let cached = TASKBAR_LIST.with(|slot| slot.borrow().clone());
+    let tb = match cached {
+        Some(tb) => tb,
+        None => {
+            // SAFETY: standard COM activation of `CLSID_TaskbarList` with no TLS borrow held.
             let Ok(tb) = (unsafe { CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_ALL) })
-            else {
-                return;
-            };
-            // SAFETY: `tb` was freshly created on this STA thread.
-            if unsafe { tb.HrInit() }.is_err() {
-                return;
-            }
-            *guard = Some(tb);
+            else { return };
+            // SAFETY: `tb` was freshly created on this STA thread; no TLS borrow is held.
+            if unsafe { tb.HrInit() }.is_err() { return; }
+            let retired = TASKBAR_LIST.with(|slot| slot.borrow_mut().replace(tb.clone()));
+            drop(retired);
+            tb
         }
-        if let Some(tb) = guard.as_ref() {
-            // SAFETY: `tb` is initialized on this STA thread and `hwnd` is a valid top-level window.
-            crate::win32::ignore(unsafe { if skip { tb.DeleteTab(hwnd) } else { tb.AddTab(hwnd) } });
-        }
-    });
+    };
+    // SAFETY: `tb` is initialized on this STA thread and no TLS borrow is held.
+    crate::win32::ignore(unsafe { if skip { tb.DeleteTab(hwnd) } else { tb.AddTab(hwnd) } });
 }
 
 /// Lazily initializes `ITaskbarList2` and marks/unmarks `hwnd` as fullscreen for shell z-order.
 pub(crate) unsafe fn taskbar_mark_fullscreen(hwnd: HWND, fullscreen: bool) {
     ensure_com_initialized();
-    TASKBAR_LIST2.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if guard.is_none() {
-            // SAFETY: standard COM activation of `ITaskbarList2` on the UI thread.
+    let cached = TASKBAR_LIST2.with(|slot| slot.borrow().clone());
+    let tb = match cached {
+        Some(tb) => tb,
+        None => {
+            // SAFETY: standard COM activation of `ITaskbarList2` with no TLS borrow held.
             let Ok(tb) = (unsafe { CoCreateInstance::<_, ITaskbarList2>(&TaskbarList, None, CLSCTX_ALL) })
-            else {
-                return;
-            };
-            // SAFETY: `tb` was freshly created on this STA thread.
-            if unsafe { tb.HrInit() }.is_err() {
-                return;
-            }
-            *guard = Some(tb);
+            else { return };
+            // SAFETY: `tb` was freshly created on this STA thread; no TLS borrow is held.
+            if unsafe { tb.HrInit() }.is_err() { return; }
+            let retired = TASKBAR_LIST2.with(|slot| slot.borrow_mut().replace(tb.clone()));
+            drop(retired);
+            tb
         }
-        if let Some(tb) = guard.as_ref() {
-            // SAFETY: `tb` is initialized on this STA thread and `hwnd` is a valid top-level window.
-            crate::win32::ignore(unsafe { tb.MarkFullscreenWindow(hwnd, fullscreen) });
-        }
-    });
+    };
+    // SAFETY: `tb` is initialized on this STA thread and no TLS borrow is held.
+    crate::win32::ignore(unsafe { tb.MarkFullscreenWindow(hwnd, fullscreen) });
 }
 
 /// Whether leaving fullscreen can restore the saved outer rect in one atomic `SetWindowPos`.
@@ -229,7 +255,7 @@ pub(crate) fn apply_fullscreen_transition(
                     refresh_rate_millihertz: video_mode.refresh_rate_millihertz(),
                 };
                 if let Some((info, devmode)) =
-                    find_matching_devmode(HMONITOR(hmonitor as *mut c_void), target)
+                    find_matching_devmode(HMONITOR(std::ptr::with_exposed_provenance_mut::<c_void>(hmonitor as usize)), target)
                 {
                     // SAFETY: `szDevice` is NUL-terminated UTF-16 and `devmode` is from `EnumDisplaySettingsExW`.
                     crate::win32::ignore(unsafe {
@@ -320,8 +346,8 @@ pub(crate) fn apply_fullscreen_transition(
 
 /// Keeps fullscreen windows snapped to their monitor during `WM_WINDOWPOSCHANGING`.
 pub(crate) unsafe fn handle_windowposchanging(window: HWND, lparam: LPARAM, userdata: &WindowData) {
-    let mut state = userdata.window_state_lock();
-    let Some(ref mut fullscreen) = state.fullscreen else { return };
+    let fullscreen = userdata.window_state_lock().fullscreen.clone();
+    let Some(fullscreen) = fullscreen else { return };
     let wp_ptr = std::ptr::with_exposed_provenance_mut::<WINDOWPOS>(lparam.0 as usize);
     // SAFETY: `lparam` points to a valid `WINDOWPOS` during `WM_WINDOWPOSCHANGING`.
     let wp = unsafe { wp_ptr.read() };
@@ -362,19 +388,23 @@ pub(crate) unsafe fn handle_windowposchanging(window: HWND, lparam: LPARAM, user
     match fullscreen {
         Fullscreen::Borderless(fs_mon) => {
             let current_hmon = fs_mon.as_ref().and_then(|m| match *m.native_id_info() {
-                MonitorNativeId::Windows { hmonitor, .. } => Some(HMONITOR(hmonitor as *mut c_void)),
+                MonitorNativeId::Windows { hmonitor, .. } => Some(HMONITOR(std::ptr::with_exposed_provenance_mut::<c_void>(hmonitor as usize))),
                 _ => None,
             });
             if !new_mon.0.is_null() && current_hmon != Some(new_mon) {
                 if let Ok(info) = get_monitor_info(new_mon) {
                     write_monitor_rect(info.monitorInfo.rcMonitor);
                 }
-                *fs_mon = Some(monitor_handle_from_hmonitor(new_mon));
+                let updated = monitor_handle_from_hmonitor(new_mon);
+                let mut state = userdata.window_state_lock();
+                if let Some(Fullscreen::Borderless(slot)) = &mut state.fullscreen {
+                    *slot = Some(updated);
+                }
             }
         }
         Fullscreen::Exclusive(vm) => {
             if let MonitorNativeId::Windows { hmonitor, .. } = *vm.monitor().native_id_info() {
-                if let Ok(info) = get_monitor_info(HMONITOR(hmonitor as *mut c_void)) {
+                if let Ok(info) = get_monitor_info(HMONITOR(std::ptr::with_exposed_provenance_mut::<c_void>(hmonitor as usize))) {
                     write_monitor_rect(info.monitorInfo.rcMonitor);
                 }
             }

@@ -618,6 +618,25 @@ impl<'a> RunMarkY<'a> {
         self.next_y_slow(glyph_run, g)
     }
 
+    /// Advances mark-stacking state across a horizontally culled offscreen glyph: skips non-zero
+    /// advance bases in O(1) while preserving exact mark-stacking envelope updates on zero-advance
+    /// marks so a skipped mark preceding a visible mark on the same base stays 0-ULP identical.
+    #[inline]
+    pub(crate) fn skip(&mut self, glyph_run: &'a GlyphRun<'_, Ink>, g: Glyph) {
+        if !self.active {
+            if let Some((_, idx)) = &mut self.rtl {
+                *idx += 1;
+            }
+            return;
+        }
+        if g.advance != 0.0 {
+            self.last_base = Some((g.id, g.y));
+            self.env_ready = false;
+            return;
+        }
+        let _ = self.next_y_slow(glyph_run, g);
+    }
+
     #[cold]
     fn next_y_slow(&mut self, glyph_run: &'a GlyphRun<'_, Ink>, g: Glyph) -> f32 {
         let Some(base) = self.last_base else {

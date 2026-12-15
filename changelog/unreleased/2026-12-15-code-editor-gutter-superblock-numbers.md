@@ -1,0 +1,1 @@
+- Accelerated `CodeEditor` gutter updates on large documents with 96-bit content-verified superblock skip-scanning (forward and shifted-suffix) and carry-increment 10-line tile line-number formatting.

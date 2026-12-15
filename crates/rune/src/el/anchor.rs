@@ -1,5 +1,5 @@
-//! Anchored overlays: `El::anchored`, `El::anchored_fit` and `El::above`. Where they go is
-//! worked out in `runtime/anchor.rs`.
+//! Anchored overlays: `El::anchored`, `El::anchored_fit`, `El::anchored_rect`,
+//! `El::anchored_rect_fit`, and `El::above`. Where they go is worked out in `runtime/anchor.rs`.
 use crate::el::{Align, El};
 
 /// Which side of its anchor an [`El::anchored`] overlay sits on.
@@ -14,6 +14,9 @@ pub enum Side {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Anchor {
     pub key: String,
+    /// [`El::anchored_rect`]: explicit window-point target rectangle `[x, y, w, h]`, or `None`
+    /// for keyed anchors.
+    pub rect: Option<[f32; 4]>,
     pub side: Side,
     pub align: Align,
     pub gap: f32,
@@ -41,6 +44,30 @@ impl Anchor {
     #[inline]
     pub(crate) fn effective_margin(&self) -> f32 {
         sanitize_margin(self.margin)
+    }
+
+    /// Resolved target rect `[x0, y0, x1, y1]` in window points for an explicit-rect anchor
+    /// ([`El::anchored_rect`] / [`El::anchored_rect_fit`]), clamping negative sizes to `0.0`.
+    /// Returns `None` for keyed anchors or when any input or computed edge is non-finite.
+    #[inline]
+    pub(crate) fn explicit_target(&self) -> Option<[f32; 4]> {
+        let [x, y, w, h] = self.rect?;
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+            return None;
+        }
+        let x1 = x + w.max(0.0);
+        let y1 = y + h.max(0.0);
+        if !x1.is_finite() || !y1.is_finite() {
+            return None;
+        }
+        Some([x, y, x1, y1])
+    }
+
+    /// Element key whose modal scope and stacking layer this overlay joins: the target key for
+    /// keyed anchors, or the optional [`El::anchored_scope`] key for explicit-rect anchors.
+    #[inline]
+    pub(crate) fn scope_key(&self) -> Option<&str> {
+        (!self.key.is_empty()).then_some(self.key.as_str())
     }
 }
 
@@ -74,7 +101,18 @@ impl El {
     pub fn anchored(mut self, key: impl Into<String>, side: Side, align: Align, gap: f32) -> Self {
         self.style.set_position_absolute();
         let cold = self.cold_mut();
-        cold.above = Some(Anchor { key: key.into(), side, align, gap, margin: Anchor::DEFAULT_MARGIN, fit: false, unscaled: false, round: false, backdrop: false });
+        cold.above = Some(Anchor {
+            key: key.into(),
+            rect: None,
+            side,
+            align,
+            gap,
+            margin: Anchor::DEFAULT_MARGIN,
+            fit: false,
+            unscaled: false,
+            round: false,
+            backdrop: false,
+        });
         cold.above_boundary = None;
         self
     }
@@ -93,6 +131,58 @@ impl El {
         }
         e
     }
+    /// Position an out-of-flow overlay on `side` of an explicit window-point rectangle
+    /// `rect = [x, y, w, h]` (such as a text caret from [`crate::Cx::caret`] or a canvas point),
+    /// aligned along that side, `gap` points away. It flips to the opposite side and alignment
+    /// when it does not fit, stays inside the window (or [`El::anchored_in`] boundary), draws at
+    /// window scale, and composes with [`El::anchored_margin`], [`El::anchored_round`],
+    /// [`El::anchored_in`], and [`El::anchored_scope`].
+    ///
+    /// Negative widths or heights clamp to `0.0`. Non-finite coordinates (`NaN` or infinity)
+    /// suppress the overlay instead of drawing it at `(0, 0)`.
+    pub fn anchored_rect(mut self, rect: [f32; 4], side: Side, align: Align, gap: f32) -> Self {
+        self.style.set_position_absolute();
+        let cold = self.cold_mut();
+        cold.above = Some(Anchor {
+            key: String::new(),
+            rect: Some(rect),
+            side,
+            align,
+            gap,
+            margin: Anchor::DEFAULT_MARGIN,
+            fit: false,
+            unscaled: true,
+            round: false,
+            backdrop: false,
+        });
+        cold.above_boundary = None;
+        self
+    }
+    /// [`El::anchored_rect`] with viewport/boundary sizing matching [`El::anchored_fit`]: clamps
+    /// main-axis and cross-axis length to the available room inside the window or
+    /// [`El::anchored_in`] boundary so overflowing menus and completion lists shrink and scroll.
+    pub fn anchored_rect_fit(self, rect: [f32; 4], side: Side, align: Align, gap: f32) -> Self {
+        let mut e = self.anchored_rect(rect, side, align, gap);
+        if let Some(a) = e.cold.rare_get_mut_if_some().and_then(|r| r.above.as_mut()) {
+            a.fit = true;
+        }
+        e
+    }
+    /// Associates an [`El::anchored_rect`] or [`El::anchored_rect_fit`] overlay with the element
+    /// keyed `key` for modal focus/hit scoping and stacking order without anchoring its position
+    /// to that element's bounds (for example, keeping a caret-anchored completion popup live and
+    /// above a modal dialog containing its text field).
+    ///
+    /// Has no effect on unanchored or keyed-anchor elements. Call it after `anchored_rect` or
+    /// `anchored_rect_fit`.
+    pub fn anchored_scope(mut self, key: impl Into<String>) -> Self {
+        if let Some(a) = self.cold.rare_get_mut_if_some().and_then(|r| r.above.as_mut())
+            && a.rect.is_some()
+        {
+            a.key = key.into();
+        }
+        self
+    }
     /// Associates a full-window out-of-flow layer (such as a non-modal popover's outside-press
     /// dismiss scrim) with the element keyed `key` without repositioning or scaling it beside
     /// that element.
@@ -106,6 +196,7 @@ impl El {
         let cold = self.cold_mut();
         cold.above = Some(Anchor {
             key: key.into(),
+            rect: None,
             side: Side::Bottom,
             align: Align::Start,
             gap: 0.0,
@@ -139,7 +230,7 @@ impl El {
     /// overlay and its window or [`El::anchored_in`] boundary edges, in window points. Default `8.0`.
     ///
     /// Negative values clamp to `0.0`; non-finite values (`NaN`, infinity) fall back to `8.0`.
-    /// Call it after `anchored`, `anchored_fit`, or `above`.
+    /// Call it after `anchored`, `anchored_fit`, `anchored_rect`, `anchored_rect_fit`, or `above`.
     pub fn anchored_margin(mut self, margin: f32) -> Self {
         if let Some(a) = self.cold.rare_get_mut_if_some().and_then(|r| r.above.as_mut()) {
             a.margin = sanitize_margin(margin);
@@ -149,8 +240,8 @@ impl El {
     /// Confine this [`El::anchored`] or [`El::anchored_fit`] overlay to flip, align-flip, clamp
     /// and fit inside the element keyed `boundary_key` (intersected with the window) instead of
     /// the full window viewport, following Floating UI's `boundary` option. Falls back to the
-    /// window when no element with `boundary_key` is mounted. Call it after `anchored` or
-    /// `anchored_fit`.
+    /// window when no element with `boundary_key` is mounted. Call it after `anchored`,
+    /// `anchored_fit`, `anchored_rect`, or `anchored_rect_fit`.
     ///
     /// ```no_run
     /// use rune::{Align, Side, col};
@@ -200,7 +291,18 @@ pub fn anchor_rect(trigger: [f32; 4], size: (f32, f32), side: Side, align: Align
 /// assert_eq!(r, [120.0, 100.0, 376.0, 180.0]);
 /// ```
 pub fn anchor_rect_in(trigger: [f32; 4], size: (f32, f32), side: Side, align: Align, gap: f32, bounds: [f32; 4]) -> [f32; 4] {
-    let a = Anchor { key: String::new(), side, align, gap, margin: Anchor::DEFAULT_MARGIN, fit: false, unscaled: false, round: false, backdrop: false };
+    let a = Anchor {
+        key: String::new(),
+        rect: None,
+        side,
+        align,
+        gap,
+        margin: Anchor::DEFAULT_MARGIN,
+        fit: false,
+        unscaled: false,
+        round: false,
+        backdrop: false,
+    };
     let (x, y, _, _) = crate::runtime::anchor_position(&a, trigger, size, bounds);
     [x, y, x + size.0, y + size.1]
 }

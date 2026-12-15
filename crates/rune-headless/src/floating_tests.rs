@@ -352,3 +352,32 @@ fn tooltip_hover_card_and_menu_propagate_margin() {
         assert_eq!(rect[0], 20.0, "{key} left margin must clamp to 20.0: {rect:?}");
     }
 }
+
+#[test]
+fn floating_placement_apply_rect_matches_compute_with_margin_round_and_boundary() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let pane = el().key("pane").absolute(40.0, 20.0).size(220.0, 180.0);
+        let p_window = FloatingPlacement::new(Placement::BottomStart)
+            .gap(6.0)
+            .margin(12.0)
+            .round(true)
+            .fit(false)
+            .apply_rect(el().key("p-win").size(80.0, 30.0), [4.5, 40.5, 20.0, 10.0]);
+        let p_bounded = FloatingPlacement::new(Placement::RightStart)
+            .gap(4.0)
+            .margin(8.0)
+            .boundary("pane")
+            .apply_rect(el().key("p-bound").size(100.0, 40.0), [210.0, 60.0, 20.0, 20.0]);
+        col().size(320.0, 240.0).child(pane).child(p_window).child(p_bounded)
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let win_r = find_el(&rt, "p-win").target;
+    assert_eq!(win_r, [12.0, 57.0, 80.0, 30.0]);
+
+    // Pane is x=40..260 -> RightStart at 234..334 overflows 252, flips Left to 210 - 100 - 4 = 106.
+    let bound_r = find_el(&rt, "p-bound").target;
+    assert_eq!(bound_r, [106.0, 60.0, 100.0, 40.0]);
+}

@@ -44,6 +44,11 @@ impl<S: 'static> Runtime<S> {
         /// and kept in sync across `popstate`, `hashchange`, `Tx::push_url`, and `Tx::replace_url`.
         /// Returns `None` on native unless set via [`Self::set_current_url`].
         pub fn current_url() -> Option<&str>;
+        /// The opt-in leftmost app-menu title reported by [`Cx::app_menu_title`], or `None` by
+        /// default unless set via [`App::app_menu_title`](crate::App::app_menu_title),
+        /// [`AppHandle::set_app_menu_title`](crate::AppHandle::set_app_menu_title), or
+        /// [`Self::set_app_menu_title`].
+        pub fn app_menu_title() -> Option<&str>;
         pub(crate) fn system_accent() -> crate::SystemAccent;
         /// Whether menu access-key underline cues are currently visible on this window.
         pub fn keyboard_cues() -> bool;
@@ -296,6 +301,9 @@ impl<S: 'static> Runtime<S> {
         /// assert!(rt.find("native").is_some());
         /// ```
         pub fn set_has_native_menubar(has_native_menubar: bool);
+        /// Sets what [`Cx::app_menu_title`] reports for headless tests, marking the view and its
+        /// memos dirty when it changes. Empty or whitespace-only strings normalize to `None`.
+        pub fn set_app_menu_title(title: Option<&str>);
         /// Sets what [`Cx::window_backdrop`] reports for headless tests, marking the view and its
         /// memos dirty when it changes.
         ///

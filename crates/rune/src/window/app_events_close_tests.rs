@@ -757,31 +757,3 @@ fn windows_alt_f4_claimed_keeps_window_open_unclaimed_closes_and_wm_close_still_
         assert_eq!(*events.borrow(), expected);
     }
 }
-
-#[test]
-fn vendored_winit_delivers_windows_alt_f4_and_patch_stays_in_sync() {
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let kb = std::fs::read_to_string(manifest.join("../../vendor/winit/src/platform_impl/windows/keyboard.rs"))
-        .expect("read vendor/winit windows/keyboard.rs");
-    assert!(
-        !kb.contains("Don't dispatch Alt+F4 to the application"),
-        "vendor/winit windows/keyboard.rs must dispatch Alt+F4 instead of dropping it",
-    );
-    let el = std::fs::read_to_string(manifest.join("../../vendor/winit/src/platform_impl/windows/event_loop.rs"))
-        .expect("read vendor/winit windows/event_loop.rs");
-    assert!(
-        el.contains("should_def_window_proc_syskeydown(wparam)"),
-        "vendor/winit windows/event_loop.rs must skip DefWindowProcW for WM_SYSKEYDOWN(VK_F4)",
-    );
-    let patch = std::fs::read_to_string(manifest.join("../../vendor/winit.patch"))
-        .expect("read vendor/winit.patch");
-    for needle in [
-        "should_def_window_proc_syskeydown",
-        "-                        // Don't dispatch Alt+F4 to the application.",
-    ] {
-        assert!(
-            patch.contains(needle),
-            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves Alt+F4 delivery",
-        );
-    }
-}

@@ -384,12 +384,17 @@ impl<S: 'static> SharedIslandRuntime<S> {
         if !self.is_primary {
             return (false, false);
         }
-        let Some(shared) = self.shared.as_ref() else { return (false, false) };
+        let Some(shared) = self.shared.as_ref().map(Arc::clone) else { return (false, false) };
         let updates = shared.take_updates();
-        if updates.is_empty() {
-            return (false, false);
-        }
-        (true, self.in_turn_scope(|rt| rt.drain_updates_unscoped(updates)))
+        let had_updates = !updates.is_empty();
+        let mut any_stale = if had_updates {
+            self.in_turn_scope(|rt| rt.drain_updates_unscoped(updates))
+        } else {
+            false
+        };
+        let title_changed = shared.menus.sync_app_menu_title(self.rt_mut());
+        any_stale |= title_changed;
+        (had_updates || title_changed, any_stale)
     }
 
     /// Drains `AppHandle::update_island` / `update_island_if` closures targeted at `island_id`
