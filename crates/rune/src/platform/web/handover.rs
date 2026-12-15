@@ -61,11 +61,14 @@ impl Browser {
                     web_sys::console::warn_1(&format!("rune: the page draws on the CPU ({why})").into());
                     crate::marks::mark("web.gpu.failed");
                     let stage = r.draw.on_pending_gpu_failed(restoring);
-                    let native_scale = r.app.rt().env.scale;
+                    let (native_scale, paint_native) = {
+                        let rt = r.app.rt();
+                        (rt.env.scale, web_math::cpu_canvas::cpu_effective_native_size(r.size, rt.viewport, rt.env.scale))
+                    };
                     let allow_scaled = !(r.app.has_compositor() && r.app.compositor_supports_cpu()) && !r.in_canvas.manager.has_visible();
                     if let Some(cpu) = r.draw.cpu_mut() {
                         cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
-                        upgrade_redraw = web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), r.size, native_scale, cpu.cap().effective(allow_scaled));
+                        upgrade_redraw = web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled));
                     }
                     fallback = Some((stage, why, r.window_key.clone()));
                     false

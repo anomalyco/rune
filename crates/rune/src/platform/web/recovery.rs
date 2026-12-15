@@ -71,11 +71,14 @@ impl Browser {
             }
             CpuFallbackOutcome::NoCpuCanvas => return CpuCanvasFallback::NoCpuCanvas,
             CpuFallbackOutcome::UpdatedReason => {
-                let native_scale = r.app.rt().env.scale;
+                let (native_scale, paint_native) = {
+                    let rt = r.app.rt();
+                    (rt.env.scale, web_math::cpu_canvas::cpu_effective_native_size(r.size, rt.viewport, rt.env.scale))
+                };
                 let allow_scaled = !(r.app.has_compositor() && r.app.compositor_supports_cpu()) && !r.in_canvas.manager.has_visible();
                 let upgrade = r.draw.cpu_mut().is_some_and(|cpu| {
                     cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
-                    web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), r.size, native_scale, cpu.cap().effective(allow_scaled))
+                    web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled))
                 });
                 if upgrade && let Some(w) = window {
                     r.request_redraw(w);

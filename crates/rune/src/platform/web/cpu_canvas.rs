@@ -13,7 +13,7 @@ use wasm_bindgen::{JsCast, JsValue, prelude::*};
 use super::web_math::cpu_canvas::{
     CPU_IMAGE_STRIP_MAX_ROWS, CpuBackingCap, CpuBackingPrep, CpuGiveBackOutcome, NeedsGpuLogMask,
     WebCpuNeedsGpuAction, check_in_place_2d_context, classify_cpu_needs_gpu,
-    cpu_backing_scale_for_size, cpu_strip_height, dirty_rect_strip_slices,
+    cpu_backing_scale_for_size, cpu_effective_native_size, cpu_strip_height, dirty_rect_strip_slices,
     plan_cpu_backing_prep_with_dom, plan_cpu_give_back, swizzle_bgra_strip_to_rgba,
 };
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
@@ -254,8 +254,10 @@ impl CpuCanvas {
         let has_compositor = app.has_compositor();
         let cpu_comp = has_compositor && app.compositor_supports_cpu();
         debug_assert_eq!(app.rt().renderer_kind(), crate::RendererKind::Cpu);
-        let native_scale = app.rt().env.scale;
-        let backing_scale = cpu_backing_scale_for_size(size, native_scale, cap.effective(!cpu_comp));
+        let rt = app.rt();
+        let native_scale = rt.env.scale;
+        let paint_native = cpu_effective_native_size(size, rt.viewport, native_scale);
+        let backing_scale = cpu_backing_scale_for_size(paint_native, native_scale, cap.effective(!cpu_comp));
         let scaled = if !cpu_comp && backing_scale < native_scale {
             app.rt_mut().paint_at_scale(backing_scale).ok()
         } else {
@@ -522,6 +524,7 @@ impl CpuCanvas {
         let put = crate::time::now();
         let measure = stats_wanted();
         let Some((px, swizzle_us)) = self.upload_rects(&painted.rects, w, h, measure) else {
+            self.rgba_strip = Vec::new();
             self.size = (0, 0);
             self.last_degraded = false;
             self.painter.forget();
@@ -621,7 +624,9 @@ impl CpuCanvas {
         if self.size != (w, h) { return; }
         let mut dirty = Vec::new();
         if !windows.paint_cpu_over(&mut self.buffer, (w, h), &mut dirty) { return; }
-        let _ = self.upload_rects(&dirty, w, h, false);
+        if self.upload_rects(&dirty, w, h, false).is_none() {
+            self.rgba_strip = Vec::new();
+        }
         self.painter.forget();
     }
 

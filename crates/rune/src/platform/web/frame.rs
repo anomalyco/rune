@@ -374,8 +374,9 @@ impl FrameHost for WebFrameHost<'_> {
                     if flipping { side.damage.reset(); }
                     match gpu::acquire_texture(side) {
                         Ok(frame) => {
-                            let backing_scale = web_math::cpu_canvas::cpu_backing_scale_for_size(self.r.size, rt.env.scale, cpu.cap().effective(allow_scaled));
-                            let cpu_size = web_math::cpu_canvas::cpu_backing_size(self.r.size, rt.env.scale, backing_scale);
+                            let paint_native = web_math::cpu_canvas::cpu_effective_native_size(self.r.size, rt.viewport, rt.env.scale);
+                            let backing_scale = web_math::cpu_canvas::cpu_backing_scale_for_size(paint_native, rt.env.scale, cpu.cap().effective(allow_scaled));
+                            let cpu_size = web_math::cpu_canvas::cpu_backing_size(paint_native, rt.env.scale, backing_scale);
                             let readback = !flipping && gpu::drift_wanted()
                                 && web_math::cpu_canvas::should_count_handover_drift_for_size(true, false, cpu_size, (side.config.width, side.config.height));
                             Some(gpu::prepare_gpu_frame(side, rt, frame, readback, None, compositor_draws_own, None, |_, _, _, _, _| false))

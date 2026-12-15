@@ -837,6 +837,7 @@ fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and
     }
 }
 
+#[cfg(feature = "cpu-boot")]
 #[test]
 fn scroll_frame_direct_rect_upload_matches_full_framebuffer_without_self_blit() {
     use crate::pixels::ImageAtlas;
@@ -905,4 +906,56 @@ fn scroll_frame_direct_rect_upload_matches_full_framebuffer_without_self_blit() 
         assert_eq!(virtual_canvas, expected, "virtual canvas must match framebuffer bit-for-bit at offset {offset}");
     }
     assert!(saw_scroll, "expected painter to trigger internal scroll shift on at least one step");
+}
+
+#[test]
+fn tall_island_hard_cap_and_fractional_dpr_rounding_match_paint_at_scale() {
+    // 1. Tall 440 x 5000 CSS island at DPR 3 whose host size was clamped to 4096 px tall:
+    // computing scale against clamped `(1320, 4096)` would pick 2.0x and let `paint_at_scale(2.0)`
+    // allocate `880 x 10000 = 8.8M` px (> 8.3M hard cap). Using `cpu_effective_native_size` keeps
+    // the actual painted buffer strictly within soft (6M) and hard (8.3M) limits.
+    let clamped_host = (1320u32, 4096u32);
+    let tall_vp = (440.0f32, 5000.0f32);
+    let paint_native = cpu_effective_native_size(clamped_host, tall_vp, 3.0);
+    assert_eq!(paint_native, (1320, 15_000));
+    let tall_scale = cpu_backing_scale_for_size(paint_native, 3.0, CpuBackingCap::Permanent);
+    assert!(tall_scale < 2.0, "440x5000@3x must scale below 2.0x, got {tall_scale}");
+    let tall_size = cpu_backing_size(paint_native, 3.0, tall_scale);
+    let tall_px = u64::from(tall_size.0) * u64::from(tall_size.1);
+    assert!(tall_px <= CPU_PERMANENT_SOFT_MAX_PIXELS, "tall island {tall_size:?} ({tall_px} px) > 6M");
+    assert!(tall_px <= CPU_PERMANENT_HARD_MAX_PIXELS, "tall island {tall_size:?} ({tall_px} px) > 8.3M");
+
+    let mut tall_rt = Runtime::new(
+        (),
+        |_, _| el().size(440.0, 5000.0).fill(Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 }),
+        tall_vp,
+        Env::new(true, 3.0),
+    );
+    tall_rt.frame(0.0);
+    let tall_scaled = tall_rt.core_mut().paint_at_scale(tall_scale).expect("tall island paint_at_scale");
+    assert_eq!(tall_scaled.size, tall_size);
+    assert!(u64::from(tall_scaled.size.0) * u64::from(tall_scaled.size.1) <= CPU_PERMANENT_HARD_MAX_PIXELS);
+    assert!(!cpu_needs_backing_resize(tall_scaled.size, paint_native, 3.0, CpuBackingCap::Permanent));
+
+    // 2. Fractional DPR rounding parity: `(927, 1800)` at `native_scale = 2.4` -> Permanent `2.0x`
+    // must compute `(772, 1500)` identically in both `cpu_backing_size` and `paint_at_scale` so
+    // `cpu_needs_backing_resize` never triggers a spurious redraw.
+    let frac_native = (927u32, 1800u32);
+    let frac_scale = cpu_backing_scale_for_size(frac_native, 2.4, CpuBackingCap::Permanent);
+    assert_eq!(frac_scale, 2.0);
+    let frac_size = cpu_backing_size(frac_native, 2.4, frac_scale);
+    assert_eq!(frac_size, (772, 1500));
+
+    let frac_vp = (927.0f32 / 2.4f32, 1800.0f32 / 2.4f32);
+    let mut frac_rt = Runtime::new(
+        (),
+        |_, _| el().size(frac_vp.0, frac_vp.1).fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 }),
+        frac_vp,
+        Env::new(true, 2.4),
+    );
+    frac_rt.frame(0.0);
+    let frac_scaled = frac_rt.core_mut().paint_at_scale(frac_scale).expect("fractional 2.4->2.0 paint_at_scale");
+    assert_eq!(frac_scaled.size, (772, 1500));
+    assert_eq!(frac_scaled.size, frac_size);
+    assert!(!cpu_needs_backing_resize(frac_scaled.size, frac_native, 2.4, CpuBackingCap::Permanent));
 }

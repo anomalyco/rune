@@ -184,8 +184,34 @@ pub(crate) fn cpu_backing_scale_for_size(
     }
 }
 
+/// Computes the effective native pixel dimensions to feed into backing-scale caps by taking the
+/// component-wise max of the host's reported backing `size` and the runtime's unclamped
+/// `(viewport * native_scale).round()` paint dimensions.
+///
+/// Prevents tall or wide islands whose host `size` was clamped (for example to a texture limit)
+/// from bypassing pixel caps when `RuntimeCore::paint_at_scale` renders against unclamped
+/// `rt.viewport`.
+pub(crate) fn cpu_effective_native_size(
+    size: (u32, u32),
+    viewport: (f32, f32),
+    native_scale: f32,
+) -> (u32, u32) {
+    let mut w = size.0.max(1);
+    let mut h = size.1.max(1);
+    if native_scale.is_finite() && native_scale > 0.0 {
+        if viewport.0.is_finite() && viewport.0 > 0.0 {
+            w = w.max((viewport.0 * native_scale).round().max(1.0) as u32);
+        }
+        if viewport.1.is_finite() && viewport.1 > 0.0 {
+            h = h.max((viewport.1 * native_scale).round().max(1.0) as u32);
+        }
+    }
+    (w, h)
+}
+
 /// Physical pixel backing dimensions for `CpuCanvas` when scaling `native_size` from
-/// `native_scale` to `backing_scale`.
+/// `native_scale` to `backing_scale`, matching `RuntimeCore::paint_at_scale`'s
+/// `((native / native_scale) * backing_scale).round()` rounding.
 pub(crate) fn cpu_backing_size(
     native_size: (u32, u32),
     native_scale: f32,
@@ -201,10 +227,11 @@ pub(crate) fn cpu_backing_size(
     {
         return (w, h);
     }
-    let ratio = backing_scale / native_scale;
+    let view_w = (w as f32) / native_scale;
+    let view_h = (h as f32) / native_scale;
     (
-        ((w as f32) * ratio).round().max(1.0) as u32,
-        ((h as f32) * ratio).round().max(1.0) as u32,
+        (view_w * backing_scale).round().max(1.0) as u32,
+        (view_h * backing_scale).round().max(1.0) as u32,
     )
 }
 
