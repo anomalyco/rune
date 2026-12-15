@@ -30,6 +30,7 @@ pub enum RetainedObject {
     DescriptorSet { pool_id: u64, set: vk::DescriptorSet },
     Pipeline(vk::Pipeline),
     Semaphore(vk::Semaphore),
+    QueryPool(vk::QueryPool),
     SwapchainGen(SwapchainRetired),
     Callback(Box<dyn FnOnce() + Send + Sync>),
 }
@@ -203,7 +204,7 @@ impl VulkanSync {
     /// Registers a cycle-free `RetainedObject` to destroy once `serial` completes (or immediately
     /// outside the mutex if `serial` already completed or device is lost).
     pub(crate) fn retire_at(&self, shared: &VulkanDeviceShared, serial: u64, obj: RetainedObject) {
-        if serial == 0 || shared.is_lost() {
+        if serial == 0 || shared.is_hardware_lost() {
             release_retained(shared, vec![obj]);
             return;
         }
@@ -222,23 +223,21 @@ impl VulkanSync {
     }
 
     pub fn poll_completed(&self, shared: &VulkanDeviceShared) -> Result<u64, VulkanError> {
-        if shared.is_lost() {
+        if shared.is_hardware_lost() {
             let drained = lock_unpoison(&self.state).retained.drain_all();
             release_retained(shared, drained);
             return Err(VulkanError::DeviceLost);
         }
 
-        let (completed, to_release) = {
+        let poll_res: Result<(u64, Vec<RetainedObject>), VulkanError> = {
             let mut state = lock_unpoison(&self.state);
-            let completed = match &mut state.backend {
+            let completed_res: Result<u64, VulkanError> = match &mut state.backend {
                 SyncBackend::Timeline { semaphore, source } => {
-                    query_timeline_value(&shared.raw, *semaphore, source).map_err(|err| {
-                        if matches!(err, VulkanError::DeviceLost) { shared.mark_lost(); }
-                        err
-                    })?
+                    query_timeline_value(&shared.raw, *semaphore, source)
                 }
                 SyncBackend::FenceRing { free_fences, in_flight } => {
                     let mut done = self.last_completed.load(Ordering::Acquire);
+                    let mut err_out = None;
                     while let Some(&(serial, ref slot)) = in_flight.front() {
                         // SAFETY: `slot.raw` is a live in-flight fence on `shared.raw`.
                         match unsafe { shared.raw.get_fence_status(slot.raw) } {
@@ -249,18 +248,39 @@ impl VulkanSync {
                             }
                             Ok(false) => break,
                             Err(err) => {
-                                let mapped = VulkanError::from_vk("vkGetFenceStatus", err);
-                                if matches!(mapped, VulkanError::DeviceLost) { shared.mark_lost(); }
-                                return Err(mapped);
+                                err_out = Some(VulkanError::from_vk("vkGetFenceStatus", err));
+                                break;
                             }
                         }
                     }
-                    done
+                    match err_out {
+                        Some(e) => Err(e),
+                        None => Ok(done),
+                    }
                 }
             };
-            self.advance_completed(completed);
-            let batch = state.retained.take_completed(completed);
-            (completed, batch)
+            match completed_res {
+                Ok(completed) => {
+                    self.advance_completed(completed);
+                    let batch = state.retained.take_completed(completed);
+                    Ok((completed, batch))
+                }
+                Err(err) => {
+                    if matches!(err, VulkanError::DeviceLost) {
+                        shared.mark_hardware_lost_locked();
+                    }
+                    Err(err)
+                }
+            }
+        };
+        let (completed, to_release) = match poll_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if matches!(err, VulkanError::DeviceLost) {
+                    shared.notify_hardware_lost();
+                }
+                return Err(err);
+            }
         };
         release_retained(shared, to_release);
         Ok(completed)
@@ -351,7 +371,7 @@ impl VulkanSync {
     }
 
     pub(crate) fn shutdown(&self, shared: &VulkanDeviceShared) {
-        if !shared.is_lost() {
+        if !shared.is_hardware_lost() {
             let target = self.last_submitted.load(Ordering::Acquire);
             if target > 0 {
                 self.wait_for_serial(shared, target, Some(Duration::from_secs(5))).ok();
@@ -451,6 +471,10 @@ pub(crate) fn release_retained(shared: &VulkanDeviceShared, resources: Vec<Retai
                 // SAFETY: submission using `sem` has completed.
                 unsafe { shared.raw.destroy_semaphore(sem, None) };
             }
+            RetainedObject::QueryPool(qp) => {
+                // SAFETY: submission using `qp` has completed.
+                unsafe { shared.raw.destroy_query_pool(qp, None) };
+            }
             RetainedObject::SwapchainGen(retired) => retired.destroy(shared),
             RetainedObject::Callback(cb) => cb(),
         }
@@ -472,13 +496,27 @@ pub struct VulkanQueue {
 
 impl VulkanQueue {
     pub(crate) fn new(shared: Arc<VulkanDeviceShared>) -> Self {
-        Self { shared, pending_waits: Arc::new(Mutex::new(Vec::new())) }
+        Self {
+            shared,
+            pending_waits: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     /// Stages an external binary or timeline `VkSemaphore` wait (e.g. `vk_sync_fd.rs` `SYNC_FD`)
     /// consumed by the next submission.
     pub fn queue_add_wait_semaphore(&self, semaphore: vk::Semaphore, value: Option<u64>, stage_mask: vk::PipelineStageFlags) {
         lock_unpoison(&self.pending_waits).push(VulkanQueueWait { semaphore, value, stage_mask });
+    }
+
+    /// Alias matching the unified Vulkan interop API.
+    pub fn add_vk_wait_semaphore(&self, semaphore: vk::Semaphore, value: Option<u64>, stage_mask: vk::PipelineStageFlags) {
+        self.queue_add_wait_semaphore(semaphore, value, stage_mask);
+    }
+
+    /// Nanoseconds per GPU timestamp tick reported by `VkPhysicalDeviceLimits::timestampPeriod`.
+    #[must_use]
+    pub fn get_timestamp_period(&self) -> f32 {
+        self.shared.physical_properties.timestamp_period
     }
 
     pub fn alloc_upload_slice(&self, size: u64, align: u64) -> Result<(UploadRef, UploadSliceGuard<'_>), VulkanError> {
@@ -529,7 +567,7 @@ impl VulkanQueue {
     fn submit_inner(
         &self, mut command_buffers: Vec<VulkanCommandBuffer>, surface_target: Option<&mut VulkanSurfaceTexture>,
     ) -> Result<u64, VulkanError> {
-        if self.shared.is_lost() { return Err(VulkanError::DeviceLost); }
+        if self.shared.is_lost() || self.shared.error_hub.is_destroyed_or_lost() { return Err(VulkanError::DeviceLost); }
         for cb in &command_buffers { check_same_device(&self.shared, &cb.shared)?; }
 
         let submit_guard = lock_unpoison(&self.shared.submit_lock);
@@ -622,15 +660,29 @@ impl VulkanQueue {
         match submit_res {
             Ok(()) => {
                 // Commit per-subresource global layouts and stamp `last_used_serial` ONLY on success!
-                for cb in &command_buffers {
+                let mut post_maps = Vec::new();
+                for cb in &mut command_buffers {
                     apply_final_image_states(&cb.uses.image_transitions);
+                    for op in &cb.uses.query_ops {
+                        match op {
+                            super::query::QueryStateOp::Reset { query_set, range } => query_set.apply_reset(range),
+                            super::query::QueryStateOp::Write { query_set, index } => query_set.apply_write(*index),
+                        }
+                    }
                     cb.uses.mark_all_used(serial);
+                    for done in cb.uses.work_done.drain(..) {
+                        retained.push(RetainedObject::Callback(done));
+                    }
+                    post_maps.append(&mut cb.uses.deferred_maps);
                 }
                 if let Some(target) = surface_target {
                     target.record_submit_consumption(serial);
                 }
                 self.shared.sync.commit_submit(signal, retained);
                 drop(submit_guard);
+                for (buf, mode, range, cb) in post_maps {
+                    buf.map_async_range(mode, range, cb);
+                }
                 // Drop `command_buffers` (and their `EncoderUses` Arcs) strictly outside `submit_lock`!
                 drop(command_buffers);
                 Ok(serial)
@@ -638,11 +690,13 @@ impl VulkanQueue {
             Err(err) => {
                 self.shared.sync.rollback_submit(signal);
                 let mapped = VulkanError::from_vk("vkQueueSubmit", err);
-                if matches!(mapped, VulkanError::DeviceLost) { self.shared.mark_lost(); } else { self.shared.record_error(); }
-                // P1-5: release `submit_lock` BEFORE dropping failed resources!
+                let is_lost = matches!(mapped, VulkanError::DeviceLost);
+                if is_lost { self.shared.mark_hardware_lost_locked(); } else { self.shared.record_error(); }
+                // P1-5 & P1-6: release `submit_lock` BEFORE dropping failed resources or firing lost callbacks!
                 drop(submit_guard);
                 release_retained(&self.shared, retained);
                 drop(command_buffers);
+                if is_lost { self.shared.notify_hardware_lost(); }
                 Err(mapped)
             }
         }

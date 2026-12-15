@@ -314,7 +314,8 @@ impl Store {
         let Some(old) = slots.current.replace(next) else { unreachable!("checked above") };
         slots.spares.push_back((old, held));
         let evicted = if slots.spares.len() > SPARES { slots.spares.pop_front() } else { None };
-        slots.last_swap = Some(Instant::now());
+        #[allow(clippy::disallowed_methods)]
+        { slots.last_swap = Some(Instant::now()); }
         let register = !slots.registered;
         if register { slots.registered = true; }
         slots.write(offset, data);
@@ -406,6 +407,7 @@ impl Shared {
     /// Drops idle spares on tracked buffer stores once `SPARE_IDLE_COOLDOWN` has elapsed since
     /// their last swap, or immediately when `force_idle` is true. Fast-paths with one atomic load
     /// when no store holds spares.
+    #[allow(clippy::disallowed_methods)]
     pub(super) fn trim_spares(&self, force_idle: bool) {
         self.trim_spares_at(Instant::now(), force_idle);
     }

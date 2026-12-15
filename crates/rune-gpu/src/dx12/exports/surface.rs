@@ -1,0 +1,294 @@
+//! Concrete zero-vtable `Queue`, `Surface`, `SurfaceTexture`, `CurrentSurfaceTexture`, and `util`
+//! helpers for `dx12::exports`.
+
+use core::fmt;
+use std::sync::{Arc, Mutex};
+
+use windows::Win32::Foundation::{HANDLE, RECT};
+use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+use windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS;
+
+use crate::types::{
+    BufferAddress, BufferSize, CommandEncoderDescriptor, DisplayHdrInfo, Extent3d, SubmissionIndex,
+    SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget, TexelCopyBufferLayout,
+    TexelCopyTextureInfo,
+};
+
+use super::super::Dx12Error;
+use super::super::device::Dx12Device;
+use super::super::swapchain::{Dx12Surface, Dx12SurfaceTexture, SurfaceError};
+use super::super::sync::Dx12Queue;
+use super::command::CommandBuffer;
+use super::resources::{self, Buffer, QueueWriteBufferView, Texture};
+use super::{Adapter, Device};
+
+#[derive(Clone)]
+pub struct Queue(pub(crate) Dx12Queue);
+
+impl fmt::Debug for Queue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Dx12ExportQueue")
+    }
+}
+
+impl Queue {
+    pub fn wait_d3d12_fence(&self, fence: &ID3D12Fence, value: u64) -> Result<(), Dx12Error> {
+        self.0.wait_d3d12_fence(fence, value)
+    }
+
+    pub fn signal_d3d12_fence(&self, fence: &ID3D12Fence, value: u64) -> Result<(), Dx12Error> {
+        self.0.signal_d3d12_fence(fence, value)
+    }
+
+    pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
+        let Some(raw) = &buffer.raw else { return };
+        if let Err(err) = self.0.write_buffer(raw, offset, data) {
+            resources::report_dx12_error(&buffer.hub, &err);
+        }
+    }
+
+    #[must_use]
+    pub fn write_buffer_with<'a>(
+        &'a self,
+        buffer: &'a Buffer,
+        offset: BufferAddress,
+        size: BufferSize,
+    ) -> Option<QueueWriteBufferView<'a>> {
+        let len = usize::try_from(size.get()).ok()?;
+        if offset.checked_add(size.get())? > buffer.size() {
+            return None;
+        }
+        Some(QueueWriteBufferView::new(self, buffer, offset, len))
+    }
+
+    pub fn write_texture(
+        &self,
+        texture: TexelCopyTextureInfo<&Texture>,
+        data: &[u8],
+        layout: TexelCopyBufferLayout,
+        size: Extent3d,
+    ) {
+        let Some(tex) = &texture.texture.raw else { return };
+        if let Err(err) = self.0.write_texture(tex, texture.mip_level, texture.origin, data, layout, size) {
+            resources::report_dx12_error(&texture.texture.hub, &err);
+        }
+    }
+
+    pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
+        let cbs: Vec<_> = command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
+        self.0.submit(cbs).unwrap_or_else(|_| SubmissionIndex::new(0))
+    }
+
+    pub fn present(&self, texture: SurfaceTexture) {
+        texture.present();
+    }
+
+    #[must_use]
+    pub fn get_timestamp_period(&self) -> f32 {
+        self.0.get_timestamp_period()
+    }
+
+    pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
+        self.0.on_submitted_work_done(callback);
+    }
+}
+
+#[derive(Debug)]
+pub enum CurrentSurfaceTexture {
+    Success(SurfaceTexture),
+    Suboptimal(SurfaceTexture),
+    Timeout,
+    Occluded,
+    Outdated,
+    Lost,
+    Validation,
+}
+
+pub struct SurfaceTexture {
+    pub texture: Texture,
+    pub suboptimal: bool,
+    device: Dx12Device,
+    raw: Option<Dx12SurfaceTexture>,
+}
+
+impl fmt::Debug for SurfaceTexture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dx12ExportSurfaceTexture")
+            .field("suboptimal", &self.suboptimal)
+            .finish()
+    }
+}
+
+impl SurfaceTexture {
+    /// Transitions the acquired backbuffer into `D3D12_RESOURCE_STATE_PRESENT` and presents via
+    /// `IDXGISwapChain1::Present1` (P1-2).
+    pub fn present(mut self) {
+        if let Some(st) = self.raw.take() {
+            if let Ok(mut enc) = self
+                .device
+                .create_command_encoder(&CommandEncoderDescriptor { label: Some("dx12_present") })
+            {
+                enc.transition_for_present(&st.texture);
+                if let Ok(cb) = enc.finish() {
+                    let queue = Dx12Queue { sync: Arc::clone(&self.device.sync) };
+                    if let Err(err) = queue.submit([cb]) {
+                        resources::report_dx12_error(&self.device.error_hub, &err);
+                    }
+                }
+            }
+            if let Err(err) = st.present() {
+                self.device
+                    .error_hub
+                    .report_internal(format!("In SurfaceTexture::present: {err}"));
+            }
+        }
+    }
+}
+
+/// Concrete DX12 presentation surface retaining any owned window target until AFTER
+/// `Dx12Surface` (and its `IDXGISwapChain3`) is destroyed.
+pub struct Surface<'window> {
+    pub(crate) raw: Dx12Surface,
+    bound: Mutex<Option<Dx12Device>>,
+    _target: Option<SurfaceTarget<'window>>,
+}
+
+impl fmt::Debug for Surface<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Dx12ExportSurface")
+    }
+}
+
+impl<'window> Surface<'window> {
+    pub(super) fn new(raw: Dx12Surface, target: Option<SurfaceTarget<'window>>) -> Self {
+        Self {
+            raw,
+            bound: Mutex::new(None),
+            _target: target,
+        }
+    }
+
+    #[must_use]
+    pub fn get_capabilities(&self, adapter: &Adapter) -> SurfaceCapabilities {
+        self.raw.get_capabilities(&adapter.0)
+    }
+
+    #[must_use]
+    pub fn get_default_config(
+        &self,
+        adapter: &Adapter,
+        width: u32,
+        height: u32,
+    ) -> Option<SurfaceConfiguration> {
+        self.raw.get_default_config(&adapter.0, width, height)
+    }
+
+    #[must_use]
+    pub fn display_hdr_info(&self) -> DisplayHdrInfo {
+        self.raw.display_hdr_info()
+    }
+
+    #[must_use]
+    pub fn buffer_count(&self) -> Option<u32> {
+        self.raw.buffer_count()
+    }
+
+    #[must_use]
+    pub fn waitable_handle(&self) -> Option<HANDLE> {
+        self.raw.waitable_handle()
+    }
+
+    #[must_use]
+    pub fn last_present_count(&self) -> Option<u32> {
+        self.raw.last_present_count()
+    }
+
+    #[must_use]
+    pub fn frame_statistics(&self) -> Option<DXGI_FRAME_STATISTICS> {
+        self.raw.frame_statistics()
+    }
+
+    pub fn set_present_rects(&self, rects: &[RECT]) {
+        self.raw.set_present_rects(rects);
+    }
+
+    pub fn configure(&self, device: &Device, config: &SurfaceConfiguration) {
+        if device.0.error_hub.is_destroyed_or_lost() {
+            return;
+        }
+        let queue = Dx12Queue { sync: Arc::clone(&device.0.sync) };
+        match self.raw.configure(&device.0, &queue, config) {
+            Ok(()) => {
+                *self.bound.lock().unwrap_or_else(|e| e.into_inner()) = Some(device.0.clone());
+            }
+            Err(err) => device.0.error_hub.report_validation(format!("In Surface::configure: {err}")),
+        }
+    }
+
+    #[must_use]
+    pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
+        let bound = self.bound.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(device) = bound else {
+            return CurrentSurfaceTexture::Validation;
+        };
+        match self.raw.get_current_texture() {
+            Ok(st) => {
+                let tex = Texture::valid(
+                    st.texture.clone(),
+                    Arc::clone(&device.error_hub),
+                    Arc::clone(&device.counters),
+                    false,
+                );
+                CurrentSurfaceTexture::Success(SurfaceTexture {
+                    texture: tex,
+                    suboptimal: false,
+                    device,
+                    raw: Some(st),
+                })
+            }
+            Err(SurfaceError::Timeout) => CurrentSurfaceTexture::Timeout,
+            Err(SurfaceError::Outdated) => CurrentSurfaceTexture::Outdated,
+            Err(SurfaceError::Lost | SurfaceError::OutOfMemory) => CurrentSurfaceTexture::Lost,
+            Err(SurfaceError::Other(_)) => CurrentSurfaceTexture::Validation,
+        }
+    }
+}
+
+/// Utility compatibility helpers matching `wgpu::util`.
+pub mod util {
+    use crate::types::{BufferDescriptor, BufferUsages, Label};
+
+    use super::{Buffer, Device};
+
+    #[derive(Clone, Debug)]
+    pub struct BufferInitDescriptor<'a> {
+        pub label: Label<'a>,
+        pub contents: &'a [u8],
+        pub usage: BufferUsages,
+    }
+
+    pub trait DeviceExt {
+        fn create_buffer_init(&self, descriptor: &BufferInitDescriptor<'_>) -> Buffer;
+    }
+
+    impl DeviceExt for Device {
+        fn create_buffer_init(&self, descriptor: &BufferInitDescriptor<'_>) -> Buffer {
+            let len = descriptor.contents.len() as u64;
+            let padded = (len + 3) & !3;
+            let buffer = self.create_buffer(&BufferDescriptor {
+                label: descriptor.label,
+                size: padded,
+                usage: descriptor.usage,
+                mapped_at_creation: true,
+            });
+            if padded > 0 {
+                if let Ok(mut view) = buffer.slice(..padded).get_mapped_range_mut() {
+                    view[..descriptor.contents.len()].copy_from_slice(descriptor.contents);
+                    view[descriptor.contents.len()..].fill(0);
+                }
+            }
+            buffer.unmap();
+            buffer
+        }
+    }
+}

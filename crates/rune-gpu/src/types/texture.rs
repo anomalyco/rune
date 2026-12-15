@@ -569,3 +569,104 @@ impl<L> SamplerDescriptor<L> {
         }
     }
 }
+
+/// Exact byte size of the 208-byte `ExternalTextureParams` uniform buffer shared by Metal, DX12,
+/// and Vulkan `BindingType::ExternalTexture` bindings (16-byte aligned).
+pub const EXTERNAL_TEXTURE_PARAMS_BYTES: usize = 208;
+
+/// Uniform parameter block for `BindingType::ExternalTexture` (`texture_external`) shared across
+/// Metal, DX12, and Vulkan backends.
+///
+/// Matches the 208-byte std140 / MSL / HLSL / SPIR-V external-texture parameter struct layout:
+/// - `0..64`: `yuv_conversion_matrix` (`mat4x4<f32>`, column-major)
+/// - `64..112`: `gamut_conversion_matrix` (`mat3x3<f32>`, 3 columns padded to 16 bytes each)
+/// - `112..128`: `src_transfer_function` (`{ a, b, g, k }`)
+/// - `128..144`: `dst_transfer_function` (`{ a, b, g, k }`)
+/// - `144..168`: `sample_transform` (`mat3x2<f32>`, column-major)
+/// - `168..192`: `load_transform` (`mat3x2<f32>`, column-major)
+/// - `192..200`: `size` (`vec2<u32>`, `[0, 0]` queries plane 0 dimensions)
+/// - `200..204`: `num_planes` (`u32`, 1 = RGBA, 2 = NV12, 3 = YU12)
+/// - `204..208`: trailing padding to 16-byte struct span (`208`)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Zeroable, bytemuck::Pod)]
+pub struct ExternalTextureParams {
+    pub yuv_conversion_matrix: [f32; 16],
+    pub gamut_conversion_matrix: [f32; 12],
+    pub src_transfer_function: ExternalTextureTransferFunction,
+    pub dst_transfer_function: ExternalTextureTransferFunction,
+    pub sample_transform: [f32; 6],
+    pub load_transform: [f32; 6],
+    pub size: [u32; 2],
+    pub num_planes: u32,
+    pub _padding: [u8; 4],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<ExternalTextureParams>() == EXTERNAL_TEXTURE_PARAMS_BYTES);
+    assert!(core::mem::offset_of!(ExternalTextureParams, yuv_conversion_matrix) == 0);
+    assert!(core::mem::offset_of!(ExternalTextureParams, gamut_conversion_matrix) == 64);
+    assert!(core::mem::offset_of!(ExternalTextureParams, src_transfer_function) == 112);
+    assert!(core::mem::offset_of!(ExternalTextureParams, dst_transfer_function) == 128);
+    assert!(core::mem::offset_of!(ExternalTextureParams, sample_transform) == 144);
+    assert!(core::mem::offset_of!(ExternalTextureParams, load_transform) == 168);
+    assert!(core::mem::offset_of!(ExternalTextureParams, size) == 192);
+    assert!(core::mem::offset_of!(ExternalTextureParams, num_planes) == 200);
+    assert!(core::mem::offset_of!(ExternalTextureParams, _padding) == 204);
+};
+
+impl ExternalTextureParams {
+    /// Packs `desc` into the 208-byte GPU uniform layout, padding each column of the 3x3
+    /// `gamut_conversion_matrix` to 16 bytes.
+    #[must_use]
+    pub fn from_desc<L>(desc: &ExternalTextureDescriptor<L>) -> Self {
+        let g = desc.gamut_conversion_matrix;
+        Self {
+            yuv_conversion_matrix: desc.yuv_conversion_matrix,
+            gamut_conversion_matrix: [
+                g[0], g[1], g[2], 0.0,
+                g[3], g[4], g[5], 0.0,
+                g[6], g[7], g[8], 0.0,
+            ],
+            src_transfer_function: desc.src_transfer_function,
+            dst_transfer_function: desc.dst_transfer_function,
+            sample_transform: desc.sample_transform,
+            load_transform: desc.load_transform,
+            size: [desc.width, desc.height],
+            num_planes: desc.num_planes() as u32,
+            _padding: [0; 4],
+        }
+    }
+
+    /// Identity single-plane parameters used when a regular `TextureView` is bound directly to a
+    /// `BindingType::ExternalTexture` layout entry (`size: [0, 0]` queries plane 0 dimensions).
+    #[must_use]
+    pub fn default_for_texture_view() -> Self {
+        Self {
+            yuv_conversion_matrix: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+            gamut_conversion_matrix: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+            ],
+            src_transfer_function: ExternalTextureTransferFunction::default(),
+            dst_transfer_function: ExternalTextureTransferFunction::default(),
+            sample_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            load_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            size: [0, 0],
+            num_planes: 1,
+            _padding: [0; 4],
+        }
+    }
+
+    /// Raw 208-byte representation suitable for uploading to a uniform buffer.
+    #[inline]
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        bytemuck::bytes_of(self)
+    }
+}

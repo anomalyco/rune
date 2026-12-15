@@ -3,7 +3,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::fmt;
-use core::future::Future;
+use core::future::{Future, Ready, ready};
 use core::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::types::{
     AdapterInfo, AllocatorReport, Backend, Backends, CreateSurfaceError, DeviceDescriptor,
-    DeviceLostReason, DeviceType, DownlevelCapabilities, Error, ErrorFilter, Features,
+    DeviceKey, DeviceLostReason, DeviceType, DownlevelCapabilities, Error, ErrorFilter, Features,
     InstanceDescriptor, InternalCounters, Label, Limits, MAXIMUM_SUBGROUP_MAX_SIZE,
     MINIMUM_SUBGROUP_MIN_SIZE, PollError, PollStatus, PollType, PresentationTimestamp,
     RequestAdapterError, RequestAdapterOptions, RequestDeviceError, SurfaceTarget, TextureFormat,
@@ -189,6 +189,11 @@ impl WebGpuInstance {
             }
         }
         flags
+    }
+
+    /// Returns an empty adapter list: browser WebGPU only exposes async `requestAdapter`.
+    pub fn enumerate_adapters(&self, _backends: Backends) -> Ready<Vec<WebGpuAdapter>> {
+        ready(Vec::new())
     }
 
     #[must_use]
@@ -420,7 +425,7 @@ impl WebGpuDevice {
     }
 
     #[inline] #[must_use] pub fn identity(&self) -> NonZeroU64 { self.inner.identity }
-    #[inline] #[must_use] pub fn key(&self) -> NonZeroU64 { self.inner.identity }
+    #[inline] #[must_use] pub fn key(&self) -> DeviceKey { DeviceKey(self.inner.identity) }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.inner.lost.get() }
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.inner.error_gen.get() }
     #[inline] #[must_use] pub fn as_js_value(&self) -> &JsValue { self.inner.raw.as_ref() }

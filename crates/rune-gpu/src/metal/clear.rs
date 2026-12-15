@@ -344,6 +344,15 @@ pub(super) fn encode_clear_texture(
         );
         return;
     };
+    encode_clear_texture_direct(encoder, metal_tex, range);
+}
+
+pub(super) fn encode_clear_texture_direct(
+    encoder: &MetalEncoder,
+    metal_tex: &MetalTexture,
+    range: &wgpu::ImageSubresourceRange,
+) {
+    let shared = encoder.shared_arc();
     let tex = metal_tex.raw.clone();
     let Some(raw) = &tex.raw else { return };
     if let Some(tex_shared) = &metal_tex.shared
