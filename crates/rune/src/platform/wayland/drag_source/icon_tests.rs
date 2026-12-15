@@ -420,4 +420,33 @@ mod wire_mock {
 
         Ok(())
     }
+
+    #[test]
+    fn wire_drag_icon_uses_viewport_on_compositor_v2_when_buffer_scale_unavailable()
+    -> std::io::Result<()> {
+        let rgba = vec![255u8; 48 * 60 * 4];
+        let img = DragImage::rgba(48, 60, &rgba).unwrap().size(24.0, 30.0);
+        let icon = prepare_icon_with_viewport(&img, [0.0, 0.0, 100.0, 50.0], (50.0, 25.0), 2.0, true).unwrap();
+        // On wl_compositor v3+, 48x60 @ 2x matches 24x30 via buffer_scale=2 without a viewport.
+        assert_eq!((icon.buffer_scale, icon.logical_size, icon.viewport_size), (2, (24, 30), None));
+        assert_eq!(icon.viewport_destination(3), None);
+        assert_eq!(icon.viewport_destination(2), Some((24, 30)));
+
+        // On wl_compositor v2 (no set_buffer_scale) with wp_viewporter v1: must bind wp_viewporter,
+        // call set_destination(24, 30) and surface-unit damage(0, 0, 24, 30), and emit zero set_buffer_scale.
+        let (has_vp, ops) = run_wire_case(2, true, &icon)?;
+        assert!(has_vp);
+        assert!(ops.contains(&IconWireOp::GetViewport), "ops: {ops:?}");
+        assert!(ops.contains(&IconWireOp::SetDestination(24, 30)), "ops: {ops:?}");
+        assert!(ops.contains(&IconWireOp::DestroyViewporter), "ops: {ops:?}");
+        assert!(ops.contains(&IconWireOp::Damage(0, 0, 24, 30)), "ops: {ops:?}");
+        assert!(ops.contains(&IconWireOp::Commit), "ops: {ops:?}");
+        assert!(!ops.iter().any(|op| matches!(op, IconWireOp::SetBufferScale(_))), "ops: {ops:?}");
+        assert!(!ops.iter().any(|op| matches!(op, IconWireOp::DamageBuffer(..))), "ops: {ops:?}");
+        let vp_destroy = ops.iter().position(|op| *op == IconWireOp::DestroyViewport).expect("destroy viewport");
+        let surf_destroy = ops.iter().position(|op| *op == IconWireOp::DestroySurface).expect("destroy surface");
+        assert!(vp_destroy < surf_destroy, "wp_viewport must be destroyed before wl_surface: {ops:?}");
+
+        Ok(())
+    }
 }

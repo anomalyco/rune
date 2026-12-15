@@ -192,7 +192,7 @@ impl DragSourceWire {
             return None;
         };
         let vp_mgr = icon
-            .viewport_size
+            .viewport_destination(comp.version())
             .and_then(|_| globals.bind::<WpViewporter, _, _>(qh, 1..=1, ()).ok());
         let surface = build_icon_surface_with_viewport(comp, shm, vp_mgr.as_ref(), qh, icon, ());
         if let Some(vp_mgr) = vp_mgr {

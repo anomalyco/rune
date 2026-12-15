@@ -31,11 +31,25 @@ pub(crate) struct PreparedIcon {
     pub argb8888: Vec<u8>,
     /// Integer `wl_surface.set_buffer_scale` fallback used when no `wp_viewport` is attached.
     pub buffer_scale: i32,
+    /// Clamped logical destination size in surface coordinates (`1..=MAX_ICON_DIM`).
+    pub logical_size: (i32, i32),
     /// Optional logical destination size for `wp_viewport.set_destination` when the buffer's
     /// natural size at `buffer_scale` does not match the requested logical dimensions. Always
     /// `None` unless `prepare_icon_with_viewport` was called with `has_viewporter: true`.
     pub viewport_size: Option<(i32, i32)>,
     pub offset: (i32, i32),
+}
+
+impl PreparedIcon {
+    /// Logical destination to apply via `wp_viewport.set_destination` on a surface whose
+    /// `wl_compositor` version is `compositor_version`. Falls back to `logical_size` on legacy
+    /// `wl_compositor` v1..=2 where `wl_surface.set_buffer_scale` (v3+) cannot represent
+    /// `buffer_scale > 1`.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(crate) fn viewport_destination(&self, compositor_version: u32) -> Option<(i32, i32)> {
+        self.viewport_size
+            .or_else(|| (compositor_version < 3 && self.buffer_scale > 1).then_some(self.logical_size))
+    }
 }
 
 /// Maps a logical `(dx, dy)` hotspot offset to `wl_surface.offset` on v5+ or
@@ -143,7 +157,15 @@ pub(crate) fn prepare_icon_with_viewport(
             None => ((press.0 - frame[0]).round() as i32, (press.1 - frame[1]).round() as i32),
         };
         let argb8888 = rgba_to_premultiplied_argb8888(decoded.as_raw());
-        Some(PreparedIcon { width, height, argb8888, buffer_scale, viewport_size, offset: (-hx, -hy) })
+        Some(PreparedIcon {
+            width,
+            height,
+            argb8888,
+            buffer_scale,
+            logical_size: (dst_w, dst_h),
+            viewport_size,
+            offset: (-hx, -hy),
+        })
     }
     #[cfg(not(feature = "png"))]
     {
@@ -256,8 +278,9 @@ pub(crate) mod shm {
         let pool = shm.create_pool(fd.as_fd(), byte_len, qh, ());
         let buffer = pool.create_buffer(0, width, height, stride, Format::Argb8888, qh, ());
         let surface = compositor.create_surface(qh, surface_udata);
+        let effective_viewport_size = icon.viewport_destination(surface.version());
         let viewport = viewporter
-            .zip(icon.viewport_size)
+            .zip(effective_viewport_size)
             .filter(|&(_, (dst_w, dst_h))| dst_w > 0 && dst_h > 0)
             .map(|(vp_mgr, (dst_w, dst_h))| {
                 let vp = vp_mgr.get_viewport(&surface, qh, ());
@@ -281,7 +304,7 @@ pub(crate) mod shm {
         if surface.version() >= 4 {
             surface.damage_buffer(0, 0, width, height);
         } else if viewport.is_some()
-            && let Some((dst_w, dst_h)) = icon.viewport_size
+            && let Some((dst_w, dst_h)) = effective_viewport_size
         {
             surface.damage(0, 0, dst_w, dst_h);
         } else {
