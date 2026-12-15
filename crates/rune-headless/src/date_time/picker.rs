@@ -172,7 +172,8 @@ pub struct DatePicker {
     today: Option<DateValue>,
     min: Option<DateValue>,
     max: Option<DateValue>,
-    first_day_of_week: Weekday,
+    explicit_first_day: Option<Weekday>,
+    locale_first_day: Option<Weekday>,
     is_disabled: Option<DisabledDateFn>,
     disabled: bool,
     lens: Option<OptionalLens<DatePickerState>>,
@@ -203,7 +204,8 @@ impl DatePicker {
             today: None,
             min: None,
             max: None,
-            first_day_of_week: Weekday::Sunday,
+            explicit_first_day: None,
+            locale_first_day: None,
             is_disabled: None,
             disabled: false,
             lens: None,
@@ -232,7 +234,7 @@ impl DatePicker {
         p.today = embed.today;
         p.min = embed.min;
         p.max = embed.max;
-        p.first_day_of_week = embed.first_day_of_week;
+        p.explicit_first_day = Some(embed.first_day_of_week);
         p.is_disabled = embed.is_disabled;
         p.lens = embed.lens;
         p.on_select = embed.on_select;
@@ -290,9 +292,16 @@ impl DatePicker {
         self
     }
 
-    /// Sets the first column weekday (default [`Weekday::Sunday`]).
+    /// Sets the first column weekday (overrides any [`Self::locale`]).
     pub fn first_day_of_week(mut self, day: Weekday) -> Self {
-        self.first_day_of_week = day;
+        self.explicit_first_day = Some(day);
+        self
+    }
+
+    /// Derives the first column weekday from a BCP 47 or POSIX locale tag. Explicit
+    /// [`Self::first_day_of_week`] calls take precedence regardless of call order.
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.locale_first_day = Weekday::try_first_day_from_locale(locale);
         self
     }
 
@@ -411,8 +420,12 @@ impl DatePicker {
         let range_mode = self.state.is_range_mode();
         let constraints = DateConstraints::normalized(self.min, self.max, self.is_disabled);
         let prefix = self.key.unwrap_or_else(|| format!("date-picker-{}", self.state.id));
+        let first_day_of_week = self
+            .explicit_first_day
+            .or(self.locale_first_day)
+            .unwrap_or(Weekday::Sunday);
         let month = self.state.view_month();
-        let grid = MonthGrid::build(month, self.first_day_of_week);
+        let grid = MonthGrid::build(month, first_day_of_week);
         let roving = if grid.contains(self.state.focused()) {
             self.state.focused()
         } else {
@@ -428,7 +441,7 @@ impl DatePicker {
                     on_select_range: self.on_select_range.clone(),
                     on_range_anchor: self.on_range_anchor.clone(),
                     on_escape: self.on_escape.clone(),
-                    first_day_of_week: self.first_day_of_week,
+                    first_day_of_week,
                     constraints: constraints.clone(),
                     labels: self.labels.clone(),
                     prefix: Rc::from(prefix.as_str()),

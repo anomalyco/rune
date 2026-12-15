@@ -15,21 +15,27 @@ use super::machine::{
 };
 use super::picker::{DatePicker, DatePickerEmbed, DatePickerPopover};
 use super::picker_state::{DatePickerState, DatePopoverPhase};
-use super::value::{DateOrder, DateValue, MAX_YEAR, MIN_YEAR, Weekday};
+use super::value::{DateFieldFormat, DateSep, DateValue, MAX_YEAR, MIN_YEAR, Weekday};
 use super::wiring::{
-    FieldBackend, FieldCommon, SegmentFieldWiring, impl_common_backend_ops,
+    FieldBackend, FieldCommon, Outcome, SegmentFieldWiring, impl_common_backend_ops,
     impl_segmented_field_builders, segments_row,
 };
 use crate::{Lens, OptionalLens, Placement, content_key, pin_opt_lens};
 
-pub(super) type RenderDateSepFn = Box<dyn Fn(&'static str) -> El>;
+pub(super) enum RenderDateSep {
+    Static(Box<dyn Fn(&'static str) -> El>),
+    Dynamic(Box<dyn Fn(&str) -> El>),
+}
 pub(super) type RenderPickerBtnFn = Box<dyn Fn(PickerButtonState<'_>) -> El>;
 pub(super) type MakeLegacyClose = Box<dyn FnOnce(String) -> LegacyCloseFn>;
 
 pub(super) struct DatePickerConfig {
-    pub(super) order: DateOrder,
+    pub(super) explicit_format: Option<DateFieldFormat>,
+    pub(super) locale_format: Option<DateFieldFormat>,
+    pub(super) sep_override: Option<([DateSep; 2], DateSep)>,
     pub(super) today: Option<DateValue>,
-    pub(super) first_day_of_week: Weekday,
+    pub(super) explicit_first_day: Option<Weekday>,
+    pub(super) locale_first_day: Option<Weekday>,
     pub(super) is_date_disabled: Option<DisabledDateFn>,
     pub(super) placement: Placement,
     pub(super) legacy_close: Option<MakeLegacyClose>,
@@ -39,14 +45,41 @@ pub(super) struct DatePickerConfig {
 impl Default for DatePickerConfig {
     fn default() -> Self {
         Self {
-            order: DateOrder::Ymd,
+            explicit_format: None,
+            locale_format: None,
+            sep_override: None,
             today: None,
-            first_day_of_week: Weekday::Sunday,
+            explicit_first_day: None,
+            locale_first_day: None,
             is_date_disabled: None,
             placement: Placement::BottomStart,
             legacy_close: None,
             render_picker_button: None,
         }
+    }
+}
+
+impl DatePickerConfig {
+    pub(super) fn apply_locale(&mut self, locale: &str) {
+        self.locale_format = Some(DateFieldFormat::from_locale(locale));
+        self.locale_first_day = Weekday::try_first_day_from_locale(locale);
+    }
+
+    pub(super) fn resolved_format(&self) -> DateFieldFormat {
+        let mut fmt = self
+            .explicit_format
+            .or(self.locale_format)
+            .unwrap_or_else(DateFieldFormat::iso);
+        if let Some(([s0, s1], trail)) = self.sep_override {
+            fmt = fmt.with_separators([s0.as_str(), s1.as_str()], trail.as_str());
+        }
+        fmt
+    }
+
+    pub(super) fn resolved_first_day(&self) -> Weekday {
+        self.explicit_first_day
+            .or(self.locale_first_day)
+            .unwrap_or(Weekday::Sunday)
     }
 }
 
@@ -177,7 +210,7 @@ impl DatePickerConfig {
                         today: self.today,
                         min,
                         max,
-                        first_day_of_week: self.first_day_of_week,
+                        first_day_of_week: self.resolved_first_day(),
                         is_disabled,
                         lens: lens_opt,
                         on_select,
@@ -203,13 +236,41 @@ impl DatePickerConfig {
 macro_rules! impl_date_picker_builders {
     ($State:ty) => {
         /// Sets the date segment order (default [`super::DateOrder::Ymd`], `YYYY-MM-DD`).
-        pub fn date_order(mut self, order: $crate::date_time::DateOrder) -> Self { self.picker.order = order; self }
-        /// Sets the date segment order from a BCP 47 locale tag via [`super::DateOrder::from_locale`].
-        pub fn locale(mut self, locale: &str) -> Self { self.picker.order = $crate::date_time::DateOrder::from_locale(locale); self }
+        pub fn date_order(mut self, order: $crate::date_time::DateOrder) -> Self {
+            self.picker.explicit_format = Some($crate::date_time::DateFieldFormat::from_order(order));
+            self.picker.sep_override = None;
+            self
+        }
+        /// Sets the complete date segment order, gap separators, trailing literal, and padding.
+        pub fn format(mut self, format: $crate::date_time::DateFieldFormat) -> Self {
+            self.picker.explicit_format = Some(format);
+            self.picker.sep_override = None;
+            self
+        }
+        /// Sets both gap separators between date segments and clears any trailing literal.
+        pub fn separator(mut self, sep: &str) -> Self {
+            let s = $crate::date_time::DateSep::new(sep);
+            self.picker.sep_override = Some(([s, s], $crate::date_time::DateSep::EMPTY));
+            self
+        }
+        /// Sets both gap separators and an optional trailing literal after the third date segment.
+        pub fn separators(mut self, separators: [&str; 2], trailing: &str) -> Self {
+            self.picker.sep_override = Some((
+                [
+                    $crate::date_time::DateSep::new(separators[0]),
+                    $crate::date_time::DateSep::new(separators[1]),
+                ],
+                $crate::date_time::DateSep::new(trailing),
+            ));
+            self
+        }
         /// Highlights `date` as today in the calendar popover and uses it as the default open month.
         pub fn today(mut self, date: $crate::date_time::DateValue) -> Self { self.picker.today = Some(date); self }
-        /// Sets the first column weekday of the calendar popover (default [`super::Weekday::Sunday`]).
-        pub fn first_day_of_week(mut self, day: $crate::date_time::Weekday) -> Self { self.picker.first_day_of_week = day; self }
+        /// Sets the first column weekday of the calendar popover (overrides any [`Self::locale`]).
+        pub fn first_day_of_week(mut self, day: $crate::date_time::Weekday) -> Self {
+            self.picker.explicit_first_day = Some(day);
+            self
+        }
         /// Marks dates matching `f` as disabled in the calendar popover.
         pub fn is_date_disabled(mut self, f: impl Fn($crate::date_time::DateValue) -> bool + 'static) -> Self { self.picker.is_date_disabled = Some(std::rc::Rc::new(f)); self }
         /// Preferred placement of the calendar popover relative to the field (default [`crate::Placement::BottomStart`]).
@@ -243,11 +304,28 @@ macro_rules! impl_date_picker_builders {
 
 pub(super) use impl_date_picker_builders;
 
-pub(super) fn render_date_sep(render: Option<&RenderDateSepFn>, glyph: &'static str) -> El {
+pub(super) fn render_date_sep(render: Option<&RenderDateSep>, glyph: &str) -> El {
     match render {
-        Some(f) => f(glyph),
-        None => text(glyph).unselectable().a11y_hidden(),
+        Some(RenderDateSep::Dynamic(f)) => f(glyph),
+        Some(RenderDateSep::Static(f)) => match DateSep::new(glyph).as_static_str() {
+            Some(s) => f(s),
+            None => text(glyph.to_owned()).unselectable().a11y_hidden(),
+        },
+        None => text(glyph.to_owned()).unselectable().a11y_hidden(),
     }
+}
+
+pub(super) fn matches_date_separator(format: &DateFieldFormat, text: &str) -> bool {
+    if matches!(text, "-" | "/" | ".") {
+        return true;
+    }
+    for idx in 0..2 {
+        let sep = format.separator(idx);
+        if !sep.is_empty() && (text == sep || (!sep.trim().is_empty() && text == sep.trim())) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn date_digit_bounds(seg: DateSegment, max_day: u8) -> (u8, u32, u32, bool) {
@@ -278,7 +356,7 @@ pub struct DateField {
     common: FieldCommon<DateFieldState, DateValue, DateSegment>,
     picker: DatePickerConfig,
     show_picker: bool,
-    render_separator: Option<RenderDateSepFn>,
+    render_separator: Option<RenderDateSep>,
 }
 
 impl DateField {
@@ -296,6 +374,15 @@ impl DateField {
     impl_segmented_field_builders!(DateFieldState, DateValue, DateSegment);
     impl_date_picker_builders!(DateFieldState);
 
+    /// Derives the date format (segment order, separators, padding) and calendar
+    /// `first_day_of_week` from a BCP 47 or POSIX locale tag. Explicit [`Self::format`],
+    /// [`Self::date_order`], and [`Self::first_day_of_week`] calls take precedence regardless of
+    /// call order.
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.picker.apply_locale(locale);
+        self
+    }
+
     /// Whether the trailing calendar popover button is enabled.
     pub fn shows_picker(&self) -> bool {
         self.show_picker
@@ -307,9 +394,18 @@ impl DateField {
         self
     }
 
-    /// Render-prop slot invoked for the separator glyph (`"-"` or `"/"`) between date segments.
+    /// Render-prop slot invoked for each standard static separator literal between (and
+    /// optionally after) date segments. Use [`Self::render_separator_str`] to handle arbitrary
+    /// custom separator strings.
     pub fn render_separator(mut self, render: impl Fn(&'static str) -> El + 'static) -> Self {
-        self.render_separator = Some(Box::new(render));
+        self.render_separator = Some(RenderDateSep::Static(Box::new(render)));
+        self
+    }
+
+    /// Render-prop slot invoked for every separator literal (including arbitrary custom strings)
+    /// between and optionally after date segments.
+    pub fn render_separator_str(mut self, render: impl Fn(&str) -> El + 'static) -> Self {
+        self.render_separator = Some(RenderDateSep::Dynamic(Box::new(render)));
         self
     }
 
@@ -322,7 +418,7 @@ impl DateField {
             self.picker.is_date_disabled.take(),
         );
         let spec = DateSpec {
-            order: self.picker.order,
+            format: self.picker.resolved_format(),
             constraints: constraints.clone(),
             allow_empty: self.common.allow_empty,
         };
@@ -351,14 +447,17 @@ impl DateField {
 
         let mut seg_row = segments_row(self.common.segments_container.take());
         let active_seg = self.common.state.phase.active_segment();
-        for (idx, dseg) in date_segments(spec.order).into_iter().enumerate() {
+        for (idx, dseg) in date_segments(spec.format.order()).into_iter().enumerate() {
             if idx > 0 {
-                seg_row = seg_row.child(render_date_sep(
-                    self.render_separator.as_ref(),
-                    spec.order.separator(),
-                ));
+                let sep = spec.format.separator(idx - 1);
+                if !sep.is_empty() {
+                    seg_row = seg_row.child(render_date_sep(self.render_separator.as_ref(), sep));
+                }
             }
-            let fmt = self.common.state.format_segment(dseg, self.common.labels.as_ref());
+            let fmt = self
+                .common
+                .state
+                .format_segment(dseg, &spec.format, self.common.labels.as_ref());
             let seg_el = self.common.build_segment(
                 wire.as_ref(),
                 dseg,
@@ -368,6 +467,12 @@ impl DateField {
                 show_invalid,
             );
             seg_row = seg_row.child(seg_el);
+        }
+        if !spec.format.trailing().is_empty() {
+            seg_row = seg_row.child(render_date_sep(
+                self.render_separator.as_ref(),
+                spec.format.trailing(),
+            ));
         }
 
         let choose_date_label = self
@@ -445,10 +550,10 @@ impl FieldBackend for DateBackend {
     impl_common_backend_ops!(DateFieldState, DateValue, DateSegment);
 
     fn first_segment(&self) -> DateSegment {
-        date_segments(self.spec.order)[0]
+        date_segments(self.spec.format.order())[0]
     }
     fn segments(&self) -> Vec<DateSegment> {
-        date_segments(self.spec.order).to_vec()
+        date_segments(self.spec.format.order()).to_vec()
     }
     fn clear_segment(&self, state: &mut DateFieldState, seg: DateSegment) -> Change<DateValue> {
         state.clear_segment(seg, self.spec.allow_empty);
@@ -464,7 +569,11 @@ impl FieldBackend for DateBackend {
         state.sync_after_edit(&self.spec)
     }
     fn is_separator(&self, _seg: DateSegment, text: &str) -> bool {
-        matches!(text, "-" | "/" | ".")
+        matches_date_separator(&self.spec.format, text)
+    }
+    fn apply_paste(&self, state: &mut DateFieldState, text: &str) -> Outcome<DateValue> {
+        let parsed = DateValue::parse_with(text, &self.spec.format)?;
+        state.apply_paste(parsed, &self.spec)
     }
     fn digit_bounds(
         &self,

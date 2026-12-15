@@ -445,18 +445,19 @@ pub use render::{
     shutdown_gpu, warm_gpu, warm_gpu_cache, warm_gpu_with,
 };
 pub use rune_core::{
-    Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, Diagnostic, DiagnosticCode,
-    DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, DotLottieAnimationInfo,
-    DotLottieArchive, DotLottieLimits, DotLottieManifest, DotLottieVersion, HourCycle,
-    LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits, LottieMarker,
-    LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, MAX_DIAGNOSTIC_MESSAGE_BYTES,
-    MorphPath, NetworkKind, NetworkStatus, ResolvedPaint, Selector, SelectorInvalidator, ShapeSink,
-    Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorClip, VectorFill, VectorFit,
-    VectorGeometry, VectorGroup, VectorLerp, VectorMatte, VectorMatteMode, VectorNode, VectorPaint,
-    VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke, back_gesture,
-    blend_mode, clear_diagnostic_hook, color, color_matrix, diagnostic, dirs, env, gradient,
-    growth, is_dotlottie_bytes, latest, live, machine, marks, network, on_diagnostic, prefs,
-    selector, shape, sync, tap_diagnostics, task, theme, time, tok, tracked, vector,
+    Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder,
+    DateSep, DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
+    DiagnosticSubsystem, DotLottieAnimationInfo, DotLottieArchive, DotLottieLimits,
+    DotLottieManifest, DotLottieVersion, HourCycle, LottieAnimation, LottieControl, LottieError,
+    LottieImageAsset, LottieLimits, LottieMarker, LottiePlayer, LottieStep, LottieWarning,
+    LottieWarningKind, MAX_DIAGNOSTIC_MESSAGE_BYTES, MorphPath, NetworkKind, NetworkStatus,
+    ResolvedPaint, Selector, SelectorInvalidator, ShapeSink, Track, TrackActivity, TrackEasing,
+    TrackKey, Transform2D, VectorClip, VectorFill, VectorFit, VectorGeometry, VectorGroup,
+    VectorLerp, VectorMatte, VectorMatteMode, VectorNode, VectorPaint, VectorPlayer, VectorScene,
+    VectorShape, VectorSink, VectorStep, VectorStroke, Weekday, back_gesture, blend_mode,
+    clear_diagnostic_hook, color, color_matrix, diagnostic, dirs, env, gradient, growth,
+    hour_cycle, is_dotlottie_bytes, latest, live, locale, machine, marks, network, on_diagnostic,
+    prefs, selector, shape, sync, tap_diagnostics, task, theme, time, tok, tracked, vector,
 };
 pub use rune_edit as edit;
 pub use rune_image as image;
