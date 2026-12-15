@@ -27,7 +27,7 @@ const FALLBACK_POISON_MASK: u64 = 0x9e37_79b9_7f4a_7c15;
 pub(super) struct PrimaryFace {
     pub(super) blob_id: u64,
     pub(super) face_index: u32,
-    pub(super) synthesis: parley::fontique::Synthesis,
+    pub(super) synthesis: crate::fonts::locale::Synthesis,
     pub(super) covers_printable_ascii: bool,
 }
 
@@ -91,8 +91,8 @@ pub(super) fn resolve_stable_primary_face(
         match cand {
             FontFamilyName::Generic(_) => return None,
             FontFamilyName::Named(name) => {
-                if let Some(id) = ts.family_aliases.resolve_id(&mut ts.font_cx.collection, &name)
-                    && ts.font_cx.collection.family(id).is_some_and(|fam| !fam.fonts().is_empty())
+                if let Some(id) = ts.family_aliases.resolve_id(&ts.fonts, &name)
+                    && ts.fonts.family(id).is_some_and(|fam| !fam.fonts().is_empty())
                 {
                     first_id = Some(id);
                     break;
@@ -101,22 +101,22 @@ pub(super) fn resolve_stable_primary_face(
         }
     }
     let id = first_id?;
-    let font_style = if italic { FontStyle::Italic } else { FontStyle::Normal };
     let mut query_weight = weight;
     if cfg!(target_os = "windows")
         && ts.font_files.family_ids().contains(&id)
-        && let Some(fam) = ts.font_cx.collection.family(id)
+        && let Some(fam) = ts.fonts.family(id)
         && !fam.fonts().iter().any(|f| f.has_weight_axis())
     {
+        use crate::fonts::locale::{FontStyle as RuneStyle, FontWidth as RuneWidth};
         let has_italic = italic
-            && fam.fonts().iter().any(|f| f.width() == parley::fontique::FontWidth::NORMAL && f.style() != FontStyle::Normal);
+            && fam.fonts().iter().any(|f| f.width() == RuneWidth::NORMAL && f.style() != RuneStyle::Normal);
         let lean = |w: f32| (w - 400.0) * (weight - 400.0);
         if let Some(near) = fam
             .fonts()
             .iter()
             .filter(|f| {
-                f.width() == parley::fontique::FontWidth::NORMAL
-                    && if has_italic { f.style() != FontStyle::Normal } else { f.style() == FontStyle::Normal }
+                f.width() == RuneWidth::NORMAL
+                    && if has_italic { f.style() != RuneStyle::Normal } else { f.style() == RuneStyle::Normal }
             })
             .map(|f| f.weight().value())
             .min_by(|a, b| (a - weight).abs().total_cmp(&(b - weight).abs()).then_with(|| lean(*b).total_cmp(&lean(*a))))
@@ -127,24 +127,22 @@ pub(super) fn resolve_stable_primary_face(
             query_weight = near;
         }
     }
-    let mut query = ts.font_cx.collection.query(&mut ts.font_cx.source_cache);
-    query.set_families([parley::fontique::QueryFamily::Id(id)]);
-    query.set_attributes(parley::fontique::Attributes::new(
-        parley::fontique::FontWidth::NORMAL,
-        font_style,
-        FontWeight::new(query_weight),
-    ));
-    let mut resolved = None;
-    query.matches_with(|font| {
-        let Some(charmap) = font.charmap() else {
-            return parley::fontique::QueryStatus::Continue;
+    use crate::fonts::locale::{Attributes as RuneAttrs, FontStyle as RuneStyle, FontWeight as RuneWeight, FontWidth as RuneWidth};
+    let attrs = RuneAttrs::new(
+        RuneWidth::NORMAL,
+        if italic { RuneStyle::Italic } else { RuneStyle::Normal },
+        RuneWeight::new(query_weight),
+    );
+    for face in ts.fonts.matching_faces(id, attrs) {
+        let Some(charmap) = face.charmap_index().charmap(face.blob().as_ref()) else {
+            continue;
         };
-        let (blob_id, face_index) = (font.blob.id(), font.index);
-        let covers_printable_ascii = crate::layout::shape::printable_ascii_fully_covered(blob_id, face_index, &charmap);
-        resolved = Some(PrimaryFace { blob_id, face_index, synthesis: font.synthesis, covers_printable_ascii });
-        parley::fontique::QueryStatus::Stop
-    });
-    resolved
+        let (blob_id, face_index) = (face.blob().id(), face.index());
+        let covers_printable_ascii = crate::layout::shape::printable_ascii_fully_covered_rune(blob_id, face_index, &charmap);
+        let synthesis = crate::fonts::collection::matching::compute_synthesis(&face, attrs);
+        return Some(PrimaryFace { blob_id, face_index, synthesis, covers_printable_ascii });
+    }
+    None
 }
 
 /// Whether `layout` for paragraph text `words` is proven immune to additive system fallback
@@ -183,7 +181,7 @@ pub(super) fn is_paragraph_base_clean(layout: &Layout<Ink>, words: &str, primary
             }
             saw_run = true;
             let font = run.font();
-            if font.data.id() != primary.blob_id || font.index != primary.face_index || run.synthesis() != primary.synthesis {
+            if font.data.id() != primary.blob_id || font.index != primary.face_index || crate::fonts::locale::Synthesis::from_fontique(run.synthesis()) != primary.synthesis {
                 return false;
             }
             if gr.glyphs().any(|g| g.id == 0) {

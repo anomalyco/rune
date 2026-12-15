@@ -1427,17 +1427,9 @@ dependencies = [
  "hashbrown",
  "linebender_resource_handle",
  "memmap2",
- "objc2",
- "objc2-core-foundation",
- "objc2-core-text",
- "objc2-foundation",
  "parlance",
  "read-fonts",
- "roxmltree",
  "smallvec",
- "windows",
- "windows-core",
- "yeslogic-fontconfig-sys",
 ]
 
 [[package]]
@@ -4156,6 +4148,7 @@ dependencies = [
  "rune-taffy",
  "rune-text",
  "rune-transfer",
+ "rune-window",
  "rustc-demangle",
  "serde",
  "serde_json",
@@ -4736,7 +4729,6 @@ version = "0.0.1"
 dependencies = [
  "brotli-decompressor",
  "bytemuck",
- "fontique",
  "icu_properties",
  "icu_segmenter",
  "js-sys",
@@ -4865,9 +4857,12 @@ name = "rune-window"
 version = "0.0.1"
 dependencies = [
  "bitflags 2.13.2",
+ "js-sys",
  "log",
  "raw-window-handle",
  "rune-core",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -6976,17 +6971,6 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
-
-[[package]]
-name = "yeslogic-fontconfig-sys"
-version = "6.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d8b8abf912b9a29ff112e1671c97c33636903d13a69712037190e6805af4f76"
-dependencies = [
- "dlib",
- "once_cell",
- "pkg-config",
-]
 
 [[package]]
 name = "yoke"

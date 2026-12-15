@@ -6,7 +6,7 @@
 //! event-loop abstractions ([`event_loop`]), OS backend contracts ([`backend`]), and
 //! platform-specific extension traits ([`platform`]).
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(all(target_arch = "wasm32", feature = "web")), forbid(unsafe_code))]
 
 pub mod backend;
 pub mod cursor;
@@ -17,6 +17,8 @@ pub mod icon;
 pub mod keyboard;
 pub mod monitor;
 pub mod platform;
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+pub mod web;
 pub mod window;
 
 pub use raw_window_handle;

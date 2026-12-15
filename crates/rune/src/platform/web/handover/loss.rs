@@ -1,7 +1,7 @@
 //! WebGL2 context-loss watching, device/shader loss handling, terminal GPU-loss latch, and
 //! WebGL2 context restore scheduling for [`Browser`].
 
-use winit::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys};
+use rune_window::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys};
 
 #[cfg(feature = "webgl")]
 use super::deliver_gpu;
@@ -23,7 +23,7 @@ impl Browser {
         if self.webgl_watch.is_some() {
             return;
         }
-        let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) else {
+        let Some(canvas) = self.window.as_ref().and_then(|w| w.html_canvas()) else {
             return;
         };
         let (lost, restored_lost, restored_ok, proxy_lost, proxy_restored) = (
@@ -190,7 +190,7 @@ impl Browser {
     fn handle_swapchain_error(
         &mut self,
         event_loop: &ActiveEventLoop,
-        window: &std::sync::Arc<winit::window::Window>,
+        window: &std::sync::Arc<rune_window::window::Window>,
         why: &str,
     ) -> bool {
         self.cancel_webgpu_recovery();
@@ -423,7 +423,7 @@ impl Browser {
             let srgb = r.app.rt().srgb_blend();
             (r.app.compositor_features(), Some((r.size, srgb)), srgb)
         };
-        let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) else {
+        let Some(canvas) = self.window.as_ref().and_then(|w| w.html_canvas()) else {
             return;
         };
         self.webgl_restored.set(false);

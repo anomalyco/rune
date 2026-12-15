@@ -2,7 +2,7 @@
 //! loss and restore recovery.
 
 use std::{sync::atomic::Ordering, time::Duration};
-use winit::platform::web::WindowExtWebSys;
+use rune_window::platform::web::WindowExtWebSys;
 
 mod loss;
 use crate::time::Instant;
@@ -39,7 +39,7 @@ impl Browser {
                 gpu::gpu_side(
                     ready,
                     gpu::GpuSideConfig {
-                        canvas: self.window.as_ref().and_then(|w| w.canvas()),
+                        canvas: self.window.as_ref().and_then(|w| w.html_canvas()),
                         size: r.size,
                         start_covered: web_math::web_surface_covered(
                             !r.shared.is_visible(),
@@ -299,7 +299,7 @@ impl Browser {
                 return;
             }
             let Some(cpu) = r.draw.complete_handover() else { return };
-            if let Some(c) = self.window.as_ref().and_then(|w| w.canvas()) {
+            if let Some(c) = self.window.as_ref().and_then(|w| w.html_canvas()) {
                 c.style().remove_property("opacity").ok();
             }
             cpu.remove();
@@ -402,7 +402,7 @@ impl Browser {
 
     pub(super) fn webgpu_probe_target(
         &self,
-        window: &winit::window::Window,
+        window: &rune_window::window::Window,
         known_size: Option<(u32, u32)>,
         srgb_blend: bool,
     ) -> super::surface::ProbeTarget {
@@ -429,7 +429,7 @@ impl Browser {
     pub(super) fn ask_gpu(&mut self) {
         if self.gpu_startup.1 != web_math::GpuStartup::Idle || self.start != Start::GpuFirst { return; }
         let Some(window) = self.window.clone() else { return };
-        let Some(canvas) = window.canvas() else { return };
+        let Some(canvas) = window.html_canvas() else { return };
         self.gpu_startup.1 = web_math::GpuStartup::Done;
         crate::marks::mark("web.gpu.asked");
         let features = self.requested_features();
@@ -543,7 +543,7 @@ impl Browser {
     /// synchronous WebGL2 fallback still waits for a quiet window instead of running immediately.
     fn ask_webgpu(&mut self) {
         let Some(window) = self.window.clone() else { return };
-        let Some(canvas) = window.canvas() else { return };
+        let Some(canvas) = window.html_canvas() else { return };
         crate::marks::mark("web.gpu.asked");
         let features = self.requested_features();
         let (canvas_now, known_size) = {
@@ -581,7 +581,7 @@ impl Browser {
     /// own browser task.
     #[cfg(feature = "webgl")]
     fn ask_webgl2(&mut self) {
-        let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) else { return };
+        let Some(canvas) = self.window.as_ref().and_then(|w| w.html_canvas()) else { return };
         if self.webgpu_err.borrow().is_none() {
             crate::marks::mark("web.gpu.asked");
         }
@@ -634,7 +634,7 @@ async fn deliver_gpu(
     canvas_now: Option<((u32, u32), bool)>,
     srgb_blend: bool,
     pending: std::rc::Rc<std::cell::RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
-    proxy: winit::event_loop::EventLoopProxy<Wake>,
+    proxy: rune_window::event_loop::EventLoopProxy<Wake>,
     shared: std::sync::Arc<crate::app::SharedCore>,
     mark_answered: bool,
 ) {
