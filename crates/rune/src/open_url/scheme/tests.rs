@@ -369,20 +369,64 @@ fn linux_ownership_verifies_resolved_exec_and_path_not_bare_stem() {
 }
 
 #[test]
-fn linux_desktop_specific_mimeapps_snapshot_and_restore() {
-    let tmp = TempDir::new("linux-de-mimeapps");
+fn linux_packaged_desktop_shadowed_by_mismatched_user_entry_is_not_reused() {
+    let tmp = TempDir::new("linux-shadowed");
     let xdg = make_xdg(tmp.path());
-    std::fs::create_dir_all(&xdg.config_home).unwrap();
-    std::fs::create_dir_all(xdg.user_applications_dir()).unwrap();
+    let sys_apps = xdg.data_dirs[0].join("applications");
+    let user_apps = xdg.user_applications_dir();
+    std::fs::create_dir_all(&sys_apps).unwrap();
+    std::fs::create_dir_all(&user_apps).unwrap();
+    // System entry matches our binary, but user entry shadows the same ID with a different binary!
     std::fs::write(
-        xdg.user_applications_dir().join("gnome-other.desktop"),
-        "[Desktop Entry]\nType=Application\nName=GNOME Other\nExec=/usr/bin/gnome-other %u\nMimeType=x-scheme-handler/myapp;\n",
+        sys_apps.join("com.example.App.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Packaged App\nExec=/nix/store/abc-app/bin/app %u\nMimeType=x-scheme-handler/myapp;\n",
     )
     .unwrap();
-    // Prior handler lives ONLY in desktop-specific `gnome-mimeapps.list` (not generic mimeapps.list).
+    std::fs::write(
+        user_apps.join("com.example.App.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Other App\nExec=/opt/other/bin/other %u\nMimeType=x-scheme-handler/myapp;\n",
+    )
+    .unwrap();
+    let identity = AppIdentity::from_parts(
+        Some("com.example.App"),
+        Some(PathBuf::from("/nix/store/abc-app/bin/app")),
+    )
+    .unwrap();
+    let res = ensure_desktop_entry_for_scheme(&xdg, &identity, "myapp");
+    assert!(matches!(res, Err(UrlSchemeError::Failed(_))), "shadowed ID must not be reused: {res:?}");
+}
+
+#[test]
+fn linux_desktop_specific_mimeapps_single_file_snapshot_and_isolation() {
+    let tmp = TempDir::new("linux-de-mimeapps");
+    let mut xdg = make_xdg(tmp.path());
+    xdg.desktop_envs = vec!["gnome".to_owned(), "ubuntu".to_owned()];
+    std::fs::create_dir_all(&xdg.config_home).unwrap();
+    std::fs::create_dir_all(xdg.user_applications_dir()).unwrap();
+    for (id, name, bin) in [
+        ("gnome-other.desktop", "GNOME Other", "/usr/bin/gnome-other"),
+        ("ubuntu-other.desktop", "Ubuntu Other", "/usr/bin/ubuntu-other"),
+        ("generic-other.desktop", "Generic Other", "/usr/bin/generic-other"),
+    ] {
+        std::fs::write(
+            xdg.user_applications_dir().join(id),
+            format!("[Desktop Entry]\nType=Application\nName={name}\nExec={bin} %u\nMimeType=x-scheme-handler/myapp;\n"),
+        )
+        .unwrap();
+    }
     std::fs::write(
         xdg.config_home.join("gnome-mimeapps.list"),
         "[Default Applications]\nx-scheme-handler/myapp=gnome-other.desktop\n",
+    )
+    .unwrap();
+    std::fs::write(
+        xdg.config_home.join("ubuntu-mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/myapp=ubuntu-other.desktop\n",
+    )
+    .unwrap();
+    std::fs::write(
+        xdg.config_home.join("mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/myapp=generic-other.desktop\n",
     )
     .unwrap();
 
@@ -390,6 +434,9 @@ fn linux_desktop_specific_mimeapps_snapshot_and_restore() {
     let token = claim_in_xdg(&xdg, &identity, "myapp", SetDefaultStrategy::MimeappsOnly).unwrap();
     let claimed = status_in_xdg(Some(&xdg), Some(&identity), "myapp", false);
     assert!(claimed.handler.as_ref().is_some_and(|h| h.is_current_app));
+    // Secondary desktop-specific and generic files MUST remain untouched!
+    assert!(std::fs::read_to_string(xdg.config_home.join("ubuntu-mimeapps.list")).unwrap().contains("ubuntu-other.desktop"));
+    assert!(std::fs::read_to_string(xdg.config_home.join("mimeapps.list")).unwrap().contains("generic-other.desktop"));
 
     assert_eq!(
         restore_in_xdg(&xdg, &identity, "myapp", Some(&token), SetDefaultStrategy::MimeappsOnly),
@@ -397,6 +444,17 @@ fn linux_desktop_specific_mimeapps_snapshot_and_restore() {
     );
     let restored = status_in_xdg(Some(&xdg), Some(&identity), "myapp", false);
     assert_eq!(restored.handler.as_ref().and_then(|h| h.id.as_deref()), Some("gnome-other.desktop"));
+    assert!(std::fs::read_to_string(xdg.config_home.join("ubuntu-mimeapps.list")).unwrap().contains("ubuntu-other.desktop"));
+    assert!(std::fs::read_to_string(xdg.config_home.join("mimeapps.list")).unwrap().contains("generic-other.desktop"));
+
+    // Re-claim and unregister: removes ONLY from governing gnome-mimeapps.list, never strips ubuntu/generic!
+    claim_in_xdg(&xdg, &identity, "myapp", SetDefaultStrategy::MimeappsOnly).unwrap();
+    assert_eq!(
+        restore_in_xdg(&xdg, &identity, "myapp", None, SetDefaultStrategy::MimeappsOnly),
+        Ok(UrlSchemeRestore::Restored)
+    );
+    assert!(std::fs::read_to_string(xdg.config_home.join("ubuntu-mimeapps.list")).unwrap().contains("ubuntu-other.desktop"));
+    assert!(std::fs::read_to_string(xdg.config_home.join("mimeapps.list")).unwrap().contains("generic-other.desktop"));
 }
 
 #[test]

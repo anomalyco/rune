@@ -187,9 +187,15 @@ fn find_desktop_file(xdg: &XdgPaths, desktop_id: &str) -> Option<(PathBuf, Deskt
     }
     for (dir, user_owned) in xdg.applications_dirs() {
         let path = dir.join(desktop_id);
-        let Ok(contents) = read_file_safe(&path, user_owned) else { continue };
-        let info = parse_desktop_file(&contents);
-        return (!info.hidden).then_some((path, info, user_owned));
+        match read_file_safe(&path, user_owned) {
+            Ok(contents) => {
+                let info = parse_desktop_file(&contents);
+                return (!info.hidden).then_some((path, info, user_owned));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // Higher-precedence entry exists but is unreadable/symlinked: it shadows lower dirs.
+            Err(_) => return None,
+        }
     }
     None
 }
@@ -197,9 +203,8 @@ fn find_desktop_file(xdg: &XdgPaths, desktop_id: &str) -> Option<(PathBuf, Deskt
 /// Resolves an `Exec=` executable token: returns absolute paths directly, or resolves bare command
 /// names against `path_env` (`$PATH`).
 pub(super) fn resolve_exec_path(exec_exe: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
-    let p = Path::new(exec_exe);
-    if p.is_absolute() {
-        return Some(p.to_path_buf());
+    if exec_exe.starts_with('/') || Path::new(exec_exe).is_absolute() {
+        return Some(PathBuf::from(exec_exe));
     }
     if exec_exe.contains(['/', '\\']) {
         return None;
@@ -361,16 +366,12 @@ pub(super) fn ensure_desktop_entry_for_scheme(
 ) -> Result<String, UrlSchemeError> {
     let mime = format!("x-scheme-handler/{scheme}");
     let path_env = xdg.path_env.as_deref();
-    for (dir, user_owned) in xdg.applications_dirs() {
-        for cand in &identity.candidate_desktop_ids {
-            let Ok(contents) = read_file_safe(&dir.join(cand), user_owned) else { continue };
-            let info = parse_desktop_file(&contents);
-            if !info.hidden
-                && info.handles_mime(&mime)
-                && desktop_is_current_app(cand, Some(&info), identity, path_env)
-            {
-                return Ok(cand.clone());
-            }
+    for cand in &identity.candidate_desktop_ids {
+        if let Some((_, info, _)) = find_desktop_file(xdg, cand)
+            && info.handles_mime(&mime)
+            && desktop_is_current_app(cand, Some(&info), identity, path_env)
+        {
+            return Ok(cand.clone());
         }
     }
     let user_apps = xdg.user_applications_dir();
@@ -446,60 +447,60 @@ fn write_mimeapps_default(
     })
 }
 
+/// Selects the single highest-precedence per-user `mimeapps.list` file in `$XDG_CONFIG_HOME`
+/// that governs `mime`: the first existing `<desktop>-mimeapps.list` that explicitly defines
+/// `[Default Applications]` for `mime`, else generic `mimeapps.list`.
+///
+/// Using this exact single target for snapshot, claim, restore, and unregister ensures other
+/// desktop-specific `*-mimeapps.list` files are never clobbered or stripped.
+fn primary_mimeapps_filename(xdg: &XdgPaths, mime: &str) -> String {
+    for de in &xdg.desktop_envs {
+        let fname = format!("{de}-mimeapps.list");
+        if let Ok(contents) = read_file_safe(&xdg.config_home.join(&fname), true)
+            && !parse_mimeapps_section(&contents, "[Default Applications]", mime).is_empty()
+        {
+            return fname;
+        }
+    }
+    "mimeapps.list".to_owned()
+}
+
+fn read_primary_mimeapps_default(xdg: &XdgPaths, file_name: &str, mime: &str) -> Option<String> {
+    let contents = read_file_safe(&xdg.config_home.join(file_name), true).ok()?;
+    parse_mimeapps_section(&contents, "[Default Applications]", mime).into_iter().next()
+}
+
 fn apply_default_handler(
     xdg: &XdgPaths,
+    target_file: &str,
     mime: &str,
     desktop_id: &str,
     strategy: SetDefaultStrategy,
 ) -> Result<(), UrlSchemeError> {
-    match strategy {
-        #[cfg(target_os = "linux")]
-        SetDefaultStrategy::XdgMimeWithFallback => {
-            let ok = std::process::Command::new("xdg-mime")
-                .args(["default", desktop_id, mime])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if !ok {
-                write_mimeapps_default(&xdg.config_home, "mimeapps.list", mime, desktop_id)?;
+    if target_file == "mimeapps.list" {
+        match strategy {
+            #[cfg(target_os = "linux")]
+            SetDefaultStrategy::XdgMimeWithFallback => {
+                let ok = std::process::Command::new("xdg-mime")
+                    .args(["default", desktop_id, mime])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !ok {
+                    write_mimeapps_default(&xdg.config_home, target_file, mime, desktop_id)?;
+                }
+                return Ok(());
             }
-        }
-        SetDefaultStrategy::MimeappsOnly => {
-            write_mimeapps_default(&xdg.config_home, "mimeapps.list", mime, desktop_id)?;
+            SetDefaultStrategy::MimeappsOnly => {}
         }
     }
-    // Keep any existing desktop-specific `$XDG_CONFIG_HOME/<de>-mimeapps.list` that overrides
-    // `mime` in sync so it does not shadow the newly claimed or restored default.
-    for de in &xdg.desktop_envs {
-        let fname = format!("{de}-mimeapps.list");
-        if xdg.config_home.join(&fname).exists() {
-            update_file_atomic_0600(
-                &xdg.config_home,
-                &fname,
-                false,
-                "update desktop mimeapps.list",
-                |existing| {
-                    if let Some(text) = existing
-                        && !parse_mimeapps_section(&text, "[Default Applications]", mime).is_empty()
-                    {
-                        return Ok(FileMutation::Write(
-                            set_mimeapps_default(&text, mime, desktop_id),
-                            (),
-                        ));
-                    }
-                    Ok(FileMutation::Unchanged(()))
-                },
-            )?;
-        }
-    }
-    Ok(())
+    write_mimeapps_default(&xdg.config_home, target_file, mime, desktop_id)
 }
 
-/// Snapshots the effective prior handler (across desktop-specific `*-mimeapps.list`, generic
-/// `mimeapps.list`, and installed `.desktop` handlers), validates the restore token before
-/// mutating any files, and claims `scheme` for `identity`.
+/// Snapshots the prior default entry in the single governing per-user `mimeapps.list` file,
+/// validates the restore token before mutating any files, and claims `scheme` for `identity`.
 pub(super) fn claim_in_xdg(
     xdg: &XdgPaths,
     identity: &AppIdentity,
@@ -507,25 +508,26 @@ pub(super) fn claim_in_xdg(
     strategy: SetDefaultStrategy,
 ) -> Result<UrlSchemeRestoreToken, UrlSchemeError> {
     let mime = format!("x-scheme-handler/{scheme}");
-    let previous_desktop_id = resolve_default_desktop_id(xdg, &mime, strategy.uses_xdg_mime())
-        .filter(|id| {
-            let found = find_desktop_file(xdg, id);
-            !desktop_is_current_app(
-                id,
-                found.as_ref().map(|(_, i, _)| i),
-                identity,
-                xdg.path_env.as_deref(),
-            )
-        });
+    let target_file = primary_mimeapps_filename(xdg, &mime);
+    let previous_desktop_id = read_primary_mimeapps_default(xdg, &target_file, &mime).filter(|id| {
+        let found = find_desktop_file(xdg, id);
+        !desktop_is_current_app(
+            id,
+            found.as_ref().map(|(_, i, _)| i),
+            identity,
+            xdg.path_env.as_deref(),
+        )
+    });
     let token =
         UrlSchemeRestoreToken::encode(scheme, &RestorePayload::Linux { previous_desktop_id })?;
     let desktop_id = ensure_desktop_entry_for_scheme(xdg, identity, scheme)?;
-    apply_default_handler(xdg, &mime, &desktop_id, strategy)?;
+    apply_default_handler(xdg, &target_file, &mime, &desktop_id, strategy)?;
     Ok(token)
 }
 
-/// Restores the prior default handler or unregisters this app's per-user registration, checking
-/// `is_current_app` first and propagating all cleanup I/O errors.
+/// Restores the prior default handler or unregisters this app's per-user registration in the same
+/// single governing `mimeapps.list` file, checking `is_current_app` first and propagating all
+/// cleanup I/O errors.
 pub(super) fn restore_in_xdg(
     xdg: &XdgPaths,
     identity: &AppIdentity,
@@ -549,24 +551,21 @@ pub(super) fn restore_in_xdg(
         _ => return Ok(UrlSchemeRestore::NotCurrentDefault),
     };
     let mime = format!("x-scheme-handler/{scheme}");
+    let target_file = primary_mimeapps_filename(xdg, &mime);
     if let Some(prev_id) = previous_desktop_id {
         if !is_valid_desktop_id(&prev_id) {
             return Err(UrlSchemeError::Invalid);
         }
-        apply_default_handler(xdg, &mime, &prev_id, strategy)?;
+        apply_default_handler(xdg, &target_file, &mime, &prev_id, strategy)?;
         return Ok(UrlSchemeRestore::Restored);
     }
-    let mut mimeapps_files = vec!["mimeapps.list".to_owned()];
-    mimeapps_files.extend(xdg.desktop_envs.iter().map(|de| format!("{de}-mimeapps.list")));
-    for fname in mimeapps_files {
-        update_file_atomic_0600(&xdg.config_home, &fname, false, "update mimeapps.list", |existing| {
-            let Some(contents) = existing else { return Ok(FileMutation::Unchanged(())) };
-            if parse_mimeapps_section(&contents, "[Default Applications]", &mime).is_empty() {
-                return Ok(FileMutation::Unchanged(()));
-            }
-            Ok(FileMutation::Write(remove_mimeapps_default(&contents, &mime), ()))
-        })?;
-    }
+    update_file_atomic_0600(&xdg.config_home, &target_file, false, "update mimeapps.list", |existing| {
+        let Some(contents) = existing else { return Ok(FileMutation::Unchanged(())) };
+        if parse_mimeapps_section(&contents, "[Default Applications]", &mime).is_empty() {
+            return Ok(FileMutation::Unchanged(()));
+        }
+        Ok(FileMutation::Write(remove_mimeapps_default(&contents, &mime), ()))
+    })?;
     if let Some(id) = current_id.filter(|id| is_valid_desktop_id(id)) {
         let user_apps = xdg.user_applications_dir();
         update_file_atomic_0600(&user_apps, &id, false, "clean up desktop entry", |existing| {
