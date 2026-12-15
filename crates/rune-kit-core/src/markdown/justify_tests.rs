@@ -661,8 +661,8 @@ fn streaming_to_settled_preserves_paragraph_breaks_height_and_code_clip_topology
     let before = snapshot(&rt);
     assert!(!before.4.is_empty(), "expected painted code glyphs inside code card");
     assert!(
-        before.4.iter().all(|(_, f)| unpack_clip_radii(f[3]) == [CODE_RADIUS; 4]),
-        "streaming code block must clip glyphs with code_block_radius",
+        before.4.iter().all(|(_, f)| unpack_clip_radii(f[3]) == [(CODE_RADIUS - 1.0).max(0.0); 4]),
+        "streaming code block must clip glyphs with inner code_block_radius (1pt border inset)",
     );
 
     // Flipping streaming(true) -> streaming(false) must keep paragraph line breaks, heights,

@@ -8,6 +8,7 @@ macro_rules! measurement {
         Measurement {
             env: $core.env,
             window_key: $core.host.window_key.clone(),
+            window_title: $core.host.window_title.current(),
             current_url: $core.host.current_url.clone(),
             system_reduced_motion: $core.host.system_reduced_motion,
             double_click_interval: $core.double_click_interval,
@@ -753,12 +754,20 @@ impl RuntimeCore {
     /// Restores any nodes moved out of `self.nodes` and recycles `measured`'s buffers before a
     /// commit pass re-measures.
     /// Bumps `tree.nodes_gen` for an in-place measurement or retry restore while keeping
-    /// `a11y_reused` chained across the logically unchanged `tree.nodes` slice.
+    /// `a11y_reused`, `paint.keep`, and `prev_summary` chained across the logically unchanged
+    /// `tree.nodes` slice.
     #[inline]
     pub(super) fn advance_measure_nodes_gen(&mut self) {
         let before_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
-        self.commit.a11y_reused.on_identity_gen(before_gen, self.tree.nodes_gen());
+        let after_gen = self.tree.nodes_gen();
+        self.commit.a11y_reused.on_identity_gen(before_gen, after_gen);
+        self.paint.keep.on_identity_nodes_gen(before_gen, after_gen);
+        if self.commit.apply_scratch.prev_summary.matches(
+            before_gen, self.commit.memo.present_len, self.tree.nodes.len(), self.tree.nodes.as_ptr() as usize,
+        ) {
+            self.commit.advance_summary_gen(after_gen, false);
+        }
     }
 
     #[inline]

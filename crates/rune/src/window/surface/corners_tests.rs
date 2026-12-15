@@ -27,3 +27,25 @@ fn wayland_corner_radius_uses_window_scale_under_zoom() {
     assert_eq!(rt.window_scale(), 1.5);
     assert_eq!(radius_in_device_pixels(12.0, rt.core()), 18.0);
 }
+
+#[test]
+fn linux_system_csd_corner_radius_scales_when_floating_and_zeros_when_square() {
+    use crate::titlebar::linux::{SYSTEM_CORNER_RADIUS, Sides, system_csd_corner_radius};
+    fn view(_: &(), _: &mut Cx<()>) -> El { el().w_full().h_full() }
+
+    let mut rt = Runtime::new((), view, (800.0, 600.0), Env { scale: 1.5, system_dark: false });
+    rt.frame(0.0);
+
+    let floating = system_csd_corner_radius(true, false, false, Sides::NONE);
+    assert_eq!(floating, SYSTEM_CORNER_RADIUS);
+    assert_eq!(radius_in_device_pixels(floating, rt.core()), SYSTEM_CORNER_RADIUS * 1.5);
+    assert_eq!(radius_in_device_pixels(system_csd_corner_radius(true, true, false, Sides::NONE), rt.core()), 0.0);
+    assert_eq!(radius_in_device_pixels(system_csd_corner_radius(true, false, true, Sides::NONE), rt.core()), 0.0);
+    assert_eq!(
+        radius_in_device_pixels(
+            system_csd_corner_radius(true, false, false, Sides { bottom: true, ..Sides::NONE }),
+            rt.core(),
+        ),
+        0.0
+    );
+}

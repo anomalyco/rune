@@ -128,7 +128,13 @@ impl<S: 'static> AppHandle<S> {
     /// macOS: show or hide the app's Dock icon (and app menu) while it runs, switching between
     /// the regular and accessory activation policies. Does nothing elsewhere.
     #[inline]
-    pub fn set_dock_icon(&self, visible: bool) { self.shared.core.set_dock_icon(visible); }
+    pub fn set_dock_icon(&self, visible: bool) {
+        #[cfg(target_os = "macos")]
+        if visible {
+            crate::native_menu::register_native_menu();
+        }
+        self.shared.core.set_dock_icon(visible);
+    }
 
     /// Override the native light or dark appearance across the whole application.
     ///

@@ -95,7 +95,7 @@ fn display_changed(a: &Display, b: &Display) -> bool {
 /// Computes the ordered display change events transitioning from `previous` to `current`:
 /// removals first (in `previous` order), then changes (in `current` order), then additions
 /// (in `current` order).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn diff_displays(previous: &[Display], current: &[Display]) -> Vec<DisplayEvent> {
     let prev_keys = build_keys(previous);
     let curr_keys = build_keys(current);
@@ -127,7 +127,7 @@ pub(crate) fn diff_displays(previous: &[Display], current: &[Display]) -> Vec<Di
     events
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(clippy::large_enum_variant)]
 #[derive(Default)]
 enum PlatformWatch {
@@ -145,7 +145,7 @@ enum PlatformWatch {
 
 /// Event-loop subsystem owning `App::on_displays` hooks, the last reported display snapshot,
 /// and the platform-native watcher.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(crate) struct DisplayWatch {
     hooks: Vec<crate::app::OnDisplays>,
@@ -154,7 +154,7 @@ pub(crate) struct DisplayWatch {
     platform: PlatformWatch,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl DisplayWatch {
     /// Whether `add_hooks` must start the platform display watcher given `hooks_empty` and
     /// `is_windows`. On Windows, `WM_DISPLAYCHANGE` also drives lightweight DirectComposition

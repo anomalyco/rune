@@ -1,11 +1,8 @@
 //! Clearing the corners a Wayland client-side frame leaves outside its rounded window.
 //!
-//! Under `sctk-adwaita` the frame draws the window's shadow and its one-point visible border on
-//! subsurfaces around the content, and rounds the window's corners while it floats
-//! (`vendor/sctk-adwaita`). The content's own surface is a rectangle, so its square corners would
-//! show past that border. This fades the pixels outside the arc at the two bottom corners, which
-//! the frame's border covers, so the surface composites them fully transparent. The top corners
-//! need nothing: the headerbar's own surface covers the content's top edge.
+//! Under Rune's Linux/Wayland client-side frame, floating windows round their bottom corners
+//! while maximizing, tiling, or entering full screen squares them. This pass fades the pixels
+//! outside the arc at the two bottom corners so the surface composites them transparently.
 //!
 //! The fade multiplies whatever the app drew there, so it assumes the content is opaque in the two
 //! corner squares: Rune's root fill is (an app's window is opaque unless it asked to be

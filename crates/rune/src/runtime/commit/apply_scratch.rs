@@ -282,6 +282,20 @@ impl CommitState {
     pub(crate) fn unseen_sweep_runs(&self) -> u64 {
         self.apply_scratch.unseen.sweep_runs
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn prev_summary_matches(
+        &self,
+        nodes_gen: u64,
+        present_len: usize,
+        total_len: usize,
+        nodes_ptr: usize,
+    ) -> bool {
+        self.apply_scratch
+            .prev_summary
+            .matches(nodes_gen, present_len, total_len, nodes_ptr)
+    }
 }
 
 impl ApplyScratch {

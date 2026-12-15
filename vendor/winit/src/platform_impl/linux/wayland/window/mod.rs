@@ -440,6 +440,12 @@ impl Window {
         self.window_state.lock().unwrap().content_corner_radius()
     }
 
+    /// Rune: see `WindowExtWayland::set_content_corner_radius`.
+    #[inline]
+    pub fn set_content_corner_radius(&self, radius: f32) {
+        self.window_state.lock().unwrap().set_content_corner_radius(radius)
+    }
+
     /// Rune: see `WindowExtWayland::has_client_side_frame`.
     #[inline]
     pub fn has_client_side_frame(&self) -> bool {
