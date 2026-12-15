@@ -300,7 +300,7 @@ impl RuntimeCore {
                     }
                 } else if n.scroll_axes.y() {
                     let cur = st.mode.wheel().map_or(st.offset, |c| c.target());
-                    let has_room = if ev.dy > 0.0 { cur > 0.0 } else { cur < st.max };
+                    let has_room = st.max > 0.0 && if ev.dy > 0.0 { cur > 0.0 } else { cur < st.max };
                     if has_room || n.scroll_edges.overscroll_y.stops_chaining() {
                         return None;
                     }
@@ -331,7 +331,7 @@ impl RuntimeCore {
         };
         self.scroll_in_chain(at, false, |_, st| {
             let cur = st.mode.wheel().map_or(st.offset, |c| c.target());
-            if dy > 0.0 { cur > 0.0 } else { cur < st.max }
+            st.max > 0.0 && if dy > 0.0 { cur > 0.0 } else { cur < st.max }
         })
     }
 

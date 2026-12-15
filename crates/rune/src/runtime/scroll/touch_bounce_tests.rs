@@ -5,7 +5,7 @@ use crate::runtime::TouchPhase;
 use crate::runtime::scroll::touch::rubber_band;
 use crate::{
     Cx, El, Env, OverscrollBehavior, Runtime, ScrollPos, ScrollSource, ScrollSpec, WheelEvent, col,
-    el, memo,
+    el, memo, row,
 };
 
 const FRAME: f64 = 1.0 / 60.0;
@@ -348,4 +348,113 @@ fn always_bounce_leaves_mouse_wheel_bubbling_and_memo_updates_intact() {
     rt.update(|on, _| *on = false);
     rt.frame(FRAME);
     assert_eq!(rt.core().touch_scroll_at_axis(150.0, 40.0, false), Some(outer));
+}
+
+#[test]
+fn mouse_wheel_over_mid_rebound_always_bounce_child_scrolls_parent() {
+    // 1. Vertical outer scroller around a zero-range always_bounce_y child.
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col()
+                .key("outer")
+                .size(300.0, 300.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    col()
+                        .key("inner")
+                        .size(300.0, 200.0)
+                        .scroll(ScrollSpec::default())
+                        .always_bounce_y(true)
+                        .child(el().w_full().h(100.0)),
+                )
+                .child(el().w_full().h(800.0))
+        },
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_trackpad_momentum(false);
+    rt.frame(0.0);
+    let outer = node_id(&rt, "outer");
+    let inner = node_id(&rt, "inner");
+    assert_eq!(rt.scroll.scrolls[&inner].max, 0.0);
+
+    // Pull inner downward (offset < 0.0) and release so it is actively rebounding.
+    rt.touch(1, TouchPhase::Started, 150.0, 60.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 150.0, 180.0, 0.02);
+    rt.frame(FRAME);
+    rt.touch(1, TouchPhase::Ended, 150.0, 180.0, 0.06);
+    rt.frame(FRAME);
+    assert!(rt.scroll.scrolls[&inner].offset < -1.0, "inner must be mid-rebound (< 0)");
+
+    // Downward mouse wheel over mid-rebound inner must bubble to outer (not swallowed by cur < 0.0).
+    rt.wheel_event(WheelEvent::new(0.0, -50.0).at(150.0, 60.0));
+    assert!(
+        (rt.scroll.scrolls[&outer].offset - 50.0).abs() < 0.1,
+        "parent must scroll down past mid-rebound child, got {}",
+        rt.scroll.scrolls[&outer].offset
+    );
+    settle(&mut rt, 180);
+
+    // Pull inner upward (offset > 0.0) and release so it is actively rebounding from positive side.
+    rt.touch(2, TouchPhase::Started, 150.0, 120.0, 4.0);
+    rt.touch(2, TouchPhase::Moved, 150.0, 20.0, 4.02);
+    rt.frame(FRAME);
+    rt.touch(2, TouchPhase::Ended, 150.0, 20.0, 4.06);
+    rt.frame(FRAME);
+    assert!(rt.scroll.scrolls[&inner].offset > 1.0, "inner must be mid-rebound (> 0)");
+
+    // Upward mouse wheel over mid-rebound inner must bubble to outer (not swallowed by cur > 0.0).
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(150.0, 60.0));
+    assert!(
+        (rt.scroll.scrolls[&outer].offset - 10.0).abs() < 0.1,
+        "parent must scroll up past mid-rebound child, got {}",
+        rt.scroll.scrolls[&outer].offset
+    );
+
+    // 2. Horizontal scroll_x_wheel parent around a zero-range always_bounce_y child mid-rebound.
+    let mut rt_x = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col()
+                .key("strip")
+                .size(300.0, 200.0)
+                .scroll_x()
+                .scroll_x_wheel(true)
+                .child(
+                    row()
+                        .child(
+                            col()
+                                .key("inner_y")
+                                .size(300.0, 200.0)
+                                .scroll(ScrollSpec::default())
+                                .always_bounce_y(true)
+                                .child(el().w_full().h(100.0)),
+                        )
+                        .child(el().size(600.0, 200.0)),
+                )
+        },
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_x.frame(0.0);
+    let strip = node_id(&rt_x, "strip");
+    let inner_y = node_id(&rt_x, "inner_y");
+    assert_eq!(rt_x.scroll.scrolls[&inner_y].max, 0.0);
+    assert!(rt_x.scroll.scrolls[&strip].x.max > 0.0);
+
+    rt_x.touch(1, TouchPhase::Started, 150.0, 60.0, 0.0);
+    rt_x.touch(1, TouchPhase::Moved, 150.0, 180.0, 0.02);
+    rt_x.frame(FRAME);
+    rt_x.touch(1, TouchPhase::Ended, 150.0, 180.0, 0.06);
+    rt_x.frame(FRAME);
+    assert!(rt_x.scroll.scrolls[&inner_y].offset < -1.0, "inner_y must be mid-rebound");
+
+    rt_x.wheel_event(WheelEvent::new(0.0, -60.0).at(150.0, 60.0).notch(true));
+    settle(&mut rt_x, 180);
+    assert!(
+        rt_x.scroll.scrolls[&strip].x.offset > 0.5,
+        "scroll_x_wheel parent must still scroll past mid-rebound zero-range child, got {}",
+        rt_x.scroll.scrolls[&strip].x.offset
+    );
 }

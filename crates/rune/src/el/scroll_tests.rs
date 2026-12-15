@@ -205,12 +205,11 @@ fn always_bounce_bitmask_builders_equality_and_size_lock() {
     a.always_bounce = ScrollEdges::ALWAYS_BOUNCE_X;
     assert_ne!(a, b);
 
-    // 0-byte size lock on ScrollEdges, El, Node, ElCold, and NodeCold.
+    // 0-byte size lock on ScrollEdges, El, Node, and ElCold (NodeCold is locked in runtime::size_tests).
     assert_eq!(std::mem::size_of::<ScrollEdges>(), 120);
     assert_eq!(std::mem::size_of::<crate::El>(), 160);
     #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
     assert!(std::mem::size_of::<crate::el::ElCold>() <= 160);
-    assert!(std::mem::size_of::<crate::runtime::types::NodeCold>() <= 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
