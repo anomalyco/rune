@@ -5,7 +5,7 @@ use crate::runtime::RuntimeCore;
 use crate::runtime::motion::props::P_SHADOWS;
 use crate::runtime::motion::tracks as motion_tracks;
 use crate::runtime::paint::blend::{apply_color_filters_premul, premul};
-use crate::runtime::paint::inh::InhCold;
+use crate::runtime::paint::inh::{Inh, InhCold};
 use crate::runtime::paint::intersect;
 
 impl RuntimeCore {
@@ -18,7 +18,8 @@ impl RuntimeCore {
     pub(super) fn maybe_open_drop_shadow_layer(
         &mut self,
         i: usize,
-        pcold: &InhCold,
+        pinh: &Inh,
+        pcold_buf: Option<&InhCold>,
         box_rect: [f32; 4],
         eff_scale: f32,
         skip_paint: bool,
@@ -38,7 +39,8 @@ impl RuntimeCore {
         }
         self.open_drop_shadow_layer_cold(
             i,
-            pcold,
+            pinh,
+            pcold_buf,
             box_rect,
             eff_scale,
             clip,
@@ -55,7 +57,8 @@ impl RuntimeCore {
     fn open_drop_shadow_layer_cold(
         &mut self,
         i: usize,
-        pcold: &InhCold,
+        pinh: &Inh,
+        pcold_buf: Option<&InhCold>,
         box_rect: [f32; 4],
         eff_scale: f32,
         clip: &mut [f32; 4],
@@ -77,6 +80,7 @@ impl RuntimeCore {
             return None;
         }
         let start_idx = self.instances.len();
+        let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
         let draw = self.resolve_drop_shadows(i, pcold, start_idx as u32, box_rect, eff_scale)?;
         let mut marker = Instance::begin_layer(box_rect, eff_clip, Default::default());
         marker.fade = crate::render::pack_fade(*fade, *fade_origin, eff_clip);

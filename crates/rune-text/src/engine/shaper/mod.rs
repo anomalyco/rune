@@ -378,6 +378,16 @@ impl Shaper {
             }
         }
 
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+        if crate::fonts::platform_face::is_blob(blob.id()) {
+            let (metrics, _) = resolve_metrics_in(&mut self.metrics_cache, &blob, face_index, style.font_size, &[], grew);
+            let metrics_index = builder.intern_metrics(metrics);
+            emit_platform_run(
+                builder, text, byte_range, char_range, analysis.char_info(),
+                &flattened.char_style_indices, style, run_style_idx, face_id, metrics_index, bidi_level,
+            );
+            return;
+        }
         let Ok(font_ref) = harfrust::FontRef::from_index(blob.data(), face_index) else { return };
         let (shaper_data, d_new) = self.data_cache.get_or_insert_with(
             DataKey { blob_id: blob.id(), index: face_index },
@@ -542,4 +552,111 @@ fn make_instance_key(blob_id: u64, index: u32, synth: &Synthesis, vars: &[Variat
 fn variations_iter<'a>(synth: &'a Synthesis, vars: &'a [Variation]) -> impl Iterator<Item = harfrust::Variation> + 'a {
     synth.variation_settings().iter().map(|&(tag, val)| harfrust::Variation { tag: harfrust::Tag::new(&tag), value: val })
         .chain(vars.iter().map(|v| harfrust::Variation { tag: harfrust::Tag::new(&v.tag), value: v.value }))
+}
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+#[allow(clippy::too_many_arguments)]
+fn emit_platform_run(
+    builder: &mut ShapedParagraphBuilder,
+    text: &str,
+    byte_range: Range<usize>,
+    char_range: Range<usize>,
+    infos: &[super::analyze::CharInfo],
+    char_style_indices: &[u32],
+    style: &SpanInput<'_>,
+    run_style_idx: u32,
+    face_id: u32,
+    metrics_index: u32,
+    bidi_level: BidiLevel,
+) {
+    let run_text = &text[byte_range.clone()];
+    if run_text.is_empty() { return; }
+    let mut graphemes: Vec<u32> = Vec::new();
+    let mut g_char_starts: Vec<usize> = Vec::new();
+    let mut units: Vec<u32> = Vec::new();
+    for (ci_rel, (bi_rel, _)) in run_text.char_indices().enumerate() {
+        let info = infos[char_range.start + ci_rel];
+        if ci_rel == 0 || info.is_grapheme_start() {
+            graphemes.push(bi_rel as u32);
+            g_char_starts.push(ci_rel);
+        }
+        if ci_rel == 0 || info.is_soft_wrap_before() {
+            units.push(bi_rel as u32);
+        }
+    }
+    let glyphs = crate::fonts::platform_face::shape_engine_run(
+        run_text,
+        style.font_size,
+        style.weight.value(),
+        style.font_style != crate::fonts::locale::FontStyle::Normal,
+        bidi_level.is_rtl(),
+        style.locale.as_ref().map(|l| l.as_str()),
+        &units,
+        &graphemes,
+    );
+    let cluster_start = builder.clusters.len() as u32;
+    let glyph_start = builder.glyphs.len() as u32;
+    let mut run_advance = 0.0_f32;
+    let mut run_multi_span = false;
+    for (gi, &g_rel) in graphemes.iter().enumerate() {
+        let b_start = byte_range.start + g_rel as usize;
+        let b_end = graphemes.get(gi + 1).map_or(byte_range.end, |&n| byte_range.start + n as usize);
+        let info = infos[char_range.start + g_char_starts[gi]];
+        let c_style = char_style_indices[char_range.start + g_char_starts[gi]];
+        if c_style != run_style_idx {
+            run_multi_span = true;
+            builder.has_multi_span_cluster = true;
+        }
+        let (gid, adv, _x_off) = glyphs.get(gi).copied().unwrap_or((1, 0.0, 0.0));
+        let is_nl = info.whitespace == super::unicode::Whitespace::Newline;
+        let first_ch = text[b_start..].chars().next().unwrap_or('\0');
+        let spacing_extra = if is_nl {
+            0.0
+        } else {
+            let mut extra = 0.0_f32;
+            if style.letter_spacing != 0.0 && !super::unicode::is_zero_width_format_control(first_ch) {
+                extra += style.letter_spacing;
+            }
+            if style.word_spacing != 0.0 && info.whitespace.is_space_or_nbsp() {
+                extra += style.word_spacing;
+            }
+            extra
+        };
+        let final_adv = if is_nl { 0.0 } else { adv + spacing_extra };
+        run_advance += final_adv;
+        builder.clusters.push(super::shaped::ShapedCluster::new(
+            b_start as u32,
+            (b_end - b_start).min(u16::MAX as usize) as u16,
+            final_adv,
+            gid,
+            if is_nl { 0 } else { 1 },
+            !is_nl,
+            info.whitespace,
+            info.is_soft_wrap_before(),
+            info.is_word_boundary(),
+            false,
+            true,
+        ));
+        builder.cluster_style_indices.push(c_style);
+    }
+    let flags = if run_multi_span { super::shaped::RUN_FLAG_HAS_MULTI_SPAN } else { 0 };
+    builder.run_style_indices.push(run_style_idx);
+    builder.runs.push(super::shaped::ShapedRun {
+        byte_start: byte_range.start as u32,
+        byte_end: byte_range.end as u32,
+        cluster_start,
+        cluster_end: builder.clusters.len() as u32,
+        glyph_start,
+        glyph_end: builder.glyphs.len() as u32,
+        face_id,
+        span_id: style.span_id,
+        font_size: style.font_size,
+        advance: run_advance,
+        mono_shift_px: style.mono_shift_px,
+        metrics_index,
+        coords_start: 0,
+        coords_len: 0,
+        bidi_level,
+        synth_bold: style.synth_bold,
+        flags,
+    });
 }

@@ -500,7 +500,7 @@ fn signed_zero_negative_pen_y_with_nonnegative_origin_and_neg_glide_matches_fres
         .get(0)
         .and_then(|line| {
             line.items().find_map(|item| match item {
-                parley::PositionedLayoutItem::GlyphRun(run) => Some(run.baseline()),
+                crate::text::PositionedItem::GlyphRun(run) => Some(run.baseline()),
                 _ => None,
             })
         })

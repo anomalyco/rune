@@ -62,7 +62,7 @@ fn shape_with_shaper(shaper: &mut Shaper, text: &str, font: &FontInstance) -> Sh
 fn single_glyph_ascii_and_utf8_shaping_leaves_glyphs_unreserved_and_runs_exact() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(
-        size_of::<super::cache::Entry<std::rc::Rc<crate::Layout<crate::Ink>>>>(),
+        size_of::<super::cache::Entry<std::rc::Rc<crate::BrokenParagraph>>>(),
         32
     );
 
@@ -367,7 +367,7 @@ fn shape_scratch_reuses_buffers_skips_plain_rebreak_and_drops_to_zero_on_trim_an
         &input_a,
         1.0,
         Some(240.0),
-        parley::Alignment::Start,
+        crate::Alignment::Start,
         crate::Keep::Cached,
     );
     assert!(text.family_stacks.has_shape_scratch());
@@ -394,7 +394,7 @@ fn shape_scratch_reuses_buffers_skips_plain_rebreak_and_drops_to_zero_on_trim_an
         &input_b,
         1.0,
         Some(240.0),
-        parley::Alignment::Start,
+        crate::Alignment::Start,
         crate::Keep::Cached,
     );
     assert_eq!(text.family_stacks.shape_scratch_ptr(), Some(ptr_first));
@@ -451,7 +451,7 @@ fn shape_scratch_reuses_buffers_skips_plain_rebreak_and_drops_to_zero_on_trim_an
         &secret_input,
         1.0,
         Some(200.0),
-        parley::Alignment::Start,
+        crate::Alignment::Start,
         crate::Keep::Secret,
     );
     assert!(
@@ -476,7 +476,7 @@ fn shape_scratch_reuses_buffers_skips_plain_rebreak_and_drops_to_zero_on_trim_an
         &secret_input,
         1.0,
         Some(200.0),
-        parley::Alignment::Start,
+        crate::Alignment::Start,
         crate::Keep::Secret,
     );
     assert_eq!(text.family_stacks.scratch_reuses, reuses_before_secret);

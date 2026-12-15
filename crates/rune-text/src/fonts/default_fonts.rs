@@ -214,8 +214,8 @@ pub(crate) fn embedded_inter_blob(index: usize) -> &'static Blob {
 /// `Blob` ID against the cached handles without locking or allocating.
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), test))]
 #[inline]
-pub(crate) fn is_embedded_inter_font(font: &parley::FontData) -> bool {
-    let id = font.data.id();
+pub(crate) fn is_embedded_inter_font(font: &crate::engine::ShapedFace) -> bool {
+    let id = font.blob.id();
     EMBEDDED_INTER_BLOBS
         .get()
         .is_some_and(|blobs| blobs.iter().any(|b| b.id() == id))

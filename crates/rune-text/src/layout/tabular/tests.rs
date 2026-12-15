@@ -1,12 +1,12 @@
 use std::rc::Rc;
 
-use parley::{Layout, PositionedLayoutItem};
+use crate::{BrokenParagraph, PositionedItem};
 use rune_core::color::Color;
 use rune_core::tok::{Family, TextStyle};
 
 use super::*;
 use crate::layout::cursor::{cursor_from_point, cursor_geometry, range_boxes};
-use crate::{GlyphQuad, Ink, TextSystem};
+use crate::{GlyphQuad, TextSystem};
 
 const INTER_REGULAR: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 const INTER_MEDIUM: &[u8] = include_bytes!("../../../../rune/assets/Inter-Medium.ttf");
@@ -42,16 +42,16 @@ fn quad_bits(qs: &[GlyphQuad]) -> Vec<QuadBits> {
         .collect()
 }
 
-fn layout_glyph_records(layout: &Layout<Ink>) -> Vec<(u64, u32, u32, u32, u32, u32)> {
+fn layout_glyph_records(layout: &BrokenParagraph) -> Vec<(u64, u32, u32, u32, u32, u32)> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let font = gr.run().font();
             let mut rel = gr.offset();
             for g in gr.glyphs() {
                 out.push((
-                    font.data.id(),
+                    font.blob.id(),
                     font.index,
                     g.id,
                     rel.to_bits(),
@@ -82,7 +82,7 @@ fn tabular_glyph_records(tab: &TabularGlyphs) -> Vec<(u64, u32, u32, u32, u32, u
         .collect()
 }
 
-fn bbox_bits(b: parley::BoundingBox) -> [u64; 4] {
+fn bbox_bits(b: crate::BoundingBox) -> [u32; 4] {
     [b.x0.to_bits(), b.y0.to_bits(), b.x1.to_bits(), b.y1.to_bits()]
 }
 
@@ -118,7 +118,7 @@ fn assert_bit_identical(
         let fa = fast_layout.get(li).unwrap();
         let fb = ref_layout.get(li).unwrap();
         assert_eq!(fa.text_range(), fb.text_range(), "{ctx}: line {li} range for {value:?}");
-        assert_eq!(line_metrics_bits(fa.metrics()), line_metrics_bits(fb.metrics()), "{ctx}: line {li} metrics for {value:?}");
+        assert_eq!(line_metrics_bits(&fa.metrics()), line_metrics_bits(&fb.metrics()), "{ctx}: line {li} metrics for {value:?}");
     }
 
     // 2. Direct glyph ID and pen-position parity.
@@ -167,8 +167,8 @@ fn assert_bit_identical(
             continue;
         }
         for aff in [parley::layout::Affinity::Downstream, parley::layout::Affinity::Upstream] {
-            let cf = parley::editing::Cursor::from_byte_index(&fast_layout, b, aff);
-            let cr = parley::editing::Cursor::from_byte_index(&ref_layout, b, aff);
+            let cf = crate::Cursor::from_byte_index(&fast_layout, b, aff);
+            let cr = crate::Cursor::from_byte_index(&ref_layout, b, aff);
             assert_eq!(
                 bbox_bits(cursor_geometry(&cf, &fast_layout, 1.5 * scale)),
                 bbox_bits(cursor_geometry(&cr, &ref_layout, 1.5 * scale)),

@@ -25,7 +25,7 @@ fn bits(quads: &[GlyphQuad]) -> Vec<[u32; 9]> {
 
 fn direct(
     ts: &mut TextSystem,
-    l: &Layout<Ink>,
+    l: &BrokenParagraph,
     origin: [f32; 2],
     k: f32,
     bytes: bool,
@@ -38,7 +38,7 @@ fn direct(
 
 fn cached(
     ts: &mut TextSystem,
-    l: &Rc<Layout<Ink>>,
+    l: &Rc<BrokenParagraph>,
     origin: [f32; 2],
     k: f32,
     bytes: bool,

@@ -1,7 +1,7 @@
 use crate::color::Color;
 use crate::el::{PillStyle, rich, text, text_input};
 use crate::text::{Span, TextSystem};
-use parley::Alignment;
+use crate::text::Alignment;
 use crate::{TextEdit, TextStyle};
 
 const INK: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };

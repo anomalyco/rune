@@ -1,8 +1,9 @@
 //! Measure trailing children and decide whether each fits on its text's last visible line.
-use super::{AvailableSpace, Flow, Ink, Layout, LayoutEngine, Node, Size, TextFlow, TextSpec, TextSystem, TrailingPlacement, types};
+use crate::text::BrokenParagraph;
+use super::{AvailableSpace, Flow, LayoutEngine, Node, Size, TextFlow, TextSpec, TextSystem, TrailingPlacement, types};
 use crate::runtime::commit::text_layout::{self, clamped_height};
 
-fn last_line_is_rtl(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, content: Option<&str>) -> bool {
+fn last_line_is_rtl(layout: &BrokenParagraph, line: &crate::text::LineView<'_>, content: Option<&str>) -> bool {
     if layout.is_rtl() {
         return true;
     }
@@ -27,7 +28,7 @@ fn last_line_is_rtl(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, content:
 }
 
 fn parley_last_line_metrics(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     spec: &TextSpec,
     node_flow: Flow,
     content: Option<&str>,

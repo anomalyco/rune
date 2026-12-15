@@ -115,8 +115,8 @@ fn rtl_mirrors_positive_and_negative_indent_to_inline_start_edge() {
     assert!(pos.len() >= 2 && neg.len() >= 2);
 
     // Positive RTL indent shifts line 0's right (inline-start) edge inward by 28 px; line 1 ends at `max_w`.
-    let p0 = *pos.get(0).unwrap().metrics();
-    let p1 = *pos.get(1).unwrap().metrics();
+    let p0 = pos.get(0).unwrap().metrics();
+    let p1 = pos.get(1).unwrap().metrics();
     let p0_right = p0.offset + p0.advance;
     let p1_right = p1.offset + p1.advance;
     assert!((p0_right - (max_w - 28.0)).abs() < 1.5, "RTL positive indent right edge={p0_right}, expected {}", max_w - 28.0);
@@ -126,8 +126,8 @@ fn rtl_mirrors_positive_and_negative_indent_to_inline_start_edge() {
     // fitting more characters on line 0 while keeping its visible left edge inside `>= 0`
     // (Parley hangs trailing RTL whitespace to the left by `hanging_advance`, mirroring LTR's
     // `advance - hanging_advance` at the right edge).
-    let n0 = *neg.get(0).unwrap().metrics();
-    let n1 = *neg.get(1).unwrap().metrics();
+    let n0 = neg.get(0).unwrap().metrics();
+    let n1 = neg.get(1).unwrap().metrics();
     let n0_right = n0.offset + n0.advance;
     let n0_left = n0.offset + n0.hanging_advance;
     let n1_right = n1.offset + n1.advance;
@@ -151,20 +151,20 @@ fn hit_testing_caret_and_selection_boxes_on_indented_and_hanging_lines_ltr_and_r
 
     // 1. LTR hanging indent (-48).
     let hang = ts.layout_for_spec(&spec(ltr, -48.0, TextDir::Fixed(Flow::Ltr), false, false), scale, Some(max_w), Alignment::Start);
-    let m0 = *hang.get(0).unwrap().metrics();
+    let m0 = hang.get(0).unwrap().metrics();
     let y0 = (m0.block_min_coord + m0.block_max_coord) * 0.5;
-    let c0 = parley::editing::Cursor::from_byte_index(&hang, 0, Affinity::Downstream);
+    let c0 = crate::Cursor::from_byte_index(&hang, 0, Affinity::Downstream);
     let bb0 = cursor_geometry(&c0, &hang, 1.5);
-    assert!((bb0.x0 as f32 - (-48.0)).abs() < 1.0, "LTR hanging caret at byte 0: {:?}", bb0);
+    assert!((bb0.x0 - (-48.0)).abs() < 1.0, "LTR hanging caret at byte 0: {:?}", bb0);
 
     // Hit-test inside the hanging negative-x prefix hits leading bytes rather than clamping past them.
     let hit_start = cursor_from_point(&hang, -47.0, y0);
     assert_eq!(hit_start.index(), 0);
     let ada_byte = ltr.find("Ada").unwrap();
-    let c_ada = parley::editing::Cursor::from_byte_index(&hang, ada_byte, Affinity::Downstream);
+    let c_ada = crate::Cursor::from_byte_index(&hang, ada_byte, Affinity::Downstream);
     let bb_ada = cursor_geometry(&c_ada, &hang, 1.5);
     assert!(bb_ada.x0 < 0.0, "Ada should sit inside negative hanging strip: {:?}", bb_ada);
-    let hit_ada = cursor_from_point(&hang, bb_ada.x0 as f32 + 1.0, y0);
+    let hit_ada = cursor_from_point(&hang, bb_ada.x0 + 1.0, y0);
     assert!(
         (hit_ada.index() as isize - ada_byte as isize).abs() <= 1,
         "expected hit near Ada ({ada_byte}), got {}",
@@ -174,30 +174,30 @@ fn hit_testing_caret_and_selection_boxes_on_indented_and_hanging_lines_ltr_and_r
     // Selection boxes across line 0 and line 1 start at -48 on line 0 and 0 on line 1.
     let boxes = range_boxes(&hang, 0, ltr.len(), false);
     assert!(boxes.len() >= 2);
-    assert!((boxes[0].0.x0 as f32 - (-48.0)).abs() < 1.0, "line 0 selection box: {:?}", boxes[0].0);
+    assert!((boxes[0].0.x0 - (-48.0)).abs() < 1.0, "line 0 selection box: {:?}", boxes[0].0);
     assert!(boxes[1].0.x0.abs() < 1.0, "line 1 selection box: {:?}", boxes[1].0);
 
     // 2. LTR positive indent (+32).
     let pos = ts.layout_for_spec(&spec(ltr, 32.0, TextDir::Fixed(Flow::Ltr), false, false), scale, Some(max_w), Alignment::Start);
-    let pm0 = *pos.get(0).unwrap().metrics();
+    let pm0 = pos.get(0).unwrap().metrics();
     let py0 = (pm0.block_min_coord + pm0.block_max_coord) * 0.5;
-    let p_bb0 = cursor_geometry(&parley::editing::Cursor::from_byte_index(&pos, 0, Affinity::Downstream), &pos, 1.5);
-    assert!((p_bb0.x0 as f32 - 32.0).abs() < 1.0);
+    let p_bb0 = cursor_geometry(&crate::Cursor::from_byte_index(&pos, 0, Affinity::Downstream), &pos, 1.5);
+    assert!((p_bb0.x0 - 32.0).abs() < 1.0);
     assert_eq!(cursor_from_point(&pos, 4.0, py0).index(), 0, "clicking in positive indent margin lands at byte 0");
 
     // 3. RTL hanging indent (-28).
     let arabic = "مرحبا بالعالم هذه فقرة عربية طويلة نسبيا تلتف عبر عدة أسطر";
     let rtl_hang = ts.layout_for_spec(&spec(arabic, -28.0, TextDir::Fixed(Flow::Rtl), false, false), scale, Some(max_w), Alignment::Start);
-    let rm0 = *rtl_hang.get(0).unwrap().metrics();
+    let rm0 = rtl_hang.get(0).unwrap().metrics();
     let ry0 = (rm0.block_min_coord + rm0.block_max_coord) * 0.5;
-    let r_bb0 = cursor_geometry(&parley::editing::Cursor::from_byte_index(&rtl_hang, 0, Affinity::Downstream), &rtl_hang, 1.5);
-    assert!((r_bb0.x0 as f32 - (max_w + 28.0)).abs() < 2.0, "RTL hanging byte 0 caret: {:?}", r_bb0);
+    let r_bb0 = cursor_geometry(&crate::Cursor::from_byte_index(&rtl_hang, 0, Affinity::Downstream), &rtl_hang, 1.5);
+    assert!((r_bb0.x0 - (max_w + 28.0)).abs() < 2.0, "RTL hanging byte 0 caret: {:?}", r_bb0);
     let rtl_hit_start = cursor_from_point(&rtl_hang, max_w + 27.0, ry0);
     assert_eq!(rtl_hit_start.index(), 0, "clicking right hanging edge in RTL hits byte 0");
     let rtl_boxes = range_boxes(&rtl_hang, 0, arabic.len(), false);
     assert!(rtl_boxes.len() >= 2);
-    assert!((rtl_boxes[0].0.x1 as f32 - (max_w + 28.0)).abs() < 2.0, "RTL line 0 selection extends into hanging right edge: {:?}", rtl_boxes[0].0);
-    assert!((rtl_boxes[1].0.x1 as f32 - max_w).abs() < 2.0, "RTL line 1 selection ends at container edge: {:?}", rtl_boxes[1].0);
+    assert!((rtl_boxes[0].0.x1 - (max_w + 28.0)).abs() < 2.0, "RTL line 0 selection extends into hanging right edge: {:?}", rtl_boxes[0].0);
+    assert!((rtl_boxes[1].0.x1 - max_w).abs() < 2.0, "RTL line 1 selection ends at container edge: {:?}", rtl_boxes[1].0);
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn pretty_wrap_respects_positive_and_negative_first_line_indent() {
     ] {
         let laid = ts.layout_for_spec(&spec(prose, indent, TextDir::Fixed(Flow::Ltr), true, false), 1.0, Some(max_w), align);
         assert!(laid.len() >= 2);
-        let l0 = *laid.get(0).unwrap().metrics();
+        let l0 = laid.get(0).unwrap().metrics();
         assert!((l0.indent - indent).abs() < 0.5);
         for (i, line) in laid.lines().enumerate() {
             let m = line.metrics();
@@ -263,10 +263,10 @@ fn edge_cases_empty_zero_negative_zero_huge_and_non_finite() {
     // Empty string with positive and negative indent stays finite and places caret at indent.
     for indent in [0.0, 24.0, -24.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let l = ts.layout_for_spec(&spec("", indent, TextDir::Fixed(Flow::Ltr), false, false), 1.0, Some(max_w), Alignment::Start);
-        let bb = cursor_geometry(&parley::editing::Cursor::from_byte_index(&l, 0, Affinity::Downstream), &l, 1.5);
+        let bb = cursor_geometry(&crate::Cursor::from_byte_index(&l, 0, Affinity::Downstream), &l, 1.5);
         assert!(bb.x0.is_finite() && bb.x1.is_finite());
         let expected = if indent.is_finite() { indent } else { 0.0 };
-        assert!((bb.x0 as f32 - expected).abs() < 0.5, "empty caret x0={} expected={expected}", bb.x0);
+        assert!((bb.x0 - expected).abs() < 0.5, "empty caret x0={} expected={expected}", bb.x0);
     }
 
     // 0.0 and -0.0 produce identical layouts.
@@ -279,7 +279,7 @@ fn edge_cases_empty_zero_negative_zero_huge_and_non_finite() {
     for huge in [10_000.0, -10_000.0, 1e20, -1e20] {
         let l = ts.layout_for_spec(&spec(sample, huge, TextDir::Fixed(Flow::Ltr), true, false), 1.0, Some(120.0), Alignment::Start);
         assert!(!l.is_empty());
-        let m0 = *l.get(0).unwrap().metrics();
+        let m0 = l.get(0).unwrap().metrics();
         assert!(m0.offset.is_finite() && m0.advance.is_finite() && m0.indent.is_finite());
         assert!(!l.get(0).unwrap().text_range().is_empty(), "line 0 keeps at least its first word under huge indent {huge}");
     }
@@ -306,7 +306,7 @@ Second paragraph stays unindented.";
     let blank_first = ts.layout_text(&spec("
 Second line", 20.0, TextDir::Fixed(Flow::Ltr), false, true), true, 1.0, Some(160.0), Alignment::Start, None);
     let caret = blank_first.view().caret(0, Affinity::Downstream, 1.5);
-    assert!((caret.x0 as f32 - 20.0).abs() < 0.5, "blank first paragraph caret={:?}", caret);
+    assert!((caret.x0 - 20.0).abs() < 0.5, "blank first paragraph caret={:?}", caret);
 }
 
 

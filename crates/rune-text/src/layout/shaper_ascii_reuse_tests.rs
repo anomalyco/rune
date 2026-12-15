@@ -144,8 +144,8 @@ impl DualShapers {
 }
 
 fn assert_layout_metrics_bit_identical(
-    a: &crate::Layout<crate::Ink>,
-    b: &crate::Layout<crate::Ink>,
+    a: &crate::BrokenParagraph,
+    b: &crate::BrokenParagraph,
     label: &str,
 ) {
     assert_eq!(a.lines().count(), b.lines().count(), "{label}: line count");
@@ -659,7 +659,7 @@ fn quiet_shrink_text_system_lifecycle_secret_isolation_and_shaper_gauge() {
         &secret_input,
         1.0,
         Some(600.0),
-        parley::Alignment::Start,
+        crate::Alignment::Start,
         crate::Keep::Secret,
     );
     assert_layout_metrics_bit_identical(

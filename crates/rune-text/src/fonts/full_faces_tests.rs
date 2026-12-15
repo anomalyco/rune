@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use crate::fonts::blob::FontBlob as Blob;
 use rune_core::tok::Family;
 
 use super::{MAX_FONT_BYTES, Registry};
 use crate::*;
 
-const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+static PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 const GEIST: &[u8] = include_bytes!("../../../../www/public/fonts/geist.ttf");
 const GEIST_WOFF2: &[u8] = include_bytes!("../../../../site/public/fonts/geist.woff2");
 const FULL: [&[u8]; 3] = [
@@ -29,7 +29,7 @@ fn shaped(ts: &mut TextSystem, texts: &[&str]) -> Vec<(u32, u32, bool)> {
             let layout = ts.layout_rich(text, &[], style, 2.0, None);
             for line in layout.lines() {
                 for item in line.items() {
-                    if let PositionedLayoutItem::GlyphRun(run) = item {
+                    if let PositionedItem::GlyphRun(run) = item {
                         out.extend(run.glyphs().map(|g| (g.x.to_bits(), g.advance.to_bits(), g.id == 0)));
                     }
                 }
@@ -242,8 +242,8 @@ fn swap_faces_preserves_face_weights_ranges_and_populates_own_families() {
         let layout = ts.layout_rich("Hello", &[], style, 1.0, None);
         for line in layout.lines() {
             for item in line.items() {
-                if let PositionedLayoutItem::GlyphRun(gr) = item {
-                    return gr.run().font().data.as_ref().as_ptr();
+                if let PositionedItem::GlyphRun(gr) = item {
+                    return gr.run().font().blob.as_ref().as_ptr();
                 }
             }
         }
@@ -388,7 +388,7 @@ fn embedded_inter_demand_stays_idle_for_custom_primary_with_ascii_and_uncovered_
     let cjk = ts.layout_rich("你好世界", &[], sans, 2.0, None);
     let has_notdef = cjk.lines().any(|line| {
         line.items().any(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => gr.glyphs().any(|g| g.id == 0),
+            PositionedItem::GlyphRun(gr) => gr.glyphs().any(|g| g.id == 0),
             _ => false,
         })
     });
@@ -420,7 +420,7 @@ fn embedded_inter_demand_latches_when_missing_primary_falls_back_to_cut_inter() 
     let layout = ts.layout_rich("Hello fallback", &[], TextStyle::new(14.0, 400.0), 2.0, None);
     let used_cut_inter = layout.lines().any(|line| {
         line.items().any(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => {
+            PositionedItem::GlyphRun(gr) => {
                 crate::fonts::default_fonts::is_embedded_inter_font(gr.run().font())
             }
             _ => false,
@@ -445,7 +445,7 @@ fn embedded_inter_demand_latches_for_explicit_inter_on_uncovered_vietnamese() {
     );
     let saw_uncovered_non_inter = layout.lines().any(|line| {
         line.items().any(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => {
+            PositionedItem::GlyphRun(gr) => {
                 !crate::fonts::default_fonts::is_embedded_inter_font(gr.run().font())
                     && gr.glyphs().any(|g| g.id == 0)
             }
@@ -577,10 +577,10 @@ fn embedded_inter_demand_latches_for_explicit_inter_when_plex_covers_vietnamese(
     );
     let resolved_to_plex = layout.lines().any(|line| {
         line.items().any(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => {
+            PositionedItem::GlyphRun(gr) => {
                 let font = gr.run().font();
                 !crate::fonts::default_fonts::is_embedded_inter_font(font)
-                    && std::ptr::eq(font.data.as_ref().as_ptr(), PLEX.as_ptr())
+                    && std::ptr::eq(font.blob.as_ref().as_ptr(), PLEX.as_ptr())
                     && gr.glyphs().all(|g| g.id != 0)
             }
             _ => false,
@@ -676,7 +676,7 @@ fn embedded_sans_only_with_custom_mono_omits_plex_and_latches_inter_demand() {
     let layout = ts.layout_rich("Hello Inter", &[], sans, 2.0, None);
     let used_cut_inter = layout.lines().any(|line| {
         line.items().any(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => {
+            PositionedItem::GlyphRun(gr) => {
                 crate::fonts::default_fonts::is_embedded_inter_font(gr.run().font())
             }
             _ => false,

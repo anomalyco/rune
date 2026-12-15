@@ -16,7 +16,7 @@ mod note;
 
 #[path = "shift/replay.rs"]
 mod replay;
-pub(super) use note::note_painted;
+pub(super) use note::{NotePainted, note_painted};
 #[cfg(debug_assertions)]
 #[path = "shift/verify.rs"]
 mod verify;

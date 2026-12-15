@@ -10,7 +10,7 @@ use deco_index::{BgIndex, UnderlineIndex, apply_bg_single};
 use line_metrics::{LineMetricsCache, collect_shifted_baselines, dominant_baseline, scan_line_metrics};
 
 /// Line boxes of bytes `start..end` in layout device px, with each box's line index.
-pub(super) fn boxes(layout: &Layout<Ink>, len: usize, start: u32, end: u32) -> Vec<(parley::BoundingBox, usize)> {
+pub(super) fn boxes(layout: &BrokenParagraph, len: usize, start: u32, end: u32) -> Vec<(crate::text::BoundingBox, usize)> {
     let (a, b) = ((start as usize).min(len), (end as usize).min(len));
     crate::text::range_boxes(layout, a, b, false)
 }
@@ -42,11 +42,11 @@ impl LinkFx {
 
     /// Backgrounds and underlines (device px, layout top-left at `origin`).
     #[allow(dead_code)]
-    pub(in crate::runtime) fn decos(&self, layout: &Layout<Ink>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
+    pub(in crate::runtime) fn decos(&self, layout: &BrokenParagraph, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
         self.decos_in_lines(layout, 0..layout.len(), len, s, origin, out);
     }
 
-    fn decos_in_lines(&self, layout: &Layout<Ink>, lines: std::ops::Range<usize>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
+    fn decos_in_lines(&self, layout: &BrokenParagraph, lines: std::ops::Range<usize>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
         if lines.is_empty() {
             return;
         }
@@ -347,8 +347,8 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn count_link_line_end_visits(line: &parley::Line<'_, Ink>) {
-    let runs = line.items().filter(|it| matches!(it, parley::PositionedLayoutItem::GlyphRun(_))).count();
+fn count_link_line_end_visits(line: &crate::text::LineView<'_>) {
+    let runs = line.items().filter(|it| matches!(it, crate::text::PositionedItem::GlyphRun(_))).count();
     LINK_LINE_END_ITEM_VISITS.with(|c| c.set(c.get() + runs));
 }
 

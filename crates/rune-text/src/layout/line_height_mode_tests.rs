@@ -6,7 +6,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use parley::{Alignment, PositionedLayoutItem};
+use crate::{Alignment, PositionedItem};
 use rune_core::tok::TextStyle;
 
 use crate::layout::box_decos::span_box_decorations;
@@ -16,10 +16,10 @@ use crate::*;
 const INTER: &[u8] = include_bytes!("../../../rune/assets/web/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 
-fn run_baseline(layout: &parley::Layout<Ink>, range: Range<usize>) -> f32 {
+fn run_baseline(layout: &crate::BrokenParagraph, range: Range<usize>) -> f32 {
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let r = gr.run().text_range();
             if r.start < range.end && range.start < r.end {
                 return gr.baseline();
@@ -199,8 +199,8 @@ fn four_paragraph_modes_on_mixed_size_line() {
     for l in [&l_rel, &l_abs, &l_fm, &l_top] {
         let boxes = range_boxes(l, 6, 9, false);
         assert_eq!(boxes.len(), 1);
-        let mid_x = ((boxes[0].0.x0 + boxes[0].0.x1) * 0.5) as f32;
-        let mid_y = ((boxes[0].0.y0 + boxes[0].0.y1) * 0.5) as f32;
+        let mid_x = (boxes[0].0.x0 + boxes[0].0.x1) * 0.5;
+        let mid_y = (boxes[0].0.y0 + boxes[0].0.y1) * 0.5;
         let hit = TextFlow::Single(l).hit(mid_x, mid_y);
         assert!((6..=9).contains(&hit.index), "hit index {} outside BIG range", hit.index);
     }
