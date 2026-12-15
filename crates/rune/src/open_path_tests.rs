@@ -386,21 +386,53 @@ fn macos_app_bundle_extension_matches_only_app_bundles() {
     assert!(!is_macos_app_bundle_extension(Path::new("/Applications/Visual Studio Code")));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_app_bundle_dir_routes_only_existing_app_directories() {
+    let uniq = std::process::id();
+    let root = std::env::temp_dir().join(format!("rune-open-with-bundle-test-{uniq}"));
+    std::fs::remove_dir_all(&root).ok();
+    let bundle_dir = root.join("Editor.app");
+    let plain_dir = root.join("PlainFolder");
+    let regular_app_file = root.join("script.app");
+    std::fs::create_dir_all(&bundle_dir).expect("create .app dir");
+    std::fs::create_dir_all(&plain_dir).expect("create plain dir");
+    std::fs::write(&regular_app_file, b"#!/bin/sh\n").expect("create .app file");
+
+    assert_eq!(macos_app_bundle_dir(&bundle_dir), Some(resolve_path(&bundle_dir)));
+    assert_eq!(macos_app_bundle_dir(&regular_app_file), None);
+    assert_eq!(macos_app_bundle_dir(&plain_dir), None);
+    // Bare `.app`-suffixed name that is not a local bundle dir falls through to `Command::new`.
+    assert_eq!(macos_app_bundle_dir(Path::new("nonexistent-cli-tool.app")), None);
+    assert_eq!(macos_app_bundle_dir(&root.join("Missing.app")), None);
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn headless_runtime_records_open_with_requests_fifo_and_keeps_path_requests_unchanged() {
     fn view(_: &Vec<&'static str>, _: &mut Cx<Vec<&'static str>>) -> El {
         crate::row().key("row").size(40.0, 20.0)
             .child(el().key("open_with").size(20.0, 20.0).on_press(|seen: &mut Vec<&'static str>, tx: &mut Tx| {
                 seen.push("open_with");
-                tx.open_paths_with(
+                let res = tx.open_paths_with(
                     "/Applications/Visual Studio Code.app",
                     ["/nonexistent/a.rs", "/nonexistent/b.rs"],
-                )
-                .unwrap();
+                );
+                if SUPPORTED_PLATFORM {
+                    assert_eq!(res, Ok(()));
+                } else {
+                    assert_eq!(res, Err(OpenPathError::Unsupported));
+                }
             }))
             .child(el().key("open_default").size(20.0, 20.0).on_press(|seen: &mut Vec<&'static str>, tx: &mut Tx| {
                 seen.push("open_default");
-                tx.open_path("/nonexistent/default.txt").unwrap();
+                let res = tx.open_path("/nonexistent/default.txt");
+                if SUPPORTED_PLATFORM {
+                    assert_eq!(res, Ok(()));
+                } else {
+                    assert_eq!(res, Err(OpenPathError::Unsupported));
+                }
             }))
     }
 
@@ -418,18 +450,22 @@ fn headless_runtime_records_open_with_requests_fifo_and_keeps_path_requests_unch
         results.push(tx.open_paths_with("subl", ["relative/one.txt", "relative/two.txt"]));
     });
 
-    assert_eq!(
-        results,
-        [
-            Ok(()),
-            Err(OpenPathError::Empty),
-            Err(OpenPathError::Empty),
-            Err(OpenPathError::Empty),
-            Err(OpenPathError::Invalid),
-            Err(OpenPathError::Invalid),
-            Ok(()),
-        ],
-    );
+    if SUPPORTED_PLATFORM {
+        assert_eq!(
+            results,
+            [
+                Ok(()),
+                Err(OpenPathError::Empty),
+                Err(OpenPathError::Empty),
+                Err(OpenPathError::Empty),
+                Err(OpenPathError::Invalid),
+                Err(OpenPathError::Invalid),
+                Ok(()),
+            ],
+        );
+    } else {
+        assert_eq!(results, vec![Err(OpenPathError::Unsupported); 7]);
+    }
 
     let open_with_at = rt.find("open_with").expect("open_with button");
     rt.pointer_down(open_with_at.0, open_with_at.1);
@@ -440,42 +476,54 @@ fn headless_runtime_records_open_with_requests_fifo_and_keeps_path_requests_unch
     rt.frame(1.0 / 60.0);
 
     assert_eq!(rt.state, ["open_with", "open_default"]);
-    assert_eq!(
-        rt.take_open_with_requests(),
-        [
-            OpenWithRequest {
-                application: PathBuf::from("/usr/bin/code"),
-                paths: vec![PathBuf::from("/nonexistent/first.txt")],
-            },
-            OpenWithRequest {
-                application: PathBuf::from("subl"),
-                paths: vec![PathBuf::from("relative/one.txt"), PathBuf::from("relative/two.txt")],
-            },
-            OpenWithRequest {
-                application: PathBuf::from("/Applications/Visual Studio Code.app"),
-                paths: vec![PathBuf::from("/nonexistent/a.rs"), PathBuf::from("/nonexistent/b.rs")],
-            },
-        ],
-    );
-    assert!(rt.take_open_with_requests().is_empty());
+    if SUPPORTED_PLATFORM {
+        assert_eq!(
+            rt.take_open_with_requests(),
+            [
+                OpenWithRequest {
+                    application: PathBuf::from("/usr/bin/code"),
+                    paths: vec![PathBuf::from("/nonexistent/first.txt")],
+                },
+                OpenWithRequest {
+                    application: PathBuf::from("subl"),
+                    paths: vec![PathBuf::from("relative/one.txt"), PathBuf::from("relative/two.txt")],
+                },
+                OpenWithRequest {
+                    application: PathBuf::from("/Applications/Visual Studio Code.app"),
+                    paths: vec![PathBuf::from("/nonexistent/a.rs"), PathBuf::from("/nonexistent/b.rs")],
+                },
+            ],
+        );
+        assert!(rt.take_open_with_requests().is_empty());
 
-    // `PathRequest` and `PathAction` remain completely untouched and independent.
-    assert_eq!(
-        rt.take_path_requests(),
-        [PathRequest { path: PathBuf::from("/nonexistent/default.txt"), action: PathAction::Open }],
-    );
-    assert!(rt.take_path_requests().is_empty());
+        // `PathRequest` and `PathAction` remain completely untouched and independent.
+        assert_eq!(
+            rt.take_path_requests(),
+            [PathRequest { path: PathBuf::from("/nonexistent/default.txt"), action: PathAction::Open }],
+        );
+        assert!(rt.take_path_requests().is_empty());
+    } else {
+        assert!(rt.take_open_with_requests().is_empty());
+        assert!(rt.take_path_requests().is_empty());
+    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn offscreen_dialog_suppression_drops_open_with_requests() {
     let mut rt = Runtime::new((), |_, _| el().size(20.0, 20.0), (40.0, 40.0), Env::new(true, 1.0));
     rt.frame(0.0);
     {
         let _guard = crate::compose::suppress_offscreen_dialogs();
+        let mut res = None;
         rt.update(|_, tx| {
-            tx.open_paths_with("/usr/bin/code", ["/nonexistent/suppressed.txt"]).unwrap();
+            res = Some(tx.open_paths_with("/usr/bin/code", ["/nonexistent/suppressed.txt"]));
         });
+        if SUPPORTED_PLATFORM {
+            assert_eq!(res, Some(Ok(())));
+        } else {
+            assert_eq!(res, Some(Err(OpenPathError::Unsupported)));
+        }
         assert!(rt.take_open_with_requests().is_empty());
     }
 }

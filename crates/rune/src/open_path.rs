@@ -598,11 +598,23 @@ fn resolve_application_path(application: &Path) -> PathBuf {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(super) fn is_macos_app_bundle_extension(path: &Path) -> bool {
+fn is_macos_app_bundle_extension(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
 }
 
-/// Spawns an executable with resolved target paths, detached stdio, and a background reaper thread.
+/// Returns the resolved `.app` bundle directory path when `application` has a `.app` extension
+/// and exists on disk as a directory; otherwise returns `None` so callers fall through to
+/// executable `Command::new` (`PATH` lookup or direct path) without ever invoking `open -a`.
+#[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
+pub(super) fn macos_app_bundle_dir(application: &Path) -> Option<PathBuf> {
+    if !is_macos_app_bundle_extension(application) {
+        return None;
+    }
+    let resolved = resolve_path(application);
+    std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()).then_some(resolved)
+}
+
+/// Spawns an executable with resolved target paths, detached stdio, and a guaranteed reaper thread.
 #[cfg(any(
     target_os = "macos",
     target_os = "windows",
@@ -611,21 +623,31 @@ pub(super) fn is_macos_app_bundle_extension(path: &Path) -> bool {
 pub(super) fn spawn_application(request: &OpenWithRequest) -> Result<(), OpenPathError> {
     let resolved_app = resolve_application_path(&request.application);
     let resolved_paths: Vec<PathBuf> = request.paths.iter().map(|p| resolve_path(p)).collect();
-    let mut child = std::process::Command::new(&resolved_app)
-        .args(&resolved_paths)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| OpenPathError::Failed(e.to_string()))?;
-    // Reap the child in the background so it does not linger as a zombie or block the worker.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), OpenPathError>>(1);
+    // Spawn the reaper thread first so `Command::spawn` is always paired with a guaranteed
+    // `child.wait()` and never leaves a zombie if thread creation fails.
     std::thread::Builder::new()
         .name("rune-open-with-reap".into())
         .spawn(move || {
-            child.wait().ok();
+            match std::process::Command::new(&resolved_app)
+                .args(&resolved_paths)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    tx.send(Ok(())).ok();
+                    child.wait().ok();
+                }
+                Err(e) => {
+                    tx.send(Err(OpenPathError::Failed(e.to_string()))).ok();
+                }
+            }
         })
-        .ok();
-    Ok(())
+        .map_err(|e| OpenPathError::Failed(e.to_string()))?;
+    rx.recv()
+        .unwrap_or_else(|_| Err(OpenPathError::Failed("open_paths_with launcher stopped".into())))
 }
 
 #[cfg(not(any(

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, mpsc};
 
 use super::{
-    OpenPathError, OpenWithRequest, PathAction, PathRequest, is_macos_app_bundle_extension,
+    OpenPathError, OpenWithRequest, PathAction, PathRequest, macos_app_bundle_dir,
     resolve_path, spawn_application,
 };
 
@@ -123,13 +123,8 @@ fn run_macos(request: PathRequest) -> Result<(), OpenPathError> {
 }
 
 fn run_macos_open_with(request: OpenWithRequest) -> Result<(), OpenPathError> {
-    if is_macos_app_bundle_extension(&request.application) {
-        let resolved_app = resolve_path(&request.application);
-        let meta = std::fs::metadata(&resolved_app)
-            .map_err(|e| OpenPathError::Failed(e.to_string()))?;
-        if meta.is_dir() {
-            return launch_macos_app_bundle(&resolved_app, &request.paths);
-        }
+    if let Some(bundle_dir) = macos_app_bundle_dir(&request.application) {
+        return launch_macos_app_bundle(&bundle_dir, &request.paths);
     }
     spawn_application(&request)
 }
