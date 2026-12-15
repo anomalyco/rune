@@ -320,10 +320,17 @@ fn reconcile_unused_patches(
         let lock_text = read_text(&lock_path)?;
         let leaks: Vec<UnusedPatchLeak> =
             find_unused_patch_leaks(&lock_text, &urls, &required).map_err(CliError::new)?;
+        if leaks.is_empty() {
+            return Ok(());
+        }
         let mut next = None;
-        'find: for leak in leaks {
-            for registry_ver in leak.registry_versions {
-                let key = (leak.name.clone(), registry_ver, leak.patch_version.clone());
+        'find: for leak in &leaks {
+            for registry_ver in &leak.registry_versions {
+                let key = (
+                    leak.name.clone(),
+                    registry_ver.clone(),
+                    leak.patch_version.clone(),
+                );
                 if !attempted.contains(&key) {
                     next = Some(key);
                     break 'find;
@@ -331,7 +338,19 @@ fn reconcile_unused_patches(
             }
         }
         let Some((name, registry_ver, patch_version)) = next else {
-            return Ok(());
+            let remaining: Vec<String> = leaks
+                .iter()
+                .flat_map(|leak| {
+                    leak.registry_versions.iter().map(move |ver| {
+                        format!("{}@{ver} -> {}", leak.name, leak.patch_version)
+                    })
+                })
+                .collect();
+            return Err(error_fmt(format_args!(
+                "Cargo.lock still has unresolved unused-patch leak(s) after `cargo update`: {}; \
+                 check `[patch.crates-io]` and rerun `rune pins sync`",
+                remaining.join(", ")
+            )));
         };
         attempted.insert((name.clone(), registry_ver.clone(), patch_version.clone()));
         pin_leaked_patch(

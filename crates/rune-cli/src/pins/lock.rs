@@ -201,32 +201,33 @@ pub(crate) fn find_unused_patch_leaks(
         if unused.is_empty() {
             continue;
         }
-        let leaked = registry_leaks(versions, Some(unused));
-        if leaked.is_empty() {
-            continue;
-        }
+        let has_unversioned = unused.iter().any(|v| v.is_empty());
         let unique_unused: BTreeSet<&str> =
             unused.iter().copied().filter(|v| !v.is_empty()).collect();
+        if has_unversioned {
+            return Err(format!(
+                "Cargo.lock: {name} {} resolves from crates.io beside an unused \
+                 [patch.crates-io] entry without a version; cannot pick a `--precise` \
+                 target automatically",
+                Csv(versions.as_slice())
+            ));
+        }
         if unique_unused.len() != 1 {
-            if unique_unused.is_empty() {
-                return Err(format!(
-                    "Cargo.lock: {name} {} resolves from crates.io beside an unused \
-                     [patch.crates-io] entry without a version; cannot pick a `--precise` \
-                     target automatically",
-                    Csv(leaked.as_slice())
-                ));
-            }
             return Err(format!(
                 "Cargo.lock: {name} {} resolves from crates.io beside multiple unused \
                  [patch.crates-io] versions ({}); run `cargo update -p {name}@<ver> \
                  --precise <patched>` by hand to pick the intended version",
-                Csv(leaked.as_slice()),
+                Csv(versions.as_slice()),
                 CsvSet(&unique_unused)
             ));
         }
         let Some(patch_version) = unique_unused.first().copied() else {
             continue;
         };
+        let leaked = registry_leaks(versions, Some(&[patch_version]));
+        if leaked.is_empty() {
+            continue;
+        }
         let mut registry_versions: Vec<String> = leaked
             .into_iter()
             .filter(|v| !v.is_empty())
@@ -289,14 +290,19 @@ pub(super) fn check_lock(
         known.extend_from_slice(unused);
         let leaked = registry_leaks(versions, (!known.is_empty()).then_some(known.as_slice()));
         if !leaked.is_empty() {
+            let has_unversioned = unused.iter().any(|v| v.is_empty());
             let unique_unused: BTreeSet<&str> =
                 unused.iter().copied().filter(|v| !v.is_empty()).collect();
-            let single_unused = if unique_unused.len() == 1 {
+            let single_unused = if !has_unversioned && unique_unused.len() == 1 {
                 unique_unused.first().copied()
             } else {
                 None
             };
-            if let Some(ver_to) = single_unused {
+            if let Some(ver_to) = single_unused
+                && leaked
+                    .iter()
+                    .all(|ver_from| semver_compatible(ver_from, ver_to))
+            {
                 if let &[ver_from] = leaked.as_slice()
                     && !ver_from.is_empty()
                 {

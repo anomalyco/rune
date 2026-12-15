@@ -404,3 +404,151 @@ wgpu = {{ git = "{DEFAULT_REPO_URL}", rev = "{TEST_REV}" }}
         "expected 0 pin issues after sync, got: {problems:?}"
     );
 }
+
+#[test]
+fn apply_plan_errors_when_cargo_update_leaves_unused_patch_unresolved() {
+    let tmp = TempDir::new("reconcile-no-progress");
+    let ws = tmp.0.join("app");
+    let bin_dir = tmp.0.join("bin");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let manifest_path = ws.join("Cargo.toml");
+    let manifest_text = format!(
+        r#"[package]
+name = "demo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rune = {{ git = "{DEFAULT_REPO_URL}", rev = "{TEST_REV}" }}
+
+[patch.crates-io]
+wgpu = {{ git = "{DEFAULT_REPO_URL}", rev = "{TEST_REV}" }}
+"#
+    );
+    fs::write(&manifest_path, &manifest_text).unwrap();
+
+    // Fake `cargo update` exits 0 without changing `Cargo.lock`.
+    let unresolved_lock = format!(
+        "{}{}{}",
+        lock_header(),
+        crates_io_pkg("wgpu", "30.0.2"),
+        unused_patch_table("wgpu", "30.0.1")
+    );
+    fs::write(ws.join("lock-after-metadata.toml"), &unresolved_lock).unwrap();
+    fs::write(ws.join("lock-after-update.toml"), &unresolved_lock).unwrap();
+
+    let fake_cargo = make_fake_cargo_reconciler(&bin_dir);
+    let required = vec!["wgpu".to_string()];
+    let plan = SyncPlan {
+        workspace_root: ws.clone(),
+        rev: TEST_REV.to_string(),
+        required_patches: required.clone(),
+        manifests: vec![ManifestUpdate {
+            path: manifest_path,
+            text: manifest_text,
+        }],
+        pin_path: ws.join(RUNE_PIN_FILE),
+        pin_text: RunePin::new(TEST_REV, &required).render(),
+        peer: None,
+    };
+
+    let err = apply_plan_with_cargo(&plan, false, false, fake_cargo.as_os_str()).unwrap_err();
+    assert!(
+        err.message.contains("unresolved")
+            && err.message.contains("wgpu@30.0.2")
+            && err.message.contains("30.0.1"),
+        "expected unresolved-leak diagnostic, got: {}",
+        err.message
+    );
+    // Attempts `metadata` once and `update` once, then fails instead of looping or returning Ok.
+    assert_eq!(parse_cargo_calls(&ws.join("cargo-calls.log")).len(), 2);
+}
+
+#[test]
+fn find_unused_patch_leaks_rejects_unversioned_unused_entries_even_beside_disjoint_majors() {
+    let unversioned_unused = format!(
+        "\n[[patch.unused]]\nname = \"wgpu\"\nsource = \"git+{DEFAULT_REPO_URL}?rev={TEST_REV}#{TEST_REV}\"\n"
+    );
+    let required = BTreeSet::from(["wgpu"]);
+
+    // Mixed unversioned + versioned unused entries beside a disjoint major (`0.20.0`) must
+    // surface an ambiguity error and never emit a `--precise 30.0.1` target for `wgpu@0.20.0`.
+    let mixed_unversioned = format!(
+        "{}{}{}{}",
+        lock_header(),
+        crates_io_pkg("wgpu", "0.20.0"),
+        unversioned_unused,
+        unused_patch_table("wgpu", "30.0.1")
+    );
+    let err = find_unused_patch_leaks(&mixed_unversioned, &rune_urls(), &required).unwrap_err();
+    assert!(
+        err.contains("wgpu") && err.contains("without a version"),
+        "unexpected error: {err}"
+    );
+
+    // Unversioned unused entry alone beside a registry copy also fails as ambiguous.
+    let unversioned_only = format!(
+        "{}{}{}",
+        lock_header(),
+        crates_io_pkg("wgpu", "0.20.0"),
+        unversioned_unused
+    );
+    let err = find_unused_patch_leaks(&unversioned_only, &rune_urls(), &required).unwrap_err();
+    assert!(
+        err.contains("wgpu") && err.contains("without a version"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn check_pins_skips_precise_hint_when_unused_patch_major_is_incompatible() {
+    let manifest_text = format!(
+        r#"[package]
+name = "demo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rune = {{ git = "{DEFAULT_REPO_URL}", rev = "{TEST_REV}" }}
+
+[patch.crates-io]
+wgpu = {{ git = "{DEFAULT_REPO_URL}", rev = "{TEST_REV}" }}
+"#
+    );
+    let required = vec!["wgpu".to_string()];
+
+    // `wgpu 30.0.2` leaks beside active patched `30.0.1`, while the only unused patch is an
+    // incompatible `29.0.1`: `check_pins` must flag the leak without suggesting `--precise 29.0.1`.
+    let incompatible_unused = format!(
+        "{}{}{}{}",
+        lock_header(),
+        rune_git_pkg("wgpu", "30.0.1"),
+        crates_io_pkg("wgpu", "30.0.2"),
+        unused_patch_table("wgpu", "29.0.1")
+    );
+    let problems =
+        check_pins(&manifest_text, &required, Some(&incompatible_unused), None).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("wgpu 30.0.2 resolves from crates.io"));
+    assert!(
+        !problems[0].contains("--precise"),
+        "must not suggest incompatible --precise target: {problems:?}"
+    );
+
+    // Compatible unused patch (`30.0.1`) still emits the disambiguated `@<ver>` repair hint.
+    let compatible_unused = format!(
+        "{}{}{}",
+        lock_header(),
+        crates_io_pkg("wgpu", "30.0.2"),
+        unused_patch_table("wgpu", "30.0.1")
+    );
+    let problems =
+        check_pins(&manifest_text, &required, Some(&compatible_unused), None).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("cargo update -p wgpu@30.0.2 --precise 30.0.1"),
+        "{problems:?}"
+    );
+}
