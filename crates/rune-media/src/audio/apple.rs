@@ -17,10 +17,13 @@ use super::coreaudio::{
     K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER, NUM_AUDIO_QUEUE_BUFFERS, compute_hardware_tail_frames,
     plan_coreaudio_pool,
 };
-use super::{AudioBackend, AudioOutputError, OpenedSink, ReopenSpec, SampleFormat, SinkDevice, SinkError};
+use super::{
+    AudioBackend, AudioOutputError, OpenedSink, ReopenSpec, SampleFormat, SinkDevice, SinkError,
+    SinkWaker,
+};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 const K_AUDIO_HARDWARE_BAD_DEVICE_ERROR: i32 = i32::from_be_bytes(*b"!dev");
@@ -91,6 +94,7 @@ impl QueueSignal {
         }
         self.pool.rebind_reason.store(reason as u8, Ordering::Release);
         self.pool.ready.notify_all();
+        self.pool.wake_worker();
     }
 
     #[cfg(target_os = "ios")]
@@ -102,6 +106,7 @@ impl QueueSignal {
             .interruption_state
             .store(INTERRUPTION_ACTIVE, Ordering::Release);
         self.pool.ready.notify_all();
+        self.pool.wake_worker();
     }
 
     #[cfg(target_os = "ios")]
@@ -122,6 +127,7 @@ impl QueueSignal {
                 .store(INTERRUPTION_HOLDING, Ordering::Release);
         }
         self.pool.ready.notify_all();
+        self.pool.wake_worker();
     }
 }
 
@@ -183,6 +189,15 @@ struct Pool {
     rebind_reason: AtomicU8,
     #[cfg(target_os = "ios")]
     interruption_state: AtomicU8,
+    worker_waker: OnceLock<SinkWaker>,
+}
+
+impl Pool {
+    fn wake_worker(&self) {
+        if let Some(waker) = self.worker_waker.get() {
+            waker.wake();
+        }
+    }
 }
 
 unsafe extern "C" fn output_callback(
@@ -285,7 +300,7 @@ impl Drop for CoreAudioSink {
 }
 
 impl CoreAudioSink {
-    fn is_interrupted(&self) -> bool {
+    fn is_session_interrupted(&self) -> bool {
         #[cfg(target_os = "ios")]
         {
             self.pool.interruption_state.load(Ordering::Acquire) != INTERRUPTION_NONE
@@ -296,20 +311,10 @@ impl CoreAudioSink {
         }
     }
 
-    fn wait_while_interrupted(&self) {
-        let g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (g, _) = self
-            .pool
-            .ready
-            .wait_timeout(g, WAIT_TIMEOUT)
-            .unwrap_or_else(PoisonError::into_inner);
-        drop(g);
-    }
-
     fn check_rebind(&self) -> Result<(), SinkError> {
         // On iOS, defer rebind while an interruption (phone call, Siri, alarm) is still active so
         // `AVAudioSession::setActive:YES` does not fail mid-interruption and transition to Lost.
-        if self.is_interrupted() {
+        if self.is_session_interrupted() {
             return Ok(());
         }
         if let Some(msg) = rebind_message(self.pool.rebind_reason.load(Ordering::Acquire)) {
@@ -320,9 +325,7 @@ impl CoreAudioSink {
 
     fn wait_for_free_buffer(&self) -> Result<bool, SinkError> {
         self.check_rebind()?;
-        if self.is_interrupted() {
-            self.wait_while_interrupted();
-            self.check_rebind()?;
+        if self.is_session_interrupted() {
             return Ok(false);
         }
         let g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -337,7 +340,7 @@ impl CoreAudioSink {
         let has_free = g.free_len > 0;
         drop(g);
         self.check_rebind()?;
-        if self.is_interrupted() {
+        if self.is_session_interrupted() {
             return Ok(false);
         }
         Ok(has_free)
@@ -354,12 +357,9 @@ impl CoreAudioSink {
     }
 
     fn acquire_staging(&mut self) -> Result<Option<StagedBuffer>, SinkError> {
-        if self.is_interrupted() {
-            self.wait_while_interrupted();
-            self.check_rebind()?;
-            if self.is_interrupted() {
-                return Ok(None);
-            }
+        self.check_rebind()?;
+        if self.is_session_interrupted() {
+            return Ok(None);
         }
         if let Some(staged) = self.staging.take() {
             if let Err(err) = self.check_rebind() {
@@ -368,7 +368,6 @@ impl CoreAudioSink {
             }
             return Ok(Some(staged));
         }
-        self.check_rebind()?;
         let popped = {
             let mut g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
             if g.free_len == 0 {
@@ -387,7 +386,7 @@ impl CoreAudioSink {
             }
             return Err(err);
         }
-        if self.is_interrupted() {
+        if self.is_session_interrupted() {
             if let Some(buf) = popped {
                 self.return_unused_buffer(buf);
             }
@@ -436,13 +435,13 @@ impl CoreAudioSink {
     }
 
     fn prime_and_start(&mut self) -> Result<(), SinkError> {
-        if self.started || self.is_interrupted() {
+        if self.started || self.is_session_interrupted() {
             return Ok(());
         }
         // SAFETY: Primes queued PCM buffers into AudioToolbox before starting hardware I/O.
         let prime_status = unsafe { AudioQueuePrime(self.queue, 0, std::ptr::null_mut()) };
         if prime_status != 0 {
-            if self.is_interrupted() {
+            if self.is_session_interrupted() {
                 return Ok(());
             }
             return Err(classify_osstatus(prime_status, "AudioQueuePrime"));
@@ -450,7 +449,7 @@ impl CoreAudioSink {
         // SAFETY: Starts playback on the live `AudioQueue`.
         let start_status = unsafe { AudioQueueStart(self.queue, std::ptr::null()) };
         if start_status != 0 {
-            if self.is_interrupted() {
+            if self.is_session_interrupted() {
                 return Ok(());
             }
             return Err(classify_osstatus(start_status, "AudioQueueStart"));
@@ -465,11 +464,30 @@ impl SinkDevice for CoreAudioSink {
         AudioBackend::CoreAudio
     }
 
+    fn set_waker(&mut self, waker: SinkWaker) {
+        let _ = self.pool.worker_waker.set(waker);
+        if self.is_session_interrupted()
+            || self.pool.rebind_reason.load(Ordering::Acquire) != REBIND_NONE
+        {
+            self.pool.wake_worker();
+        }
+    }
+
+    fn is_interrupted(&self) -> bool {
+        self.is_session_interrupted()
+    }
+
+    fn poll_interrupted(&mut self) -> Result<bool, SinkError> {
+        if self.is_session_interrupted() {
+            return Ok(true);
+        }
+        self.check_rebind()?;
+        Ok(false)
+    }
+
     fn available_frames(&mut self) -> Result<Option<usize>, SinkError> {
         self.check_rebind()?;
-        if self.is_interrupted() {
-            self.wait_while_interrupted();
-            self.check_rebind()?;
+        if self.is_session_interrupted() {
             return Ok(Some(0));
         }
         if let Some(staged) = &self.staging {
@@ -535,7 +553,7 @@ impl SinkDevice for CoreAudioSink {
 
     fn flush_pending(&mut self) -> Result<(), SinkError> {
         self.check_rebind()?;
-        if self.is_interrupted() {
+        if self.is_session_interrupted() {
             return Ok(());
         }
         if let Some(staged) = self.staging.take() {
@@ -579,7 +597,7 @@ impl SinkDevice for CoreAudioSink {
         if let Some(staged) = self.staging.take() {
             self.return_unused_buffer(staged.buf);
         }
-        let interrupted = self.is_interrupted();
+        let interrupted = self.is_session_interrupted();
         // SAFETY: Synchronously resets and stops `self.queue`, returning queued buffers through
         // `output_callback` (deduplicated by `push_unique`).
         unsafe {
@@ -599,41 +617,21 @@ impl SinkDevice for CoreAudioSink {
         g.enqueued_buffers = 0;
         g.tail.reset();
         drop(g);
-        #[cfg(target_os = "ios")]
-        if self
-            .pool
-            .interruption_state
-            .compare_exchange(
-                INTERRUPTION_HOLDING,
-                INTERRUPTION_NONE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            self.pool
-                .rebind_reason
-                .store(RebindReason::InterruptionEnded as u8, Ordering::Release);
-        }
         Ok(())
     }
 
     fn resume(&mut self) -> Result<(), SinkError> {
         #[cfg(target_os = "ios")]
-        if self
-            .pool
-            .interruption_state
-            .compare_exchange(
-                INTERRUPTION_HOLDING,
-                INTERRUPTION_NONE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            return Err(SinkError::Rebind(
-                "resuming iOS audio output after interruption".to_owned(),
-            ));
+        if self.is_session_interrupted() {
+            if super::ios::try_reactivate_session() {
+                self.pool
+                    .interruption_state
+                    .store(INTERRUPTION_NONE, Ordering::Release);
+                return Err(SinkError::Rebind(
+                    "resuming iOS audio output after interruption".to_owned(),
+                ));
+            }
+            return Ok(());
         }
         self.check_rebind()
     }
@@ -681,6 +679,7 @@ pub(super) fn open_audio_queue(
         rebind_reason: AtomicU8::new(REBIND_NONE),
         #[cfg(target_os = "ios")]
         interruption_state: AtomicU8::new(INTERRUPTION_NONE),
+        worker_waker: OnceLock::new(),
     });
     let callback_ctx = Arc::into_raw(pool.clone());
     let mut queue: *mut c_void = std::ptr::null_mut();

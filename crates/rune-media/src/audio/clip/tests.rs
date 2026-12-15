@@ -55,7 +55,7 @@ mod native {
     use super::super::{AudioClip, AudioClipPlayer, AudioLoopBounds};
     use crate::audio::{
         AudioBackend, AudioEvent, AudioOutputSpec, AudioOutputState, ClockFn, OpenedSink,
-        ReopenFn, SampleFormat, SinkDevice, SinkError,
+        ReopenFn, SampleFormat, SinkDevice, SinkError, SinkWaker,
     };
     use rune_core::time::Instant;
     use std::collections::VecDeque;
@@ -91,6 +91,9 @@ mod native {
         default_accept_zero: bool,
         block_write: bool,
         in_write: bool,
+        waker: Option<SinkWaker>,
+        interrupted: bool,
+        rebind_on_poll: Option<String>,
         dropped: bool,
     }
 
@@ -109,6 +112,9 @@ mod native {
                     default_accept_zero: true,
                     block_write: false,
                     in_write: false,
+                    waker: None,
+                    interrupted: false,
+                    rebind_on_poll: None,
                     dropped: false,
                 }),
                 Condvar::new(),
@@ -169,6 +175,31 @@ mod native {
             s.captured.clear();
         }
 
+        fn begin_interruption(&self) {
+            let waker = {
+                let mut s = self.0.0.lock().unwrap();
+                s.interrupted = true;
+                self.0.1.notify_all();
+                s.waker.clone()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+
+        fn end_interruption_rebind(&self, reason: &str) {
+            let waker = {
+                let mut s = self.0.0.lock().unwrap();
+                s.interrupted = false;
+                s.rebind_on_poll = Some(reason.to_owned());
+                self.0.1.notify_all();
+                s.waker.clone()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+
         fn wait_for(&self, what: &str, pred: impl Fn(&MockState) -> bool) {
             let deadline = rune_core::time::now() + Duration::from_secs(5);
             let mut s = self.0.0.lock().unwrap();
@@ -204,6 +235,28 @@ mod native {
             AudioBackend::Wasapi
         }
 
+        fn set_waker(&mut self, waker: SinkWaker) {
+            let mut s = self.0.0.lock().unwrap();
+            s.waker = Some(waker);
+            self.0.1.notify_all();
+        }
+
+        fn is_interrupted(&self) -> bool {
+            self.0.0.lock().unwrap().interrupted
+        }
+
+        fn poll_interrupted(&mut self) -> Result<bool, SinkError> {
+            let mut s = self.0.0.lock().unwrap();
+            if s.interrupted {
+                return Ok(true);
+            }
+            if let Some(reason) = s.rebind_on_poll.take() {
+                self.0.1.notify_all();
+                return Err(SinkError::Rebind(reason));
+            }
+            Ok(false)
+        }
+
         fn write(&mut self, pcm: &[u8]) -> Result<usize, SinkError> {
             let mut s = self.0.0.lock().unwrap();
             if s.block_write {
@@ -215,6 +268,9 @@ mod native {
                     s = guard;
                 }
                 s.in_write = false;
+            }
+            if s.interrupted {
+                return Ok(0);
             }
             let max_frames = pcm.len() / s.frame_bytes;
             let action = s.script.pop_front().unwrap_or(if s.default_accept_zero {
@@ -782,5 +838,109 @@ mod native {
         assert!((cap[479] - 0.5).abs() < 1e-4);
         assert!((cap[959] - 1.0).abs() < 1e-6);
         assert!(cap[960..].iter().all(|&s| (s - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn clip_player_interruption_seek_and_draining_controls_keep_hold() {
+        let clip = AudioClip::from_pcm_f32(
+            48_000,
+            1,
+            (0..500).map(|i| (i as f32) / 1_000.0).collect(),
+        )
+        .unwrap();
+        let clock = TestClock::new();
+        let (m1, s1) = MockHandle::new(4);
+        let (m2, s2) = MockHandle::new(4);
+        m1.set_latency(50);
+        m1.push(Script::Accept(100));
+        m2.push(Script::Accept(20));
+
+        let s2_slot = Arc::new(Mutex::new(Some(s2)));
+        let reopen: ReopenFn = Arc::new(move |_| {
+            let device = s2_slot
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| crate::audio::AudioOutputError::OpenFailed("no sink".into()))?;
+            Ok(OpenedSink { device, sample_rate: 48_000, channels: 1 })
+        });
+
+        let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1);
+        let player =
+            AudioClipPlayer::from_device_with_reopen(clip.clone(), spec, s1, reopen, clock.clock_fn())
+                .unwrap();
+        player.play();
+        wait_until("100 frames accepted", || player.position().accepted_frames() == 100);
+        assert_eq!(player.frame_position(), 50);
+
+        m1.begin_interruption();
+        wait_until("clip player interrupted", || player.is_interrupted());
+        assert_eq!(player.state(), AudioOutputState::Interrupted);
+        assert!(!player.is_playing());
+        assert_eq!(player.take_events(), vec![AudioEvent::Interrupted]);
+
+        // Seeking while interrupted keeps the interruption hold intact and flushes to frame 300.
+        player.seek_frame(300);
+        m1.wait_for("seek flushed sink", |s| s.flushes == 1);
+        assert!(player.is_interrupted());
+        assert_eq!(player.frame_position(), 300);
+
+        // Resuming via rebind emits Resumed and renders from the sought frame 300.
+        m1.end_interruption_rebind("iOS audio session interruption ended");
+        m2.wait_for("20 frames after seek", |s| s.captured.len() == 20 * 4);
+        wait_until("clip player resumed", || player.state() == AudioOutputState::Playing);
+        assert!(!player.is_interrupted());
+        assert_eq!(player.take_events(), vec![AudioEvent::Resumed]);
+        let cap = m2.captured_f32();
+        assert!((cap[0] - 0.300).abs() < 1e-6, "got {}", cap[0]);
+        assert!((cap[19] - 0.319).abs() < 1e-6, "got {}", cap[19]);
+
+        // Mid-draining interruption: set_looping(true) and set_rate(2.0) reset cursor & flush
+        // WITHOUT calling play(), keeping the interruption hold intact.
+        let short_clip = AudioClip::from_pcm_f32(
+            48_000,
+            1,
+            (0..60).map(|i| (i as f32) / 100.0).collect(),
+        )
+        .unwrap();
+        let (m3, s3) = MockHandle::new(4);
+        m3.set_latency(40);
+        m3.push(Script::Accept(60));
+        let p2 = AudioClipPlayer::from_device(
+            short_clip.clone(),
+            AudioOutputSpec::new(SampleFormat::F32, 48_000, 1),
+            s3,
+            clock.clock_fn(),
+        )
+        .unwrap();
+        p2.play();
+        wait_until("short clip draining", || p2.state() == AudioOutputState::Draining);
+        m3.begin_interruption();
+        wait_until("draining clip interrupted", || p2.is_interrupted());
+
+        p2.set_rate(2.0);
+        m3.wait_for("set_rate flushed while interrupted-draining", |s| s.flushes == 1);
+        assert!(p2.is_interrupted());
+        assert_eq!(p2.rate(), 2.0);
+
+        let (m4, s4) = MockHandle::new(4);
+        m4.set_latency(40);
+        m4.push(Script::Accept(60));
+        let p3 = AudioClipPlayer::from_device(
+            short_clip,
+            AudioOutputSpec::new(SampleFormat::F32, 48_000, 1),
+            s4,
+            clock.clock_fn(),
+        )
+        .unwrap();
+        p3.play();
+        wait_until("second short clip draining", || p3.state() == AudioOutputState::Draining);
+        m4.begin_interruption();
+        wait_until("second draining clip interrupted", || p3.is_interrupted());
+
+        p3.set_looping(true);
+        m4.wait_for("set_looping flushed while interrupted-draining", |s| s.flushes == 1);
+        assert!(p3.is_interrupted());
+        assert!(p3.is_looping());
     }
 }

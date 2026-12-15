@@ -67,6 +67,13 @@ pub enum AudioOutputState {
     /// [`AudioOutput::finish`](super::AudioOutput::finish) was called; draining queued and
     /// device-buffered audio.
     Draining,
+    /// Playback was suspended by an operating-system audio-session interruption (for example an
+    /// incoming phone call, Siri, alarm, or another app reclaiming the iOS `AVAudioSession`).
+    /// The playback clock is frozen and unheard buffered frames are preserved until the system
+    /// resumes playback or the caller invokes [`AudioOutput::play`](super::AudioOutput::play),
+    /// [`AudioOutput::pause`](super::AudioOutput::pause), or
+    /// [`AudioOutput::flush`](super::AudioOutput::flush).
+    Interrupted,
     /// All queued and device-buffered audio finished playing cleanly.
     Ended,
     /// The output device disconnected or failed unrecoverably.
@@ -98,6 +105,14 @@ pub enum AudioEvent {
         /// Active interleaved channel count after rebinding.
         channels: u16,
     },
+    /// Playback was suspended by an operating-system audio-session interruption (such as an
+    /// incoming iOS call or another app reclaiming `AVAudioSession`). State transitions to
+    /// [`AudioOutputState::Interrupted`] until the interruption ends or the caller intervenes.
+    Interrupted,
+    /// Playback resumed after an operating-system audio-session interruption (either
+    /// automatically when the system signals resume or after an explicit
+    /// [`AudioOutput::play`](super::AudioOutput::play)).
+    Resumed,
     /// A [`finish`](super::AudioOutput::finish) drain completed cleanly.
     Ended,
     /// The output device was lost unrecoverably (or rebinding failed).

@@ -44,6 +44,12 @@ struct FakeState {
     resumes: usize,
     /// Next error to inject on `resume`.
     fail_resume: Option<SinkError>,
+    /// Installed worker wake handle from `SinkDevice::set_waker`.
+    waker: Option<SinkWaker>,
+    /// True while simulating an OS audio-session interruption or post-interruption hold.
+    interrupted: bool,
+    /// Pending rebind reason to report from `poll_interrupted` once `interrupted` clears.
+    rebind_on_poll: Option<String>,
     /// True once the device has been dropped (proves worker exited).
     dropped: bool,
 }
@@ -68,6 +74,9 @@ impl FakeHandle {
                 fail_latency: None,
                 resumes: 0,
                 fail_resume: None,
+                waker: None,
+                interrupted: false,
+                rebind_on_poll: None,
                 dropped: false,
             }),
             Condvar::new(),
@@ -97,6 +106,43 @@ impl FakeHandle {
         let mut s = self.state.0.lock().unwrap();
         s.fail_resume = Some(err);
         self.state.1.notify_all();
+    }
+
+    fn begin_interruption(&self) {
+        let waker = {
+            let mut s = self.state.0.lock().unwrap();
+            s.interrupted = true;
+            self.state.1.notify_all();
+            s.waker.clone()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn end_interruption_rebind(&self, reason: &str) {
+        let waker = {
+            let mut s = self.state.0.lock().unwrap();
+            s.interrupted = false;
+            s.rebind_on_poll = Some(reason.to_owned());
+            self.state.1.notify_all();
+            s.waker.clone()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn clear_interruption(&self) {
+        let waker = {
+            let mut s = self.state.0.lock().unwrap();
+            s.interrupted = false;
+            self.state.1.notify_all();
+            s.waker.clone()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
     }
 
     fn captured_i16(&self) -> Vec<i16> {
@@ -136,11 +182,36 @@ impl SinkDevice for FakeDevice {
         AudioBackend::PulseAudio
     }
 
+    fn set_waker(&mut self, waker: SinkWaker) {
+        let mut s = self.state.0.lock().unwrap();
+        s.waker = Some(waker);
+        self.state.1.notify_all();
+    }
+
+    fn is_interrupted(&self) -> bool {
+        self.state.0.lock().unwrap().interrupted
+    }
+
+    fn poll_interrupted(&mut self) -> Result<bool, SinkError> {
+        let mut s = self.state.0.lock().unwrap();
+        if s.interrupted {
+            return Ok(true);
+        }
+        if let Some(reason) = s.rebind_on_poll.take() {
+            self.state.1.notify_all();
+            return Err(SinkError::Rebind(reason));
+        }
+        Ok(false)
+    }
+
     fn write(&mut self, pcm: &[u8]) -> Result<usize, SinkError> {
         let mut s = self.state.0.lock().unwrap();
         if let Some(err) = s.fail_write.take() {
             self.state.1.notify_all();
             return Err(err);
+        }
+        if s.interrupted {
+            return Ok(0);
         }
         if let Some(permits) = &mut s.write_permits {
             if *permits == 0 {
@@ -179,6 +250,9 @@ impl SinkDevice for FakeDevice {
         let mut s = self.state.0.lock().unwrap();
         s.resumes += 1;
         let err = s.fail_resume.take();
+        if matches!(err, Some(SinkError::Rebind(_))) {
+            s.interrupted = false;
+        }
         self.state.1.notify_all();
         match err {
             Some(e) => Err(e),
@@ -669,4 +743,203 @@ fn play_while_playing_invokes_sink_resume_and_rebinds() {
     h2.wait_for("rebound sink resumed playback", |s| s.writes >= 1);
     assert_eq!(audio.state(), AudioOutputState::Playing);
     assert!(audio.take_events().contains(&AudioEvent::DeviceChanged { sample_rate: 48_000, channels: 2 }));
+}
+
+fn mono_spec() -> ValidatedSpec {
+    AudioOutputSpec::new(SampleFormat::I16, 48_000, 1)
+        .buffer_duration(Duration::from_millis(200))
+        .validate()
+        .unwrap()
+}
+
+fn single_reopen(device: Box<dyn SinkDevice>, sample_rate: u32, channels: u16) -> ReopenFn {
+    let slot = Arc::new(Mutex::new(Some(device)));
+    Arc::new(move |_| {
+        let device = slot
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| AudioOutputError::OpenFailed("no device".into()))?;
+        Ok(OpenedSink { device, sample_rate, channels })
+    })
+}
+
+#[test]
+fn interruption_should_resume_rebinds_losslessly_with_frozen_clock() {
+    let clock = FakeClock::new();
+    let spec = mono_spec();
+    let (h1, d1) = FakeHandle::new(spec.frame_bytes);
+    let (h2, d2) = FakeHandle::new(spec.frame_bytes);
+    h1.set_permits(Some(1));
+    h1.set_latency(240);
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = wakes.clone();
+    let audio = AudioOutput::from_device_with_reopen(
+        spec,
+        d1,
+        single_reopen(d2, 48_000, 1),
+        clock.clock_fn(),
+    )
+    .unwrap();
+    audio.set_waker(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let samples: Vec<i16> = (1..=960i16).collect();
+    assert_eq!(audio.push_i16(&samples), Ok(960));
+    audio.play();
+    wait_until("first 480-frame quantum committed", || {
+        audio.accepted_frames() == 480 && audio.heard_frames() == 240
+    });
+
+    // Interruption begins: state enters Interrupted, waker fires, heard_frames freezes.
+    h1.begin_interruption();
+    wait_until("entered Interrupted", || {
+        audio.state() == AudioOutputState::Interrupted && wakes.load(Ordering::SeqCst) >= 1
+    });
+    assert!(audio.is_interrupted());
+    assert!(!audio.is_playing());
+    assert_eq!(audio.take_events(), vec![AudioEvent::Interrupted]);
+
+    clock.advance(Duration::from_secs(10));
+    assert_eq!(audio.heard_frames(), 240);
+
+    // Interruption ends with ShouldResume -> automatic rebind, zero dropped/duplicated frames.
+    h1.end_interruption_rebind("iOS audio session interruption ended");
+    h1.wait_for("old sink dropped on rebind", |s| s.dropped);
+    h2.wait_for("rebound sink received all 720 unheard+remaining frames", |s| {
+        s.captured.len() == 720 * 2
+    });
+    wait_until("resumed Playing", || {
+        audio.state() == AudioOutputState::Playing && wakes.load(Ordering::SeqCst) >= 2
+    });
+    assert!(!audio.is_interrupted());
+    assert!(audio.is_playing());
+    assert_eq!(audio.take_events(), vec![AudioEvent::Resumed]);
+
+    let mut combined = h1.captured_i16()[..240].to_vec();
+    combined.extend_from_slice(&h2.captured_i16());
+    assert_eq!(combined, samples);
+}
+
+#[test]
+fn interruption_hold_refuses_then_reclaims_on_explicit_play() {
+    let clock = FakeClock::new();
+    let spec = mono_spec();
+    let (h1, d1) = FakeHandle::new(spec.frame_bytes);
+    let (h2, d2) = FakeHandle::new(spec.frame_bytes);
+    h1.set_permits(Some(1));
+    h1.set_latency(240);
+
+    let audio = AudioOutput::from_device_with_reopen(
+        spec,
+        d1,
+        single_reopen(d2, 48_000, 1),
+        clock.clock_fn(),
+    )
+    .unwrap();
+    assert_eq!(audio.push_i16(&vec![42i16; 960]), Ok(960));
+    audio.play();
+    wait_until("initial quantum committed", || audio.accepted_frames() == 480);
+
+    h1.begin_interruption();
+    wait_until("interrupted", || audio.is_interrupted());
+    assert_eq!(audio.take_events(), vec![AudioEvent::Interrupted]);
+
+    // ShouldResume == false hold where OS refuses AVAudioSession reactivation: stays Interrupted.
+    audio.play();
+    h1.wait_for("resume attempted while held", |s| s.resumes >= 2);
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(audio.state(), AudioOutputState::Interrupted);
+    assert!(audio.is_interrupted());
+    assert!(audio.take_events().is_empty());
+
+    // Subsequent explicit play() succeeds reactivation -> Rebind -> Resumed.
+    h1.fail_next_resume(SinkError::Rebind("resuming iOS audio output after interruption".into()));
+    audio.play();
+    h1.wait_for("held sink dropped on reclaim", |s| s.dropped);
+    h2.wait_for("reclaimed sink playing", |s| s.writes >= 1);
+    wait_until("back to Playing", || audio.state() == AudioOutputState::Playing);
+    assert!(!audio.is_interrupted());
+    assert_eq!(audio.take_events(), vec![AudioEvent::Resumed]);
+}
+
+#[test]
+fn pause_and_mid_draining_interruption_preserve_unheard_audio() {
+    // 1) Pause while Interrupted transitions to Paused and rewinds unheard frames for later play.
+    {
+        let clock = FakeClock::new();
+        let spec = mono_spec();
+        let (h1, d1) = FakeHandle::new(spec.frame_bytes);
+        h1.set_permits(Some(1));
+        h1.set_latency(240);
+
+        let audio = AudioOutput::from_device(spec, d1, clock.clock_fn()).unwrap();
+        let samples: Vec<i16> = (1..=480i16).collect();
+        assert_eq!(audio.push_i16(&samples), Ok(480));
+        audio.play();
+        wait_until("480 committed", || {
+            audio.accepted_frames() == 480 && audio.heard_frames() == 240
+        });
+
+        h1.begin_interruption();
+        wait_until("interrupted before pause", || audio.is_interrupted());
+        assert_eq!(audio.take_events(), vec![AudioEvent::Interrupted]);
+
+        audio.pause();
+        assert_eq!(audio.state(), AudioOutputState::Paused);
+        h1.wait_for("device flushed on pause", |s| s.flushes == 1);
+
+        h1.clear_captured();
+        h1.set_permits(None);
+        h1.clear_interruption();
+        audio.play();
+        h1.wait_for("rewound 240 unheard frames replayed", |s| s.captured.len() == 240 * 2);
+        assert_eq!(h1.captured_i16(), (241..=480i16).collect::<Vec<_>>());
+    }
+
+    // 2) Mid-Draining interruption does not prematurely end across long stalls and drains on resume.
+    {
+        let clock = FakeClock::new();
+        let spec = mono_spec();
+        let (h1, d1) = FakeHandle::new(spec.frame_bytes);
+        let (h2, d2) = FakeHandle::new(spec.frame_bytes);
+        h1.set_latency(240);
+        h2.set_latency(240);
+
+        let audio = AudioOutput::from_device_with_reopen(
+            spec,
+            d1,
+            single_reopen(d2, 48_000, 1),
+            clock.clock_fn(),
+        )
+        .unwrap();
+        let samples: Vec<i16> = (1..=480i16).collect();
+        assert_eq!(audio.push_i16(&samples), Ok(480));
+        audio.play();
+        wait_until("480 committed before finish", || {
+            audio.accepted_frames() == 480 && audio.heard_frames() == 240
+        });
+
+        audio.finish();
+        assert_eq!(audio.state(), AudioOutputState::Draining);
+        h1.begin_interruption();
+        wait_until("interrupted mid-drain", || audio.is_interrupted());
+        assert_eq!(audio.take_events(), vec![AudioEvent::Interrupted]);
+
+        // Advance well past DRAIN_STALL_PATIENCE while interrupted -> must stay Interrupted.
+        clock.advance(Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(audio.state(), AudioOutputState::Interrupted);
+
+        h1.end_interruption_rebind("iOS audio session interruption ended");
+        h2.wait_for("unheard tail written to rebound sink", |s| s.captured.len() == 240 * 2);
+        assert_eq!(h2.captured_i16(), (241..=480i16).collect::<Vec<_>>());
+        assert_eq!(audio.state(), AudioOutputState::Draining);
+
+        h2.set_latency(0);
+        wait_until("ended cleanly after resume drain", || audio.state() == AudioOutputState::Ended);
+        assert_eq!(audio.take_events(), vec![AudioEvent::Resumed, AudioEvent::Ended]);
+    }
 }

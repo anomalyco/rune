@@ -6,10 +6,11 @@
 //! `Drop` is strictly non-blocking: it marks shutdown, wakes the worker `Condvar`, and returns
 //! without joining so the UI thread never stalls on OS audio driver teardown.
 
+mod device;
 mod driver;
 
 #[cfg(target_arch = "wasm32")]
-use super::ReopenSpec;
+use super::{ReopenSpec, SinkWaker};
 use super::buffer::{PcmBuffer, bounded_capacity_frames};
 use super::machine::{Effect, Event, Phase, step};
 use super::render::{RenderState, resolve_quantum_frames};
@@ -202,7 +203,14 @@ impl Shared {
             let (device, reopen, reopen_spec) = inline_init;
             let buffers =
                 WorkerBuffers::new(q_frames, frame_bytes, channels, spec.render.is_some());
-            Mutex::new(DriverState::new(device, reopen, reopen_spec, buffers))
+            let sink_waker = SinkWaker::new(Arc::new(AtomicBool::new(false)));
+            Mutex::new(DriverState::new(
+                device,
+                reopen,
+                reopen_spec,
+                buffers,
+                sink_waker,
+            ))
         };
         Arc::new(Self {
             format: spec.format,
@@ -453,6 +461,7 @@ impl Shared {
                 Work::Again => {}
                 Work::Device(_)
                 | Work::Resume
+                | Work::Interrupted
                 | Work::Write { .. }
                 | Work::Pull { .. }
                 | Work::Poll { .. } => {}
@@ -522,6 +531,7 @@ pub(super) fn apply_event(g: &mut Inner, sample_rate: u32, event: Event) -> Step
             }
             Effect::RewindTail(unheard) => {
                 let _ = g.buffer.rewind_tail(unheard);
+                g.render.rollback_to(g.phase.heard_floor());
             }
             Effect::Emit(audio_event) => {
                 g.push_event(audio_event);
