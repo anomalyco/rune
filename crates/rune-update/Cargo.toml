@@ -3,6 +3,7 @@ name = "rune-update"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
+autobins = false
 description = "Cross-platform self-updater core, feeds, Ed25519 trust, verified transport, explicit state machines, safe streaming .tar.zst unpacker/packer, dual-magic delta engine, and OS transaction primitives for Rune apps."
 
 [features]
