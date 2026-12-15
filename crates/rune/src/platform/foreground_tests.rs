@@ -126,41 +126,43 @@ fn runtime_take_foreground_requests_drains_in_order() {
 
 #[test]
 fn app_init_and_shared_window_preserve_foreground_requests_in_headless_runtime() {
-    let (_, leftover) = with_capture(|| {
-        let mut app = App::new(AppSpec::new("Launcher", (200.0, 120.0), || (), |_, _| el())).init(
-            || {
-                assert!(allow_foreground(Some(3141)));
-                assert!(bring_window_to_front(win32_handle(0x3142)));
-            },
-        );
-        let _child = app.shared_window(SharedWindowSpec::new(
-            "child",
-            "Child",
-            (120.0, 80.0),
-            |_, _| el(),
-        ));
+    // Drain any prior requests on this thread without entering `with_capture`, so
+    // `App::headless_runtime` is exercised directly with `scoped_depth == 0`.
+    let _ = super::take_requests();
 
-        let mut rt = app.headless_runtime((200.0, 120.0), Env::default());
-        assert_eq!(
-            rt.take_foreground_requests(),
-            [
-                ForegroundRequest::AllowProcess(Some(3141)),
-                ForegroundRequest::BringWin32WindowToFront(0x3142),
-            ]
-        );
-        assert!(rt.take_foreground_requests().is_empty());
+    let mut app = App::new(AppSpec::new("Launcher", (200.0, 120.0), || (), |_, _| el())).init(
+        || {
+            assert!(allow_foreground(Some(3141)));
+            assert!(bring_window_to_front(win32_handle(0x3142)));
+        },
+    );
+    let _child = app.shared_window(SharedWindowSpec::new(
+        "child",
+        "Child",
+        (120.0, 80.0),
+        |_, _| el(),
+    ));
 
-        // Creating another Runtime on the same thread must not clear queued requests.
-        rt.update(|_, _| {
-            assert!(allow_foreground(Some(4242)));
-        });
-        let _other = Runtime::new((), |_, _| el(), (60.0, 40.0), Env::default());
-        assert_eq!(
-            rt.take_foreground_requests(),
-            [ForegroundRequest::AllowProcess(Some(4242))]
-        );
+    let mut rt = app.headless_runtime((200.0, 120.0), Env::default());
+    assert_eq!(
+        rt.take_foreground_requests(),
+        [
+            ForegroundRequest::AllowProcess(Some(3141)),
+            ForegroundRequest::BringWin32WindowToFront(0x3142),
+        ]
+    );
+    assert!(rt.take_foreground_requests().is_empty());
+
+    // Creating another Runtime on the same thread must not clear queued requests.
+    rt.update(|_, _| {
+        assert!(allow_foreground(Some(4242)));
     });
-    assert!(leftover.is_empty());
+    let _other = Runtime::new((), |_, _| el(), (60.0, 40.0), Env::default());
+    assert_eq!(
+        rt.take_foreground_requests(),
+        [ForegroundRequest::AllowProcess(Some(4242))]
+    );
+    assert!(rt.take_foreground_requests().is_empty());
 }
 
 #[test]
