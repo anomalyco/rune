@@ -32,8 +32,12 @@ use std::sync::Arc;
 use crate::fonts::collection::{FamilyId, FontCollection};
 
 pub use analyze::{Analysis, Analyzer, LineBreakConfig, LineBreakStrictness, WordBreakMode};
-pub use breaker::{BreakParams, BrokenParagraph, TotalFitConfig};
+pub use breaker::{BreakParams, BrokenParagraph, LineConstraint, TotalFitConfig};
 pub use rune_core::Affinity;
+pub use views::{
+    ClusterView, GlyphRunView, InlineBoxView, LineMetrics, LineView, PositionedItem, RunView,
+    VisualClusterItem,
+};
 pub use shaped::{
     Glyph, LogicalItem, ShapedCluster, ShapedFace, ShapedInlineBox, ShapedParagraph, ShapedRun,
 };
@@ -107,6 +111,23 @@ pub struct BoundingBox {
     pub y0: f32,
     pub x1: f32,
     pub y1: f32,
+}
+
+impl BoundingBox {
+    #[inline]
+    pub const fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+
+    #[inline]
+    pub fn width(self) -> f32 {
+        self.x1 - self.x0
+    }
+
+    #[inline]
+    pub fn height(self) -> f32 {
+        self.y1 - self.y0
+    }
 }
 
 /// Reason a broken line terminated.
@@ -221,6 +242,18 @@ pub struct VerticalAlign {
 }
 
 impl VerticalAlign {
+    pub const BASELINE: Self = Self { alignment: AlignmentBaseline::Baseline, shift: BaselineShift::Zero };
+    pub const MIDDLE: Self = Self { alignment: AlignmentBaseline::Middle, shift: BaselineShift::Zero };
+    pub const TEXT_TOP: Self = Self { alignment: AlignmentBaseline::TextTop, shift: BaselineShift::Zero };
+    pub const TEXT_BOTTOM: Self = Self { alignment: AlignmentBaseline::TextBottom, shift: BaselineShift::Zero };
+    pub const TOP: Self = Self { alignment: AlignmentBaseline::Baseline, shift: BaselineShift::Top };
+    pub const BOTTOM: Self = Self { alignment: AlignmentBaseline::Baseline, shift: BaselineShift::Bottom };
+
+    #[inline]
+    pub const fn length(px: f32) -> Self {
+        Self { alignment: AlignmentBaseline::Baseline, shift: BaselineShift::Length(px) }
+    }
+
     #[inline]
     pub const fn is_line_relative(self) -> bool {
         matches!(self.shift, BaselineShift::Top | BaselineShift::Bottom)
@@ -504,5 +537,27 @@ impl EngineScratch {
         params: &BreakParams<'_>,
     ) {
         target.rebreak_into(shaped, params, &mut self.breaker_scratch);
+    }
+
+    /// Re-breaks `shaped` into `target` with a caller-supplied per-line constraint callback
+    /// (for indented blocks, `LineLayout`, pretty caps, and multi-pass pill fixup).
+    pub fn rebreak_into_with(
+        &mut self,
+        target: &mut BrokenParagraph,
+        shaped: Arc<ShapedParagraph>,
+        params: &BreakParams<'_>,
+        constraint_for: impl FnMut(usize, usize) -> LineConstraint,
+    ) {
+        target.rebreak_into_with(shaped, params, &mut self.breaker_scratch, constraint_for);
+    }
+
+    /// Releases cached shaper plans/tables and trims scratch buffers during idle rest.
+    pub fn clear_caches(&mut self) {
+        self.shaper.clear_caches();
+        self.analysis.clear();
+        self.analysis.info.shrink_to(0);
+        self.analysis.levels.shrink_to(0);
+        self.analysis.para_levels.shrink_to(0);
+        self.breaker_scratch.clear_and_shrink();
     }
 }

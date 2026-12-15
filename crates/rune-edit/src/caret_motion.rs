@@ -4,9 +4,8 @@
 //! go by the text's order; Up and Down keep the column they started in.
 
 use rune_core::Affinity;
-use rune_text::parley::Layout;
+use rune_text::BrokenParagraph;
 
-use rune_text::Ink;
 
 use super::{TextEdit, next_char, prev_char};
 
@@ -346,7 +345,7 @@ pub(super) enum CaretMotion {
 }
 
 impl CaretMotion {
-    pub(super) fn of(layout: &Layout<Ink>, hidden: bool) -> CaretMotion {
+    pub(super) fn of(layout: &BrokenParagraph, hidden: bool) -> CaretMotion {
         let bidi = layout.is_rtl() || layout.lines().any(|line| line.runs().any(|r| r.is_rtl()));
         if bidi && !hidden { CaretMotion::Visual } else { CaretMotion::Logical }
     }

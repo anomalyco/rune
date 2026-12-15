@@ -6,7 +6,7 @@ mod carry;
 mod flips;
 mod hold;
 mod interaction;
-pub(in crate::runtime) use hold::HoverHold;
+pub(in crate::runtime) use hold::{HoverHold, TextHoverState};
 use hold::{Within, set_opt_path, sync_within_paths};
 
 /// `inner` is `outer` or inside it.
@@ -139,6 +139,7 @@ impl RuntimeCore {
         self.apply_hovered(hovered, held);
         self.apply_hover_hit(hover_top, held);
         self.refresh_link_hover(held);
+        self.refresh_text_hover(held);
         self.pointer.hover_dirty = true;
         held
     }
@@ -352,6 +353,85 @@ impl RuntimeCore {
         }
     }
 
+    /// Updates `El::on_hover_offset` state against the current hovered glyph byte and queues
+    /// `Action::TextHoverOffset` only on transitions.
+    pub(in crate::runtime) fn refresh_text_hover(&mut self, held: bool) {
+        if !self.tree.has_text_hover_offset && self.pointer.text_hover.active.is_none() {
+            return;
+        }
+        let pressing = self.pointer.any_button_down();
+        // Touch, active drags, and held pointer buttons/captures never start or update
+        // `on_hover_offset` and clear any previously reported hover offset.
+        let suppressed = !self.pointer.hovers()
+            || pressing
+            || self.pointer_captured()
+            || self.hover_captured_path().is_some()
+            || self.pointer.long_press.has_active_drag()
+            || self.edit.text_drag.is_active()
+            || crate::app_drag::is_globally_active();
+        let next = if suppressed {
+            None
+        } else if held {
+            self.pointer.text_hover.active.as_deref().and_then(|cur| {
+                let i = self.hover_live(&cur.path)?;
+                if self.node_disabled(i) || !self.text_hover_held_stays(i, cur) {
+                    return None;
+                }
+                let n = &self.tree.nodes[i];
+                if n.id != cur.node_id {
+                    return None;
+                }
+                let handler = n.text_spec()?.cold.get()?.on_hover_offset.clone()?;
+                Some((i, cur.offset, handler))
+            })
+        } else {
+            self.pointer.pos.and_then(|(x, y)| {
+                let path = self.pointer.hover_hit.as_deref()?;
+                let i = self.live_index(path)?;
+                if !self.allowed(i) || self.node_disabled(i) {
+                    return None;
+                }
+                let handler = self.tree.nodes[i].text_spec()?.cold.get()?.on_hover_offset.clone()?;
+                let offset = self.node_glyph_offset_at(i, x, y)?;
+                Some((i, offset, handler))
+            })
+        };
+
+        let same = match (&self.pointer.text_hover.active, &next) {
+            (Some(cur), Some((i, offset, _))) => {
+                cur.path == self.tree.nodes[*i].path
+                    && cur.node_id == self.tree.nodes[*i].id
+                    && cur.offset == *offset
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            if let (Some(cur), Some((_, _, handler))) = (&mut self.pointer.text_hover.active, next) {
+                cur.handler = handler;
+            }
+            return;
+        }
+
+        let prev = self.pointer.text_hover.active.take();
+        if let Some(old) = prev
+            && next.as_ref().is_none_or(|(i, _, _)| old.path != self.tree.nodes[*i].path)
+        {
+            self.pointer.text_hover.push_gone(old.path.clone(), old.handler);
+            self.frame.queue.push(Action::TextHoverOffset(old.path, None, pressing));
+        }
+        if let Some((i, offset, handler)) = next {
+            let (new_path, new_node_id) = (self.tree.nodes[i].path.clone(), self.tree.nodes[i].id);
+            self.frame.queue.push(Action::TextHoverOffset(new_path.to_string(), Some(offset), pressing));
+            self.pointer.text_hover.active = Some(Box::new(hold::HoveredTextOffset {
+                path: new_path.to_string(),
+                node_id: new_node_id,
+                offset,
+                handler,
+            }));
+        }
+    }
+
     pub(in crate::runtime) fn hover_pruned(&mut self, n: &Node) {
         if self.pointer.prune_hover(n) {
             let queued = self.frame.queue.len();
@@ -363,6 +443,13 @@ impl RuntimeCore {
             let pressing = self.pointer.any_button_down();
             self.pointer.push_link_hover_gone(old.path.clone(), old.handler);
             self.frame.queue.push(Action::LinkHover(old.path, None, None, pressing));
+            self.frame.queue.observe_since(queued);
+        }
+        if let Some(old) = self.pointer.text_hover.prune(n) {
+            let queued = self.frame.queue.len();
+            let pressing = self.pointer.any_button_down();
+            self.pointer.text_hover.push_gone(old.path.clone(), old.handler);
+            self.frame.queue.push(Action::TextHoverOffset(old.path, None, pressing));
             self.frame.queue.observe_since(queued);
         }
     }

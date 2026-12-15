@@ -1,11 +1,11 @@
 use super::*;
 
-fn expected_strike(line: &parley::Line<'_, Ink>, run_idx: usize, origin_y: f32, scale: f32) -> (f32, f32) {
+fn expected_strike(line: &crate::LineView<'_>, run_idx: usize, origin_y: f32, scale: f32) -> (f32, f32) {
     let gr = line
         .items()
         .filter_map(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => Some(gr),
-            PositionedLayoutItem::InlineBox(_) => None,
+            PositionedItem::GlyphRun(gr) => Some(gr),
+            PositionedItem::InlineBox(_) => None,
         })
         .nth(run_idx)
         .expect("expected glyph run");
@@ -51,8 +51,8 @@ fn strike_decorations_uses_struck_runs_metrics_not_first_run() {
     let struck_idx = line2
         .items()
         .filter_map(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => Some(gr),
-            PositionedLayoutItem::InlineBox(_) => None,
+            PositionedItem::GlyphRun(gr) => Some(gr),
+            PositionedItem::InlineBox(_) => None,
         })
         .position(|gr| {
             let r = gr.run().text_range();
@@ -84,8 +84,8 @@ fn strike_decorations_per_box_metrics_when_pill_splits_a_line() {
     let small_idx = line
         .items()
         .filter_map(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => Some(gr),
-            PositionedLayoutItem::InlineBox(_) => None,
+            PositionedItem::GlyphRun(gr) => Some(gr),
+            PositionedItem::InlineBox(_) => None,
         })
         .position(|gr| gr.run().text_range().end == text.len())
         .expect("trailing 14 pt run");
@@ -113,7 +113,7 @@ fn underlined_long_line_scans_items_once_and_matches_underline_edges() {
     let line = layout.get(0).expect("single unwrapped line");
     let run_count = line
         .items()
-        .filter(|item| matches!(item, PositionedLayoutItem::GlyphRun(_)))
+        .filter(|item| matches!(item, PositionedItem::GlyphRun(_)))
         .count();
     assert!(run_count >= 400, "alternating Latin and Greek should split into many runs (got {run_count})");
 
@@ -133,7 +133,7 @@ fn underlined_long_line_scans_items_once_and_matches_underline_edges() {
     let h = scale.max(1.0);
     let mut expected = Vec::new();
     for item in line.items() {
-        let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+        let PositionedItem::GlyphRun(gr) = item else { continue };
         let (l, r) = underline_edges(&line, origin[0], gr.offset(), gr.offset() + gr.advance());
         expected.push(([l, y, r - l, h], Color::BLACK, 0.0f32));
     }
@@ -167,8 +167,8 @@ fn underline_and_strikethrough_preserve_positions_and_thickness() {
     ts.decorations(&layout, &spans, scale, origin, &mut decos);
     let mut expected_ul = Vec::new();
     for item in line.items() {
-        let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-        let ink = gr.style().brush.0 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD;
+        let PositionedItem::GlyphRun(gr) = item else { continue };
+        let ink = gr.span_id();
         if ink == 0 {
             continue;
         }
@@ -189,8 +189,8 @@ fn underline_and_strikethrough_preserve_positions_and_thickness() {
     let tail_idx = line
         .items()
         .filter_map(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => Some(gr),
-            PositionedLayoutItem::InlineBox(_) => None,
+            PositionedItem::GlyphRun(gr) => Some(gr),
+            PositionedItem::InlineBox(_) => None,
         })
         .position(|gr| gr.run().text_range().end == text.len())
         .expect("trailing 14 pt run");
@@ -216,7 +216,7 @@ fn layout_span_indexes_do_not_collide_at_32768_or_overflow_at_65536() {
     let mut coords = Vec::new();
     let line = layout.get(0).expect("single line");
     for item in line.items() {
-        if let PositionedLayoutItem::GlyphRun(gr) = item {
+        if let PositionedItem::GlyphRun(gr) = item {
             let face = Face::of(&gr, &mut coords);
             assert!(!face.bold, "ordinal 32,768 must not set synthetic bold on a non-bold run");
         }
@@ -259,7 +259,7 @@ fn deco_snapshot(out: &[PaintedDeco]) -> Vec<DecoSnap> {
 }
 
 fn reference_decorations_with_rings(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     spans: &[Span],
     rings: &[(u32, u32, Color, f32)],
     radius: f32,
@@ -277,8 +277,8 @@ fn reference_decorations_with_rings(
         let m = line.metrics();
         let mut line_end = None;
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-            let ink = gr.style().brush.0 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD;
+            let PositionedItem::GlyphRun(gr) = item else { continue };
+            let ink = gr.span_id();
             if ink == 0 {
                 continue;
             }
@@ -337,7 +337,7 @@ fn reference_decorations_with_rings(
 }
 
 fn reference_strike_decorations(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     spans: &[Span],
     strikes: &[(u32, u32, Option<Color>)],
     default_color: Color,
@@ -358,7 +358,7 @@ fn reference_strike_decorations(
         });
         let color = span_color.unwrap_or(default_color);
         for (bb, line_idx) in range_boxes(layout, a, b, false) {
-            let w = (bb.x1 - bb.x0) as f32;
+            let w = bb.x1 - bb.x0;
             if w <= 0.0 {
                 continue;
             }
@@ -366,10 +366,10 @@ fn reference_strike_decorations(
             let m = line.metrics();
             let mut strike_off = m.line_height * 0.25;
             let mut h = scale.round().max(1.0);
-            let (bx0, bx1) = (bb.x0 as f32, bb.x1 as f32);
+            let (bx0, bx1) = (bb.x0, bb.x1);
             let mut best_overlap: Option<f32> = None;
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let run = gr.run().text_range();
                 if run.end <= a || b <= run.start {
                     continue;
@@ -386,7 +386,7 @@ fn reference_strike_decorations(
                     h = fm.strikethrough_size.max(scale).round().max(1.0);
                 }
             }
-            let x0 = origin[0] + bb.x0 as f32;
+            let x0 = origin[0] + bb.x0;
             let y = (origin[1] + m.baseline - strike_off).round();
             let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
             out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).as_line());
@@ -396,8 +396,8 @@ fn reference_strike_decorations(
 
 #[allow(clippy::too_many_arguments)]
 fn reference_push_highlight_boxes(
-    layout: &Layout<Ink>,
-    boxes: Vec<(parley::BoundingBox, usize)>,
+    layout: &BrokenParagraph,
+    boxes: Vec<(crate::BoundingBox, usize)>,
     range: std::ops::Range<usize>,
     origin: [f32; 2],
     pad: f32,
@@ -411,10 +411,10 @@ fn reference_push_highlight_boxes(
 ) {
     let mut last: Option<(usize, usize, f32)> = None;
     for (bb, line_idx) in boxes {
-        let w = (bb.x1 - bb.x0) as f32;
+        let w = bb.x1 - bb.x0;
         if w <= 0.0 { continue; }
-        let x0 = origin[0] + bb.x0 as f32;
-        let (mut top, mut bot) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
+        let x0 = origin[0] + bb.x0;
+        let (mut top, mut bot) = ((origin[1] + bb.y0).round(), (origin[1] + bb.y1).round());
         let line = layout.get(line_idx);
         if let Some(l) = line.as_ref() {
             let base = origin[1] + l.metrics().baseline;
@@ -454,7 +454,7 @@ fn reference_push_highlight_boxes(
 }
 
 fn reference_highlight_decorations(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     highlights: &[TextHighlight],
     len: usize,
     scale: f32,

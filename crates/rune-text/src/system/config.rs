@@ -246,8 +246,7 @@ impl TextSystem {
     /// font collection and zero mutation of process-wide or thread-local font/measurement state.
     pub fn with_config(config: FontConfig) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
-        crate::segmenter::install();
+
 
         let mut collection = Collection::new_for_parley_sync();
         let mut family_aliases = FamilyAliases::default();

@@ -237,7 +237,7 @@ fn blank_exclusions_preserve_rtl_indented_block_span_and_line_layout_parity() {
     ));
     assert!(!Rc::ptr_eq(&pl_blk.paragraphs[1].layout, &pl_blk.paragraphs[3].layout));
     assert!(Rc::ptr_eq(&pl_blk.paragraphs[3].layout, &pl_blk.paragraphs[5].layout));
-    let bullet_x = TextFlow::Paragraphs(&pl_blk).caret(2, Affinity::Downstream, caret_w).x0 as f32;
+    let bullet_x = TextFlow::Paragraphs(&pl_blk).caret(2, Affinity::Downstream, caret_w).x0;
     assert_eq!(bullet_x, (Block::Bullet(0).indent_pt(style.size) * scale).round());
 
     // 4. Crossing layout Span and SpanStyle exclude the crossed blank while uncrossed blanks share.
@@ -277,7 +277,7 @@ fn blank_exclusions_preserve_rtl_indented_block_span_and_line_layout_parity() {
     ));
     assert!(!Rc::ptr_eq(&pl_ll.paragraphs[1].layout, &pl_ll.paragraphs[3].layout));
     assert!(Rc::ptr_eq(&pl_ll.paragraphs[3].layout, &pl_ll.paragraphs[4].layout));
-    assert_eq!(TextFlow::Paragraphs(&pl_ll).caret(2, Affinity::Downstream, caret_w).x0 as f32, (18.0 * scale).round());
+    assert_eq!(TextFlow::Paragraphs(&pl_ll).caret(2, Affinity::Downstream, caret_w).x0, (18.0 * scale).round());
 
     let widgets = [LineWidgetRun { at: 2, height: 16.0, child: 0, auto: false }];
     let pl_w = expect_paragraphs(ts.layout_text(
@@ -474,7 +474,7 @@ fn deleting_first_paragraph_under_text_indent_reindents_promoted_blank() {
     assert!(!Rc::ptr_eq(&pl2.paragraphs[0].layout, &pl2.paragraphs[2].layout));
     assert!(Rc::ptr_eq(&pl2.paragraphs[2].layout, &pl2.paragraphs[3].layout));
     assert_eq!(
-        TextFlow::Paragraphs(&pl2).caret(0, Affinity::Downstream, caret_w).x0 as f32,
+        TextFlow::Paragraphs(&pl2).caret(0, Affinity::Downstream, caret_w).x0,
         (indent_pt * scale).round(),
     );
 
@@ -503,7 +503,7 @@ fn deleting_first_paragraph_under_text_indent_reindents_promoted_blank() {
     assert_eq!(
         TextFlow::Paragraphs(&pl3)
             .caret(pl3.paragraphs[1].start_byte(), Affinity::Downstream, caret_w)
-            .x0 as f32,
+            .x0,
         0.0,
     );
     let fresh3 = expect_paragraphs(fresh_ts.layout_text(

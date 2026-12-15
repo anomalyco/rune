@@ -1,5 +1,5 @@
 use std::rc::Rc;
-use parley::Alignment;
+use crate::Alignment;
 use crate::{TextInput, TextStyle, TextSystem};
 
 #[test]
@@ -16,9 +16,9 @@ fn evicting_definite_layout_repoints_shapes_to_surviving_repeat_probe() {
         drop(probe);
         text.end_commit();
         text.rest();
-        assert_eq!((text.cached_layout_count(), text.shapes.len()), (1, 1));
-        if let Some(sk) = shape_key { assert!(text.shapes.contains_key(&sk)); }
-        assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+        assert_eq!((text.cached_layout_count(), text.shape_index.len()), (1, 1));
+        if let Some(sk) = shape_key { assert!(text.shape_index.contains_key(&sk)); }
+        assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
         let rebroken_before = text.rebroken;
         let def_b = text.layout_for_spec(&spec, 1.0, Some(180.0), Alignment::Start);
         let ptr_b = Rc::as_ptr(&def_b);

@@ -18,7 +18,7 @@ const SECURE_SNAPSHOT_MASK: &str = crate::edit::MULTILINE_SECURE_MASK;
 /// [`Runtime::frame_snapshot`].
 pub(super) struct MaskedSnapshotLayout {
     pub(super) text: Arc<str>,
-    pub(super) layout: std::rc::Rc<parley::Layout<Ink>>,
+    pub(super) layout: std::rc::Rc<crate::text::BrokenParagraph>,
 }
 
 /// Maps a model selection byte range `(a, b)` onto the constant-length masked snapshot string,

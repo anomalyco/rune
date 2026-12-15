@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 
 use super::{FetchStatus, LazyFont, LocalOnDemand, OnDemandState};
@@ -86,9 +86,9 @@ fn glyph_ids_for(
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 let font = gr.run().font();
-                let face = skrifa::FontRef::from_index(font.data.as_ref(), font.index).ok();
+                let face = skrifa::FontRef::from_index(font.blob.as_ref(), font.index).ok();
                 let name = face
                     .and_then(|f| {
                         skrifa::MetadataProvider::localized_strings(

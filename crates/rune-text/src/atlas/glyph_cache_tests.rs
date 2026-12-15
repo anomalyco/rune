@@ -10,19 +10,19 @@ fn bits(quads: &[GlyphQuad]) -> Vec<[u32; 9]> {
     }).collect()
 }
 
-fn direct(ts: &mut TextSystem, l: &Layout<Ink>, origin: [f32; 2], k: f32, bytes: bool, band: std::ops::Range<f32>) -> Vec<[u32; 9]> {
+fn direct(ts: &mut TextSystem, l: &BrokenParagraph, origin: [f32; 2], k: f32, bytes: bool, band: std::ops::Range<f32>) -> Vec<[u32; 9]> {
     let mut out = Vec::new();
     ts.glyphs_in_band(l, origin, k, bytes, band, &mut out);
     bits(&out)
 }
 
-fn cached(ts: &mut TextSystem, l: &Rc<Layout<Ink>>, origin: [f32; 2], k: f32, bytes: bool, band: std::ops::Range<f32>) -> Vec<[u32; 9]> {
+fn cached(ts: &mut TextSystem, l: &Rc<BrokenParagraph>, origin: [f32; 2], k: f32, bytes: bool, band: std::ops::Range<f32>) -> Vec<[u32; 9]> {
     let mut out = Vec::new();
     ts.glyphs_in_band_cached(l, origin, k, bytes, band, &mut out);
     bits(&out)
 }
 
-fn paragraph(ts: &mut TextSystem) -> Rc<Layout<Ink>> {
+fn paragraph(ts: &mut TextSystem) -> Rc<BrokenParagraph> {
     let spans = [Span::new(6, 13).bold().color(Color { r: 0.9, g: 0.2, b: 0.2, a: 1.0 }), Span::new(30, 40).italic(), Span::new(60, 70).size(17.0)];
     ts.layout_rich(&PROSE.repeat(6), &spans, TextStyle::new(13.0, 400.0), 2.0, Some(260.0))
 }
@@ -177,7 +177,7 @@ fn glyph_cache_face_index_does_not_collide_or_wrap_at_65536_runs() {
 /// system emoji font.
 fn seed_color_glyph(
     ts: &mut TextSystem,
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     glyph_idx: usize,
     k: f32,
     w: u32,
@@ -188,7 +188,7 @@ fn seed_color_glyph(
     let mut coords = Vec::new();
     let mut seen = 0usize;
     for item in line.items() {
-        let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+        let PositionedItem::GlyphRun(gr) = item else { continue };
         let face = Face::of(&gr, &mut coords);
         for g in gr.glyphs() {
             if seen == glyph_idx {

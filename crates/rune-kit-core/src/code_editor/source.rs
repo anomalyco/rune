@@ -234,10 +234,17 @@ impl<'a> CodeView<'a> {
         if !text_highlights.is_empty() {
             code = code.text_highlights(text_highlights);
         }
+        let text_decorations = std::mem::take(&mut self.surface.text_decorations);
+        if !text_decorations.is_empty() {
+            code = code.text_decorations(text_decorations);
+        }
         if let Some(bm) = &byte_map
             && !bm.is_empty()
         {
             code = code.conceal(bm.concealed_ranges());
+        }
+        if let Some(handler) = self.surface.on_hover_offset.take() {
+            code = code.on_hover_offset_handler(handler);
         }
 
         if let Some(handle) = &self.surface.layout_handle {

@@ -273,7 +273,7 @@ mod linux_live {
                 style,
                 1.0,
                 Some(60.0),
-                parley::Alignment::Start,
+                crate::Alignment::Start,
                 false,
                 true,
             );

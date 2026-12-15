@@ -34,7 +34,7 @@ pub(super) fn flow_snapshot_caret(
         rect,
         line_index: Some(flow.visual_line(drawn_byte, affinity).0),
         byte_offset: Some(drawn_byte),
-        anchor_x: Some((origin_x + flow.caret(drawn_byte, affinity, 0.0).x0 as f32 * tk) * inv_s),
+        anchor_x: Some((origin_x + flow.caret(drawn_byte, affinity, 0.0).x0 * tk) * inv_s),
     }
 }
 

@@ -1,8 +1,8 @@
 use super::*;
-use parley::{BreakReason, editing::Cursor, layout::Affinity};
+use parley::layout::Affinity;
 
 fn linear_line_for_cursor(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     at: usize,
     affinity: Affinity,
 ) -> Option<usize> {
@@ -34,26 +34,26 @@ fn linear_line_for_cursor(
 
 fn reference_cursor_geometry(
     cursor: &Cursor,
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     size: f32,
-) -> parley::BoundingBox {
+) -> BoundingBox {
     let at = cursor.index();
     let Some((_, line)) = line_for_cursor(layout, at, cursor.affinity()) else {
-        return parley::BoundingBox::default();
+        return BoundingBox::default();
     };
-    let (y0, y1) = line_vertical_bounds(line.metrics());
+    let (y0, y1) = line_vertical_bounds(&line.metrics());
     let clusters = line_clusters(&line);
     let x = primary_x_on_line(&clusters, layout.is_rtl(), &line, at);
-    let mut bb = parley::BoundingBox::new(x as f64, y0, (x + size) as f64, y1);
+    let mut bb = BoundingBox::new(x, y0 as f32, x + size, y1 as f32);
     if let Some(px) = pill_edge(layout, &line, at) {
         let w = bb.x1 - bb.x0;
-        bb.x0 = px as f64;
+        bb.x0 = px;
         bb.x1 = bb.x0 + w;
     }
     bb
 }
 
-fn bb_bits(bb: parley::BoundingBox) -> [u64; 4] {
+fn bb_bits(bb: BoundingBox) -> [u32; 4] {
     [bb.x0.to_bits(), bb.y0.to_bits(), bb.x1.to_bits(), bb.y1.to_bits()]
 }
 
@@ -68,9 +68,9 @@ fn binary_line_for_cursor_and_direct_hit_match_reference_across_all_shapes() {
     let rtl_pure = "تمام يا أستاذ هذا نص عربي طويل يلتف على أكثر من سطر بدون فواصل صريحة";
     // Independent pre-optimization reference walking `line.runs()` + `Cursor::from_byte_index`.
     fn reference_point_on_plain_line(
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         line_ix: usize,
-        line: &parley::Line<'_, Ink>,
+        line: &LineView<'_>,
         x: f32,
     ) -> (usize, Affinity) {
         let rtl = layout.is_rtl();
@@ -79,7 +79,7 @@ fn binary_line_for_cursor_and_direct_hit_match_reference_across_all_shapes() {
             && line_ix + 1 == layout.len()
             && line.runs().all(|run| run.visual_clusters().next().is_none())
         {
-            let c = Cursor::from_point(layout, 0.0, f32::INFINITY);
+            let c = Cursor { index: r.start, affinity: Affinity::Downstream };
             return (c.index(), c.affinity());
         }
         if line_has_mixed_dir(line, rtl) {
@@ -104,7 +104,7 @@ fn binary_line_for_cursor_and_direct_hit_match_reference_across_all_shapes() {
         }
         let explicit_start = || {
             if line.break_reason() == BreakReason::Explicit && r.end > r.start {
-                parley::Cluster::from_byte_index(layout, r.end - 1).map(|c| c.text_range().start)
+                layout.cluster_at_byte( r.end - 1).map(|c| c.text_range().start)
             } else {
                 None
             }
@@ -122,7 +122,7 @@ fn binary_line_for_cursor_and_direct_hit_match_reference_across_all_shapes() {
             return (c.index(), c.affinity());
         }
         for run in line.runs() {
-            let mut cx = run_start_x(m, &run);
+            let mut cx = run_start_x(&run);
             for cl in run.visual_clusters() {
                 let adv = cl.advance();
                 if x <= cx + adv {
@@ -161,7 +161,7 @@ fn binary_line_for_cursor_and_direct_hit_match_reference_across_all_shapes() {
     let neg_track_text = "tight tracking across multiple runs\nsecond line";
     let neg_track_style = TextStyle::new(14.0, 400.0).tracking(-6.0);
 
-    let layouts: Vec<(&str, Rc<Layout<Ink>>, usize)> = vec![
+    let layouts: Vec<(&str, Rc<BrokenParagraph>, usize)> = vec![
         ("ltr_multi", ts.layout_rich(ltr_multi, &[], style, 2.0, Some(600.0)), ltr_multi.len()),
         ("wrapped", ts.layout_rich(wrapped, &[], style, 2.0, Some(150.0)), wrapped.len()),
         ("rtl_mixed", ts.layout_rich_with(rtl_mixed, &[], style, 2.0, Some(600.0), RichLayoutOptions::new().direction(Direction::Auto)), rtl_mixed.len()),
@@ -346,4 +346,42 @@ fn unidirectional_primary_x_early_exits_in_constant_visits() {
         x_rtl.to_bits(),
         primary_x_on_line(&line_clusters(&line_rtl), true, &line_rtl, long_rtl.len()).to_bits()
     );
+}
+
+#[test]
+fn auto_direction_mixed_paragraph_carets_use_per_paragraph_direction() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let text = "Hello\nمرحبا";
+    let l = ts.layout_rich_with(
+        text,
+        &[],
+        style,
+        2.0,
+        Some(400.0),
+        RichLayoutOptions::new().direction(Direction::Auto),
+    );
+    assert_eq!(l.len(), 2);
+    assert!(!l.is_rtl(), "paragraph 0 (Hello) is LTR");
+
+    // Paragraph 0 (LTR): byte 0 sits left of byte 5.
+    let c_h0 = cursor_geometry(&Cursor::from_byte_index(&l, 0, Affinity::Downstream), &l, 2.0);
+    let c_h5 = cursor_geometry(&Cursor::from_byte_index(&l, 5, Affinity::Upstream), &l, 2.0);
+    assert!(c_h0.x0 < c_h5.x0, "LTR paragraph 0 caret must advance left-to-right: {c_h0:?} vs {c_h5:?}");
+
+    // Paragraph 1 (RTL): byte 6 (logical start of "مرحبا") sits RIGHT of byte text.len() (logical end).
+    let p1_start = "Hello\n".len();
+    let c_r0 = cursor_geometry(&Cursor::from_byte_index(&l, p1_start, Affinity::Downstream), &l, 2.0);
+    let c_r1 = cursor_geometry(&Cursor::from_byte_index(&l, text.len(), Affinity::Upstream), &l, 2.0);
+    assert!(
+        c_r0.x0 > c_r1.x0,
+        "RTL paragraph 1 caret must advance right-to-left: start={c_r0:?} end={c_r1:?}",
+    );
+
+    // Hit-testing far right on paragraph 1 lands at logical start (`p1_start`), far left at logical end.
+    let mid_y = (c_r0.y0 + c_r0.y1) * 0.5;
+    let hit_right = cursor_from_point(&l, c_r0.x0 + 20.0, mid_y);
+    let hit_left = cursor_from_point(&l, 0.0, mid_y);
+    assert_eq!(hit_right.index(), p1_start, "right edge of RTL paragraph 1 hits logical start");
+    assert_eq!(hit_left.index(), text.len(), "left edge of RTL paragraph 1 hits logical end");
 }

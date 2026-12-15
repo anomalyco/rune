@@ -1,20 +1,20 @@
 //! Cluster-based UTF-8 byte-range snapping and BiDi visual-fragment byte-range resolution for
 //! text decorations, highlights, selections, and snapshot fills.
 
-use parley::{Layout, PositionedLayoutItem};
+use crate::{Alignment, BreakReason, BrokenParagraph, LineView, PositionedItem};
 
-use crate::{CustomTextLayout, Ink, LineEnd, is_hidden_size};
+use crate::{CustomTextLayout, LineEnd, is_hidden_size};
 
 /// Expands `a..b` to enclosing shaped cluster boundaries in `layout` so mid-character UTF-8
 /// endpoints (such as `0..1` of `"é"`) never produce unsliceable byte offsets.
 #[doc(hidden)]
-pub fn snap_range_to_clusters(layout: &Layout<Ink>, a: usize, b: usize) -> (usize, usize) {
+pub fn snap_range_to_clusters(layout: &BrokenParagraph, a: usize, b: usize) -> (usize, usize) {
     if a >= b {
         return (a, b);
     }
-    let na = parley::Cluster::from_byte_index(layout, a)
+    let na = layout.cluster_at_byte(a)
         .map_or(a, |c| c.text_range().start.min(a));
-    let nb = parley::Cluster::from_byte_index(layout, b.saturating_sub(1))
+    let nb = layout.cluster_at_byte(b.saturating_sub(1))
         .map_or(b, |c| c.text_range().end.max(b));
     (na, nb)
 }
@@ -60,8 +60,8 @@ pub fn snap_custom_range(custom: &CustomTextLayout, a: usize, b: usize) -> (usiz
 /// `(bx0, bx1)` (for example, a standalone paragraph-boundary newline box in `ParagraphLayout`).
 #[doc(hidden)]
 pub fn line_fragment_byte_range(
-    layout: &Layout<Ink>,
-    line: &parley::Line<'_, Ink>,
+    layout: &BrokenParagraph,
+    line: &LineView<'_>,
     a: usize,
     b: usize,
     bx0: f32,
@@ -75,7 +75,7 @@ pub fn line_fragment_byte_range(
     let mut last_run: Option<usize> = None;
     for item in line.items() {
         match item {
-            PositionedLayoutItem::GlyphRun(gr) => {
+            PositionedItem::GlyphRun(gr) => {
                 let run = gr.run();
                 let ridx = run.index();
                 if last_run == Some(ridx) {
@@ -113,12 +113,12 @@ pub fn line_fragment_byte_range(
                     cx += adv;
                 }
             }
-            PositionedLayoutItem::InlineBox(ib) => {
+            PositionedItem::InlineBox(ib) => {
                 if ib.width > 0.0
                     && ib.x + ib.width > bx0 + 1e-3
                     && ib.x < bx1 - 1e-3
                     && let Some(index) = layout.inline_boxes().find(|b| b.id == ib.id).map(|b| b.index)
-                    && let Some(cl) = parley::Cluster::from_byte_index(layout, index)
+                    && let Some(cl) = layout.cluster_at_byte(index)
                 {
                     let cr = cl.text_range();
                     if cr.start < b && a < cr.end {
@@ -130,9 +130,9 @@ pub fn line_fragment_byte_range(
         }
     }
     let lr = line.text_range();
-    if line.break_reason() == parley::BreakReason::Explicit && lr.end > lr.start {
+    if line.break_reason() == BreakReason::Explicit && lr.end > lr.start {
         if nl_s >= nl_e
-            && let Some(nl_cl) = parley::Cluster::from_byte_index(layout, lr.end - 1)
+            && let Some(nl_cl) = layout.cluster_at_byte(lr.end - 1)
         {
             let r = nl_cl.text_range();
             nl_s = r.start;
@@ -143,7 +143,7 @@ pub fn line_fragment_byte_range(
             let m = line.metrics();
             let line_start = m.inline_min_coord + m.offset;
             let plain = layout.inline_boxes().next().is_none();
-            let line_end = if layout.alignment() == Some(parley::Alignment::Justify) && plain {
+            let line_end = if layout.alignment() == Alignment::Justify && plain {
                 line_start + line.runs().map(|r| r.advance()).sum::<f32>()
             } else {
                 line_start + m.advance

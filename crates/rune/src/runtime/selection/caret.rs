@@ -41,7 +41,7 @@ struct SingleCaretEntry {
     byte: usize,
     side: parley::Affinity,
     size_bits: u32,
-    bb: [f64; 4],
+    bb: [f32; 4],
 }
 
 /// Text selection, links, field click/scroll, caret, IME, spellcheck and clipboard state owned by
@@ -282,7 +282,7 @@ impl TextInputState {
         byte: usize,
         side: parley::Affinity,
         size: f32,
-    ) -> parley::BoundingBox {
+    ) -> crate::text::BoundingBox {
         if inp.single_line
             && inp.edit.focused
             && !inp.edit.is_secure()
@@ -304,7 +304,7 @@ impl TextInputState {
                     self.single_caret_stats.set((h + 1, m, b));
                 }
                 let [x0, y0, x1, y1] = entry.bb;
-                return parley::BoundingBox::new(x0, y0, x1, y1);
+                return crate::text::BoundingBox::new(x0, y0, x1, y1);
             }
             let bb = laid.view().caret(byte, side, size);
             self.single_caret_cache.set(Some(SingleCaretEntry {
@@ -534,9 +534,9 @@ impl RuntimeCore {
             let s = self.env.scale;
             let redacted = self.node_redacted(nodes, i, spec);
             let bb = self.edit.single_line_caret_box(&self.text, laid, inp, redacted, caret_index(&inp.edit, spec.display_str(Some(inp))), crate::text::affinity_to_parley(inp.edit.affinity), width_pt * s);
-            let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
-            let lx = if half > 0.0 { (bb.x0 as f32 / s - half).max(0.0) } else { bb.x0 as f32 / s };
-            return Some([x + lx, y + bb.y0 as f32 / s, width_pt, h]);
+            let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) / s } else { spec.style.line_px() };
+            let lx = if half > 0.0 { (bb.x0 / s - half).max(0.0) } else { bb.x0 / s };
+            return Some([x + lx, y + bb.y0 / s, width_pt, h]);
         }
         let (fi, byte, affinity) = self.caret_browse_focus_in(nodes)?;
         if fi != i { return None; }

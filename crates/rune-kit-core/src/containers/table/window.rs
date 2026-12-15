@@ -277,7 +277,7 @@ pub(super) fn apply_frozen(el: El, pin: FrozenPin, fill: Color, rule: Color) -> 
 /// Visible indices of non-frozen columns that must remain mounted (resizing, reordering, or focused).
 pub(super) fn pinned_indices(state: &TableState, columns: &[TableColumn]) -> Vec<usize> {
     let mut out = Vec::with_capacity(4);
-    for id in state.resizing_columns().into_iter().flatten() {
+    for id in state.resizing_pair().into_iter().flatten() {
         if let Some(idx) = columns.iter().position(|c| c.id == id) {
             out.push(idx);
         }
