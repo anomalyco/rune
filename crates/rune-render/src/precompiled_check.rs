@@ -105,38 +105,7 @@ pub(crate) fn recorded_list_in(file: &str, name: &str) -> Vec<String> {
     list.split('"').skip(1).step_by(2).map(str::to_owned).collect()
 }
 
-/// Extracts the body of `pub const <name>: &str = r#*"..."#*;` or `const <name>: &str = r#*"..."#*;`
-/// from an inline WGSL Rust module.
-pub(crate) fn extract_const<'a>(src: &'a str, name: &str) -> &'a str {
-    let pub_needle = format!("pub const {name}: &str = r");
-    let pub_crate_needle = format!("pub(crate) const {name}: &str = r");
-    let priv_needle = format!("const {name}: &str = r");
-    let mut offset = 0;
-    let mut found_rest = None;
-    for line in src.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
-        if let Some(needle) = [&pub_needle, &pub_crate_needle, &priv_needle]
-            .into_iter()
-            .find(|n| trimmed.starts_with(n.as_str()))
-        {
-            found_rest = Some(&src[offset + indent + needle.len()..]);
-            break;
-        }
-        offset += line.len();
-    }
-    let rest =
-        found_rest.unwrap_or_else(|| panic!("inline WGSL source missing `const {name}: &str = r`"));
-    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
-    let body = rest[hashes..]
-        .strip_prefix('"')
-        .unwrap_or_else(|| panic!("inline WGSL `{name}` missing opening quote"));
-    let end = format!("\"{};", "#".repeat(hashes));
-    let len = body
-        .find(&end)
-        .unwrap_or_else(|| panic!("inline WGSL `{name}` missing closing `{end}`"));
-    &body[..len]
-}
+pub(crate) use super::wgsl_const::extract_const;
 
 /// Finds the unique top-level `const PINNED_KIND: f32 = ...;` declaration in `shader.wgsl`.
 pub(crate) fn parse_pinned_kind_decl(src: &str) -> String {

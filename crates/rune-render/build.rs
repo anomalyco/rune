@@ -19,6 +19,8 @@ use std::path::Path;
 
 #[path = "src/precompiled_check.rs"]
 mod precompiled_check;
+#[path = "src/wgsl_const.rs"]
+mod wgsl_const;
 #[path = "src/wgsl_minify.rs"]
 mod wgsl_minify;
 
@@ -288,6 +290,7 @@ fn check_spv(
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=src/precompiled_check.rs");
+    println!("cargo::rerun-if-changed=src/wgsl_const.rs");
     println!("cargo::rerun-if-changed=src/wgsl_minify.rs");
     println!("cargo::rerun-if-env-changed=RUNE_REQUIRE_PRECOMPILED_SHADERS");
     println!("cargo::rustc-check-cfg=cfg(rune_require_precompiled_shaders)");

@@ -359,17 +359,12 @@ impl PlatformDisplayHandle for Win32DisplayHandle {
 }
 
 /// Win32 [`PlatformEventLoopProxy`] implementation waking the UI thread via `PostMessageW`.
-pub(crate) struct Win32EventLoopProxy<T: 'static> {
+pub(crate) struct Win32EventLoopProxy<T: Send + 'static> {
     target_window: SendHwnd,
     event_send: Mutex<Sender<T>>,
 }
 
-// SAFETY: `SendHwnd` is thread-safe and `event_send` is guarded by a `Mutex`.
-unsafe impl<T: 'static> Send for Win32EventLoopProxy<T> {}
-// SAFETY: `SendHwnd` is thread-safe and `event_send` is guarded by a `Mutex`.
-unsafe impl<T: 'static> Sync for Win32EventLoopProxy<T> {}
-
-impl<T: 'static> PlatformEventLoopProxy<T> for Win32EventLoopProxy<T> {
+impl<T: Send + 'static> PlatformEventLoopProxy<T> for Win32EventLoopProxy<T> {
     fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
         self.event_send
             .lock()
@@ -447,7 +442,7 @@ impl PlatformActiveLoop for Win32ActiveLoop {
 }
 
 /// Top-level Win32 [`PlatformEventLoop`] implementation.
-pub(crate) struct Win32EventLoop<T: 'static> {
+pub(crate) struct Win32EventLoop<T: Send + 'static> {
     user_event_sender: Sender<T>,
     user_event_receiver: Receiver<T>,
     active: Win32ActiveLoop,
@@ -455,7 +450,7 @@ pub(crate) struct Win32EventLoop<T: 'static> {
 }
 
 /// Builds a native Win32 [`EventLoop<T>`] from [`EventLoopBuilder<T>`].
-pub(crate) fn build_event_loop<T: 'static>(
+pub(crate) fn build_event_loop<T: Send + 'static>(
     builder: &mut EventLoopBuilder<T>,
 ) -> Result<EventLoop<T>, EventLoopError> {
     // SAFETY: `GetCurrentThreadId` takes no arguments.
@@ -484,7 +479,7 @@ impl Drop for HandlerGuard<'_> {
     }
 }
 
-impl<T: 'static> PlatformEventLoop<T> for Win32EventLoop<T> {
+impl<T: Send + 'static> PlatformEventLoop<T> for Win32EventLoop<T> {
     fn create_proxy(&self) -> EventLoopProxy<T> {
         EventLoopProxy::new(Arc::new(Win32EventLoopProxy {
             target_window: SendHwnd(self.active.thread_msg_target),
@@ -553,7 +548,7 @@ impl<T: 'static> PlatformEventLoop<T> for Win32EventLoop<T> {
     }
 }
 
-impl<T: 'static> Drop for Win32EventLoop<T> {
+impl<T: Send + 'static> Drop for Win32EventLoop<T> {
     fn drop(&mut self) {
         // SAFETY: destroys the event-loop's private helper HWND on loop teardown.
         crate::win32::ignore(unsafe { DestroyWindow(self.active.thread_msg_target) });
