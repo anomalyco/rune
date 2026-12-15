@@ -171,10 +171,18 @@ impl CodeSurfaceOpts {
         if let Some(w) = self.wrap_width {
             return ResolvedWrapWidth { wrap_width: Some(w), confirmed: false, expected_gutter_w, pad_x2 };
         }
-        if let Some(w) = gutter_slot.and_then(|slot| {
-            slot.borrow().wrap_width_for_chrome_with_fallback(site_key, call_site_key, expected_gutter_w, pad_x2)
-        }) {
-            return ResolvedWrapWidth { wrap_width: Some(w), confirmed: true, expected_gutter_w, pad_x2 };
+        if let Some(slot) = gutter_slot {
+            let mut caches = slot.borrow_mut();
+            if let Some(w) = caches.wrap_width_for_chrome_with_fallback(
+                site_key,
+                call_site_key,
+                expected_gutter_w,
+                pad_x2,
+            ) {
+                caches.set_planned_pending(site_key, false);
+                return ResolvedWrapWidth { wrap_width: Some(w), confirmed: true, expected_gutter_w, pad_x2 };
+            }
+            caches.set_planned_pending(site_key, true);
         }
         let estimated = self.estimate_wrap_width(expected_gutter_w, pad_x2);
         ResolvedWrapWidth { wrap_width: estimated, confirmed: false, expected_gutter_w, pad_x2 }

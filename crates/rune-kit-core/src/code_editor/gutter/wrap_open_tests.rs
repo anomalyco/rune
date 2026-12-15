@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rune::text::{RichLayoutOptions, measure_lines_with};
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col};
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col, row};
 
 use super::plan::plan_cache_slot;
 use super::wrap_rows::take_measured_logical_lines;
@@ -689,6 +689,200 @@ fn mounted_editor_survives_rest_and_eviction_and_unconfirmed_estimate_starts_uns
         rt.frame(6.0 / 60.0);
         rt.rest();
         assert_eq!(slot.borrow().wrap_widths_len(), 0, "unmounted editor must release wrap_widths pin on rest()");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn wrapped_editor_and_code_view_in_narrow_row_column_number_wrapped_rows_on_mount() {
+    std::thread::spawn(|| {
+        const DOC: &str = "short line\nthis second line is long enough to wrap across multiple visual rows inside a three hundred point column\nthird line";
+
+        // 1. Exact issue #7929 repro: wrapped CodeEditor with width(None) in row().w_full() > col().w(300.0).
+        struct EdApp {
+            code: TextEdit,
+            builds: Rc<Cell<usize>>,
+        }
+        fn ed_view(s: &EdApp, _: &mut Cx<EdApp>) -> El {
+            s.builds.set(s.builds.get() + 1);
+            row().w_full().child(
+                col().w(300.0).child(
+                    CodeEditor::new(&s.code)
+                        .plain()
+                        .width(None)
+                        .wrap(true)
+                        .line_numbers(true)
+                        .on_edit(|st: &mut EdApp| &mut st.code)
+                        .build(&Kit::neutral(true)),
+                ),
+            )
+        }
+
+        let ed_builds = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(
+            EdApp { code: TextEdit::new(DOC), builds: Rc::clone(&ed_builds) },
+            ed_view,
+            (800.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        take_measured_logical_lines();
+        rt.frame(0.0);
+        assert_eq!(take_measured_logical_lines(), 0, "CodeEditor Frame 0 flex-open must measure 0 logical lines");
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(2.0 / 60.0);
+        let at_mount = find(&rt, "gutter-numbers").and_then(|e| e.text).expect("CodeEditor gutter-numbers");
+        assert!(at_mount.contains("2\n\n"), "wrapped CodeEditor must emit continuation row on mount, got: {at_mount:?}");
+        ed_builds.set(0);
+        for step in 3..6 {
+            rt.frame(step as f64 / 60.0);
+        }
+        assert_eq!(ed_builds.get(), 0, "settled narrow-column CodeEditor must trigger zero extra commits");
+        drop(rt);
+
+        // 2. CodeView counterpart in row().w_full() > col().w(300.0) with height: None, width: None.
+        struct CvApp {
+            src: String,
+            builds: Rc<Cell<usize>>,
+        }
+        fn cv_view(s: &CvApp, _: &mut Cx<CvApp>) -> El {
+            s.builds.set(s.builds.get() + 1);
+            row().w_full().child(
+                col().w(300.0).child(
+                    CodeView::new(&s.src)
+                        .plain()
+                        .width(None)
+                        .wrap(true)
+                        .line_numbers(true)
+                        .build(&Kit::neutral(true)),
+                ),
+            )
+        }
+
+        let cv_builds = Rc::new(Cell::new(0));
+        let mut cv_rt = Runtime::new(
+            CvApp { src: DOC.to_string(), builds: Rc::clone(&cv_builds) },
+            cv_view,
+            (800.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        take_measured_logical_lines();
+        cv_rt.frame(0.0);
+        assert_eq!(take_measured_logical_lines(), 0, "CodeView Frame 0 flex-open must measure 0 logical lines");
+        cv_rt.frame(1.0 / 60.0);
+        cv_rt.settle_all();
+        cv_rt.frame(2.0 / 60.0);
+        let cv_mount = find(&cv_rt, "gutter-numbers").and_then(|e| e.text).expect("CodeView gutter-numbers");
+        assert!(cv_mount.contains("2\n\n"), "wrapped CodeView must emit continuation row on mount, got: {cv_mount:?}");
+        cv_builds.set(0);
+        for step in 3..6 {
+            cv_rt.frame(step as f64 / 60.0);
+        }
+        assert_eq!(cv_builds.get(), 0, "settled narrow-column CodeView must trigger zero extra commits");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn wrapped_editor_and_code_view_inside_memo_settle_on_mount_without_width_change() {
+    std::thread::spawn(|| {
+        const DOC: &str = "short line\nthis second line is long enough to wrap across multiple visual rows inside a three hundred point column\nthird line";
+
+        // 1. Wrapped CodeEditor inside rune::memo without CodeLayoutHandle in the memo key.
+        struct MemoEdApp {
+            code: TextEdit,
+            width: u32,
+            memo_builds: Rc<Cell<usize>>,
+        }
+        fn memo_ed_view(s: &MemoEdApp, _: &mut Cx<MemoEdApp>) -> El {
+            row().w_full().child(rune::memo("col", (s.code.content_revision(), s.width), || {
+                s.memo_builds.set(s.memo_builds.get() + 1);
+                col().w(s.width as f32).child(
+                    CodeEditor::new(&s.code)
+                        .plain()
+                        .width(None)
+                        .wrap(true)
+                        .line_numbers(true)
+                        .on_edit(|st: &mut MemoEdApp| &mut st.code)
+                        .build(&Kit::neutral(true)),
+                )
+            }))
+        }
+
+        let ed_memo_builds = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(
+            MemoEdApp { code: TextEdit::new(DOC), width: 300, memo_builds: Rc::clone(&ed_memo_builds) },
+            memo_ed_view,
+            (800.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        take_measured_logical_lines();
+        rt.frame(0.0);
+        assert_eq!(take_measured_logical_lines(), 0, "memo CodeEditor Frame 0 must measure 0 logical lines");
+        assert_eq!(ed_memo_builds.get(), 1);
+        rt.frame(1.0 / 60.0);
+        let at_mount = find(&rt, "gutter-numbers").and_then(|e| e.text).expect("memo CodeEditor gutter");
+        assert!(at_mount.contains("2\n\n"), "memo CodeEditor must settle continuation rows on Frame 1, got: {at_mount:?}");
+        assert_eq!(ed_memo_builds.get(), 2, "memo CodeEditor must rebuild once on Frame 1 settle");
+        for step in 2..5 {
+            rt.frame(step as f64 / 60.0);
+        }
+        assert_eq!(ed_memo_builds.get(), 2, "settled memo CodeEditor must stay idle on steady frames");
+
+        // Collapsing memo CodeEditor to w(0.0) must never spin rebuilds.
+        ed_memo_builds.set(0);
+        rt.update(|s, tx| {
+            s.width = 0;
+            tx.instant();
+        });
+        for step in 5..9 {
+            rt.frame(step as f64 / 60.0);
+        }
+        assert_eq!(ed_memo_builds.get(), 1, "collapsed w(0.0) memo CodeEditor must not spin");
+        drop(rt);
+
+        // 2. Wrapped CodeView inside rune::memo without CodeLayoutHandle in the memo key.
+        struct MemoCvApp {
+            src: String,
+            rev: u64,
+            width: u32,
+            memo_builds: Rc<Cell<usize>>,
+        }
+        fn memo_cv_view(s: &MemoCvApp, _: &mut Cx<MemoCvApp>) -> El {
+            row().w_full().child(rune::memo("col", (s.rev, s.width), || {
+                s.memo_builds.set(s.memo_builds.get() + 1);
+                col().w(s.width as f32).child(
+                    CodeView::new(&s.src)
+                        .plain()
+                        .width(None)
+                        .wrap(true)
+                        .line_numbers(true)
+                        .build(&Kit::neutral(true)),
+                )
+            }))
+        }
+
+        let cv_memo_builds = Rc::new(Cell::new(0));
+        let mut cv_rt = Runtime::new(
+            MemoCvApp { src: DOC.to_string(), rev: 1, width: 300, memo_builds: Rc::clone(&cv_memo_builds) },
+            memo_cv_view,
+            (800.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        take_measured_logical_lines();
+        cv_rt.frame(0.0);
+        assert_eq!(take_measured_logical_lines(), 0, "memo CodeView Frame 0 must measure 0 logical lines");
+        assert_eq!(cv_memo_builds.get(), 1);
+        cv_rt.frame(1.0 / 60.0);
+        let cv_mount = find(&cv_rt, "gutter-numbers").and_then(|e| e.text).expect("memo CodeView gutter");
+        assert!(cv_mount.contains("2\n\n"), "memo CodeView must settle continuation rows on Frame 1, got: {cv_mount:?}");
+        assert_eq!(cv_memo_builds.get(), 2, "memo CodeView must rebuild once on Frame 1 settle");
+        for step in 2..5 {
+            cv_rt.frame(step as f64 / 60.0);
+        }
+        assert_eq!(cv_memo_builds.get(), 2, "settled memo CodeView must stay idle on steady frames");
     })
     .join()
     .unwrap();

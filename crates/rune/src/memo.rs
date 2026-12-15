@@ -129,6 +129,14 @@ pub(crate) use region::{Verification, print_el};
 
 #[doc(hidden)]
 pub use cached::{PairHasher, build_scope, build_scope_pass, cached, current_memo_site_id, digest};
+
+/// Records a read of an external generation cell inside the active `memo` or `region` build so
+/// advancing the cell invalidates cached subtrees that depended on it.
+#[doc(hidden)]
+#[inline]
+pub fn track_generation(cell: &Rc<std::cell::Cell<u64>>) {
+    reads::read_clock_generation(cell, cell.get());
+}
 pub use key::IntoMemoKey;
 pub use reads::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
