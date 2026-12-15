@@ -346,9 +346,6 @@ pub(crate) fn build_blur_rects(spec: RegionSpec) -> Vec<RegionRect> {
         }
     }
 
-    if rects.is_empty() {
-        rects.push(RegionRect { x: 0, y: 0, width: w, height: h });
-    }
     rects
 }
 

@@ -538,13 +538,47 @@ fn region_geometry_scales_csd_corners_and_degenerate_sizes() {
         prev_bottom_inset = rect.x;
     }
 
-    // Tiny surface with oversized radius clamps to `min(w / 2, h / 2)` and produces a non-empty clipped region.
+    // Tiny surface with oversized radius clamps to `min(w / 2, h / 2)`.
     assert_eq!(normalize_corner_radius(40.0, (10, 6)), 3);
-    let tiny = build_blur_rects(RegionSpec::from_surface((2, 1), 1.0, 8.0));
-    assert!(!tiny.is_empty());
-    for rect in tiny {
-        assert!(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= 2 && rect.y + rect.height <= 1);
-    }
+    // A 2x1 surface has `min(2/2, 1/2) == 0` (unrounded), so it keeps its full 2x1 rect.
+    let strip = build_blur_rects(RegionSpec::from_surface((2, 1), 1.0, 8.0));
+    assert_eq!(strip, vec![RegionRect { x: 0, y: 0, width: 2, height: 1 }]);
+    // A tiny rounded surface (2x2 with radius 1) has zero valid interior arc spans and must return
+    // an empty region instead of falling back to a full rectangular blur outside the rounded arcs.
+    let tiny_rounded = RegionSpec::from_surface((2, 2), 1.0, 1.0);
+    assert_eq!(tiny_rounded.corner_radius, 1);
+    assert!(build_blur_rects(tiny_rounded).is_empty());
+}
+
+#[test]
+fn maximize_restore_updates_backdrop_from_square_back_to_rounded_four_corners() {
+    let mut tracker = SurfaceBlurTracker::default();
+    let mut seam = FakeSeam::default();
+    let inputs = wayland_ext_inputs(WindowBackdrop::Blur);
+
+    // 1. Floating rounded window: 21 rects (10 top + middle + 10 bottom).
+    let floating = RegionSpec::from_surface((800, 600), 1.0, 10.0);
+    let out1 = tracker.sync(inputs, floating, false, false, &mut seam);
+    assert_eq!(out1.active, WindowBackdrop::Blur);
+    assert!(out1.needs_commit);
+
+    // 2. Maximized square window: 1 full-surface rect.
+    seam.ops.clear();
+    let maximized = RegionSpec::from_surface((1920, 1080), 1.0, 0.0);
+    let out2 = tracker.sync(inputs, maximized, false, false, &mut seam);
+    assert_eq!(out2.active, WindowBackdrop::Blur);
+    assert!(out2.needs_commit);
+    let max_adds = seam.ops.iter().filter(|op| matches!(op, Op::RegionAdd(..))).count();
+    assert_eq!(max_adds, 1);
+
+    // 3. Restored floating window: immediately re-emits all 21 rounded 4-corner rects.
+    seam.ops.clear();
+    let restored = RegionSpec::from_surface((800, 600), 1.0, 10.0);
+    let out3 = tracker.sync(inputs, restored, false, false, &mut seam);
+    assert_eq!(out3.active, WindowBackdrop::Blur);
+    assert!(out3.needs_commit);
+    let restored_adds = seam.ops.iter().filter(|op| matches!(op, Op::RegionAdd(..))).count();
+    assert_eq!(restored_adds, 21);
 }
 
 #[test]

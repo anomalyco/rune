@@ -212,8 +212,11 @@ impl Host {
         {
             let requested = self.window_backdrop;
             let transparent = self.options.transparent;
-            let borderless = self.options.borderless;
             let wayland = self.wayland;
+            // Synchronize the live floating/maximized/tiled CSD corner radius before building the
+            // backdrop region so a maximize -> restore transition never reuses a stale `0.0`
+            // radius prior to the next draw pass.
+            let csd_radius = self.win.as_ref().map_or(0.0, |w| self.sync_corner_radius_points(w));
             let Some(w) = self.win.as_mut() else {
                 let rt = self.app.rt_mut();
                 rt.clear_wayland_backdrop();
@@ -282,11 +285,6 @@ impl Host {
                 return;
             };
             let scale = w.window.scale_factor() as f32;
-            let csd_radius = if !borderless && w.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque {
-                winit::platform::wayland::WindowExtWayland::content_corner_radius(&*w.window)
-            } else {
-                0.0
-            };
             let region_spec = crate::platform::wayland::backdrop::region::RegionSpec::from_surface(
                 (w.config.width, w.config.height),
                 scale,

@@ -1,4 +1,4 @@
-use super::radius_in_device_pixels;
+use super::{live_csd_corner_radius_points, radius_in_device_pixels};
 use crate::{Cx, El, Env, Runtime, el};
 
 #[test]
@@ -79,4 +79,37 @@ fn wayland_csd_corners_opt_in_for_both_system_and_custom_titlebar_own_frame() {
     assert!(!uses_wayland_csd_corners(true, Some(Titlebar::new(40.0).own_frame(true)), true, None, || true));
     assert!(!uses_wayland_csd_corners(false, None, false, Some(true), || true));
     assert!(!uses_wayland_csd_corners(false, Some(Titlebar::new(40.0).own_frame(true)), false, None, || true));
+}
+
+#[test]
+fn maximize_then_restore_syncs_live_corner_radius_before_backdrop_region() {
+    use crate::platform::wayland::backdrop::region::{RegionRect, RegionSpec, build_blur_rects};
+    use crate::titlebar::linux::{SYSTEM_CORNER_RADIUS, Sides};
+
+    // Floating -> maximized -> restored before the next draw: live radius immediately returns
+    // SYSTEM_CORNER_RADIUS (never a stale 0.0 left behind by maximize).
+    let floating = live_csd_corner_radius_points(true, true, true, false, false, Sides::NONE);
+    assert_eq!(floating, SYSTEM_CORNER_RADIUS);
+
+    let maximized = live_csd_corner_radius_points(true, true, true, true, false, Sides::NONE);
+    assert_eq!(maximized, 0.0);
+    let max_spec = RegionSpec::from_surface((1920, 1080), 1.0, maximized);
+    assert!(max_spec.is_square());
+    assert_eq!(build_blur_rects(max_spec), vec![RegionRect { x: 0, y: 0, width: 1920, height: 1080 }]);
+
+    let restored = live_csd_corner_radius_points(true, true, true, false, false, Sides::NONE);
+    assert_eq!(restored, SYSTEM_CORNER_RADIUS);
+    let restored_spec = RegionSpec::from_surface((800, 600), 1.0, restored);
+    assert_eq!(restored_spec.corner_radius, SYSTEM_CORNER_RADIUS as i32);
+    let restored_rects = build_blur_rects(restored_spec);
+    assert_eq!(restored_rects.len(), SYSTEM_CORNER_RADIUS as usize * 2 + 1);
+    assert_eq!(
+        restored_rects[SYSTEM_CORNER_RADIUS as usize],
+        RegionRect { x: 0, y: 10, width: 800, height: 580 }
+    );
+
+    // Opaque, non-CSD, or non-own-frame windows always stay 0.0.
+    assert_eq!(live_csd_corner_radius_points(false, true, true, false, false, Sides::NONE), 0.0);
+    assert_eq!(live_csd_corner_radius_points(true, false, true, false, false, Sides::NONE), 0.0);
+    assert_eq!(live_csd_corner_radius_points(true, true, false, false, false, Sides::NONE), 0.0);
 }
