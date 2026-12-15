@@ -419,7 +419,9 @@ impl TableState {
     pub fn is_selected(&self, id: &str) -> bool { self.selected.contains(id) }
     /// The keyboard cursor's row.
     pub fn cursor(&self) -> Option<&str> { self.cursor.as_deref() }
-    /// Selects `id` alone and puts the cursor on it.
+    /// The multi-select range anchor row, used when extending selection with `Shift`.
+    pub fn anchor(&self) -> Option<&str> { self.anchor.as_deref() }
+    /// Selects `id` alone and puts the cursor and range anchor on it.
     pub fn select(&mut self, id: impl Into<String>) {
         let id = id.into();
         self.selected.clear();
@@ -427,7 +429,39 @@ impl TableState {
         self.cursor = Some(id.clone());
         self.anchor = Some(id);
     }
+    /// Clears the selected rows while retaining [`Self::cursor`] and [`Self::anchor`].
+    ///
+    /// Use [`Self::reset_selection`] to also clear the cursor and range anchor without losing
+    /// column widths, order, visibility, sort, or scroll state, or [`Self::clear_cursor`] /
+    /// [`Self::clear_anchor`] to clear them individually.
     pub fn clear_selection(&mut self) { self.selected.clear(); }
+    /// Clears the keyboard cursor (and its row-index hint) without changing selected rows,
+    /// [`Self::anchor`], or column and scroll state.
+    ///
+    /// See [`Self::reset_selection`] to clear selection, cursor, and range anchor together.
+    pub fn clear_cursor(&mut self) {
+        self.cursor = None;
+        self.cursor_hint.set(0);
+    }
+    /// Clears the multi-select range anchor (and its row-index hint) so the next `Shift`-extended
+    /// click or key move anchors on its target row, without changing selected rows,
+    /// [`Self::cursor`], or column and scroll state.
+    ///
+    /// See [`Self::reset_selection`] to clear selection, cursor, and range anchor together.
+    pub fn clear_anchor(&mut self) {
+        self.anchor = None;
+        self.anchor_hint.set(0);
+    }
+    /// Clears all selected rows, [`Self::cursor`], and [`Self::anchor`] (including their row-index
+    /// hints) while preserving column widths, order, visibility, sort, and scroll/layout state.
+    ///
+    /// Unlike [`Self::clear_selection`], this also removes the keyboard cursor outline, clears
+    /// `aria-activedescendant`, and drops any stale `Shift`-range anchor.
+    pub fn reset_selection(&mut self) {
+        self.selected.clear();
+        self.clear_cursor();
+        self.clear_anchor();
+    }
     /// Selects `id` and scrolls its row into view.
     pub fn reveal(&mut self, id: impl Into<String>, tx: &mut Tx) {
         let id = id.into();
@@ -498,15 +532,13 @@ impl TableState {
 
     /// Applies a key to `len` rows named by `id_at`. Returns `Some(row)` for Return on a row.
     pub(super) fn handle_key(&mut self, ev: &KeyEvent, len: usize, id_at: &IdAt<'_>, tx: &mut Tx) -> KeyOutcome {
-        if len == 0 {
-            return KeyOutcome::Ignored;
-        }
-        let at = self.cursor_row(len, id_at);
         let page = page_size(self.viewport, self.row_height);
         let Some(action) = NavPolicy::list(self.multi).decode(ev, page) else {
             return KeyOutcome::Ignored;
         };
+        let at = self.cursor_row(len, id_at);
         let (target, extend) = match action {
+            NavAction::SelectAll if len == 0 => return KeyOutcome::Ignored,
             NavAction::SelectAll => {
                 self.selected.clear();
                 self.selected.reserve(len);
@@ -522,24 +554,34 @@ impl TableState {
                     None => KeyOutcome::Ignored,
                 };
             }
-            NavAction::Escape if self.multi && self.selected.len() > 1 => {
-                if let Some(r) = at {
-                    self.cursor_hint.set(r);
-                    self.anchor_hint.set(r);
-                    self.select(id_at(r).into_owned());
-                } else {
-                    self.clear_selection();
+            NavAction::Escape => {
+                if at.is_none()
+                    && (self.cursor.is_some()
+                        || (self.anchor.is_some() && self.anchor_row(len, id_at).is_none()))
+                {
+                    self.reset_selection();
+                    return KeyOutcome::Handled;
                 }
-                return KeyOutcome::Handled;
+                if self.multi && self.selected.len() > 1 {
+                    if let Some(r) = at {
+                        self.cursor_hint.set(r);
+                        self.anchor_hint.set(r);
+                        self.select(id_at(r).into_owned());
+                    } else {
+                        self.reset_selection();
+                    }
+                    return KeyOutcome::Handled;
+                }
+                return KeyOutcome::Ignored;
             }
-            NavAction::Escape => return KeyOutcome::Ignored,
             NavAction::Move { step, extend } => match step.target(at, len, false) {
                 Some(target) => (target, extend),
                 None => return KeyOutcome::Ignored,
             },
         };
         let target_id = id_at(target);
-        let moved = self.cursor.as_deref() != Some(target_id.as_ref());
+        let moved = self.cursor.as_deref() != Some(target_id.as_ref())
+            || !self.selected.contains(target_id.as_ref());
         if extend && self.multi {
             self.extend(target, len, id_at);
             tx.scroll_into_view_in(self.key.clone(), target_id.into_owned());
