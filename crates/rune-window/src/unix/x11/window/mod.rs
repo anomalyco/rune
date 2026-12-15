@@ -28,6 +28,7 @@ use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError, OsError};
 use crate::icon::Icon;
 use crate::monitor::MonitorHandle;
+use crate::platform::x11::should_defer_x11_fullscreen;
 use crate::window::{
     CursorGrabMode, Fullscreen, ResizeDirection, Theme, UserAttentionType, WindowButtons, WindowId,
     WindowLevel,
@@ -291,14 +292,26 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
-        {
+        let want_fs = fullscreen.is_some();
+        let visibility = {
             let mut st = self.inner.state.lock().unwrap();
-            if st.visibility == Visibility::YesWait {
+            if should_defer_x11_fullscreen(st.visibility) {
                 st.desired_fullscreen = Some(fullscreen);
+                st.visibility
+            } else {
+                drop(st);
+                self.inner.apply_fullscreen(fullscreen);
                 return;
             }
+        };
+        if visibility == Visibility::No {
+            let atoms = self.inner.xconn.atoms();
+            if want_fs {
+                self.inner.update_unmapped_net_wm_state(&[atoms._NET_WM_STATE_FULLSCREEN], &[]);
+            } else {
+                self.inner.update_unmapped_net_wm_state(&[], &[atoms._NET_WM_STATE_FULLSCREEN]);
+            }
         }
-        self.inner.apply_fullscreen(fullscreen);
     }
 
     fn fullscreen(&self) -> Option<Fullscreen> {

@@ -17,6 +17,11 @@ use crate::dpi::{PhysicalPosition, PhysicalSize, Size};
 use crate::event_loop::OsError;
 use crate::icon::Icon;
 use crate::unix::poll_loop::WakePipe;
+use crate::platform::x11::{
+    X11MapOrVisibleAction, X11NetWmStateAtoms, X11NetWmStateTransport,
+    build_initial_net_wm_state_atoms, step_x11_mapped_or_visible, sync_unmapped_net_wm_state_atoms,
+    x11_net_wm_state_transport,
+};
 use crate::window::{
     CursorGrabMode, Fullscreen, Theme, WindowAttributes, WindowButtons, WindowLevel,
 };
@@ -30,16 +35,11 @@ use super::super::hints::{
 use super::super::sync_counter::SyncCounter;
 use super::super::xim::ImeRequest;
 
-/// Visibility lifecycle for deferred X11 focus and fullscreen application.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Visibility {
-    No,
-    YesWait,
-    Yes,
-}
+pub(crate) use crate::platform::x11::X11Visibility as Visibility;
 
 /// Shared mutable X11 window state synchronized between event dispatch and [`X11Window`].
 pub(crate) struct X11WindowState {
+    pub(crate) parent: xproto::Window,
     pub(crate) inner_size: PhysicalSize<u32>,
     pub(crate) inner_position: PhysicalPosition<i32>,
     pub(crate) scale_factor: f64,
@@ -237,6 +237,7 @@ impl X11WindowInner {
             xconn: Arc::clone(&xconn),
             cursor_cache,
             state: Mutex::new(X11WindowState {
+                parent,
                 inner_size: PhysicalSize::new(u32::from(width), u32::from(height)),
                 inner_position: PhysicalPosition::new(i32::from(x), i32::from(y)),
                 scale_factor,
@@ -274,11 +275,21 @@ impl X11WindowInner {
         if let Some(icon) = attrs.window_icon {
             inner.apply_window_icon(Some(icon));
         }
-        if attrs.maximized {
-            inner.apply_maximized(true);
-        }
-        if attrs.window_level != WindowLevel::Normal {
-            inner.apply_window_level(attrs.window_level);
+        let initial_states = build_initial_net_wm_state_atoms(
+            &inner.net_wm_state_atoms(),
+            attrs.maximized,
+            attrs.window_level,
+            attrs.fullscreen.is_some(),
+        );
+        if !initial_states.is_empty() {
+            xcb.change_property32(
+                PropMode::REPLACE,
+                xwindow,
+                atoms._NET_WM_STATE,
+                xproto::AtomEnum::ATOM,
+                &initial_states,
+            )
+            .ok();
         }
         inner.apply_cursor(&attrs.cursor, true);
 
@@ -380,8 +391,48 @@ impl X11WindowInner {
         }
     }
 
+    fn net_wm_state_atoms(&self) -> X11NetWmStateAtoms {
+        let atoms = self.xconn.atoms();
+        X11NetWmStateAtoms {
+            maximized_horz: atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+            maximized_vert: atoms._NET_WM_STATE_MAXIMIZED_VERT,
+            above: atoms._NET_WM_STATE_ABOVE,
+            below: atoms._NET_WM_STATE_BELOW,
+            fullscreen: atoms._NET_WM_STATE_FULLSCREEN,
+        }
+    }
+
+    pub(crate) fn update_unmapped_net_wm_state(&self, add: &[xproto::Atom], remove: &[xproto::Atom]) {
+        let xcb = self.xconn.xcb();
+        let atoms = self.xconn.atoms();
+        let existing = self
+            .xconn
+            .get_property_u32(self.xwindow, atoms._NET_WM_STATE, xproto::AtomEnum::ATOM.into())
+            .unwrap_or_default();
+        let updated = sync_unmapped_net_wm_state_atoms(&existing, add, remove);
+        xcb.change_property32(
+            PropMode::REPLACE,
+            self.xwindow,
+            atoms._NET_WM_STATE,
+            xproto::AtomEnum::ATOM,
+            &updated,
+        )
+        .ok();
+        xcb.flush().ok();
+    }
+
     pub(crate) fn apply_maximized(&self, maximized: bool) {
         let atoms = self.xconn.atoms();
+        let visibility = self.state.lock().unwrap().visibility;
+        if x11_net_wm_state_transport(visibility) == X11NetWmStateTransport::Property {
+            let max_atoms = [atoms._NET_WM_STATE_MAXIMIZED_HORZ, atoms._NET_WM_STATE_MAXIMIZED_VERT];
+            if maximized {
+                self.update_unmapped_net_wm_state(&max_atoms, &[]);
+            } else {
+                self.update_unmapped_net_wm_state(&[], &max_atoms);
+            }
+            return;
+        }
         self.send_net_wm_state(
             u32::from(maximized),
             atoms._NET_WM_STATE_MAXIMIZED_HORZ,
@@ -400,6 +451,30 @@ impl X11WindowInner {
 
     pub(crate) fn apply_window_level(&self, level: WindowLevel) {
         let atoms = self.xconn.atoms();
+        let visibility = self.state.lock().unwrap().visibility;
+        if x11_net_wm_state_transport(visibility) == X11NetWmStateTransport::Property {
+            match level {
+                WindowLevel::AlwaysOnTop => {
+                    self.update_unmapped_net_wm_state(
+                        &[atoms._NET_WM_STATE_ABOVE],
+                        &[atoms._NET_WM_STATE_BELOW],
+                    );
+                }
+                WindowLevel::AlwaysOnBottom => {
+                    self.update_unmapped_net_wm_state(
+                        &[atoms._NET_WM_STATE_BELOW],
+                        &[atoms._NET_WM_STATE_ABOVE],
+                    );
+                }
+                WindowLevel::Normal => {
+                    self.update_unmapped_net_wm_state(
+                        &[],
+                        &[atoms._NET_WM_STATE_ABOVE, atoms._NET_WM_STATE_BELOW],
+                    );
+                }
+            }
+            return;
+        }
         self.send_net_wm_state(
             u32::from(level == WindowLevel::AlwaysOnTop),
             atoms._NET_WM_STATE_ABOVE,
@@ -531,27 +606,28 @@ impl X11WindowInner {
         }
     }
 
-    pub(crate) fn on_visibility_notify(&self) {
-        let (fullscreen, pending_focus) = {
+    pub(crate) fn on_mapped_or_visible(&self) {
+        let action = {
             let mut st = self.state.lock().unwrap();
-            match st.visibility {
-                Visibility::No => {
-                    drop(st);
-                    self.xconn.xcb().unmap_window(self.xwindow).ok();
-                    return;
+            step_x11_mapped_or_visible(
+                &mut st.visibility,
+                &mut st.desired_fullscreen,
+                &mut st.pending_focus,
+            )
+        };
+        match action {
+            X11MapOrVisibleAction::Unmap => {
+                self.xconn.xcb().unmap_window(self.xwindow).ok();
+                self.xconn.xcb().flush().ok();
+            }
+            X11MapOrVisibleAction::Apply { fullscreen, focus } => {
+                if let Some(fs) = fullscreen {
+                    self.apply_fullscreen(fs);
                 }
-                Visibility::Yes => (None, std::mem::take(&mut st.pending_focus)),
-                Visibility::YesWait => {
-                    st.visibility = Visibility::Yes;
-                    (st.desired_fullscreen.take(), std::mem::take(&mut st.pending_focus))
+                if focus {
+                    self.request_x11_focus();
                 }
             }
-        };
-        if let Some(fs) = fullscreen {
-            self.apply_fullscreen(fs);
-        }
-        if pending_focus {
-            self.request_x11_focus();
         }
     }
 }

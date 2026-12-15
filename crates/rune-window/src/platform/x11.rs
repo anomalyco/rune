@@ -1,5 +1,7 @@
 //! Linux X11 window and event-loop configuration and extension traits.
 
+#![forbid(unsafe_code)]
+
 use crate::dpi::Size;
 use crate::event_loop::{ActiveEventLoop, EventLoop, EventLoopBuilder};
 use crate::monitor::{MonitorHandle, MonitorNativeId};
@@ -349,3 +351,216 @@ pub fn x11_work_area_raw() -> Option<(Vec<u32>, Option<u32>)> {
 pub fn x11_xsettings_and_resources(screen: Option<usize>) -> Option<(Option<Vec<u8>>, Option<String>)> {
     if_x11!(x11_ops::xsettings_and_resources(screen), else { let _ = screen; None })
 }
+
+#[cfg_attr(
+    not(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "redox",
+        )),
+        feature = "x11",
+    )),
+    allow(dead_code)
+)]
+mod protocol_state {
+    use crate::dpi::{PhysicalPosition, PhysicalSize};
+    use crate::window::{Fullscreen, WindowLevel};
+
+    /// X11 wire-protocol `SendEvent` bit in `response_type` (`0x80`).
+    pub(crate) const X11_SEND_EVENT_MASK: u8 = 0x80;
+
+    /// Outcome of evaluating an X11 `ConfigureNotify` event against cached window geometry.
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub(crate) struct X11ConfigureOutcome {
+        pub(crate) new_size: PhysicalSize<u32>,
+        pub(crate) new_pos: PhysicalPosition<i32>,
+        pub(crate) resized: bool,
+        pub(crate) moved: bool,
+    }
+
+    /// Evaluates an X11 `ConfigureNotify` event per ICCCM §4.1.5 / §4.2.3.
+    ///
+    /// Trusts `(ev_x, ev_y)` directly ONLY when the event is synthetic
+    /// (`(response_type & 0x80) != 0`), `override_redirect` is set, or the window's parent is the
+    /// root window. Otherwise calls `translate_root_origin` (outside any window-state mutex) to
+    /// resolve root-relative coordinates, suppressing bogus parent-relative `(0, 0)` moves on
+    /// reparented resizes while still emitting genuine top-left resize origin moves. Preserves
+    /// `current_pos` when `translate_root_origin` returns `None`.
+    pub(crate) fn evaluate_x11_configure_notify(
+        response_type: u8,
+        override_redirect: bool,
+        is_root_parent: bool,
+        ev_x: i16,
+        ev_y: i16,
+        ev_width: u16,
+        ev_height: u16,
+        current_size: PhysicalSize<u32>,
+        current_pos: PhysicalPosition<i32>,
+        translate_root_origin: impl FnOnce() -> Option<(i32, i32)>,
+    ) -> X11ConfigureOutcome {
+        let is_synthetic = (response_type & X11_SEND_EVENT_MASK) != 0;
+        let new_size = PhysicalSize::new(u32::from(ev_width).max(1), u32::from(ev_height).max(1));
+        let new_pos = if is_synthetic || override_redirect || is_root_parent {
+            PhysicalPosition::new(i32::from(ev_x), i32::from(ev_y))
+        } else if let Some((root_x, root_y)) = translate_root_origin() {
+            PhysicalPosition::new(root_x, root_y)
+        } else {
+            current_pos
+        };
+        X11ConfigureOutcome {
+            new_size,
+            new_pos,
+            resized: current_size != new_size,
+            moved: current_pos != new_pos,
+        }
+    }
+
+    /// Visibility lifecycle for deferred X11 focus and fullscreen application.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub(crate) enum X11Visibility {
+        No,
+        YesWait,
+        Yes,
+    }
+
+    /// Action returned by [`step_x11_mapped_or_visible`] on `MapNotify` or `VisibilityNotify`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum X11MapOrVisibleAction {
+        /// Window is hidden (`X11Visibility::No`) and must be unmapped immediately.
+        Unmap,
+        /// Window is mapped/visible; apply any drained fullscreen or focus request.
+        Apply {
+            fullscreen: Option<Option<Fullscreen>>,
+            focus: bool,
+        },
+    }
+
+    /// Advances X11 visibility state when `MapNotify` or `VisibilityNotify` arrives.
+    ///
+    /// - `No` -> `Unmap` (preserves deferred fullscreen and focus state).
+    /// - `YesWait` -> transitions to `Yes` and drains `(desired_fullscreen.take(), mem::take(pending_focus))`.
+    /// - `Yes` -> idempotent for fullscreen, draining any newly queued `pending_focus`.
+    pub(crate) fn step_x11_mapped_or_visible(
+        visibility: &mut X11Visibility,
+        desired_fullscreen: &mut Option<Option<Fullscreen>>,
+        pending_focus: &mut bool,
+    ) -> X11MapOrVisibleAction {
+        match *visibility {
+            X11Visibility::No => X11MapOrVisibleAction::Unmap,
+            X11Visibility::YesWait => {
+                *visibility = X11Visibility::Yes;
+                X11MapOrVisibleAction::Apply {
+                    fullscreen: desired_fullscreen.take(),
+                    focus: std::mem::take(pending_focus),
+                }
+            }
+            X11Visibility::Yes => X11MapOrVisibleAction::Apply {
+                fullscreen: None,
+                focus: std::mem::take(pending_focus),
+            },
+        }
+    }
+
+    /// Returns `true` when `set_fullscreen` must defer sending a `_NET_WM_STATE` `ClientMessage`
+    /// until the window finishes mapping (`No` or `YesWait`).
+    #[inline]
+    pub(crate) const fn should_defer_x11_fullscreen(visibility: X11Visibility) -> bool {
+        !matches!(visibility, X11Visibility::Yes)
+    }
+
+    /// Atom IDs for EWMH `_NET_WM_STATE` values configured before map and while unmapped.
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub(crate) struct X11NetWmStateAtoms {
+        pub(crate) maximized_horz: u32,
+        pub(crate) maximized_vert: u32,
+        pub(crate) above: u32,
+        pub(crate) below: u32,
+        pub(crate) fullscreen: u32,
+    }
+
+    /// Transport selected for `_NET_WM_STATE` updates based on window visibility.
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub(crate) enum X11NetWmStateTransport {
+        /// Window is unmapped (`X11Visibility::No`): mutate `_NET_WM_STATE` property in-place.
+        Property,
+        /// Window is mapping or mapped (`YesWait` / `Yes`): send EWMH `ClientMessage`.
+        ClientMessage,
+    }
+
+    /// Chooses direct `_NET_WM_STATE` property writes while unmapped vs EWMH `ClientMessage`s once
+    /// mapping or mapped.
+    #[inline]
+    pub(crate) const fn x11_net_wm_state_transport(
+        visibility: X11Visibility,
+    ) -> X11NetWmStateTransport {
+        match visibility {
+            X11Visibility::No => X11NetWmStateTransport::Property,
+            X11Visibility::YesWait | X11Visibility::Yes => X11NetWmStateTransport::ClientMessage,
+        }
+    }
+
+    /// Builds the deduplicated initial `_NET_WM_STATE` `ATOM[]` property list to set before
+    /// `map_window`, avoiding pre-map `ClientMessage`s that window managers drop.
+    pub(crate) fn build_initial_net_wm_state_atoms(
+        atoms: &X11NetWmStateAtoms,
+        maximized: bool,
+        window_level: WindowLevel,
+        fullscreen: bool,
+    ) -> Vec<u32> {
+        let mut out = Vec::with_capacity(4);
+        let mut push_unique = |atom: u32| {
+            if atom != 0 && !out.contains(&atom) {
+                out.push(atom);
+            }
+        };
+        if maximized {
+            push_unique(atoms.maximized_horz);
+            push_unique(atoms.maximized_vert);
+        }
+        match window_level {
+            WindowLevel::AlwaysOnTop => push_unique(atoms.above),
+            WindowLevel::AlwaysOnBottom => push_unique(atoms.below),
+            WindowLevel::Normal => {}
+        }
+        if fullscreen {
+            push_unique(atoms.fullscreen);
+        }
+        out
+    }
+
+    /// Merges `add` atoms and removes `remove` atoms against `existing` `_NET_WM_STATE` property
+    /// atoms while unmapped (`X11Visibility::No`), preserving unrelated atoms such as
+    /// `_NET_WM_STATE_MODAL` and `_NET_WM_STATE_SKIP_TASKBAR` without duplicates.
+    pub(crate) fn sync_unmapped_net_wm_state_atoms(
+        existing: &[u32],
+        add: &[u32],
+        remove: &[u32],
+    ) -> Vec<u32> {
+        let mut out = Vec::with_capacity(existing.len() + add.len());
+        for &atom in existing {
+            if atom != 0 && !remove.contains(&atom) && !out.contains(&atom) {
+                out.push(atom);
+            }
+        }
+        for &atom in add {
+            if atom != 0 && !out.contains(&atom) {
+                out.push(atom);
+            }
+        }
+        out
+    }
+}
+
+pub(crate) use self::protocol_state::{
+    X11_SEND_EVENT_MASK, X11ConfigureOutcome, X11MapOrVisibleAction, X11NetWmStateAtoms,
+    X11NetWmStateTransport, X11Visibility, build_initial_net_wm_state_atoms,
+    evaluate_x11_configure_notify, should_defer_x11_fullscreen, step_x11_mapped_or_visible,
+    sync_unmapped_net_wm_state_atoms, x11_net_wm_state_transport,
+};
+
+#[cfg(test)]
+#[path = "x11_tests.rs"]
+mod tests;

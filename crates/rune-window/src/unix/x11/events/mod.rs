@@ -11,13 +11,13 @@ use x11rb::protocol::Event as XrbEvent;
 use x11rb::protocol::sync;
 use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask};
 
-use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::event::{
     DeviceEvent, DeviceEvents, DeviceId, ElementState, Ime, Modifiers, RawKeyEvent, TouchPhase,
     WindowEvent,
 };
-use crate::window::WindowId;
 use crate::keyboard::scancode;
+use crate::platform::x11::evaluate_x11_configure_notify;
+use crate::window::WindowId;
 use crate::unix::EventSink;
 use crate::unix::xkb;
 
@@ -255,8 +255,11 @@ impl X11EventProcessor {
             XrbEvent::ConfigureNotify(ev) => self.on_configure_notify(&ev, windows),
             XrbEvent::ReparentNotify(ev) => self.on_reparent_notify(&ev, windows),
             XrbEvent::MapNotify(ev) => {
-                if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
-                    win.redraw_requested.store(true, std::sync::atomic::Ordering::Release);
+                if ev.event == ev.window {
+                    if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
+                        win.redraw_requested.store(true, std::sync::atomic::Ordering::Release);
+                        win.on_mapped_or_visible();
+                    }
                 }
             }
             XrbEvent::DestroyNotify(ev) => {
@@ -273,7 +276,7 @@ impl X11EventProcessor {
             XrbEvent::PropertyNotify(ev) => self.on_property_notify(&ev, windows),
             XrbEvent::VisibilityNotify(ev) => {
                 if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
-                    win.on_visibility_notify();
+                    win.on_mapped_or_visible();
                 }
             }
             XrbEvent::Expose(ev) => {
@@ -509,25 +512,44 @@ impl X11EventProcessor {
         let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) else {
             return;
         };
-        let new_size = PhysicalSize::new(u32::from(ev.width).max(1), u32::from(ev.height).max(1));
-        let new_pos = PhysicalPosition::new(i32::from(ev.x), i32::from(ev.y));
-        let (resized, moved) = {
-            let mut st = win.state.lock().unwrap();
-            let resized = st.inner_size != new_size;
-            let moved = st.inner_position != new_pos;
-            st.inner_size = new_size;
-            st.inner_position = new_pos;
-            (resized, moved)
+        let root = self.xconn.default_root().root;
+        let (current_size, current_pos, is_root_parent) = {
+            let st = win.state.lock().unwrap();
+            (st.inner_size, st.inner_position, st.parent == root)
         };
+        let outcome = evaluate_x11_configure_notify(
+            ev.response_type,
+            ev.override_redirect,
+            is_root_parent,
+            ev.x,
+            ev.y,
+            ev.width,
+            ev.height,
+            current_size,
+            current_pos,
+            || {
+                self.xconn
+                    .xcb()
+                    .translate_coordinates(ev.window, root, 0, 0)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .map(|rep| (i32::from(rep.dst_x), i32::from(rep.dst_y)))
+            },
+        );
+        {
+            let mut st = win.state.lock().unwrap();
+            st.inner_size = outcome.new_size;
+            st.inner_position = outcome.new_pos;
+        }
         // Pair any pending `_NET_WM_SYNC_REQUEST` before emitting `Resized`.
         win.note_sync_configure();
         let wid = make_window_id(ev.window);
-        if resized {
-            self.events_sink.push_window_event(WindowEvent::Resized(new_size), wid);
+        if outcome.resized {
+            self.events_sink.push_window_event(WindowEvent::Resized(outcome.new_size), wid);
             win.redraw_requested.store(true, std::sync::atomic::Ordering::Release);
         }
-        if moved {
-            self.events_sink.push_window_event(WindowEvent::Moved(new_pos), wid);
+        if outcome.moved {
+            self.events_sink.push_window_event(WindowEvent::Moved(outcome.new_pos), wid);
         }
     }
 
@@ -537,13 +559,11 @@ impl X11EventProcessor {
         windows: &HashMap<u32, Weak<X11WindowInner>>,
     ) {
         if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
-            let (has_focus, pending_focus) = {
+            let has_focus = {
                 let mut st = win.state.lock().unwrap();
-                (st.has_focus, std::mem::take(&mut st.pending_focus))
+                st.parent = ev.parent;
+                st.has_focus
             };
-            if pending_focus {
-                win.request_x11_focus();
-            }
             self.events_sink
                 .push_window_event(WindowEvent::Focused(has_focus), make_window_id(ev.window));
         }
