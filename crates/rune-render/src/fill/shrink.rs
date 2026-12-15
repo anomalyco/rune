@@ -21,7 +21,7 @@ impl Renderer {
         if !GPU_ATLAS_COPY_ON_SHRINK && !shared_textures {
             return false;
         }
-        let filled = self.uber.outlines().is_some();
+        let filled = variant::windfoil_warm::atlas_needs_render_attachment(self.uber.outlines().is_some());
         let mut rebind_page0 = false;
         let mut page_replaced = false;
         let mut copied = false;
@@ -131,7 +131,7 @@ impl Renderer {
         let Some(device) = self.live_device_for_trim() else {
             return false;
         };
-        let filled = self.uber.outlines().is_some();
+        let filled = variant::windfoil_warm::atlas_needs_render_attachment(self.uber.outlines().is_some());
         self.submit_fills();
         // Always disarm any armed GPU pose before dropping overflow pages or shrinking page 0 so
         // `pose.glyph_binds` can never retain a dropped overflow page texture.

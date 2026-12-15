@@ -40,7 +40,7 @@ impl Default for Store {
             element_shader_failed: Default::default(),
             element_shader_watchers: Vec::new(),
             #[cfg(any(target_os = "android", target_os = "linux"))]
-            disk_cache: None,
+            disk_caches: Default::default(),
             gauge: rune_gpu::wgpu_cpu_lease(),
         }
     }
@@ -200,12 +200,18 @@ impl Store {
             + usize::from(self.element_shader_base.is_some());
 
         #[cfg(any(target_os = "android", target_os = "linux"))]
-        let disk_cache_bytes = match &self.disk_cache {
-            Some(dc) if dc.is_handle_open() => rune_gpu::WGPU_CPU_PIPELINE_CACHE_BYTES
-                .saturating_add(rune_gpu::WGPU_CPU_PIPELINE_CACHE_COORD_BYTES),
-            Some(_) => rune_gpu::WGPU_CPU_PIPELINE_CACHE_COORD_BYTES,
-            None => 0,
-        };
+        let disk_cache_bytes = [self.disk_caches.uber.as_ref(), self.disk_caches.aux.as_ref()]
+            .into_iter()
+            .flatten()
+            .fold(0usize, |acc, dc| {
+                let bytes = if dc.is_handle_open() {
+                    rune_gpu::WGPU_CPU_PIPELINE_CACHE_BYTES
+                        .saturating_add(rune_gpu::WGPU_CPU_PIPELINE_CACHE_COORD_BYTES)
+                } else {
+                    rune_gpu::WGPU_CPU_PIPELINE_CACHE_COORD_BYTES
+                };
+                acc.saturating_add(bytes)
+            });
         #[cfg(not(any(target_os = "android", target_os = "linux")))]
         let disk_cache_bytes = 0usize;
 
