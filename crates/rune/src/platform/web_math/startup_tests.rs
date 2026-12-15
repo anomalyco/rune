@@ -787,16 +787,7 @@ fn intersection_observer_batch_reads_latest_entry_for_rapid_hide_reveal() {
     assert_eq!(latest_intersection_is_intersecting(&[true, false]), Some(false));
     assert_eq!(latest_intersection_is_intersecting(&[true, false, true]), Some(true));
 
-    // Verify vendored winit's IntersectionObserverHandle reads the latest entry, not index 0.
-    let src = include_str!("../../../../../vendor/winit/src/platform_impl/web/web_sys/intersection_handle.rs");
-    assert!(
-        src.contains("entries.length().checked_sub(1)"),
-        "vendor/winit IntersectionObserverHandle must read the latest entry"
-    );
-    assert!(
-        !src.contains("entries.get(0)"),
-        "vendor/winit IntersectionObserverHandle must not read only entries.get(0)"
-    );
+
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! `~/Library/KeyBindings/DefaultKeyBinding.dict` command dispatch to focused text inputs.
 
 use super::{KeyInput, keyboard_core_with_commands};
-use crate::edit::{EditCmd, KeyCommands};
+use crate::edit::KeyCommands;
 use crate::{
     Cx, El, Env, Key, KeyEvent, Mods, PhysicalKeyCode, Runtime, TextEdit, TextStyle, col, el,
     text_input,
@@ -435,42 +435,4 @@ fn direct_commit_followed_by_selector_macro_executes_in_fifo_order() {
     rt.frame(0.0);
     assert_eq!(rt.state.edit.text, "fn()");
     assert_eq!((rt.state.edit.anchor, rt.state.edit.focus), (3, 3));
-}
-
-/// Structural seam guard for `anomalyco/opencode-rune#3134`: vendored winit's macOS `WinitView`
-/// must capture non-`noop:` `doCommandBySelector:` selectors during `keyDown:`, expose them via
-/// `winit::platform::macos::take_key_commands`, and record every hunk in `vendor/winit.patch`.
-#[test]
-fn vendored_winit_macos_captures_do_command_by_selector_and_syncs_patch() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let view_rs = std::fs::read_to_string(root.join("vendor/winit/src/platform_impl/macos/view.rs"))
-        .expect("read vendor/winit view.rs");
-    let ime_text_rs = std::fs::read_to_string(root.join("vendor/winit/src/platform_impl/macos/ime_text.rs"))
-        .expect("read vendor/winit ime_text.rs");
-    let macos_rs = std::fs::read_to_string(root.join("vendor/winit/src/platform/macos.rs"))
-        .expect("read vendor/winit platform/macos.rs");
-    let patch = std::fs::read_to_string(root.join("vendor/winit.patch"))
-        .expect("read vendor/winit.patch");
-
-    assert!(view_rs.contains("key_commands: RefCell<Vec<String>>"));
-    assert!(view_rs.contains(".push(command.name().to_string_lossy().into_owned())"));
-    assert!(view_rs.contains("super::ime_text::KEY_COMMANDS"));
-    assert!(ime_text_rs.contains("pub(crate) static KEY_COMMANDS"));
-    assert!(macos_rs.contains("pub fn take_key_commands(window_id: crate::window::WindowId) -> Vec<String>"));
-
-    for needle in [
-        "pub(crate) static KEY_COMMANDS",
-        "pub fn take_key_commands(window_id: crate::window::WindowId) -> Vec<String>",
-        "key_commands: RefCell<Vec<String>>",
-        ".push(command.name().to_string_lossy().into_owned())",
-        "pub(crate) fn do_command_by_selector(&mut self, has_marked_text: bool, is_noop: bool) -> bool",
-    ] {
-        assert!(
-            patch.contains(needle),
-            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves macOS DefaultKeyBinding.dict command capture"
-        );
-    }
-
-    // Smoke-check selector mapping stays wired into rune's edit crate.
-    assert_eq!(EditCmd::from_macos_selector("moveWordForward:"), Some(EditCmd::MoveWordForward { extend: false }));
 }

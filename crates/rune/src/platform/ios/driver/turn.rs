@@ -48,6 +48,7 @@ impl<S: 'static> BoxedApp<S> {
         let _ = self.shared.drain_window(host.runtime_mut(), |_| {});
         if let Some(menus) = &mut self.menus {
             menus.drain();
+            menus.sync_app_menu_title(host.runtime_mut().core_mut());
         }
         let out = host.frame_at(at);
         if out.drew {
@@ -84,6 +85,7 @@ impl<S: 'static> BoxedApp<S> {
         });
         if let Some(menus) = &mut self.menus {
             menus.drain();
+            dirty |= menus.sync_app_menu_title(host.runtime_mut().core_mut());
         }
         dirty |= host.runtime_mut().poll_hidden();
         host.flush_clipboard();

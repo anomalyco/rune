@@ -6,13 +6,30 @@ mod evict;
 mod packed;
 
 pub(super) use packed::{
-    GlideKey, GlyphQuad, QuadStyle, band_pen_metrics, quantize_glide, quarter_pens_mode,
+    GlideKey, GlyphQuad, QuadStyle, band_pen_metrics_in_x, quantize_glide, quarter_pens_mode,
 };
 #[cfg(test)]
 use packed::{
-    MAX_EXTRA_STYLES, valid_axis_delta_for_test, x_half_dist_for_test, y_half_dist_for_test,
+    MAX_EXTRA_STYLES, band_pen_metrics, valid_axis_delta_for_test, x_half_dist_for_test,
+    y_half_dist_for_test,
 };
 use packed::{GLIDE_PHASE_SLOTS, StyleMap, fill_bufs, translation_delta};
+
+/// Sentinel `Entry::window` marking a full-band entry valid for any clip rectangle.
+pub(super) const UNWINDOWED_CLIP: [f32; 4] = [
+    f32::NEG_INFINITY,
+    f32::NEG_INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+];
+
+#[inline]
+fn is_windowed_clip(window: [f32; 4]) -> bool {
+    window[0].is_finite()
+        || window[1].is_finite()
+        || window[2].is_finite()
+        || window[3].is_finite()
+}
 
 /// Entries kept at most across all text nodes and paragraphs.
 pub(in crate::runtime) const MAX_TEXT_QUAD_ENTRIES: usize = 4096;
@@ -119,6 +136,8 @@ pub(in crate::runtime) struct CachedQuads<'a> {
 struct Entry {
     layout: LayoutId,
     meta: QuadMeta,
+    /// Clip window at `meta.origin` this entry certifies (`UNWINDOWED_CLIP` for full-band entries).
+    window: [f32; 4],
     base_style: QuadStyle,
     complete: bool,
     carry: [i8; 2],
@@ -160,6 +179,11 @@ fn fill_page_gens(
 }
 
 impl Entry {
+    #[inline]
+    fn is_windowed(&self) -> bool {
+        is_windowed_clip(self.window)
+    }
+
     #[inline]
     fn heap_bytes(&self) -> usize {
         entry_bytes(
@@ -208,12 +232,17 @@ fn try_match_entry(
     tk: f32,
     raster: f32,
     current_page_gens: &[u64; crate::text::MAX_OVERFLOW_PAGES],
+    cycles_open: bool,
     allow_empty: bool,
 ) -> Option<[f32; 2]> {
     if !e.complete || e.layout != layout || e.meta.key != key {
         return None;
     }
     if !allow_empty && e.instances.is_empty() {
+        return None;
+    }
+    let windowed = e.is_windowed();
+    if windowed && cycles_open {
         return None;
     }
     if e.pages.len() != e.page_gens.len()
@@ -223,7 +252,16 @@ fn try_match_entry(
     {
         return None;
     }
-    translation_delta(&e.meta, e.carry, &e.instances, origin, carry, clip, tk, raster)
+    let delta = translation_delta(&e.meta, e.carry, &e.instances, origin, carry, clip, tk, raster)?;
+    if windowed
+        && !(clip[0] - delta[0] >= e.window[0]
+            && clip[1] - delta[1] >= e.window[1]
+            && clip[2] - delta[0] <= e.window[2]
+            && clip[3] - delta[1] <= e.window[3])
+    {
+        return None;
+    }
+    Some(delta)
 }
 
 /// Each still text piece's quads as it last drew them, keyed by `(NodeId, piece_index)` so a
@@ -409,6 +447,7 @@ impl TextQuads {
         tk: f32,
         raster: f32,
         current_page_gens: &[u64; crate::text::MAX_OVERFLOW_PAGES],
+        cycles_open: bool,
     ) -> Option<CachedQuads<'_>> {
         if self.entries.is_empty() {
             return None;
@@ -420,7 +459,7 @@ impl TextQuads {
             && e.layout == layout
             && e.meta.key == key
         {
-            allow_layout_fallback = false;
+            allow_layout_fallback = e.complete && e.is_windowed();
             if let Some(delta) = try_match_entry(
                 e,
                 layout,
@@ -431,6 +470,7 @@ impl TextQuads {
                 tk,
                 raster,
                 current_page_gens,
+                cycles_open,
                 true,
             ) {
                 matched = Some((HitTarget::Entry(slot), delta));
@@ -450,6 +490,7 @@ impl TextQuads {
                     tk,
                     raster,
                     current_page_gens,
+                    cycles_open,
                     false,
                 )
             {
@@ -467,6 +508,7 @@ impl TextQuads {
                             tk,
                             raster,
                             current_page_gens,
+                            cycles_open,
                             false,
                         )
                     {
@@ -549,6 +591,18 @@ impl TextQuads {
         }
     }
 
+    #[inline]
+    fn index_layout(&mut self, layout: LayoutId, slot: Slot, window: [f32; 4]) {
+        if is_windowed_clip(window)
+            && let Some(&existing) = self.by_layout.get(&(layout, slot.phase))
+            && existing != slot
+            && self.entries.get(&existing).is_some_and(|e| !e.is_windowed())
+        {
+            return;
+        }
+        self.by_layout.insert((layout, slot.phase), slot);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_glided_with_pages(
         &mut self,
@@ -557,6 +611,7 @@ impl TextQuads {
         glide: GlideKey,
         layout: LayoutId,
         meta: QuadMeta,
+        window: [f32; 4],
         complete: bool,
         src: &[Instance],
         src_pages: &[(u16, u32)],
@@ -627,14 +682,14 @@ impl TextQuads {
             let non_empty = !e.instances.is_empty();
             self.stamp += 1;
             let s = self.stamp;
-            (e.layout, e.meta, e.base_style, e.complete, e.carry, e.used, e.stamp) =
-                (layout, meta, base, complete, glide.carry, self.frame, s);
+            (e.layout, e.meta, e.window, e.base_style, e.complete, e.carry, e.used, e.stamp) =
+                (layout, meta, window, base, complete, glide.carry, self.frame, s);
             self.bytes += cost;
             if prev_layout != layout || !complete || !non_empty {
                 Self::unindex_layout(&mut self.by_layout, slot, prev_layout);
             }
             if layout != 0 && complete && non_empty {
-                self.by_layout.insert((layout, slot.phase), slot);
+                self.index_layout(layout, slot, window);
             }
             s
         } else {
@@ -686,6 +741,7 @@ impl TextQuads {
                 Entry {
                     layout,
                     meta,
+                    window,
                     base_style: base,
                     complete,
                     carry: glide.carry,
@@ -699,7 +755,7 @@ impl TextQuads {
                 },
             );
             if layout != 0 && complete && non_empty {
-                self.by_layout.insert((layout, slot.phase), slot);
+                self.index_layout(layout, slot, window);
             }
             self.stamp
         };
@@ -737,6 +793,7 @@ impl TextQuads {
             tk,
             raster,
             &[1u64; crate::text::MAX_OVERFLOW_PAGES],
+            false,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -757,6 +814,7 @@ impl TextQuads {
             glide,
             layout,
             meta,
+            UNWINDOWED_CLIP,
             complete,
             src,
             src_pages,
@@ -866,3 +924,7 @@ mod pool_tests;
 #[cfg(test)]
 #[path = "quads/admission_tests.rs"]
 mod admission_tests;
+
+#[cfg(test)]
+#[path = "quads/window_tests.rs"]
+mod window_tests;

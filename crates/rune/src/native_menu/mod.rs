@@ -103,6 +103,12 @@ pub(crate) fn normalize_access_key(key: char) -> Option<char> {
     (!key.is_control() && !key.is_whitespace() && key != '&').then_some(key)
 }
 
+/// Normalizes an optional app-menu title (`App::app_menu_title` / `AppHandle::set_app_menu_title`),
+/// trimming surrounding whitespace and treating empty or whitespace-only strings as `None`.
+pub(crate) fn normalize_app_menu_title(title: Option<&str>) -> Option<&str> {
+    title.map(str::trim).filter(|s| !s.is_empty())
+}
+
 #[derive(Clone)]
 struct ItemMeta {
     id: String,
@@ -479,6 +485,21 @@ impl<S: 'static> App<S> {
         self.shared.menus.push(&self.shared, item);
         self
     }
+
+    /// Opt in to showing app-menu items ([`MenuLocation::App`], including [`MenuItem::about`])
+    /// as a leftmost top-level menu (slot 0, ahead of `File` and `Edit`) titled `title` on
+    /// Windows, Linux (`com.canonical.dbusmenu`), and in-window fallback bars
+    /// (`rune_kit::native_menu_bar`).
+    ///
+    /// Defaults to `None`, preserving standard desktop menu bar ordering (`File`, `Edit`, …)
+    /// with `MenuLocation::App` omitted on non-macOS/iOS platforms. Passing an empty or
+    /// whitespace-only string clears the title back to `None`. On macOS and iOS,
+    /// `MenuLocation::App` items continue going into the OS's native application menu with no
+    /// duplication.
+    pub fn app_menu_title(self, title: impl Into<String>) -> Self {
+        self.shared.menus.core.set_app_menu_title(Some(title.into()));
+        self
+    }
 }
 
 impl<S: 'static> AppHandle<S> {
@@ -499,6 +520,21 @@ impl<S: 'static> AppHandle<S> {
         self.shared.menus.set(&self.shared, descriptions, actions)?;
         self.shared.core.wake();
         Ok(())
+    }
+
+    /// Updates the opt-in leftmost app-menu title for [`MenuLocation::App`] items on Windows,
+    /// Linux (`com.canonical.dbusmenu`), and in-window fallback bars
+    /// ([`Cx::app_menu_title`](crate::Cx::app_menu_title) / `rune_kit::native_menu_bar`).
+    ///
+    /// Passing `None` or an empty/whitespace-only string clears the title back to `None`,
+    /// restoring default non-macOS menu bar ordering (`File`, `Edit`, …) with
+    /// `MenuLocation::App` omitted. On macOS and iOS this updates
+    /// [`Cx::app_menu_title`](crate::Cx::app_menu_title) while leaving native application menus
+    /// unchanged with no duplication. Safe to call from any thread.
+    pub fn set_app_menu_title(&self, title: Option<String>) {
+        if self.shared.menus.core.set_app_menu_title(title) {
+            self.shared.core.wake();
+        }
     }
 
     #[inline]

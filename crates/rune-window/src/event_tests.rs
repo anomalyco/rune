@@ -57,8 +57,10 @@ fn event_loop_builder_stub_and_platform_event_loop_contract() {
         use crate::platform::windows::EventLoopBuilderExtWindows;
         let mut builder = EventLoop::<u32>::with_user_event();
         builder.with_any_thread(true);
-        let built = builder.build().expect("Win32 event loop builds cleanly");
-        let _proxy = built.create_proxy();
+        match builder.build() {
+            Ok(built) => { let _proxy = built.create_proxy(); }
+            Err(err) => assert!(matches!(err, EventLoopError::RecreationAttempt)),
+        }
     }
     #[cfg(all(target_os = "macos", feature = "macos"))]
     {

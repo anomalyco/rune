@@ -498,6 +498,7 @@ fn x_half_dist(origin_x: f32, rel: f32, gx: f32, ppem: f32, quarter_pens: bool) 
 /// - `dyadic_pens`: whether every emitted pen on `[x, y]` sits strictly on the exact `1/256`
 ///   dyadic grid within safe magnitude so exact `1/256`-grid integer shifts have zero `f32`
 ///   addition rounding even if a pen lands on `.5`.
+#[cfg(test)]
 pub(in crate::runtime::paint) fn band_pen_metrics(
     layout: &parley::Layout<crate::text::Ink>,
     (lo, hi): (usize, usize),
@@ -506,12 +507,28 @@ pub(in crate::runtime::paint) fn band_pen_metrics(
     raster: f32,
     quarter_pens: Option<bool>,
 ) -> ([f32; 2], [f32; 2], [bool; 2]) {
+    band_pen_metrics_in_x(layout, (lo, hi), origin, tk, raster, quarter_pens, None)
+}
+
+/// Like `band_pen_metrics`, skipping `x_half_dist` and pen-metric updates for glyphs whose
+/// horizontal pen falls outside `x_band` expanded by a conservative apron while still advancing
+/// `rel += g.advance` sequentially.
+pub(in crate::runtime::paint) fn band_pen_metrics_in_x(
+    layout: &parley::Layout<crate::text::Ink>,
+    (lo, hi): (usize, usize),
+    origin: [f32; 2],
+    tk: f32,
+    raster: f32,
+    quarter_pens: Option<bool>,
+    x_band: Option<&std::ops::Range<f32>>,
+) -> ([f32; 2], [f32; 2], [bool; 2]) {
     let (mut min_x, mut min_y) = (0.0f32, 0.0f32);
     let track_dist = tk == 1.0 && raster == 1.0 && quarter_pens.is_some();
     let quarters = quarter_pens.unwrap_or(false);
     let (mut dist_x, mut dist_y) = (f64::INFINITY, f64::INFINITY);
     let (mut dyadic_x, mut dyadic_y) = (track_dist, track_dist);
     let mut any_glyph = false;
+    let x_band = x_band.filter(|xb| !xb.start.is_nan() && !xb.end.is_nan());
     for li in lo..hi {
         let Some(line) = layout.get(li) else {
             continue;
@@ -524,6 +541,7 @@ pub(in crate::runtime::paint) fn band_pen_metrics(
             if crate::text::is_hidden_size(ppem) {
                 continue;
             }
+            let shift_x = crate::text::mono_center_shift_px(gr.style().brush.0, ppem);
             let base = gr.baseline();
             min_y = min_y.min(base - 0.5);
             let mut run_has_glyph = false;
@@ -538,20 +556,35 @@ pub(in crate::runtime::paint) fn band_pen_metrics(
                 dyadic_x = false;
             }
             let max_dx_pen = if ct_steps == 3.0 { 4_096.0 } else { 16_384.0 };
+            // 16.0 px covers the maximum quantized glide offset (64 / GLIDE_PHASES).
+            let x_limits =
+                x_band.and_then(|xb| crate::text::certified_run_x_limits(&gr, raster, 16.0, xb));
             for g in gr.glyphs() {
-                min_x = min_x.min(rel + g.x);
+                let gx = g.x + shift_x;
+                if let Some((xb_lo, xb_hi)) = x_limits {
+                    let px = if raster == 1.0 {
+                        origin[0] + rel + gx
+                    } else {
+                        origin[0] + (rel + gx) * raster
+                    };
+                    if px < xb_lo || px > xb_hi {
+                        rel += g.advance;
+                        continue;
+                    }
+                }
+                min_x = min_x.min(rel + gx);
                 min_y = min_y.min(base + g.y - 0.5);
                 if track_dist {
                     run_has_glyph = true;
                     any_glyph = true;
                     if dist_x > 0.0 {
-                        dist_x = dist_x.min(x_half_dist(origin[0], rel, g.x, ppem, quarters));
+                        dist_x = dist_x.min(x_half_dist(origin[0], rel, gx, ppem, quarters));
                     }
                     if dyadic_x
                         && ((rel * 256.0).fract() != 0.0
-                            || (g.x * 256.0).fract() != 0.0
+                            || (gx * 256.0).fract() != 0.0
                             || rel.abs() >= max_dx_pen
-                            || g.x.abs() >= max_dx_pen)
+                            || gx.abs() >= max_dx_pen)
                     {
                         dyadic_x = false;
                     }

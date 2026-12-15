@@ -242,9 +242,11 @@ pub(crate) unsafe fn handle_ime_composition(
 ) {
     let active = {
         let w = userdata.window_state_lock();
-        w.ime_allowed || w.ime_state != ImeState::Disabled
+        w.ime_allowed && w.ime_state != ImeState::Disabled
     };
-    if !active || lparam.0 == 0 {
+    if !active { return; }
+    if lparam.0 == 0 {
+        userdata.send_window_event(window_id, WindowEvent::Ime(Ime::Preedit(String::new(), None)));
         return;
     }
     // SAFETY: `window` is a live HWND receiving `WM_IME_COMPOSITION` on the UI thread.

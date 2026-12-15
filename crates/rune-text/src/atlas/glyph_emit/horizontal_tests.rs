@@ -1,0 +1,361 @@
+use std::ops::Range;
+use std::rc::Rc;
+
+use super::*;
+use crate::layout::symbol_spacing::{glyph_bounds_calls, reset_glyph_bounds_calls};
+
+fn filter_in_x(quads: &[GlyphQuad], x_band: &Range<f32>) -> Vec<GlyphQuad> {
+    quads
+        .iter()
+        .copied()
+        .filter(|q| q.rect[0] <= x_band.end && q.rect[0] + q.rect[2] >= x_band.start)
+        .collect()
+}
+
+fn assert_quads_draw_bits_eq(actual: &[GlyphQuad], expected: &[GlyphQuad], check_uv: bool, ctx: &str) {
+    assert_eq!(actual.len(), expected.len(), "{ctx}: visible quad count mismatch");
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(a.rect.map(f32::to_bits), b.rect.map(f32::to_bits), "{ctx}[{i}]: rect");
+        if check_uv {
+            assert_eq!(a.uv.map(f32::to_bits), b.uv.map(f32::to_bits), "{ctx}[{i}]: uv");
+        }
+        assert_eq!(a.ink, b.ink, "{ctx}[{i}]: ink");
+        assert_eq!(a.byte, b.byte, "{ctx}[{i}]: byte");
+        assert_eq!(a.color, b.color, "{ctx}[{i}]: color");
+        assert_eq!(a.lcd, b.lcd, "{ctx}[{i}]: lcd");
+        assert_eq!(a.outline.is_some(), b.outline.is_some(), "{ctx}[{i}]: outline");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_horizontal_cull_parity(
+    layout: &Rc<Layout<Ink>>,
+    spans: &[Span],
+    origin: [f32; 2],
+    k: f32,
+    bytes: bool,
+    glide: [f32; 2],
+    effect: Option<GlyphEffect>,
+    x_band: Range<f32>,
+    max_culled_quads: Option<usize>,
+    ctx: &str,
+) {
+    let mut ts_full = TextSystem::default();
+    let mut ts_culled = TextSystem::default();
+    for ts in [&mut ts_full, &mut ts_culled] {
+        ts.set_glyph_inks(Color::WHITE, spans);
+        ts.set_glide(glide);
+        ts.set_glyph_effect(effect);
+    }
+
+    let mut full = Vec::new();
+    ts_full.glyphs_in_lines(layout, 0..layout.len(), origin, k, bytes, &mut full);
+
+    let mut culled_cold = Vec::new();
+    ts_culled.glyphs_in_lines_in_x(
+        layout,
+        0..layout.len(),
+        origin,
+        k,
+        bytes,
+        x_band.clone(),
+        &mut culled_cold,
+    );
+    assert_eq!(ts_culled.glyph_cache.len(), 0, "{ctx}: horizontal cull must never populate GlyphCache");
+    if let Some(cap) = max_culled_quads {
+        assert!(
+            culled_cold.len() < cap,
+            "{ctx}: expected < {cap} culled quads, got {}",
+            culled_cold.len()
+        );
+    }
+
+    let expected = filter_in_x(&full, &x_band);
+    let actual_cold = filter_in_x(&culled_cold, &x_band);
+    assert!(!expected.is_empty(), "{ctx}: test window must contain visible glyphs");
+    assert_quads_draw_bits_eq(&actual_cold, &expected, false, &format!("{ctx} (cold)"));
+
+    let mut culled_warm = Vec::new();
+    ts_full.glyphs_in_lines_in_x(layout, 0..layout.len(), origin, k, bytes, x_band.clone(), &mut culled_warm);
+    let actual_warm = filter_in_x(&culled_warm, &x_band);
+    assert_quads_draw_bits_eq(&actual_warm, &expected, true, &format!("{ctx} (warm uv)"));
+}
+
+#[test]
+fn band_glyphs_exceed_and_forget_glyph_cache_work_at_boundaries() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).mono();
+    let text = "0123456789abcdef".repeat(32); // 512 ASCII glyphs
+    let layout = ts.layout_rich(&text, &[], style, 1.0, None);
+
+    assert!(!band_glyphs_exceed(&layout, 0..0, 0));
+    assert!(!band_glyphs_exceed(&layout, 5..10, 0));
+    assert!(!band_glyphs_exceed(&layout, 0..layout.len(), 512));
+    assert!(band_glyphs_exceed(&layout, 0..layout.len(), 511));
+
+    // Populate GlyphCache then verify `forget_glyph_cache` removes the layout cleanly.
+    let mut out = Vec::new();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    ts.glyphs_in_lines_cached(&layout, 0..layout.len(), [0.0, 0.0], 1.0, false, &mut out);
+    assert_eq!(ts.glyph_cache.len(), 1);
+    ts.forget_glyph_cache(&layout);
+    assert_eq!(ts.glyph_cache.len(), 0);
+}
+
+#[test]
+fn hex_88k_start_mid_tail_has_zero_ulp_parity_and_under_256_quads() {
+    let mut ts = TextSystem::default();
+    // 16pt mono at 2.0x makes 90,112 hex digits wider than 1.6M px so origin[0] = -1.6M hits the tail.
+    let style = TextStyle::new(16.0, 400.0).mono();
+    let hex = "0123456789abcdef".repeat(88 * 64);
+    assert_eq!(hex.len(), 90_112);
+    let layout = ts.layout_rich(&hex, &[], style, 2.0, None);
+    assert!(band_glyphs_exceed(&layout, 0..layout.len(), 4096));
+    assert!(
+        layout.width() > 1_610_000.0,
+        "expected 88 KiB 16pt@2x line width > 1.61M px, got {}",
+        layout.width()
+    );
+
+    let x_band = 0.0..760.0;
+    let tail_edge = -(layout.width() - 400.0);
+    for (label, origin) in [
+        ("start", [0.0, 32.0]),
+        ("mid", [-750_000.0, 32.0]),
+        ("tail_-1.6M", [-1_600_000.0, 32.0]),
+        ("tail_edge", [tail_edge, 32.0]),
+    ] {
+        assert_horizontal_cull_parity(
+            &layout,
+            &[],
+            origin,
+            1.0,
+            false,
+            [0.0, 0.0],
+            None,
+            x_band.clone(),
+            Some(256),
+            label,
+        );
+    }
+}
+
+#[test]
+fn multi_span_colors_fractional_k_glide_and_effects_match_zero_ulp() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).mono();
+    let text = "0123456789abcdef".repeat(400); // 6,400 chars
+    let spans = vec![
+        Span::new(0, 2_000).color(Color { r: 0.95, g: 0.3, b: 0.2, a: 1.0 }),
+        Span::new(2_000, 4_200).color(Color { r: 0.2, g: 0.85, b: 0.45, a: 1.0 }),
+        Span::new(4_200, 6_400).color(Color { r: 0.3, g: 0.55, b: 0.98, a: 1.0 }),
+    ];
+    let layout = ts.layout_rich(&text, &spans, style, 1.0, None);
+    let mid_x = -(layout.width() * 0.48);
+
+    // Multi-span colours + cluster bytes.
+    assert_horizontal_cull_parity(
+        &layout,
+        &spans,
+        [mid_x, 24.0],
+        1.0,
+        true,
+        [0.0, 0.0],
+        None,
+        0.0..320.0,
+        Some(256),
+        "spans+bytes",
+    );
+
+    // Fractional k (1.25x, 1.5x) and subpixel glides.
+    for (k, glide) in [(1.25, [0.35, -0.25]), (1.5, [-0.4, 0.25])] {
+        let origin = [-(layout.width() * 0.5 * k), 28.0];
+        assert_horizontal_cull_parity(
+            &layout,
+            &spans,
+            origin,
+            k,
+            false,
+            glide,
+            None,
+            0.0..360.0,
+            Some(256),
+            &format!("k={k} glide={glide:?}"),
+        );
+    }
+
+    // Stroke and blurred Shadow effects.
+    for (label, fx) in [
+        ("stroke", GlyphEffect::Stroke { width_px: 3.0 }),
+        ("shadow", GlyphEffect::Shadow { stroke_px: 1.5, blur_px: 6.0 }),
+    ] {
+        assert_horizontal_cull_parity(
+            &layout,
+            &[],
+            [mid_x, 36.0],
+            1.0,
+            false,
+            [0.0, 0.0],
+            Some(fx),
+            0.0..320.0,
+            Some(256),
+            label,
+        );
+    }
+}
+
+#[test]
+fn rtl_arabic_hebrew_stacked_marks_and_inline_box_match_zero_ulp() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).mono();
+
+    // 1. RTL Arabic & Hebrew runs with Direction::Rtl.
+    for (label, chunk) in [
+        ("rtl_arabic", "مرحبا بالعالم ١٢٣ "),
+        ("rtl_hebrew", "שלום עולם אבג "),
+    ] {
+        let content = chunk.repeat(260);
+        let layout = ts.layout_rich_with(
+            &content,
+            &[],
+            style,
+            1.0,
+            None,
+            RichLayoutOptions::new().direction(Direction::Rtl),
+        );
+        let mid_x = -(layout.width() * 0.5);
+        assert_horizontal_cull_parity(
+            &layout,
+            &[],
+            [mid_x, 24.0],
+            1.0,
+            true,
+            [0.0, 0.0],
+            None,
+            0.0..280.0,
+            Some(256),
+            label,
+        );
+    }
+
+    // 2. Stacked combining marks (`RunMarkY::skip` must preserve 0-ULP mark stacking without
+    //    inspecting outlines for skipped offscreen marks).
+    let marked = "a\u{0308}\u{0304} ".repeat(500);
+    let mark_layout = ts.layout_rich(&marked, &[], style, 1.5, None);
+    let mark_mid = -(mark_layout.width() * 0.5);
+
+    reset_glyph_bounds_calls();
+    let mut full_marks = Vec::new();
+    let mut ts_full = TextSystem::default();
+    ts_full.set_glyph_inks(Color::WHITE, &[]);
+    ts_full.glyphs_in_lines(&mark_layout, 0..mark_layout.len(), [mark_mid, 30.0], 1.0, false, &mut full_marks);
+    let full_calls = glyph_bounds_calls();
+
+    reset_glyph_bounds_calls();
+    let mut culled_marks = Vec::new();
+    let mut ts_culled = TextSystem::default();
+    ts_culled.set_glyph_inks(Color::WHITE, &[]);
+    ts_culled.glyphs_in_lines_in_x(
+        &mark_layout,
+        0..mark_layout.len(),
+        [mark_mid, 30.0],
+        1.0,
+        false,
+        0.0..240.0,
+        &mut culled_marks,
+    );
+    let culled_calls = glyph_bounds_calls();
+    assert!(
+        culled_calls <= full_calls,
+        "skipped offscreen marks must not trigger extra outline inspections (culled={culled_calls}, full={full_calls})"
+    );
+    assert!(culled_marks.len() < 256, "expected < 256 mark quads, got {}", culled_marks.len());
+    assert_eq!(ts_culled.glyph_cache.len(), 0);
+    let x_band = 0.0..240.0;
+    let exp_marks = filter_in_x(&full_marks, &x_band);
+    let act_marks = filter_in_x(&culled_marks, &x_band);
+    assert!(!exp_marks.is_empty());
+    assert_quads_draw_bits_eq(&act_marks, &exp_marks, false, "stacked_marks");
+
+    // 3. Mid-run InlineBox splitting the line into multiple GlyphRuns with shifted offsets.
+    let prefix = "abcd1234".repeat(250);
+    let suffix = "wxyz5678".repeat(250);
+    let split_at = prefix.len() as u32;
+    let combined = format!("{prefix}{suffix}");
+    let inline_boxes = [InlineBoxRun {
+        at: split_at,
+        slot: InlineBox::new(48.0, 16.0),
+        child: 0,
+    }];
+    let input = TextInput {
+        inline_boxes: &inline_boxes,
+        ..TextInput::plain(&combined, &[], style)
+    };
+    let box_layout = ts.layout_input(&input, 1.0, None, Alignment::Start, Keep::Cached);
+    let around_box = -(box_layout.width() * 0.5 - 120.0);
+    assert_horizontal_cull_parity(
+        &box_layout,
+        &[],
+        [around_box, 24.0],
+        1.0,
+        true,
+        [0.0, 0.0],
+        None,
+        0.0..260.0,
+        Some(256),
+        "mid_run_inline_box",
+    );
+}
+
+#[test]
+fn clipped_base_with_stacked_marks_crossing_band_edge_and_certified_bounds() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).mono();
+    let sample = format!("{}a\u{0308}\u{0304}\u{0301}{}", "x".repeat(40), "y".repeat(40));
+    let layout = ts.layout_rich(&sample, &[], style, 1.5, None);
+
+    // Inspect certified head-derived bounds on the run and verify non-finite/non-positive fallback.
+    let line0 = layout.get(0).expect("line 0");
+    let gr = line0
+        .items()
+        .find_map(|item| match item {
+            PositionedLayoutItem::GlyphRun(gr) => Some(gr),
+            _ => None,
+        })
+        .expect("glyph run");
+    let (xb_lo, xb_hi) = certified_run_x_limits(&gr, 1.0, 0.0, &(100.0..200.0))
+        .expect("embedded IBM Plex Mono must yield certified head bounds");
+    assert!(xb_lo < 100.0 && xb_hi > 200.0, "certified bounds must enclose x_band: {xb_lo}..{xb_hi}");
+    assert!(certified_run_x_limits(&gr, 0.0, 0.0, &(100.0..200.0)).is_none());
+    assert!(certified_run_x_limits(&gr, 1.0, 0.0, &(f32::NEG_INFINITY..200.0)).is_none());
+
+    // Sweep x_band across the exact band/apron edge around the stacked-mark cluster so clipped
+    // bases and marks crossing the band boundary preserve 0-ULP mark Y placement at every step.
+    let cluster_x = layout.width() * 0.5;
+    for step in -20..=20 {
+        let edge = cluster_x + (step as f32) * 2.0;
+        let x_band = edge..(edge + 120.0);
+        assert_horizontal_cull_parity(
+            &layout,
+            &[],
+            [0.0, 32.0],
+            1.0,
+            false,
+            [0.0, 0.0],
+            None,
+            x_band,
+            None,
+            &format!("mark_edge_step_{step}"),
+        );
+    }
+
+    // Plain ASCII lines with zero combining marks never inspect font outlines while skipping.
+    let ascii = "0123456789abcdef".repeat(300);
+    let ascii_layout = ts.layout_rich(&ascii, &[], style, 1.0, None);
+    let mut ts_ascii = TextSystem::default();
+    ts_ascii.set_glyph_inks(Color::WHITE, &[]);
+    let mut out = Vec::new();
+    reset_glyph_bounds_calls();
+    ts_ascii.glyphs_in_lines_in_x(&ascii_layout, 0..1, [-1000.0, 24.0], 1.0, false, 0.0..200.0, &mut out);
+    assert_eq!(glyph_bounds_calls(), 0, "skipping non-zero-advance ASCII bases must do zero outline inspections");
+}

@@ -62,6 +62,7 @@ struct DemoApp {
     consume_keys_first: bool,
     modal_open: bool,
     use_native_helper: bool,
+    explicit_app_title: Option<&'static str>,
     actions: Vec<String>,
 }
 
@@ -76,6 +77,7 @@ impl Default for DemoApp {
             consume_keys_first: false,
             modal_open: false,
             use_native_helper: false,
+            explicit_app_title: None,
             actions: Vec::new(),
         }
     }
@@ -419,4 +421,113 @@ fn native_menu_bar_mounts_only_when_cx_has_native_menubar_is_false() {
     click_key(&mut rt, "app-bar-menu-File-trigger");
     click_key(&mut rt, "app-bar-item-file-new");
     assert_eq!(rt.state.actions, ["file-save", "file-new"]);
+}
+
+#[test]
+fn from_menu_items_with_app_title_places_app_menu_at_slot_zero_and_treats_blank_as_none() {
+    fn render_with_title(app_title: Option<&'static str>) -> Runtime<DemoApp> {
+        fn view(s: &DemoApp, _cx: &mut Cx<DemoApp>) -> El {
+            let k = Kit::neutral(true);
+            let mut layer = Vec::new();
+            let items = build_app_menu(s);
+            let bar = Menubar::from_menu_items_with_app_title(
+                "app-bar",
+                &items,
+                s.explicit_app_title,
+                &s.menubar,
+                |s: &mut DemoApp| &mut s.menubar,
+            )
+            .build(&k, &mut layer);
+            root(col().w_full().h_full().child(bar), layer)
+        }
+        let state = DemoApp { explicit_app_title: app_title, ..DemoApp::default() };
+        let mut rt = Runtime::new(state, view, (800.0, 500.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt
+    }
+
+    // Default None and empty/whitespace titles omit MenuLocation::App unchanged.
+    for blank in [None, Some(""), Some("  \t\n ")] {
+        let rt = render_with_title(blank);
+        let tree = rt.accessibility_json();
+        let bar = find_a11y(&tree, "app-bar").expect("menubar node");
+        let trigger_names: Vec<&str> = bar
+            .get("children")
+            .and_then(|c| c.as_array())
+            .expect("menubar triggers")
+            .iter()
+            .filter_map(|child| child.get("name").and_then(|n| n.as_str()))
+            .collect();
+        assert_eq!(trigger_names, ["File", "Edit", "View", "Window", "Help"]);
+    }
+
+    // Non-empty app_title places MenuLocation::App at slot 0 ahead of File and Edit, omits Dock,
+    // and dispatches its items when picked.
+    let mut rt = render_with_title(Some("  App  "));
+    let tree = rt.accessibility_json();
+    let bar = find_a11y(&tree, "app-bar").expect("menubar node");
+    let trigger_names: Vec<&str> = bar
+        .get("children")
+        .and_then(|c| c.as_array())
+        .expect("menubar triggers")
+        .iter()
+        .filter_map(|child| child.get("name").and_then(|n| n.as_str()))
+        .collect();
+    assert_eq!(trigger_names, ["App", "File", "Edit", "View", "Window", "Help"]);
+
+    let app_x = live_el(&rt, "app-bar-menu-App-trigger").expect("App trigger").rect[0];
+    let file_x = live_el(&rt, "app-bar-menu-File-trigger").expect("File trigger").rect[0];
+    assert!(app_x < file_x, "slot-0 App menu must sit strictly left of File");
+
+    click_key(&mut rt, "app-bar-menu-App-trigger");
+    assert!(live_el(&rt, "app-bar-item-About Demo").is_some());
+    assert!(live_el(&rt, "app-bar-item-Dock Ping").is_none());
+    click_key(&mut rt, "app-bar-item-About Demo");
+    assert_eq!(rt.state.actions, ["about"]);
+}
+
+#[test]
+fn native_menu_bar_forwards_cx_app_menu_title_dynamically() {
+    let mut rt = make_rt(DemoApp { use_native_helper: true, ..DemoApp::default() });
+
+    // Default Cx::app_menu_title() is None: App items omitted, File sits at index 0.
+    assert!(live_el(&rt, "app-bar-menu-Rune-trigger").is_none());
+    let tree = rt.accessibility_json();
+    let bar = find_a11y(&tree, "app-bar").expect("menubar node");
+    let initial_names: Vec<&str> = bar
+        .get("children")
+        .and_then(|c| c.as_array())
+        .expect("menubar triggers")
+        .iter()
+        .filter_map(|child| child.get("name").and_then(|n| n.as_str()))
+        .collect();
+    assert_eq!(initial_names, ["File", "Edit", "View", "Window", "Help"]);
+
+    // Setting app_menu_title mounts slot 0 ahead of File and fires MenuLocation::App actions.
+    rt.set_app_menu_title(Some("Rune"));
+    settle(&mut rt);
+    let tree = rt.accessibility_json();
+    let bar = find_a11y(&tree, "app-bar").expect("menubar node");
+    let titled_names: Vec<&str> = bar
+        .get("children")
+        .and_then(|c| c.as_array())
+        .expect("menubar triggers")
+        .iter()
+        .filter_map(|child| child.get("name").and_then(|n| n.as_str()))
+        .collect();
+    if cfg!(target_os = "ios") {
+        assert_eq!(titled_names, ["File", "Edit", "View", "Window", "Help"]);
+        assert!(live_el(&rt, "app-bar-menu-Rune-trigger").is_none());
+    } else {
+        assert_eq!(titled_names, ["Rune", "File", "Edit", "View", "Window", "Help"]);
+        assert!(live_el(&rt, "app-bar-menu-Rune-trigger").is_some());
+        click_key(&mut rt, "app-bar-menu-Rune-trigger");
+        click_key(&mut rt, "app-bar-item-About Demo");
+        assert_eq!(rt.state.actions, ["about"]);
+    }
+
+    // Clearing via whitespace restores default ordering without slot 0.
+    rt.set_app_menu_title(Some("   "));
+    settle(&mut rt);
+    assert!(live_el(&rt, "app-bar-menu-Rune-trigger").is_none());
 }
