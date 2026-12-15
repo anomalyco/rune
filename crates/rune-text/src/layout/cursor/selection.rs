@@ -3,8 +3,8 @@
 use crate::*;
 
 use super::{
-    font_newline_width, line_clusters, line_for_cursor, line_stops, line_vertical_bounds,
-    primary_x_on_line, replaced_inline_cluster, snap_to_cluster, trailing_affinity,
+    font_newline_width, line_for_cursor, line_stops, line_vertical_bounds,
+    primary_x_on_line, replaced_inline_cluster, snap_to_line_cluster, trailing_affinity,
 };
 
 #[cfg(test)]
@@ -469,26 +469,39 @@ impl RangeBoxCache {
 /// One visual step left (`!right`) or right (`right`), by cluster or `word`, across the line
 /// holding `(at, side)`. Returns `None` at the line's visual edge that way.
 #[doc(hidden)]
-pub fn visual_step(layout: &BrokenParagraph, at: usize, side: parley::layout::Affinity, right: bool, word: bool) -> Option<(usize, parley::layout::Affinity)> {
+#[inline]
+fn nth_visual_cluster<'a>(line: &LineView<'a>, idx: usize) -> Option<VisualClusterItem<'a>> {
+    line.visual_clusters()
+        .filter(|vc| !vc.cluster.is_hard_line_break())
+        .nth(idx)
+}
+
+pub fn visual_step(layout: &BrokenParagraph, at: usize, side: crate::Affinity, right: bool, word: bool) -> Option<(usize, crate::Affinity)> {
     let (line_ix, line) = line_for_cursor(layout, at, side)?;
     let rtl = layout.is_rtl();
-    let clusters = line_clusters(&line);
-    let stops = line_stops(&clusters, rtl, &line);
-    let snapped = snap_to_cluster(&clusters, at);
+    let stops = line_stops(&line, rtl);
+    let snapped = snap_to_line_cluster(&line, at);
     let mut pos = stops.iter().position(|&(b, _)| b == snapped).unwrap_or_else(|| {
-        let x = primary_x_on_line(&clusters, rtl, &line, snapped);
+        let x = primary_x_on_line(&line, rtl, snapped);
         stops.iter().enumerate().min_by(|(_, a), (_, b)| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |(i, _)| i)
     });
+    let cluster_count = if word {
+        line.visual_clusters().filter(|vc| !vc.cluster.is_hard_line_break()).count()
+    } else {
+        0
+    };
     if !right {
         if pos == 0 { return None; }
         pos -= 1;
-        if word && clusters.len() + 1 == stops.len() {
+        if word && cluster_count + 1 == stops.len() {
             while pos > 0 {
-                let (left, right_cl) = (&clusters[pos - 1], &clusters[pos]);
-                let hit = if left.rtl {
-                    left.word_boundary && (left.space || (right_cl.word_boundary && !right_cl.space))
+                let (Some(left), Some(right_cl)) = (nth_visual_cluster(&line, pos - 1), nth_visual_cluster(&line, pos)) else { break };
+                let (l_rtl, l_wb, l_sp) = (left.cluster.is_rtl(), left.cluster.is_word_boundary(), left.cluster.is_space_or_nbsp());
+                let (r_wb, r_sp) = (right_cl.cluster.is_word_boundary(), right_cl.cluster.is_space_or_nbsp());
+                let hit = if l_rtl {
+                    l_wb && (l_sp || (r_wb && !r_sp))
                 } else {
-                    right_cl.word_boundary && !right_cl.space
+                    r_wb && !r_sp
                 };
                 if hit { break; }
                 pos -= 1;
@@ -497,10 +510,12 @@ pub fn visual_step(layout: &BrokenParagraph, at: usize, side: parley::layout::Af
     } else {
         if pos + 1 >= stops.len() { return None; }
         pos += 1;
-        if word && clusters.len() + 1 == stops.len() {
+        if word && cluster_count + 1 == stops.len() {
             while pos + 1 < stops.len() {
-                let (left, right_cl) = (&clusters[pos - 1], &clusters[pos]);
-                let hit = if left.rtl { left.word_boundary && !left.space } else { right_cl.word_boundary && !left.space };
+                let (Some(left), Some(right_cl)) = (nth_visual_cluster(&line, pos - 1), nth_visual_cluster(&line, pos)) else { break };
+                let (l_rtl, l_wb, l_sp) = (left.cluster.is_rtl(), left.cluster.is_word_boundary(), left.cluster.is_space_or_nbsp());
+                let r_wb = right_cl.cluster.is_word_boundary();
+                let hit = if l_rtl { l_wb && !l_sp } else { r_wb && !l_sp };
                 if hit { break; }
                 pos += 1;
             }
@@ -513,23 +528,26 @@ pub fn visual_step(layout: &BrokenParagraph, at: usize, side: parley::layout::Af
 /// Whether the cluster visually immediately `right` (else left) of `(at, side)` is a space
 /// the text runs into that way (LTR going right, RTL going left).
 #[doc(hidden)]
-pub fn space_ahead(layout: &BrokenParagraph, at: usize, side: parley::layout::Affinity, right: bool) -> bool {
+pub fn space_ahead(layout: &BrokenParagraph, at: usize, side: crate::Affinity, right: bool) -> bool {
     let Some((_, line)) = line_for_cursor(layout, at, side) else { return false };
     let rtl = layout.is_rtl();
-    let clusters = line_clusters(&line);
-    let stops = line_stops(&clusters, rtl, &line);
-    if clusters.len() + 1 != stops.len() {
-        let snapped = snap_to_cluster(&clusters, at);
-        let x = primary_x_on_line(&clusters, rtl, &line, snapped);
+    let stops = line_stops(&line, rtl);
+    let cluster_count = line.visual_clusters().filter(|vc| !vc.cluster.is_hard_line_break()).count();
+    let snapped = snap_to_line_cluster(&line, at);
+    if cluster_count + 1 != stops.len() {
+        let x = primary_x_on_line(&line, rtl, snapped);
         let adj = if right {
-            clusters.iter().find(|cl| cl.x0 >= x - 0.25)
+            line.visual_clusters().find(|vc| !vc.cluster.is_hard_line_break() && vc.x0 >= x - 0.25)
         } else {
-            clusters.iter().rfind(|cl| cl.x1 <= x + 0.25)
+            line.visual_clusters().filter(|vc| !vc.cluster.is_hard_line_break() && vc.x1 <= x + 0.25).last()
         };
-        return adj.is_some_and(|cl| cl.space && cl.rtl != right);
+        return adj.is_some_and(|vc| vc.cluster.is_space_or_nbsp() && vc.cluster.is_rtl() != right);
     }
-    let snapped = snap_to_cluster(&clusters, at);
     let Some(pos) = stops.iter().position(|&(b, _)| b == snapped) else { return false };
-    let adj = if right { clusters.get(pos) } else { pos.checked_sub(1).and_then(|i| clusters.get(i)) };
-    adj.is_some_and(|cl| cl.space && cl.rtl != right)
+    let adj = if right {
+        nth_visual_cluster(&line, pos)
+    } else {
+        pos.checked_sub(1).and_then(|i| nth_visual_cluster(&line, i))
+    };
+    adj.is_some_and(|vc| vc.cluster.is_space_or_nbsp() && vc.cluster.is_rtl() != right)
 }

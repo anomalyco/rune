@@ -98,7 +98,7 @@ pub(crate) use built::{Built, BuiltRc, RetainedSiblingPlan, el_flatten_reusable,
 pub(crate) use reads::{
     Reads, Replayed, RetainedRegionReads, in_retained_region_reads, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
-    read_network_status, read_popup_open, read_selection, read_shader_status, read_system_chrome,
+    read_network_status, read_popup_open, read_selection, read_shader_status, read_shortcuts_inhibit_status, read_system_chrome,
     read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
     read_window_size, read_window_width,
     recording,

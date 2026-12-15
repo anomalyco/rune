@@ -217,7 +217,7 @@ fn web_island_observability_builders_stay_send_and_wire_startup_stage_and_encode
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
         web_idle_surface_reconfigure: None,
     };
@@ -341,7 +341,7 @@ fn web_island_gated_stage_and_observation_hooks_respect_gate_and_keep_encoded_in
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
         web_idle_surface_reconfigure: None,
     };
@@ -433,7 +433,7 @@ fn primary_app_on_frame_stage_stays_isolated_from_sibling_islands() {
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
         web_idle_surface_reconfigure: None,
     };

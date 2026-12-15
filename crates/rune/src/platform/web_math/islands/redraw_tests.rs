@@ -215,7 +215,7 @@ fn make_two_islands<S: Default + 'static>(
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
         web_idle_surface_reconfigure: None,
     };

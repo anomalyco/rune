@@ -596,7 +596,7 @@ pub(in crate::runtime) fn can_keep_reused_text_layout(
         // When `node` was moved directly from `old` (`old.is_moved_stub()`) with no active
         // reflow, both `layout` and `elided` were already computed at width `w`, `scale`, and
         // `text_epoch` (`leaf_measure` never stores un-elided single-line layouts onto reused
-        // nodes), so re-checking `parley::Layout` line widths is unnecessary.
+        // nodes), so re-checking `BrokenParagraph` line widths is unnecessary.
         if (!old.is_moved_stub() || reflow.is_some())
             && !spec.wrap
             && node.elided.is_none()

@@ -1,5 +1,5 @@
 //! Multi-column text flow (CSS `column-count` and `column-gap`) over a single shaped
-//! [`parley::Layout`].
+//! [`BrokenParagraph`].
 //!
 //! All columns share one underlying Parley layout wrapped at the computed column width so shaping,
 //! in-place re-breaking on resize, UTF-8 byte offsets, rich span indices, inline boxes, pills,
@@ -374,7 +374,7 @@ impl ColumnLayout {
     pub(crate) fn column_index_for_byte(
         &self,
         at: usize,
-        affinity: parley::layout::Affinity,
+        affinity: crate::Affinity,
     ) -> Option<usize> {
         if self.columns.is_empty() {
             return None;
@@ -389,7 +389,7 @@ impl ColumnLayout {
     pub fn column_for_byte(
         &self,
         at: usize,
-        affinity: parley::layout::Affinity,
+        affinity: crate::Affinity,
     ) -> Option<&ColumnSlice> {
         self.columns.get(self.column_index_for_byte(at, affinity)?)
     }

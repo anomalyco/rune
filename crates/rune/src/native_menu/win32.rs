@@ -166,6 +166,7 @@ pub(super) const fn top_menu_flags() -> u32 {
 /// Extracts our menu command id from `WM_COMMAND`'s `wparam` and `lparam`, returning `None` for
 /// child-control notifications (`lparam != 0`), non-menu notify codes (`HIWORD(wparam) != 0`), or
 /// ids outside `COMMAND_BASE..=COMMAND_MAX`.
+#[cfg(test)]
 pub(super) const fn menu_command_id(wparam: usize, lparam: isize) -> Option<u16> {
     if lparam != 0 {
         return None;

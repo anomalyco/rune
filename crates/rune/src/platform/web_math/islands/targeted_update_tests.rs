@@ -128,7 +128,7 @@ fn build_harness() -> MultiHarness {
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
         web_idle_surface_reconfigure: None,
     };
@@ -487,7 +487,7 @@ fn pre_mount_fifo_queue_drains_in_order_on_mount() {
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
         web_idle_surface_reconfigure: None,
     };
@@ -554,7 +554,7 @@ fn multiple_sibling_islands_isolate_targeted_queues() {
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
         web_idle_surface_reconfigure: None,
     };

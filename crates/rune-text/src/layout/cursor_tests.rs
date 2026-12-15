@@ -1,5 +1,5 @@
 use super::*;
-use parley::layout::Affinity;
+use crate::Affinity;
 
 fn layout(ts: &mut TextSystem, text: &str, max_w: Option<f32>) -> Rc<BrokenParagraph> {
     ts.layout_rich(text, &[], TextStyle::new(15.0, 400.0), 2.0, max_w)
@@ -27,7 +27,7 @@ fn boxes_cover(boxes: &[(BoundingBox, usize)], line_ix: usize, x0: f64, x1: f64)
     boxes.iter().any(|&(bb, li)| li == line_ix && f64::from(bb.x0) <= x0 + 0.5 && f64::from(bb.x1) >= x1 - 0.5)
 }
 
-fn assert_matches_parley(l: &BrokenParagraph, label: &str, text: &str) {
+fn assert_matches_engine(l: &BrokenParagraph, label: &str, text: &str) {
     let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())).collect();
     for (i, &a) in bounds.iter().enumerate() {
         for &b in &bounds[i + 1..] {
@@ -167,7 +167,7 @@ fn selected_line_break_shows_at_reading_order_end() {
 }
 
 #[test]
-fn ranges_parley_paints_correctly_keep_identical_boxes() {
+fn ranges_engine_paints_correctly_keep_identical_boxes() {
     let mut ts = TextSystem::default();
     let samples = [
         "Hello world",
@@ -182,16 +182,16 @@ fn ranges_parley_paints_correctly_keep_identical_boxes() {
     for text in samples {
         for width in [1000.0f32, 260.0f32] {
             let l = layout(&mut ts, text, Some(width));
-            assert_matches_parley(&l, &format!("default w={width}"), text);
+            assert_matches_engine(&l, &format!("default w={width}"), text);
         }
     }
 
-    // Center and end alignments match parley on every range.
+    // Center and end alignments match engine on every range.
     let style = TextStyle::new(15.0, 400.0);
     let aligned_text = "First line here\nsecond longer line that wraps cleanly";
     for align in [Alignment::Center, Alignment::End] {
         let l = ts.layout_aligned(aligned_text, &[], style, 2.0, Some(300.0), align);
-        assert_matches_parley(&l, &format!("align={align:?}"), aligned_text);
+        assert_matches_engine(&l, &format!("align={align:?}"), aligned_text);
     }
     // Justified lines keep the stretched visual width on full-line selections.
     let lj = ts.layout_aligned(aligned_text, &[], style, 2.0, Some(300.0), Alignment::Justify);
@@ -209,12 +209,12 @@ fn ranges_parley_paints_correctly_keep_identical_boxes() {
     let rich_text = "Big then small\nsecond line";
     let spans = [Span::new(0, 3).size(32.0)];
     let lr = ts.layout_rich(rich_text, &spans, style, 2.0, Some(600.0));
-    assert_matches_parley(&lr, "multi-size spans", rich_text);
+    assert_matches_engine(&lr, "multi-size spans", rich_text);
 
     let quoted = "Quoted line one\nquoted line two";
     let blocks = [Block::Quote, Block::Quote];
     let lq = ts.layout_blocks(quoted, &[], &blocks, &[], style, 2.0, Some(600.0), Alignment::Start);
-    assert_matches_parley(&lq, "quoted block", quoted);
+    assert_matches_engine(&lq, "quoted block", quoted);
 }
 
 fn caret_x(l: &BrokenParagraph, byte: usize, aff: Affinity) -> (f64, usize) {
@@ -225,7 +225,7 @@ fn caret_x(l: &BrokenParagraph, byte: usize, aff: Affinity) -> (f64, usize) {
     (f64::from(bb.x0), li)
 }
 
-fn assert_carets_match_parley(l: &BrokenParagraph, label: &str, text: &str) {
+fn assert_carets_match_engine(l: &BrokenParagraph, label: &str, text: &str) {
     let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())).collect();
     for &b in &bounds {
         for aff in [Affinity::Downstream, Affinity::Upstream] {
@@ -236,8 +236,7 @@ fn assert_carets_match_parley(l: &BrokenParagraph, label: &str, text: &str) {
                 "invalid caret geometry for {label} {text:?} byte={b} {aff:?}: {ours:?}"
             );
             let (_, line) = line_for_cursor(l, cur.index(), cur.affinity()).expect("line for cursor");
-            let clusters = line_clusters(&line);
-            let ref_x = primary_x_on_line(&clusters, l.is_rtl(), &line, cur.index());
+            let ref_x = primary_x_on_line(&line, l.is_rtl(), cur.index());
             if l.inline_boxes().next().is_none() {
                 assert!(
                     (ours.x0 - ref_x).abs() <= 0.5,
@@ -401,7 +400,7 @@ fn visual_step_and_hit_stay_consistent_across_embedded_ltr_runs() {
 }
 
 #[test]
-fn carets_parley_places_correctly_keep_identical_geometry() {
+fn carets_engine_places_correctly_keep_identical_geometry() {
     let mut ts = TextSystem::default();
     let samples = [
         "",
@@ -419,7 +418,7 @@ fn carets_parley_places_correctly_keep_identical_geometry() {
     for text in samples {
         for width in [1000.0f32, 260.0f32] {
             let l = layout(&mut ts, text, Some(width));
-            assert_carets_match_parley(&l, &format!("default w={width}"), text);
+            assert_carets_match_engine(&l, &format!("default w={width}"), text);
         }
     }
 
@@ -427,23 +426,23 @@ fn carets_parley_places_correctly_keep_identical_geometry() {
     let aligned = "First line here\nsecond longer line that wraps cleanly";
     for align in [Alignment::Center, Alignment::End, Alignment::Justify] {
         let l = ts.layout_aligned(aligned, &[], style, 2.0, Some(300.0), align);
-        assert_carets_match_parley(&l, &format!("align={align:?}"), aligned);
+        assert_carets_match_engine(&l, &format!("align={align:?}"), aligned);
     }
 
     let rich = "Big then small\nsecond line";
     let spans = [Span::new(0, 3).size(32.0)];
     let lr = ts.layout_rich(rich, &spans, style, 2.0, Some(600.0));
-    assert_carets_match_parley(&lr, "multi-size spans", rich);
+    assert_carets_match_engine(&lr, "multi-size spans", rich);
 
     let quoted = "Quoted line one\nquoted line two";
     let blocks = [Block::Quote, Block::Quote];
     let lq = ts.layout_blocks(quoted, &[], &blocks, &[], style, 2.0, Some(600.0), Alignment::Start);
-    assert_carets_match_parley(&lq, "quoted block", quoted);
+    assert_carets_match_engine(&lq, "quoted block", quoted);
 }
 
 #[test]
 fn replaced_pill_hit_testing_splits_at_midpoint_and_carets_bracket_image() {
-    use parley::layout::Affinity;
+    use crate::Affinity;
     let mut ts = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
     let scale = 2.0;
@@ -681,8 +680,7 @@ fn unidirectional_cursor_geometry_matches_full_cluster_path_bit_for_bit() {
                     // Direct check of primary_x_unidirectional vs full line_clusters + primary_x_on_line.
                     if let Some((_, line)) = line_for_cursor(&l, byte, aff) {
                         let base_rtl = line_is_rtl(&l, &line);
-                        let clusters = line_clusters(&line);
-                        let ref_x = primary_x_on_line(&clusters, base_rtl, &line, byte);
+                        let ref_x = primary_x_on_line(&line, base_rtl, byte);
                         let fast = primary_x_unidirectional(&line, base_rtl, byte);
                         if line_has_mixed_dir(&line, base_rtl) {
                             assert!(
@@ -705,8 +703,7 @@ fn unidirectional_cursor_geometry_matches_full_cluster_path_bit_for_bit() {
                     let expected = if let Some((_, line)) = line_for_cursor(&l, cur.index(), cur.affinity()) {
                         let base_rtl = line_is_rtl(&l, &line);
                         let (y0, y1) = line_vertical_bounds(&line.metrics());
-                        let clusters = line_clusters(&line);
-                        let ref_x = primary_x_on_line(&clusters, base_rtl, &line, cur.index());
+                        let ref_x = primary_x_on_line(&line, base_rtl, cur.index());
                         BoundingBox::new(ref_x, y0 as f32, ref_x + 2.0, y1 as f32)
                     } else {
                         BoundingBox::default()
@@ -927,8 +924,7 @@ fn midpoint_rounding_and_pill_caret_width_match_original_arithmetic() {
     for (byte, aff) in [(4usize, Affinity::Downstream), (13usize, Affinity::Upstream)] {
         let cur = Cursor::from_byte_index(&l, byte, aff);
         let (_, line) = line_for_cursor(&l, cur.index(), cur.affinity()).unwrap();
-        let clusters = line_clusters(&line);
-        let orig_x = primary_x_on_line(&clusters, l.is_rtl(), &line, cur.index());
+        let orig_x = primary_x_on_line(&line, l.is_rtl(), cur.index());
         let px = pill_edge(&l, &line, cur.index()).expect("pill edge present");
         let w = (orig_x + size) - orig_x;
         let expected_x0 = px;

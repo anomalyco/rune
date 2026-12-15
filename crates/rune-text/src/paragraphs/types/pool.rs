@@ -31,6 +31,7 @@ thread_local! {
         std::cell::RefCell::new(ParagraphVecPool::default());
 }
 
+#[cfg(test)]
 pub(crate) fn clear_paragraph_vec_pool() {
     PARAGRAPH_VEC_POOL
         .try_with(|cell| {

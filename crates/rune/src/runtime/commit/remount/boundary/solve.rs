@@ -569,9 +569,9 @@ impl Measurement<'_> {
         }
         #[cfg(test)]
         if env.inject_mid_pass_epoch_bump {
-            let next_lang = parley::fontique::Language::parse("ja").ok();
+            let next_lang = crate::text::Language::parse("ja").ok();
             if !text.set_language(next_lang) {
-                let _ = text.set_language(parley::fontique::Language::parse("ko").ok());
+                let _ = text.set_language(crate::text::Language::parse("ko").ok());
             }
         }
 

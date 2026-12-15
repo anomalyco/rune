@@ -217,6 +217,14 @@ impl InCanvasManager {
                     }
                 }
             }
+            WakeEvent::InhibitShortcuts(idx, on) => {
+                if let Some(Slot::Window(win)) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+                    win.handle().set_inhibit_shortcuts_state(on);
+                    if let Some(rt) = win.rt_mut() {
+                        let _ = rt.set_inhibit_shortcuts(on);
+                    }
+                }
+            }
             WakeEvent::SystemChrome(idx, chrome) => {
                 if let Some(Slot::Window(win)) = self.slots.get_mut(idx).and_then(Option::as_mut) {
                     win.handle().set_system_chrome_state(chrome);
@@ -274,6 +282,7 @@ impl InCanvasManager {
                                 rt.host.confirm_leave.take_change();
                                 let _ = rt.host.system_chrome.take_change();
                                 let _ = rt.host.window_keep_awake.take();
+                                let _ = rt.host.window_inhibit_shortcuts.take();
                                 rt.refuse_user_presence();
                                 (
                                     rt.host.window_frame.take(),

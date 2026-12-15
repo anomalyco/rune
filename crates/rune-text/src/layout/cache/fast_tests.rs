@@ -128,7 +128,7 @@ fn l1_warm_cache_preserves_strong_count_and_invalidates_on_evict_font_and_langua
     drop(after_font);
 
     // Language change invalidates L1 and reshapes.
-    let ja = parley::fontique::Language::parse("ja").ok();
+    let ja = crate::Language::parse("ja").ok();
     assert!(ts.set_language(ja));
     let after_lang = ts.layout_rich(text, &[], style, 1.0, Some(220.0));
     assert_eq!(ts.shaped, 4);

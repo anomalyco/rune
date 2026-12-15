@@ -126,6 +126,7 @@ impl Measurement<'_> {
         let mut extra_edr_read = false;
         let mut extra_shader_reads = Vec::new();
         let mut extra_network_read = false;
+        let mut extra_shortcuts_inhibit_read = false;
         let mut extra_layout_reads = layout_read::LayoutReads::new();
         #[cfg(test)]
         let mut built_order = Vec::with_capacity(plans.len());
@@ -190,6 +191,7 @@ impl Measurement<'_> {
                         cx::shader_status::note_shader_read(&mut extra_shader_reads, hash);
                     }
                     extra_network_read |= child_cx.network_status_read.get();
+                    extra_shortcuts_inhibit_read |= child_cx.shortcuts_inhibit_status_read.get();
                     for read in child_cx.layout_reads.into_inner() {
                         layout_read::note_read_at(
                             &mut extra_layout_reads,
@@ -297,6 +299,7 @@ impl Measurement<'_> {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= extra_network_read || replayed.network_status;
+        self.shortcuts_inhibit_status_read |= extra_shortcuts_inhibit_read || replayed.shortcuts_inhibit_status;
         for read in extra_layout_reads.into_iter().chain(replayed.layout) {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
@@ -676,6 +679,7 @@ impl Measurement<'_> {
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
+            shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
             clock_generation_read: None,
             view_wall_wake: None,
             app_drag_read: None,

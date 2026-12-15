@@ -483,11 +483,11 @@ impl RuntimeCore {
                 }
                 let masked_caret = || SnapshotCaret {
                     rect: Self::caret_rect_for_flow(
-                        flow, spec, mask_len, parley::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
+                        flow, spec, mask_len, crate::text::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
                     ),
                     line_index: Some(0),
                     byte_offset: Some(mask_len),
-                    anchor_x: Some((origin[0] + flow.caret(mask_len, parley::Affinity::Downstream, 0.0).x0 as f32 * tk) * inv_s),
+                    anchor_x: Some((origin[0] + flow.caret(mask_len, crate::text::Affinity::Downstream, 0.0).x0 as f32 * tk) * inv_s),
                 };
                 if e.focused && (a == b || e.is_composing()) && input_caret.is_some() {
                     carets.primary = Some(masked_caret());
@@ -536,7 +536,7 @@ impl RuntimeCore {
             }
             if e.focused && (a == b || e.is_composing()) && let Some(rect) = input_caret {
                 let drawn_byte = crate::runtime::caret_index(e, content).min(content.len());
-                let primary_aff = crate::text::affinity_to_parley(e.affinity);
+                let primary_aff = e.affinity;
                 let primary = if let Some(g) = inp.geometry.as_deref() {
                     geometry_snapshot_caret(g, content, drawn_byte, primary_aff, Some(rect), inp.caret_style, r, tk, s, inv_s)
                 } else {
@@ -559,7 +559,7 @@ impl RuntimeCore {
                         }
                     } else if e.focused && input_caret.is_some() {
                         let drawn_byte = e.display_index(sf).min(content.len());
-                        let aff = crate::text::affinity_to_parley(aff);
+                        let aff = aff;
                         let secondary = if let Some(g) = inp.geometry.as_deref() {
                             geometry_snapshot_caret(g, content, drawn_byte, aff, None, inp.caret_style, r, tk, s, inv_s)
                         } else {

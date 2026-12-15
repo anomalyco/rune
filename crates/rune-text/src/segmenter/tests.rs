@@ -691,24 +691,31 @@ mod win32_live {
                     dict_out.contains(&genitive_start) && dict_out.contains(&genitive_end),
                     "Burmese dictionary_words must preserve word boundaries around U+104F ({genitive_start}, {genitive_end}): {dict_out:?}",
                 );
-                let mut analyzer = parley_engine::Analyzer::new();
-                let mut analysis = parley_engine::Analysis::new();
-                analyzer.analyze(text, &parley_engine::AnalysisOptions::default(), &mut analysis);
-                let parley_words: Vec<usize> = text
+                let mut analyzer = crate::engine::Analyzer::default();
+                let mut analysis = crate::engine::Analysis::default();
+                analyzer.analyze(
+                    text,
+                    crate::engine::BaseDirection::Auto,
+                    crate::engine::AnalysisMode::default(),
+                    crate::engine::LineBreakConfig::default(),
+                    &[],
+                    &mut analysis,
+                );
+                let engine_words: Vec<usize> = text
                     .char_indices()
-                    .zip(analysis.char_info())
+                    .zip(analysis.info.iter())
                     .filter_map(|((byte, _), info)| info.is_word_boundary().then_some(byte))
                     .collect();
                 assert!(
-                    parley_words.contains(&genitive_start) && parley_words.contains(&genitive_end),
-                    "Parley word navigation must preserve Burmese boundaries around U+104F ({genitive_start}, {genitive_end}): {parley_words:?}",
+                    engine_words.contains(&genitive_start) && engine_words.contains(&genitive_end),
+                    "Engine word navigation must preserve Burmese boundaries around U+104F ({genitive_start}, {genitive_end}): {engine_words:?}",
                 );
             }
         }
     }
 
     #[test]
-    fn parley_wraps_spaceless_sea_paragraphs_at_narrow_width() {
+    fn engine_wraps_spaceless_sea_paragraphs_at_narrow_width() {
         let mut ts = crate::TextSystem::default();
         let style = rune_core::tok::TextStyle::new(15.0, 400.0).lh(22.0);
         for (lang, label, text) in [
@@ -755,9 +762,10 @@ fn manifest_omits_windows_baked_line_dictionaries_by_default() {
     let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-text/Cargo.toml");
     assert!(
-        manifest.contains(r#"segmenter-dictionaries = ["parley/complex-scripts"]"#),
-        "segmenter-dictionaries must remain opt-in and forward parley/complex-scripts"
+        manifest.contains("segmenter-dictionaries = []"),
+        "segmenter-dictionaries must remain opt-in without parley"
     );
+    assert!(!manifest.contains("parley"), "rune-text manifest must not depend on parley");
     let win_section = manifest
         .split(r#"[target.'cfg(target_os = "windows")'.dependencies]"#)
         .nth(1)
@@ -765,7 +773,7 @@ fn manifest_omits_windows_baked_line_dictionaries_by_default() {
         .expect("windows target dependency table");
     assert!(
         !win_section.contains("line-dictionaries"),
-        "default Windows build must delegate SEA line breaks to icu.dll instead of linking parley_engine/line-dictionaries"
+        "default Windows build must delegate SEA line breaks to icu.dll instead of linking baked line dictionaries"
     );
 }
 
@@ -877,7 +885,7 @@ mod macos_live {
     }
 
     #[test]
-    fn parley_wraps_spaceless_sea_paragraphs_at_narrow_width() {
+    fn engine_wraps_spaceless_sea_paragraphs_at_narrow_width() {
         let mut ts = crate::TextSystem::default();
         let style = rune_core::tok::TextStyle::new(15.0, 400.0).lh(22.0);
         for (label, text) in [

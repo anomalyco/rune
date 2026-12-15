@@ -300,7 +300,7 @@ pub(crate) struct InputVisualSnapshot {
     pub(crate) key: Option<String>,
     pub(crate) source: InputVisualSource,
     pub(crate) caret: usize,
-    pub(crate) affinity: crate::text::parley::Affinity,
+    pub(crate) affinity: crate::text::Affinity,
 }
 
 #[derive(Clone)]

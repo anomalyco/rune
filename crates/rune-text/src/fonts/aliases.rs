@@ -1,6 +1,6 @@
-//! Localized and alternate family-name aliases for `fontique::Collection`.
+//! Localized and alternate family-name aliases for `FontCollection`.
 //!
-//! `fontique::Collection::register_fonts` registers each face under its English-or-first family
+//! `FontCollection::register_fonts` registers each face under its English-or-first family
 //! name only (`TypographicFamily` ID 16, else `Family` ID 1). Platform font resolvers
 //! (DirectWrite, CoreText, fontconfig, Android `fonts.xml`) resolve a family by any of its
 //! localized or aliased names and return its font files, so registering those blobs alone leaves
@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-use parley::FontFamilyName;
+use crate::fonts::css::FontFamilyName;
 
 use super::collection::{FaceInfo as FontInfo, FamilyId, FontCollection as Collection};
 use skrifa::string::StringId;
@@ -80,7 +80,7 @@ struct SharedAliases {
 }
 
 /// Maps lowercase localized or alternate family names to the canonical family name registered in
-/// `fontique::Collection`.
+/// `FontCollection`.
 #[derive(Clone)]
 pub(crate) struct FamilyAliases {
     inner: FamilyAliasesInner,
@@ -101,7 +101,7 @@ impl Default for FamilyAliases {
 impl FamilyAliases {
     /// A shared alias map backed by an `Arc<RwLock<...>>` so aliases recorded when one window
     /// loads a system or runtime font are immediately visible to every sibling `TextSystem`
-    /// sharing the same `fontique::Collection`.
+    /// sharing the same `FontCollection`.
     pub(crate) fn new_shared() -> Self {
         Self {
             inner: FamilyAliasesInner::Shared(Arc::new(SharedAliases {
@@ -206,7 +206,7 @@ impl FamilyAliases {
                 self.insert(scratch, canonical, canonical_lower);
             }
         }
-        // Legacy ID 1: always read when ID 16 is absent (matching `fontique`'s family selection),
+        // Legacy ID 1: always read when ID 16 is absent (matching `FontCollection`'s family selection),
         // and also on base faces whose ID 1 carries the canonical family name without a subfamily
         // suffix (for fonts that set ID 16 only in English and put localized names in ID 1).
         let include_id1 = !has_typographic
@@ -332,7 +332,7 @@ impl FamilyAliases {
     }
 
     /// Rewrites any aliased `FontFamilyName::Named` entries in `families` to their canonical name
-    /// in `collection` so Parley resolves them directly.
+    /// in `collection` so shaping resolves them directly.
     pub(crate) fn resolve_family_names<'a>(
         &'a self,
         collection: &Collection,

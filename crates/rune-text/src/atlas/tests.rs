@@ -624,7 +624,7 @@ fn text_system_release_masks_frees_caches_and_keeps_compiled_icon_animations() {
     text.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
     assert!(!quads.is_empty());
     assert!(!text.atlas.data.is_empty());
-    assert!(text.glyph_cache.len() > 0);
+    assert!(layout.has_inline_mask_stamp());
 
     // Seed a colour glyph entry and an animated icon slot.
     let px = rune_image::pixels::Pixels::new();
@@ -644,8 +644,7 @@ fn text_system_release_masks_frees_caches_and_keeps_compiled_icon_animations() {
 
     assert!(text.atlas.data.is_empty());
     assert_eq!(text.atlas.glyph_entries(), 0);
-    assert_eq!(text.glyph_cache.len(), 0);
-    assert_eq!(text.glyph_cache.bytes(), 0);
+    // Next paint invalidates stale inline masks via bumped global_clock.
     assert!(text.color_glyphs.is_empty());
     assert!(text.color_pixels.is_empty());
     assert_eq!(text.color_bytes, 0);
@@ -912,7 +911,7 @@ fn text_system_release_hidden_frees_atlas_and_shaped_caches_and_reshapes_cleanly
     assert!(!quads.is_empty());
     assert!(text.atlas.data.capacity() > 0);
     assert!(text.cached_layout_count() > 0);
-    assert!(!text.glyph_cache.is_empty());
+    assert!(layout.has_inline_mask_stamp());
     let epoch_before = text.text_epoch();
     drop(layout);
 
@@ -923,7 +922,6 @@ fn text_system_release_hidden_frees_atlas_and_shaped_caches_and_reshapes_cleanly
     assert_eq!(text.atlas.icons.capacity(), 0);
     assert_eq!(text.cached_layout_count(), 0);
     assert_eq!(text.cached_elision_count(), 0);
-    assert!(text.glyph_cache.is_empty());
     assert_ne!(text.text_epoch(), epoch_before);
 
     let rebuilt = text.layout_rich("Release hidden caches", &[], style, 2.0, None);

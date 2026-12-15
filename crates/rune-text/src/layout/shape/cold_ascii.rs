@@ -52,7 +52,7 @@ impl PlainAsciiPlanKey {
 
 impl PlainAsciiLigated {
     #[inline]
-    fn as_slice(&self) -> Option<&[parley::FontFeature]> {
+    fn as_slice(&self) -> Option<&[crate::engine::Feature]> {
         match self {
             Self::None => None,
             Self::DefaultOn => Some(&crate::layout::span::LIGATURES_ON[..]),
@@ -64,7 +64,7 @@ impl PlainAsciiLigated {
         match self {
             Self::Custom(s) => s
                 .len()
-                .saturating_mul(std::mem::size_of::<parley::FontFeature>()),
+                .saturating_mul(std::mem::size_of::<crate::engine::Feature>()),
             Self::None | Self::DefaultOn => 0,
         }
     }
@@ -76,10 +76,10 @@ impl PlainAsciiReadyPlan {
         let features_bytes = self
             .features
             .len()
-            .saturating_mul(std::mem::size_of::<parley::FontFeature>());
+            .saturating_mul(std::mem::size_of::<crate::engine::Feature>());
         let unligated_bytes = self.unligated.as_deref().map_or(0, |u| {
             u.len()
-                .saturating_mul(std::mem::size_of::<parley::FontFeature>())
+                .saturating_mul(std::mem::size_of::<crate::engine::Feature>())
         });
         rc_hdr
             .saturating_add(std::mem::size_of::<Self>())
@@ -237,14 +237,6 @@ pub(crate) fn printable_ascii_fully_covered_rune(
         == PRINTABLE_ASCII_MASK
 }
 
-#[allow(dead_code)]
-fn cached_ascii_cmap_mask(
-    blob_id: u64,
-    face_index: u32,
-    charmap: &parley::fontique::Charmap<'_>,
-) -> u128 {
-    cached_ascii_cmap_mask_with(blob_id, face_index, |b| charmap.map(b))
-}
 
 fn cached_ascii_cmap_mask_with(
     blob_id: u64,
@@ -290,7 +282,7 @@ impl TextSystem {
     /// valid `cmap`, paired with its cached printable-ASCII (`0x20..=0x7E`) coverage bitmask.
     ///
     /// Queries only the explicit family stack (without script fallbacks) so any face covering all
-    /// ASCII bytes in the paragraph matches `parley`'s per-cluster `FontSelector` identically.
+    /// ASCII bytes in the paragraph matches per-cluster font selection identically.
     fn resolve_plain_ascii_font_hint(
         &mut self,
         families: &[FontFamilyName<'_>],
@@ -375,7 +367,7 @@ impl TextSystem {
         }
         let resolved_features = self.feature_cache.resolve(style.features, element_features);
         let features_slice = resolved_features.features();
-        let features: Box<[parley::FontFeature]> = if features_slice.is_empty() {
+        let features: Box<[crate::engine::Feature]> = if features_slice.is_empty() {
             Box::default()
         } else {
             Box::from(features_slice)
@@ -476,9 +468,8 @@ impl TextSystem {
         }
         let plan = self.resolve_plain_ascii_plan(style, spec.element_features, mono_style)?;
         let sans = plan.sans.as_ref();
-        if keep != Keep::Secret && text.len() > crate::layout::cache::LAYOUT_CX_RESET_TEXT_BYTES {
-            self.layout_cx_scratch
-                .step(crate::layout::cache::LayoutCxScratchEvent::OversizedShape);
+        if keep != Keep::Secret && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES {
+            self.engine_scratch.note_oversized_shape();
         }
         let (mut layout_rc, recycled_cap, from_ephemeral) = if keep == Keep::Secret {
             (Rc::new(BrokenParagraph::default()), 0, false)
@@ -517,7 +508,7 @@ impl TextSystem {
             crate::engine::VerticalAlign::BASELINE
         };
         default_span.letter_spacing = style.tracking * scale;
-        default_span.locale = super::compose::map_language(self.language);
+        default_span.locale = self.language;
         default_span.features = &default_feats;
         default_span.variations = &default_vars;
         default_span.overflow_wrap = spec.wrap_anywhere;

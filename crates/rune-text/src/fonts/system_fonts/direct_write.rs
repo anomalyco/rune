@@ -488,7 +488,7 @@ impl IDWriteTextAnalysisSource_Impl for Source_Impl {
 #[cfg(test)]
 mod tests {
     use crate::PositionedItem;
-    use parley::fontique::Language;
+    use crate::fonts::locale::Language;
     use rune_core::tok::{Family, TextStyle};
     use windows::core::{BOOL, HSTRING};
 

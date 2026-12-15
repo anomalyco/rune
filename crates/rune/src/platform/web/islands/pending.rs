@@ -23,6 +23,7 @@ pub(crate) struct PendingIsland {
     pub(super) click_through_empty: bool,
     pub(super) preserve_host_focus: bool,
     pub(super) keep_awake: bool,
+    pub(super) inhibit_shortcuts: bool,
     pub(super) confirm_leave: bool,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
@@ -99,6 +100,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let click_through_empty = app.click_through_empty;
     let preserve_host_focus = app.preserve_host_focus;
     let keep_awake = app.keep_awake;
+    let inhibit_shortcuts = app.inhibit_shortcuts;
     let confirm_leave = app.confirm_leave;
     let ambient_period = app.ambient_period;
     let unfocused_period = app.unfocused_period;
@@ -127,6 +129,7 @@ pub(crate) fn pending_from_app<S: 'static>(
         Some(window_key.clone()),
         automation,
         keep_awake,
+        inhibit_shortcuts,
         #[cfg(debug_assertions)]
         restore_key,
     );
@@ -142,6 +145,7 @@ pub(crate) fn pending_from_app<S: 'static>(
         click_through_empty,
         preserve_host_focus,
         keep_awake,
+        inhibit_shortcuts,
         confirm_leave,
         ambient_period,
         unfocused_period,
@@ -185,6 +189,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let click_through_empty = island.click_through_empty;
     let preserve_host_focus = island.preserve_host_focus;
     let keep_awake = defaults.keep_awake;
+    let inhibit_shortcuts = defaults.inhibit_shortcuts;
     let web_idle_surface_reconfigure = island.web_idle_surface_reconfigure.unwrap_or(defaults.web_idle_surface_reconfigure);
     let cpu_first = super::super::web_math::cpu_canvas::resolve_island_cpu_first(island.cpu_first, defaults.cpu_first);
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
@@ -234,6 +239,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         click_through_empty,
         preserve_host_focus,
         keep_awake,
+        inhibit_shortcuts,
         confirm_leave: false,
         ambient_period: None,
         unfocused_period: None,

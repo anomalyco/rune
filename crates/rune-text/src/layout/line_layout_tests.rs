@@ -2,7 +2,7 @@
 //! and per-line `nowrap` control across `Single` and `ParagraphLayout` flows.
 
 use crate::{Alignment, PositionedItem};
-use parley::layout::Affinity;
+use crate::Affinity;
 use rune_core::tok::{Family, TextStyle};
 
 use crate::{Flow, HangingIndent, LineLayout, TextDir, TextInput, TextLayout, TextSystem};

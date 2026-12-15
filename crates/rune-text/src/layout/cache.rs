@@ -125,7 +125,7 @@ impl<T> Cache<T> {
         (self.bytes.min(usize::MAX as u64) as usize).saturating_add(self.map_bytes())
     }
 
-    /// Recycled `parley::Layout` pool capacity currently held by this cache.
+    /// Recycled `BrokenParagraph` pool capacity currently held by this cache.
     #[inline]
     pub(crate) fn recycled_bytes(&self) -> usize {
         self.recycle.as_ref().map_or(0, |p| p.bytes())
@@ -794,7 +794,7 @@ pub(crate) fn single_line_advance(layout: &BrokenParagraph, text: &str, eligible
 }
 
 /// Fallback byte estimate for unshaped capacity targets (`take_recycled`), `ParagraphLayout`
-/// unit accounting, and synthetic unit tests when no shaped `parley::BrokenParagraph` is available.
+/// unit accounting, and synthetic unit tests when no shaped `BrokenParagraph` is available.
 const LAYOUT_PER_BYTE: usize = 40;
 const LAYOUT_BASE: usize = 1280;
 
@@ -809,7 +809,6 @@ pub(super) fn estimate_layout_bytes(text_len: usize) -> usize {
 mod evict;
 use evict::{evict_shared_slru, evict_to};
 pub(crate) use evict::{
-    LAYOUT_CX_RESET_TEXT_BYTES, LayoutCxScratch, LayoutCxScratchEffect, LayoutCxScratchEvent,
     STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES,
 };
 

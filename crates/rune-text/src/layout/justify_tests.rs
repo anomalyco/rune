@@ -101,7 +101,7 @@ fn no_wrap_ranges_never_break_and_a_cursor_lands_where_the_glyphs_are() {
         }
         // Parley places the cursor from the same justified advances it draws.
         let byte = text.find("paragraph,").unwrap();
-        let cursor = crate::Cursor::from_byte_index(&layout, byte, parley::Affinity::Downstream);
+        let cursor = crate::Cursor::from_byte_index(&layout, byte, crate::Affinity::Downstream);
         let x = cursor.geometry(&layout, 1.0).x0 as f32;
         let back = crate::Cursor::from_point(&layout, x + 1.0, cursor.geometry(&layout, 1.0).y0 as f32 + 2.0);
         assert_eq!(back.index(), byte, "{width}");

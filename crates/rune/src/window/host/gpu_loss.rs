@@ -119,6 +119,7 @@ impl Host {
         if self.terminal_loss.enter() {
             return;
         }
+        self.release_shortcuts_inhibit();
         if let Some((gpu, _)) = self.gpu.as_ref() {
             self.terminal_loss.detach_gpu(gpu);
             if gpu.is_lost() && self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, gpu)) {

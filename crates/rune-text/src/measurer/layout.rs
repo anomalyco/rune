@@ -1,6 +1,6 @@
 //! Device-pixel query and geometry implementation for [`CustomTextLayout`].
 
-use parley::layout::Affinity;
+use crate::Affinity;
 use crate::BoundingBox;
 use rune_core::tok::TextStyle;
 

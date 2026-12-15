@@ -74,6 +74,19 @@ pub(crate) fn apply_fullscreen(rt: &mut RuntimeCore, event: &serde_json::Value) 
     true
 }
 
+pub(crate) fn parse_shortcuts_inhibit_status(event: &serde_json::Value) -> crate::ShortcutsInhibitStatus {
+    match event["status"].as_str() {
+        Some("active") => crate::ShortcutsInhibitStatus::Active,
+        Some("permission_required") => crate::ShortcutsInhibitStatus::PermissionRequired,
+        Some("unsupported") => crate::ShortcutsInhibitStatus::Unsupported,
+        _ => crate::ShortcutsInhibitStatus::Inactive,
+    }
+}
+
+pub(crate) fn apply_shortcuts_inhibit(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+    rt.sync_shortcuts_inhibit_status(parse_shortcuts_inhibit_status(event))
+}
+
 pub(crate) fn apply_contrast(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
     let colors = parse_contrast(&event["colors"]);
     let increased = event["increased"].as_bool().unwrap_or(false) || colors.is_some();

@@ -195,6 +195,7 @@ pub(in crate::paragraphs) fn evict_model_edit_hints(model_id: u64) {
         .ok();
 }
 
+#[cfg(test)]
 pub(in crate::paragraphs) fn clear_edit_hints() {
     EDIT_HINTS
         .try_with(|cell| {

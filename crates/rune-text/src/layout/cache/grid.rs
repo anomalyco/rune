@@ -209,10 +209,6 @@ impl GridLayoutCache {
         self.clock = clock;
     }
 
-    #[inline]
-    pub(crate) fn values(&self) -> std::collections::hash_map::Values<'_, u64, Entry<Rc<BrokenParagraph>>> {
-        self.inner.values()
-    }
 }
 
 #[cfg(test)]

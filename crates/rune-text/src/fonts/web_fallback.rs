@@ -6,7 +6,8 @@
 
 use std::ops::Range;
 
-use parley::{FontFamilyName, GenericFamily};
+use crate::fonts::css::FontFamilyName;
+use crate::fonts::locale::GenericFamily;
 
 /// Internal synthetic family appended to every web stack so runs no loaded SFNT face covers
 /// delegate cleanly to the browser's font stack (`platform_face`).

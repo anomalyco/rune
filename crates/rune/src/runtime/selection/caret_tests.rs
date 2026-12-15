@@ -672,8 +672,8 @@ fn single_line_caret_cache_reuses_across_follow_cx_caret_input_caret_and_paint()
     let (spec, laid, inp) = (n.text().unwrap(), n.text_layout().unwrap(), n.input.as_ref().unwrap());
     let byte = crate::runtime::caret_index(&inp.edit, spec.display_str(Some(inp)));
     let size = crate::CaretStyle::DEFAULT_WIDTH * rt.env.scale;
-    let cached = rt.edit.single_line_caret_box(&rt.text, laid, inp, false, byte, parley::Affinity::Upstream, size);
-    let uncached = laid.view().caret(byte, parley::Affinity::Upstream, size);
+    let cached = rt.edit.single_line_caret_box(&rt.text, laid, inp, false, byte, crate::text::Affinity::Upstream, size);
+    let uncached = laid.view().caret(byte, crate::text::Affinity::Upstream, size);
     assert_eq!(
         [cached.x0.to_bits(), cached.y0.to_bits(), cached.x1.to_bits(), cached.y1.to_bits()],
         [uncached.x0.to_bits(), uncached.y0.to_bits(), uncached.x1.to_bits(), uncached.y1.to_bits()],
@@ -739,27 +739,27 @@ fn single_line_caret_cache_invalidation_and_bypass_matrix() {
     assert!(!rt.edit.has_single_caret_cache(), "rest() must clear single_caret_cache");
     rt.text.forget_stamp_for_test(&rc);
     let _ = rt.edit.take_single_caret_stats();
-    let bb_unstamped = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, false, 3, parley::Affinity::Downstream, size);
+    let bb_unstamped = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, false, 3, crate::text::Affinity::Downstream, size);
     assert_eq!(rt.edit.take_single_caret_stats(), (0, 0, 1), "unstamped layout must bypass");
     assert!(!rt.edit.has_single_caret_cache(), "unstamped bypass must not populate cache");
-    assert_eq!(bb_bits(bb_unstamped), bb_bits(laid.view().caret(3, parley::Affinity::Downstream, size)));
+    assert_eq!(bb_bits(bb_unstamped), bb_bits(laid.view().caret(3, crate::text::Affinity::Downstream, size)));
 
     // 2. Restamped LayoutId invalidates prior entry and repopulates on miss.
     rt.text.restamp_for_test(&rc);
     let _ = rt.edit.take_single_caret_stats();
-    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, false, 3, parley::Affinity::Downstream, size);
+    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, false, 3, crate::text::Affinity::Downstream, size);
     assert_eq!(rt.edit.take_single_caret_stats(), (0, 1, 0));
     rt.text.restamp_for_test(&rc);
     let _ = rt.edit.take_single_caret_stats();
-    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, false, 3, parley::Affinity::Downstream, size);
+    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, false, 3, crate::text::Affinity::Downstream, size);
     assert_eq!(rt.edit.take_single_caret_stats(), (0, 1, 0), "restamped LayoutId must miss");
-    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, false, 3, parley::Affinity::Downstream, size);
+    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, false, 3, crate::text::Affinity::Downstream, size);
     assert_eq!(rt.edit.take_single_caret_stats(), (1, 0, 0), "same restamped LayoutId must hit");
 
     // 3. Byte change and caret width/size change invalidate the cache.
-    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, false, 4, parley::Affinity::Downstream, size);
+    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, false, 4, crate::text::Affinity::Downstream, size);
     assert_eq!(rt.edit.take_single_caret_stats(), (0, 1, 0), "byte change must miss");
-    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, false, 4, parley::Affinity::Downstream, size + 2.0);
+    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, false, 4, crate::text::Affinity::Downstream, size + 2.0);
     assert_eq!(rt.edit.take_single_caret_stats(), (0, 1, 0), "size change must miss");
 
     // 4. Scale change invalidates via both size_bits and new LayoutId.
@@ -777,12 +777,12 @@ fn single_line_caret_cache_invalidation_and_bypass_matrix() {
     let wrap_byte = wrapped_rc.get(0).unwrap().text_range().end;
     let wrapped_laid = crate::text::TextLayout::Single(wrapped_rc);
     let _ = rt.edit.take_single_caret_stats();
-    let bb_down = rt.edit.single_line_caret_box(&rt.text, &wrapped_laid, &inp, false, wrap_byte, parley::Affinity::Downstream, 3.0);
-    let bb_up = rt.edit.single_line_caret_box(&rt.text, &wrapped_laid, &inp, false, wrap_byte, parley::Affinity::Upstream, 3.0);
+    let bb_down = rt.edit.single_line_caret_box(&rt.text, &wrapped_laid, &inp, false, wrap_byte, crate::text::Affinity::Downstream, 3.0);
+    let bb_up = rt.edit.single_line_caret_box(&rt.text, &wrapped_laid, &inp, false, wrap_byte, crate::text::Affinity::Upstream, 3.0);
     assert_eq!(rt.edit.take_single_caret_stats(), (0, 2, 0), "multi-line layout must not alias Upstream and Downstream");
     assert_ne!(bb_bits(bb_down), bb_bits(bb_up), "soft-wrap boundary Downstream and Upstream boxes must differ");
-    assert_eq!(bb_bits(bb_down), bb_bits(wrapped_laid.view().caret(wrap_byte, parley::Affinity::Downstream, 3.0)));
-    assert_eq!(bb_bits(bb_up), bb_bits(wrapped_laid.view().caret(wrap_byte, parley::Affinity::Upstream, 3.0)));
+    assert_eq!(bb_bits(bb_down), bb_bits(wrapped_laid.view().caret(wrap_byte, crate::text::Affinity::Downstream, 3.0)));
+    assert_eq!(bb_bits(bb_up), bb_bits(wrapped_laid.view().caret(wrap_byte, crate::text::Affinity::Upstream, 3.0)));
 
     // 6. Blur bypasses without touching the cache; clear_secret_clipboard explicitly clears it.
     assert!(rt.edit.has_single_caret_cache());
@@ -794,7 +794,7 @@ fn single_line_caret_cache_invalidation_and_bypass_matrix() {
     assert!(rt.edit.has_single_caret_cache(), "blur bypass must not overwrite existing cache");
     let mut blurred_inp = inp.clone();
     blurred_inp.edit.focused = false;
-    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &blurred_inp, false, 3, parley::Affinity::Downstream, size);
+    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &blurred_inp, false, 3, crate::text::Affinity::Downstream, size);
     assert_eq!(rt.edit.take_single_caret_stats(), (0, 0, 1), "direct blurred query must bypass");
 
     rt.update(|_, tx| tx.clear_secret_clipboard());
@@ -803,7 +803,7 @@ fn single_line_caret_cache_invalidation_and_bypass_matrix() {
 
     // 7. Redacted flag, .secure(), and multi-line input bypass without populating cache.
     let _ = rt.edit.take_single_caret_stats();
-    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, true, 3, parley::Affinity::Downstream, size);
+    let _ = rt.edit.single_line_caret_box(&rt.text, &laid, &inp, true, 3, crate::text::Affinity::Downstream, size);
     assert_eq!(rt.edit.take_single_caret_stats(), (0, 0, 1), "redacted must bypass");
     assert!(!rt.edit.has_single_caret_cache(), "redacted bypass must not write cache");
 

@@ -563,6 +563,7 @@ impl Running {
             Some("motion") => if !pe::apply_motion(self.app.rt_mut(), event) { return false; },
             Some("transparency") => if !pe::apply_transparency(self.app.rt_mut(), event) { return false; },
             Some("fullscreen") => if !pe::apply_fullscreen(self.app.rt_mut(), event) { return false; },
+            Some("shortcuts_inhibit") => if !pe::apply_shortcuts_inhibit(self.app.rt_mut(), event) { return false; },
             Some("languages") => if !pe::apply_languages(self.app.rt_mut(), event) { return false; },
             Some("clock_change") => if !self.app.apply_clock_change(event) { return false; },
             Some("hour_cycle") => if !pe::apply_hour_cycle(self.app.rt_mut(), event) { return false; },

@@ -1,5 +1,5 @@
 //! Text shaping, layout, font discovery, glyph rasterization, outline filling and icon rendering
-//! for Rune: Parley layout (wrapping, rich spans, registered families) over embedded and system
+//! for Rune: first-party two-stage shaping & line-breaking layout (wrapping, rich spans, registered families) over embedded and system
 //! fonts, with skrifa, zeno and platform pipelines rasterising glyphs and SVG icons into one greyscale
 //! atlas. Apps normally reach this crate through `rune::text`.
 //!
@@ -14,8 +14,8 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use fonts::collection::{FamilyId, FontCollection as Collection};
-use fonts::locale::{FallbackKey, Script};
-use parley::{FontContext, FontFamilyName};
+use fonts::locale::FallbackKey;
+use fonts::css::FontFamilyName;
 use skrifa::FontRef;
 
 use rune_core::color::Color;
@@ -445,7 +445,12 @@ pub use paragraphs::TextFlow;
 pub use paragraphs::TextLayout;
 pub use paragraphs::common_end;
 pub use paragraphs::common_start;
-pub use parley;
+#[doc(hidden)]
+pub use fonts::blob::FontBlob;
+#[doc(hidden)]
+pub use fonts::collection::FontCollection;
+#[doc(hidden)]
+pub use fonts::locale::{GenericFamily, Language, Script, Synthesis};
 #[doc(hidden)]
 pub use positioned::PositionedA11yChunk;
 #[doc(hidden)]
@@ -478,7 +483,7 @@ pub use whitespace::collapse_whitespace_owned;
 use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, IconKey, Rasterized};
 #[cfg(test)]
 use atlas::MAX_STEADY_PAGES;
-use atlas::{glyph_cache, glyph_emit};
+use atlas::glyph_emit;
 use atlas::glyph_emit::Face;
 use fonts::hidden_axes::hidden_axes;
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
@@ -503,25 +508,7 @@ use layout::span::{HIDDEN_SIZE, PILL_BARE, PILL_BOX, SPAN_BOX, pill_index};
 use layout::{cursor, hash, line_break, line_metrics, span};
 use raster::{macos, support, windfoil, windows};
 
-/// Lossless conversion from Rune's engine-independent [`Affinity`] to Parley's `Affinity`.
-#[doc(hidden)]
-#[inline]
-pub const fn affinity_to_parley(affinity: Affinity) -> parley::Affinity {
-    match affinity {
-        Affinity::Downstream => parley::Affinity::Downstream,
-        Affinity::Upstream => parley::Affinity::Upstream,
-    }
-}
 
-/// Lossless conversion from Parley's `Affinity` to Rune's engine-independent [`Affinity`].
-#[doc(hidden)]
-#[inline]
-pub const fn affinity_from_parley(affinity: parley::Affinity) -> Affinity {
-    match affinity {
-        parley::Affinity::Downstream => Affinity::Downstream,
-        parley::Affinity::Upstream => Affinity::Upstream,
-    }
-}
 
 /// Lean of a synthetic oblique, in degrees, for faces with no italic.
 const SYNTHETIC_OBLIQUE: u8 = 12;
@@ -530,10 +517,7 @@ const SYNTHETIC_OBLIQUE: u8 = 12;
 
 pub struct TextSystem {
     pub(crate) fonts: Collection,
-    #[allow(dead_code)]
-    font_cx: FontContext,
     engine_scratch: layout::shaper_gauge::TrackedEngineScratch,
-    layout_cx_scratch: layout::cache::LayoutCxScratch,
     layouts: Cache<Rc<BrokenParagraph>>,
     /// Bounded LRU cache for non-redacted `layout_grid_spec` (`GridRow`) layouts, isolated from
     /// `layouts`, `shapes`, and `layout_ids`.
@@ -576,7 +560,7 @@ pub struct TextSystem {
     /// The `choose_families` change these slots follow.
     chosen: u64,
     /// The language text shapes in, and the `set_language` change it follows.
-    language: Option<parley::fontique::Language>,
+    language: Option<fonts::locale::Language>,
     language_epoch: u64,
     /// How many of the faces a web app adds after its first frame it registered (`full_faces`).
     faces_taken: usize,
@@ -631,7 +615,7 @@ pub struct TextSystem {
     fallbacks: system_fonts::Fallbacks,
     /// The loaded system faces' families, for the face DirectWrite picks (`system_weight`).
     system_faces: system_weight::Faces,
-    /// Localized and alternate family-name aliases mapping into `font_cx.collection`.
+    /// Localized and alternate family-name aliases mapping into `self.fonts`.
     family_aliases: fonts::aliases::FamilyAliases,
     /// Cached resolved base family stacks and reusable per-shape scratch buffers (`layout::shape_styles`).
     family_stacks: layout::shape_styles::FamilyStackCache,
@@ -647,11 +631,11 @@ pub struct TextSystem {
     /// The faces the platform draws colour glyphs from (`raster::color_glyph`), a bounded few.
     color_faces: raster::color_glyph::ColorFaces,
     color_pixels: Vec<rune_image::pixels::Pixels>,
-    /// Per-slot drawn-this-frame flags parallel to `color_pixels`, touched in O(1) by `GlyphCache`
+    /// Per-slot drawn-this-frame flags parallel to `color_pixels`, touched in O(1) by inline mask
     /// replays without hashing `color_glyphs`.
     color_used: Vec<bool>,
     /// Monotonic counter bumped whenever `color_pixels` indices compact or clear, invalidating
-    /// cached colour glyph slots in `GlyphCache`.
+    /// cached inline colour glyph slots on `BrokenParagraph`.
     color_epoch: u64,
     color_bytes: usize,
     color_gauge: procwatch::Lease,
@@ -690,13 +674,13 @@ pub struct TextSystem {
     /// The `trak` table of the first font of a family slot at a weight, upright or italic.
     primary_traks: FxHashMap<(Family, u32, bool), Option<Rc<Trak>>>,
     /// The hidden-axis coordinates (`hidden_axes`) of the same first font.
-    primary_axes: FxHashMap<(Family, u32, bool), Rc<[parley::FontVariation]>>,
+    primary_axes: FxHashMap<(Family, u32, bool), Rc<[engine::Variation]>>,
     /// CoreGraphics' glyph pipeline for `smoothing`, and its per-ink state.
     apple: macos::smoothing::Smoothing,
     /// DirectWrite for `FontSmoothing::DirectWrite`, and its per-ink state.
     windows: windows::Rasterizer,
-    #[doc(hidden)]
-    pub glyph_cache: glyph_cache::GlyphCache,
+    /// Wrapping frame counter used by inline `BrokenParagraph` zoom-in-motion bypass.
+    frame_counter: u16,
     /// Device px `[x, y]` the next glyphs glide from their resting pixel ([`Self::set_glide`]).
     glide: [f32; 2],
     /// How the glyphs placed next draw ([`Self::begin_text`], [`Self::set_emit`]).

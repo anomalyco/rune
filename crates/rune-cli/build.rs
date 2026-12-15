@@ -14,7 +14,6 @@ const FALLBACK_PATCHES: &[&str] = &[
     "wgpu",
     "wgpu-hal",
     "naga",
-    "parley_engine",
 ];
 
 fn env(key: &str) -> OsString {

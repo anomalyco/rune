@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use parley::FontFamilyName;
+use crate::fonts::css::FontFamilyName;
 use rune_core::tok::{Family, OpticalSize, TextStyle};
 
 use crate::engine::{
@@ -555,7 +555,6 @@ impl TextSystem {
             if let Some(sk_remove) = source_key
                 && let Some(old) = self.layouts.remove(&sk_remove)
             {
-                self.glyph_cache.forget(&old.value);
                 let pass = old.prepared_pass();
                 let promoted = old.is_promoted() || old.used != g;
                 let min_cost = old.cost as usize;

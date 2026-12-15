@@ -515,7 +515,7 @@ impl Host {
 
         let outcome = result?;
         if outcome.trace_finished {
-            self.idle_inhibit.release();
+            self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             self.finish_host();
             return Ok(outcome);
         }

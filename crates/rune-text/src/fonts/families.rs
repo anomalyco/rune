@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parley::FontFamilyName;
+use crate::fonts::css::FontFamilyName;
 use crate::BrokenParagraph;
 use rune_core::tok::Family;
 use skrifa::string::StringId;
@@ -361,7 +361,6 @@ impl TextSystem {
         self.primary_axes.clear();
         self.primary_family_features.clear();
         self.family_feature_blobs.clear();
-        self.glyph_cache.clear();
     }
 
     /// Drops every layout, run and measurement shaped so far, for new families or a new
@@ -461,7 +460,7 @@ impl TextSystem {
         let mut find = |f: FontFamilyName<'_>| -> Option<String> {
             let id = match f {
                 FontFamilyName::Named(name) => self.family_aliases.resolve_id(&self.fonts, &name),
-                FontFamilyName::Generic(generic) => self.fonts.generic_families(generic.into()).into_iter().next(),
+                FontFamilyName::Generic(generic) => self.fonts.generic_families(generic).into_iter().next(),
             }?;
             self.fonts.family_name(id).map(|s| s.to_string())
         };

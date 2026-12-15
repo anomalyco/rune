@@ -120,7 +120,7 @@ fn pill_chips_keep_room_and_never_overlap_at_wraps() {
         }
         for (p, c) in pills.iter().zip(&chips) {
             for (at, before) in [(p.start as usize, true), (p.end as usize, false)] {
-                let cur = crate::Cursor::from_byte_index(&layout, at, parley::Affinity::Downstream);
+                let cur = crate::Cursor::from_byte_index(&layout, at, crate::Affinity::Downstream);
                 let x = cursor_geometry(&cur, &layout, 1.0).x0;
                 let line = line_of(at.min(content.len() - 1));
                 if line == line_of(p.start as usize) {

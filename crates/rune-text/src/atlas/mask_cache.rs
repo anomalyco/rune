@@ -303,8 +303,8 @@ impl Saving {
 #[derive(Default)]
 pub(crate) struct Masks {
     offered: Option<Arc<MaskCache>>,
-    /// Each font's (blob id's) bytes and their identity, once worked out.
-    fonts: FxHashMap<u64, (parley::fontique::Blob<u8>, Option<u64>)>,
+    /// Cached 64-bit identity hash per font blob ID (zero `FontBlob` `Arc` retention).
+    font_hashes: FxHashMap<u64, u64>,
     /// Each icon the atlas was asked for (its `icons` key), by the key a write stores it under.
     icons: FxHashMap<super::IconKey, StableKey>,
     /// Reusable live-font scratch set for `TextSystem::trim_masks` so repeat `rest()` calls
@@ -352,15 +352,15 @@ impl Masks {
         }
     }
 
-    /// Retires font blobs whose masks, colour glyphs, and outline records are no longer live.
+    /// Retires font identity hashes whose masks, colour glyphs, and outline records are no longer live.
     pub(crate) fn retain_fonts(&mut self, live: &FxHashSet<u64>) {
-        if self.fonts.is_empty() {
+        if self.font_hashes.is_empty() {
             return;
         }
-        self.fonts.retain(|id, _| live.contains(id));
-        let cap = self.fonts.len().saturating_mul(2).max(8);
-        if self.fonts.capacity() > crate::hash_usable_cap(cap) {
-            self.fonts.shrink_to(cap);
+        self.font_hashes.retain(|id, _| live.contains(id));
+        let cap = self.font_hashes.len().saturating_mul(2).max(8);
+        if self.font_hashes.capacity() > crate::hash_usable_cap(cap) {
+            self.font_hashes.shrink_to(cap);
         }
     }
 }
@@ -406,7 +406,7 @@ struct Snapshot {
     gpu_coords: FxHashMap<(u64, u32, u64), Box<[i16]>>,
     /// CoreGraphics pipeline snapshot when any `Item::GpuMask` uses `OutlineHint::CoreGraphics`.
     apple_pipeline: Option<ApplePipeline>,
-    fonts: FxHashMap<u64, (parley::fontique::Blob<u8>, Option<u64>)>,
+    fonts: FxHashMap<u64, (crate::fonts::blob::FontBlob, Option<u64>)>,
     earlier: Option<Arc<MaskCache>>,
 }
 

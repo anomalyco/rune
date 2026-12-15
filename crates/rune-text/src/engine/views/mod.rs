@@ -407,6 +407,7 @@ impl<'a> GlyphRunView<'a> {
     }
 
     #[inline] pub fn index(self) -> usize { self.item_pos }
+    #[inline] pub fn raw_run_index(self) -> u32 { self.run_index }
     #[inline] pub fn bidi_level(self) -> BidiLevel { self.item.bidi_level() }
     #[inline] pub fn is_rtl(self) -> bool { self.item.bidi_level().is_rtl() }
     #[inline] pub fn font_size(self) -> f32 { self.broken.shaped.runs[self.run_index as usize].font_size }

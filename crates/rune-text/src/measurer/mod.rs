@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::{Alignment, BaseDirection};
-use parley::layout::Affinity;
+use crate::Affinity;
 use rune_core::tok::TextStyle;
 
 mod hit;
@@ -59,7 +59,7 @@ pub enum PlainAlign {
 
 impl PlainAlign {
     #[inline]
-    pub(crate) fn from_parley(align: Alignment) -> Option<Self> {
+    pub(crate) fn from_alignment(align: Alignment) -> Option<Self> {
         match align {
             Alignment::Start | Alignment::Left => Some(Self::Start),
             Alignment::Center => Some(Self::Center),
@@ -347,7 +347,7 @@ impl TextSystem {
         if !is_plain_measurable(spec, align) {
             return None;
         }
-        let plain_align = PlainAlign::from_parley(align)?;
+        let plain_align = PlainAlign::from_alignment(align)?;
         let req = TextMeasureRequest {
             display: spec.content,
             style: spec.style,
@@ -379,7 +379,7 @@ impl TextSystem {
         scale: f32,
     ) -> Option<MeasuredText> {
         let measurer = self.measurer.as_ref()?;
-        let plain_align = PlainAlign::from_parley(align)?;
+        let plain_align = PlainAlign::from_alignment(align)?;
         let req = TextMeasureRequest {
             display: text,
             style,

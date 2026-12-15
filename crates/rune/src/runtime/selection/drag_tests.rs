@@ -186,7 +186,7 @@ fn byte_edge<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f32) 
     let s = rt.env.scale;
     let rect = rt.drawn_box(i);
     let [ox, oy] = links::origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
-    let bb = flow.caret(disp, parley::Affinity::Downstream, 1.5 * s);
+    let bb = flow.caret(disp, crate::text::Affinity::Downstream, 1.5 * s);
     (ox + bb.x0 as f32 / s + 0.25, oy + ((bb.y0 + bb.y1) * 0.5) as f32 / s)
 }
 

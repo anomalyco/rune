@@ -7,7 +7,7 @@
 //! families (`Inter`) and non-emoji symbol fallbacks gives prose, keycaps, and inline code one
 //! consistent, baseline-matched glyph set.
 
-use parley::FontFamilyName;
+use crate::fonts::css::FontFamilyName;
 
 use crate::fonts::collection::FamilyId;
 
