@@ -40,7 +40,7 @@
 //! `<video>` feeds decoded pictures to the GPU. Same-origin or CORS-enabled URLs are supported;
 //! custom headers are not, and audible playback typically needs a user gesture.
 //!
-//! Other platforms report [`PlayerState::Failed`] and draw a neutral placeholder for video.
+//! Other platforms report [`PlayerState::Failed`] and leave the video surface empty (transparent unless given an explicit fill).
 
 #[cfg(any(target_os = "android", test))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]

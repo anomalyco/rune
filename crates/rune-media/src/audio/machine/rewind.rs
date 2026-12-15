@@ -65,7 +65,10 @@ pub(super) fn pause_to(
             pending,
             ..
         } => pause_pending(pending, segment_base, written, snapped),
-        Phase::Paused { .. } | Phase::Ended { .. } | Phase::DeviceLost { .. } => {
+        Phase::Paused { .. }
+        | Phase::Interrupted { .. }
+        | Phase::Ended { .. }
+        | Phase::DeviceLost { .. } => {
             return Effects::none();
         }
     };
@@ -102,7 +105,9 @@ pub(super) fn finish_pause_rewind(phase: &mut Phase, latency: u64) -> Effects<Ef
             pending,
             ..
         } => (heard, pending, Some((segment_base, anchor_heard))),
-        Phase::Ended { .. } | Phase::DeviceLost { .. } => return Effects::none(),
+        Phase::Interrupted { .. } | Phase::Ended { .. } | Phase::DeviceLost { .. } => {
+            return Effects::none();
+        }
     };
     let Some(PendingDevice::PauseRewind {
         total_written,
@@ -135,6 +140,7 @@ fn rebind_effects(format_changed: bool, unheard: u64, event: Effect) -> Effects<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rebind_phase(
     phase: &mut Phase,
     now: Instant,
@@ -142,6 +148,7 @@ pub(super) fn rebind_phase(
     new_rate: u32,
     channels: u16,
     format_changed: bool,
+    pull_mode: bool,
 ) -> Effects<Effect> {
     let event = Effect::Emit(AudioEvent::DeviceChanged {
         sample_rate: new_rate,
@@ -185,7 +192,9 @@ pub(super) fn rebind_phase(
                 Some(PendingDevice::PauseRewind { total_written, .. }) => total_written,
                 _ => segment_base.saturating_add(written),
             };
-            *phase = if draining {
+            let unheard = total.saturating_sub(snapped);
+            let keep_draining = draining && !(pull_mode && unheard > 0);
+            *phase = if keep_draining {
                 Phase::Draining {
                     heard: snapped,
                     written: 0,
@@ -211,11 +220,213 @@ pub(super) fn rebind_phase(
                     pending: None,
                 }
             };
-            total.saturating_sub(snapped)
+            unheard
+        }
+        Phase::Interrupted {
+            heard,
+            total_written,
+            resume_draining,
+            ..
+        } => {
+            let unheard = total_written.saturating_sub(heard);
+            let keep_draining = resume_draining && !(pull_mode && unheard > 0);
+            *phase = if keep_draining {
+                Phase::Draining {
+                    heard,
+                    written: 0,
+                    segment_base: heard,
+                    latency: 0,
+                    anchor_at: now,
+                    anchor_heard: heard,
+                    drain_progress: None,
+                    pending: None,
+                }
+            } else {
+                Phase::Playing {
+                    heard,
+                    written: 0,
+                    segment_base: heard,
+                    latency: 0,
+                    anchor_at: now,
+                    anchor_heard: heard,
+                    started: false,
+                    underrun: false,
+                    pending: None,
+                }
+            };
+            let mut effects = if format_changed {
+                Effects::two(Effect::ClearBuffer, event)
+            } else if unheard > 0 {
+                Effects::one(Effect::RewindTail(unheard))
+            } else {
+                Effects::none()
+            };
+            effects.push(Effect::Emit(AudioEvent::Resumed));
+            return effects;
         }
         Phase::Ended { .. } | Phase::DeviceLost { .. } => return Effects::none(),
     };
     rebind_effects(format_changed, unheard, event)
+}
+
+/// Suspends an active `Playing` or `Draining` phase into [`Phase::Interrupted`], snapping
+/// `heard` at `now`, preserving `total_written` and any pending `FlushOnly`, and emitting
+/// [`AudioEvent::Interrupted`].
+pub(super) fn interrupt_phase(
+    phase: &mut Phase,
+    now: Instant,
+    sample_rate: u32,
+) -> Effects<Effect> {
+    match *phase {
+        Phase::Playing {
+            written,
+            segment_base,
+            pending,
+            ..
+        }
+        | Phase::Draining {
+            written,
+            segment_base,
+            pending,
+            ..
+        } => {
+            let resume_draining = matches!(*phase, Phase::Draining { .. });
+            let snapped = phase.heard_at(now, sample_rate);
+            let total_written = match pending {
+                Some(PendingDevice::PauseRewind { total_written, .. }) => {
+                    total_written.max(snapped)
+                }
+                Some(PendingDevice::FlushOnly) => snapped,
+                None => segment_base.saturating_add(written).max(snapped),
+            };
+            let pending = matches!(pending, Some(PendingDevice::FlushOnly))
+                .then_some(PendingDevice::FlushOnly);
+            *phase = Phase::Interrupted {
+                heard: snapped,
+                total_written,
+                resume_draining,
+                pending,
+            };
+            Effects::one(Effect::Emit(AudioEvent::Interrupted))
+        }
+        Phase::Paused { .. }
+        | Phase::Interrupted { .. }
+        | Phase::Ended { .. }
+        | Phase::DeviceLost { .. } => Effects::none(),
+    }
+}
+
+/// Restores an [`Phase::Interrupted`] phase back to `Playing` or `Draining` in place (without
+/// a device rebind), anchoring the clock at `heard` and emitting [`AudioEvent::Resumed`].
+pub(super) fn resume_phase(phase: &mut Phase, latency: u64, now: Instant) -> Effects<Effect> {
+    match *phase {
+        Phase::Interrupted {
+            heard,
+            total_written,
+            resume_draining,
+            pending,
+        } => {
+            let written = total_written.saturating_sub(heard);
+            let clamped_latency = latency.min(written);
+            *phase = if resume_draining {
+                Phase::Draining {
+                    heard,
+                    written,
+                    segment_base: heard,
+                    latency: clamped_latency,
+                    anchor_at: now,
+                    anchor_heard: heard,
+                    drain_progress: None,
+                    pending,
+                }
+            } else {
+                Phase::Playing {
+                    heard,
+                    written,
+                    segment_base: heard,
+                    latency: clamped_latency,
+                    anchor_at: now,
+                    anchor_heard: heard,
+                    started: written > 0,
+                    underrun: false,
+                    pending,
+                }
+            };
+            Effects::one(Effect::Emit(AudioEvent::Resumed))
+        }
+        Phase::Paused { .. }
+        | Phase::Playing { .. }
+        | Phase::Draining { .. }
+        | Phase::Ended { .. }
+        | Phase::DeviceLost { .. } => Effects::none(),
+    }
+}
+
+impl Phase {
+    /// Total stream frames written to the OS device in the current segment (including unheard
+    /// device-buffered tail frames preserved across pause or interruption).
+    pub(crate) fn total_written_frames(&self) -> u64 {
+        match *self {
+            Self::Playing {
+                segment_base,
+                written,
+                pending,
+                ..
+            }
+            | Self::Draining {
+                segment_base,
+                written,
+                pending,
+                ..
+            } => match pending {
+                Some(PendingDevice::PauseRewind { total_written, .. }) => total_written,
+                Some(PendingDevice::FlushOnly) => 0,
+                None => segment_base.saturating_add(written),
+            },
+            Self::Interrupted { total_written, .. } => total_written,
+            Self::Paused { heard, pending, .. } => match pending {
+                Some(PendingDevice::PauseRewind { total_written, .. }) => total_written,
+                _ => heard,
+            },
+            Self::Ended { heard } | Self::DeviceLost { heard, .. } => heard,
+        }
+    }
+
+    /// Switches a pull-mode phase whose render cursor was just rolled back to `heard` out of
+    /// draining so the render callback re-renders the unheard tail and reaches EOF naturally.
+    pub(crate) fn clear_draining_for_pull_rewind(&mut self) {
+        match *self {
+            Self::Draining {
+                heard,
+                written: 0,
+                segment_base,
+                latency: 0,
+                anchor_at,
+                anchor_heard,
+                pending,
+                ..
+            } => {
+                *self = Self::Playing {
+                    heard,
+                    written: 0,
+                    segment_base,
+                    latency: 0,
+                    anchor_at,
+                    anchor_heard,
+                    started: false,
+                    underrun: false,
+                    pending,
+                };
+            }
+            Self::Paused {
+                ref mut resume_draining,
+                ..
+            } => {
+                *resume_draining = false;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The tail the device never played goes back ahead of the unread ring.

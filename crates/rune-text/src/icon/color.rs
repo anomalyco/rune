@@ -170,11 +170,11 @@ impl ColorIcons {
 
     pub(crate) fn trim(&mut self) {
         let cap = self.images.len().saturating_mul(2).max(16);
-        if self.images.capacity() > cap {
+        if self.images.capacity() > crate::hash_usable_cap(cap) {
             self.images.shrink_to(cap);
         }
         let dcap = self.dynamic_kinds.len().saturating_mul(2).max(16);
-        if self.dynamic_kinds.capacity() > dcap {
+        if self.dynamic_kinds.capacity() > crate::hash_usable_cap(dcap) {
             self.dynamic_kinds.shrink_to(dcap);
         }
         self.sync_gauge();

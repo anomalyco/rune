@@ -451,17 +451,17 @@ fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
     }
     assert!(frac_steps >= 10, "suite4a: expected >= 10 fractional steps, got {frac_steps}");
 
-    // (b) Fractional target 0.0 -> 240.37 pt changes resting rounding (g.from != g.to) -> 0 shifted_hits.
+    // (b) Fractional target width change 300.0 -> 300.37 pt diverges edge spans -> 0 shifted_hits.
     fn frac_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
         let spr = Spring::new(0.4, 0.0);
         row()
             .w(900.0)
             .h(240.0)
-            .child(el().key("f-spacer").w(s.shift_x).h(240.0).motion(spr))
+            .child(el().key("f-spacer").w(if s.shift_x > 300.0 { 240.0 } else { 0.0 }).h(240.0).motion(spr))
             .child(
                 col()
                     .key("f-pane")
-                    .w(400.0)
+                    .w(s.shift_x + 24.0)
                     .h(200.0)
                     .px(12.0).py(12.0)
                     .motion(spr)
@@ -469,21 +469,23 @@ fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
                     .child(
                         col()
                             .key("f-card")
-                            .size(300.0, 120.0)
+                            .w_full()
+                            .h(120.0)
+                            .motion(spr)
                             .fill(rgb(0.22, 0.26, 0.34))
-                            .child(el().key("f-inner").size(120.0, 40.0).fill(rgb(0.4, 0.7, 0.9))),
+                            .child(el().key("f-inner").w_full().h(40.0).motion(spr).fill(rgb(0.4, 0.7, 0.9))),
                     ),
             )
     }
     let mut frac_rts = make_triple(
-        LongGlideState { shift_x: 0.0 },
+        LongGlideState { shift_x: 300.0 },
         frac_view,
         (900.0, 240.0),
         1.0,
         true,
     );
     for r in &mut frac_rts {
-        r.update(|s, _| s.shift_x = 240.37);
+        r.update(|s, _| s.shift_x = 300.37);
     }
     for step in 1..=30 {
         step_triple(&mut frac_rts, 1.0 / 60.0);
@@ -491,7 +493,7 @@ fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
     }
     assert_eq!(
         frac_rts[1].paint.keep.stats.shifted_hits, 0,
-        "suite4b: fractional 0.0 -> 240.37 pt target must fail closed with 0 shifted_hits"
+        "suite4b: fractional 300.0 -> 300.37 pt width change must fail closed with 0 shifted_hits"
     );
 }
 
@@ -619,7 +621,7 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
                                     .key("straddling-card")
                                     .size(560.0, 120.0)
                                     .fill(rgb(0.35, 0.22, 0.25))
-                                    .child(el().size(520.0, 40.0).fill(rgb(0.8, 0.4, 0.4))),
+                                    .child(el().size(560.0, 40.0).fill(rgb(0.8, 0.4, 0.4))),
                             ),
                     ),
             )

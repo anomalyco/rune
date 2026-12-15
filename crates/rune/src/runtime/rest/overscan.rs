@@ -3,6 +3,30 @@
 
 use super::*;
 
+/// Usable element capacity `hashbrown` allocates for `shrink_to(cap)` (`HashMap` / `HashSet`).
+///
+/// For `1..=14`, `hashbrown` uses up to 16 buckets (`14` usable entries) on 16-byte SIMD groups
+/// (x86_64 SSE2 / aarch64 NEON) for small entries (`size_of::<T>() <= 8`); for `>= 15`,
+/// `buckets = (cap * 8 / 7).next_power_of_two()` with `7/8` load factor. Gating
+/// `m.shrink_to(cap)` on `m.capacity() > hash_usable_cap(cap)` keeps repeated idle trims
+/// idempotent with zero reallocations across all entry sizes and architectures.
+#[inline]
+pub(crate) const fn hash_usable_cap(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    if cap <= 14 {
+        return 14;
+    }
+    let Some(scaled) = cap.checked_mul(8) else {
+        return usize::MAX;
+    };
+    let Some(buckets) = (scaled / 7).checked_next_power_of_two() else {
+        return usize::MAX;
+    };
+    (buckets / 8) * 7
+}
+
 impl RuntimeCore {
     /// Defers unseen, non-pinned overscan rows in active `EagerCullViewport`s at `Rest::Idle`,
     /// dropping their `TextLayout`s and Taffy slot caches while tightening `[mat_y0, mat_y1]` to the
@@ -17,25 +41,26 @@ impl RuntimeCore {
             return;
         }
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        let mut entries = self.commit.eager_scroll_cull.viewports().to_vec();
-        let mut changed = false;
-        for entry in &mut entries {
+        let seen = self.paint.seen();
+        let node_index = &self.tree.node_index;
+        let nodes = &mut self.tree.nodes;
+        let scrolls = &self.scroll.scrolls;
+        let layout = &mut self.commit.layout;
+        for entry in self.commit.eager_scroll_cull.viewports_mut() {
             let (Some(&vp_idx), Some(&list_idx)) = (
-                self.tree.node_index.get(&entry.vp_id),
-                self.tree.node_index.get(&entry.list_id),
+                node_index.get(&entry.vp_id),
+                node_index.get(&entry.list_id),
             ) else {
                 continue;
             };
             if vp_idx >= present_len || list_idx >= present_len {
                 continue;
             }
-            let vp_h = self.tree.nodes[vp_idx].local.h;
+            let vp_h = nodes[vp_idx].local.h;
             if !vp_h.is_finite() || vp_h <= 0.0 {
                 continue;
             }
-            let scroll_y = self
-                .scroll
-                .scrolls
+            let scroll_y = scrolls
                 .get(&entry.vp_id)
                 .map_or(0.0, |st| st.offset.max(0.0) as f32);
             let vis_y0 = (scroll_y - entry.list_top).max(0.0);
@@ -45,41 +70,39 @@ impl RuntimeCore {
             }
             let mut list_end = list_idx + 1;
             while list_end < present_len
-                && self.tree.nodes[list_end]
+                && nodes[list_end]
                     .parent()
                     .is_some_and(|p| p >= list_idx)
             {
                 list_end += 1;
             }
             let (mut cur, mut row_ord, mut any_deferred) = (list_idx + 1, 0u32, entry.has_deferred);
-            while cur < list_end && self.tree.nodes[cur].parent() == Some(list_idx) {
+            while cur < list_end && nodes[cur].parent() == Some(list_idx) {
                 let mut row_end = cur + 1;
                 while row_end < list_end
-                    && self.tree.nodes[row_end].parent().is_some_and(|p| p >= cur)
+                    && nodes[row_end].parent().is_some_and(|p| p >= cur)
                 {
                     row_end += 1;
                 }
-                let (ry, rh) = (self.tree.nodes[cur].local.y, self.tree.nodes[cur].local.h);
-                let seen_any =
-                    (cur..row_end).any(|i| self.paint.seen().get(i).copied().unwrap_or(false));
+                let (ry, rh) = (nodes[cur].local.y, nodes[cur].local.h);
+                let seen_any = (cur..row_end).any(|i| seen.get(i).copied().unwrap_or(false));
                 if !((ry + rh) >= vis_y0 && ry <= vis_y1) && !seen_any && !entry.is_pinned(row_ord)
                 {
                     any_deferred = true;
-                    if self.tree.nodes[(cur + 1)..row_end]
+                    if nodes[(cur + 1)..row_end]
                         .iter()
                         .any(|n| !n.deferred_offscreen() || n.text_layout().is_some())
                     {
-                        for n in &self.tree.nodes[cur..row_end] {
-                            self.commit.layout.clear_slot_cache(n.taffy);
+                        for n in &nodes[cur..row_end] {
+                            layout.clear_slot_cache(n.taffy);
                         }
-                        for n in &mut self.tree.nodes[(cur + 1)..row_end] {
+                        for n in &mut nodes[(cur + 1)..row_end] {
                             n.set_deferred_offscreen(true);
                             if n.text_layout().is_some() {
                                 n.set_text_layout(None);
                                 n.set_elided(None);
                             }
                         }
-                        changed = true;
                     }
                 }
                 cur = row_end;
@@ -91,11 +114,7 @@ impl RuntimeCore {
                 entry.scroll_y = scroll_y;
                 entry.viewport_h = vp_h;
                 entry.has_deferred = true;
-                changed = true;
             }
-        }
-        if changed {
-            self.commit.eager_scroll_cull.set(entries);
         }
     }
 }
