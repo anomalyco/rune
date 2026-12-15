@@ -122,6 +122,7 @@ struct ResidencySlot {
     layer_pools: Option<Box<LayerSurfacePools>>,
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn native_outer_size(window: &Window) -> Option<(f32, f32)> {
     #[cfg(target_os = "macos")]
     {
@@ -164,6 +165,7 @@ impl WindowHandle {
     /// let _ = spec;
     /// ```
     pub fn outer_size(&self) -> Option<(f32, f32)> {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if let Ok(window) = self.window() {
             return native_outer_size(&window);
         }

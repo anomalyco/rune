@@ -275,6 +275,12 @@ impl<S: 'static> Runtime<S> {
         self.core().animating
     }
 
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn text_fill_only_animating(&self) -> bool {
+        self.core().text_fill_only_animating()
+    }
+
     /// Whether the last frame's commit landed every track via [`Tx::settle`](crate::Tx::settle)
     /// (`Runtime::settled`).
     #[inline(always)]

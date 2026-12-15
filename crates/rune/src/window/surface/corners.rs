@@ -1,11 +1,9 @@
 //! A Wayland client-side frame's rounded corners: whether this window has any, at what radius,
 //! and the pass that clears the content outside them (`render::csd_corners`).
 //!
-//! Under `sctk-adwaita` a decorated window's frame rounds the window's four corners while it
-//! floats, and squares them when the window is maximized or tiled. The frame's own subsurfaces
-//! carry the headerbar above the content and the shadow and one-point border around it, so the
-//! content only has to leave the bottom two corners: outside the arc the frame's border covers,
-//! the surface must composite nothing rather than its background.
+//! On Wayland compositors without server-side decorations (`zxdg_decoration_manager_v1` absent),
+//! Rune's GPU system CSD frame rounds a floating window's bottom corners at
+//! `titlebar::linux::SYSTEM_CORNER_RADIUS` and squares them when maximized, tiled, or full screen.
 
 use super::Win;
 use crate::window::host::Host;
@@ -24,7 +22,16 @@ impl Host {
     pub(in crate::window) fn client_frame(&self, window: &winit::window::Window) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
-            return winit::platform::wayland::WindowExtWayland::has_client_side_frame(window);
+            let uses_csd = crate::titlebar::linux::wayland_uses_system_csd(
+                window,
+                self.titlebar,
+                self.options.borderless,
+            );
+            winit::platform::wayland::WindowExtWayland::set_content_corner_radius(
+                window,
+                if uses_csd { crate::titlebar::linux::SYSTEM_CORNER_RADIUS } else { 0.0 },
+            );
+            return uses_csd;
         }
         false
     }
@@ -47,8 +54,25 @@ impl Host {
     )]
     pub(in crate::window) fn corner_radius(&self, window: &Win) -> f32 {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.rounds_corners() && window.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque {
-            let radius = winit::platform::wayland::WindowExtWayland::content_corner_radius(&*window.window);
+        if self.rounds_corners()
+            && window.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque
+            && window.native.own_frame
+            && self.titlebar.is_none()
+        {
+            let tiled = self.app.rt().window_manager_state().tiled_edges.unwrap_or_default();
+            let tiled = crate::titlebar::linux::Sides {
+                top: tiled.top,
+                right: tiled.right,
+                bottom: tiled.bottom,
+                left: tiled.left,
+            };
+            let radius = crate::titlebar::linux::system_csd_corner_radius(
+                true,
+                window.is_maximized(),
+                window.is_full_screen(),
+                tiled,
+            );
+            winit::platform::wayland::WindowExtWayland::set_content_corner_radius(&*window.window, radius);
             return radius_in_device_pixels(radius, self.app.rt());
         }
         0.

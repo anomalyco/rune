@@ -652,3 +652,92 @@ fn cache_invalidation_paint_keep_observe_pointer_memo_and_size_invariants() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
+
+#[test]
+fn plain_tab_moves_perform_zero_commits_while_callbacks_and_inputs_commit() {
+    use crate::{TextEdit, TextStyle, text_input};
+
+    struct S {
+        focus_hits: u32,
+        field: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        row()
+            .size(480.0, 80.0)
+            .child(
+                el().key("plain-a")
+                    .label("Plain A")
+                    .size(80.0, 40.0)
+                    .focusable(true)
+                    .on_press(|_: &mut S| {}),
+            )
+            .child(
+                el().key("plain-b")
+                    .label("Plain B")
+                    .size(80.0, 40.0)
+                    .focusable(true)
+                    .on_press(|_: &mut S| {}),
+            )
+            .child(
+                text_input(&s.field, TextStyle::new(14.0, 400.0))
+                    .key("field")
+                    .size(120.0, 40.0)
+                    .on_edit(|s: &mut S| &mut s.field),
+            )
+            .child(
+                el().key("plain-c")
+                    .label("Plain C")
+                    .size(80.0, 40.0)
+                    .focusable(true)
+                    .on_press(|_: &mut S| {}),
+            )
+            .child(
+                el().key("tracked")
+                    .label("Tracked")
+                    .size(80.0, 40.0)
+                    .focusable(true)
+                    .on_focus_change(|s: &mut S, focused, _| {
+                        if focused {
+                            s.focus_hits += 1;
+                        }
+                    }),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S { focus_hits: 0, field: TextEdit::new("hi") },
+        view,
+        (480.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let commits0 = rt.stats.commits;
+
+    tab(&mut rt);
+    rt.frame(0.0);
+    assert_eq!(rt.focused_key().as_deref(), Some("plain-a"));
+    assert_eq!(rt.stats.commits, commits0, "plain Tab onto first stop performs 0 commits");
+
+    tab(&mut rt);
+    rt.frame(0.0);
+    assert_eq!(rt.focused_key().as_deref(), Some("plain-b"));
+    assert_eq!(rt.stats.commits, commits0, "plain Tab between stops performs 0 commits");
+
+    tab(&mut rt);
+    rt.frame(0.0);
+    assert_eq!(rt.focused_key().as_deref(), Some("field"));
+    assert!(rt.state.field.focused, "Tab into TextEdit sets TextEdit::focused");
+    assert_eq!(rt.stats.commits, commits0 + 1, "Tab into app-owned TextEdit commits once");
+
+    tab(&mut rt);
+    rt.frame(0.0);
+    assert_eq!(rt.focused_key().as_deref(), Some("plain-c"));
+    assert!(!rt.state.field.focused, "Tab out of TextEdit clears TextEdit::focused");
+    assert_eq!(rt.stats.commits, commits0 + 2, "Tab out of app-owned TextEdit commits once");
+
+    tab(&mut rt);
+    rt.frame(0.0);
+    assert_eq!(rt.focused_key().as_deref(), Some("tracked"));
+    assert_eq!(rt.state.focus_hits, 1);
+    assert_eq!(rt.stats.commits, commits0 + 3, "Tab into state-mutating on_focus_change commits once");
+}

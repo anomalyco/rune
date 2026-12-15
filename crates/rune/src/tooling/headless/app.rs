@@ -57,26 +57,26 @@ pub(super) trait HeadlessApp {
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler);
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool);
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn overlay_ref(&self) -> Option<&crate::overlay::headless::HeadlessOverlay> { None }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn overlay_mut(&mut self) -> Option<&mut crate::overlay::headless::HeadlessOverlay> { None }
     fn tick_overlay(&mut self, t: f64) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         if let Some(ov) = self.overlay_mut() { ov.tick_presence(t); }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let _ = t;
     }
     fn overlay_opacity(&self) -> f32 {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         { self.overlay_ref().map_or(1.0, crate::overlay::headless::HeadlessOverlay::opacity) }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         1.0
     }
     fn overlay_fading(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         { self.overlay_ref().is_some_and(crate::overlay::headless::HeadlessOverlay::fading) }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         false
     }
 }
