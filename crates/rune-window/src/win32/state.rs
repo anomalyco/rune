@@ -2,7 +2,8 @@
 
 use std::io;
 use std::mem;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bitflags::bitflags;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -143,8 +144,43 @@ bitflags! {
     }
 }
 
+/// Lock-free atomic snapshot of hot-path Win32 window queries (`scale_factor`, `has_focus`,
+/// `is_visible`), updated alongside every `WindowState` write so `WM_MOUSEMOVE` never acquires
+/// `Mutex<WindowState>`.
+pub(crate) struct WindowAtomics {
+    pub(crate) scale_factor_bits: AtomicU64,
+    pub(crate) focused: AtomicBool,
+    pub(crate) visible: AtomicBool,
+}
+
+impl WindowAtomics {
+    pub(crate) fn new(scale_factor: f64, focused: bool, visible: bool) -> Self {
+        Self {
+            scale_factor_bits: AtomicU64::new(scale_factor.to_bits()),
+            focused: AtomicBool::new(focused),
+            visible: AtomicBool::new(visible),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn scale_factor(&self) -> f64 {
+        f64::from_bits(self.scale_factor_bits.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(crate) fn focused(&self) -> bool {
+        self.focused.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn visible(&self) -> bool {
+        self.visible.load(Ordering::Relaxed)
+    }
+}
+
 /// Shared mutable state for a live Win32 window.
 pub(crate) struct WindowState {
+    pub(crate) atomics: Arc<WindowAtomics>,
     pub(crate) mouse: MouseProperties,
     pub(crate) min_size: Option<Size>,
     pub(crate) max_size: Option<Size>,
@@ -176,6 +212,7 @@ impl WindowState {
         preferred_theme: Option<Theme>,
     ) -> Self {
         Self {
+            atomics: Arc::new(WindowAtomics::new(scale_factor, false, false)),
             mouse: MouseProperties {
                 selected_cursor: SelectedCursor::default(),
                 capture_count: 0,
@@ -210,6 +247,19 @@ impl WindowState {
         self.window_flags
     }
 
+    #[inline]
+    pub(crate) fn set_scale_factor(&mut self, scale_factor: f64) {
+        self.scale_factor = scale_factor;
+        self.atomics.scale_factor_bits.store(scale_factor.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn sync_visible_atomic(&self) {
+        self.atomics
+            .visible
+            .store(self.window_flags.contains(WindowFlags::VISIBLE), Ordering::Relaxed);
+    }
+
     pub(crate) fn set_window_flags<F>(mut this: MutexGuard<'_, Self>, window: HWND, f: F)
     where
         F: FnOnce(&mut WindowFlags),
@@ -217,6 +267,7 @@ impl WindowState {
         let old_flags = this.window_flags;
         f(&mut this.window_flags);
         let new_flags = this.window_flags;
+        this.sync_visible_atomic();
         drop(this);
         old_flags.apply_diff(window, new_flags);
     }
@@ -232,6 +283,7 @@ impl WindowState {
         let old_flags = this.window_flags;
         f(&mut this.window_flags);
         let new_flags = this.window_flags;
+        this.sync_visible_atomic();
         drop(this);
         apply_fullscreen_diff(old_flags, window, new_flags, bounds);
     }
@@ -242,6 +294,7 @@ impl WindowState {
         F: FnOnce(&mut WindowFlags),
     {
         f(&mut self.window_flags);
+        self.sync_visible_atomic();
     }
 
     #[inline]
@@ -252,13 +305,17 @@ impl WindowState {
     pub(crate) fn set_active(&mut self, is_active: bool) -> bool {
         let old = self.has_active_focus();
         self.is_active = is_active;
-        old != self.has_active_focus()
+        let next = self.has_active_focus();
+        self.atomics.focused.store(next, Ordering::Relaxed);
+        old != next
     }
 
     pub(crate) fn set_focused(&mut self, is_focused: bool) -> bool {
         let old = self.has_active_focus();
         self.is_focused = is_focused;
-        old != self.has_active_focus()
+        let next = self.has_active_focus();
+        self.atomics.focused.store(next, Ordering::Relaxed);
+        old != next
     }
 }
 

@@ -738,6 +738,21 @@ impl InCanvasManager {
         ready
     }
 
+    /// Syncs live GPU adapter identity on each live in-canvas window's [`WindowHandle`], setting
+    /// `info` only when `has_gpu(idx)` is true and clearing unattached/failed handles to `None`.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn sync_window_gpu_adapter_info(
+        &self,
+        info: Option<&std::sync::Arc<rune_gpu::AdapterInfo>>,
+        has_gpu: impl Fn(usize) -> bool,
+    ) {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(Slot::Window(w)) = slot {
+                w.handle().set_gpu_adapter_info(info.filter(|_| has_gpu(idx)).cloned());
+            }
+        }
+    }
+
     /// Invokes `f` on every live runtime's [`RuntimeCore`] (e.g. reattaching CPU/GPU text masks).
     pub(crate) fn for_each_rt_mut(&mut self, mut f: impl FnMut(&mut RuntimeCore)) {
         for slot in self.slots.iter_mut().flatten() {

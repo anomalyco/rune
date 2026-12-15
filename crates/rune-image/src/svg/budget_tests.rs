@@ -540,3 +540,52 @@ fn valid_svgs_with_masks_markers_styles_tref_and_crisp_edges_still_render() {
     let (_, _, rgba) = svg_rgba(deep_ok.as_bytes(), 8).expect("deep SVG with 1-descendant selector");
     assert_eq!(pixel_at(&rgba, 8, 4, 4), [0, 255, 0, 255]);
 }
+
+#[test]
+fn compiled_svg_cache_hits_across_resizes_and_clears_on_rest() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#2288ff"/></svg>"##;
+    let limits = crate::ImageLimits::new();
+    let opts = super::build_options(
+        limits,
+        true,
+        #[cfg(feature = "svg-text")]
+        None,
+    );
+    let key = super::CompiledSvgKey {
+        bytes_hash: *rune_core::blake3::hash(svg).as_bytes(),
+        bytes_len: svg.len(),
+        max_side: limits.max_side(),
+        max_pixels: limits.max_pixels(),
+        max_alloc_bytes: limits.max_alloc(),
+        decode_rasters: true,
+    };
+
+    // Exercise an isolated local `CompiledSvgCache` so concurrent tests cannot race global state.
+    let mut cache = super::CompiledSvgCache::default();
+    assert!(cache.get(key).is_none());
+    let compiled = std::sync::Arc::new(rune_svg::compile_svg(svg, &opts).expect("compile"));
+    cache.insert(key, std::sync::Arc::clone(&compiled));
+    assert_eq!(cache.entries.len(), 1);
+    assert!(cache.total_bytes >= compiled.estimated_bytes());
+
+    for px in [32u32, 64, 128] {
+        let hit = cache.get(key).expect("compiled SVG cache hit across resize");
+        assert!(std::sync::Arc::ptr_eq(&hit, &compiled));
+        let (w, h, _, _) = rune_svg::render_compiled_svg_pixmap(&hit, px, &opts).expect("render");
+        assert_eq!((w, h), (px, px));
+    }
+    assert_eq!(cache.hits, 3);
+
+    // Entry-count cap evicts least-recently-used keys.
+    for i in 0..super::MAX_COMPILED_SVG_ENTRIES + 8 {
+        let mut k = key;
+        k.bytes_len = i + 1000;
+        cache.insert(k, std::sync::Arc::clone(&compiled));
+    }
+    assert!(cache.entries.len() <= super::MAX_COMPILED_SVG_ENTRIES);
+    assert!(cache.total_bytes <= super::MAX_COMPILED_SVG_BYTES);
+
+    cache.clear();
+    assert_eq!(cache.entries.len(), 0);
+    assert_eq!(cache.total_bytes, 0);
+}

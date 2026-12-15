@@ -721,7 +721,7 @@ impl TextSystem {
                     let words = lazy.content.slice(ps..pe);
                     let para_ll = meta.line_layouts.get(k).map_or(&[][..], std::slice::from_ref);
                     line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, &words, &[], crate::CodeBlockLayout::DEFAULT, para_indent, meta.hanging_indent, para_ll, lazy.style.size, lazy.scale, meta.max_width, lazy.wrap_anywhere, meta.align, f64::from(want_frac), &[]);
-                    self.layout_ids.build(&p.layout);
+                    crate::layout::id::stamp(&p.layout);
                     (p.height, p.widths) = (p.layout.height(), [p.layout.width(), p.layout.full_width()]);
                     p.refresh_visual_lines();
                 }

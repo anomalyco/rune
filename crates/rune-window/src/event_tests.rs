@@ -1,23 +1,15 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle};
-
-use crate::backend::{PlatformDisplayHandle, PlatformEventLoop, PlatformEventLoopProxy};
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::event::{
     DeviceEvent, DeviceEvents, DeviceId, ElementState, Event, Force, Ime, InnerSizeWriter,
     MouseButton, MouseScrollDelta, RawKeyEvent, StartCause, Touch, TouchPhase, WindowEvent,
 };
 use crate::event_loop::{
-    ActiveEventLoop, ApplicationHandler, ControlFlow, EventLoop, EventLoopClosed, EventLoopError,
-    EventLoopProxy, ExternalError, NotSupportedError, OsError, OwnedDisplayHandle,
+    ControlFlow, EventLoopClosed, EventLoopError, ExternalError, NotSupportedError, OsError,
 };
 use crate::keyboard::{KeyCode, PhysicalKey};
-use crate::platform::wayland::EventLoopExtWayland;
-use crate::platform::web::{EventLoopExtWebSys, PollStrategy, WaitUntilStrategy};
-use crate::platform::x11::EventLoopExtX11;
 use crate::window::{ActivationToken, AsyncRequestSerial, Theme, WindowId};
 
 #[test]
@@ -49,13 +41,13 @@ fn event_loop_builder_stub_and_platform_event_loop_contract() {
         feature = "x11",
     )))]
     {
-        let err = EventLoop::<u32>::with_user_event().build().unwrap_err();
+        let err = crate::event_loop::EventLoop::<u32>::with_user_event().build().unwrap_err();
         assert!(matches!(err, EventLoopError::NotSupported(_)));
     }
     #[cfg(all(target_os = "windows", feature = "windows"))]
     {
         use crate::platform::windows::EventLoopBuilderExtWindows;
-        let mut builder = EventLoop::<u32>::with_user_event();
+        let mut builder = crate::event_loop::EventLoop::<u32>::with_user_event();
         builder.with_any_thread(true);
         match builder.build() {
             Ok(built) => { let _proxy = built.create_proxy(); }
@@ -64,76 +56,16 @@ fn event_loop_builder_stub_and_platform_event_loop_contract() {
     }
     #[cfg(all(target_os = "macos", feature = "macos"))]
     {
-        if let Err(err) = EventLoop::<u32>::with_user_event().build() {
+        if let Err(err) = crate::event_loop::EventLoop::<u32>::with_user_event().build() {
             assert!(matches!(err, EventLoopError::Os(_) | EventLoopError::RecreationAttempt));
         }
     }
 
-    struct DummyDisplay;
-    impl PlatformDisplayHandle for DummyDisplay {
-        fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-            Err(HandleError::Unavailable)
-        }
-    }
-
-    struct DummyProxy(Arc<Mutex<Vec<u32>>>);
-    impl PlatformEventLoopProxy<u32> for DummyProxy {
-        fn send_event(&self, event: u32) -> Result<(), EventLoopClosed<u32>> {
-            self.0.lock().unwrap().push(event);
-            Ok(())
-        }
-    }
-
-    struct DummyLoop {
-        events: Arc<Mutex<Vec<u32>>>,
-        spawned: Arc<AtomicBool>,
-        wayland: bool,
-    }
-    impl PlatformEventLoop<u32> for DummyLoop {
-        fn create_proxy(&self) -> EventLoopProxy<u32> {
-            EventLoopProxy::new(Arc::new(DummyProxy(Arc::clone(&self.events))))
-        }
-        fn owned_display_handle(&self) -> OwnedDisplayHandle {
-            OwnedDisplayHandle::new(Arc::new(DummyDisplay))
-        }
-        fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-            Err(HandleError::Unavailable)
-        }
-        fn listen_device_events(&self, _allowed: DeviceEvents) {}
-        fn set_control_flow(&self, _control_flow: ControlFlow) {}
-        fn run_app_dyn(self: Box<Self>, _app: &mut dyn ApplicationHandler<u32>) -> Result<(), EventLoopError> {
-            Ok(())
-        }
-        fn spawn_app_dyn(self: Box<Self>, _app: Box<dyn ApplicationHandler<u32>>) {
-            self.spawned.store(true, Ordering::Release);
-        }
-        fn is_wayland(&self) -> bool { self.wayland }
-        fn is_x11(&self) -> bool { !self.wayland }
-    }
-
-    struct DummyHandler;
-    impl ApplicationHandler<u32> for DummyHandler {
-        fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
-        fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, _ev: WindowEvent) {}
-    }
-
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let spawned = Arc::new(AtomicBool::new(false));
-    let el = EventLoop::from_platform(Box::new(DummyLoop {
-        events: Arc::clone(&events),
-        spawned: Arc::clone(&spawned),
-        wayland: true,
-    }));
-    assert!(el.is_wayland());
-    assert!(!el.is_x11());
-    assert!(el.display_handle().is_err());
-    assert!(el.owned_display_handle().display_handle().is_err());
-    assert_eq!(el.poll_strategy(), PollStrategy::IdleCallback);
-    assert_eq!(el.wait_until_strategy(), WaitUntilStrategy::Scheduler);
-    el.create_proxy().send_event(7).unwrap();
-    assert_eq!(*events.lock().unwrap(), vec![7]);
-    el.spawn_app(DummyHandler);
-    assert!(spawned.load(Ordering::Acquire));
+    // Concrete platform handles stay Send + Sync on native targets with zero Box<dyn>.
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<crate::window::Window>();
+    assert_send_sync::<crate::event_loop::OwnedDisplayHandle>();
+    assert_send_sync::<crate::event_loop::EventLoopProxy<u32>>();
 }
 
 #[test]

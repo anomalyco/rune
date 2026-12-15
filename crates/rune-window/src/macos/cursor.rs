@@ -1,28 +1,36 @@
-//! macOS `NSCursor` mapping for all 35 [`CursorIcon`] variants plus RGBA [`CustomCursorSource`].
+//! macOS `NSCursor` mapping for all [`CursorIcon`] variants plus RGBA [`CustomCursorSource`].
+//!
+//! Single authoritative AppKit cursor table shared by `rune-window` and `rune` overlays, using
+//! thread-local caching (zero `unsafe impl Send/Sync` wrappers, zero repeated HIServices PDF disk
+//! reads).
 
 #![allow(unsafe_code)]
 
+use std::cell::OnceCell;
 use std::ffi::c_uchar;
 use std::slice;
-use std::sync::OnceLock;
 
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{AnyThread, ClassType, msg_send, sel};
-use objc2_app_kit::{NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace, NSImage};
+use objc2_app_kit::{
+    NSApplication, NSBitmapImageRep, NSCursor, NSCursorFrameResizeDirections,
+    NSCursorFrameResizePosition, NSDeviceRGBColorSpace, NSImage,
+};
+use objc2_core_foundation::{CGFloat, CGPoint};
+use objc2_core_graphics::{
+    CGAssociateMouseAndMouseCursorPosition, CGError, CGWarpMouseCursorPosition,
+};
 use objc2_foundation::{
     NSData, NSDictionary, NSNumber, NSObject, NSPoint, NSSize, NSString, ns_string,
 };
 
-use crate::cursor::{CursorIcon, CustomCursorSource};
-
-/// Wrapper allowing process-lifetime caching of immutable `NSCursor` singletons.
-struct CachedCursor(Retained<NSCursor>);
-
-// SAFETY: `NSCursor` instances created here are immutable value objects once initialized.
-unsafe impl Send for CachedCursor {}
-// SAFETY: Shared references only retain/clone the immutable `NSCursor`.
-unsafe impl Sync for CachedCursor {}
+use super::window_delegate::RuneWindowDelegate;
+use crate::cursor::{Cursor, CursorIcon, CustomCursorSource};
+use crate::dpi::Position;
+use crate::event_loop::{ExternalError, NotSupportedError, OsError};
+use crate::window::CursorGrabMode;
 
 pub(crate) fn default_cursor() -> Retained<NSCursor> {
     NSCursor::arrowCursor()
@@ -65,20 +73,22 @@ pub(crate) fn cursor_from_custom(source: &CustomCursorSource) -> Retained<NSCurs
     NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hotspot)
 }
 
-pub(crate) fn invisible_cursor() -> Retained<NSCursor> {
+pub(crate) fn invisible_cursor(_mtm: MainThreadMarker) -> Retained<NSCursor> {
     // Minimal 16x16 transparent GIF used when hiding the cursor inside a cursor rect.
-    static CURSOR_BYTES: &[u8] = &[
+    const CURSOR_BYTES: &[u8] = &[
         0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x10, 0x00, 0x10, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00,
         0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x02, 0x0e, 0x84, 0x8f, 0xa9, 0xcb, 0xed, 0x0f,
         0xa3, 0x9c, 0xb4, 0xda, 0x8b, 0xb3, 0x3e, 0x05, 0x00, 0x3b,
     ];
 
-    static CURSOR: OnceLock<CachedCursor> = OnceLock::new();
-    CURSOR
-        .get_or_init(|| {
+    thread_local! {
+        static CURSOR: OnceCell<Retained<NSCursor>> = const { OnceCell::new() };
+    }
+    CURSOR.with(|cell| {
+        cell.get_or_init(|| {
             let data = NSData::with_bytes(CURSOR_BYTES);
-            let cursor = NSImage::initWithData(NSImage::alloc(), &data)
+            NSImage::initWithData(NSImage::alloc(), &data)
                 .map(|image| {
                     NSCursor::initWithImage_hotSpot(
                         NSCursor::alloc(),
@@ -86,24 +96,34 @@ pub(crate) fn invisible_cursor() -> Retained<NSCursor> {
                         NSPoint::new(0.0, 0.0),
                     )
                 })
-                .unwrap_or_else(default_cursor);
-            CachedCursor(cursor)
+                .unwrap_or_else(default_cursor)
         })
-        .0
         .clone()
+    })
+}
+
+/// macOS 15's public `+[NSCursor frameResizeCursorFromPosition:inDirections:]`, or `None` on
+/// older macOS releases lacking that selector.
+fn frame_resize_cursor(position: NSCursorFrameResizePosition) -> Option<Retained<NSCursor>> {
+    NSCursor::class()
+        .metaclass()
+        .responds_to(sel!(frameResizeCursorFromPosition:inDirections:))
+        .then(|| {
+            NSCursor::frameResizeCursorFromPosition_inDirections(
+                position,
+                NSCursorFrameResizeDirections::All,
+            )
+        })
 }
 
 fn try_cursor_from_selector(sel: Sel) -> Retained<NSCursor> {
     let cls = NSCursor::class();
-    // SAFETY: Checking `respondsToSelector:` before `performSelector:` ensures the class selector
-    // exists and returns an `NSCursor` (falling back to `default_cursor()` if unavailable).
-    unsafe {
-        let responds: bool = msg_send![cls, respondsToSelector: sel];
-        if responds {
-            let cursor: Option<Retained<NSCursor>> = msg_send![cls, performSelector: sel];
-            if let Some(cursor) = cursor {
-                return cursor;
-            }
+    if cls.metaclass().responds_to(sel) {
+        // SAFETY: `metaclass().responds_to(sel)` verified the zero-argument class selector exists
+        // and returns an `NSCursor` (or `nil`, handled via `Option`).
+        let cursor: Option<Retained<NSCursor>> = unsafe { msg_send![cls, performSelector: sel] };
+        if let Some(cursor) = cursor {
+            return cursor;
         }
     }
     default_cursor()
@@ -129,7 +149,8 @@ fn load_hiservices_cursor(name: &NSString) -> Retained<NSCursor> {
             dictionaryWithContentsOfFile: &*info_path,
         ]
     };
-    let (mut x, mut y) = (0.0, 0.0);
+    let size = image.size();
+    let (mut x, mut y) = (size.width / 2.0, size.height / 2.0);
     if let Some(info) = info {
         if let Some(n) =
             info.objectForKey(ns_string!("hotx")).and_then(|v| v.downcast::<NSNumber>().ok())
@@ -145,8 +166,24 @@ fn load_hiservices_cursor(name: &NSString) -> Retained<NSCursor> {
     NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, NSPoint::new(x, y))
 }
 
-#[allow(deprecated)]
-pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {
+fn cached_hiservices_move() -> Retained<NSCursor> {
+    thread_local! {
+        static MOVE: OnceCell<Retained<NSCursor>> = const { OnceCell::new() };
+    }
+    MOVE.with(|cell| cell.get_or_init(|| load_hiservices_cursor(ns_string!("move"))).clone())
+}
+
+fn cached_hiservices_cell() -> Retained<NSCursor> {
+    thread_local! {
+        static CELL: OnceCell<Retained<NSCursor>> = const { OnceCell::new() };
+    }
+    CELL.with(|cell| cell.get_or_init(|| load_hiservices_cursor(ns_string!("cell"))).clone())
+}
+
+#[allow(deprecated)] // Legacy resize*Cursor methods remain the pre-macOS 15 AppKit fallback.
+pub(crate) fn cursor_from_icon(icon: CursorIcon, _mtm: MainThreadMarker) -> Retained<NSCursor> {
+    use NSCursorFrameResizePosition as Pos;
+    let meta = NSCursor::class().metaclass();
     match icon {
         CursorIcon::Default => default_cursor(),
         CursorIcon::Pointer => NSCursor::pointingHandCursor(),
@@ -163,46 +200,47 @@ pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {
         CursorIcon::NResize => NSCursor::resizeUpCursor(),
         CursorIcon::WResize => NSCursor::resizeLeftCursor(),
         CursorIcon::SResize => NSCursor::resizeDownCursor(),
-        CursorIcon::EwResize | CursorIcon::ColResize => NSCursor::resizeLeftRightCursor(),
-        CursorIcon::NsResize | CursorIcon::RowResize => NSCursor::resizeUpDownCursor(),
-        CursorIcon::Help => try_cursor_from_selector(sel!(_helpCursor)),
-        CursorIcon::ZoomIn => try_cursor_from_selector(sel!(_zoomInCursor)),
-        CursorIcon::ZoomOut => try_cursor_from_selector(sel!(_zoomOutCursor)),
+        CursorIcon::ColResize if meta.responds_to(sel!(columnResizeCursor)) => {
+            NSCursor::columnResizeCursor()
+        }
+        CursorIcon::ColResize => NSCursor::resizeLeftRightCursor(),
+        CursorIcon::RowResize if meta.responds_to(sel!(rowResizeCursor)) => {
+            NSCursor::rowResizeCursor()
+        }
+        CursorIcon::RowResize => NSCursor::resizeUpDownCursor(),
+        CursorIcon::EwResize => {
+            frame_resize_cursor(Pos::Left).unwrap_or_else(NSCursor::resizeLeftRightCursor)
+        }
+        CursorIcon::NsResize => {
+            frame_resize_cursor(Pos::Top).unwrap_or_else(NSCursor::resizeUpDownCursor)
+        }
+        CursorIcon::NwseResize => frame_resize_cursor(Pos::TopLeft)
+            .unwrap_or_else(|| try_cursor_from_selector(sel!(_windowResizeNorthWestSouthEastCursor))),
+        CursorIcon::NeswResize => frame_resize_cursor(Pos::TopRight)
+            .unwrap_or_else(|| try_cursor_from_selector(sel!(_windowResizeNorthEastSouthWestCursor))),
         CursorIcon::NeResize => try_cursor_from_selector(sel!(_windowResizeNorthEastCursor)),
         CursorIcon::NwResize => try_cursor_from_selector(sel!(_windowResizeNorthWestCursor)),
         CursorIcon::SeResize => try_cursor_from_selector(sel!(_windowResizeSouthEastCursor)),
         CursorIcon::SwResize => try_cursor_from_selector(sel!(_windowResizeSouthWestCursor)),
-        CursorIcon::NeswResize => {
-            try_cursor_from_selector(sel!(_windowResizeNorthEastSouthWestCursor))
-        }
-        CursorIcon::NwseResize => {
-            try_cursor_from_selector(sel!(_windowResizeNorthWestSouthEastCursor))
-        }
+        CursorIcon::Help => try_cursor_from_selector(sel!(_helpCursor)),
+        CursorIcon::ZoomIn if meta.responds_to(sel!(zoomInCursor)) => NSCursor::zoomInCursor(),
+        CursorIcon::ZoomIn => try_cursor_from_selector(sel!(_zoomInCursor)),
+        CursorIcon::ZoomOut if meta.responds_to(sel!(zoomOutCursor)) => NSCursor::zoomOutCursor(),
+        CursorIcon::ZoomOut => try_cursor_from_selector(sel!(_zoomOutCursor)),
         CursorIcon::Wait | CursorIcon::Progress => {
             try_cursor_from_selector(sel!(busyButClickableCursor))
         }
-        CursorIcon::Move | CursorIcon::AllScroll => load_hiservices_cursor(ns_string!("move")),
-        CursorIcon::Cell => load_hiservices_cursor(ns_string!("cell")),
+        CursorIcon::Move | CursorIcon::AllScroll => cached_hiservices_move(),
+        CursorIcon::Cell => cached_hiservices_cell(),
     }
 }
-use objc2::MainThreadMarker;
-use objc2_app_kit::NSApplication;
-use objc2_core_foundation::{CGFloat, CGPoint};
-use objc2_core_graphics::{
-    CGAssociateMouseAndMouseCursorPosition, CGError, CGWarpMouseCursorPosition,
-};
-
-use super::window_delegate::RuneWindowDelegate;
-use crate::cursor::Cursor;
-use crate::dpi::Position;
-use crate::event_loop::{ExternalError, NotSupportedError, OsError};
-use crate::window::CursorGrabMode;
 
 impl RuneWindowDelegate {
     pub(crate) fn set_cursor(&self, cursor: Cursor) {
+        let mtm = MainThreadMarker::from(self);
         let view = self.view();
         let ns_cursor = match cursor {
-            Cursor::Icon(icon) => cursor_from_icon(icon),
+            Cursor::Icon(icon) => cursor_from_icon(icon, mtm),
             Cursor::Custom(custom) => cursor_from_custom(custom.source()),
         };
         if view.cursor_icon() == ns_cursor {
@@ -262,5 +300,4 @@ impl RuneWindowDelegate {
         self.geometry_window().setIgnoresMouseEvents(!hittest);
         Ok(())
     }
-
 }

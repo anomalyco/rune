@@ -165,8 +165,8 @@ impl TextInput<'_> {
         }
     }
 
+
     /// [`shape_key`] of this text in its direction.
-    #[allow(dead_code)]
     pub(crate) fn fresh_shape_key(&self, scale: f32) -> u64 {
         self.fresh_shape_key_with_proof(SpanProof::UNCERTIFIED, scale)
     }
@@ -313,6 +313,8 @@ impl RichLayoutOptions {
     }
 }
 
+use super::cache::PlainHitL0;
+
 impl TextSystem {
     /// A layout in device pixels, wrapped at `max_width` device px when given.
     #[inline]
@@ -326,13 +328,53 @@ impl TextSystem {
     ) -> Rc<BrokenParagraph> {
         if spans.is_empty() {
             self.follow_global_epochs();
-            let (raw_sk, shape_key, key) = super::hash::plain_layout_keys(
-                text,
-                style,
-                scale,
-                max_width,
-                self.family_features_hash,
-            );
+            let (raw_sk, shape_key, key) = if text.len() <= 64 {
+                if let Some(hit) = self.last_plain_hit.as_deref()
+                    && hit.matches(text, style, scale, max_width, self.family_features_hash)
+                {
+                    (hit.raw_sk, hit.shape_key, hit.layout_key)
+                } else {
+                    let (raw_sk, shape_key, key) = super::hash::plain_layout_keys(
+                        text,
+                        style,
+                        scale,
+                        max_width,
+                        self.family_features_hash,
+                    );
+                    if let Some(slot) = self.last_plain_hit.as_deref_mut() {
+                        slot.update(
+                            text,
+                            style,
+                            scale,
+                            max_width,
+                            self.family_features_hash,
+                            raw_sk,
+                            shape_key,
+                            key,
+                        );
+                    } else {
+                        self.last_plain_hit = Some(Box::new(PlainHitL0::from_keys(
+                            text,
+                            style,
+                            scale,
+                            max_width,
+                            self.family_features_hash,
+                            raw_sk,
+                            shape_key,
+                            key,
+                        )));
+                    }
+                    (raw_sk, shape_key, key)
+                }
+            } else {
+                super::hash::plain_layout_keys(
+                    text,
+                    style,
+                    scale,
+                    max_width,
+                    self.family_features_hash,
+                )
+            };
             if let Some(l) = self.layouts.get_hit_rc(key, self.generation) {
                 if self.shape_index.evict_debt() > 0 {
                     self.shape_index.entry(shape_key).or_insert(key);

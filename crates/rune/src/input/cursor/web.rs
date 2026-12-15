@@ -15,8 +15,6 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 #[cfg(target_arch = "wasm32")]
-use rune_window::event_loop::ActiveEventLoop;
-#[cfg(target_arch = "wasm32")]
 use rune_window::platform::web::WindowExtWebSys;
 #[cfg(target_arch = "wasm32")]
 use rune_window::window::{CursorIcon, Window};
@@ -105,9 +103,6 @@ pub(crate) fn forget(window: &Arc<Window>) {
         set_cursor(&canvas, "");
     }
 }
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn make_pending(_: &ActiveEventLoop) {}
 
 #[cfg(target_arch = "wasm32")]
 fn made(image: CursorImage) -> Option<String> {

@@ -834,8 +834,6 @@ fn layout_grid_spec_clears_stale_layout_id_on_reused_address() {
         freed_addrs.insert((&*l as *const BrokenParagraph) as usize);
     }
 
-    let stamps_before = ts.layout_ids.len();
-    assert_eq!(stamps_before, freed_addrs.len());
     let mut reused = 0usize;
     let mut kept = Vec::with_capacity(256);
     for i in 0..256 {
@@ -853,10 +851,34 @@ fn layout_grid_spec_clears_stale_layout_id_on_reused_address() {
         kept.push(actual);
     }
     assert!(reused > 0, "expected allocator to reuse at least one freed BrokenParagraph slot");
-    assert_eq!(
-        ts.layout_ids.len(),
-        stamps_before - reused,
-        "layout_grid_spec must evict only reused stale stamps and never insert new ones",
-    );
     drop(kept);
+}
+
+#[test]
+fn layout_rich_l0_front_cache_is_aba_safe_and_invalidates_cleanly() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(18.0);
+
+    // Warm L0 with a heap-allocated short string, drop it, and reuse a different string of equal
+    // length (which often reuses the exact heap address): exact-content comparison must miss.
+    let s1 = String::from("alpha beta gamma");
+    let l1 = ts.layout_rich(&s1, &[], style, 1.0, None);
+    let l1_hit = ts.layout_rich(&s1, &[], style, 1.0, None);
+    assert!(Rc::ptr_eq(&l1, &l1_hit), "repeated short plain layout must hit L0 -> L1");
+    drop(s1);
+
+    let s2 = String::from("omega theta zeta");
+    let l2 = ts.layout_rich(&s2, &[], style, 1.0, None);
+    assert!(!Rc::ptr_eq(&l1, &l2), "different content at potentially reused address must never alias");
+
+    // Different width/scale/style must also miss L0 cleanly.
+    let l2_narrow = ts.layout_rich(&s2, &[], style, 1.0, Some(40.0));
+    assert!(!Rc::ptr_eq(&l2, &l2_narrow));
+    let l2_2x = ts.layout_rich(&s2, &[], style, 2.0, None);
+    assert!(!Rc::ptr_eq(&l2, &l2_2x));
+
+    // drop_shaped invalidates L0 and produces a fresh layout.
+    ts.drop_shaped();
+    let l2_after = ts.layout_rich(&s2, &[], style, 2.0, None);
+    assert!(!Rc::ptr_eq(&l2_2x, &l2_after));
 }

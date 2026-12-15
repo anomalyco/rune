@@ -504,7 +504,6 @@ use layout::cache::{Cache, Entry};
 #[cfg(test)]
 use layout::cache::STALE_BYTES;
 use layout::decorations::Decoration;
-use layout::id::LayoutIds;
 use layout::rich::mono_tab_stops;
 use layout::span::{HIDDEN_SIZE, PILL_BARE, PILL_BOX, SPAN_BOX, pill_index};
 use layout::{cursor, hash, line_break, line_metrics, span};
@@ -555,8 +554,8 @@ pub struct TextSystem {
     /// deferred an async fallback lookup. Synchronous fallback registration only invalidates
     /// earlier shaped caches and advances `shaped_epoch` when this is set.
     has_unresolved_fallback: bool,
-    /// The id of the layout at each address one was built or re-broken at (`layout::id`).
-    layout_ids: LayoutIds,
+    /// ABA-safe 64-byte inline L0 front-cache for repeated short plain `layout_rich` hits.
+    last_plain_hit: Option<Box<layout::cache::PlainHitL0>>,
     /// The slots' families as named; `sans` and `mono` are the lists text asks for.
     families: (String, String),
     /// The `choose_families` change these slots follow.

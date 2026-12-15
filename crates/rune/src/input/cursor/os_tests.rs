@@ -28,47 +28,6 @@ fn only_an_image_holding_the_pointer_is_set_again() {
 }
 
 #[test]
-fn every_cursor_variant_maps_explicitly_for_macos() {
-    use crate::cursor::{MacCursor, mac_cursor};
-    static PNG: [u8; 4] = [1, 2, 3, 4];
-    let image = crate::cursor::CursorImage::png(&PNG, [0.0, 0.0]);
-    let pairs = [
-        (Cursor::Default, MacCursor::Arrow),
-        (Cursor::Pointer, MacCursor::PointingHand),
-        (Cursor::Text, MacCursor::IBeam),
-        (Cursor::Grab, MacCursor::OpenHand),
-        (Cursor::Grabbing, MacCursor::ClosedHand),
-        (Cursor::NotAllowed, MacCursor::NotAllowed),
-        (Cursor::ResizeColumn, MacCursor::ResizeLeftRight),
-        (Cursor::ResizeRow, MacCursor::ResizeUpDown),
-        (Cursor::ResizeEw, MacCursor::ResizeEw),
-        (Cursor::ResizeNs, MacCursor::ResizeNs),
-        (Cursor::ResizeNwse, MacCursor::ResizeNwse),
-        (Cursor::ResizeNesw, MacCursor::ResizeNesw),
-        (Cursor::ResizeN, MacCursor::ResizeN),
-        (Cursor::ResizeE, MacCursor::ResizeE),
-        (Cursor::ResizeS, MacCursor::ResizeS),
-        (Cursor::ResizeW, MacCursor::ResizeW),
-        (Cursor::Alias, MacCursor::Alias),
-        (Cursor::Copy, MacCursor::Copy),
-        (Cursor::Crosshair, MacCursor::Crosshair),
-        (Cursor::ZoomIn, MacCursor::ZoomIn),
-        (Cursor::ZoomOut, MacCursor::ZoomOut),
-        (Cursor::Help, MacCursor::Help),
-        (Cursor::Progress, MacCursor::Progress),
-        (Cursor::Wait, MacCursor::Wait),
-        (Cursor::Hidden, MacCursor::Transparent),
-        (Cursor::Move, MacCursor::MoveImage),
-        (Cursor::AllScroll, MacCursor::MoveImage),
-        (Cursor::Cell, MacCursor::CellImage),
-        (Cursor::Image(image), MacCursor::Custom(image)),
-    ];
-    for (cursor, expected) in pairs {
-        assert_eq!(mac_cursor(cursor), expected);
-    }
-}
-
-#[test]
 fn every_cursor_variant_maps_to_winit_and_css_names() {
     static PNG: [u8; 4] = [1, 2, 3, 4];
     let image = crate::cursor::CursorImage::png(&PNG, [0.0, 0.0]);

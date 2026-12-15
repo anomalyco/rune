@@ -655,3 +655,99 @@ fn text_tspan_whitespace_streaming_preserve_and_empty_lead_coord_carry() {
     assert_eq!(nested_empty_restores_outer[0].text, "Hi");
     assert_eq!(nested_empty_restores_outer[0].new_x, Some(50.0));
 }
+
+#[test]
+fn pixmap_unpremul_lut_and_linear_premul_match_exact_math() {
+    // Verify exact rational match across representative alpha values (1..=254) and 0/255 edges.
+    let mut pm = crate::Pixmap::new(256, 3).expect("alloc pixmap");
+    for x in 0..256u32 {
+        let a = x as u8;
+        let idx0 = (x as usize) * 4;
+        pm.data_mut()[idx0..idx0 + 4].copy_from_slice(&[a / 2, a, (a / 3), a]);
+        let idx1 = (256 + x as usize) * 4;
+        pm.data_mut()[idx1..idx1 + 4].copy_from_slice(&[x as u8, 255 - x as u8, 128, 255]);
+        let idx2 = (512 + x as usize) * 4;
+        pm.data_mut()[idx2..idx2 + 4].copy_from_slice(&[99, 88, 77, 0]);
+    }
+    let straight_copy = pm.to_straight_rgba();
+    let mut linear_copy = vec![0u8; pm.data().len()];
+    let has_alpha_copy = pm.to_linear_premul_into(&mut linear_copy);
+    assert!(has_alpha_copy);
+
+    let (linear_owned, has_alpha_owned) = pm.clone().into_linear_premul();
+    assert_eq!(has_alpha_owned, has_alpha_copy);
+    assert_eq!(linear_owned, linear_copy);
+
+    let straight_owned = pm.into_straight_rgba();
+    assert_eq!(straight_owned, straight_copy);
+
+    for x in 0..256usize {
+        let a = x as u32;
+        let p = &straight_owned[x * 4..x * 4 + 4];
+        if a == 0 {
+            assert_eq!(p, &[0, 0, 0, 0]);
+        } else if a == 255 {
+            assert_eq!(p, &[127, 255, 85, 255]);
+        } else {
+            for (ch_i, c) in [a / 2, a, a / 3].into_iter().enumerate() {
+                let expected = ((2 * c * 255 + a) / (2 * a)).min(255) as u8;
+                assert_eq!(p[ch_i], expected, "mismatch at a={a} ch={ch_i}");
+            }
+            assert_eq!(p[3], a as u8);
+        }
+        // Opaque row passes through unchanged in both straight and linear-premul.
+        let op = &linear_owned[(256 + x) * 4..(256 + x) * 4 + 4];
+        assert_eq!(op, &[x as u8, (255 - x) as u8, 128, 255]);
+        // Zero-alpha row zeroes RGB.
+        let zp = &linear_owned[(512 + x) * 4..(512 + x) * 4 + 4];
+        assert_eq!(zp, &[0, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn compiled_svg_render_enforces_tighter_caller_budget_and_estimates_heap() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+        <defs>
+            <linearGradient id="g"><stop offset="0%" stop-color="#f00"/><stop offset="100%" stop-color="#00f"/></linearGradient>
+            <clipPath id="c"><rect x="4" y="4" width="56" height="56"/></clipPath>
+            <filter id="f"><feGaussianBlur in="SourceGraphic" stdDeviation="1" result="b"/></filter>
+        </defs>
+        <g clip-path="url(#c)" filter="url(#f)">
+            <rect width="64" height="64" fill="url(#g)" stroke="#000" stroke-dasharray="2 2"/>
+        </g>
+    </svg>"##;
+    let permissive = SvgOptions::default();
+    let compiled = crate::compile_svg(svg, &permissive).expect("compile permissive");
+    assert!(
+        compiled.estimated_bytes() > std::mem::size_of::<crate::CompiledSvg>(),
+        "estimated_bytes must include gradient stops, clip/filter trees, and paths",
+    );
+
+    // 1. Tighter max_side / max_alloc_bytes on caller options must reject cached compiled render.
+    let mut tight_alloc = SvgOptions::default();
+    tight_alloc.budget.max_alloc_bytes = 64;
+    assert!(
+        crate::render_compiled_svg_pixmap(&compiled, 64, &tight_alloc).is_err(),
+        "render_compiled_svg_pixmap must enforce tighter caller max_alloc_bytes",
+    );
+    assert!(
+        crate::render_compiled_svg_cover_pixmap(&compiled, 64, &tight_alloc).is_err(),
+        "render_compiled_svg_cover_pixmap must enforce tighter caller max_alloc_bytes",
+    );
+    assert!(
+        crate::preflight_compiled_svg_dimensions(&compiled, &tight_alloc).is_err(),
+        "preflight_compiled_svg_dimensions must enforce tighter caller max_alloc_bytes",
+    );
+
+    // 2. Tighter compile-time node ceiling on caller options must also reject cached compiled doc.
+    let mut tight_nodes = SvgOptions::default();
+    tight_nodes.budget.max_nodes = 1;
+    assert!(
+        crate::render_compiled_svg_pixmap(&compiled, 32, &tight_nodes).is_err(),
+        "render_compiled_svg_pixmap must enforce tighter caller compile-time max_nodes",
+    );
+    assert!(
+        crate::render_compiled_svg_cover_pixmap(&compiled, 32, &tight_nodes).is_err(),
+        "render_compiled_svg_cover_pixmap must enforce tighter caller compile-time max_nodes",
+    );
+}

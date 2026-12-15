@@ -348,6 +348,7 @@ impl TextSystem {
 
     fn clear_non_paragraph_shaped_caches(&mut self) {
         self.has_unresolved_fallback = false;
+        self.last_plain_hit = None;
         self.layouts.clear();
         self.grid_layouts.clear();
         self.shape_index.clear();

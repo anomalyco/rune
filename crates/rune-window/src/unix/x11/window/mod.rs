@@ -22,7 +22,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::backend::{PlatformWindow, PlatformWindowHandle};
+use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError, OsError};
@@ -58,7 +58,7 @@ impl Drop for X11Window {
     }
 }
 
-impl PlatformWindowHandle for X11Window {
+impl WindowBackend for X11Window {
     #[allow(unsafe_code)]
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         let win = NonZeroU32::new(self.inner.xwindow).ok_or(HandleError::Unavailable)?;
@@ -77,9 +77,6 @@ impl PlatformWindowHandle for X11Window {
         // SAFETY: `self.inner.xconn` keeps the `xcb_connection_t*` alive for `&self`.
         Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
-}
-
-impl PlatformWindow for X11Window {
     fn id(&self) -> WindowId {
         make_window_id(self.inner.xwindow)
     }
@@ -629,13 +626,5 @@ impl PlatformWindow for X11Window {
 
     fn primary_monitor(&self) -> Option<MonitorHandle> {
         self.inner.xconn.primary_monitor()
-    }
-
-    fn x11_take_wm_state_changed(&self) -> bool {
-        self.inner.take_wm_state_changed()
-    }
-
-    fn x11_ack_sync_request(&self) -> bool {
-        self.inner.ack_sync_request()
     }
 }

@@ -22,13 +22,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_USERDATA,
     GetMenu, HTCAPTION, HTCLIENT, LoadCursorW, MNC_CLOSE, NCCALCSIZE_PARAMS,
     PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED,
-    SIZE_RESTORED, SWP_NOMOVE, SetCursor, WINDOWPOS, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    SIZE_RESTORED, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_SHOWWINDOW, SetCursor, WINDOWPOS, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONUP, WM_MENUCHAR, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_PASTE,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSCHAR,
+    WM_SYSCOMMAND,
     WM_SYSCOLORCHANGE, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED,
     WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE,
 };
@@ -53,7 +55,7 @@ use super::keyboard::layout::LayoutCache;
 use super::monitor::get_monitor_info;
 use super::pointer::handle_pointer_message;
 use super::raw_input;
-use super::state::{ImeState, WindowFlags, WindowState};
+use super::state::{ImeState, WindowAtomics, WindowFlags, WindowState};
 use super::window::InitData;
 use super::{
     DEVICE_ID, get_window_long, hiword, hwnd_to_window_id, is_maximized, loword, set_window_long,
@@ -70,6 +72,7 @@ pub(crate) enum ProcResult {
 /// Per-window userdata stored in `GWL_USERDATA` for `RuneWndProc`.
 pub(crate) struct WindowData {
     pub(crate) window_state: Arc<Mutex<WindowState>>,
+    pub(crate) atomics: Arc<WindowAtomics>,
     pub(crate) destroyed: Arc<AtomicBool>,
     pub(crate) event_loop_runner: EventLoopRunnerShared,
     pub(crate) key_event_builder: KeyEventBuilder,
@@ -374,10 +377,19 @@ pub(crate) unsafe fn public_window_callback_inner(
                 unsafe { handle_windowposchanging(window, lparam, userdata) };
                 result = ProcResult::Value(0);
             }
+            WM_SHOWWINDOW => {
+                userdata.atomics.visible.store(wparam.0 != 0, Ordering::Relaxed);
+                result = ProcResult::DefWindowProc(wparam);
+            }
             WM_WINDOWPOSCHANGED => {
                 let wp_ptr = std::ptr::with_exposed_provenance::<WINDOWPOS>(lparam.0 as usize);
                 // SAFETY: `lparam` addresses a live `WINDOWPOS` during `WM_WINDOWPOSCHANGED`.
                 let wp = unsafe { wp_ptr.read() };
+                if wp.flags.contains(SWP_SHOWWINDOW) {
+                    userdata.atomics.visible.store(true, Ordering::Relaxed);
+                } else if wp.flags.contains(SWP_HIDEWINDOW) {
+                    userdata.atomics.visible.store(false, Ordering::Relaxed);
+                }
                 if !wp.flags.contains(SWP_NOMOVE) {
                     userdata.send_window_event(
                         window_id,

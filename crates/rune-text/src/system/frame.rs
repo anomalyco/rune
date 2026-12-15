@@ -132,7 +132,7 @@ impl TextSystem {
         self.primary_axes = Default::default();
         self.primary_family_features = Default::default();
         self.family_feature_blobs = Default::default();
-        self.layout_ids = Default::default();
+        self.last_plain_hit = None;
         self.engine_scratch.reset();
         self.cluster_scratch = Vec::new();
         self.ink_spans = Vec::new();

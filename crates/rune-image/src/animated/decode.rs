@@ -11,8 +11,8 @@ use super::{AnimatedDecode, BUDGET, Kind, Motion, eager_frame_bytes, fits_eager_
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::Mip;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use crate::mips::{build_mip0, mip_chain_eager};
-use crate::mips::{maybe_downsample_rgba_with_max_source, mip_chain_with_options};
+use crate::mips::{build_mip0_owned_alive, mip_chain_eager};
+use crate::mips::{maybe_downsample_rgba_with_max_source, mip_chain_from_owned_alive};
 use crate::{ColorGamut, Decoded, ImageError, ImageLimits, MipChain, icc, scaled_dimensions};
 
 fn sniff(bytes: &[u8]) -> Option<Kind> {
@@ -85,7 +85,7 @@ fn decode_frame_chain(
         max_px,
         max_source_side,
     )?;
-    Ok(mip_chain_with_options(w, h, &raw, None, ColorGamut::Srgb, limits.mips())?.mips)
+    Ok(mip_chain_from_owned_alive(w, h, raw, None, ColorGamut::Srgb, limits.mips(), &|| true).expect("always alive")?.mips)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -107,7 +107,7 @@ pub(crate) fn decode_frame_mips(
         max_source_side,
     )?;
     if !limits.mips() {
-        let (mip0, _) = build_mip0(w, h, &raw)?;
+        let (mip0, _) = build_mip0_owned_alive(w, h, raw, &|| true).expect("always alive")?;
         return Ok(vec![mip0]);
     }
     mip_chain_eager(w, h, &raw)

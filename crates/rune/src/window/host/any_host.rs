@@ -339,11 +339,18 @@ impl AnyHost for Host {
         self.parked_gpu.as_ref().map(|(gpu, _)| crate::window::ParkedGpuInfo {
             gpu_id: std::sync::Arc::as_ptr(gpu) as usize,
             strong_count: std::sync::Arc::strong_count(gpu),
-            invalid: gpu.is_lost() || self.gpu_loss_failed(),
+            invalid: gpu.is_lost()
+                || self.gpu_loss_failed()
+                || crate::gpu::selector::is_policy_epoch_stale(
+                    self.parked_gpu_policy_epoch,
+                    gpu.policy_epoch(),
+                    crate::gpu::selector::policy_epoch(),
+                ),
         })
     }
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     fn drop_parked_gpu(&mut self) {
+        self.parked_gpu_policy_epoch = 0;
         if let Some((gpu, renderer)) = self.parked_gpu.take() {
             drop(renderer);
             if !gpu.is_lost() && std::sync::Arc::strong_count(&gpu) > 1 {

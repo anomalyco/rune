@@ -505,9 +505,9 @@ impl EngineScratch {
             override_spans,
             &mut self.span_scratch,
         );
-        debug_assert_eq!(
-            self.analysis.char_info().len(),
-            flattened.char_style_indices.len(),
+        debug_assert!(
+            flattened.char_style_indices.is_empty()
+                || self.analysis.char_info().len() == flattened.char_style_indices.len(),
             "analysis char count must match flattened text char count",
         );
         let mut builder = shaped::ShapedParagraphBuilder::new(

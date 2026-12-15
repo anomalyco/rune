@@ -118,10 +118,8 @@ fn settled_4096_wrap_shift_enter_and_backspace_zero_tail_visits_and_bit_exact_pa
     let mut hash = keying::fx_hash_bytes(doc.as_bytes());
     let mut rev = 1u64;
     ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, rev, hash, None);
-    let pl0 = finish_fill(
-        &mut ts,
-        expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "init"),
-    );
+    let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "init");
+    let pl0 = finish_fill(&mut ts, pl0_raw);
     assert_eq!(pl0.paragraphs.len(), 4_096);
     assert_eq!(pl0.shift_span_count(), 0, "initial settled layout starts with ShiftTable::Empty");
     let vec_ptr = pl0.paragraphs.as_ptr();
@@ -165,34 +163,52 @@ fn settled_4096_wrap_shift_enter_and_backspace_zero_tail_visits_and_bit_exact_pa
     assert_eq!(Rc::as_ptr(&pl2.paragraphs[4_095].layout), tail_rc_before);
     assert_bit_exact_parity(&pl2, &cold_settled(&doc, style, scale, max_w), &[0, at4, ranges[2_000].0, doc.len()], "backspace-cancel");
 
-    // 3. Insert CRLF newline on paragraph 10 and remove it (`Enter` / `Backspace` across `\r\n`).
-    let at10 = ranges[10].1;
-    doc.insert_str(at10, "\r\n");
-    hash = note_splice(&doc, model, rev, hash, at10, 0, 2);
+    // 3. Insert CRLF newline on paragraph 4 (and remove it): zero tail visits AND zero O(P) cache-cost scans!
+    let at4_nl = ranges[4].1;
+    doc.insert_str(at4_nl, "\r\n");
+    hash = note_splice(&doc, model, rev, hash, at4_nl, 0, 2);
     rev += 1;
-    let _ = (splice::take_tail_records_visited(), splice::take_tail_layout_reads());
+    let _ = (splice::take_tail_records_visited(), splice::take_tail_layout_reads(), take_cache_cost_scans());
     let pl3 = expect_pl(
         ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl2))),
         "crlf-enter",
     );
     assert_eq!(splice::take_tail_records_visited(), 0);
     assert_eq!(splice::take_tail_layout_reads(), 0);
+    assert_eq!(take_cache_cost_scans(), 0, "Enter inserting a blank paragraph must not trigger an O(P) cache-cost scan");
     assert_eq!(pl3.paragraphs.len(), 4_097);
     assert_eq!(pl3.shift_span_count(), 1);
-    assert_bit_exact_parity(&pl3, &cold_settled(&doc, style, scale, max_w), &[0, at10, at10 + 2, doc.len()], "crlf-enter");
+    assert_eq!(pl3.cache_cost_fast(), pl3.cache_cost_parts_uncounted().0);
+    assert_bit_exact_parity(&pl3, &cold_settled(&doc, style, scale, max_w), &[0, at4_nl, at4_nl + 2, doc.len()], "crlf-enter");
 
-    doc.replace_range(at10..at10 + 2, "");
-    let _ = note_splice(&doc, model, rev, hash, at10, 2, 0);
-    let _ = (splice::take_tail_records_visited(), splice::take_tail_layout_reads());
-    let pl4 = expect_pl(
+    // Second consecutive Enter inserts a shared blank paragraph: still 0 tail visits and 0 cache-cost scans.
+    doc.insert_str(at4_nl + 2, "\r\n");
+    hash = note_splice(&doc, model, rev, hash, at4_nl + 2, 0, 2);
+    rev += 1;
+    let _ = (splice::take_tail_records_visited(), splice::take_tail_layout_reads(), take_cache_cost_scans());
+    let pl3b = expect_pl(
         ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl3))),
+        "crlf-double-enter",
+    );
+    assert_eq!(splice::take_tail_records_visited(), 0);
+    assert_eq!(splice::take_tail_layout_reads(), 0);
+    assert_eq!(take_cache_cost_scans(), 0, "second Enter inserting shared blank must stay O(1)");
+    assert_eq!(pl3b.paragraphs.len(), 4_098);
+    assert_eq!(pl3b.cache_cost_fast(), pl3b.cache_cost_parts_uncounted().0);
+
+    doc.replace_range(at4_nl..at4_nl + 4, "");
+    let _ = note_splice(&doc, model, rev, hash, at4_nl, 4, 0);
+    let _ = (splice::take_tail_records_visited(), splice::take_tail_layout_reads(), take_cache_cost_scans());
+    let pl4 = expect_pl(
+        ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl3b))),
         "crlf-backspace",
     );
     assert_eq!(splice::take_tail_records_visited(), 0);
     assert_eq!(splice::take_tail_layout_reads(), 0);
+    assert_eq!(pl4.cache_cost_fast(), pl4.cache_cost_parts_uncounted().0);
     assert_eq!(pl4.paragraphs.len(), 4_096);
     assert_eq!(pl4.shift_span_count(), 0);
-    assert_bit_exact_parity(&pl4, &cold_settled(&doc, style, scale, max_w), &[0, at10, doc.len()], "crlf-backspace");
+    assert_bit_exact_parity(&pl4, &cold_settled(&doc, style, scale, max_w), &[0, at4_nl, doc.len()], "crlf-backspace");
 }
 
 #[test]
@@ -207,10 +223,8 @@ fn fractional_scale_same_height_zero_visits_and_line_shift_skips_single_line_lay
         let mut hash = keying::fx_hash_bytes(doc.as_bytes());
         let mut rev = 1u64;
         ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, rev, hash, None);
-        let pl0 = finish_fill(
-            &mut ts,
-            expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "frac-init"),
-        );
+        let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "frac-init");
+        let pl0 = finish_fill(&mut ts, pl0_raw);
 
         // 1. Same-height edit at fractional scale: 0 tail visits and 0-ULP verbatim raw_y.
         let at5 = ranges[5].1;
@@ -255,10 +269,8 @@ fn fractional_scale_same_height_zero_visits_and_line_shift_skips_single_line_lay
     let mut ts = local_text_system();
     let hash0 = keying::fx_hash_bytes(doc.as_bytes());
     ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, 1, hash0, None);
-    let pl0 = finish_fill(
-        &mut ts,
-        expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "frac-wrap-init"),
-    );
+    let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "frac-wrap-init");
+    let pl0 = finish_fill(&mut ts, pl0_raw);
     let at3 = ranges[3].1;
     doc.insert(at3, '\n');
     let _ = note_splice(&doc, model, 1, hash0, at3, 0, 1);
@@ -284,10 +296,8 @@ fn multi_site_70_jump_edits_cap_materialization_and_snapshot_immutability() {
     let mut hash = keying::fx_hash_bytes(doc.as_bytes());
     let mut rev = 1u64;
     ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, rev, hash, None);
-    let mut cur = finish_fill(
-        &mut ts,
-        expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "jump-init"),
-    );
+    let cur_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "jump-init");
+    let mut cur = finish_fill(&mut ts, cur_raw);
     let snap0 = Rc::clone(&cur);
     let snap0_p500 = { let p = snap0.paragraph(500).unwrap(); (p.start, p.end, p.y.to_bits(), p.line_offset) };
     let mut held_before_cap: Option<(Rc<ParagraphLayout>, (u32, u32, u32, u32))> = None;
@@ -394,10 +404,8 @@ fn lazy_waiting_runs_fill_in_place_resize_rebreak_and_fallback_retain_with_activ
     let mut fb_hash = keying::fx_hash_bytes(fb_doc.as_bytes());
     let mut fb_rev = 1u64;
     ParagraphLayout::note_edit_hint(fb_doc.as_ptr().addr(), fb_doc.len(), fb_model, fb_rev, fb_hash, None);
-    let fb0 = finish_fill(
-        &mut fb_ts,
-        expect_pl(fb_ts.layout_text_owned(&editor_input(&fb_doc, &[], style), true, scale, max_w, Alignment::Start, None), "fb-init"),
-    );
+    let fb0_raw = expect_pl(fb_ts.layout_text_owned(&editor_input(&fb_doc, &[], style), true, scale, max_w, Alignment::Start, None), "fb-init");
+    let fb0 = finish_fill(&mut fb_ts, fb0_raw);
     // Create active shift on paragraph 2 before fallback arrival.
     let fb_at2 = fb_ranges[2].1;
     fb_doc.insert(fb_at2, '\n');
@@ -414,14 +422,16 @@ fn lazy_waiting_runs_fill_in_place_resize_rebreak_and_fallback_retain_with_activ
     let blob = Blob::from_vec(make_test_font("Test CJK Shift 7991", &['漢', '字'], false));
     assert!(fb_ts.register_cjk_entries(vec![(PathBuf::from("test-cjk-shift-7991.ttf"), blob)]));
     fb_ts.invalidate_for_system_fallback();
-    let fb_tier2 = expect_pl(
+    let fb_tier2_raw = expect_pl(
         fb_ts.layout_text(&editor_input(&fb_doc, &[], style), true, scale, max_w, Alignment::Start, Some(&TextLayout::Paragraphs(Rc::clone(&fb1_snap)))),
         "fb-tier2",
     );
+    let fb_tier2 = finish_fill(&mut fb_ts, fb_tier2_raw);
     let mut fb_cold_ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).families("Inter", "Inter").system_fonts(false));
     let blob2 = Blob::from_vec(make_test_font("Test CJK Shift 7991", &['漢', '字'], false));
     assert!(fb_cold_ts.register_cjk_entries(vec![(PathBuf::from("test-cjk-shift-7991.ttf"), blob2)]));
-    let fb_cold2 = finish_fill(&mut fb_cold_ts, expect_pl(fb_cold_ts.layout_text(&editor_input(&fb_doc, &[], style), true, scale, max_w, Alignment::Start, None), "fb-cold2"));
+    let fb_cold2_raw = expect_pl(fb_cold_ts.layout_text(&editor_input(&fb_doc, &[], style), true, scale, max_w, Alignment::Start, None), "fb-cold2");
+    let fb_cold2 = finish_fill(&mut fb_cold_ts, fb_cold2_raw);
     assert_bit_exact_parity(&fb_tier2, &fb_cold2, &[0, fb_at2 + 1, fb_doc.len()], "fb-tier2");
 
     // Edit + arrival poison path (`prepare_prev_across_fallback`) using the shifted stale snapshot `fb1_snap`.
@@ -429,11 +439,13 @@ fn lazy_waiting_runs_fill_in_place_resize_rebreak_and_fallback_retain_with_activ
     let mut fb_doc_ed = fb_doc.clone();
     fb_doc_ed.insert_str(fb_at2 + 1, "edit");
     let _ = note_splice(&fb_doc_ed, fb_model, fb_rev, fb_hash, fb_at2 + 1, 0, 4);
-    let fb_poison = expect_pl(
+    let fb_poison_raw = expect_pl(
         fb_ts.layout_text_owned(&editor_input(&fb_doc_ed, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(fb1_snap))),
         "fb-poison",
     );
-    let fb_cold_ed = finish_fill(&mut fb_cold_ts, expect_pl(fb_cold_ts.layout_text(&editor_input(&fb_doc_ed, &[], style), true, scale, max_w, Alignment::Start, None), "fb-cold-ed"));
+    let fb_poison = finish_fill(&mut fb_ts, fb_poison_raw);
+    let fb_cold_ed_raw = expect_pl(fb_cold_ts.layout_text(&editor_input(&fb_doc_ed, &[], style), true, scale, max_w, Alignment::Start, None), "fb-cold-ed");
+    let fb_cold_ed = finish_fill(&mut fb_cold_ts, fb_cold_ed_raw);
     assert_bit_exact_parity(&fb_poison, &fb_cold_ed, &[0, fb_at2 + 1, fb_doc_ed.len()], "fb-poison");
 }
 
@@ -465,7 +477,9 @@ fn shift_table_zero_ulp_negative_zero_partition_point_and_2_24_u32_max_fallbacks
         let idx = 110 - step * 12;
         tbl = tbl.try_splice(paras.len(), idx, idx + 1, 1, ShiftDelta { d_byte: 5, d_y: 20, d_line: 1 }).unwrap();
         paras[idx].set_bytes(idx * 10, idx * 10 + 8);
-        paras[idx].set_placement(paras[idx - 1].y_shifted(tbl.delta_at(idx - 1)) + 20.0, 0.0, paras[idx - 1].line_offset_shifted(tbl.delta_at(idx - 1)) + 1);
+        let prev_sh = tbl.delta_at(idx - 1);
+        let (prev_y, prev_lo) = (paras[idx - 1].y_shifted(prev_sh), paras[idx - 1].line_offset_shifted(prev_sh));
+        paras[idx].set_placement(prev_y + 20.0, 0.0, prev_lo + 1);
     }
     for probe in (0..=150).map(|k| k as f32 * 20.0) {
         let got = tbl.partition_point(&paras, |q, sh| q.y_shifted(sh) + q.height < probe);
@@ -483,10 +497,8 @@ fn shift_table_zero_ulp_negative_zero_partition_point_and_2_24_u32_max_fallbacks
         let model = 7991_400 + case_idx;
         let hash0 = keying::fx_hash_bytes(doc.as_bytes());
         ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, 1, hash0, None);
-        let mut pl0 = finish_fill(
-            &mut ts,
-            expect_pl(ts.layout_text(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "edge-init"),
-        );
+        let pl0_raw = expect_pl(ts.layout_text(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "edge-init");
+        let mut pl0 = finish_fill(&mut ts, pl0_raw);
         // Clone and push synthetic `2^24` height or `u32::MAX - 2` line_offset to exercise fallback guards.
         let mut synth = (*pl0).clone();
         if high_y {

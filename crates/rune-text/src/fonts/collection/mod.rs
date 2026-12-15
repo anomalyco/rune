@@ -5,7 +5,7 @@ pub mod matching;
 pub mod scan;
 
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rune_core::fx::{FxHashMap, FxHashSet};
@@ -257,6 +257,7 @@ struct CollectionData {
     /// outline rebuilds, and mask snapshots never resolve `None` after `add_font` replaces a face.
     retired_blobs: FxHashMap<u64, FontBlob>,
     next_source_id: u32,
+    mutation_epoch: u64,
 }
 
 impl CollectionData {
@@ -443,6 +444,7 @@ impl CollectionData {
 struct SharedCollectionInner {
     data: RwLock<CollectionData>,
     family_count: AtomicUsize,
+    mutation_epoch: AtomicU64,
 }
 
 enum FamilyFaces<'a> {
@@ -488,9 +490,11 @@ impl FontCollection {
         if let CollectionStorage::Private(arc) = &self.storage {
             let data = (**arc).clone();
             let count = data.families.len();
+            let epoch = data.mutation_epoch;
             self.storage = CollectionStorage::Shared(Arc::new(SharedCollectionInner {
                 data: RwLock::new(data),
                 family_count: AtomicUsize::new(count),
+                mutation_epoch: AtomicU64::new(epoch),
             }));
         }
     }
@@ -510,13 +514,29 @@ impl FontCollection {
         }
     }
 
+    /// Monotonic epoch incremented on every collection mutation (for lock-free cache validation).
+    #[inline]
+    pub(crate) fn mutation_epoch(&self) -> u64 {
+        match &self.storage {
+            CollectionStorage::Private(arc) => arc.mutation_epoch,
+            CollectionStorage::Shared(shared) => shared.mutation_epoch.load(Ordering::Acquire),
+        }
+    }
+
     fn with_write<R>(&mut self, f: impl FnOnce(&mut CollectionData) -> R) -> R {
         match &mut self.storage {
-            CollectionStorage::Private(arc) => f(Arc::make_mut(arc)),
+            CollectionStorage::Private(arc) => {
+                let data = Arc::make_mut(arc);
+                let res = f(data);
+                data.mutation_epoch = data.mutation_epoch.wrapping_add(1);
+                res
+            }
             CollectionStorage::Shared(shared) => {
                 let mut guard = shared.data.write().unwrap_or_else(|e| e.into_inner());
                 let res = f(&mut guard);
+                guard.mutation_epoch = guard.mutation_epoch.wrapping_add(1);
                 shared.family_count.store(guard.families.len(), Ordering::Release);
+                shared.mutation_epoch.store(guard.mutation_epoch, Ordering::Release);
                 res
             }
         }
@@ -621,33 +641,63 @@ impl FontCollection {
         out
     }
 
-    /// Populates `out` with deduplicated candidate families (`families`, optional emoji generics,
-    /// script+locale fallbacks, and default script fallbacks) under a single read borrow.
-    pub(crate) fn populate_cluster_families(
-        &self,
-        families: &[FamilyId],
-        is_emoji: bool,
-        script: Script,
-        language: Option<Language>,
-        out: &mut Vec<FamilyId>,
-    ) {
+    fn fill_cluster_families(d: &CollectionData, families: &[FamilyId], is_emoji: bool, script: Script, language: Option<Language>, out: &mut Vec<FamilyId>) {
         out.clear();
         out.extend_from_slice(families);
+        let mut push_unique = |slice: &[FamilyId]| {
+            for &id in slice { if !out.contains(&id) { out.push(id); } }
+        };
+        if is_emoji { push_unique(&d.generics[GenericFamily::Emoji.index()]); }
+        let fb_key = FallbackKey::new(script, language.as_ref());
+        push_unique(d.fallback_families(fb_key));
+        if !fb_key.is_default() { push_unique(d.fallback_families(FallbackKey::new(script, None))); }
+    }
+
+    /// Visits candidate `(FamilyId, &FaceInfo)` entries for a cluster under a single read lock.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_each_cluster_face<B>(
+        &self, families: &[FamilyId], attrs: Attributes, is_emoji: bool, script: Script,
+        language: Option<Language>, family_buf: &mut Vec<FamilyId>,
+        mut visit: impl FnMut(FamilyId, &FaceInfo) -> ControlFlow<B>,
+        mut stop_before_generics: impl FnMut() -> bool,
+    ) -> ControlFlow<B> {
         self.with_read(|d| {
-            let mut push_unique = |slice: &[FamilyId]| {
-                for &id in slice {
-                    if !out.contains(&id) {
-                        out.push(id);
-                    }
-                }
+            Self::fill_cluster_families(d, families, is_emoji, script, language, family_buf);
+            let mut visit_family = |fid: FamilyId| -> ControlFlow<B> {
+                let Some(entry) = d.families.get(fid.0 as usize) else { return ControlFlow::Continue(()) };
+                matching::visit_matching_faces(&entry.faces, attrs, true, |face| visit(fid, face))
             };
-            if is_emoji {
-                push_unique(&d.generics[GenericFamily::Emoji.index()]);
+            for &fid in family_buf.iter() { visit_family(fid)?; }
+            if stop_before_generics() { return ControlFlow::Continue(()); }
+            for generic in [GenericFamily::SansSerif, GenericFamily::Serif, GenericFamily::Monospace] {
+                for &fid in &d.generics[generic.index()] { visit_family(fid)?; }
+                if stop_before_generics() { return ControlFlow::Continue(()); }
             }
-            let fb_key = FallbackKey::new(script, language.as_ref());
-            push_unique(d.fallback_families(fb_key));
-            if !fb_key.is_default() {
-                push_unique(d.fallback_families(FallbackKey::new(script, None)));
+            for fid in (0..d.families.len() as u32).map(FamilyId::new) { visit_family(fid)?; }
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// Populates `family_buf` and appends matched `(FamilyId, start, end)` face buckets into
+    /// `(buckets, faces_out)` for any `(fid, attrs)` not yet cached, under a single read lock.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn populate_cluster_buckets(
+        &self, families: &[FamilyId], attrs: Attributes, is_emoji: bool, script: Script,
+        language: Option<Language>, family_buf: &mut Vec<FamilyId>,
+        buckets: &mut Vec<(FamilyId, Attributes, u32, u32)>, faces_out: &mut Vec<FaceInfo>,
+    ) {
+        self.with_read(|d| {
+            Self::fill_cluster_families(d, families, is_emoji, script, language, family_buf);
+            for &fid in family_buf.iter() {
+                if buckets.iter().any(|&(f, a, _, _)| f == fid && a == attrs) { continue; }
+                let start = faces_out.len() as u32;
+                if let Some(entry) = d.families.get(fid.0 as usize) {
+                    let _cf = matching::visit_matching_faces(&entry.faces, attrs, true, |face| {
+                        faces_out.push(face.clone());
+                        ControlFlow::<()>::Continue(())
+                    });
+                }
+                buckets.push((fid, attrs, start, faces_out.len() as u32));
             }
         });
     }
@@ -655,6 +705,7 @@ impl FontCollection {
     /// Visits every family registered under `generic` in priority order without allocating on
     /// private collections (or shared collections with `<= 8` entries), releasing any read guard
     /// before invoking `f`.
+    #[cfg(test)]
     pub(crate) fn for_each_generic_family<B>(
         &self,
         generic: GenericFamily,

@@ -143,7 +143,43 @@ pub(crate) trait DriverBridge {
         suppress_logical: bool,
         commands: crate::edit::KeyCommands,
     ) -> bool {
-        self.driver(|rt, app| crate::input::host_events::keyboard_with_commands(rt, app, event, mods, unhandled, suppress_logical, commands))
+        self.driver(|rt, app| {
+            crate::input::host_events::keyboard_with_commands(
+                rt,
+                app,
+                event,
+                mods,
+                unhandled,
+                suppress_logical,
+                commands,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn keyboard_with_pre_mapped(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        mods: winit::keyboard::ModifiersState,
+        mapped_mods: crate::Mods,
+        pre_mapped_logical: Option<Option<crate::KeyEvent>>,
+        unhandled: Option<crate::runtime::Unhandled>,
+        suppress_logical: bool,
+        commands: crate::edit::KeyCommands,
+    ) -> bool {
+        self.driver(|rt, app| {
+            crate::input::host_events::keyboard_with_pre_mapped(
+                rt,
+                app,
+                event,
+                mods,
+                mapped_mods,
+                pre_mapped_logical,
+                unhandled,
+                suppress_logical,
+                commands,
+            )
+        })
     }
 
     #[cfg(target_os = "macos")]

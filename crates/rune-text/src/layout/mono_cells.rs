@@ -17,22 +17,17 @@ use super::shape::is_zero_width_format_control;
 use super::shape_styles::SpanLetterSpacings;
 use super::span_map::SpanMap;
 
-/// Bits 0..=20 of `Ink(u32)` hold the 1-based layout-affecting span ordinal (up to 2,097,151).
+/// Maximum 1-based layout-affecting span ordinal (up to 2,097,151).
 pub(crate) const INK_SPAN_MASK: u32 = 0x001F_FFFF;
 
-/// Bits 21..=30 of `Ink(u32)` hold the signed horizontal centering shift for quantized monospace
-/// runs, encoded in sign-magnitude 1/512 em units (`0` = no shift).
+/// Legacy sign-magnitude 1/512 em centering-shift bit-field layout kept for `center_shift_px`.
 const SHIFT_BIT_POS: u32 = 21;
 const SHIFT_MAG_MASK: u32 = 0x01FF;
 const SHIFT_NEG_BIT: u32 = 0x0200;
-pub(crate) const MONO_SHIFT_MASK: u32 = 0x7FE0_0000;
+const MONO_SHIFT_MASK: u32 = 0x7FE0_0000;
 const SHIFT_SCALE: f32 = 512.0;
 
-const _: () = assert!(INK_SPAN_MASK & MONO_SHIFT_MASK == 0);
-const _: () = assert!((INK_SPAN_MASK | MONO_SHIFT_MASK) & synthetic_bold::SYNTHETIC_BOLD == 0);
-const _: () = assert!(INK_SPAN_MASK | MONO_SHIFT_MASK | synthetic_bold::SYNTHETIC_BOLD == u32::MAX);
-
-/// Per-range letter-spacing and centering-brush overrides produced by monospace cell quantization.
+/// Per-range letter-spacing and centering overrides produced by monospace cell quantization.
 #[derive(Default)]
 pub(crate) struct MonoQuant {
     pub(crate) spacings: Vec<(Range<usize>, f32)>,
@@ -46,34 +41,6 @@ impl MonoQuant {
     pub(crate) fn is_empty(&self) -> bool {
         self.spacings.is_empty() && self.shifts.is_empty()
     }
-}
-
-/// Extracts the 1-based layout-span ordinal from an `Ink` brush value, stripping flag and shift
-/// bits.
-#[inline]
-#[cfg(test)]
-pub(crate) const fn ink_span_index(brush: u32) -> u32 {
-    brush & INK_SPAN_MASK
-}
-
-/// Encodes a horizontal centering shift `shift_px` (device px) relative to `font_size_px` into
-/// bits 21..=30 of `Ink(u32)`. Zero, tiny, or non-finite values encode as `0`.
-#[inline]
-#[cfg(test)]
-pub(crate) fn encode_center_shift(shift_px: f32, font_size_px: f32) -> u32 {
-    if !shift_px.is_finite() || !font_size_px.is_finite() || font_size_px <= 0.0 {
-        return 0;
-    }
-    let units = ((shift_px / font_size_px) * SHIFT_SCALE).round();
-    if units == 0.0 {
-        return 0;
-    }
-    let mag = (units.abs().min(SHIFT_MAG_MASK as f32)) as u32;
-    if mag == 0 {
-        return 0;
-    }
-    let field = if units < 0.0 { SHIFT_NEG_BIT | mag } else { mag };
-    field << SHIFT_BIT_POS
 }
 
 /// Decodes the horizontal centering shift in device pixels for a glyph run with `brush` and

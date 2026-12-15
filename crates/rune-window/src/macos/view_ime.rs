@@ -22,6 +22,7 @@ use super::hooks::{
 use super::keyboard::{create_key_event, replace_event};
 use super::view::RuneView;
 use crate::event::{Ime, WindowEvent};
+use crate::keyboard::SmolStr;
 use crate::platform::macos::MacosImeDocument;
 
 /// Per-view IME lifecycle state.
@@ -611,12 +612,19 @@ impl RuneView {
         let old_ime_state = self.with_ime(MacosIme::begin_key_down);
         self.ivars().key_commands.borrow_mut().clear();
 
+        let ns_to_smol = |s: objc2::rc::Retained<NSString>| {
+            objc2::rc::autoreleasepool(|pool| {
+                // SAFETY: `pool` is the innermost active autorelease pool for this closure and
+                // the borrowed `&str` is copied into `SmolStr` before `pool` drains.
+                SmolStr::new(unsafe { s.to_str(pool) })
+            })
+        };
         let pushed_direct = if event.r#type() == NSEventType::KeyDown {
             let flags = event.modifierFlags();
             let alt = flags.contains(NSEventModifierFlags::Option);
             self.ivars().active_key_down.borrow_mut().push(ActiveDirectKeyDown {
-                chars: event.characters().map(|s| s.to_string()),
-                chars_ignoring_mods: event.charactersIgnoringModifiers().map(|s| s.to_string()),
+                chars: event.characters().map(ns_to_smol),
+                chars_ignoring_mods: event.charactersIgnoringModifiers().map(ns_to_smol),
                 ctrl: flags.contains(NSEventModifierFlags::Control),
                 cmd: flags.contains(NSEventModifierFlags::Command),
                 alt,

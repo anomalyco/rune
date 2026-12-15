@@ -580,7 +580,15 @@ impl ParagraphLayout {
     pub(in crate::paragraphs) fn total_visual_lines(&self) -> usize {
         let Some(last_idx) = self.paragraphs.len().checked_sub(1) else { return 0 };
         let last = self.paragraph(last_idx).expect("last_idx < len");
-        last.line_offset as usize + flow::para_visual_lines(last.raw)
+        (last.line_offset as usize).saturating_add(flow::para_visual_lines(last.raw))
+    }
+
+    /// Exact `u64` visual line count for overflow-free 32-bit shift guards.
+    #[inline]
+    pub(in crate::paragraphs) fn total_visual_lines_u64(&self) -> u64 {
+        let Some(last_idx) = self.paragraphs.len().checked_sub(1) else { return 0 };
+        let last = self.paragraph(last_idx).expect("last_idx < len");
+        u64::from(last.line_offset).saturating_add(flow::para_visual_lines(last.raw) as u64)
     }
 
     /// 0-based visual line index where paragraph `index` begins within this document.

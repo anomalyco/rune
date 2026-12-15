@@ -61,9 +61,14 @@ impl Browser {
                     web_sys::console::warn_1(&format!("rune: the page draws on the CPU ({why})").into());
                     crate::marks::mark("web.gpu.failed");
                     let stage = r.draw.on_pending_gpu_failed(restoring);
+                    let (native_scale, paint_native) = {
+                        let rt = r.app.rt();
+                        (rt.env.scale, web_math::cpu_canvas::cpu_effective_native_size(r.size, rt.viewport, rt.env.scale))
+                    };
+                    let allow_scaled = !(r.app.has_compositor() && r.app.compositor_supports_cpu()) && !r.in_canvas.manager.has_visible();
                     if let Some(cpu) = r.draw.cpu_mut() {
-                        cpu.set_boot_cap(false);
-                        upgrade_redraw = web_math::cpu_canvas::cpu_needs_dpr_upgrade_redraw(cpu.size(), r.size);
+                        cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
+                        upgrade_redraw = web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled));
                     }
                     fallback = Some((stage, why, r.window_key.clone()));
                     false
@@ -79,12 +84,15 @@ impl Browser {
                     let mut mode = r.draw.mode();
                     match mode.step(WebDrawEvent::PendingGpuReady { restoring }).into_iter().next() {
                         Some(WebDrawEffect::InstallGpu) => {
+                            let adapter_info = std::sync::Arc::new(side.gpu.adapter.get_info());
                             r.draw = Draw::Gpu(side);
                             r.gpu_device_lost = false;
                             r.shares_gpu_device = shares_device;
                             r.sync_gpu_panic_state();
+                            self.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
                             let rt = r.app.rt_mut();
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
+                            rt.set_gpu_adapter_info(Some(adapter_info));
                             rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
                             if let Some(window) = &self.window {
@@ -305,15 +313,11 @@ impl Browser {
             cpu.remove();
             r.cpu_blocked_on_gpu = false;
             r.last_presented = None;
+            let adapter_info = r.draw.gpu().map(|s| std::sync::Arc::new(s.gpu.adapter.get_info()));
+            self.shared.set_gpu_adapter_info(adapter_info.clone());
             r.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-            if r.in_canvas.manager.has_visible() {
-                r.in_canvas.manager.for_each_rt_mut(|child| {
-                    if child.renderer_kind() != crate::RendererKind::Gpu {
-                        child.invalidate_text_atlas();
-                        child.set_renderer_kind(crate::RendererKind::Gpu);
-                    }
-                });
-            }
+            r.app.rt_mut().set_gpu_adapter_info(adapter_info.clone());
+            r.in_canvas.sync_handover_gpu(adapter_info);
             if let Some(window) = &self.window {
                 let _ = r.sync_surface_scale(window);
             }
@@ -352,7 +356,7 @@ impl Browser {
         if let Some(r) = self.running.borrow_mut().as_mut()
             && let Some(cpu) = r.draw.cpu_mut()
         {
-            cpu.set_boot_cap(false);
+            cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
         }
         self.request_primary_redraw();
         self.cancel_webgpu_recovery();
@@ -376,7 +380,7 @@ impl Browser {
         }
         let window_key = self.running.borrow_mut().as_mut().map(|r| {
             if let Some(cpu) = r.draw.cpu_mut() {
-                cpu.set_boot_cap(false);
+                cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
             }
             r.window_key.clone()
         });

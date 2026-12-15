@@ -299,54 +299,6 @@ pub(crate) fn rebreak_at_y_with_gaps(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
-pub(crate) fn rebreak_at_y(
-    scratch: &mut EngineScratch,
-    target: &mut BrokenParagraph,
-    shaped: Arc<ShapedParagraph>,
-    text: &str,
-    blocks: &[crate::Block],
-    code_block: crate::CodeBlockLayout,
-    text_indent: f32,
-    hanging_indent: HangingIndent,
-    line_layouts: &[LineLayout],
-    font_size: f32,
-    scale: f32,
-    max_width: Option<f32>,
-    wrap_anywhere: bool,
-    align: Alignment,
-    y_frac: f64,
-) {
-    rebreak_at_y_with_gaps(
-        scratch, target, shaped, text, blocks, code_block, text_indent, hanging_indent,
-        line_layouts, font_size, scale, max_width, wrap_anywhere, align, y_frac, &[],
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
-pub(crate) fn rebreak(
-    scratch: &mut EngineScratch,
-    target: &mut BrokenParagraph,
-    shaped: Arc<ShapedParagraph>,
-    text: &str,
-    blocks: &[crate::Block],
-    code_block: crate::CodeBlockLayout,
-    text_indent: f32,
-    hanging_indent: HangingIndent,
-    line_layouts: &[LineLayout],
-    font_size: f32,
-    scale: f32,
-    max_width: Option<f32>,
-    wrap_anywhere: bool,
-    align: Alignment,
-) {
-    rebreak_at_y_with_gaps(
-        scratch, target, shaped, text, blocks, code_block, text_indent, hanging_indent,
-        line_layouts, font_size, scale, max_width, wrap_anywhere, align, 0.0, &[],
-    );
-}
 
 /// Breaks `shaped` into `target`: handles total-fit directly on `ShapedParagraph` (no dummy
 /// pre-break pass!), indented blocks + pills, pretty wrap, or fast single-pass greedy breaking.

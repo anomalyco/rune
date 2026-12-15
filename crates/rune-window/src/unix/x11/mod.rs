@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, XcbDisplayHandle};
 
-use crate::backend::PlatformDisplayHandle;
+use crate::backend::DisplayBackend;
 use crate::window::WindowId;
 
 use self::connection::XConnection;
@@ -35,6 +35,7 @@ pub(crate) const fn make_window_id(xwindow: u32) -> WindowId {
 }
 
 /// Reference-counted X11 display handle keeping [`XConnection`] alive.
+#[derive(Clone)]
 pub(crate) struct X11OwnedDisplay {
     pub(crate) xconn: Arc<XConnection>,
 }
@@ -45,7 +46,7 @@ impl X11OwnedDisplay {
     }
 }
 
-impl PlatformDisplayHandle for X11OwnedDisplay {
+impl DisplayBackend for X11OwnedDisplay {
     #[allow(unsafe_code)]
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         let ptr = NonNull::new(self.xconn.xcb().get_raw_xcb_connection());

@@ -726,6 +726,11 @@ fn devices() -> Vec<Obj<dyn MTLDevice>> {
     MTLCopyAllDevices().to_vec()
 }
 
+/// Candidate Metal devices in Rune's evaluation order (`MTLCopyAllDevices`).
+pub fn adapter_infos() -> Vec<wgpu::AdapterInfo> {
+    devices().iter().map(|device| info(device)).collect()
+}
+
 /// The first integrated GPU, or for `HighPerformance` the first discrete one, else the first: the
 /// order wgpu ranks adapters in.
 fn preferred(devices: Vec<Obj<dyn MTLDevice>>, power: wgpu::PowerPreference) -> Option<Obj<dyn MTLDevice>> {

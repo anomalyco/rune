@@ -35,10 +35,25 @@ mod without_patch {
 }
 
 /// The pick and how many hardware adapters DXGI lists; None when the instance isn't DX12's,
-/// `wgpu-hal` is unpatched, or an automatic choice can't run D3D12 or present to `surface`
-/// (the caller then asks wgpu). For `WGPU_ADAPTER_NAME` the answer is final: the adapter it
-/// names, or the error saying why not, without making a device on any other adapter.
-pub(super) fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, presented: bool) -> Option<Result<(Pick, usize), String>> {
+/// `wgpu-hal` is unpatched, an app adapter selector is installed without `WGPU_ADAPTER_NAME`,
+/// or an automatic choice can't run D3D12 or present to `surface` (the caller then asks wgpu).
+/// For `WGPU_ADAPTER_NAME` the answer is final: the adapter it names, or the error saying why
+/// not, without making a device on any other adapter.
+pub(super) fn pick(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+    presented: bool,
+    app_choice: Option<Option<usize>>,
+) -> Option<Result<(Pick, usize), String>> {
+    let env_name = rune_core::env::var("WGPU_ADAPTER_NAME");
+    let selector_wants_pick = match app_choice {
+        Some(Some(_)) => true,
+        Some(None) => false,
+        None => crate::selector::is_set(),
+    };
+    if env_name.is_none() && selector_wants_pick {
+        return None;
+    }
     // SAFETY: wgpu's DX12 instance, borrowed for this call.
     let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }?;
     // SAFETY: borrow the instance's own `IDXGIFactory4` (inherits `IDXGIFactory1`) so
@@ -84,7 +99,7 @@ pub(super) fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>
         let len = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
         String::from_utf16_lossy(&d.Description[..len])
     };
-    if let Some(wanted) = rune_core::env::var("WGPU_ADAPTER_NAME") {
+    if let Some(wanted) = env_name {
         // Software adapters too: `Microsoft Basic Render Driver` names WARP. Try every match
         // in DXGI order: headless Windows lists a non-software WARP entry that `expose_adapter`
         // rejects before the real software WARP adapter, and multi-adapter matches should skip

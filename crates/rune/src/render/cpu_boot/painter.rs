@@ -114,11 +114,11 @@ pub struct Painted {
     /// Of that, telling whether the frame scrolled (`scroll.rs`), and moving the rows.
     pub plan_ns: u64,
     pub move_ns: u64,
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
     pub(crate) generation: u64,
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
     pub(crate) size: (u32, u32),
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
     pub(crate) stride: usize,
 }
 
@@ -313,7 +313,7 @@ impl CpuPainter {
     /// stride with retained tile state intact and scrolled cleanly, returns the validated in-surface
     /// blit, the dirty-only upload strips (`uploads`), and the conservative full changed footprint
     /// (`present_rects`); otherwise falls back to no blit with `uploads == present_rects == &painted.rects`.
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn upload_plan_for<'a>(
         &'a self,
         painted: &'a Painted,
@@ -345,7 +345,7 @@ impl CpuPainter {
     }
 
     /// Convenience wrapper around [`Self::upload_plan_for`] using `painted`'s recorded stride.
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn upload_plan<'a>(&'a self, painted: &'a Painted, size: (u32, u32)) -> scroll::UploadPlan<'a> {
         self.upload_plan_for(painted, size, painted.stride)
     }

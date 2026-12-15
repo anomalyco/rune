@@ -540,7 +540,7 @@ impl TextSystem {
                 let clean = is_paragraph_base_clean(&new_layout, words, primary, spans_vec.is_empty());
                 let paras = Rc::make_mut(&mut pl.paragraphs);
                 let old_layout = std::mem::replace(&mut paras[i].layout, new_layout);
-                self.layouts.recycle_owned_layout(old_layout, &mut self.layout_ids);
+                self.layouts.recycle_owned_layout(old_layout);
                 let p = &mut paras[i];
                 (p.height, p.widths, p.y_frac) = (new_h, new_w, 0.0);
                 p.set_base_clean(clean);
@@ -591,7 +591,7 @@ impl TextSystem {
                     &mut self.engine_scratch, &mut self.layouts, &mut p.layout, words, &[], crate::CodeBlockLayout::DEFAULT, 0.0,
                     spec.hanging_indent, &[], spec.style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &[],
                 );
-                self.layout_ids.build(&p.layout);
+                crate::layout::id::stamp(&p.layout);
                 (p.height, p.widths) = (if p.is_blank() { p.layout.height().max(line) } else { p.layout.height() }, [p.layout.width(), p.layout.full_width()]);
                 p.refresh_visual_lines();
             }

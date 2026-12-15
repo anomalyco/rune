@@ -819,3 +819,95 @@ fn hardware_only_pick_rejects_software_and_preserves_hardware_and_pinned_overrid
     assert_eq!((picked.name.as_str(), reason), (lavapipe.name.as_str(), Reason::LowPower));
 }
 
+#[test]
+fn app_adapter_selector_priority_policy_and_automatic_fallback() {
+    use std::sync::Arc;
+    use super::{AppSelector, PickError, Reason, is_software_info, pick_with_selector_and_requirement as pick_sel};
+    use crate::fallback::Policy;
+    use crate::selector::AdapterSelector;
+    use wgpu::Backend::Vulkan;
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
+    use wgpu::PowerPreference::{HighPerformance, LowPower};
+
+    let igpu = wgpu::AdapterInfo {
+        device_pci_bus_id: "0000:00:02.0".into(), vendor: 0x8086, device: 0x9a49,
+        ..info("Intel Iris Xe", Vulkan, IntegratedGpu)
+    };
+    let dgpu = wgpu::AdapterInfo {
+        device_pci_bus_id: "0000:01:00.0".into(), vendor: 0x10de, device: 0x2c05,
+        ..info("NVIDIA GeForce RTX 5070", Vulkan, DiscreteGpu)
+    };
+    let sw = info("llvmpipe", Vulkan, Cpu);
+    let sw_label = |a: &wgpu::AdapterInfo| is_software_info(a).then(|| a.name.clone());
+    let mk_enum = |u0: bool, u1: bool| {
+        let (a0, a1, a2) = (igpu.clone(), dgpu.clone(), sw.clone());
+        move || (vec![a0.clone(), a1.clone(), a2.clone()], vec![(a0.clone(), u0), (a1.clone(), u1), (a2.clone(), true)])
+    };
+    let pick_dgpu: AdapterSelector = Arc::new(|a| a.iter().position(|i| i.device_type == DiscreteGpu));
+    let pick_none: AdapterSelector = Arc::new(|_| None);
+    let pick_oob: AdapterSelector = Arc::new(|_| Some(99));
+    let pick_sw: AdapterSelector = Arc::new(|a| a.iter().position(|i| i.device_type == Cpu));
+
+    // 1. WGPU_ADAPTER_NAME overrides app selector and pins Policy::Pinned.
+    let (picked, reason, _) = pick_sel(
+        Some("Intel"), AppSelector::Callback(&pick_dgpu), Some(HighPerformance), Some(HighPerformance),
+        None, Vec::new, true, true, false, mk_enum(true, true), |_| Err("no request".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason, reason.policy()), ("Intel Iris Xe", Reason::EnvName, Policy::Pinned));
+
+    // 2. App selector overrides WGPU_POWER_PREF, app power preference, display, and LowPower,
+    //    with Reason::AppAdapter, Policy::Automatic, and !is_from_env.
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_dgpu), Some(LowPower), Some(LowPower),
+        None, || vec![(0x8086, 0x9a49)], true, true, true, mk_enum(true, true), |_| Err("selector wins".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason, reason.policy()), ("NVIDIA GeForce RTX 5070", Reason::AppAdapter, Policy::Automatic));
+    assert!(!reason.is_from_env());
+
+    // 3. Returning None falls back cleanly to power preference / automatic selection.
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_none), None, Some(HighPerformance),
+        None, Vec::new, true, true, false, mk_enum(true, true),
+        |pref| { assert_eq!(pref, HighPerformance); Ok(dgpu.clone()) }, sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("NVIDIA GeForce RTX 5070", Reason::AppPower(HighPerformance)));
+
+    // 4. Out-of-bounds index (e.g. unplugged GPU) falls back automatically without failing.
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_oob), None, None,
+        None, || vec![(0x8086, 0x9a49)], true, true, false, mk_enum(true, true), |_| Err("display wins".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::Display));
+
+    // 5. Surface-incompatible index (usable == false) falls back automatically.
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_dgpu), None, None,
+        None, || vec![(0x8086, 0x9a49)], true, true, false, mk_enum(true, false), |_| Err("display wins".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::Display));
+
+    // 6. Compositor-incompatible index (wrong Wayland PCI device) falls back to compositor GPU.
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_dgpu), None, None,
+        Some("0000:00:02.0"), Vec::new, true, true, false, mk_enum(true, true), |_| Err("compositor wins".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::Compositor));
+
+    // 7. Under hardware_only, a software selector pick falls back to compatible hardware when
+    //    available, returns NoHardwareAdapter when only software exists, and succeeds when !hardware_only.
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_sw), None, None,
+        None, || vec![(0x8086, 0x9a49)], true, true, true, mk_enum(true, true), |_| Err("display wins".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::Display));
+    let err = pick_sel(
+        None, AppSelector::Preselected(Some(0)), None, None,
+        None, Vec::new, false, true, true, || (vec![sw.clone()], vec![(sw.clone(), true)]), |_| Ok(sw.clone()), sw_label,
+    ).unwrap_err();
+    assert!(matches!(err, PickError::NoHardwareAdapter(_)), "got {err:?}");
+    let (picked, reason, _) = pick_sel(
+        None, AppSelector::Callback(&pick_sw), None, None,
+        None, Vec::new, false, false, false, mk_enum(true, true), |_| Err("no request".into()), sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("llvmpipe", Reason::AppAdapter));
+}

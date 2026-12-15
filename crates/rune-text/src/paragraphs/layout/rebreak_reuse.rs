@@ -10,7 +10,6 @@ use super::super::types::{
     shaped, span_boxes_in, span_styles_in, spans_in,
 };
 use crate::layout::cache::Cache;
-use crate::layout::id::LayoutIds;
 use crate::{Block, Family, Flow, LineLayout, LineWidgetRun, PlacedLineWidget, Span, TextInput};
 
 struct RebreakReuseSlot {
@@ -288,12 +287,11 @@ impl<'a> RebreakSource<'a> {
     pub(super) fn finish(
         self,
         layouts: &mut Cache<Rc<BrokenParagraph>>,
-        layout_ids: &mut LayoutIds,
     ) {
         if let Self::Owned { header, mut old_vec, empty } = self {
             for p in old_vec.drain(..) {
                 if p.is_shaped() && Rc::strong_count(&p.layout) == 1 {
-                    layouts.recycle_owned_layout(p.layout, layout_ids);
+                    layouts.recycle_owned_layout(p.layout);
                 }
             }
             drop(empty);

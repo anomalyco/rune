@@ -3,8 +3,6 @@
 pub(crate) mod layout;
 pub(crate) mod surrogate;
 
-use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use rune_core::time::now;
@@ -30,7 +28,7 @@ use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKey, NativeKeyC
 
 use self::layout::{Layout, LayoutCache, WindowsModifiers, hkl_from_u64};
 use self::surrogate::{
-    SurrogateAssembler, TranslatedRing, append_wparam_utf16, keyed_char_is_text,
+    InlineUtf16, SurrogateAssembler, TranslatedRing, append_wparam_utf16, keyed_char_is_text,
     standalone_char_event,
 };
 use super::wndproc::ProcResult;
@@ -243,7 +241,7 @@ impl KeyEventBuilder {
                         mod_state.contains(WindowsModifiers::CONTROL)
                     };
                     if !ctrl_on || ev_info.vkey == VK_PACKET {
-                        ev_info.text = PartialText::System(ev_info.utf16parts.clone());
+                        ev_info.text = PartialText::FromUtf16;
                     } else {
                         let mod_no_ctrl = mod_state.remove_only_ctrl();
                         let num_lock_on = (kbd_state[usize::from(VK_NUMLOCK.0)] & 1) != 0;
@@ -253,7 +251,7 @@ impl KeyEventBuilder {
                             ev_info.vkey,
                             &ev_info.physical_key,
                         );
-                        ev_info.text = PartialText::Text(key.to_text().map(str::to_owned));
+                        ev_info.text = PartialText::Text(key.to_text().map(SmolStr::new));
                     }
                     let ev = ev_info.finalize();
                     MatchResult::MessagesToDispatch(self.pending.complete_pending(
@@ -363,8 +361,9 @@ enum PartialLogicalKey {
 }
 
 enum PartialText {
-    System(Vec<u16>),
-    Text(Option<String>),
+    None,
+    FromUtf16,
+    Text(Option<SmolStr>),
 }
 
 struct PartialKeyEventInfo {
@@ -375,7 +374,7 @@ struct PartialKeyEventInfo {
     location: KeyLocation,
     logical_key: PartialLogicalKey,
     key_without_modifiers: Key,
-    utf16parts: Vec<u16>,
+    utf16parts: InlineUtf16,
     text: PartialText,
 }
 
@@ -452,23 +451,22 @@ impl PartialKeyEventInfo {
             location,
             logical_key,
             key_without_modifiers,
-            utf16parts: Vec::with_capacity(8),
-            text: PartialText::System(Vec::new()),
+            utf16parts: InlineUtf16::default(),
+            text: PartialText::None,
         }
     }
 
     fn finalize(self) -> KeyEvent {
-        let text_with_all_modifiers = (!self.utf16parts.is_empty())
-            .then(|| OsString::from_wide(&self.utf16parts).into_string().ok())
-            .flatten()
-            .map(SmolStr::new);
+        let text_with_all_modifiers = if self.key_state == ElementState::Pressed {
+            self.utf16parts.decode_smol()
+        } else {
+            None
+        };
 
         let text = match self.text {
-            PartialText::System(wide) => (!wide.is_empty())
-                .then(|| OsString::from_wide(&wide).into_string().ok())
-                .flatten()
-                .map(SmolStr::new),
-            PartialText::Text(s) => s.map(SmolStr::new),
+            PartialText::None => None,
+            PartialText::FromUtf16 => text_with_all_modifiers.clone(),
+            PartialText::Text(s) => s,
         };
 
         let logical_key = match self.logical_key {

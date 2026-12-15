@@ -48,6 +48,26 @@ pub use css::color::{display_p3_to_srgb, parse_color};
 #[cfg(feature = "text")]
 pub use text::{FontSet, MAX_SVG_FONT_BLOBS, MAX_SVG_FONT_BYTES};
 
+/// Pre-flights an already-compiled SVG document's default rasterized pixel dimensions `(w, h)`
+/// against `options.budget` without allocating a pixmap.
+#[cfg(feature = "svg")]
+pub fn preflight_compiled_svg_dimensions(
+    compiled: &CompiledSvg,
+    options: &SvgOptions,
+) -> Result<(u32, u32), SvgError> {
+    let budget = compiled.budget_snapshot.tighten_for_render(&options.budget)?;
+    let [iw, ih] = compiled.intrinsic_size();
+    let longest = iw.max(ih);
+    let px = (longest * 2.0).ceil().clamp(1.0, MAX_SVG_SIDE as f32) as u32;
+    let k = px as f32 / longest;
+    let w = ((iw * k).round() as u32).clamp(1, px);
+    let h = ((ih * k).round() as u32).clamp(1, px);
+    if !budget.fits_surface(w, h) {
+        return Err(SvgError::new("SVG exceeds decoded pixel budget"));
+    }
+    Ok((w, h))
+}
+
 /// Pre-flights an SVG or SVGZ document's default rasterized pixel dimensions `(w, h)` against
 /// `options.budget` without allocating a pixmap.
 #[cfg(feature = "svg")]
@@ -56,27 +76,18 @@ pub fn preflight_svg_dimensions(
     options: &SvgOptions,
 ) -> Result<(u32, u32), SvgError> {
     let compiled = compile_svg(bytes, options)?;
-    let [iw, ih] = compiled.intrinsic_size();
-    let longest = iw.max(ih);
-    let px = (longest * 2.0).ceil().clamp(1.0, MAX_SVG_SIDE as f32) as u32;
-    let k = px as f32 / longest;
-    let w = ((iw * k).round() as u32).clamp(1, px);
-    let h = ((ih * k).round() as u32).clamp(1, px);
-    if !options.budget.fits_surface(w, h) {
-        return Err(SvgError::new("SVG exceeds decoded pixel budget"));
-    }
-    Ok((w, h))
+    preflight_compiled_svg_dimensions(&compiled, options)
 }
 
-/// Compiles and renders an SVG or SVGZ document fitted inside `px` (or 2× intrinsic when `px == 0`),
-/// returning `(width, height, intrinsic_size, straight_rgba8)`.
+/// Renders an already-compiled SVG fitted inside `px` (or 2× intrinsic when `px == 0`), returning
+/// `(width, height, intrinsic_size, premul_pixmap)` so callers can convert straight or linear-premul
+/// in place without a redundant allocation.
 #[cfg(feature = "svg")]
-pub fn render_svg_rgba(
-    bytes: &[u8],
+pub fn render_compiled_svg_pixmap(
+    compiled: &CompiledSvg,
     px: u32,
     options: &SvgOptions,
-) -> Result<(u32, u32, [f32; 2], Vec<u8>), SvgError> {
-    let compiled = compile_svg(bytes, options)?;
+) -> Result<(u32, u32, [f32; 2], Pixmap), SvgError> {
     let [iw, ih] = compiled.intrinsic_size();
     let longest = iw.max(ih);
     let target = if px == 0 {
@@ -89,9 +100,9 @@ pub fn render_svg_rgba(
     let h = ((ih * k).round() as u32).clamp(1, target);
     let scale_tf = zeno::Transform::new(k, 0.0, 0.0, k, 0.0, 0.0);
     let root_tf = compile::shapes::concat_tf(scale_tf, compiled.root_vb_tf);
-    let mut budget = compiled.budget_snapshot.clone();
+    let mut budget = compiled.budget_snapshot.tighten_for_render(&options.budget)?;
     let pm = blit::render_compiled(
-        &compiled,
+        compiled,
         w,
         h,
         root_tf,
@@ -100,21 +111,20 @@ pub fn render_svg_rgba(
         options.stroke_scale,
         &mut budget,
     )?;
-    Ok((w, h, [iw, ih], pm.to_straight_rgba()))
+    Ok((w, h, [iw, ih], pm))
 }
 
-/// Compiles and renders an SVG or SVGZ document center-cropped (`object-fit: cover`) into a
-/// `px x px` straight-alpha sRGB RGBA8 buffer.
+/// Renders an already-compiled SVG center-cropped (`object-fit: cover`) into a `px × px`
+/// premultiplied [`Pixmap`].
 #[cfg(feature = "svg")]
-pub fn render_svg_cover(
-    bytes: &[u8],
+pub fn render_compiled_svg_cover_pixmap(
+    compiled: &CompiledSvg,
     px: u32,
     options: &SvgOptions,
-) -> Result<Vec<u8>, SvgError> {
+) -> Result<Pixmap, SvgError> {
     if px == 0 || px > MAX_SVG_SIDE {
         return Err(SvgError::new("invalid SVG raster size"));
     }
-    let compiled = compile_svg(bytes, options)?;
     let [iw, ih] = compiled.intrinsic_size();
     let k = px as f32 / iw.min(ih);
     let cover_tf = zeno::Transform::new(
@@ -126,9 +136,9 @@ pub fn render_svg_cover(
         (px as f32 - ih * k) * 0.5,
     );
     let root_tf = compile::shapes::concat_tf(cover_tf, compiled.root_vb_tf);
-    let mut budget = compiled.budget_snapshot.clone();
-    let pm = blit::render_compiled(
-        &compiled,
+    let mut budget = compiled.budget_snapshot.tighten_for_render(&options.budget)?;
+    blit::render_compiled(
+        compiled,
         px,
         px,
         root_tf,
@@ -136,6 +146,31 @@ pub fn render_svg_cover(
         options.current_color,
         options.stroke_scale,
         &mut budget,
-    )?;
-    Ok(pm.to_straight_rgba())
+    )
+}
+
+/// Compiles and renders an SVG or SVGZ document fitted inside `px` (or 2× intrinsic when `px == 0`),
+/// returning `(width, height, intrinsic_size, straight_rgba8)`.
+#[cfg(feature = "svg")]
+pub fn render_svg_rgba(
+    bytes: &[u8],
+    px: u32,
+    options: &SvgOptions,
+) -> Result<(u32, u32, [f32; 2], Vec<u8>), SvgError> {
+    let compiled = compile_svg(bytes, options)?;
+    let (w, h, intrinsic, pm) = render_compiled_svg_pixmap(&compiled, px, options)?;
+    Ok((w, h, intrinsic, pm.into_straight_rgba()))
+}
+
+/// Compiles and renders an SVG or SVGZ document center-cropped (`object-fit: cover`) into a
+/// `px x px` straight-alpha sRGB RGBA8 buffer.
+#[cfg(feature = "svg")]
+pub fn render_svg_cover(
+    bytes: &[u8],
+    px: u32,
+    options: &SvgOptions,
+) -> Result<Vec<u8>, SvgError> {
+    let compiled = compile_svg(bytes, options)?;
+    let pm = render_compiled_svg_cover_pixmap(&compiled, px, options)?;
+    Ok(pm.into_straight_rgba())
 }

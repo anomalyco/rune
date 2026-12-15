@@ -182,8 +182,7 @@ fn two_edits_before_one_layout_retain_filled_interior_lines_and_snapshot_immutab
         assert!(pl0.waiting(), "{label}: lines outside 25..=30 stay waiting");
 
         let line27_rc = pl0
-            .paragraphs
-            .iter()
+            .resolved_paragraphs()
             .find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped())
             .expect("filled line 27")
             .layout
@@ -229,8 +228,7 @@ fn two_edits_before_one_layout_retain_filled_interior_lines_and_snapshot_immutab
         assert!(pl3.waiting(), "{label}: offscreen waiting runs must stay deferred");
 
         let reused_27 = pl3
-            .paragraphs
-            .iter()
+            .resolved_paragraphs()
             .find(|p| p.start_byte() == l27_s + 2 && p.end_byte() == l27_e + 2 && p.is_shaped())
             .expect("line 27 must remain shaped at shifted bytes +2");
         assert!(
@@ -493,8 +491,7 @@ fn ime_preedit_lifecycle_retains_filled_paragraphs_and_snapshot_before_refill() 
         assert!(pl0.waiting(), "{label}: offscreen lines outside 25..=30 must stay waiting");
 
         let line27_rc = pl0
-            .paragraphs
-            .iter()
+            .resolved_paragraphs()
             .find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped())
             .expect("filled line 27")
             .layout
@@ -596,8 +593,7 @@ fn ime_preedit_lifecycle_retains_filled_paragraphs_and_snapshot_before_refill() 
             .fill_paragraphs_in_place(&mut pl_c0, std::time::Duration::MAX, (25.5 * lh_c, 30.5 * lh_c), 0.0)
             .expect("partial fill cancel branch");
         let line27_c_rc = pl_c0
-            .paragraphs
-            .iter()
+            .resolved_paragraphs()
             .find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped())
             .expect("filled line 27 cancel branch")
             .layout

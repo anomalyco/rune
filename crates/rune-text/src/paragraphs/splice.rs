@@ -309,7 +309,7 @@ impl TextSystem {
             .or_else(|| probe_ascii.as_deref().map(|a| a.height));
         let prev_shifts = prev_keyed_ref.shifts.clone();
         let prev_exact_int_y = prev_keyed_ref.exact_int_y;
-        let prev_total_lines = prev_ref.total_visual_lines();
+        let prev_total_lines = prev_ref.total_visual_lines_u64();
         let mut exact_int_y = prev_exact_int_y;
         let mut y = if head_len == 0 {
             0.0f64
@@ -358,14 +358,33 @@ impl TextSystem {
         let (mut old_max_hits_w, mut old_touched_sec_w) = (0u32, false);
         let (mut old_max_hits_fw, mut old_touched_sec_fw) = (0u32, false);
         let (prev_w_top2, prev_fw_top2) = (prev_keyed_ref.width_top2, prev_keyed_ref.full_width_top2);
+        let can_share_blank = !spec.is_byte_order() && spec.hanging_indent.is_none() && spec.text_indent == 0.0;
+        let seed_blank = |p: &Paragraph, byte_at: usize| {
+            (can_share_blank && p.is_shaped() && p.is_blank() && p.flow() == Flow::Ltr && p.y_frac == 0.0
+                && (layout_spans.is_empty() || spans_in(layout_spans, byte_at, byte_at, &[], layout_disjoint).next().is_none()))
+                .then(|| (p.layout.clone(), p.height, p.widths))
+        };
+        let mut shared_blank: Option<(Rc<BrokenParagraph>, f32, [f32; 2])> = head_len
+            .checked_sub(1)
+            .and_then(|i| prev_ref.paragraph(i).and_then(|rp| seed_blank(rp.raw, rp.start_byte())))
+            .or_else(|| prev_ref.paragraph(tail_start).and_then(|rp| rp.start_byte().checked_add_signed(delta).and_then(|at| seed_blank(rp.raw, at))));
+        let outside_blank = shared_blank.as_ref().map(|(l, _, _)| Rc::clone(l));
+        let mut shared_blank_counted = outside_blank.is_some();
         let (mut old_mid_shaped_bytes, mut old_mid_shaped_count, mut mid_has_blank) = (0usize, 0usize, false);
         let mut old_mid_unclean = 0u32;
         for old_p in old_mid {
             if old_p.is_shaped() {
                 prev_tail_y += f64::from(old_p.height);
-                old_mid_shaped_bytes += old_p.byte_len();
-                old_mid_shaped_count += 1;
-                mid_has_blank |= old_p.is_blank() || Rc::strong_count(&old_p.layout) > 1 || old_p.extra.is_some();
+                if old_p.extra.is_some() {
+                    mid_has_blank = true;
+                } else if outside_blank.as_ref().is_some_and(|ob| Rc::ptr_eq(ob, &old_p.layout)) {
+                    debug_assert!(old_p.is_blank());
+                } else if Rc::strong_count(&old_p.layout) > 1 {
+                    mid_has_blank = true;
+                } else {
+                    old_mid_shaped_bytes += old_p.byte_len();
+                    old_mid_shaped_count += 1;
+                }
                 if !old_p.is_base_clean() {
                     old_mid_unclean = old_mid_unclean.saturating_add(1);
                 }
@@ -391,16 +410,6 @@ impl TextSystem {
         let line = style.line_px() * scale;
         let pretty = spec.by_line && spec.pretty && !input;
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
-        let can_share_blank = !spec.is_byte_order() && spec.hanging_indent.is_none() && spec.text_indent == 0.0;
-        let seed_blank = |p: &Paragraph, byte_at: usize| {
-            (can_share_blank && p.is_shaped() && p.is_blank() && p.flow() == Flow::Ltr && p.y_frac == 0.0
-                && (layout_spans.is_empty() || spans_in(layout_spans, byte_at, byte_at, &[], layout_disjoint).next().is_none()))
-                .then(|| (p.layout.clone(), p.height, p.widths))
-        };
-        let mut shared_blank: Option<(Rc<BrokenParagraph>, f32, [f32; 2])> = head_len
-            .checked_sub(1)
-            .and_then(|i| prev_ref.paragraph(i).and_then(|rp| seed_blank(rp.raw, rp.start_byte())))
-            .or_else(|| prev_ref.paragraph(tail_start).and_then(|rp| rp.start_byte().checked_add_signed(delta).and_then(|at| seed_blank(rp.raw, at))));
         let (mut new_w_top2, mut new_fw_top2) = (types::Top2Width::default(), types::Top2Width::default());
         let (mut new_mid_shaped_bytes, mut new_mid_shaped_count) = (0usize, 0usize);
         let mut new_mid_unclean = 0u32;
@@ -430,28 +439,37 @@ impl TextSystem {
             let blank_eligible = can_share_blank && a == b && flow == Flow::Ltr
                 && (layout_spans.is_empty() || spans_in(layout_spans, a, b, &[], layout_disjoint).next().is_none());
             let words = &content[a..b];
+            let mut reused_shared_blank = false;
             let (mut layout, mut height, mut widths) = match (kept, twin) {
                 (Some(o), _) => {
                     if blank_eligible && shared_blank.is_none() && o.y_frac == 0.0 {
                         shared_blank = Some((o.layout.clone(), o.height, o.widths));
+                        shared_blank_counted = true;
+                    } else if shared_blank.as_ref().is_some_and(|(bl, _, _)| Rc::ptr_eq(bl, &o.layout)) {
+                        reused_shared_blank = shared_blank_counted;
+                        shared_blank_counted = true;
                     }
                     (o.layout.clone(), o.height, o.widths)
                 }
                 (None, Some(o)) => {
                     if blank_eligible && let Some((blank_l, blank_h, blank_w)) = &shared_blank {
+                        reused_shared_blank = shared_blank_counted;
+                        shared_blank_counted = true;
                         (blank_l.clone(), *blank_h, *blank_w)
                     } else {
                         let mut l = o.layout.clone();
                         let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { words } else { "" };
                         line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut l, text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align, 0.0, &[]);
-                        self.layout_ids.build(&l);
+                        crate::layout::id::stamp(&l);
                         let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
-                        if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
+                        if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); shared_blank_counted = true; }
                         (l, h, w)
                     }
                 }
                 (None, None) => {
                     if blank_eligible && let Some((blank_l, blank_h, blank_w)) = &shared_blank {
+                        reused_shared_blank = shared_blank_counted;
+                        shared_blank_counted = true;
                         (blank_l.clone(), *blank_h, *blank_w)
                     } else {
                         let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
@@ -459,7 +477,7 @@ impl TextSystem {
                         let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, ..TextInput::plain(words, &spans_vec, style) };
                         let l = self.layout_input(&para_in, scale, max_width, align, Keep::Owned);
                         let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
-                        if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
+                        if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); shared_blank_counted = true; }
                         (l, h, w)
                     }
                 }
@@ -468,16 +486,17 @@ impl TextSystem {
             if (want_frac - kept.map_or(0.0, |o| o.y_frac)).abs() > 1e-5 {
                 let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { words } else { "" };
                 line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut layout, text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &[]);
-                self.layout_ids.build(&layout);
+                crate::layout::id::stamp(&layout);
                 (height, widths) = (if a == b { layout.height().max(line) } else { layout.height() }, [layout.width(), layout.full_width()]);
             }
             let py = if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 };
             new_w_top2.push(widths[0]);
             new_fw_top2.push(widths[1]);
             exact_int_y &= height.fract() == 0.0;
-            new_mid_shaped_bytes += b - a;
-            new_mid_shaped_count += 1;
-            mid_has_blank |= a == b;
+            if !reused_shared_blank {
+                new_mid_shaped_bytes += b - a;
+                new_mid_shaped_count += 1;
+            }
             let base_clean = if let Some(o) = kept {
                 can_mark_clean && prev_primary.is_some() && o.is_base_clean()
             } else {
@@ -493,6 +512,8 @@ impl TextSystem {
             new_mid.push(para);
             y += f64::from(height);
         }
+        drop(shared_blank);
+        drop(outside_blank);
         return_dirty_found(dirty_found);
 
         // Attempt single-owner ownership transfer of `prev` so `paragraphs` splices in place.
@@ -534,14 +555,14 @@ impl TextSystem {
                 for (idx, new_p) in new_mid.drain(..).enumerate() {
                     let old_p = std::mem::replace(&mut vec[head_len + idx], new_p);
                     if idx >= before_mid && idx < sup_end && old_p.is_shaped() {
-                        self.layouts.recycle_owned_layout(old_p.layout, &mut self.layout_ids);
+                        self.layouts.recycle_owned_layout(old_p.layout);
                     }
                 }
             } else {
                 types::reserve_paragraph_growth(&mut vec, dirty_len.saturating_sub(old_mid_len));
                 for (idx, old_p) in vec.splice(head_len..tail_start, new_mid.drain(..)).enumerate() {
                     if idx >= before_mid && idx < sup_end && old_p.is_shaped() {
-                        self.layouts.recycle_owned_layout(old_p.layout, &mut self.layout_ids);
+                        self.layouts.recycle_owned_layout(old_p.layout);
                     }
                 }
             }
@@ -596,12 +617,12 @@ impl TextSystem {
                     && new_total_y < 16_777_216.0
                     && prev_tail_line_offset < u32::MAX
                     && line_offset < u32::MAX
-                    && prev_total_lines < u32::MAX as usize)
+                    && prev_total_lines < u64::from(u32::MAX))
                 {
                     return None;
                 }
                 let d_line_i64 = i64::from(line_offset) - i64::from(prev_tail_line_offset);
-                let new_total_lines = (prev_total_lines as i64).checked_add(d_line_i64)?;
+                let new_total_lines = i64::try_from(prev_total_lines).ok()?.checked_add(d_line_i64)?;
                 if !(0..i64::from(u32::MAX)).contains(&new_total_lines) {
                     return None;
                 }
@@ -638,7 +659,7 @@ impl TextSystem {
                         note_tail_layout_read();
                         let words = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { &content[new_s..new_e] } else { "" };
                         line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, words, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &[]);
-                        self.layout_ids.build(&p.layout);
+                        crate::layout::id::stamp(&p.layout);
                         (p.height, p.widths) = (if p.is_blank() { p.layout.height().max(line) } else { p.layout.height() }, [p.layout.width(), p.layout.full_width()]);
                         p.refresh_visual_lines();
                         exact_int_y &= p.height.fract() == 0.0;

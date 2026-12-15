@@ -3,7 +3,30 @@
 
 use super::*;
 
+impl NativeWindow {
+    pub(crate) fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        crate::sync::lock_unpoisoned(&self.gpu_adapter_info).as_deref().cloned()
+    }
+}
+
 impl WindowHandle {
+    /// Identity of the live GPU adapter currently backing this window, or `None` when drawing on
+    /// `CpuPainter`, in headless runs, before a GPU attaches, or while the GPU is released or
+    /// lost. Safe to call from any thread.
+    pub fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
+        self.native.gpu_adapter_info()
+    }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_gpu_adapter_info(&self, info: Option<Arc<rune_gpu::AdapterInfo>>) {
+        *crate::sync::lock_unpoisoned(&self.native.gpu_adapter_info) = info;
+    }
+    #[cfg(test)]
+    pub(crate) fn native_for_test(&self) -> &Arc<NativeWindow> {
+        &self.native
+    }
     pub fn set_always_on_top(&self, on: bool) { self.send(move |slot| WakeEvent::Level(slot, on)); }
     /// Sets whether this window is excluded from screen captures, retained across native
     /// recreation and overriding any creation-time `exclude_from_capture` option.
