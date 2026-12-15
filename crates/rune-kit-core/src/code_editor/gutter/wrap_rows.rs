@@ -3,16 +3,21 @@
 //!
 //! Stores compact [`compact::VisualRowCounts`] (`UniformOne` at 0 heap bytes, `Sparse`, or
 //! `Packed`) paired with two-tier [`compact::DocFingerprints`] (Tier 1 per-line at 12 B/line up to
-//! 256 KiB; Tier 2 adaptive power-of-two blocks at 12 B/block above 256 KiB, keeping fingerprint
-//! tables `<= 96 KiB` even at 1M+ lines). Complete entries (including densely wrapped `Packed` row
-//! arrays or dense `height_overrides`) remain capped by `WRAP_ROWS_BUDGET` (512 KiB) and safely
-//! bypass cache admission if an individual entry exceeds 512 KiB.
+//! 256 KiB; Tier 2 adaptive power-of-two blocks at 12 B/block above 256 KiB, optionally paired
+//! with 16-block content-verified superblock digests at 16 B/superblock, keeping fingerprint
+//! tables `<= 104 KiB` even at 1M+ lines). Complete entries (including densely wrapped `Packed`
+//! row arrays or dense `height_overrides`) remain capped by `WRAP_ROWS_BUDGET` (512 KiB) and
+//! safely drop superblocks or bypass cache admission if an individual entry exceeds 512 KiB.
 
 mod compact;
 mod measure;
+mod scan;
 #[cfg(test)]
 #[path = "wrap_rows_large_tests.rs"]
 mod large_tests;
+#[cfg(test)]
+#[path = "gutter_perf_tests.rs"]
+mod perf_tests;
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -21,15 +26,18 @@ use std::rc::Rc;
 use rune::TextStyle;
 
 use self::compact::{
-    DocFingerprints, MAX_BLOCKS_BEFORE_DOUBLE, VisualRowCounts, choose_block_lines, doc_identity_hash,
-    fold_block_tree, fold_per_line_range, hash_line_span_direct, hash_line_starts, scan_grouped_into,
-    scan_per_line_into, text_edges,
+    DocFingerprints, MAX_BLOCKS_BEFORE_DOUBLE, SUPERBLOCK_GROUPS, SuperblockDigest, VisualRowCounts,
+    choose_block_lines, doc_identity_hash, fold_block_tree, fold_per_line_range, hash_line_starts, text_edges,
 };
 use self::measure::{
     LineRowMetrics, build_same_len_blocks, build_spliced, full_measure_rows, layout_options,
 };
 #[cfg(test)]
 pub(super) use self::measure::take_measured_logical_lines;
+use self::scan::{
+    SuperblockCandidate, hash_line_span_direct, match_grouped_shifted_suffix, scan_grouped_with_superblocks,
+    scan_per_line_into,
+};
 use super::gutter_caches_slot;
 use crate::syntax::hash_of;
 
@@ -39,12 +47,14 @@ pub(super) const WRAP_ROWS_BUDGET: usize = 512 * 1024;
 const MAX_DOCS_PER_CONFIG: usize = 8;
 const MAX_SCRATCH_CAP: usize = 4096;
 const MAX_FP_SCRATCH_CAP: usize = MAX_BLOCKS_BEFORE_DOUBLE + 1;
+const MAX_SUPERBLOCK_SCRATCH_CAP: usize = MAX_BLOCKS_BEFORE_DOUBLE / SUPERBLOCK_GROUPS + 1;
 
 #[derive(Default)]
 struct WrapRowsScratch {
     hashes: Vec<u64>,
     lens: Vec<u32>,
     block_byte_starts: Vec<usize>,
+    superblocks: Vec<SuperblockDigest>,
     ranges: Vec<Range<usize>>,
     changed: Vec<LineRowMetrics>,
     dirty_spans: Vec<(usize, usize)>,
@@ -72,12 +82,14 @@ fn return_scratch(slot: &RefCell<WrapRowsScratch>, mut s: WrapRowsScratch) {
     s.hashes.clear();
     s.lens.clear();
     s.block_byte_starts.clear();
+    s.superblocks.clear();
     s.ranges.clear();
     s.changed.clear();
     s.dirty_spans.clear();
     if s.hashes.capacity() > MAX_FP_SCRATCH_CAP { s.hashes = Vec::new(); }
     if s.lens.capacity() > MAX_FP_SCRATCH_CAP { s.lens = Vec::new(); }
     if s.block_byte_starts.capacity() > MAX_FP_SCRATCH_CAP { s.block_byte_starts = Vec::new(); }
+    if s.superblocks.capacity() > MAX_SUPERBLOCK_SCRATCH_CAP { s.superblocks = Vec::new(); }
     if s.ranges.capacity() > MAX_SCRATCH_CAP { s.ranges = Vec::new(); }
     if s.changed.capacity() > MAX_SCRATCH_CAP { s.changed = Vec::new(); }
     if s.dirty_spans.capacity() > MAX_SCRATCH_CAP { s.dirty_spans = Vec::new(); }
@@ -271,6 +283,44 @@ pub(super) fn line_metrics_per_logical_line_uncached(
     full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, true)
 }
 
+/// Chooses the best same-`block_lines` cached candidate for forward superblock skip-scanning,
+/// ranking by matching head/tail edges, line-count proximity, and MRU order.
+fn select_superblock_candidate<'a>(
+    candidates: &'a [WrapRowsDoc],
+    edges: [u64; 2],
+    line_count: usize,
+    block_lines: u32,
+) -> Option<SuperblockCandidate<'a>> {
+    let mut best_rank: Option<(u8, usize, usize)> = None;
+    let mut best_cand: Option<SuperblockCandidate<'a>> = None;
+    for (idx, cand) in candidates.iter().enumerate() {
+        let DocFingerprints::Grouped {
+            block_lines: obs,
+            hashes,
+            byte_lens,
+            superblocks: Some(sbs),
+        } = &cand.fingerprints
+        else {
+            continue;
+        };
+        if *obs != block_lines || sbs.is_empty() {
+            continue;
+        }
+        let edge_matches = u8::from(cand.edges[0] == edges[0]) + u8::from(cand.edges[1] == edges[1]);
+        let proximity = usize::MAX - cand.line_count.abs_diff(line_count);
+        let rank = (edge_matches, proximity, idx);
+        if best_rank.is_none_or(|b| rank > b) {
+            best_rank = Some(rank);
+            best_cand = Some(SuperblockCandidate {
+                block_hashes: hashes,
+                block_lens: byte_lens,
+                superblocks: sbs,
+            });
+        }
+    }
+    best_cand
+}
+
 /// Incrementally measures compact per-logical-line visual row counts and sparse exact unrounded
 /// heights at optional `wrap_width` points, reusing unchanged lines or blocks from cache.
 pub(in crate::code_editor) fn line_metrics_per_logical_line(
@@ -323,15 +373,21 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
             &mut scratch.lens,
             &mut scratch.ranges,
         ),
-        Some(bs) => scan_grouped_into(
-            display_text,
-            line_count,
-            line_starts,
-            bs,
-            &mut scratch.hashes,
-            &mut scratch.lens,
-            &mut scratch.block_byte_starts,
-        ),
+        Some(bs) => {
+            let sb_cand =
+                line_starts.is_none().then(|| select_superblock_candidate(&candidates, edges, line_count, bs)).flatten();
+            scan_grouped_with_superblocks(
+                display_text,
+                line_count,
+                line_starts,
+                bs,
+                sb_cand,
+                &mut scratch.hashes,
+                &mut scratch.lens,
+                &mut scratch.block_byte_starts,
+                &mut scratch.superblocks,
+            )
+        }
     };
     if !scan_ok {
         return_scratch(&scratch_slot, scratch);
@@ -382,16 +438,24 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
         None => full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, false),
     };
 
+    let base_fp_bytes = scratch.hashes.len().saturating_mul(size_of::<u64>() + size_of::<u32>());
+    let base_doc_bytes = cached.estimated_bytes().saturating_add(base_fp_bytes).saturating_add(96);
     let fingerprints = match new_block_lines {
         None => DocFingerprints::PerLine {
             hashes: Rc::from(scratch.hashes.as_slice()),
             byte_lens: Rc::from(scratch.lens.as_slice()),
         },
-        Some(block_lines) => DocFingerprints::Grouped {
-            block_lines,
-            hashes: Rc::from(scratch.hashes.as_slice()),
-            byte_lens: Rc::from(scratch.lens.as_slice()),
-        },
+        Some(block_lines) => {
+            let sb_bytes = scratch.superblocks.len().saturating_mul(size_of::<SuperblockDigest>());
+            let keep_sbs = scratch.superblocks.iter().any(|d| d.is_valid())
+                && base_doc_bytes.saturating_add(sb_bytes) <= WRAP_ROWS_BUDGET;
+            DocFingerprints::Grouped {
+                block_lines,
+                hashes: Rc::from(scratch.hashes.as_slice()),
+                byte_lens: Rc::from(scratch.lens.as_slice()),
+                superblocks: keep_sbs.then(|| Rc::from(scratch.superblocks.as_slice())),
+            }
+        }
     };
     return_scratch(&scratch_slot, scratch);
 
@@ -457,7 +521,10 @@ fn select_best_candidate(
                     (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
                 }
             }
-            (DocFingerprints::Grouped { block_lines: obs, hashes: oh, byte_lens: ol }, Some(nbs)) => {
+            (
+                DocFingerprints::Grouped { block_lines: obs, hashes: oh, byte_lens: ol, superblocks: osb },
+                Some(nbs),
+            ) => {
                 if *obs == nbs && cand.line_count == line_count {
                     let bs = nbs as usize;
                     let mut matched_lines = 0usize;
@@ -469,7 +536,17 @@ fn select_best_candidate(
                     (matched_lines > 0).then_some(DiffPlan::SameLenBlocks { cand_idx, matched_lines })
                 } else if *obs == nbs {
                     let (prefix, suffix) = match_grouped_shifted(
-                        cand.line_count, oh, ol, line_count, nh, nl, nbs, bytes, line_starts, &scratch.block_byte_starts,
+                        cand.line_count,
+                        oh,
+                        ol,
+                        osb.as_deref(),
+                        line_count,
+                        nh,
+                        nl,
+                        nbs,
+                        bytes,
+                        line_starts,
+                        &scratch.block_byte_starts,
                     );
                     (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
                 } else {
@@ -484,7 +561,7 @@ fn select_best_candidate(
                 let (prefix, suffix) = match_cross_tier(cand.line_count, oh, ol, line_count, nh, nl, nbs);
                 (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
             }
-            (DocFingerprints::Grouped { block_lines: obs, hashes: oh, byte_lens: ol }, None) => {
+            (DocFingerprints::Grouped { block_lines: obs, hashes: oh, byte_lens: ol, .. }, None) => {
                 let (prefix, suffix) = match_cross_tier(line_count, nh, nl, cand.line_count, oh, ol, *obs);
                 (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
             }
@@ -521,6 +598,7 @@ fn match_grouped_shifted(
     old_n: usize,
     oh: &[u64],
     ol: &[u32],
+    old_superblocks: Option<&[SuperblockDigest]>,
     new_n: usize,
     nh: &[u64],
     nl: &[u32],
@@ -540,6 +618,17 @@ fn match_grouped_shifted(
     }
     let prefix = prefix_blocks * bs;
     let delta = new_n as isize - old_n as isize;
+    if line_starts.is_none()
+        && delta.rem_euclid(bs as isize) != 0
+        && let Some(old_sbs) = old_superblocks
+        && !old_sbs.is_empty()
+    {
+        let suffix = match_grouped_shifted_suffix(
+            old_n, oh, ol, old_sbs, new_n, block_lines, bytes, block_byte_starts, prefix,
+        );
+        return (prefix, suffix);
+    }
+
     let mut suffix = 0usize;
     for b in (0..oh.len()).rev() {
         let (s, e) = (b * bs, ((b + 1) * bs).min(old_n));

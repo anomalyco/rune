@@ -1,3 +1,5 @@
+mod numbers;
+
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -5,6 +7,7 @@ use std::rc::Rc;
 use rune::el::TextStr;
 use rune::{Align, Direction, El, MotionIntent, Spring, TextStyle, text};
 
+pub(super) use self::numbers::{DecimalCursor, format_uniform_gutter_numbers, uniform_gutter_num_range};
 use super::wrap_rows::{
     CachedLineMetrics, line_metrics_per_logical_line, line_metrics_per_logical_line_uncached,
 };
@@ -47,55 +50,12 @@ fn effective_row_h(default_h: f32, line_px: f32) -> f32 {
     if default_h.is_finite() && default_h > 0.0 { default_h } else { line_px }
 }
 
-#[inline]
-fn push_usize_decimal(out: &mut String, mut n: usize) {
-    let mut buf = [0u8; 20];
-    let mut idx = buf.len();
-    loop {
-        idx -= 1;
-        buf[idx] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
-        out.push_str(s);
-    }
-}
+#[cfg(test)]
+pub(super) const TEST_MAX_PLAN_CACHE_BYTES: usize = MAX_PLAN_CACHE_BYTES;
 
-/// Computes the exact byte range of 0-based line `active_vis` in a uniform `first_line..`
-/// newline-separated decimal gutter string in `O(log10(line))` without allocating `num_ranges`.
-fn uniform_gutter_num_range(first_line: usize, active_vis: usize) -> Range<usize> {
-    let target = first_line + active_vis;
-    let mut byte_off = 0usize;
-    let mut cur = first_line;
-    let mut digits = 1usize;
-    let mut tier_end = 10usize;
-    while cur < target {
-        while cur >= tier_end {
-            digits += 1;
-            match tier_end.checked_mul(10) {
-                Some(next) => tier_end = next,
-                None => {
-                    tier_end = usize::MAX;
-                    break;
-                }
-            }
-        }
-        let end = target.min(tier_end);
-        let count = end - cur;
-        byte_off = byte_off.saturating_add(count.saturating_mul(digits + 1));
-        cur = end;
-        if tier_end == usize::MAX {
-            break;
-        }
-    }
-    while target >= tier_end && tier_end < usize::MAX {
-        digits += 1;
-        tier_end = tier_end.checked_mul(10).unwrap_or(usize::MAX);
-    }
-    byte_off..byte_off.saturating_add(digits)
+#[cfg(test)]
+pub(super) fn plan_cache_bytes() -> usize {
+    plan_cache_slot().borrow().bytes
 }
 
 #[derive(Clone)]
@@ -581,14 +541,7 @@ impl GutterPlan {
                 Some(al) => (uniform_gutter_num_range(first_line, al), (al as f64 * f64::from(row_h)) as f32, row_h),
                 None => (0..0, 0.0, line_px),
             };
-            let text_bytes = uniform_gutter_num_range(first_line, vis_count - 1).end;
-            let mut gutter_text = String::with_capacity(text_bytes);
-            for vis_idx in 0..vis_count {
-                push_usize_decimal(&mut gutter_text, first_line + vis_idx);
-                if vis_idx + 1 < vis_count {
-                    gutter_text.push('\n');
-                }
-            }
+            let gutter_text = format_uniform_gutter_numbers(first_line, vis_count);
             let aligned_lines: Rc<[AlignedGutterLine]> = if has_inflated {
                 (0..vis_count)
                     .map(|vis_idx| AlignedGutterLine {
@@ -632,9 +585,12 @@ impl GutterPlan {
             };
         }
 
-        let mut gutter_text = String::with_capacity(vis_count.saturating_mul(digits + 1));
-        let mut fold_markers = Vec::with_capacity(folds.map_or(0, |f| f.ranges().len()));
         let total_rows = line_metrics.total_rows();
+        let mut gutter_bytes = Vec::with_capacity(
+            vis_count.saturating_mul(digits + 1).saturating_add(total_rows.saturating_sub(vis_count)),
+        );
+        let mut num_cursor = DecimalCursor::new(first_line);
+        let mut fold_markers = Vec::with_capacity(folds.map_or(0, |f| f.ranges().len()));
         let mut row_to_source_line = Vec::with_capacity(total_rows);
         let mut row_ys = Vec::with_capacity(total_rows);
         let mut aligned_lines = if has_inflated { Vec::with_capacity(vis_count) } else { Vec::new() };
@@ -677,9 +633,10 @@ impl GutterPlan {
             if has_inflated {
                 aligned_lines.push(AlignedGutterLine { line_number, y: row_y, height: first_subrow_h });
             }
-            let num_start = gutter_text.len();
-            push_usize_decimal(&mut gutter_text, line_number);
-            let num_end = gutter_text.len();
+            let num_start = gutter_bytes.len();
+            num_cursor.advance_to(line_number);
+            gutter_bytes.extend_from_slice(num_cursor.digits());
+            let num_end = gutter_bytes.len();
             if is_active {
                 active_num_range = num_start..num_end;
             }
@@ -714,13 +671,14 @@ impl GutterPlan {
                 row_to_source_line.push(src_line);
             }
             for _ in 1..rows {
-                gutter_text.push('\n');
+                gutter_bytes.push(b'\n');
             }
             if vis_idx + 1 < vis_count {
-                gutter_text.push('\n');
+                gutter_bytes.push(b'\n');
             }
         }
 
+        let gutter_text = String::from_utf8(gutter_bytes).expect("decimal gutter digits and newlines are valid ASCII");
         let total_height = cursor_y as f32;
         let row_to_source_line: Rc<[usize]> = row_to_source_line.into();
         let row_ys: Rc<[f32]> = row_ys.into();
