@@ -169,3 +169,28 @@ fn a_remounted_earlier_branch_takes_over_once() {
     rec.sample(&[old]);
     assert_eq!(events(&check(&rec)), [("exclusive-ink", 1), ("handoff-jump", 1)]);
 }
+
+#[test]
+fn a_landing_checks_the_visible_source_not_an_older_hidden_reel() {
+    for (landing, correct) in [("Thought", true), ("Earlier", false)] {
+        let mut rec = Recording::new((800.0, 600.0), 120.0);
+        let mut hidden = title("stack/row-7/header/title", 20.0, 129.0);
+        hidden.text = Some("Earlier".into());
+        rec.sample(&[hidden.clone()]);
+        hidden.visible[3] = 0.0;
+        rec.sample(&[hidden.clone(), title(SOURCE, 20.0, 151.0)]);
+        rec.sample(&[hidden.clone(), title(SOURCE, 20.0, 151.0)]);
+        let mut target = title(TARGET, 20.0, 151.0);
+        target.text = Some(landing.into());
+        rec.sample(&[hidden, target]);
+        rec.declare_exclusive_ink(witness().during(2, 3).promise_destination(3, TARGET));
+        for findings in [check(&rec), check_json(&rec.to_json()).unwrap()] {
+            if correct {
+                assert!(events(&findings).is_empty(), "{findings:?}");
+            } else {
+                assert_eq!(events(&findings), [("exclusive-ink", 3)]);
+                assert!(findings.iter().any(|f| f.detail.contains("expected \"Thought\"")));
+            }
+        }
+    }
+}

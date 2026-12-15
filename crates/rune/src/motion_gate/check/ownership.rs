@@ -138,6 +138,7 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
 
     let mut span = FindingSpan::default();
     let mut previous = None;
+    let mut source_words = None;
 
     for k in rec.start..rec.frames {
         let watching = in_frame_range(k, spec.frames);
@@ -174,11 +175,16 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
                         && !rec.tracks[*i].at(k - 1).is_some_and(|s| legible(spec, s, size));
                     (s.flags & EXITING == 0, arriving, Some(*i) == current)
                 });
-            if let Some(&(ti, _)) = owner
-                && let Some(prev) = previous.replace((k, ti))
-                && watching
-            {
-                check_handoff(rec, spec, prev, (k, ti), out);
+            if let Some(&(ti, _)) = owner {
+                // At the window boundary, keep the words that were actually
+                // visible. An older, clipped reel may still be mounted.
+                if watching && source_words.is_none() && spec.promised_destination.is_some() {
+                    let (frame, source) = previous.unwrap_or((k, ti));
+                    source_words = rec.tracks[source].words_at(frame);
+                }
+                if let Some(prev) = previous.replace((k, ti)) && watching {
+                    check_handoff(rec, spec, prev, (k, ti), out);
+                }
             }
         }
         if !watching { continue; }
@@ -230,9 +236,9 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
     if let Some((pf, dest_sel)) = &spec.promised_destination
         && *pf < rec.frames
     {
-        let source_words = candidates
-            .iter()
-            .find_map(|&ti| rec.tracks[ti].words_at(*pf));
+        if !spec.continuous {
+            source_words = candidates.iter().find_map(|&ti| rec.tracks[ti].words_at(*pf));
+        }
         let dest_matches: Vec<(usize, Snap)> = rec
             .tracks
             .iter()
