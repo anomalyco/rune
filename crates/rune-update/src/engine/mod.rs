@@ -104,7 +104,7 @@ impl UpdateEngine {
         // Eagerly migrate legacy top-level `last_sequence` into `sequences_by_channel` for the
         // startup channel so switching channels and hitting `UpToDate` before restart never causes
         // the new channel to inherit the old channel's high-water mark.
-        let _ = store.modify(&mut |data| data.seed_legacy_sequence(&config.feed_channel));
+        store.modify(&mut |data| data.seed_legacy_sequence(&config.feed_channel)).ok();
         let active = RwLock::new(ActiveFeed {
             channel: config.feed_channel.clone(),
             feed,
@@ -255,9 +255,9 @@ impl UpdateEngine {
                     ))
                 })?,
         };
-        let _ = self
-            .store
-            .modify(&mut |data| data.seed_legacy_sequence(&self.config.feed_channel));
+        self.store
+            .modify(&mut |data| data.seed_legacy_sequence(&self.config.feed_channel))
+            .ok();
         guard.channel = next_channel.to_owned();
         guard.feed = new_feed;
         guard.switch_policy = Some(switch.version_policy());
