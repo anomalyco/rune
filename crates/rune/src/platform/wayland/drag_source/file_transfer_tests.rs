@@ -101,6 +101,23 @@ fn check_state_machine_transitions_and_stale_guards() {
     assert!(!state.is_available());
     assert_eq!(step(&mut state, CheckEvent::Schedule), None);
 
+    // ProbeOutcome::Unavailable latches Unavailable permanently and rejects re-scheduling.
+    let mut absent = Check::Unchecked;
+    assert_eq!(
+        step(&mut absent, CheckEvent::Schedule),
+        Some(CheckEffect::ScheduleProbe { attempt: 1 })
+    );
+    assert_eq!(
+        step(
+            &mut absent,
+            CheckEvent::ProbeAnswered { attempt: 1, outcome: ProbeOutcome::Unavailable }
+        ),
+        None
+    );
+    assert_eq!(absent, Check::Unavailable);
+    assert!(!absent.is_available());
+    assert_eq!(step(&mut absent, CheckEvent::Schedule), None);
+
     // TransferUnavailable while Checking ignores any late ProbeDue / ProbeAnswered.
     let mut racing = Check::Unchecked;
     assert_eq!(
@@ -239,6 +256,19 @@ fn portal_offer_ordering_suppression_and_x11_exclusion() {
     assert!(custom_portal_offers[0].lazy.is_none());
     assert_eq!(custom_portal_offers[0].bytes.as_ref(), b"custom-key");
 
+    // X11 and offers_from_item_without_portal strip application/vnd.portal.filetransfer even when
+    // the caller supplied it explicitly via DragItem::data.
+    assert!(
+        !offers_from_item_without_portal(&custom_portal)
+            .iter()
+            .any(|o| o.mime == MIME_PORTAL_FILETRANSFER)
+    );
+    assert!(
+        !x11_offers_from_item(&custom_portal)
+            .iter()
+            .any(|o| o.mime == MIME_PORTAL_FILETRANSFER)
+    );
+
     // Relative paths suppress portal offer.
     let rel_item = DragItem::new().file("relative/report.pdf");
     assert!(
@@ -251,6 +281,9 @@ fn portal_offer_ordering_suppression_and_x11_exclusion() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn promised_file_writer_runs_at_most_once_across_uri_list_and_portal_offers() {
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    let _bus_guard = super::file_transfer::TestBusGuard::unavailable();
+
     // Order 1: portal offer read first, then text/uri-list.
     let calls_first = Arc::new(AtomicUsize::new(0));
     let calls_first_c = Arc::clone(&calls_first);
@@ -299,6 +332,9 @@ fn promised_file_writer_runs_at_most_once_across_uri_list_and_portal_offers() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn incomplete_promise_staging_keeps_uri_list_but_refuses_portal_key() {
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    let _bus_guard = super::file_transfer::TestBusGuard::unavailable();
+
     let ok_calls = Arc::new(AtomicUsize::new(0));
     let fail_calls = Arc::new(AtomicUsize::new(0));
     let ok_c = Arc::clone(&ok_calls);
@@ -347,16 +383,42 @@ mod dbus_integration {
         Check, DEST, FD_BATCH_LIMIT, PATH, PortalSessionHold, ProbeOutcome, probe_version_at,
     };
 
-    /// RAII private `dbus-daemon --session --nofork --print-address=1` killed and reaped on drop.
+    /// RAII private `dbus-daemon` launched with a minimal XML config (no
+    /// `<standard_session_servicedirs/>` so host portals cannot auto-activate), killed and reaped
+    /// on drop.
     struct PrivateBus {
         child: Child,
         address: String,
+        _dir: TempDir,
     }
 
     impl PrivateBus {
         fn spawn() -> Option<Self> {
+            let dir = TempDir::new("dbus-cfg");
+            let sock_dir = dir.path.join("sock");
+            std::fs::create_dir_all(&sock_dir).ok()?;
+            let config_path = dir.path.join("session.conf");
+            let config_xml = format!(
+                concat!(
+                    "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" ",
+                    "\"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n",
+                    "<busconfig>\n",
+                    "  <type>session</type>\n",
+                    "  <listen>unix:tmpdir={}</listen>\n",
+                    "  <policy context=\"default\">\n",
+                    "    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n",
+                    "    <allow eavesdrop=\"true\"/>\n",
+                    "    <allow own=\"*\"/>\n",
+                    "  </policy>\n",
+                    "</busconfig>\n"
+                ),
+                sock_dir.display()
+            );
+            std::fs::write(&config_path, config_xml).ok()?;
+
             let mut child = match Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
+                .args(["--nofork", "--print-address=1"])
+                .arg(format!("--config-file={}", config_path.display()))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -381,7 +443,7 @@ mod dbus_integration {
                 child.wait().ok();
                 return None;
             }
-            Some(Self { child, address })
+            Some(Self { child, address, _dir: dir })
         }
 
         fn address(&self) -> &str {
@@ -510,6 +572,18 @@ mod dbus_integration {
         assert!(unowned_hold.key_for_paths(&paths[..1]).is_none());
         assert_eq!(*unowned_check.lock().unwrap(), Check::Unavailable);
         drop(unowned_hold);
+
+        // Connection failure (unreachable bus address) also invalidates Check::Available.
+        let unreachable_check = Arc::new(Mutex::new(Check::Available));
+        let unreachable_hold = PortalSessionHold::new_for_test(
+            "unix:path=/nonexistent/rune-portal-connect-fail".to_owned(),
+            Duration::from_millis(100),
+            rpc,
+            Arc::clone(&unreachable_check),
+        );
+        assert!(unreachable_hold.key_for_paths(&paths[..1]).is_none());
+        assert_eq!(*unreachable_check.lock().unwrap(), Check::Unavailable);
+        drop(unreachable_hold);
 
         // 2. Stand up the in-process FakeFileTransfer portal on the private bus.
         let log = Arc::new(Mutex::new(RecordedCalls::default()));

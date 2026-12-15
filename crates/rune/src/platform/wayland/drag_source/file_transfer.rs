@@ -223,6 +223,39 @@ mod dbus {
 
     static CHECK: Mutex<Check> = Mutex::new(Check::Unchecked);
 
+    #[cfg(test)]
+    thread_local! {
+        static TEST_BUS_OVERRIDE: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// RAII test guard redirecting `PortalSessionHold::new()` on the current thread to an
+    /// intentionally unreachable bus address so unit tests never contact the host session bus.
+    #[cfg(test)]
+    pub(crate) struct TestBusGuard {
+        prev: Option<String>,
+    }
+
+    #[cfg(test)]
+    impl TestBusGuard {
+        pub(crate) fn unavailable() -> Self {
+            let prev = TEST_BUS_OVERRIDE.with(|slot| {
+                slot.borrow_mut()
+                    .replace("unix:path=/nonexistent/rune-portal-filetransfer-test".to_owned())
+            });
+            Self { prev }
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for TestBusGuard {
+        fn drop(&mut self) {
+            TEST_BUS_OVERRIDE.with(|slot| {
+                *slot.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+
     #[inline]
     pub(super) fn is_available() -> bool {
         CHECK.lock().unwrap_or_else(|e| e.into_inner()).is_available()
@@ -365,12 +398,19 @@ mod dbus {
 
     impl PortalSessionHold {
         pub(crate) fn new() -> Self {
+            #[cfg(test)]
+            let (address, check_override) = match TEST_BUS_OVERRIDE.with(|s| s.borrow().clone()) {
+                Some(addr) => (Some(addr), Some(Arc::new(Mutex::new(Check::Available)))),
+                None => (None, None),
+            };
+            #[cfg(not(test))]
+            let address = None;
             Self {
-                address: None,
+                address,
                 hold_after_drop: HOLD_AFTER_DROP,
                 rpc_timeout: RPC_TIMEOUT,
                 #[cfg(test)]
-                check_override: None,
+                check_override,
                 session: OnceLock::new(),
             }
         }
@@ -485,7 +525,13 @@ mod dbus {
         rpc_timeout: Duration,
         check: &Mutex<Check>,
     ) -> Option<ActiveSession> {
-        let conn = connect_bus(address, rpc_timeout).await.ok()?;
+        let conn = match connect_bus(address, rpc_timeout).await {
+            Ok(conn) => conn,
+            Err(_) => {
+                mark_transfer_unavailable(check);
+                return None;
+            }
+        };
 
         let mut start_opts: HashMap<&str, Value<'_>> = HashMap::with_capacity(2);
         start_opts.insert("writeable", Value::from(false));
@@ -506,6 +552,7 @@ mod dbus {
                 return None;
             }
             None => {
+                mark_transfer_unavailable(check);
                 conn.close().await.ok();
                 return None;
             }
@@ -548,6 +595,7 @@ mod dbus {
                     return None;
                 }
                 None => {
+                    mark_transfer_unavailable(check);
                     close_transfer(conn, key, rpc_timeout).await;
                     return None;
                 }
@@ -562,4 +610,4 @@ mod dbus {
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 pub(crate) use dbus::{PortalSessionHold, schedule_initial_check};
 #[cfg(all(test, target_os = "linux", feature = "dbus"))]
-pub(crate) use dbus::probe_version_at;
+pub(crate) use dbus::{TestBusGuard, probe_version_at};

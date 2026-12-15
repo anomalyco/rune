@@ -240,10 +240,13 @@ pub(crate) fn offers_from_item(item: &crate::drag_out::DragItem) -> Vec<OfferedM
 }
 
 /// Assembles offered MIME entries from a `DragItem` without `application/vnd.portal.filetransfer`
-/// (used by X11 XDND, which must never advertise the Wayland portal MIME type).
+/// (used by X11 XDND, which must never advertise the Wayland portal MIME type even when supplied
+/// explicitly via `DragItem::data`).
 #[cfg_attr(not(any(test, x11)), allow(dead_code))]
 pub(crate) fn offers_from_item_without_portal(item: &crate::drag_out::DragItem) -> Vec<OfferedMime> {
-    offers_from_item_with_portal(item, false)
+    let mut offers = offers_from_item_with_portal(item, false);
+    offers.retain(|o| o.mime != MIME_PORTAL_FILETRANSFER);
+    offers
 }
 
 /// Assembles offered Wayland MIME entries from a `DragItem` with explicit portal availability.
