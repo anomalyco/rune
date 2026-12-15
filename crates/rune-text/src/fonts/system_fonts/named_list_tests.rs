@@ -3,7 +3,8 @@
 
 use std::ops::Range;
 
-use parley::{FontFamilyName, PositionedLayoutItem};
+use crate::fonts::css::FontFamilyName;
+use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 use skrifa::{FontRef, MetadataProvider, string::StringId};
 
@@ -23,8 +24,8 @@ fn format_names(items: Vec<FontFamilyName<'_>>) -> Vec<String> {
         .collect()
 }
 
-fn font_name_of(font: &parley::FontData) -> String {
-    FontRef::from_index(font.data.as_ref(), font.index)
+fn font_name_of(font: &crate::engine::ShapedFace) -> String {
+    FontRef::from_index(font.blob.as_ref(), font.index)
         .ok()
         .and_then(|f| {
             f.localized_strings(StringId::TYPOGRAPHIC_FAMILY_NAME)
@@ -35,11 +36,11 @@ fn font_name_of(font: &parley::FontData) -> String {
         .unwrap_or_default()
 }
 
-fn families_covering(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<String> {
+fn families_covering(layout: &crate::BrokenParagraph, range: Range<usize>) -> Vec<String> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let r = gr.run().text_range();
             if r.start < range.end && r.end > range.start {
                 let name = font_name_of(gr.run().font());

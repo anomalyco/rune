@@ -29,7 +29,7 @@ pub(in crate::runtime) struct TextSel {
     /// caret-browsing steps.
     pub(in crate::runtime) goal_x: Option<f32>,
     /// Visual-line / bidi affinity of the caret-browsing focus byte.
-    pub(in crate::runtime) affinity: parley::Affinity,
+    pub(in crate::runtime) affinity: crate::text::Affinity,
     /// Explicit state machine for caret-browsing moves crossing into unmounted virtual rows.
     pub(in crate::runtime) pending_move: super::caret_browse::pending::State,
     /// Pollable monotonic revision bumped whenever the active selection changes, clamps, or drops.
@@ -73,7 +73,7 @@ impl Default for TextSel {
             mounted_between: FxHashMap::default(),
             edge: Default::default(),
             goal_x: None,
-            affinity: parley::Affinity::Downstream,
+            affinity: crate::text::Affinity::Downstream,
             pending_move: super::caret_browse::pending::State::Idle,
             revision: 0,
             edge_scroll_rev: 0,

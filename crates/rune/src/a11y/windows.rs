@@ -1,6 +1,6 @@
-//! UI Automation for a window: AccessKit's adapter answers the window's `WM_GETOBJECT`.
-//! AccessKit's own subclassing adapter must exist before the window first shows; Rune's windows
-//! open shown, so this subclasses with `SetWindowSubclass` instead, which works at any time.
+//! UI Automation for a window: `rune-a11y`'s adapter answers `WM_GETOBJECT`, focus, and theme
+//! messages via `RuneWndProc`'s ordered `Win32A11yHook` slot (after `Win32NativeViewHook` and
+//! ahead of `Win32ChromeHook`), with zero per-window Win32 subclasses.
 
 #![allow(unsafe_code)]
 
@@ -8,20 +8,19 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use accesskit_windows::{HWND, LPARAM, LRESULT, WPARAM};
+use rune_a11y::windows::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsIconic, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_GETOBJECT,
-    WM_KILLFOCUS, WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+    WM_KILLFOCUS, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
 };
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::platform::windows::{
+    Win32A11yHook, Win32HookOutcome, WindowExtWindows, set_hwnd_a11y_hook,
+};
 
 use crate::machine::Effects;
 
 use super::{Actions, Activation, Inbox};
-
-const SUBCLASS_ID: usize = 0x5255_4e41; // "RUNA"
 /// Grace period after activation / most recent `WM_GETOBJECT` before checking whether a traversed
 /// UIA client left no live listeners or COM references.
 const IDLE_DEACTIVATE_GRACE: Duration = Duration::from_secs(10);
@@ -167,7 +166,7 @@ enum FocusEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusEffect {
-    /// Tell `accesskit_windows::Adapter` the window's new host-focus state and raise any queued
+    /// Tell `rune_a11y::windows::Adapter` the window's new host-focus state and raise any queued
     /// UIA focus-changed events after releasing the adapter borrow.
     UpdateAdapter(bool),
 }
@@ -203,13 +202,13 @@ fn sample_focus(hwnd: isize) -> NativeFocus {
     unsafe { NativeFocus::from_handles(hwnd, GetForegroundWindow() as isize, GetFocus() as isize) }
 }
 
-fn raise_events(events: accesskit_windows::QueuedEvents) {
+fn raise_events(events: rune_a11y::windows::QueuedEvents) {
     events.raise();
 }
 
 struct State {
-    adapter: accesskit_windows::Adapter,
-    activation: rune_a11y::ak_compat::CompatActivation<Activation>,
+    adapter: rune_a11y::windows::Adapter,
+    activation: Activation,
     focus: HostFocus,
     idle_probe: IdleProbe,
 }
@@ -219,6 +218,7 @@ struct SharedState {
     /// A focus or activation message arrived while `state` was already borrowed; reconcile once
     /// the borrow ends.
     reconcile_pending: Cell<bool>,
+    destroyed: Cell<bool>,
 }
 
 impl SharedState {
@@ -226,16 +226,16 @@ impl SharedState {
         let focus = HostFocus::from_native(native);
         let scroll_shared = std::sync::Arc::clone(&actions.0);
         let batch_shared = std::sync::Arc::clone(&actions.0);
-        let adapter = accesskit_windows::Adapter::new(
+        let adapter = rune_a11y::windows::Adapter::new(
             HWND(hwnd as *mut _),
             focus.is_focused(),
-            rune_a11y::ak_compat::CompatActions(actions),
+            actions,
         )
             .with_scroll_offset_handler(move |offset| {
                 scroll_shared.push(|i| {
                     i.push_partial_scroll_offset(
-                        rune_a11y::ak_compat::from_ak_tree_id(offset.target_tree),
-                        rune_a11y::ak_compat::from_ak_node_id(offset.target_node),
+                        offset.target_tree,
+                        offset.target_node,
                         offset.x,
                         offset.y,
                     );
@@ -244,23 +244,24 @@ impl SharedState {
             .with_action_batch_handler(move |requests| {
                 batch_shared.push(|i| {
                     for request in requests {
-                        i.push_action(rune_a11y::ak_compat::from_ak_action_request(request));
+                        i.push_action(request);
                     }
                 });
             });
         Self {
             state: RefCell::new(State {
                 adapter,
-                activation: rune_a11y::ak_compat::CompatActivation(activation),
+                activation,
                 focus,
                 idle_probe: IdleProbe::Inactive,
             }),
             reconcile_pending: Cell::new(false),
+            destroyed: Cell::new(false),
         }
     }
 }
 
-fn step_adapter_focus(state: &mut State, event: FocusEvent) -> Option<accesskit_windows::QueuedEvents> {
+fn step_adapter_focus(state: &mut State, event: FocusEvent) -> Option<rune_a11y::windows::QueuedEvents> {
     let mut queued = None;
     for effect in step(&mut state.focus, event) {
         match effect {
@@ -277,7 +278,7 @@ fn apply_focus_event(
     hwnd: isize,
     event: FocusEvent,
     sample: &impl Fn(isize) -> NativeFocus,
-    raise: &mut impl FnMut(accesskit_windows::QueuedEvents),
+    raise: &mut impl FnMut(rune_a11y::windows::QueuedEvents),
 ) {
     let events = match shared.state.try_borrow_mut() {
         Ok(mut s) => step_adapter_focus(&mut s, event),
@@ -294,7 +295,7 @@ fn flush_pending_focus(
     shared: &SharedState,
     hwnd: isize,
     sample: &impl Fn(isize) -> NativeFocus,
-    raise: &mut impl FnMut(accesskit_windows::QueuedEvents),
+    raise: &mut impl FnMut(rune_a11y::windows::QueuedEvents),
 ) {
     while shared.reconcile_pending.replace(false) {
         let native = sample(hwnd);
@@ -315,18 +316,19 @@ fn handle_focus_message(
     message: u32,
     wparam: usize,
     sample: &impl Fn(isize) -> NativeFocus,
-    raise: &mut impl FnMut(accesskit_windows::QueuedEvents),
+    raise: &mut impl FnMut(rune_a11y::windows::QueuedEvents),
 ) {
     let Some(event) = focus_event_for_message(message, wparam, || sample(hwnd)) else { return };
     apply_focus_event(shared, hwnd, event, sample, raise);
 }
 
+#[cfg(test)]
 fn update_with(
     shared: &SharedState,
     hwnd: isize,
     update: rune_a11y::TreeUpdate,
     sample: &impl Fn(isize) -> NativeFocus,
-    raise: &mut impl FnMut(accesskit_windows::QueuedEvents),
+    raise: &mut impl FnMut(rune_a11y::windows::QueuedEvents),
 ) {
     // Reconcile host focus against live Win32 state before delivering the tree update so a
     // missed or nested focus message cannot leave AccessKit's host-focus flag stale.
@@ -339,7 +341,7 @@ fn update_with(
         if update.tree.is_none() && s.adapter.is_placeholder() {
             return None;
         }
-        s.adapter.update_if_active(|| rune_a11y::ak_compat::to_ak_tree_update(update))
+        s.adapter.update_if_active(|| update)
     });
     if let Some(events) = events { raise(events); }
     flush_pending_focus(shared, hwnd, sample, raise);
@@ -351,10 +353,10 @@ fn try_deactivate_idle_with<F, D>(
     now: crate::time::Instant,
     probe: F,
     sample: &impl Fn(isize) -> NativeFocus,
-    mut raise: impl FnMut(accesskit_windows::QueuedEvents),
+    mut raise: impl FnMut(rune_a11y::windows::QueuedEvents),
 ) -> bool
 where
-    F: FnOnce(&mut accesskit_windows::Adapter) -> Option<D>,
+    F: FnOnce(&mut rune_a11y::windows::Adapter) -> Option<D>,
     D: FnOnce(),
 {
     let deactivated = match shared.state.try_borrow_mut() {
@@ -373,7 +375,7 @@ where
             match probe(&mut s.adapter) {
                 Some(disconnect) => {
                     let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Deactivated);
-                    Some((s.activation.0.0.clone(), disconnect))
+                    Some((s.activation.0.clone(), disconnect))
                 }
                 None => {
                     let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::StillActive { now });
@@ -482,75 +484,55 @@ fn handle_wm_getobject_with<F: FnOnce() -> bool>(
     })
 }
 
-unsafe extern "system" fn subclass(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, lparam: isize, _: usize, data: usize) -> isize {
-    let ptr = data as *const SharedState;
-    if message == WM_NCDESTROY {
-        // SAFETY: removes this subclass; if it was still installed, reclaims the ref `new` gave it.
-        unsafe {
-            if RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) != 0 {
-                drop(Rc::from_raw(ptr));
+struct A11yHook(Rc<SharedState>);
+
+impl Win32A11yHook for A11yHook {
+    fn on_message(&self, hwnd: isize, message: u32, wparam: usize, lparam: isize) -> Win32HookOutcome {
+        let shared = &self.0;
+        match message {
+            WM_GETOBJECT => {
+                flush_pending_focus(shared, hwnd, &sample_focus, &mut raise_events);
+                let result = handle_wm_getobject_with(
+                    shared,
+                    wparam,
+                    lparam,
+                    move || {
+                        // SAFETY: `IsIconic` is a read-only Win32 query on this thread's live `HWND`.
+                        unsafe { IsIconic(hwnd as windows_sys::Win32::Foundation::HWND) != 0 }
+                    },
+                    crate::time::now(),
+                );
+                flush_pending_focus(shared, hwnd, &sample_focus, &mut raise_events);
+                if let Some(result) = result {
+                    let result: LRESULT = result.into();
+                    flush_pending_focus(shared, hwnd, &sample_focus, &mut raise_events);
+                    return Win32HookOutcome::Handled(result.0);
+                }
             }
-            return DefSubclassProc(hwnd, message, wparam, lparam);
-        }
-    }
-    // Hold a strong ref across UIA callbacks and `DefSubclassProc` so dropping `Adapter`
-    // re-entrantly cannot free `SharedState` while this frame is still on the stack.
-    // SAFETY: `ptr` is the live `Rc<SharedState>` owned by the subclass until removal.
-    let shared: Rc<SharedState> = unsafe {
-        Rc::increment_strong_count(ptr);
-        Rc::from_raw(ptr)
-    };
-    match message {
-        WM_GETOBJECT => {
-            flush_pending_focus(&shared, hwnd as isize, &sample_focus, &mut raise_events);
-            // The answer calls into UIA (`UiaReturnRawElementProvider`), which may send a nested
-            // `WM_GETOBJECT` or focus message: drop the `RefCell` borrow before converting it.
-            // Ignore `WM_GETOBJECT` probes while the window is minimized and inactive so taskbar /
-            // shell probes cannot wake `Placeholder` or build an `A11yTree`.
-            let result = handle_wm_getobject_with(
-                &shared,
-                wparam,
-                lparam,
-                move || {
-                    // SAFETY: `IsIconic` is a read-only Win32 query on this thread's live `HWND`.
-                    unsafe { IsIconic(hwnd) != 0 }
-                },
-                crate::time::now(),
-            );
-            flush_pending_focus(&shared, hwnd as isize, &sample_focus, &mut raise_events);
-            if let Some(result) = result {
-                let result: LRESULT = result.into();
-                flush_pending_focus(&shared, hwnd as isize, &sample_focus, &mut raise_events);
-                return result.0;
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                if let Ok(s) = shared.state.try_borrow() {
+                    s.activation.0.push(|i| i.settings = true);
+                }
             }
+            WM_SETFOCUS | WM_KILLFOCUS | WM_ACTIVATEAPP | WM_ACTIVATE => {
+                handle_focus_message(shared, hwnd, message, wparam, &sample_focus, &mut raise_events);
+            }
+            _ => {}
         }
-        // Reduced motion, a contrast theme or the system colours changed: the runtime reads them
-        // again, without waiting for the window's next activation.
-        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
-            if let Ok(s) = shared.state.try_borrow() { s.activation.0.0.push(|i| i.settings = true); }
-        }
-        WM_SETFOCUS | WM_KILLFOCUS | WM_ACTIVATEAPP | WM_ACTIVATE => {
-            handle_focus_message(&shared, hwnd as isize, message, wparam, &sample_focus, &mut raise_events);
-        }
-        _ => {}
+        Win32HookOutcome::Pass
     }
-    // SAFETY: forwarding the message this subclass received.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+
+    fn on_ncdestroy(&self, _hwnd: isize) {
+        self.0.destroyed.set(true);
+    }
 }
 
 impl Adapter {
     pub(super) fn new(window: &winit::window::Window, activation: Activation, actions: Actions) -> Option<Self> {
-        let RawWindowHandle::Win32(h) = window.window_handle().ok()?.as_raw() else { return None };
-        let hwnd = h.hwnd.get();
+        let hwnd = window.win32_hwnd()?;
         let shared = Rc::new(SharedState::new(hwnd, sample_focus(hwnd), activation, actions));
-        let data = Rc::into_raw(shared.clone());
-        // SAFETY: `data` is reclaimed exactly once, either by `Drop` or by `WM_NCDESTROY`,
-        // whichever succeeds in removing the subclass.
-        let ok = unsafe { SetWindowSubclass(hwnd as _, Some(subclass), SUBCLASS_ID, data as usize) };
-        if ok == 0 {
-            // SAFETY: `SetWindowSubclass` failed so the subclass never took ownership of `data`;
-            // reclaim the `Rc` ref created by `Rc::into_raw` above.
-            unsafe { drop(Rc::from_raw(data)); }
+        let hook: Rc<dyn Win32A11yHook> = Rc::new(A11yHook(Rc::clone(&shared)));
+        if !window.set_win32_a11y_hook(Some(hook)) {
             return None;
         }
         Some(Adapter { hwnd, shared, win_events: Cell::new(RootWinEventState::default()) })
@@ -600,10 +582,6 @@ impl Adapter {
         self.win_events.set(RootWinEventState::default());
     }
 
-    pub(super) fn update(&mut self, update: rune_a11y::TreeUpdate) {
-        update_with(&self.shared, self.hwnd, update, &sample_focus, &mut raise_events);
-    }
-
     pub(super) fn idle_deadline(&self) -> Option<crate::time::Instant> {
         self.shared.state.try_borrow().ok().and_then(|s| s.idle_probe.deadline())
     }
@@ -620,14 +598,67 @@ impl Adapter {
     }
 }
 
+impl super::tree::TreeCommitTarget for Adapter {
+    fn commit_full(
+        &mut self,
+        shared_tree: &mut rune_a11y::SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+        apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        self.shared.reconcile_pending.set(false);
+        apply_focus_event(
+            &self.shared,
+            self.hwnd,
+            FocusEvent::Reconcile(sample_focus(self.hwnd)),
+            &sample_focus,
+            &mut raise_events,
+        );
+        let events = match self.shared.state.try_borrow_mut() {
+            Ok(mut s) => s
+                .adapter
+                .commit_shared_full(shared_tree, apply_reset, apply_diff),
+            Err(_) => {
+                apply_reset(&mut shared_tree.write());
+                None
+            }
+        };
+        if let Some(events) = events {
+            raise_events(events);
+        }
+        flush_pending_focus(&self.shared, self.hwnd, &sample_focus, &mut raise_events);
+    }
+
+    fn commit_delta(
+        &mut self,
+        shared_tree: &mut rune_a11y::SharedA11yTree,
+        apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        self.shared.reconcile_pending.set(false);
+        apply_focus_event(
+            &self.shared,
+            self.hwnd,
+            FocusEvent::Reconcile(sample_focus(self.hwnd)),
+            &sample_focus,
+            &mut raise_events,
+        );
+        let events = match self.shared.state.try_borrow_mut() {
+            Ok(mut s) => s.adapter.commit_shared_delta(shared_tree, apply),
+            Err(_) => {
+                apply(&mut shared_tree.write(), &mut rune_a11y::NoopChangeHandler);
+                None
+            }
+        };
+        if let Some(events) = events {
+            raise_events(events);
+        }
+        flush_pending_focus(&self.shared, self.hwnd, &sample_focus, &mut raise_events);
+    }
+}
+
 impl Drop for Adapter {
     fn drop(&mut self) {
-        // SAFETY: removes the callback installed in `new`; if it was still installed (not already
-        // removed by `WM_NCDESTROY`), reclaims the `Rc` ref owned by the subclass.
-        unsafe {
-            if RemoveWindowSubclass(self.hwnd as _, Some(subclass), SUBCLASS_ID) != 0 {
-                drop(Rc::from_raw(Rc::as_ptr(&self.shared)));
-            }
+        if !self.shared.destroyed.get() {
+            let _ = set_hwnd_a11y_hook(self.hwnd, None);
         }
     }
 }

@@ -612,7 +612,7 @@ corrupt downloads log once and latch without retry-looping.
 ### ICU and Unicode data in the wasm build
 
 Rune's `wasm32` text pipeline links the following compiled Unicode data crates unconditionally
-(via `rune-text` and `parley_engine`; they cannot be feature-gated off because layout, bidi,
+(via first-party `rune-text`; they cannot be feature-gated off because layout, bidi,
 script fallback, emoji routing, and line breaking depend on them):
 
 - **`icu_properties` (`compiled_data` / `icu_properties_data`)**: `BidiClass`
@@ -623,10 +623,10 @@ script fallback, emoji routing, and line breaking depend on them):
 - **`icu_segmenter` (`compiled_data` / `icu_segmenter_data`, rule tables only)**: UAX #14
   line-break and UAX #29 non-complex-script word-break rule tables. The ~3.8 MB of ICU4X
   complex-script dictionaries (Chinese, Japanese, Thai, Lao, Khmer, and Burmese word and line
-  dictionaries enabled by `parley/complex-scripts` on Linux) are **not** linked on `wasm32`;
+  dictionaries enabled by `rune-text/segmenter-dictionaries`) are **not** linked on `wasm32`;
   Rune delegates those scripts to the browser's `Intl.Segmenter` instead.
-- **`icu_normalizer` (`compiled_data` / `icu_normalizer_data`)** and **`parley_data` (`baked`)**:
-  Unicode normalization tables and Parley shaping/bidi metadata pulled in by `parley_engine`.
+- **`icu_normalizer` (`compiled_data` / `icu_normalizer_data`)**:
+  Unicode normalization tables used by `rune-text`'s first-party shaper and bidi analyzer.
 
 Together these non-dictionary tables account for a small fraction of the wasm (roughly 100–250 KB
 raw depending on LTO/DCE, far less compressed), whereas embedded fonts (`embedded-fonts`, or individually `embedded-sans` / `embedded-inter` and `embedded-mono`) and

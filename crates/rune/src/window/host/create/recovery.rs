@@ -190,8 +190,8 @@ pub(in crate::window) struct ReattachTargetInput {
     pub mode: crate::gpu::fallback::GpuMode,
     pub transparent: bool,
     pub policy: crate::gpu::fallback::Policy,
-    pub env_swapchain: Option<wgpu::Dx12SwapchainKind>,
-    pub swapchain_kind: wgpu::Dx12SwapchainKind,
+    pub env_swapchain: Option<rune_gpu::Dx12SwapchainKind>,
+    pub swapchain_kind: rune_gpu::Dx12SwapchainKind,
     pub existing_handover: Option<HandoverStatus>,
     pub lost_handover_topmost: Option<bool>,
     pub desired_handover: super::gpu::DcompHandoverPlan,
@@ -223,7 +223,7 @@ pub(in crate::window) const fn plan_reattach_target(
     }
     if !matches!(
         input.swapchain_kind,
-        wgpu::Dx12SwapchainKind::DxgiFromVisual
+        rune_gpu::Dx12SwapchainKind::DxgiFromVisual
     ) {
         return ReattachTargetPlan::PlainHwnd {
             drop_existing: has_existing,
@@ -262,9 +262,9 @@ pub(in crate::window) const fn plan_reattach_target(
 pub(in crate::window) fn should_fallback_reattach_to_warp_hwnd(
     transparent: bool,
     policy: crate::gpu::fallback::Policy,
-    env_swapchain: Option<wgpu::Dx12SwapchainKind>,
+    env_swapchain: Option<rune_gpu::Dx12SwapchainKind>,
     has_handover: bool,
-    info: &wgpu::AdapterInfo,
+    info: &rune_gpu::AdapterInfo,
 ) -> bool {
     !transparent
         && has_handover

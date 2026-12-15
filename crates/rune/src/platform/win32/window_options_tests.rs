@@ -2,11 +2,12 @@ use windows::Win32::Foundation::{E_FAIL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowDisplayAffinity, GetWindowLongPtrW,
-    IsWindowVisible, SendMessageW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCDESTROY, WM_NULL,
-    WM_USER, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    DestroyWindow, GWL_EXSTYLE, GetWindowDisplayAffinity, GetWindowLongPtrW, IsWindowVisible,
+    SendMessageW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCDESTROY, WM_NULL, WM_USER,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
+use winit::platform::windows::create_standalone_hwnd;
 
 use super::{
     ComInitOutcome, SubclassAction, TaskbarListSeam, apply_ex_style, apply_hwnd_skip_taskbar,
@@ -22,26 +23,8 @@ struct HiddenHwnd(HWND);
 #[allow(unsafe_code)]
 impl HiddenHwnd {
     fn new(ex_style: u32) -> Self {
-        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        // SAFETY: system STATIC class with no parent, menu, or WS_VISIBLE; never shown and
-        // destroyed in Drop on the same thread.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                ex_style,
-                class.as_ptr(),
-                std::ptr::null(),
-                WS_POPUP,
-                0,
-                0,
-                64,
-                64,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        assert!(!hwnd.is_null(), "CreateWindowExW failed");
+        let hwnd = create_standalone_hwnd(WS_POPUP, ex_style, [0, 0, 64, 64], false)
+            .expect("create_standalone_hwnd failed") as HWND;
         // SAFETY: `hwnd` is a live window just created by `CreateWindowExW` on this thread.
         let visible = unsafe { IsWindowVisible(hwnd) };
         assert_eq!(visible, 0, "test window must remain hidden");

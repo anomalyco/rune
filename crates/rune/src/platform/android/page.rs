@@ -50,9 +50,9 @@ pub(super) trait AndroidPage {
     fn keep_running(&self) -> bool;
     fn start_visible(&self) -> bool;
     fn transparent(&self) -> bool;
-    #[cfg(any(target_os = "android", test))] fn present_mode(&self) -> Option<wgpu::PresentMode>;
+    #[cfg(any(target_os = "android", test))] fn present_mode(&self) -> Option<rune_gpu::PresentMode>;
     fn exclude_from_capture(&self) -> bool;
-    fn set_exclude_from_capture(&mut self, exclude: bool);
+    fn set_exclude_from_capture(&mut self, exclude: bool); fn set_inhibit_shortcuts(&mut self, inhibit: bool) -> bool;
     fn handle(&self) -> &WindowHandle;
     fn connect_shared(&mut self, wake: Waker);
     fn ensure_runtime(&mut self, env: StackEnv, wake: &Waker);
@@ -240,9 +240,9 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     fn keep_running(&self) -> bool { self.keep_running }
     fn start_visible(&self) -> bool { self.start_visible }
     fn transparent(&self) -> bool { self.transparent }
-    #[cfg(any(target_os = "android", test))] fn present_mode(&self) -> Option<wgpu::PresentMode> { self.present_mode }
+    #[cfg(any(target_os = "android", test))] fn present_mode(&self) -> Option<rune_gpu::PresentMode> { self.present_mode }
     fn exclude_from_capture(&self) -> bool { self.exclude_from_capture }
-    fn set_exclude_from_capture(&mut self, exclude: bool) { self.exclude_from_capture = exclude; }
+    fn set_exclude_from_capture(&mut self, exclude: bool) { self.exclude_from_capture = exclude; } fn set_inhibit_shortcuts(&mut self, inhibit: bool) -> bool { self.set_inhibit_shortcuts_inner(inhibit) }
     fn handle(&self) -> &WindowHandle { &self.handle }
 
     fn connect_shared(&mut self, wake: Waker) { self.connect_shared_inner(wake); }

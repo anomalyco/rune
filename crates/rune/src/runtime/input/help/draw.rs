@@ -4,7 +4,7 @@ use super::*;
 
 /// One laid-out keycap in a tooltip row: either shaped text or a vector icon.
 pub(in crate::runtime) enum TipCap {
-    Text(Arc<str>, std::rc::Rc<parley::Layout<crate::text::Ink>>, f32),
+    Text(Arc<str>, std::rc::Rc<crate::text::BrokenParagraph>, f32),
     Icon { icon: &'static crate::Icon, size: f32, width: f32 },
 }
 
@@ -19,7 +19,7 @@ impl TipCap {
 /// keycaps and their width with the lead before them, and the row's height.
 pub(in crate::runtime) struct TipRow {
     pub(in crate::runtime) words_text: Arc<str>,
-    pub(in crate::runtime) layout: std::rc::Rc<parley::Layout<crate::text::Ink>>,
+    pub(in crate::runtime) layout: std::rc::Rc<crate::text::BrokenParagraph>,
     pub(in crate::runtime) tw: f32,
     pub(in crate::runtime) th: f32,
     pub(in crate::runtime) ch: f32,
@@ -261,7 +261,7 @@ impl RuntimeCore {
 
     /// Draws a tooltip's shaped text with its top left at `origin` (device pixels), scaled by
     /// `k` and at `alpha`.
-    fn draw_tip_text(&mut self, layout: &parley::Layout<crate::text::Ink>, origin: [f32; 2], k: f32, ink: Color, alpha: f32) {
+    fn draw_tip_text(&mut self, layout: &crate::text::BrokenParagraph, origin: [f32; 2], k: f32, ink: Color, alpha: f32) {
         let srgb = self.paint.srgb_blend;
         self.paint.glyph_scratch.clear();
         self.text.set_glyph_inks(ink, &[]);

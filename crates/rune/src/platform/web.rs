@@ -402,6 +402,7 @@ struct Running {
     clock: crate::frame::clock::FrameClock,
     frame_cap: rune_present::pacing::frame_cap::FrameCap,
     rest: crate::window::Rest,
+    rest_after: std::time::Duration,
     suspended: bool,
     /// External host activity since the previous frame (`Untouched`, `ScrollOnly`, or `Full`).
     frame_touch: web_math::present::WebFrameTouch,
@@ -467,7 +468,7 @@ impl Running {
     /// Keeps the panic registry's WebGPU canvas marker and owned-device cleanup guard in sync
     /// with `self.draw`.
     pub(super) fn sync_gpu_panic_state(&mut self) {
-        let is_webgpu = self.draw.gpu().is_some_and(|s| s.backend == wgpu::Backend::BrowserWebGpu);
+        let is_webgpu = self.draw.gpu().is_some_and(|s| s.backend == rune_gpu::Backend::BrowserWebGpu);
         panic_hook::set_target_webgpu(self.panic_target.id, is_webgpu);
         self._gpu_panic_cleanup = self
             .owns_gpu_device

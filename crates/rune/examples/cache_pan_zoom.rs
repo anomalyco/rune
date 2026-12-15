@@ -169,7 +169,7 @@ fn run_sample(
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &out.view, rt.clear_color());
         renderer.submit(&gpu.queue, enc);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
     }
     // Settle any mount animations.
     for _ in 0..60 {
@@ -185,7 +185,7 @@ fn run_sample(
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &out.view, rt.clear_color());
         renderer.submit(&gpu.queue, enc);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
     }
 
     let mut total_cpu = 0.0;
@@ -222,7 +222,7 @@ fn run_sample(
         renderer.draw(&mut enc, &out.view, rt.clear_color());
         renderer.submit(&gpu.queue, enc);
         let encode = enc0.elapsed().as_secs_f64() * 1000.0;
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
 
         let stats = renderer.layer_stats();
         total_cpu += cpu;

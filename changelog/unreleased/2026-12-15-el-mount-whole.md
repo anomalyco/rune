@@ -1,0 +1,1 @@
+- Added `El::mount_whole` to mount an element and its subtree (including owned relocated portals, explicit child transitions, `enter_delay`, and initial streaming text reveals) whole on its mounting or reviving commit only, while keeping later entrances, exits, layout springs, matched flights, and colour transitions animated (#7723).

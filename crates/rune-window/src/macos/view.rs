@@ -4,7 +4,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::fmt;
+use std::ops::Range;
 use std::ptr;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Sel};
@@ -28,23 +32,26 @@ use super::cursor::{default_cursor, invisible_cursor};
 use super::gestures::{
     CursorRectKind, PHASE_BEGAN, PHASE_CANCELLED, PHASE_CHANGED, PHASE_ENDED, PHASE_MAY_BEGIN,
     PHASE_NONE, PHASE_STATIONARY, cursor_rect_action, cursor_rect_inset_flags, gesture_phase,
-    mouse_moved_tracking_options, physical_position_key, scroll_wheel_phase,
-    should_emit_synthetic_mouse_motion, swipe_button,
+    mouse_moved_tracking_options, physical_position_key, scroll_wheel_phase, swipe_button,
 };
-use super::keyboard::{ModLocationMask, create_key_event, event_mods};
+use super::hooks::{
+    ActiveDirectKeyDown, KeyMetadataQueue, has_standard_menu_handler,
+    invoke_standard_menu_handler, is_standard_menu_selector,
+};
+use super::keyboard::{ModLocationMask, create_key_event};
 use super::view_ime::{LazyInputContext, MacosIme};
 use super::window::RuneWindow;
 use crate::dpi::{LogicalPosition, LogicalSize};
 use crate::event::{
-    DeviceEvent, ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent,
+    DeviceEvent, ElementState, Modifiers, MouseScrollDelta, WindowEvent,
 };
 use crate::keyboard::Key;
-use crate::platform::macos::{OptionAsAlt, hooks};
+use crate::platform::macos::{MacosDragDestination, MacosImeDocument, OptionAsAlt};
 
 #[derive(Debug)]
-struct CursorState {
-    visible: bool,
-    cursor: Retained<NSCursor>,
+pub(crate) struct CursorState {
+    pub(crate) visible: bool,
+    pub(crate) cursor: Retained<NSCursor>,
 }
 
 impl Default for CursorState {
@@ -53,15 +60,17 @@ impl Default for CursorState {
     }
 }
 
-#[derive(Debug)]
+pub(crate) type HitTestFilter = Rc<dyn Fn(f32, f32) -> bool>;
+pub(crate) type MediaKeyHandler = Arc<dyn Fn(i16, isize, usize) -> bool + Send + Sync>;
+
 pub(crate) struct ViewState {
     app_delegate: Retained<RuneApplicationDelegate>,
-    cursor_state: RefCell<CursorState>,
-    last_mouse_location: Cell<Option<(u64, u64)>>,
+    pub(crate) cursor_state: RefCell<CursorState>,
+    pub(crate) last_mouse_location: Cell<Option<(u64, u64)>>,
     pub(crate) ime_position: Cell<NSPoint>,
     pub(crate) ime_size: Cell<NSSize>,
-    modifiers: Cell<Modifiers>,
-    phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
+    pub(crate) modifiers: Cell<Modifiers>,
+    pub(crate) phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
     tracking_rect: Cell<Option<NSTrackingRectTag>>,
     pub(crate) ime: Cell<MacosIme>,
     pub(crate) input_source: RefCell<String>,
@@ -69,9 +78,31 @@ pub(crate) struct ViewState {
     pub(crate) input_context: Cell<LazyInputContext>,
     pub(crate) marked_text: RefCell<Retained<NSMutableAttributedString>>,
     pub(crate) key_commands: RefCell<Vec<String>>,
+    pub(crate) key_meta: RefCell<KeyMetadataQueue>,
+    pub(crate) ime_document: RefCell<Option<MacosImeDocument>>,
+    pub(crate) ime_clauses: RefCell<Option<(String, Vec<(Range<usize>, bool)>)>>,
+    pub(crate) ime_replacement: Cell<Option<Range<usize>>>,
+    pub(crate) active_key_down: RefCell<Vec<ActiveDirectKeyDown>>,
+    pub(crate) pending_quick_look: Cell<Option<(f64, f64)>>,
+    pub(crate) mouse_down_can_move_window: Cell<bool>,
+    pub(crate) hit_test_filter: RefCell<Option<HitTestFilter>>,
+    pub(crate) drag_destination: RefCell<Option<Rc<dyn MacosDragDestination>>>,
+    pub(crate) fn_tracking_enabled: Cell<bool>,
+    pub(crate) fn_transitions: RefCell<Vec<bool>>,
+    pub(crate) media_key_handler: RefCell<Option<MediaKeyHandler>>,
     accepts_first_mouse: bool,
     ns_window: Weak<RuneWindow>,
-    option_as_alt: Cell<OptionAsAlt>,
+    pub(crate) option_as_alt: Cell<OptionAsAlt>,
+}
+
+impl fmt::Debug for ViewState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ViewState")
+            .field("ime_allowed", &self.ime_allowed.get())
+            .field("accepts_first_mouse", &self.accepts_first_mouse)
+            .field("mouse_down_can_move_window", &self.mouse_down_can_move_window.get())
+            .finish_non_exhaustive()
+    }
 }
 
 define_class!(
@@ -87,6 +118,70 @@ define_class!(
         fn is_flipped(&self) -> bool {
             true
         }
+
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window_objc(&self) -> bool {
+            self.ivars().mouse_down_can_move_window.get()
+        }
+
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            if !self.passes_hit_test_filter(point) {
+                None
+            } else {
+                // SAFETY: Forwarding `hitTest:` to `NSView`'s superclass implementation.
+                unsafe { msg_send![super(self), hitTest: point] }
+            }
+        }
+
+        #[unsafe(method(respondsToSelector:))]
+        fn responds_to_selector(&self, selector: Sel) -> bool {
+            if is_standard_menu_selector(selector) && !has_standard_menu_handler() {
+                false
+            } else {
+                // SAFETY: Forwarding `respondsToSelector:` to `NSView`'s superclass implementation.
+                unsafe { msg_send![super(self), respondsToSelector: selector] }
+            }
+        }
+
+        #[unsafe(method(undo:))]
+        fn menu_undo(&self, _sender: Option<&AnyObject>) { invoke_standard_menu_handler(self, sel!(undo:)); }
+
+        #[unsafe(method(redo:))]
+        fn menu_redo(&self, _sender: Option<&AnyObject>) { invoke_standard_menu_handler(self, sel!(redo:)); }
+
+        #[unsafe(method(cut:))]
+        fn menu_cut(&self, _sender: Option<&AnyObject>) { invoke_standard_menu_handler(self, sel!(cut:)); }
+
+        #[unsafe(method(copy:))]
+        fn menu_copy(&self, _sender: Option<&AnyObject>) { invoke_standard_menu_handler(self, sel!(copy:)); }
+
+        #[unsafe(method(paste:))]
+        fn menu_paste(&self, _sender: Option<&AnyObject>) { invoke_standard_menu_handler(self, sel!(paste:)); }
+
+        #[unsafe(method(selectAll:))]
+        fn menu_select_all(&self, _sender: Option<&AnyObject>) { invoke_standard_menu_handler(self, sel!(selectAll:)); }
+
+        #[unsafe(method(performMiniaturize:))]
+        fn menu_perform_miniaturize(&self, _sender: Option<&AnyObject>) { invoke_standard_menu_handler(self, sel!(performMiniaturize:)); }
+
+        #[unsafe(method(performClose:))]
+        fn menu_perform_close(&self, _sender: Option<&AnyObject>) { invoke_standard_menu_handler(self, sel!(performClose:)); }
+
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, info: &AnyObject) -> NSUInteger { self.dispatch_dragging_entered(info) }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, info: &AnyObject) -> NSUInteger { self.dispatch_dragging_updated(info) }
+
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, info: Option<&AnyObject>) { self.dispatch_dragging_exited(info); }
+
+        #[unsafe(method(prepareForDragOperation:))]
+        fn prepare_for_drag_operation(&self, info: &AnyObject) -> bool { self.dispatch_prepare_for_drag(info) }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, info: &AnyObject) -> bool { self.dispatch_perform_drag(info) }
 
         #[unsafe(method(viewDidMoveToWindow))]
         fn view_did_move_to_window(&self) {
@@ -183,7 +278,7 @@ define_class!(
 
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, event: &NSEvent) {
-            let _ = crate::platform::macos::take_key_commands(self.window().id());
+            self.ivars().key_meta.borrow_mut().clear_active();
             self.update_modifiers(event, true);
         }
 
@@ -417,8 +512,7 @@ define_class!(
             {
                 return;
             }
-            let id = self.window().id();
-            hooks::set_quick_look(id, (view_point.x, view_point.y));
+            self.ivars().pending_quick_look.set(Some((view_point.x, view_point.y)));
             let position = LogicalPosition::new(view_point.x, view_point.y)
                 .to_physical::<f64>(self.scale_factor());
             self.update_modifiers(event, false);
@@ -521,12 +615,25 @@ impl RuneView {
             input_context: Cell::default(),
             marked_text: RefCell::new(NSMutableAttributedString::new()),
             key_commands: RefCell::default(),
+            key_meta: RefCell::default(),
+            ime_document: RefCell::new(None),
+            ime_clauses: RefCell::new(None),
+            ime_replacement: Cell::new(None),
+            active_key_down: RefCell::default(),
+            pending_quick_look: Cell::new(None),
+            mouse_down_can_move_window: Cell::new(true),
+            hit_test_filter: RefCell::new(None),
+            drag_destination: RefCell::new(None),
+            fn_tracking_enabled: Cell::new(false),
+            fn_transitions: RefCell::default(),
+            media_key_handler: RefCell::new(None),
             accepts_first_mouse,
             ns_window: Weak::new(window),
             option_as_alt: Cell::new(option_as_alt),
         });
         // SAFETY: Designated `-[NSView init]` on freshly allocated `RuneView`.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        app_delegate.register_view(window.id(), &this);
 
         this.setPostsFrameChangedNotifications(true);
         let center = NSNotificationCenter::defaultCenter();
@@ -572,12 +679,29 @@ impl RuneView {
         self.ivars().ns_window.load().expect("RuneView must have a RuneWindow")
     }
 
+    pub(crate) fn window_opt(&self) -> Option<Retained<objc2_app_kit::NSWindow>> {
+        NSView::window(self)
+    }
+
     pub(crate) fn queue_event(&self, event: WindowEvent) {
         self.ivars().app_delegate.maybe_queue_window_event(self.window().id(), event);
     }
 
-    fn scale_factor(&self) -> f64 {
-        self.window().backingScaleFactor()
+    pub(crate) fn dispatch_keyboard_event(
+        &self,
+        event: WindowEvent,
+        meta: super::hooks::KeyEventMetadata,
+    ) {
+        self.ivars().app_delegate.dispatch_keyboard_event(self, self.window().id(), event, meta);
+    }
+
+    pub(crate) fn view_state(&self) -> &ViewState {
+        self.ivars()
+    }
+
+    pub(crate) fn scale_factor(&self) -> f64 {
+        NSView::window(self)
+            .map_or_else(|| self.window().backingScaleFactor(), |w| w.backingScaleFactor())
     }
 
     pub(crate) fn with_ime<R>(&self, f: impl FnOnce(&mut MacosIme) -> R) -> R {
@@ -627,101 +751,7 @@ impl RuneView {
             .unwrap_or_default()
     }
 
-    pub(crate) fn cursor_icon(&self) -> Retained<NSCursor> {
-        self.ivars().cursor_state.borrow().cursor.clone()
-    }
-
-    pub(crate) fn set_cursor_icon(&self, icon: Retained<NSCursor>) {
-        self.ivars().cursor_state.borrow_mut().cursor = icon;
-    }
-
-    pub(crate) fn set_cursor_visible(&self, visible: bool) -> bool {
-        let mut state = self.ivars().cursor_state.borrow_mut();
-        if visible != state.visible {
-            state.visible = visible;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn reset_modifiers(&self) {
-        if !self.ivars().modifiers.get().state().is_empty() {
-            self.ivars().modifiers.set(Modifiers::default());
-            self.queue_event(WindowEvent::ModifiersChanged(Modifiers::default()));
-        }
-    }
-
-    pub(crate) fn set_option_as_alt(&self, value: OptionAsAlt) {
-        self.ivars().option_as_alt.set(value);
-    }
-
-    pub(crate) fn option_as_alt(&self) -> OptionAsAlt {
-        self.ivars().option_as_alt.get()
-    }
-
-    pub(crate) fn update_modifiers(&self, ns_event: &NSEvent, is_flags_changed: bool) {
-        let current = event_mods(ns_event);
-        let prev = self.ivars().modifiers.get();
-        self.ivars().modifiers.set(current);
-        if is_flags_changed {
-            let events = {
-                let mut phys = self.ivars().phys_modifiers.borrow_mut();
-                super::keyboard::flags_changed_key_events(ns_event, current, &mut phys)
-            };
-            for ev in events {
-                self.queue_event(ev);
-            }
-        }
-        if prev != current {
-            self.queue_event(WindowEvent::ModifiersChanged(current));
-        }
-    }
-    fn mouse_click(&self, event: &NSEvent, state: ElementState) {
-        let button = match event.buttonNumber() {
-            0 => MouseButton::Left,
-            1 => MouseButton::Right,
-            2 => MouseButton::Middle,
-            3 => MouseButton::Back,
-            4 => MouseButton::Forward,
-            n => MouseButton::Other(n as u16),
-        };
-        self.update_modifiers(event, false);
-        self.queue_event(WindowEvent::MouseInput { device_id: DEVICE_ID, state, button });
-    }
-
-    fn mouse_motion(&self, event: &NSEvent) {
-        self.mouse_motion_inner(event, false);
-    }
-
     pub(crate) fn mouse_motion_if_changed(&self, event: &NSEvent) {
         self.mouse_motion_inner(event, true);
-    }
-
-    fn mouse_motion_inner(&self, event: &NSEvent, dedup: bool) {
-        let window_point = event.locationInWindow();
-        let view_point = self.convertPoint_fromView(window_point, None);
-        let frame = self.frame();
-
-        if (view_point.x.is_sign_negative()
-            || view_point.y.is_sign_negative()
-            || view_point.x > frame.size.width
-            || view_point.y > frame.size.height)
-            && NSEvent::pressedMouseButtons() == 0
-        {
-            return;
-        }
-
-        let position =
-            LogicalPosition::new(view_point.x, view_point.y).to_physical::<f64>(self.scale_factor());
-        if dedup
-            && !should_emit_synthetic_mouse_motion(self.ivars().last_mouse_location.get(), position)
-        {
-            return;
-        }
-
-        self.update_modifiers(event, false);
-        self.ivars().last_mouse_location.set(Some(physical_position_key(position)));
-        self.queue_event(WindowEvent::CursorMoved { device_id: DEVICE_ID, position });
     }
 }

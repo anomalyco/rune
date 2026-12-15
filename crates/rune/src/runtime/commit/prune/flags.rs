@@ -35,6 +35,7 @@ pub(super) const F_BACKDROP_BOUNDARY: u64 = 1 << 29;
 pub(super) const F_HOVER_GROUP: u64 = 1 << 30;
 pub(super) const F_SECURE: u64 = 1 << 31;
 pub(super) const F_UNMOUNT: u64 = 1 << 32;
+pub(super) const F_TEXT_HOVER_OFFSET: u64 = 1 << 33;
 
 /// Sparse node-flag and input-routing summary for `0..present_len`, carried across `memo_reused`
 /// spans so `apply` populates `TreeState` flags and `InputIndices` without a full-tree scan.
@@ -67,6 +68,11 @@ impl FlagSummary {
     #[inline]
     pub(in crate::runtime::commit) fn has_sticky(&self) -> bool {
         (self.flag_bits & F_STICKY) != 0
+    }
+
+    #[inline]
+    pub(in crate::runtime::commit) fn has_non_preorder(&self) -> bool {
+        (self.flag_bits & F_NON_PREORDER) != 0
     }
 
     pub(in crate::runtime::commit) fn clear(&mut self) {
@@ -448,6 +454,9 @@ pub(super) fn classify_node_flags(
     if let Some(tc) = n.text_spec().and_then(|t| t.cold.get()) {
         if tc.on_link_hover.is_some() {
             bits |= F_LINK_HOVER;
+        }
+        if tc.on_hover_offset.is_some() {
+            bits |= F_TEXT_HOVER_OFFSET;
         }
         if tc.links.iter().any(|l| l.help.is_some()) {
             bits |= F_LINK_HELP;

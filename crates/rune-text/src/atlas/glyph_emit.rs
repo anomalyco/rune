@@ -1,27 +1,20 @@
 //! Glyph emission: walking a laid-out paragraph's glyphs into atlas quads.
+mod lines;
+mod replay;
+
 use super::fill::Residency;
 use crate::raster::synthetic_bold;
 use crate::*;
 
+#[doc(hidden)]
+pub use lines::band_glyphs_exceed;
+#[doc(hidden)]
+pub use lines::certified_run_x_limits;
+pub(super) use lines::first_line_in_band;
+
 /// Positions a device pixel that the glyphs of a gliding box draw at down the screen
 /// ([`TextSystem::set_glide`]): a glyph has at most this many masks for each x phase.
 pub const GLIDE_PHASES: u8 = 4;
-
-pub(super) fn first_line_in_band(layout: &Layout<Ink>, band_start: f32) -> usize {
-    let mut lo = 0;
-    if band_start > 0.0 {
-        let mut hi = layout.len();
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if layout.get(mid).is_some_and(|l| l.metrics().block_max_coord < band_start) {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
-        }
-    }
-    lo
-}
 
 impl TextSystem {
     /// Glyph quads for single-line `text` with its layout box's top-left at `origin` (device px).
@@ -66,148 +59,6 @@ impl TextSystem {
         *cursor = i - 1;
         let (_, b, ink) = spans[i - 1];
         if byte < b { ink } else { 0 }
-    }
-
-    /// Glyph quads for a cached [`Layout`] with its top-left at `origin` (device px). When
-    /// `bytes` is set, each quad carries the byte offset of its cluster. The layout already
-    /// holds its scale, so `_scale` is unused; it stays for source compatibility.
-    pub fn glyphs_for_layout(
-        &mut self,
-        layout: &Layout<Ink>,
-        _scale: f32,
-        origin: [f32; 2],
-        bytes: bool,
-        out: &mut Vec<GlyphQuad>,
-    ) {
-        self.glyphs_for_layout_scaled(layout, origin, 1.0, bytes, out);
-    }
-
-    /// [`Self::glyphs_for_layout`] with the layout magnified `k` times about `origin`: pen
-    /// positions scale and each glyph rasterizes at `k` times its size, so it stays crisp.
-    #[doc(hidden)]
-    pub fn glyphs_for_layout_scaled(
-        &mut self,
-        layout: &Layout<Ink>,
-        origin: [f32; 2],
-        k: f32,
-        bytes: bool,
-        out: &mut Vec<GlyphQuad>,
-    ) {
-        self.glyphs_in_band(layout, origin, k, bytes, f32::NEG_INFINITY..f32::INFINITY, out);
-    }
-
-    /// [`Self::glyphs_for_layout_scaled`] for only the lines whose box meets `band`, a span of
-    /// the layout's own y (device px, before `k`). Lines are found by binary search, so a long
-    /// text in a scroll view costs its visible lines, not all of them.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn glyphs_in_band(
-        &mut self,
-        layout: &Layout<Ink>,
-        origin: [f32; 2],
-        k: f32,
-        bytes: bool,
-        band: std::ops::Range<f32>,
-        out: &mut Vec<GlyphQuad>,
-    ) {
-        let lo = first_line_in_band(layout, band.start);
-        let mut hi = lo;
-        while layout.get(hi).is_some_and(|l| l.metrics().block_min_coord <= band.end) {
-            hi += 1;
-        }
-        self.glyphs_in_lines(layout, lo..hi, origin, k, bytes, out);
-    }
-
-    /// Like [`Self::glyphs_in_band`], emitting only the visual lines in `line_range`.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn glyphs_in_lines(
-        &mut self, layout: &Layout<Ink>, line_range: std::ops::Range<usize>, origin: [f32; 2],
-        k: f32, bytes: bool, out: &mut Vec<GlyphQuad>,
-    ) {
-        self.glyphs_in_lines_with_offsets(layout, line_range, origin, k, bytes, out, None);
-    }
-
-    /// Translate each cluster by `offset(line, byte)` layout px after positioning
-    /// its resting pen. `place` splits the combined motion into pixels and mask
-    /// phases; translating a finished mask would lose the fraction.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn glyphs_in_lines_with_offsets(
-        &mut self, layout: &Layout<Ink>, line_range: std::ops::Range<usize>, origin: [f32; 2], k: f32,
-        bytes: bool, out: &mut Vec<GlyphQuad>, offset: Option<&dyn Fn(&parley::Line<'_, Ink>, u32) -> [f32; 2]>,
-    ) {
-        let glide = self.glide;
-        let end = line_range.end.min(layout.len());
-        let start = line_range.start.min(end);
-        if start >= end { return; }
-        let mut table = std::mem::take(&mut self.cluster_scratch);
-        let mut coords = std::mem::take(&mut self.coords_scratch);
-        let need_bytes = bytes || offset.is_some() || !self.ink_spans.is_empty();
-        let mut cursor = 0usize;
-        for li in start..end {
-            let Some(line) = layout.get(li) else { break };
-            if need_bytes {
-                line_glyph_bytes(&line, &mut table);
-            }
-            let mut gi = 0usize;
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
-                if crate::is_hidden_size(glyph_run.run().font_size()) {
-                    gi += if need_bytes { glyph_run.glyphs().count() } else { 0 };
-                    continue;
-                }
-                let face = Face::of(&glyph_run, &mut coords);
-                let shift_x = crate::layout::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
-                let baseline = (origin[1] + face.baseline * k).round();
-                let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
-                #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-                let platform = crate::fonts::platform_face::is(&face.font);
-                let pen_x = |rel: f32, x: f32| {
-                    if k == 1.0 { origin[0] + rel + (x + shift_x) } else { origin[0] + (rel + (x + shift_x)) * k }
-                };
-                let position = |at: [f32; 2], byte| {
-                    let Some(offset) = offset else { return (at, glide) };
-                    let [dx, dy] = offset(&line, byte).map(|d| d * k);
-                    // Canvas fallback masks take their phase from the pen, not
-                    // TextSystem::glide. Warm the same phase we'll actually draw.
-                    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-                    if platform { return ([at[0] + dx, at[1] + dy], glide); }
-                    (at, [glide[0] + dx, glide[1] + dy])
-                };
-                #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-                if self.glyph_effect.is_none() && platform {
-                    let mut pre_rel = glyph_run.offset();
-                    let mut pre_reqs: Vec<(u32, f32)> = Vec::new();
-                    for (index, g) in glyph_run.glyphs().enumerate() {
-                        let byte = table.get(gi + index).copied().unwrap_or(0);
-                        let (pen, _) = position([pen_x(pre_rel, g.x), baseline], byte);
-                        pre_reqs.push((g.id, pen[0]));
-                        pre_rel += g.advance;
-                    }
-                    self.prewarm_platform_glyphs(&face, k, &pre_reqs);
-                }
-                let mut rel = glyph_run.offset();
-                for g in glyph_run.glyphs() {
-                    let cluster_byte = if need_bytes {
-                        let b = table.get(gi).copied().unwrap_or(0);
-                        gi += 1;
-                        b
-                    } else { 0 };
-                    let ink = if self.ink_spans.is_empty() { 0 } else { self.ink_at(cluster_byte, &mut cursor) };
-                    let byte = if bytes { cluster_byte } else { 0 };
-                    let gy = mark_y.next_y(&glyph_run, g);
-                    let (at, motion) = position([pen_x(rel, g.x), baseline + gy * k], cluster_byte);
-                    if offset.is_some() { self.glide = motion; }
-                    self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
-                    rel += g.advance;
-                }
-            }
-            debug_assert!(!need_bytes || gi == table.len());
-        }
-        self.glide = glide;
-        self.cluster_scratch = table;
-        self.coords_scratch = coords;
     }
 
     /// Glyph quads for a shaper-verified tabular-digit `LiveText` value, matching
@@ -678,7 +529,7 @@ pub(crate) const DIRECT_WRITE_KEY: u8 = 0x80;
 /// The glyph key tag of a Windfoil mask (`windfoil.rs`), with the mode's number in its low bits
 /// (`FontSmoothing::outline_key`).
 pub(crate) const WINDFOIL_KEY: u8 = 0x40;
-/// Bit ORed into `GlyphKey::apple` (and `GlyphCache` keys) for BGR LCD masks so RGB and BGR
+/// Bit ORed into `GlyphKey::apple` (and `MaskEpochStamp::apple`) for BGR LCD masks so RGB and BGR
 /// subpixel masks stay cached separately in the atlas, glyph run cache, and on-disk mask cache.
 pub(crate) const SUBPIXEL_BGR_KEY: u8 = 0x20;
 
@@ -753,7 +604,7 @@ pub(crate) fn set_ink_spans(out: &mut Vec<(u32, u32, u32)>, spans: &[Span]) {
 
 /// For each glyph that `line.items()`'s `GlyphRun`s yield on `line`, in visual order, the
 /// start byte of the cluster it was shaped in (the first byte of a ligature).
-pub(super) fn line_glyph_bytes<B: parley::Brush>(line: &parley::Line<'_, B>, out: &mut Vec<u32>) {
+pub(super) fn line_glyph_bytes(line: &LineView<'_>, out: &mut Vec<u32>) {
     out.clear();
     for run in line.runs() {
         for cl in run.visual_clusters() {
@@ -767,10 +618,10 @@ pub(super) fn line_glyph_bytes<B: parley::Brush>(line: &parley::Line<'_, B>, out
 
 /// One glyph run's face, as the rasterizer needs it.
 pub(crate) struct Face {
-    pub(crate) font: parley::FontData,
+    pub(crate) font: crate::fonts::blob::FontData,
     pub(crate) size: f32,
     pub(crate) coords_key: u64,
-    /// A face without italics leans by a fixed angle instead of fontique's 14°.
+    /// A face without italics leans by a fixed angle instead of 14°.
     pub(crate) skew: u8,
     /// Drawn in synthetic bold ([`synthetic_bold`]).
     pub(crate) bold: bool,
@@ -779,21 +630,20 @@ pub(crate) struct Face {
 
 impl Face {
     /// The face of `glyph_run`; its normalized coordinates go to `coords`.
-    pub(crate) fn of(glyph_run: &parley::GlyphRun<'_, Ink>, coords: &mut Vec<i16>) -> Face {
+    pub(crate) fn of(glyph_run: &GlyphRunView<'_>, coords: &mut Vec<i16>) -> Face {
         let run = glyph_run.run();
         coords.clear();
-        coords.extend(run.normalized_coords().iter().map(|c| c.to_bits()));
-        Face {
-            font: run.font().clone(),
-            size: run.font_size(),
-            coords_key: coords.iter().fold(0u64, |h, &c| h.wrapping_mul(31).wrapping_add(c as u16 as u64)),
-            skew: if run.synthesis().skew().is_some() { SYNTHETIC_OBLIQUE } else { 0 },
-            bold: glyph_run.style().brush.0 & synthetic_bold::SYNTHETIC_BOLD != 0,
-            baseline: glyph_run.baseline(),
-        }
+        coords.extend_from_slice(run.normalized_coords());
+        let sf = run.face();
+        let coords_key = coords.iter().fold(0u64, |h, &c| h.wrapping_mul(31).wrapping_add(c as u16 as u64));
+        Face { font: crate::fonts::blob::FontData::new(sf.blob.clone(), sf.index), size: run.font_size(), coords_key, skew: if sf.synthesis.skew().is_some() { SYNTHETIC_OBLIQUE } else { 0 }, bold: glyph_run.synth_bold(), baseline: glyph_run.baseline() }
     }
 }
 
 #[cfg(test)]
 #[path = "glyph_emit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "glyph_emit/horizontal_tests.rs"]
+mod horizontal_tests;

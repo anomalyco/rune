@@ -68,7 +68,7 @@ impl Host {
             { w.native.prime.stop(); w.reset_launch_display(); w.native.dot_cycles.clear(); }
         }
         self.secure_input.set(false);
-        self.idle_inhibit.release();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         if !self.closes() { return; }
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
@@ -177,7 +177,7 @@ impl Host {
         self.ends_app = false;
         self.reset_minimized_gpu();
         self.reset_frame_hold();
-        self.idle_inhibit.release();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.recover_wake.disconnect();
         self.secure_input.set(false);
         self.ime.clear();
@@ -359,7 +359,7 @@ impl Host {
         );
         if finished {
             self.recover_wake.disconnect();
-            self.idle_inhibit.release();
+            self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             self.reset_frame_hold();
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
@@ -468,7 +468,7 @@ impl Host {
     /// whose surface can't be replaced does the same before `wind_down`
     /// (`Host::replace_lost_surface`).
     pub(in crate::window) fn stop_showing(&mut self) {
-        self.idle_inhibit.release();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.recover_wake.disconnect();
         self.life.hide(crate::platform::reopen::stamp);
         self.shared.set_visible(false);

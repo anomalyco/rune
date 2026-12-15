@@ -15,7 +15,9 @@ pub(in crate::runtime) const UNBOUNDED: [f32; 8] = [f32::NEG_INFINITY, f32::INFI
 pub(in crate::runtime) const SHADOW_RAMP: f32 = 8.0;
 
 mod keeps;
+mod virtual_stack;
 pub(in crate::runtime) use keeps::{Hold, Keep, Reveal, keep_y};
+use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
 
 /// The nearest vertical scroll viewport around node `i` of `nodes`.
 fn vertical_viewport(nodes: &[Node], i: usize) -> Option<usize> {
@@ -118,37 +120,33 @@ pub(in crate::runtime) fn anchored_target_inner(
     if depth < crate::runtime::anchor::MAX_ANCHOR_CHAIN
         && let Some(anc) = std::iter::successors(Some(j), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
         && let Some(a) = &nodes[anc].above
-        && let Some(k) = super::anchor_index(nodes, anc, a)
     {
-        let at = anchored_target_inner(nodes, tables, scrolls, virtuals, k, viewport, win, depth + 1);
-        let b = crate::runtime::anchor::boundary_index(nodes, anc);
-        let anc_win = if a.backdrop { [0.0, 0.0, viewport.0, viewport.1] } else { win };
-        let bounds = crate::runtime::anchor::anchor_bounds_depth(nodes, tables, scrolls, virtuals, b, viewport, anc_win, depth + 1);
-        let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
-        let (ax, ay, _, _) = super::anchor_position(a, at, (w, h), bounds);
-        dx += ax - nodes[anc].target[0];
-        dy += ay - nodes[anc].target[1];
+        let target = if a.rect.is_some() {
+            a.explicit_target()
+        } else {
+            super::anchor_index(nodes, anc, a).map(|k| {
+                anchored_target_inner(nodes, tables, scrolls, virtuals, k, viewport, win, depth + 1)
+            })
+        };
+        if let Some(at) = target {
+            let b = crate::runtime::anchor::boundary_index(nodes, anc);
+            let anc_win = if a.backdrop { [0.0, 0.0, viewport.0, viewport.1] } else { win };
+            let bounds = if a.rect.is_some() {
+                crate::runtime::anchor::anchor_bounds_zoomed_depth(nodes, tables, scrolls, virtuals, b, viewport, anc_win, depth + 1)
+            } else {
+                crate::runtime::anchor::anchor_bounds_depth(nodes, tables, scrolls, virtuals, b, viewport, anc_win, depth + 1)
+            };
+            let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
+            let (ax, ay, _, _) = super::anchor_position(a, at, (w, h), bounds);
+            dx += ax - nodes[anc].target[0];
+            dy += ay - nodes[anc].target[1];
+        }
     }
     t[0] += dx;
     t[2] += dx;
     t[1] += dy;
     t[3] += dy;
     t
-}
-
-#[inline]
-fn virtual_sticky_section<'a>(
-    nodes: &[Node],
-    virtuals: &'a HashMap<String, crate::el::virtual_list::VirtualList>,
-    node: usize,
-    parent: usize,
-    edge: StickyEdge,
-) -> Option<(&'a crate::el::virtual_list::VirtualList, f64, f64)> {
-    if edge != StickyEdge::Top || !nodes[parent].virtual_list() { return None; }
-    let key = nodes[node].key.as_deref()?;
-    let v = virtuals.get(nodes[parent].path.as_str())?;
-    let row_idx = v.index_of(key)?;
-    Some((v, v.item_offset(row_idx), v.section_end(row_idx)?))
 }
 
 fn ancestors_through(nodes: &[Node], start: usize, stop: usize) -> impl Iterator<Item = usize> + '_ {
@@ -202,11 +200,15 @@ fn sticky_vertical_axis(
     let st_y = nodes[s].target[1];
     let band_h = nodes[s].target[3] - st_y;
     let p_origin = if p == s { 0.0 } else { virtual_layout_origin_between_in(nodes, virtuals, p, Some(s)) };
+    let mut band_top = 0.0f32;
     let (box_top, box_bottom) = if p == s {
         (f32::NEG_INFINITY, f32::INFINITY)
-    } else if let Some((v, sec_start, sec_end)) = virtual_sticky_section(nodes, virtuals, a, p, edge) {
+    } else if let Some((v, row_idx, depth, sec_start, sec_end)) = virtual_sticky_section(nodes, virtuals, a, p, edge) {
         let pins = tables.node_inset(&nodes[p]);
         let base = f64::from(nodes[p].target[1] - st_y) + f64::from(pins[1] - v.taffy_before()) + p_origin;
+        if depth > 0 {
+            band_top = virtual_sticky_stack_inset(nodes, None, v, a, p, row_idx, depth, |an| nodes[an].local.h);
+        }
         ((base + (sec_start - oy)) as f32, (base + (sec_end - oy)) as f32)
     } else {
         let pins = tables.node_inset(&nodes[p]);
@@ -223,7 +225,7 @@ fn sticky_vertical_axis(
     let origin = p_origin + if nodes[p].virtual_list() { virtuals.get(nodes[p].path.as_str()).map_or(0.0, |v| v.layout_origin) } else { 0.0 };
     let top = (f64::from(nodes[a].target[1] - st_y) + (origin - oy)) as f32;
     let bottom = top + nodes[a].local.h;
-    let frame = [0.0, band_h, box_top, box_bottom, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
+    let frame = [band_top, band_h, box_top, box_bottom, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
     let dy = shift(edge, if tail { inset - (bottom - top) } else { inset }, [top, bottom, 0.0, 0.0], frame);
     (top, bottom, band_h, dy)
 }
@@ -389,9 +391,10 @@ impl RuntimeCore {
     pub(in crate::runtime) fn stuck_fade(&self, i: usize, drawn: f32, dy: f32) -> f32 {
         let n = &self.tree.nodes[i];
         let Some([lead, span]) = n.sticky.as_ref().and_then(|s| s.fade) else { return 1.0 };
+        let n_depth = n.sticky.as_deref().map_or(0, crate::el::Sticky::depth);
         let next = (i + 1..self.tree.nodes.len())
             .filter(|&j| self.tree.nodes[j].parent() == n.parent())
-            .find(|&j| self.tree.nodes[j].sticky.as_deref().is_some_and(crate::el::Sticky::is_top));
+            .find(|&j| self.tree.nodes[j].sticky.as_deref().is_some_and(|s| s.is_top() && s.depth() <= n_depth));
         let Some(p) = next.and_then(|j| self.scene.presented(self.tree.nodes[j].id).map(|p| (j, p))) else { return 1.0 };
         let (j, p) = p;
         let own = self.scene.get(self.tree.nodes[j].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
@@ -408,13 +411,19 @@ impl RuntimeCore {
         // A sticky section header in a virtual list sticks across its section (up to the next
         // header or the list's end) rather than the list's currently mounted window box.
         if let Some(p) = n.parent()
-            && let Some((v, sec_start, sec_end)) = virtual_sticky_section(&self.tree.nodes, &self.commit.virtuals, i, p, edge)
+            && let Some((v, row_idx, depth, sec_start, sec_end)) = virtual_sticky_section(&self.tree.nodes, &self.commit.virtuals, i, p, edge)
         {
             // The list's drawn content top carries `virtual_growth_origin(p)` and its Taffy spacer.
             let origin = self.virtual_growth_origin(p);
             let base = f64::from(self.scroll.sticky_frame[p][2]) - f64::from(v.taffy_before());
             frame[2] = (base + (sec_start - origin)) as f32;
             frame[3] = (base + (sec_end - origin)) as f32;
+            if depth > 0 && frame[0].is_finite() {
+                frame[0] += virtual_sticky_stack_inset(&self.tree.nodes, Some(&self.scroll), v, i, p, row_idx, depth, |an| {
+                    let rh = self.paint.row_h_at(an);
+                    if rh >= 0.0 { rh } else { self.scene.presented(self.tree.nodes[an].id).map_or(self.tree.nodes[an].local.h, |pr| pr.rect.h) }
+                });
+            }
         }
         let mut ancestor = n.parent();
         let mut viewport = None;
@@ -678,11 +687,18 @@ impl RuntimeCore {
         if !t0.is_finite() || !h.is_finite() || h < 0.0 {
             return Err(());
         }
+        let mut stack_inset = 0.0f64;
         let mut b0 = if p == viewport_idx {
             f64::INFINITY
-        } else if let Some((v, _, sec_end)) =
+        } else if let Some((v, row_idx, depth, _, sec_end)) =
             virtual_sticky_section(nodes, &self.commit.virtuals, node_idx, p, StickyEdge::Top)
         {
+            if depth > 0 {
+                stack_inset = f64::from(virtual_sticky_stack_inset(
+                    nodes, Some(&self.scroll), v, node_idx, p, row_idx, depth, |an| nodes[an].local.h,
+                ));
+                if !stack_inset.is_finite() { return Err(()); }
+            }
             let pins = self.tree.tables.node_inset(&nodes[p]);
             f64::from(nodes[p].target[1]) - st_y + f64::from(pins[1] - v.taffy_before())
                 + p_origin
@@ -722,7 +738,7 @@ impl RuntimeCore {
             return Err(());
         }
 
-        let eff_inset = if tail { f64::from(inset) - h } else { f64::from(inset) };
+        let eff_inset = (if tail { f64::from(inset) - h } else { f64::from(inset) }) + stack_inset;
         let y_stick = t0 - eff_inset;
         if !y_stick.is_finite() {
             return Err(());

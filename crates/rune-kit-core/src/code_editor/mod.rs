@@ -19,6 +19,8 @@
 
 mod anchor;
 mod brackets;
+#[cfg(test)]
+mod decoration_tests;
 mod edit;
 #[cfg(test)]
 mod enter_passthrough_tests;
@@ -35,6 +37,8 @@ mod gutter_press_tests;
 mod highlight;
 #[cfg(test)]
 mod highlight_large_tests;
+#[cfg(test)]
+mod hover_offset_tests;
 mod source;
 #[cfg(test)]
 mod parity_and_layout_tests;
@@ -71,7 +75,9 @@ pub use self::fold::{
 };
 #[cfg(test)]
 pub(crate) use self::gutter::{GutterCaches, gutter_caches_slot};
-pub use self::gutter::{GutterEvent, GutterPhase, LineNumberGutter, gutter_width_for_digits, gutter_width_for_lines};
+pub use self::gutter::{
+    GutterEvent, GutterLineFill, GutterPhase, LineNumberGutter, gutter_width_for_digits, gutter_width_for_lines,
+};
 pub use self::highlight::HighlightSpanFn;
 pub use self::source::CodeView;
 

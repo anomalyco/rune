@@ -24,7 +24,7 @@ macro_rules! measurement {
             keymap: $core.kbd.keymap.cx_cell(),
             edr_headroom: $core.host.edr_headroom.clone(),
             shader_statuses: $core.host.shader_statuses.clone(),
-            network_status: $core.host.network_status.clone(),
+            network_status: $core.host.network_status.clone(), shortcuts_inhibit_status: $core.host.shortcuts_inhibit_status.clone(),
             clock_generation: {
                 $core.host.wall_now_ns.set($core.frame.wall_now_ns($core.clock));
                 $core.host.clock_generation.clone()
@@ -34,6 +34,7 @@ macro_rules! measurement {
             maximized: $core.host.maximized,
             full_screen: $core.host.full_screen,
             has_native_menubar: $core.host.has_native_menubar,
+            app_menu_title: $core.host.app_menu_title.clone(),
             keep_awake: $core.host.keep_awake,
             system_chrome: $core.host.system_chrome_cell.clone(),
             window_backdrop: $core.host.window_backdrop,

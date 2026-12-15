@@ -424,8 +424,9 @@ impl RuntimeCore {
     }
 
     fn touch_down_inner(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
-        if self.arena_pointer_down(app, id, (x, y), time, true, None) { return; }
+        if self.arena_pointer_down(app, id, (x, y), time, true, None) { let _ = self.disarm_space_for_pointer(None); return; }
         if self.pointer.touch.state.is_active() {
+            let _ = self.disarm_space_for_pointer(None);
             let targets = self.pointer.touch.state.second_down_midpoint(id, (x, y))
                 .map_or_else(TwoFingerTargets::default, |mid| self.two_finger_targets(mid));
             self.dispatch_touch(app, TouchInput::SecondDown { id, pos: (x, y), targets });
@@ -464,7 +465,7 @@ impl RuntimeCore {
         let (mode, start_hold) = if let Some(caught) = start.caught && !bypass_catch {
             // Landed on an actively coasting or rebounding viewport: skip `press_down` so flying
             // content neither flashes pressed highlight nor steals/blurs focus, and never arm a hold.
-            self.pointer.clear_press_clicks();
+            self.pointer.clear_press_clicks(); let _ = self.disarm_space_for_pointer(None);
             let _ = self.pointer.press.take_first();
             self.host.titlebar.other_press();
             self.sync_presented_scroll_chrome_for_input();
@@ -539,7 +540,7 @@ impl RuntimeCore {
             } else {
                 rt.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
                     let (press_drags, drag_axis) = (rt.press_drags(), rt.press_drag_axis());
-                    let across = horizontal_bias.then(|| rt.scroll_at_axis(origin.0, origin.1, true)).flatten();
+                    let across = horizontal_bias.then(|| rt.touch_scroll_at_axis(origin.0, origin.1, true)).flatten();
                     let same_axis_scroll = if horizontal_bias { across } else { scroll };
                     let claim = match caught_axis {
                         Some(caught_h) => (horizontal_bias != caught_h)

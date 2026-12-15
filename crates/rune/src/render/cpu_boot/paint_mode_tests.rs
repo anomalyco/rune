@@ -566,7 +566,7 @@ fn transparent_cpu_painter_matches_gpu_corpus_and_premultiplied_bgra_invariant()
     // 3. Compare against Rune's GPU renderer on the exact same instances/atlas/images.
     let Some(gpu) = Gpu::test_headless() else { return };
 
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(true);
     let rt_core = rt.core_mut();

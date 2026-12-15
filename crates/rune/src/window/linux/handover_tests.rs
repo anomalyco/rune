@@ -231,7 +231,7 @@ fn needs_gpu_after_skipped_warm_frame_must_not_switch_to_unwarmed_software_gpu()
 
 #[test]
 fn opaque_second_window_ignores_pooled_software_gpu_under_auto_automatic() {
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
+    use rune_gpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
 
     // Opaque second window when gpu_pool holds a software GPU (from a transparent window or
     // earlier NeedsGpu window): stays on CpuPainter under Auto + Automatic.

@@ -32,7 +32,7 @@ pub(in crate::window) enum SurfaceMode {
 /// A GPU frame copied into a buffer the CPU can read: rows `row` bytes apart, `size` pixels.
 #[cfg(target_os = "windows")]
 pub(in crate::window) struct Readback {
-    pub(super) buffer: wgpu::Buffer,
+    pub(super) buffer: rune_gpu::Buffer,
     pub(super) row: u32,
     pub(super) size: (u32, u32),
 }
@@ -73,8 +73,8 @@ pub(in crate::window) type PrepareOutcome = PrepareResult<Box<Prepared>>;
 #[cfg(target_os = "windows")]
 pub(in crate::window) struct Prepared {
     pub(super) renderer: Renderer,
-    pub(super) surface: wgpu::Surface<'static>,
-    pub(super) config: wgpu::SurfaceConfiguration,
+    pub(super) surface: rune_gpu::Surface<'static>,
+    pub(super) config: rune_gpu::SurfaceConfiguration,
     pub(super) handover: Option<Handover>,
     pub(super) gpu: Arc<Gpu>,
 }
@@ -241,10 +241,10 @@ pub(crate) const fn vrr_guard(vendor: u32) -> bool { vendor == 0x10DE }
 /// the first redraw.
 pub(crate) const fn vrr_alpha_mode(
     vendor: u32,
-    translucent: Option<wgpu::CompositeAlphaMode>,
-) -> Option<wgpu::CompositeAlphaMode> {
-    if vrr_guard(vendor) && matches!(translucent, Some(wgpu::CompositeAlphaMode::PreMultiplied)) {
-        Some(wgpu::CompositeAlphaMode::PreMultiplied)
+    translucent: Option<rune_gpu::CompositeAlphaMode>,
+) -> Option<rune_gpu::CompositeAlphaMode> {
+    if vrr_guard(vendor) && matches!(translucent, Some(rune_gpu::CompositeAlphaMode::PreMultiplied)) {
+        Some(rune_gpu::CompositeAlphaMode::PreMultiplied)
     } else {
         None
     }
@@ -257,8 +257,8 @@ pub(crate) const fn vrr_alpha_mode(
 pub(crate) const fn hold_premultiplied(
     transparent: bool,
     vendor: u32,
-    alpha_mode: wgpu::CompositeAlphaMode,
+    alpha_mode: rune_gpu::CompositeAlphaMode,
 ) -> bool {
     (transparent || vrr_guard(vendor))
-        && matches!(alpha_mode, wgpu::CompositeAlphaMode::PreMultiplied)
+        && matches!(alpha_mode, rune_gpu::CompositeAlphaMode::PreMultiplied)
 }

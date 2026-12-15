@@ -2,7 +2,7 @@
 
 pub(crate) mod inner;
 
-pub(crate) use self::inner::{Visibility, X11WindowInner};
+pub(crate) use self::inner::{Visibility, X11WindowInner, X11WindowState};
 
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
@@ -28,6 +28,7 @@ use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError, OsError};
 use crate::icon::Icon;
 use crate::monitor::MonitorHandle;
+use crate::platform::x11::should_defer_x11_fullscreen;
 use crate::window::{
     CursorGrabMode, Fullscreen, ResizeDirection, Theme, UserAttentionType, WindowButtons, WindowId,
     WindowLevel,
@@ -291,13 +292,29 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
-        {
-            let mut st = self.inner.state.lock().unwrap();
-            if st.visibility == Visibility::YesWait {
-                st.desired_fullscreen = Some(fullscreen);
-                return;
+        let want_fs = fullscreen.is_some();
+        let mut st = self.inner.state.lock().unwrap();
+        if should_defer_x11_fullscreen(st.visibility) {
+            st.desired_fullscreen = Some(fullscreen);
+            if st.visibility == Visibility::No {
+                let atoms = self.inner.xconn.atoms();
+                if want_fs {
+                    self.inner.update_unmapped_net_wm_state_locked(
+                        &st,
+                        &[atoms._NET_WM_STATE_FULLSCREEN],
+                        &[],
+                    );
+                } else {
+                    self.inner.update_unmapped_net_wm_state_locked(
+                        &st,
+                        &[],
+                        &[atoms._NET_WM_STATE_FULLSCREEN],
+                    );
+                }
             }
+            return;
         }
+        drop(st);
         self.inner.apply_fullscreen(fullscreen);
     }
 
@@ -579,7 +596,7 @@ impl PlatformWindow for X11Window {
             root,
             atoms._GTK_SHOW_WINDOW_MENU,
             EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            [0, (origin.x + pos.x) as u32, (origin.y + pos.y) as u32, 0, 0],
+            [2, (origin.x + pos.x) as u32, (origin.y + pos.y) as u32, 0, 0],
         );
         self.inner.xconn.xcb().flush().ok();
     }

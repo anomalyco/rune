@@ -7,8 +7,8 @@ use super::*;
 fn make_spec(size: (u32, u32)) -> RetainedSpec {
     RetainedSpec {
         size,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        view_format: wgpu::TextureFormat::Rgba8Unorm,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
+        view_format: rune_gpu::TextureFormat::Rgba8Unorm,
         needs_blit: false,
     }
 }
@@ -83,10 +83,10 @@ fn unfocused_arm_scroll_primes_allocates_and_expires_after_2s_idle() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn unfocused_arm_scroll_reuses_allocated_retained_across_sustained_scroll_and_reclaims_idle() {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
     let Some(device) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default()))
+        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default()))
             .ok()
             .map(|(d, _)| d)
     }) else {
@@ -110,23 +110,23 @@ fn unfocused_arm_scroll_reuses_allocated_retained_across_sustained_scroll_and_re
         RetainedEffect::Allocate
     );
 
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("unfocused scroll retained"),
-        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
     st.install(Retained {
         texture: texture.into(),
         view,
-        view_format: wgpu::TextureFormat::Rgba8Unorm,
+        view_format: rune_gpu::TextureFormat::Rgba8Unorm,
         blit_bind: None,
         hazards: RetainedHazards::default(),
         scroll_back: None,
@@ -188,16 +188,16 @@ fn unfocused_suppression_reports_unfocused_reason_and_skips_surface_forces_whole
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn unfocused_renderer_short_circuits_arm_damage_culled_and_arm_loop_with_unfocused_reason() {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
     let Some((device, queue)) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
     }) else {
         return;
     };
 
     let size = (128u32, 128u32);
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let clear = [0.1, 0.1, 0.12, 1.0];
     let insts = vec![crate::Instance {
         rect: [0.0, 0.0, 128.0, 128.0],
@@ -239,24 +239,24 @@ fn unfocused_renderer_short_circuits_arm_damage_culled_and_arm_loop_with_unfocus
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn finish_draw_on_current_updates_partial_frame_counter_and_timestamp() {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
     let Some(device) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default()))
+        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default()))
             .ok()
             .map(|(d, _)| d)
     }) else {
         return;
     };
 
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("current finish_draw retained"),
-        size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -270,7 +270,7 @@ fn finish_draw_on_current_updates_partial_frame_counter_and_timestamp() {
         retained: Retained {
             texture: texture.into(),
             view,
-            view_format: wgpu::TextureFormat::Rgba8Unorm,
+            view_format: rune_gpu::TextureFormat::Rgba8Unorm,
             blit_bind: None,
             hazards: RetainedHazards::default(),
             scroll_back: None,

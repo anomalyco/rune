@@ -2,7 +2,7 @@
 //! alignment tests for `Block::Code` spacing and line numbers (`CodeBlockStyle`,
 //! `El::code_line_numbers`, `El::code_padding`, `El::code_spacing`).
 
-use parley::layout::Affinity;
+use crate::text::Affinity;
 
 use super::*;
 use crate::el::{col, text_input};

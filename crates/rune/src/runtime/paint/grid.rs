@@ -230,7 +230,7 @@ impl state::PaintState {
                 let mut input = crate::text::TextInput::plain(c.content.as_str(), &[], c.style());
                 input.dir = cell_dir;
                 input.pretty = pretty;
-                text.layout_grid_spec(&input, s, None, parley::Alignment::Start)
+                text.layout_grid_spec(&input, s, None, crate::text::Alignment::Start)
             })
             .collect();
         let cached = text.text_epoch() == line_epoch;
@@ -258,7 +258,7 @@ impl state::PaintState {
         images: &mut crate::pixels::ImageAtlas,
         instances: &mut Vec<Instance>,
         spec: &crate::el::TextSpec,
-        layout: &Rc<parley::Layout<crate::text::Ink>>,
+        layout: &Rc<crate::text::BrokenParagraph>,
         origin: [f32; 2],
         clip: [f32; 4],
         text_clip: Option<[f32; 4]>,
@@ -315,7 +315,7 @@ impl state::PaintState {
         images: &mut crate::pixels::ImageAtlas,
         instances: &mut Vec<Instance>,
         cell: &GridCell,
-        layout: &Rc<parley::Layout<crate::text::Ink>>,
+        layout: &Rc<crate::text::BrokenParagraph>,
         origin: [f32; 2],
         clip: [f32; 4],
         fade: [f32; 4],
@@ -343,7 +343,7 @@ impl state::PaintState {
         text: &mut TextSystem,
         images: &mut crate::pixels::ImageAtlas,
         instances: &mut Vec<Instance>,
-        layout: &parley::Layout<crate::text::Ink>,
+        layout: &crate::text::BrokenParagraph,
         origin: [f32; 2],
         clip: [f32; 4],
         glyph_clip: [f32; 4],
@@ -524,7 +524,7 @@ fn replay_drawn_row(
 
 /// A row's laid-out line and cells, for one paint.
 struct LaidRowRef {
-    line: Rc<parley::Layout<crate::text::Ink>>,
-    cells: Vec<Rc<parley::Layout<crate::text::Ink>>>,
+    line: Rc<crate::text::BrokenParagraph>,
+    cells: Vec<Rc<crate::text::BrokenParagraph>>,
     cached: bool,
 }

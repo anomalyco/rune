@@ -694,9 +694,19 @@ pub(crate) struct ScrollEdges {
     pub(crate) overscroll_y: OverscrollBehavior,
     /// Soft-keyboard dismissal policy on touch drags (`El::keyboard_dismiss_mode`).
     pub(crate) keyboard_dismiss: KeyboardDismissMode,
+    /// Axis bitmask (`bit 0 = X`, `bit 1 = Y`) allowing touch bounce when content fits
+    /// (`El::always_bounce`, `El::always_bounce_x`, `El::always_bounce_y`).
+    pub(crate) always_bounce: u8,
 }
 
 impl ScrollEdges {
+    /// Horizontal bit for `always_bounce`.
+    pub(crate) const ALWAYS_BOUNCE_X: u8 = 1 << 0;
+    /// Vertical bit for `always_bounce`.
+    pub(crate) const ALWAYS_BOUNCE_Y: u8 = 1 << 1;
+    /// Both axes bitmask for `always_bounce`.
+    pub(crate) const ALWAYS_BOUNCE_BOTH: u8 = Self::ALWAYS_BOUNCE_X | Self::ALWAYS_BOUNCE_Y;
+
     /// Configured [`OverscrollBehavior`] on `horizontal` (`true` = X, `false` = Y).
     #[inline]
     pub(crate) const fn overscroll(&self, horizontal: bool) -> OverscrollBehavior {
@@ -705,6 +715,14 @@ impl ScrollEdges {
         } else {
             self.overscroll_y
         }
+    }
+
+    /// Whether touch drags rubber-band on `horizontal` (`true` = X, `false` = Y) even when
+    /// content fits inside the viewport.
+    #[inline]
+    pub(crate) const fn always_bounce(&self, horizontal: bool) -> bool {
+        let bit = if horizontal { Self::ALWAYS_BOUNCE_X } else { Self::ALWAYS_BOUNCE_Y };
+        (self.always_bounce & bit) != 0
     }
 }
 

@@ -56,7 +56,7 @@ pub use system_context_menu::{SystemContextMenuActionHandler, SystemContextMenuB
 pub(crate) use system_context_menu::{SystemContextMenuActionFn, SystemContextMenuBuildFn};
 pub use text::{
     FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler,
-    InputPressHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
+    HoverOffsetHandler, InputPressHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
     PasteHandler, PillPressHandler,
 };
 
@@ -136,6 +136,8 @@ pub struct Drag {
     pub(crate) velocity: [f32; 2],
     /// Event timestamp in seconds on the gesture's steady clock.
     pub(crate) time: f64,
+    /// Monotonic per-window frame identifier of the frame dispatching this drag callback.
+    pub(crate) frame_id: u64,
     pub(crate) telemetry: PointerTelemetry,
 }
 
@@ -290,6 +292,17 @@ impl Drag {
     #[inline]
     pub fn time(&self) -> f64 {
         self.time
+    }
+
+    /// Monotonic per-window frame identifier of the [`Runtime::frame`](crate::Runtime::frame)
+    /// dispatching this drag callback, matching [`Tx::frame_id`](crate::Tx::frame_id).
+    ///
+    /// Every drag callback (`Phase::Down`, coalesced `Phase::Move` updates, `Phase::Up`,
+    /// repeats, edge drags, and long-press drags) running inside the same `Runtime::frame`
+    /// reports the same `frame_id()`, advancing strictly monotonically on each subsequent frame.
+    #[inline]
+    pub fn frame_id(&self) -> u64 {
+        self.frame_id
     }
 }
 

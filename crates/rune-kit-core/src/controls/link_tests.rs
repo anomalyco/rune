@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::render::{Instance, KIND_GLYPH, KIND_RECT};
 use rune::{Cx, Direction, Env, Key, KeyEvent, Mods, Runtime, col};
 use serde_json::Value;

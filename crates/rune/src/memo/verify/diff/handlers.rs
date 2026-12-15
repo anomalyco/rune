@@ -19,6 +19,9 @@ pub(super) fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
         tab_always,
         order,
         group,
+        group_axis,
+        group_wrap,
+        on_group_move,
         directional,
         selected,
         reveal_selected,
@@ -64,6 +67,9 @@ pub(super) fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
         && a.tab_always == *tab_always
         && a.order == *order
         && a.group == *group
+        && a.group_axis == *group_axis
+        && a.group_wrap == *group_wrap
+        && a.on_group_move.is_some() == on_group_move.is_some()
         && a.directional == *directional
         && a.selected == *selected
         && a.reveal_selected == *reveal_selected
@@ -245,6 +251,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         unmirrored,
         width_leads,
         instant_entrances,
+        mount_whole,
         option_as_alt,
         ime_purpose,
         window_drag_cold,
@@ -317,6 +324,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.unmirrored == *unmirrored
         && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
+        && a.mount_whole == *mount_whole
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
         && a.window_drag_cold == *window_drag_cold

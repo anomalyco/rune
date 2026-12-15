@@ -62,6 +62,22 @@ open class RuneActivity : Activity() {
         return info.metaData?.getString(META_LIB_NAME) ?: DEFAULT_LIB_NAME
     }
 
+    /**
+     * Optional splash overlay displayed above [runeView] until [RuneView.onFirstFrame] fires.
+     *
+     * Returns `null` by default unless activity manifest meta-data `dev.rune.splash` is set to
+     * `"banner"` or a `@drawable/...` resource ID. Override to supply a custom [View].
+     */
+    protected open fun createSplashView(): View? {
+        return try {
+            @Suppress("DEPRECATION")
+            val info = packageManager.getActivityInfo(componentName, PackageManager.GET_META_DATA)
+            RuneSplash.createFromMetaData(this, info.metaData)
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        }
+    }
+
     private fun isDark(config: Configuration): Boolean {
         return (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     }
@@ -113,7 +129,12 @@ open class RuneActivity : Activity() {
         runeView.onUserPresence = { requestId, reason, cancelLabel, allowDeviceCredential ->
             launchUserPresence(requestId, reason, cancelLabel, allowDeviceCredential)
         }
-        setContentView(runeView)
+        val splashView = createSplashView()
+        if (splashView == null) {
+            setContentView(runeView)
+        } else {
+            setContentView(RuneSplash.wrapWithSplash(this, runeView, splashView))
+        }
         runeView.requestFocus()
         actionBar?.hide()
         if (savedInstanceState == null) {
@@ -435,6 +456,8 @@ open class RuneActivity : Activity() {
                 runeView.onDocumentPick = null
                 runeView.onUserPresence = null
                 runeView.onBackGestureInterceptChanged = null
+                runeView.onFirstFrameInternal = null
+                runeView.onFirstFrame = null
                 runeView.detachForConfigChange()
             }
         } else {
@@ -450,6 +473,8 @@ open class RuneActivity : Activity() {
                 runeView.onDocumentPick = null
                 runeView.onUserPresence = null
                 runeView.onBackGestureInterceptChanged = null
+                runeView.onFirstFrameInternal = null
+                runeView.onFirstFrame = null
                 runeView.onDestroy()
             }
         }
@@ -488,6 +513,7 @@ open class RuneActivity : Activity() {
 
     companion object {
         const val META_LIB_NAME: String = "dev.rune.lib_name"
+        const val META_SPLASH: String = "dev.rune.splash"
         const val DEFAULT_LIB_NAME: String = "rune_app"
         const val KEY_SAVED_STATE: String = "dev.rune.saved_state"
         const val EXTRA_INSPECT_SOCKET: String = "dev.rune.INSPECT_SOCKET"

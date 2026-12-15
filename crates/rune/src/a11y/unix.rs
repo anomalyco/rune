@@ -19,9 +19,28 @@ impl Adapter {
         ))
     }
 
-    pub(super) fn update(&mut self, update: rune_a11y::TreeUpdate) {
-        self.0.update_if_active(|| update);
+}
+
+impl super::tree::TreeCommitTarget for Adapter {
+    fn commit_full(
+        &mut self,
+        shared: &mut rune_a11y::SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+        apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        self.0.commit_shared_full(shared, apply_reset, apply_diff);
     }
+
+    fn commit_delta(
+        &mut self,
+        shared: &mut rune_a11y::SharedA11yTree,
+        apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        self.0.commit_shared_delta(shared, apply);
+    }
+}
+
+impl Adapter {
 
     pub(super) fn focus(&mut self, focused: bool) {
         self.0.update_window_focus_state(focused);

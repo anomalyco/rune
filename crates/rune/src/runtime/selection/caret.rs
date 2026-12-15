@@ -35,6 +35,15 @@ impl CaretFollowCheck {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SingleCaretEntry {
+    layout_id: std::num::NonZeroU64,
+    byte: usize,
+    side: crate::text::Affinity,
+    size_bits: u32,
+    bb: [f32; 4],
+}
+
 /// Text selection, links, field click/scroll, caret, IME, spellcheck and clipboard state owned by
 /// [`RuntimeCore`].
 pub(crate) struct TextInputState {
@@ -56,6 +65,10 @@ pub(crate) struct TextInputState {
     pub(in crate::runtime) touch_selection_rev: u64,
     /// Sideways scroll of focused single-line fields, in points, keyed by node path.
     pub(crate) input_scroll: HashMap<String, f32>,
+    /// Last stamped layout-local caret box for a focused single-line non-secret field.
+    single_caret_cache: std::cell::Cell<Option<SingleCaretEntry>>,
+    #[cfg(test)]
+    single_caret_stats: std::cell::Cell<(usize, usize, usize)>,
     /// Explicit state machine (`selection::blink`) for focused-caret blinking.
     pub(in crate::runtime) caret_blink: super::blink::CaretBlink,
     /// The focused field's caret (path, window rect) the next view sees through `Cx::caret`.
@@ -140,6 +153,7 @@ impl TextInputState {
     pub(in crate::runtime) fn rest(&mut self) {
         crate::el::InputSpec::clear_pool();
         crate::runtime::rest::shrink_map(&mut self.input_scroll, 16);
+        self.single_caret_cache.set(None);
         self.sel_heard.rest();
     }
 
@@ -157,6 +171,9 @@ impl TextInputState {
             handle_drag: Default::default(),
             touch_selection_rev: 0,
             input_scroll: HashMap::default(),
+            single_caret_cache: std::cell::Cell::new(None),
+            #[cfg(test)]
+            single_caret_stats: std::cell::Cell::new((0, 0, 0)),
             caret_blink: Default::default(),
             caret: None,
             caret_watch: false,
@@ -236,6 +253,80 @@ impl TextInputState {
     #[inline]
     pub(in crate::runtime) fn single_line_scroll(&self, path: &str) -> f32 {
         self.input_scroll.get(path).copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_single_caret_cache(&self) {
+        self.single_caret_cache.set(None);
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn take_single_caret_stats(&self) -> (usize, usize, usize) {
+        self.single_caret_stats.replace((0, 0, 0))
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn has_single_caret_cache(&self) -> bool {
+        self.single_caret_cache.get().is_some()
+    }
+
+    /// Layout-local caret box for `laid` at display byte `byte`, reusing the stamped
+    /// single-line cache entry for focused, non-secret, non-redacted single-line inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn single_line_caret_box(
+        &self,
+        text: &crate::text::TextSystem,
+        laid: &crate::text::TextLayout,
+        inp: &crate::el::InputSpec,
+        redacted: bool,
+        byte: usize,
+        side: crate::text::Affinity,
+        size: f32,
+    ) -> crate::text::BoundingBox {
+        if inp.single_line
+            && inp.edit.focused
+            && !inp.edit.is_secure()
+            && !redacted
+            && let Some(rc) = laid.single()
+            && let Some(layout_id) = text.layout_id(rc).and_then(std::num::NonZeroU64::new)
+        {
+            let key_side = if rc.len() <= 1 { crate::text::Affinity::Downstream } else { side };
+            let size_bits = size.to_bits();
+            if let Some(entry) = self.single_caret_cache.get()
+                && entry.layout_id == layout_id
+                && entry.byte == byte
+                && entry.side == key_side
+                && entry.size_bits == size_bits
+            {
+                #[cfg(test)]
+                {
+                    let (h, m, b) = self.single_caret_stats.get();
+                    self.single_caret_stats.set((h + 1, m, b));
+                }
+                let [x0, y0, x1, y1] = entry.bb;
+                return crate::text::BoundingBox::new(x0, y0, x1, y1);
+            }
+            let bb = laid.view().caret(byte, side, size);
+            self.single_caret_cache.set(Some(SingleCaretEntry {
+                layout_id,
+                byte,
+                side: key_side,
+                size_bits,
+                bb: [bb.x0, bb.y0, bb.x1, bb.y1],
+            }));
+            #[cfg(test)]
+            {
+                let (h, m, b) = self.single_caret_stats.get();
+                self.single_caret_stats.set((h, m + 1, b));
+            }
+            return bb;
+        }
+        #[cfg(test)]
+        {
+            let (h, m, b) = self.single_caret_stats.get();
+            self.single_caret_stats.set((h, m, b + 1));
+        }
+        laid.view().caret(byte, side, size)
     }
 
     #[inline]
@@ -374,6 +465,16 @@ impl RuntimeCore {
         dy
     }
 
+    #[inline]
+    fn node_redacted(&self, nodes: &[Node], i: usize, spec: &crate::el::TextSpec) -> bool {
+        spec.redacted
+            || if std::ptr::eq(nodes, self.tree.nodes.as_slice()) {
+                self.tree.node_is_secure(i)
+            } else {
+                types::TreeState::node_is_secure_in(nodes, i)
+            }
+    }
+
     /// Text origin `[x, y]` in window points for text field `i` (focused or not) at its laid-out place,
     /// after scrolling, sticky shifts, growth stack deltas and single-line horizontal scroll.
     pub(in crate::runtime) fn field_text_origin(
@@ -396,7 +497,8 @@ impl RuntimeCore {
         let mut x = text_x_flow(spec, x0, x1, tw, layout, 1.0 / s);
         if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
             let prev = self.edit.single_line_scroll(&n.path);
-            x -= single_line_offset(prev, inp, spec.display_str(Some(inp)), layout, s, (x1 - x0) * s) / s;
+            let redacted = self.node_redacted(nodes, i, spec);
+            x -= single_line_offset(prev, inp, spec.display_str(Some(inp)), laid, redacted, &self.text, &self.edit, s, (x1 - x0) * s) / s;
         }
         [x, text_y(spec, y0, y1, text_height(spec, layout, s) / s)]
     }
@@ -430,10 +532,11 @@ impl RuntimeCore {
             let (spec, laid) = (n.text()?, n.text_layout()?);
             let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
             let s = self.env.scale;
-            let bb = laid.view().caret(caret_index(&inp.edit, spec.display_str(Some(inp))), inp.edit.affinity, width_pt * s);
-            let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
-            let lx = if half > 0.0 { (bb.x0 as f32 / s - half).max(0.0) } else { bb.x0 as f32 / s };
-            return Some([x + lx, y + bb.y0 as f32 / s, width_pt, h]);
+            let redacted = self.node_redacted(nodes, i, spec);
+            let bb = self.edit.single_line_caret_box(&self.text, laid, inp, redacted, caret_index(&inp.edit, spec.display_str(Some(inp))), inp.edit.affinity, width_pt * s);
+            let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) / s } else { spec.style.line_px() };
+            let lx = if half > 0.0 { (bb.x0 / s - half).max(0.0) } else { bb.x0 / s };
+            return Some([x + lx, y + bb.y0 / s, width_pt, h]);
         }
         let (fi, byte, affinity) = self.caret_browse_focus_in(nodes)?;
         if fi != i { return None; }
@@ -497,8 +600,9 @@ impl RuntimeCore {
             let (fi, byte, affinity) = rt.selectable_focus_mounted()?;
             rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r))
         };
-        let Some((i, _)) = follow_target(self) else { return };
+        let Some((i, mut r)) = follow_target(self) else { return };
         let mut scrolled = false;
+        let mut scroll_mutated = false;
         for horizontal in [false, true] {
             let mut cur = Some(i);
             while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
@@ -506,7 +610,11 @@ impl RuntimeCore {
                 if !(self.tree.nodes[v].scroll.is_some() && self.tree.nodes[v].scroll_axes.has(horizontal)) {
                     continue;
                 }
-                let Some((_, r)) = follow_target(self) else { return };
+                if scroll_mutated {
+                    let Some((_, next_r)) = follow_target(self) else { return };
+                    r = next_r;
+                    scroll_mutated = false;
+                }
                 let a = usize::from(!horizontal);
                 let sd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, v);
                 let mut start = (f64::from(self.tree.nodes[v].target[a]) + sd[a]) as f32;
@@ -560,6 +668,7 @@ impl RuntimeCore {
                 };
                 st.moved();
                 if moved { st.note_source(crate::ScrollSource::Programmatic); }
+                scroll_mutated = true;
             }
         }
         if scrolled && self.virtual_window_changed() {

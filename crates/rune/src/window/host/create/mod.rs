@@ -437,7 +437,7 @@ impl Host {
         let (config, launch_drawables, renderer) = configured;
         #[cfg(not(target_os = "macos"))]
         let (config, (), renderer) = configured;
-        let actual_transparent = self.options.transparent && config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
+        let actual_transparent = self.options.transparent && config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque;
         if self.options.transparent && !actual_transparent {
             let key = self.native_handle.key();
             eprintln!("transparency unavailable for {key}; using an opaque window");
@@ -673,7 +673,7 @@ impl Host {
         #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let native = Native::default();
         let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
-        let initial_mode = if self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu) {
+        let initial_mode = if self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == rune_gpu::DeviceType::Cpu) {
             crate::gpu::fallback::GpuMode::Software
         } else {
             crate::gpu::fallback::GpuMode::Hardware
@@ -718,7 +718,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         self.sync_macos_window_background();
         self.sync_subpixel_order();
-        self.sync_keep_awake();
+        self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
         self.sync_window_opacity_on_create();
         self.apply_placement(event_loop);
         #[cfg(target_os = "macos")]

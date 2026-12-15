@@ -110,9 +110,9 @@ fn primary_traks_and_axes_stay_bounded_and_trim_at_rest() {
 fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
-    let pad = "a".repeat(350);
-    // 22 entries * (361 * 40 + 1280) = 345,840 B (~338 KiB): exceeds 256 KiB while fitting
-    // comfortably inside STALE_BYTES on every target so inactive tabs return warm.
+    let pad = "a".repeat(700);
+    // 22 entries exceed 256 KiB while fitting comfortably inside STALE_BYTES on every target
+    // so inactive tabs return warm.
     let entries: Vec<String> = (0..22).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
@@ -210,15 +210,15 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
         text.end_commit();
     }
     assert_eq!(take_shapes_retains(), 0, "within STALE_BYTES -> shapes.retain skipped");
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
 
     // Superseding a single layout removes its `shapes` entry in O(1) without sweeping `shapes`.
     let gone_shape = crate::shape_key("steady label 1", &[], style, 1.0, false, &[]);
     text.supersede(gone_shape);
     text.end_commit();
     assert_eq!(take_shapes_retains(), 0, "single superseded eviction amortises shapes.retain");
-    assert!(!text.shapes.contains_key(&gone_shape));
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(!text.shape_index.contains_key(&gone_shape));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
 
     // Superseding a shape that IS used this commit removes nothing -> `shapes.retain` skipped.
     let kept_shape = crate::shape_key("steady label 0", &[], style, 1.0, false, &[]);
@@ -226,7 +226,7 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
     text.supersede(kept_shape);
     text.end_commit();
     assert_eq!(take_shapes_retains(), 0, "used shape retained -> shapes.retain skipped");
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
 
     // Verify running `layouts.total_bytes()` matches exact sum of entry costs.
     let expected: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
@@ -247,7 +247,7 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
     text.layout_rich("tiny", &[], style, 1.0, None);
     text.end_commit();
     assert_eq!(take_shapes_retains(), 1, "stale eviction at age == 1 shrank layouts -> shapes.retain runs");
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
     let expected: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
     assert_eq!(text.layouts.total_bytes(), expected);
 }
@@ -263,11 +263,11 @@ fn layout_live_never_leaves_dangling_shape_after_inplace_rebreak() {
     // Commit 1: `layout_live` asks for unwrapped (`None`), which moves & removes the wrapped entry.
     let _live = text.layout_live(sample, style, 1.0);
     assert!(
-        text.shapes.values().all(|k| text.layouts.contains_key(k)),
+        text.shape_index.values().all(|k| text.layouts.contains_key(k)),
         "layout_live must not restore a moved-out layout key into shapes",
     );
     text.end_commit();
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
 }
 
 #[test]
@@ -296,7 +296,7 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     for i in 0..layout_count {
         text.layouts.insert(
             i + 1,
-            Entry::new(std::rc::Rc::new(crate::Layout::default()), g, 500, 0).with_promoted(true),
+            Entry::new(std::rc::Rc::new(crate::BrokenParagraph::default()), g, 500, 0).with_promoted(true),
         );
     }
     for i in 0..30u64 {
@@ -304,7 +304,7 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
         let mut para_spec = crate::TextInput::plain(&s, &[], style);
         para_spec.by_paragraph = true;
         let crate::TextLayout::Paragraphs(para) =
-            scratch.layout_text(&para_spec, true, 1.0, Some(200.0), parley::Alignment::Start, None)
+            scratch.layout_text(&para_spec, true, 1.0, Some(200.0), crate::Alignment::Start, None)
         else {
             unreachable!("by_paragraph yields TextLayout::Paragraphs");
         };
@@ -315,7 +315,7 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
             0,
             500,
             super::CachedElision {
-                layout: std::rc::Rc::new(crate::Layout::default()),
+                layout: std::rc::Rc::new(crate::BrokenParagraph::default()),
                 head: 4,
                 tail: 0,
             },
@@ -382,9 +382,9 @@ fn single_line_start_ltr_layout_reuses_rc_and_id_across_wider_widths_and_rebreak
 
     // Center alignment depends on max_width, so it must NOT reuse across widths.
     let mut ts_align = TextSystem::default();
-    let c1 = ts_align.layout_aligned(s, &[], style, 1.0, Some(400.0), parley::Alignment::Center);
+    let c1 = ts_align.layout_aligned(s, &[], style, 1.0, Some(400.0), crate::Alignment::Center);
     let r0 = ts_align.rebroken;
-    let c2 = ts_align.layout_aligned(s, &[], style, 1.0, Some(300.0), parley::Alignment::Center);
+    let c2 = ts_align.layout_aligned(s, &[], style, 1.0, Some(300.0), crate::Alignment::Center);
     assert!(!Rc::ptr_eq(&c1, &c2), "centered text must re-align when max_width changes");
     assert_eq!(ts_align.rebroken, r0 + 1);
 
@@ -481,7 +481,6 @@ fn caches_gauge_tracks_glyph_tabular_and_animated_icons_and_trims_unused_anim_sl
     };
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
-    assert_eq!(text.glyph_cache.gauge_bytes(), 0);
     assert_eq!(text.tabular.gauge_bytes(), 0);
     assert_eq!(text.color_icons.gauge_bytes(), 0);
     assert_eq!(text.animated_icons.gauge_bytes(), 0);
@@ -489,9 +488,9 @@ fn caches_gauge_tracks_glyph_tabular_and_animated_icons_and_trims_unused_anim_sl
     let layout = text.layout_rich("cached glyph replay", &[], style, 1.0, None);
     let mut quads = Vec::new();
     text.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
-    assert!(text.glyph_cache.gauge_bytes() > 0);
+    assert!(layout.has_inline_mask_stamp());
     if procwatch::gauges_enabled() {
-        assert!(super::CACHES_GAUGE.get() >= text.glyph_cache.gauge_bytes() as i64);
+        assert!(super::LAYOUTS_GAUGE.get() >= layout.heap_bytes() as i64);
     }
 
     // Place an animated icon slot and verify rest() trims it once unused on the next frame.
@@ -530,7 +529,7 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
         .lines()
         .flat_map(|line| line.items())
         .find_map(|item| match item {
-            parley::PositionedLayoutItem::GlyphRun(run) => Some(run.run().font().data.clone()),
+            crate::PositionedItem::GlyphRun(run) => Some(run.run().font().blob.clone()),
             _ => None,
         })
         .expect("layout has a glyph run");
@@ -614,7 +613,7 @@ fn touch_kept_layouts_preserves_held_entries_across_end_commit_and_rest() {
     // Idle rest() keeps `kept` and commit 1's layout while evicting the 40 unheld commit-0 layouts.
     text.rest();
     assert_eq!(text.cached_layout_count(), 2, "rest keeps held touched layout and last-commit layout");
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
 
     // Dropping the mounted node's Rc before resizing lets commit 2 re-break `kept` in place with 0 reshapes.
     let shaped_before = text.shaped;
@@ -670,10 +669,10 @@ fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_
     // (a) A >16 KiB multi-paragraph document of short lines never shapes >16 KiB at once -> 0 resets.
     super::take_layout_cx_resets();
     let doc: String = (0..400).map(|i| format!("Short editor line {i:03} with ordinary words.\n")).collect();
-    assert!(doc.len() > super::LAYOUT_CX_RESET_TEXT_BYTES);
+    assert!(doc.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES);
     let mut doc_spec = crate::TextInput::plain(&doc, &[], style);
     doc_spec.by_paragraph = true;
-    let _ = text.layout_text(&doc_spec, true, 1.0, Some(600.0), parley::Alignment::Start, None);
+    let _ = text.layout_text(&doc_spec, true, 1.0, Some(600.0), crate::Alignment::Start, None);
     for _ in 0..6 {
         text.end_commit();
     }
@@ -681,7 +680,7 @@ fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_
 
     // (b) Streaming consecutive >16 KiB shapes across commits must not churn layout_cx mid-stream.
     let mut stream = "lorem ipsum dolor sit amet ".repeat(650);
-    assert!(stream.len() > super::LAYOUT_CX_RESET_TEXT_BYTES);
+    assert!(stream.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES);
     for i in 0..6 {
         stream.push_str(&format!(" delta{i}"));
         let _ = text.layout_rich(&stream, &[], style, 1.0, Some(600.0));
@@ -720,7 +719,7 @@ fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_
 
     // (d) Uncached Keep::Owned >16 KiB shape + 4 quiet commits DOES reset layout_cx.
     let owned_spec = crate::TextInput::plain(&huge, &[], style);
-    let _ = text.layout_input(&owned_spec, 1.0, Some(500.0), parley::Alignment::Start, super::Keep::Owned);
+    let _ = text.layout_input(&owned_spec, 1.0, Some(500.0), crate::Alignment::Start, super::Keep::Owned);
     text.end_commit();
     for _ in 0..3 {
         text.end_commit();
@@ -755,7 +754,7 @@ fn same_commit_max_content_to_definite_rebreaks_in_place_without_cloning() {
     assert_eq!(text.shaped, 1, "must shape only once");
     assert_eq!(text.rebroken, 1, "must rebreak once in place");
     assert!(definite.len() > 1, "definite width must wrap into multiple lines");
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.shape_index.values().all(|k| text.layouts.contains_key(k)));
     let expected_bytes: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
     assert_eq!(text.layouts.total_bytes(), expected_bytes);
     assert_eq!(text.layouts.gauge_bytes(), expected_bytes as usize + text.layouts.map_bytes());

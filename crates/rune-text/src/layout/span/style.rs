@@ -9,6 +9,7 @@ use std::fmt;
 use std::ops::Range;
 
 use rune_core::tok::Family;
+use crate::engine::Feature;
 
 /// Finite logical-point value stored as canonical IEEE-754 bits (`-0.0` normalized to `0.0`) so
 /// [`SpanStyle`] remains `Eq + Hash` while formatting as a readable `f32`.
@@ -394,22 +395,22 @@ pub fn push_feature(list: &mut Vec<([u8; 4], u16)>, tag: [u8; 4], value: u16) {
 #[doc(hidden)]
 pub fn parse_css_features(css: &str) -> Vec<([u8; 4], u16)> {
     let mut out = Vec::new();
-    for feat in parley::FontFeature::parse_css_list(css).flatten() {
-        push_feature(&mut out, feat.tag.to_bytes(), feat.value);
+    for feat in crate::fonts::css::parse_css_feature_list(css).flatten() {
+        push_feature(&mut out, feat.tag, feat.value);
     }
     out
 }
 
 /// Layers `extra` OpenType features on top of `base`. Later tags override earlier tags of the
 /// same 4-byte code; `trak` entries are excluded from the returned Parley feature list.
-pub(crate) fn merge_parley_features(
-    base: &[parley::FontFeature],
+pub(crate) fn merge_features(
+    base: &[Feature],
     extra: &[([u8; 4], u16)],
-) -> Vec<parley::FontFeature> {
+) -> Vec<Feature> {
     let mut out = Vec::with_capacity(base.len() + extra.len());
     for &f in base {
-        if f.tag.to_bytes() != *b"trak" {
-            if let Some(existing) = out.iter_mut().find(|e: &&mut parley::FontFeature| e.tag == f.tag) {
+        if f.tag != *b"trak" {
+            if let Some(existing) = out.iter_mut().find(|e: &&mut Feature| e.tag == f.tag) {
                 existing.value = f.value;
             } else {
                 out.push(f);
@@ -420,11 +421,10 @@ pub(crate) fn merge_parley_features(
         if tag == *b"trak" {
             continue;
         }
-        let ptag = parley::setting::Tag::new(&tag);
-        if let Some(existing) = out.iter_mut().find(|e| e.tag == ptag) {
+        if let Some(existing) = out.iter_mut().find(|e| e.tag == tag) {
             existing.value = value;
         } else {
-            out.push(parley::FontFeature::new(ptag, value));
+            out.push(Feature::new(tag, value));
         }
     }
     out
@@ -532,20 +532,20 @@ pub(crate) fn flatten_span_styles(styles: &[SpanStyle]) -> Vec<SpanStyle> {
 
 /// Static OpenType ligature-enable slice used when `trak` tracking correction requires re-enabling
 /// standard/contextual ligatures without allocating a `Vec<FontFeature>`.
-pub(crate) const LIGATURES_ON: [parley::FontFeature; 2] = [
-    parley::FontFeature::new(parley::setting::Tag::new(b"liga"), 1),
-    parley::FontFeature::new(parley::setting::Tag::new(b"clig"), 1),
+pub(crate) const LIGATURES_ON: [Feature; 2] = [
+    Feature::new(*b"liga", 1),
+    Feature::new(*b"clig", 1),
 ];
 
 /// Static OpenType ligature-disable slice for monospace code spans and styles.
-pub(crate) const LIGATURES_OFF: [parley::FontFeature; 4] = [
-    parley::FontFeature::new(parley::setting::Tag::new(b"liga"), 0),
-    parley::FontFeature::new(parley::setting::Tag::new(b"clig"), 0),
-    parley::FontFeature::new(parley::setting::Tag::new(b"calt"), 0),
-    parley::FontFeature::new(parley::setting::Tag::new(b"dlig"), 0),
+pub(crate) const LIGATURES_OFF: [Feature; 4] = [
+    Feature::new(*b"liga", 0),
+    Feature::new(*b"clig", 0),
+    Feature::new(*b"calt", 0),
+    Feature::new(*b"dlig", 0),
 ];
 
-const TRAK_TAG: parley::setting::Tag = parley::setting::Tag::new(b"trak");
+const TRAK_TAG: [u8; 4] = *b"trak";
 const FEATURE_CACHE_MAX_ENTRIES: usize = 32;
 const FEATURE_CACHE_MAX_FEATURES: usize = 16;
 const FEATURE_CACHE_MAX_BYTES: usize = 4096;
@@ -554,8 +554,8 @@ const FEATURE_CACHE_MAX_BYTES: usize = 4096;
 /// `LIGATURES_ON` slice for zero-alloc shaping under `trak` tracking correction.
 #[derive(Clone)]
 pub(crate) struct ParsedStyleFeatures {
-    features: std::rc::Rc<[parley::FontFeature]>,
-    ligated: Option<std::rc::Rc<[parley::FontFeature]>>,
+    features: std::rc::Rc<[Feature]>,
+    ligated: Option<std::rc::Rc<[Feature]>>,
     explicit_trak: Option<bool>,
 }
 
@@ -566,7 +566,7 @@ impl ParsedStyleFeatures {
             .features
             .len()
             .saturating_add(self.ligated.as_ref().map_or(0, |l| l.len()))
-            .saturating_mul(std::mem::size_of::<parley::FontFeature>());
+            .saturating_mul(std::mem::size_of::<Feature>());
         let rc_headers = rc_hdr.saturating_mul(1 + usize::from(self.ligated.is_some()));
         slices
             .saturating_add(rc_headers)
@@ -579,14 +579,14 @@ pub(crate) enum ResolvedFeatures {
     Empty,
     Cached(ParsedStyleFeatures),
     Owned {
-        features: Vec<parley::FontFeature>,
+        features: Vec<Feature>,
         explicit_trak: Option<bool>,
     },
 }
 
 impl ResolvedFeatures {
     #[inline]
-    pub(crate) fn features(&self) -> &[parley::FontFeature] {
+    pub(crate) fn features(&self) -> &[Feature] {
         match self {
             Self::Empty => &[],
             Self::Cached(p) => &p.features,
@@ -595,7 +595,7 @@ impl ResolvedFeatures {
     }
 
     #[inline]
-    pub(crate) fn ligated(&self) -> Option<&[parley::FontFeature]> {
+    pub(crate) fn ligated(&self) -> Option<&[Feature]> {
         match self {
             Self::Empty => Some(&LIGATURES_ON),
             Self::Cached(p) => Some(p.ligated.as_deref().unwrap_or(&LIGATURES_ON)),
@@ -683,8 +683,8 @@ impl FeatureCache {
             return parsed.clone();
         }
         // Match Parley's `FontFeatures::Source` stop-at-first-error boundary on malformed CSS.
-        let mut features: Vec<parley::FontFeature> =
-            parley::FontFeature::parse_css_list(css).map_while(Result::ok).collect();
+        let mut features: Vec<Feature> =
+            crate::fonts::css::parse_css_feature_list(css).map_while(Result::ok).collect();
         let explicit_trak = features.iter().rev().find(|f| f.tag == TRAK_TAG).map(|f| f.value != 0);
         if explicit_trak.is_some() {
             features.retain(|f| f.tag != TRAK_TAG);
@@ -738,13 +738,12 @@ impl FeatureCache {
             (v, parsed.explicit_trak)
         };
         for &(tag, value) in element_features {
-            let ptag = parley::setting::Tag::new(&tag);
-            if ptag == TRAK_TAG {
+            if tag == TRAK_TAG {
                 explicit_trak = Some(value != 0);
-            } else if let Some(existing) = features.iter_mut().find(|f| f.tag == ptag) {
+            } else if let Some(existing) = features.iter_mut().find(|f| f.tag == tag) {
                 existing.value = value;
             } else {
-                features.push(parley::FontFeature::new(ptag, value));
+                features.push(Feature::new(tag, value));
             }
         }
         ResolvedFeatures::Owned { features, explicit_trak }

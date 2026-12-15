@@ -1,28 +1,23 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateMenu, CreatePopupMenu, DestroyMenu, DrawMenuBar, GetClientRect, GetMenu,
     GetWindowRect, HMENU, IsWindow, IsZoomed, MF_SEPARATOR, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOZORDER, SetMenu, SetWindowPos, WM_COMMAND, WM_ENTERMENULOOP,
-    WM_EXITMENULOOP, WM_NCDESTROY,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, SetMenu, SetWindowPos,
 };
+use winit::platform::windows::{Win32MenuHook, set_hwnd_menu_hook};
 
 use super::{
-    AcceleratorEntry, BarPlan, CommandTable, EntryPlan, find_accelerator, menu_command_id,
-    plan_menu_bar, top_menu_flags,
+    AcceleratorEntry, BarPlan, CommandTable, EntryPlan, find_accelerator, plan_menu_bar,
+    top_menu_flags,
 };
 use crate::native_menu::{Description, MenuError};
 use crate::{KeyEvent, Mods, PhysicalKeyCode};
 
 type Sink = Arc<dyn Fn(&str) + Send + Sync>;
-
-/// Unique subclass ids for attached Win32 menu bars (`RUNM` prefix).
-static NEXT_SUBCLASS: AtomicUsize = AtomicUsize::new(0x5255_4E4D);
 
 /// An owned Win32 `HMENU`, destroyed with all of its submenus when dropped.
 pub(crate) struct OwnedMenu(pub(crate) HMENU);
@@ -140,7 +135,6 @@ fn preserve_client_height(hwnd: HWND, before_height: i32) {
 
 struct BarState {
     hwnd: HWND,
-    subclass_id: usize,
     attached: HMENU,
     commands: CommandTable,
     accelerators: Vec<AcceleratorEntry>,
@@ -151,30 +145,48 @@ struct BarState {
 
 struct ModalTurnsState {
     hwnd: HWND,
-    subclass_id: usize,
     modal_turns: Option<crate::popup_menu::Turns>,
     destroyed: bool,
 }
 
-/// Lightweight Win32 subclass keeping `WM_ENTERMENULOOP` modal-loop idle turns alive for standard
-/// OS-decorated windows when custom native menus (`NATIVE_MENU_HOOK`) are unregistered.
+struct ModalTurnsHook(Rc<RefCell<ModalTurnsState>>);
+
+impl Win32MenuHook for ModalTurnsHook {
+    fn on_enter_menu_loop(&self, hwnd: isize, is_track_popup_menu: bool) {
+        if !is_track_popup_menu {
+            let mut s = self.0.borrow_mut();
+            if s.modal_turns.is_none() {
+                s.modal_turns = Some(crate::popup_menu::turns(hwnd as HWND));
+            }
+        }
+    }
+
+    fn on_exit_menu_loop(&self, _hwnd: isize) {
+        self.0.borrow_mut().modal_turns = None;
+    }
+
+    fn on_ncdestroy(&self, _hwnd: isize) {
+        let mut s = self.0.borrow_mut();
+        s.destroyed = true;
+        s.modal_turns = None;
+    }
+}
+
+/// Lightweight `RuneWndProc` menu-loop guard keeping `WM_ENTERMENULOOP` modal-loop idle turns
+/// alive for standard OS-decorated windows when custom native menus are unregistered.
 pub(crate) struct ModalTurnsGuard {
     state: Rc<RefCell<ModalTurnsState>>,
 }
 
 impl ModalTurnsGuard {
     pub(crate) fn new(hwnd: HWND) -> Option<Self> {
-        let subclass_id = NEXT_SUBCLASS.fetch_add(1, Ordering::Relaxed);
         let state = Rc::new(RefCell::new(ModalTurnsState {
             hwnd,
-            subclass_id,
             modal_turns: None,
             destroyed: false,
         }));
-        let raw = Rc::into_raw(state.clone());
-        // SAFETY: `raw` stays alive until either `Drop` or `WM_NCDESTROY` removes the subclass.
-        if unsafe { SetWindowSubclass(hwnd, Some(modal_turns_proc), subclass_id, raw as usize) } == 0 {
-            drop(unsafe { Rc::from_raw(raw) });
+        let hook: Rc<dyn Win32MenuHook> = Rc::new(ModalTurnsHook(Rc::clone(&state)));
+        if !set_hwnd_menu_hook(hwnd as isize, Some(hook)) {
             return None;
         }
         Some(Self { state })
@@ -187,65 +199,56 @@ impl ModalTurnsGuard {
 
 impl Drop for ModalTurnsGuard {
     fn drop(&mut self) {
-        let (hwnd, subclass_id, destroyed) = {
+        let (hwnd, destroyed) = {
             let mut s = self.state.borrow_mut();
             s.modal_turns = None;
-            (s.hwnd, s.subclass_id, s.destroyed)
+            (s.hwnd, s.destroyed)
         };
         if !destroyed {
-            // SAFETY: removes this thread's subclass and reclaims the `Rc` owned by it.
-            unsafe {
-                if IsWindow(hwnd) != 0
-                    && RemoveWindowSubclass(hwnd, Some(modal_turns_proc), subclass_id) != 0
-                {
-                    let ptr = Rc::as_ptr(&self.state);
-                    drop(Rc::from_raw(ptr));
-                }
-            }
+            let _ = set_hwnd_menu_hook(hwnd as isize, None);
         }
     }
 }
 
-unsafe extern "system" fn modal_turns_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    subclass_id: usize,
-    data: usize,
-) -> LRESULT {
-    let ptr = data as *const RefCell<ModalTurnsState>;
-    if message == WM_NCDESTROY {
-        // SAFETY: last message to the window; remove the subclass and release its `Rc`.
-        unsafe {
-            if RemoveWindowSubclass(hwnd, Some(modal_turns_proc), subclass_id) != 0 {
-                let state = Rc::from_raw(ptr);
-                let mut s = state.borrow_mut();
-                s.destroyed = true;
-                s.modal_turns = None;
+struct BarHook(Rc<RefCell<BarState>>);
+
+impl Win32MenuHook for BarHook {
+    fn on_menu_command(&self, _hwnd: isize, cmd_id: u16) -> bool {
+        let found = {
+            let s = self.0.borrow();
+            s.commands
+                .lookup(cmd_id)
+                .and_then(|item_id| s.sink.clone().map(|sink| (item_id.to_owned(), sink)))
+        };
+        if let Some((item_id, sink)) = found {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(&item_id))).is_err() {
+                eprintln!("rune: native menu callback panicked");
             }
-            return DefSubclassProc(hwnd, message, wparam, lparam);
+            return true;
         }
+        false
     }
-    // SAFETY: `ptr` is live while this subclass is installed.
-    let state: Rc<RefCell<ModalTurnsState>> = unsafe {
-        Rc::increment_strong_count(ptr);
-        Rc::from_raw(ptr)
-    };
-    match message {
-        WM_ENTERMENULOOP if wparam == 0 => {
-            let mut s = state.borrow_mut();
+
+    fn on_enter_menu_loop(&self, hwnd: isize, is_track_popup_menu: bool) {
+        if !is_track_popup_menu {
+            let mut s = self.0.borrow_mut();
             if s.modal_turns.is_none() {
-                s.modal_turns = Some(crate::popup_menu::turns(hwnd));
+                s.modal_turns = Some(crate::popup_menu::turns(hwnd as HWND));
             }
         }
-        WM_EXITMENULOOP => {
-            state.borrow_mut().modal_turns = None;
-        }
-        _ => {}
     }
-    // SAFETY: chains every unhandled message to winit's window procedure.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+
+    fn on_exit_menu_loop(&self, _hwnd: isize) {
+        self.0.borrow_mut().modal_turns = None;
+    }
+
+    fn on_ncdestroy(&self, _hwnd: isize) {
+        let mut s = self.0.borrow_mut();
+        s.destroyed = true;
+        s.attached = std::ptr::null_mut();
+        s.modal_turns = None;
+        s.sink = None;
+    }
 }
 
 /// Per-window Win32 menu bar controller attached to one standard OS-decorated `HWND`.
@@ -255,10 +258,8 @@ pub(crate) struct Native {
 
 impl Native {
     pub(crate) fn new(hwnd: HWND) -> Result<Self, MenuError> {
-        let subclass_id = NEXT_SUBCLASS.fetch_add(1, Ordering::Relaxed);
         let state = Rc::new(RefCell::new(BarState {
             hwnd,
-            subclass_id,
             attached: std::ptr::null_mut(),
             commands: CommandTable::default(),
             accelerators: Vec::new(),
@@ -266,17 +267,19 @@ impl Native {
             modal_turns: None,
             destroyed: false,
         }));
-        let raw = Rc::into_raw(state.clone());
-        // SAFETY: `raw` stays alive until either `Drop` or `WM_NCDESTROY` removes the subclass.
-        if unsafe { SetWindowSubclass(hwnd, Some(procedure), subclass_id, raw as usize) } == 0 {
-            // SAFETY: subclass registration failed, so reclaim the reference immediately.
-            drop(unsafe { Rc::from_raw(raw) });
-            return Err(MenuError::Backend("SetWindowSubclass failed".into()));
+        let hook: Rc<dyn Win32MenuHook> = Rc::new(BarHook(Rc::clone(&state)));
+        if !set_hwnd_menu_hook(hwnd as isize, Some(hook)) {
+            return Err(MenuError::Backend("failed to attach Win32MenuHook".into()));
         }
         Ok(Self { state })
     }
 
-    pub(in crate::native_menu) fn set(&mut self, descriptions: &[Description], sink: Sink) -> Result<(), MenuError> {
+    pub(in crate::native_menu) fn set(
+        &mut self,
+        descriptions: &[Description],
+        app_menu_title: Option<&str>,
+        sink: Sink,
+    ) -> Result<(), MenuError> {
         let (hwnd, destroyed) = {
             let s = self.state.borrow();
             (s.hwnd, s.destroyed)
@@ -285,7 +288,11 @@ impl Native {
         if destroyed || unsafe { IsWindow(hwnd) == 0 } {
             return Ok(());
         }
-        let plan = plan_menu_bar(descriptions, |name| crate::labels::label(crate::Label::Menu(name)));
+        let plan = plan_menu_bar(
+            descriptions,
+            app_menu_title,
+            |name| crate::labels::label(crate::Label::Menu(name)),
+        );
         // SAFETY: builds the replacement menu bar before touching the existing one so failures
         // leave the previous bar intact.
         unsafe {
@@ -353,20 +360,17 @@ impl Native {
 
 impl Drop for Native {
     fn drop(&mut self) {
-        let (hwnd, subclass_id, attached, destroyed) = {
+        let (hwnd, attached, destroyed) = {
             let mut s = self.state.borrow_mut();
             s.modal_turns = None;
             s.sink = None;
             let attached = std::mem::replace(&mut s.attached, std::ptr::null_mut());
-            (s.hwnd, s.subclass_id, attached, s.destroyed)
+            (s.hwnd, attached, s.destroyed)
         };
         // SAFETY: only touches `hwnd` if it has not already run `WM_NCDESTROY` and is live.
         unsafe {
             if !destroyed && IsWindow(hwnd) != 0 {
-                if RemoveWindowSubclass(hwnd, Some(procedure), subclass_id) != 0 {
-                    // SAFETY: reclaims the `Rc` clone handed to `SetWindowSubclass`.
-                    drop(Rc::from_raw(Rc::as_ptr(&self.state)));
-                }
+                let _ = set_hwnd_menu_hook(hwnd as isize, None);
                 if !attached.is_null() {
                     if GetMenu(hwnd) == attached {
                         let before_height = client_height(hwnd);
@@ -379,68 +383,4 @@ impl Drop for Native {
             }
         }
     }
-}
-
-unsafe extern "system" fn procedure(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    id: usize,
-    data: usize,
-) -> LRESULT {
-    let ptr = data as *const RefCell<BarState>;
-    if message == WM_NCDESTROY {
-        // SAFETY: removes the subclass and reclaims its `Rc` clone; Windows destroys the
-        // attached `HMENU` automatically during `DestroyWindow`, so we clear `attached`
-        // without calling `DestroyMenu`.
-        unsafe {
-            if RemoveWindowSubclass(hwnd, Some(procedure), id) != 0 {
-                let state = Rc::from_raw(ptr);
-                let mut s = state.borrow_mut();
-                s.destroyed = true;
-                s.attached = std::ptr::null_mut();
-                s.modal_turns = None;
-                s.sink = None;
-            }
-            return DefSubclassProc(hwnd, message, wparam, lparam);
-        }
-    }
-    // Hold an owned `Rc` across the call so re-entrant `set_menu` or window teardown cannot
-    // free `BarState` while `procedure` is on the stack.
-    // SAFETY: `ptr` is live while this subclass is installed.
-    let state: Rc<RefCell<BarState>> = unsafe {
-        Rc::increment_strong_count(ptr);
-        Rc::from_raw(ptr)
-    };
-    match message {
-        WM_COMMAND => {
-            if let Some(cmd_id) = menu_command_id(wparam, lparam) {
-                let found = {
-                    let s = state.borrow();
-                    s.commands
-                        .lookup(cmd_id)
-                        .and_then(|item_id| s.sink.clone().map(|sink| (item_id.to_owned(), sink)))
-                };
-                if let Some((item_id, sink)) = found {
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(&item_id))).is_err() {
-                        eprintln!("rune: native menu callback panicked");
-                    }
-                    return 0;
-                }
-            }
-        }
-        WM_ENTERMENULOOP if wparam == 0 => {
-            let mut s = state.borrow_mut();
-            if s.modal_turns.is_none() {
-                s.modal_turns = Some(crate::popup_menu::turns(hwnd));
-            }
-        }
-        WM_EXITMENULOOP => {
-            state.borrow_mut().modal_turns = None;
-        }
-        _ => {}
-    }
-    // SAFETY: chains every unhandled message to winit's window procedure.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }

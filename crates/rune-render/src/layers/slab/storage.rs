@@ -37,7 +37,7 @@ pub(super) struct AllocatedSlab {
 impl AllocatedSlab {
     #[cold]
     #[inline(never)]
-    pub(super) fn create(device: &wgpu::Device, proj_stride: u64, capacity: u32) -> Self {
+    pub(super) fn create(device: &rune_gpu::Device, proj_stride: u64, capacity: u32) -> Self {
         let (projection, quad) = create_slab_buffers(device, proj_stride, capacity);
         let cap = capacity as usize;
         Self {
@@ -57,7 +57,7 @@ impl AllocatedSlab {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn grow(&mut self, device: &wgpu::Device, new_cap: u32) {
+    pub(super) fn grow(&mut self, device: &rune_gpu::Device, new_cap: u32) {
         let (projection, quad) = create_slab_buffers(device, self.proj_stride, new_cap);
         self.projection = projection;
         self.quad = quad;
@@ -78,7 +78,7 @@ impl AllocatedSlab {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn shrink(&mut self, device: &wgpu::Device, new_cap: u32, needed: u32, free_slots: &[u32]) {
+    pub(super) fn shrink(&mut self, device: &rune_gpu::Device, new_cap: u32, needed: u32, free_slots: &[u32]) {
         let (projection, quad) = create_slab_buffers(device, self.proj_stride, new_cap);
         self.projection = projection;
         self.quad = quad;
@@ -162,22 +162,22 @@ impl AllocatedSlab {
 }
 
 fn create_slab_buffers(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     proj_stride: u64,
     capacity: u32,
 ) -> (rune_staging::OwnedBuffer, rune_staging::OwnedBuffer) {
     let proj_size = u64::from(capacity).saturating_mul(proj_stride);
     let quad_size = u64::from(capacity).saturating_mul(QUAD_STRIDE);
-    let projection = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+    let projection = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("layer projection slab"),
         size: proj_size,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }));
-    let quad = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+    let quad = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("layer quad slab"),
         size: quad_size,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }));
     (projection, quad)

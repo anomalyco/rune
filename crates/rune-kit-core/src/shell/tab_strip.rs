@@ -13,6 +13,7 @@ use crate::overlays::combobox::builder_setters;
 use crate::{IconButton, Kit};
 
 mod auto_scroll;
+mod band;
 mod drag;
 #[cfg(test)]
 mod drag_out_scroll_tests;
@@ -26,6 +27,8 @@ mod help_tests;
 mod layout;
 #[cfg(test)]
 mod overflow_tests;
+#[cfg(test)]
+mod rtl_drag_tests;
 #[cfg(test)]
 mod saved_intrinsic_slop_tests;
 mod tab;

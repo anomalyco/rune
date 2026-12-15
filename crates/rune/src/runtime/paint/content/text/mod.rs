@@ -201,12 +201,18 @@ impl RuntimeCore {
         let direct = self.text.emit() == crate::text::outline::Emit::Outline;
         let (mut clip, mut shown, mut shown_x, mut text_fades) = (outer_clip, outer_shown, outer_shown_x, false);
         let single_scroll = {
+            let keep_unfocused = self.tree.nodes[i]
+                .input
+                .as_ref()
+                .is_some_and(|inp| inp.single_line && !inp.edit.focused)
+                && self.input_shows_selection(i);
             let n = &self.tree.nodes[i];
             if let (Some(spec), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), n.input.as_ref().filter(|inp| inp.single_line))
                 && (laid.single().is_some() || laid.custom().is_some())
             {
                 let flow = laid.view();
-                let raw_scroll = crate::runtime::hooks::single_line_scroll(&mut self.edit.input_scroll, &n.path, inp, spec.display_str(Some(inp)), flow, s, (x1 - x0) / tk.max(1e-4));
+                let redacted = spec.redacted || self.tree.node_is_secure(i);
+                let raw_scroll = crate::runtime::hooks::single_line_scroll(&mut self.edit, &self.text, &n.path, inp, spec.display_str(Some(inp)), laid, redacted, keep_unfocused, s, (x1 - x0) / tk.max(1e-4));
                 Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
             } else {
                 None

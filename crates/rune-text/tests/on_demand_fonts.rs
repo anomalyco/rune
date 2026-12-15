@@ -165,7 +165,7 @@ fn global_on_demand_fetch_deduplicates_upgrades_epoch_and_handles_failure() {
     let mut cjk_gids = Vec::new();
     for line in after_cjk.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+            if let rune_text::PositionedItem::GlyphRun(gr) = item {
                 cjk_gids.extend(gr.glyphs().map(|g| g.id));
             }
         }

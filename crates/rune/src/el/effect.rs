@@ -53,6 +53,12 @@ impl PartialEq for EffectSlot {
 }
 
 impl El {
+    #[inline]
+    fn effect_slot_mut(&mut self) -> &mut EffectSlot {
+        rune_render::layers::register_layer_effects();
+        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default)
+    }
+
     /// Makes this element an effect slot for a compositor, tagged `mark`. It draws nothing
     /// itself but keeps its place in the painter stream with its rect, clip, rounded clip and
     /// enclosing isolated layer (opacity, blur, dissolve), so a compositor can paint its own
@@ -80,17 +86,16 @@ impl El {
     /// not in the slot's record: under `El::rotate` the slot draws upright inside a turned
     /// isolated layer (`EffectSite::in_layer`), and Rune turns what the hook painted.
     pub fn effect(mut self, mark: u32) -> Self {
-        rune_render::layers::register_layer_effects();
         if mark != 0 || self.vis.cold.mark != 0 {
             self.vis.cold_mut().mark = mark;
         }
-        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default);
+        self.effect_slot_mut();
         self
     }
     /// Points past the rect an effect slot may paint (a glow's reach). Grows the bounds of an
     /// enclosing isolated layer; the clip still applies.
     pub fn effect_bleed(mut self, pt: f32) -> Self {
-        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).bleed = pt.max(0.0);
+        self.effect_slot_mut().bleed = pt.max(0.0);
         self
     }
     /// Request a backdrop copy up to this effect slot (`EffectSite::backdrop`) when drawn with
@@ -105,7 +110,7 @@ impl El {
     /// A self-fading slot also isolates into its own layer by default unless
     /// [`El::effect_applies_opacity(true)`](Self::effect_applies_opacity) is set.
     pub fn effect_backdrop(mut self, on: bool) -> Self {
-        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).backdrop = on;
+        self.effect_slot_mut().backdrop = on;
         self
     }
     /// Bounds an [`El::effect_backdrop(true)`](Self::effect_backdrop) copy — and the slot's
@@ -118,7 +123,7 @@ impl El {
     /// Opt in when a slot only reads backdrop texels within its own clipped rect + bleed.
     /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
     pub fn effect_backdrop_bounded(mut self, bounded: bool) -> Self {
-        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).backdrop_bounded = bounded;
+        self.effect_slot_mut().backdrop_bounded = bounded;
         self
     }
     /// Sets an explicit element-local point bounding box `[x, y, width, height]` for a bounded
@@ -128,7 +133,7 @@ impl El {
     /// Negative widths or heights clamp to `0.0`.
     /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
     pub fn effect_backdrop_rect(mut self, rect: [f32; 4]) -> Self {
-        let slot = self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default);
+        let slot = self.effect_slot_mut();
         if rect.iter().all(|v| v.is_finite()) {
             slot.backdrop_rect = Some([rect[0], rect[1], rect[2].max(0.0), rect[3].max(0.0)]);
             slot.backdrop_bounded = true;
@@ -147,7 +152,7 @@ impl El {
     /// (or [`Self::effect_backdrop_rect`]) is also enabled.
     /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
     pub fn effect_backdrop_coalesce(mut self, coalesce: bool) -> Self {
-        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).backdrop_coalesce = coalesce;
+        self.effect_slot_mut().backdrop_coalesce = coalesce;
         self
     }
     /// Tell Rune that this effect slot's compositor applies `EffectSite::opacity` (and
@@ -165,7 +170,7 @@ impl El {
     /// fading ancestors still form Backdrop Roots.
     /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
     pub fn effect_applies_opacity(mut self, on: bool) -> Self {
-        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).applies_opacity = on;
+        self.effect_slot_mut().applies_opacity = on;
         self
     }
     /// Four floats this effect slot hands its compositor as `EffectSite::data`, such as which
@@ -174,7 +179,7 @@ impl El {
     /// it was last built with through its exit transition, with no bookkeeping in the app.
     /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
     pub fn effect_data(mut self, data: [f32; 4]) -> Self {
-        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).data = data;
+        self.effect_slot_mut().data = data;
         self
     }
     /// Sets the fallback fill painted in this effect slot's place whenever a renderer cannot run
@@ -202,7 +207,7 @@ impl El {
     /// # let _ = slot;
     /// ```
     pub fn effect_fallback(mut self, fill: Color) -> Self {
-        let slot = self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default);
+        let slot = self.effect_slot_mut();
         slot.fallback.get_or_insert_with(EffectFallback::default).fill = fill;
         self
     }
@@ -212,7 +217,7 @@ impl El {
     /// Ignored on the GPU path. Non-finite or negative widths clamp to `0.0`.
     /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
     pub fn effect_fallback_border(mut self, width: f32, color: Color) -> Self {
-        let slot = self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default);
+        let slot = self.effect_slot_mut();
         let fb = slot.fallback.get_or_insert_with(EffectFallback::default);
         fb.border_width = if width.is_finite() { width.max(0.0) } else { 0.0 };
         fb.border_color = color;

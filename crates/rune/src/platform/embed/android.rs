@@ -14,15 +14,15 @@ use crate::tooling::{AppSpec, runtime_for_configured};
 use super::{AttachedSurface, EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 
 pub(crate) unsafe fn create_android_surface(
-    instance: &wgpu::Instance,
+    instance: &rune_gpu::Instance,
     native_window: *mut c_void,
-) -> Result<wgpu::Surface<'static>, String> {
+) -> Result<rune_gpu::Surface<'static>, String> {
     use raw_window_handle::{
         AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle,
     };
     let window = NonNull::new(native_window)
         .ok_or_else(|| "null ANativeWindow pointer".to_owned())?;
-    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+    let target = rune_gpu::SurfaceTargetUnsafe::RawHandle {
         raw_display_handle: Some(RawDisplayHandle::Android(AndroidDisplayHandle::new())),
         raw_window_handle: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(window)),
     };

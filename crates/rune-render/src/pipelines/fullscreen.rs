@@ -4,7 +4,7 @@
 //! atlas fill differ only in the pieces [`FullscreenPipeline`] exposes.
 
 enum FullscreenShaders<'a> {
-    Raw { vertex: &'a wgpu::ShaderModule, fragment: &'a wgpu::ShaderModule },
+    Raw { vertex: &'a rune_gpu::ShaderModule, fragment: &'a rune_gpu::ShaderModule },
     Tracked { vertex: &'a crate::dxbc::TrackedShader, fragment: &'a crate::dxbc::TrackedShader },
 }
 
@@ -13,42 +13,43 @@ enum FullscreenShaders<'a> {
 /// passes that draw the uber shader's vertices or add a blend.
 pub struct FullscreenPipeline<'a> {
     label: &'a str,
-    layout: &'a wgpu::PipelineLayout,
+    layout: &'a rune_gpu::PipelineLayout,
     shaders: FullscreenShaders<'a>,
     vertex_entry: &'a str,
     fragment_entry: &'a str,
-    format: wgpu::TextureFormat,
-    primitive: wgpu::PrimitiveState,
-    vertex_buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
-    blend: Option<wgpu::BlendState>,
+    format: rune_gpu::TextureFormat,
+    primitive: rune_gpu::PrimitiveState,
+    vertex_buffers: &'a [Option<rune_gpu::VertexBufferLayout<'a>>],
+    blend: Option<rune_gpu::BlendState>,
     constants: &'a [(&'a str, f64)],
+    use_uber_cache: bool,
 }
 
 impl<'a> FullscreenPipeline<'a> {
     pub fn new(
         label: &'a str,
-        layout: &'a wgpu::PipelineLayout,
-        vertex: &'a wgpu::ShaderModule,
-        fragment: &'a wgpu::ShaderModule,
-        format: wgpu::TextureFormat,
+        layout: &'a rune_gpu::PipelineLayout,
+        vertex: &'a rune_gpu::ShaderModule,
+        fragment: &'a rune_gpu::ShaderModule,
+        format: rune_gpu::TextureFormat,
     ) -> Self {
         Self::with_shaders(label, layout, FullscreenShaders::Raw { vertex, fragment }, format)
     }
 
     pub(crate) fn tracked(
         label: &'a str,
-        layout: &'a wgpu::PipelineLayout,
+        layout: &'a rune_gpu::PipelineLayout,
         shader: &'a crate::dxbc::TrackedShader,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
     ) -> Self {
         Self::with_shaders(label, layout, FullscreenShaders::Tracked { vertex: shader, fragment: shader }, format)
     }
 
     pub(crate) fn shaders(
         label: &'a str,
-        layout: &'a wgpu::PipelineLayout,
+        layout: &'a rune_gpu::PipelineLayout,
         shaders: &'a crate::dxbc::Shaders,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
     ) -> Self {
         Self::with_shaders(
             label,
@@ -60,9 +61,9 @@ impl<'a> FullscreenPipeline<'a> {
 
     fn with_shaders(
         label: &'a str,
-        layout: &'a wgpu::PipelineLayout,
+        layout: &'a rune_gpu::PipelineLayout,
         shaders: FullscreenShaders<'a>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
     ) -> Self {
         Self {
             label,
@@ -75,6 +76,7 @@ impl<'a> FullscreenPipeline<'a> {
             vertex_buffers: &[],
             blend: None,
             constants: &[],
+            use_uber_cache: false,
         }
     }
 
@@ -86,15 +88,15 @@ impl<'a> FullscreenPipeline<'a> {
     /// Draw the uber shader's instanced vertices instead of a clip-space triangle.
     pub fn uber(
         mut self,
-        buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
-        primitive: wgpu::PrimitiveState,
+        buffers: &'a [Option<rune_gpu::VertexBufferLayout<'a>>],
+        primitive: rune_gpu::PrimitiveState,
     ) -> Self {
         self.vertex_buffers = buffers;
         self.primitive = primitive;
         self
     }
 
-    pub fn blend(mut self, blend: wgpu::BlendState) -> Self {
+    pub fn blend(mut self, blend: rune_gpu::BlendState) -> Self {
         self.blend = Some(blend);
         self
     }
@@ -103,20 +105,30 @@ impl<'a> FullscreenPipeline<'a> {
         self.constants = constants;
         self
     }
+
+    /// Routes Vulkan pipeline caching to the startup-critical uber tier (`vku-*.bin`).
+    pub(crate) fn uber_cache(mut self) -> Self {
+        self.use_uber_cache = true;
+        self
+    }
 }
 
 /// Builds the render pipeline described by `pass`.
-pub fn fullscreen_pipeline(device: &wgpu::Device, pass: FullscreenPipeline<'_>) -> wgpu::RenderPipeline {
-    let pipeline_cache = super::cache::borrow_pipeline_cache(device);
+pub fn fullscreen_pipeline(device: &rune_gpu::Device, pass: FullscreenPipeline<'_>) -> rune_gpu::RenderPipeline {
+    let pipeline_cache = if pass.use_uber_cache {
+        super::cache::borrow_uber_pipeline_cache(device)
+    } else {
+        super::cache::borrow_pipeline_cache(device)
+    };
     let targets =
-        [Some(wgpu::ColorTargetState { format: pass.format, blend: pass.blend, write_mask: wgpu::ColorWrites::ALL })];
+        [Some(rune_gpu::ColorTargetState { format: pass.format, blend: pass.blend, write_mask: rune_gpu::ColorWrites::ALL })];
     let pipeline = match pass.shaders {
         FullscreenShaders::Raw { vertex, fragment } => crate::pipelines::cache::create_render_pipeline(
             device,
-            &wgpu::RenderPipelineDescriptor {
+            &rune_gpu::RenderPipelineDescriptor {
                 label: Some(pass.label),
                 layout: Some(pass.layout),
-                vertex: wgpu::VertexState {
+                vertex: rune_gpu::VertexState {
                     module: vertex,
                     entry_point: Some(pass.vertex_entry),
                     compilation_options: Default::default(),
@@ -125,10 +137,10 @@ pub fn fullscreen_pipeline(device: &wgpu::Device, pass: FullscreenPipeline<'_>) 
                 primitive: pass.primitive,
                 depth_stencil: None,
                 multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
+                fragment: Some(rune_gpu::FragmentState {
                     module: fragment,
                     entry_point: Some(pass.fragment_entry),
-                    compilation_options: wgpu::PipelineCompilationOptions {
+                    compilation_options: rune_gpu::PipelineCompilationOptions {
                         constants: pass.constants,
                         ..Default::default()
                     },
@@ -156,7 +168,11 @@ pub fn fullscreen_pipeline(device: &wgpu::Device, pass: FullscreenPipeline<'_>) 
         ),
     };
     if pipeline_cache.is_some() {
-        super::cache::note_pipeline_compiled(device);
+        if pass.use_uber_cache {
+            super::cache::note_uber_pipeline_compiled(device);
+        } else {
+            super::cache::note_pipeline_compiled(device);
+        }
     }
     pipeline
 }

@@ -308,14 +308,14 @@ fn no_navigator_gpu_or_sync_webgpu_waits_for_quiet() {
 
 #[test]
 fn webgl2_yields_a_macrotask_before_ready_while_webgpu_does_not() {
-    assert!(needs_ready_yield(wgpu::Backend::Gl));
-    assert!(!needs_ready_yield(wgpu::Backend::BrowserWebGpu));
+    assert!(needs_ready_yield(rune_gpu::Backend::Gl));
+    assert!(!needs_ready_yield(rune_gpu::Backend::BrowserWebGpu));
 }
 
 #[test]
 fn web_adapter_options_leave_power_preference_unset() {
     let opts = adapter_options(None);
-    assert_eq!(opts.power_preference, wgpu::PowerPreference::None);
+    assert_eq!(opts.power_preference, rune_gpu::PowerPreference::None);
     assert!(!opts.force_fallback_adapter);
     assert!(!opts.apply_limit_buckets);
     assert!(opts.compatible_surface.is_none());
@@ -324,9 +324,9 @@ fn web_adapter_options_leave_power_preference_unset() {
 #[test]
 fn web_adapter_options_forward_explicit_power_preference() {
     for pref in [
-        wgpu::PowerPreference::None,
-        wgpu::PowerPreference::LowPower,
-        wgpu::PowerPreference::HighPerformance,
+        rune_gpu::PowerPreference::None,
+        rune_gpu::PowerPreference::LowPower,
+        rune_gpu::PowerPreference::HighPerformance,
     ] {
         let opts = adapter_options_with(None, pref);
         assert_eq!(opts.power_preference, pref);
@@ -410,7 +410,7 @@ fn web_frame_host_invokes_on_frame_drawn_only_on_drawn_frames() {
         drawn: bool,
         step_at: Instant,
         last_presented: Option<crate::window::Presented>,
-        config: wgpu::SurfaceConfiguration,
+        config: rune_gpu::SurfaceConfiguration,
     }
 
     impl FrameHost for HookWebHost {
@@ -523,14 +523,14 @@ fn web_frame_host_invokes_on_frame_drawn_only_on_drawn_frames() {
         drawn: false,
         step_at: start,
         last_presented: None,
-        config: wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+        config: rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8Unorm,
             width: 160,
             height: 40,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: rune_gpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: Vec::new(),
             color_space: Default::default(),
         },
@@ -766,7 +766,7 @@ fn web_app_with_on_frame_drawn_uses_shared_islands_and_preserves_main_window_key
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
     };
     let mut primary = SharedIslandRuntime::from_primary(

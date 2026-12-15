@@ -9,20 +9,27 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use rune_core::time::{self, Instant};
 
-use objc2::rc::Retained;
-use objc2::runtime::{Imp, Sel};
+use objc2::rc::{Retained, Weak as ObjcWeak};
+use objc2::runtime::{AnyObject, Imp, Sel};
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent,
     NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSRunningApplication,
 };
-use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSProcessInfo, NSString, ns_string};
+use objc2_foundation::{
+    NSNotification, NSObject, NSObjectProtocol, NSProcessInfo, NSString, NSUInteger, ns_string,
+};
 
 use super::DEVICE_ID;
 use super::event_loop::{
     EventHandler, EventLoopWaker, PanicInfo, RunLoop, make_active_loop, notify_windows_of_exit,
     stop_app_immediately, stop_app_on_panic,
 };
+use super::hooks::{
+    KeyEventMetadata, RestorationHandlerBlock, invoke_continue_user_activity_handler,
+    invoke_dock_menu_provider, invoke_reopen_handler, invoke_should_terminate_handler,
+};
+use super::view::RuneView;
 use super::window_delegate::RuneWindowDelegate;
 use crate::event::{DeviceEvent, ElementState, Event, StartCause, WindowEvent};
 use crate::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents};
@@ -49,6 +56,7 @@ pub(crate) struct AppState {
     waker: RefCell<EventLoopWaker>,
     start_time: Cell<Option<Instant>>,
     pending_redraw: RefCell<Vec<WindowId>>,
+    views: RefCell<Vec<(WindowId, ObjcWeak<RuneView>)>>,
     panic_info: Rc<PanicInfo>,
 }
 
@@ -78,6 +86,37 @@ define_class!(
             self.will_terminate();
         }
     }
+
+    impl RuneApplicationDelegate {
+        #[unsafe(method_id(applicationDockMenu:))]
+        fn app_dock_menu(&self, _app: &NSApplication) -> Option<Retained<NSMenu>> {
+            invoke_dock_menu_provider(MainThreadMarker::from(self))
+        }
+
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn app_should_handle_reopen(
+            &self,
+            _app: &NSApplication,
+            has_visible_windows: bool,
+        ) -> bool {
+            invoke_reopen_handler(has_visible_windows)
+        }
+
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn app_should_terminate(&self, _app: &NSApplication) -> NSUInteger {
+            invoke_should_terminate_handler()
+        }
+
+        #[unsafe(method(application:continueUserActivity:restorationHandler:))]
+        fn app_continue_user_activity(
+            &self,
+            _app: &NSApplication,
+            user_activity: Option<&AnyObject>,
+            _restoration_handler: Option<&RestorationHandlerBlock>,
+        ) -> bool {
+            user_activity.is_some_and(invoke_continue_user_activity_handler)
+        }
+    }
 );
 
 impl RuneApplicationDelegate {
@@ -105,6 +144,7 @@ impl RuneApplicationDelegate {
             waker: RefCell::new(EventLoopWaker::new()),
             start_time: Cell::new(None),
             pending_redraw: RefCell::new(Vec::new()),
+            views: RefCell::new(Vec::new()),
             panic_info,
         });
         // SAFETY: Designated `-[NSObject init]` on freshly allocated `RuneApplicationDelegate`.
@@ -237,6 +277,39 @@ impl RuneApplicationDelegate {
         self.maybe_queue_event(Event::WindowEvent { window_id, event });
     }
 
+    /// Dispatches a keyboard press event paired 1:1 with its per-key `KeyEventMetadata`,
+    /// preserving strict FIFO ordering even when reentrantly deferred onto the main run loop.
+    pub(crate) fn dispatch_keyboard_event(
+        &self,
+        view: &RuneView,
+        window_id: WindowId,
+        event: WindowEvent,
+        meta: KeyEventMetadata,
+    ) {
+        struct ActiveMetaGuard<'a>(&'a RuneView, KeyEventMetadata);
+        impl Drop for ActiveMetaGuard<'_> {
+            fn drop(&mut self) {
+                let prev = std::mem::take(&mut self.1);
+                self.0.view_state().key_meta.borrow_mut().restore(prev);
+            }
+        }
+
+        if !self.ivars().event_handler.in_use() {
+            let prev = view.view_state().key_meta.borrow_mut().activate_immediate(meta);
+            let _guard = ActiveMetaGuard(view, prev);
+            self.handle_event(Event::WindowEvent { window_id, event });
+        } else {
+            view.view_state().key_meta.borrow_mut().push_deferred(meta);
+            let this = self.retain();
+            let view = view.retain();
+            self.ivars().run_loop.queue_closure(move || {
+                let prev = view.view_state().key_meta.borrow_mut().activate_deferred();
+                let _guard = ActiveMetaGuard(&view, prev);
+                this.handle_event(Event::WindowEvent { window_id, event });
+            });
+        }
+    }
+
     pub(crate) fn handle_window_event(&self, window_id: WindowId, event: WindowEvent) {
         self.handle_event(Event::WindowEvent { window_id, event });
     }
@@ -252,6 +325,20 @@ impl RuneApplicationDelegate {
                 event: WindowEvent::RedrawRequested,
             });
         }
+    }
+
+    pub(crate) fn register_view(&self, window_id: WindowId, view: &RuneView) {
+        let mut views = self.ivars().views.borrow_mut();
+        views.retain(|(id, weak)| *id != window_id && weak.load().is_some());
+        views.push((window_id, ObjcWeak::new(view)));
+    }
+
+    pub(crate) fn view_by_id(&self, window_id: WindowId) -> Option<Retained<RuneView>> {
+        self.ivars()
+            .views
+            .borrow()
+            .iter()
+            .find_map(|(id, weak)| (*id == window_id).then(|| weak.load()).flatten())
     }
 
     pub(crate) fn queue_redraw(&self, window_id: WindowId) {
@@ -351,6 +438,36 @@ impl RuneApplicationDelegate {
     }
 }
 
+/// Finds a live [`RuneView`] by its [`WindowId`] on the AppKit main thread.
+pub(crate) fn find_view(window_id: WindowId) -> Option<Retained<RuneView>> {
+    let mtm = MainThreadMarker::new()?;
+    RuneApplicationDelegate::get(mtm)?.view_by_id(window_id)
+}
+
+pub(crate) fn take_key_commands(window_id: WindowId) -> Vec<String> {
+    find_view(window_id).map_or_else(Vec::new, |v| v.take_key_commands())
+}
+
+pub(crate) fn take_quick_look(window_id: WindowId) -> Option<(f64, f64)> {
+    find_view(window_id).and_then(|v| v.take_quick_look())
+}
+
+pub(crate) fn set_fn_key_tracking(window_id: WindowId, enabled: bool) {
+    if let Some(view) = find_view(window_id) {
+        view.set_fn_key_tracking(enabled);
+    }
+}
+
+pub(crate) fn take_fn_key_transitions(window_id: WindowId) -> Vec<bool> {
+    find_view(window_id).map_or_else(Vec::new, |v| v.take_fn_key_transitions())
+}
+
+pub(crate) fn clear_media_key_tracking(window_id: WindowId) {
+    if let Some(view) = find_view(window_id) {
+        view.set_media_key_tracking(None);
+    }
+}
+
 /// Hook registered for [`crate::platform::macos::install_default_menu`].
 pub(crate) fn install_default_menu_hook() {
     if let Some(mtm) = MainThreadMarker::new() {
@@ -432,6 +549,27 @@ fn make_menu_item(
 
 extern "C-unwind" fn send_event(app: &NSApplication, sel: Sel, event: &NSEvent) {
     let mtm = MainThreadMarker::from(app);
+    // Track Fn (Globe) key transitions at app dispatch so hosted native first responders
+    // cannot swallow `flagsChanged:` before `RuneView` sees it.
+    if event.r#type() == NSEventType::FlagsChanged
+        && event.keyCode() == 0x3f
+        && let Some(target_window) = event.window(mtm).or_else(|| app.keyWindow())
+        && let Some(content_view) = target_window.contentView()
+        && let Some(rune_view) = content_view.downcast_ref::<RuneView>()
+    {
+        rune_view.record_fn_flags_changed(event);
+    }
+
+    // Hardware media keys (`NSEventType::SystemDefined`) route to the active RuneView when armed.
+    if event.r#type() == NSEventType::SystemDefined
+        && let Some(key_window) = app.keyWindow()
+        && let Some(content_view) = key_window.contentView()
+        && let Some(rune_view) = content_view.downcast_ref::<RuneView>()
+        && rune_view.handle_system_defined_event(event)
+    {
+        return;
+    }
+
     // AppKit suppresses `keyUp:` while Cmd is held; forward directly to the key window.
     if event.r#type() == NSEventType::KeyUp
         && event.modifierFlags().contains(NSEventModifierFlags::Command)

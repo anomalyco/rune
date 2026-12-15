@@ -182,7 +182,7 @@ impl Host {
     }
 
     pub(super) fn terminate_in_turn(&mut self) {
-        self.idle_inhibit.release();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
         self.native_handle.mark_closed(None);
         self.app.close_shared();
@@ -402,6 +402,7 @@ impl Host {
             self.fn_key(Some(event_loop)); self.media_keys(Some(event_loop)); self.drain_macos_quick_look(); self.drain_macos_keyboard_lookup();
             if self.life.shown() && !self.gpu_loss_failed() && let Some(w) = self.win.as_mut() { w.flush_deferred_cursor_core(event_loop, self.app.rt()); }
         }
+        self.poll_shortcuts_inhibit(Some(event_loop));
         self.flush_files(event_loop);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {

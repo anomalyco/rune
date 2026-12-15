@@ -124,6 +124,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         launch_fill,
         hold_landing,
         row_face,
+        adaptive_stream,
         press_color,
         hover_border,
         press_border,
@@ -228,7 +229,8 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         && a.flight_fit == *flight_fit
         && a.flight_in_place == *flight_in_place
         && a.launch_fill == *launch_fill
-        && a.row_face == *row_face && a.hold_landing == *hold_landing && a.press_color == *press_color
+        && a.row_face == *row_face && a.adaptive_stream == *adaptive_stream
+        && a.hold_landing == *hold_landing && a.press_color == *press_color
         && a.hover_border == *hover_border && a.press_border == *press_border
         && a.brightness == *brightness && a.hover_brightness == *hover_brightness && a.press_brightness == *press_brightness
         && a.hover_scale == *hover_scale && a.group_scale == *group_scale
@@ -319,6 +321,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         unmirrored,
         width_leads,
         instant_entrances,
+        mount_whole,
         option_as_alt,
         ime_purpose,
         window_drag_cold,
@@ -400,6 +403,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.unmirrored == *unmirrored
         && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
+        && a.mount_whole == *mount_whole
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
         && a.window_drag_cold == *window_drag_cold

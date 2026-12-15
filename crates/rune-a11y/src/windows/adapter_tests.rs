@@ -1,0 +1,725 @@
+//! Unit tests for Windows UIA adapter lifecycle, idle deactivation, `UiaRaiseNotificationEvent`
+//! live announcements, `ChangeFlags::BOUNDS_OR_TRANSFORM` skips, `StringBuffer` pooling, and
+//! item-first `size_of_set`.
+
+#![allow(non_upper_case_globals)]
+
+use std::mem::ManuallyDrop;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rune_core::time::now;
+
+use windows::{
+    Win32::{
+        Foundation::*,
+        UI::{Accessibility::*, WindowsAndMessaging::OBJID_CLIENT},
+    },
+    core::{BSTR, HRESULT, Interface},
+};
+
+use crate::{
+    A11yTree, ActionRequest, ActivationHandler, Live, Node,
+    NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind,
+};
+
+use super::adapter::{Adapter, PROBE_DEACTIVATE_GRACE};
+use super::changes::{
+    AdapterChangeHandler, bstr_abi, notification_activity_id,
+    notification_display_string, notification_processing_for_live, raise_notification_with,
+    resolve_uia_raise_notification_event,
+};
+use super::context::{ActionHandlerNoMut, Context, WindowHandle};
+use super::util::QueuedEvent;
+
+struct DummyActionHandler;
+
+impl ActionHandlerNoMut for DummyActionHandler {
+    fn do_action(&self, _request: ActionRequest) {}
+}
+
+fn make_context(nodes: Vec<(NodeId, Node)>) -> Arc<Context> {
+    let update = TreeUpdate {
+        nodes,
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    };
+    let tree = A11yTree::new(update, false);
+    Context::new(
+        WindowHandle(HWND::default()),
+        tree,
+        Arc::new(DummyActionHandler),
+        false,
+    )
+}
+
+fn apply_update(context: &Arc<Context>, update: TreeUpdate) -> Vec<QueuedEvent> {
+    let mut handler = AdapterChangeHandler::new(context);
+    let mut tree = context.write_tree();
+    tree.apply_update(update, &mut handler);
+    handler.finish(&tree);
+    handler.queue
+}
+
+fn notifications_in(
+    events: &[QueuedEvent],
+) -> Vec<(NotificationKind, NotificationProcessing, String, String)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            QueuedEvent::Notification {
+                kind,
+                processing,
+                display_string,
+                activity_id,
+                ..
+            } => Some((
+                *kind,
+                *processing,
+                String::try_from(display_string).unwrap(),
+                String::try_from(activity_id).unwrap(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn has_legacy_live_region_event(events: &[QueuedEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            QueuedEvent::Simple {
+                event_id: UIA_LiveRegionChangedEventId,
+                ..
+            }
+        )
+    })
+}
+
+#[test]
+fn live_politeness_maps_to_expected_notification_processing() {
+    assert_eq!(notification_processing_for_live(Live::Off), None);
+    assert_eq!(
+        notification_processing_for_live(Live::Polite),
+        Some(NotificationProcessing_All)
+    );
+    assert_eq!(
+        notification_processing_for_live(Live::Assertive),
+        Some(NotificationProcessing_ImportantMostRecent)
+    );
+}
+
+#[test]
+fn notification_display_string_trims_zwsp_whitespace_and_rejects_blank() {
+    let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    assert_eq!(notification_display_string(&[]), None);
+    assert_eq!(notification_display_string(&wide("   \t\r\n ")), None);
+    assert_eq!(notification_display_string(&wide("\u{200B}")), None);
+    assert_eq!(
+        notification_display_string(&wide(" \u{200B}\u{200B} ")),
+        None
+    );
+
+    let saved = notification_display_string(&wide("Save failed\u{200B}")).unwrap();
+    assert_eq!(String::try_from(&saved).unwrap(), "Save failed");
+    assert!(!bstr_abi(&saved).is_null());
+    // SAFETY: `saved` is a valid non-empty BSTR allocated by `BSTR::from_wide`.
+    assert_eq!(unsafe { SysStringLen(&saved) } as usize, saved.len());
+
+    let padded =
+        notification_display_string(&wide("\u{00A0}  Synced 3 notes \u{200B}\u{3000}")).unwrap();
+    assert_eq!(String::try_from(&padded).unwrap(), "Synced 3 notes");
+
+    let emoji = notification_display_string(&wide("😀 Done\u{200B}")).unwrap();
+    assert_eq!(String::try_from(&emoji).unwrap(), "😀 Done");
+
+    assert!(bstr_abi(&BSTR::new()).is_null());
+}
+
+#[test]
+fn notification_activity_id_is_non_empty_stable_and_distinct_per_node() {
+    let a1 = notification_activity_id(NodeId(3));
+    let a2 = notification_activity_id(NodeId(3));
+    let b = notification_activity_id(NodeId(10));
+
+    let a1_str = String::try_from(&a1).unwrap();
+    let b_str = String::try_from(&b).unwrap();
+    assert!(a1_str.starts_with("rune.a11y.live."));
+    assert_eq!(a1_str.len(), "rune.a11y.live.".len() + 16);
+    assert_eq!(a1, a2);
+    assert_ne!(a1_str, b_str);
+    assert!(!bstr_abi(&a1).is_null());
+    // SAFETY: `a1` is a valid non-empty BSTR allocated by `BSTR::from`.
+    assert_eq!(unsafe { SysStringLen(&a1) } as usize, a1.len());
+}
+
+#[test]
+fn live_region_inserts_and_updates_queue_uia_notifications_with_politeness() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(3), NodeId(4)]);
+    let mut announcer = Node::new(Role::Status);
+    announcer.set_live(Live::Polite);
+    let mut static_label = Node::new(Role::Label);
+    static_label.set_value("Ready");
+    static_label.set_live(Live::Off);
+
+    let context = make_context(vec![
+        (NodeId(0), root),
+        (NodeId(3), announcer),
+        (NodeId(4), static_label),
+    ]);
+
+    let mut ann1 = Node::new(Role::Status);
+    ann1.set_live(Live::Assertive);
+    ann1.set_label("Disk full");
+    let ev1 = apply_update(
+        &context,
+        TreeUpdate {
+            nodes: vec![(NodeId(3), ann1)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert!(!has_legacy_live_region_event(&ev1));
+    let n1 = notifications_in(&ev1);
+    assert_eq!(n1.len(), 1);
+    assert_eq!(n1[0].0, NotificationKind_Other);
+    assert_eq!(n1[0].1, NotificationProcessing_ImportantMostRecent);
+    assert_eq!(n1[0].2, "Disk full");
+    let announcer_activity = n1[0].3.clone();
+    assert!(announcer_activity.starts_with("rune.a11y.live."));
+
+    // Identical repeat with trailing ZWSP still queues notification with clean text.
+    let mut ann2 = Node::new(Role::Status);
+    ann2.set_live(Live::Assertive);
+    ann2.set_label("Disk full\u{200B}");
+    let ev2 = apply_update(
+        &context,
+        TreeUpdate {
+            nodes: vec![(NodeId(3), ann2)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    let n2 = notifications_in(&ev2);
+    assert_eq!(n2.len(), 1);
+    assert_eq!(n2[0].1, NotificationProcessing_ImportantMostRecent);
+    assert_eq!(n2[0].2, "Disk full");
+    assert_eq!(n2[0].3, announcer_activity);
+
+    // Switch ANNOUNCER to Polite.
+    let mut ann3 = Node::new(Role::Status);
+    ann3.set_live(Live::Polite);
+    ann3.set_label("Draft synced");
+    let ev3 = apply_update(
+        &context,
+        TreeUpdate {
+            nodes: vec![(NodeId(3), ann3)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    let n3 = notifications_in(&ev3);
+    assert_eq!(n3.len(), 1);
+    assert_eq!(n3[0].1, NotificationProcessing_All);
+    assert_eq!(n3[0].2, "Draft synced");
+    assert_eq!(n3[0].3, announcer_activity);
+
+    // Unrelated bounds update with identical label and live setting emits no notification.
+    let mut ann4 = Node::new(Role::Status);
+    ann4.set_live(Live::Polite);
+    ann4.set_label("Draft synced");
+    ann4.set_bounds(Rect { x0: 0.0, y0: 0.0, x1: 2.0, y1: 2.0 });
+    let ev4 = apply_update(
+        &context,
+        TreeUpdate {
+            nodes: vec![(NodeId(3), ann4)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert!(notifications_in(&ev4).is_empty());
+
+    // Newly inserted Alert live node, blank live node, and Live::Off node.
+    let mut root_updated = Node::new(Role::Window);
+    root_updated.set_children(vec![
+        NodeId(3),
+        NodeId(4),
+        NodeId(10),
+        NodeId(11),
+        NodeId(12),
+    ]);
+    let mut alert = Node::new(Role::Alert);
+    alert.set_live(Live::Assertive);
+    alert.set_label("Connection lost");
+    let mut blank_live = Node::new(Role::Status);
+    blank_live.set_live(Live::Polite);
+    blank_live.set_label(" \u{200B} ");
+    let mut off_node = Node::new(Role::Label);
+    off_node.set_live(Live::Off);
+    off_node.set_label("Static note");
+    let ev5 = apply_update(
+        &context,
+        TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root_updated),
+                (NodeId(10), alert),
+                (NodeId(11), blank_live),
+                (NodeId(12), off_node),
+            ],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert!(!has_legacy_live_region_event(&ev5));
+    let n5 = notifications_in(&ev5);
+    assert_eq!(n5.len(), 1);
+    assert_eq!(n5[0].0, NotificationKind_Other);
+    assert_eq!(n5[0].1, NotificationProcessing_ImportantMostRecent);
+    assert_eq!(n5[0].2, "Connection lost");
+    assert_ne!(n5[0].3, announcer_activity);
+
+    // Existing node turning from Live::Off -> Live::Polite with unchanged value queues.
+    let mut now_live = Node::new(Role::Label);
+    now_live.set_value("Ready");
+    now_live.set_live(Live::Polite);
+    let ev6 = apply_update(
+        &context,
+        TreeUpdate {
+            nodes: vec![(NodeId(4), now_live)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    let n6 = notifications_in(&ev6);
+    assert_eq!(n6.len(), 1);
+    assert_eq!(n6[0].1, NotificationProcessing_All);
+    assert_eq!(n6[0].2, "Ready");
+}
+
+#[test]
+fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimplemented() {
+    struct Captured {
+        provider: usize,
+        kind: NotificationKind,
+        processing: NotificationProcessing,
+        display: String,
+        activity: String,
+    }
+
+    static CAPTURED: Mutex<Option<Captured>> = Mutex::new(None);
+
+    unsafe extern "system" fn mock_ok(
+        provider: *mut core::ffi::c_void,
+        kind: NotificationKind,
+        processing: NotificationProcessing,
+        display_string: *mut core::ffi::c_void,
+        activity_id: *mut core::ffi::c_void,
+    ) -> HRESULT {
+        // SAFETY: caller owns both non-null BSTR handles for the duration of the call;
+        // `ManuallyDrop` borrows them without invoking `SysFreeString`.
+        let display = ManuallyDrop::new(unsafe { BSTR::from_raw(display_string as *const u16) });
+        // SAFETY: caller owns `activity_id` for this call; `ManuallyDrop` avoids `SysFreeString`.
+        let activity = ManuallyDrop::new(unsafe { BSTR::from_raw(activity_id as *const u16) });
+        *CAPTURED.lock().unwrap() = Some(Captured {
+            provider: provider.addr(),
+            kind,
+            processing,
+            display: String::try_from(&*display).unwrap(),
+            activity: String::try_from(&*activity).unwrap(),
+        });
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_not_impl(
+        _provider: *mut core::ffi::c_void,
+        _kind: NotificationKind,
+        _processing: NotificationProcessing,
+        _display_string: *mut core::ffi::c_void,
+        _activity_id: *mut core::ffi::c_void,
+    ) -> HRESULT {
+        E_NOTIMPL
+    }
+
+    unsafe extern "system" fn mock_fail(
+        _provider: *mut core::ffi::c_void,
+        _kind: NotificationKind,
+        _processing: NotificationProcessing,
+        _display_string: *mut core::ffi::c_void,
+        _activity_id: *mut core::ffi::c_void,
+    ) -> HRESULT {
+        E_FAIL
+    }
+
+    let context = make_context(vec![(NodeId(0), Node::new(Role::Window))]);
+    let root_id = context.read_tree().root_id();
+    let element: IRawElementProviderSimple =
+        context.get_or_create_platform_node(root_id).unwrap().into_interface();
+    let display = BSTR::from("Saved");
+    let activity = notification_activity_id(root_id);
+
+    *CAPTURED.lock().unwrap() = None;
+    let mut fallback_called = false;
+    raise_notification_with(
+        &element,
+        NotificationKind_Other,
+        NotificationProcessing_ImportantMostRecent,
+        &display,
+        &activity,
+        Some(mock_ok),
+        |_, _| {
+            fallback_called = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!fallback_called);
+    let captured = CAPTURED.lock().unwrap().take().expect("mock_ok called");
+    assert_eq!(captured.provider, element.as_raw().addr());
+    assert_eq!(captured.kind, NotificationKind_Other);
+    assert_eq!(
+        captured.processing,
+        NotificationProcessing_ImportantMostRecent
+    );
+    assert_eq!(captured.display, "Saved");
+    assert_eq!(captured.activity, String::try_from(&activity).unwrap());
+
+    let mut fallback_event = None;
+    raise_notification_with(
+        &element,
+        NotificationKind_Other,
+        NotificationProcessing_All,
+        &display,
+        &activity,
+        None,
+        |el, event_id| {
+            assert_eq!(el.as_raw(), element.as_raw());
+            fallback_event = Some(event_id);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(fallback_event, Some(UIA_LiveRegionChangedEventId));
+
+    let mut fallback_event = None;
+    raise_notification_with(
+        &element,
+        NotificationKind_Other,
+        NotificationProcessing_All,
+        &display,
+        &activity,
+        Some(mock_not_impl),
+        |_, event_id| {
+            fallback_event = Some(event_id);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(fallback_event, Some(UIA_LiveRegionChangedEventId));
+
+    let mut fallback_called = false;
+    let err = raise_notification_with(
+        &element,
+        NotificationKind_Other,
+        NotificationProcessing_All,
+        &display,
+        &activity,
+        Some(mock_fail),
+        |_, _| {
+            fallback_called = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(!fallback_called);
+    assert_eq!(err.code(), E_FAIL);
+
+    assert!(
+        resolve_uia_raise_notification_event().is_some(),
+        "uiautomationcore.dll on Windows 10 1709+ must export UiaRaiseNotificationEvent"
+    );
+}
+
+#[test]
+fn platform_nodes_shrinks_with_2x_hysteresis_after_removals() {
+    let mut root = Node::new(Role::Window);
+    let child_ids: Vec<NodeId> = (1..=256).map(NodeId).collect();
+    root.set_children(child_ids.clone());
+    let mut nodes = Vec::with_capacity(257);
+    nodes.push((NodeId(0), root));
+    for &id in &child_ids {
+        nodes.push((id, Node::new(Role::Label)));
+    }
+    let context = make_context(nodes);
+    for &id in &child_ids {
+        let _ = context.get_or_create_platform_node(id).unwrap();
+    }
+    let peak_cap = context.platform_nodes_capacity();
+    assert!(peak_cap >= 256, "expected peak capacity >= 256, got {peak_cap}");
+
+    for &id in &child_ids[..250] {
+        context.remove_platform_node(id);
+    }
+    let shrunk_cap = context.platform_nodes_capacity();
+    assert!(
+        shrunk_cap < peak_cap && shrunk_cap >= 64,
+        "expected shrunk capacity in [64, {peak_cap}), got {shrunk_cap}",
+    );
+}
+
+#[test]
+fn try_deactivate_idle_respects_grace_listener_com_refs_and_reactivates() {
+    struct AsyncActivation;
+    impl ActivationHandler for AsyncActivation {
+        fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+            None
+        }
+    }
+
+    let mut adapter = Adapter::with_wrapped_action_handler(
+        HWND::default(),
+        true,
+        Arc::new(DummyActionHandler),
+    );
+    let grace = Duration::from_secs(10);
+    let t0 = now();
+    assert!(!adapter.is_active());
+    assert!(adapter.try_deactivate_idle_at(t0 + grace, grace, false).is_none());
+
+    let mut act = AsyncActivation;
+    let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+    assert!(res.is_some());
+    drop(res);
+    assert!(adapter.is_active());
+    assert!(!adapter.has_tree_traversed());
+    adapter.mark_tree_traversed_for_test();
+    assert!(adapter.has_tree_traversed());
+
+    let before_grace = now() + Duration::from_secs(5);
+    assert!(adapter.try_deactivate_idle_at(before_grace, grace, false).is_none());
+    assert!(adapter.is_active());
+
+    let after_grace = now() + Duration::from_secs(15);
+    assert!(adapter.try_deactivate_idle_at(after_grace, grace, true).is_none());
+    assert!(adapter.is_active());
+
+    drop(adapter.update_if_active(|| TreeUpdate {
+        nodes: vec![(NodeId(0), Node::new(Role::Window))],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    }));
+    let held = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+    assert!(held.is_some());
+    let after_held = now() + Duration::from_secs(20);
+    assert!(
+        adapter.try_deactivate_idle_at(after_held, grace, false).is_none(),
+        "held external COM ref must block idle deactivation",
+    );
+    assert!(adapter.is_active());
+
+    drop(held);
+    let disconnect = adapter
+        .try_deactivate_idle_at(after_held, grace, false)
+        .expect("unreferenced idle adapter must deactivate");
+    assert!(!adapter.is_active());
+    disconnect();
+
+    let res2 = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+    assert!(res2.is_some());
+    drop(res2);
+    assert!(adapter.is_active());
+    let dbg = format!("{adapter:?}");
+    assert!(
+        dbg.contains("is_host_focused: true"),
+        "focus preserved across reactivation: {dbg}"
+    );
+}
+
+#[test]
+fn root_only_probe_deactivates_at_2s_while_traversed_client_stays_active() {
+    struct AsyncActivation;
+    impl ActivationHandler for AsyncActivation {
+        fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+            None
+        }
+    }
+
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut btn = Node::new(Role::Button);
+    btn.set_label("Run");
+    btn.set_bounds(Rect::new(0.0, 0.0, 80.0, 24.0));
+    let context = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
+    let root_id = context.read_tree().root_id();
+    let root_simple: IRawElementProviderSimple =
+        context.get_or_create_platform_node(root_id).unwrap().into_interface();
+    let root_frag: IRawElementProviderFragment = root_simple.cast().unwrap();
+    let root_froot: IRawElementProviderFragmentRoot = root_simple.cast().unwrap();
+    // SAFETY: calling our in-process COM provider methods directly in a unit test.
+    unsafe {
+        let _ = root_simple.ProviderOptions().unwrap();
+        let _ = root_simple.GetPropertyValue(UIA_NamePropertyId).unwrap();
+        drop(root_simple.GetPatternProvider(UIA_WindowPatternId));
+        drop(root_froot.GetFocus());
+        drop(root_frag.Navigate(NavigateDirection_Parent));
+        let _ = root_frag.BoundingRectangle().unwrap();
+    }
+    assert!(!context.has_tree_traversed());
+
+    // SAFETY: calling our in-process COM provider method directly in a unit test.
+    let child = unsafe { root_frag.Navigate(NavigateDirection_FirstChild) }.unwrap();
+    assert!(context.has_tree_traversed());
+    drop(child);
+
+    let ctx_hit = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
+    let hit_froot: IRawElementProviderFragmentRoot = ctx_hit
+        .get_or_create_platform_node(NodeId(0)).unwrap().into_interface::<IRawElementProviderSimple>()
+        .cast()
+        .unwrap();
+    // SAFETY: calling our in-process COM provider method directly in a unit test.
+    drop(unsafe { hit_froot.ElementProviderFromPoint(10.0, 10.0) });
+    assert!(ctx_hit.has_tree_traversed());
+
+    let mut btn_headless = Node::new(Role::Button);
+    btn_headless.set_label("Run");
+    let ctx_bounds = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn_headless)]);
+    let child_frag: IRawElementProviderFragment = ctx_bounds
+        .get_or_create_platform_node(NodeId(1)).unwrap().into_interface::<IRawElementProviderSimple>()
+        .cast()
+        .unwrap();
+    // SAFETY: calling our in-process COM provider method directly in a unit test.
+    let _ = unsafe { child_frag.BoundingRectangle() }.unwrap();
+    assert!(ctx_bounds.has_tree_traversed());
+    drop(child_frag);
+    assert!(ctx_bounds.try_take_if_unreferenced_when(false).is_none());
+    assert!(ctx_bounds.try_take_if_unreferenced().is_some());
+
+    let mut scroll_root = Node::new(Role::ScrollView);
+    scroll_root.set_bounds(Rect::new(0.0, 0.0, 200.0, 100.0));
+    scroll_root.set_scroll_y(10.0);
+    scroll_root.set_scroll_y_min(0.0);
+    scroll_root.set_scroll_y_max(100.0);
+    let ctx_scroll = make_context(vec![(NodeId(0), scroll_root)]);
+    let scroll_prov: IScrollProvider = ctx_scroll
+        .get_or_create_platform_node(NodeId(0)).unwrap().into_interface::<IRawElementProviderSimple>()
+        .cast()
+        .unwrap();
+    // SAFETY: calling our in-process COM provider method directly in a unit test.
+    let _ = unsafe { scroll_prov.VerticalScrollPercent() }.unwrap();
+    assert!(ctx_scroll.has_tree_traversed());
+
+    let ctx_prop = make_context(vec![(NodeId(0), root), (NodeId(1), btn)]);
+    let child_simple: IRawElementProviderSimple =
+        ctx_prop.get_or_create_platform_node(NodeId(1)).unwrap().into_interface();
+    // SAFETY: calling our in-process COM provider method directly in a unit test.
+    let _ = unsafe { child_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap();
+    assert!(ctx_prop.has_tree_traversed());
+
+    let mut adapter = Adapter::with_wrapped_action_handler(
+        HWND::default(),
+        true,
+        Arc::new(DummyActionHandler),
+    );
+    let mut act = AsyncActivation;
+    let grace = Duration::from_secs(10);
+    let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+    assert!(res.is_some());
+    drop(res);
+    assert!(adapter.is_active());
+    assert!(!adapter.has_tree_traversed());
+
+    let t_1s = now() + Duration::from_secs(1);
+    assert!(adapter.try_deactivate_idle_at(t_1s, grace, true).is_none());
+    let t_2s = now() + PROBE_DEACTIVATE_GRACE + Duration::from_millis(50);
+    let disconnect = adapter
+        .try_deactivate_idle_at(t_2s, grace, true)
+        .expect("untraversed root-only probe must deactivate at +2 s even with clients_listening");
+    assert!(!adapter.is_active());
+    disconnect();
+
+    let res2 = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+    assert!(res2.is_some());
+    drop(res2);
+    adapter.mark_tree_traversed_for_test();
+    let t_15s = now() + Duration::from_secs(15);
+    assert!(adapter.try_deactivate_idle_at(t_15s, grace, true).is_none());
+    assert!(adapter.is_active());
+}
+
+#[test]
+fn disconnect_quiesces_cache_evicted_text_parent_not_recached_and_controller_for_grows() {
+    use windows::Win32::System::Variant::{VT_ARRAY, VT_UNKNOWN};
+    use super::util::element_not_available;
+
+    // 1. Removing a TextInput + its child TextRun must evict the parent and never recache it.
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(10), NodeId(11)]);
+    let mut field = Node::new(Role::TextInput);
+    field.set_children(vec![NodeId(2)]);
+    let mut run = Node::new(Role::TextRun);
+    run.set_value("hello");
+    run.set_character_lengths(vec![1; 5]);
+    let btn = Node::new(Role::Button);
+    let panel = Node::new(Role::Region);
+
+    let ctx = make_context(vec![
+        (NodeId(0), root),
+        (NodeId(1), field),
+        (NodeId(2), run),
+        (NodeId(10), btn),
+        (NodeId(11), panel),
+    ]);
+    let _ = ctx.get_or_create_platform_node(NodeId(1)).unwrap();
+    assert_eq!(ctx.platform_node_count(), 1);
+
+    let mut root_without_field = Node::new(Role::Window);
+    root_without_field.set_children(vec![NodeId(10), NodeId(11)]);
+    let mut btn_controlling = Node::new(Role::Button);
+    btn_controlling.set_controls(vec![NodeId(11)]);
+    let events = apply_update(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(0), root_without_field), (NodeId(10), btn_controlling)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    // Parent TextInput (NodeId(1)) was evicted and NOT re-cached when its child TextRun detached.
+    assert!(
+        events.iter().all(|e| !matches!(e, QueuedEvent::Simple { event_id: UIA_Text_TextChangedEventId, .. })),
+        "evicted TextInput must not emit TextChanged",
+    );
+    // Empty -> [NodeId(11)] controller_for transition must emit non-empty VT_ARRAY | VT_UNKNOWN.
+    let ctrl_ev = events.iter().find_map(|e| match e {
+        QueuedEvent::PropertyChanged { property_id, new_value, .. }
+            if *property_id == UIA_ControllerForPropertyId => Some(new_value),
+        _ => None,
+    }).expect("empty -> non-empty controls must emit UIA_ControllerForPropertyId");
+    assert_eq!(ctrl_ev.vt(), VT_ARRAY | VT_UNKNOWN);
+
+    // 2. disconnect_and_take_all_providers quiesces the cache under its mutex.
+    let drained = ctx.disconnect_and_take_all_providers();
+    assert!(!drained.is_empty());
+    assert_eq!(ctx.platform_node_count(), 0);
+    assert_eq!(ctx.get_or_create_platform_node(NodeId(10)).err(), Some(element_not_available()));
+    assert_eq!(ctx.get_or_create_placeholder_root().err(), Some(element_not_available()));
+    assert_eq!(ctx.platform_node_count(), 0);
+}

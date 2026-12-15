@@ -32,6 +32,8 @@ pub(in crate::runtime) struct TreeScanSummary {
     pub(super) instant_animated: Vec<usize>,
     /// Indices where `!n.in_flow() && n.key.is_none()` (superset of unkeyed `Position::Absolute`).
     pub(super) unkeyed_out_of_flow: Vec<usize>,
+    /// Indices where `cold.rare.mount_whole` is true (`El::mount_whole`).
+    pub(in crate::runtime::commit) mount_whole: Vec<usize>,
     /// Sparse node flags, `InputIndices`, `versioned_shape_nodes`, `fade_stops`, and `return_to`
     /// for `0..present_len`, carried across `memo_reused` spans.
     pub(in crate::runtime) flags: super::super::prune::FlagSummary,
@@ -54,6 +56,7 @@ impl TreeScanSummary {
         self.scale_track.clear();
         self.instant_animated.clear();
         self.unkeyed_out_of_flow.clear();
+        self.mount_whole.clear();
         self.flags.clear();
         self.node_lists.clear();
     }
@@ -126,6 +129,15 @@ impl TreeScanSummary {
         has_any_in_range(&self.reveal_text, start, end)
     }
 
+    /// Pre-warms `mount_whole` capacity on the alternating summary buffer so steady-state commits
+    /// with an already-mounted `El::mount_whole` node never allocate on buffer swap.
+    #[inline]
+    pub(super) fn warm_mount_whole(&mut self, len: usize) {
+        if self.mount_whole.capacity() < len {
+            self.mount_whole.reserve(len);
+        }
+    }
+
     pub(in crate::runtime) fn rest(&mut self) {
         use crate::runtime::rest::shrink_vec;
         for v in [
@@ -140,6 +152,7 @@ impl TreeScanSummary {
             &mut self.scale_track,
             &mut self.instant_animated,
             &mut self.unkeyed_out_of_flow,
+            &mut self.mount_whole,
         ] {
             shrink_vec(v, 16);
         }
@@ -162,6 +175,7 @@ impl TreeScanSummary {
             &mut self.scale_track,
             &mut self.instant_animated,
             &mut self.unkeyed_out_of_flow,
+            &mut self.mount_whole,
         ] {
             shrink_clear(v, 16);
         }
@@ -182,6 +196,7 @@ impl TreeScanSummary {
             &self.scale_track,
             &self.instant_animated,
             &self.unkeyed_out_of_flow,
+            &self.mount_whole,
         ]
         .into_iter()
         .map(|v| v.capacity() * size_of::<usize>())
@@ -209,6 +224,9 @@ impl TreeScanSummary {
                 }
                 if r.enter_in_instant {
                     instant_anim = true;
+                }
+                if r.mount_whole {
+                    self.mount_whole.push(i);
                 }
             }
         }
@@ -314,6 +332,9 @@ pub(super) fn scan_new_tree(
         }
         return;
     };
+    if !prev.mount_whole.is_empty() {
+        next.warm_mount_whole(prev.mount_whole.len());
+    }
 
     debug_assert!(
         reused.windows(2).all(|w| w[0].new_start + w[0].len <= w[1].new_start),
@@ -354,6 +375,7 @@ pub(super) fn scan_new_tree(
         carry_range(&prev.reveal_text, span.old_start, old_end, r, &mut next.reveal_text);
         carry_range(&prev.instant_animated, span.old_start, old_end, r, &mut next.instant_animated);
         carry_range(&prev.unkeyed_out_of_flow, span.old_start, old_end, r, &mut next.unkeyed_out_of_flow);
+        carry_range(&prev.mount_whole, span.old_start, old_end, r, &mut next.mount_whole);
         let span_has_virtual_list = carry_range(&prev.virtual_list, span.old_start, old_end, r, &mut next.virtual_list);
         let root_non_preorder = nodes[r].parent().is_some_and(|p| p >= r);
         next.flags.carry_range(&prev.flags, span.old_start, old_end, r, root_non_preorder);
@@ -506,12 +528,10 @@ pub(super) fn sync_scroll_viewports(
 }
 
 #[inline]
-fn node_is_sticky(n: &Node) -> bool {
-    n.cold
-        .get()
-        .and_then(|c| c.rare.get())
-        .and_then(|r| r.sticky.as_deref())
-        .is_some_and(crate::el::Sticky::has_edge)
+fn node_sticky_place(n: &Node) -> u16 {
+    n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.sticky.as_deref())
+        .filter(|s| s.has_edge())
+        .map_or(0, |s| 256 - u16::from(s.depth()))
 }
 
 #[inline]
@@ -527,7 +547,7 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
         && new.parent() == old.parent()
         && new.vis.paint_order == old.vis.paint_order
         && new.vis_flags.raise() == old.vis_flags.raise()
-        && node_is_sticky(new) == node_is_sticky(old)
+        && node_sticky_place(new) == node_sticky_place(old)
         && node_is_overlay_place(new) == node_is_overlay_place(old)
 }
 

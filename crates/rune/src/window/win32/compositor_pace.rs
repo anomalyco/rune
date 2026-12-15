@@ -124,8 +124,8 @@ impl<C: ClockSource> CompositorPaceInner<C> {
     /// Creates a pacer configured immediately for `(present_mode, backend, display_hz, monitor)`.
     pub(crate) fn for_surface(
         wake: Option<Waker>,
-        present_mode: wgpu::PresentMode,
-        backend: wgpu::Backend,
+        present_mode: rune_gpu::PresentMode,
+        backend: rune_gpu::Backend,
         display_hz: Option<f64>,
         monitor: MonitorKey,
     ) -> Self {
@@ -137,8 +137,8 @@ impl<C: ClockSource> CompositorPaceInner<C> {
     /// Configures or disables compositor/vblank pacing for a newly attached or replaced GPU surface.
     pub(crate) fn configure_for_surface(
         &mut self,
-        present_mode: wgpu::PresentMode,
-        backend: wgpu::Backend,
+        present_mode: rune_gpu::PresentMode,
+        backend: rune_gpu::Backend,
         display_hz: Option<f64>,
         monitor: MonitorKey,
     ) {
@@ -153,8 +153,8 @@ impl<C: ClockSource> CompositorPaceInner<C> {
 
     pub(super) fn configure_for_surface_with_env(
         &mut self,
-        present_mode: wgpu::PresentMode,
-        backend: wgpu::Backend,
+        present_mode: rune_gpu::PresentMode,
+        backend: rune_gpu::Backend,
         display_hz: Option<f64>,
         monitor: MonitorKey,
         env_compositor_clock: Option<bool>,
@@ -520,7 +520,7 @@ impl<C: ClockSource> CompositorPaceInner<C> {
 impl Win {
     /// Configures this window's Windows compositor/vblank pacer for its current `config`, GPU
     /// `backend`, and current monitor `HMONITOR`.
-    pub(in crate::window) fn configure_compositor_pace(&mut self, backend: wgpu::Backend) {
+    pub(in crate::window) fn configure_compositor_pace(&mut self, backend: rune_gpu::Backend) {
         let hz = self.cached_display_hz();
         let monitor = monitor_key_for_window(&self.window);
         self.native

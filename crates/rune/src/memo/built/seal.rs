@@ -85,7 +85,8 @@ fn text_rare_heap_bytes(tr: &crate::el::TextRare) -> usize {
     let link_closures = usize::from(tr.on_link.is_some())
         + usize::from(tr.on_link_secondary.is_some())
         + usize::from(tr.on_link_hover.is_some())
-        + usize::from(tr.on_link_focus.is_some());
+        + usize::from(tr.on_link_focus.is_some())
+        + usize::from(tr.on_hover_offset.is_some());
     tr.retained_bytes()
         .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES))
 }
@@ -213,7 +214,11 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
 fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
     let mut bytes = std::mem::size_of::<crate::el::ElColdSlotInner>();
     if let Some(f) = c.focus.get() {
-        bytes = bytes.saturating_add(std::mem::size_of_val(f));
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(f))
+            .saturating_add(
+                usize::from(f.on_group_move.is_some()).saturating_mul(CLOSURE_BOX_BYTES),
+            );
     }
     if let Some(lbl) = &c.label {
         bytes = bytes.saturating_add(lbl.len());
@@ -266,7 +271,7 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
             + usize::from(r.virtual_items.is_some());
         bytes = bytes.saturating_add(cold_closures.saturating_mul(CLOSURE_BOX_BYTES));
         if let Some(sh) = r.virtual_sticky_headers.as_deref() {
-            bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<usize>()));
+            bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<(usize, u8)>()));
         }
         if let Some(fr) = r.virtual_grid_full_rows.as_deref() {
             bytes = bytes.saturating_add(

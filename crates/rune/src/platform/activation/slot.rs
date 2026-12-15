@@ -112,6 +112,7 @@ impl ActivatorSlot {
 
     fn request_flash_with(
         &mut self,
+        owned: bool,
         wait: Duration,
         now: Instant,
         connect: impl FnOnce() -> Option<(Connection, WlSurface)>,
@@ -140,7 +141,7 @@ impl ActivatorSlot {
                     *self = Self::Unavailable;
                     return false;
                 };
-                match PendingBind::start(conn, surface, wait, now, latch) {
+                match PendingBind::start(conn, surface, owned, wait, now, latch) {
                     Some(pending) => {
                         let blocks = pending.flash_blocks_close();
                         *self = Self::Binding(Box::new(pending));
@@ -156,7 +157,7 @@ impl ActivatorSlot {
     }
 
     pub(crate) fn request_flash(&mut self, window: &Window, wait: Duration, now: Instant) -> bool {
-        self.request_flash_with(wait, now, || wayland_connection_from_window(window))
+        self.request_flash_with(true, wait, now, || wayland_connection_from_window(window))
     }
 
     #[cfg(test)]
@@ -167,7 +168,7 @@ impl ActivatorSlot {
         wait: Duration,
         now: Instant,
     ) -> bool {
-        self.request_flash_with(wait, now, || Some((conn, surface)))
+        self.request_flash_with(false, wait, now, || Some((conn, surface)))
     }
 
     pub(crate) fn poll(&mut self, now: Instant) -> Outcome {

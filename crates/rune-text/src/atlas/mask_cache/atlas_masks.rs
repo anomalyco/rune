@@ -72,14 +72,17 @@ impl TextSystem {
         Some((pixels, zeno::Placement { left: i32::from(entry.left), top: i32::from(entry.top), width: w, height: h }))
     }
 
-    /// Notes the font of a Windfoil mask, so a write can name it by its bytes.
+    /// Notes the font identity hash of a Windfoil mask or colour glyph without retaining a duplicate `FontBlob`.
     pub(crate) fn note_mask_font(&mut self, face: &Face) {
-        self.masks.fonts.entry(face.font.data.id()).or_insert_with(|| (face.font.data.clone(), None));
+        self.masks
+            .font_hashes
+            .entry(face.font.data.id())
+            .or_insert_with(|| font_identity(face.font.data.as_ref()));
     }
 
-    /// Returns the font blob previously recorded for `font_id`, if any.
-    pub(crate) fn mask_font_blob(&self, font_id: u64) -> Option<&parley::fontique::Blob<u8>> {
-        self.masks.fonts.get(&font_id).map(|(blob, _)| blob)
+    /// Resolves the registered (or retired-but-still-live) `FontBlob` for `font_id` from `self.fonts`.
+    pub(crate) fn mask_font_blob(&self, font_id: u64) -> Option<crate::fonts::blob::FontBlob> {
+        self.fonts.blob_by_id(font_id)
     }
 
     /// Trims boot-time mask snapshots, retires evicted icon keys from `masks.icons`, and retires
@@ -91,7 +94,8 @@ impl TextSystem {
         }
         self.masks.trim(idle_rest);
         self.masks.retain_icons(&self.atlas.icons);
-        if self.masks.fonts.is_empty() {
+        let has_retired = self.fonts.has_retired_blobs();
+        if self.masks.font_hashes.is_empty() && !has_retired {
             if idle_rest && self.masks.live_fonts_scratch.capacity() > 0 {
                 self.masks.live_fonts_scratch = FxHashSet::default();
             }
@@ -108,7 +112,10 @@ impl TextSystem {
         self.atlas.outlines.live_font_ids(&mut live);
         let observed = live.len();
         self.masks.retain_fonts(&live);
-        if idle_rest && self.masks.fonts.is_empty() {
+        if has_retired {
+            self.fonts.retain_retired_blobs(&live);
+        }
+        if idle_rest && self.masks.font_hashes.is_empty() {
             self.masks.live_fonts_scratch = FxHashSet::default();
         } else {
             live.clear();
@@ -122,8 +129,11 @@ impl TextSystem {
 
     /// `face`'s font's identity, worked out once.
     fn font_hash(&mut self, face: &Face) -> u64 {
-        let entry = self.masks.fonts.entry(face.font.data.id()).or_insert_with(|| (face.font.data.clone(), None));
-        *entry.1.get_or_insert_with(|| font_identity(face.font.data.as_ref()))
+        *self
+            .masks
+            .font_hashes
+            .entry(face.font.data.id())
+            .or_insert_with(|| font_identity(face.font.data.as_ref()))
     }
 
     /// Each frame (and each timer poll, `frame` false): takes the masks offered, and starts a
@@ -173,7 +183,7 @@ impl TextSystem {
         let mut gpu_coords: FxHashMap<(u64, u32, u64), Box<[i16]>> = FxHashMap::default();
         let mut apple_pipeline = None;
         for (key, residency) in self.atlas.map.iter() {
-            if key.apple() & (glyph_emit::WINDFOIL_KEY | glyph_emit::DIRECT_WRITE_KEY) != glyph_emit::WINDFOIL_KEY || !self.masks.fonts.contains_key(&key.font) { continue; }
+            if key.apple() & (glyph_emit::WINDFOIL_KEY | glyph_emit::DIRECT_WRITE_KEY) != glyph_emit::WINDFOIL_KEY || !self.masks.font_hashes.contains_key(&key.font) { continue; }
             match *residency {
                 Residency::Blank => items.push((*key, Item::Blank)),
                 Residency::Uploaded(g) => {
@@ -209,7 +219,7 @@ impl TextSystem {
         }
         // Colour glyphs after the masks, each its RGBA image under its `color_key`.
         for (key, glyph) in self.color_glyphs.iter() {
-            if !self.masks.fonts.contains_key(&key.font) { continue; }
+            if !self.masks.font_hashes.contains_key(&key.font) { continue; }
             let Some(pixels) = self.color_pixels.get(glyph.index as usize - 1) else { continue };
             let bytes = pixels.rgba();
             if bytes.len() != (glyph.w * glyph.h * 4) as usize || is_poisoned_zero_mask(glyph.w, glyph.h, &bytes) { continue; }
@@ -256,7 +266,12 @@ impl TextSystem {
             }
             (None, Some(OutlineRebuild { records, hints, coords }))
         };
-        let fonts = self.masks.fonts.iter().map(|(&id, (blob, hash))| (id, (blob.clone(), *hash))).collect();
+        let fonts = self
+            .masks
+            .font_hashes
+            .iter()
+            .filter_map(|(&id, &hash)| self.fonts.blob_by_id(id).map(|blob| (id, (blob, Some(hash)))))
+            .collect();
         Snapshot {
             stamp,
             items,

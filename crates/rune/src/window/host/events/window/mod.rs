@@ -59,6 +59,9 @@ impl Host {
             return;
         }
         if self.poll_gpu_loss() {
+            if matches!(event, WindowEvent::Focused(false) | WindowEvent::Occluded(true)) || matches!(event, WindowEvent::Resized(s) if s.width == 0 || s.height == 0) {
+                self.release_shortcuts_inhibit();
+            }
             match crate::window::host::gpu_loss::classify_latched_window_event(&event) {
                 crate::window::host::gpu_loss::LatchedEvent::Close => {
                     self.close_requested(event_loop)

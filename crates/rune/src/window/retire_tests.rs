@@ -88,8 +88,8 @@ fn has_async_window_separates_async_software_queues_from_inline_cpu_vulkan() {
 /// A GPU kept busy on demand, to see whether a give-back or drop waits for work in flight.
 pub(crate) struct BusyGpu {
     pub(crate) gpu: Arc<Gpu>,
-    compute: wgpu::ComputePipeline,
-    chunk: wgpu::BindGroup,
+    compute: rune_gpu::ComputePipeline,
+    chunk: rune_gpu::BindGroup,
     pub(crate) per_chunk: Duration,
     chunks_most: u32,
     pub(crate) async_window: bool,
@@ -104,9 +104,9 @@ impl BusyGpu {
 
     pub(crate) fn try_new() -> Option<Self> {
         let gpu = Arc::new(Gpu::test_headless()?);
-        let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("busy workload"),
-            source: wgpu::ShaderSource::Wgsl(
+            source: rune_gpu::ShaderSource::Wgsl(
                 r#"
                 @group(0) @binding(0) var<storage, read_write> result: array<u32>;
                 @group(0) @binding(1) var<uniform> iterations: vec4<u32>;
@@ -121,35 +121,65 @@ impl BusyGpu {
                 "#.into(),
             ),
         });
-        let compute = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let bgl = gpu.device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("busy workload"),
-            layout: None,
+            entries: &[
+                rune_gpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: rune_gpu::ShaderStages::COMPUTE,
+                    ty: rune_gpu::BindingType::Buffer {
+                        ty: rune_gpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                rune_gpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: rune_gpu::ShaderStages::COMPUTE,
+                    ty: rune_gpu::BindingType::Buffer {
+                        ty: rune_gpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = gpu.device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+            label: Some("busy workload"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let compute = gpu.device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
+            label: Some("busy workload"),
+            layout: Some(&layout),
             module: &shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),
             cache: None,
         });
-        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
             label: None, size: u64::from(Self::INVOCATIONS) * 4,
-            usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+            usage: rune_gpu::BufferUsages::STORAGE, mapped_at_creation: false,
         });
         let bind_for = |iterations: u32| {
-            let work = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            let work = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
                 label: Some("busy iterations"), size: 16,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+                usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             });
             gpu.queue.write_buffer(&work, 0, bytemuck::cast_slice(&[iterations, 0, 0, 0]));
-            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            gpu.device.create_bind_group(&rune_gpu::BindGroupDescriptor {
                 label: None,
                 layout: &compute.get_bind_group_layout(0),
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: work.as_entire_binding() },
+                    rune_gpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                    rune_gpu::BindGroupEntry { binding: 1, resource: work.as_entire_binding() },
                 ],
             })
         };
         let binds = [Self::CHUNK / 64, Self::CHUNK / 16, Self::CHUNK / 4, Self::CHUNK].map(bind_for);
-        let submit = |bind: &wgpu::BindGroup| {
+        let submit = |bind: &rune_gpu::BindGroup| {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
@@ -159,17 +189,17 @@ impl BusyGpu {
             }
             gpu.queue.submit([enc.finish()])
         };
-        let time = |bind: &wgpu::BindGroup| {
+        let time = |bind: &rune_gpu::BindGroup| {
             let started = crate::time::now();
             let index = submit(bind);
-            gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(5)) })
+            gpu.device.poll(rune_gpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(5)) })
                 .expect("calibration submission completed");
             assert!(!gpu.is_lost(), "GPU lost during calibration");
             started.elapsed()
         };
         time(&binds[0]);
         let floor = time(&binds[0]);
-        let software = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        let software = gpu.adapter.get_info().device_type == rune_gpu::DeviceType::Cpu;
         let mut step = (0, floor);
         while !software && step.0 + 1 < binds.len() && step.1 * 4 <= Self::PLANNED_MOST {
             step = (step.0 + 1, time(&binds[step.0 + 1]));
@@ -200,7 +230,7 @@ impl BusyGpu {
         let (_, done) = self.submit_busy(Self::PLANNED_MOST);
         let submit_elapsed = submit_start.elapsed();
         let after_submit = crate::time::now();
-        rune_gpu::health::poll(&self.gpu.device, wgpu::PollType::Poll).ok();
+        rune_gpu::health::poll(&self.gpu.device, rune_gpu::PollType::Poll).ok();
         let in_flight = !done.load(Ordering::Acquire);
         self.drain();
         let remaining = after_submit.elapsed();
@@ -239,7 +269,7 @@ impl BusyGpu {
     }
 
     pub(crate) fn drain(&self) {
-        rune_gpu::health::poll(&self.gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+        rune_gpu::health::poll(&self.gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
         assert!(!self.gpu.is_lost(), "GPU lost during test");
     }
 }
@@ -387,13 +417,13 @@ fn drain_host_gpus_for_drop_polls_shared_device_and_preserves_sibling_terminal_l
         return;
     }
     let gpu = Arc::new(
-        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("display wgpu device"),
     );
     let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     // Flush any mapped_at_creation uploads from Renderer::new so the queue is idle.
     gpu.queue.submit(std::iter::empty());
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
 
     let shared_latch = GpuLossLatch::new();
     let closing_tl = TerminalLoss::new(GpuLossPolicy::Terminal, Some(Arc::clone(&shared_latch)));
@@ -454,7 +484,7 @@ fn drain_host_gpus_for_drop_polls_shared_device_and_preserves_sibling_terminal_l
         "idempotent second drain must not detach a shared terminal latch",
     );
     gpu.device.destroy();
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
     assert!(sibling_tl.is_failed(), "closing one shared window must keep sibling latch armed");
 }
 
@@ -466,12 +496,12 @@ fn drain_host_gpus_for_drop_skips_lost_and_sole_owner_gpu_with_pending_retire() 
 
     // 1. Lost shared device is never passed to on_shared.
     let lost_gpu = Arc::new(
-        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("lost display wgpu device"),
     );
     let lost_renderer = Renderer::new(&lost_gpu.device, OFFSCREEN_FORMAT);
     lost_gpu.device.destroy();
-    rune_gpu::health::poll(&lost_gpu.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&lost_gpu.device, rune_gpu::PollType::Poll).ok();
     assert!(lost_gpu.is_lost());
     let mut gpu_dropped = false;
     let mut initial = None;
@@ -495,7 +525,7 @@ fn drain_host_gpus_for_drop_skips_lost_and_sole_owner_gpu_with_pending_retire() 
     //    prepare_clean_gpu_drop must run before upgrading the weak ref so is_last == true and
     //    dropping the sole Arc<Gpu> does not falsely latch Destroyed.
     let sole_gpu = Arc::new(
-        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("sole display wgpu device"),
     );
     let sole_renderer = Renderer::new(&sole_gpu.device, OFFSCREEN_FORMAT);
@@ -736,14 +766,14 @@ fn give_back_false_retires_dropped_retained_damage_non_blockingly_and_skips_empt
     // 2. Visible idle rest that drops an allocated retained damage texture MUST schedule
     //    non-blocking retirement (`retire_now`) so DX12/Vulkan/iOS actually free the texture
     //    while idle without blocking on in-flight work.
-    let target = busy.gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let target = busy.gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("retire-idle-damage-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let target_view = target.create_view(&Default::default());
@@ -841,14 +871,14 @@ fn give_back_false_retires_dropped_backdrop_blur_textures_without_retained_damag
     let mut rt = Runtime::new((), view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let target = busy.gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let target = busy.gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("retire-idle-backdrop-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let target_view = target.create_view(&Default::default());

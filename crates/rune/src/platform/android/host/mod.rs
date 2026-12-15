@@ -33,6 +33,7 @@ use self::emit::post_wake_from_any_thread;
 
 mod back;
 mod emit;
+mod first_frame;
 mod insets;
 mod inspect;
 mod jni;
@@ -40,6 +41,8 @@ mod saved_state;
 mod selection;
 
 pub use self::jni::jni_on_load;
+#[cfg(test)]
+pub(super) use self::first_frame::FirstFrameLatch;
 #[cfg(feature = "accessibility")]
 pub(super) use self::emit::schedule_a11y_wake;
 pub(super) use self::jni::{
@@ -76,6 +79,7 @@ pub(super) struct ViewBridge {
     pub(super) set_pointer_icon: jmethodID,
     pub(super) set_back_gesture_intercept: jmethodID,
     pub(super) target_refresh_hz: jmethodID,
+    pub(super) on_first_frame_presented: jmethodID,
 }
 
 // SAFETY: JNI global references and `jmethodID`s are process-wide and safe to pass across threads
@@ -142,6 +146,7 @@ impl ViewBridge {
             let start_user_presence =
                 get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
+            let on_first_frame_presented = first_frame::lookup_method(env, cls);
             if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
             if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
             if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
@@ -177,6 +182,7 @@ impl ViewBridge {
                 set_pointer_icon,
                 set_back_gesture_intercept,
                 target_refresh_hz,
+                on_first_frame_presented,
             })
         }
     }
@@ -194,6 +200,7 @@ pub(super) struct Host {
     exclude_from_capture: bool,
     pointer_icon: i32,
     back_gesture_intercept: bool,
+    pub(super) first_frame: first_frame::FirstFrameLatch,
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
@@ -230,6 +237,7 @@ impl Host {
             exclude_from_capture: false,
             pointer_icon: super::touch::POINTER_ICON_ARROW,
             back_gesture_intercept: false,
+            first_frame: first_frame::FirstFrameLatch::new(),
             native_window: ptr::null_mut(),
             bridge,
             waker,
@@ -364,13 +372,20 @@ impl Host {
         let drained = self.stack.take_haptics();
         drop(drained);
         self.release_native_window();
+        self.reset_view_state_for_reattach();
+        // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+        unsafe { clear_bound_targets(env) };
+        self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Resets per-bound-`RuneView` latched state when detaching or reattaching to a recreated
+    /// `RuneView` so toggles and `onFirstFramePresented` re-sync cleanly.
+    pub(super) fn reset_view_state_for_reattach(&mut self) {
         self.surface_translucent = false;
         self.exclude_from_capture = false;
         self.pointer_icon = super::touch::POINTER_ICON_ARROW;
         self.back_gesture_intercept = false;
-        // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
-        unsafe { clear_bound_targets(env) };
-        self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.first_frame.reset();
     }
 
     /// Returns a pending `RuneView.setExcludeFromCapture(boolean)` call when the combined capture

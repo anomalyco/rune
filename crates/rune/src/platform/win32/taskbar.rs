@@ -24,9 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::core::PCWSTR;
 
 use crate::taskbar::windows::{OverlayBadgeKind, overlay_payload, rasterize_badge_bgra};
-use crate::taskbar::{Taskbar, TaskbarProgress};
+use winit::platform::windows::WindowExtWindows;
 
-const SUBCLASS: usize = 0x5255_4e54;
+use crate::taskbar::{Taskbar, TaskbarProgress};
 /// Maximum number of cached `(OverlayBadgeKind, size)` overlay icons before evicting old handles.
 const MAX_CACHED_ICONS: usize = 64;
 
@@ -116,8 +116,19 @@ pub(crate) fn set(window: &winit::window::Window, state: Taskbar) {
     let Some(before) = before else { return };
     let reset = before.is_none();
     if reset {
-        // SAFETY: the subclass keeps no pointer and goes at WM_NCDESTROY.
-        unsafe { windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0); }
+        struct ShownCleanup(isize);
+        impl Drop for ShownCleanup {
+            fn drop(&mut self) {
+                SHOWN.with(|s| s.try_borrow_mut().map(|mut s| s.remove(&self.0)).ok());
+            }
+        }
+        let cleanup = ShownCleanup(key);
+        window.set_win32_taskbar_button_created_hook(Some(Box::new(move |h| {
+            let _ = &cleanup;
+            if let Some(state) = SHOWN.with(|s| s.try_borrow().ok().and_then(|s| s.get(&h).cloned())) {
+                send(Job { hwnd: h, before: Taskbar::default(), state, reset: true });
+            }
+        })));
     }
     SHOWN.with_borrow_mut(|s| s.insert(key, state.clone()));
     send(Job { hwnd: key, before: before.unwrap_or_default(), state, reset });
@@ -236,29 +247,6 @@ fn apply(
             list.SetOverlayIcon(hwnd, icon, desc_ptr).ok();
         }
     }
-}
-
-fn button_created() -> u32 {
-    static MESSAGE: OnceLock<u32> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *MESSAGE.get_or_init(|| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows_sys::core::w!("TaskbarButtonCreated")) })
-}
-
-unsafe extern "system" fn procedure(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
-    if msg == WM_NCDESTROY {
-        SHOWN.with(|s| s.try_borrow_mut().map(|mut s| s.remove(&(hwnd as isize))).ok());
-        // SAFETY: removes this subclass from the window it was set on.
-        unsafe { RemoveWindowSubclass(hwnd, Some(procedure), SUBCLASS) };
-    } else if msg == button_created() {
-        // A new button (Explorer restarted): it shows nothing until told again.
-        if let Some(state) = SHOWN.with(|s| s.try_borrow().ok().and_then(|s| s.get(&(hwnd as isize)).cloned())) {
-            send(Job { hwnd: hwnd as isize, before: Taskbar::default(), state, reset: true });
-        }
-    }
-    // SAFETY: passes every message on.
-    unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
 
 /// The overlay icon for `kind` at the taskbar's small-icon size for `hwnd`'s scale.

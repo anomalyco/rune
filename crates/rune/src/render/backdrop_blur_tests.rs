@@ -767,8 +767,8 @@ fn gpu_overlapping_and_intervening_draws_and_clipped_leader_preserve_correctness
     renderer.prepare(device, queue, &mut text.atlas, &split_ranges, size);
     assert_eq!(renderer.backdrop_blur.as_ref().unwrap().batch_count(), 1);
     let mut encoder = device.create_command_encoder(&Default::default());
-    renderer.draw_target_range_with(&mut encoder, &target.view, OFFSCREEN_FORMAT, wgpu::LoadOp::Clear(wgpu::Color::BLACK), 0..3, &mut |_, _| {});
-    renderer.draw_target_range_with(&mut encoder, &target.view, OFFSCREEN_FORMAT, wgpu::LoadOp::Load, 3..4, &mut |_, _| {});
+    renderer.draw_target_range_with(&mut encoder, &target.view, OFFSCREEN_FORMAT, rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), 0..3, &mut |_, _| {});
+    renderer.draw_target_range_with(&mut encoder, &target.view, OFFSCREEN_FORMAT, rune_gpu::LoadOp::Load, 3..4, &mut |_, _| {});
     target.copy(&mut encoder);
     queue.submit([encoder.finish()]);
     let px = target.read(device);

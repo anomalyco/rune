@@ -63,20 +63,27 @@ fn line_breaks_respect_span_and_no_wrap_ranges() {
     not(all(target_arch = "wasm32", target_os = "unknown")),
 ))]
 #[test]
-fn southeast_asian_line_breaks_match_parley_dictionaries() {
+fn southeast_asian_line_breaks_match_engine_dictionaries() {
     #[cfg(all(
         any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
         not(feature = "segmenter-dictionaries"),
     ))]
     crate::segmenter::install();
 
-    fn parley_soft_breaks(text: &str) -> Vec<usize> {
-        let mut analyzer = parley_engine::Analyzer::new();
-        let mut analysis = parley_engine::Analysis::new();
-        analyzer.analyze(text, &parley_engine::AnalysisOptions::default(), &mut analysis);
+    fn engine_soft_breaks(text: &str) -> Vec<usize> {
+        let mut analyzer = crate::engine::Analyzer::default();
+        let mut analysis = crate::engine::Analysis::default();
+        analyzer.analyze(
+            text,
+            crate::engine::BaseDirection::Auto,
+            crate::engine::AnalysisMode::default(),
+            crate::engine::LineBreakConfig::default(),
+            &[],
+            &mut analysis,
+        );
         text.char_indices()
-            .zip(analysis.char_info())
-            .filter_map(|((byte, _), info)| info.is_soft_wrap_opportunity().then_some(byte))
+            .zip(analysis.info.iter())
+            .filter_map(|((byte, _), info)| info.is_soft_wrap_before().then_some(byte))
             .collect()
     }
 
@@ -87,10 +94,10 @@ fn southeast_asian_line_breaks_match_parley_dictionaries() {
         ("Burmese", "မြန်မာဘာသာစကားသည်မြန်မာနိုင်ငံ၏ရုံးသုံးဘာသာစကားဖြစ်သည်"),
     ] {
         let pretty_breaks = line_breaks(sample, 0..sample.len(), &[]);
-        let parley_breaks = parley_soft_breaks(sample);
+        let engine_breaks = engine_soft_breaks(sample);
         if cfg!(feature = "segmenter-dictionaries")
             || cfg!(not(any(target_os = "windows", target_os = "linux")))
-            || !parley_breaks.is_empty()
+            || !engine_breaks.is_empty()
         {
             assert!(
                 !pretty_breaks.is_empty(),
@@ -98,8 +105,8 @@ fn southeast_asian_line_breaks_match_parley_dictionaries() {
             );
         }
         assert_eq!(
-            pretty_breaks, parley_breaks,
-            "{script}: pretty line breaks must match Parley's line-dictionary opportunities",
+            pretty_breaks, engine_breaks,
+            "{script}: pretty line breaks must match engine line-dictionary opportunities",
         );
     }
 

@@ -161,6 +161,9 @@ pub use rune_render::DXBC_PINNED_KINDS;
 #[doc(hidden)]
 pub use rune_render::variant::{DXBC_PINNED, pinned_spec_wgsl_blake3};
 pub use rune_render::ELEMENT_SHADER_PRELUDE_WGSL;
+pub use cpu_boot::{
+    CpuBackdrop, CpuEffectHook, CpuEffectSite, CpuEffectTarget, CpuPixelFormat,
+};
 pub use rune_render::EffectBackdropHook;
 pub use rune_render::EffectHook;
 pub use rune_render::EffectPhase;
@@ -305,7 +308,7 @@ pub mod metal {
 /// remote-session transport).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
-pub(crate) fn render_tier_for_adapter(info: &wgpu::AdapterInfo) -> RenderTier {
+pub(crate) fn render_tier_for_adapter(info: &rune_gpu::AdapterInfo) -> RenderTier {
     #[cfg(not(target_arch = "wasm32"))]
     let software = crate::gpu::pick::is_software_info(info);
     #[cfg(target_arch = "wasm32")]
@@ -353,68 +356,68 @@ pub struct Renderer {
 
 impl Renderer {
     #[doc(hidden)]
-    pub fn make_compact_glyph_unfaded(&self, device: &wgpu::Device) {
+    pub fn make_compact_glyph_unfaded(&self, device: &rune_gpu::Device) {
         self.core.make_compact_glyph_unfaded(device);
     }
 
     #[doc(hidden)]
-    pub fn make_compact_glyph_lcd_unfaded(&self, device: &wgpu::Device) {
+    pub fn make_compact_glyph_lcd_unfaded(&self, device: &rune_gpu::Device) {
         self.core.make_compact_glyph_lcd_unfaded(device);
     }
 
     #[doc(hidden)]
-    pub fn make_compact_glyph_lcd_gray(&self, device: &wgpu::Device) {
+    pub fn make_compact_glyph_lcd_gray(&self, device: &rune_gpu::Device) {
         self.core.make_compact_glyph_lcd_gray(device);
     }
 
     #[cfg(target_os = "windows")]
     #[doc(hidden)]
-    pub fn make_image_fast(&self, device: &wgpu::Device) {
+    pub fn make_image_fast(&self, device: &rune_gpu::Device) {
         self.core.make_image_fast(device);
     }
 
     #[doc(hidden)]
-    pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
+    pub fn make_backdrop_filter_composite(&self, device: &rune_gpu::Device) {
         self.core.make_backdrop_filter_composite(device);
     }
 
     #[doc(hidden)]
-    pub fn make_affine_layer(&self, device: &wgpu::Device) {
+    pub fn make_affine_layer(&self, device: &rune_gpu::Device) {
         self.core.make_affine_layer(device);
     }
 
     #[doc(hidden)]
-    pub fn make_layer_mask(&self, device: &wgpu::Device) {
+    pub fn make_layer_mask(&self, device: &rune_gpu::Device) {
         self.core.make_layer_mask(device);
     }
 
     #[doc(hidden)]
-    pub fn make_scroll_fade_blur_pass1(&self, device: &wgpu::Device) {
+    pub fn make_scroll_fade_blur_pass1(&self, device: &rune_gpu::Device) {
         self.core.make_scroll_fade_blur_pass1(device);
     }
 
     #[doc(hidden)]
-    pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
+    pub fn make_scroll_fade_blur_composite(&self, device: &rune_gpu::Device) {
         self.core.make_scroll_fade_blur_composite(device);
     }
 
     #[doc(hidden)]
-    pub fn make_drop_shadow_alpha_blur(&self, device: &wgpu::Device) {
+    pub fn make_drop_shadow_alpha_blur(&self, device: &rune_gpu::Device) {
         self.core.make_drop_shadow_alpha_blur(device);
     }
 
     #[doc(hidden)]
-    pub fn make_drop_shadow_composite(&self, device: &wgpu::Device) {
+    pub fn make_drop_shadow_composite(&self, device: &rune_gpu::Device) {
         self.core.make_drop_shadow_composite(device);
     }
 
     #[doc(hidden)]
-    pub fn make_cutout(&self, device: &wgpu::Device) {
+    pub fn make_cutout(&self, device: &rune_gpu::Device) {
         self.core.make_cutout(device);
     }
 
     #[doc(hidden)]
-    pub fn make_motion_blur(&self, device: &wgpu::Device) {
+    pub fn make_motion_blur(&self, device: &rune_gpu::Device) {
         self.core.make_motion_blur(device);
     }
 }

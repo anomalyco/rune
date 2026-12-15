@@ -15,14 +15,14 @@ use crate::{
     LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer,
 };
 
-fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+fn test_gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
     #[cfg(target_os = "windows")]
     {
-        desc.backends = wgpu::Backends::DX12;
+        desc.backends = rune_gpu::Backends::DX12;
     }
-    desc.flags &= !wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
-    let instance = wgpu::Instance::new(desc);
+    desc.flags &= !rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+    let instance = rune_gpu::Instance::new(desc);
     let pick = match rune_gpu::pick::pick(&instance, None, false) {
         Ok(pick) => pick,
         Err(err) => {
@@ -30,15 +30,15 @@ fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
             return None;
         }
     };
-    let limits = wgpu::Limits::downlevel_defaults()
+    let limits = rune_gpu::Limits::downlevel_defaults()
         .using_resolution(pick.adapter.limits())
         .using_alignment(pick.adapter.limits());
     let (device, queue) =
-        rune_core::task::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+        rune_core::task::block_on(pick.adapter.request_device(&rune_gpu::DeviceDescriptor {
             label: Some("rune-render-owned-residency-test"),
             required_features: rune_gpu::backend::free_features(&pick.adapter),
             required_limits: limits,
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            memory_hints: rune_gpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .ok()?;
@@ -158,22 +158,22 @@ fn renderer_resize_trim_pyramid_atlas_and_offscreen_into_texture() {
     let live_view = live_tex.create_view(&Default::default());
     let mut enc = device.create_command_encoder(&Default::default());
     {
-        let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let _pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("live into_texture check"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &live_view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::GREEN),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::GREEN),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             ..Default::default()
         });
     }
     queue.submit([enc.finish()]);
-    rune_gpu::health::poll(&device, wgpu::PollType::wait_indefinitely()).expect("poll device");
+    rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).expect("poll device");
 }
 
 #[test]

@@ -1742,3 +1742,20 @@ export function clearStaticSnapshot(key) {
         globalThis.localStorage?.removeItem(key);
     } catch {}
 }
+
+export function keyboardLockSupported() {
+    const kb = globalThis.navigator?.keyboard;
+    return !!(kb && typeof kb.lock === 'function');
+}
+
+export function lockKeyboard() {
+    const kb = globalThis.navigator?.keyboard;
+    if (!kb || typeof kb.lock !== 'function') return Promise.reject(new Error('unsupported'));
+    return Promise.resolve(kb.lock());
+}
+
+export function unlockKeyboard() {
+    try {
+        globalThis.navigator?.keyboard?.unlock?.();
+    } catch {}
+}

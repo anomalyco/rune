@@ -38,6 +38,10 @@ pub(crate) use cold::{SharedWindowRequest, TraceCalls, TxCold};
 pub(crate) use commit::{Commit, MotionSource};
 pub(crate) use elements::GpuResourcesRead;
 pub(crate) use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
+pub(crate) use pick::{
+    AnchorReadFn, ElementsReadFn, FrameDamageReadFn, LayoutReadFn, PickFn, PickRead, PickStackFn,
+    PresentedReadFn, ScrollOffsetReadFn, TextLineFn, TextOffsetFn,
+};
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub(crate) use keymap::{KeymapSnapshot, KeymapTxOp};
 pub(crate) use keys::{InputVisualSnapshot, InputVisualSource};
@@ -178,6 +182,8 @@ pub struct Tx {
     /// `Tx::local_only`: this handler's changes only affect the active window, not peer shared
     /// windows or sibling web islands.
     pub(crate) local_only: bool,
+    /// `Tx::frame_id`.
+    pub(crate) frame_id: u64,
     /// `Tx::clock`.
     pub(crate) clock: f64,
     /// Current wall-clock timestamp in nanoseconds since `UNIX_EPOCH` when constructed by a
@@ -422,6 +428,18 @@ impl Tx {
             let cold = self.cold_mut();
             cold.hold_frame = crate::window::frame_hold::merge_hold_duration(cold.hold_frame, max);
         }
+    }
+
+    /// Monotonic per-window frame identifier for the [`Runtime::frame`](crate::Runtime::frame)
+    /// currently executing (`1` on the first frame, advancing by `1` on each subsequent frame;
+    /// `0` for a `Tx` constructed outside a frame or before the first frame).
+    ///
+    /// Every handler, `poll`, observer, and coalesced drag callback running inside the same
+    /// `Runtime::frame` observes the same `frame_id()`, matching
+    /// [`Drag::frame_id`](crate::Drag::frame_id).
+    #[inline]
+    pub fn frame_id(&self) -> u64 {
+        self.frame_id
     }
 
     /// The window's logical clock in seconds as this handler or poll runs: the `clock` `poll`

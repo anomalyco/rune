@@ -1,7 +1,7 @@
 //! Documents: Markdown's headings, paragraphs, links, lists, tasks, code, quotes and tables,
 //! structured notes, and diagrams, as a reader moves through them.
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::{Cx, El, col};
 use rune_kit::*;
 

@@ -28,8 +28,8 @@ struct LcdBuildOutput {
     lcd_key: crate::pipelines::cache::LcdPipelineKey,
     shaders: Option<dxbc::Shaders>,
     atlas_shaders: Option<dxbc::Shaders>,
-    uber: wgpu::RenderPipeline,
-    atlas: Option<wgpu::RenderPipeline>,
+    uber: rune_gpu::RenderPipeline,
+    atlas: Option<rune_gpu::RenderPipeline>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -59,9 +59,9 @@ impl Drop for LcdBuilding {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct LcdBuildJob {
-    device: wgpu::Device,
-    layout: wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
+    device: rune_gpu::Device,
+    layout: rune_gpu::PipelineLayout,
+    format: rune_gpu::TextureFormat,
     entry: &'static str,
     cached_wgsl_shaders: Option<dxbc::Shaders>,
     cached_atlas_shaders: Option<dxbc::Shaders>,
@@ -74,7 +74,7 @@ struct LcdBuildJob {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_lcd_atlas_native(job: &LcdBuildJob) -> (Option<dxbc::Shaders>, Option<wgpu::RenderPipeline>) {
+fn build_lcd_atlas_native(job: &LcdBuildJob) -> (Option<dxbc::Shaders>, Option<rune_gpu::RenderPipeline>) {
     if job.entry != "vs" || job.cancel.load(Ordering::Acquire) {
         return (None, None);
     }
@@ -120,9 +120,9 @@ fn run_lcd_worker(job: LcdBuildJob) {
         None
     };
     #[cfg(not(target_os = "windows"))]
-    let dxbc_uber: Option<wgpu::RenderPipeline> = None;
+    let dxbc_uber: Option<rune_gpu::RenderPipeline> = None;
 
-    let uber_built: Result<(Option<dxbc::Shaders>, wgpu::RenderPipeline), String> =
+    let uber_built: Result<(Option<dxbc::Shaders>, rune_gpu::RenderPipeline), String> =
         if let Some(pipeline) = dxbc_uber {
             Ok((None, pipeline))
         } else if job.cancel.load(Ordering::Acquire) {
@@ -178,9 +178,9 @@ pub enum Lcd {
     Building(Box<LcdBuilding>),
     Built {
         /// Full dual-source uber pipeline (handles outline RGB/BGR glyphs and unsplit mixed spans).
-        uber: wgpu::RenderPipeline,
+        uber: rune_gpu::RenderPipeline,
         /// Specialized outline-free dual-source LCD atlas pipeline (`glyph_lcd_atlas.wgsl`).
-        atlas: Option<wgpu::RenderPipeline>,
+        atlas: Option<rune_gpu::RenderPipeline>,
     },
     /// It can't be built here: subpixel text draws grayscale from now on.
     Refused,
@@ -188,7 +188,7 @@ pub enum Lcd {
 
 impl Lcd {
     #[inline]
-    pub fn uber(&self) -> Option<&wgpu::RenderPipeline> {
+    pub fn uber(&self) -> Option<&rune_gpu::RenderPipeline> {
         match self {
             Self::Built { uber, .. } => Some(uber),
             _ => None,
@@ -196,7 +196,7 @@ impl Lcd {
     }
 
     #[inline]
-    pub fn atlas(&self) -> Option<&wgpu::RenderPipeline> {
+    pub fn atlas(&self) -> Option<&rune_gpu::RenderPipeline> {
         match self {
             Self::Built { atlas, .. } => atlas.as_ref(),
             _ => None,
@@ -246,7 +246,7 @@ impl Renderer {
     /// ready. Until then subpixel text draws grayscale. `want`: this frame's text draws subpixel
     /// masks. A compile already running is collected either way, since text draws grayscale while
     /// it runs.
-    pub fn lcd_ready(&mut self, device: &wgpu::Device, want: bool) -> bool {
+    pub fn lcd_ready(&mut self, device: &rune_gpu::Device, want: bool) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         self.lcd_draining.reap_finished();
         if want && matches!(self.lcd, Lcd::Unbuilt) && self.uber.outlines().is_some() {
@@ -335,9 +335,9 @@ impl Renderer {
         Lcd::Refused
     }
 
-    fn start_lcd(&self, device: &wgpu::Device) -> Result<Lcd, String> {
+    fn start_lcd(&self, device: &rune_gpu::Device) -> Result<Lcd, String> {
         use crate::pipelines::cache;
-        if !device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+        if !device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) {
             return Err("the device has no dual-source blending".into());
         }
         let precompiled = cache::windfoil_precompiled();
@@ -476,7 +476,7 @@ impl Renderer {
     /// The subpixel pipeline compiled from WGSL now, on this thread, for the tools that capture
     /// its HLSL (`regen_dxbc`): it bypasses the shipped bytecode.
     #[doc(hidden)]
-    pub fn compile_subpixel_now(&mut self, device: &wgpu::Device) -> Result<(), String> {
+    pub fn compile_subpixel_now(&mut self, device: &rune_gpu::Device) -> Result<(), String> {
         let wgsl = dual_wgsl().ok_or("shader.wgsl's fragment entry moved")?;
         let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
         let (_, uber) = compile(device, &wgsl, |shader| {
@@ -489,17 +489,17 @@ impl Renderer {
 
 /// Dual-source `SRC1_COLOR` blend state shared by subpixel uber, pinned LCD atlas, and compact
 /// LCD glyph pipelines.
-pub(crate) const fn lcd_blend_state() -> wgpu::BlendState {
-    wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::OneMinusSrc1,
-            operation: wgpu::BlendOperation::Add,
+pub(crate) const fn lcd_blend_state() -> rune_gpu::BlendState {
+    rune_gpu::BlendState {
+        color: rune_gpu::BlendComponent {
+            src_factor: rune_gpu::BlendFactor::One,
+            dst_factor: rune_gpu::BlendFactor::OneMinusSrc1,
+            operation: rune_gpu::BlendOperation::Add,
         },
-        alpha: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
+        alpha: rune_gpu::BlendComponent {
+            src_factor: rune_gpu::BlendFactor::One,
+            dst_factor: rune_gpu::BlendFactor::OneMinusSrcAlpha,
+            operation: rune_gpu::BlendOperation::Add,
         },
     }
 }
@@ -507,12 +507,12 @@ pub(crate) const fn lcd_blend_state() -> wgpu::BlendState {
 /// The subpixel pipeline from `shader`'s stages: Windfoil's, blending each channel by the
 /// fragment's second output.
 fn lcd_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
+    format: rune_gpu::TextureFormat,
     vertex_entry: &'static str,
     shader: &dxbc::Shaders,
-) -> wgpu::RenderPipeline {
+) -> rune_gpu::RenderPipeline {
     Renderer::pipeline_with(
         device,
         layout,
@@ -527,11 +527,11 @@ fn lcd_pipeline(
 /// Outline-free dual-source LCD atlas glyph pipeline (`shaders/glyph_lcd_atlas.wgsl`), sharing
 /// the uber pipeline layout and `128 B` `Instance` vertex buffer layout.
 fn lcd_atlas_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
+    format: rune_gpu::TextureFormat,
     shader: &dxbc::Shaders,
-) -> wgpu::RenderPipeline {
+) -> rune_gpu::RenderPipeline {
     let pipeline_cache = crate::pipelines::cache::borrow_pipeline_cache(device);
     let pipeline = shader.create_render_pipeline(
         device,
@@ -543,10 +543,10 @@ fn lcd_atlas_pipeline(
             primitive: metallib::uber_primitive(),
             fragment_entry: Some("fs_glyph_lcd_atlas"),
             fragment_constants: &[],
-            targets: &[Some(wgpu::ColorTargetState {
+            targets: &[Some(rune_gpu::ColorTargetState {
                 format,
                 blend: Some(lcd_blend_state()),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: rune_gpu::ColorWrites::ALL,
             })],
             cache: pipeline_cache.as_deref(),
         },
@@ -558,11 +558,11 @@ fn lcd_atlas_pipeline(
 /// Compiles `glyph_lcd_atlas.wgsl` directly from WGSL against `layout`, bypassing precompiled
 /// DXBC and `DevicePipelineCache`, so `regen_dxbc` and `pass_dxbc_is_fresh` capture wgpu's HLSL.
 pub(crate) fn compile_lcd_atlas_wgsl_now(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
-) -> Option<wgpu::RenderPipeline> {
-    if !device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
+    format: rune_gpu::TextureFormat,
+) -> Option<rune_gpu::RenderPipeline> {
+    if !device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) {
         return None;
     }
     compile(device, crate::uber_wgsl::glyph_lcd_atlas(), |shader| {

@@ -131,8 +131,8 @@ fn active_feature_tags(style: TextStyle, family_defaults: &[([u8; 4], u16)]) -> 
             tags.retain(|&t| t != tag);
         }
     }
-    for feat in parley::FontFeature::parse_css_list(style.features).flatten() {
-        let tag = Tag::new(&feat.tag.to_bytes());
+    for feat in crate::fonts::css::parse_css_feature_list(style.features).flatten() {
+        let tag = Tag::new(&feat.tag);
         if feat.value != 0 {
             if !tags.contains(&tag) {
                 tags.push(tag);

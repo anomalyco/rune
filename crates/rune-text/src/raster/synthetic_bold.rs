@@ -5,6 +5,7 @@
 //! widens each advance by a pixel ([`ADVANCE`]). Which runs take it is
 //! `system_weight::synthetic_bold`; their brush carries [`SYNTHETIC_BOLD`] to the rasteriser.
 
+#[cfg(test)]
 use std::ops::Range;
 
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
@@ -12,6 +13,7 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use zeno::{Command, Format, Join, Mask, Origin, Placement, Point, Stroke};
 
+#[cfg(test)]
 use crate::Span;
 
 /// What Blink adds to each advance in synthetic bold, in points (`SimpleFontData`'s
@@ -23,6 +25,7 @@ pub(crate) const SYNTHETIC_BOLD: u32 = 0x8000_0000;
 
 /// The brushes `ranges` take: each piece's layout-span ordinal (the last layout-affecting span
 /// over it) with [`SYNTHETIC_BOLD`], split where those spans change.
+#[cfg(test)]
 pub(crate) fn inks(ranges: &[Range<usize>], spans: &[Span]) -> Vec<(Range<usize>, u32)> {
     if ranges.is_empty() {
         return Vec::new();

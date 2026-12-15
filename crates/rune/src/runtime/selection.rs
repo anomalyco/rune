@@ -28,6 +28,8 @@ mod caret_style_tests;
 #[cfg(test)]
 mod conceal_tests;
 #[cfg(test)]
+mod hover_offset_tests;
+#[cfg(test)]
 mod overlap_tests;
 #[cfg(test)]
 mod replace_tests;

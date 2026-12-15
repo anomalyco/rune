@@ -124,7 +124,7 @@ pub(crate) struct Host {
     /// Swap-chain vsync on desktop platforms (`App::vsync`, default `true`).
     pub(in crate::window) vsync: bool,
     /// Explicit swap-chain presentation mode override (`App::present_mode`, default `None`).
-    pub(in crate::window) present_mode: Option<wgpu::PresentMode>,
+    pub(in crate::window) present_mode: Option<rune_gpu::PresentMode>,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     pub(in crate::window) applied_theme: Option<winit::window::Theme>,
     pub(in crate::window) native_handle: WindowHandle,
@@ -230,6 +230,8 @@ pub(crate) struct Host {
     pub(in crate::window) meter: SurfaceMeter,
     /// Before `win`: drops and releases the platform hold (including Wayland `zwp_idle_inhibitor_v1`) before `Win` drops.
     pub(in crate::window) idle_inhibit: crate::platform::idle_inhibit::IdleInhibit,
+    /// Before `win`: drops and releases any active shortcut grab, hook, tap, or Wayland inhibitor before `Win` drops.
+    pub(in crate::window) shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit,
     pub(in crate::window) win: Option<Win>,
     pub(in crate::window) gpu: Option<(Arc<Gpu>, Renderer)>,
     /// Parked `(Arc<Gpu>, Renderer)` kept across `release_gpu_when_closed` while a live sibling
@@ -254,6 +256,8 @@ pub(crate) struct Host {
     pub(in crate::window) frame_hold: super::state::FrameHoldState,
     /// Whether the renderer holds what it gives back at rest (`rest`).
     pub(in crate::window) rest: Rest,
+    /// Per-window idle-rest delay (`App::rest_after`, defaulting to `rest::REST_AFTER`).
+    pub(in crate::window) rest_after: std::time::Duration,
     /// What the GPU still has in flight after a give-back at rest (`give_back`), retired on later
     /// turns without waiting on the UI thread.
     pub(in crate::window) retire: super::retire::Retire,
@@ -537,6 +541,7 @@ impl Host {
                 // While the window still shows its last frames.
                 trace.settle_presents(crate::frame::present_time::SETTLE);
                 self.idle_inhibit.release();
+                self.release_shortcuts_inhibit();
                 self.finish_host();
                 return true;
             }

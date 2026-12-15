@@ -1,10 +1,9 @@
-use std::borrow::Cow;
-
-use super::color::{display_p3_to_srgb, rewrite_colors};
-use super::imp::{
-    MAX_SUB_SVG_BYTES, MAX_SUB_SVG_XML_DEPTH, MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_SIDE,
-    svg_exceeds_depth, svg_options,
+use rune_svg::limits::{
+    CompileBudget, MAX_SUB_SVG_BYTES, MAX_SUB_SVG_XML_DEPTH, MAX_SVG_BYTES, MAX_SVG_DEPTH,
+    MAX_SVG_SIDE, SvgOptions,
 };
+use rune_svg::{display_p3_to_srgb, parse_color};
+
 use super::{svg_rgba, svg_rgba_cover};
 use crate::gzip;
 
@@ -265,9 +264,9 @@ fn svg_clamps_non_zero_raster_size_and_refuses_huge_patterns_and_embedded_raster
 
 #[test]
 fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
-    // Run on a 2 MiB thread so a stack-overflow regression aborts rather than silently passing.
+    // Run on a 512 KiB thread (matching rune-task's stack) so any stack-overflow regression aborts.
     std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
+        .stack_size(512 * 1024)
         .spawn(|| {
             // 1. 1,000-deep raw nesting.
             let deep = format!(
@@ -275,7 +274,6 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                 "<g>".repeat(1_000),
                 "</g>".repeat(1_000)
             );
-            assert!(svg_exceeds_depth(&deep, MAX_SVG_DEPTH, MAX_SVG_BYTES));
             assert!(svg_rgba(deep.as_bytes(), 8).is_err());
 
             // 2. Comment-hidden close tags cannot fool the depth scan.
@@ -285,10 +283,9 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                 "</g>".repeat(600),
                 "</g>".repeat(600)
             );
-            assert!(svg_exceeds_depth(&comment_trick, MAX_SVG_DEPTH, MAX_SVG_BYTES));
             assert!(svg_rgba(comment_trick.as_bytes(), 8).is_err());
 
-            // 3. Deep nesting hidden inside a reachable DTD entity is caught before roxmltree.
+            // 3. Deep nesting hidden inside a reachable DTD entity is rejected iteratively.
             let entity_deep = r#"<!DOCTYPE svg [
                     <!ENTITY g10 "<g><g><g><g><g><g><g><g><g><g>">
                     <!ENTITY g100 "&g10;&g10;&g10;&g10;&g10;&g10;&g10;&g10;&g10;&g10;">
@@ -300,7 +297,6 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                     <rect width="8" height="8"/>
                     &c100;&c100;&c100;&c100;&c100;&c100;
                 </svg>"#;
-            assert!(svg_exceeds_depth(entity_deep, MAX_SVG_DEPTH, MAX_SVG_BYTES));
             assert!(svg_rgba(entity_deep.as_bytes(), 8).is_err());
 
             // 4. An unreachable DTD entity with deep tags does not trigger false refusal.
@@ -309,7 +305,6 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                 <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#fff"/></svg>"##,
                 "<g>".repeat(600)
             );
-            assert!(!svg_exceeds_depth(&unused_entity, MAX_SVG_DEPTH, MAX_SVG_BYTES));
             assert!(svg_rgba(unused_entity.as_bytes(), 8).is_ok());
 
             // 5. <use> fan-out expanding to 222,222+ nodes is refused.
@@ -393,13 +388,7 @@ fn pixel_at(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 
 #[test]
 fn color_preprocessor_fast_path_conversion_and_syntax() {
-    // Fast path: zero allocation when "color(" is absent.
-    let plain = r##"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="#112233"/></svg>"##;
-    assert!(matches!(rewrite_colors(plain), Cow::Borrowed(_)));
-
-    // Text mentioning display-p3 without a valid color() call also borrows without allocating.
-    let mention = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>display-p3</text></svg>"#;
-    assert!(matches!(rewrite_colors(mention), Cow::Borrowed(_)));
+    let black = [0, 0, 0, 255];
 
     // Exact CSS Color 4 matrix + transfer function checks.
     assert_eq!(display_p3_to_srgb(0.0, 0.0, 0.0), (0, 0, 0));
@@ -409,32 +398,24 @@ fn color_preprocessor_fast_path_conversion_and_syntax() {
     assert_eq!(display_p3_to_srgb(0.5, 0.5, 0.5), (128, 128, 128));
 
     // Floats, percentages, optional alpha (float & %), whitespace, case-insensitivity, and `none`.
-    assert_eq!(
-        rewrite_colors(r#"fill="color(display-p3 0.075 0.063 0.063 / 1)""#).as_ref(),
-        r#"fill="rgb(20,16,16)""#
-    );
-    assert_eq!(
-        rewrite_colors(r#"stop-color="color(display-p3 0 0.02615 0.10459 / 1)""#).as_ref(),
-        r#"stop-color="rgb(0,7,28)""#
-    );
-    assert_eq!(
-        rewrite_colors("COLOR(  Display-P3	50%
-50% 50% / 50% )").as_ref(),
-        "rgba(128,128,128,0.5)"
-    );
-    assert_eq!(
-        rewrite_colors("color(display-p3 none 100% 0%/0.25)").as_ref(),
-        "rgba(0,255,0,0.25)"
-    );
+    assert_eq!(parse_color("color(display-p3 0.075 0.063 0.063 / 1)", black), Some([20, 16, 16, 255]));
+    assert_eq!(parse_color("color(display-p3 0 0.02615 0.10459 / 1)", black), Some([0, 7, 28, 255]));
+    assert_eq!(parse_color("COLOR(  Display-P3	50%
+50% 50% / 50% )", black), Some([128, 128, 128, 128]));
+    assert_eq!(parse_color("color(display-p3 none 100% 0%/0.25)", black), Some([0, 255, 0, 64]));
+    assert_eq!(parse_color("COLOR(sRGB 20% .5 1.5 / 75%)", black), Some([51, 128, 255, 191]));
+    assert_eq!(parse_color("color(display-p3 none 0 0)", black), Some([0, 0, 0, 255]));
 
-    assert_eq!(
-        rewrite_colors("COLOR(sRGB 20% .5 1.5 / 75%) color(display-p3 none 0 0)"),
-        "rgba(51,128,255,0.75) rgb(0,0,0)"
-    );
-
-    // Non-matching prefixes and malformed expressions stay untouched.
-    let untouched = "my-color(display-p3 1 0 0) color(srgb-linear 1 0 0) color(srgb 1 0) color(display-p3 1 0) color(display-p3 NaN 0 0)";
-    assert!(matches!(rewrite_colors(untouched), Cow::Borrowed(s) if s == untouched));
+    // Non-matching prefixes and malformed expressions are rejected cleanly.
+    for bad in [
+        "my-color(display-p3 1 0 0)",
+        "color(srgb-linear 1 0 0)",
+        "color(srgb 1 0)",
+        "color(display-p3 1 0)",
+        "color(display-p3 NaN 0 0)",
+    ] {
+        assert_eq!(parse_color(bad, black), None, "malformed color must not parse: {bad}");
+    }
 
     // Semi-transparent Display-P3 on fill, stroke, and stop-color renders with alpha intact.
     let alpha_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
@@ -617,8 +598,7 @@ fn svg_refuses_entity_names_too_long_for_the_expansion_scan() {
         <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{}</svg>"#,
         format!("&{long};").repeat(refs)
     );
-    assert!(svg_exceeds_depth(&bomb, MAX_SVG_DEPTH, MAX_SVG_BYTES), "a 300-byte entity name must be refused");
-    assert!(svg_rgba(bomb.as_bytes(), 8).is_err(), "{refs} references would expand past MAX_SVG_BYTES");
+    assert!(svg_rgba(bomb.as_bytes(), 8).is_err(), "a 300-byte entity name / {refs} refs must be refused");
 
     // Names within the bound still resolve, and an unreferenced one still costs nothing.
     let short = "e".repeat(200);
@@ -626,13 +606,12 @@ fn svg_refuses_entity_names_too_long_for_the_expansion_scan() {
         r##"<!DOCTYPE svg [<!ENTITY {short} "ok">]>
         <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#fff"/></svg>"##
     );
-    assert!(!svg_exceeds_depth(&ok, MAX_SVG_DEPTH, MAX_SVG_BYTES));
+    assert!(svg_rgba(ok.as_bytes(), 8).is_ok());
     let ok = format!(
         r##"<!DOCTYPE svg [<!ENTITY {short} "x"><!ENTITY unused "<g><g>">]>
         <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#fff"/>&#160;</svg>"##
     );
-    assert!(!svg_exceeds_depth(&ok, MAX_SVG_DEPTH, MAX_SVG_BYTES), "numeric character references stay valid");
-    assert!(svg_rgba(ok.as_bytes(), 8).is_ok());
+    assert!(svg_rgba(ok.as_bytes(), 8).is_ok(), "numeric character references stay valid");
 }
 
 #[test]
@@ -699,20 +678,15 @@ fn svg_refuses_parameter_entity_and_attribute_expansion_and_sub_svg_entity_bombs
     assert!(svg_rgba(ok_attr.as_bytes(), 8).is_ok(), "unused % entity and small attr refs stay valid");
 
     // (a1) Parameter-entity (`<!ENTITY % deep ...>`) nested <g> depth bomb in root and sub-SVG.
-    // Run 25,000-deep `<!ENTITY % deep ...>` on a 2 MiB stack thread so entering roxmltree
-    // recursion would overflow the stack instead of merely failing post-parse.
+    // Run 25,000-deep `<!ENTITY % deep ...>` on a 512 KiB stack thread so any recursion regression aborts.
     std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
+        .stack_size(512 * 1024)
         .spawn(|| {
             let param_root_deep = format!(
                 r#"<!DOCTYPE svg [<!ENTITY % deep "{}{}">]>
                 <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">&deep;</svg>"#,
                 "<g>".repeat(25_000),
                 "</g>".repeat(25_000)
-            );
-            assert!(
-                svg_exceeds_depth(&param_root_deep, MAX_SVG_DEPTH, MAX_SVG_BYTES),
-                "<!ENTITY % deep> depth bomb must be caught by svg_exceeds_depth before roxmltree"
             );
             assert!(svg_rgba(param_root_deep.as_bytes(), 8).is_err());
         })
@@ -792,9 +766,9 @@ fn svg_refuses_parameter_entity_and_attribute_expansion_and_sub_svg_entity_bombs
 
 #[test]
 fn svg_handles_three_node_reference_cycles_and_looping_xlink_href_without_overflow() {
-    // Run on a 2 MiB stack thread so any cycle-detection regression aborts instead of passing.
+    // Run on a 512 KiB stack thread so any cycle-detection regression aborts instead of passing.
     std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
+        .stack_size(512 * 1024)
         .spawn(|| {
             let cases: &[(&str, &str)] = &[
                 (
@@ -917,14 +891,11 @@ fn svg_handles_three_node_reference_cycles_and_looping_xlink_href_without_overfl
 }
 
 #[test]
-fn svg_wires_max_xml_depth_to_usvg_options_and_sub_svg_use_budget() {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::{Arc, OnceLock};
-
-    let root_opts = svg_options(Arc::new(OnceLock::new()), 0, Arc::new(AtomicUsize::new(0)), MAX_SVG_DEPTH);
-    let sub_opts = svg_options(Arc::new(OnceLock::new()), 1, Arc::new(AtomicUsize::new(0)), MAX_SUB_SVG_XML_DEPTH);
-    assert_eq!(root_opts.max_depth, MAX_SVG_DEPTH as u32);
-    assert_eq!(sub_opts.max_depth, MAX_SUB_SVG_XML_DEPTH as u32);
+fn svg_enforces_root_and_sub_svg_xml_depth_and_use_budget() {
+    let root_budget = CompileBudget::root();
+    let sub_budget = root_budget.for_sub_svg();
+    assert_eq!(root_budget.max_xml_depth, MAX_SVG_DEPTH);
+    assert_eq!(sub_budget.max_xml_depth, MAX_SUB_SVG_XML_DEPTH);
 
     let make_use_chain = |len: usize| -> String {
         let mut s = String::from(
@@ -937,9 +908,8 @@ fn svg_wires_max_xml_depth_to_usvg_options_and_sub_svg_use_budget() {
         s
     };
 
-    // Depth 140 fits within root MAX_SVG_DEPTH (512) but exceeds MAX_SUB_SVG_XML_DEPTH (128).
+    // Depth ~142 fits within root MAX_SVG_DEPTH (512) but exceeds MAX_SUB_SVG_XML_DEPTH (128).
     let chain_140 = make_use_chain(70); // each step adds <g> + <use> = 2 elements -> depth ~142
-    assert!(!svg_exceeds_depth(&chain_140, MAX_SUB_SVG_XML_DEPTH, MAX_SUB_SVG_BYTES));
     assert!(svg_rgba(chain_140.as_bytes(), 8).is_ok(), "depth ~142 <use> chain stays valid at root");
 
     let sub_too_deep = format!(
@@ -951,11 +921,14 @@ fn svg_wires_max_xml_depth_to_usvg_options_and_sub_svg_use_budget() {
     let err = svg_rgba(sub_too_deep.as_bytes(), 8).expect_err("sub-SVG <use> chain >128 must be refused");
     assert!(err.0.contains("128"), "expected sub-SVG depth cap error (128), got: {err}");
 
-    // Bypassing check_xml_use_budget, usvg::Options::max_depth enforces the same 128 cap directly.
-    let doc = resvg::usvg::roxmltree::Document::parse(&chain_140).unwrap();
+    // Directly compiling with the sub-SVG budget enforces the exact same 128 cap.
+    let sub_opts = SvgOptions {
+        budget: sub_budget,
+        ..SvgOptions::default()
+    };
     assert!(
-        resvg::usvg::Tree::from_xmltree(&doc, &sub_opts).is_err(),
-        "usvg::Options::max_depth must reject depth ~142 when set to 128"
+        rune_svg::compile_svg(chain_140.as_bytes(), &sub_opts).is_err(),
+        "rune-svg sub-SVG budget must reject depth ~142 when capped at 128"
     );
 
     // Shallow <use> chain inside a sub-SVG succeeds and renders green.

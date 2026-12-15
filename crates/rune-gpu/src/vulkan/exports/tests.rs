@@ -1,0 +1,495 @@
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::types::{
+    BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor, DeviceLostReason,
+    ErrorFilter, Extent3d, InstanceDescriptor, MapMode, PollType, QuerySetDescriptor, QueryType,
+    RequestAdapterOptions, TexelCopyBufferInfo, TexelCopyBufferLayout, TextureDimension,
+    TextureFormat, TextureUsages,
+};
+
+use super::{self as exports, util::DeviceExt as _};
+
+#[test]
+fn vulkan_exports_facade_copy_clear_query_and_deferred_destroy() {
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(
+        instance.request_adapter(&RequestAdapterOptions::default()),
+    ) else {
+        return;
+    };
+    let info = adapter.get_info();
+    assert_eq!(info.backend, crate::types::Backend::Vulkan);
+    let _props = adapter.pipeline_cache_props();
+
+    let (device, queue) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open vulkan device");
+    let (device2, _queue2) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open second vulkan device");
+    assert_ne!(device.key(), device2.key());
+    assert!(queue.get_timestamp_period() >= 0.0);
+
+    // Buffer init + clear_buffer + readback via exports::BufferSlice::map_async.
+    let buf = device.create_buffer_init(&exports::util::BufferInitDescriptor {
+        label: Some("init"),
+        contents: &[0xAAu8; 16],
+        usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+    });
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.clear_buffer(&buf, 4, Some(8));
+
+    // Texture-to-texture copy + readback verification.
+    let tex_desc = exports::TextureDescriptor {
+        label: Some("copy_src"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+        view_formats: &[],
+    };
+    let tex_src = device.create_texture(&tex_desc);
+    let tex_dst = device.create_texture(&tex_desc);
+    assert_eq!(tex_src.width(), 4);
+    assert_eq!(tex_src.height(), 4);
+    let pixels = vec![0x42u8; 4 * 4 * 4];
+    queue.write_texture(
+        tex_src.as_image_copy(),
+        &pixels,
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) },
+        tex_desc.size,
+    );
+    enc.copy_texture_to_texture(tex_src.as_image_copy(), tex_dst.as_image_copy(), tex_desc.size);
+    let tex_readback = device.create_buffer(&BufferDescriptor {
+        label: Some("tex_rb"),
+        size: 64,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    enc.copy_texture_to_buffer(
+        tex_dst.as_image_copy(),
+        TexelCopyBufferInfo {
+            buffer: &tex_readback,
+            layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) },
+        },
+        tex_desc.size,
+    );
+
+    // QuerySet creation + timestamp write + resolve.
+    let qs = device.create_query_set(&QuerySetDescriptor {
+        label: Some("ts"),
+        ty: QueryType::Timestamp,
+        count: 2,
+    });
+    let query_buf = device.create_buffer(&BufferDescriptor {
+        label: Some("q_dst"),
+        size: 16,
+        usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    enc.write_timestamp(&qs, 0);
+    enc.resolve_query_set(&qs, 0..1, &query_buf, 0);
+
+    let mapped_ok = Arc::new(AtomicBool::new(false));
+    let mapped_ok2 = Arc::clone(&mapped_ok);
+    enc.map_buffer_on_submit(&buf, MapMode::Read, .., move |res| {
+        assert!(res.is_ok());
+        mapped_ok2.store(true, Ordering::Release);
+    });
+    let idx = queue.submit([enc.finish()]);
+    device
+        .poll(PollType::Wait {
+            submission_index: Some(idx),
+            timeout: Some(core::time::Duration::from_secs(5)),
+        })
+        .expect("poll wait");
+    device.poll(PollType::Poll).expect("poll callbacks");
+    assert!(mapped_ok.load(Ordering::Acquire));
+
+    {
+        let view = buf.slice(..).get_mapped_range().expect("mapped view");
+        assert_eq!(&view[0..4], &[0xAA; 4]);
+        assert_eq!(&view[4..12], &[0x00; 8]);
+        assert_eq!(&view[12..16], &[0xAA; 4]);
+    }
+    buf.unmap();
+
+    // ErrorScopeGuard + deferred destroy on poll.
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let _bad = device.create_query_set(&QuerySetDescriptor {
+        label: Some("zero"),
+        ty: QueryType::Occlusion,
+        count: 0,
+    });
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
+
+    let lost_reason = Arc::new(Mutex::new(None::<DeviceLostReason>));
+    let lr2 = Arc::clone(&lost_reason);
+    device.set_device_lost_callback(Box::new(move |r, _| {
+        *lr2.lock().unwrap() = Some(r);
+    }));
+    device.destroy();
+    assert!(!device.is_lost());
+    device.poll(PollType::Poll).expect("poll destroy");
+    assert!(device.is_lost());
+    assert_eq!(*lost_reason.lock().unwrap(), Some(DeviceLostReason::Destroyed));
+}
+#[test]
+fn vulkan_exports_offscreen_render_readback_forget_lifetime_and_validation() {
+    use crate::types::{Color, LoadOp, Operations, StoreOp, TextureViewDescriptor};
+
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(
+        instance.request_adapter(&RequestAdapterOptions::default()),
+    ) else {
+        return;
+    };
+    let (device, queue) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open vulkan device");
+
+    // 1. Real offscreen render pass clearing to (0, 255, 0, 255) using forget_lifetime() + readback!
+    let target = device.create_texture(&exports::TextureDescriptor {
+        label: Some("rt"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&TextureViewDescriptor::default());
+    let readback = device.create_buffer(&BufferDescriptor {
+        label: Some("rb"),
+        size: 4 * 4 * 4,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[],
+    });
+    let bg = device.create_bind_group(&exports::BindGroupDescriptor {
+        label: None,
+        layout: &bgl,
+        entries: &[],
+    });
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut rp: exports::RenderPass<'static> = enc
+            .begin_render_pass(&exports::RenderPassDescriptor {
+                label: Some("clear_green"),
+                color_attachments: &[Some(exports::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::GREEN),
+                        store: StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            })
+            .forget_lifetime();
+        rp.set_bind_group(0, None, &[]);
+        let _ = &bg;
+    }
+    enc.copy_texture_to_buffer(
+        target.as_image_copy(),
+        TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+        },
+        Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+    );
+    let idx = queue.submit([enc.finish()]);
+    device
+        .poll(PollType::Wait {
+            submission_index: Some(idx),
+            timeout: Some(core::time::Duration::from_secs(5)),
+        })
+        .expect("wait render");
+    let mapped = Arc::new(AtomicBool::new(false));
+    let m2 = Arc::clone(&mapped);
+    readback.slice(..).map_async(MapMode::Read, move |r| {
+        assert!(r.is_ok());
+        m2.store(true, Ordering::Release);
+    });
+    device.poll(PollType::Poll).expect("poll map");
+    assert!(mapped.load(Ordering::Acquire));
+    {
+        let bytes = readback.slice(..).get_mapped_range().expect("mapped pixels");
+        for px in bytes.chunks_exact(4) {
+            assert_eq!(px, &[0, 255, 0, 255], "expected green render target clear");
+        }
+    }
+    readback.unmap();
+
+    // 2. P0-5 validation: OOB copy_texture_to_texture and unwritten resolve_query_set report errors!
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let mut bad_enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    bad_enc.copy_texture_to_texture(
+        target.as_image_copy(),
+        target.as_image_copy(),
+        Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+    );
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
+
+    let scope2 = device.push_error_scope(ErrorFilter::Validation);
+    let unwritten_qs = device.create_query_set(&QuerySetDescriptor {
+        label: Some("unwritten"),
+        ty: QueryType::Timestamp,
+        count: 2,
+    });
+    let q_dst = device.create_buffer(&BufferDescriptor {
+        label: Some("q_dst"),
+        size: 256,
+        usage: BufferUsages::QUERY_RESOLVE,
+        mapped_at_creation: false,
+    });
+    bad_enc.resolve_query_set(&unwritten_qs, 0..1, &q_dst, 0);
+    assert!(rune_core::task::block_on(scope2.pop()).is_some());
+    drop(bad_enc);
+}
+fn spirv_fullscreen_tri_vs() -> Vec<u32> {
+    const fn op(len: u32, code: u32) -> u32 { (len << 16) | code }
+    vec![
+        0x0723_0203, 0x0001_0000, 0, 35, 0,
+        op(2, 17), 1,                                         // OpCapability Shader
+        op(3, 14), 0, 1,                                      // OpMemoryModel Logical GLSL450
+        op(7, 15), 0, 4, 0x6d5f_7376, 0x006e_6961, 23, 24,    // OpEntryPoint Vertex %4 "vs_main" %23 %24
+        op(3, 71), 30, 2,                                     // OpDecorate %30 Block
+        op(5, 72), 30, 0, 11, 0,                              // OpMemberDecorate %30 0 BuiltIn Position
+        op(4, 71), 24, 11, 42,                                // OpDecorate %24 BuiltIn VertexIndex
+        op(2, 19), 1,                                         // %1 = OpTypeVoid
+        op(3, 33), 2, 1,                                      // %2 = OpTypeFunction %1
+        op(3, 22), 6, 32,                                     // %6 = OpTypeFloat 32
+        op(4, 23), 7, 6, 4,                                   // %7 = OpTypeVector %6 4
+        op(4, 21), 8, 32, 0,                                  // %8 = OpTypeInt 32 0
+        op(4, 43), 8, 9, 3,                                   // %9 = OpConstant %8 3
+        op(4, 28), 10, 7, 9,                                  // %10 = OpTypeArray %7 %9
+        op(4, 32), 11, 7, 10,                                 // %11 = OpTypePointer Function %10
+        op(4, 32), 12, 7, 7,                                  // %12 = OpTypePointer Function %7
+        op(4, 32), 13, 3, 7,                                  // %13 = OpTypePointer Output %7
+        op(4, 32), 14, 1, 8,                                  // %14 = OpTypePointer Input %8
+        op(3, 30), 30, 7,                                     // %30 = OpTypeStruct %7
+        op(4, 32), 31, 3, 30,                                 // %31 = OpTypePointer Output %30
+        op(4, 43), 6, 15, (-1.0_f32).to_bits(),               // %15 = -1.0
+        op(4, 43), 6, 16, 3.0_f32.to_bits(),                  // %16 = 3.0
+        op(4, 43), 6, 17, 0.0_f32.to_bits(),                  // %17 = 0.0
+        op(4, 43), 6, 18, 1.0_f32.to_bits(),                  // %18 = 1.0
+        op(4, 43), 8, 32, 0,                                  // %32 = 0u32
+        op(7, 44), 7, 19, 15, 15, 17, 18,                     // %19 = vec4(-1, -1, 0, 1)
+        op(7, 44), 7, 20, 16, 15, 17, 18,                     // %20 = vec4( 3, -1, 0, 1)
+        op(7, 44), 7, 21, 15, 16, 17, 18,                     // %21 = vec4(-1,  3, 0, 1)
+        op(6, 44), 10, 22, 19, 20, 21,                        // %22 = [%19, %20, %21]
+        op(4, 59), 31, 23, 3,                                 // %23 = OpVariable %31 Output
+        op(4, 59), 14, 24, 1,                                 // %24 = OpVariable %14 Input
+        op(5, 54), 1, 4, 0, 2,                                // %4 = OpFunction %1 None %2
+        op(2, 248), 5,                                        // %5 = OpLabel
+        op(5, 59), 11, 25, 7, 22,                             // %25 = OpVariable %11 Function %22
+        op(4, 61), 8, 26, 24,                                 // %26 = OpLoad %8 %24
+        op(5, 65), 12, 27, 25, 26,                            // %27 = OpAccessChain %12 %25 %26
+        op(4, 61), 7, 28, 27,                                 // %28 = OpLoad %7 %27
+        op(5, 65), 13, 33, 23, 32,                            // %33 = OpAccessChain %13 %23 %32
+        op(3, 62), 33, 28,                                    // OpStore %33 %28
+        op(1, 253),                                           // OpReturn
+        op(1, 56),                                            // OpFunctionEnd
+    ]
+}
+
+fn spirv_solid_green_fs() -> Vec<u32> {
+    const fn op(len: u32, code: u32) -> u32 { (len << 16) | code }
+    vec![
+        0x0723_0203, 0x0001_0000, 0, 14, 0,
+        op(2, 17), 1,                                         // OpCapability Shader
+        op(3, 14), 0, 1,                                      // OpMemoryModel Logical GLSL450
+        op(6, 15), 4, 4, 0x6d5f_7366, 0x006e_6961, 11,        // OpEntryPoint Fragment %4 "fs_main" %11
+        op(3, 16), 4, 7,                                      // OpExecutionMode %4 OriginUpperLeft
+        op(4, 71), 11, 30, 0,                                 // OpDecorate %11 Location 0
+        op(2, 19), 1,                                         // %1 = OpTypeVoid
+        op(3, 33), 2, 1,                                      // %2 = OpTypeFunction %1
+        op(3, 22), 6, 32,                                     // %6 = OpTypeFloat 32
+        op(4, 23), 7, 6, 4,                                   // %7 = OpTypeVector %6 4
+        op(4, 32), 8, 3, 7,                                   // %8 = OpTypePointer Output %7
+        op(4, 43), 6, 9, 0.0_f32.to_bits(),                   // %9 = 0.0
+        op(4, 43), 6, 10, 1.0_f32.to_bits(),                  // %10 = 1.0
+        op(4, 59), 8, 11, 3,                                  // %11 = OpVariable %8 Output
+        op(7, 44), 7, 12, 9, 10, 9, 10,                       // %12 = vec4(0, 1, 0, 1)
+        op(5, 54), 1, 4, 0, 2,                                // %4 = OpFunction %1 None %2
+        op(2, 248), 5,                                        // %5 = OpLabel
+        op(3, 62), 11, 12,                                    // OpStore %11 %12
+        op(1, 253),                                           // OpReturn
+        op(1, 56),                                            // OpFunctionEnd
+    ]
+}
+
+#[test]
+fn vulkan_exports_real_pipeline_draw_green_over_red_active_pass_push_constants_and_abandoned_query() {
+    use crate::types::{
+        Color, ColorTargetState, ColorWrites, LoadOp, MultisampleState, Operations,
+        PipelineCompilationOptions, PrimitiveState, StoreOp, TextureViewDescriptor,
+    };
+
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(
+        instance.request_adapter(&RequestAdapterOptions::default()),
+    ) else {
+        return;
+    };
+    let (device, queue) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open vulkan device");
+
+    // P0-3: Oversized push-constant range must be rejected by create_pipeline_layout!
+    let scope_pc = device.push_error_scope(ErrorFilter::Validation);
+    let _bad_pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: Some("oversized_pc"),
+        bind_group_layouts: &[],
+        immediate_size: device.limits().max_immediate_size.saturating_add(64),
+    });
+    assert!(rune_core::task::block_on(scope_pc.pop()).is_some());
+
+    // P1-2: Abandoned encoder writing a timestamp must NOT mark the query written globally!
+    let qs = device.create_query_set(&QuerySetDescriptor {
+        label: Some("abandoned_ts"),
+        ty: QueryType::Timestamp,
+        count: 2,
+    });
+    let q_dst = device.create_buffer(&BufferDescriptor {
+        label: Some("q_dst"),
+        size: 16,
+        usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    {
+        let mut abandoned = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        abandoned.write_timestamp(&qs, 0);
+        drop(abandoned);
+    }
+    let scope_q = device.push_error_scope(ErrorFilter::Validation);
+    let mut enc_q = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc_q.resolve_query_set(&qs, 0..1, &q_dst, 0);
+    assert!(rune_core::task::block_on(scope_q.pop()).is_some());
+
+    // Real SPIR-V fullscreen-triangle pipeline draw (solid green over red clear) + readback!
+    let vs_words = spirv_fullscreen_tri_vs();
+    let fs_words = spirv_solid_green_fs();
+    let vs = super::resources::ShaderModule {
+        raw: Some(Arc::new(
+            device.0.create_shader_spv(&vs_words).expect("create SPIR-V VS"),
+        )),
+        wgsl_source: None,
+    };
+    let fs = super::resources::ShaderModule {
+        raw: Some(Arc::new(
+            device.0.create_shader_spv(&fs_words).expect("create SPIR-V FS"),
+        )),
+        wgsl_source: None,
+    };
+    let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: Some("draw_pl"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
+        label: Some("green_tri"),
+        layout: Some(&pl),
+        vertex: exports::VertexState {
+            module: &vs,
+            entry_point: Some("vs_main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        fragment: Some(exports::FragmentState {
+            module: &fs,
+            entry_point: Some("fs_main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &[Some(ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let target = device.create_texture(&exports::TextureDescriptor {
+        label: Some("rt_draw"),
+        size: Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&TextureViewDescriptor::default());
+    let readback = device.create_buffer(&BufferDescriptor {
+        label: Some("rb_draw"),
+        size: 8 * 8 * 4,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut rp: exports::RenderPass<'static> = enc
+            .begin_render_pass(&exports::RenderPassDescriptor {
+                label: Some("draw_green_over_red"),
+                color_attachments: &[Some(exports::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::RED),
+                        store: StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            })
+            .forget_lifetime();
+        // P0-4: encoder commands while a forget_lifetime pass is active report Validation!
+        let scope_lock = device.push_error_scope(ErrorFilter::Validation);
+        enc.clear_buffer(&readback, 0, Some(4));
+        assert!(rune_core::task::block_on(scope_lock.pop()).is_some());
+
+        rp.set_pipeline(&pipeline);
+        rp.draw(0..3, 0..1);
+    }
+    enc.copy_texture_to_buffer(
+        target.as_image_copy(),
+        TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(32),
+                rows_per_image: Some(8),
+            },
+        },
+        Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+    );
+    enc.map_buffer_on_submit(&readback, MapMode::Read, .., |r| assert!(r.is_ok()));
+    queue.submit([enc.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll draw");
+    device.poll(PollType::Poll).expect("poll map");
+    {
+        let bytes = readback.slice(..).get_mapped_range().expect("mapped pixels");
+        let off = (4 * 8 + 4) * 4;
+        assert_eq!(&bytes[off..off + 4], &[0, 255, 0, 255], "expected drawn green center pixel");
+    }
+    readback.unmap();
+}

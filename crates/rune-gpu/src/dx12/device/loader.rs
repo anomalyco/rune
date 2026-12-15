@@ -4,10 +4,9 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::num::NonZeroU64;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Foundation::{FALSE, HMODULE};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, ID3DBlob};
@@ -20,15 +19,43 @@ use crate::d3d11_interop::load_system_dll;
 use crate::dx12::Dx12Error;
 use crate::types;
 
-/// Monotonic process-wide identifier for a concrete [`Dx12Device`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct DeviceKey(pub NonZeroU64);
+pub use crate::types::DeviceKey;
 
-impl DeviceKey {
-    pub(super) fn next() -> Self {
-        static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-        Self(NonZeroU64::new(id).unwrap_or(NonZeroU64::MIN))
+/// Live atomic resource counters reported via `Device::get_internal_counters`.
+#[derive(Default)]
+pub(crate) struct Dx12Counters {
+    pub(crate) buffers: Arc<AtomicIsize>,
+    pub(crate) textures: Arc<AtomicIsize>,
+    pub(crate) texture_views: Arc<AtomicIsize>,
+    pub(crate) bind_groups: Arc<AtomicIsize>,
+    pub(crate) render_pipelines: Arc<AtomicIsize>,
+}
+
+impl Dx12Counters {
+    pub(crate) fn snapshot(&self) -> types::InternalCounters {
+        let c = types::InternalCounters::default();
+        c.hal.buffers.set(self.buffers.load(Ordering::Relaxed));
+        c.hal.textures.set(self.textures.load(Ordering::Relaxed));
+        c.hal.texture_views.set(self.texture_views.load(Ordering::Relaxed));
+        c.hal.bind_groups.set(self.bind_groups.load(Ordering::Relaxed));
+        c.hal.render_pipelines.set(self.render_pipelines.load(Ordering::Relaxed));
+        c
+    }
+}
+
+/// RAII live resource counter guard for DX12 resources.
+pub(crate) struct Dx12Live(Arc<AtomicIsize>);
+
+impl Dx12Live {
+    pub(crate) fn new(counter: &Arc<AtomicIsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for Dx12Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -380,50 +407,5 @@ impl CommandSignatures {
                 size_of::<types::DispatchIndirectArgs>(),
             )?,
         })
-    }
-}
-
-pub(crate) struct ErrorScope {
-    pub(crate) filter: types::ErrorFilter,
-    pub(crate) error: Option<types::Error>,
-}
-
-type UncapturedCb = Arc<dyn Fn(types::Error) + Send + Sync>;
-
-pub(crate) struct ErrorState {
-    pub(crate) error_gen: AtomicU64,
-    pub(crate) scopes: Mutex<Vec<ErrorScope>>,
-    pub(crate) uncaptured: Mutex<Option<UncapturedCb>>,
-}
-
-impl ErrorState {
-    pub(crate) fn new() -> Self {
-        Self {
-            error_gen: AtomicU64::new(0),
-            scopes: Mutex::new(Vec::new()),
-            uncaptured: Mutex::new(None),
-        }
-    }
-
-    pub(crate) fn record(&self, err: types::Error) {
-        self.error_gen.fetch_add(1, Ordering::AcqRel);
-        let filter = match &err {
-            types::Error::OutOfMemory { .. } => types::ErrorFilter::OutOfMemory,
-            types::Error::Validation { .. } => types::ErrorFilter::Validation,
-            types::Error::Internal { .. } => types::ErrorFilter::Internal,
-        };
-        {
-            let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(scope) = scopes.iter_mut().rev().find(|s| s.filter == filter) {
-                if scope.error.is_none() {
-                    scope.error = Some(err);
-                }
-                return;
-            }
-        }
-        let cb = self.uncaptured.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(cb) = cb {
-            cb(err);
-        }
     }
 }

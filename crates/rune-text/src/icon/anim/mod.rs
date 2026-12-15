@@ -1,7 +1,7 @@
 //! Monochrome SMIL SVG icon animation evaluator and double-buffered glyph-atlas tile cache.
 //!
 //! Only monochrome (`currentColor`) icons animate. Multi-colour icons stay static via
-//! [`super::color`] (avoiding per-frame `usvg` parsing/rendering on the UI thread).
+//! [`super::color`] (avoiding per-frame SVG parsing/rendering on the UI thread).
 //!
 //! Each live animated icon uses a pair of `(px + 2) × (px + 2)` slots in the glyph atlas
 //! (`Atlas::put_bordered` / `Atlas::write_bordered`) and flips between them **only** when the

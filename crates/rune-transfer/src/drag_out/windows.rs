@@ -64,12 +64,6 @@ impl Drop for DragGuard {
     }
 }
 
-fn message() -> u32 {
-    static MESSAGE: OnceLock<u32> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *MESSAGE.get_or_init(|| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(wide("Rune::DragOut").as_ptr()) })
-}
-
 #[doc(hidden)]
 pub fn begin(
     hwnd: usize,
@@ -77,30 +71,33 @@ pub fn begin(
     start: DragOutStart,
     picture: Option<DragImage>,
     set_drop_target_muted: fn(bool),
+    post_deferred: impl FnOnce(Box<dyn FnOnce(bool)>) -> bool,
     done: Done,
 ) {
     // Refuse re-entrant drag loops while `DoDragDrop` is already on the stack.
     if DRAGGING.with(Cell::get) { return done(DragOutcome::Cancelled); }
     let id = NEXT_DRAG.fetch_add(1, Ordering::Relaxed);
     let pending = Pending { hwnd, id, start, picture, done, scale, set_drop_target_muted };
-    use windows_sys::Win32::UI::Shell::{RemoveWindowSubclass, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
-    // One drag at a time: remove any earlier window's pending subclass and cancel it.
+    // One drag at a time: replace and cancel any earlier pending session.
     if let Some(old) = PENDING.with(|p| p.borrow_mut().replace(pending)) {
-        // SAFETY: removes the old drag's subclass if its window is still live.
-        unsafe {
-            if IsWindow(old.hwnd as _) != 0 {
-                RemoveWindowSubclass(old.hwnd as _, Some(procedure), old.id);
-            }
-        }
         (old.done)(DragOutcome::Cancelled);
     }
-    // SAFETY: Win32 calls on a live window this thread owns; the subclass keeps no pointer.
-    let posted = unsafe {
-        SetWindowSubclass(hwnd as _, Some(procedure), id, 0) != 0
-            && (PostMessageW(hwnd as _, message(), id, 0) != 0
-                || { RemoveWindowSubclass(hwnd as _, Some(procedure), id); false })
-    };
+    let posted = post_deferred(Box::new(move |live| {
+        if live {
+            run(hwnd, id);
+        } else if let Some(p) = PENDING.with(|p| {
+            let mut slot = p.borrow_mut();
+            slot.as_ref()
+                .is_some_and(|cur| cur.hwnd == hwnd && cur.id == id)
+                .then(|| slot.take())
+                .flatten()
+        }) {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (p.done)(DragOutcome::Cancelled)
+            }))
+            .ok();
+        }
+    }));
     if !posted
         && let Some(p) = PENDING.with(|p| {
             let mut slot = p.borrow_mut();
@@ -109,27 +106,6 @@ pub fn begin(
     {
         (p.done)(DragOutcome::Cancelled);
     }
-}
-
-unsafe extern "system" fn procedure(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, w: usize, l: isize, id: usize, _: usize) -> isize {
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
-    if (msg == message() && w == id) || msg == WM_NCDESTROY {
-        // SAFETY: removes this subclass from the window it was set on.
-        unsafe { RemoveWindowSubclass(hwnd, Some(procedure), id) };
-        if msg == message() {
-            run(hwnd as usize, id);
-            return 0;
-        }
-        if let Some(p) = PENDING.with(|p| {
-            let mut slot = p.borrow_mut();
-            slot.as_ref().is_some_and(|cur| cur.hwnd == hwnd as usize && cur.id == id).then(|| slot.take()).flatten()
-        }) {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (p.done)(DragOutcome::Cancelled))).ok();
-        }
-    }
-    // SAFETY: passes every other message on.
-    unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
 
 /// Runs the pending session to its end and reports how it ended.

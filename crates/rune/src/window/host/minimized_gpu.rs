@@ -182,7 +182,7 @@ impl Host {
         if self
             .gpu
             .as_ref()
-            .is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu)
+            .is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == rune_gpu::DeviceType::Cpu)
         {
             GpuMode::Software
         } else {

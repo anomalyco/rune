@@ -27,9 +27,9 @@ pub struct GroundFill {
 /// Target geometry and format metadata for a cleared render pass.
 #[derive(Clone, Copy, Debug)]
 pub struct PassTarget {
-    pub renderer_format: wgpu::TextureFormat,
-    pub pass_format: wgpu::TextureFormat,
-    pub tex_format: wgpu::TextureFormat,
+    pub renderer_format: rune_gpu::TextureFormat,
+    pub pass_format: rune_gpu::TextureFormat,
+    pub tex_format: rune_gpu::TextureFormat,
     pub viewport: (u32, u32),
     pub tex_size: (u32, u32),
     pub plain_tex: bool,
@@ -39,8 +39,8 @@ pub struct PassTarget {
 /// `srgb_blend == true`, while `*Srgb` and linear wide-colour / 10-bit targets (`Rgba16Float`,
 /// `Rgb10a2Unorm`) pair strictly with `srgb_blend == false` (linear light).
 #[inline]
-pub const fn format_matches_blend(format: wgpu::TextureFormat, srgb_blend: bool) -> bool {
-    use wgpu::TextureFormat as F;
+pub const fn format_matches_blend(format: rune_gpu::TextureFormat, srgb_blend: bool) -> bool {
+    use rune_gpu::TextureFormat as F;
     match format {
         F::Bgra8Unorm | F::Rgba8Unorm => srgb_blend,
         F::Bgra8UnormSrgb | F::Rgba8UnormSrgb | F::Rgba16Float | F::Rgb10a2Unorm => !srgb_blend,
@@ -110,7 +110,7 @@ pub fn ground_of(
 /// Returns whether `clear` matches `ground` bit-for-bit (`f64::to_bits` exact equality, so
 /// `+0.0` and `-0.0` stay distinct on floating-point targets such as `Rgba16Float`).
 #[inline]
-pub fn clear_matches_ground(clear: wgpu::Color, ground: [f32; 4]) -> bool {
+pub fn clear_matches_ground(clear: rune_gpu::Color, ground: [f32; 4]) -> bool {
     [clear.r, clear.g, clear.b, clear.a]
         .into_iter()
         .zip(ground)
@@ -125,13 +125,13 @@ pub fn cleared_ground_range(
     target: PassTarget,
     has_active_surfaces: bool,
     vertex_entry_is_vs: bool,
-    load: &wgpu::LoadOp<wgpu::Color>,
+    load: &rune_gpu::LoadOp<rune_gpu::Color>,
     range: Range<u32>,
 ) -> Range<u32> {
     if has_active_surfaces || !vertex_entry_is_vs || range.start != 0 || range.end == 0 {
         return range;
     }
-    let (wgpu::LoadOp::Clear(clear), Some(ground)) = (load, ground) else {
+    let (rune_gpu::LoadOp::Clear(clear), Some(ground)) = (load, ground) else {
         return range;
     };
     // `wgpu::TextureView` does not expose its view format, so require exact texture-to-pass format
@@ -159,9 +159,9 @@ impl Renderer {
     #[inline]
     pub fn cleared_range(
         &self,
-        view: &wgpu::TextureView,
-        load: &wgpu::LoadOp<wgpu::Color>,
-        format: wgpu::TextureFormat,
+        view: &rune_gpu::TextureView,
+        load: &rune_gpu::LoadOp<rune_gpu::Color>,
+        format: rune_gpu::TextureFormat,
         range: Range<u32>,
     ) -> Range<u32> {
         let has_active_surfaces = self.has_active_surfaces();
@@ -173,7 +173,7 @@ impl Renderer {
             tex_format: tex.format(),
             viewport: (vw, vh),
             tex_size: (tex.width(), tex.height()),
-            plain_tex: tex.dimension() == wgpu::TextureDimension::D2
+            plain_tex: tex.dimension() == rune_gpu::TextureDimension::D2
                 && tex.sample_count() == 1
                 && tex.mip_level_count() == 1,
         };

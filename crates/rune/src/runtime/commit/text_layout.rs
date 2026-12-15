@@ -47,28 +47,32 @@ pub(crate) const FIT_SLACK: f32 = 1.0 / 256.0;
 
 /// How far a single-line field's text shifts left (device px) so its caret stays inside
 /// `visible` device px. Unfocused fields rest at their start, like a native text field.
-pub(in crate::runtime) fn single_line_scroll(scrolls: &mut HashMap<String, f32>, path: &str, inp: &crate::el::InputSpec, content: &str, layout: TextFlow<'_>, s: f32, visible: f32) -> f32 {
-    if !inp.edit.focused {
-        scrolls.remove(path);
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn single_line_scroll(edit: &mut selection::caret::TextInputState, text: &TextSystem, path: &str, inp: &crate::el::InputSpec, content: &str, laid: &TextLayout, redacted: bool, keep_unfocused: bool, s: f32, visible: f32) -> f32 {
+    if !inp.edit.focused && !keep_unfocused {
+        edit.input_scroll.remove(path);
         return 0.0;
     }
-    let scroll = single_line_offset(scrolls.get(path).copied().unwrap_or(0.0), inp, content, layout, s, visible);
-    match scrolls.get_mut(path) {
+    let prev = edit.single_line_scroll(path);
+    let scroll = single_line_offset(prev, inp, content, laid, redacted, text, edit, s, visible);
+    match edit.input_scroll.get_mut(path) {
         Some(v) => *v = scroll / s,
         None => {
-            scrolls.insert(path.to_owned(), scroll / s);
+            edit.input_scroll.insert(path.to_owned(), scroll / s);
         }
     }
     scroll
 }
 
 /// [`single_line_scroll`] for a focused field, from its previous shift `prev` in points.
-pub(in crate::runtime) fn single_line_offset(prev: f32, inp: &crate::el::InputSpec, content: &str, layout: TextFlow<'_>, s: f32, visible: f32) -> f32 {
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn single_line_offset(prev: f32, inp: &crate::el::InputSpec, content: &str, laid: &TextLayout, redacted: bool, text: &TextSystem, edit: &selection::caret::TextInputState, s: f32, visible: f32) -> f32 {
+    let layout = laid.view();
     let style = inp.caret_style;
     let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
     let caret_w = if style.is_some() { (width_pt * s).round().max(1.0) } else { (1.5 * s).round() };
     let half = crate::runtime::paint::helpers::caret_center_offset_px(style, caret_w);
-    let cx = layout.caret(caret_index(&inp.edit, content), Affinity::Downstream, width_pt * s).x0 as f32;
+    let cx = edit.single_line_caret_box(text, laid, inp, redacted, caret_index(&inp.edit, content), Affinity::Downstream, width_pt * s).x0;
     // A right-to-left field runs from its right edge: measure from there and shift rightward.
     let (cx, sign) = match layout.flow() {
         crate::el::Flow::Ltr => (cx, 1.0),
@@ -98,12 +102,12 @@ pub(crate) fn caret_index(e: &crate::edit::TextEdit, content: &str) -> usize {
 }
 
 /// Parley line alignment for a text node: only wrapped text aligns per line.
-pub(in crate::runtime) fn line_alignment(spec: &TextSpec) -> parley::Alignment {
+pub(in crate::runtime) fn line_alignment(spec: &TextSpec) -> crate::text::Alignment {
     match spec.align {
-        _ if spec.wrap && spec.justify => parley::Alignment::Justify,
-        Align::Center if spec.wrap => parley::Alignment::Center,
-        Align::End if spec.wrap => parley::Alignment::End,
-        _ => parley::Alignment::Start,
+        _ if spec.wrap && spec.justify => crate::text::Alignment::Justify,
+        Align::Center if spec.wrap => crate::text::Alignment::Center,
+        Align::End if spec.wrap => crate::text::Alignment::End,
+        _ => crate::text::Alignment::Start,
     }
 }
 
@@ -140,7 +144,7 @@ fn layout_wrap_width(flow: TextFlow<'_>) -> Option<f32> {
 /// differences stay pinned flush to `x1`.
 pub(in crate::runtime) fn text_x_flow(spec: &TextSpec, x0: f32, x1: f32, width: f32, flow: TextFlow<'_>, to_box: f32) -> f32 {
     let dir = flow.flow();
-    if line_alignment(spec) != parley::Alignment::Start {
+    if line_alignment(spec) != crate::text::Alignment::Start {
         return x0;
     }
     if dir == crate::el::Flow::Rtl && spec.wrap {
@@ -155,7 +159,7 @@ pub(in crate::runtime) fn text_x_flow(spec: &TextSpec, x0: f32, x1: f32, width: 
 /// [`text_x_flow`] to align against the layout's wrap advance rather than `full_width`.
 pub(in crate::runtime) fn text_x(spec: &TextSpec, x0: f32, x1: f32, width: f32, flow: crate::el::Flow) -> f32 {
     use crate::el::Flow;
-    if line_alignment(spec) != parley::Alignment::Start || (flow == Flow::Rtl && spec.wrap) {
+    if line_alignment(spec) != crate::text::Alignment::Start || (flow == Flow::Rtl && spec.wrap) {
         return x0;
     }
     match (spec.align, flow) {
@@ -592,7 +596,7 @@ pub(in crate::runtime) fn can_keep_reused_text_layout(
         // When `node` was moved directly from `old` (`old.is_moved_stub()`) with no active
         // reflow, both `layout` and `elided` were already computed at width `w`, `scale`, and
         // `text_epoch` (`leaf_measure` never stores un-elided single-line layouts onto reused
-        // nodes), so re-checking `parley::Layout` line widths is unnecessary.
+        // nodes), so re-checking `BrokenParagraph` line widths is unnecessary.
         if (!old.is_moved_stub() || reflow.is_some())
             && !spec.wrap
             && node.elided.is_none()
@@ -703,7 +707,7 @@ pub(in crate::runtime) fn placeholder_options(
     inp: &crate::el::InputSpec,
     wraps: bool,
 ) -> crate::text::RichLayoutOptions {
-    let pl_align = if wraps { line_alignment(spec) } else { parley::Alignment::Start };
+    let pl_align = if wraps { line_alignment(spec) } else { crate::text::Alignment::Start };
     // A by-paragraph field's placeholder is a `dir="auto"` text of its own, as
     // Desktop's composer draws it: in its own direction, its field's padding with it.
     let own = !inp.single_line && spec.by_paragraph_for(spec.display_str(Some(inp)), true);
@@ -744,7 +748,7 @@ pub(in crate::runtime) fn placeholder_measure_key(
     h.finish() | 1
 }
 
-fn clamped_style_height(l: &Layout<Ink>, style: crate::TextStyle, spec: &TextSpec, scale: f32) -> f32 {
+fn clamped_style_height(l: &BrokenParagraph, style: crate::TextStyle, spec: &TextSpec, scale: f32) -> f32 {
     let full = crate::text::spec_height_with_mode(l, style, scale, spec.exact_lines, spec.cold.line_height_mode);
     match (spec.max_lines as usize).checked_sub(1).and_then(|last| l.lines().nth(last)).filter(|_| l.len() > spec.max_lines as usize) {
         Some(line) => line.metrics().block_max_coord.ceil().min(full),
@@ -753,7 +757,7 @@ fn clamped_style_height(l: &Layout<Ink>, style: crate::TextStyle, spec: &TextSpe
 }
 
 /// The height (device px) of `l` as `spec` shows it: its first `max_lines` lines when set.
-pub(in crate::runtime) fn clamped_height(l: &Layout<Ink>, spec: &TextSpec, scale: f32) -> f32 {
+pub(in crate::runtime) fn clamped_height(l: &BrokenParagraph, spec: &TextSpec, scale: f32) -> f32 {
     clamped_style_height(l, spec.style, spec, scale)
 }
 #[cfg(test)]

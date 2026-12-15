@@ -414,6 +414,7 @@ fn tier_crossing_multicaret_concurrent_editors_secure_and_rest_trim() {
                 explicit_width: None,
                 active_line: Some(10),
                 wrap_width: None,
+                wrap_pending: false,
                 wrap_anywhere: false,
                 line_starts: None,
                 format_numbers: true,
@@ -499,6 +500,7 @@ fn gutter_plan_uniform_fast_path_matches_general_path_across_digit_boundaries() 
                     explicit_width: None,
                     active_line: Some(active_line),
                     wrap_width: None,
+                    wrap_pending: false,
                     wrap_anywhere: false,
                     line_starts: None,
                     format_numbers: true,
@@ -562,6 +564,183 @@ fn gutter_plan_uniform_fast_path_matches_general_path_across_digit_boundaries() 
         assert_eq!(pk.total_rows(), 300 + 30);
         let back_u = pk.splice_range(0, 0, 16, &[1u32; 16]);
         assert!(back_u.is_uniform_one() && back_u.estimated_bytes() == 0);
+    })
+    .join()
+    .unwrap();
+}
+
+fn oracle_from_measure_line_metrics(
+    display_text: &str,
+    line_count: usize,
+    style: TextStyle,
+    wrap_width: Option<f32>,
+    wrap_anywhere: bool,
+    line_starts: Option<&[usize]>,
+) -> CachedLineMetrics {
+    use std::collections::HashMap;
+    let line_starts = line_starts.filter(|s| !s.is_empty());
+    let line_count = line_starts.map_or(line_count, <[usize]>::len).max(1);
+    let line_px = style.line_px();
+    if display_text.is_empty() {
+        return CachedLineMetrics::empty_uniform(line_count, line_px);
+    }
+    let opts = super::measure::layout_options(wrap_width, wrap_anywhere);
+    let lines = rune::text::measure_line_metrics_with(display_text, style, wrap_width, opts);
+    let mut per_line: Vec<Vec<f32>> = vec![Vec::new(); line_count];
+    let bytes = display_text.as_bytes();
+    if let Some(starts) = line_starts {
+        let base = starts[0];
+        let last_rel = starts[starts.len() - 1].saturating_sub(base);
+        let trailing_nl = bytes.last() == Some(&b'\n');
+        let mut logical = 0usize;
+        for line in lines {
+            let start = line.range.start.min(bytes.len());
+            if line.range.is_empty() && start == bytes.len() && trailing_nl && last_rel < bytes.len() {
+                continue;
+            }
+            while logical + 1 < starts.len() && starts[logical + 1].saturating_sub(base) <= start {
+                logical += 1;
+            }
+            let h = if line.line_height.is_finite() && line.line_height > 0.0 {
+                line.line_height
+            } else {
+                line_px
+            };
+            per_line[logical].push(h);
+        }
+    } else {
+        let mut cursor = 0usize;
+        let mut logical = 0usize;
+        for line in lines {
+            let start = line.range.start.min(bytes.len());
+            while cursor < start {
+                if bytes[cursor] == b'\n' {
+                    logical += 1;
+                }
+                cursor += 1;
+            }
+            if let Some(slot) = per_line.get_mut(logical) {
+                let h = if line.line_height.is_finite() && line.line_height > 0.0 {
+                    line.line_height
+                } else {
+                    line_px
+                };
+                slot.push(h);
+            }
+        }
+    }
+    let mut rows_vec = Vec::with_capacity(line_count);
+    let mut first_hs = Vec::with_capacity(line_count);
+    let mut line_hs = Vec::with_capacity(line_count);
+    for s in &per_line {
+        if s.is_empty() {
+            rows_vec.push(1u32);
+            first_hs.push(line_px);
+            line_hs.push(line_px);
+        } else {
+            let sum: f64 = s.iter().map(|&h| f64::from(h)).sum();
+            let lh = sum as f32;
+            rows_vec.push(s.len() as u32);
+            first_hs.push(s[0]);
+            line_hs.push(if lh.is_finite() && lh > 0.0 { lh } else { line_px });
+        }
+    }
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for &h in &first_hs {
+        if h.is_finite() && h > 0.0 {
+            *counts.entry(h.to_bits()).or_insert(0) += 1;
+        }
+    }
+    let fb = line_px.to_bits();
+    let default_h = counts
+        .into_iter()
+        .max_by(|&(ba, ca), &(bb, cb)| ca.cmp(&cb).then_with(|| (ba == fb).cmp(&(bb == fb))).then_with(|| bb.cmp(&ba)))
+        .map_or(line_px, |(bits, _)| f32::from_bits(bits));
+    let rows = VisualRowCounts::from_rows_fn(line_count, |i| rows_vec[i]);
+    let mut overrides = Vec::new();
+    for i in 0..line_count {
+        let vis = rows_vec[i];
+        let expected_lh = (f64::from(vis) * f64::from(default_h)) as f32;
+        if (line_hs[i] - expected_lh).abs() > 1e-4 || (first_hs[i] - default_h).abs() > 1e-4 {
+            overrides.push((i as u32, line_hs[i], first_hs[i]));
+        }
+    }
+    CachedLineMetrics::from_parts(rows, default_h, overrides.into())
+}
+
+#[test]
+fn streaming_full_measure_matches_measure_line_metrics_across_edge_cases() {
+    std::thread::spawn(|| {
+        let k = Kit::neutral(true);
+        let style = k.ty.mono;
+
+        // 1. > 64 KiB multi-chunk document with FoldMap.
+        let src_lines: Vec<String> = (0..1_800)
+            .map(|i| format!("fn multi_chunk_line_{i:04}(alpha: usize, beta: usize) {{ alpha + beta }}"))
+            .collect();
+        let src = src_lines.join("\n");
+        assert!(src.len() > 65_536);
+        let fold_map = FoldMap::new(src_lines.len(), &[FoldRange::collapsed(200, 450), FoldRange::collapsed(900, 1_100)]);
+        let folded_disp = fold_map.display_text(&src, None);
+        let vis_lines = fold_map.visible_source_lines().len();
+        for width in [None, Some(220.0)] {
+            let got = line_metrics_per_logical_line(&folded_disp, vis_lines, style, width, false, None);
+            let oracle = oracle_from_measure_line_metrics(&folded_disp, vis_lines, style, width, false, None);
+            assert_metrics_eq(&got, &oracle, &format!("folded >64KiB width={width:?}"));
+            let sec = line_metrics_per_logical_line_uncached(&folded_disp, vis_lines, style, width, false, None);
+            assert_metrics_eq(&sec, &oracle, &format!("folded secure width={width:?}"));
+        }
+
+        // 2. Explicit line_starts including mid-UTF-8-codepoint fallback (`!scan_ok`).
+        let utf8_doc = format!("é_first_line\n{}\né_last_line\n", "regular_code_line_payload\n".repeat(1_000));
+        let mut valid_starts = vec![0usize];
+        for (idx, b) in utf8_doc.bytes().enumerate() {
+            if b == b'\n' {
+                valid_starts.push(idx + 1);
+            }
+        }
+        let got_valid = line_metrics_per_logical_line(&utf8_doc, valid_starts.len(), style, Some(180.0), false, Some(&valid_starts));
+        let oracle_valid = oracle_from_measure_line_metrics(&utf8_doc, valid_starts.len(), style, Some(180.0), false, Some(&valid_starts));
+        assert_metrics_eq(&got_valid, &oracle_valid, "explicit valid line_starts");
+
+        // Force `!scan_ok` by pointing starts[1] inside the 2-byte 'é' (byte 1).
+        let bad_starts = vec![0usize, 1, valid_starts[1], valid_starts[2]];
+        let got_bad = line_metrics_per_logical_line(&utf8_doc, bad_starts.len(), style, None, false, Some(&bad_starts));
+        let oracle_bad = oracle_from_measure_line_metrics(&utf8_doc, bad_starts.len(), style, None, false, Some(&bad_starts));
+        assert_metrics_eq(&got_bad, &oracle_bad, "mid-UTF-8 line_starts !scan_ok");
+
+        // 3. CRLF + trailing empty lines spanning > 64 KiB.
+        let crlf_doc = format!("{}\r\n\r\n", (0..2_200).map(|i| format!("crlf_row_{i:04}_content_abcdefghij")).collect::<Vec<_>>().join("\r\n"));
+        assert!(crlf_doc.len() > 65_536);
+        let crlf_lines = crlf_doc.bytes().filter(|&b| b == b'\n').count() + 1;
+        let got_crlf = line_metrics_per_logical_line(&crlf_doc, crlf_lines, style, None, false, None);
+        let oracle_crlf = oracle_from_measure_line_metrics(&crlf_doc, crlf_lines, style, None, false, None);
+        assert_metrics_eq(&got_crlf, &oracle_crlf, "CRLF trailing empty >64KiB");
+
+        // 4. Line-0 CJK outlier rebasing (`base_h != modal_h` at finish()).
+        let mut outlier_lines = Vec::with_capacity(1_500);
+        outlier_lines.push("首行中文异常高度测试 0".to_string());
+        for i in 1..1_500 {
+            outlier_lines.push(format!("ascii_majority_line_{i:04}_body"));
+        }
+        let outlier_doc = outlier_lines.join("\n");
+        let got_out = line_metrics_per_logical_line(&outlier_doc, outlier_lines.len(), style, None, false, None);
+        let oracle_out = oracle_from_measure_line_metrics(&outlier_doc, outlier_lines.len(), style, None, false, None);
+        assert_metrics_eq(&got_out, &oracle_out, "line-0 CJK outlier rebasing");
+        let got_out_sec = line_metrics_per_logical_line_uncached(&outlier_doc, outlier_lines.len(), style, Some(160.0), false, None);
+        let oracle_out_sec = oracle_from_measure_line_metrics(&outlier_doc, outlier_lines.len(), style, Some(160.0), false, None);
+        assert_metrics_eq(&got_out_sec, &oracle_out_sec, "line-0 CJK outlier wrapped secure");
+
+        // 5. > 32 KiB single lines (unwrapped and wrapped, cached and secure).
+        let huge_single = "token_0123456789 ".repeat(2_200);
+        assert!(huge_single.len() > 32_768);
+        for (width, wrap_any) in [(None, false), (Some(240.0), false), (Some(240.0), true)] {
+            let got = line_metrics_per_logical_line(&huge_single, 1, style, width, wrap_any, None);
+            let sec = line_metrics_per_logical_line_uncached(&huge_single, 1, style, width, wrap_any, None);
+            let oracle = oracle_from_measure_line_metrics(&huge_single, 1, style, width, wrap_any, None);
+            assert_metrics_eq(&got, &oracle, &format!(">32KiB single width={width:?} any={wrap_any}"));
+            assert_metrics_eq(&sec, &oracle, &format!(">32KiB single secure width={width:?} any={wrap_any}"));
+        }
     })
     .join()
     .unwrap();

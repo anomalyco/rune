@@ -1,4 +1,4 @@
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 
 use crate::fonts::fallback::{self, Route};
@@ -15,14 +15,14 @@ fn register_font(ts: &mut TextSystem, bytes: Vec<u8>) {
     ts.fallbacks.clear_color_family_cache();
 }
 
-fn layout_run_families(ts: &TextSystem, text: &str, layout: &parley::Layout<crate::Ink>) -> Vec<(String, String)> {
+fn layout_run_families(ts: &TextSystem, text: &str, layout: &crate::BrokenParagraph) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 let run = gr.run();
                 let slice = text.get(run.text_range()).unwrap_or_default().to_owned();
-                let fam = family_name_of_blob(run.font().data.as_ref(), run.font().index);
+                let fam = family_name_of_blob(run.font().blob.as_ref(), run.font().index);
                 for g in gr.glyphs() {
                     assert_ne!(g.id, 0, "unexpected .notdef in {slice:?} ({fam})");
                 }
@@ -126,7 +126,7 @@ fn inline_code_routes_dedicated_key_glyphs_while_grids_mono_named_and_arrows_sta
 
     let grid_spans = [Span::new(0, "⌘⇧K ⏎".len()).mono()];
     let grid_input = TextInput::plain("⌘⇧K ⏎", &grid_spans, TextStyle::new(13.0, 400.0));
-    let grid_laid = ts.layout_grid_spec(&grid_input, 2.0, None, parley::Alignment::Start);
+    let grid_laid = ts.layout_grid_spec(&grid_input, 2.0, None, crate::Alignment::Start);
     let grid_runs = layout_run_families(&ts, "⌘⇧K ⏎", &grid_laid);
     assert!(
         grid_runs.iter().all(|(_, fam)| fam == "NarrowMono"),
@@ -148,7 +148,7 @@ fn inline_code_routes_dedicated_key_glyphs_while_grids_mono_named_and_arrows_sta
     let span_styles = [SpanStyle::new(0, cmd_len).family(SpanFamily::Named("NarrowMono".into()))];
     let mut spec = TextInput::plain("⌘⇧K", &[], TextStyle::new(14.0, 400.0));
     spec.span_styles = &span_styles;
-    let laid = ts.layout_input(&spec, 2.0, None, parley::Alignment::Start, crate::Keep::Owned);
+    let laid = ts.layout_input(&spec, 2.0, None, crate::Alignment::Start, crate::Keep::Owned);
     let split_runs = layout_run_families(&ts, "⌘⇧K", &laid);
     let cmd_fam = &split_runs.iter().find(|(s, _)| s.contains('⌘')).unwrap().1;
     let shift_fam = &split_runs.iter().find(|(s, _)| s.contains('⇧')).unwrap().1;

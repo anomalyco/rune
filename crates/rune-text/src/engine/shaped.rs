@@ -136,6 +136,21 @@ pub struct ShapedFace {
     pub family: Option<FamilyId>,
 }
 
+/// Bit 31 in `ShapedParagraph::l1_resettable_clusters` tags X9-transparent clusters
+/// (`LRE`, `RLE`, `LRO`, `RLO`, `PDF`, `BN`); clear bit 31 tags directly L1-resettable
+/// clusters (`WS`, `S`, `B`, `FSI`, `LRI`, `RLI`, `PDI`) outside the `Whitespace` fast path.
+pub const L1_ENTRY_X9_BIT: u32 = 0x8000_0000;
+/// Mask extracting the cluster index from an entry in `ShapedParagraph::l1_resettable_clusters`.
+pub const L1_ENTRY_INDEX_MASK: u32 = 0x7FFF_FFFF;
+
+/// UAX #9 Rule L1 classification of one shaped cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum L1Class {
+    Other,
+    Resettable,
+    X9Transparent,
+}
+
 /// Flags carried on [`ShapedRun`].
 pub const RUN_FLAG_HAS_MULTI_SPAN: u16 = 1 << 0;
 pub const RUN_FLAG_IS_EMOJI: u16 = 1 << 1;
@@ -235,8 +250,11 @@ pub struct ShapedParagraph {
     pub large_run_coords: Box<[(u32, u32, u32)]>,
     /// Per-paragraph `(byte_start, base_level)` when paragraphs differ in base direction.
     pub para_base_levels: Box<[(u32, BidiLevel)]>,
-    /// Sorted cluster indices of non-whitespace UAX #9 L1-resettable chars (isolates, PDI, X9).
+    /// Sorted cluster entries for UAX #9 L1 classification outside the `Whitespace` fast path:
+    /// low 31 bits hold `cluster_idx`; bit 31 clear = `L1Class::Resettable`, bit 31 set = `L1Class::X9Transparent`.
     pub l1_resettable_clusters: Box<[u32]>,
+    /// Sorted `(cluster_idx, delta)` isolate depth events (`+1` for LRI/RLI/FSI, `-1` for PDI).
+    pub isolate_events: Box<[(u32, i8)]>,
     pub inline_boxes: Box<[ShapedInlineBox]>,
     pub logical_items: Box<[LogicalItem]>,
 }
@@ -247,6 +265,37 @@ const _: fn() = || {
 };
 
 impl ShapedParagraph {
+    /// Returns a shared empty [`Arc<ShapedParagraph>`] (zero allocation after first call).
+    pub fn empty() -> Arc<Self> {
+        static EMPTY: std::sync::OnceLock<Arc<ShapedParagraph>> = std::sync::OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| {
+            Arc::new(Self {
+                text_len: 0,
+                base_level: BidiLevel::new(0),
+                quantize: true,
+                runs: Box::new([]),
+                clusters: Box::new([]),
+                glyphs: Box::new([]),
+                faces: Box::new([]),
+                font_metrics: Box::new([]),
+                normalized_coords: Box::new([]),
+                span_metrics: Box::new([]),
+                span_flags: Box::new([]),
+                style_span_ids: Box::new([]),
+                run_style_indices: Box::new([]),
+                cluster_style_indices: Box::new([]),
+                ligature_advances: Box::new([]),
+                large_cluster_byte_lens: Box::new([]),
+                large_cluster_glyph_lens: Box::new([]),
+                large_run_coords: Box::new([]),
+                para_base_levels: Box::new([]),
+                l1_resettable_clusters: Box::new([]),
+                isolate_events: Box::new([]),
+                inline_boxes: Box::new([]),
+                logical_items: Box::new([]),
+            })
+        }))
+    }
     /// Returns the dense `style_index` of cluster `cluster_idx` in run `run_idx`.
     #[inline]
     pub fn cluster_style_index(&self, run_idx: usize, cluster_idx: usize) -> u32 {
@@ -325,12 +374,42 @@ impl ShapedParagraph {
         self.para_base_levels[idx.saturating_sub(1)].1
     }
 
+    /// Returns the UAX #9 Rule L1 classification of `cluster_idx`.
+    #[inline]
+    pub fn l1_class(&self, cluster_idx: usize) -> L1Class {
+        match self.clusters[cluster_idx].whitespace() {
+            Whitespace::Space
+            | Whitespace::IdeographicSpace
+            | Whitespace::Tab
+            | Whitespace::Newline
+            | Whitespace::ControlWhitespace => L1Class::Resettable,
+            Whitespace::NoBreakSpace => L1Class::Other,
+            Whitespace::OtherSpaceSeparator | Whitespace::None => {
+                if self.l1_resettable_clusters.is_empty() {
+                    return L1Class::Other;
+                }
+                let target = (cluster_idx as u32) & L1_ENTRY_INDEX_MASK;
+                match self
+                    .l1_resettable_clusters
+                    .binary_search_by_key(&target, |&entry| entry & L1_ENTRY_INDEX_MASK)
+                {
+                    Ok(pos) => {
+                        if (self.l1_resettable_clusters[pos] & L1_ENTRY_X9_BIT) != 0 {
+                            L1Class::X9Transparent
+                        } else {
+                            L1Class::Resettable
+                        }
+                    }
+                    Err(_) => L1Class::Other,
+                }
+            }
+        }
+    }
+
     /// Whether cluster `cluster_idx` resets to the paragraph level under UAX #9 Rule L1.
     #[inline]
     pub fn is_l1_resettable(&self, cluster_idx: usize) -> bool {
-        self.clusters[cluster_idx].whitespace().is_whitespace()
-            || (!self.l1_resettable_clusters.is_empty()
-                && self.l1_resettable_clusters.binary_search(&(cluster_idx as u32)).is_ok())
+        self.l1_class(cluster_idx) == L1Class::Resettable
     }
 
     /// Returns the exact atom advance for an atom starting at `start` (ending at `end`) with 0-ULP fidelity.
@@ -387,6 +466,7 @@ impl ShapedParagraph {
             + std::mem::size_of_val(&*self.large_run_coords)
             + std::mem::size_of_val(&*self.para_base_levels)
             + std::mem::size_of_val(&*self.l1_resettable_clusters)
+            + std::mem::size_of_val(&*self.isolate_events)
             + std::mem::size_of_val(&*self.inline_boxes)
             + std::mem::size_of_val(&*self.logical_items)
     }
@@ -415,6 +495,7 @@ pub struct ShapedParagraphBuilder {
     pub large_run_coords: Vec<(u32, u32, u32)>,
     pub para_base_levels: Vec<(u32, BidiLevel)>,
     pub l1_resettable_clusters: Vec<u32>,
+    pub isolate_events: Vec<(u32, i8)>,
 }
 
 impl ShapedParagraphBuilder {
@@ -441,6 +522,7 @@ impl ShapedParagraphBuilder {
             large_run_coords: Vec::new(),
             para_base_levels: Vec::new(),
             l1_resettable_clusters: Vec::new(),
+            isolate_events: Vec::new(),
         }
     }
 
@@ -478,10 +560,20 @@ impl ShapedParagraphBuilder {
 
     /// Finalizes the builder, interleaving `inline_boxes` into `logical_items` in byte order.
     pub fn finish(self, inline_boxes: &[InlineBox]) -> Arc<ShapedParagraph> {
-        let mut shaped_boxes = Vec::with_capacity(inline_boxes.len());
-        let mut logical_items = Vec::with_capacity(self.runs.len() + inline_boxes.len());
+        let sorted_storage: Vec<InlineBox>;
+        let ordered_boxes: &[InlineBox] =
+            if inline_boxes.windows(2).all(|w| w[0].index <= w[1].index) {
+                inline_boxes
+            } else {
+                let mut v = inline_boxes.to_vec();
+                v.sort_by_key(|b| b.index);
+                sorted_storage = v;
+                &sorted_storage
+            };
+        let mut shaped_boxes = Vec::with_capacity(ordered_boxes.len());
+        let mut logical_items = Vec::with_capacity(self.runs.len() + ordered_boxes.len());
 
-        let mut box_iter = inline_boxes.iter().enumerate().peekable();
+        let mut box_iter = ordered_boxes.iter().enumerate().peekable();
         for (run_idx, run) in self.runs.iter().enumerate() {
             let prev_lvl = if run_idx > 0 { self.runs[run_idx - 1].bidi_level } else { self.base_level };
             while let Some(&(bi, ib)) = box_iter.peek() {
@@ -528,6 +620,7 @@ impl ShapedParagraphBuilder {
             large_run_coords: self.large_run_coords.into_boxed_slice(),
             para_base_levels: self.para_base_levels.into_boxed_slice(),
             l1_resettable_clusters: self.l1_resettable_clusters.into_boxed_slice(),
+            isolate_events: self.isolate_events.into_boxed_slice(),
             inline_boxes: shaped_boxes.into_boxed_slice(),
             logical_items: logical_items.into_boxed_slice(),
         })

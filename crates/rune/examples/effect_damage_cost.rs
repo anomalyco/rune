@@ -95,7 +95,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
 struct Pages {
     quiet: bool,
     partial: bool,
-    gpu: Option<(wgpu::RenderPipeline, wgpu::BindGroup, wgpu::TextureFormat)>,
+    gpu: Option<(rune_gpu::RenderPipeline, rune_gpu::BindGroup, rune_gpu::TextureFormat)>,
     meter: Meter,
 }
 
@@ -110,29 +110,43 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
 @fragment fn fs(o: Out) -> @location(0) vec4<f32> { return textureSample(page, smp, o.uv); }
 "#;
 
-fn make(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> (wgpu::RenderPipeline, wgpu::BindGroup, wgpu::TextureFormat) {
-    let size = wgpu::Extent3d { width: TEXTURE, height: TEXTURE, depth_or_array_layers: 1 };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("page"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+fn make(device: &rune_gpu::Device, queue: &rune_gpu::Queue, format: rune_gpu::TextureFormat) -> (rune_gpu::RenderPipeline, rune_gpu::BindGroup, rune_gpu::TextureFormat) {
+    let size = rune_gpu::Extent3d { width: TEXTURE, height: TEXTURE, depth_or_array_layers: 1 };
+    let texture = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("page"), size, mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba8Unorm, usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST, view_formats: &[],
     });
     queue.write_texture(texture.as_image_copy(), &page_rgba(),
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(TEXTURE * 4), rows_per_image: None }, size);
+        rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(TEXTURE * 4), rows_per_image: None }, size);
     let view = texture.create_view(&Default::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("page"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("page"), layout: None,
-        vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+    let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor { mag_filter: rune_gpu::FilterMode::Linear, min_filter: rune_gpu::FilterMode::Linear, ..Default::default() });
+    let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("page"), source: rune_gpu::ShaderSource::Wgsl(SHADER.into()) });
+    let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+        label: Some("page"),
+        entries: &[
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 0, visibility: rune_gpu::ShaderStages::FRAGMENT, count: None,
+                ty: rune_gpu::BindingType::Texture { sample_type: rune_gpu::TextureSampleType::Float { filterable: true }, view_dimension: rune_gpu::TextureViewDimension::D2, multisampled: false },
+            },
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 1, visibility: rune_gpu::ShaderStages::FRAGMENT, count: None,
+                ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: Some("page"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+    let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
+        label: Some("page"), layout: Some(&layout),
+        vertex: rune_gpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
         primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+        fragment: Some(rune_gpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(),
+            targets: &[Some(rune_gpu::ColorTargetState { format, blend: None, write_mask: rune_gpu::ColorWrites::ALL })] }),
         multiview_mask: None, cache: None,
     });
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("page"), layout: &pipeline.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                   wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) }],
+    let group = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
+        label: Some("page"), layout: &bgl,
+        entries: &[rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(&view) },
+                   rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&sampler) }],
     });
     (pipeline, group, format)
 }

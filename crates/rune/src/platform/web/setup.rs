@@ -189,9 +189,11 @@ impl Browser {
         let dev_state_key = pending.dev_state_key.take();
         let fit_height = pending.fit_height;
         let keep_awake = pending.keep_awake;
+        let inhibit_shortcuts = pending.inhibit_shortcuts;
         let confirm_leave = pending.confirm_leave;
         let ambient_period = pending.ambient_period;
         let unfocused_period = pending.unfocused_period;
+        let rest_after = pending.rest_after;
         let spec_size = pending.size;
         let on_ready = pending.on_ready.take();
         let on_frame_encoded = pending.on_frame_encoded.take();
@@ -354,7 +356,7 @@ impl Browser {
                     {
                         c.style().remove_property("opacity").ok();
                     }
-                    started_webgl = side.backend == wgpu::Backend::Gl;
+                    started_webgl = side.backend == rune_gpu::Backend::Gl;
                     if let Some(shared) = islands::clone_shared_webgpu(&side.gpu) {
                         if self.shared_webgpu.is_none() {
                             self.shared_webgpu = Some(shared);
@@ -458,6 +460,9 @@ impl Browser {
         if keep_awake {
             input::sync_keep_awake(&input.handle, true);
         }
+        if inhibit_shortcuts {
+            input::sync_inhibit_shortcuts(&input.handle, true);
+        }
         _ = app.set_network_status(network::current_status());
         let lifecycle =
             lifecycle::Guard::install(confirm_leave, std::rc::Rc::downgrade(&self.running));
@@ -513,6 +518,7 @@ impl Browser {
                 doc_focused,
             ),
             rest: crate::window::Rest::default(),
+            rest_after,
             suspended: initial_suspended,
             frame_touch: web_math::present::WebFrameTouch::Full,
             raf_wake: web_math::raf_wake::initial_web_raf_state(self.occluded, !doc_visible),

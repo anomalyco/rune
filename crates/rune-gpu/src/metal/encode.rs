@@ -3,6 +3,7 @@
 
 #![allow(unsafe_code)]
 
+mod direct;
 mod shared;
 
 use std::any::Any;
@@ -251,7 +252,7 @@ impl Rec {
 
     /// The buffer, made on the first command: from then until it is submitted or dropped, the
     /// encoder counts in `Shared::recording`, so read buffer storage only after this.
-    fn cb(&mut self) -> Option<&ProtocolObject<dyn MTLCommandBuffer>> {
+    pub(super) fn cb(&mut self) -> Option<&ProtocolObject<dyn MTLCommandBuffer>> {
         if let Open::Empty = self.open {
             let Some(cb) = self.shared().command_buffer() else {
                 self.poison("Metal could not create a command buffer");
@@ -301,7 +302,7 @@ impl Rec {
         }
     }
 
-    fn keep(&mut self, items: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>) { self.keep.extend(items); }
+    pub(super) fn keep(&mut self, items: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>) { self.keep.extend(items); }
     fn use_texture(&mut self, tex: &TextureRaw) { if let Some(uses) = &tex.uses { self.keep.use_texture(uses); } }
 
     #[cfg(feature = "metal-ray-query")]
@@ -387,6 +388,64 @@ impl MetalEncoder {
     /// Once all this encoder's work finished, the GPU sets `event` to `value`.
     pub(super) fn signal_on_finish(&self, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
         self.rec().lock().signals.push((retain(event), value));
+    }
+
+    pub(super) fn finish_direct(&mut self) -> MetalCommandBuffer {
+        let recorded = self.with_rec(|rec| {
+            if !rec.signals.is_empty() && rec.cb().is_none() {
+                return None;
+            }
+            std::mem::take(&mut rec.open).close().and_then(|cb| {
+                let shared = rec.shared_arc();
+                #[cfg(feature = "metal-ray-query")]
+                if !rec.rt_dependencies.is_empty() && shared.use_residency_set() {
+                    if !super::ray_query::attach_residency_set(&shared, &cb, &mut rec.rt_dependencies, &mut rec.keep) {
+                        drop(cb);
+                        shared.recording.fetch_sub(1, Ordering::AcqRel);
+                        rec.keep.clear();
+                        rec.drawable = false;
+                        rec.has_external_wait = false;
+                        rec.signals.clear();
+                        rec.pending_inits.clear();
+                        rec.pending_cpu_zeroes.clear();
+                        rec.pending_discards.clear();
+                        return None;
+                    }
+                } else {
+                    rec.rt_dependencies.clear();
+                }
+                for (event, value) in rec.signals.drain(..) {
+                    cb.encodeSignalEvent_value(&event, value);
+                    rec.keep.push(Arc::new(KeptEvent(event)) as _);
+                }
+                let pending_inits = if rec.pending_inits.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::replace(&mut rec.pending_inits, shared.pool.take_pending_inits())
+                };
+                let pending_cpu_zeroes = if rec.pending_cpu_zeroes.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::replace(&mut rec.pending_cpu_zeroes, shared.pool.take_pending_cpu_zeroes())
+                };
+                let pending_discards = if rec.pending_discards.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::replace(&mut rec.pending_discards, shared.pool.take_pending_discards())
+                };
+                Some(Recorded {
+                    cb,
+                    keep: std::mem::take(&mut rec.keep),
+                    drawable: rec.drawable,
+                    has_external_wait: rec.has_external_wait,
+                    pending_inits,
+                    pending_cpu_zeroes,
+                    pending_discards,
+                    shared,
+                })
+            })
+        });
+        MetalCommandBuffer(Mutex::new(recorded))
     }
 
     #[track_caller]
@@ -714,61 +773,7 @@ impl CommandEncoderInterface for MetalEncoder {
         DispatchRenderPass::custom(MetalPass::begin(self.rec().clone(), desc))
     }
     fn finish(&mut self) -> DispatchCommandBuffer {
-        let recorded = self.with_rec(|rec| {
-            if !rec.signals.is_empty() && rec.cb().is_none() {
-                return None;
-            }
-            std::mem::take(&mut rec.open).close().and_then(|cb| {
-                let shared = rec.shared_arc();
-                #[cfg(feature = "metal-ray-query")]
-                if !rec.rt_dependencies.is_empty() && shared.use_residency_set() {
-                    if !super::ray_query::attach_residency_set(&shared, &cb, &mut rec.rt_dependencies, &mut rec.keep) {
-                        drop(cb);
-                        shared.recording.fetch_sub(1, Ordering::AcqRel);
-                        rec.keep.clear();
-                        rec.drawable = false;
-                        rec.has_external_wait = false;
-                        rec.signals.clear();
-                        rec.pending_inits.clear();
-                        rec.pending_cpu_zeroes.clear();
-                        rec.pending_discards.clear();
-                        return None;
-                    }
-                } else {
-                    rec.rt_dependencies.clear();
-                }
-                for (event, value) in rec.signals.drain(..) {
-                    cb.encodeSignalEvent_value(&event, value);
-                    rec.keep.push(Arc::new(KeptEvent(event)) as _);
-                }
-                let pending_inits = if rec.pending_inits.is_empty() {
-                    Vec::new()
-                } else {
-                    std::mem::replace(&mut rec.pending_inits, shared.pool.take_pending_inits())
-                };
-                let pending_cpu_zeroes = if rec.pending_cpu_zeroes.is_empty() {
-                    Vec::new()
-                } else {
-                    std::mem::replace(&mut rec.pending_cpu_zeroes, shared.pool.take_pending_cpu_zeroes())
-                };
-                let pending_discards = if rec.pending_discards.is_empty() {
-                    Vec::new()
-                } else {
-                    std::mem::replace(&mut rec.pending_discards, shared.pool.take_pending_discards())
-                };
-                Some(Recorded {
-                    cb,
-                    keep: std::mem::take(&mut rec.keep),
-                    drawable: rec.drawable,
-                    has_external_wait: rec.has_external_wait,
-                    pending_inits,
-                    pending_cpu_zeroes,
-                    pending_discards,
-                    shared,
-                })
-            })
-        });
-        DispatchCommandBuffer::custom(MetalCommandBuffer(Mutex::new(recorded)))
+        DispatchCommandBuffer::custom(self.finish_direct())
     }
     fn clear_texture(&self, target: &DispatchTexture, range: &wgpu::ImageSubresourceRange) {
         super::clear::encode_clear_texture(self, target, range);

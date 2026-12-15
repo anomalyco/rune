@@ -1,8 +1,9 @@
 //! Measure trailing children and decide whether each fits on its text's last visible line.
-use super::{AvailableSpace, Flow, Ink, Layout, LayoutEngine, Node, Size, TextFlow, TextSpec, TextSystem, TrailingPlacement, types};
+use crate::text::BrokenParagraph;
+use super::{AvailableSpace, Flow, LayoutEngine, Node, Size, TextFlow, TextSpec, TextSystem, TrailingPlacement, types};
 use crate::runtime::commit::text_layout::{self, clamped_height};
 
-fn last_line_is_rtl(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, content: Option<&str>) -> bool {
+fn last_line_is_rtl(layout: &BrokenParagraph, line: &crate::text::LineView<'_>, content: Option<&str>) -> bool {
     if layout.is_rtl() {
         return true;
     }
@@ -26,8 +27,8 @@ fn last_line_is_rtl(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, content:
     saw_run && all_rtl
 }
 
-fn parley_last_line_metrics(
-    layout: &Layout<Ink>,
+fn engine_last_line_metrics(
+    layout: &BrokenParagraph,
     spec: &TextSpec,
     node_flow: Flow,
     content: Option<&str>,
@@ -112,8 +113,8 @@ pub(in crate::runtime) fn trailing_layout(
     scale: f32,
 ) -> TrailingPlacement {
     let (text_h, last_line_top, last_line_bottom, last_line_w, last_line_rtl) = match flow {
-        TextFlow::Single(layout) => parley_last_line_metrics(layout, spec, node_flow, content, scale),
-        TextFlow::Columns(cols) => parley_last_line_metrics(&cols.layout, spec, node_flow, content, scale),
+        TextFlow::Single(layout) => engine_last_line_metrics(layout, spec, node_flow, content, scale),
+        TextFlow::Columns(cols) => engine_last_line_metrics(&cols.layout, spec, node_flow, content, scale),
         TextFlow::Custom(custom) => custom_last_line_metrics(custom, spec, node_flow, content, scale),
         TextFlow::Paragraphs(_) => {
             let text_h = text_layout::text_height(spec, flow, scale) / scale;

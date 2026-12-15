@@ -394,11 +394,11 @@ fn text_input_no_wrap_range_keeps_prefix_with_wrap_anywhere_and_preserves_copy_a
     let nowrap_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("nowrap")).unwrap();
     let plain_flow = plain_node.text_layout().unwrap().view();
     let nowrap_flow = nowrap_node.text_layout().unwrap().view();
-    let p_c0 = plain_flow.caret(0, parley::Affinity::Downstream, 1.0);
-    let p_c2 = plain_flow.caret(2, parley::Affinity::Downstream, 1.0);
+    let p_c0 = plain_flow.caret(0, crate::text::Affinity::Downstream, 1.0);
+    let p_c2 = plain_flow.caret(2, crate::text::Affinity::Downstream, 1.0);
     assert!(p_c2.y0 > p_c0.y0 + 1.0, "baseline byte 2 should sit on row 1");
-    let n_c0 = nowrap_flow.caret(0, parley::Affinity::Downstream, 1.0);
-    let n_c2 = nowrap_flow.caret(2, parley::Affinity::Downstream, 1.0);
+    let n_c0 = nowrap_flow.caret(0, crate::text::Affinity::Downstream, 1.0);
+    let n_c2 = nowrap_flow.caret(2, crate::text::Affinity::Downstream, 1.0);
     assert!((n_c2.y0 - n_c0.y0).abs() < 1.0, "no_wrap_range byte 2 must sit on row 0");
 
     let plain_r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("plain")).unwrap().rect;

@@ -17,13 +17,15 @@ mod dep_scratch;
 pub(crate) use api::{
     read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
-    read_network_status, read_popup_open, read_selection, read_shader_status, read_system_chrome,
-    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused,
-    read_window_height, read_window_size, read_window_width,
+    read_network_status, read_popup_open, read_selection, read_shader_status,
+    read_shortcuts_inhibit_status, read_system_chrome, read_unoccluded_viewport_size,
+    read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
+    read_window_size, read_window_width,
 };
 pub use api::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
-    window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_height, window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_size, window_width,
 };
 pub(super) use dep_scratch::{DepScratch, trim_dep_scratch_pool};
 
@@ -72,6 +74,8 @@ pub(super) enum Read {
     WallWake(Rc<Cell<i128>>, i128),
     /// A `Cx::system_chrome` read: its live shared cell and the preferences it returned.
     SystemChrome(Rc<Cell<crate::SystemChrome>>, crate::SystemChrome),
+    /// A `Cx::shortcuts_inhibit_status` read: its live shared cell and the status it returned.
+    ShortcutsInhibitStatus(Rc<Cell<crate::ShortcutsInhibitStatus>>, crate::ShortcutsInhibitStatus),
 }
 
 impl PartialEq for Read {
@@ -96,6 +100,7 @@ impl PartialEq for Read {
             (Read::ClockGeneration(a, x), Read::ClockGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::WallWake(a, x), Read::WallWake(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::SystemChrome(a, x), Read::SystemChrome(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::ShortcutsInhibitStatus(a, x), Read::ShortcutsInhibitStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -133,6 +138,7 @@ impl Seen {
             Read::ClockGeneration(cell, generation) => cell.get() == *generation,
             Read::WallWake(cell, deadline_ns) => cell.get() < *deadline_ns,
             Read::SystemChrome(cell, value) => cell.get() == *value,
+            Read::ShortcutsInhibitStatus(cell, value) => cell.get() == *value,
         }
     }
 }
@@ -177,6 +183,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
                 });
             }
             Read::SystemChrome(..) => {}
+            Read::ShortcutsInhibitStatus(..) => replayed.shortcuts_inhibit_status = true,
         }
     }
 }
@@ -228,6 +235,7 @@ pub(crate) struct Replayed {
     pub(crate) edr_headroom: bool,
     pub(crate) shader_statuses: Vec<u64>,
     pub(crate) network_status: bool,
+    pub(crate) shortcuts_inhibit_status: bool,
     pub(crate) clock_generation: bool,
     pub(crate) wall_wake: Option<i128>,
     pub(crate) retained_seen: bool,
@@ -371,7 +379,8 @@ impl Reads {
                 | Read::NetworkStatus(..)
                 | Read::ClockGeneration(..)
                 | Read::WallWake(..)
-                | Read::SystemChrome(..) => {}
+                | Read::SystemChrome(..)
+                | Read::ShortcutsInhibitStatus(..) => {}
             }
         }
     }

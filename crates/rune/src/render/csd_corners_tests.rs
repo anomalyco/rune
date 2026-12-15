@@ -9,20 +9,20 @@ fn cleared(gpu: &Gpu, size: (u32, u32), radius: f32) -> Vec<u8> {
 }
 
 /// [`cleared`] into a target of `format`.
-fn cleared_with(gpu: &Gpu, size: (u32, u32), radius: f32, format: wgpu::TextureFormat) -> Vec<u8> {
+fn cleared_with(gpu: &Gpu, size: (u32, u32), radius: f32, format: rune_gpu::TextureFormat) -> Vec<u8> {
     let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
     let mut pass = CsdCorners::new(&gpu.device, format);
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     {
-        let _clear = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let _clear = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::RED),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::RED),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,
@@ -90,13 +90,13 @@ fn a_square_window_draws_nothing() {
     let target = Offscreen::new(&gpu.device, size.0, size.1);
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     {
-        let _clear = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let _clear = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::RED), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::RED), store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,

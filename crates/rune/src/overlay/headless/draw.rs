@@ -13,8 +13,8 @@ use super::ALPHA_EPS;
 pub(crate) fn draw_ui_faded(
     renderer: &mut Renderer,
     gpu: &Gpu,
-    encoder: &mut wgpu::CommandEncoder,
-    target: &wgpu::TextureView,
+    encoder: &mut rune_gpu::CommandEncoder,
+    target: &rune_gpu::TextureView,
     rt: &mut RuntimeCore,
     size: (u32, u32),
     clear: [f32; 4],

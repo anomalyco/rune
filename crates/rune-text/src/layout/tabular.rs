@@ -23,12 +23,12 @@
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parley::{Alignment, Layout};
+use crate::{Alignment, BaseDirection, BrokenParagraph};
 use rune_core::HashMap;
 use rune_core::tok::{Family, OpticalSize, TextStyle};
 
 use crate::atlas::glyph_emit::Face;
-use crate::{Ink, Keep, TextSystem};
+use crate::{Keep, TextSystem};
 
 mod probe;
 mod tables;
@@ -154,7 +154,7 @@ pub(crate) struct TabularSlot {
 
 pub(crate) struct TabularTemplate {
     /// Verified `'0'`-fill layout, shared as `node.text_layout = Some(TextLayout::Single(...))`.
-    pub(crate) layout: Rc<Layout<Ink>>,
+    pub(crate) layout: Rc<BrokenParagraph>,
     pub(crate) block_min: f32,
     pub(crate) block_max: f32,
     pub(crate) faces: Vec<TabularFace>,
@@ -197,7 +197,7 @@ impl TabularGlyphs {
 
     /// The shared template layout whose metrics and cluster positions match this value bit-for-bit.
     #[inline]
-    pub fn layout(&self) -> &Rc<Layout<Ink>> {
+    pub fn layout(&self) -> &Rc<BrokenParagraph> {
         &self.template.layout
     }
 
@@ -313,7 +313,7 @@ impl TextSystem {
         text: &str,
         style: TextStyle,
         scale: f32,
-    ) -> (Rc<Layout<Ink>>, Option<Rc<TabularGlyphs>>) {
+    ) -> (Rc<BrokenParagraph>, Option<Rc<TabularGlyphs>>) {
         let mut slot = None;
         let layout = self.layout_live_tabular_into(text, style, scale, &mut slot);
         (layout, slot)
@@ -329,7 +329,7 @@ impl TextSystem {
         style: TextStyle,
         scale: f32,
         slot: &mut Option<Rc<TabularGlyphs>>,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.follow_language();
         self.follow_family_features();
         let Some(key) = TabularKey::from_text(text, style, scale, self.family_features_hash) else {
@@ -419,7 +419,7 @@ impl TextSystem {
     }
 
     /// Shapes `text` for probing without polluting `self.layouts` or `self.shapes`.
-    fn shape_probe(&mut self, text: &str, style: TextStyle, scale: f32) -> Rc<Layout<Ink>> {
+    fn shape_probe(&mut self, text: &str, style: TextStyle, scale: f32) -> Rc<BrokenParagraph> {
         self.layout_keyed(
             None,
             text,
@@ -436,7 +436,7 @@ impl TextSystem {
             false,
             false,
             Keep::Owned,
-            parley::BaseDirection::Auto,
+            BaseDirection::Auto,
         )
     }
 

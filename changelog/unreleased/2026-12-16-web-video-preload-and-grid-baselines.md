@@ -1,0 +1,2 @@
+- **Web Video (`rune-media`):** Record `Player::preload()` on video clips called before `enable_playback()` and drain them once live playback activates, matching `Player::play()` pre-enable behavior while ignoring audio clips.
+- **CSS Grid (`rune-taffy`):** Propagate child `baselines.first` (with scroll-container `[0, height]` clamping and `Position::Relative` vertical inset exclusion) across both uniform (full and `O(dirty)` incremental) and `grid/place.rs` fast paths for accurate `AlignItems::Baseline` layout.

@@ -55,22 +55,6 @@ pub(super) fn return_dirty_paragraphs(mut v: Vec<Paragraph>) {
         .ok();
 }
 
-pub(in crate::paragraphs) fn clear_dirty_scratch() {
-    DIRTY_FOUND_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = Vec::new();
-            }
-        })
-        .ok();
-    DIRTY_PARAGRAPHS_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = Vec::new();
-            }
-        })
-        .ok();
-}
 
 const OUTSIDE_NEAR_PROBE: usize = 64;
 const OUTSIDE_EXACT_SCAN_MAX: usize = 512;
@@ -148,8 +132,8 @@ pub(in crate::paragraphs) fn eager_edit_newline_cap(
 }
 
 /// Whether a dirty edit at or above [`eager_edit_newline_cap`] may run a bounded
-/// `key_paragraphs(..., probe_runs)` classification pass to stay on the O(dirty) splice path when
-/// zero pasted lines qualify for lazy deferral.
+/// `key_paragraphs(..., probe_runs)` classification pass to stay on the O(dirty) splice path
+/// (including bounded deferred waiting runs).
 #[inline]
 pub(super) fn can_classify_eager_splice(
     spec: &TextInput<'_>,
@@ -161,4 +145,215 @@ pub(super) fn can_classify_eager_splice(
         && max_width.is_some_and(|w| w.is_finite() && w > 0.0)
         && dirty_newlines <= CLASSIFIED_SPLICE_MAX_NEWLINES
         && dirty_bytes <= CLASSIFIED_SPLICE_MAX_BYTES
+}
+
+/// Whether a splice may replace an `old_mid` slice containing unshaped waiting records.
+///
+/// Always permits single-line waiting records (`p.lines == 1`) in editable non-zero-width fields,
+/// and also permits packed waiting runs (`p.lines > 1`) in editable non-`by_line` fields at a
+/// definite positive finite width when total waiting lines in `old_mid` fit within
+/// [`CLASSIFIED_SPLICE_MAX_NEWLINES`].
+pub(super) fn can_splice_waiting_old_mid(
+    spec: &TextInput<'_>,
+    input: bool,
+    max_width: Option<f32>,
+    old_mid: &[Paragraph],
+) -> bool {
+    if !input || !max_width.is_none_or(|w| w > 0.0) {
+        return false;
+    }
+    let allow_packed_runs = !spec.by_line && max_width.is_some_and(|w| w.is_finite() && w > 0.0);
+    let mut waiting_lines = 0usize;
+    let mut has_packed = false;
+    for p in old_mid {
+        if p.is_shaped() {
+            continue;
+        }
+        if p.lines > 1 {
+            if !allow_packed_runs {
+                return false;
+            }
+            has_packed = true;
+        }
+        waiting_lines = waiting_lines.saturating_add(p.lines as usize);
+    }
+    !has_packed || waiting_lines <= CLASSIFIED_SPLICE_MAX_NEWLINES
+}
+
+pub(super) struct SplicedLazyCtx<'a, 'b> {
+    pub(super) spec: &'a TextInput<'b>,
+    pub(super) scale: f32,
+    pub(super) whole: u64,
+    pub(super) cache_key: u64,
+    pub(super) style_key: u64,
+    pub(super) forced: Option<Flow>,
+    pub(super) start_flow: Flow,
+    pub(super) layout_spans: &'a [Span],
+    pub(super) layout_disjoint: bool,
+    pub(super) last_paragraphs: Option<&'a ParagraphLayout>,
+    pub(super) prev_id: types::ParagraphLayoutId,
+    pub(super) new_id: types::ParagraphLayoutId,
+    pub(super) prev_para_len: usize,
+    pub(super) new_para_len: usize,
+    pub(super) old_len: usize,
+    pub(super) prev_was_settled: bool,
+    pub(super) prev_has_shaped: bool,
+    pub(super) old_mid_all_shaped: bool,
+    pub(super) prev_cost_units: u32,
+    pub(super) prev_cost_shaped: Option<(usize, usize)>,
+    pub(super) old_mid_shaped_bytes: usize,
+    pub(super) old_mid_shaped_count: usize,
+    pub(super) new_mid_shaped_bytes: usize,
+    pub(super) new_mid_shaped_count: usize,
+    pub(super) mid_has_blank: bool,
+    pub(super) any_tail_rebroken: bool,
+    pub(super) still_waiting: bool,
+    pub(super) next_waiting: Option<usize>,
+}
+
+#[inline]
+fn checked_next_shaped(
+    base: Option<(usize, usize)>,
+    old_bytes: usize,
+    old_count: usize,
+    new_bytes: usize,
+    new_count: usize,
+) -> Option<(usize, usize)> {
+    let (pb, pc) = base?;
+    let sb = pb.checked_sub(old_bytes)?.checked_add(new_bytes)?;
+    let sc = pc.checked_sub(old_count)?.checked_add(new_count)?;
+    Some((sb, sc))
+}
+
+#[inline]
+fn checked_settled_cost_u32(para_len: usize, sb: usize, sc: usize) -> Option<u32> {
+    let meta = u64::try_from(para_len)
+        .ok()?
+        .checked_mul(size_of::<Paragraph>() as u64)?
+        .div_ceil(64);
+    let cost_u64 = u64::try_from(sb)
+        .ok()?
+        .checked_add(u64::try_from(sc.saturating_sub(1)).ok()?.checked_mul(32)?)?
+        .checked_add(meta)?;
+    (cost_u64 > 0 && cost_u64 < u64::from(u32::MAX)).then_some(cost_u64 as u32)
+}
+
+/// Completes lazy state, `waiting_stats`, `cost_stats`, `Keyed::cost_shaped`, and
+/// `Keyed::cost_units` across all four splice transitions (`Settled -> Settled`,
+/// `Settled -> Lazy`, `Lazy -> Lazy`, and `Lazy -> Settled`) in O(1) whenever
+/// `!mid_has_blank && !any_tail_rebroken`, leaving `cost_units == 0` to self-heal otherwise.
+pub(super) fn finish_spliced_lazy(
+    ctx: SplicedLazyCtx<'_, '_>,
+    keyed: &Keyed,
+    prev_lazy_rc: Option<Rc<Lazy>>,
+    verified_lazy_content: Option<lazy::LazyContent>,
+    probe_ascii: Option<Rc<AsciiLine>>,
+) -> Option<Rc<Lazy>> {
+    let content = ctx.spec.content;
+    let can_o1_cost = !ctx.mid_has_blank && !ctx.any_tail_rebroken && content.len() <= u32::MAX as usize;
+    let base_shaped = match prev_lazy_rc.as_deref() {
+        Some(lz) => (lz.cost_stats.0 == ctx.prev_id).then_some((lz.cost_stats.1, lz.cost_stats.2)),
+        None => ctx.prev_cost_shaped,
+    };
+    let next_shaped = can_o1_cost
+        .then(|| {
+            checked_next_shaped(
+                base_shaped,
+                ctx.old_mid_shaped_bytes,
+                ctx.old_mid_shaped_count,
+                ctx.new_mid_shaped_bytes,
+                ctx.new_mid_shaped_count,
+            )
+        })
+        .flatten();
+    let next_waiting_stats = match ctx.next_waiting {
+        Some(wr) if wr > 0 => (ctx.new_id, wr),
+        _ => (types::ParagraphLayoutId::next(), 0),
+    };
+
+    if ctx.still_waiting {
+        let next_cost_stats = match next_shaped {
+            Some((sb, sc)) => {
+                keyed.cost_units.set(1);
+                keyed.cost_shaped.set(Some((sb, sc)));
+                (ctx.new_id, sb, sc)
+            }
+            None => (types::ParagraphLayoutId::next(), 0, 0),
+        };
+        if let Some(mut lz) = prev_lazy_rc {
+            let next_content = verified_lazy_content.unwrap_or_else(|| {
+                lazy::LazyContent::whole(
+                    keyed.content.clone().unwrap_or_else(|| Rc::from(content)),
+                )
+            });
+            let next_spans = keyed.spans.clone().unwrap_or_else(|| {
+                if lz.spans.is_empty() { lz.spans.clone() } else { Rc::from(&[][..]) }
+            });
+            let lz_mut = Rc::make_mut(&mut lz);
+            lz_mut.content = next_content;
+            lz_mut.spans = next_spans;
+            lz_mut.disjoint_spans = ctx.layout_disjoint;
+            lz_mut.cache_key = ctx.cache_key;
+            lz_mut.cost_stats = next_cost_stats;
+            lz_mut.waiting_stats = next_waiting_stats;
+            return Some(lz);
+        }
+        let ascii = probe_ascii.expect("Settled -> Lazy splice requires probe_ascii");
+        let lazy_content = if let Some(rc) = Keyed::reuse_whole_rc(
+            Some(keyed),
+            ctx.last_paragraphs,
+            None,
+            ctx.whole,
+            content,
+        ) {
+            lazy::LazyContent::whole(rc.clone())
+        } else {
+            lazy::LazyContent::whole(Rc::from(content))
+        };
+        let spans = keyed.spans.clone().unwrap_or_else(|| {
+            if ctx.layout_spans.is_empty() { Rc::from(&[][..]) } else { Rc::from(ctx.layout_spans) }
+        });
+        return Some(Rc::new(Lazy {
+            content: lazy_content,
+            spans,
+            disjoint_spans: ctx.layout_disjoint,
+            style: ctx.spec.style,
+            scale: ctx.scale,
+            wrap_anywhere: ctx.spec.wrap_anywhere,
+            cache_key: ctx.cache_key,
+            style_key: ctx.style_key,
+            forced: ctx.forced,
+            start_flow: ctx.start_flow,
+            element_features: Box::from(ctx.spec.element_features),
+            mono_tab_columns: ctx.spec.mono_tab_columns,
+            byte_order: ctx.spec.is_byte_order(),
+            ascii,
+            cost_stats: next_cost_stats,
+            waiting_stats: next_waiting_stats,
+        }));
+    }
+
+    if let Some((sb, sc)) = next_shaped
+        && let Some(cost_u32) = checked_settled_cost_u32(ctx.new_para_len, sb, sc)
+    {
+        keyed.cost_units.set(cost_u32);
+        keyed.cost_shaped.set(Some((sb, sc)));
+    } else if ctx.prev_was_settled
+        && ctx.old_mid_all_shaped
+        && can_o1_cost
+        && (ctx.old_mid_shaped_count > 0 || ctx.prev_has_shaped)
+        && ctx.old_len <= u32::MAX as usize
+        && let Some(cost) = ParagraphLayout::try_settled_splice_cache_cost(
+            ctx.prev_cost_units,
+            ctx.prev_para_len,
+            ctx.new_para_len,
+            ctx.old_mid_shaped_bytes,
+            ctx.old_mid_shaped_count,
+            ctx.new_mid_shaped_bytes,
+            ctx.new_mid_shaped_count,
+        )
+    {
+        keyed.cost_units.set(cost as u32);
+    }
+    None
 }

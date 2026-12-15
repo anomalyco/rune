@@ -109,16 +109,15 @@ fn point_in_cluster(rt: &Runtime<Form>, key: &str, byte: usize, frac: f32) -> (f
     let piece = n.text_layout().unwrap().view().piece_at(byte);
     let (l, byte) = (piece.layout, piece.shaped(byte));
     let s = rt.env.scale;
-    let cl = parley::Cluster::from_byte_index(l, byte).unwrap();
-    let x0 = cl.visual_offset().unwrap();
-    let adv = cl.advance();
-    let cur = Cursor::from_byte_index(l, byte, Affinity::Downstream);
+    let vc = l.lines().flat_map(|ln| ln.visual_clusters()).find(|vc| vc.cluster.text_range().contains(&byte)).unwrap();
+    let (x0, adv) = (vc.x0, vc.x1 - vc.x0);
+    let cur = crate::text::Cursor::from_byte_index(l, byte, Affinity::Downstream);
     let bb = crate::text::cursor_geometry(&cur, l, 1.0);
     let r = rect_of(rt, key);
     let ins = rt.tree.tables.node_inset(n);
     (
         r[0] + ins[0] + (x0 + adv * frac) / s,
-        r[1] + ins[1] + (piece.y + ((bb.y0 + bb.y1) * 0.5) as f32) / s,
+        r[1] + ins[1] + (piece.y + (bb.y0 + bb.y1) * 0.5) / s,
     )
 }
 
@@ -386,7 +385,7 @@ fn right_half_of_char_and_pill_trailing_padding_select_the_hit_word_and_pill() {
     let trail = line
         .items()
         .find_map(|it| match it {
-            parley::PositionedLayoutItem::InlineBox(b) if b.id & 1 == 1 => Some(b),
+            crate::text::PositionedItem::InlineBox(b) if b.id & 1 == 1 => Some(b),
             _ => None,
         })
         .expect("pill trailing inline box");
@@ -631,7 +630,7 @@ fn clicking_centered_end_aligned_rtl_and_multiline_inputs_hits_drawn_glyphs() {
         let s = rt.env.scale;
         let rect = rt.drawn_box(i);
         let [ox, oy] = links::origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
-        let bb = flow.caret(byte, parley::Affinity::Downstream, 1.5 * s);
+        let bb = flow.caret(byte, crate::text::Affinity::Downstream, 1.5 * s);
         (ox + bb.x0 as f32 / s + 0.25, oy + ((bb.y0 + bb.y1) * 0.5) as f32 / s)
     };
 

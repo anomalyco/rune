@@ -568,6 +568,8 @@ fn color_icon_and_stroke_scale_preserve_doctype_internal_subset() {
     let lit = px.with_rgba(|_, _, b| b.as_chunks::<4>().0.iter().filter(|p| p[3] > 128).count()).unwrap();
     assert_eq!(lit, 256);
 
-    let scaled = stroke_scale::scale_svg_strokes(COLOR_DTD.body, 2.0);
-    assert!(scaled.contains(r#"<!ENTITY unused "<rect stroke-width='2'/>">"#), "DOCTYPE entity altered: {scaled}");
+    let px_scaled = text.color_icon_scaled(&COLOR_DTD, 16, Color::WHITE, false, 2.0).expect("scaled color icon with DOCTYPE");
+    assert_eq!(px_scaled.size(), (16, 16));
+    let lit_scaled = px_scaled.with_rgba(|_, _, b| b.as_chunks::<4>().0.iter().filter(|p| p[3] > 128).count()).unwrap();
+    assert_eq!(lit_scaled, 256);
 }

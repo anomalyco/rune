@@ -79,6 +79,7 @@ pub(crate) fn begin(
     }
     #[cfg(target_os = "windows")]
     {
+        use winit::platform::windows::WindowExtWindows;
         let Some(hwnd) = crate::platform::win32::hwnd(window) else {
             return done(DragOutcome::Cancelled);
         };
@@ -89,6 +90,7 @@ pub(crate) fn begin(
             start,
             picture,
             crate::platform::win32::drop_target::mute,
+            |run| window.post_win32_deferred_action(run),
             done,
         );
     }

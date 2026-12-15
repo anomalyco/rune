@@ -543,12 +543,12 @@ fn shared_default_fonts_registers_regular_only_on_boot_and_lazily_loads_medium_a
         .collect();
     assert_eq!(weights_boot, vec![400.0], "only Regular 400 registered on boot");
 
-    let first_glyph_blob_id = |layout: &parley::Layout<crate::Ink>| {
+    let first_glyph_blob_id = |layout: &crate::BrokenParagraph| {
         layout
             .lines()
             .flat_map(|line| line.items())
             .find_map(|item| match item {
-                parley::PositionedLayoutItem::GlyphRun(run) => Some(run.run().font().data.id()),
+                crate::PositionedItem::GlyphRun(run) => Some(run.run().font().blob.id()),
                 _ => None,
             })
             .expect("shaped glyph run")
@@ -624,12 +624,12 @@ fn lazy_bundled_inter_matches_fully_warmed_css_weight_selection_across_all_weigh
     use crate::fonts::default_fonts::BundledInterMask;
     use rune_core::tok::{Family, TextStyle};
 
-    let first_glyph_blob_id = |layout: &parley::Layout<crate::Ink>| {
+    let first_glyph_blob_id = |layout: &crate::BrokenParagraph| {
         layout
             .lines()
             .flat_map(|line| line.items())
             .find_map(|item| match item {
-                parley::PositionedLayoutItem::GlyphRun(run) => Some(run.run().font().data.id()),
+                crate::PositionedItem::GlyphRun(run) => Some(run.run().font().blob.id()),
                 _ => None,
             })
             .expect("shaped glyph run")

@@ -230,7 +230,7 @@ impl SpokenCache {
     pub(super) fn clear_and_cap(&mut self, max_cap: usize) {
         self.map.clear();
         self.string_bytes = 0;
-        if self.map.capacity() > max_cap {
+        if self.map.capacity() > crate::runtime::hash_usable_cap(max_cap) {
             self.map.shrink_to(max_cap);
         }
     }

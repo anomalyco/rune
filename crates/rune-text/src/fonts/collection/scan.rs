@@ -185,7 +185,10 @@ fn read_attributes(font: &FontRef<'_>) -> (FontWidth, FontStyle, FontWeight) {
         let style = if fs_selection.contains(SelectionFlags::ITALIC) {
             FontStyle::Italic
         } else if fs_selection.contains(SelectionFlags::OBLIQUE) {
-            let angle = font.post().ok().map(|p| p.italic_angle().to_f64() as f32);
+            let angle = font.post().ok().map(|p| {
+                let raw = -(p.italic_angle().to_f64() as f32);
+                if raw == 0.0 { 0.0 } else { raw }
+            });
             FontStyle::Oblique(angle)
         } else {
             FontStyle::Normal

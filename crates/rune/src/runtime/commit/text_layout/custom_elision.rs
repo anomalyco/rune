@@ -90,7 +90,7 @@ fn layout_cut_custom(
     ellipsis: &str,
     tw: crate::text::TextWidth,
     pw: crate::text::PlainWrap,
-    align: parley::Alignment,
+    align: crate::text::Alignment,
     scale: f32,
 ) -> Option<Rc<crate::text::CustomTextLayout>> {
     let content = input.content;
@@ -221,7 +221,7 @@ pub(in crate::runtime) fn truncated_custom(
                 ellipsis,
                 crate::text::TextWidth::MaxContent,
                 crate::text::PlainWrap::NoWrap,
-                parley::Alignment::Start,
+                crate::text::Alignment::Start,
                 scale,
             )
         };
@@ -346,7 +346,7 @@ pub(in crate::runtime) fn try_layout_custom_clamped_probe(
     content: &str,
     tw: crate::text::TextWidth,
     pw: crate::text::PlainWrap,
-    align: parley::Alignment,
+    align: crate::text::Alignment,
     scale: f32,
 ) -> Option<(Rc<crate::text::CustomTextLayout>, usize)> {
     let lines = spec.max_lines as usize;

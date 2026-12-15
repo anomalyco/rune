@@ -1,0 +1,1 @@
+- `rune-kit`: added `Table::scroll_fade(ScrollFade)` to fade the table's internal scroll viewport edges before scroll bars wrap it, automatically applying `ScrollFade::below_sticky()` for non-end-only fades on `scroll_wide(true)` tables so rows fade beneath the sticky header while `end_only()` and `scroll_wide(false)` preserve their exact fade configuration (#7718).

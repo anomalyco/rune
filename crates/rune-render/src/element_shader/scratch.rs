@@ -8,42 +8,42 @@ use super::{Cache, CompileState, ElementShaderDraw};
 impl Cache {
     fn create_bind_group(
         &self,
-        device: &wgpu::Device,
-        src_view: &wgpu::TextureView,
-        uniforms: &wgpu::Buffer,
-        tex_views: [&wgpu::TextureView; MAX_SHADER_TEXTURES],
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device: &rune_gpu::Device,
+        src_view: &rune_gpu::TextureView,
+        uniforms: &rune_gpu::Buffer,
+        tex_views: [&rune_gpu::TextureView; MAX_SHADER_TEXTURES],
+    ) -> rune_gpu::BindGroup {
+        device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("element shader bind group"),
             layout: &self.bind_layout,
             entries: &[
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(src_view),
+                    resource: rune_gpu::BindingResource::TextureView(src_view),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: rune_gpu::BindingResource::Sampler(&self.sampler),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 2,
                     resource: uniforms.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(tex_views[0]),
+                    resource: rune_gpu::BindingResource::TextureView(tex_views[0]),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(tex_views[1]),
+                    resource: rune_gpu::BindingResource::TextureView(tex_views[1]),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 5,
-                    resource: wgpu::BindingResource::TextureView(tex_views[2]),
+                    resource: rune_gpu::BindingResource::TextureView(tex_views[2]),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 6,
-                    resource: wgpu::BindingResource::TextureView(tex_views[3]),
+                    resource: rune_gpu::BindingResource::TextureView(tex_views[3]),
                 },
             ],
         })
@@ -51,24 +51,24 @@ impl Cache {
 
     /// Allocates an offscreen input texture and uniform buffer matching `size` (the owning layer
     /// target's bucket size).
-    pub fn scratch(&self, device: &wgpu::Device, size: wgpu::Extent3d) -> Scratch {
-        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+    pub fn scratch(&self, device: &rune_gpu::Device, size: rune_gpu::Extent3d) -> Scratch {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("element shader input"),
             size,
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: self.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::TEXTURE_BINDING
+                | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         }));
         let view = texture.create_view(&Default::default());
-        let uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+        let uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("element shader uniforms"),
             size: size_of::<UniformBlock>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
         let base_bind_group = self.create_bind_group(
@@ -99,9 +99,9 @@ impl Cache {
     /// composite target).
     pub fn encode(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         scratch: &Scratch,
-        destination: &wgpu::TextureView,
+        destination: &rune_gpu::TextureView,
     ) {
         let Some(hash) = scratch.pipeline_hash else { return };
         let Some(CompileState::Working(pipeline)) =
@@ -113,15 +113,15 @@ impl Cache {
             return;
         }
         let bind_group = scratch.tex_bind_group.as_ref().unwrap_or(&scratch.base_bind_group);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("element shader"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: destination,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             ..Default::default()
@@ -137,10 +137,10 @@ impl Cache {
 /// shader pass.
 pub struct Scratch {
     pub texture: rune_staging::OwnedTexture,
-    pub view: wgpu::TextureView,
+    pub view: rune_gpu::TextureView,
     pub uniforms: rune_staging::OwnedBuffer,
-    pub base_bind_group: wgpu::BindGroup,
-    pub tex_bind_group: Option<wgpu::BindGroup>,
+    pub base_bind_group: rune_gpu::BindGroup,
+    pub tex_bind_group: Option<rune_gpu::BindGroup>,
     pub pipeline_hash: Option<u64>,
     pub size: [f32; 2],
     pub last_key: Option<(u64, [u32; 4], bool, u8)>,
@@ -209,9 +209,9 @@ impl Scratch {
 
     fn sync_textures(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         cache: &Cache,
-        images: &[Option<(crate::upload::ImageSlotTexture, wgpu::BindGroup)>],
+        images: &[Option<(crate::upload::ImageSlotTexture, rune_gpu::BindGroup)>],
         page_bindings: &crate::layers::bindings::PageBindings,
     ) -> bool {
         let image_versions = page_bindings.image_versions();
@@ -236,7 +236,7 @@ impl Scratch {
             self.bound_pages = [None; MAX_SHADER_TEXTURES];
             return true;
         }
-        let owned_views: [Option<wgpu::TextureView>; MAX_SHADER_TEXTURES] =
+        let owned_views: [Option<rune_gpu::TextureView>; MAX_SHADER_TEXTURES] =
             std::array::from_fn(|i| {
                 let (page, _) = target_bound[i]?;
                 let (tex, _) = images.get(page)?.as_ref()?;
@@ -268,7 +268,7 @@ impl Scratch {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         cache: &Cache,
         staging: &rune_staging::Staging,
         draw: &ElementShaderDraw,
@@ -276,7 +276,7 @@ impl Scratch {
         pipeline_hash: u64,
         layer_rect: [f32; 4],
         srgb_blend: bool,
-        images: &[Option<(crate::upload::ImageSlotTexture, wgpu::BindGroup)>],
+        images: &[Option<(crate::upload::ImageSlotTexture, rune_gpu::BindGroup)>],
         page_bindings: &crate::layers::bindings::PageBindings,
     ) {
         self.pipeline_hash = Some(pipeline_hash);
@@ -296,11 +296,11 @@ impl Scratch {
     /// replaces atlas pages (handling both normal and prepare-before-upload call orders).
     pub fn sync_image_bindings(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         cache: &Cache,
         staging: Option<&rune_staging::Staging>,
         pending_shaders: &[ElementShaderDraw],
-        images: &[Option<(crate::upload::ImageSlotTexture, wgpu::BindGroup)>],
+        images: &[Option<(crate::upload::ImageSlotTexture, rune_gpu::BindGroup)>],
         page_bindings: &crate::layers::bindings::PageBindings,
     ) {
         if !self.active()

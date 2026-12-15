@@ -15,8 +15,8 @@ use std::collections::HashMap;
 
 use super::paint::draw_default_ui;
 use super::{
-    Compositor, DeviceKey, EffectSlot, Frame, GpuHandle, PaintBuffers, ScaledPaint,
-    effect_slots_in,
+    Compositor, CpuEffectSite, CpuFrame, CpuPaintFrame, DeviceKey, EffectSlot, Frame, GpuHandle,
+    PaintBuffers, ScaledPaint, effect_slots_in,
 };
 use crate::frame::stage::{FrameStage, StageGuard};
 use crate::render::{EffectBackdropHook, EffectSite, Instance, Renderer};
@@ -28,12 +28,12 @@ use crate::runtime::RuntimeCore;
 /// Obtain one inside a generic [`Compositor::render`] via [`Frame::paint_frame`], or receive it
 /// directly inside [`EffectCompositor::render`].
 pub struct PaintFrame<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub encoder: &'a mut wgpu::CommandEncoder,
+    pub device: &'a rune_gpu::Device,
+    pub queue: &'a rune_gpu::Queue,
+    pub encoder: &'a mut rune_gpu::CommandEncoder,
     /// The window surface or the offscreen target.
-    pub target: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
+    pub target: &'a rune_gpu::TextureView,
+    pub format: rune_gpu::TextureFormat,
     /// Target size in device pixels.
     pub size: (u32, u32),
     /// Real seconds since the previous frame (0 on the first).
@@ -66,13 +66,13 @@ impl PaintFrame<'_> {
 
     /// The `wgpu::Instance` that created this frame's device, when owned by a Rune host.
     #[inline]
-    pub fn instance(&self) -> Option<&wgpu::Instance> {
+    pub fn instance(&self) -> Option<&rune_gpu::Instance> {
         self.ui.gpu_instance()
     }
 
     /// The `wgpu::Adapter` that created this frame's device, when owned by a Rune host.
     #[inline]
-    pub fn adapter(&self) -> Option<&wgpu::Adapter> {
+    pub fn adapter(&self) -> Option<&rune_gpu::Adapter> {
         self.ui.gpu_adapter()
     }
 
@@ -84,7 +84,7 @@ impl PaintFrame<'_> {
 
     /// Active per-device Vulkan `wgpu::PipelineCache`.
     #[inline]
-    pub fn pipeline_cache(&self) -> Option<wgpu::PipelineCache> {
+    pub fn pipeline_cache(&self) -> Option<rune_gpu::PipelineCache> {
         crate::render::wgpu_pipeline_cache(self.device)
     }
 
@@ -180,7 +180,7 @@ impl PaintFrame<'_> {
 
     /// Stages `data` into `buffer` at `offset` through Rune's reused staging memory.
     #[inline]
-    pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+    pub fn write_buffer(&mut self, buffer: &rune_gpu::Buffer, offset: u64, data: &[u8]) {
         self.ui
             .write_buffer(self.device, self.queue, self.encoder, buffer, offset, data);
     }
@@ -278,9 +278,9 @@ impl PaintFrame<'_> {
     /// Repaints the UI at `scale` and encodes it directly into `view`.
     pub fn draw_ui_at_scale(
         &mut self,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: wgpu::LoadOp<wgpu::Color>,
+        view: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
         scale: f32,
     ) -> Result<(u32, u32), String> {
         let scaled = self.core.paint_at_scale(scale)?;
@@ -294,9 +294,9 @@ impl PaintFrame<'_> {
     /// encodes it directly into `view`.
     pub fn draw_ui_rect_at_scale(
         &mut self,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: wgpu::LoadOp<wgpu::Color>,
+        view: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
         rect: [f32; 4],
         scale: f32,
     ) -> Result<(u32, u32), String> {
@@ -311,9 +311,9 @@ impl PaintFrame<'_> {
     pub fn draw_scaled_range_with(
         &mut self,
         scaled: &ScaledPaint,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: wgpu::LoadOp<wgpu::Color>,
+        view: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
@@ -385,12 +385,22 @@ impl<S: 'static> Frame<'_, S> {
 /// forwarded to from a generic [`Compositor::render`] via [`Frame::paint_frame`].
 pub trait EffectCompositor: 'static {
     /// Device features to request when the adapter has them.
-    fn features(&self) -> wgpu::Features {
-        wgpu::Features::empty()
+    fn features(&self) -> rune_gpu::Features {
+        rune_gpu::Features::empty()
     }
 
     /// Draws the frame into `f.target`.
     fn render(&mut self, f: &mut PaintFrame<'_>);
+
+    /// Whether this compositor can render frames on the CPU via [`EffectCompositor::render_cpu`].
+    fn supports_cpu(&self) -> bool {
+        false
+    }
+
+    /// Draws the frame on the CPU when [`EffectCompositor::supports_cpu`] returns `true`.
+    fn render_cpu(&mut self, f: &mut CpuPaintFrame<'_>) {
+        f.draw_ui().ok();
+    }
 
     /// Drops GPU resources owned by this compositor when Rune drops its `wgpu::Device`.
     fn release_gpu(&mut self) {}
@@ -411,18 +421,26 @@ pub trait EffectCompositor: 'static {
     }
 
     /// Optional summary printed after a headless run.
-    fn summary(&mut self, _device: &wgpu::Device) -> Option<String> {
+    fn summary(&mut self, _device: &rune_gpu::Device) -> Option<String> {
         None
     }
 }
 
 impl EffectCompositor for Box<dyn EffectCompositor> {
-    fn features(&self) -> wgpu::Features {
+    fn features(&self) -> rune_gpu::Features {
         (**self).features()
     }
 
     fn render(&mut self, f: &mut PaintFrame<'_>) {
         (**self).render(f);
+    }
+
+    fn supports_cpu(&self) -> bool {
+        (**self).supports_cpu()
+    }
+
+    fn render_cpu(&mut self, f: &mut CpuPaintFrame<'_>) {
+        (**self).render_cpu(f);
     }
 
     fn release_gpu(&mut self) {
@@ -441,7 +459,7 @@ impl EffectCompositor for Box<dyn EffectCompositor> {
         (**self).partial_frames()
     }
 
-    fn summary(&mut self, device: &wgpu::Device) -> Option<String> {
+    fn summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
         (**self).summary(device)
     }
 }
@@ -477,13 +495,22 @@ impl<C> StatelessCompositor<C> {
 }
 
 impl<S: 'static, C: EffectCompositor> Compositor<S> for StatelessCompositor<C> {
-    fn features(&self) -> wgpu::Features {
+    fn features(&self) -> rune_gpu::Features {
         self.0.features()
     }
 
     fn render(&mut self, f: &mut Frame<'_, S>) {
         let mut paint_frame = f.paint_frame();
         self.0.render(&mut paint_frame);
+    }
+
+    fn supports_cpu(&self) -> bool {
+        self.0.supports_cpu()
+    }
+
+    fn render_cpu(&mut self, f: &mut CpuFrame<'_, S>) {
+        let mut paint_frame = f.paint_frame();
+        self.0.render_cpu(&mut paint_frame);
     }
 
     fn release_gpu(&mut self) {
@@ -502,7 +529,7 @@ impl<S: 'static, C: EffectCompositor> Compositor<S> for StatelessCompositor<C> {
         self.0.partial_frames()
     }
 
-    fn summary(&mut self, device: &wgpu::Device) -> Option<String> {
+    fn summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
         self.0.summary(device)
     }
 }
@@ -510,15 +537,26 @@ impl<S: 'static, C: EffectCompositor> Compositor<S> for StatelessCompositor<C> {
 /// One registered `El::effect(mark)` slot painter inside an [`EffectRegistry`].
 pub trait EffectPainter: 'static {
     /// Device features this painter needs when the adapter supports them.
-    fn features(&self) -> wgpu::Features {
-        wgpu::Features::empty()
+    fn features(&self) -> rune_gpu::Features {
+        rune_gpu::Features::empty()
     }
 
     /// Runs once per frame before Rune's UI pass opens (upload buffers, resize offscreen targets).
     fn prepare(&mut self, _f: &mut PaintFrame<'_>) {}
 
     /// Paints into Rune's render pass at an `El::effect` slot whose `site.mark` matches.
-    fn draw(&mut self, pass: &mut wgpu::RenderPass<'_>, site: &EffectSite<'_>);
+    fn draw(&mut self, pass: &mut rune_gpu::RenderPass<'_>, site: &EffectSite<'_>);
+
+    /// Whether this painter implements [`Self::draw_cpu`] for CPU rendering.
+    fn supports_cpu(&self) -> bool {
+        false
+    }
+
+    /// Runs once per CPU frame before Rune's UI pass opens.
+    fn prepare_cpu(&mut self, _f: &mut CpuPaintFrame<'_>) {}
+
+    /// Paints on the CPU at an `El::effect` slot whose `site.mark` matches.
+    fn draw_cpu(&mut self, _site: &mut CpuEffectSite<'_>) {}
 
     /// Drops GPU resources owned by this painter on device loss or release.
     fn release_gpu(&mut self) {}
@@ -531,10 +569,10 @@ pub trait EffectPainter: 'static {
 
 struct FnPainter<F>(F);
 
-impl<F: FnMut(&mut wgpu::RenderPass<'_>, &EffectSite<'_>) + 'static> EffectPainter
+impl<F: FnMut(&mut rune_gpu::RenderPass<'_>, &EffectSite<'_>) + 'static> EffectPainter
     for FnPainter<F>
 {
-    fn draw(&mut self, pass: &mut wgpu::RenderPass<'_>, site: &EffectSite<'_>) {
+    fn draw(&mut self, pass: &mut rune_gpu::RenderPass<'_>, site: &EffectSite<'_>) {
         (self.0)(pass, site);
     }
 }
@@ -580,7 +618,7 @@ impl EffectRegistry {
     pub fn register_fn(
         &mut self,
         mark: u32,
-        draw: impl FnMut(&mut wgpu::RenderPass<'_>, &EffectSite<'_>) + 'static,
+        draw: impl FnMut(&mut rune_gpu::RenderPass<'_>, &EffectSite<'_>) + 'static,
     ) {
         self.register_boxed(mark, Box::new(FnPainter(draw)));
     }
@@ -607,8 +645,8 @@ impl EffectRegistry {
 }
 
 impl EffectCompositor for EffectRegistry {
-    fn features(&self) -> wgpu::Features {
-        let mut out = wgpu::Features::empty();
+    fn features(&self) -> rune_gpu::Features {
+        let mut out = rune_gpu::Features::empty();
         for painter in self.painters.values() {
             out |= painter.features();
         }
@@ -631,6 +669,27 @@ impl EffectCompositor for EffectRegistry {
                 painter.draw(pass, site);
             }
         });
+    }
+
+    fn supports_cpu(&self) -> bool {
+        self.painters.is_empty() || self.painters.values().all(|p| p.supports_cpu())
+    }
+
+    fn render_cpu(&mut self, f: &mut CpuPaintFrame<'_>) {
+        if self.painters.is_empty() {
+            f.draw_ui().ok();
+            return;
+        }
+        for painter in self.painters.values_mut() {
+            painter.prepare_cpu(f);
+        }
+        let painters = &mut self.painters;
+        f.draw_ui_with(&mut |site| {
+            if let Some(painter) = painters.get_mut(&site.mark) {
+                painter.draw_cpu(site);
+            }
+        })
+        .ok();
     }
 
     fn release_gpu(&mut self) {

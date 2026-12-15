@@ -9,7 +9,7 @@ pub(crate) mod poll_loop;
 pub mod wayland;
 #[cfg(feature = "x11")]
 pub mod x11;
-pub(crate) mod xkb;
+pub mod xkb;
 
 #[cfg(test)]
 mod tests;
@@ -54,6 +54,39 @@ impl EventSink {
 
     pub(crate) fn push_window_event(&mut self, event: WindowEvent, window_id: WindowId) {
         self.events.push_back(QueuedEvent::Window { window_id, event });
+    }
+
+    /// Enqueues [`WindowEvent::Resized`] while dropping any earlier superseded queued resize for
+    /// `window_id` after the most recent scale-factor or close/destroy barrier for that window.
+    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    pub(crate) fn push_resized_coalesced(
+        &mut self,
+        size: PhysicalSize<u32>,
+        window_id: WindowId,
+    ) {
+        let mut stale_idx = None;
+        for (idx, queued) in self.events.iter().enumerate().rev() {
+            match queued {
+                QueuedEvent::Window { window_id: w, event: WindowEvent::Resized(_) }
+                    if *w == window_id =>
+                {
+                    stale_idx = Some(idx);
+                    break;
+                }
+                QueuedEvent::ScaleFactorChanged { window_id: w, .. }
+                | QueuedEvent::Window {
+                    window_id: w,
+                    event: WindowEvent::CloseRequested | WindowEvent::Destroyed,
+                } if *w == window_id => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(idx) = stale_idx {
+            self.events.remove(idx);
+        }
+        self.events.push_back(QueuedEvent::Window { window_id, event: WindowEvent::Resized(size) });
     }
 
     pub(crate) fn push_device_event(&mut self, event: DeviceEvent, device_id: DeviceId) {

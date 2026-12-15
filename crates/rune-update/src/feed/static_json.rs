@@ -376,14 +376,51 @@ impl StaticJsonFeed {
             installed_sha256,
         )
     }
-}
+    /// Resolves an external download URL for `target_slug` (e.g. `"windows-x64-setup"`) from a
+    /// fetched JSON manifest body (`release.targets[slug].url` for `schema: 1`, or flat
+    /// `platforms[slug].url`), with Windows setup architecture alias fallback
+    /// (`windows-x64-setup` <-> `windows-x86_64-setup`, `windows-arm64-setup` <->
+    /// `windows-aarch64-setup`).
+    pub fn external_artifact_url_from_body(&self, body: &str, target_slug: &str) -> Option<String> {
+        let v: Value = serde_json::from_str(body).ok()?;
+        let entries = if v.get("schema").is_some() {
+            if v.get("schema").and_then(Value::as_u64) != Some(1) {
+                return None;
+            }
+            if let Some(ref exp) = self.expected_app
+                && v.get("app").and_then(Value::as_str) != Some(exp.as_str())
+            {
+                return None;
+            }
+            if let Some(ref exp) = self.expected_artifact
+                && v.get("artifact").and_then(Value::as_str) != Some(exp.as_str())
+            {
+                return None;
+            }
+            if let Some(ref exp) = self.expected_channel
+                && v.get("channel").and_then(Value::as_str) != Some(exp.as_str())
+            {
+                return None;
+            }
+            v.get("release")?.get("targets")?.as_object()?
+        } else {
+            v.get("platforms")?.as_object()?
+        };
 
-impl Feed for StaticJsonFeed {
-    fn id(&self) -> &str {
-        &self.id
+        for cand in external_target_slug_candidates(target_slug) {
+            if let Some(raw_url) = entries
+                .get(cand)
+                .and_then(|t| t.get("url"))
+                .and_then(Value::as_str)
+            {
+                return resolve_asset_url(&self.manifest_url, raw_url, self.allow_origin_absolute)
+                    .ok();
+            }
+        }
+        None
     }
 
-    fn check(&self, ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError> {
+    fn fetch_manifest_body(&self, ctx: &CheckCtx<'_>) -> Result<super::ManifestFetch, UpdateError> {
         let mut headers = Vec::new();
         if let Some(ref hook) = self.request_hook {
             hook(&mut headers);
@@ -394,8 +431,42 @@ impl Feed for StaticJsonFeed {
         {
             headers.push(("Accept".to_owned(), "application/json".to_owned()));
         }
-        let fetched = ctx.fetch_manifest_cached(&self.manifest_url, &headers)?;
+        ctx.fetch_manifest_cached(&self.manifest_url, &headers)
+    }
+}
+
+fn external_target_slug_candidates(target_slug: &str) -> Vec<&str> {
+    let mut out = vec![target_slug];
+    let alias = match target_slug {
+        "windows-x64-setup" => Some("windows-x86_64-setup"),
+        "windows-x86_64-setup" => Some("windows-x64-setup"),
+        "windows-arm64-setup" => Some("windows-aarch64-setup"),
+        "windows-aarch64-setup" => Some("windows-arm64-setup"),
+        _ => None,
+    };
+    if let Some(alt) = alias {
+        out.push(alt);
+    }
+    out
+}
+
+impl Feed for StaticJsonFeed {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn check(&self, ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError> {
+        let fetched = self.fetch_manifest_body(ctx)?;
         self.parse_body(&fetched.body, ctx, fetched.from_cache)
+    }
+
+    fn external_artifact_url(&self, ctx: &CheckCtx<'_>, target_slug: &str) -> Option<String> {
+        let body = if let Some(cached) = ctx.cache.and_then(|c| c.get(&self.manifest_url)) {
+            cached.body
+        } else {
+            self.fetch_manifest_body(ctx).ok()?.body
+        };
+        self.external_artifact_url_from_body(&body, target_slug)
     }
 }
 

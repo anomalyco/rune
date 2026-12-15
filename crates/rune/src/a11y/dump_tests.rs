@@ -10,7 +10,7 @@ use crate::{Cx, El, Env, Link, Runtime, TextEdit, col, el, rich, row, text, text
 
 /// Every variant of `rune_a11y::Action`, kept exhaustive by the match below so an
 /// upgrade that adds a new action variant cannot silently escape the check.
-const ALL_ACCESSKIT_ACTIONS: [Action; 22] = [
+const ALL_A11Y_ACTIONS: [Action; 22] = [
     Action::Click,
     Action::Focus,
     Action::Blur,
@@ -37,8 +37,8 @@ const ALL_ACCESSKIT_ACTIONS: [Action; 22] = [
 
 const _: () = {
     let mut i = 0;
-    while i < ALL_ACCESSKIT_ACTIONS.len() {
-        match ALL_ACCESSKIT_ACTIONS[i] {
+    while i < ALL_A11Y_ACTIONS.len() {
+        match ALL_A11Y_ACTIONS[i] {
             Action::Click
             | Action::Focus
             | Action::Blur
@@ -150,7 +150,7 @@ fn dump_actions_cover_every_emitted_action_including_scroll_right() {
     let tree = rt.accessibility_tree();
     let mut emitted = HashSet::new();
     for (_, node) in &tree.nodes {
-        for action in ALL_ACCESSKIT_ACTIONS {
+        for action in ALL_A11Y_ACTIONS {
             if node.supports_action(action) {
                 assert!(
                     table.contains(&action),

@@ -5,7 +5,8 @@
 
 use std::time::Duration;
 
-use crate::text::parley::Affinity;
+use crate::edit::Affinity as EditAffinity;
+use crate::text::Affinity;
 use crate::{
     Block, CaretKind, CaretStyle, CodeBlockStyle, Color, Cx, El, Env, Family, FrameSnapshot, Link,
     PaintCommand, PaintTextRun, RichStyle, Runtime, TextEdit, TextGeometryLine, TextStyle, Tx, col,
@@ -689,7 +690,7 @@ fn carets_report_anchor_metadata_for_wrap_affinity_wide_style_multi_drop_geometr
 
     rt.update(|s, _| {
         s.wrap.set_selection(wrap_byte, wrap_byte);
-        s.wrap.affinity = Affinity::Upstream;
+        s.wrap.affinity = EditAffinity::Upstream;
     });
     let snap_up = rt.frame_snapshot(0.0).snapshot;
     let up_carets = collect_carets(&snap_up);
@@ -701,7 +702,7 @@ fn carets_report_anchor_metadata_for_wrap_affinity_wide_style_multi_drop_geometr
 
     rt.update(|s, _| {
         s.wrap.set_selection(wrap_byte, wrap_byte);
-        s.wrap.affinity = Affinity::Downstream;
+        s.wrap.affinity = EditAffinity::Downstream;
     });
     let snap_down = rt.frame_snapshot(0.0).snapshot;
     let down_carets = collect_carets(&snap_down);
@@ -724,7 +725,7 @@ fn carets_report_anchor_metadata_for_wrap_affinity_wide_style_multi_drop_geometr
         s.wrap.focused = false;
         s.wide.focused = true;
         s.wide.set_selection(5, 5);
-        s.wide.affinity = Affinity::Downstream;
+        s.wide.affinity = EditAffinity::Downstream;
     });
     let snap_wide = rt.frame_snapshot(0.0).snapshot;
     let wide_carets = collect_carets(&snap_wide);
@@ -799,7 +800,7 @@ fn carets_report_anchor_metadata_for_wrap_affinity_wide_style_multi_drop_geometr
     rt.update(|s, _| {
         s.geom.focused = true;
         s.geom.set_selection(4, 4);
-        s.geom.affinity = Affinity::Downstream;
+        s.geom.affinity = EditAffinity::Downstream;
     });
     let snap_geom = rt.frame_snapshot(0.0).snapshot;
     let geom_carets = collect_carets(&snap_geom);
@@ -813,7 +814,7 @@ fn carets_report_anchor_metadata_for_wrap_affinity_wide_style_multi_drop_geometr
 
     rt.update(|s, _| {
         s.geom.set_selection(3, 3);
-        s.geom.affinity = Affinity::Upstream;
+        s.geom.affinity = EditAffinity::Upstream;
     });
     let snap_geom_up = rt.frame_snapshot(0.0).snapshot;
     let geom_up = collect_carets(&snap_geom_up);
@@ -825,7 +826,7 @@ fn carets_report_anchor_metadata_for_wrap_affinity_wide_style_multi_drop_geometr
 
     rt.update(|s, _| {
         s.geom.set_selection(3, 3);
-        s.geom.affinity = Affinity::Downstream;
+        s.geom.affinity = EditAffinity::Downstream;
     });
     let snap_geom_down = rt.frame_snapshot(0.0).snapshot;
     let geom_down = collect_carets(&snap_geom_down);
@@ -838,7 +839,7 @@ fn carets_report_anchor_metadata_for_wrap_affinity_wide_style_multi_drop_geometr
     // Secondary multi-caret on El::text_geometry uses geometry (20 pt step), not shaped flow.
     rt.update(|s, _| {
         s.geom.set_selection(4, 4);
-        s.geom.affinity = Affinity::Downstream;
+        s.geom.affinity = EditAffinity::Downstream;
         assert!(s.geom.add_caret(1));
     });
     let snap_geom_multi = rt.frame_snapshot(0.0).snapshot;

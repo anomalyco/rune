@@ -1,5 +1,5 @@
 use super::super::{CpuPainter, Scene, Target, paint};
-use super::propagate_blur_damage;
+use super::propagate_backdrop_damage as propagate_blur_damage;
 use crate::pixels::ImageAtlas;
 use super::super::bin::{Bins, TILE_H, TILE_W};
 use crate::render::{Instance, KIND_BACKDROP_BLUR, KIND_RECT, NO_CLIP};
@@ -459,6 +459,7 @@ fn cpu_painter_reading_released_gpu_only_image_triggers_reload_and_repaints() {
         ImageLimits::new().with_mips(false).with_gpu_only(true),
     );
     assert_eq!(img.wait(), Ok([16, 16]));
+    assert!(rx.try_recv().is_ok(), "initial decode wake must arrive before wait() returns");
     while rx.try_recv().is_ok() {}
 
     // Upload to a GPU-backed atlas so CPU pixels are released while the slot remains live.

@@ -62,13 +62,12 @@ pub(super) fn paint_handover_cpu(
     app: &mut dyn super::super::app::WebApp,
     in_canvas: &mut super::super::windows::WebWindows,
     size: (u32, u32),
-    has_comp: bool,
     drawn: &mut bool,
     cpu_blocked_on_gpu: &mut bool,
 ) {
     restore_cpu_if_flip_deferred(flip_synced_gpu, app, in_canvas);
     let cap_boot = cpu.boot_cap() && !in_canvas.manager.has_visible();
-    *drawn = cpu.paint(app.rt_mut(), size, cap_boot, has_comp, false).is_ok();
+    *drawn = cpu.paint(app, size, cap_boot, false, 0.0, 0.0).is_ok();
     if *drawn {
         cpu.paint_in_canvas(in_canvas, size);
         *cpu_blocked_on_gpu = false;
@@ -385,7 +384,7 @@ impl Running {
             self.raf_wake.unseen_rest_hook = web_math::raf_wake::UnseenRestHook::Pending;
         }
         let mut needs_redraw = false;
-        for effect in crate::window::rest::step(&mut self.rest, event) {
+        for effect in crate::window::rest::step_with_delay(&mut self.rest, event, self.rest_after) {
             needs_redraw |= match effect {
                 RestEffect::TrimUnused => self.trim_unused(),
                 RestEffect::GiveBackUnused => self.give_back_visible(false).0,
@@ -758,6 +757,9 @@ impl Running {
         let _ = rt.host.window_aspect_ratio.take();
         if let Some(keep_awake) = rt.host.window_keep_awake.take() {
             super::super::input::sync_keep_awake(&self.input.handle, keep_awake);
+        }
+        if let Some(inhibit) = rt.host.window_inhibit_shortcuts.take() {
+            super::super::input::sync_inhibit_shortcuts(&self.input.handle, inhibit);
         }
         super::super::fullscreen::flush(rt, &self.input.handle);
         let _ = rt.host.represented_file.take_change();

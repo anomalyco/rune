@@ -88,7 +88,7 @@ fn frame_idle_wait_polls_device_at_most_once_across_all_four_gates() {
         wait.wait_live(
             || {
                 polls.set(polls.get() + 1);
-                Ok(wgpu::PollStatus::QueueEmpty)
+                Ok(rune_gpu::PollStatus::QueueEmpty)
             },
             || lost,
         )
@@ -124,11 +124,11 @@ fn evict_stale_gpu_pool_clears_matching_and_lost_entries_and_preserves_healthy_r
         return;
     }
     let old_gpu = Arc::new(
-        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("old display wgpu device"),
     );
     let new_gpu = Arc::new(
-        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("new display wgpu device"),
     );
 
@@ -147,7 +147,7 @@ fn evict_stale_gpu_pool_clears_matching_and_lost_entries_and_preserves_healthy_r
 
     // 3. Pool holds a lost GPU with old_gpu == None: must be cleared.
     old_gpu.device.destroy();
-    rune_gpu::health::poll(&old_gpu.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&old_gpu.device, rune_gpu::PollType::Poll).ok();
     assert!(old_gpu.is_lost());
     *pool.borrow_mut() = Arc::downgrade(&old_gpu);
     assert!(evict_stale_gpu_pool(&pool, None));
@@ -235,7 +235,7 @@ fn minimized_gpu_intentional_release_is_immune_to_terminal_loss_latch_and_rearms
 
     // 1. Minimize -> deadline wake -> intentional release (sole owner).
     let gpu1 = Arc::new(
-        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("initial display wgpu device"),
     );
     let pool = RefCell::new(Arc::downgrade(&gpu1));
@@ -266,7 +266,7 @@ fn minimized_gpu_intentional_release_is_immune_to_terminal_loss_latch_and_rearms
         Effects::one(MinimizedGpuEffect::Reattach(GpuMode::Hardware)),
     );
     let gpu2 = Arc::new(
-        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("restored display wgpu device"),
     );
     tl.attach_gpu(&gpu2);
@@ -277,7 +277,7 @@ fn minimized_gpu_intentional_release_is_immune_to_terminal_loss_latch_and_rearms
 
     // 3. A genuine device loss after restore must still trip the re-armed TerminalLoss.
     gpu2.device.destroy();
-    rune_gpu::health::poll(&gpu2.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&gpu2.device, rune_gpu::PollType::Poll).ok();
     assert!(tl.is_failed(), "re-armed TerminalLoss must still catch genuine loss after restore");
 }
 
@@ -290,7 +290,7 @@ fn minimized_gpu_shared_release_preserves_sibling_pool_and_terminal_detection() 
         return;
     }
     let gpu_b = Arc::new(
-        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("shared display wgpu device"),
     );
     let gpu_a = Arc::clone(&gpu_b);
@@ -314,7 +314,7 @@ fn minimized_gpu_shared_release_preserves_sibling_pool_and_terminal_detection() 
 
     // A later genuine loss on the shared Gpu still latches live sibling Window B.
     gpu_b.device.destroy();
-    rune_gpu::health::poll(&gpu_b.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&gpu_b.device, rune_gpu::PollType::Poll).ok();
     assert!(!tl_a.is_failed(), "detached minimized window must stay unlatched");
     assert!(tl_b.is_failed(), "live sibling must still catch real device loss");
 }

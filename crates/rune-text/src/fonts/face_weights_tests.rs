@@ -263,3 +263,72 @@ fn warm_fonts_caches_custom_font_slice_for_reuse() {
         .expect("subsequent lookup hits same cached store");
     assert!(Arc::ptr_eq(&first, &second), "warm_fonts must populate the shared OnceLock store");
 }
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-sans"),
+))]
+#[test]
+fn warm_default_fonts_initializes_regular_only_without_eager_heavy_weights() {
+    use crate::fonts::default_fonts::BundledInterMask;
+    let fresh = crate::system::shared_fonts::SharedDefaultFonts::new();
+    super::warm_default_fonts_store(&fresh);
+    let mask = fresh.bundled_inter_mask();
+    assert_eq!(
+        mask,
+        BundledInterMask::REGULAR_400,
+        "warm_default_fonts must keep Medium500 and SemiBold600 uninflated on cold start",
+    );
+    assert!(!mask.contains(BundledInterMask::MEDIUM_500));
+    assert!(!mask.contains(BundledInterMask::SEMIBOLD_600));
+}
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-sans"),
+))]
+#[test]
+fn lazy_bundled_inter_honors_weight_overrides_below_400_on_cold_query() {
+    use crate::fonts::default_fonts::BundledInterMask;
+
+    // Without overrides, <= 400 stays Regular400-only; with declared overrides (e.g. Medium 500
+    // remapped down to 300), even weight <= 400 requests Medium500 + SemiBold600 before matching.
+    assert_eq!(BundledInterMask::for_weight(300.0, false), BundledInterMask::NONE);
+    assert_eq!(BundledInterMask::for_weight(400.0, false), BundledInterMask::NONE);
+    assert_eq!(
+        BundledInterMask::for_weight(300.0, true),
+        BundledInterMask::MEDIUM_500.union(BundledInterMask::SEMIBOLD_600),
+    );
+    assert_eq!(
+        BundledInterMask::for_weight(400.0, true),
+        BundledInterMask::MEDIUM_500.union(BundledInterMask::SEMIBOLD_600),
+    );
+
+    // Exercise a cold TextSystem weight-300 lookup with Inter Medium (500) remapped down to 300
+    // without mutating process-wide DECLARED (parallel-test safe).
+    static OVERRIDE_MEDIUM_TO_300: [FaceWeights; 1] = [FaceWeights {
+        family: "Inter",
+        weight: 500.0,
+        range: (300.0, 300.0),
+    }];
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::with_fonts_and_weights(
+        &[],
+        &OVERRIDE_MEDIUM_TO_300,
+    );
+    assert_eq!(shared.bundled_inter_mask(), BundledInterMask::REGULAR_400);
+    let mut ts = crate::TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    ts.ensure_bundled_inter_for_weight_with(300.0, true, || &OVERRIDE_MEDIUM_TO_300);
+    assert_eq!(
+        shared.bundled_inter_mask(),
+        BundledInterMask::ALL,
+        "cold weight-300 query with active FaceWeights overrides must lazily load Medium/SemiBold",
+    );
+    let primary = ts
+        .primary_font(rune_core::tok::Family::Sans, 300.0, false)
+        .expect("cold weight-300 query must resolve remapped Inter Medium face");
+    assert_eq!(
+        primary.face.weight().value(),
+        300.0,
+        "resolved face must carry the overridden weight 300 from Inter Medium",
+    );
+}

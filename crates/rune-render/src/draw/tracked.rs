@@ -15,20 +15,20 @@ pub struct TrackedEncoder {
         crate::layers::descriptor::TrackedDescriptorTable,
         crate::layers::encode::EncoderKey,
     )>,
-    encoder: Option<wgpu::CommandEncoder>,
+    encoder: Option<rune_gpu::CommandEncoder>,
     settled: bool,
 }
 
 impl TrackedEncoder {
     /// Creates an RAII-guarded `wgpu::CommandEncoder` on `device`.
     #[inline]
-    pub fn new(device: &wgpu::Device, desc: &wgpu::CommandEncoderDescriptor<'_>) -> Self {
+    pub fn new(device: &rune_gpu::Device, desc: &rune_gpu::CommandEncoderDescriptor<'_>) -> Self {
         Self::from_encoder(device.create_command_encoder(desc))
     }
 
     /// Wraps an already-created `wgpu::CommandEncoder` in an RAII guarded lifecycle.
     #[inline]
-    pub fn from_encoder(encoder: wgpu::CommandEncoder) -> Self {
+    pub fn from_encoder(encoder: rune_gpu::CommandEncoder) -> Self {
         let key = rune_staging::OwnedBuffer::register_guarded_encoder(&encoder);
         Self {
             key,
@@ -40,7 +40,7 @@ impl TrackedEncoder {
 
     #[inline]
     pub(super) fn from_encoder_for(
-        encoder: wgpu::CommandEncoder,
+        encoder: rune_gpu::CommandEncoder,
         table: crate::layers::descriptor::TrackedDescriptorTable,
     ) -> Self {
         let key = rune_staging::OwnedBuffer::register_guarded_encoder(&encoder);
@@ -56,7 +56,7 @@ impl TrackedEncoder {
 
     /// Borrows the underlying `wgpu::CommandEncoder` for encoding render passes and copies.
     #[inline]
-    pub fn encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
+    pub fn encoder_mut(&mut self) -> &mut rune_gpu::CommandEncoder {
         self.encoder.as_mut().expect("TrackedEncoder already consumed")
     }
 
@@ -64,7 +64,7 @@ impl TrackedEncoder {
     /// batches and deferred staging retirements synchronously right after `Queue::submit` (or
     /// dropping them unconfirmed on unwind).
     #[inline]
-    pub fn submit_on(mut self, queue: &wgpu::Queue) -> wgpu::SubmissionIndex {
+    pub fn submit_on(mut self, queue: &rune_gpu::Queue) -> rune_gpu::SubmissionIndex {
         let encoder = self.take();
         let index = queue.submit([encoder.finish()]);
         self.settle_submitted();
@@ -72,7 +72,7 @@ impl TrackedEncoder {
     }
 
     #[inline]
-    pub(super) fn take(&mut self) -> wgpu::CommandEncoder {
+    pub(super) fn take(&mut self) -> rune_gpu::CommandEncoder {
         self.encoder.take().expect("TrackedEncoder already consumed")
     }
 
@@ -87,7 +87,7 @@ impl TrackedEncoder {
 }
 
 impl std::ops::Deref for TrackedEncoder {
-    type Target = wgpu::CommandEncoder;
+    type Target = rune_gpu::CommandEncoder;
 
     #[inline]
     fn deref(&self) -> &Self::Target {

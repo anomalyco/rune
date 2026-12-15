@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use parley::PositionedLayoutItem;
-use parley::fontique::Language;
+use crate::PositionedItem;
+use crate::fonts::locale::Language;
 use crate::fonts::locale::{FallbackKey, Script};
 use rune_core::tok::TextStyle;
 use skrifa::{FontRef, MetadataProvider, string::StringId};
@@ -90,9 +90,9 @@ fn shaped_glyphs(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextSty
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let font = gr.run().font();
-            let family = FontRef::from_index(font.data.as_ref(), font.index)
+            let family = FontRef::from_index(font.blob.as_ref(), font.index)
                 .ok()
                 .and_then(|f| {
                     f.localized_strings(StringId::FAMILY_NAME)

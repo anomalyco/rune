@@ -166,7 +166,7 @@ impl Draw {
         self.renderer.draw(&mut encoder, &self.out.view, rt.clear_color());
         self.renderer.submit(&self.gpu.queue, encoder);
         let ms = t.elapsed().as_secs_f64() * 1000.0;
-        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        self.gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
         ms
     }
 }

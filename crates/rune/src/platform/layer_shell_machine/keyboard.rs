@@ -123,8 +123,9 @@ pub(crate) enum ComposeOutcome {
     Composing,
     /// The compose sequence finished with `utf8`, if any.
     Composed(Option<String>),
-    /// The compose sequence was cancelled by an invalid follow-up key; suppress text output
-    /// and `Escape` (which only cancels the pending dead key) while letting other named keys pass.
+    /// The compose sequence was cancelled by an invalid follow-up key; suppress `Escape`
+    /// (which only cancels the pending dead key) while falling back to the follow-up key's
+    /// own translation (matching GTK, Qt, and the desktop XKB backend).
     Cancelled,
 }
 
@@ -170,8 +171,8 @@ pub(crate) fn compose_locale(mut env: impl FnMut(&str) -> Option<String>) -> Str
 /// - `Composing`: suppresses logical key output while a dead-key or Compose sequence is open.
 /// - `Composed(Some(s))`: emits `Key::Text(s)` when `s` is non-empty and free of control chars,
 ///   otherwise `None` (never falling back to the uncomposed key).
-/// - `Cancelled`: suppresses text output and `Key::Escape` (which only cancels the pending
-///   dead-key or Compose sequence), while still delivering other named keys (e.g. `Backspace`).
+/// - `Cancelled`: suppresses `Key::Escape` (which only cancels the pending dead-key or Compose
+///   sequence), while falling back to uncomposed `key_event_from` for all other keys.
 /// - `Nothing`: falls back to uncomposed `key_event_from`.
 pub(crate) fn key_event_with_compose(
     compose: ComposeOutcome,
@@ -191,19 +192,24 @@ pub(crate) fn key_event_with_compose(
         }
         ComposeOutcome::Composed(_) => None,
         ComposeOutcome::Cancelled => {
-            named.filter(|k| *k != crate::Key::Escape).map(|key| crate::KeyEvent { key, mods })
+            if named == Some(crate::Key::Escape) {
+                None
+            } else {
+                key_event_from(named, utf32, text, mods, physical)
+            }
         }
     }
 }
 
 /// Computes `PhysicalInput::Key::text` for an XKB key event, matching the window host
-/// (`winit`'s Wayland XKB path and `window/keys.rs::platform_text`):
-/// - Releases, open compose sequences, and cancelled compose sequences produce `None`.
+/// (`rune-window`'s Wayland/X11 XKB path and `window/keys.rs::platform_text`):
+/// - Releases, open compose sequences, and `Escape` cancelling a compose sequence produce `None`.
 /// - A completed compose sequence produces its non-empty composed string.
-/// - Otherwise prefers `state_utf8` (`xkb_state_key_get_utf8`) when non-empty and free of
-///   control characters, falling back to `sym_utf8` (`xkb_keysym_to_utf8`) so `Ctrl+c` /
-///   `Ctrl+Shift+c` keep `"c"` / `"C"` and `Enter` / `Escape` / `Tab` / `Backspace` / `Delete`
-///   keep their control text while `Shift+Tab` (`ISO_Left_Tab`) stays `None`.
+/// - Otherwise (including non-`Escape` keys cancelling compose) prefers `state_utf8`
+///   (`xkb_state_key_get_utf8`) when non-empty and free of control characters, falling back to
+///   `sym_utf8` (`xkb_keysym_to_utf8`) so `Ctrl+c` / `Ctrl+Shift+c` keep `"c"` / `"C"` and
+///   `Enter` / `Escape` / `Tab` / `Backspace` / `Delete` keep their control text while
+///   `Shift+Tab` (`ISO_Left_Tab`) stays `None`.
 pub(crate) fn physical_text(
     pressed: bool,
     compose: &ComposeOutcome,
@@ -214,11 +220,12 @@ pub(crate) fn physical_text(
         return None;
     }
     match compose {
-        ComposeOutcome::Composing | ComposeOutcome::Cancelled => None,
+        ComposeOutcome::Composing => None,
         ComposeOutcome::Composed(composed) => {
             composed.as_deref().filter(|t| !t.is_empty()).map(str::to_owned)
         }
-        ComposeOutcome::Nothing => {
+        ComposeOutcome::Cancelled if sym_utf8 == "\u{1b}" || state_utf8 == "\u{1b}" => None,
+        ComposeOutcome::Nothing | ComposeOutcome::Cancelled => {
             let with_all_mods = (!state_utf8.is_empty()).then_some(state_utf8);
             let sym = (!sym_utf8.is_empty()).then_some(sym_utf8);
             crate::window::pick_typed_text(with_all_mods, sym).map(str::to_owned)

@@ -19,14 +19,14 @@ use crate::dx12::upload::{Dx12Buffer, Dx12Texture};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
-pub(super) type ResolveEntry = (Dx12Texture, u32, Dx12Texture, u32, DXGI_FORMAT);
+pub(crate) type ResolveEntry = (Dx12Texture, u32, Dx12Texture, u32, DXGI_FORMAT);
 
 /// Concrete zero-vtable DX12 render pass encoder.
 pub struct Dx12RenderPass<'a> {
-    encoder: &'a mut Dx12CommandEncoder,
-    layout: Option<Arc<Dx12PipelineLayout>>,
-    vertex_strides: Vec<u32>,
-    resolves: Vec<ResolveEntry>,
+    pub(crate) encoder: &'a mut Dx12CommandEncoder,
+    pub(crate) layout: Option<Arc<Dx12PipelineLayout>>,
+    pub(crate) vertex_strides: Vec<u32>,
+    pub(crate) resolves: Vec<ResolveEntry>,
 }
 
 impl<'a> Dx12RenderPass<'a> {
@@ -335,10 +335,10 @@ impl Drop for Dx12RenderPass<'_> {
 
 /// Concrete zero-vtable DX12 compute pass encoder with automatic inter-dispatch UAV barriers.
 pub struct Dx12ComputePass<'a> {
-    encoder: &'a mut Dx12CommandEncoder,
-    layout: Option<Arc<Dx12PipelineLayout>>,
-    uav_resources: Vec<ID3D12Resource>,
-    had_dispatch: bool,
+    pub(crate) encoder: &'a mut Dx12CommandEncoder,
+    pub(crate) layout: Option<Arc<Dx12PipelineLayout>>,
+    pub(crate) uav_resources: Vec<ID3D12Resource>,
+    pub(crate) had_dispatch: bool,
 }
 
 impl<'a> Dx12ComputePass<'a> {

@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use super::{Cache, Entry, LayoutTrackerHandle};
-use crate::{Ink, Layout};
+use crate::BrokenParagraph;
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const GRID_MAX_ENTRIES: usize = 2_048;
@@ -31,7 +31,7 @@ pub(crate) const GRID_COLD_TRIM_ENTRIES: usize = 0;
 
 /// Bounded per-`TextSystem` LRU cache for non-redacted `TextSystem::layout_grid_spec` results.
 pub(crate) struct GridLayoutCache {
-    inner: Cache<Rc<Layout<Ink>>>,
+    inner: Cache<Rc<BrokenParagraph>>,
     clock: u32,
 }
 
@@ -66,7 +66,7 @@ impl GridLayoutCache {
     }
 
     #[inline]
-    pub(crate) fn get(&mut self, key: u64) -> Option<Rc<Layout<Ink>>> {
+    pub(crate) fn get(&mut self, key: u64) -> Option<Rc<BrokenParagraph>> {
         if self.clock == u32::MAX {
             if !self.inner.contains_key(&key) {
                 return None;
@@ -84,7 +84,7 @@ impl GridLayoutCache {
         key: u64,
         text_len: usize,
         min_cost: usize,
-        layout: Rc<Layout<Ink>>,
+        layout: Rc<BrokenParagraph>,
     ) {
         let now = self.tick();
         self.inner
@@ -209,10 +209,6 @@ impl GridLayoutCache {
         self.clock = clock;
     }
 
-    #[inline]
-    pub(crate) fn values(&self) -> std::collections::hash_map::Values<'_, u64, Entry<Rc<Layout<Ink>>>> {
-        self.inner.values()
-    }
 }
 
 #[cfg(test)]

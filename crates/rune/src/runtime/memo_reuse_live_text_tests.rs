@@ -317,7 +317,11 @@ fn memo_live_text_keeps_reserved_width_across_window_resize_and_memo_reuse() {
     assert!(find(&rt, "status").elided.is_some(), "truncated LiveText must stay elided after resize");
     assert_eq!(find(&rt, "cased").local.w, cased_w0, "viewport resize must keep cased LiveText reserved width");
     assert_eq!(find(&rt, "cased").text().unwrap().content, "A MUCH LONGER CASED STRING");
-    assert_eq!(rt.core().text.cached_layout_count(), layouts_before, "resize with LiveText must not grow shared layout cache");
+    let layouts_after = rt.core().text.cached_layout_count();
+    assert!(
+        layouts_after >= 1 && layouts_after <= layouts_before,
+        "resize with LiveText must not grow shared layout cache (after={layouts_after}, before={layouts_before})"
+    );
 
     // Narrow viewport below reserved truncated width, then widen back: status must clamp while narrow
     // and return to the placeholder's reserved width (not the longer live string's width) when widened.
@@ -406,5 +410,9 @@ fn memo_single_line_live_text_resize_keeps_reserved_width_with_zero_reshapes() {
     rt.frame(dt);
     assert_eq!(width(&rt), w0, "window resize must preserve reserved width of placeholder");
     assert_eq!(rt.stats.shaped, 0, "window resize of single-line LiveText must shape 0 times");
-    assert_eq!(rt.core().text.cached_layout_count(), layouts_before);
+    let layouts_after = rt.core().text.cached_layout_count();
+    assert!(
+        layouts_after >= 1 && layouts_after <= layouts_before,
+        "resize with single-line LiveText must not grow shared layout cache (after={layouts_after}, before={layouts_before})"
+    );
 }

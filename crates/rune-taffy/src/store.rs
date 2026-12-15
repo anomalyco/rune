@@ -23,7 +23,7 @@ pub(crate) use slot::RetainedSlot;
 pub use slot::{BoxLayout, SlotChildIter, SlotId};
 pub(crate) use uniform_grid::{
     ChildPlacementStyle, MAX_UNIFORM_GRID_DIRTY, OverflowEdges, UniformDirtyEvent,
-    UniformDirtyState, UniformGridCache, UniformGridSig, align_uniform_item_axis,
+    UniformDirtyState, UniformGridCache, UniformGridSig, align_uniform_item_axis_pair,
     compute_uniform_track_offsets, fixed_track_length, inspect_uniform_explicit_axis,
     invalidate_uniform_grid_ancestor, non_neg_length, rect_bits, uniform_track_sum,
     validate_uniform_child,
@@ -40,7 +40,7 @@ use crate::scratch::SolverScratch;
 use crate::style::CompactStyle;
 use crate::view::LayoutStoreView;
 use slot::{INSET_INLINE_PAD, INSET_SIDE, INSET_ZERO, MUTATED_BIT, reserve_quarter_octave};
-use tables::{KeyMap, preserve_inline_inset};
+use tables::{KeyMap, PtrSet, preserve_inline_inset};
 
 /// Self-contained detached layout snapshot for one node in a parked subtree (`CompactCache`,
 /// optional OOF-free `ParkedColdFinal`, plus resolved unrounded `box_rect` and `inset`).
@@ -114,6 +114,7 @@ pub struct LayoutStore {
     /// Whether to retain `DetailedGridInfo` for grids without out-of-flow children (inspector opt-in).
     pub(crate) retain_grid_info: bool,
     resolved_insets: KeyMap<[f32; 4]>,
+    seen_styles_scratch: core::cell::RefCell<PtrSet>,
     pub(crate) scroll_cull_targets: Vec<crate::flex::cull::ScrollCullTarget>,
     pub(crate) scratch: SolverScratch,
     phase: CommitPhase,
@@ -156,6 +157,7 @@ impl LayoutStore {
             uniform_grids: KeyMap::default(),
             retain_grid_info: false,
             resolved_insets: KeyMap::default(),
+            seen_styles_scratch: core::cell::RefCell::new(PtrSet::default()),
             scroll_cull_targets: Vec::new(),
             scratch: SolverScratch::new(),
             phase: CommitPhase::BetweenCommits,
@@ -792,6 +794,5 @@ impl LayoutStore {
 
 #[cfg(test)]
 mod tests;
-
 #[cfg(test)]
 mod dense_index_tests;

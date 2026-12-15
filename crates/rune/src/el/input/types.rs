@@ -236,7 +236,7 @@ impl TextGeometryLine {
         lines: &[TextGeometryLine],
         content: &str,
         at: usize,
-        side: crate::text::parley::Affinity,
+        side: crate::text::Affinity,
     ) -> Option<(usize, [f32; 3])> {
         let (li, _) = Self::visual_line(lines, content, at, side)?;
         let l = lines.get(li)?;
@@ -252,9 +252,9 @@ impl TextGeometryLine {
         lines: &[TextGeometryLine],
         content: &str,
         at: usize,
-        side: crate::text::parley::Affinity,
+        side: crate::text::Affinity,
     ) -> Option<(usize, usize)> {
-        use crate::text::parley::Affinity;
+        use crate::text::Affinity;
         let n = lines.len();
         if n == 0 {
             return None;

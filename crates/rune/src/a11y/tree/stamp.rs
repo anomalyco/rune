@@ -250,8 +250,9 @@ fn fold_urgent_a11y_prop(
             invalid,
             required,
             multiselectable,
+            disabled_pressable,
         ) = more.map_or(
-            (false, false, None, false, false, false, false, false, false, false, false),
+            (false, false, None, false, false, false, false, false, false, false, false, false),
             |m| {
                 (
                     m.proxy.focused,
@@ -265,6 +266,7 @@ fn fold_urgent_a11y_prop(
                     m.invalid(),
                     m.required(),
                     m.multiselectable(),
+                    m.disabled_pressable(),
                 )
             },
         );
@@ -285,7 +287,8 @@ fn fold_urgent_a11y_prop(
             || busy
             || invalid
             || required
-            || multiselectable;
+            || multiselectable
+            || disabled_pressable;
         if !proxy_focused && !proxy_modal && live.is_none() && !has_interactive_state {
             return;
         }
@@ -321,7 +324,8 @@ fn fold_urgent_a11y_prop(
             | (u64::from(busy) << 12)
             | (u64::from(invalid) << 13)
             | (u64::from(required) << 14)
-            | (u64::from(multiselectable) << 15);
+            | (u64::from(multiselectable) << 15)
+            | (u64::from(disabled_pressable) << 16);
         *h = mix(mix(*h, n.id.0), flags);
         if let Some(m) = more {
             if let Some(v) = m.value.as_deref() {
@@ -387,7 +391,7 @@ pub(crate) fn focused_input_hash_impl(view: SemanticView<'_>) -> u64 {
     let e = &input.edit;
     let mut h = mix(mix(n.id.0, n.text_epoch()), e.anchor as u64);
     h = mix(h, e.focus as u64);
-    h = mix(h, u64::from(e.affinity == parley::Affinity::Upstream));
+    h = mix(h, u64::from(e.affinity == rune_core::Affinity::Upstream));
     h = mix(h, e.text.len() as u64);
     if !e.is_secure() && e.text.len() <= 4096 {
         h = mix(h, hash_str(&e.text));

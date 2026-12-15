@@ -4,6 +4,8 @@ pub(crate) const COMMON: &str = include_str!("shaders/common.wgsl");
 
 pub(crate) fn module(device: &rune_gpu::Device, label: &str, src: &str) -> rune_gpu::ShaderModule {
     crate::metal::register_builtin_library();
+    crate::dxbc::register_builtin_library();
+    crate::spv::register_builtin_library();
     device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some(label),
         // `concat` sizes the buffer once; `format!` of only arguments starts at zero capacity and
@@ -32,6 +34,8 @@ pub(crate) fn gi_section(name: &str) -> String {
 /// instead of building the section first and copying it again behind `COMMON`.
 pub(crate) fn gi_module(device: &rune_gpu::Device, label: &str, name: &str) -> rune_gpu::ShaderModule {
     crate::metal::register_builtin_library();
+    crate::dxbc::register_builtin_library();
+    crate::spv::register_builtin_library();
     let (header, body) = gi_parts(name);
     device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some(label),

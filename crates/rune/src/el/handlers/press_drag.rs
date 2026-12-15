@@ -167,6 +167,7 @@ impl El {
 
     #[inline(never)]
     fn on_secondary_press_inner(mut self, handler: PointerFn) -> Self {
+        rune_render::layers::register_layer_effects();
         self.handlers.on_secondary_press = Some(handler);
         self
     }

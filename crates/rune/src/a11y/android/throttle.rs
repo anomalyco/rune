@@ -1,6 +1,6 @@
 //! Scroll-pacing state machine for Android accessibility tree updates.
 //!
-//! At rest every frame's tree changes sync to `accesskit_android` immediately. While a scroll
+//! At rest every frame's tree changes sync to `rune_a11y::android` immediately. While a scroll
 //! viewport is actively moving, syncs are paced to at most once per [`SCROLL_SYNC_INTERVAL`]
 //! (100 ms), then flushed at once on the first resting frame (or when the scheduled wake fires
 //! if frames stop).
@@ -45,7 +45,7 @@ pub(crate) enum Event {
 /// Actions the Android host carries out after [`step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
-    /// Pull pending tree changes from the runtime and push them to `accesskit_android`.
+    /// Pull pending tree changes from the runtime and push them to `rune_a11y::android`.
     SyncNow,
     /// Schedule a delayed wake for `attempt` after `delay` so held scroll changes flush even if
     /// Choreographer frames stop.

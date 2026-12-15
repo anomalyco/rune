@@ -155,12 +155,16 @@ enum DropState {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Grab {
     at: [f32; 2],
+    /// Press offset along the strip's logical axis from the grabbed tab's leading edge.
+    grab_along: f32,
     scrolled: f32,
     pitch: f32,
     /// Points the pointer travels before a press becomes a drag (matches `El::click_slop`).
     slop: f32,
     /// Crossed the runtime's click slop on either axis, so no `on_press` follows the release.
     past_slop: bool,
+    /// Horizontal strip laid out right-to-left (`!vertical && direction == Rtl`).
+    rtl_x: bool,
 }
 
 /// A torn-out tab or group: its layout rect in window points once reported, and whether it shows
@@ -347,9 +351,15 @@ impl TabDragState {
         self.grip().map_or([0.0; 2], |g| g.at)
     }
 
-    /// The press landed at `grab` in a tab, with the strip scrolled `scrolled` along itself.
-    pub(super) fn press(&mut self, lane: &Lane, grab: [f32; 2], scrolled: f32) {
-        let grab = Grab { at: grab, scrolled, pitch: lane.pitch, slop: lane.slop, past_slop: false };
+    /// Whether the active gesture runs in a horizontal right-to-left strip.
+    pub(super) fn is_rtl_x(&self) -> bool {
+        self.grip().is_some_and(|g| g.rtl_x)
+    }
+
+    /// The press landed at `grab` in a tab (`grab_along` from its leading edge along the strip),
+    /// with the strip scrolled `scrolled` along itself.
+    pub(super) fn press(&mut self, lane: &Lane, grab: [f32; 2], grab_along: f32, scrolled: f32, rtl_x: bool) {
+        let grab = Grab { at: grab, grab_along, scrolled, pitch: lane.pitch, slop: lane.slop, past_slop: false, rtl_x };
         self.gesture = Gesture::Pressed {
             target: PressTarget::Tab { index: lane.index, pinned: lane.pinned, tab_pitch: lane.pitch },
             grab,
@@ -357,8 +367,8 @@ impl TabDragState {
     }
 
     /// The press landed at `grab` in a group header, with the strip scrolled `scrolled` along itself.
-    pub(super) fn press_group(&mut self, lane: &GroupLane, grab: [f32; 2], scrolled: f32) {
-        let grab = Grab { at: grab, scrolled, pitch: lane.drag_span, slop: lane.slop, past_slop: false };
+    pub(super) fn press_group(&mut self, lane: &GroupLane, grab: [f32; 2], scrolled: f32, rtl_x: bool) {
+        let grab = Grab { at: grab, grab_along: 0.0, scrolled, pitch: lane.drag_span, slop: lane.slop, past_slop: false, rtl_x };
         self.gesture = Gesture::Pressed { target: PressTarget::Group { id: lane.id.clone() }, grab };
     }
 

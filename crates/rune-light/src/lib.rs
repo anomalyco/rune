@@ -30,6 +30,12 @@ mod render;
 mod resolve;
 #[cfg(test)]
 mod resolve_tests;
+mod dxbc;
+#[cfg(test)]
+mod dxbc_tests;
+mod spv;
+#[cfg(test)]
+mod spv_tests;
 mod targets;
 mod timing;
 
@@ -295,6 +301,8 @@ impl LightRenderer {
     /// ([`LightRenderer::set_timing`]) and the device has `Features::TIMESTAMP_QUERY`.
     pub fn new(device: &rune_gpu::Device, queue: &rune_gpu::Queue, width: u32, height: u32, output_format: rune_gpu::TextureFormat) -> LightRenderer {
         crate::metal::register_builtin_library();
+        crate::dxbc::register_builtin_library();
+        crate::spv::register_builtin_library();
         use rune_gpu::ShaderStages as S;
         let c = S::COMPUTE;
         let f = S::FRAGMENT;

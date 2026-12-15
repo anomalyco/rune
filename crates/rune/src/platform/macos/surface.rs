@@ -9,7 +9,7 @@ use super::ns_window;
 /// Presents the surface's drawables inside the current Core Animation transaction, so a
 /// window frame change and the frame drawn for it reach the screen together. Costs a
 /// wait for the GPU to schedule each frame, so it is on only while a frame moves.
-pub(crate) fn present_with_transaction(surface: &wgpu::Surface, on: bool) {
+pub(crate) fn present_with_transaction(surface: &rune_gpu::Surface, on: bool) {
     use objc2::runtime::Bool;
     // SAFETY: a live CAMetalLayer, on the main thread, between frames.
     crate::gpu::with_layer(surface, |layer| unsafe { let _: () = msg_send![layer, setPresentsWithTransaction: Bool::new(on)]; });
@@ -147,9 +147,9 @@ pub(crate) fn apply_window_color_space(
 /// wgpu-hal resets it to `nil`, where `NSWindow.colorSpace` (`apply_window_color_space`) keeps
 /// sRGB windows managed and unmanaged windows raw.
 pub(crate) fn pin_contents_top_left(
-    surface: &wgpu::Surface,
+    surface: &rune_gpu::Surface,
     color_space: crate::MacColorSpace,
-    wide_color_space: Option<wgpu::SurfaceColorSpace>,
+    wide_color_space: Option<rune_gpu::SurfaceColorSpace>,
 ) {
     pin_contents(surface, color_space, wide_color_space, crate::ResizeAnchor::TopLeft);
 }
@@ -158,8 +158,8 @@ pub(crate) fn pin_contents_top_left(
 /// (`kCGColorSpaceExtendedSRGB` for `ExtendedSrgb`, `kCGColorSpaceExtendedLinearSRGB` otherwise)
 /// and enables `wantsExtendedDynamicRangeContent`.
 pub(crate) fn apply_wide_color_layer(
-    surface: &wgpu::Surface,
-    color_space: wgpu::SurfaceColorSpace,
+    surface: &rune_gpu::Surface,
+    color_space: rune_gpu::SurfaceColorSpace,
 ) {
     // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
     crate::gpu::with_layer(surface, |layer| unsafe {
@@ -171,7 +171,7 @@ pub(crate) fn apply_wide_color_layer(
 /// `layer` must be a live `CAMetalLayer` accessed on the AppKit main thread.
 unsafe fn set_wide_color_layer(
     layer: &objc2::runtime::AnyObject,
-    color_space: wgpu::SurfaceColorSpace,
+    color_space: rune_gpu::SurfaceColorSpace,
 ) {
     use objc2::runtime::Bool;
     use objc2_core_graphics::{
@@ -186,7 +186,7 @@ unsafe fn set_wide_color_layer(
         const MTL_PIXEL_FORMAT_BGR10_XR_SRGB: usize = 555;
         let pixel_format: usize = msg_send![layer, pixelFormat];
         let is_xr = matches!(pixel_format, MTL_PIXEL_FORMAT_BGR10_XR | MTL_PIXEL_FORMAT_BGR10_XR_SRGB);
-        let name = if is_xr || color_space == wgpu::SurfaceColorSpace::ExtendedSrgb {
+        let name = if is_xr || color_space == rune_gpu::SurfaceColorSpace::ExtendedSrgb {
             kCGColorSpaceExtendedSRGB
         } else {
             kCGColorSpaceExtendedLinearSRGB
@@ -254,7 +254,7 @@ pub(crate) unsafe fn disable_layer_actions(layer: &objc2::runtime::AnyObject) {
 }
 
 /// Updates `CAMetalLayer.contentsGravity` on a live surface to match `anchor`.
-pub(crate) fn set_contents_gravity(surface: &wgpu::Surface, anchor: crate::ResizeAnchor) {
+pub(crate) fn set_contents_gravity(surface: &rune_gpu::Surface, anchor: crate::ResizeAnchor) {
     // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
     crate::gpu::with_layer(surface, |layer| unsafe {
         set_layer_contents_gravity(layer, anchor);
@@ -264,9 +264,9 @@ pub(crate) fn set_contents_gravity(surface: &wgpu::Surface, anchor: crate::Resiz
 /// Like [`pin_contents_top_left`], pinning the layer's contents to `anchor` so an unresized
 /// drawable stays anchored to the fixed edge while the opposite edge moves.
 pub(crate) fn pin_contents(
-    surface: &wgpu::Surface,
+    surface: &rune_gpu::Surface,
     color_space: crate::MacColorSpace,
-    wide_color_space: Option<wgpu::SurfaceColorSpace>,
+    wide_color_space: Option<rune_gpu::SurfaceColorSpace>,
     anchor: crate::ResizeAnchor,
 ) {
     use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
@@ -300,7 +300,7 @@ pub(crate) fn pin_contents(
 /// full-size drawables from the layer's pool while keeping any currently displayed surface intact;
 /// restoring `(config.width, config.height)` before the next show or draw keeps acquired
 /// drawables aligned with the surface configuration.
-pub(crate) fn set_drawable_size(surface: &wgpu::Surface<'_>, width: u32, height: u32) {
+pub(crate) fn set_drawable_size(surface: &rune_gpu::Surface<'_>, width: u32, height: u32) {
     use objc2_core_foundation::CGSize;
     let size = CGSize::new(f64::from(width.max(1)), f64::from(height.max(1)));
     // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
@@ -312,7 +312,7 @@ pub(crate) fn set_drawable_size(surface: &wgpu::Surface<'_>, width: u32, height:
 /// Matches the Metal layer's `contentsScale` to `scale` right away, closing the gap between a
 /// display-crossing `Moved`/`ScaleFactorChanged` surface resize and AppKit updating the backing
 /// view's root layer.
-pub(crate) fn sync_contents_scale(surface: &wgpu::Surface, scale: f32) {
+pub(crate) fn sync_contents_scale(surface: &rune_gpu::Surface, scale: f32) {
     let scale = f64::from(scale);
     if !(scale.is_finite() && scale > 0.0) { return; }
     // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
@@ -335,7 +335,7 @@ pub(crate) fn window_occluded(window: &winit::window::Window) -> bool {
 /// the layer: the first delegate up the layer tree is the backing view, and its window's
 /// occlusion state is checked before `nextDrawable`. Asking wgpu anyway costs a texture id that
 /// wgpu-core 30.0.1 never frees, so `acquire` asks this first.
-pub(crate) fn surface_occluded(surface: &wgpu::Surface<'_>) -> bool {
+pub(crate) fn surface_occluded(surface: &rune_gpu::Surface<'_>) -> bool {
     // SAFETY: only reads the layer wgpu presents into, a CALayer, under wgpu's own lock.
     crate::gpu::with_layer(surface, |layer| unsafe { layer_occluded(layer) }).unwrap_or(false)
 }
@@ -415,7 +415,7 @@ pub(crate) struct PresumeShown {
 
 impl PresumeShown {
     /// `None` off Metal.
-    pub(crate) fn new(surface: &wgpu::Surface<'_>) -> Option<PresumeShown> {
+    pub(crate) fn new(surface: &rune_gpu::Surface<'_>) -> Option<PresumeShown> {
         use objc2::{ClassType, Message, rc::Retained, runtime::AnyObject};
         // The layer is retained here and the lock released, so wgpu can take it to acquire. Only
         // messages every CALayer answers are sent to it.

@@ -197,23 +197,23 @@ impl MetalAlpha {
 /// `config.alpha_mode` and `state` back on failure and marking [`MetalAlpha::Unsupported`] if
 /// `supported_alpha_modes` omits `PostMultiplied`.
 pub(super) fn apply_metal_alpha_with(
-    config: &mut wgpu::SurfaceConfiguration,
+    config: &mut rune_gpu::SurfaceConfiguration,
     state: &mut MetalAlpha,
     effect: MetalAlphaEffect,
-    supported_alpha_modes: impl FnOnce() -> Vec<wgpu::CompositeAlphaMode>,
-    apply: impl FnOnce(&wgpu::SurfaceConfiguration) -> Result<(), String>,
+    supported_alpha_modes: impl FnOnce() -> Vec<rune_gpu::CompositeAlphaMode>,
+    apply: impl FnOnce(&rune_gpu::SurfaceConfiguration) -> Result<(), String>,
 ) -> Result<bool, String> {
     let prev = config.alpha_mode;
     let next = match effect {
         MetalAlphaEffect::EnablePostMultiplied => {
-            if !supported_alpha_modes().contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
+            if !supported_alpha_modes().contains(&rune_gpu::CompositeAlphaMode::PostMultiplied) {
                 let none = state.step(MetalAlphaEvent::PostMultipliedUnsupported);
                 debug_assert!(none.is_empty());
                 return Ok(false);
             }
-            wgpu::CompositeAlphaMode::PostMultiplied
+            rune_gpu::CompositeAlphaMode::PostMultiplied
         }
-        MetalAlphaEffect::RestoreOpaque => wgpu::CompositeAlphaMode::Opaque,
+        MetalAlphaEffect::RestoreOpaque => rune_gpu::CompositeAlphaMode::Opaque,
     };
     if prev == next {
         return Ok(false);
@@ -224,7 +224,7 @@ pub(super) fn apply_metal_alpha_with(
         Err(err) => {
             config.alpha_mode = prev;
             let none = state.step(MetalAlphaEvent::ConfigureFailed {
-                is_post_multiplied: prev == wgpu::CompositeAlphaMode::PostMultiplied,
+                is_post_multiplied: prev == rune_gpu::CompositeAlphaMode::PostMultiplied,
             });
             debug_assert!(none.is_empty());
             Err(err)
@@ -237,14 +237,14 @@ pub(super) fn apply_metal_alpha_with(
 /// consecutive frames without an under-host have elapsed).
 #[cfg(target_os = "macos")]
 pub(crate) fn sync_metal_alpha_before_acquire(
-    surface: &wgpu::Surface<'_>,
+    surface: &rune_gpu::Surface<'_>,
     gpu: &crate::render::Gpu,
-    config: &mut wgpu::SurfaceConfiguration,
+    config: &mut rune_gpu::SurfaceConfiguration,
     state: &mut MetalAlpha,
     needed: impl FnOnce() -> bool,
     meter: Option<&mut crate::frame::surface_stats::SurfaceMeter>,
 ) -> Result<bool, String> {
-    if gpu.backend() != wgpu::Backend::Metal || !state.needs_pre_acquire_check() {
+    if gpu.backend() != rune_gpu::Backend::Metal || !state.needs_pre_acquire_check() {
         return Ok(false);
     }
     let effects = state.step(MetalAlphaEvent::PreAcquire { needed: needed() });
@@ -268,13 +268,13 @@ pub(crate) fn sync_metal_alpha_before_acquire(
 /// post-step reacquire before the first under-host frame presents.
 #[cfg(target_os = "macos")]
 pub(crate) fn upgrade_metal_alpha(
-    surface: &wgpu::Surface<'_>,
+    surface: &rune_gpu::Surface<'_>,
     gpu: &crate::render::Gpu,
-    config: &mut wgpu::SurfaceConfiguration,
+    config: &mut rune_gpu::SurfaceConfiguration,
     state: &mut MetalAlpha,
     meter: Option<&mut crate::frame::surface_stats::SurfaceMeter>,
 ) -> Result<bool, String> {
-    if gpu.backend() != wgpu::Backend::Metal || !state.needs_post_step_check() {
+    if gpu.backend() != rune_gpu::Backend::Metal || !state.needs_post_step_check() {
         return Ok(false);
     }
     let effects = state.step(MetalAlphaEvent::PostStep { needed: true });
