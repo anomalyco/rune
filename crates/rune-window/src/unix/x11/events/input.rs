@@ -30,27 +30,28 @@ impl X11EventProcessor {
         if !windows.contains_key(&ev.event) {
             return;
         }
-        if self.xim.as_ref().is_some_and(|xim| xim.filter_key_event(ev, pressed)) {
+        if self.xim.as_mut().is_some_and(|xim| xim.filter_key_event(ev, pressed)) {
             return;
         }
         if ev.detail != 0 && !self.composing_windows.contains(&ev.event) {
-            self.emit_xkb_key(ev.event, u32::from(ev.detail), pressed);
+            if let Some(win_ev) = self.build_xkb_key_event(u32::from(ev.detail), pressed) {
+                self.events_sink.push_window_event(win_ev, make_window_id(ev.event));
+            }
         }
     }
 
-    pub(super) fn emit_xkb_key(&mut self, xwindow: u32, keycode: u32, pressed: bool) {
+    pub(super) fn build_xkb_key_event(&mut self, keycode: u32, pressed: bool) -> Option<WindowEvent> {
+        let code_u8 = keycode as u8;
+        let repeat = if pressed {
+            !self.pressed_keys.insert(code_u8)
+        } else {
+            self.pressed_keys.remove(&code_u8);
+            false
+        };
         let state = if pressed { ElementState::Pressed } else { ElementState::Released };
-        if let Some(mut ctx) = self.xkb.key_context() {
-            let event = ctx.process_key_event(keycode, state, false);
-            self.events_sink.push_window_event(
-                WindowEvent::KeyboardInput {
-                    device_id: DeviceId(1),
-                    event,
-                    is_synthetic: false,
-                },
-                make_window_id(xwindow),
-            );
-        }
+        let mut ctx = self.xkb.key_context()?;
+        let event = ctx.process_key_event(keycode, state, repeat);
+        Some(WindowEvent::KeyboardInput { device_id: DeviceId(1), event, is_synthetic: false })
     }
 
     pub(super) fn on_xi_button(
@@ -60,7 +61,9 @@ impl X11EventProcessor {
         windows: &HashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
-        if !windows.contains_key(&ev.event) {
+        if ev.flags.contains(xinput::PointerEventFlags::POINTER_EMULATED)
+            || !windows.contains_key(&ev.event)
+        {
             return;
         }
         if let Some(button) = x11_button_to_mouse(ev.detail) {
@@ -97,7 +100,9 @@ impl X11EventProcessor {
         windows: &HashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
-        if !windows.contains_key(&ev.event) {
+        if ev.flags.contains(xinput::PointerEventFlags::POINTER_EMULATED)
+            || !windows.contains_key(&ev.event)
+        {
             return;
         }
         let wid = make_window_id(ev.event);
@@ -199,6 +204,7 @@ impl X11EventProcessor {
 
         if self.active_window == Some(ev.event) {
             self.active_window = None;
+            self.pressed_keys.clear();
             if let Some(win) = windows.get(&ev.event).and_then(Weak::upgrade) {
                 win.state.lock().unwrap().has_focus = false;
             }
@@ -232,6 +238,9 @@ impl X11EventProcessor {
     }
 
     pub(super) fn on_xi_raw_motion(&mut self, ev: &xinput::RawMotionEvent) {
+        if !self.allows_raw_device_events() {
+            return;
+        }
         let device_id = DeviceId(u64::from(ev.deviceid));
         let mut dx = 0.0;
         let mut dy = 0.0;

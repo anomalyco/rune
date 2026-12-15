@@ -155,8 +155,30 @@ impl Dispatch<WlSurface, ()> for WaylandState {
             wl_surface::Event::Leave { output } => {
                 // Wake `AboutToWait` so output-presence hooks observe leave without resize.
                 state.dispatched_events = true;
-                if let Some(win) = state.windows.get(&window_id) {
-                    win.lock().unwrap().entered_outputs.retain(|o| *o != output);
+                let maybe_scale = if let Some(win) = state.windows.get(&window_id) {
+                    let mut st = win.lock().unwrap();
+                    st.entered_outputs.retain(|o| *o != output);
+                    if !st.has_fractional_scale
+                        && st.preferred_buffer_scale.is_none()
+                        && !st.entered_outputs.is_empty()
+                    {
+                        let monitors = state.monitors.lock().unwrap();
+                        let max_s = st
+                            .entered_outputs
+                            .iter()
+                            .filter_map(|o| monitors.iter().find(|m| m.wl_output == *o))
+                            .map(|m| m.scale_factor)
+                            .max()
+                            .unwrap_or(1);
+                        Some(f64::from(max_s))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(scale) = maybe_scale {
+                    state.update_window_scale(window_id, scale);
                 }
             }
             wl_surface::Event::PreferredBufferScale { factor } => {
@@ -208,6 +230,7 @@ impl Dispatch<XdgSurface, WindowObjectData> for WaylandState {
         };
         let (outcome, phys) = {
             let mut st = win.lock().unwrap();
+            st.initial_configure_done = true;
             let outcome = st.apply_configure();
             let phys = logical_to_physical_rounded(st.size, st.scale_factor);
             (outcome, phys)

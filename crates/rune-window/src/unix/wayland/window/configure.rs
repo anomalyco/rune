@@ -197,6 +197,10 @@ impl<S: PartialEq> ActiveTouches<S> {
         self.points.retain(|(i, s, _)| !(*i == id && s == seat));
     }
 
+    pub(crate) fn clear_seat(&mut self, seat: &S) {
+        self.points.retain(|(_, s, _)| s != seat);
+    }
+
     pub(crate) fn latest(&self) -> Option<(&S, u32)> {
         self.points.last().map(|(_, seat, serial)| (seat, *serial))
     }

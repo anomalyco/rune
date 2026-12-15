@@ -77,6 +77,7 @@ pub(crate) struct WaylandWindowState {
     pub(crate) theme: Option<Theme>,
     pub(crate) content_corner_radius: f32,
 
+    pub(crate) initial_configure_done: bool,
     pub(crate) pending_configure: PendingConfigure,
     pub(crate) last_configure: Option<ConfirmedConfigure>,
 
@@ -94,7 +95,8 @@ pub(crate) struct WaylandWindowState {
     pub(crate) ime_allowed: bool,
     pub(crate) ime_purpose: ImePurpose,
     pub(crate) ime_cursor_area: Option<(LogicalPosition<i32>, LogicalSize<i32>)>,
-    pub(crate) ime_dirty: bool,
+    pub(crate) ime_config_dirty: bool,
+    pub(crate) ime_cursor_dirty: bool,
 }
 
 impl WaylandWindowState {
@@ -122,6 +124,10 @@ impl WaylandWindowState {
 
     pub(crate) fn touch_up(&mut self, id: i32, seat: &WlSeat) {
         self.active_touches.up(id, seat);
+    }
+
+    pub(crate) fn clear_touches_for_seat(&mut self, seat: &WlSeat) {
+        self.active_touches.clear_seat(seat);
     }
 
     pub(crate) fn pointer_entered(&mut self, pref: WindowPointerRef) {
@@ -203,6 +209,8 @@ impl WaylandWindowState {
     pub(crate) fn apply_viewport(&self) {
         if let Some(vp) = self.viewport.as_ref() {
             vp.set_destination(self.size.width.max(1) as i32, self.size.height.max(1) as i32);
+        } else if self.wl_surface.version() >= 3 {
+            self.wl_surface.set_buffer_scale(self.scale_factor.round().max(1.0) as i32);
         }
     }
 

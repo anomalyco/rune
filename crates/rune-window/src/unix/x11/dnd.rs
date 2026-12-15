@@ -60,7 +60,7 @@ impl Dnd {
         let atoms = self.xconn.atoms();
         let (flags, action) = match state {
             DndState::Accepted => (1u32, atoms.XdndActionPrivate),
-            DndState::Rejected => (0u32, atoms.NoneAtom),
+            DndState::Rejected => (0u32, x11rb::NONE),
         };
         self.xconn.send_client_msg(
             target_window,
@@ -80,7 +80,7 @@ impl Dnd {
         let atoms = self.xconn.atoms();
         let (flags, action) = match state {
             DndState::Accepted => (1u32, atoms.XdndActionPrivate),
-            DndState::Rejected => (0u32, atoms.NoneAtom),
+            DndState::Rejected => (0u32, x11rb::NONE),
         };
         self.xconn.send_client_msg(
             target_window,

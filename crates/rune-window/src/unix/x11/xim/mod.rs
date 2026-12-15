@@ -1,5 +1,5 @@
 //! Optional X11 XIM manager (persistent preedit XIC across `set_ime_allowed`, IM reconnect
-//! preserving `allowed_windows`/`focused_windows`, zero `x11-dl`).
+//! preserving `allowed_windows`/`focused_windows`, zero `x11-dl`, zero callback aliasing).
 
 #![allow(unsafe_code)]
 
@@ -9,7 +9,9 @@ pub(crate) mod ffi;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_int, c_short, c_void};
 use std::os::fd::RawFd;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use x11rb::protocol::xproto::KeyPressEvent;
@@ -44,6 +46,14 @@ pub(crate) enum XimDrainedEvent {
     ReplayedKey { window: u32, keycode: u32, pressed: bool },
 }
 
+/// Independently heap-owned atomic flags touched by Xlib IM destroy/instantiate callbacks.
+///
+/// Never mutably borrowed across FFI calls, eliminating any risk of reentrant `&mut` aliasing.
+struct XimCallbackState {
+    im_destroyed: AtomicBool,
+    im_instantiate_requested: AtomicBool,
+}
+
 struct XimInner {
     xlib: XlibFfi,
     display: *mut Display,
@@ -55,6 +65,9 @@ struct XimInner {
     event_sender: Sender<(u32, ImeEvent)>,
     is_destroyed: bool,
     destroy_cb: XIMCallback,
+    /// Dropped AFTER `XUnregisterIMInstantiateCallback`, `XDestroyIC`, `XCloseIM`, and
+    /// `XCloseDisplay` so callback client_data pointers stay valid for every Xlib call.
+    cb_state: Box<XimCallbackState>,
 }
 
 unsafe extern "C" fn silent_x_error_handler(_dpy: *mut Display, _ev: *mut c_void) -> c_int {
@@ -62,16 +75,15 @@ unsafe extern "C" fn silent_x_error_handler(_dpy: *mut Display, _ev: *mut c_void
 }
 
 unsafe extern "C" fn im_destroy_cb(_im: XIM, client_data: XPointer, _call_data: XPointer) {
-    if client_data.is_null() {
-        return;
-    }
-    // SAFETY: `client_data` points to `Box<XimInner>` kept alive by `XimManager`.
-    let inner = unsafe { &mut *client_data.cast::<XimInner>() };
-    inner.im = None;
-    inner.is_destroyed = true;
-    for ctx in inner.contexts.values_mut() {
-        *ctx = None;
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if client_data.is_null() {
+            return;
+        }
+        // SAFETY: `client_data` points to `XimCallbackState` owned by `XimManager` and only
+        // accessed via atomic operations (no `&mut` aliasing).
+        let state = unsafe { &*client_data.cast::<XimCallbackState>() };
+        state.im_destroyed.store(true, Ordering::Release);
+    })).ok();
 }
 
 unsafe extern "C" fn im_instantiate_cb(
@@ -79,19 +91,23 @@ unsafe extern "C" fn im_instantiate_cb(
     client_data: XPointer,
     _call_data: XPointer,
 ) {
-    if client_data.is_null() || display.is_null() {
-        return;
-    }
-    // SAFETY: `client_data` points to `Box<XimInner>` kept alive by `XimManager`.
-    let inner = unsafe { &mut *client_data.cast::<XimInner>() };
-    if inner.im.is_some() && !inner.is_destroyed {
-        return;
-    }
-    inner.reconnect_im();
+    catch_unwind(AssertUnwindSafe(|| {
+        if client_data.is_null() || display.is_null() {
+            return;
+        }
+        // SAFETY: `client_data` points to `XimCallbackState` owned by `XimManager` and only
+        // accessed via atomic operations (no `&mut` aliasing).
+        let state = unsafe { &*client_data.cast::<XimCallbackState>() };
+        state.im_instantiate_requested.store(true, Ordering::Release);
+    })).ok();
 }
 
 impl XimInner {
-    fn open_im(&mut self) -> Option<(XIM, XIMStyle)> {
+    fn cb_state_ptr(&self) -> XPointer {
+        (&*self.cb_state as *const XimCallbackState as *mut XimCallbackState).cast()
+    }
+
+    fn open_im(&self) -> Option<(XIM, XIMStyle)> {
         let mut candidates = Vec::new();
         if let Some(xmod) = rune_core::env::var("XMODIFIERS") {
             if !xmod.is_empty() {
@@ -156,9 +172,9 @@ impl XimInner {
     }
 
     fn install_destroy_cb(&mut self, im: XIM) {
-        let self_ptr: XPointer = (self as *mut XimInner).cast();
-        self.destroy_cb = XIMCallback { client_data: self_ptr, callback: Some(im_destroy_cb) };
-        // SAFETY: `im` is live and `self.destroy_cb` lives inside heap-pinned `Box<XimInner>`.
+        self.destroy_cb =
+            XIMCallback { client_data: self.cb_state_ptr(), callback: Some(im_destroy_cb) };
+        // SAFETY: `im` is live and `self.destroy_cb` lives inside `XimInner`.
         unsafe {
             (self.xlib.XSetIMValues)(
                 im,
@@ -166,6 +182,23 @@ impl XimInner {
                 &mut self.destroy_cb as *mut XIMCallback,
                 ptr::null::<c_void>(),
             );
+        }
+    }
+
+    /// Reconciles deferred IM destroy/instantiate notifications strictly outside Xlib callbacks.
+    fn sync_im_lifecycle(&mut self) {
+        if self.cb_state.im_destroyed.swap(false, Ordering::AcqRel) {
+            self.im = None;
+            self.is_destroyed = true;
+            for ctx in self.contexts.values_mut() {
+                // Server already tore down IM; drop Rust wrappers without calling `XDestroyIC`.
+                *ctx = None;
+            }
+        }
+        if self.cb_state.im_instantiate_requested.swap(false, Ordering::AcqRel)
+            && (self.im.is_none() || self.is_destroyed)
+        {
+            self.reconnect_im();
         }
     }
 
@@ -213,24 +246,27 @@ impl XimInner {
         unsafe { (self.xlib.XFlush)(self.display) };
     }
 
-    fn destroy_ic(&self, ic: ffi::XIC) {
-        if !self.is_destroyed && !ic.is_null() {
-            // SAFETY: `ic` is a live `XIC` owned by `self.im`.
-            unsafe { (self.xlib.XDestroyIC)(ic) };
+    /// Destroys `ctx`'s XIC BEFORE dropping `ctx` (and its boxed `PreeditClientData`), so Xlib
+    /// preedit callbacks invoked during `XDestroyIC` always see valid client data.
+    fn destroy_context(&self, ctx: ImeContext) {
+        if !self.is_destroyed && !ctx.ic.is_null() {
+            // SAFETY: `ctx.ic` is a live `XIC` owned by `self.im`, and `ctx._client_data` stays
+            // alive until `XDestroyIC` returns.
+            unsafe { (self.xlib.XDestroyIC)(ctx.ic) };
         }
+        drop(ctx);
     }
 }
 
 /// Optional XIM manager owning a dedicated `libX11.so.6` `Display*` for IME composition.
 pub(crate) struct XimManager {
-    inner: Box<XimInner>,
+    inner: XimInner,
     event_rx: Receiver<(u32, ImeEvent)>,
 }
 
 impl XimManager {
     /// Initializes XIM if `libX11.so.6` is present and an X display is reachable.
     pub(crate) fn new() -> Option<Self> {
-        // Ensure C locale reflects environment so XIM opens UTF-8 IM modules.
         // SAFETY: `setlocale(LC_CTYPE, "")` is standard POSIX locale initialization.
         unsafe { libc::setlocale(libc::LC_CTYPE, c"".as_ptr()) };
 
@@ -245,7 +281,11 @@ impl XimManager {
             return None;
         }
         let (event_tx, event_rx) = mpsc::channel();
-        let mut inner = Box::new(XimInner {
+        let cb_state = Box::new(XimCallbackState {
+            im_destroyed: AtomicBool::new(false),
+            im_instantiate_requested: AtomicBool::new(false),
+        });
+        let mut inner = XimInner {
             xlib,
             display,
             im: None,
@@ -256,10 +296,12 @@ impl XimManager {
             event_sender: event_tx,
             is_destroyed: true,
             destroy_cb: XIMCallback { client_data: ptr::null_mut(), callback: None },
-        });
+            cb_state,
+        };
         inner.reconnect_im();
-        let inner_ptr: XPointer = (&mut *inner as *mut XimInner).cast();
-        // SAFETY: `inner` is heap-pinned for the lifetime of `XimManager` and unregistered on Drop.
+        let cb_ptr = inner.cb_state_ptr();
+        // SAFETY: `cb_state` is heap-pinned for the lifetime of `XimManager` and unregistered
+        // before being dropped.
         unsafe {
             (inner.xlib.XRegisterIMInstantiateCallback)(
                 inner.display,
@@ -267,7 +309,7 @@ impl XimManager {
                 ptr::null_mut(),
                 ptr::null_mut(),
                 Some(im_instantiate_cb),
-                inner_ptr,
+                cb_ptr,
             );
             (inner.xlib.XFlush)(inner.display);
         }
@@ -284,6 +326,7 @@ impl XimManager {
     }
 
     pub(crate) fn create_context(&mut self, window: u32, with_ime: bool) {
+        self.inner.sync_im_lifecycle();
         if with_ime {
             self.inner.allowed_windows.insert(window);
         } else {
@@ -309,24 +352,31 @@ impl XimManager {
         }
         // SAFETY: `self.inner.display` is live.
         unsafe { (self.inner.xlib.XFlush)(self.inner.display) };
+        self.inner.sync_im_lifecycle();
     }
 
     pub(crate) fn remove_context(&mut self, window: u32) {
+        self.inner.sync_im_lifecycle();
         self.inner.focused_windows.remove(&window);
         self.inner.allowed_windows.remove(&window);
         if let Some(Some(ctx)) = self.inner.contexts.remove(&window) {
-            self.inner.destroy_ic(ctx.ic);
+            self.inner.destroy_context(ctx);
         }
+        self.inner.sync_im_lifecycle();
     }
 
     pub(crate) fn is_ime_allowed(&self, window: u32) -> bool {
-        if self.inner.is_destroyed || !self.inner.allowed_windows.contains(&window) {
+        if self.inner.is_destroyed
+            || self.inner.cb_state.im_destroyed.load(Ordering::Acquire)
+            || !self.inner.allowed_windows.contains(&window)
+        {
             return false;
         }
         matches!(self.inner.contexts.get(&window), Some(Some(ctx)) if ctx.is_allowed())
     }
 
     pub(crate) fn focus(&mut self, window: u32) {
+        self.inner.sync_im_lifecycle();
         self.inner.focused_windows.insert(window);
         if self.inner.is_destroyed || !self.inner.allowed_windows.contains(&window) {
             return;
@@ -338,9 +388,11 @@ impl XimManager {
                 unsafe { (self.inner.xlib.XFlush)(self.inner.display) };
             }
         }
+        self.inner.sync_im_lifecycle();
     }
 
     pub(crate) fn unfocus(&mut self, window: u32) {
+        self.inner.sync_im_lifecycle();
         self.inner.focused_windows.remove(&window);
         if self.inner.is_destroyed {
             return;
@@ -350,9 +402,11 @@ impl XimManager {
             // SAFETY: `self.inner.display` is live.
             unsafe { (self.inner.xlib.XFlush)(self.inner.display) };
         }
+        self.inner.sync_im_lifecycle();
     }
 
     pub(crate) fn set_spot(&mut self, window: u32, x: c_short, y: c_short) {
+        self.inner.sync_im_lifecycle();
         if self.inner.is_destroyed {
             return;
         }
@@ -361,12 +415,14 @@ impl XimManager {
             // SAFETY: `self.inner.display` is live.
             unsafe { (self.inner.xlib.XFlush)(self.inner.display) };
         }
+        self.inner.sync_im_lifecycle();
     }
 
     /// Toggles IME permission for `window`, preserving any preedit-capable `XIC` across
     /// `set_ime_allowed(false/true)` (`Xutf8ResetIC` + `XUnsetICFocus`/`XSetICFocus`) so `fcitx5`
     /// keeps the user's active input method layout.
     pub(crate) fn set_ime_allowed(&mut self, window: u32, allowed: bool) {
+        self.inner.sync_im_lifecycle();
         let was_allowed = self.inner.allowed_windows.contains(&window);
         if allowed {
             self.inner.allowed_windows.insert(window);
@@ -404,6 +460,7 @@ impl XimManager {
                 unsafe { (self.inner.xlib.XFlush)(self.inner.display) };
                 let ev = if allowed { ImeEvent::Enabled } else { ImeEvent::Disabled };
                 self.inner.event_sender.send((window, ev)).ok();
+                self.inner.sync_im_lifecycle();
                 return;
             }
         }
@@ -416,7 +473,7 @@ impl XimManager {
             .map(|c| c.spot)
             .filter(|s| s.x != 0 || s.y != 0);
         if let Some(Some(old)) = self.inner.contexts.remove(&window) {
-            self.inner.destroy_ic(old.ic);
+            self.inner.destroy_context(old);
         }
         self.create_context(window, allowed);
         if let Some(spot) = prev_spot {
@@ -429,7 +486,8 @@ impl XimManager {
 
     /// Feeds an XCB `KeyPress`/`KeyRelease` into Xlib's `XFilterEvent`. Returns `true` if XIM
     /// consumed the key event.
-    pub(crate) fn filter_key_event(&self, ev: &KeyPressEvent, pressed: bool) -> bool {
+    pub(crate) fn filter_key_event(&mut self, ev: &KeyPressEvent, pressed: bool) -> bool {
+        self.inner.sync_im_lifecycle();
         if !self.is_ime_allowed(ev.event) {
             return false;
         }
@@ -453,17 +511,20 @@ impl XimManager {
             },
         };
         // SAFETY: `xev` is an initialized `XKeyEvent` bound to `self.inner.display`.
-        let filtered = unsafe { (self.inner.xlib.XFilterEvent)(&mut xev, ffi::Window::from(ev.event)) != 0 };
+        let filtered =
+            unsafe { (self.inner.xlib.XFilterEvent)(&mut xev, ffi::Window::from(ev.event)) != 0 };
         if filtered {
             // SAFETY: `self.inner.display` is live.
             unsafe { (self.inner.xlib.XFlush)(self.inner.display) };
         }
+        self.inner.sync_im_lifecycle();
         filtered
     }
 
     /// Drains all queued Xlib XIM events (`_XIM_PROTOCOL`, preedit callbacks, committed text, and
     /// replayed keys).
     pub(crate) fn drain_xim_events(&mut self) -> Vec<XimDrainedEvent> {
+        self.inner.sync_im_lifecycle();
         let mut out = Vec::new();
         // SAFETY: `self.inner.display` is a live `Display*`.
         while unsafe { (self.inner.xlib.XPending)(self.inner.display) } > 0 {
@@ -496,6 +557,7 @@ impl XimManager {
                 // SAFETY: Passing non-key XIM protocol events to `XFilterEvent`.
                 unsafe { (self.inner.xlib.XFilterEvent)(&mut xev, 0) };
             }
+            self.inner.sync_im_lifecycle();
         }
         out
     }
@@ -503,8 +565,9 @@ impl XimManager {
 
 impl Drop for XimManager {
     fn drop(&mut self) {
-        let inner_ptr: XPointer = (&mut *self.inner as *mut XimInner).cast();
-        // SAFETY: Unregister callback, destroy remaining XICs, close IM, and close Display*.
+        self.inner.sync_im_lifecycle();
+        let cb_ptr = self.inner.cb_state_ptr();
+        // SAFETY: Unregister instantiate callback before closing IM/Display.
         unsafe {
             (self.inner.xlib.XUnregisterIMInstantiateCallback)(
                 self.inner.display,
@@ -512,23 +575,25 @@ impl Drop for XimManager {
                 ptr::null_mut(),
                 ptr::null_mut(),
                 Some(im_instantiate_cb),
-                inner_ptr,
+                cb_ptr,
             );
-            let ics: Vec<_> = self
-                .inner
-                .contexts
-                .drain()
-                .filter_map(|(_, ctx)| ctx.map(|ic| ic.ic))
-                .collect();
-            for ic in ics {
-                self.inner.destroy_ic(ic);
-            }
-            if let Some(im) = self.inner.im.take() {
-                if !self.inner.is_destroyed {
-                    (self.inner.xlib.XCloseIM)(im);
-                }
-            }
-            (self.inner.xlib.XCloseDisplay)(self.inner.display);
         }
+        // Retain each `ImeContext` (and its boxed `PreeditClientData`) until AFTER `XDestroyIC`
+        // returns, then drop it cleanly.
+        let contexts = std::mem::take(&mut self.inner.contexts);
+        for (_, ctx) in contexts {
+            if let Some(ic) = ctx {
+                self.inner.destroy_context(ic);
+            }
+        }
+        if let Some(im) = self.inner.im.take() {
+            if !self.inner.is_destroyed {
+                // SAFETY: `im` is live and all its XICs have been destroyed above.
+                unsafe { (self.inner.xlib.XCloseIM)(im) };
+            }
+        }
+        // SAFETY: `self.inner.display` is uniquely owned by `XimManager` and closed once here.
+        unsafe { (self.inner.xlib.XCloseDisplay)(self.inner.display) };
+        // `self.inner.cb_state` drops last, after all Xlib handles and callbacks are gone.
     }
 }

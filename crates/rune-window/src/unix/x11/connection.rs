@@ -285,10 +285,20 @@ impl XConnection {
         }
     }
 
-    /// Selects XKB state/map/new-keyboard events on the connection.
+    /// Selects XKB state/map/new-keyboard events and enables detectable autorepeat.
     pub(crate) fn select_xkb_events(&self) {
         if !self.xkb_supported {
             return;
+        }
+        if let Ok(c) = self.xcb.xkb_per_client_flags(
+            xkb::ID::USE_CORE_KBD.into(),
+            xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT,
+            xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT,
+            xkb::BoolCtrl::default(),
+            xkb::BoolCtrl::default(),
+            xkb::BoolCtrl::default(),
+        ) {
+            c.reply().ok();
         }
         let details = xkb::SelectEventsAux::new();
         let events = xkb::EventType::NEW_KEYBOARD_NOTIFY

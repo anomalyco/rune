@@ -301,7 +301,7 @@ impl PlatformWindow for WaylandWindow {
         let pos = position.to_logical::<i32>(st.scale_factor);
         let sz = size.to_logical::<i32>(st.scale_factor);
         st.ime_cursor_area = Some((pos, sz));
-        st.ime_dirty = true;
+        st.ime_cursor_dirty = true;
         self.wake_pipe.wake();
     }
 
@@ -309,7 +309,7 @@ impl PlatformWindow for WaylandWindow {
         let mut st = self.state.lock().unwrap();
         if st.ime_allowed != allowed {
             st.ime_allowed = allowed;
-            st.ime_dirty = true;
+            st.ime_config_dirty = true;
             self.wake_pipe.wake();
         }
     }
@@ -318,7 +318,7 @@ impl PlatformWindow for WaylandWindow {
         let mut st = self.state.lock().unwrap();
         if st.ime_purpose != purpose {
             st.ime_purpose = purpose;
-            st.ime_dirty = true;
+            st.ime_config_dirty = true;
             self.wake_pipe.wake();
         }
     }

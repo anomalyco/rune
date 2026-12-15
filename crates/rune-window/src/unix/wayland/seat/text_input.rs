@@ -50,7 +50,10 @@ impl TextInputState {
         cursor_area: Option<(crate::dpi::LogicalPosition<i32>, crate::dpi::LogicalSize<i32>)>,
     ) {
         if allowed {
-            self.proxy.enable();
+            if !self.enabled {
+                self.proxy.enable();
+                self.enabled = true;
+            }
             let (hint, ct_purpose) = match purpose {
                 ImePurpose::Normal => (ContentHint::None, ContentPurpose::Normal),
                 ImePurpose::Password => {
@@ -63,11 +66,25 @@ impl TextInputState {
                 self.proxy.set_cursor_rectangle(pos.x, pos.y, sz.width.max(1), sz.height.max(1));
             }
             self.proxy.commit();
-            self.enabled = true;
         } else if self.enabled {
             self.proxy.disable();
             self.proxy.commit();
             self.enabled = false;
+        }
+    }
+
+    /// Updates the IME cursor rectangle without calling `enable()` so active composition is never
+    /// reset when the caret moves.
+    pub(crate) fn update_cursor_rectangle(
+        &self,
+        cursor_area: Option<(crate::dpi::LogicalPosition<i32>, crate::dpi::LogicalSize<i32>)>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if let Some((pos, sz)) = cursor_area {
+            self.proxy.set_cursor_rectangle(pos.x, pos.y, sz.width.max(1), sz.height.max(1));
+            self.proxy.commit();
         }
     }
 }
@@ -111,7 +128,8 @@ impl Dispatch<ZwpTextInputV3, TextInputData> for WaylandState {
                 ti.focused_window = Some(window_id);
                 let (allowed, purpose, area) = {
                     let mut st = win.lock().unwrap();
-                    st.ime_dirty = false;
+                    st.ime_config_dirty = false;
+                    st.ime_cursor_dirty = false;
                     (st.ime_allowed, st.ime_purpose, st.ime_cursor_area)
                 };
                 ti.sync_for_window(allowed, purpose, area);

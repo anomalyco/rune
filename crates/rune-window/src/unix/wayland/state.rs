@@ -25,7 +25,7 @@ use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1:
 use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 
-use crate::event::{DeviceEvents, Ime, InnerSizeWriter, WindowEvent};
+use crate::event::{DeviceEvents, Ime, WindowEvent};
 use crate::unix::EventSink;
 use crate::unix::poll_loop::{TimerId, TimerQueue};
 use crate::window::{AsyncRequestSerial, WindowId};
@@ -126,7 +126,13 @@ impl WaylandState {
     }
 
     pub(crate) fn has_pending_redraws(&self) -> bool {
-        self.redraw_flags.values().any(|f| f.load(Ordering::Acquire))
+        self.redraw_flags.iter().any(|(wid, f)| {
+            f.load(Ordering::Acquire)
+                && self
+                    .windows
+                    .get(wid)
+                    .is_some_and(|w| w.lock().unwrap().initial_configure_done)
+        })
     }
 
     /// Destroys Wayland protocol objects for every already-dropped window, returning removed
@@ -145,7 +151,7 @@ impl WaylandState {
                 if let Some(kb) = seat.keyboard.as_mut() {
                     if kb.focused_window == Some(id) {
                         kb.focused_window = None;
-                        kb.stop_repeat(&mut self.timer_queue);
+                        kb.stop_repeat(&mut self.timer_queue, &mut self.repeat_timer_seats);
                     }
                 }
                 if let Some(ptr) = seat.pointer.as_mut() {
@@ -174,20 +180,33 @@ impl WaylandState {
             .iter()
             .filter_map(|(&id, w)| {
                 let st = w.lock().unwrap();
-                (st.cursor_dirty || st.ime_dirty).then(|| (id, Arc::clone(w)))
+                (st.cursor_dirty || st.ime_config_dirty || st.ime_cursor_dirty)
+                    .then(|| (id, Arc::clone(w)))
             })
             .collect();
         for (wid, win) in dirty_wins {
-            let (cursor_dirty, cursor, visible, scale, ime_dirty, ime_allowed, ime_purpose, ime_area) = {
+            let (
+                cursor_dirty,
+                cursor,
+                visible,
+                scale,
+                ime_config_dirty,
+                ime_cursor_dirty,
+                ime_allowed,
+                ime_purpose,
+                ime_area,
+            ) = {
                 let mut st = win.lock().unwrap();
                 let cd = std::mem::take(&mut st.cursor_dirty);
-                let id = std::mem::take(&mut st.ime_dirty);
+                let icd = std::mem::take(&mut st.ime_config_dirty);
+                let ird = std::mem::take(&mut st.ime_cursor_dirty);
                 (
                     cd,
                     st.cursor.clone(),
                     st.cursor_visible,
                     st.scale_factor,
-                    id,
+                    icd,
+                    ird,
                     st.ime_allowed,
                     st.ime_purpose,
                     st.ime_cursor_area,
@@ -215,7 +234,7 @@ impl WaylandState {
                     }
                 }
             }
-            if ime_dirty {
+            if ime_config_dirty {
                 for seat in self.seats.values_mut() {
                     if let Some(ti) = seat.text_input.as_mut() {
                         if ti.focused_window == Some(wid) {
@@ -231,6 +250,14 @@ impl WaylandState {
                         }
                     }
                 }
+            } else if ime_cursor_dirty {
+                for seat in self.seats.values() {
+                    if let Some(ti) = seat.text_input.as_ref() {
+                        if ti.focused_window == Some(wid) {
+                            ti.update_cursor_rectangle(ime_area);
+                        }
+                    }
+                }
             }
         }
     }
@@ -242,27 +269,17 @@ impl WaylandState {
         let Some(win) = self.windows.get(&window_id) else {
             return;
         };
-        let (changed, size) = {
+        let size = {
             let mut st = win.lock().unwrap();
             if (st.scale_factor - new_scale).abs() < 1e-6 {
                 return;
             }
             st.scale_factor = new_scale;
-            (true, st.size)
+            st.apply_viewport();
+            st.size
         };
-        if changed {
-            let phys = logical_to_physical_rounded(size, new_scale);
-            let cell = Arc::new(Mutex::new(phys));
-            let writer = InnerSizeWriter::new(Arc::downgrade(&cell));
-            self.events_sink.push_window_event(
-                WindowEvent::ScaleFactorChanged {
-                    scale_factor: new_scale,
-                    inner_size_writer: writer,
-                },
-                window_id,
-            );
-            self.events_sink.push_window_event(WindowEvent::Resized(phys), window_id);
-        }
+        let phys = logical_to_physical_rounded(size, new_scale);
+        self.events_sink.push_scale_factor_changed(window_id, new_scale, phys);
     }
 }
 
@@ -375,7 +392,7 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                             ti.proxy.destroy();
                         }
                         if let Some(mut kb) = seat.keyboard.take() {
-                            kb.stop_repeat(&mut state.timer_queue);
+                            kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
                             if kb.keyboard.version() >= 3 {
                                 kb.keyboard.release();
                             }

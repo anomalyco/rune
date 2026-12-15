@@ -14,7 +14,10 @@ use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1;
 
+use crate::event::{Modifiers, Touch, TouchPhase, WindowEvent};
 use crate::keyboard::ModifiersState;
+
+use super::WAYLAND_DEVICE_ID;
 
 use super::state::WaylandState;
 use self::gestures::{PinchGestureData, cancel_pinch_gesture};
@@ -110,9 +113,18 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
             seat.keyboard = KeyboardState::new(kb_proxy);
         } else if !has_kb {
             if let Some(mut kb) = seat.keyboard.take() {
-                kb.stop_repeat(&mut state.timer_queue);
+                kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
                 if kb.keyboard.version() >= 3 {
                     kb.keyboard.release();
+                }
+                for (&wid, win) in &state.windows {
+                    if win.lock().unwrap().remove_seat_focus(&seat_id) {
+                        state.events_sink.push_window_event(
+                            WindowEvent::ModifiersChanged(Modifiers::default()),
+                            wid,
+                        );
+                        state.events_sink.push_window_event(WindowEvent::Focused(false), wid);
+                    }
                 }
             }
         }
@@ -151,7 +163,24 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
                     touch.release();
                 }
             }
-            seat.touch_points.clear();
+            for win in state.windows.values() {
+                win.lock().unwrap().clear_touches_for_seat(proxy);
+            }
+            for (id, tp) in seat.touch_points.drain() {
+                if let Some(win) = state.windows.get(&tp.window_id) {
+                    let scale = win.lock().unwrap().scale_factor;
+                    state.events_sink.push_window_event(
+                        WindowEvent::Touch(Touch {
+                            device_id: WAYLAND_DEVICE_ID,
+                            phase: TouchPhase::Cancelled,
+                            location: tp.location.to_physical(scale),
+                            force: None,
+                            id: id as u64,
+                        }),
+                        tp.window_id,
+                    );
+                }
+            }
         }
     }
 }

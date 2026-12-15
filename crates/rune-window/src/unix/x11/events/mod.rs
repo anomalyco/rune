@@ -4,7 +4,7 @@ pub(crate) mod input;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::Event as XrbEvent;
@@ -13,9 +13,10 @@ use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask};
 
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::event::{
-    DeviceEvent, DeviceId, ElementState, Ime, InnerSizeWriter, Modifiers, RawKeyEvent, TouchPhase,
+    DeviceEvent, DeviceEvents, DeviceId, ElementState, Ime, Modifiers, RawKeyEvent, TouchPhase,
     WindowEvent,
 };
+use crate::window::WindowId;
 use crate::keyboard::scancode;
 use crate::unix::EventSink;
 use crate::unix::xkb;
@@ -36,9 +37,12 @@ pub(crate) struct X11EventProcessor {
     pub(crate) xim: Option<XimManager>,
     pub(crate) ime_rx: Receiver<ImeRequest>,
     pub(crate) pending_ime_events: VecDeque<(u32, ImeEvent, u64)>,
+    pub(crate) pending_xim_drained: VecDeque<(XimDrainedEvent, u64)>,
     pub(crate) composing_windows: HashSet<u32>,
     pub(crate) ime_generations: HashMap<u32, u64>,
+    pub(crate) pressed_keys: HashSet<u8>,
     pub(crate) active_window: Option<u32>,
+    pub(crate) device_events: DeviceEvents,
     pub(crate) events_sink: EventSink,
 }
 
@@ -60,15 +64,26 @@ impl X11EventProcessor {
             xim,
             ime_rx,
             pending_ime_events: VecDeque::new(),
+            pending_xim_drained: VecDeque::new(),
             composing_windows: HashSet::new(),
             ime_generations: HashMap::new(),
+            pressed_keys: HashSet::new(),
             active_window: None,
+            device_events: DeviceEvents::default(),
             events_sink: EventSink::new(),
         }
     }
 
     pub(crate) fn has_pending_ime_events(&self) -> bool {
-        !self.pending_ime_events.is_empty()
+        !self.pending_ime_events.is_empty() || !self.pending_xim_drained.is_empty()
+    }
+
+    pub(crate) fn allows_raw_device_events(&self) -> bool {
+        match self.device_events {
+            DeviceEvents::Always => true,
+            DeviceEvents::WhenFocused => self.active_window.is_some(),
+            DeviceEvents::Never => false,
+        }
     }
 
     fn ime_generation(&self, window: u32) -> u64 {
@@ -120,10 +135,38 @@ impl X11EventProcessor {
         self.collect_ime_events();
     }
 
-    pub(crate) fn drain_ime(&mut self) {
+    /// Collects queued XIM queue items (commits and replayed keys), tagging each with its
+    /// window's current IME generation so later permission/focus transitions can suppress stale
+    /// items per callback.
+    pub(crate) fn collect_xim_queue(&mut self) {
+        let drained = match self.xim.as_mut() {
+            Some(xim) => xim.drain_xim_events(),
+            None => return,
+        };
+        for item in drained {
+            let win = match &item {
+                XimDrainedEvent::Commit(w, _) => *w,
+                XimDrainedEvent::ReplayedKey { window, .. } => *window,
+            };
+            let generation = self.ime_generation(win);
+            self.pending_xim_drained.push_back((item, generation));
+        }
+        self.collect_ime_events();
+    }
+
+    /// Evaluates buffered IME events, commits, and replayed keys **one callback at a time**,
+    /// re-applying `ImeRequest`s before every emission so disabling IME inside an earlier callback
+    /// immediately suppresses later buffered preedit/commit events.
+    pub(crate) fn drain_ime_with(
+        &mut self,
+        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        mut emit: impl FnMut(WindowId, WindowEvent),
+    ) {
         self.process_ime_requests();
-        let count = self.pending_ime_events.len();
-        for _ in 0..count {
+        self.collect_xim_queue();
+
+        let ime_count = self.pending_ime_events.len();
+        for _ in 0..ime_count {
             self.process_ime_requests();
             let Some((win, ev, generation)) = self.pending_ime_events.pop_front() else {
                 break;
@@ -143,7 +186,10 @@ impl X11EventProcessor {
                     WindowEvent::Ime(Ime::Preedit(String::new(), Some((0, 0))))
                 }
                 ImeEvent::Update(text, pos) => {
-                    if !is_current || !is_focused || !is_allowed || !self.composing_windows.contains(&win)
+                    if !is_current
+                        || !is_focused
+                        || !is_allowed
+                        || !self.composing_windows.contains(&win)
                     {
                         continue;
                     }
@@ -166,33 +212,35 @@ impl X11EventProcessor {
                     WindowEvent::Ime(Ime::Disabled)
                 }
             };
-            self.events_sink.push_window_event(translated, wid);
+            emit(wid, translated);
         }
-        self.process_ime_requests();
-    }
 
-    pub(crate) fn drain_xim_queue(&mut self, windows: &HashMap<u32, Weak<X11WindowInner>>) {
-        let drained = match self.xim.as_mut() {
-            Some(xim) => xim.drain_xim_events(),
-            None => return,
-        };
-        for item in drained {
+        let xim_count = self.pending_xim_drained.len();
+        for _ in 0..xim_count {
+            self.process_ime_requests();
+            let Some((item, generation)) = self.pending_xim_drained.pop_front() else {
+                break;
+            };
             match item {
                 XimDrainedEvent::Commit(win, text) => {
-                    if windows.contains_key(&win) {
-                        self.composing_windows.remove(&win);
-                        self.events_sink
-                            .push_window_event(WindowEvent::Ime(Ime::Commit(text)), make_window_id(win));
+                    let is_current = generation == self.ime_generation(win);
+                    let is_focused = self.active_window == Some(win);
+                    let is_allowed = self.xim.as_ref().is_some_and(|xim| xim.is_ime_allowed(win));
+                    self.composing_windows.remove(&win);
+                    if is_current && is_focused && is_allowed && windows.contains_key(&win) {
+                        emit(make_window_id(win), WindowEvent::Ime(Ime::Commit(text)));
                     }
                 }
                 XimDrainedEvent::ReplayedKey { window, keycode, pressed } => {
                     if windows.contains_key(&window) && !self.composing_windows.contains(&window) {
-                        self.emit_xkb_key(window, keycode, pressed);
+                        if let Some(ev) = self.build_xkb_key_event(keycode, pressed) {
+                            emit(make_window_id(window), ev);
+                        }
                     }
                 }
             }
         }
-        self.drain_ime();
+        self.process_ime_requests();
     }
 
     pub(crate) fn process_event(
@@ -200,7 +248,7 @@ impl X11EventProcessor {
         event: XrbEvent,
         windows: &HashMap<u32, Weak<X11WindowInner>>,
     ) {
-        self.drain_ime();
+        self.process_ime_requests();
         match event {
             XrbEvent::ClientMessage(ev) => self.on_client_message(&ev, windows),
             XrbEvent::SelectionNotify(ev) => self.on_selection_notify(&ev, windows),
@@ -264,34 +312,42 @@ impl X11EventProcessor {
             XrbEvent::XinputTouchEnd(ev) => self.on_xi_touch(&ev, TouchPhase::Ended, windows),
             XrbEvent::XinputRawMotion(ev) => self.on_xi_raw_motion(&ev),
             XrbEvent::XinputRawButtonPress(ev) => {
-                self.events_sink.push_device_event(
-                    DeviceEvent::Button { button: ev.detail, state: ElementState::Pressed },
-                    DeviceId(u64::from(ev.deviceid)),
-                );
+                if self.allows_raw_device_events() {
+                    self.events_sink.push_device_event(
+                        DeviceEvent::Button { button: ev.detail, state: ElementState::Pressed },
+                        DeviceId(u64::from(ev.deviceid)),
+                    );
+                }
             }
             XrbEvent::XinputRawButtonRelease(ev) => {
-                self.events_sink.push_device_event(
-                    DeviceEvent::Button { button: ev.detail, state: ElementState::Released },
-                    DeviceId(u64::from(ev.deviceid)),
-                );
+                if self.allows_raw_device_events() {
+                    self.events_sink.push_device_event(
+                        DeviceEvent::Button { button: ev.detail, state: ElementState::Released },
+                        DeviceId(u64::from(ev.deviceid)),
+                    );
+                }
             }
             XrbEvent::XinputRawKeyPress(ev) => {
-                self.events_sink.push_device_event(
-                    DeviceEvent::Key(RawKeyEvent {
-                        physical_key: scancode::from_xkb_keycode(ev.detail),
-                        state: ElementState::Pressed,
-                    }),
-                    DeviceId(u64::from(ev.deviceid)),
-                );
+                if self.allows_raw_device_events() {
+                    self.events_sink.push_device_event(
+                        DeviceEvent::Key(RawKeyEvent {
+                            physical_key: scancode::from_xkb_keycode(ev.detail),
+                            state: ElementState::Pressed,
+                        }),
+                        DeviceId(u64::from(ev.deviceid)),
+                    );
+                }
             }
             XrbEvent::XinputRawKeyRelease(ev) => {
-                self.events_sink.push_device_event(
-                    DeviceEvent::Key(RawKeyEvent {
-                        physical_key: scancode::from_xkb_keycode(ev.detail),
-                        state: ElementState::Released,
-                    }),
-                    DeviceId(u64::from(ev.deviceid)),
-                );
+                if self.allows_raw_device_events() {
+                    self.events_sink.push_device_event(
+                        DeviceEvent::Key(RawKeyEvent {
+                            physical_key: scancode::from_xkb_keycode(ev.detail),
+                            state: ElementState::Released,
+                        }),
+                        DeviceId(u64::from(ev.deviceid)),
+                    );
+                }
             }
             XrbEvent::XinputHierarchy(_) | XrbEvent::XinputDeviceChanged(_) => {
                 self.valuators.refresh(&self.xconn);
@@ -322,7 +378,7 @@ impl X11EventProcessor {
             }
             _ => {}
         }
-        self.drain_ime();
+        self.collect_xim_queue();
     }
 
     fn on_client_message(
@@ -526,17 +582,7 @@ impl X11EventProcessor {
             let old_scale = win.state.lock().unwrap().scale_factor;
             if (old_scale - new_scale).abs() > 1e-6 {
                 let phys = win.adjust_for_dpi(old_scale, new_scale);
-                let cell = Arc::new(Mutex::new(phys));
-                let writer = InnerSizeWriter::new(Arc::downgrade(&cell));
-                let wid = make_window_id(xwin);
-                self.events_sink.push_window_event(
-                    WindowEvent::ScaleFactorChanged {
-                        scale_factor: new_scale,
-                        inner_size_writer: writer,
-                    },
-                    wid,
-                );
-                self.events_sink.push_window_event(WindowEvent::Resized(phys), wid);
+                self.events_sink.push_scale_factor_changed(make_window_id(xwin), new_scale, phys);
             }
         }
     }

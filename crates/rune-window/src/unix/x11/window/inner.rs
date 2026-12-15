@@ -420,23 +420,24 @@ impl X11WindowInner {
     }
 
     pub(crate) fn apply_cursor(&self, cursor: &Cursor, visible: bool) {
-        if let Some((cursor_id, is_transient)) = self.cursor_cache.resolve(&self.xconn, cursor, visible) {
-            self.xconn.xcb().change_window_attributes(
-                self.xwindow,
-                &xproto::ChangeWindowAttributesAux::new().cursor(cursor_id),
-            ).ok();
-            let old = {
+        if let Some((cursor_id, is_transient)) =
+            self.cursor_cache.resolve(&self.xconn, cursor, visible)
+        {
+            self.xconn
+                .xcb()
+                .change_window_attributes(
+                    self.xwindow,
+                    &xproto::ChangeWindowAttributesAux::new().cursor(cursor_id),
+                )
+                .ok();
+            // Store ONLY non-cached transient custom cursors in `transient_cursor`, freeing
+            // whichever transient cursor was previously installed (never a cached theme cursor).
+            let prev_transient = {
                 let mut st = self.state.lock().unwrap();
-                st.transient_cursor.replace(cursor_id).filter(|_| is_transient)
+                std::mem::replace(&mut st.transient_cursor, is_transient.then_some(cursor_id))
             };
-            if let Some(old_id) = old {
+            if let Some(old_id) = prev_transient {
                 free_cursor(self.xconn.xcb(), old_id);
-            }
-            if !is_transient {
-                let old = self.state.lock().unwrap().transient_cursor.take();
-                if let Some(old_id) = old {
-                    free_cursor(self.xconn.xcb(), old_id);
-                }
             }
             self.xconn.xcb().flush().ok();
         }
@@ -496,6 +497,14 @@ impl X11WindowInner {
         } else {
             false
         }
+    }
+
+    pub(crate) fn has_pending_sync_configure(&self) -> bool {
+        self.sync_counter
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|sc| sc.state.has_pending_configure())
     }
 
     pub(crate) fn finish_sync_turn(&self) {

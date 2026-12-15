@@ -3,6 +3,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_char, c_int, c_short, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::mpsc::Sender;
 
@@ -19,64 +20,70 @@ struct PreeditClientData {
 }
 
 unsafe extern "C" fn preedit_start_cb(_ic: XIC, client_data: XPointer, _call_data: XPointer) -> c_int {
-    if client_data.is_null() {
-        return -1;
-    }
-    // SAFETY: `client_data` is the boxed `PreeditClientData` owned by `ImeContext`.
-    let data = unsafe { &mut *client_data.cast::<PreeditClientData>() };
-    data.text.clear();
-    data.sender.send((data.window, ImeEvent::Start)).ok();
+    catch_unwind(AssertUnwindSafe(|| {
+        if client_data.is_null() {
+            return;
+        }
+        // SAFETY: `client_data` is the boxed `PreeditClientData` owned by `ImeContext`.
+        let data = unsafe { &mut *client_data.cast::<PreeditClientData>() };
+        data.text.clear();
+        data.sender.send((data.window, ImeEvent::Start)).ok();
+    })).ok();
     -1
 }
 
 unsafe extern "C" fn preedit_done_cb(_ic: XIC, client_data: XPointer, _call_data: XPointer) -> c_int {
-    if client_data.is_null() {
-        return 0;
-    }
-    // SAFETY: `client_data` is the boxed `PreeditClientData` owned by `ImeContext`.
-    let data = unsafe { &mut *client_data.cast::<PreeditClientData>() };
-    data.text.clear();
-    data.sender.send((data.window, ImeEvent::End)).ok();
+    catch_unwind(AssertUnwindSafe(|| {
+        if client_data.is_null() {
+            return;
+        }
+        // SAFETY: `client_data` is the boxed `PreeditClientData` owned by `ImeContext`.
+        let data = unsafe { &mut *client_data.cast::<PreeditClientData>() };
+        data.text.clear();
+        data.sender.send((data.window, ImeEvent::End)).ok();
+    })).ok();
     0
 }
 
 unsafe extern "C" fn preedit_draw_cb(_ic: XIC, client_data: XPointer, call_data: XPointer) -> c_int {
-    if client_data.is_null() || call_data.is_null() {
-        return 0;
-    }
-    // SAFETY: `client_data` and `call_data` are valid XIM callback pointers.
-    let data = unsafe { &mut *client_data.cast::<PreeditClientData>() };
-    // SAFETY: `call_data` points to an `XIMPreeditDrawCallbackStruct` from Xlib.
-    let draw = unsafe { &*call_data.cast::<XIMPreeditDrawCallbackStruct>() };
-    let start = draw.chg_first.max(0) as usize;
-    let len = draw.chg_length.max(0) as usize;
-    let end = start.saturating_add(len);
-    if start > data.text.len() || end > data.text.len() {
-        return 0;
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if client_data.is_null() || call_data.is_null() {
+            return;
+        }
+        // SAFETY: `client_data` and `call_data` are valid XIM callback pointers.
+        let data = unsafe { &mut *client_data.cast::<PreeditClientData>() };
+        // SAFETY: `call_data` points to an `XIMPreeditDrawCallbackStruct` from Xlib.
+        let draw = unsafe { &*call_data.cast::<XIMPreeditDrawCallbackStruct>() };
+        let start = draw.chg_first.max(0) as usize;
+        let len = draw.chg_length.max(0) as usize;
+        let end = start.saturating_add(len);
+        if start > data.text.len() || end > data.text.len() {
+            return;
+        }
 
-    let inserted: Vec<char> = if !draw.text.is_null() {
-        // SAFETY: `draw.text` is non-null and points to an `XIMText`.
-        let text = unsafe { &*draw.text };
-        if !text.string.is_null() && text.encoding_is_wchar == 0 {
-            // SAFETY: `text.string` is a NUL-terminated multibyte/UTF-8 string from Xlib.
-            let cstr = unsafe { CStr::from_ptr(text.string) };
-            cstr.to_string_lossy().chars().collect()
+        let inserted: Vec<char> = if !draw.text.is_null() {
+            // SAFETY: `draw.text` is non-null and points to an `XIMText`.
+            let text = unsafe { &*draw.text };
+            if !text.string.is_null() && text.encoding_is_wchar == 0 {
+                // SAFETY: `text.string` is a NUL-terminated multibyte/UTF-8 string from Xlib.
+                let cstr = unsafe { CStr::from_ptr(text.string) };
+                cstr.to_string_lossy().chars().collect()
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
+        };
 
-    data.text.splice(start..end, inserted);
-    let rendered: String = data.text.iter().collect();
-    let caret_chars = (draw.caret.max(0) as usize).min(data.text.len());
-    let caret_byte = rendered
-        .char_indices()
-        .nth(caret_chars)
-        .map_or(rendered.len(), |(idx, _)| idx);
-    data.sender.send((data.window, ImeEvent::Update(rendered, caret_byte))).ok();
+        data.text.splice(start..end, inserted);
+        let rendered: String = data.text.iter().collect();
+        let caret_chars = (draw.caret.max(0) as usize).min(data.text.len());
+        let caret_byte = rendered
+            .char_indices()
+            .nth(caret_chars)
+            .map_or(rendered.len(), |(idx, _)| idx);
+        data.sender.send((data.window, ImeEvent::Update(rendered, caret_byte))).ok();
+    })).ok();
     0
 }
 

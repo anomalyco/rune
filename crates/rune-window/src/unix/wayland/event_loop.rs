@@ -18,7 +18,7 @@ use crate::backend::{
 };
 use crate::cursor::{CustomCursor, CustomCursorSource};
 use crate::dpi::LogicalSize;
-use crate::event::{DeviceEvents, StartCause, WindowEvent};
+use crate::event::{DeviceEvents, InnerSizeWriter, StartCause, WindowEvent};
 use crate::event_loop::{
     ActiveEventLoop, ApplicationHandler, ControlFlow, EventLoopClosed, EventLoopError,
     EventLoopProxy, OsError, OwnedDisplayHandle,
@@ -150,6 +150,7 @@ impl PlatformActiveLoop for WaylandActiveLoop {
             enabled_buttons: attrs.enabled_buttons,
             theme: attrs.preferred_theme,
             content_corner_radius: 0.0,
+            initial_configure_done: false,
             pending_configure: PendingConfigure::default(),
             last_configure: None,
             focused_seats: Vec::new(),
@@ -164,7 +165,8 @@ impl PlatformActiveLoop for WaylandActiveLoop {
             ime_allowed: false,
             ime_purpose: Default::default(),
             ime_cursor_area: None,
-            ime_dirty: false,
+            ime_config_dirty: false,
+            ime_cursor_dirty: false,
         };
 
         win_state.apply_size_constraints();
@@ -401,6 +403,12 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
     }
 }
 
+impl<T: Send + 'static> Drop for WaylandEventLoop<T> {
+    fn drop(&mut self) {
+        self.proxy_shared.closed.store(true, Ordering::Release);
+    }
+}
+
 impl<T: Send + 'static> PlatformEventLoop<T> for WaylandEventLoop<T> {
     fn create_proxy(&self) -> EventLoopProxy<T> {
         EventLoopProxy::new(Arc::new(WaylandProxy { shared: Arc::clone(&self.proxy_shared) }))
@@ -515,6 +523,35 @@ impl<T: Send + 'static> PlatformEventLoop<T> for WaylandEventLoop<T> {
                     QueuedEvent::Device { device_id, event } => {
                         app.device_event(&active, device_id, event);
                     }
+                    QueuedEvent::ScaleFactorChanged { window_id, scale_factor, size_cell } => {
+                        let initial = *size_cell.lock().unwrap();
+                        let writer = InnerSizeWriter::new(Arc::downgrade(&size_cell));
+                        app.window_event(
+                            &active,
+                            window_id,
+                            WindowEvent::ScaleFactorChanged {
+                                scale_factor,
+                                inner_size_writer: writer,
+                            },
+                        );
+                        let final_phys = *size_cell.lock().unwrap();
+                        if final_phys != initial {
+                            if let Some(win) = self.state.borrow().windows.get(&window_id).cloned() {
+                                let mut st = win.lock().unwrap();
+                                let logical = final_phys.to_logical::<u32>(scale_factor);
+                                st.size = LogicalSize::new(logical.width.max(1), logical.height.max(1));
+                                st.xdg_surface.set_window_geometry(
+                                    0,
+                                    0,
+                                    st.size.width as i32,
+                                    st.size.height as i32,
+                                );
+                                st.apply_viewport();
+                                st.reload_opaque_region();
+                            }
+                        }
+                        app.window_event(&active, window_id, WindowEvent::Resized(final_phys));
+                    }
                 }
             }
 
@@ -524,14 +561,20 @@ impl<T: Send + 'static> PlatformEventLoop<T> for WaylandEventLoop<T> {
                 app.user_event(&active, ev);
             }
 
-            // Emit RedrawRequested for every window that requested a redraw.
-            let redraws: Vec<WindowId> = self
-                .state
-                .borrow()
-                .redraw_flags
-                .iter()
-                .filter_map(|(&wid, flag)| flag.swap(false, Ordering::AcqRel).then_some(wid))
-                .collect();
+            // Emit RedrawRequested only for configured windows (never before initial xdg_surface::configure).
+            let redraws: Vec<WindowId> = {
+                let st = self.state.borrow();
+                st.redraw_flags
+                    .iter()
+                    .filter_map(|(&wid, flag)| {
+                        let configured = st
+                            .windows
+                            .get(&wid)
+                            .is_some_and(|w| w.lock().unwrap().initial_configure_done);
+                        (configured && flag.swap(false, Ordering::AcqRel)).then_some(wid)
+                    })
+                    .collect()
+            };
             for wid in redraws {
                 app.window_event(&active, wid, WindowEvent::RedrawRequested);
             }

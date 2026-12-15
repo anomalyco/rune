@@ -23,17 +23,40 @@ pub(crate) struct WakePipe {
 }
 
 impl WakePipe {
-    /// Creates a new non-blocking `O_CLOEXEC` wake pipe.
+    /// Creates a new non-blocking `O_CLOEXEC` wake pipe (using atomic `pipe2` where available).
     pub(crate) fn new() -> io::Result<Self> {
         let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `fds` is a valid 2-element `c_int` array for `pipe(2)`.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        {
+            // SAFETY: `fds` is a valid 2-element `c_int` array for `pipe2(2)`.
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { read_fd: fds[0], write_fd: fds[1] })
         }
-        let pipe = Self { read_fd: fds[0], write_fd: fds[1] };
-        set_nonblock_cloexec(pipe.read_fd)?;
-        set_nonblock_cloexec(pipe.write_fd)?;
-        Ok(pipe)
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        )))]
+        {
+            // SAFETY: `fds` is a valid 2-element `c_int` array for `pipe(2)`.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let pipe = Self { read_fd: fds[0], write_fd: fds[1] };
+            set_nonblock_cloexec(pipe.read_fd)?;
+            set_nonblock_cloexec(pipe.write_fd)?;
+            Ok(pipe)
+        }
     }
 
     /// Returns the read end descriptor for `libc::poll`.
@@ -86,6 +109,13 @@ impl Drop for WakePipe {
     }
 }
 
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+)))]
 fn set_nonblock_cloexec(fd: RawFd) -> io::Result<()> {
     // SAFETY: `fd` is a live file descriptor returned by `pipe(2)`.
     unsafe {

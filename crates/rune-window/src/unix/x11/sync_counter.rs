@@ -62,6 +62,12 @@ impl SyncRequestState {
         }
     }
 
+    /// Returns `true` while waiting for a paired `ConfigureNotify` before auto-ack.
+    #[inline]
+    pub(crate) fn has_pending_configure(&self) -> bool {
+        matches!(self, Self::PendingConfigure { .. })
+    }
+
     /// End-of-turn safety net: acknowledges any `ReadyToAck` immediately and ages
     /// `PendingConfigure` by 1 turn so non-compliant WMs never stall.
     pub(crate) fn finish_turn(&mut self) -> Option<sync::Int64> {

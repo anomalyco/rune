@@ -15,7 +15,9 @@ pub(crate) mod xkb;
 mod tests;
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
+use crate::dpi::PhysicalSize;
 use crate::event::{DeviceEvent, DeviceId, WindowEvent};
 #[cfg(not(all(feature = "wayland", feature = "x11")))]
 use crate::event_loop::NotSupportedError;
@@ -30,6 +32,13 @@ use crate::window::WindowId;
 pub(crate) enum QueuedEvent {
     Window { window_id: WindowId, event: WindowEvent },
     Device { device_id: DeviceId, event: DeviceEvent },
+    /// Keeps `InnerSizeWriter`'s shared cell alive across `ScaleFactorChanged` delivery so the
+    /// event loop can apply any synchronous override before emitting `Resized`.
+    ScaleFactorChanged {
+        window_id: WindowId,
+        scale_factor: f64,
+        size_cell: Arc<Mutex<PhysicalSize<u32>>>,
+    },
 }
 
 /// FIFO queue of window and raw device events accumulated during protocol dispatch.
@@ -49,6 +58,19 @@ impl EventSink {
 
     pub(crate) fn push_device_event(&mut self, event: DeviceEvent, device_id: DeviceId) {
         self.events.push_back(QueuedEvent::Device { device_id, event });
+    }
+
+    pub(crate) fn push_scale_factor_changed(
+        &mut self,
+        window_id: WindowId,
+        scale_factor: f64,
+        initial_size: PhysicalSize<u32>,
+    ) {
+        self.events.push_back(QueuedEvent::ScaleFactorChanged {
+            window_id,
+            scale_factor,
+            size_cell: Arc::new(Mutex::new(initial_size)),
+        });
     }
 
     pub(crate) fn is_empty(&self) -> bool {

@@ -117,6 +117,34 @@ mod wayland_tests {
         assert_eq!(touches.latest(), Some((&"seat0", 43)));
         touches.up(0, &"seat0");
         assert_eq!(touches.latest(), None);
+
+        // Seat capability loss clears only that seat's active touches.
+        touches.down(0, "seat0", 50);
+        touches.down(1, "seat1", 51);
+        touches.clear_seat(&"seat1");
+        assert_eq!(touches.latest(), Some((&"seat0", 50)));
+        touches.clear_seat(&"seat0");
+        assert_eq!(touches.latest(), None);
+    }
+
+    #[test]
+    fn wayland_icon_center_pads_non_square_rgba_to_square_premultiplied_argb() {
+        use crate::unix::wayland::icon::rgba_to_square_premultiplied_argb8888;
+        // 4x2 opaque red icon -> 4x4 square with rows 0 and 3 transparent, rows 1..=2 opaque red.
+        let mut rgba = Vec::new();
+        for _ in 0..8 {
+            rgba.extend_from_slice(&[255, 0, 0, 255]);
+        }
+        let (side, argb) = rgba_to_square_premultiplied_argb8888(&rgba, 4, 2).expect("square icon");
+        assert_eq!(side, 4);
+        assert_eq!(argb.len(), 4 * 4 * 4);
+        // Top padding row (y = 0) is transparent
+        assert_eq!(&argb[0..16], &[0u8; 16]);
+        // Center row (y = 1, x = 0): little-endian ARGB8888 for opaque red = [0, 0, 255, 255]
+        let row1_px0 = &argb[16..20];
+        assert_eq!(row1_px0, &[0, 0, 255, 255]);
+        // Bottom padding row (y = 3) is transparent
+        assert_eq!(&argb[48..64], &[0u8; 16]);
     }
 
     #[test]
@@ -264,7 +292,9 @@ mod x11_tests {
         // Unconfigured request ages 1 turn, then auto-acks on turn 2 so WM never stalls.
         let v2 = sync::Int64 { hi: 1, lo: 7 };
         st.note_request(v2);
+        assert!(st.has_pending_configure());
         assert!(st.finish_turn().is_none());
+        assert!(st.has_pending_configure());
         let ack2 = st.finish_turn().expect("turn 2 ack");
         assert_eq!((ack2.hi, ack2.lo), (v2.hi, v2.lo));
         assert_eq!(st, SyncRequestState::Idle);

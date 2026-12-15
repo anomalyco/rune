@@ -61,10 +61,15 @@ impl KeyboardState {
         })
     }
 
-    pub(crate) fn stop_repeat(&mut self, timers: &mut TimerQueue) {
+    pub(crate) fn stop_repeat(
+        &mut self,
+        timers: &mut TimerQueue,
+        repeat_timer_seats: &mut HashMap<TimerId, ObjectId>,
+    ) {
         self.current_repeat = None;
         if let Some(id) = self.repeat_timer.take() {
             timers.cancel(id);
+            repeat_timer_seats.remove(&id);
         }
     }
 }
@@ -158,7 +163,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
             wl_keyboard::Event::Enter { surface, .. } => {
                 let window_id = make_window_id(&surface);
                 // Always stop any active repeat even when entering a foreign surface (layer_shell).
-                kb.stop_repeat(&mut state.timer_queue);
+                kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
 
                 let Some(win) = state.windows.get(&window_id) else {
                     kb.focused_window = None;
@@ -179,7 +184,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
             }
             wl_keyboard::Event::Leave { surface, .. } => {
                 let window_id = make_window_id(&surface);
-                kb.stop_repeat(&mut state.timer_queue);
+                kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
 
                 let Some(win) = state.windows.get(&window_id) else {
                     if kb.focused_window.is_some_and(|id| {
@@ -206,7 +211,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                     &state.closed_flags,
                     &mut kb.focused_window,
                 ) else {
-                    kb.stop_repeat(&mut state.timer_queue);
+                    kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
                     return;
                 };
                 if let Some(mut ctx) = kb.xkb.key_context() {
@@ -226,7 +231,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                 if !kb.xkb.keymap_mut().is_some_and(|km| km.key_repeats(keycode)) {
                     return;
                 }
-                kb.stop_repeat(&mut state.timer_queue);
+                kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
                 kb.current_repeat = Some(keycode);
                 if let Some(deadline) = rune_core::time::now().checked_add(delay) {
                     let id = state.timer_queue.insert(deadline);
@@ -254,7 +259,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                     }
                 }
                 if kb.current_repeat == Some(keycode) {
-                    kb.stop_repeat(&mut state.timer_queue);
+                    kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
                 }
             }
             wl_keyboard::Event::Modifiers {
@@ -289,7 +294,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 kb.repeat_info = if rate <= 0 {
-                    kb.stop_repeat(&mut state.timer_queue);
+                    kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
                     RepeatInfo::Disable
                 } else {
                     let gap = Duration::from_micros(1_000_000 / rate as u64);

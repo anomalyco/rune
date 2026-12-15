@@ -13,14 +13,15 @@ use raw_window_handle::{DisplayHandle, HandleError};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xinput;
-use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask};
+use x11rb::protocol::Event as XrbEvent;
+use x11rb::protocol::xproto::{self, ConfigureWindowAux, ConnectionExt as _, EventMask};
 
 use crate::backend::{
     PlatformActiveLoop, PlatformDisplayHandle, PlatformEventLoop, PlatformEventLoopProxy,
     PlatformWindow,
 };
 use crate::cursor::{CustomCursor, CustomCursorSource};
-use crate::event::{DeviceEvents, StartCause, WindowEvent};
+use crate::event::{DeviceEvents, InnerSizeWriter, StartCause, WindowEvent};
 use crate::event_loop::{
     ActiveEventLoop, ApplicationHandler, ControlFlow, EventLoopClosed, EventLoopError,
     EventLoopProxy, OsError, OwnedDisplayHandle,
@@ -171,6 +172,7 @@ pub struct X11EventLoop<T: Send + 'static = ()> {
     cursor_cache: Arc<X11CursorCache>,
     windows: Rc<RefCell<HashMap<u32, Weak<X11WindowInner>>>>,
     processor: X11EventProcessor,
+    pending_xcb_events: VecDeque<XrbEvent>,
     new_window_ime_tx: Sender<u32>,
     new_window_ime_rx: Receiver<u32>,
     ime_tx: Sender<ImeRequest>,
@@ -228,6 +230,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
             cursor_cache,
             windows: Rc::new(RefCell::new(HashMap::new())),
             processor,
+            pending_xcb_events: VecDeque::new(),
             new_window_ime_tx,
             new_window_ime_rx,
             ime_tx,
@@ -274,8 +277,25 @@ impl<T: Send + 'static> X11EventLoop<T> {
         }
     }
 
+    /// Drains any events already queued inside libxcb's client buffer so `poll()` never sleeps
+    /// with unread events sitting in memory after synchronous X11 replies.
+    fn poll_xcb_nonblocking(&mut self) -> Result<(), EventLoopError> {
+        loop {
+            match self.xconn.xcb().poll_for_event() {
+                Ok(Some(ev)) => self.pending_xcb_events.push_back(ev),
+                Ok(None) => return Ok(()),
+                Err(err) => {
+                    return Err(EventLoopError::Os(OsError::new(format!(
+                        "X11 connection error: {err}"
+                    ))));
+                }
+            }
+        }
+    }
+
     fn has_pending_work(&self) -> bool {
-        !self.proxy_shared.queue.lock().unwrap().is_empty()
+        !self.pending_xcb_events.is_empty()
+            || !self.proxy_shared.queue.lock().unwrap().is_empty()
             || self.processor.has_pending_ime_events()
             || !self.processor.events_sink.is_empty()
             || self.windows.borrow().values().any(|w| {
@@ -284,23 +304,80 @@ impl<T: Send + 'static> X11EventLoop<T> {
             })
     }
 
-    fn drain_xcb_and_xim(&mut self) -> Result<(), EventLoopError> {
+    fn any_pending_sync_configure(&self) -> bool {
+        self.windows
+            .borrow()
+            .values()
+            .filter_map(Weak::upgrade)
+            .any(|w| w.has_pending_sync_configure())
+    }
+
+    fn drain_xcb_and_xim(
+        &mut self,
+        active: &ActiveEventLoop,
+        app: &mut dyn ApplicationHandler<T>,
+    ) -> Result<(), EventLoopError> {
         self.sync_window_lifecycle();
+        self.processor.device_events = self.device_events.get();
         let snapshot = self.windows.borrow().clone();
-        self.processor.drain_xim_queue(&snapshot);
-        loop {
-            match self.xconn.xcb().poll_for_event() {
-                Ok(Some(ev)) => self.processor.process_event(ev, &snapshot),
-                Ok(None) => break,
-                Err(err) => {
-                    return Err(EventLoopError::Os(OsError::new(format!(
-                        "X11 connection error: {err}"
-                    ))));
+        self.processor.drain_ime_with(&snapshot, |wid, ev| app.window_event(active, wid, ev));
+        self.poll_xcb_nonblocking()?;
+        while let Some(ev) = self.pending_xcb_events.pop_front() {
+            self.processor.process_event(ev, &snapshot);
+            self.flush_event_sink(active, app);
+            self.processor
+                .drain_ime_with(&snapshot, |wid, ev| app.window_event(active, wid, ev));
+        }
+        Ok(())
+    }
+
+    fn flush_event_sink(
+        &mut self,
+        active: &ActiveEventLoop,
+        app: &mut dyn ApplicationHandler<T>,
+    ) {
+        let events: Vec<QueuedEvent> = self.processor.events_sink.drain().collect();
+        for ev in events {
+            match ev {
+                QueuedEvent::Window { window_id, event } => {
+                    app.window_event(active, window_id, event);
+                }
+                QueuedEvent::Device { device_id, event } => {
+                    app.device_event(active, device_id, event);
+                }
+                QueuedEvent::ScaleFactorChanged { window_id, scale_factor, size_cell } => {
+                    let initial = *size_cell.lock().unwrap();
+                    let writer = InnerSizeWriter::new(Arc::downgrade(&size_cell));
+                    app.window_event(
+                        active,
+                        window_id,
+                        WindowEvent::ScaleFactorChanged {
+                            scale_factor,
+                            inner_size_writer: writer,
+                        },
+                    );
+                    let final_phys = *size_cell.lock().unwrap();
+                    if final_phys != initial {
+                        let xwin = window_id.0 as u32;
+                        if let Some(win) = self.windows.borrow().get(&xwin).and_then(Weak::upgrade) {
+                            let w = final_phys.width.max(1);
+                            let h = final_phys.height.max(1);
+                            win.state.lock().unwrap().inner_size = final_phys;
+                            self.xconn
+                                .xcb()
+                                .configure_window(
+                                    xwin,
+                                    &ConfigureWindowAux::new().width(w).height(h),
+                                )
+                                .ok();
+                            self.xconn.xcb().flush().ok();
+                        }
+                    }
+                    app.window_event(active, window_id, WindowEvent::Resized(final_phys));
                 }
             }
+            self.processor.process_ime_requests();
         }
-        self.processor.drain_xim_queue(&snapshot);
-        Ok(())
     }
 
     fn finish_sync_turn(&self) {
@@ -309,6 +386,12 @@ impl<T: Send + 'static> X11EventLoop<T> {
         for win in live {
             win.finish_sync_turn();
         }
+    }
+}
+
+impl<T: Send + 'static> Drop for X11EventLoop<T> {
+    fn drop(&mut self) {
+        self.proxy_shared.closed.store(true, Ordering::Release);
     }
 }
 
@@ -355,16 +438,24 @@ impl<T: Send + 'static> PlatformEventLoop<T> for X11EventLoop<T> {
                 first_turn = false;
                 None
             } else {
+                // Pull any already-buffered XCB events into `pending_xcb_events` before sleeping.
+                if let Err(err) = self.poll_xcb_nonblocking() {
+                    run_result = Err(err);
+                    break;
+                }
                 let start = rune_core::time::now();
                 let control_flow = self.control_flow.get();
+                let sync_fallback = self.any_pending_sync_configure().then_some(Duration::from_millis(16));
                 let (timeout, requested_resume) = if self.has_pending_work() {
                     (Some(Duration::ZERO), None)
                 } else {
                     match control_flow {
                         ControlFlow::Poll => (Some(Duration::ZERO), None),
-                        ControlFlow::Wait => (None, None),
+                        ControlFlow::Wait => (sync_fallback, None),
                         ControlFlow::WaitUntil(dl) => {
-                            (Some(dl.saturating_duration_since(start)), Some(dl))
+                            let rem = dl.saturating_duration_since(start);
+                            let eff = sync_fallback.map_or(rem, |fb| rem.min(fb));
+                            (Some(eff), Some(dl))
                         }
                     }
                 };
@@ -403,23 +494,11 @@ impl<T: Send + 'static> PlatformEventLoop<T> for X11EventLoop<T> {
                 app.new_events(&active, cause);
             }
 
-            if let Err(err) = self.drain_xcb_and_xim() {
+            if let Err(err) = self.drain_xcb_and_xim(&active, app) {
                 run_result = Err(err);
                 break;
             }
-
-            // Deliver buffered window & device events outside any RefCell borrow.
-            let events: Vec<QueuedEvent> = self.processor.events_sink.drain().collect();
-            for ev in events {
-                match ev {
-                    QueuedEvent::Window { window_id, event } => {
-                        app.window_event(&active, window_id, event);
-                    }
-                    QueuedEvent::Device { device_id, event } => {
-                        app.device_event(&active, device_id, event);
-                    }
-                }
-            }
+            self.flush_event_sink(&active, app);
 
             // Deliver user events.
             let user_events: Vec<T> = self.proxy_shared.queue.lock().unwrap().drain(..).collect();
@@ -444,13 +523,9 @@ impl<T: Send + 'static> PlatformEventLoop<T> for X11EventLoop<T> {
 
             // Safety-net ack for `_NET_WM_SYNC_REQUEST` + flush IME changes before `about_to_wait`.
             self.finish_sync_turn();
-            self.processor.drain_ime();
-            let post_ime: Vec<QueuedEvent> = self.processor.events_sink.drain().collect();
-            for ev in post_ime {
-                if let QueuedEvent::Window { window_id, event } = ev {
-                    app.window_event(&active, window_id, event);
-                }
-            }
+            let snapshot = self.windows.borrow().clone();
+            self.processor
+                .drain_ime_with(&snapshot, |wid, ev| app.window_event(&active, wid, ev));
 
             app.about_to_wait(&active);
             // Apply IME requests queued inside `about_to_wait` without dispatching after it.

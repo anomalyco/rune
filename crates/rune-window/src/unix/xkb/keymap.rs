@@ -29,11 +29,23 @@ pub(crate) struct XkbKeymap {
 impl XkbKeymap {
     #[cfg(feature = "wayland")]
     pub(crate) fn from_fd(context: &XkbContext, fd: OwnedFd, size: usize) -> Option<Self> {
-        if size == 0 {
+        if size == 0 || size > isize::MAX as usize {
             return None;
         }
-        // SAFETY: Mapping the Wayland keymap fd read-only with `MAP_PRIVATE` (per wl_keyboard spec)
-        // and unmapping immediately after `xkb_keymap_new_from_buffer` parses it.
+        // Validate backing file length with fstat(2) so a short fd never causes SIGBUS during read.
+        let mut st: libc::stat = {
+            // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize.
+            unsafe { std::mem::zeroed() }
+        };
+        // SAFETY: `fd` is a valid open file descriptor and `st` is writable.
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return None;
+        }
+        if st.st_size < 0 || (st.st_size as u64) < (size as u64) {
+            return None;
+        }
+        // SAFETY: `fd` has at least `size` backing bytes; mapped read-only with `MAP_PRIVATE`
+        // and unmapped immediately after `xkb_keymap_new_from_buffer` parses it.
         let map_ptr = unsafe {
             libc::mmap(ptr::null_mut(), size, libc::PROT_READ, libc::MAP_PRIVATE, fd.as_raw_fd(), 0)
         };

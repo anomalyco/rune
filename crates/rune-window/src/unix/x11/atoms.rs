@@ -67,6 +67,5 @@ x11rb::atom_manager! {
         XdndFinished,
         XdndTypeList,
         TextUriList: b"text/uri-list",
-        NoneAtom: b"None",
     }
 }
