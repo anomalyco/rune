@@ -37,7 +37,7 @@ pub(super) fn changed_edges(old_c: [f32; 4], new_c: [f32; 4], old_pc: [f32; 4], 
 pub(super) fn blocked_by_sticky(rt: &RuntimeCore, i: usize) -> bool {
     rt.tree.has_sticky
         && (rt.tree.nodes[i].sticky.is_some()
-            || rt.scroll.sticky_bands.iter().any(|b| Some(b.0) == rt.tree.nodes[i].parent()))
+            || rt.scroll.sticky_bands.iter().any(|b| Some(b.parent) == rt.tree.nodes[i].parent()))
 }
 
 /// Bitmask of inherited hit or paint fade-origin edges that changed: bit `e` = edge `e` (0=L, 1=T, 2=R, 3=B).

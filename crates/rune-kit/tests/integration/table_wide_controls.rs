@@ -33,6 +33,7 @@ struct App {
     scroll_wide: bool,
     virtual_columns: bool,
     frozen_columns: usize,
+    frozen_trailing_columns: usize,
     selectable_cells: bool,
     bar: BarCfg,
     scroll_fade: Option<ScrollFade>,
@@ -52,6 +53,7 @@ impl App {
             scroll_wide: true,
             virtual_columns: false,
             frozen_columns: 0,
+            frozen_trailing_columns: 0,
             selectable_cells: false,
             bar: BarCfg::Default,
             scroll_fade: None,
@@ -76,6 +78,7 @@ fn view(s: &App, _: &mut Cx<App>) -> El {
     .scroll_wide(s.scroll_wide)
     .virtual_columns(s.virtual_columns)
     .frozen_columns(s.frozen_columns)
+    .frozen_trailing_columns(s.frozen_trailing_columns)
     .selectable_cells(s.selectable_cells)
     .on_select(|s: &mut App, _, _| s.selects += 1);
     t = match s.bar {
@@ -571,4 +574,77 @@ fn table_scroll_fade_wide_below_sticky_and_end_only() {
         assert_eq!((l, t), (0.0, 0.0), "end_only keeps left & top at 0.0: {:?}", unpack_fade(g.fade).0);
         assert!(r > 0.0 && b > 0.0, "end_only fades right & bottom edges: {:?}", unpack_fade(g.fade).0);
     }
+}
+
+#[test]
+fn table_scroll_fade_wide_frozen_leading_and_trailing_bands() {
+    let mut wide = App::wide(10, 40);
+    wide.scroll_wide = true;
+    wide.frozen_columns = 1;
+    wide.frozen_trailing_columns = 1;
+    wide.bar = BarCfg::Kit;
+    wide.scroll_fade = Some(ScrollFade::strength(24.0));
+    let mut rt = Runtime::new(wide, view, (W, H), Env::new(true, 1.0));
+    rt.set_system_scroll_bars(ScrollBars::Always);
+    frames(&mut rt, 4);
+    rt.update(|_, tx| tx.scroll_to_instant("grid/viewport-scroll-area/viewport", 120.0, 120.0));
+    frames(&mut rt, 3);
+
+    let c0_hdr = header_by_id(&rt, "c0").expect("frozen c0 header").rect;
+    let c9_hdr = header_by_id(&rt, "c9").expect("frozen c9 header").rect;
+    let c0_right = c0_hdr[0] + c0_hdr[2];
+    let c9_left = c9_hdr[0];
+    let c9_right = c9_hdr[0] + c9_hdr[2];
+
+    // Scrolled body cells (`c2` beside leading `c0`, `c3` beside trailing `c9`) fade & clip at the
+    // frozen groups' inner edges (`c0_right` and `c9_left`) as well as the sticky header bottom.
+    for col_id in ["c2", "c3"] {
+        let cell = find_suffix(&rt, &format!("/r5/{col_id}")).expect("visible scrolled body cell").rect;
+        let glyphs = glyphs_in(&rt, cell);
+        assert!(!glyphs.is_empty(), "r5/{col_id} emits glyphs");
+        for g in &glyphs {
+            assert!((g.clip[0] - c0_right).abs() < 0.5, "r5/{col_id} clip[0] matches c0 right {c0_right}: {:?}", g.clip);
+            assert!((g.clip[2] - c9_left).abs() < 0.5, "r5/{col_id} clip[2] matches c9 left {c9_left}: {:?}", g.clip);
+            let [l, t, r, b] = unpack_fade(g.fade).0;
+            assert!(l > 0.0 && t > 0.0 && r > 0.0 && b > 0.0, "r5/{col_id} fades all 4 edges: {:?}", unpack_fade(g.fade).0);
+        }
+
+        // Scrolled header cells also clip & fade against leading/trailing frozen header groups.
+        let hdr = header_by_id(&rt, col_id).expect("scrolled header").rect;
+        let hglyphs = glyphs_in(&rt, hdr);
+        assert!(!hglyphs.is_empty(), "{col_id} header emits glyphs");
+        for g in &hglyphs {
+            assert!((g.clip[0] - c0_right).abs() < 0.5, "{col_id} header clip[0] matches c0 right {c0_right}: {:?}", g.clip);
+            assert!((g.clip[2] - c9_left).abs() < 0.5, "{col_id} header clip[2] matches c9 left {c9_left}: {:?}", g.clip);
+            let [l, t, r, _] = unpack_fade(g.fade).0;
+            assert!(l > 0.0 && r > 0.0, "{col_id} header fades both sides beside frozen groups: {:?}", unpack_fade(g.fade).0);
+            assert_eq!(t, 0.0, "{col_id} header top fade stays 0.0: {:?}", unpack_fade(g.fade).0);
+        }
+    }
+
+    // Frozen leading `c0` and trailing `c9` header & body cells keep outer clips and stay unfaded horizontally.
+    for (label, rect, is_body) in [
+        ("c0 header", c0_hdr, false),
+        ("c9 header", c9_hdr, false),
+        ("r5/c0 body", find_suffix(&rt, "/r5/c0").expect("frozen r5/c0").rect, true),
+        ("r5/c9 body", find_suffix(&rt, "/r5/c9").expect("frozen r5/c9").rect, true),
+    ] {
+        let fill = rt
+            .instances()
+            .iter()
+            .find(|i| i.params[1] == KIND_RECT && rect_close(i.rect, rect) && i.fill[3] >= 0.99)
+            .unwrap_or_else(|| panic!("missing opaque fill for {label}: {rect:?}"));
+        assert!((fill.clip[0] - c0_hdr[0]).abs() < 0.5, "{label} keeps viewport left clip: {:?}", fill.clip);
+        assert!((fill.clip[2] - c9_right).abs() < 0.5, "{label} keeps viewport right clip: {:?}", fill.clip);
+        let [l, t, r, _] = unpack_fade(fill.fade).0;
+        assert_eq!((l, r), (0.0, 0.0), "{label} stays unfaded horizontally: {:?}", unpack_fade(fill.fade).0);
+        if is_body {
+            assert!(t > 0.0, "{label} still fades under sticky header: {:?}", unpack_fade(fill.fade).0);
+        } else {
+            assert_eq!(t, 0.0, "{label} header stays unfaded vertically: {:?}", unpack_fade(fill.fade).0);
+        }
+    }
+
+    assert_eq!(thumb_fade(&rt, "scroll-bar"), [0.0; 4], "vertical thumb stays unfaded");
+    assert_eq!(thumb_fade(&rt, "scroll-bar-x"), [0.0; 4], "horizontal thumb stays unfaded");
 }

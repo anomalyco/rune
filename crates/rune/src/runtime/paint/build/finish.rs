@@ -547,6 +547,7 @@ impl RuntimeCore {
             }
             if self.tree.has_sticky {
                 self.fade_below_header(i, s);
+                self.fade_beside_sticky(i, s);
             }
             if !self.paint.is_masked_snapshot_pass() {
                 if matches!(self.paint.node_image, paint_keep::NodeImage::Unkeepable) {

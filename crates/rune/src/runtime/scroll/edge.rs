@@ -2,6 +2,11 @@
 //! under it, and `El::scroll_margin` stops `Tx::scroll_into_view` clear of that fade.
 use super::*;
 
+mod beside;
+pub(in crate::runtime) use beside::StickyBand;
+#[cfg(test)]
+mod beside_tests;
+
 /// Hidden extent (points) at which an edge's fade reaches full strength.
 const FADE_IN: f64 = 15.0;
 
@@ -232,7 +237,7 @@ impl RuntimeCore {
         if pushed && bottom <= inh_paint_clip[1].max(inh_clip[1]) { return; }
         cold.paint_fade[1] = w;
         cold.paint_fade_origin[1] = if w == 0.0 { NO_CLIP[1] } else { bottom - o * paint::soft_edges::fade_extent(w) };
-        self.scroll.sticky_bands.push((section, inh_paint_clip[1]));
+        self.scroll.sticky_bands.push(StickyBand { parent: section, top: Some(inh_paint_clip[1]), left: None, right: None });
         inh_paint_clip[1] = inh_paint_clip[1].max(bottom);
         let new_clip_id = self.paint.store_inh_clips(inh.clip_id, inh_clip, inh_paint_clip, &mut cold);
         let new_cold = self.paint.store_inh_cold(inh.cold, cold);
@@ -261,7 +266,7 @@ fn edge_strength(style: crate::el::FadeStyle, width_pt: f32, hidden: f64) -> (f3
 /// The packed ramp `(width, offset)` (see [`partial`]) for an edge with `hidden` points under
 /// it, `width` device pixels wide at `k` device pixels a point; a negative width ramps linearly,
 /// and a width above [`crate::render::instance::STOP_FADE_BIAS`] uses explicit piecewise-linear stops.
-fn edge_ramp(style: crate::el::FadeStyle, width: f32, hidden: f64, k: f32) -> (f32, f32) {
+pub(super) fn edge_ramp(style: crate::el::FadeStyle, width: f32, hidden: f64, k: f32) -> (f32, f32) {
     let width = width.clamp(0.0, 65504.0);
     if style.feather {
         let w = width.min(hidden.max(0.0) as f32 * k).min(65504.0);
@@ -470,8 +475,8 @@ mod tests {
             rt.frame(0.0);
             let sec_a_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sec-a")).unwrap();
             let sec_b_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sec-b")).unwrap();
-            assert!(!rt.core().scroll.sticky_bands.iter().any(|&(s, _)| s == sec_a_idx), "offscreen sec-a leaves sticky_bands");
-            assert!(rt.core().scroll.sticky_bands.iter().any(|&(s, _)| s == sec_b_idx), "pinned sec-b enters sticky_bands");
+            assert!(!rt.core().scroll.sticky_bands.iter().any(|b| b.parent == sec_a_idx), "offscreen sec-a leaves sticky_bands");
+            assert!(rt.core().scroll.sticky_bands.iter().any(|b| b.parent == sec_b_idx), "pinned sec-b enters sticky_bands");
             assert_eq!(el_rect(&rt, "hdr-b"), [0.0, 0.0, 200.0, 28.0]);
         }
     }

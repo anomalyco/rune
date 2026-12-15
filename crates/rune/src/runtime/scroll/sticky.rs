@@ -638,7 +638,7 @@ impl RuntimeCore {
         let Some(p) = node.parent() else {
             return Err(());
         };
-        if self.scroll.sticky_bands.iter().any(|b| b.0 == p)
+        if self.scroll.sticky_bands.iter().any(|b| b.parent == p)
             || vertical_viewport(nodes, node_idx) != Some(viewport_idx)
         {
             return Err(());
