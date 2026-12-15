@@ -534,6 +534,8 @@ fn matched_motion_completion_fires_once_at_settle_normal_and_reduced_motion() {
         tx.on_anim_complete(77, |st: &mut App, finished, _| st.tx_log.push((77, finished)));
     });
     assert!(inst.frame(0.0), "instant Reduce Motion matched fallback queues completion");
+    let hero_b = inst.elements().iter().find(|e| e.key.as_deref() == Some("hero-b")).expect("hero-b mounted");
+    assert!((hero_b.opacity - 0.85).abs() < 1e-4, "Transition::none() must not fade in under Reduce Motion: {}", hero_b.opacity);
     assert!(!inst.frame(0.0), "callbacks deliver and rest immediately");
     assert_eq!(inst.state.el_log, [(77, true)]);
     assert_eq!(inst.state.tx_log, [(77, true)]);

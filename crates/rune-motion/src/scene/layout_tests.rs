@@ -903,4 +903,22 @@ fn match_geometry_completion_fires_once_at_settle_normal_and_reduced_motion() {
         rm.frame_at(base_t + 0.20);
         assert_eq!(completed(&rm), [(77, true)], "{mount:?}: duplicate token across split tracks must fire once");
     }
+
+    // 6. Reduce Motion with Transition::identity() (instant mount, no insertion effect) skips
+    //    FadeIn, keeps full opacity, and emits zero-delay completion immediately.
+    for (idx, mount) in [Mount::Animated, Mount::Initial].into_iter().enumerate() {
+        let base_t = 1.90 + idx as f64 * 0.30;
+        let i_from = NodeId(30 + idx as u64 * 2);
+        let i_to = NodeId(31 + idx as u64 * 2);
+        rm.insert(i_from, NodeSpec::new(Rect::new(0.0, 0.0, 40.0, 40.0)).transition(Transition::identity()), Mount::Initial);
+        rm.frame_at(base_t);
+        rm.insert(i_to, NodeSpec::new(Rect::new(160.0, 0.0, 40.0, 40.0)).transition(Transition::identity()), mount);
+        rm.match_geometry(i_from, i_to, LayoutAnim::new(Curve::tween(0.20, Easing::LINEAR).completion(88)).screen());
+        let out = rm.frame_at(base_t);
+        assert!(!out.animating, "{mount:?}: Transition::identity() under Reduce Motion must not start FadeIn");
+        let p = rm.presented(i_to).expect("target presented");
+        assert_eq!(p.phase, Phase::Present);
+        assert_eq!(p.opacity, 1.0);
+        assert_eq!(completed(&rm), [(88, true)], "{mount:?}: zero-delay match completion must fire immediately");
+    }
 }

@@ -93,6 +93,14 @@ impl Scene {
                 self.bind_reduced_match_completion(to, token);
                 return;
             }
+            if !self.presence_entering(b) && self.node_transition(b).insertion == Effect::IDENTITY {
+                if self.presence_exiting(b) {
+                    let acts = self.phase_step(b, PhaseEvent::Appear);
+                    self.apply(b, acts);
+                }
+                self.bind_reduced_match_completion(to, token);
+                return;
+            }
             let mut entrance = self.enter_anim(b);
             entrance.preserve_reduced_easing = false;
             let mut fx_entrance = self

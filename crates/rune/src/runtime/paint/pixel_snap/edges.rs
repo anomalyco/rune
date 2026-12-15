@@ -210,4 +210,18 @@ impl super::Parent {
             && eq4(&self.now.at, &other.now.at)
             && eq4(&self.left, &other.left)
     }
+
+    /// True when vertical resting and current edges `[1, 3]` are bit-identical with no NaNs.
+    #[inline]
+    pub(in crate::runtime) fn same_y_bits(&self, other: &Self) -> bool {
+        let eq = |a: f32, b: f32| a.to_bits() == b.to_bits() && !a.is_nan();
+        eq(self.rest.exact[1], other.rest.exact[1])
+            && eq(self.rest.exact[3], other.rest.exact[3])
+            && eq(self.rest.at[1], other.rest.at[1])
+            && eq(self.rest.at[3], other.rest.at[3])
+            && eq(self.now.exact[1], other.now.exact[1])
+            && eq(self.now.exact[3], other.now.exact[3])
+            && eq(self.now.at[1], other.now.at[1])
+            && eq(self.now.at[3], other.now.at[3])
+    }
 }
