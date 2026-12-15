@@ -787,7 +787,7 @@ fn on_input_copy_clear_secret_observer_only_and_pre_hook_copy_fall_back_to_defau
     use crate::CopyError;
 
     #[derive(Clone, Copy)]
-    enum Mode { ClearSecret, ObserverOnly }
+    enum Mode { ClearSecret, ClearNow, ObserverOnly }
 
     struct State {
         field: TextEdit,
@@ -812,9 +812,16 @@ fn on_input_copy_clear_secret_observer_only_and_pre_hook_copy_fall_back_to_defau
                 })
                 .on_input_copy(|s: &mut State, _, tx| {
                     s.observed += 1;
-                    if matches!(s.mode, Mode::ClearSecret) {
-                        let _ = tx.copy_secret("aborted-secret", Duration::from_secs(30));
-                        tx.clear_secret_clipboard();
+                    match s.mode {
+                        Mode::ClearSecret => {
+                            let _ = tx.copy_secret("aborted-secret", Duration::from_secs(30));
+                            tx.clear_secret_clipboard();
+                        }
+                        Mode::ClearNow => {
+                            let h = tx.copy_secret("aborted-now", Duration::from_secs(30));
+                            h.clear_now();
+                        }
+                        Mode::ObserverOnly => {}
                     }
                     None
                 }),
@@ -871,4 +878,30 @@ fn on_input_copy_clear_secret_observer_only_and_pre_hook_copy_fall_back_to_defau
     assert_eq!(board.content().unwrap().text(), "alpha");
     assert_eq!(rt.state.earlier_results, vec![Err(CopyError::Superseded)]);
     assert_eq!(rt.state.observed, 3);
+
+    // 4. copy_secret followed by handle.clear_now() cancels the pending secret write -> default
+    //    selection copy runs on both Copy and Cut (so Cut never deletes text without copying it).
+    board.set_content(ClipboardContent::new("sentinel"));
+    rt.update(|s, _| {
+        s.pre_hook_copy = false;
+        s.mode = Mode::ClearNow;
+        s.field.set_selection(0, 5);
+    });
+    rt.frame(0.0);
+    rt.key(cmd('c'));
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "alpha");
+    assert_eq!(rt.state.field.text, "alpha beta");
+
+    board.set_content(ClipboardContent::new("sentinel"));
+    rt.update(|s, _| s.field.set_selection(6, 10));
+    rt.frame(0.0);
+    rt.key(cmd('x'));
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "beta");
+    assert_eq!(rt.state.field.text, "alpha ");
+    rt.key(cmd('z'));
+    rt.frame(0.0);
+    assert_eq!(rt.state.field.text, "alpha beta");
+    assert_eq!(rt.state.observed, 5);
 }

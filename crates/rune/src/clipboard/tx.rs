@@ -630,6 +630,6 @@ impl Tx {
     }
 
     pub(crate) fn has_pending_copy(&self) -> bool {
-        self.cold().is_some_and(|c| c.copy.is_some())
+        self.cold().is_some_and(|c| c.copy.as_ref().is_some_and(|w| !w.is_cancelled()))
     }
 }
