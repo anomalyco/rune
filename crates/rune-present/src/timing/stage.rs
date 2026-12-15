@@ -8,8 +8,11 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use crate::timing::build::{
+    LayerTargetAllocEvent, PipelineBuildEvent, clear_background_pipeline_builds,
+};
 use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode};
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
@@ -17,8 +20,25 @@ use rune_core::time::Instant;
 
 pub use super::scope::{
     FrameStageScope, HostObservability, ObservationSlot, StageGuard, StageScopeGuard, active, emit,
-    mask_outer_scope, obs_active,
+    emit_layer_target_allocated, emit_pipeline_built, mask_outer_scope, obs_active,
 };
+
+static ACTIVE_GATES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn dec_active_gates() {
+    if ACTIVE_GATES.fetch_sub(1, Ordering::AcqRel) == 1 {
+        clear_background_pipeline_builds();
+    }
+}
+
+/// Returns `true` when at least one [`FrameGate`] in this process is currently enabled.
+/// Costs a single relaxed atomic load and is safe to call from background worker threads
+/// (such as `EffectWarm`).
+#[inline(always)]
+pub fn any_gate_enabled() -> bool {
+    ACTIVE_GATES.load(Ordering::Relaxed) > 0
+}
 
 /// `App::on_frame_stage` / `App::on_frame_stage_when`'s hook.
 pub type OnFrameStage = Box<dyn FnMut(&FrameStageEvent)>;
@@ -36,34 +56,77 @@ pub type OnWindowFocus = Box<dyn FnMut(&WindowFocusEvent)>;
 ///
 /// Sampled once at redraw entry (and separately at out-of-frame scopes), so toggling mid-frame
 /// never splits a `Begin`/`End` pair or leaves an active attempt unbalanced.
+#[derive(Debug)]
+struct GateState(AtomicU64);
+
+impl Drop for GateState {
+    fn drop(&mut self) {
+        if (*self.0.get_mut() & 1) != 0 {
+            dec_active_gates();
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FrameGate {
     /// Bit 0 stores `enabled`; bits 1..64 store a monotonic toggle epoch for pause/resume detection.
-    state: Arc<AtomicU64>,
+    state: Arc<GateState>,
 }
 
 impl FrameGate {
     /// Creates a new gate with initial state `enabled`.
     pub fn new(enabled: bool) -> Self {
+        if enabled {
+            ACTIVE_GATES.fetch_add(1, Ordering::AcqRel);
+        }
         Self {
-            state: Arc::new(AtomicU64::new(u64::from(enabled))),
+            state: Arc::new(GateState(AtomicU64::new(u64::from(enabled)))),
         }
     }
 
     /// Sets whether gated callbacks should collect events starting at the next scope/frame entry.
     pub fn set_enabled(&self, enabled: bool) {
-        let mut cur = self.state.load(Ordering::Relaxed);
-        loop {
-            if ((cur & 1) != 0) == enabled {
+        if enabled {
+            if (self.state.0.load(Ordering::Relaxed) & 1) != 0 {
                 return;
             }
-            let next = ((cur >> 1).wrapping_add(1) << 1) | u64::from(enabled);
-            match self
-                .state
-                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
+            // Increment ACTIVE_GATES before flipping bit 0 to 1 so a concurrent disable can never
+            // observe 1 -> 0 before our +1 is visible.
+            ACTIVE_GATES.fetch_add(1, Ordering::AcqRel);
+            let mut cur = self.state.0.load(Ordering::Relaxed);
+            loop {
+                if (cur & 1) != 0 {
+                    dec_active_gates();
+                    return;
+                }
+                let next = ((cur >> 1).wrapping_add(1) << 1) | 1;
+                match self
+                    .state
+                    .0
+                    .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
+                {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            }
+        } else {
+            let mut cur = self.state.0.load(Ordering::Relaxed);
+            loop {
+                if (cur & 1) == 0 {
+                    return;
+                }
+                let next = (cur >> 1).wrapping_add(1) << 1;
+                match self
+                    .state
+                    .0
+                    .compare_exchange_weak(cur, next, Ordering::Acquire, Ordering::Relaxed)
+                {
+                    Ok(_) => {
+                        dec_active_gates();
+                        return;
+                    }
+                    Err(actual) => cur = actual,
+                }
             }
         }
     }
@@ -71,13 +134,13 @@ impl FrameGate {
     /// Returns whether this gate is currently enabled.
     #[inline]
     pub fn enabled(&self) -> bool {
-        (self.state.load(Ordering::Relaxed) & 1) != 0
+        (self.state.0.load(Ordering::Relaxed) & 1) != 0
     }
 
     /// Returns `(enabled, epoch)` in one relaxed atomic load.
     #[inline]
     pub fn state(&self) -> (bool, u64) {
-        let raw = self.state.load(Ordering::Relaxed);
+        let raw = self.state.0.load(Ordering::Relaxed);
         ((raw & 1) != 0, raw >> 1)
     }
 }
@@ -101,6 +164,11 @@ pub enum FrameObservation<'a> {
     PresentedTime(CompletedPresentTime),
     /// A pacing gate-skip classification emitted when a frame tick was skipped before drawing.
     GateSkip(FramePacingCode),
+    /// A GPU render pipeline compilation recorded on a pipeline-cache miss, element-shader build,
+    /// or background `EffectWarm` compile.
+    PipelineBuilt(&'a PipelineBuildEvent),
+    /// An offscreen layer-target texture allocation or spare-pool reuse during layer preparation.
+    LayerTargetAllocated(&'a LayerTargetAllocEvent),
     /// Another host entered a nested scope while this window's redraw scope was open,
     /// invalidating exclusive stage and UI-thread allocation attribution for the outer attempt.
     Interrupted,

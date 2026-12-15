@@ -291,6 +291,7 @@ pub(crate) fn build_backdrop_blur_impl(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
+    let _warm_obs = crate::build_obs::enter_warm_thread();
     let WarmJob {
         device,
         layout,

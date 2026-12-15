@@ -4,6 +4,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::timing::build::{
+    LayerTargetAllocEvent, PipelineBuildEvent, drain_background_pipeline_builds,
+    has_pending_background_pipeline_builds,
+};
 use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode, SavedAttempt};
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
@@ -132,6 +136,29 @@ impl ObservationSlot {
     /// when invoked while this window's own `FrameStageScope` is open.
     pub fn deliver_gate_skip(&self, code: FramePacingCode) {
         self.deliver_with(FrameObservation::GateSkip(code), true);
+    }
+
+    /// Delivers `FrameObservation::PipelineBuilt(event)` outside any `RefCell` borrow, including
+    /// when invoked while this window's own `FrameStageScope` is open.
+    pub fn deliver_pipeline_built(&self, event: &PipelineBuildEvent) {
+        self.deliver_with(FrameObservation::PipelineBuilt(event), true);
+    }
+
+    /// Delivers `FrameObservation::LayerTargetAllocated(event)` outside any `RefCell` borrow,
+    /// including when invoked while this window's own `FrameStageScope` is open.
+    pub fn deliver_layer_target_allocated(&self, event: &LayerTargetAllocEvent) {
+        self.deliver_with(FrameObservation::LayerTargetAllocated(event), true);
+    }
+
+    /// Drains any pending off-UI-thread `PipelineBuildEvent`s and delivers them when this window's
+    /// gate is enabled.
+    pub fn drain_background_pipeline_builds(&self) {
+        if !self.gate.enabled() || !has_pending_background_pipeline_builds() {
+            return;
+        }
+        drain_background_pipeline_builds(|ev| {
+            self.deliver_pipeline_built(&ev);
+        });
     }
 }
 
@@ -483,38 +510,63 @@ impl StageScopeGuard {
     }
 }
 
-impl Drop for StageScopeGuard {
+struct RestoreScopeOnExit {
+    inner: Box<StageScopeInner>,
+    sink: Option<ActiveSink>,
+}
+
+impl Drop for RestoreScopeOnExit {
     fn drop(&mut self) {
-        let Some(mut inner) = self.0.take() else {
-            return;
-        };
-        let current = SINK.with_borrow_mut(Option::take);
-        if let Some(mut sink) = current {
-            if inner.return_stage_to_prev
-                && let Some(prev) = inner.prev.as_mut()
+        if let Some(mut sink) = self.sink.take() {
+            if self.inner.return_stage_to_prev
+                && let Some(prev) = self.inner.prev.as_mut()
             {
                 prev.stage_hook = sink.stage_hook.take();
-            } else if let Some(slot) = inner.stage_slot.take()
+            } else if let Some(slot) = self.inner.stage_slot.take()
                 && let Some(hook) = sink.stage_hook.take()
             {
                 *slot.borrow_mut() = Some(hook);
             }
-            if inner.return_obs_to_prev
-                && let Some(prev) = inner.prev.as_mut()
+            if self.inner.return_obs_to_prev
+                && let Some(prev) = self.inner.prev.as_mut()
             {
                 prev.obs_hook = sink.obs_hook.take();
-            } else if let Some(slot) = inner.obs_slot.take()
+            } else if let Some(slot) = self.inner.obs_slot.take()
                 && let Some(hook) = sink.obs_hook.take()
             {
                 *slot.borrow_mut() = Some(hook);
             }
         }
-        let prev = inner.prev.take();
+        let prev = self.inner.prev.take();
         let has_prev = prev.is_some();
         let has_obs = prev.as_ref().is_some_and(|s| s.obs_hook.is_some());
         SINK.with_borrow_mut(|cur| *cur = prev);
         ACTIVE.set(has_prev);
         OBS_ACTIVE.set(has_obs);
+    }
+}
+
+impl Drop for StageScopeGuard {
+    fn drop(&mut self) {
+        let Some(inner) = self.0.take() else {
+            return;
+        };
+        let current = SINK.with_borrow_mut(Option::take);
+        ACTIVE.set(false);
+        OBS_ACTIVE.set(false);
+        let mut restore = RestoreScopeOnExit {
+            inner,
+            sink: current,
+        };
+        if !std::thread::panicking()
+            && has_pending_background_pipeline_builds()
+            && let Some(sink) = restore.sink.as_mut()
+            && let Some(obs) = sink.obs_hook.as_mut()
+        {
+            drain_background_pipeline_builds(|ev| {
+                obs(FrameObservation::PipelineBuilt(&ev));
+            });
+        }
     }
 }
 
@@ -550,6 +602,62 @@ pub fn active() -> bool {
 #[inline(always)]
 pub fn obs_active() -> bool {
     OBS_ACTIVE.get()
+}
+
+/// Emits `FrameObservation::PipelineBuilt` to the active UI-thread observation sink when one
+/// is open on this thread. Costs one TLS `bool` load when inactive.
+#[inline(always)]
+pub fn emit_pipeline_built(event: PipelineBuildEvent) {
+    if OBS_ACTIVE.get() {
+        emit_pipeline_built_slow(event);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn emit_pipeline_built_slow(mut event: PipelineBuildEvent) {
+    let Some(sink) = SINK.with_borrow_mut(Option::take) else {
+        return;
+    };
+    ACTIVE.set(false);
+    OBS_ACTIVE.set(false);
+    if event.seq.is_none() && !event.warm_thread {
+        event.seq = sink.seq;
+    }
+    let mut restore = RestoreSink(Some(sink));
+    if let Some(sink) = restore.0.as_mut()
+        && let Some(obs) = sink.obs_hook.as_mut()
+    {
+        obs(FrameObservation::PipelineBuilt(&event));
+    }
+}
+
+/// Emits `FrameObservation::LayerTargetAllocated` to the active UI-thread observation sink
+/// when one is open on this thread. Costs one TLS `bool` load when inactive.
+#[inline(always)]
+pub fn emit_layer_target_allocated(event: LayerTargetAllocEvent) {
+    if OBS_ACTIVE.get() {
+        emit_layer_target_allocated_slow(event);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn emit_layer_target_allocated_slow(mut event: LayerTargetAllocEvent) {
+    let Some(sink) = SINK.with_borrow_mut(Option::take) else {
+        return;
+    };
+    ACTIVE.set(false);
+    OBS_ACTIVE.set(false);
+    if event.seq.is_none() {
+        event.seq = sink.seq;
+    }
+    let mut restore = RestoreSink(Some(sink));
+    if let Some(sink) = restore.0.as_mut()
+        && let Some(obs) = sink.obs_hook.as_mut()
+    {
+        obs(FrameObservation::LayerTargetAllocated(&event));
+    }
 }
 
 #[inline(always)]

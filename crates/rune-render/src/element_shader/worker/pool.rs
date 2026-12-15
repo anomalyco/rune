@@ -351,6 +351,7 @@ fn run_worker_loop<J, P, F>(
     P: Send + 'static,
     F: Fn(ElementShaderPipelineKey, &J, &AtomicBool) -> Result<P, String> + Send + 'static,
 {
+    let _warm_obs = crate::build_obs::enter_warm_thread();
     let _guard = WorkerExitGuard { shared: Arc::clone(&shared), worker_id };
     // Moving `compile` into `run_worker_jobs` guarantees the closure (and any captured handles)
     // drops before `WorkerExitGuard` decrements `active_workers` and wakes `shutdown_and_join`.

@@ -187,18 +187,22 @@ impl ShaderCachePurge {
 /// DX12 writes shader blobs *during* create_render_pipeline, before the caller
 /// can publish its pipeline. Share the build gate until the cooldown is reset.
 #[inline]
-pub(crate) fn create_render_pipeline(
-    device: &wgpu::Device,
-    desc: &wgpu::RenderPipelineDescriptor<'_>,
-) -> wgpu::RenderPipeline {
-    #[cfg(target_os = "windows")]
-    if let Some(cache) = for_device(device) {
-        let _build = cache.shader_builds.read().unwrap_or_else(|e| e.into_inner());
-        let pipeline = device.create_render_pipeline(desc);
-        cache.write(Store::note_compiled);
-        return pipeline;
-    }
-    device.create_render_pipeline(desc)
+pub(crate) fn create_render_pipeline(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
+    create_render_pipeline_with_meta(device, desc, desc.cache.is_some())
+}
+
+#[inline]
+pub(crate) fn create_render_pipeline_with_meta(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor<'_>, precompiled: bool) -> wgpu::RenderPipeline {
+    crate::build_obs::observe_pipeline_build(desc.label, precompiled, || {
+        #[cfg(target_os = "windows")]
+        if let Some(cache) = for_device(device) {
+            let _build = cache.shader_builds.read().unwrap_or_else(|e| e.into_inner());
+            let pipeline = device.create_render_pipeline(desc);
+            cache.write(Store::note_compiled);
+            return pipeline;
+        }
+        device.create_render_pipeline(desc)
+    })
 }
 
 /// Includes pipelines compiled outside the built-in families, e.g. layer effects.
