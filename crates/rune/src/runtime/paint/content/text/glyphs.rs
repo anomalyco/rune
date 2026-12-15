@@ -252,7 +252,7 @@ impl RuntimeCore {
                 let ltr_unindented = spec.cold.text_indent >= 0.0
                     && !spec.cold.has_negative_line_layout()
                     && !layout.is_rtl()
-                    && crate::runtime::commit::text_layout::line_alignment(spec) == parley::Alignment::Start;
+                    && crate::runtime::commit::text_layout::line_alignment(spec) == crate::text::Alignment::Start;
                 quads = Some(((n.id, piece.index, glide_key), layout_id, (key, band_key, margin, ltr_unindented, em, emit_key, page_gens_before, missed_before), instances.len()));
                 pages_scratch.clear();
             }

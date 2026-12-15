@@ -175,15 +175,16 @@ impl<'a> TextRange<'a> {
             };
             let lengths = node.data().character_lengths();
             let start_idx = if node.id() == self.start.node.id() {
-                self.start.character_index
+                self.start.character_index.min(lengths.len())
             } else {
                 0
             };
             let end_idx = if node.id() == self.end.node.id() {
-                self.end.character_index
+                self.end.character_index.min(lengths.len())
             } else {
                 lengths.len()
-            };
+            }
+            .max(start_idx);
             if (start_idx != 0 || end_idx != lengths.len()) && !lengths.is_empty() {
                 let pixel_start = if start_idx < lengths.len() {
                     metrics.position(start_idx)
@@ -352,16 +353,29 @@ struct CharacterMetrics<'a> {
 
 impl<'a> CharacterMetrics<'a> {
     fn new(node: &NodeRef<'a>, root_node: &NodeRef<'_>) -> Option<Self> {
+        let is_password = root_node.is_password_input();
+        let lengths = node.data().character_lengths();
+        if lengths.is_empty() {
+            return Some(Self {
+                positions: &[],
+                widths: &[],
+                is_password,
+            });
+        }
+        let positions = node.data().character_positions()?;
+        let widths = node.data().character_widths()?;
+        if is_password {
+            if positions.is_empty() || widths.is_empty() {
+                return None;
+            }
+        } else if positions.len() < lengths.len() || widths.len() < lengths.len() {
+            return None;
+        }
         Some(Self {
-            positions: node.data().character_positions()?,
-            widths: node.data().character_widths()?,
-            is_password: root_node.is_password_input(),
+            positions,
+            widths,
+            is_password,
         })
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.positions.len().min(self.widths.len())
     }
 
     #[inline]
@@ -398,7 +412,7 @@ pub(super) fn character_index_at_point(node: &NodeRef<'_>, root_node: &NodeRef<'
     let Some(direction) = node.text_direction() else {
         return 0;
     };
-    for i in (0..metrics.len()).rev() {
+    for i in (0..lengths.len()).rev() {
         let (pos, width) = (metrics.position(i), metrics.width(i));
         let rel = match direction {
             TextDirection::LeftToRight => point.x - rect.x0,

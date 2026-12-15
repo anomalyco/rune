@@ -256,7 +256,7 @@ pub(crate) fn plain_layout_keys(
     let key = break_key(
         sk,
         max_width,
-        parley::Alignment::Start,
+        crate::Alignment::Start,
         None,
         0.0,
         crate::HangingIndent::None,
@@ -510,11 +510,11 @@ pub fn mix_line_widgets(key: u64, line_widgets: &[crate::LineWidgetRun]) -> u64 
 /// [`shape_key`] for a paragraph laid out in `base`: left to right keeps the key, the others
 /// salt it, as their bidi levels shape the same text differently.
 #[doc(hidden)]
-pub fn directed(key: u64, base: parley::BaseDirection) -> u64 {
+pub fn directed(key: u64, base: crate::BaseDirection) -> u64 {
     match base {
-        parley::BaseDirection::Auto => key,
-        parley::BaseDirection::Rtl => key ^ 0x6a09_e667_f3bc_c909,
-        parley::BaseDirection::Ltr => key ^ 0xbb67_ae85_84ca_a73b,
+        crate::BaseDirection::Auto => key,
+        crate::BaseDirection::Rtl => key ^ 0x6a09_e667_f3bc_c909,
+        crate::BaseDirection::Ltr => key ^ 0xbb67_ae85_84ca_a73b,
     }
 }
 
@@ -535,14 +535,14 @@ pub fn byte_ordered(key: u64, byte_order: bool) -> u64 {
 pub(crate) fn break_key(
     shape: u64,
     max_width: Option<f32>,
-    align: parley::Alignment,
+    align: crate::Alignment,
     blocks: Option<&[crate::Block]>,
     text_indent: f32,
     hanging_indent: crate::HangingIndent,
 ) -> u64 {
     let hang_bits = hanging_indent.hash_bits();
     if max_width.is_none()
-        && align == parley::Alignment::Start
+        && align == crate::Alignment::Start
         && blocks.is_none()
         && text_indent == 0.0
         && hang_bits == (0, 0)
@@ -607,7 +607,7 @@ pub fn elide_key(
     mode: u8,
     param: usize,
     max_width: f32,
-    align: parley::Alignment,
+    align: crate::Alignment,
     blocks: Option<&[crate::Block]>,
 ) -> u64 {
     let mut h = KeyHasher::default();

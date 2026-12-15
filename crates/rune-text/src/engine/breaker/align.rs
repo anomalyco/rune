@@ -167,7 +167,13 @@ pub(super) fn apply_line_l1(
     shaped: &ShapedParagraph,
     logical_items: &mut Vec<PendingItem>,
     para_level: BidiLevel,
+    is_wrapped: bool,
 ) -> bool {
+    if is_wrapped && has_unclosed_isolate(shaped, logical_items) {
+        return logical_items.iter().any(|it| match *it {
+            PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => bidi_level.to_u8() != 0,
+        });
+    }
     let mut split_at: Option<(usize, u32)> = None;
     let mut i = logical_items.len();
     while i > 0 {
@@ -214,6 +220,28 @@ pub(super) fn apply_line_l1(
     logical_items.iter().any(|it| match *it {
         PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => bidi_level.to_u8() != 0,
     })
+}
+
+fn has_unclosed_isolate(shaped: &ShapedParagraph, logical_items: &[PendingItem]) -> bool {
+    if shaped.isolate_events.is_empty() {
+        return false;
+    }
+    let Some(last_c) = logical_items.iter().filter_map(|&it| match it {
+        PendingItem::Text { cluster_end, .. } => Some(cluster_end),
+        PendingItem::Box { .. } => None,
+    }).max() else {
+        return false;
+    };
+    let end = shaped.isolate_events.partition_point(|&(ci, _)| ci < last_c);
+    let mut depth: usize = 0;
+    for &(_, delta) in &shaped.isolate_events[..end] {
+        if delta > 0 {
+            depth += 1;
+        } else {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    depth > 0
 }
 
 /// Computes trailing hanging whitespace advance, justification end cluster, and hanging separator count.

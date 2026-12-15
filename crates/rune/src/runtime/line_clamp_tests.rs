@@ -769,12 +769,12 @@ fn bounded_mixed_bidi_auto_matches_full_layout() {
     let mut full_rt = Runtime::new((), |_: &(), _: &mut Cx<()>| col(), (320.0, 400.0), Env::new(true, 2.0));
     let (scale, max_w) = (2.0, 280.0 * 2.0);
     let wrap = Some(max_w + commit::text_layout::FIT_SLACK);
-    let uncut = full_rt.text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, parley::Alignment::Start);
+    let uncut = full_rt.text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, crate::text::Alignment::Start);
     let (f_lay, f_e) = commit::text_layout::clamped(&mut full_rt.text, spec, &content, scale, max_w, &uncut).unwrap();
-    let visual = |l: &Layout<Ink>| {
+    let visual = |l: &BrokenParagraph| {
         l.lines().map(|line| {
             let runs: Vec<_> = line.items().filter_map(|it| match it {
-                parley::PositionedLayoutItem::GlyphRun(gr) => Some((
+                crate::text::PositionedItem::GlyphRun(gr) => Some((
                     gr.run().is_rtl(), gr.offset().to_bits(), gr.advance().to_bits(), gr.baseline().to_bits(),
                     gr.glyphs().map(|g| (g.id, g.x.to_bits(), g.y.to_bits())).collect::<Vec<_>>(),
                 )),

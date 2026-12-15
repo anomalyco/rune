@@ -220,7 +220,7 @@ pub(super) fn finish_piece_newline(
 #[allow(clippy::too_many_arguments)]
 fn push_bidi_line_runs(
     p: &crate::text::Piece<'_>,
-    line: parley::layout::Line<'_, crate::text::Ink>,
+    line: crate::text::LineView<'_>,
     li: usize,
     content: &str,
     piece_pills: &[crate::text::PillChip],
@@ -246,9 +246,9 @@ fn push_bidi_line_runs(
     let mut replaced_boxes: Vec<(std::ops::Range<usize>, f32, f32, Option<usize>)> = Vec::new();
     if has_replaced {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::InlineBox(ib) = item
+            if let crate::text::PositionedItem::InlineBox(ib) = item
                 && let Some(k) = crate::text::replaced_pill_index(ib.id)
-                && ib.baseline.is_some()
+                && ib.box_data.inline_box.baseline.is_some()
                 && let Some(pill) = piece_pills.get(k)
                 && let Some(bare) = pill.bare.as_deref().filter(|b| b.replace.is_some())
             {
@@ -272,8 +272,7 @@ fn push_bidi_line_runs(
         if has_replaced && crate::text::is_hidden_size(run.font_size()) {
             continue;
         }
-        let mut cx = m.inline_min_coord
-            + run.visual_clusters().next().and_then(|c| c.visual_offset()).unwrap_or(m.offset);
+        let mut cx = run.offset();
         for cl in run.visual_clusters() {
             let adv = cl.advance();
             let r = cl.text_range();

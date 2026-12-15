@@ -5,14 +5,14 @@ use crate::*;
 /// box's top-left corner and its size in px. An icon is a square centred on the letters of the
 /// word after it; an image replacing its label fills its box on the baseline.
 #[doc(hidden)]
-pub fn bare_icons(layout: &Layout<Ink>, pills: &[PillChip], scale: f32, origin: [f32; 2], out: &mut Vec<(usize, [f32; 2], [f32; 2])>) {
+pub fn bare_icons(layout: &BrokenParagraph, pills: &[PillChip], scale: f32, origin: [f32; 2], out: &mut Vec<(usize, [f32; 2], [f32; 2])>) {
     bare_icons_in_lines(layout, 0..layout.len(), pills, scale, origin, out);
 }
 
 /// Like [`bare_icons`], restricted to visual lines inside `lines`.
 #[doc(hidden)]
 pub fn bare_icons_in_lines(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     lines: std::ops::Range<usize>,
     pills: &[PillChip],
     scale: f32,
@@ -26,7 +26,7 @@ pub fn bare_icons_in_lines(
         let Some(line) = layout.get(li) else { continue };
         let m = line.metrics();
         for item in line.items() {
-            let PositionedLayoutItem::InlineBox(b) = item else { continue };
+            let PositionedItem::InlineBox(b) = item else { continue };
             if b.id & PILL_BOX == 0 || b.id & 1 == 1 {
                 continue;
             }
@@ -38,7 +38,7 @@ pub fn bare_icons_in_lines(
             }
             let (mut asc, mut desc, mut gr_x1) = (0.0f32, 0.0f32, f32::NEG_INFINITY);
             for it in line.items() {
-                if let PositionedLayoutItem::GlyphRun(gr) = it {
+                if let PositionedItem::GlyphRun(gr) = it {
                     let r = gr.run().text_range();
                     if r.start < pill.end as usize && (pill.start as usize) < r.end {
                         let fm = gr.run().font_metrics();
@@ -79,7 +79,7 @@ pub struct PillIcon {
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn pill_chips(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     pills: &[PillChip],
     size: f32,
     scale: f32,
@@ -96,7 +96,7 @@ pub fn pill_chips(
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn pill_chips_with_images(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     pills: &[PillChip],
     size: f32,
     scale: f32,
@@ -115,7 +115,7 @@ pub fn pill_chips_with_images(
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn pill_chips_with_images_in_lines(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     lines: std::ops::Range<usize>,
     pills: &[PillChip],
     size: f32,
@@ -142,7 +142,7 @@ struct ChipGeom {
 }
 
 fn for_each_pill_geom(
-    line: &parley::Line<'_, Ink>,
+    line: &LineView<'_>,
     pills: &[PillChip],
     pm: PillMetrics,
     size: f32,
@@ -151,15 +151,15 @@ fn for_each_pill_geom(
     mut f: impl FnMut(usize, &PillChip, bool, ChipGeom),
 ) {
     let m = line.metrics();
-    let boxes: Vec<parley::PositionedInlineBox> = line
+    let boxes: Vec<InlineBoxView<'_>> = line
         .items()
         .filter_map(|it| match it {
-            PositionedLayoutItem::InlineBox(b) if b.id & PILL_BOX != 0 => Some(b),
+            PositionedItem::InlineBox(b) if b.id & PILL_BOX != 0 => Some(b),
             _ => None,
         })
         .collect();
     // Pills whose chip starts on this line, then those whose label wrapped onto it.
-    let mut starts: Vec<(usize, Option<&parley::PositionedInlineBox>)> =
+    let mut starts: Vec<(usize, Option<&InlineBoxView<'_>>)> =
         boxes.iter().filter(|b| b.id & 1 == 0).map(|b| (pill_index(b.id), Some(b))).collect();
     let text = line.text_range();
     for (i, p) in pills.iter().enumerate() {
@@ -175,7 +175,7 @@ fn for_each_pill_geom(
         let trail = boxes.iter().find(|b| b.id == id | 1);
         let (mut asc, mut desc, mut gr_x0, mut gr_x1) = (0.0f32, 0.0f32, f32::INFINITY, f32::NEG_INFINITY);
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 let r = gr.run().text_range();
                 if r.start < pill.end as usize && (pill.start as usize) < r.end {
                     let fm = gr.run().font_metrics();
@@ -248,7 +248,7 @@ fn for_each_pill_geom(
 /// box and the chip vertically.
 #[doc(hidden)]
 pub fn pill_chip_boxes(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     lines: std::ops::Range<usize>,
     pills: &[PillChip],
     size: f32,
@@ -283,7 +283,7 @@ pub fn pill_chip_boxes(
 
 #[allow(clippy::too_many_arguments)]
 fn pill_chips_into(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     lines: std::ops::Range<usize>,
     pills: &[PillChip],
     size: f32,

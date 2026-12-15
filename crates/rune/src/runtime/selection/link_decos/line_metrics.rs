@@ -2,10 +2,10 @@
 
 use super::*;
 
-pub(super) fn collect_shifted_baselines(line: &parley::Line<'_, Ink>, line_base: f32) -> Vec<(f32, f32, f32)> {
+pub(super) fn collect_shifted_baselines(line: &crate::text::LineView<'_>, line_base: f32) -> Vec<(f32, f32, f32)> {
     let mut out = Vec::new();
     for item in line.items() {
-        let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+        let crate::text::PositionedItem::GlyphRun(gr) = item else { continue };
         if crate::text::is_hidden_size(gr.run().font_size()) { continue; }
         let base = gr.baseline();
         if base != line_base && gr.advance() > 0.0 {
@@ -37,13 +37,13 @@ pub(super) fn dominant_baseline(shifted: &[(f32, f32, f32)], line_base: f32, bx0
     }
 }
 
-pub(super) fn scan_line_metrics(line: &parley::Line<'_, Ink>, a: u32, b: u32, bx: (f32, f32)) -> Option<(f32, f32)> {
+pub(super) fn scan_line_metrics(line: &crate::text::LineView<'_>, a: u32, b: u32, bx: (f32, f32)) -> Option<(f32, f32)> {
     let line_base = line.metrics().baseline;
     let mut has_shift = false;
     let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
     let (mut xy0, mut xy1) = (f32::INFINITY, f32::NEG_INFINITY);
     for item in line.items() {
-        let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+        let crate::text::PositionedItem::GlyphRun(gr) = item else { continue };
         #[cfg(test)]
         count_link_bg_run_visit();
         let run = gr.run();
@@ -86,12 +86,12 @@ pub(super) struct LineMetricsCache {
 }
 
 impl LineMetricsCache {
-    pub(super) fn metrics(&mut self, l: &parley::Line<'_, Ink>, line: usize, a: u32, b: u32, bx: (f32, f32)) -> Option<(f32, f32)> {
+    pub(super) fn metrics(&mut self, l: &crate::text::LineView<'_>, line: usize, a: u32, b: u32, bx: (f32, f32)) -> Option<(f32, f32)> {
         let (runs, has_shift) = self.lines.entry(line).or_insert_with(|| {
             let line_base = l.metrics().baseline;
             let mut shifted = false;
             let mut v: Vec<LineRun> = l.items().filter_map(|item| {
-                let parley::PositionedLayoutItem::GlyphRun(gr) = item else { return None };
+                let crate::text::PositionedItem::GlyphRun(gr) = item else { return None };
                 #[cfg(test)]
                 count_link_bg_run_visit();
                 let run = gr.run();

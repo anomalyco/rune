@@ -1,5 +1,5 @@
 
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use crate::fonts::blob::FontBlob as Blob;
 use rune_core::tok::TextStyle;
 
@@ -48,7 +48,7 @@ fn recorded_map_characters_scale_resizes_fallback_runs_only() {
     let mut saw_tibetan = false;
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let slice = &text[run.text_range()];
             if slice.contains("Latin") {
@@ -82,7 +82,7 @@ fn recorded_map_characters_scale_resizes_fallback_runs_only() {
     let mut saw_explicit = false;
     for line in explicit_layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             if tibetan[run.text_range()].contains('\u{0F40}') {
                 saw_explicit = true;
@@ -112,7 +112,7 @@ fn recorded_map_characters_scale_resizes_fallback_runs_only() {
     let (mut saw_fb, mut saw_span) = (false, false);
     for line in mixed_layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let slice = &mixed[run.text_range()];
             if slice.contains('\u{0F40}') {
@@ -140,7 +140,7 @@ fn recorded_map_characters_scale_resizes_fallback_runs_only() {
     let mut saw_slot = false;
     for line in slot_layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             if tibetan[run.text_range()].contains('\u{0F40}') {
                 saw_slot = true;
@@ -193,7 +193,7 @@ fn adjacent_fallback_and_explicit_span_sharing_a_run_never_scales_explicit_span(
         let mut fallback_bytes = 0usize;
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let run = gr.run();
                 let r = run.text_range();
                 if r.start >= explicit_range.start && r.end <= explicit_range.end {

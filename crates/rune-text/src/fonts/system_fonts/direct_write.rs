@@ -487,7 +487,7 @@ impl IDWriteTextAnalysisSource_Impl for Source_Impl {
 }
 #[cfg(test)]
 mod tests {
-    use parley::PositionedLayoutItem;
+    use crate::PositionedItem;
     use parley::fontique::Language;
     use rune_core::tok::{Family, TextStyle};
     use windows::core::{BOOL, HSTRING};
@@ -515,7 +515,7 @@ mod tests {
         let mut count = 0usize;
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 for g in gr.glyphs() {
                     assert_ne!(g.id, 0, "unexpected .notdef (tofu) in Shahmukhi Punjabi {sample:?}");
                     count += 1;
@@ -549,7 +549,7 @@ mod tests {
         let mut saw_tibetan = false;
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let run = gr.run();
                 if sample[run.text_range()].contains('\u{0F40}') {
                     saw_tibetan = true;
@@ -571,7 +571,7 @@ mod tests {
         let mut saw_explicit = false;
         for line in explicit_layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let run = gr.run();
                 if tibetan[run.text_range()].contains('\u{0F40}') {
                     saw_explicit = true;
@@ -634,9 +634,9 @@ mod tests {
         let mut shaped_glyphs = 0usize;
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let font = gr.run().font();
-                let resolved_family = skrifa::FontRef::from_index(font.data.as_ref(), font.index)
+                let resolved_family = skrifa::FontRef::from_index(font.blob.as_ref(), font.index)
                     .ok()
                     .and_then(|f| {
                         use skrifa::MetadataProvider;

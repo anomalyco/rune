@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use parley::PositionedLayoutItem;
+use crate::text::PositionedItem;
 
 use super::*;
 use crate::el::{Flow, Pin};
@@ -157,7 +157,7 @@ fn place_inline_children_inner(
             for li in piece.line_range() {
                 let Some(line) = piece.layout.get(li) else { continue };
                 for item in line.items() {
-                    let PositionedLayoutItem::InlineBox(b) = item else { continue };
+                    let PositionedItem::InlineBox(b) = item else { continue };
                     if b.id & INLINE_BOX == 0 {
                         continue;
                     }

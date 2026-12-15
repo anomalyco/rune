@@ -6,12 +6,12 @@ use super::{
     count_visit, custom_fragment_byte_range, double_stroke_and_gap, line_fragment_byte_range,
     snap_custom_range, snap_range_to_clusters,
 };
-use parley::{Layout, PositionedLayoutItem};
+use crate::{BrokenParagraph, LineView, PositionedItem};
 use rune_core::HashMap as FxHashMap;
 use rune_core::color::Color;
 
 use crate::{
-    CustomTextLayout, DecorationLine, DecorationStyle, Ink, Span, TextDecoration, TextSystem,
+    CustomTextLayout, DecorationLine, DecorationStyle, Span, TextDecoration, TextSystem,
     is_hidden_size, range_boxes,
 };
 
@@ -35,11 +35,11 @@ struct RunMetrics {
     strike_size: f32,
 }
 
-fn best_run_metrics(line: &parley::Line<'_, Ink>, a: usize, b: usize, bx0: f32, bx1: f32) -> Option<RunMetrics> {
+fn best_run_metrics(line: &LineView<'_>, a: usize, b: usize, bx0: f32, bx1: f32) -> Option<RunMetrics> {
     let mut best: Option<(f32, RunMetrics)> = None;
     for item in line.items() {
         count_visit(Visit::StyledRun);
-        let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+        let PositionedItem::GlyphRun(gr) = item else { continue };
         let run = gr.run();
         if is_hidden_size(run.font_size()) {
             continue;
@@ -81,12 +81,12 @@ struct StyledLine {
 }
 
 impl StyledLine {
-    fn new(line: &parley::Line<'_, Ink>) -> Self {
+    fn new(line: &LineView<'_>) -> Self {
         let mut runs = Vec::new();
         let (mut sorted, mut prev_x0) = (true, f32::NEG_INFINITY);
         for (order, item) in line.items().enumerate() {
             count_visit(Visit::StyledRun);
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             if is_hidden_size(run.font_size()) { continue; }
             let r = run.text_range();
@@ -235,7 +235,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn styled_decorations(
         &self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         spans: &[Span],
         decorations: &[TextDecoration],
         default_color: Color,
@@ -251,7 +251,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn styled_decorations_in_lines(
         &self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         lines: std::ops::Range<usize>,
         spans: &[Span],
         decorations: &[TextDecoration],
@@ -298,13 +298,13 @@ impl TextSystem {
                 if !lines.contains(&line_idx) {
                     continue;
                 }
-                let w = (bb.x1 - bb.x0) as f32;
+                let w = bb.x1 - bb.x0;
                 if w <= 0.0 {
                     continue;
                 }
                 let Some(line) = layout.get(line_idx) else { continue };
                 let m = line.metrics();
-                let (bx0, bx1) = (bb.x0 as f32, bb.x1 as f32);
+                let (bx0, bx1) = (bb.x0, bb.x1);
                 let rm = if use_cache {
                     line_cache
                         .entry(line_idx)
@@ -328,7 +328,7 @@ impl TextSystem {
                     .then(|| line_fragment_byte_range(layout, &line, a, b, bx0, bx1))
                     .flatten()
                     .map_or_else(|| { let s = lr.start.max(a).min(b); (s as u32, lr.end.min(b).max(s) as u32) }, |r| (r.start as u32, r.end as u32));
-                emit_styled_box(deco, rm, origin[0] + bb.x0 as f32, w, color, scale, origin[1], byte, text_range, line_idx as u32, out);
+                emit_styled_box(deco, rm, origin[0] + bb.x0, w, color, scale, origin[1], byte, text_range, line_idx as u32, out);
             }
         }
     }
@@ -368,11 +368,11 @@ impl TextSystem {
                 if max_lines > 0 && line_idx >= max_lines {
                     continue;
                 }
-                let w = (bb.x1 - bb.x0) as f32;
+                let w = bb.x1 - bb.x0;
                 if w <= 0.0 {
                     continue;
                 }
-                if (bb.y1 as f32) < rows.start || (bb.y0 as f32) > rows.end {
+                if (bb.y1) < rows.start || (bb.y0) > rows.end {
                     continue;
                 }
                 let Some(line) = custom.measured.lines.get(line_idx) else { continue };
@@ -394,7 +394,7 @@ impl TextSystem {
                 let byte = line.bytes.end.min(raw_b).saturating_sub(1) as u32;
                 let multi_frag = (bi > 0 && boxes[bi - 1].2 == line_idx) || (bi + 1 < boxes.len() && boxes[bi + 1].2 == line_idx);
                 let text_range = if multi_frag {
-                    let r = custom_fragment_byte_range(custom, line_idx, a, b, bb.x0 as f32, bb.x1 as f32);
+                    let r = custom_fragment_byte_range(custom, line_idx, a, b, bb.x0, bb.x1);
                     (r.start as u32, r.end as u32)
                 } else {
                     let s = line.bytes.start.max(a).min(b);
@@ -403,7 +403,7 @@ impl TextSystem {
                 emit_styled_box(
                     deco,
                     rm,
-                    origin[0] + bb.x0 as f32,
+                    origin[0] + bb.x0,
                     w,
                     color,
                     scale,

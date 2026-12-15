@@ -214,7 +214,7 @@ impl LazyContent {
             let p_doc_start = p.doc_end as usize - p.len();
             let local_start = p.start as usize + (cursor - p_doc_start);
             let take = (range.end - cursor).min(p.doc_end as usize - cursor);
-            if &p.src.as_bytes()[local_start..local_start + take] != &expected[off..off + take] {
+            if p.src.as_bytes()[local_start..local_start + take] != expected[off..off + take] {
                 return false;
             }
             cursor += take;

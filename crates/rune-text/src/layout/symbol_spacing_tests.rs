@@ -1,4 +1,4 @@
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use rune_core::tok::TextStyle;
 use skrifa::instance::NormalizedCoord;
 use skrifa::{FontRef, MetadataProvider};
@@ -18,14 +18,14 @@ fn adjacent_math_symbols_in_mono_keep_clear_ink_gap() {
     let mut boxes: Vec<(f32, f32)> = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let font = run.font();
-            let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
+            let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
             let coords: Vec<NormalizedCoord> = run
                 .normalized_coords()
                 .iter()
-                .map(|c| NormalizedCoord::from_bits(c.to_bits()))
+                .map(|c| NormalizedCoord::from_bits(*c))
                 .collect();
             let outlines = font_ref.outline_glyphs();
             let mut x = gr.offset();
@@ -61,11 +61,11 @@ fn stacked_combining_marks_lift_cleanly_above_earlier_diacritic() {
         let mut found_run = false;
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let ys = run_mark_y_offsets(&gr).expect("stacked marks in IBM Plex Mono should adjust y");
                 let run = gr.run();
                 let font = run.font();
-                let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
+                let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
                 let outlines = font_ref.outline_glyphs();
                 let glyphs: Vec<_> = gr.glyphs().collect();
                 assert_eq!(ys.len(), glyphs.len());
@@ -155,15 +155,15 @@ fn rtl_stacked_combining_marks_lift_cleanly_above_earlier_diacritic() {
         let mut found_rtl_run = false;
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let run = gr.run();
                 if !run.is_rtl() { continue; }
                 let glyphs: Vec<_> = gr.glyphs().collect();
                 if glyphs.len() < 2 { continue; }
-                assert_eq!(super::marks_precede_base(run), expect_marks_first, "cluster order for {sample:?}");
+                assert_eq!(super::marks_precede_base(&run), expect_marks_first, "cluster order for {sample:?}");
                 let ys = run_mark_y_offsets(&gr).expect("RTL stacked marks should adjust y");
                 let font = run.font();
-                let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
+                let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
                 let outlines = font_ref.outline_glyphs();
                 assert_eq!(ys.len(), glyphs.len());
                 let drawn: Vec<(f32, [f32; 4])> = glyphs.iter().zip(&ys)
@@ -245,10 +245,10 @@ fn adjacent_emoji_keycaps_keep_clear_ink_gap() {
     let mut clusters: Vec<(f32, f32)> = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let font = run.font();
-            let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
+            let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
             let outlines = font_ref.outline_glyphs();
             let mut pen_x = gr.offset();
             for cl in run.visual_clusters() {
@@ -409,10 +409,10 @@ fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
     let mut clusters: Vec<(f32, f32)> = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let font = run.font();
-            let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
+            let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
             let outlines = font_ref.outline_glyphs();
             let has_colr = font_ref.table_data(Tag::new(b"COLR")).is_some();
             let has_bitmap = font_ref.table_data(Tag::new(b"sbix")).is_some()
@@ -456,7 +456,7 @@ fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
 /// Reference full-scan `merge_symbol_spacing` evaluating `glyph_x_bounds` on every non-whitespace
 /// cluster on every line, used to verify bit-identical output of the lazy implementation.
 fn reference_merge_symbol_spacing(
-    layout: &parley::Layout<crate::Ink>,
+    layout: &crate::BrokenParagraph,
     text: &str,
     scale: f32,
     exact: &mut Vec<(std::ops::Range<usize>, f32)>,
@@ -478,20 +478,20 @@ fn reference_merge_symbol_spacing(
     for line in layout.lines() {
         clusters.clear();
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+            let PositionedItem::GlyphRun(glyph_run) = item else { continue };
             let run = glyph_run.run();
             let font_size = run.font_size();
             if crate::is_hidden_size(font_size) || font_size <= 0.0 {
                 continue;
             }
             let font = run.font();
-            let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
+            let Ok(font_ref) = FontRef::from_index(font.blob.as_ref(), font.index) else {
                 continue;
             };
             let coords: Vec<NormalizedCoord> = run
                 .normalized_coords()
                 .iter()
-                .map(|c| NormalizedCoord::from_bits(c.to_bits()))
+                .map(|c| NormalizedCoord::from_bits(*c))
                 .collect();
             let outlines = font_ref.outline_glyphs();
             let has_colr = font_ref.table_data(Tag::new(b"COLR")).is_some();
@@ -602,7 +602,7 @@ fn streaming_run_mark_y_matches_reference_across_ltr_rtl_and_emitters() {
         let mut line0_expected_ys = Vec::new();
         for (li, line) in layout.lines().enumerate() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let reference = run_mark_y_offsets(&gr);
                 let mut mark_y = RunMarkY::new(&gr);
                 let mut streamed = Vec::new();
@@ -833,7 +833,7 @@ fn run_mark_y_matches_reference_under_negative_tracking() {
     reset_glyph_bounds_calls();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let mut mark_y = RunMarkY::new(&gr);
             for g in gr.glyphs() {
                 if g.advance < 0.0 {
@@ -851,7 +851,7 @@ fn run_mark_y_matches_reference_under_negative_tracking() {
     let stacked = ts.layout_rich("a\u{0308}\u{0304}b", &[], neg_style, 1.5, None);
     for line in stacked.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let reference = run_mark_y_offsets(&gr);
             let mut mark_y = RunMarkY::new(&gr);
             let streamed: Vec<u32> = gr.glyphs().map(|g| mark_y.next_y(&gr, g).to_bits()).collect();

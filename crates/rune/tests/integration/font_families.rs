@@ -15,7 +15,7 @@ fn registered_family_is_independent_of_slots_and_cache_entries() {
     assert!(!std::rc::Rc::ptr_eq(&sans, &named));
     assert_ne!(sans.full_width(), named.full_width());
     for run in named.lines().flat_map(|l| l.runs()) {
-        assert_eq!(run.font().data.as_ref(), PLEX);
+        assert_eq!(run.font().blob.as_ref(), PLEX);
     }
     let again = system.layout_rich("Hello 0123", &[], DISPLAY, 2.0, None);
     assert!(std::rc::Rc::ptr_eq(&named, &again));
@@ -24,13 +24,13 @@ fn registered_family_is_independent_of_slots_and_cache_entries() {
     for style in [DISPLAY.mono(), DISPLAY.family(Family::Sans)] {
         let layout = system.layout_rich("Hello 0123", &[], style, 2.0, None);
         for run in layout.lines().flat_map(|l| l.runs()) {
-            assert_eq!(run.font().data.as_ref(), INTER);
+            assert_eq!(run.font().blob.as_ref(), INTER);
         }
     }
     let spans = [Span { mono: true, ..Span::new(6, 10) }];
     let rich = system.layout_rich("Hello 0123", &spans, DISPLAY, 2.0, None);
-    assert!(rich.lines().flat_map(|l| l.runs()).any(|r| r.font().data.as_ref() == PLEX));
-    assert!(rich.lines().flat_map(|l| l.runs()).any(|r| r.font().data.as_ref() == INTER),
+    assert!(rich.lines().flat_map(|l| l.runs()).any(|r| r.font().blob.as_ref() == PLEX));
+    assert!(rich.lines().flat_map(|l| l.runs()).any(|r| r.font().blob.as_ref() == INTER),
         "mono spans still select the mono slot");
 }
 
