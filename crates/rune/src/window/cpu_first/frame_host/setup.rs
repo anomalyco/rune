@@ -33,6 +33,7 @@ pub(in crate::window) fn install_cpu_win(
         rt.set_viewport((w, h), init.scale);
         rt.set_renderer_kind(crate::RendererKind::Cpu);
         rt.set_render_tier(init.render_tier);
+        rt.set_gpu_adapter_info(None);
         clear_stale_resident_caches(rt);
         if init.settle_reveal {
             rt.settle_reveal();

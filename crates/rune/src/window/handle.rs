@@ -127,6 +127,7 @@ pub(crate) struct NativeWindow {
     pub(super) closed: AtomicBool,
     /// Why the window could not be opened or created, when known.
     pub(super) failure: Mutex<Option<String>>,
+    pub(super) gpu_adapter_info: Mutex<Option<Arc<wgpu::AdapterInfo>>>,
 }
 
 impl NativeWindow {

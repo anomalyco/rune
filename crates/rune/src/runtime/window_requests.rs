@@ -28,6 +28,9 @@ pub(crate) struct HostState {
     /// Settled rendering tier backing this window, or `None` while probing / pending CPU-first
     /// handover or unclassified, reported by [`Cx::render_tier`] and [`Runtime::render_tier`].
     pub(in crate::runtime) render_tier: Option<crate::RenderTier>,
+    /// Live GPU adapter identity backing this window or overlay, reported by
+    /// [`Cx::gpu_adapter_info`]. `None` on `CpuPainter`, headless without GPU, or while released.
+    pub(in crate::runtime) gpu_adapter_info: Option<std::sync::Arc<wgpu::AdapterInfo>>,
     /// When `true` on a transparent window, `clear_color()` clears to an opaque theme-matched
     /// fallback so a requested backdrop that could not activate never opens a transparent hole.
     pub(in crate::runtime) backdrop_opaque_fallback: bool,
@@ -355,6 +358,7 @@ impl HostState {
             window_backdrop_supported: 0,
             renderer_kind: crate::RendererKind::Gpu,
             render_tier: None,
+            gpu_adapter_info: None,
             backdrop_opaque_fallback: false,
             system_reduced_motion: false,
             system_caret_blink: Some(crate::platform::caret_blink::CaretBlinkTiming::DEFAULT),
@@ -667,3 +671,42 @@ impl HostState {
 #[cfg(test)]
 #[path = "window_requests_tests.rs"]
 mod tests;
+
+impl HostState {
+    #[inline]
+    pub(in crate::runtime) fn set_gpu_adapter_info(
+        &mut self,
+        info: Option<std::sync::Arc<wgpu::AdapterInfo>>,
+    ) -> bool {
+        if self.gpu_adapter_info.as_deref() == info.as_deref() {
+            return false;
+        }
+        self.gpu_adapter_info = info;
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+}
+
+impl RuntimeCore {
+    /// Live GPU adapter identity backing this runtime, or `None` when drawing on `CpuPainter`,
+    /// running headless without a GPU, or while the GPU is released.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn gpu_adapter_info(&self) -> Option<&wgpu::AdapterInfo> {
+        self.host.gpu_adapter_info.as_deref()
+    }
+
+    /// Sets the live GPU adapter identity reported by [`Cx::gpu_adapter_info`], marking the view
+    /// dirty and bumping memo inputs once on a real transition.
+    #[inline]
+    pub(crate) fn set_gpu_adapter_info(
+        &mut self,
+        info: Option<std::sync::Arc<wgpu::AdapterInfo>>,
+    ) -> bool {
+        let changed = self.host.set_gpu_adapter_info(info);
+        if changed {
+            self.commit.dirty = true;
+        }
+        changed
+    }
+}

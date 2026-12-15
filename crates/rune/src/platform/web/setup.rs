@@ -365,7 +365,10 @@ impl Browser {
                             .is_some_and(|s| side.gpu.device == s.device);
                         owns_gpu_device = !shares_gpu_device;
                     }
+                    let adapter_info = std::sync::Arc::new(side.gpu.adapter.get_info());
+                    self.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
                     app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+                    app.rt_mut().set_gpu_adapter_info(Some(adapter_info));
                     Draw::Gpu(side)
                 }
                 Err(e) if !gpu_first => {
@@ -387,7 +390,9 @@ impl Browser {
                         return;
                     };
                     crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
+                    self.shared.set_gpu_adapter_info(None);
                     app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
+                    app.rt_mut().set_gpu_adapter_info(None);
                     early_gpu_fallback = Some(e);
                     Draw::Cpu {
                         cpu,
@@ -425,7 +430,9 @@ impl Browser {
                 };
                 // The first frame's glyphs queue fills for the CPU painter.
                 crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
+                self.shared.set_gpu_adapter_info(None);
                 app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
+                app.rt_mut().set_gpu_adapter_info(None);
                 let reason = web_math::draw_mode::CpuReason::for_start(self.start);
                 let cpu = cpu.with_boot_cap(web_math::cpu_canvas::cpu_reason_caps_boot_dpr(reason));
                 Draw::Cpu { cpu, reason }

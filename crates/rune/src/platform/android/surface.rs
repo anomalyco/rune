@@ -795,6 +795,7 @@ impl AndroidSurface {
             info.device_type,
         ));
         renderer.set_prewarm_shaders(prewarm_shaders.iter().cloned());
+        rt.set_gpu_adapter_info(Some(std::sync::Arc::new(info)));
         rt.set_outline_gliding(self.gpu.outline_gliding());
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut renderer, target_format, rt);
         Ok(renderer)

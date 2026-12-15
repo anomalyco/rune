@@ -106,6 +106,7 @@ pub(crate) struct CxCore {
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
     pub(super) render_tier: Option<crate::RenderTier>,
+    pub(super) gpu_adapter_info: Option<std::sync::Arc<wgpu::AdapterInfo>>,
     /// `Cx::caption_color`, read once the view returns.
     pub(super) caption_color: Option<Color>,
     /// `Cx::foreground` and `Cx::focus_ring`, read once the view returns.
@@ -282,6 +283,11 @@ impl CxCore {
         self.window_backdrop_supported = 0;
         self.renderer_kind = crate::RendererKind::Gpu;
         self.render_tier = None;
+        self.gpu_adapter_info = None;
+    }
+    #[inline]
+    pub(crate) fn gpu_adapter_info(&self) -> Option<&wgpu::AdapterInfo> {
+        self.gpu_adapter_info.as_deref()
     }
 
     cx_core_methods! { @get

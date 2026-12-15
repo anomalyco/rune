@@ -232,6 +232,8 @@ pub(crate) struct Host {
     /// still owns the shared `Gpu`, avoiding D3D12 PSO recompilation and handle churn on reopen.
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub(in crate::window) parked_gpu: Option<(Arc<Gpu>, Renderer)>,
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    pub(in crate::window) parked_gpu_policy_epoch: u64,
     pub(in crate::window) initial_gpu: Option<Arc<Gpu>>,
     pub(in crate::window) gpu_pool: Rc<RefCell<Weak<Gpu>>>,
     /// A window has shown before: the next one opens settled.
@@ -435,14 +437,17 @@ impl Host {
     /// rotated or cleared, or no live sibling still holds the shared `Gpu`.
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub(in crate::window) fn evict_stale_parked_gpu(&mut self) {
+        let current_epoch = crate::gpu::selector::policy_epoch();
         let stale = self.parked_gpu.as_ref().is_some_and(|(gpu, _)| {
             gpu.is_lost()
                 || self.gpu_loss_failed()
+                || crate::gpu::selector::is_policy_epoch_stale(self.parked_gpu_policy_epoch, gpu.policy_epoch(), current_epoch)
                 || Arc::strong_count(gpu) <= 1
                 || !self.gpu_pool_matches(gpu)
         });
         if stale {
             self.parked_gpu = None;
+            self.parked_gpu_policy_epoch = 0;
         }
     }
 
@@ -450,6 +455,7 @@ impl Host {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub(in crate::window::host) fn take_valid_parked_gpu(&mut self) -> Option<(Arc<Gpu>, Renderer)> {
         self.evict_stale_parked_gpu();
+        self.parked_gpu_policy_epoch = 0;
         self.parked_gpu.take()
     }
 

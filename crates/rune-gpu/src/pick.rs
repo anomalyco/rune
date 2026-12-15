@@ -24,8 +24,10 @@
 //! 6 ms.
 //!
 //! `WGPU_ADAPTER_NAME` (a case-insensitive part of the adapter's name, software adapters
-//! included: `Microsoft Basic Render Driver` is WARP) and `WGPU_POWER_PREF` (`low`, `high` or
-//! `none`) override the choice, followed by an app's startup power preference
+//! included: `Microsoft Basic Render Driver` is WARP) overrides the choice first, followed by an
+//! app's adapter selector (`set_gpu_adapter_selector` / `App::gpu_adapter`, which falls back to
+//! normal automatic selection if it returns `None` or an out-of-bounds/incompatible index), then
+//! `WGPU_POWER_PREF` (`low`, `high` or `none`), and then an app's startup power preference
 //! (`set_gpu_power_preference` / `App::gpu_power_preference`). A named adapter is picked or the
 //! pick fails with an error: Rune never falls through to another GPU, and on Windows DX12 finds
 //! it from DXGI without making a device on any other adapter. A replacement device after a loss
@@ -40,6 +42,8 @@ use crate::fallback::same_pci;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     EnvName,
+    /// App-configured adapter selector (`set_gpu_adapter_selector` / `App::gpu_adapter`).
+    AppAdapter,
     EnvPower,
     /// App-configured power preference (`set_gpu_power_preference` / `App::gpu_power_preference`).
     AppPower(wgpu::PowerPreference),
@@ -56,6 +60,7 @@ impl Reason {
     pub(crate) fn describe(self) -> &'static str {
         match self {
             Reason::EnvName => "WGPU_ADAPTER_NAME",
+            Reason::AppAdapter => "app adapter selector",
             Reason::EnvPower => "WGPU_POWER_PREF",
             Reason::AppPower(wgpu::PowerPreference::HighPerformance) => "app power preference (HighPerformance)",
             Reason::AppPower(wgpu::PowerPreference::LowPower) => "app power preference (LowPower)",
@@ -183,9 +188,17 @@ impl PickError {
     }
 }
 
+/// How an app-level adapter selector supplies a candidate index during selection.
+pub(crate) enum AppSelector<'a> {
+    None,
+    Callback(&'a crate::selector::AdapterSelector),
+    Preselected(Option<usize>),
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pick_with_requirement<A, E, D, R, S>(
+pub(crate) fn pick_with_selector_and_requirement<A, E, D, R, S>(
     env_name: Option<&str>,
+    app_selector: AppSelector<'_>,
     env_power: Option<wgpu::PowerPreference>,
     app_power: Option<wgpu::PowerPreference>,
     compositor: Option<&str>,
@@ -222,6 +235,20 @@ where
         }
         Ok((adapter, reason, count))
     };
+    if !matches!(app_selector, AppSelector::None | AppSelector::Preselected(None)) {
+        let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
+        enumerated = Some(infos.iter().filter(|(info, _)| !is_software_info(info)).count());
+        let chosen = match app_selector {
+            AppSelector::Callback(selector) => by_selector(selector.as_ref(), compositor, infos),
+            AppSelector::Preselected(index) => by_selected_index(index, compositor, infos),
+            AppSelector::None => None,
+        };
+        if let Some(index) = chosen
+            && (!hardware_only || !is_software_info(&infos[index].0))
+        {
+            return Ok((adapters.swap_remove(index), Reason::AppAdapter, enumerated));
+        }
+    }
     if let Some((power, reason)) = explicit_power(env_power, app_power) {
         let adapter = request(power).map_err(PickError::Unavailable)?;
         return check_hw(adapter, reason, enumerated, &mut software_label);
@@ -249,7 +276,44 @@ where
     check_hw(adapter, Reason::LowPower, enumerated, &mut software_label)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_with_requirement<A, E, D, R, S>(
+    env_name: Option<&str>,
+    env_power: Option<wgpu::PowerPreference>,
+    app_power: Option<wgpu::PowerPreference>,
+    compositor: Option<&str>,
+    displays: D,
+    has_surface: bool,
+    presented: bool,
+    hardware_only: bool,
+    enumerate: E,
+    request: R,
+    software_label: S,
+) -> Result<(A, Reason, Option<usize>), PickError>
+where
+    E: FnMut() -> (Vec<A>, Vec<(wgpu::AdapterInfo, bool)>),
+    D: FnOnce() -> Vec<(u32, u32)>,
+    R: FnMut(wgpu::PowerPreference) -> Result<A, String>,
+    S: FnMut(&A) -> Option<String>,
+{
+    pick_with_selector_and_requirement(
+        env_name,
+        AppSelector::None,
+        env_power,
+        app_power,
+        compositor,
+        displays,
+        has_surface,
+        presented,
+        hardware_only,
+        enumerate,
+        request,
+        software_label,
+    )
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pick_with<A, E, D, R>(
     env_name: Option<&str>,
@@ -267,8 +331,9 @@ where
     D: FnOnce() -> Vec<(u32, u32)>,
     R: FnMut(wgpu::PowerPreference) -> Result<A, String>,
 {
-    pick_with_requirement(
+    pick_with_selector_and_requirement(
         env_name,
+        AppSelector::None,
         env_power,
         app_power,
         compositor,
@@ -293,9 +358,23 @@ pub fn pick_quiet_with_requirement(
     presented: bool,
     hardware_only: bool,
 ) -> Result<Pick, PickError> {
+    pick_quiet_with_requirement_and_choice(instance, surface, presented, hardware_only, None)
+}
+
+/// Like [`pick_quiet_with_requirement`], accepting an optional pre-evaluated app selector choice
+/// (`Some(choice)`) computed outside any caller mutex (such as `GPU_INIT`) so user callbacks that
+/// call `gpu_adapters()` re-entrantly can never deadlock.
+#[doc(hidden)]
+pub fn pick_quiet_with_requirement_and_choice(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+    presented: bool,
+    hardware_only: bool,
+    app_choice: Option<Option<usize>>,
+) -> Result<Pick, PickError> {
     // DX12: the same order through DXGI's adapter list, and only the chosen adapter goes to wgpu.
     #[cfg(target_os = "windows")]
-    if let Some(picked) = dxgi::pick(instance, surface, presented) {
+    if let Some(picked) = dxgi::pick(instance, surface, presented, app_choice) {
         let (pick, adapters) = picked.map_err(PickError::Unavailable)?;
         if hardware_only && pick.reason != Reason::EnvName {
             let info = pick.adapter.get_info();
@@ -311,8 +390,15 @@ pub fn pick_quiet_with_requirement(
     let usable = |adapter: &wgpu::Adapter| surface.is_none_or(|s| adapter.is_surface_supported(s));
     let compositor = compositor_pci();
     let env_name = rune_core::env::var("WGPU_ADAPTER_NAME");
-    let (adapter, reason, enumerated) = pick_with_requirement(
+    let live_selector = if app_choice.is_none() { crate::selector::current() } else { None };
+    let app_selector = match (app_choice, live_selector.as_ref()) {
+        (Some(choice), _) => AppSelector::Preselected(choice),
+        (None, Some(selector)) => AppSelector::Callback(selector),
+        (None, None) => AppSelector::None,
+    };
+    let (adapter, reason, enumerated) = pick_with_selector_and_requirement(
         env_name.as_deref(),
+        app_selector,
         wgpu::PowerPreference::from_env(),
         crate::power::preferred(),
         compositor.as_deref(),
@@ -403,6 +489,41 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
         return haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
     }
     haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// Enumerates candidate GPU adapters on `instance` in Rune's candidate evaluation order,
+/// matching the indices passed to an app-level adapter selector during [`pick`].
+pub fn enumerate_adapter_infos(instance: &wgpu::Instance) -> Vec<wgpu::AdapterInfo> {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    if crate::metal::owns_instance(instance) {
+        return crate::metal::adapter_infos();
+    }
+    rune_core::task::block_on(instance.enumerate_adapters(crate::backend::default_wgpu_backends()))
+        .into_iter()
+        .map(|adapter| adapter.get_info())
+        .collect()
+}
+
+/// Evaluates an app-level adapter selector against enumerated adapters, returning the chosen
+/// index only when it is in bounds, usable for the target surface, and compatible with the
+/// compositor's device (`shows`).
+fn by_selected_index(
+    index: Option<usize>,
+    compositor: Option<&str>,
+    adapters: &[(wgpu::AdapterInfo, bool)],
+) -> Option<usize> {
+    let index = index?;
+    let (info, usable) = adapters.get(index)?;
+    (*usable && shows(compositor, &info.device_pci_bus_id)).then_some(index)
+}
+
+fn by_selector(
+    selector: &(dyn Fn(&[wgpu::AdapterInfo]) -> Option<usize> + Send + Sync),
+    compositor: Option<&str>,
+    adapters: &[(wgpu::AdapterInfo, bool)],
+) -> Option<usize> {
+    let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(|(info, _)| info.clone()).collect();
+    by_selected_index(selector(&infos), compositor, adapters)
 }
 
 /// The best usable adapter whose name contains `name`, ignoring case (primary backends before GL).

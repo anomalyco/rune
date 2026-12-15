@@ -406,3 +406,22 @@ impl<S: 'static> Shared<S> {
         }
     }
 }
+
+impl SharedCore {
+    pub(crate) fn gpu_adapter_info(&self) -> Option<wgpu::AdapterInfo> {
+        if self.is_closed() {
+            return None;
+        }
+        if let Some(info) = crate::sync::lock_unpoisoned(&self.gpu_adapter_info).as_deref() {
+            return Some(info.clone());
+        }
+        crate::sync::lock_unpoisoned(&self.native_window)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)?
+            .gpu_adapter_info()
+    }
+
+    pub(crate) fn set_gpu_adapter_info(&self, info: Option<std::sync::Arc<wgpu::AdapterInfo>>) {
+        *crate::sync::lock_unpoisoned(&self.gpu_adapter_info) = info;
+    }
+}

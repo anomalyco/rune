@@ -122,7 +122,8 @@ mod warm_tests;
 pub(crate) use prewarm_tests::lock_prewarm_for_test;
 
 pub use device::{
-    Gpu, prewarm_gpu, prewarm_gpu_on, set_gpu_experimental_features, set_gpu_limits,
+    Gpu, clear_gpu_adapter_selector, gpu_adapters, prewarm_gpu, prewarm_gpu_on,
+    set_gpu_adapter_selector, set_gpu_experimental_features, set_gpu_limits,
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
 };
 #[cfg(not(target_arch = "wasm32"))]

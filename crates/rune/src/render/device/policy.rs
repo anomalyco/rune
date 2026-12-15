@@ -1,5 +1,6 @@
 //! Startup GPU prewarm and process-wide policy setters (`prewarm_gpu`,
 //! `set_gpu_experimental_features`, `set_gpu_memory_policy`, `set_gpu_limits`,
+//! `set_gpu_adapter_selector`, `clear_gpu_adapter_selector`, `gpu_adapters`,
 //! `set_gpu_power_preference`, `set_pipeline_cache`).
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -189,7 +190,116 @@ pub(in crate::render) fn apply_gpu_power_preference(
     }
 }
 
+/// Lists candidate GPU adapters in Rune's evaluation order (`wgpu::AdapterInfo`), matching the
+/// indices passed to [`set_gpu_adapter_selector`] and [`crate::App::gpu_adapter`].
+///
+/// On macOS/iOS when Rune's native Metal backend (`GpuBackend::Metal`) is active, this enumerates
+/// Metal devices directly via `MTLCopyAllDevices()`; on other native targets (and macOS under
+/// `GpuBackend::Wgpu`), it enumerates adapters from Rune's `wgpu::Instance` (loading all installed
+/// Vulkan ICDs on Linux so discrete GPUs remain visible). Returns an empty `Vec` on `wasm32`,
+/// where the browser owns adapter discovery.
+///
+/// # Example
+///
+/// ```no_run
+/// for (index, info) in rune::gpu_adapters().iter().enumerate() {
+///     println!("{index}: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+/// }
+/// ```
+pub fn gpu_adapters() -> Vec<wgpu::AdapterInfo> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        if crate::gpu::metal::enabled() {
+            return crate::gpu::metal::adapter_infos();
+        }
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        {
+            Vec::new()
+        }
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        {
+            let instance = super::Gpu::wgpu_instance_unlimited();
+            let infos = {
+                let _serial = super::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+                crate::gpu::pick::enumerate_adapter_infos(&instance)
+            };
+            #[cfg(target_os = "linux")]
+            if infos.is_empty() && crate::gpu::backend::linux_lazy_gl_enabled() {
+                let gl = super::Gpu::wgpu_instance_for(wgpu::Backends::GL);
+                let _serial = super::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+                return crate::gpu::pick::enumerate_adapter_infos(&gl);
+            }
+            infos
+        }
+    }
+}
+
+/// Installs a process-wide GPU adapter selector evaluated when choosing adapters from now on.
+///
+/// `select(adapters)` receives candidate [`wgpu::AdapterInfo`] entries in the same order as
+/// [`gpu_adapters`] and returns the index of the adapter to use, or `None` to fall back to Rune's
+/// automatic selection. Evaluated right after `WGPU_ADAPTER_NAME` (so user environment overrides
+/// always win) and ahead of `WGPU_POWER_PREF` and [`set_gpu_power_preference`]. If the returned
+/// index is `None`, out of bounds (for example an unplugged eGPU), or incompatible with the target
+/// surface or Wayland compositor, Rune falls back cleanly to normal automatic selection without
+/// failing.
+///
+/// Call before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or
+/// [`crate::App::run`] (or use [`crate::App::gpu_adapter`]); any prewarmed or parked GPU is
+/// restarted (macOS) or discarded (Windows/Linux). Live devices keep their existing adapter until
+/// recreated. Ignored on `wasm32`.
+///
+/// # Example
+///
+/// ```no_run
+/// rune::set_gpu_adapter_selector(|adapters| {
+///     adapters.iter().position(|info| info.device_type == rune::wgpu::DeviceType::DiscreteGpu)
+/// });
+/// ```
+pub fn set_gpu_adapter_selector(
+    select: impl Fn(&[wgpu::AdapterInfo]) -> Option<usize> + Send + Sync + 'static,
+) {
+    apply_gpu_adapter_selector(select, crate::gpu::selector::set, invalidate_prewarm_for_policy);
+}
+
+/// Installs the selector before invalidating any prewarmed or parked GPU so a restarted thread
+/// always reads the new selector.
+pub(in crate::render) fn apply_gpu_adapter_selector<F>(
+    select: F,
+    install: impl FnOnce(F),
+    invalidate: impl FnOnce(),
+) {
+    install(select);
+    invalidate();
+}
+
+/// Clears any process-wide GPU adapter selector installed via [`set_gpu_adapter_selector`] or
+/// [`crate::App::gpu_adapter`], restoring Rune's default automatic selection.
+///
+/// When a selector was active, restarts (macOS) or discards (Windows/Linux) any prewarmed or
+/// parked GPU so subsequent devices pick adapters under the default policy.
+pub fn clear_gpu_adapter_selector() {
+    apply_clear_gpu_adapter_selector(crate::gpu::selector::clear, invalidate_prewarm_for_policy);
+}
+
+/// Clears the selector before invalidating any prewarmed or parked GPU, skipping invalidation when
+/// no selector was installed.
+pub(in crate::render) fn apply_clear_gpu_adapter_selector(
+    clear: impl FnOnce() -> bool,
+    invalidate: impl FnOnce(),
+) {
+    if clear() {
+        invalidate();
+    }
+}
+
 fn invalidate_prewarm_for_policy() {
+    crate::gpu::selector::bump_policy_epoch();
     #[cfg(target_os = "macos")]
     prewarm::restart();
     #[cfg(not(target_os = "macos"))]

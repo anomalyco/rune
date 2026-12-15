@@ -23,14 +23,17 @@ pub(super) fn restore_cpu_if_flip_deferred(
     let rt = app.rt_mut();
     crate::window::cpu_takes_atlases_back(rt);
     rt.set_renderer_kind(crate::RendererKind::Cpu);
+    rt.set_gpu_adapter_info(None);
     app.frame(0.0);
     if !in_canvas.manager.is_empty() {
         in_canvas.manager.for_each_rt_mut(|c| {
             if c.renderer_kind() != crate::RendererKind::Cpu {
                 crate::window::cpu_takes_atlases_back(c);
                 c.set_renderer_kind(crate::RendererKind::Cpu);
+                c.set_gpu_adapter_info(None);
             }
         });
+        in_canvas.manager.set_all_window_gpu_adapter_info(None);
         let _ = in_canvas.step(0.0);
     }
 }

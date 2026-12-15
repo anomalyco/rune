@@ -171,9 +171,11 @@ impl Host {
         self.clear_gpu_residency(lost_epoch);
         self.gpu = None;
         self.app.rt_mut().set_render_tier(None);
+        self.sync_gpu_adapter_info(None);
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {
             self.parked_gpu = None;
+            self.parked_gpu_policy_epoch = 0;
         }
         self.retire.clear();
         self.app.release_compositor_gpu();

@@ -642,6 +642,7 @@ impl<S: 'static> TypedPage<S> {
             let core = rt.core_mut();
             core.invalidate_text_atlas();
             core.images.invalidate();
+            core.set_gpu_adapter_info(None);
             let _ = core.reset_shader_statuses();
         }
     }
@@ -676,6 +677,7 @@ impl<S: 'static> TypedPage<S> {
                 let core = rt.core_mut();
                 core.invalidate_text_atlas();
                 core.images.invalidate();
+                core.set_gpu_adapter_info(None);
                 let _ = core.reset_shader_statuses();
             }
             let renderer = surface.new_renderer(

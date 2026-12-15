@@ -671,8 +671,9 @@ impl Host {
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let native = Native::default();
-        let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
-        let initial_mode = if self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu) {
+        let gpu_info = self.gpu.as_ref().map(|(gpu, _)| Arc::new(gpu.adapter.get_info()));
+        let gpu_tier = gpu_info.as_deref().map(crate::render::render_tier_for_adapter);
+        let initial_mode = if gpu_info.as_deref().is_some_and(|info| info.device_type == wgpu::DeviceType::Cpu) {
             crate::gpu::fallback::GpuMode::Software
         } else {
             crate::gpu::fallback::GpuMode::Hardware
@@ -711,6 +712,7 @@ impl Host {
                 .set_gpu_device_key(Some(gpu.device_key().as_u64()));
         }
         self.app.rt_mut().set_render_tier(gpu_tier);
+        self.sync_gpu_adapter_info(gpu_info);
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);

@@ -289,8 +289,10 @@ impl WebWindows {
         self.manager.for_each_rt_mut(|rt| {
             crate::window::cpu_takes_atlases_back(rt);
             rt.set_renderer_kind(crate::RendererKind::Cpu);
+            rt.set_gpu_adapter_info(None);
             rt.reset_shader_statuses();
         });
+        self.manager.set_all_window_gpu_adapter_info(None);
     }
 
     /// Drops GPU & CPU resources and marks every live window/overlay permanently closed.
@@ -340,10 +342,9 @@ impl WebWindows {
         if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 {
             return;
         }
-        let format = side.renderer.format();
-        let srgb_blend = side.renderer.srgb_blend();
-        let gpu_slots = &mut self.gpu;
-        let staged = &mut self.staged;
+        let (format, srgb_blend) = (side.renderer.format(), side.renderer.srgb_blend());
+        let adapter_info = Arc::new(side.gpu.adapter.get_info());
+        let (gpu_slots, staged) = (&mut self.gpu, &mut self.staged);
         self.manager.for_each_visible_draw(srgb_blend, |idx, style, rt| {
             if gpu_slots.len() <= idx {
                 gpu_slots.resize_with(idx + 1, || None);
@@ -364,6 +365,7 @@ impl WebWindows {
                         rt.set_outline_gliding(side.gpu.outline_gliding());
                         rt.invalidate_text_atlas();
                         rt.set_renderer_kind(crate::RendererKind::Gpu);
+                        rt.set_gpu_adapter_info(Some(adapter_info.clone()));
                         gpu_slots[idx] = Some(SlotGpu { renderer, format, srgb_blend });
                     }
                     Err(err) => {
@@ -386,6 +388,7 @@ impl WebWindows {
                 rt.set_outline_gliding(side.gpu.outline_gliding());
                 rt.invalidate_text_atlas();
                 rt.set_renderer_kind(crate::RendererKind::Gpu);
+                rt.set_gpu_adapter_info(Some(adapter_info.clone()));
             }
             slot_gpu.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
             slot_gpu.renderer.set_frame_wake(rt.live_wake());
@@ -407,6 +410,7 @@ impl WebWindows {
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });
+        self.manager.set_all_window_gpu_adapter_info(Some(adapter_info));
     }
 
     /// Paints every visible in-canvas window and overlay onto `dst` (premultiplied BGRA8) in
@@ -440,6 +444,7 @@ impl WebWindows {
             if rt.renderer_kind() != crate::RendererKind::Cpu {
                 crate::window::cpu_takes_atlases_back(rt);
                 rt.set_renderer_kind(crate::RendererKind::Cpu);
+                rt.set_gpu_adapter_info(None);
             }
             if slot_cpu.size != (bw, bh) {
                 slot_cpu.buffer.clear();
@@ -470,6 +475,7 @@ impl WebWindows {
                 any = true;
             }
         });
+        self.manager.set_all_window_gpu_adapter_info(None);
         any
     }
 }

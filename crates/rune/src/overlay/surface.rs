@@ -284,6 +284,7 @@ pub(in crate::overlay) fn apply_attached_gpu_renderer(
 ) {
     rt.set_renderer_kind(crate::RendererKind::Gpu);
     rt.set_render_tier(Some(crate::render::render_tier_for_adapter(info)));
+    rt.set_gpu_adapter_info(Some(std::sync::Arc::new(info.clone())));
 }
 
 /// Records an overlay's settled Windows CPU layered `RendererKind` and `RenderTier`.
@@ -291,12 +292,14 @@ pub(in crate::overlay) fn apply_attached_gpu_renderer(
 pub(in crate::overlay) fn apply_attached_cpu_renderer(rt: &mut RuntimeCore) {
     rt.set_renderer_kind(crate::RendererKind::Cpu);
     rt.set_render_tier(Some(crate::RenderTier::SoftwareCpu));
+    rt.set_gpu_adapter_info(None);
 }
 
 /// Clears an overlay's settled `RenderTier` and custom element shader statuses once its native
 /// surface or GPU renderer detaches, parks, fails, or closes.
 pub(in crate::overlay) fn clear_detached_render_tier(rt: &mut RuntimeCore) {
     rt.set_render_tier(None);
+    rt.set_gpu_adapter_info(None);
     rt.reset_shader_statuses();
 }
 

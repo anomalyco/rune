@@ -48,6 +48,7 @@ pub mod purgeable;
 mod query_check;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod ray_query;
+pub mod selector;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]

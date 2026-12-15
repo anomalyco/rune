@@ -281,11 +281,15 @@ impl Host {
                     crate::marks::mark("window.shown");
                 }
                 w.presented = None;
-                let tier = crate::render::render_tier_for_adapter(&gpu.adapter.get_info());
+                let gpu_info = std::sync::Arc::new(gpu.adapter.get_info());
+                let tier = crate::render::render_tier_for_adapter(&gpu_info);
+                self.native_handle.set_gpu_adapter_info(Some(gpu_info.clone()));
+                self.shared.set_gpu_adapter_info(Some(gpu_info.clone()));
                 {
                     let rt = self.app.rt_mut();
                     rt.set_renderer_kind(crate::RendererKind::Gpu);
                     rt.set_render_tier(Some(tier));
+                    rt.set_gpu_adapter_info(Some(gpu_info));
                 }
                 crate::marks::mark("gpu.window.handed");
             }
@@ -525,12 +529,16 @@ impl Host {
                 w.presented = None;
                 // What was asked for while the GPU finished its frame draws now, on the GPU.
                 w.request_redraw();
-                let tier = crate::render::render_tier_for_adapter(&gpu.adapter.get_info());
+                let gpu_info = std::sync::Arc::new(gpu.adapter.get_info());
+                let tier = crate::render::render_tier_for_adapter(&gpu_info);
+                self.native_handle.set_gpu_adapter_info(Some(gpu_info.clone()));
+                self.shared.set_gpu_adapter_info(Some(gpu_info.clone()));
                 {
                     let rt = self.app.rt_mut();
                     renderer.attach_text(&mut rt.text.atlas);
                     rt.set_renderer_kind(crate::RendererKind::Gpu);
                     rt.set_render_tier(Some(tier));
+                    rt.set_gpu_adapter_info(Some(gpu_info));
                 }
                 self.sync_window_backdrop(false);
                 self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Handover);
@@ -588,9 +596,12 @@ impl Host {
         // Its hand-over frame took the atlases' dirty rows into the renderer that just went: the
         // next try's renderer starts empty and gets them all again.
         if handing_over { crate::window::cpu_takes_atlases_back(self.app.rt_mut()); }
+        self.native_handle.set_gpu_adapter_info(None);
+        self.shared.set_gpu_adapter_info(None);
         {
             let rt = self.app.rt_mut();
             rt.set_renderer_kind(crate::RendererKind::Cpu);
+            rt.set_gpu_adapter_info(None);
             rt.reset_shader_statuses();
             if permanently_failed {
                 rt.set_render_tier(Some(crate::RenderTier::SoftwareCpu));

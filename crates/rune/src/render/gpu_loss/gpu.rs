@@ -59,6 +59,7 @@ impl Gpu {
             removal,
             lease,
             device_key,
+            policy_epoch: crate::gpu::selector::policy_epoch(),
             #[cfg(not(target_arch = "wasm32"))]
             encoder_poll_counter: std::sync::atomic::AtomicU32::new(0),
         }

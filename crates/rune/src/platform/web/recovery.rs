@@ -110,8 +110,10 @@ impl Browser {
         r.in_canvas.release_gpu();
         let rt = r.app.rt_mut();
         rt.transparent = self.transparent;
+        self.shared.set_gpu_adapter_info(None);
         crate::window::cpu_takes_atlases_back(rt);
         rt.set_renderer_kind(crate::RendererKind::Cpu);
+        rt.set_gpu_adapter_info(None);
         rt.reset_shader_statuses();
         if let Some(w) = window.or(self.window.as_ref()) {
             let _ = r.sync_surface_scale(w);
@@ -422,12 +424,15 @@ impl Browser {
                     let mut mode = r.draw.mode();
                     match mode.step(WebDrawEvent::WebGpuRecovered).into_iter().next() {
                         Some(WebDrawEffect::InstallGpu) => {
+                            let adapter_info = std::sync::Arc::new(side.gpu.adapter.get_info());
                             r.draw = Draw::Gpu(side);
                             r.gpu_device_lost = false;
                             r.shares_gpu_device = shares_device;
                             r.sync_gpu_panic_state();
+                            self.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
                             let rt = r.app.rt_mut();
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
+                            rt.set_gpu_adapter_info(Some(adapter_info));
                             rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
                             if let Some(window) = &self.window {

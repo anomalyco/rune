@@ -6,7 +6,8 @@ mod policy;
 mod request;
 
 pub use policy::{
-    prewarm_gpu, prewarm_gpu_on, set_gpu_experimental_features, set_gpu_limits,
+    clear_gpu_adapter_selector, gpu_adapters, prewarm_gpu, prewarm_gpu_on,
+    set_gpu_adapter_selector, set_gpu_experimental_features, set_gpu_limits,
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,7 +22,8 @@ pub(in crate::render) use policy::apply_pipeline_cache;
 pub(crate) use policy::{choose_gpu_backend, discard_prewarm};
 #[cfg(test)]
 pub(super) use policy::{
-    apply_gpu_limits, apply_gpu_memory_policy, apply_gpu_power_preference, choose_then_start,
+    apply_clear_gpu_adapter_selector, apply_gpu_adapter_selector, apply_gpu_limits,
+    apply_gpu_memory_policy, apply_gpu_power_preference, choose_then_start,
 };
 
 pub struct Gpu {
@@ -57,6 +59,9 @@ pub struct Gpu {
     pub(super) lease: std::sync::Arc<crate::compose::Lease>,
     /// Process-unique key for this GPU's device (`Frame::device_key`), shared by attached renderers.
     pub(super) device_key: crate::compose::DeviceKey,
+    /// Monotonic policy epoch active when this device was created (`crate::gpu::selector::policy_epoch`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) policy_epoch: u64,
     /// Monotonic frame counter for periodic non-blocking encoder polling (`EncoderPoll::Periodic`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) encoder_poll_counter: std::sync::atomic::AtomicU32,
@@ -288,8 +293,9 @@ impl Gpu {
         let mut failure = None;
         let res = PROBE.get_or_init(|| {
             let mut instance = Self::instance();
+            let app_choice = Self::evaluate_app_selector_unlocked(&instance);
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-            Self::pick_quiet_with_linux_gl_locked(&mut instance, None, false, false)
+            Self::pick_quiet_with_linux_gl_locked(&mut instance, None, false, false, app_choice)
                 .map(|_| ())
                 .map_err(crate::gpu::pick::PickError::into_message)
                 .inspect_err(|error| failure = Some(error.clone()))
@@ -438,7 +444,7 @@ impl Gpu {
                 let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
                 Self::wgpu_instance_on(
                     Self::active_backends(),
-                    Self::direct_vulkan_bypassed() || crate::gpu::power::preferred().is_some(),
+                    Self::direct_vulkan_bypassed() || crate::gpu::power::preferred().is_some() || crate::gpu::selector::is_set(),
                 )
             };
             instance
@@ -462,6 +468,11 @@ impl Gpu {
     pub(crate) fn device_type(&self) -> wgpu::DeviceType {
         self.cached_meta().device_type
     }
+
+    /// Monotonic GPU selection/creation policy epoch active when this device was created.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn policy_epoch(&self) -> u64 { self.policy_epoch }
 
     /// Cached 2D texture dimension limit (avoids per-frame `device.limits()` struct copies).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -700,6 +711,9 @@ mod tests;
 #[cfg(test)]
 #[path = "device_limits_tests.rs"]
 mod limits_tests;
+#[cfg(test)]
+#[path = "device_adapter_tests.rs"]
+mod adapter_tests;
 #[cfg(test)]
 #[path = "device_power_tests.rs"]
 mod power_tests;

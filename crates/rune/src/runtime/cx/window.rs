@@ -635,6 +635,22 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn render_tier(&self) -> Option<crate::RenderTier> { self.core.render_tier() }
+    /// Identity of the live GPU adapter backing this window or overlay, or `None` when drawing on
+    /// `CpuPainter`, in headless runs, before a GPU attaches, or while the GPU is released.
+    ///
+    /// Changes invalidate the view and any `memo` scope that reads it.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     assert!(cx.gpu_adapter_info().is_none());
+    ///     el()
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn gpu_adapter_info(&self) -> Option<&wgpu::AdapterInfo> { self.core.gpu_adapter_info() }
     /// The colour of the own-frame caption buttons' symbols (Electron's `titleBarOverlay`
     /// `symbolColor`), for a titlebar whose colours differ from the window's resolved
     /// [`ColorScheme`](crate::ColorScheme): by default black in light mode, white in dark

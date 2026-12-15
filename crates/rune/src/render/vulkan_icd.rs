@@ -372,7 +372,7 @@ pub(crate) fn create_linux_instance(
     let base_desc = make_descriptor(false);
     let debug_or_validation = has_debug_or_validation(base_desc.flags);
     let env_override = discovery::has_override_env_process();
-    let app_power_preference = crate::gpu::power::preferred().is_some();
+    let app_power_preference = crate::gpu::power::preferred().is_some() || crate::gpu::selector::is_set();
     let hal_hook_available = direct_vulkan::hook_available();
     let compositor = if backends.contains(wgpu::Backends::VULKAN)
         && !debug_or_validation
