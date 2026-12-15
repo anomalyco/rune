@@ -208,6 +208,21 @@ fn find_unused_patch_leaks_respects_semver_major_boundaries() {
             .unwrap()
             .is_empty()
     );
+
+    // Multiple fully-versioned unused patches that are all incompatible with the only
+    // crates.io copy (`0.20.0` beside unused `30.0.1` + `30.0.2`) produce zero leaks.
+    let disjoint_multi_unused = format!(
+        "{}{}{}{}",
+        lock_header(),
+        crates_io_pkg("wgpu", "0.20.0"),
+        unused_patch_table("wgpu", "30.0.1"),
+        unused_patch_table("wgpu", "30.0.2")
+    );
+    assert!(
+        find_unused_patch_leaks(&disjoint_multi_unused, &rune_urls(), &required)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

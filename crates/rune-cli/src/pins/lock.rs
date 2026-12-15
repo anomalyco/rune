@@ -212,22 +212,23 @@ pub(crate) fn find_unused_patch_leaks(
                 Csv(versions.as_slice())
             ));
         }
+        let unused_versions: Vec<&str> = unique_unused.iter().copied().collect();
+        let leaked = registry_leaks(versions, Some(unused_versions.as_slice()));
+        if leaked.is_empty() {
+            continue;
+        }
         if unique_unused.len() != 1 {
             return Err(format!(
                 "Cargo.lock: {name} {} resolves from crates.io beside multiple unused \
                  [patch.crates-io] versions ({}); run `cargo update -p {name}@<ver> \
                  --precise <patched>` by hand to pick the intended version",
-                Csv(versions.as_slice()),
+                Csv(leaked.as_slice()),
                 CsvSet(&unique_unused)
             ));
         }
         let Some(patch_version) = unique_unused.first().copied() else {
             continue;
         };
-        let leaked = registry_leaks(versions, Some(&[patch_version]));
-        if leaked.is_empty() {
-            continue;
-        }
         let mut registry_versions: Vec<String> = leaked
             .into_iter()
             .filter(|v| !v.is_empty())
