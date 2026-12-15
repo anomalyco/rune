@@ -3,16 +3,17 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Direction, El, Icon, Key, KeyEvent, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{
+    BoolHandler, Direction, El, Icon, Key, KeyHandler, Spring, TextStyle, Tx, TxHandler, col, el,
+    icon, row, spacer, text,
+};
 
 use super::super::overlay::Placement;
 use super::super::popover::anchored;
-use super::access_key::{
-    MnemonicAction, MnemonicTarget, SelectEntry, SelectFn, access_key_text, normalize_access_key,
-};
+use super::access_key::{MnemonicAction, MnemonicTarget, access_key_text, normalize_access_key};
 use super::wiring::{
-    AnyState, Bind, Closers, HoverEntry, HoverFn, KeyFn, MenuStyle, RowHover, SUBMENU_HOVER_DELAY,
-    SUBMENU_SWITCH_DELAY, SubToggle, close_other_submenus, close_submenus, plain, submenu_arrows,
+    Closers, MenuStyle, RowHover, SUBMENU_HOVER_DELAY, SUBMENU_SWITCH_DELAY, SetOpen,
+    close_other_submenus, close_submenus, plain, submenu_arrows,
 };
 use super::{Menu, MenuEntry};
 use crate::{Kit, State, headless};
@@ -39,13 +40,15 @@ pub struct MenuItem {
     /// Wrap long labels onto multiple lines instead of truncating.
     wrap: bool,
     pub(super) sub: Option<(Vec<MenuEntry>, bool)>,
+    pub(super) auto_sub: bool,
+    pub(super) close_on_pick: bool,
     sub_placement: Placement,
     sub_gutter: f32,
     sub_min_width: f32,
-    pub(super) sub_toggle: Option<SubToggle>,
+    pub(super) sub_toggle: Option<SetOpen>,
     state: State,
-    selects: Vec<SelectEntry>,
-    hovers: Vec<HoverEntry>,
+    selects: Vec<TxHandler>,
+    hovers: Vec<BoolHandler>,
 }
 
 impl MenuItem {
@@ -71,6 +74,8 @@ impl MenuItem {
             selected: false,
             wrap: false,
             sub: None,
+            auto_sub: false,
+            close_on_pick: true,
             sub_placement: Placement::RightStart,
             sub_gutter: 0.0,
             sub_min_width: 160.0,
@@ -191,6 +196,7 @@ impl MenuItem {
     /// by default).
     pub fn submenu(mut self, entries: Vec<MenuEntry>, open: bool) -> Self {
         self.sub = Some((entries, open));
+        self.auto_sub = false;
         self
     }
     /// Lets the menu open and close this item's submenu: `f(state, open)` should store `open`
@@ -260,7 +266,11 @@ impl MenuItem {
     ///     });
     /// ```
     pub fn on_submenu_tx<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.sub_toggle = Some(SubToggle::new(f));
+        self.sub_toggle = Some(BoolHandler::from_erased(move |s, open, tx| {
+            if let Some(s) = s.cast::<S>() {
+                f(s, open, tx);
+            }
+        }));
         self
     }
     /// Where an open submenu anchors relative to this item row (default
@@ -328,7 +338,7 @@ impl MenuItem {
         self
     }
     pub fn on_select_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.selects.push(SelectEntry::new(f));
+        self.selects.push(TxHandler::try_new(f));
         self
     }
     /// Runs `f(state, inside, tx)` when the pointer enters (`true`) or leaves (`false`) this
@@ -346,7 +356,11 @@ impl MenuItem {
     /// });
     /// ```
     pub fn on_hover<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.hovers.push(HoverEntry::new(f));
+        self.hovers.push(BoolHandler::from_erased(move |s, inside, tx| {
+            if let Some(s) = s.cast::<S>() {
+                f(s, inside, tx);
+            }
+        }));
         self
     }
 
@@ -355,43 +369,39 @@ impl MenuItem {
         menu_key: &str,
         index: usize,
         tree: &Closers,
-    ) -> Option<(MnemonicTarget, Option<Bind<KeyFn>>)> {
+        menu_closer: Option<&TxHandler>,
+    ) -> Option<MnemonicTarget> {
         if !self.is_enabled() {
             return None;
         }
         let key = self.access_key?;
         let row_key = self.resolved_key(menu_key, index);
         if let Some((_, open)) = &self.sub
-            && let Some(t) = &self.sub_toggle
+            && let Some(toggle) = &self.sub_toggle
         {
-            return Some((
-                MnemonicTarget {
-                    key,
-                    row_key: row_key.clone(),
-                    action: MnemonicAction::Submenu {
-                        toggle: t.set.clone(),
-                        sub_menu_key: [row_key.as_str(), "-sub-menu"].concat(),
-                        already_open: *open,
-                    },
+            return Some(MnemonicTarget {
+                key,
+                row_key: row_key.clone(),
+                action: MnemonicAction::Submenu {
+                    toggle: toggle.clone(),
+                    sub_menu_key: [row_key.as_str(), "-sub-menu"].concat(),
+                    already_open: *open,
                 },
-                Some(t.key.clone()),
-            ));
+            });
         }
-        if !self.selects.is_empty() {
-            let calls: Rc<[SelectFn]> = self.selects.iter().map(|s| s.call.clone()).collect();
-            let keep_cues = self.checked.is_some();
-            let closers: Closers = if keep_cues { Rc::new([]) } else { tree.clone() };
-            let bind = self.selects.first().map(|s| s.key.clone());
-            return Some((
-                MnemonicTarget {
-                    key,
-                    row_key,
-                    action: MnemonicAction::Select { calls, closers, keep_cues },
-                },
-                bind,
-            ));
+        let auto_close = self.sub.is_none() && self.close_on_pick;
+        let closer = auto_close.then_some(menu_closer).flatten().cloned();
+        if !self.selects.is_empty() || closer.is_some() {
+            let calls: Rc<[TxHandler]> = self.selects.iter().cloned().collect();
+            let clear_cues = self.close_on_pick && (closer.is_some() || self.checked.is_none());
+            let closers: Closers = if clear_cues { tree.clone() } else { Rc::new([]) };
+            return Some(MnemonicTarget {
+                key,
+                row_key,
+                action: MnemonicAction::Select { calls, closers, menu_closer: closer, clear_cues },
+            });
         }
-        Some((MnemonicTarget { key, row_key, action: MnemonicAction::FocusOnly }, None))
+        Some(MnemonicTarget { key, row_key, action: MnemonicAction::FocusOnly })
     }
 
     pub(super) fn is_enabled(&self) -> bool {
@@ -413,7 +423,17 @@ impl MenuItem {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn build(self, k: &Kit, style: MenuStyle, menu_key: &str, index: usize, row_hover: Option<RowHover>, tree: &Closers, layer: &mut Vec<El>) -> El {
+    pub(super) fn build(
+        self,
+        k: &Kit,
+        style: MenuStyle,
+        menu_key: &str,
+        index: usize,
+        row_hover: Option<RowHover>,
+        tree: &Closers,
+        menu_closer: Option<&TxHandler>,
+        layer: &mut Vec<El>,
+    ) -> El {
         let MenuStyle { standard, look, leading_check, trailing_slots, show_cues } = style;
         let key = self.key.unwrap_or_else(|| format!("{menu_key}-item{index}"));
         let a11y_name = self.a11y_label.unwrap_or_else(|| self.label.clone());
@@ -558,28 +578,29 @@ impl MenuItem {
         let sub_open = self.sub.as_ref().is_some_and(|s| s.1);
         let toggle = self.sub.as_ref().and(self.sub_toggle.clone()).filter(|_| !disabled);
         let siblings = toggle.as_ref().and_then(|_| row_hover.as_ref().map(|h| (h.index, h.close.clone())));
-        if let Some(t) = &toggle {
-            let set = t.set.clone();
+        if let Some(set) = &toggle {
+            let set = set.clone();
             let sub_menu = [key.as_str(), "-sub-menu"].concat();
             let siblings = siblings.clone();
-            e = (t.key)(
-                e,
-                Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| {
-                    if !plain(ev) || !(ev.key == submenu_arrows(tx).0 || ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ")) {
-                        return false;
-                    }
-                    if let Some((index, closers)) = &siblings {
-                        close_other_submenus(closers, *index, s, tx);
-                    }
-                    // Its first focusable item (APG menu: the submenu opens with focus inside).
-                    // Request default focus first so `on_submenu_tx` can override it if desired.
-                    tx.focus_when_shown(sub_menu.clone(), true);
-                    if !sub_open {
-                        set(s, true, tx);
-                    }
-                    true
-                }),
-            );
+            e = e.chain_on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+                if !plain(ev)
+                    || !(ev.key == submenu_arrows(tx).0
+                        || ev.key == Key::Enter
+                        || matches!(&ev.key, Key::Text(t) if t == " "))
+                {
+                    return false;
+                }
+                if let Some((index, closers)) = &siblings {
+                    close_other_submenus(closers, *index, s.reborrow(), tx);
+                }
+                // Its first focusable item (APG menu: the submenu opens with focus inside).
+                // Request default focus first so `on_submenu_tx` can override it if desired.
+                tx.focus_when_shown(sub_menu.clone(), true);
+                if !sub_open {
+                    set.call(s, true, tx);
+                }
+                true
+            }));
         }
         let has_row_hover = row_hover.is_some();
         if let Some(h) = row_hover {
@@ -587,13 +608,13 @@ impl MenuItem {
             // Keep the handler attached on every row (matching Menubar) so opening a submenu via
             // keyboard while the pointer rests on a sibling does not fire a spurious enter, and
             // skip full-view commits whenever no submenu opens or closes.
-            let own = toggle.as_ref().filter(|_| !sub_open).map(|t| t.set.clone());
-            let RowHover { bind, index, close: closers, menu_key: aim_menu_key, aim } = h;
+            let own = toggle.as_ref().filter(|_| !sub_open).cloned();
+            let RowHover { index, close: closers, menu_key: aim_menu_key, aim } = h;
             let has_other_open = closers.iter().any(|(i, _, _)| *i != index);
             let enter_delay = if has_other_open { SUBMENU_SWITCH_DELAY } else { SUBMENU_HOVER_DELAY };
-            e = bind(
-                e.hover_delays(enter_delay, Duration::ZERO),
-                Rc::new(move |s: &mut AnyState, inside: bool, tx: &mut Tx| {
+            e = e
+                .hover_delays(enter_delay, Duration::ZERO)
+                .on_hover_change_handler(BoolHandler::from_erased(move |mut s, inside, tx| {
                     if !inside {
                         tx.live_only();
                         return;
@@ -611,16 +632,15 @@ impl MenuItem {
                         tx.live_only();
                         return;
                     }
-                    let mut changed = close_other_submenus(&closers, index, s, tx);
+                    let mut changed = close_other_submenus(&closers, index, s.reborrow(), tx);
                     if let Some(open) = &own {
-                        open(&mut *s, true, tx);
+                        open.call(s, true, tx);
                         changed = true;
                     }
                     if !changed {
                         tx.live_only();
                     }
-                }),
-            );
+                }));
         }
         if let Some((entries, open)) = self.sub {
             // It points where the submenu opens: left, right to left (`menu.css`).
@@ -635,20 +655,17 @@ impl MenuItem {
                 let label = (!a11y_name.trim().is_empty()).then_some(a11y_name);
                 let sub = Menu { key: [key.as_str(), "-sub"].concat(), label, entries, standard, min_width: Some(min_width), look, show_access_keys: Some(show_cues), ..Menu::new("") };
                 let mut deeper = Vec::new();
-                let mut surface = sub.surface_inner(k, tree, &mut deeper, Some(menu_key));
-                if let Some(t) = &toggle {
-                    let (set, row_key) = (t.set.clone(), key.clone());
-                    surface = (t.key)(
-                        surface,
-                        Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| {
-                            if !plain(ev) || !(ev.key == submenu_arrows(tx).1 || ev.key == Key::Escape) {
-                                return false;
-                            }
-                            tx.focus(row_key.clone(), true);
-                            set(s, false, tx);
-                            true
-                        }),
-                    );
+                let mut surface = sub.surface_inner(k, tree, &mut deeper, Some(menu_key), menu_closer);
+                if let Some(set) = &toggle {
+                    let (set, row_key) = (set.clone(), key.clone());
+                    surface = surface.chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+                        if !plain(ev) || !(ev.key == submenu_arrows(tx).1 || ev.key == Key::Escape) {
+                            return false;
+                        }
+                        tx.focus(row_key.clone(), true);
+                        set.call(s, false, tx);
+                        true
+                    }));
                 }
                 layer.push(anchored(k, surface, &key, self.sub_placement, self.sub_gutter));
                 layer.extend(deeper);
@@ -658,13 +675,8 @@ impl MenuItem {
         } else if trailing_slots == 1 && !has_trailing_check {
             e = e.child(el().key("trailing-slot").size(slot, slot).a11y_hidden());
         }
-        let user_hover = if !disabled && let Some(first) = self.hovers.first() {
-            let bind = first.bind.clone();
-            let calls: Rc<[HoverFn]> = self.hovers.into_iter().map(|h| h.call).collect();
-            Some((bind, calls))
-        } else {
-            None
-        };
+        let user_hover: Option<Rc<[BoolHandler]>> =
+            (!disabled && !self.hovers.is_empty()).then(|| self.hovers.into());
         let hover_wrap_key = user_hover
             .as_ref()
             .filter(|_| has_row_hover)
@@ -673,71 +685,72 @@ impl MenuItem {
         if user_hover.is_some() {
             e = e.hit();
         }
-        if !disabled && let Some(first) = self.selects.first() {
-            // A checkbox or radio pick may keep the menu open, so it leaves submenus and cues alone.
-            let keep_cues = self.checked.is_some();
-            let closers: Closers = if keep_cues { Rc::new([]) } else { tree.clone() };
-            let press = first.press.clone();
-            let calls: Rc<[SelectFn]> = self.selects.into_iter().map(|s| s.call).collect();
-            e = press(
-                e,
-                Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
-                    close_submenus(&closers, s, tx);
-                    if !keep_cues {
-                        tx.set_keyboard_cues(false);
-                    }
-                    for call in calls.iter() {
-                        call(s, tx);
-                    }
-                }),
-            );
-        } else if let Some(t) = toggle {
-            let SubToggle { set, press, .. } = t;
+        let auto_close = !has_sub && self.close_on_pick;
+        let closer = auto_close.then_some(menu_closer).flatten().cloned();
+        if !disabled && (!self.selects.is_empty() || closer.is_some()) {
+            let closes_subs_and_cues =
+                self.close_on_pick && (closer.is_some() || self.checked.is_none());
+            let closers: Closers = if closes_subs_and_cues { tree.clone() } else { Rc::new([]) };
+            let calls: Rc<[TxHandler]> = self.selects.into();
+            e = e.on_press(TxHandler::from_erased(move |mut s, tx| {
+                close_submenus(&closers, s.reborrow(), tx);
+                if let Some(close_menu) = &closer {
+                    close_menu.call(s.reborrow(), tx);
+                }
+                if closes_subs_and_cues {
+                    tx.set_keyboard_cues(false);
+                }
+                for call in calls.iter() {
+                    call.call(s.reborrow(), tx);
+                }
+            }));
+        } else if let Some(set) = toggle {
             let row_key = key;
             let sub_menu = [row_key.as_str(), "-sub-menu"].concat();
-            e = press(
-                e,
-                Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
-                    if tx.press_point().is_some() {
-                        // Pointer click or touch tap: open immediately without moving focus off
-                        // the row; pressing an already-open submenu row keeps it open.
-                        let mut changed = match &siblings {
-                            Some((index, closers)) => close_other_submenus(closers, *index, s, tx),
-                            None => false,
-                        };
-                        if !sub_open {
-                            set(s, true, tx);
-                            changed = true;
+            e = e.on_press(TxHandler::from_erased(move |mut s, tx| {
+                if tx.press_point().is_some() {
+                    // Pointer click or touch tap: open immediately without moving focus off
+                    // the row; pressing an already-open submenu row keeps it open.
+                    let mut changed = match &siblings {
+                        Some((index, closers)) => {
+                            close_other_submenus(closers, *index, s.reborrow(), tx)
                         }
-                        if !changed {
-                            tx.live_only();
-                        }
-                    } else if sub_open {
-                        // Assistive Collapse (or re-activating an open submenu row from assistive
-                        // technology): close and return focus to the row.
-                        tx.focus(row_key.clone(), true);
-                        set(s, false, tx);
-                    } else {
-                        // Assistive Click (`AXPress`) / Expand (or non-pointer activation
-                        // fallback): open immediately and move focus to the submenu's first item.
-                        if let Some((index, closers)) = &siblings {
-                            close_other_submenus(closers, *index, s, tx);
-                        }
-                        tx.focus_when_shown(sub_menu.clone(), true);
-                        set(s, true, tx);
+                        None => false,
+                    };
+                    if !sub_open {
+                        set.call(s, true, tx);
+                        changed = true;
                     }
-                }),
-            );
+                    if !changed {
+                        tx.live_only();
+                    }
+                } else if sub_open {
+                    // Assistive Collapse (or re-activating an open submenu row from assistive
+                    // technology): close and return focus to the row.
+                    tx.focus(row_key.clone(), true);
+                    set.call(s, false, tx);
+                } else {
+                    // Assistive Click (`AXPress`) / Expand (or non-pointer activation
+                    // fallback): open immediately and move focus to the submenu's first item.
+                    if let Some((index, closers)) = &siblings {
+                        close_other_submenus(closers, *index, s.reborrow(), tx);
+                    }
+                    tx.focus_when_shown(sub_menu.clone(), true);
+                    set.call(s, true, tx);
+                }
+            }));
         }
-        if let Some((bind, calls)) = user_hover {
-            let cb: HoverFn = Rc::new(move |s: &mut AnyState, inside: bool, tx: &mut Tx| {
+        if let Some(calls) = user_hover {
+            let cb = BoolHandler::from_erased(move |mut s, inside, tx| {
                 for call in calls.iter() {
-                    call(s, inside, tx);
+                    call.call(s.reborrow(), inside, tx);
                 }
             });
             e = match hover_wrap_key {
-                Some(wrap_key) => bind(col().key(wrap_key).items_stretch().child(e), cb),
-                None => bind(e, cb),
+                Some(wrap_key) => {
+                    col().key(wrap_key).items_stretch().child(e).on_hover_change_handler(cb)
+                }
+                None => e.on_hover_change_handler(cb),
             };
         }
         e
