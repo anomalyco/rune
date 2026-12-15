@@ -130,9 +130,12 @@ fn ctrl_wheel_ticks_disambiguate_notched_from_precise_and_reject_invalid() {
     let mut rt = Runtime::new(State::default(), view, (100.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    // Identical delta = 0.2: precise dy=40 (ticks: None) vs notched 1 tick (ticks: Some(1.0)).
-    assert!(rt.pinch_wheel(50.0, 50.0, 40.0, None));
+    // Matching ~0.2 delta: precise Ctrl + scroll (ticks: None) vs 1 notched tick (ticks: Some(1.0)).
+    let matching_dy = (PINCH_WHEEL_STEP.powf(1.0) - 1.0) * PINCH_WHEEL;
+    assert!(rt.pinch_wheel(50.0, 50.0, matching_dy, None));
     assert!(rt.pinch_wheel(50.0, 50.0, 100.0, Some(1.0)));
+    // Finite zero dy with valid ticks (e.g. Windows 0 scroll lines) still zooms by ticks.
+    assert!(rt.pinch_wheel(50.0, 50.0, 0.0, Some(1.0)));
     // Multi-notch and fractional high-res wheel ticks are preserved verbatim.
     assert!(rt.pinch_wheel(50.0, 50.0, -200.0, Some(-2.0)));
     assert!(rt.pinch_wheel(50.0, 50.0, 12.5, Some(0.125)));
@@ -141,17 +144,21 @@ fn ctrl_wheel_ticks_disambiguate_notched_from_precise_and_reject_invalid() {
     for bad_ticks in [0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e6] {
         assert!(!rt.pinch_wheel(50.0, 50.0, 100.0, Some(bad_ticks)), "must reject ticks={bad_ticks:?}");
     }
+    for bad_dy in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(!rt.pinch_wheel(50.0, 50.0, bad_dy, Some(1.0)), "must reject non-finite dy={bad_dy:?} even with ticks");
+    }
     for bad_dy in [0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert!(!rt.pinch_wheel(50.0, 50.0, bad_dy, None), "must reject dy={bad_dy:?}");
     }
 
     rt.frame(0.0);
-    assert_eq!(rt.state.from_wheel, [true, true, true, true]);
-    assert_eq!(rt.state.ticks, [None, Some(1.0), Some(-2.0), Some(0.125)]);
+    assert_eq!(rt.state.from_wheel, [true, true, true, true, true]);
+    assert_eq!(rt.state.ticks, [None, Some(1.0), Some(1.0), Some(-2.0), Some(0.125)]);
+    assert!((rt.state.zoom[0] - rt.state.zoom[1]).abs() <= 1e-6, "precise and notched deltas match within 1e-6");
     assert!((rt.state.zoom[0] - 0.2).abs() < 1e-5);
-    assert!((rt.state.zoom[1] - 0.2).abs() < 1e-5);
-    assert!((rt.state.zoom[2] - (PINCH_WHEEL_STEP.powf(-2.0) - 1.0)).abs() < 1e-5);
-    assert!((rt.state.zoom[3] - (PINCH_WHEEL_STEP.powf(0.125) - 1.0)).abs() < 1e-5);
+    assert_eq!(rt.state.zoom[2], rt.state.zoom[1]);
+    assert!((rt.state.zoom[3] - (PINCH_WHEEL_STEP.powf(-2.0) - 1.0)).abs() < 1e-5);
+    assert!((rt.state.zoom[4] - (PINCH_WHEEL_STEP.powf(0.125) - 1.0)).abs() < 1e-5);
 }
 
 #[derive(Default)]
