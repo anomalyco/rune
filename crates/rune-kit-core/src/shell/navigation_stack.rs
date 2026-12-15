@@ -200,7 +200,11 @@ impl<Id: Clone> NavigationStack<'_, Id> {
     /// to move focus onto the newly active page and politely announce its title.
     pub fn push(state: &mut NavigationStackState<Id>, id: Id, tx: &mut Tx) {
         for eff in state.push_at(id, tx.clock()) {
-            if let NavigationEffect::WakeAt { due, .. } = eff { tx.wake_at(due); }
+            match eff {
+                NavigationEffect::WakeAt { due, .. } => tx.wake_at(due),
+                NavigationEffect::FocusTop => tx.blur(),
+                _ => {}
+            }
         }
     }
     /// Pops the top page from `state` at `tx.clock()`, schedules any transition wake timer on
@@ -352,9 +356,9 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
         if self.pointer_edge_swipe && let Some(handler) = drag_handler.clone() {
             let strip_w = cfg.edge_width + if rtl { self.safe_area[1] } else { self.safe_area[3] };
             let strip = if rtl {
-                el().pin(Some(0.0), Some(0.0), Some(0.0), None)
+                el().pin(None, Some(0.0), Some(0.0), Some(0.0))
             } else {
-                el().pin(Some(0.0), None, Some(0.0), Some(0.0))
+                el().pin(Some(0.0), Some(0.0), None, Some(0.0))
             };
             layers.push(strip.key([self.key.as_str(), "-edge-strip"].concat()).w(strip_w.max(1.0)).touch_drag_axis(true).on_drag_handler(handler).a11y_hidden());
         }
@@ -429,7 +433,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             None => { slot.last_focus_gen.set(Some(focus_gen)); false }
             Some(last) => last != focus_gen,
         };
-        if !needs_sync { slot.focus_sync.set(None); return None; }
+        if !needs_sync { slot.focus_sync.set(None); slot.tx_nav_handled.set(false); return None; }
 
         let active_title = nonblank(active_page.title.as_str());
         let active_scope = active_slot_key.to_owned();
@@ -444,24 +448,38 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
         let step = sync.map_or(0, |s| s.step);
         if sync.is_none() { slot.focus_sync.set(None); }
         let target = candidates.get(step).cloned();
+        let prev_target = step.checked_sub(1).and_then(|i| candidates.get(i).cloned());
         let has_more = step + 1 < candidates.len();
         let due = self.state.due().map(|(_, due)| due);
         let sync_slot = Rc::clone(slot);
         Some(
             el().key(format!("{}-focus-sync-{focus_gen}-{step}", self.key))
-                .size(0.0, 0.0).pin(Some(0.0), None, None, Some(0.0))
+                .size(0.0, 0.0).pin(Some(0.0), Some(0.0), None, None)
                 .transition(Transition::none()).inert().a11y_hidden()
                 .on_mount_handler(TxHandler::any(move |tx: &mut Tx| {
                     if sync_slot.last_focus_gen.get() == Some(focus_gen) { tx.live_only(); return; }
+                    let via_tx = step == 0 && sync_slot.tx_nav_handled.take();
                     if step == 0 {
                         if let Some(title) = &active_title { tx.announce(title.clone(), LiveRegion::Polite); }
                         if let Some(due) = due { tx.wake_at(due); }
                     }
                     let ring = sync_slot.focus_sync.get().filter(|s| s.generation == focus_gen).map(|s| s.ring)
                         .unwrap_or_else(|| sync_slot.pending_focus_ring.take().unwrap_or_else(|| tx.by_keys() || tx.focus_visible()));
-                    let within = tx.focus_within(&active_scope);
-                    if !within && let Some(target) = &target { tx.focus(target.clone(), ring); }
-                    if within || !has_more || target.is_none() {
+                    let landed = if step == 0 {
+                        via_tx && tx.focus_within(&active_scope)
+                    } else {
+                        prev_target.as_deref().is_some_and(|prev| {
+                            tx.focus_within(&active_scope) && (prev == active_scope.as_str() || tx.focused() == Some(prev))
+                        })
+                    };
+                    if !landed && let Some(target) = &target {
+                        if target == &active_scope {
+                            tx.focus(target.clone(), ring);
+                        } else {
+                            tx.focus_in(active_scope.clone(), target.clone(), ring);
+                        }
+                    }
+                    if landed || !has_more || target.is_none() {
                         sync_slot.last_focus_gen.set(Some(focus_gen));
                         sync_slot.focus_sync.set(None);
                         *sync_slot.pending_focus_return.borrow_mut() = None;

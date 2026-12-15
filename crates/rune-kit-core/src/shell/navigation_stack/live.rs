@@ -40,6 +40,7 @@ pub(super) struct LiveSlide {
     pub(super) last_attempt: Cell<Option<Attempt>>,
     pub(super) last_focus_gen: Cell<Option<u64>>,
     pub(super) pending_focus_ring: Cell<Option<bool>>,
+    pub(super) tx_nav_handled: Cell<bool>,
     pub(super) focus_returns: RefCell<Vec<Option<String>>>,
     pub(super) pending_focus_return: RefCell<Option<(u64, String)>>,
     pub(super) focus_sync: Cell<Option<FocusSync>>,
@@ -73,6 +74,7 @@ impl LiveSlide {
             last_attempt: Cell::new(None),
             last_focus_gen: Cell::new(None),
             pending_focus_ring: Cell::new(None),
+            tx_nav_handled: Cell::new(false),
             focus_returns: RefCell::new(Vec::new()),
             pending_focus_return: RefCell::new(None),
             focus_sync: Cell::new(None),
@@ -401,9 +403,12 @@ pub(super) fn consume_nav_effects<Id>(
             NavigationEffect::Popped(id) => popped = Some(id),
             NavigationEffect::WakeAt { due, .. } => tx.wake_at(due),
             NavigationEffect::FocusTop => {
+                let ring = tx.by_keys() || tx.focus_visible();
                 if let Some(s) = slot {
-                    s.pending_focus_ring.set(Some(tx.by_keys() || tx.focus_visible()));
+                    s.pending_focus_ring.set(Some(ring));
+                    s.tx_nav_handled.set(true);
                 }
+                tx.blur();
             }
             NavigationEffect::Pushed(_)
             | NavigationEffect::Replaced { .. }
@@ -452,7 +457,10 @@ pub(super) fn apply_swipe_end_effects<Id>(
             NavigationEffect::Popped(id) => popped = Some(id),
             NavigationEffect::WakeAt { due, .. } => tx.wake_at(due),
             NavigationEffect::FocusTop => {
-                slot.pending_focus_ring.set(Some(tx.by_keys() || tx.focus_visible()));
+                let ring = tx.by_keys() || tx.focus_visible();
+                slot.pending_focus_ring.set(Some(ring));
+                slot.tx_nav_handled.set(true);
+                tx.blur();
             }
             NavigationEffect::Pushed(_)
             | NavigationEffect::Replaced { .. }

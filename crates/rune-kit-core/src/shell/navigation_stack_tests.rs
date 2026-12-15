@@ -601,7 +601,11 @@ fn initial_focus_focus_return_hidden_bar_and_on_pop_override() {
     rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.presented_focus_key(), Some("root-alt"));
+    let override_focus = focused_info(&rt).expect("on_pop explicit focus target must stay focused");
+    assert!(!override_focus.inert && override_focus.path.contains("flow-page-root") && override_focus.focus_visible);
     assert_eq!(latest_announcement(&rt).as_deref(), Some("Root"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("root-alt"), "subsequent frame must keep on_pop focus override");
 }
 
 #[test]
