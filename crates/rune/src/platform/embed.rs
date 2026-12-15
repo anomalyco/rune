@@ -241,7 +241,7 @@ impl LayerHostCore {
         if rt.srgb_blend() == self.renderer.srgb_blend() {
             let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
             crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
-        } else if !self.reblend(rt) {
+        } else if !self.reblend(rt, &mut || {}) {
             let msg = "embedded layer surface could not follow the runtime's blend mode";
             eprintln!("rune: {msg}");
             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback, rt.window_key(), msg);
@@ -687,26 +687,26 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
         let comp = &mut self.compositor;
         if self.core.recover_if_lost(self.rt.core_mut(), None, "before acquire", &mut || if let Some(c) = comp.as_mut() { c.release_gpu(); }) == Some(false) { return false; }
         let has_comp = comp.is_some();
-        let ok = embed_frame::sync_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage, &self.rt.core().instances, has_comp, self.rt.core().has_pending_frame_captures());
+        let ok = apple::sync_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage, &self.rt.core().instances, has_comp, self.rt.core().has_pending_frame_captures());
         if !ok && self.core.recover_if_lost(self.rt.core_mut(), None, "during COPY_SRC sync", &mut || if let Some(c) = comp.as_mut() { c.release_gpu(); }) == Some(true) {
-            return embed_frame::sync_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage, &self.rt.core().instances, has_comp, self.rt.core().has_pending_frame_captures());
+            return apple::sync_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage, &self.rt.core().instances, has_comp, self.rt.core().has_pending_frame_captures());
         }
         ok
     }
     #[cfg(target_vendor = "apple")]
-    fn needs_copy_src_upgrade(&self) -> bool { embed_frame::embed_needs_copy_src_upgrade(&self.core.gpu, self.core.surface.as_ref().map(|a| (&a.config, a.copy_src)), &self.rt.core().instances, self.compositor.is_some(), self.rt.core().has_pending_frame_captures()) }
+    fn needs_copy_src_upgrade(&self) -> bool { apple::embed_needs_copy_src_upgrade(&self.core.gpu, self.core.surface.as_ref().map(|a| (&a.config, a.copy_src)), &self.rt.core().instances, self.compositor.is_some(), self.rt.core().has_pending_frame_captures()) }
     #[cfg(target_vendor = "apple")]
     fn upgrade_copy_src(&mut self) -> bool {
         let comp = &mut self.compositor;
         if self.core.recover_if_lost(self.rt.core_mut(), None, "before COPY_SRC upgrade", &mut || if let Some(c) = comp.as_mut() { c.release_gpu(); }) == Some(false) { return false; }
-        let ok = embed_frame::upgrade_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage);
+        let ok = apple::upgrade_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage);
         if !ok && self.core.recover_if_lost(self.rt.core_mut(), None, "during COPY_SRC upgrade", &mut || if let Some(c) = comp.as_mut() { c.release_gpu(); }) == Some(true) {
-            return embed_frame::upgrade_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage);
+            return apple::upgrade_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage);
         }
         ok
     }
     #[cfg(target_vendor = "apple")]
-    fn settle_copy_src(&mut self) { embed_frame::settle_embed_copy_src(self.core.surface.as_mut().map(|a| (&a.config, &mut a.copy_src)), &self.rt.core().instances, self.compositor.is_some(), self.core.had_pending_captures); }
+    fn settle_copy_src(&mut self) { apple::settle_embed_copy_src(self.core.surface.as_mut().map(|a| (&a.config, &mut a.copy_src)), &self.rt.core().instances, self.compositor.is_some(), self.core.had_pending_captures); }
     fn prepare(&mut self, drawable: wgpu::SurfaceTexture) -> PreparedEmbedFrame {
         #[cfg(target_vendor = "apple")]
         { self.core.had_pending_captures = self.rt.core().has_pending_frame_captures(); }
