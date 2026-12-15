@@ -6,6 +6,7 @@ mod growth;
 mod loops;
 mod reveals;
 mod scrolling;
+mod wrap_glide;
 
 pub(in crate::runtime) use loops::{scene_color, shadow_at_in, shadow_loop_alpha_in};
 pub(in crate::runtime) use scrolling::{
@@ -98,6 +99,7 @@ pub(crate) struct MotionState {
     pub(super) ride_dy: HashMap<NodeId, f32>,
     /// Last wrapped width and live-layout flag of text following an active frame spring.
     pub(in crate::runtime) reflow_widths: HashMap<NodeId, ReflowState>,
+    pub(in crate::runtime) wrap_glides: HashMap<NodeId, wrap_glide::WrapGlide>,
     /// What this frame's commits held at their landing width (`El::hold_landing_width`).
     pub(super) landing_holds: landing_hold::LandingHolds,
     /// Intentional cuts landed on the current frame while tracing (`--trace`).
@@ -170,6 +172,7 @@ impl MotionState {
             fold_headers: HashMap::default(),
             ride_dy: HashMap::default(),
             reflow_widths: HashMap::default(),
+            wrap_glides: HashMap::default(),
             landing_holds: Default::default(),
             landed: Default::default(),
             reveals: HashMap::default(),
@@ -227,6 +230,7 @@ impl MotionState {
         self.ride_dy.retain(|id, _| node_index.contains_key(id));
         shrink_map(&mut self.ride_dy, 16);
         shrink_map(&mut self.reflow_widths, 16);
+        shrink_map(&mut self.wrap_glides, 16);
         self.landing_holds.rest();
         self.landed.rest();
         shrink_map(&mut self.reveals, 32);
@@ -296,6 +300,8 @@ impl MotionState {
             .saturating_add(mb(&self.fold_headers))
             .saturating_add(mb(&self.ride_dy))
             .saturating_add(mb(&self.reflow_widths))
+            .saturating_add(mb(&self.wrap_glides))
+            .saturating_add(self.wrap_glides.values().map(|g| g.retained_bytes()).sum::<usize>())
             .saturating_add(mb(&self.reveals))
             .saturating_add(vb(&self.reveals_kept))
             .saturating_add(vb(&self.matched))

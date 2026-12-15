@@ -2,7 +2,7 @@ use rune::{Color, El, Icon, RichStyle, Span, TextEdit, TextStyle, Tx, el, icon, 
 
 use crate::{Acts, Kit, State, headless};
 
-use super::{ActionButton, EditActs, action_button, editor_input_owned, field_shell, trailing_slot};
+use super::{ActionButton, EditActs, action_button, editor_input_spec, field_shell, trailing_slot};
 
 enum Leading {
     Icon(&'static Icon),
@@ -16,7 +16,7 @@ enum Leading {
 /// are accessibility-only and are not drawn; still pass `.label(..)` on the inner `TextInput` to
 /// name the editor itself for assistive technology.
 pub struct TextInput {
-    edit: TextEdit,
+    pub(super) spec: Box<rune::el::InputSpec>,
     secure: bool,
     label: Option<String>,
     description: Option<String>,
@@ -46,7 +46,7 @@ pub struct TextInput {
 impl TextInput {
     pub fn new(edit: &TextEdit) -> TextInput {
         TextInput {
-            edit: edit.view_snapshot(),
+            spec: rune::el::InputSpec::acquire_snapshot(edit),
             secure: false,
             label: None,
             description: None,
@@ -208,8 +208,8 @@ impl TextInput {
         let m = k.field_metrics();
         let base: f32 = if self.large { m.large_height } else { m.height };
         let height = self.height.map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
-        let (edit_secure, edit_focused) = (self.edit.is_secure(), self.edit.focused);
-        let raw = editor_input_owned(k, self.edit, style, ink, self.placeholder.clone(), hint).grow(1.0).shrink().min_w(0.0);
+        let (edit_secure, edit_focused) = (self.spec.edit.is_secure(), self.spec.edit.focused);
+        let raw = editor_input_spec(k, self.spec, style, ink, self.placeholder.clone(), hint).grow(1.0).shrink().min_w(0.0);
         let field = headless::TextField::wrap(raw)
             .single_line()
             .label_opt(self.label)

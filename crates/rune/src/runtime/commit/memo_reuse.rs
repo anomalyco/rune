@@ -354,7 +354,7 @@ fn reuse_flattened_slice(
     // Clone only `old.input.is_some()` (or rare table-overflow) slots in a `same_path`
     // committing slice so `sync_requested_focus`, `apply`, and `restore_moved_nodes` keep
     // complete prior state while moving all other siblings via zero-alloc `Node::take_moved`.
-    let moved = can_move && !has_input && !has_overflow;
+    let mut moved = can_move && !has_input && !has_overflow;
     let root_taffy = old_slice[0].taffy;
 
     if can_move {
@@ -365,7 +365,10 @@ fn reuse_flattened_slice(
             let n = if has_input && slot.input.is_some() {
                 clone_reused_node(slot, k, new_start, flat.start, parent, el, slot.id, None)
             } else {
-                let mut n = if has_overflow && slot.has_table_overflow() {
+                let mut n = if (has_overflow && slot.has_table_overflow()) || slot.glide_layout().is_some() {
+                    // A departing wrap must survive measurement. This span now
+                    // owns an old node, so clear_old_nodes must drop it.
+                    moved = false;
                     Node::clone_moved(slot)
                 } else {
                     Node::take_moved(slot)

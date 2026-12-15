@@ -270,6 +270,11 @@ impl RuntimeCore {
                 true
             });
         }
+        let motion = &mut self.motion;
+        motion.wrap_glides.retain(|id, g| {
+            self.scene.store().is_animating(*id, prop::FRAME)
+                && self.tree.node_index.get(id).is_some_and(|&i| i < present_len && g.matches(&self.tree.nodes[i]))
+        });
         next_summary.mark_valid(
             self.tree.nodes_gen(),
             present_len,
@@ -358,6 +363,7 @@ impl RuntimeCore {
         }
         self.commit.apply_scratch.prev_summary.scroll = scroll_indices;
         let any_loop = self.prune_detached_tables_from_summary(true, present_len);
+        self.sync_unmount_lifecycle_on_commit();
         self.sync_layer_paint_order(present_len, landed, layer_order_structurally_same);
         self.refresh_modal_index();
         self.tree.built = false;

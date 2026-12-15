@@ -1,17 +1,38 @@
 //! Per-node callback reports a commit keeps between frames: what `El::on_layout`,
-//! `El::on_screen_layout`, `El::on_drawn_layout`, `El::on_visible` and `El::on_mount` last saw.
+//! `El::on_screen_layout`, `El::on_drawn_layout`, `El::on_visible`, `El::on_mount`, and
+//! `El::on_unmount` last saw.
 use super::*;
 
 type LayoutMap = HashMap<NodeId, ([f32; 4], u32)>;
 type DrawnMap = HashMap<NodeId, ([f32; 4], [f32; 4], u32)>;
 type VisibleMap = HashMap<NodeId, visible::VisibleState>;
+type UnmountMap = HashMap<NodeId, ArmedUnmount>;
+
+/// Armed `El::on_unmount` registration for a currently live (non-exiting, non-unmounted) node.
+#[derive(Clone)]
+pub(in crate::runtime) struct ArmedUnmount {
+    pub(in crate::runtime) handler: crate::el::PressFn,
+    pub(in crate::runtime) local_only: bool,
+    pub(in crate::runtime) order: usize,
+    pub(in crate::runtime) key: types::NodeKey,
+    pub(in crate::runtime) path: types::NodePath,
+}
 
 /// One commit's per-node report: what the last frame sent, and the emptied map the next frame
 /// fills. The pair swaps between frames, so a frame reuses the previous frame's allocations.
-#[derive(Default)]
 pub(in crate::runtime) struct Fired<V> {
     last: HashMap<NodeId, V>,
     spare: HashMap<NodeId, V>,
+}
+
+impl<V> Default for Fired<V> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            last: HashMap::default(),
+            spare: HashMap::default(),
+        }
+    }
 }
 
 impl<V> Fired<V> {
@@ -235,6 +256,49 @@ impl CommitState {
         self.mounted_seen = seen;
         prev.clear();
         self.mounted_seen_spare = prev;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn unmount_armed_empty(&self) -> bool {
+        self.unmount_armed.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_unmount_armed(&mut self) -> (UnmountMap, UnmountMap) {
+        self.unmount_armed.take()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_unmount_armed(&mut self, armed: UnmountMap, prev: UnmountMap) {
+        self.unmount_armed.set(armed, prev)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn insert_unmount_armed(&mut self, id: NodeId, armed: ArmedUnmount) {
+        self.unmount_armed.insert_in_place(id, armed)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_pending_unmounts(&self) -> bool {
+        !self.pending_unmounts.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn extend_pending_unmounts(
+        &mut self,
+        batch: impl IntoIterator<Item = ArmedUnmount>,
+    ) {
+        self.pending_unmounts.extend(batch);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_pending_unmounts(&mut self) -> Vec<ArmedUnmount> {
+        std::mem::take(&mut self.pending_unmounts)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_pending_unmounts(&mut self) {
+        self.pending_unmounts.clear();
     }
 
     #[inline]

@@ -3,14 +3,24 @@ name = "rune-a11y"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Rune's owned accessibility tree, text navigation, long-text range model, and native macOS NSAccessibility bridge."
+description = "Rune's owned accessibility tree, text navigation, long-text range model, and native macOS NSAccessibility and Linux AT-SPI2 bridges."
 
 [features]
 default = []
 # Temporary M4-1..M4-3 compatibility bridge converting between `rune-a11y` and `accesskit` 0.25
-# for platforms whose native bridges have not yet been promoted (Windows, Linux, Android).
-# Never enabled on macOS, iOS, or wasm32.
+# for platforms whose native bridges have not yet been promoted (Windows, Android).
+# Never enabled on macOS, Linux, iOS, or wasm32.
 accesskit-compat = ["dep:accesskit"]
+# Native Linux/Unix AT-SPI2 D-Bus bridge (`rune_a11y::linux`), compiled on desktop Unix targets.
+linux = [
+    "dep:async-channel",
+    "dep:async-executor",
+    "dep:async-io",
+    "dep:futures-lite",
+    "dep:serde",
+    "dep:zbus",
+    "dep:zvariant",
+]
 # Native macOS NSAccessibility bridge (`rune_a11y::macos`), compiled only on macOS.
 macos = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 
@@ -47,6 +57,15 @@ objc2-foundation = { workspace = true, optional = true, features = [
     "NSURL",
     "NSValue",
 ] }
+
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
+async-channel = { version = "2", optional = true }
+async-executor = { version = "1", optional = true }
+async-io = { version = "2", optional = true }
+futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
+zvariant = { version = "5", default-features = false, optional = true }
 
 [lints]
 workspace = true

@@ -2,7 +2,7 @@ use rune::{Color, El, Icon, RichStyle, Span, TextEdit, Tx, col, row};
 
 use crate::{Kit, ScrollBarStyle, State, TextAreaMetrics, headless};
 
-use super::{EditActs, editor_input_owned, field_shell};
+use super::{EditActs, editor_input_spec, field_shell};
 
 // `Copy` per-view builder value; boxing would heap-allocate on every view build.
 #[allow(clippy::large_enum_variant)]
@@ -38,7 +38,7 @@ enum AreaScrollBar {
 /// # ;
 /// ```
 pub struct TextArea {
-    edit: TextEdit,
+    pub(super) spec: Box<rune::el::InputSpec>,
     label: Option<String>,
     description: Option<String>,
     placeholder: String,
@@ -63,7 +63,7 @@ pub struct TextArea {
 impl TextArea {
     pub fn new(edit: &TextEdit) -> TextArea {
         TextArea {
-            edit: edit.view_snapshot(),
+            spec: rune::el::InputSpec::acquire_snapshot(edit),
             label: None,
             description: None,
             placeholder: String::new(),
@@ -308,8 +308,8 @@ impl TextArea {
         let red = self.invalid && !disabled && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
-        let edit_focused = self.edit.focused;
-        let raw = editor_input_owned(k, self.edit, style, ink, self.placeholder.clone(), hint)
+        let edit_focused = self.spec.edit.focused;
+        let raw = editor_input_spec(k, self.spec, style, ink, self.placeholder.clone(), hint)
             .w_full()
             .wrap_anywhere();
         let field = headless::TextField::wrap(raw)

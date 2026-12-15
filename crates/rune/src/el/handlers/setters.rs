@@ -198,6 +198,8 @@ impl El {
         [chain_handlers(chain_press_fn)] chain_on_escape_handler(handler: TxHandler) => on_escape;
         /// [`El::on_mount`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
         [handlers] on_mount_handler(handler: TxHandler) => on_mount;
+        /// [`El::on_unmount`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
+        [handlers] on_unmount_handler(handler: TxHandler) => on_unmount;
         /// [`El::on_growth_settled_tx`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
         [handlers] on_growth_settled_handler(handler: TxHandler) => on_growth_settled;
         /// [`El::on_focus_lost`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
@@ -489,6 +491,18 @@ impl El {
     #[inline]
     pub fn on_mount_any(self, f: impl Fn(&mut Tx) + 'static) -> Self {
         self.on_mount_handler(TxHandler::any(f))
+    }
+
+    /// [`El::on_unmount`] for a component that doesn't read the app's state, so it works in any
+    /// app.
+    ///
+    /// Runs once when this element logically unmounts from the live tree (removed or entering an
+    /// exit transition), in the same frame before drawing. Call [`Tx::live_only`] when the handler
+    /// only updates [`Live`](crate::Live) values or cleans up external resources without changing
+    /// what the view renders.
+    #[inline]
+    pub fn on_unmount_any(self, f: impl Fn(&mut Tx) + 'static) -> Self {
+        self.on_unmount_handler(TxHandler::any(f))
     }
 
     /// Runs `f` when an animation on this element started with

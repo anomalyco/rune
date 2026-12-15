@@ -26,6 +26,8 @@ mod atlas;
 mod block;
 mod direction;
 #[doc(hidden)]
+pub mod engine;
+#[doc(hidden)]
 pub mod fonts;
 #[doc(hidden)]
 pub mod icon;

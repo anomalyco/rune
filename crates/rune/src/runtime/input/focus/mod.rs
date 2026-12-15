@@ -194,6 +194,9 @@ pub(in crate::runtime) fn navigates(ev: &KeyEvent) -> bool {
 /// does not mutably borrow (and dirty) a `Tracked<TextEdit>` on unrelated commits.
 fn input_needs_sync(input: &crate::el::InputSpec, focused: bool, sync_single_line: bool) -> bool {
     let m = input.model_flags;
+    if input.access.is_none() {
+        return m.focused != focused || input.edit.focused != focused;
+    }
     m.focused != focused
         || input.edit.focused != focused
         || (!focused && m.composing)

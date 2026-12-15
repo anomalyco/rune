@@ -14,13 +14,10 @@ use super::super::tests_support::ak_node;
 use super::super::tree::{LINE_CLASS, LINES_BOX_CLASS};
 use crate::{Cx, El, Env, Runtime, TextEdit, col, text_input};
 
-const ATSPI_LIB_RS: &str = include_str!("../../../../../vendor/accesskit_atspi_common/src/lib.rs");
-const ATSPI_LONG_TEXT_RS: &str =
-    include_str!("../../../../../vendor/accesskit_atspi_common/src/long_text.rs");
-const ATSPI_NODE_RS: &str = include_str!("../../../../../vendor/accesskit_atspi_common/src/node.rs");
-const ATSPI_ADAPTER_RS: &str =
-    include_str!("../../../../../vendor/accesskit_atspi_common/src/adapter.rs");
-const ATSPI_PATCH: &str = include_str!("../../../../../vendor/accesskit_atspi_common.patch");
+const RUNE_A11Y_LONG_TEXT_RS: &str = include_str!("../../../../rune-a11y/src/long_text.rs");
+const LINUX_WRAPPER_RS: &str = include_str!("../../../../rune-a11y/src/linux/wrapper.rs");
+const LINUX_NODE_TEXT_RS: &str = include_str!("../../../../rune-a11y/src/linux/node_text.rs");
+const LINUX_ADAPTER_RS: &str = include_str!("../../../../rune-a11y/src/linux/adapter.rs");
 
 struct Field {
     edit: TextEdit,
@@ -258,22 +255,16 @@ fn long_secure_field_omits_value_lines_and_selection() {
 }
 
 #[test]
-fn atspi_vendor_carries_long_text_support_and_matches_patch() {
-    assert!(ATSPI_LIB_RS.contains("mod long_text;"));
-    assert!(ATSPI_LONG_TEXT_RS.contains("pub(crate) fn long_text"));
-    assert!(ATSPI_LONG_TEXT_RS.contains("node.is_password_input()"));
-    assert!(ATSPI_LONG_TEXT_RS.contains("pub(crate) fn usv_at_byte"));
-    assert!(ATSPI_LONG_TEXT_RS.contains("pub(crate) fn byte_at_usv"));
-    assert!(ATSPI_NODE_RS.contains("self.0.supports_text_ranges() || long_text(self.0).is_some()"));
-    assert!(ATSPI_NODE_RS.contains("self.0.is_text_input() && self.supports_text()"));
-    assert!(ATSPI_ADAPTER_RS.contains("fn node_selection_state("));
-    assert!(ATSPI_ADAPTER_RS.contains("fn node_text<'a>("));
-    assert!(ATSPI_PATCH.contains("diff --git a/src/long_text.rs b/src/long_text.rs"));
-    assert!(ATSPI_PATCH.contains("diff --git a/src/adapter.rs b/src/adapter.rs"));
-    assert!(ATSPI_PATCH.contains("diff --git a/src/lib.rs b/src/lib.rs"));
-    assert!(ATSPI_PATCH.contains("+mod long_text;"));
-    assert!(ATSPI_PATCH.contains("+        self.0.supports_text_ranges() || long_text(self.0).is_some()"));
-    assert!(ATSPI_PATCH.contains("+fn node_selection_state("));
+fn atspi_bridge_shares_rune_a11y_long_text_support() {
+    assert!(RUNE_A11Y_LONG_TEXT_RS.contains("pub fn long_text<'a>"));
+    assert!(RUNE_A11Y_LONG_TEXT_RS.contains("node.is_password_input()"));
+    assert!(RUNE_A11Y_LONG_TEXT_RS.contains("pub fn usv_with("));
+    assert!(RUNE_A11Y_LONG_TEXT_RS.contains("pub fn checked_from_usv_with("));
+    assert!(LINUX_WRAPPER_RS.contains("self.0.supports_text_ranges() || long_text(self.0).is_some()"));
+    assert!(LINUX_WRAPPER_RS.contains("self.0.is_text_input() && self.supports_text()"));
+    assert!(LINUX_NODE_TEXT_RS.contains("use crate::long_text::"));
+    assert!(LINUX_ADAPTER_RS.contains("fn node_selection_state("));
+    assert!(LINUX_ADAPTER_RS.contains("fn node_text<'a>("));
 }
 
 #[test]
