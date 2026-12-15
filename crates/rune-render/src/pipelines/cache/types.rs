@@ -327,3 +327,61 @@ pub struct CompactGlyphBase {
     pub lcd_gray_shaders: Option<dxbc::Shaders>,
     pub lcd_gray_shaders_precompiled: bool,
 }
+
+/// Maps a render pipeline descriptor label to a stable `'static` key for `PipelineBuildEvent`.
+pub(crate) fn pipeline_label_key(label: Option<&str>) -> &'static str {
+    match label {
+        Some("uber") => "uber",
+        Some("subpixel uber") => "subpixel uber",
+        Some("pinned uber") => "pinned uber",
+        Some("element shader") => "element shader",
+        Some("layer gaussian") => "layer gaussian",
+        Some("layer gaussian axis") => "layer gaussian axis",
+        Some("backdrop blur") => "backdrop blur",
+        Some("backdrop blur composite") => "backdrop blur composite",
+        Some("backdrop blur filter") => "backdrop blur filter",
+        Some("backdrop blur filter composite") => "backdrop blur filter composite",
+        Some("backdrop blit") => "backdrop blit",
+        Some("damage blit") => "damage blit",
+        Some("damage clear") => "damage clear",
+        Some("damage clear transparent") => "damage clear transparent",
+        Some("glyph lcd atlas") => "glyph lcd atlas",
+        Some("compact glyph") => "compact glyph",
+        Some("compact glyph unfaded") => "compact glyph unfaded",
+        Some("compact LCD glyph") => "compact LCD glyph",
+        Some("compact LCD glyph unfaded") => "compact LCD glyph unfaded",
+        Some("compact LCD glyph gray fallback") => "compact LCD glyph gray fallback",
+        Some("rounded corners") => "rounded corners",
+        Some("atlas fill") => "atlas fill",
+        Some("affine layer composite") => "affine layer composite",
+        Some("linear mask layer composite") => "linear mask layer composite",
+        Some("inline cutout leaf") => "inline cutout leaf",
+        Some("motion blur layer composite") => "motion blur layer composite",
+        Some("scroll fade blur pass1") => "scroll fade blur pass1",
+        Some("scroll fade blur composite") => "scroll fade blur composite",
+        Some("drop shadow alpha blur") => "drop shadow alpha blur",
+        Some("drop shadow composite") => "drop shadow composite",
+        Some("blur atlas pass") => "blur atlas pass",
+        Some("blur atlas composite") => "blur atlas composite",
+        Some("alpha conversion") => "alpha conversion",
+        Some("straight alpha") => "straight alpha",
+        Some("premultiplied composition") => "premultiplied composition",
+        Some("scaled backdrop crop composite") => "scaled backdrop crop composite",
+        _ => "render pipeline",
+    }
+}
+
+/// Maps a `wgpu::TextureFormat` to a zero-allocation `'static` name for `LayerTargetAllocEvent`.
+pub(crate) fn texture_format_name(format: wgpu::TextureFormat) -> &'static str {
+    match format {
+        wgpu::TextureFormat::Bgra8Unorm => "Bgra8Unorm",
+        wgpu::TextureFormat::Bgra8UnormSrgb => "Bgra8UnormSrgb",
+        wgpu::TextureFormat::Rgba8Unorm => "Rgba8Unorm",
+        wgpu::TextureFormat::Rgba8UnormSrgb => "Rgba8UnormSrgb",
+        wgpu::TextureFormat::Rgba16Float => "Rgba16Float",
+        wgpu::TextureFormat::Rgb10a2Unorm => "Rgb10a2Unorm",
+        wgpu::TextureFormat::Rgba8Snorm => "Rgba8Snorm",
+        wgpu::TextureFormat::R8Unorm => "R8Unorm",
+        _ => "Other",
+    }
+}

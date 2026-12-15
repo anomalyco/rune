@@ -43,6 +43,7 @@ pub struct CompileJob {
     pub pipeline_layout: wgpu::PipelineLayout,
     pub spec: ShaderSpec,
     pub device_cache: Option<WeakCache>,
+    pub observer_id: Option<u64>,
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
@@ -245,6 +246,7 @@ impl CompileWorker {
             pipeline_layout: pipeline_layout.clone(),
             spec: spec.clone(),
             device_cache,
+            observer_id: crate::build_obs::current_observer_id(),
         };
         super::hooks::register_element_shader_render();
         #[cfg(any(test, feature = "test-hooks"))]
@@ -267,6 +269,7 @@ impl CompileWorker {
                     return Err("element shader previously failed to compile on this device".into());
                 }
             }
+            let _warm_obs = crate::build_obs::enter_warm_thread_for(job.observer_id);
             let built = super::compile_pipeline_checked(
                 &job.device,
                 &job.pipeline_layout,
