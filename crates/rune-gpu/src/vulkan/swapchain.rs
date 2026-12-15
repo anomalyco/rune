@@ -94,6 +94,7 @@ pub(crate) struct AcquireSemSlot {
 
 /// Cycle-free raw handles detached when a `SwapchainGeneration` retires (P0-6, P1-4).
 pub struct SwapchainRetired {
+    pub(crate) surface: vk::SurfaceKHR,
     pub(crate) raw: vk::SwapchainKHR,
     pub(crate) views: Vec<vk::ImageView>,
     pub(crate) semaphores: Vec<vk::Semaphore>,
@@ -119,6 +120,7 @@ impl SwapchainRetired {
 /// Immutable swapchain generation kept alive via `Arc` by every acquired texture (P0-6).
 pub(crate) struct SwapchainGeneration {
     pub(crate) device: Arc<VulkanDeviceShared>,
+    pub(crate) surface: vk::SurfaceKHR,
     pub(crate) raw: vk::SwapchainKHR,
     pub(crate) format: TextureFormat,
     pub(crate) extent: vk::Extent2D,
@@ -158,6 +160,7 @@ impl Drop for SwapchainGeneration {
         }
         sems.append(&mut self.present_semaphores);
         let retired = SwapchainRetired {
+            surface: self.surface,
             raw: core::mem::replace(&mut self.raw, vk::SwapchainKHR::null()),
             views: core::mem::take(&mut self.views),
             semaphores: sems,
@@ -440,6 +443,7 @@ impl VulkanSwapchain {
         Ok(Self {
             generation: Arc::new(SwapchainGeneration {
                 device: Arc::clone(device),
+                surface,
                 raw: final_raw,
                 format: config.format,
                 extent,

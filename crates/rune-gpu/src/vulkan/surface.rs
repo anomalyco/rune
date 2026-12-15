@@ -4,13 +4,13 @@
 //! Wayland surface creation never `.expect()` panics when `vkCreateWaylandSurfaceKHR` fails.
 
 use core::time::Duration;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use ash::{khr, vk};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
-use super::VulkanError;
-use super::device::VulkanDevice;
+use super::{VulkanError, lock_unpoison};
+use super::device::{VulkanDevice, VulkanDeviceShared};
 use super::sync::VulkanQueue;
 use super::instance::{VulkanAdapter, VulkanInstance, VulkanInstanceShared};
 use super::swapchain::{AcquireOutcome, VulkanSurfaceTexture, VulkanSwapchain};
@@ -24,6 +24,7 @@ pub struct VulkanSurface {
     instance: Arc<VulkanInstanceShared>,
     raw: vk::SurfaceKHR,
     swapchain: Mutex<Option<VulkanSwapchain>>,
+    configured_devices: Mutex<Vec<Weak<VulkanDeviceShared>>>,
 }
 
 impl VulkanInstance {
@@ -146,6 +147,7 @@ impl VulkanInstance {
             instance: Arc::clone(&self.shared),
             raw,
             swapchain: Mutex::new(None),
+            configured_devices: Mutex::new(Vec::new()),
         })
     }
 
@@ -167,6 +169,7 @@ impl VulkanInstance {
             instance: Arc::clone(&self.shared),
             raw,
             swapchain: Mutex::new(None),
+            configured_devices: Mutex::new(Vec::new()),
         })
     }
 }
@@ -304,6 +307,15 @@ impl VulkanSurface {
         })
     }
 
+    fn record_configured_device(&self, device: &Arc<VulkanDeviceShared>) {
+        let weak = Arc::downgrade(device);
+        let mut devs = lock_unpoison(&self.configured_devices);
+        devs.retain(|w| w.strong_count() > 0);
+        if !devs.iter().any(|w| Weak::ptr_eq(w, &weak)) {
+            devs.push(weak);
+        }
+    }
+
     /// Configures or reconfigures the active `VkSwapchainKHR` on `device`.
     pub fn configure(
         &self,
@@ -313,7 +325,8 @@ impl VulkanSurface {
         if !Arc::ptr_eq(&self.instance, &device.shared.instance) {
             return Err(VulkanError::InvalidArgument("surface and device belong to different Vulkan instances"));
         }
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
+        self.record_configured_device(&device.shared);
+        let mut slot = lock_unpoison(&self.swapchain);
         let old = slot.take();
         drop(slot);
 
@@ -397,14 +410,28 @@ impl VulkanSurface {
 
 impl Drop for VulkanSurface {
     fn drop(&mut self) {
-        // Destroy swapchain before `vkDestroySurfaceKHR` per Vulkan spec.
-        if let Ok(mut slot) = self.swapchain.lock() {
-            let old = slot.take();
-            drop(slot);
-            drop(old);
+        // Take and drop the active swapchain outside the lock so it retires onto its device first.
+        let old = {
+            let mut slot = lock_unpoison(&self.swapchain);
+            slot.take()
+        };
+        drop(old);
+
+        // Drain and destroy every retired swapchain generation associated with `self.raw` on every
+        // live configured device before calling `vkDestroySurfaceKHR`.
+        let devices = {
+            let mut devs = lock_unpoison(&self.configured_devices);
+            core::mem::take(&mut *devs)
+        };
+        for weak in devices {
+            if let Some(dev) = weak.upgrade() {
+                dev.sync.drain_surface_swapchains(&dev, self.raw);
+            }
         }
+
         if let Some(loader) = self.instance.surface_loader.as_ref() {
-            // SAFETY: swapchain is already destroyed and `self.raw` belongs to `self.instance`.
+            // SAFETY: all swapchain generations for `self.raw` on every configured device have
+            // been drained and destroyed, and `self.raw` belongs to `self.instance`.
             unsafe { loader.destroy_surface(self.raw, None) };
         }
     }
