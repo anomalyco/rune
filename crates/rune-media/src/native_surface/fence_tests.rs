@@ -265,6 +265,162 @@ mod waiter_tests {
         assert!(!waiter.is_spawned());
         assert!(started.elapsed() < Duration::from_secs(2), "stop() hung on unsignaled fence");
     }
+
+    #[test]
+    fn deferred_waiter_is_idle_and_stop_retires_thread() {
+        let mut waiter = DeferredWaiter::default();
+        assert!(waiter.is_idle());
+        assert!(!waiter.is_spawned());
+
+        let surface = NativeSurface::new();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        surface.set_waker(std::sync::Arc::new(move || {
+            woke_tx.send(()).ok();
+        }));
+        surface.push_bytes(synthetic(8, 8, 1), 1).unwrap();
+        // Drain the wake fired by `push_bytes` so `woke_rx` below observes only `note_fence_ready`.
+        woke_rx.recv_timeout(WAIT).expect("push_bytes wake");
+        assert!(woke_rx.try_recv().is_err());
+        let frame = surface.latest().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        waiter.watch(
+            surface.key(),
+            surface.clone(),
+            &frame,
+            Box::new(move |_| {
+                entered_tx.send(()).ok();
+                release_rx.recv().ok();
+                PollStatus::Ready
+            }),
+        );
+        entered_rx.recv_timeout(WAIT).expect("entered wait step");
+        assert!(waiter.is_spawned());
+        assert!(!waiter.is_idle());
+
+        release_tx.send(()).ok();
+        woke_rx.recv_timeout(WAIT).expect("surface woken after Ready");
+        let deadline = rune_core::time::now() + WAIT;
+        while !waiter.is_idle() && rune_core::time::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(waiter.is_idle());
+        waiter.stop();
+        assert!(!waiter.is_spawned());
+        assert!(waiter.is_idle());
+    }
+
+    #[test]
+    fn deferred_waiter_retain_surfaces_cancels_in_flight_wait_without_requeueing() {
+        let mut waiter = DeferredWaiter::default();
+        // 1. In-flight Pending poll cancelled by retain_surfaces is discarded, not re-queued.
+        let s_pending = NativeSurface::new();
+        s_pending.push_bytes(synthetic(8, 8, 1), 1).unwrap();
+        let f_pending = s_pending.latest().unwrap();
+        let polls = std::sync::Arc::new(AtomicUsize::new(0));
+        let polls_c = polls.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        waiter.watch(
+            s_pending.key(),
+            s_pending.clone(),
+            &f_pending,
+            Box::new(move |_| {
+                polls_c.fetch_add(1, Ordering::SeqCst);
+                entered_tx.send(()).ok();
+                release_rx.recv().ok();
+                PollStatus::Pending
+            }),
+        );
+        entered_rx.recv_timeout(WAIT).expect("entered pending wait");
+        waiter.retain_surfaces(|_| false);
+        release_tx.send(()).ok();
+        let deadline = rune_core::time::now() + WAIT;
+        while !waiter.is_idle() && rune_core::time::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(waiter.is_idle(), "cancelled in-flight Pending wait must not re-queue");
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+        // 2. In-flight Ready poll cancelled by retain_surfaces discards note_fence_ready.
+        let s_ready = NativeSurface::new();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        s_ready.set_waker(std::sync::Arc::new(move || {
+            woke_tx.send(()).ok();
+        }));
+        s_ready.push_bytes(synthetic(8, 8, 2), 2).unwrap();
+        woke_rx.recv_timeout(WAIT).expect("push_bytes wake");
+        let rev_before = s_ready.revision();
+        let f_ready = s_ready.latest().unwrap();
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        let (release2_tx, release2_rx) = mpsc::channel();
+        waiter.watch(
+            s_ready.key(),
+            s_ready.clone(),
+            &f_ready,
+            Box::new(move |_| {
+                entered2_tx.send(()).ok();
+                release2_rx.recv().ok();
+                PollStatus::Ready
+            }),
+        );
+        entered2_rx.recv_timeout(WAIT).expect("entered ready wait");
+        waiter.retain_surfaces(|_| false);
+        release2_tx.send(()).ok();
+        let deadline2 = rune_core::time::now() + WAIT;
+        while !waiter.is_idle() && rune_core::time::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(waiter.is_idle());
+        assert_eq!(s_ready.revision(), rev_before, "cancelled Ready wait must not bump revision");
+        assert!(woke_rx.try_recv().is_err(), "cancelled Ready wait must not wake surface");
+    }
+
+    #[test]
+    fn deferred_waiter_retire_when_idle_detaches_in_flight_and_exits_after_drain() {
+        let mut waiter = DeferredWaiter::default();
+        let surface = NativeSurface::new();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        surface.set_waker(std::sync::Arc::new(move || {
+            woke_tx.send(()).ok();
+        }));
+        surface.push_bytes(synthetic(8, 8, 1), 1).unwrap();
+        woke_rx.recv_timeout(WAIT).expect("push_bytes wake");
+        let frame = surface.latest().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        waiter.watch(
+            surface.key(),
+            surface.clone(),
+            &frame,
+            Box::new(move |_| {
+                entered_tx.send(()).ok();
+                release_rx.recv().ok();
+                PollStatus::Ready
+            }),
+        );
+        entered_rx.recv_timeout(WAIT).expect("entered wait");
+        assert!(!waiter.retire_when_idle(), "in-flight waiter must defer retirement");
+        assert!(!waiter.has_join_handle(), "in-flight retire_when_idle must detach handle");
+        assert!(waiter.is_spawned());
+
+        release_tx.send(()).ok();
+        woke_rx.recv_timeout(WAIT).expect("fence ready wake");
+        let deadline = rune_core::time::now() + WAIT;
+        while waiter.is_spawned() && rune_core::time::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!waiter.is_spawned(), "detached waiter must exit once queue drains");
+
+        // A later watch cleanly respawns a fresh waiter thread.
+        surface.push_bytes(synthetic(8, 8, 2), 2).unwrap();
+        woke_rx.recv_timeout(WAIT).expect("second push_bytes wake");
+        let frame2 = surface.latest().unwrap();
+        waiter.watch(surface.key(), surface.clone(), &frame2, Box::new(|_| PollStatus::Ready));
+        woke_rx.recv_timeout(WAIT).expect("respawned waiter fires ready wake");
+        waiter.stop();
+        assert!(!waiter.is_spawned());
+    }
 }
 
 #[cfg(target_os = "windows")]

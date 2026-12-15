@@ -651,11 +651,12 @@ impl WindowFrame<'_> {
                 false
             }
         };
-        #[cfg(not(target_os = "macos"))]
-        let _ = settled_idle;
-        #[cfg(target_os = "macos")]
         if settled_idle {
+            #[cfg(target_os = "macos")]
             self.settle_drawable_count_idle();
+            if let Some((_, renderer)) = self.host.gpu.as_mut() {
+                renderer.core.trim_unused_surfaces();
+            }
         }
         if let Some(l) = self.host.win.as_ref() {
             self.host.meter.set_pacing(l.pacing_state(pacing_moving));

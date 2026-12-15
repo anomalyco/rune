@@ -427,6 +427,10 @@ impl SurfaceRenderer {
             self.draws.retain(|p| p.surface.key() != key);
             tracked.retain(|t| t.key != key);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.draws.is_empty() && !self.importer.has_pending_submit() {
+            self.completion.retire_when_idle();
+        }
         let should_trim = {
             let ex = self.staging.get_or_insert_with(Default::default);
             let quiet = ex

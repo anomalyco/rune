@@ -171,9 +171,10 @@ impl ByteRingPool {
             })
     }
 
-    /// Shrinks idle or unshown surfaces' rings down to 1 resident slot while preserving actively
-    /// leased (`in_use.strong_count() > 0`) slots, pushing evicted primary textures to
-    /// `evicted_out` so `Prepared::binds` releases their bind groups from VRAM.
+    /// Shrinks idle shown surfaces' rings down to 1 resident slot and unshown uncached rings down
+    /// to 0 while preserving actively leased (`in_use.strong_count() > 0`) or cached slots,
+    /// pushing evicted primary textures to `evicted_out` so `Prepared::binds` releases their bind
+    /// groups from VRAM.
     pub(in crate::native_surface::pipeline) fn trim_unused(
         &mut self,
         current_frame_gen: u64,
@@ -183,10 +184,11 @@ impl ByteRingPool {
     ) {
         self.scratch = Vec::new();
         for ring in &mut self.rings {
-            if is_shown(ring.surface) && ring.last_import_frame_gen >= current_frame_gen {
+            let shown = is_shown(ring.surface);
+            if shown && ring.last_import_frame_gen >= current_frame_gen {
                 continue;
             }
-            if ring.slots.len() <= 1 {
+            if shown && ring.slots.len() <= 1 {
                 continue;
             }
             let pinned_count = ring
@@ -194,7 +196,7 @@ impl ByteRingPool {
                 .iter()
                 .filter(|s| s.in_use.strong_count() > 0 || is_cached_tex(&s.textures[0]))
                 .count();
-            let mut idle_to_keep = usize::from(pinned_count == 0);
+            let mut idle_to_keep = usize::from(shown && pinned_count == 0);
             let before = ring.slots.len();
             ring.slots.retain(|slot| {
                 if slot.in_use.strong_count() > 0 || is_cached_tex(&slot.textures[0]) {
@@ -212,6 +214,8 @@ impl ByteRingPool {
                 ring.transitions.clear();
             }
         }
+        self.rings.retain(|ring| !ring.slots.is_empty());
+        self.rings.shrink_to_fit();
     }
 
     pub(in crate::native_surface::pipeline) fn idle_residency(&self) -> (u64, u32) {

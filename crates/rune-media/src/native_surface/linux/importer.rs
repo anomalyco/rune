@@ -127,6 +127,25 @@ impl Importer {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.reads.is_idle()
+            && self.pending_copy.is_none()
+            && self.pending_batch.is_empty()
+            && self.pending_wait_sems.is_empty()
+    }
+
+    pub(crate) fn retire_when_idle(&mut self) -> bool {
+        if self.pending_copy.is_none()
+            && self.pending_batch.is_empty()
+            && self.pending_wait_sems.is_empty()
+        {
+            self.reads.retire_when_idle()
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn stop(&mut self) {
         self.reads.stop();
     }
@@ -171,7 +190,7 @@ impl Importer {
             }
         }
         acquire::finish_wait_semaphores(
-            &self.reads,
+            &mut self.reads,
             &self.device,
             READ_TIMEOUT,
             submission,
