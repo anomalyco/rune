@@ -632,6 +632,7 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::ShaderStatus(_, hash, _) => format!("shader_status {hash:#x}"),
             Read::NetworkStatus(..) => "network_status".into(),
             Read::ClockGeneration(..) => "clock_generation".into(),
+            Read::ExternalGeneration(..) => "external_generation".into(),
             Read::WallWake(..) => "wall_wake".into(),
             Read::SystemChrome(..) => "system_chrome".into(),
             Read::ShortcutsInhibitStatus(..) => "shortcuts_inhibit_status".into(),

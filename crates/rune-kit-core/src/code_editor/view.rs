@@ -98,11 +98,8 @@ impl CodeEditor {
         // Compute wrap width and gutter/active-line plan only when needed.
         let lang = self.language.as_deref();
         let model_id = self.lens.is_some().then(|| edit.model_id());
-        let call_site_key = self.surface.site_key(lang, self.highlight_key, None);
-        let base_site_key = match model_id {
-            Some(id) => self.surface.site_key(lang, self.highlight_key, Some(id)),
-            None => call_site_key,
-        };
+        let call_site_key = self.surface.layout_site_key();
+        let base_site_key = self.surface.site_key(lang, self.highlight_key, model_id);
         let is_secure = edit.is_secure();
         let line_fills = std::mem::take(&mut self.surface.line_fills);
         let project_line_fills_on = self.surface.line_fills_include_gutter && !is_secure && !line_fills.is_empty();

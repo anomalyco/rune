@@ -135,7 +135,7 @@ pub use cached::{PairHasher, build_scope, build_scope_pass, cached, current_memo
 #[doc(hidden)]
 #[inline]
 pub fn track_generation(cell: &Rc<std::cell::Cell<u64>>) {
-    reads::read_clock_generation(cell, cell.get());
+    reads::read_external_generation(cell, cell.get());
 }
 pub use key::IntoMemoKey;
 pub use reads::{

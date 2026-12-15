@@ -16,6 +16,7 @@ mod dep_scratch;
 
 pub(crate) use api::{
     read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
+    read_external_generation,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
     read_network_status, read_popup_open, read_selection, read_shader_status,
     read_shortcuts_inhibit_status, read_system_chrome, read_unoccluded_viewport_size,
@@ -68,6 +69,8 @@ pub(super) enum Read {
     NetworkStatus(Rc<Cell<crate::NetworkStatus>>, crate::NetworkStatus),
     /// A `Cx::clock_generation` read: its live shared generation cell and the value it returned.
     ClockGeneration(Rc<Cell<u64>>, u64),
+    /// An external `memo::track_generation` read: its live shared generation cell and the value it returned.
+    ExternalGeneration(Rc<Cell<u64>>, u64),
     /// A `Cx::wake_at_wall_time` / `Cx::wake_at_unix` request: the live wall-time cell and the
     /// armed wall-clock deadline (nanoseconds since `UNIX_EPOCH`). Holds until wall time reaches
     /// the deadline, and replays the deadline toward the enclosing view on memo reuse.
@@ -98,6 +101,7 @@ impl PartialEq for Read {
             (Read::ShaderStatus(a, ha, sa), Read::ShaderStatus(b, hb, sb)) => a.ptr_eq(b) && ha == hb && sa == sb,
             (Read::NetworkStatus(a, x), Read::NetworkStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::ClockGeneration(a, x), Read::ClockGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::ExternalGeneration(a, x), Read::ExternalGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::WallWake(a, x), Read::WallWake(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::SystemChrome(a, x), Read::SystemChrome(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::ShortcutsInhibitStatus(a, x), Read::ShortcutsInhibitStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
@@ -136,6 +140,7 @@ impl Seen {
             Read::ShaderStatus(cell, hash, status) => cell.get(*hash) == *status,
             Read::NetworkStatus(cell, value) => cell.get() == *value,
             Read::ClockGeneration(cell, generation) => cell.get() == *generation,
+            Read::ExternalGeneration(cell, generation) => cell.get() == *generation,
             Read::WallWake(cell, deadline_ns) => cell.get() < *deadline_ns,
             Read::SystemChrome(cell, value) => cell.get() == *value,
             Read::ShortcutsInhibitStatus(cell, value) => cell.get() == *value,
@@ -176,6 +181,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::ShaderStatus(_, hash, _) => crate::runtime::note_shader_read(&mut replayed.shader_statuses, *hash),
             Read::NetworkStatus(..) => replayed.network_status = true,
             Read::ClockGeneration(..) => replayed.clock_generation = true,
+            Read::ExternalGeneration(..) => {}
             Read::WallWake(_, deadline_ns) => {
                 replayed.wall_wake = Some(match replayed.wall_wake {
                     Some(cur) => cur.min(*deadline_ns),
@@ -378,6 +384,7 @@ impl Reads {
                 | Read::ShaderStatus(..)
                 | Read::NetworkStatus(..)
                 | Read::ClockGeneration(..)
+                | Read::ExternalGeneration(..)
                 | Read::WallWake(..)
                 | Read::SystemChrome(..)
                 | Read::ShortcutsInhibitStatus(..) => {}

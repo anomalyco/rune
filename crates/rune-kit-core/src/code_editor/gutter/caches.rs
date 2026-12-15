@@ -28,6 +28,7 @@ struct CachedWrapWidth {
 struct WrapSiteState {
     cached: Cell<Option<CachedWrapWidth>>,
     planned_pending: Cell<bool>,
+    layout_site: Cell<Option<u64>>,
     generation: Rc<Cell<u64>>,
 }
 
@@ -36,6 +37,7 @@ impl WrapSiteState {
         Self {
             cached: Cell::new(cached),
             planned_pending: Cell::new(false),
+            layout_site: Cell::new(None),
             generation: Rc::new(Cell::new(0)),
         }
     }
@@ -154,18 +156,41 @@ impl GutterCaches {
         self.wrap_rows.trim_unused_at(commit_gen);
     }
 
-    /// Assigns a per-instance site key within the current runtime commit and tracks per-call-site
-    /// occupancy so sibling editors/views never collide while single-editor `TextEdit` replacements
-    /// keep their settled width.
-    pub(crate) fn claim_site_key(&mut self, call_site: u64, base_site: u64) -> u64 {
+    /// Assigns a per-instance site key within the current runtime commit so sibling editors/views
+    /// sharing a helper call site never collide.
+    pub(crate) fn claim_site_key(&mut self, _call_site: u64, base_site: u64) -> u64 {
         let commit_gen = rune::runtime_commit_generation();
         if commit_gen == 0 {
             return base_site;
         }
-        if !self.call_sites.contains_key(&call_site) && self.call_sites.len() >= MAX_WRAP_WIDTHS {
+        if commit_gen != self.claim_gen {
+            self.claim_gen = commit_gen;
+            self.claimed_ordinals.clear();
+        }
+        let next = self.claimed_ordinals.entry(base_site).or_insert(0);
+        let ordinal = *next;
+        *next = next.saturating_add(1);
+        if ordinal == 0 {
+            base_site
+        } else {
+            crate::syntax::hash_of((base_site, ordinal))
+        }
+    }
+
+    /// Associates `site` with its stable mounted `layout_site` identity and tracks per-commit
+    /// occupancy so single-instance swaps (`.label()`, `.cache_key()`, `.language()`, `TextEdit`
+    /// replacement) keep their settled width while 2+ siblings remain strictly isolated.
+    pub(crate) fn bind_layout_site(&mut self, site: u64, layout_site: u64) {
+        let state = self.ensure_site_state(site);
+        state.layout_site.set(Some(layout_site));
+        let commit_gen = rune::runtime_commit_generation();
+        if commit_gen == 0 {
+            return;
+        }
+        if !self.call_sites.contains_key(&layout_site) && self.call_sites.len() >= MAX_WRAP_WIDTHS {
             self.call_sites.retain(|_, s| s.last_pin.as_ref().is_some_and(|w| w.strong_count() > 0));
         }
-        let slot = self.call_sites.entry(call_site).or_insert_with(|| CallSiteSlot {
+        let slot = self.call_sites.entry(layout_site).or_insert_with(|| CallSiteSlot {
             commit_gen,
             current_count: 0,
             prev_count: 0,
@@ -186,38 +211,24 @@ impl GutterCaches {
             }
             slot.last_pin = None;
         }
-
-        if commit_gen != self.claim_gen {
-            self.claim_gen = commit_gen;
-            self.claimed_ordinals.clear();
-        }
-        let next = self.claimed_ordinals.entry(base_site).or_insert(0);
-        let ordinal = *next;
-        *next = next.saturating_add(1);
-        if ordinal == 0 {
-            base_site
-        } else {
-            crate::syntax::hash_of((base_site, ordinal))
-        }
     }
 
     /// Pins `site` in the wrap-width table for the lifetime of a mounted layout observer, seeding
-    /// or freshening from the call site's newest single-instance observation when `call_site` has
-    /// at most one active instance.
+    /// or freshening from its mounted layout site's newest single-instance observation when at
+    /// most one instance is active at that site.
     pub(crate) fn pin_wrap_width_for_call_site(&mut self, site: u64, call_site: u64) -> WrapWidthPin {
         let state = self.ensure_site_state(site);
-        if let Some(slot) = self.call_sites.get_mut(&call_site)
+        let fallback_site = state.layout_site.get().unwrap_or(call_site);
+        if let Some(slot) = self.call_sites.get_mut(&fallback_site)
             && slot.is_single()
         {
-            if site != call_site {
-                let cur = state.cached.get().filter(|e| e.seq >= slot.cleared_seq);
-                match (cur, slot.last_single) {
-                    (_, Some(fallback)) if cur.is_none_or(|e| fallback.seq > e.seq) => {
-                        state.cached.set(Some(fallback));
-                    }
-                    (None, None) => state.cached.set(None),
-                    _ => {}
+            let cur = state.cached.get().filter(|e| e.seq >= slot.cleared_seq);
+            match (cur, slot.last_single) {
+                (_, Some(fallback)) if cur.is_none_or(|e| fallback.seq > e.seq) => {
+                    state.cached.set(Some(fallback));
                 }
+                (None, None) => state.cached.set(None),
+                _ => {}
             }
             slot.last_pin = Some(Rc::downgrade(&state));
         }
@@ -232,22 +243,20 @@ impl GutterCaches {
         Some(adjust_for_chrome(entry, gutter_width, pad_x2))
     }
 
-    /// Like [`Self::wrap_width_for_chrome`], comparing `site`'s entry against `call_site`'s newest
-    /// single-instance observation (`max seq`) when `call_site` had at most one instance across the
-    /// prior and current commits, and tracking the active memo/region dependency on the site's
-    /// generation cell.
+    /// Like [`Self::wrap_width_for_chrome`], comparing `site`'s entry against `layout_site`'s
+    /// newest single-instance observation (`max seq`) when `layout_site` had at most one instance
+    /// across the prior and current commits, and tracking the active memo/region dependency on
+    /// the site's generation cells.
     pub(crate) fn wrap_width_for_chrome_with_fallback(
         &mut self,
         site: u64,
-        call_site: u64,
+        layout_site: u64,
         gutter_width: f32,
         pad_x2: f32,
     ) -> Option<f32> {
         let state = self.ensure_site_state(site);
         rune::memo::track_generation(&state.generation);
-        let single_slot = (site != call_site)
-            .then(|| self.call_sites.get(&call_site).filter(|s| s.is_single()))
-            .flatten();
+        let single_slot = self.call_sites.get(&layout_site).filter(|s| s.is_single());
         if let Some(slot) = single_slot {
             rune::memo::track_generation(&slot.generation);
         }
@@ -317,7 +326,8 @@ impl GutterCaches {
         let Some((entry, was_pending)) = self.record_wrap_width_entry(site, text_width, gutter_width, pad_x2) else {
             return false;
         };
-        if let Some(slot) = self.call_sites.get_mut(&call_site)
+        let fallback_site = self.wrap_widths.get(&site).and_then(|s| s.layout_site.get()).unwrap_or(call_site);
+        if let Some(slot) = self.call_sites.get_mut(&fallback_site)
             && slot.is_single()
         {
             let prev_single = slot.last_single.replace(entry);
@@ -330,16 +340,19 @@ impl GutterCaches {
         was_pending
     }
 
-    /// Clears any cached wrap width for `site` (and `call_site`'s single-instance fallback when
-    /// single-occupancy) while keeping the site's pin intact.
+    /// Clears any cached wrap width for `site` (and its mounted layout site's single-instance
+    /// fallback when single-occupancy) while keeping the site's pin intact.
     pub(crate) fn clear_wrap_width_for_call_site(&mut self, site: u64, call_site: u64) {
-        if let Some(state) = self.wrap_widths.get(&site)
-            && state.cached.replace(None).is_some()
-        {
-            state.bump_generation();
-        }
+        let fallback_site = if let Some(state) = self.wrap_widths.get(&site) {
+            if state.cached.replace(None).is_some() {
+                state.bump_generation();
+            }
+            state.layout_site.get().unwrap_or(call_site)
+        } else {
+            call_site
+        };
         let seq = self.bump_seq();
-        if let Some(slot) = self.call_sites.get_mut(&call_site)
+        if let Some(slot) = self.call_sites.get_mut(&fallback_site)
             && slot.is_single()
         {
             if slot.last_single.take().is_some() {

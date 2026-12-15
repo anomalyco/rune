@@ -887,3 +887,66 @@ fn wrapped_editor_and_code_view_inside_memo_settle_on_mount_without_width_change
     .join()
     .unwrap();
 }
+
+#[test]
+fn label_and_cache_key_swap_at_unchanged_geometry_keeps_wrapped_numbering() {
+    std::thread::spawn(|| {
+        const DOC: &str = "short line\nthis second line is long enough to wrap across multiple visual rows inside a three hundred point column\nthird line";
+
+        // 1. Mounted wrapped CodeEditor swapping .label() and .cache_key() at unchanged geometry.
+        struct EdApp { code: TextEdit, label: &'static str, cache_key: u64, builds: Rc<Cell<usize>> }
+        fn ed_view(s: &EdApp, _: &mut Cx<EdApp>) -> El {
+            s.builds.set(s.builds.get() + 1);
+            row().w_full().child(
+                col().w(300.0).child(
+                    CodeEditor::new(&s.code).plain().width(None).wrap(true).line_numbers(true)
+                        .label(s.label).cache_key(s.cache_key)
+                        .on_edit(|st: &mut EdApp| &mut st.code)
+                        .build(&Kit::neutral(true)),
+                ),
+            )
+        }
+        let ed_builds = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(
+            EdApp { code: TextEdit::new(DOC), label: "Alpha", cache_key: 1, builds: Rc::clone(&ed_builds) },
+            ed_view, (800.0, 400.0), Env::new(true, 1.0),
+        );
+        rt.frame(0.0); rt.frame(1.0 / 60.0); rt.settle_all(); rt.frame(2.0 / 60.0);
+        let settled = find(&rt, "gutter-numbers").and_then(|e| e.text).expect("CodeEditor gutter");
+        assert!(settled.contains("2\n\n"), "settled CodeEditor must wrap before swap, got: {settled:?}");
+        ed_builds.set(0);
+        rt.update(|s, tx| { s.label = "Beta"; s.cache_key = 2; tx.instant(); });
+        for step in 3..6 { rt.frame(step as f64 / 60.0); }
+        assert_eq!(find(&rt, "gutter-numbers").and_then(|e| e.text).as_deref(), Some(settled.as_str()));
+        assert_eq!(ed_builds.get(), 1, "CodeEditor label/cache_key swap must resolve in 1 commit");
+        drop(rt);
+
+        // 2. Mounted wrapped CodeView swapping .label() and .cache_key() at unchanged geometry.
+        struct CvApp { src: String, label: &'static str, cache_key: u64, builds: Rc<Cell<usize>> }
+        fn cv_view(s: &CvApp, _: &mut Cx<CvApp>) -> El {
+            s.builds.set(s.builds.get() + 1);
+            row().w_full().child(
+                col().w(300.0).child(
+                    CodeView::new(&s.src).plain().width(None).wrap(true).line_numbers(true)
+                        .label(s.label).cache_key(s.cache_key)
+                        .build(&Kit::neutral(true)),
+                ),
+            )
+        }
+        let cv_builds = Rc::new(Cell::new(0));
+        let mut cv_rt = Runtime::new(
+            CvApp { src: DOC.to_string(), label: "Alpha", cache_key: 1, builds: Rc::clone(&cv_builds) },
+            cv_view, (800.0, 400.0), Env::new(true, 1.0),
+        );
+        cv_rt.frame(0.0); cv_rt.frame(1.0 / 60.0); cv_rt.settle_all(); cv_rt.frame(2.0 / 60.0);
+        let cv_settled = find(&cv_rt, "gutter-numbers").and_then(|e| e.text).expect("CodeView gutter");
+        assert!(cv_settled.contains("2\n\n"), "settled CodeView must wrap before swap, got: {cv_settled:?}");
+        cv_builds.set(0);
+        cv_rt.update(|s, tx| { s.label = "Beta"; s.cache_key = 2; tx.instant(); });
+        for step in 3..6 { cv_rt.frame(step as f64 / 60.0); }
+        assert_eq!(find(&cv_rt, "gutter-numbers").and_then(|e| e.text).as_deref(), Some(cv_settled.as_str()));
+        assert_eq!(cv_builds.get(), 1, "CodeView label/cache_key swap must resolve in 1 commit");
+    })
+    .join()
+    .unwrap();
+}

@@ -69,6 +69,11 @@ pub(crate) fn read_clock_generation(cell: &Rc<Cell<u64>>, generation: u64) {
     record(|| Read::ClockGeneration(Rc::clone(cell), generation));
 }
 
+/// Records an external generation-cell read for the memo building, if any.
+pub(crate) fn read_external_generation(cell: &Rc<Cell<u64>>, generation: u64) {
+    record(|| Read::ExternalGeneration(Rc::clone(cell), generation));
+}
+
 /// Records a `Cx::wake_at_wall_time` / `Cx::wake_at_unix` request for the memo building, if any.
 pub(crate) fn read_wall_wake(cell: &Rc<Cell<i128>>, deadline_ns: i128) {
     record(|| Read::WallWake(Rc::clone(cell), deadline_ns));

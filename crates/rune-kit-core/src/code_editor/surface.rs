@@ -109,7 +109,21 @@ impl CodeSurfaceOpts {
         }
     }
 
-    pub(crate) fn site_key(&self, language: Option<&str>, highlight_key: Option<u64>, model_id: Option<u64>) -> u64 {
+    /// Stable mounted layout-site identity independent of accessibility labels, cache keys,
+    /// syntax configuration, and buffer `model_id`, so swapping those properties at unchanged
+    /// element geometry preserves the last observed wrap width on single-instance sites.
+    pub(crate) fn layout_site_key(&self) -> u64 {
+        hash_of((
+            self.site.file(),
+            self.site.line(),
+            self.site.column(),
+            rune::memo::current_memo_site_id(),
+            self.key.as_deref(),
+            self.width.map(f32::to_bits),
+        ))
+    }
+
+    pub(crate) fn site_key(&self, _language: Option<&str>, _highlight_key: Option<u64>, model_id: Option<u64>) -> u64 {
         hash_of((
             self.site.file(),
             self.site.line(),
@@ -117,10 +131,7 @@ impl CodeSurfaceOpts {
             rune::memo::current_memo_site_id(),
             self.key.as_deref(),
             self.cache_key,
-            highlight_key,
             model_id,
-            self.label.as_deref(),
-            language,
             self.width.map(f32::to_bits),
         ))
     }
@@ -172,10 +183,13 @@ impl CodeSurfaceOpts {
             return ResolvedWrapWidth { wrap_width: Some(w), confirmed: false, expected_gutter_w, pad_x2 };
         }
         if let Some(slot) = gutter_slot {
+            let layout_site = self.layout_site_key();
+            let _ = call_site_key;
             let mut caches = slot.borrow_mut();
+            caches.bind_layout_site(site_key, layout_site);
             if let Some(w) = caches.wrap_width_for_chrome_with_fallback(
                 site_key,
-                call_site_key,
+                layout_site,
                 expected_gutter_w,
                 pad_x2,
             ) {
