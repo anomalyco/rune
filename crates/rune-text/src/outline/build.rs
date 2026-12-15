@@ -31,6 +31,7 @@ pub(crate) struct Built {
     /// Ink box in font units before dilation: x0, y0, x1, y1 (y up).
     pub bbox: [f32; 4],
     /// Font units per em.
+    #[allow(dead_code)]
     pub upem: f32,
 }
 
@@ -50,16 +51,191 @@ pub(crate) struct BoundedBuilt {
     pub stats: DiagramBuildStats,
 }
 
+/// Reusable intermediate buffers for [`build_into_with_scratch`], eliminating per-glyph
+/// contour, dilation, and band-bucket heap allocations during outline extraction.
+pub(super) struct BuildScratch {
+    quads: Vec<Quad>,
+    contour_ranges: Vec<std::ops::Range<usize>>,
+    elements: Vec<Element>,
+    pieces: Vec<(Quad, u32)>,
+    buckets: Vec<Vec<usize>>,
+}
+
+impl BuildScratch {
+    pub(super) const fn new() -> Self {
+        Self {
+            quads: Vec::new(),
+            contour_ranges: Vec::new(),
+            elements: Vec::new(),
+            pieces: Vec::new(),
+            buckets: Vec::new(),
+        }
+    }
+
+    /// Total heap capacity retained across all scratch vectors (including nested band buckets).
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.quads
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Quad>())
+            .saturating_add(
+                self.contour_ranges
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()),
+            )
+            .saturating_add(
+                self.elements
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Element>()),
+            )
+            .saturating_add(
+                self.pieces
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Quad, u32)>()),
+            )
+            .saturating_add(
+                self.buckets
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Vec<usize>>()),
+            )
+            .saturating_add(
+                self.buckets
+                    .iter()
+                    .map(|b| b.capacity().saturating_mul(std::mem::size_of::<usize>()))
+                    .sum::<usize>(),
+            )
+    }
+
+    /// Clears active elements while retaining allocated capacities for subsequent glyphs.
+    pub(super) fn clear_active(&mut self) {
+        self.quads.clear();
+        self.contour_ranges.clear();
+        self.elements.clear();
+        self.pieces.clear();
+        for bucket in &mut self.buckets {
+            bucket.clear();
+        }
+    }
+
+    /// Soft-trims retained capacities down to small steady-state working floors.
+    pub(super) fn trim_soft(&mut self) {
+        self.clear_active();
+        if self.quads.capacity() > 256 {
+            self.quads.shrink_to(128);
+        }
+        if self.contour_ranges.capacity() > 32 {
+            self.contour_ranges.shrink_to(16);
+        }
+        if self.elements.capacity() > 512 {
+            self.elements.shrink_to(256);
+        }
+        if self.pieces.capacity() > 256 {
+            self.pieces.shrink_to(128);
+        }
+        if self.buckets.len() > 16 {
+            self.buckets.truncate(16);
+        }
+        if self.buckets.capacity() > 16 {
+            self.buckets.shrink_to(16);
+        }
+        for bucket in &mut self.buckets {
+            if bucket.capacity() > 64 {
+                bucket.shrink_to(32);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacities_for_test(&self) -> [usize; 6] {
+        [
+            self.quads.capacity(),
+            self.contour_ranges.capacity(),
+            self.elements.capacity(),
+            self.pieces.capacity(),
+            self.buckets.capacity(),
+            self.buckets.iter().map(Vec::capacity).sum(),
+        ]
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_lens_for_test(&self) -> [usize; 5] {
+        [
+            self.quads.len(),
+            self.contour_ranges.len(),
+            self.elements.len(),
+            self.pieces.len(),
+            self.buckets.iter().map(Vec::len).sum(),
+        ]
+    }
+
+    #[cfg(test)]
+    pub(super) fn inflate_for_test(&mut self, quads: usize, buckets: usize, per_bucket: usize) {
+        self.quads.reserve(quads);
+        self.contour_ranges.reserve(64);
+        self.elements.reserve(quads);
+        self.pieces.reserve(quads);
+        self.buckets.clear();
+        self.buckets
+            .resize_with(buckets.min(MAX_BANDS), || Vec::with_capacity(per_bucket));
+    }
+}
+
+/// Builds `commands` (y up, `unit` font units each) leaning `skew` (tan of the oblique angle)
+/// into `out_texels`, reusing `scratch` across glyphs for zero steady-state allocations.
+pub(super) fn build_into_with_scratch(
+    commands: impl Iterator<Item = Command>,
+    unit: f64,
+    skew: f64,
+    scratch: &mut BuildScratch,
+    out_texels: &mut Vec<[u32; 4]>,
+) -> Option<[f32; 4]> {
+    contours_into(commands, unit, skew, &mut scratch.quads, &mut scratch.contour_ranges);
+    if scratch.quads.is_empty() {
+        return None;
+    }
+    if signed_area_quads(&scratch.quads) < 0.0 {
+        for range in &scratch.contour_ranges {
+            let slice = &mut scratch.quads[range.clone()];
+            slice.reverse();
+            for q in slice {
+                *q = [q[4], q[5], q[2], q[3], q[0], q[1]];
+            }
+        }
+    }
+    scratch.elements.clear();
+    for range in &scratch.contour_ranges {
+        dilation_elements_with_scratch(
+            &scratch.quads[range.clone()],
+            &mut scratch.pieces,
+            &mut scratch.elements,
+        );
+    }
+    let bbox = scratch.quads.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, q| {
+        [
+            b[0].min(q[0]).min(q[2]).min(q[4]),
+            b[1].min(q[1]).min(q[3]).min(q[5]),
+            b[2].max(q[0]).max(q[2]).max(q[4]),
+            b[3].max(q[1]).max(q[3]).max(q[5]),
+        ]
+    });
+    if !(bbox[2] >= bbox[0] && bbox[3] >= bbox[1]) {
+        return None;
+    }
+    bands_into_with_scratch(&scratch.elements, bbox[1], bbox[3], &mut scratch.buckets, out_texels);
+    Some(bbox.map(|v| v as f32))
+}
+
 /// Builds `commands` (y up, `unit` font units each) leaning `skew` (tan of the oblique angle),
 /// or None for an empty outline.
+#[cfg(test)]
 pub(crate) fn build(commands: impl Iterator<Item = Command>, unit: f64, skew: f64) -> Option<Built> {
     let mut texels = Vec::new();
     let bbox = build_into(commands, unit, skew, &mut texels)?;
     Some(Built { texels, bbox, upem: 0.0 })
 }
 
-/// Like [`build`], writing the encoded texels directly into caller-provided `out_texels` so
-/// repeated extractions reuse one `Vec<[u32; 4]>` buffer without allocating or copying.
+/// Reference non-scratch builder kept for 0-ULP parity verification against
+/// [`build_into_with_scratch`].
+#[cfg(test)]
 pub(crate) fn build_into(
     commands: impl Iterator<Item = Command>,
     unit: f64,
@@ -72,8 +248,9 @@ pub(crate) fn build_into(
     }
     let contours = if signed_area(&contours) < 0.0 { reverse(contours) } else { contours };
     let mut elements = Vec::new();
+    let mut pieces = Vec::new();
     for contour in &contours {
-        dilation_elements(contour, &mut elements);
+        dilation_elements_with_scratch(contour, &mut pieces, &mut elements);
     }
     let bbox = contours.iter().flatten().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, q| {
         [b[0].min(q[0]).min(q[2]).min(q[4]), b[1].min(q[1]).min(q[3]).min(q[5]), b[2].max(q[0]).max(q[2]).max(q[4]), b[3].max(q[1]).max(q[3]).max(q[5])]
@@ -81,7 +258,8 @@ pub(crate) fn build_into(
     if !(bbox[2] >= bbox[0] && bbox[3] >= bbox[1]) {
         return None;
     }
-    bands_into(&elements, bbox[1], bbox[3], out_texels);
+    let mut buckets = Vec::new();
+    bands_into_with_scratch(&elements, bbox[1], bbox[3], &mut buckets, out_texels);
     Some(bbox.map(|v| v as f32))
 }
 
@@ -97,9 +275,70 @@ impl Element {
     fn x_max(&self) -> f64 { self.q[0].max(self.q[2]).max(self.q[4]) }
 }
 
+/// Flat scratch variant of [`contours`]: appends quads into `quads` and records each contour's
+/// slice span in `ranges` with identical post-`Close` trailing-segment behavior.
+fn contours_into(
+    commands: impl Iterator<Item = Command>,
+    unit: f64,
+    skew: f64,
+    quads: &mut Vec<Quad>,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) {
+    quads.clear();
+    ranges.clear();
+    let p = |v: zeno::Point| [(v.x as f64 + v.y as f64 * skew) * unit, v.y as f64 * unit];
+    let (mut cur, mut start, mut open) = ([0.0; 2], [0.0; 2], false);
+    let close = |quads: &mut Vec<Quad>, ranges: &mut Vec<std::ops::Range<usize>>, cur: [f64; 2], start: [f64; 2]| {
+        if let Some(r) = ranges.last_mut() && r.start < r.end {
+            quads.push([cur[0], cur[1], (cur[0] + start[0]) / 2.0, (cur[1] + start[1]) / 2.0, start[0], start[1]]);
+            r.end = quads.len();
+        }
+    };
+    for command in commands {
+        match command {
+            Command::MoveTo(a) => {
+                if open { close(quads, ranges, cur, start); }
+                (cur, start, open) = (p(a), p(a), true);
+                let idx = quads.len();
+                ranges.push(idx..idx);
+            }
+            Command::LineTo(a) => {
+                let a = p(a);
+                if let Some(r) = ranges.last_mut() {
+                    quads.push([cur[0], cur[1], (cur[0] + a[0]) / 2.0, (cur[1] + a[1]) / 2.0, a[0], a[1]]);
+                    r.end = quads.len();
+                }
+                cur = a;
+            }
+            Command::QuadTo(c1, a) => {
+                let (c1, a) = (p(c1), p(a));
+                if let Some(r) = ranges.last_mut() {
+                    quads.push([cur[0], cur[1], c1[0], c1[1], a[0], a[1]]);
+                    r.end = quads.len();
+                }
+                cur = a;
+            }
+            Command::CurveTo(c1, c2, a) => {
+                let (c1, c2, a) = (p(c1), p(c2), p(a));
+                if let Some(r) = ranges.last_mut() {
+                    cubic_quads([cur, c1, c2, a], quads);
+                    r.end = quads.len();
+                }
+                cur = a;
+            }
+            Command::Close => {
+                if open { close(quads, ranges, cur, start); }
+                (cur, open) = (start, false);
+            }
+        }
+    }
+    if open { close(quads, ranges, cur, start); }
+}
+
 /// The contours of `commands` as quads, cubics split into quads within a tenth of a font unit,
 /// each closed by a line back to its start. That line has zero length where the contour already
 /// ends on its start, and stays: CoreGraphics' dilator emits it too.
+#[cfg(test)]
 fn contours(commands: impl Iterator<Item = Command>, unit: f64, skew: f64) -> Vec<Vec<Quad>> {
     let p = |v: zeno::Point| [(v.x as f64 + v.y as f64 * skew) * unit, v.y as f64 * unit];
     let mut out: Vec<Vec<Quad>> = Vec::new();
@@ -192,6 +431,14 @@ fn cubic_quads_step(p: [[f64; 2]; 4], n: usize, out: &mut Vec<Quad>) {
     }
 }
 
+/// The glyph's signed area over flattened quads: positive when outer contours run anticlockwise.
+fn signed_area_quads(quads: &[Quad]) -> f64 {
+    let cross = |ax: f64, ay: f64, bx: f64, by: f64| ax * by - ay * bx;
+    quads.iter().map(|q| {
+        2.0 * cross(q[0], q[1], q[2], q[3]) + cross(q[0], q[1], q[4], q[5]) + 2.0 * cross(q[2], q[3], q[4], q[5])
+    }).sum::<f64>() / 6.0
+}
+
 /// The glyph's signed area: positive when its outer contours run anticlockwise (y up).
 fn signed_area(contours: &[Vec<Quad>]) -> f64 {
     // Green's theorem on each quadratic, exactly: ∫ p × p' dt = (2 p0×p1 + p0×p2 + 2 p1×p2) / 3.
@@ -209,21 +456,24 @@ fn reverse(contours: Vec<Vec<Quad>>) -> Vec<Vec<Quad>> {
 /// A contour's moved pieces and the bevels between them. The last piece is the closing line, or
 /// a point where the contour already ended on its start: CoreGraphics moves that point up by r
 /// alone, which shapes the bevel at the start.
-fn dilation_elements(contour: &[Quad], out: &mut Vec<Element>) {
+fn dilation_elements_with_scratch(
+    contour: &[Quad],
+    pieces: &mut Vec<(Quad, u32)>,
+    out: &mut Vec<Element>,
+) {
     if contour.is_empty() {
         return;
     }
-    let mut pieces: Vec<(Quad, u32)> = Vec::with_capacity(contour.len());
-    let mut split = Vec::with_capacity(3);
+    pieces.clear();
+    pieces.reserve(contour.len());
     for q in contour {
         let degenerate = q[0] == q[4] && q[1] == q[5];
         if degenerate {
             pieces.push((*q, code(0, 1)));
             continue;
         }
-        split.clear();
-        monotone(q, &mut split);
-        for &s in &split {
+        let (split, len) = monotone_array(q);
+        for &s in &split[..len] {
             pieces.push((s, direction_code(&s)));
         }
     }
@@ -271,13 +521,15 @@ fn subdivide(q: &Quad, t: f64) -> (Quad, Quad) {
     ([q[0], q[1], x01, y01, xm, ym], [xm, ym, x12, y12, q[4], q[5]])
 }
 
-/// `geometry.js` `pushMonotonePieces`: `q` split at its x and y extrema.
-fn monotone(q: &Quad, out: &mut Vec<Quad>) {
+/// Stack-allocated variant of [`monotone`]: a quadratic splits at most twice (<= 3 pieces).
+fn monotone_array(q: &Quad) -> ([Quad; 3], usize) {
     let (tx, ty) = (extremum_t(q[0], q[2], q[4]), extremum_t(q[1], q[3], q[5]));
     let (first, second) = match (tx, ty) {
         (Some(a), Some(b)) => (Some(a.min(b)), Some(a.max(b))),
         (a, b) => (a.or(b), None),
     };
+    let mut out = [[0.0; 6]; 3];
+    let mut len = 0;
     let mut rest = *q;
     let mut consumed = 0.0;
     for t in [first, second].into_iter().flatten() {
@@ -286,40 +538,61 @@ fn monotone(q: &Quad, out: &mut Vec<Quad>) {
             continue;
         }
         let (l, r) = subdivide(&rest, local);
-        out.push(l);
+        out[len] = l;
+        len += 1;
         rest = r;
         consumed = t;
     }
-    out.push(rest);
+    out[len] = rest;
+    len += 1;
+    (out, len)
+}
+
+/// `geometry.js` `pushMonotonePieces`: `q` split at its x and y extrema.
+fn monotone(q: &Quad, out: &mut Vec<Quad>) {
+    let (split, len) = monotone_array(q);
+    out.extend_from_slice(&split[..len]);
 }
 
 /// Encodes the record's texels into `texels`: header `[band base, band count, y0, 1 / band height]`,
 /// one texel per band `[first element, count]`, then each band's elements, two texels each:
 /// `[p0, p1]`, `[p2, code, right edge]`. Element and band offsets are relative to the header.
-fn bands_into(elements: &[Element], y0: f64, y1: f64, texels: &mut Vec<[u32; 4]>) {
+fn bands_into_with_scratch(
+    elements: &[Element],
+    y0: f64,
+    y1: f64,
+    buckets: &mut Vec<Vec<usize>>,
+    texels: &mut Vec<[u32; 4]>,
+) {
     let n = elements.len();
     let r = if n <= TARGET_PER_BAND { 1 } else { n.div_ceil(TARGET_PER_BAND).min(MAX_BANDS) };
     let inv_h = if r > 1 && y1 > y0 { r as f64 / (y1 - y0) } else { 0.0 };
     let r = if inv_h == 0.0 { 1 } else { r };
     let band = |y: f64| if inv_h == 0.0 { 0 } else { (((y - y0) * inv_h).floor().max(0.0) as usize).min(r - 1) };
-    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); r];
+    if buckets.len() < r {
+        buckets.resize_with(r, Vec::new);
+    }
+    let active = &mut buckets[..r];
+    for bucket in active.iter_mut() {
+        bucket.clear();
+    }
     for (k, e) in elements.iter().enumerate() {
         let (lo, hi) = e.y_range();
         if e.connector() {
-            buckets[band(lo)].push(k);
+            active[band(lo)].push(k);
             continue;
         }
-        for bucket in &mut buckets[band(lo)..=band(hi)] {
+        for bucket in &mut active[band(lo)..=band(hi)] {
             bucket.push(k);
         }
     }
     let f = |v: f64| (v as f32).to_bits();
-    let total_texels = 1 + r + buckets.iter().map(Vec::len).sum::<usize>() * 2;
+    let total_texels = 1 + r + active.iter().map(Vec::len).sum::<usize>() * 2;
     texels.clear();
     texels.reserve(total_texels);
     texels.push([1, r as u32, f(y0), (inv_h as f32).to_bits()]);
     texels.resize(1 + r, [0; 4]);
-    for (b, bucket) in buckets.iter_mut().enumerate() {
+    for (b, bucket) in active.iter_mut().enumerate() {
         if bucket.len() > SORT_MIN {
             bucket.sort_unstable_by(|&a, &c| {
                 elements[c].x_max().total_cmp(&elements[a].x_max()).then_with(|| a.cmp(&c))
