@@ -248,7 +248,7 @@ fn image_rect_places_upright_size_when_orient_swaps() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[test]
 fn push_oriented_records_orient_and_releases_on_invalid() {
     use std::sync::atomic::AtomicBool;

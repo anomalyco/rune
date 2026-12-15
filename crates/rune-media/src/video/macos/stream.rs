@@ -9,11 +9,12 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+#[cfg(target_os = "macos")]
+use objc2_av_foundation::AVURLAssetShouldSupportAliasDataReferencesKey;
 use objc2_av_foundation::{
     AVAssetReferenceRestrictions, AVAssetResourceLoader, AVAssetResourceLoaderDelegate,
     AVAssetResourceLoadingContentInformationRequest, AVAssetResourceLoadingDataRequest,
     AVAssetResourceLoadingRequest, AVURLAsset, AVURLAssetReferenceRestrictionsKey,
-    AVURLAssetShouldSupportAliasDataReferencesKey,
 };
 use objc2_foundation::{NSData, NSDictionary, NSError, NSLocalizedDescriptionKey, NSNumber, NSString, NSURL};
 use std::borrow::Cow;
@@ -236,16 +237,30 @@ pub(super) fn open(stream: &MediaStream) -> Result<StreamAsset, String> {
     let text = format!("{SCHEME}://{}.{ext}", stream.id());
     let url = NSURL::URLWithString(&NSString::from_str(&text)).ok_or_else(|| format!("invalid media stream URL: {text}"))?;
     let restrictions = NSNumber::new_usize(AVAssetReferenceRestrictions::ForbidAll.0);
-    let aliases = NSNumber::new_bool(false);
     let restrictions: &AnyObject = &restrictions;
-    let aliases: &AnyObject = &aliases;
-    // SAFETY: both `AVURLAsset*Key` constants are immutable static AVFoundation strings and the
-    // values are live `NSNumber`s.
-    let options = unsafe {
-        NSDictionary::<NSString, AnyObject>::from_slices(
-            &[AVURLAssetReferenceRestrictionsKey, AVURLAssetShouldSupportAliasDataReferencesKey],
-            &[restrictions, aliases],
-        )
+    #[cfg(target_os = "macos")]
+    let options = {
+        let aliases = NSNumber::new_bool(false);
+        let aliases: &AnyObject = &aliases;
+        // SAFETY: both `AVURLAsset*Key` constants are immutable static AVFoundation strings and the
+        // values are live `NSNumber`s.
+        unsafe {
+            NSDictionary::<NSString, AnyObject>::from_slices(
+                &[AVURLAssetReferenceRestrictionsKey, AVURLAssetShouldSupportAliasDataReferencesKey],
+                &[restrictions, aliases],
+            )
+        }
+    };
+    #[cfg(target_os = "ios")]
+    let options = {
+        // SAFETY: `AVURLAssetReferenceRestrictionsKey` is an immutable static AVFoundation string
+        // and `restrictions` is a live `NSNumber`.
+        unsafe {
+            NSDictionary::<NSString, AnyObject>::from_slices(
+                &[AVURLAssetReferenceRestrictionsKey],
+                &[restrictions],
+            )
+        }
     };
     // SAFETY: `url` is a live `NSURL` and `options` is a live dictionary of AVURLAsset options.
     let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, Some(&options)) };
