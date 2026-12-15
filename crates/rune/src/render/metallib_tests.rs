@@ -137,11 +137,19 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     assert!(!ios_recorded.is_empty(), "builtin_table.rs IOS_SOURCES must not be empty");
 
     let clip = include_str!("../../../rune-render/src/shaders/clip.wgsl");
-    let core_shaders: [(&str, String); 4] = [
-        ("rune/backdrop_blur.wgsl", include_str!("../../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned()),
-        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../../rune-render/src/shaders/backdrop_composite.wgsl"))),
-        ("rune/layer_blur.wgsl", include_str!("../../../rune-render/src/shaders/layer_blur.wgsl").to_owned()),
-        ("rune/surface_alpha.wgsl", include_str!("../../../rune-render/src/shaders/surface_alpha.wgsl").to_owned()),
+    let core_shaders: [(&str, String); 3] = [
+        (
+            "rune/glyph_compact.wgsl",
+            format!("{clip}\n{}", include_str!("../../../rune-render/src/shaders/glyph_compact.wgsl")),
+        ),
+        (
+            "rune/glyph_compact_unfaded.wgsl",
+            include_str!("../../../rune-render/src/shaders/glyph_compact_unfaded.wgsl").to_owned(),
+        ),
+        (
+            "rune/surface_alpha.wgsl",
+            include_str!("../../../rune-render/src/shaders/surface_alpha.wgsl").to_owned(),
+        ),
     ];
     for (name, wgsl) in &core_shaders {
         let hash = super::super::builtin_wgsl_hash(wgsl);
@@ -152,6 +160,28 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
         assert!(
             ios_recorded.binary_search(&hash.as_str()).is_ok(),
             "core built-in shader {name} (blake3 {hash}) is missing from IOS_SOURCES in crates/rune-gpu/src/metal/builtin_table.rs; run scripts/precompile-metal-shaders.sh on a Mac"
+        );
+    }
+
+    // Offscreen layer effects and backdrop blur live in lazy effects_table.rs, not core builtin_table.rs.
+    let effects_table = include_str!("../../../rune-gpu/src/metal/effects_table.rs");
+    let effects_recorded = parse_sources(effects_table, "const SOURCES:");
+    assert!(!effects_recorded.is_empty(), "effects_table.rs SOURCES must not be empty");
+    let effects_shaders: [(&str, String); 3] = [
+        ("rune/backdrop_blur.wgsl", include_str!("../../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned()),
+        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../../rune-render/src/shaders/backdrop_composite.wgsl"))),
+        ("rune/layer_blur.wgsl", include_str!("../../../rune-render/src/shaders/layer_blur.wgsl").to_owned()),
+    ];
+    for (name, wgsl) in &effects_shaders {
+        let hash = super::super::builtin_wgsl_hash(wgsl);
+        assert!(
+            macos_recorded.binary_search(&hash.as_str()).is_err()
+                && ios_recorded.binary_search(&hash.as_str()).is_err(),
+            "lazy effects shader {name} must not be duplicated in core builtin_table.rs"
+        );
+        assert!(
+            effects_recorded.binary_search(&hash.as_str()).is_ok(),
+            "lazy effects shader {name} (blake3 {hash}) is missing from crates/rune-gpu/src/metal/effects_table.rs; run scripts/precompile-metal-shaders.sh on a Mac"
         );
     }
 
