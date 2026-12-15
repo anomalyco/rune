@@ -1,7 +1,7 @@
 use rune::render::{KIND_RECT, KIND_TRIANGLE};
-use rune::{Align, Cx, El, Env, Runtime, el};
+use rune::{Align, Color, Cx, El, Env, Runtime, Side, el};
 
-use super::{DEFAULT_ARROW_SIZE, Popover, arrow_span, arrow_span_inset};
+use super::{DEFAULT_ARROW_SIZE, Popover, arrow_span, arrow_span_inset, build_arrow_el};
 use crate::{Kit, Placement, root};
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
@@ -36,7 +36,6 @@ struct ArrowCase {
     arrow_inset: Option<f32>,
     theme_inset: Option<f32>,
     inset_before_arrow: bool,
-    reduced_motion: bool,
 }
 
 impl ArrowCase {
@@ -48,15 +47,11 @@ impl ArrowCase {
             arrow_inset: None,
             theme_inset: None,
             inset_before_arrow: false,
-            reduced_motion: false,
         }
     }
 }
 
-fn arrow_view(s: &ArrowCase, cx: &mut Cx<ArrowCase>) -> El {
-    if s.reduced_motion {
-        cx.reduced_motion(true);
-    }
+fn arrow_view(s: &ArrowCase, _: &mut Cx<ArrowCase>) -> El {
     let mut k = Kit::neutral(true);
     k.metrics.popover_arrow_inset = s.theme_inset;
     let mut layer = Vec::new();
@@ -260,48 +255,148 @@ fn runtime_arrow_inset_all_sides_flips_order_and_anchor_modes() {
 }
 
 #[test]
-fn runtime_arrow_inset_unmeasured_frame0_shape_with() {
-    let r = Kit::neutral(true).radius.md;
-    for (placement, inset, from_end) in [
-        (Placement::BottomStart, 0.0, false),
-        (Placement::BottomStart, 12.0, false),
-        (Placement::BottomEnd, 12.0, true),
+fn runtime_arrow_inset_unmeasured_shape_with_and_narrow_base() {
+    struct UnmeasuredCase {
+        side: Side,
+        align: Align,
+        card_size: (f32, f32),
+        size: f32,
+        inset: f32,
+        radius: f32,
+        border_width: f32,
+    }
+
+    const FILL: Color = Color { r: 0.2, g: 0.4, b: 0.7, a: 1.0 };
+    const BORDER: Color = Color { r: 0.8, g: 0.8, b: 0.8, a: 1.0 };
+
+    fn unmeasured_view(s: &UnmeasuredCase, _: &mut Cx<UnmeasuredCase>) -> El {
+        // Unresolved panel key forces read_cross_span -> None so build_arrow_el stays on the
+        // unmeasured shape_with strip fallback even after Runtime::frame settles layout.
+        let arrow = build_arrow_el(
+            None,
+            "missing-panel",
+            s.side,
+            s.align,
+            s.size,
+            s.inset,
+            s.radius,
+            FILL,
+            s.border_width,
+            BORDER,
+        )
+        .expect("unmeasured arrow element");
+        el().w_full().h_full().child(
+            el().key("card")
+                .absolute(100.0, 100.0)
+                .size(s.card_size.0, s.card_size.1)
+                .fill(FILL)
+                .child(arrow),
+        )
+    }
+
+    let r = 6.0;
+    for (align, inset, from_end) in [
+        (Align::Start, 0.0, false),
+        (Align::Start, 12.0, false),
+        (Align::End, 12.0, true),
     ] {
         let mut rt = Runtime::new(
-            ArrowCase {
-                anchor: AnchorMode::Key((220.0, 180.0), (40.0, 24.0)),
-                placement,
-                pop_size: (200.0, 60.0),
-                arrow_inset: Some(inset),
-                reduced_motion: true,
-                ..ArrowCase::base()
+            UnmeasuredCase {
+                side: Side::Bottom,
+                align,
+                card_size: (200.0, 60.0),
+                size: DEFAULT_ARROW_SIZE,
+                inset,
+                radius: r,
+                border_width: 1.0,
             },
-            arrow_view,
-            (600.0, 440.0),
+            unmeasured_view,
+            (400.0, 300.0),
             Env::new(true, 1.0),
         );
-        // Single initial frame exercises the unmeasured shape_with strip path.
-        rt.frame(0.0);
-        let pop = target_of(&rt, "tip-content");
+        settle(&mut rt);
+        let card = target_of(&rt, "card");
         let arr = target_of(&rt, "arrow");
         assert!((arr[2] - 200.0).abs() < 0.5, "expected full-edge unmeasured strip, got {arr:?}");
-        let card = rt
+        let card_inst = rt
             .instances
             .iter()
             .find(|i| i.params[1] == KIND_RECT && (i.rect[2] - 200.0).abs() < 0.5 && (i.rect[3] - 60.0).abs() < 0.5)
-            .expect("popover card rect");
+            .expect("card rect");
         let tri = rt
             .instances
             .iter()
-            .find(|i| i.params[1] == KIND_TRIANGLE && approx4(i.fill, card.fill, 1e-3))
-            .expect("frame-0 arrow fill triangle");
+            .find(|i| i.params[1] == KIND_TRIANGLE && approx4(i.fill, card_inst.fill, 1e-3))
+            .expect("unmeasured arrow fill triangle");
         assert!((tri.rect[2] - 2.0 * DEFAULT_ARROW_SIZE).abs() < 0.5, "tri width: {:?}", tri.rect);
         let gap = if from_end {
-            (pop[0] + pop[2]) - (tri.rect[0] + tri.rect[2])
+            (card[0] + card[2]) - (tri.rect[0] + tri.rect[2])
         } else {
-            tri.rect[0] - pop[0]
+            tri.rect[0] - card[0]
         };
-        assert!((gap - (r + inset)).abs() < 0.5, "placement={placement:?} inset={inset}: gap={gap} want {}", r + inset);
+        assert!((gap - (r + inset)).abs() < 0.5, "align={align:?} inset={inset}: gap={gap} want {}", r + inset);
+    }
+
+    // Narrow edge where hb < size (edge=20, r=6 -> flat_span=8 -> hb=4 < size=6): the triangle
+    // base stays flush with the card edge on all four sides (zero size - hb gap on Bottom/Right).
+    for (side, border_width) in [
+        (Side::Bottom, 0.0),
+        (Side::Bottom, 1.0),
+        (Side::Top, 0.0),
+        (Side::Right, 0.0),
+        (Side::Right, 1.0),
+        (Side::Left, 0.0),
+    ] {
+        let mut rt = Runtime::new(
+            UnmeasuredCase {
+                side,
+                align: Align::End,
+                card_size: (20.0, 20.0),
+                size: 6.0,
+                inset: 8.0,
+                radius: 6.0,
+                border_width,
+            },
+            unmeasured_view,
+            (300.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        let card = target_of(&rt, "card");
+        let arr = target_of(&rt, "arrow");
+        let card_inst = rt
+            .instances
+            .iter()
+            .find(|i| i.params[1] == KIND_RECT && (i.rect[2] - 20.0).abs() < 0.5 && (i.rect[3] - 20.0).abs() < 0.5)
+            .expect("narrow card rect");
+        let tri = rt
+            .instances
+            .iter()
+            .find(|i| i.params[1] == KIND_TRIANGLE && approx4(i.fill, card_inst.fill, 1e-3))
+            .expect("narrow unmeasured arrow fill triangle");
+        let tip_inset = if border_width > 0.0 { 0.5 * border_width } else { 0.0 };
+        match side {
+            Side::Bottom => {
+                assert!((arr[2] - 20.0).abs() < 0.5, "Bottom strip spans card width: {arr:?}");
+                assert!((tri.rect[1] + tri.rect[3] - card[1]).abs() < 0.5, "Bottom base flush with card top: {tri:?} vs {card:?}");
+                assert!((tri.rect[1] - (card[1] - 4.0 + tip_inset)).abs() < 0.5, "Bottom tip at -hb: {tri:?}");
+            }
+            Side::Top => {
+                assert!((arr[2] - 20.0).abs() < 0.5, "Top strip spans card width: {arr:?}");
+                assert!((tri.rect[1] - (card[1] + card[3])).abs() < 0.5, "Top base flush with card bottom: {tri:?} vs {card:?}");
+                assert!((tri.rect[1] + tri.rect[3] - (card[1] + card[3] + 4.0 - tip_inset)).abs() < 0.5, "Top tip at +hb: {tri:?}");
+            }
+            Side::Right => {
+                assert!((arr[3] - 20.0).abs() < 0.5, "Right strip spans card height: {arr:?}");
+                assert!((tri.rect[0] + tri.rect[2] - card[0]).abs() < 0.5, "Right base flush with card left: {tri:?} vs {card:?}");
+                assert!((tri.rect[0] - (card[0] - 4.0 + tip_inset)).abs() < 0.5, "Right tip at -hb: {tri:?}");
+            }
+            Side::Left => {
+                assert!((arr[3] - 20.0).abs() < 0.5, "Left strip spans card height: {arr:?}");
+                assert!((tri.rect[0] - (card[0] + card[2])).abs() < 0.5, "Left base flush with card right: {tri:?} vs {card:?}");
+                assert!((tri.rect[0] + tri.rect[2] - (card[0] + card[2] + 4.0 - tip_inset)).abs() < 0.5, "Left tip at +hb: {tri:?}");
+            }
+        }
     }
 }
 
