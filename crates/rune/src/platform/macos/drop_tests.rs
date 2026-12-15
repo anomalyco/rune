@@ -310,7 +310,7 @@ fn pending_drop_waits_for_every_receiver_to_be_asked() {
 fn drop_callbacks_answer_refused_when_their_body_panics() {
     assert_eq!(contained(7usize, || 1), 1);
     assert_eq!(contained(0usize, || panic!("boom")), 0);
-    assert!(!contained(Bool::NO, || -> Bool { panic!("boom") }).as_bool());
+    assert!(!contained(false, || -> bool { panic!("boom") }));
 }
 
 #[test]
@@ -381,36 +381,23 @@ fn dropping_guard_prunes_view_and_rejects_stale_promises_on_recycled_address() {
 }
 
 #[test]
-fn kvo_observed_drop_subclass_in_both_orders() {
-    use objc2_foundation::NSObject;
-    let key = NSString::from_str("probe");
-    let observer = NSObject::new();
-
-    // Order 1: Rune subclasses first, then KVO observes and removes the observer.
-    let below = NSObject::new();
-    // SAFETY: `below` and `observer` are live `NSObject` instances; KVO selectors match Foundation.
-    unsafe {
-        assert!(subclass_view(&below));
-        assert!(has_subclass(&below, b"RuneDrops_"));
-        let _: () = msg_send![&*below, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
-        let kvo_class = below.class();
-        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
-        assert!(subclass_view(&below), "already-subclassed view stays valid beneath KVO");
-        assert!(std::ptr::eq(below.class(), kvo_class), "KVO's class must stay on top");
-        let _: () = msg_send![&*below, removeObserver: &*observer, forKeyPath: &*key];
+fn drag_destination_is_native_on_rune_view_without_isa_subclassing() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let view = std::fs::read_to_string(manifest.join("../rune-window/src/macos/view.rs"))
+        .expect("read rune-window macOS view.rs");
+    let drop_rs = std::fs::read_to_string(manifest.join("src/platform/macos/drop.rs"))
+        .expect("read platform/macos/drop.rs");
+    for sel in [
+        "#[unsafe(method(draggingEntered:))]",
+        "#[unsafe(method(draggingUpdated:))]",
+        "#[unsafe(method(draggingExited:))]",
+        "#[unsafe(method(prepareForDragOperation:))]",
+        "#[unsafe(method(performDragOperation:))]",
+    ] {
+        assert!(view.contains(sel), "RuneView must implement {sel} natively");
     }
-
-    // Order 2: KVO observes first, then Rune runs, then KVO removes the observer.
-    let above = NSObject::new();
-    // SAFETY: `above` and `observer` are live `NSObject` instances; KVO selectors match Foundation.
-    unsafe {
-        let _: () = msg_send![&*above, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
-        let kvo_class = above.class();
-        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
-        assert!(!subclass_view(&above), "skip already KVO-observed view");
-        assert!(std::ptr::eq(above.class(), kvo_class), "KVO's class must stay on top");
-        let _: () = msg_send![&*above, removeObserver: &*observer, forKeyPath: &*key];
-    }
+    assert!(!drop_rs.contains("RuneDrops_"));
+    assert!(!drop_rs.contains("AnyObject::set_class"));
 }
 
 #[test]

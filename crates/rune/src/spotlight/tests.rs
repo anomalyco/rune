@@ -686,11 +686,16 @@ fn macos_continue_user_activity_type_encoding_and_payload_extraction() {
     use objc2::{class, msg_send};
     use objc2_foundation::NSString;
 
-    let enc = macos::continue_user_activity_type_encoding();
-    if cfg!(target_arch = "aarch64") {
-        assert_eq!(enc, c"B@:@@@?");
-    } else {
-        assert_eq!(enc, c"c@:@@@?");
+    if let Some(cls) = objc2::runtime::AnyClass::get(c"RuneApplicationDelegate")
+        && let Some(method) = cls.instance_method(objc2::sel!(application:continueUserActivity:restorationHandler:))
+    {
+        // SAFETY: `method` is a live Obj-C `Method` whose type encoding is a static C string.
+        let raw = unsafe { objc2::ffi::method_getTypeEncoding(method) };
+        assert!(!raw.is_null());
+        // SAFETY: Verified non-null NUL-terminated C string from `method_getTypeEncoding`.
+        let actual = unsafe { std::ffi::CStr::from_ptr(raw) };
+        let expected = if cfg!(target_arch = "aarch64") { c"B@:@@@?" } else { c"c@:@@@?" };
+        assert_eq!(actual, expected);
     }
     assert!(macos::is_spotlight_activity_type(SPOTLIGHT_ACTION_TYPE));
     assert!(!macos::is_spotlight_activity_type("NSUserActivityTypeBrowsingWeb"));

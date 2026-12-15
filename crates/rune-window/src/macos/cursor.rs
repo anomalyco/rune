@@ -209,13 +209,13 @@ impl RuneWindowDelegate {
             return;
         }
         view.set_cursor_icon(ns_cursor);
-        self.window().invalidateCursorRectsForView(&view);
+        self.effective_window().invalidateCursorRectsForView(&view);
     }
 
     pub(crate) fn set_cursor_visible(&self, visible: bool) {
         let view = self.view();
         if view.set_cursor_visible(visible) {
-            self.window().invalidateCursorRectsForView(&view);
+            self.effective_window().invalidateCursorRectsForView(&view);
         }
     }
 
@@ -254,12 +254,12 @@ impl RuneWindowDelegate {
         let mtm = MainThreadMarker::from(self);
         let event =
             NSApplication::sharedApplication(mtm).currentEvent().ok_or(ExternalError::Ignored)?;
-        self.window().performWindowDragWithEvent(&event);
+        self.geometry_window().performWindowDragWithEvent(&event);
         Ok(())
     }
 
     pub(crate) fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> {
-        self.window().setIgnoresMouseEvents(!hittest);
+        self.geometry_window().setIgnoresMouseEvents(!hittest);
         Ok(())
     }
 

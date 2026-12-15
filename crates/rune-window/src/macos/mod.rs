@@ -7,6 +7,7 @@ pub(crate) mod cursor;
 pub(crate) mod event_loop;
 pub(crate) mod fullscreen;
 pub(crate) mod gestures;
+pub(crate) mod hooks;
 pub(crate) mod keyboard;
 pub(crate) mod monitor;
 pub(crate) mod view;
