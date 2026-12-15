@@ -88,10 +88,11 @@ pub(in crate::window::host) fn submit_and_present_window(
         host.note_frame_texture_released();
         return crate::time::now();
     };
-    {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    let frame_submission = {
         let _submit = StageGuard::enter(FrameStage::Submit);
-        renderer.core.submit_tracked(&gpu.queue, encoder);
-    }
+        renderer.core.submit_tracked(&gpu.queue, encoder)
+    };
     // Drop the view before checking/presenting; never call `pre_present_notify()` (which arms an
     // unfulfillable Wayland frame callback) or `queue.present()` on a lost/latched device under
     // either `Terminal` or `Recover`.
@@ -371,9 +372,15 @@ pub(in crate::window::host) fn submit_and_present_window(
         }
     }
     #[cfg(target_os = "windows")]
-    if under_dcomp_dirty
-        && !matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. })
-        && let Some(handover) = l.native.mode.handover()
+    if should_commit_dirty_under_dcomp(
+        under_dcomp_dirty,
+        matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. }),
+        l.native.mode.handover().is_some(),
+        || {
+            let poll = wgpu::PollType::Wait { submission_index: Some(frame_submission.clone()), timeout: None };
+            idle_wait.wait_submission_live(|| rune_gpu::health::poll(&gpu.device, poll), || gpu.is_lost())
+        },
+    ) && let Some(handover) = l.native.mode.handover()
     {
         handover.commit().ok();
     }
@@ -735,6 +742,47 @@ fn native_views_need_sync(key: (winit::window::WindowId, u64), current_empty: bo
 #[inline]
 fn record_native_views_synced(key: (winit::window::WindowId, u64), current_empty: bool) {
     NATIVE_VIEW_EMPTY_CACHE.with(|cache| cache.borrow_mut().record_synced(key, current_empty));
+}
+
+/// Per-frame memo of synchronous GPU drain polls after submit/present so sequential post-present
+/// gates poll the device at most once per wait scope in the same frame.
+#[derive(Default)]
+pub(in crate::window::host) struct FrameIdleWait {
+    polled_ok: Option<bool>,
+    #[cfg(any(target_os = "windows", test))]
+    submission_ok: Option<bool>,
+}
+
+impl FrameIdleWait {
+    pub(in crate::window::host) fn wait_live(
+        &mut self,
+        poll: impl FnOnce() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
+        is_lost: impl FnOnce() -> bool,
+    ) -> bool {
+        #[cfg(any(target_os = "windows", test))]
+        if self.submission_ok == Some(false) { self.polled_ok = Some(false); }
+        let ok = *self.polled_ok.get_or_insert_with(|| super::super::draw::settle::should_commit_rebind(&poll(), false));
+        ok && !is_lost()
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub(in crate::window::host) fn wait_submission_live(
+        &mut self,
+        poll: impl FnOnce() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
+        is_lost: impl FnOnce() -> bool,
+    ) -> bool {
+        if let Some(ok) = self.polled_ok { return ok && !is_lost(); }
+        let ok = *self.submission_ok.get_or_insert_with(|| super::super::draw::settle::should_commit_rebind(&poll(), false));
+        ok && !is_lost()
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn should_commit_dirty_under_dcomp(
+    under_dcomp_dirty: bool, is_rebinding: bool, has_handover: bool,
+    wait_submission_live: impl FnOnce() -> bool,
+) -> bool {
+    under_dcomp_dirty && !is_rebinding && has_handover && wait_submission_live()
 }
 
 #[cfg(test)]

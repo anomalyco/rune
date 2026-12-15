@@ -1,4 +1,9 @@
-use super::{NativeViewEmptyCache, PRESENT_UNION_MAX_SMALL_WASTE_PX, coalesce_dx12_present_rects};
+use std::cell::Cell;
+
+use super::{
+    FrameIdleWait, NativeViewEmptyCache, PRESENT_UNION_MAX_SMALL_WASTE_PX,
+    coalesce_dx12_present_rects, should_commit_dirty_under_dcomp,
+};
 
 #[test]
 fn coalesce_dx12_present_rects_collapses_low_waste_and_preserves_sparse_rects() {
@@ -116,4 +121,202 @@ fn native_view_empty_cache_latches_only_after_sync_and_resyncs_on_transitions_or
     assert!(cache.needs_sync((1, 0), true));
     cache.record_synced((1, 0), true);
     assert!(!cache.needs_sync((1, 0), true));
+}
+
+#[test]
+fn dirty_under_dcomp_skips_polling_when_unchanged_rebinding_or_without_handover() {
+    let calls = Cell::new(0u32);
+    let run = |dirty: bool, rebinding: bool, has_handover: bool| {
+        should_commit_dirty_under_dcomp(dirty, rebinding, has_handover, || {
+            calls.set(calls.get() + 1);
+            true
+        })
+    };
+
+    assert!(!run(false, false, true), "unchanged plan must not poll or commit");
+    assert!(!run(true, true, true), "active Rebinding owns its full-idle commit gate");
+    assert!(!run(true, false, false), "hosts without a handover cannot commit");
+    assert!(!run(false, true, false));
+    assert_eq!(calls.get(), 0, "skipped preconditions must invoke zero submission waits");
+}
+
+#[test]
+fn dirty_under_dcomp_waits_once_and_commits_only_when_submission_finishes_live() {
+    // Healthy submission on a live device commits once and memoizes repeated checks.
+    let mut ok_wait = FrameIdleWait::default();
+    let polls = Cell::new(0u32);
+    let mut commit = |lost: bool| {
+        should_commit_dirty_under_dcomp(true, false, true, || {
+            ok_wait.wait_submission_live(
+                || {
+                    polls.set(polls.get() + 1);
+                    Ok(wgpu::PollStatus::WaitSucceeded)
+                },
+                || lost,
+            )
+        })
+    };
+    assert!(commit(false), "dirty steady-state Under plan commits once submission completes");
+    assert!(commit(false), "repeated check in same frame reuses memoized submission wait");
+    assert_eq!(polls.get(), 1, "targeted submission wait must poll at most once per frame");
+    assert!(!commit(true), "post-poll device loss must suppress DirectComposition commit");
+    assert_eq!(polls.get(), 1, "post-poll loss must not trigger another poll");
+
+    // Failed submission poll suppresses commit and does not re-poll.
+    let mut err_wait = FrameIdleWait::default();
+    let err_polls = Cell::new(0u32);
+    for _ in 0..2 {
+        assert!(!should_commit_dirty_under_dcomp(true, false, true, || {
+            err_wait.wait_submission_live(
+                || {
+                    err_polls.set(err_polls.get() + 1);
+                    Err(rune_gpu::health::PollFailed::Lost)
+                },
+                || false,
+            )
+        }));
+    }
+    assert_eq!(err_polls.get(), 1, "failed submission wait must not re-poll in the same frame");
+}
+
+#[test]
+fn frame_idle_wait_cross_memoizes_full_device_and_submission_waits() {
+    // 1. Prior wait_live(Ok) satisfies wait_submission_live with 0 extra polls and still checks is_lost().
+    let mut after_live_ok = FrameIdleWait::default();
+    let live_polls = Cell::new(0u32);
+    let sub_polls = Cell::new(0u32);
+    assert!(after_live_ok.wait_live(
+        || {
+            live_polls.set(live_polls.get() + 1);
+            Ok(wgpu::PollStatus::QueueEmpty)
+        },
+        || false,
+    ));
+    assert!(after_live_ok.wait_submission_live(
+        || {
+            sub_polls.set(sub_polls.get() + 1);
+            Ok(wgpu::PollStatus::WaitSucceeded)
+        },
+        || false,
+    ));
+    assert!(
+        !after_live_ok.wait_submission_live(
+            || {
+                sub_polls.set(sub_polls.get() + 1);
+                Ok(wgpu::PollStatus::WaitSucceeded)
+            },
+            || true,
+        ),
+        "reused wait_live result must still respect post-poll device loss",
+    );
+    assert_eq!(live_polls.get(), 1);
+    assert_eq!(sub_polls.get(), 0, "wait_live already drained the device, so submission wait must not poll");
+
+    // 2. Prior wait_live(Err) short-circuits wait_submission_live with 0 extra polls.
+    let mut after_live_err = FrameIdleWait::default();
+    let sub_after_err = Cell::new(0u32);
+    assert!(!after_live_err.wait_live(|| Err(rune_gpu::health::PollFailed::Lost), || false));
+    assert!(!after_live_err.wait_submission_live(
+        || {
+            sub_after_err.set(sub_after_err.get() + 1);
+            Ok(wgpu::PollStatus::WaitSucceeded)
+        },
+        || false,
+    ));
+    assert_eq!(sub_after_err.get(), 0);
+
+    // 3. Prior wait_submission_live(Ok) still lets wait_live run its full-device drain once.
+    let mut sub_then_live = FrameIdleWait::default();
+    let s_polls = Cell::new(0u32);
+    let l_polls = Cell::new(0u32);
+    assert!(sub_then_live.wait_submission_live(
+        || {
+            s_polls.set(s_polls.get() + 1);
+            Ok(wgpu::PollStatus::WaitSucceeded)
+        },
+        || false,
+    ));
+    assert!(sub_then_live.wait_live(
+        || {
+            l_polls.set(l_polls.get() + 1);
+            Ok(wgpu::PollStatus::QueueEmpty)
+        },
+        || false,
+    ));
+    assert!(sub_then_live.wait_live(
+        || {
+            l_polls.set(l_polls.get() + 1);
+            Ok(wgpu::PollStatus::QueueEmpty)
+        },
+        || false,
+    ));
+    assert_eq!(s_polls.get(), 1);
+    assert_eq!(l_polls.get(), 1, "wait_live after targeted wait_submission_live polls full idle once");
+
+    // 4. Prior wait_submission_live(Err) latches wait_live failure with 0 second poll.
+    let mut sub_err_then_live = FrameIdleWait::default();
+    let se_polls = Cell::new(0u32);
+    let le_polls = Cell::new(0u32);
+    assert!(!sub_err_then_live.wait_submission_live(
+        || {
+            se_polls.set(se_polls.get() + 1);
+            Err(rune_gpu::health::PollFailed::Lost)
+        },
+        || false,
+    ));
+    assert!(!sub_err_then_live.wait_live(
+        || {
+            le_polls.set(le_polls.get() + 1);
+            Ok(wgpu::PollStatus::QueueEmpty)
+        },
+        || false,
+    ));
+    assert_eq!(se_polls.get(), 1);
+    assert_eq!(le_polls.get(), 0, "failed submission poll must short-circuit later wait_live without re-polling");
+}
+
+#[test]
+fn dirty_under_dcomp_waits_for_live_wgpu_submission_index() {
+    if !crate::render::Gpu::test_adapter_available() {
+        return;
+    }
+    let gpu = crate::render::Gpu::try_for_display(
+        crate::render::Gpu::wgpu_instance(),
+        wgpu::Features::empty(),
+    )
+    .expect("display wgpu device");
+
+    let enc1 = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("under-dcomp-sub1") });
+    let sub1 = gpu.queue.submit([enc1.finish()]);
+    let enc2 = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("under-dcomp-sub2") });
+    let _sub2 = gpu.queue.submit([enc2.finish()]);
+
+    let mut wait = FrameIdleWait::default();
+    let polls = Cell::new(0u32);
+    assert!(should_commit_dirty_under_dcomp(true, false, true, || {
+        wait.wait_submission_live(
+            || {
+                polls.set(polls.get() + 1);
+                rune_gpu::health::poll(
+                    &gpu.device,
+                    wgpu::PollType::Wait {
+                        submission_index: Some(sub1.clone()),
+                        timeout: None,
+                    },
+                )
+            },
+            || gpu.is_lost(),
+        )
+    }));
+    assert_eq!(polls.get(), 1);
+
+    // Full-device wait after the targeted submission wait drains the remaining queue cleanly.
+    assert!(wait.wait_live(
+        || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+        || gpu.is_lost(),
+    ));
 }
