@@ -271,6 +271,7 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
         text: String,
         x: f32,
         glided: bool,
+        tick: u32,
     }
     fn view(s: &SpanScene, _: &mut Cx<SpanScene>) -> El {
         let n = s.text.len();
@@ -285,15 +286,22 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
         } else {
             box_el = box_el.pl(s.x);
         }
-        el().size(220.0, 80.0).child(
-            box_el.child(
-                rich(s.text.clone(), spans)
-                    .w(120.0)
-                    .font(TextStyle::new(13.0, 400.0))
-                    .color(Color::WHITE)
-                    .key("rich"),
-            ),
-        )
+        col()
+            .size(220.0, 80.0)
+            .child(
+                box_el.child(
+                    rich(s.text.clone(), spans)
+                        .w(120.0)
+                        .font(TextStyle::new(13.0, 400.0))
+                        .color(Color::WHITE)
+                        .key("rich"),
+                ),
+            )
+            .child(
+                el().key("ticker")
+                    .size(8.0, 8.0)
+                    .fill(rgb(0.2 + (s.tick % 4) as f32 * 0.15, 0.4, 0.6)),
+            )
     }
 
     // 1. Fractional scales + multi-colour spans under tight `set_limits` + strict PaintKeep.
@@ -303,13 +311,13 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
         let long = "abcd".repeat(32); // 128 glyphs (rejected by can_admit_instances under tight_limit)
 
         let mut cached = Runtime::new(
-            SpanScene { text: short.clone(), x: 4.0, glided: false },
+            SpanScene { text: short.clone(), x: 4.0, glided: false, tick: 0 },
             view,
             (220.0, 80.0),
             Env::new(true, scale),
         );
         let mut uncached = Runtime::new(
-            SpanScene { text: short, x: 4.0, glided: false },
+            SpanScene { text: short, x: 4.0, glided: false, tick: 0 },
             view,
             (220.0, 80.0),
             Env::new(true, scale),
@@ -331,7 +339,6 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
                 s.x = 8.0;
                 tx.instant();
             });
-            rt.paint.keep.off_once = true;
             rt.frame(1.0 / 120.0);
         }
         assert_eq!(cached.paint.text_quads.len(), 0, "scale={scale}: oversized coloured text evicted prior slot");
@@ -339,19 +346,39 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
         assert_eq!(cached.paint.quad_inst_scratch.len(), 0, "scale={scale}: 0 staged records");
         assert_eq!(cached.paint_keep_mismatches(), 0);
         assert_instances_draw_bits_eq(&cached, &uncached, &format!("scale={scale} long"));
+
+        // Reuse-enabled strict PaintKeep pass (no off_once): mutate only the sibling ticker so
+        // PaintKeep genuinely reuses the oversized rich-text subtree with zero mismatches.
+        for step in 2..=4 {
+            for rt in [&mut cached, &mut uncached] {
+                rt.update(|s, tx| {
+                    s.tick += 1;
+                    tx.instant();
+                });
+                rt.frame(step as f64 / 120.0);
+            }
+            assert!(
+                cached.paint.keep.last_kept >= 2,
+                "scale={scale} step={step}: PaintKeep must reuse unchanged oversized text subtree (kept={})",
+                cached.paint.keep.last_kept
+            );
+            assert_eq!(cached.paint.quad_inst_scratch.len(), 0, "scale={scale} step={step}: 0 staged");
+            assert_eq!(cached.paint_keep_mismatches(), 0, "scale={scale} step={step}: strict PaintKeep");
+            assert_instances_draw_bits_eq(&cached, &uncached, &format!("scale={scale} keep step={step}"));
+        }
     }
 
     // 2. Glided spring phases at fractional scale: warm glided slot, then grow beyond tight_limit.
     let short_g = "abcd".repeat(6); // 24 glyphs
     let long_g = "abcd".repeat(32); // 128 glyphs
     let mut cached = Runtime::new(
-        SpanScene { text: short_g.clone(), x: -24.0, glided: true },
+        SpanScene { text: short_g.clone(), x: -24.0, glided: true, tick: 0 },
         view,
         (220.0, 80.0),
         Env::new(true, 1.5),
     );
     let mut uncached = Runtime::new(
-        SpanScene { text: short_g, x: -24.0, glided: true },
+        SpanScene { text: short_g, x: -24.0, glided: true, tick: 0 },
         view,
         (220.0, 80.0),
         Env::new(true, 1.5),
@@ -378,8 +405,9 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
     }
     assert_ne!(cached.paint.text_quads.len(), 0, "glided short text must populate TextQuads");
 
-    // Mid-glide, replace text with an oversized line exceeding tight_limit: must stage 0 records
-    // and match uncached draw bits across subsequent glide frames with zero PaintKeep mismatches.
+    // Mid-glide, replace text with an oversized line exceeding tight_limit:
+    // (a) force paint_text_glyphs directly (off_once) to verify 0 staged records on glide misses;
+    // (b) continue gliding and settle with PaintKeep reuse enabled (no off_once) under strict check.
     cached.paint.quad_inst_scratch.clear();
     for rt in [&mut cached, &mut uncached] {
         rt.update(|s, _| {
@@ -387,13 +415,45 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
             s.x = -12.0;
         });
     }
-    for step in 7..=12 {
+    for step in 7..=10 {
         for rt in [&mut cached, &mut uncached] {
             rt.paint.keep.off_once = true;
             rt.frame(step as f64 / 120.0);
         }
         assert_eq!(cached.paint.quad_inst_scratch.len(), 0, "glide oversized step={step}: 0 staged");
-        assert_eq!(cached.paint_keep_mismatches(), 0, "glide oversized step={step}: strict PaintKeep");
         assert_instances_draw_bits_eq(&cached, &uncached, &format!("glide oversized step={step}"));
+    }
+    for step in 11..=16 {
+        for rt in [&mut cached, &mut uncached] {
+            rt.update(|s, _| s.tick += 1);
+            rt.frame(step as f64 / 120.0);
+        }
+        assert_eq!(cached.paint.quad_inst_scratch.len(), 0, "glide keep step={step}: 0 staged");
+        assert_eq!(cached.paint_keep_mismatches(), 0, "glide keep step={step}: strict PaintKeep");
+        assert_instances_draw_bits_eq(&cached, &uncached, &format!("glide keep step={step}"));
+    }
+    for rt in [&mut cached, &mut uncached] {
+        rt.update(|s, tx| {
+            s.x = 6.0;
+            tx.instant();
+        });
+        rt.frame(17.0 / 120.0);
+    }
+    for step in 18..=20 {
+        for rt in [&mut cached, &mut uncached] {
+            rt.update(|s, tx| {
+                s.tick += 1;
+                tx.instant();
+            });
+            rt.frame(step as f64 / 120.0);
+        }
+        assert!(
+            cached.paint.keep.last_kept >= 2,
+            "glide settled keep step={step}: PaintKeep must reuse settled oversized subtree (kept={})",
+            cached.paint.keep.last_kept
+        );
+        assert_eq!(cached.paint.quad_inst_scratch.len(), 0, "glide settled step={step}: 0 staged");
+        assert_eq!(cached.paint_keep_mismatches(), 0, "glide settled step={step}: strict PaintKeep");
+        assert_instances_draw_bits_eq(&cached, &uncached, &format!("glide settled step={step}"));
     }
 }

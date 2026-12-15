@@ -3,7 +3,7 @@
 use super::super::glyph_emit::{Placed, atlas_quad, first_line_in_band, place};
 use super::{
     COLOR, EMPTY, Entry, Key, MAX_BUCKET, MAX_ENTRY_GLYPHS, PLACED, PackedMask, UNFLAT,
-    color_as_mask, mask_as_color, pack_sub, push_spare, take_spare,
+    color_as_mask, mask_as_color, pack_sub, take_spare,
 };
 use crate::*;
 
@@ -147,16 +147,7 @@ impl TextSystem {
                 .map(|(band, unflat)| (false, band, unflat))
         };
         let Some((needs_reset, band_glyphs, unflat_glyphs)) = admission else {
-            if let Some(old) = cache.entries.remove(&key) {
-                cache.bytes = cache.bytes.saturating_sub(old.size());
-                push_spare(
-                    &mut cache.spare_ring,
-                    &mut cache.spare_ring_bytes,
-                    old,
-                    frame.saturating_add(1),
-                );
-                cache.sync_gauge();
-            }
+            cache.forget(layout);
             self.glyph_cache = cache;
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         };

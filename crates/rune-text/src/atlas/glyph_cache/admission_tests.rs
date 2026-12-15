@@ -203,6 +203,60 @@ fn oversized_band_evicts_prior_slot_and_drops_weak_ref() {
     assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
 }
 
+/// When the same layout has cached entries under sibling ink keys, an oversized band request
+/// forgets every entry for that layout (even when queried under a different ink) so zero
+/// `Weak<Layout>` handles remain and byte/gauge accounting stays exact.
+#[test]
+fn oversized_band_evicts_sibling_ink_keys_and_drops_all_weak_refs() {
+    let mut ts = TextSystem::default();
+    let line = format!("{}\n", "a".repeat(1_000));
+    let doc = line.repeat(36);
+    let layout = owned_layout(&mut ts, &doc, &[], 1.0);
+    assert!(layout.len() >= 36);
+
+    // Populate two distinct ink entries for the same layout (each 2,000 glyphs = 64 KiB).
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let _ = cached_lines(&mut ts, &layout, 0..2, [0.0, 0.0], 1.0, false);
+    ts.set_glyph_inks(Color::BLACK, &[]);
+    let _ = cached_lines(&mut ts, &layout, 0..2, [0.0, 0.0], 1.0, false);
+    assert_eq!(ts.glyph_cache.len(), 2, "two sibling ink entries cached");
+    assert_eq!(Rc::weak_count(&layout), 2, "two Weak<Layout> handles held");
+
+    // Query an oversized band under a third uncached ink: layout-wide forget must evict both
+    // sibling entries so Rc::weak_count drops to 0.
+    ts.begin_frame();
+    ts.set_glyph_inks(Color { r: 0.4, g: 0.5, b: 0.6, a: 1.0 }, &[]);
+    let flat_before = ts.glyph_cache.flattened;
+    let got = cached_lines(&mut ts, &layout, 0..35, [1.0, 2.0], 1.0, true);
+    let want = direct_lines(&mut ts, &layout, 0..35, [1.0, 2.0], 1.0, true);
+    assert_eq!(got, want);
+    assert_eq!(ts.glyph_cache.len(), 0, "all sibling ink entries must be evicted");
+    assert_eq!(ts.glyph_cache.bytes(), 0);
+    assert_eq!(ts.glyph_cache.flattened, flat_before);
+    assert_eq!(Rc::weak_count(&layout), 0, "zero Weak<Layout> handles may remain");
+    assert_eq!(ts.glyph_cache.spare_ring_len(), 2, "both evicted entries retire to spare_ring");
+    assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+
+    // Re-populate both sibling inks and trigger oversized band on an already-cached ink key too.
+    ts.begin_frame();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let _ = cached_lines(&mut ts, &layout, 0..2, [0.0, 0.0], 1.0, false);
+    ts.set_glyph_inks(Color::BLACK, &[]);
+    let _ = cached_lines(&mut ts, &layout, 0..2, [0.0, 0.0], 1.0, false);
+    assert_eq!(ts.glyph_cache.len(), 2);
+    assert_eq!(Rc::weak_count(&layout), 2);
+
+    ts.begin_frame();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let got2 = cached_lines(&mut ts, &layout, 0..35, [3.0, 4.0], 1.0, false);
+    let want2 = direct_lines(&mut ts, &layout, 0..35, [3.0, 4.0], 1.0, false);
+    assert_eq!(got2, want2);
+    assert_eq!(ts.glyph_cache.len(), 0, "matching + sibling ink entries must both be evicted");
+    assert_eq!(ts.glyph_cache.bytes(), 0);
+    assert_eq!(Rc::weak_count(&layout), 0);
+    assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+}
+
 /// Oversized direct fallback and boundary-admitted entries match `glyphs_in_lines` bit-for-bit
 /// across `bytes ∈ {false, true}`, coloured spans, scale `k != 1.0`, glides, and atlas eviction.
 #[test]
@@ -213,7 +267,6 @@ fn oversized_and_boundary_parity_across_bytes_spans_scale_glide_and_eviction() {
         Span::new(12_000, 24_000).color(Color { r: 0.2, g: 0.8, b: 0.35, a: 1.0 }),
         Span::new(24_000, 36_000).color(Color { r: 0.25, g: 0.45, b: 0.95, a: 1.0 }),
     ];
-    ts.set_glyph_inks(Color::WHITE, &spans);
     let text = "a".repeat(36_000);
     let over = owned_layout(&mut ts, &text, &spans, 1.0);
     assert_eq!(over.len(), 1);
@@ -232,10 +285,18 @@ fn oversized_and_boundary_parity_across_bytes_spans_scale_glide_and_eviction() {
             let mut scratch = Vec::new();
             ts.glyphs_in_lines(&filler, 0..filler.len(), [0.0, 0.0], 1.0, false, &mut scratch);
         }
+        // `begin_frame()` clears `ink_spans`, so set coloured spans after it on every frame.
+        ts.set_glyph_inks(Color::WHITE, &spans);
         ts.set_glide(glide);
         let got = cached_lines(&mut ts, &over, 0..1, origin, k, bytes);
         let want = direct_lines(&mut ts, &over, 0..1, origin, k, bytes);
         assert_eq!(got, want, "case {idx}: oversized direct parity failed");
+        assert!(
+            got.iter().any(|q| q[6] == 1)
+                && got.iter().any(|q| q[6] == 2)
+                && got.iter().any(|q| q[6] == 3),
+            "case {idx}: all three coloured spans must be active during parity check"
+        );
         assert_eq!(ts.glyph_cache.len(), 0);
         assert_eq!(ts.glyph_cache.flattened, 0);
         assert_eq!(Rc::weak_count(&over), 0);
@@ -247,10 +308,14 @@ fn oversized_and_boundary_parity_across_bytes_spans_scale_glide_and_eviction() {
         Span::new(0, 10_000).color(Color { r: 0.9, g: 0.3, b: 0.2, a: 1.0 }),
         Span::new(10_000, 20_000).color(Color { r: 0.2, g: 0.75, b: 0.5, a: 1.0 }),
     ];
-    ts.set_glyph_inks(Color::WHITE, &exact_spans);
     let exact_text = "a".repeat(MAX_ENTRY_GLYPHS);
     let exact = owned_layout(&mut ts, &exact_text, &exact_spans, 1.0);
+    ts.set_glyph_inks(Color::WHITE, &exact_spans);
     let before = cached_lines(&mut ts, &exact, 0..1, [0.0, 0.0], 1.0, true);
+    assert!(
+        before.iter().any(|q| q[6] == 1) && before.iter().any(|q| q[6] == 2),
+        "coloured spans must be active on initial boundary paint"
+    );
     assert_eq!(ts.glyph_cache.len(), 1);
 
     ts.begin_frame();
@@ -258,18 +323,28 @@ fn oversized_and_boundary_parity_across_bytes_spans_scale_glide_and_eviction() {
     let filler = ts.layout_rich("QXZJ qxzj 98765 @#%&", &[], TextStyle::new(23.0, 700.0), 2.0, None);
     let mut scratch = Vec::new();
     ts.glyphs_in_lines(&filler, 0..filler.len(), [0.0, 0.0], 1.0, false, &mut scratch);
+    ts.set_glyph_inks(Color::WHITE, &exact_spans);
     let want_after = direct_lines(&mut ts, &exact, 0..1, [0.0, 0.0], 1.0, true);
     assert_ne!(want_after, before, "atlas masks moved after eviction");
     let got_after = cached_lines(&mut ts, &exact, 0..1, [0.0, 0.0], 1.0, true);
     assert_eq!(got_after, want_after, "admitted boundary entry must follow atlas eviction");
+    assert!(
+        got_after.iter().any(|q| q[6] == 1) && got_after.iter().any(|q| q[6] == 2),
+        "coloured spans must remain active after eviction"
+    );
 
     // Settled raster scale change (`k = 1.5`) + glide stays bit-exact.
     ts.begin_frame();
     ts.begin_frame();
+    ts.set_glyph_inks(Color::WHITE, &exact_spans);
     ts.set_glide([0.25, -0.5]);
     let got_scaled = cached_lines(&mut ts, &exact, 0..1, [5.5, 8.25], 1.5, true);
     let want_scaled = direct_lines(&mut ts, &exact, 0..1, [5.5, 8.25], 1.5, true);
     assert_eq!(got_scaled, want_scaled, "scaled + glided boundary entry must match direct");
+    assert!(
+        got_scaled.iter().any(|q| q[6] == 1) && got_scaled.iter().any(|q| q[6] == 2),
+        "coloured spans must remain active at k = 1.5 + glide"
+    );
     ts.set_glide([0.0, 0.0]);
 }
 
