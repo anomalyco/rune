@@ -123,6 +123,9 @@ impl Host {
         w.window.set_minimized(true);
         self.on_shortcuts_inhibit_minimized(true);
         self.placement_watch.mark_dirty();
+        if self.release_gpu_minimized.is_some() && self.is_minimized_now() {
+            self.note_window_minimized(crate::time::now());
+        }
     }
 
     /// `Tx::set_title`: shows a title set since the window last showed one, hidden or covered

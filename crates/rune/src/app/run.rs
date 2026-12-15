@@ -259,6 +259,28 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Releases this window's GPU device, renderer, and swap-chain surface once the window stays
+    /// minimized for `after`, while keeping the native window, node tree, focus, scroll state,
+    /// and timers intact. Restoring the window recreates the GPU device and surface automatically
+    /// without counting as a device loss or software-fallback strike.
+    ///
+    /// Disabled by default (`None`): windows keep their GPU device while minimized unless you
+    /// opt in. Reattaching on restore costs a device and surface creation. Ignored under
+    /// [`GpuLossPolicy::Terminal`](crate::GpuLossPolicy::Terminal), on mobile, and on the web.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Tray Tool", (800.0, 600.0), || (), |_, _| el()))
+    ///     .release_gpu_when_minimized(Duration::from_secs(30))
+    ///     .run();
+    /// ```
+    pub fn release_gpu_when_minimized(mut self, after: std::time::Duration) -> Self {
+        self.release_gpu_minimized = Some(after);
+        self
+    }
+
     /// Runs until the app quits. Agent-tooling arguments (`--snap`, `--tree`, ...) render
     /// headless instead: the window requests are ignored there, and updates apply each frame.
     /// Prints the error to stderr and exits 1 when the app can't start (no display, or the first
