@@ -350,16 +350,29 @@ fn finalize_ready_without_tail(state: &Arc<State>) {
     let Some(_notify) = state.begin_ready_notify() else {
         return;
     };
+    let mut first_panic = None;
     let has_mips = matches!(state.decoded.get(), Some(Ok(_)));
     if has_mips {
-        state.pixels.notify_all();
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.pixels.notify_all();
+        })) {
+            first_panic = Some(panic);
+        }
         if state.gpu.warm_requested() {
             let _queued = dispatch_gpu_upload(state, None);
         }
     }
-    crate::Image::new(Arc::clone(state)).drain_followers();
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::Image::new(Arc::clone(state)).drain_followers();
+    })) && first_panic.is_none()
+    {
+        first_panic = Some(panic);
+    }
     if let Some(waker) = &state.waker {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+    }
+    if let Some(panic) = first_panic {
+        std::panic::resume_unwind(panic);
     }
 }
 
@@ -410,11 +423,24 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
     let Some(_notify) = state.begin_ready_notify() else {
         return;
     };
-    state.pixels.notify_all();
+    let mut first_panic = None;
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.pixels.notify_all();
+    })) {
+        first_panic = Some(panic);
+    }
     start_budget_heads_after_decode(&state, plan);
-    crate::Image::new(Arc::clone(&state)).drain_followers();
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::Image::new(Arc::clone(&state)).drain_followers();
+    })) && first_panic.is_none()
+    {
+        first_panic = Some(panic);
+    }
     if let Some(waker) = &state.waker {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+    }
+    if let Some(panic) = first_panic {
+        std::panic::resume_unwind(panic);
     }
 }
 

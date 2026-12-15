@@ -795,3 +795,87 @@ fn canonical_follower_reentrant_wait_and_panicking_subscriber_never_deadlock_or_
     waiter_d.join().unwrap();
     assert!(!follower_def.is_ready());
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn two_followers_isolate_panicking_subscriber_and_wake_sibling_and_primary() {
+    let spawn_waiter = |img: Image| {
+        let (start_tx, start_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            start_tx.send(()).ok();
+            done_tx.send(img.wait().map_err(|e| e.to_string())).ok();
+        });
+        start_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        (handle, done_rx)
+    };
+
+    // 1. Ready drain_followers: follower #1's pixel subscriber panics; follower #2 and primary still complete.
+    let canonical = Image::new(Arc::new(State::new([0xEF; 32], Pixels::new())));
+    let follower_1 = Image::new(Arc::new(State::new([0xF0; 32], Pixels::new())));
+    let follower_2 = Image::new(Arc::new(State::new([0xF1; 32], Pixels::new())));
+
+    let f1_panic = rune_core::live::Wake::new(Arc::new(|| panic!("follower #1 subscriber panic")));
+    let _sub_f1 = follower_1.pixels().source.subscribe(&f1_panic);
+
+    let f2_waker_fired = Arc::new(AtomicBool::new(false));
+    let f2_flag = Arc::clone(&f2_waker_fired);
+    let f2_waker: rune_core::Waker = Arc::new(move || {
+        f2_flag.store(true, Ordering::Release);
+    });
+    if let crate::Followers::Decoding(list) = &mut *canonical.state().followers.lock().unwrap() {
+        list.push((Arc::downgrade(follower_1.state()), Arc::new(|| {})));
+        list.push((Arc::downgrade(follower_2.state()), f2_waker));
+    } else {
+        panic!("expected Followers::Decoding");
+    }
+
+    let (h_can, rx_can) = spawn_waiter(canonical.clone());
+    let (h_f1, rx_f1) = spawn_waiter(follower_1.clone());
+    let (h_f2, rx_f2) = spawn_waiter(follower_2.clone());
+
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        canonical.finish(mip_chain(4, 2, &[10, 20, 30, 255].repeat(4 * 2)));
+    }));
+    assert!(unwind.is_err(), "first follower panic must propagate via resume_unwind");
+
+    assert_eq!(rx_can.recv_timeout(Duration::from_secs(5)), Ok(Ok([4, 2])));
+    assert_eq!(rx_f1.recv_timeout(Duration::from_secs(5)), Ok(Ok([4, 2])));
+    assert_eq!(rx_f2.recv_timeout(Duration::from_secs(5)), Ok(Ok([4, 2])));
+    h_can.join().unwrap();
+    h_f1.join().unwrap();
+    h_f2.join().unwrap();
+    assert!(follower_2.is_ready(), "sibling follower #2 must finish ready despite follower #1 panic");
+    assert!(f2_waker_fired.load(Ordering::Acquire), "sibling follower #2 waker must fire");
+
+    // 2. Deferred notify_followers_decoded: deferred follower #1 panics; deferred follower #2 still wakes.
+    let def_can = Image::new(Arc::new(State::new([0xF2; 32], Pixels::new())));
+    let def_f1 = Image::new(Arc::new(State::new([0xF3; 32], Pixels::new())));
+    let def_f2 = Image::new(Arc::new(State::new([0xF4; 32], Pixels::new())));
+
+    let def_f1_panic = rune_core::live::Wake::new(Arc::new(|| panic!("deferred follower #1 panic")));
+    let _sub_df1 = def_f1.pixels().source.subscribe(&def_f1_panic);
+
+    if let crate::Followers::Decoding(list) = &mut *def_can.state().followers.lock().unwrap() {
+        list.push((Arc::downgrade(def_f1.state()), Arc::new(|| {})));
+        list.push((Arc::downgrade(def_f2.state()), Arc::new(|| {})));
+    } else {
+        panic!("expected Followers::Decoding");
+    }
+    let _ = def_can.state().decoded.set(Ok(crate::DecodedSlot::Retained(Arc::new(
+        mip_chain(4, 2, &[10, 20, 30, 255].repeat(4 * 2)).unwrap(),
+    ))));
+
+    let (h_df1, rx_df1) = spawn_waiter(def_f1.clone());
+    let (h_df2, rx_df2) = spawn_waiter(def_f2.clone());
+
+    let def_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        def_can.notify_followers_decoded();
+    }));
+    assert!(def_unwind.is_err(), "deferred follower #1 panic must propagate after sibling completes");
+    assert_eq!(rx_df1.recv_timeout(Duration::from_secs(5)), Ok(Ok([4, 2])));
+    assert_eq!(rx_df2.recv_timeout(Duration::from_secs(5)), Ok(Ok([4, 2])));
+    h_df1.join().unwrap();
+    h_df2.join().unwrap();
+    assert!(!def_f2.is_ready());
+}

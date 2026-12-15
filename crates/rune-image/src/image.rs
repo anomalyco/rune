@@ -365,14 +365,14 @@ impl Image {
             match budget_outcome {
                 BudgetTailPublish::NoUploader | BudgetTailPublish::NotBudgeted => {
                     let _notify = self.0.begin_deferred_notify();
-                    self.notify_followers_decoded();
                     crate::gpu_upload::defer_pre_device_tail(Arc::downgrade(&self.0));
+                    self.notify_followers_decoded();
                     return false;
                 }
                 BudgetTailPublish::Rejected(rejected_gen) => {
                     let _notify = self.0.begin_deferred_notify();
-                    self.notify_followers_decoded();
                     crate::gpu_upload::defer_rejected_tail(Arc::downgrade(&self.0), rejected_gen);
+                    self.notify_followers_decoded();
                     return false;
                 }
                 BudgetTailPublish::Published(_) => {}
@@ -381,8 +381,13 @@ impl Image {
         let Some(_notify) = self.0.begin_ready_notify() else {
             return false;
         };
+        let mut first_panic = None;
         if has_mips {
-            self.0.pixels.notify_all();
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.0.pixels.notify_all();
+            })) {
+                first_panic = Some(panic);
+            }
             if let BudgetTailPublish::Published(plan) = budget_outcome {
                 crate::gpu_upload::start_budget_heads_after_decode(&self.0, plan);
             } else if self.0.gpu.warm_requested() {
@@ -390,9 +395,17 @@ impl Image {
             }
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        self.drain_followers();
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.drain_followers();
+        })) && first_panic.is_none()
+        {
+            first_panic = Some(panic);
+        }
         if let Some(waker) = waker {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+        }
+        if let Some(panic) = first_panic {
+            std::panic::resume_unwind(panic);
         }
         true
     }
@@ -416,10 +429,19 @@ impl Image {
                 }
             }
         };
+        let mut first_panic = None;
         for weak in snapshot {
-            if let Some(follower) = weak.upgrade() {
-                Image::new(follower).populate_decoded_from_canonical(&self.0, true);
+            if let Some(follower) = weak.upgrade()
+                && let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Image::new(follower).populate_decoded_from_canonical(&self.0, true);
+                }))
+                && first_panic.is_none()
+            {
+                first_panic = Some(panic);
             }
+        }
+        if let Some(panic) = first_panic {
+            std::panic::resume_unwind(panic);
         }
     }
 
@@ -434,10 +456,19 @@ impl Image {
                 crate::Followers::Done => return,
             }
         };
+        let mut first_panic = None;
         for (weak, waker) in list {
-            if let Some(follower) = weak.upgrade() {
-                Image::new(follower).finish_from_canonical(&self.0, Some(&waker));
+            if let Some(follower) = weak.upgrade()
+                && let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Image::new(follower).finish_from_canonical(&self.0, Some(&waker));
+                }))
+                && first_panic.is_none()
+            {
+                first_panic = Some(panic);
             }
+        }
+        if let Some(panic) = first_panic {
+            std::panic::resume_unwind(panic);
         }
     }
 
@@ -490,15 +521,28 @@ impl Image {
         let Some(_notify) = self.0.begin_ready_notify() else {
             return;
         };
+        let mut first_panic = None;
         if has_mips {
-            self.0.pixels.notify_all();
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.0.pixels.notify_all();
+            })) {
+                first_panic = Some(panic);
+            }
             if self.0.gpu.warm_requested() {
                 let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
             }
         }
-        self.drain_followers();
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.drain_followers();
+        })) && first_panic.is_none()
+        {
+            first_panic = Some(panic);
+        }
         if let Some(waker) = waker {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+        }
+        if let Some(panic) = first_panic {
+            std::panic::resume_unwind(panic);
         }
     }
 }
