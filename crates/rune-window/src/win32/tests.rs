@@ -966,3 +966,26 @@ fn concurrent_shutdown_cancels_queued_tasks_before_exit_callbacks_without_hangin
         t.join().expect("concurrent shutdown storm worker panicked");
     }
 }
+#[test]
+fn drain_exec_queue_preserves_fifo_order_across_nested_dispatch() {
+    use std::sync::{Arc, Mutex};
+    let tasks = super::event_loop::new_exec_queue();
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (tasks_a, order_a, order_b, order_c) =
+        (Arc::clone(&tasks), Arc::clone(&order), Arc::clone(&order), Arc::clone(&order));
+    {
+        let mut guard = tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let q = guard.as_mut().expect("open exec queue");
+        q.push_back((1, Box::new(move || {
+            order_a.lock().unwrap_or_else(|e| e.into_inner()).push("A");
+            tasks_a.lock().unwrap_or_else(|e| e.into_inner()).as_mut().unwrap().push_back((
+                3,
+                Box::new(move || order_c.lock().unwrap_or_else(|e| e.into_inner()).push("C")),
+            ));
+            super::event_loop::drain_exec_queue(&tasks_a);
+        })));
+        q.push_back((2, Box::new(move || order_b.lock().unwrap_or_else(|e| e.into_inner()).push("B"))));
+    }
+    super::event_loop::drain_exec_queue(&tasks);
+    assert_eq!(*order.lock().unwrap_or_else(|e| e.into_inner()), vec!["A", "B", "C"]);
+}

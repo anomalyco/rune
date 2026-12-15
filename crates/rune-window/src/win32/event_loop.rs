@@ -72,17 +72,16 @@ pub(crate) fn close_exec_queue(tasks: &ThreadExecQueue) {
     drop(cancelled);
 }
 
-/// Drains and executes all queued UI-thread closures without holding the queue lock.
+/// Drains and executes queued UI-thread closures one at a time without holding the queue lock
+/// so nested Win32 message pumps preserve strict FIFO order and never strand queued tasks.
 pub(crate) fn drain_exec_queue(tasks: &ThreadExecQueue) {
     loop {
-        let batch = {
+        let next = {
             let mut guard = tasks.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_mut() {
-                Some(queue) if !queue.is_empty() => mem::take(queue),
-                _ => break,
-            }
+            guard.as_mut().and_then(VecDeque::pop_front)
         };
-        for (_, task) in batch { task(); }
+        let Some((_, task)) = next else { break };
+        task();
     }
 }
 
