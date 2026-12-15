@@ -23,6 +23,7 @@ use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_m
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{
     self, ZwpRelativePointerV1,
 };
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use crate::dpi::LogicalPosition;
 use crate::event::{DeviceEvent, DeviceEvents, ElementState, MouseButton, TouchPhase, WindowEvent};
@@ -46,6 +47,7 @@ pub(crate) struct PointerState {
     pub(crate) pointer: WlPointer,
     pub(crate) shape_device: Option<WpCursorShapeDeviceV1>,
     pub(crate) cursor_surface: Option<WlSurface>,
+    pub(crate) cursor_viewport: Option<WpViewport>,
     pub(crate) cursor_buffer: Option<ShmBuffer>,
     pub(crate) relative_pointer: Option<ZwpRelativePointerV1>,
     pub(crate) surface: Option<WindowId>,
@@ -62,12 +64,14 @@ impl PointerState {
         pointer: WlPointer,
         shape_device: Option<WpCursorShapeDeviceV1>,
         cursor_surface: Option<WlSurface>,
+        cursor_viewport: Option<WpViewport>,
         relative_pointer: Option<ZwpRelativePointerV1>,
     ) -> Self {
         Self {
             pointer,
             shape_device,
             cursor_surface,
+            cursor_viewport,
             cursor_buffer: None,
             relative_pointer,
             surface: None,
@@ -86,6 +90,9 @@ impl PointerState {
         }
         if let Some(shape) = self.shape_device.take() {
             shape.destroy();
+        }
+        if let Some(vp) = self.cursor_viewport.take() {
+            vp.destroy();
         }
         self.cursor_buffer = None;
         if let Some(surf) = self.cursor_surface.take() {
@@ -190,13 +197,14 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                         &ptr.pointer,
                         ptr.shape_device.as_ref(),
                         ptr.cursor_surface.as_ref(),
+                        ptr.cursor_viewport.as_ref(),
                         &mut ptr.cursor_buffer,
                         state.shm.as_ref(),
                         qh,
                         serial,
                         &cursor,
                         visible,
-                        scale.ceil() as i32,
+                        scale,
                     );
                 }
                 state.events_sink.push_window_event(

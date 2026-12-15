@@ -26,7 +26,7 @@ use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
 
-use crate::event::{DeviceEvents, Ime, WindowEvent};
+use crate::event::{DeviceEvents, WindowEvent};
 use crate::unix::EventSink;
 use crate::unix::poll_loop::{TimerId, TimerQueue};
 use crate::window::{AsyncRequestSerial, WindowId};
@@ -168,9 +168,7 @@ impl WaylandState {
                     }
                 }
                 if let Some(ti) = seat.text_input.as_mut() {
-                    if ti.focused_window == Some(id) {
-                        ti.focused_window = None;
-                    }
+                    ti.on_window_closed(id);
                 }
             }
             if let Some(win) = self.windows.remove(&id) {
@@ -235,13 +233,14 @@ impl WaylandState {
                                     &ptr.pointer,
                                     ptr.shape_device.as_ref(),
                                     ptr.cursor_surface.as_ref(),
+                                    ptr.cursor_viewport.as_ref(),
                                     &mut ptr.cursor_buffer,
                                     self.shm.as_ref(),
                                     qh,
                                     serial,
                                     &cursor,
                                     visible,
-                                    scale.ceil() as i32,
+                                    scale,
                                 );
                             }
                         }
@@ -251,23 +250,19 @@ impl WaylandState {
             if ime_config_dirty {
                 for seat in self.seats.values_mut() {
                     if let Some(ti) = seat.text_input.as_mut() {
-                        if ti.focused_window == Some(wid) {
-                            let was_enabled = ti.enabled;
-                            ti.sync_for_window(ime_allowed, ime_purpose, ime_area);
-                            if ime_allowed && !was_enabled {
-                                self.events_sink
-                                    .push_window_event(WindowEvent::Ime(Ime::Enabled), wid);
-                            } else if !ime_allowed && was_enabled {
-                                self.events_sink
-                                    .push_window_event(WindowEvent::Ime(Ime::Disabled), wid);
+                        if ti.focused_window() == Some(wid) {
+                            for (target, ime) in
+                                ti.sync_for_window(ime_allowed, ime_purpose, ime_area)
+                            {
+                                self.events_sink.push_window_event(WindowEvent::Ime(ime), target);
                             }
                         }
                     }
                 }
             } else if ime_cursor_dirty {
-                for seat in self.seats.values() {
-                    if let Some(ti) = seat.text_input.as_ref() {
-                        if ti.focused_window == Some(wid) {
+                for seat in self.seats.values_mut() {
+                    if let Some(ti) = seat.text_input.as_mut() {
+                        if ti.focused_window() == Some(wid) {
                             ti.update_cursor_rectangle(ime_area);
                         }
                     }
@@ -289,6 +284,7 @@ impl WaylandState {
                 return;
             }
             st.scale_factor = new_scale;
+            st.cursor_dirty = true;
             st.apply_viewport();
             st.size
         };
@@ -325,7 +321,17 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                         Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wp_viewporter" => {
-                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+                    let vp: WpViewporter = registry.bind(name, version.min(1), qh, ());
+                    for seat in state.seats.values_mut() {
+                        if let Some(ptr) = seat.pointer.as_mut() {
+                            if ptr.cursor_viewport.is_none() {
+                                if let Some(surf) = ptr.cursor_surface.as_ref() {
+                                    ptr.cursor_viewport = Some(vp.get_viewport(surf, qh, ()));
+                                }
+                            }
+                        }
+                    }
+                    state.viewporter = Some(vp);
                 }
                 "wp_cursor_shape_manager_v1" => {
                     state.cursor_shape_manager = Some(registry.bind(name, version.min(1), qh, ()));

@@ -117,9 +117,11 @@ impl ConfirmedConfigure {
     pub(crate) fn wm_state(self, xdg_toplevel_version: u32) -> WaylandWmState {
         let server_decorations = self.decoration_mode == XdgDecorationMode::Server;
         let tiled_edges = (xdg_toplevel_version >= 2).then(|| self.states.tiled_edges());
-        let capabilities = (xdg_toplevel_version >= 5 && self.has_capabilities)
-            .then_some(self.capabilities)
-            .or_else(|| (xdg_toplevel_version >= 5).then_some(self.capabilities));
+        let capabilities = crate::platform::wayland::gate_wayland_wm_capabilities(
+            xdg_toplevel_version,
+            self.has_capabilities,
+            self.capabilities,
+        );
         WaylandWmState { server_decorations, tiled_edges, capabilities }
     }
 }
@@ -167,6 +169,7 @@ pub(crate) fn evaluate_configure(
                 .difference(XdgWindowStates::ACTIVATED | XdgWindowStates::SUSPENDED)
                 .is_empty()
                 || prev.decoration_mode != next.decoration_mode
+                || prev.has_capabilities != next.has_capabilities
                 || prev.capabilities != next.capabilities
         })
         .unwrap_or(true);
