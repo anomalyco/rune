@@ -6394,6 +6394,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-split"
+version = "0.0.1"
+dependencies = [
+ "rune",
+ "rune-headless",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "web-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
