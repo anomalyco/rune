@@ -511,7 +511,7 @@ mod playback_gate_tests {
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     #[test]
     fn concurrent_register_and_enable_runs_hook_strictly_once() {
         use std::sync::{Arc, Barrier};
