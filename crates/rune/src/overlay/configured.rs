@@ -697,11 +697,11 @@ impl<T: 'static> OverlaySpec<T> {
     /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`) for this overlay,
     /// like [`App::present_mode`](crate::App::present_mode) (unset by default). Updates
     /// [`Self::vsync`] to stay consistent.
-    pub fn present_mode(mut self, mode: wgpu::PresentMode) -> Self {
+    pub fn present_mode(mut self, mode: rune_gpu::PresentMode) -> Self {
         self.present_mode = Some(mode);
         self.vsync = !matches!(
             mode,
-            wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+            rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate
         );
         self
     }

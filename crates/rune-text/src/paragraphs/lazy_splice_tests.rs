@@ -920,8 +920,8 @@ fn eager_paste_8_to_27_newlines_splices_and_28_newlines_defers() {
         assert_pending_parity(&pl1, &doc, style, scale, max_w, &format!("waiting-paste-{newlines}"));
     }
 
-    // 2. Settled doc boundary: 27 newlines splices eagerly; 28 newlines falls back & defers line j=4.
-    for (newlines, expect_fallback) in [(27usize, false), (28usize, true)] {
+    // 2. Settled doc boundary: 27 newlines splices eagerly; 28 newlines splices & defers line j=4.
+    for (newlines, expect_waiting) in [(27usize, false), (28usize, true)] {
         let (mut doc, ranges) = build_doc_with_sep(40, "\n", |i| format!("café settled line {i:02}"));
         let mut ts = local_text_system();
         let (model, h0) = (732250 + newlines as u64, keying::fx_hash_bytes(doc.as_bytes()));
@@ -936,8 +936,8 @@ fn eager_paste_8_to_27_newlines_splices_and_28_newlines_defers() {
         let _ = layout::take_staged_found_stats();
         let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "settled-paste");
         let staged = layout::take_staged_found_stats().0;
-        assert_eq!(staged > 0, expect_fallback, "settled {newlines}-newline fallback mismatch (staged={staged})");
-        assert_eq!(pl1.waiting(), expect_fallback, "settled {newlines}-newline deferral mismatch");
+        assert_eq!(staged, 0, "settled {newlines}-newline paste must stay on O(dirty) splice (staged={staged})");
+        assert_eq!(pl1.waiting(), expect_waiting, "settled {newlines}-newline deferral mismatch");
         assert!(Rc::ptr_eq(&pl1.paragraphs[0].layout, &head_rc) && Rc::ptr_eq(&pl1.paragraphs.last().unwrap().layout, &tail_rc));
         assert_pending_parity(&pl1, &doc, style, scale, max_w, &format!("settled-paste-{newlines}"));
     }

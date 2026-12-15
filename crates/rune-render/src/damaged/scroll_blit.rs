@@ -40,7 +40,7 @@ const _: () = assert!(SCROLL_BACK_IDLE_FRAMES >= 2);
 /// Whether a `(width, height)` target of `format` fits within [`SCROLL_BACK_MAX_BYTES`] so the
 /// renderer can allocate its lazy ping-pong `ScrollBack` texture.
 #[inline]
-pub fn scroll_blit_fits(size: (u32, u32), format: wgpu::TextureFormat) -> bool {
+pub fn scroll_blit_fits(size: (u32, u32), format: rune_gpu::TextureFormat) -> bool {
     size.0 > 0
         && size.1 > 0
         && super::RetainedSpec::logical_bytes_for(size, format) <= SCROLL_BACK_MAX_BYTES
@@ -198,16 +198,16 @@ const fn rect_xywh_to_i32(x: u32, y: u32, w: u32, h: u32) -> [i32; 4] {
 /// Lazy ping-pong backing texture paired with [`super::Retained`] during active scroll-blit bursts.
 pub struct ScrollBack {
     pub texture: rune_staging::OwnedTexture,
-    pub view: wgpu::TextureView,
-    pub view_format: wgpu::TextureFormat,
+    pub view: rune_gpu::TextureView,
+    pub view_format: rune_gpu::TextureFormat,
     /// Cached fullscreen exact-texel restore bind group (`Blit`) for `self.view` when `needs_blit`.
-    pub blit_bind: Option<wgpu::BindGroup>,
+    pub blit_bind: Option<rune_gpu::BindGroup>,
     /// Cached offset-blit source bind group (`OffsetBlit`) for `self.view` when `needs_blit`.
-    pub offset_blit_bind: Option<wgpu::BindGroup>,
+    pub offset_blit_bind: Option<rune_gpu::BindGroup>,
     /// Cached offset-blit source bind group (`OffsetBlit`) for the paired `Retained::view` when
     /// `needs_blit`; swapped with `offset_blit_bind` whenever `Retained` and `ScrollBack` swap
     /// textures/views so steady-state ping-pong scrolling allocates zero bind groups per frame.
-    pub kept_offset_blit_bind: Option<wgpu::BindGroup>,
+    pub kept_offset_blit_bind: Option<rune_gpu::BindGroup>,
     pub idle_frames: u32,
 }
 
@@ -218,16 +218,16 @@ impl ScrollBack {
     pub fn matches(
         &self,
         size: (u32, u32),
-        format: wgpu::TextureFormat,
-        view_format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
+        view_format: rune_gpu::TextureFormat,
         needs_blit: bool,
     ) -> bool {
-        let required = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
+        let required = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
             | if needs_blit {
-                wgpu::TextureUsages::TEXTURE_BINDING
+                rune_gpu::TextureUsages::TEXTURE_BINDING
             } else {
-                wgpu::TextureUsages::COPY_DST
+                rune_gpu::TextureUsages::COPY_DST
             };
         (self.texture.width(), self.texture.height()) == size
             && self.texture.format() == format
@@ -243,38 +243,38 @@ impl ScrollBack {
     /// `view_format`, and `needs_blit` usage (`TEXTURE_BINDING` + bind groups vs `COPY_DST`).
     #[allow(clippy::too_many_arguments)]
     pub fn allocate(
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         size: (u32, u32),
-        format: wgpu::TextureFormat,
-        view_format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
+        view_format: rune_gpu::TextureFormat,
         needs_blit: bool,
         blit: Option<&super::Blit>,
         offset_blit: Option<&super::OffsetBlit>,
-        kept_view: Option<&wgpu::TextureView>,
+        kept_view: Option<&rune_gpu::TextureView>,
     ) -> Self {
         let view_formats = if view_format != format { &[view_format][..] } else { &[] };
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
+        let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
             | if needs_blit {
-                wgpu::TextureUsages::TEXTURE_BINDING
+                rune_gpu::TextureUsages::TEXTURE_BINDING
             } else {
-                wgpu::TextureUsages::COPY_DST
+                rune_gpu::TextureUsages::COPY_DST
             };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("last frame scroll"),
-            size: wgpu::Extent3d {
+            size: rune_gpu::Extent3d {
                 width: size.0,
                 height: size.1,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format,
             usage,
             view_formats,
         });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        let view = texture.create_view(&rune_gpu::TextureViewDescriptor {
             format: (view_format != format).then_some(view_format),
             ..Default::default()
         });
@@ -350,10 +350,10 @@ impl ScrollBlitRecord {
 /// `Current` retained texture, returning any replaced backing texture to drop outside the mutex.
 pub(super) fn ensure_scroll_back(
     d: &mut super::DamageState,
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
-    view_format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
+    view_format: rune_gpu::TextureFormat,
     needs_blit: bool,
 ) -> Option<ScrollBack> {
     if !d.retained.is_current() {
@@ -405,9 +405,9 @@ pub(super) fn strip_covered_by_dirty(strip: [u32; 4], dirty_rects: &[[u32; 4]]) 
 /// 1. Each stationary complement strip not completely covered by a dirty rect (1:1 same origin).
 /// 2. The shifted interior `blit.src -> blit.dst`.
 pub(super) fn encode_scroll_blit_copy(
-    encoder: &mut wgpu::CommandEncoder,
-    src: &wgpu::Texture,
-    dst: &wgpu::Texture,
+    encoder: &mut rune_gpu::CommandEncoder,
+    src: &rune_gpu::Texture,
+    dst: &rune_gpu::Texture,
     blit: ScrollBlit,
     size: (u32, u32),
     dirty_rects: &[[u32; 4]],
@@ -418,7 +418,7 @@ pub(super) fn encode_scroll_blit_copy(
             continue;
         }
         let [x, y, width, height] = strip;
-        let origin = wgpu::Origin3d { x, y, z: 0 };
+        let origin = rune_gpu::Origin3d { x, y, z: 0 };
         let mut src_copy = src.as_image_copy();
         src_copy.origin = origin;
         let mut dst_copy = dst.as_image_copy();
@@ -426,17 +426,17 @@ pub(super) fn encode_scroll_blit_copy(
         encoder.copy_texture_to_texture(
             src_copy,
             dst_copy,
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
     }
     let mut src_copy = src.as_image_copy();
-    src_copy.origin = wgpu::Origin3d { x: blit.src_x, y: blit.src_y, z: 0 };
+    src_copy.origin = rune_gpu::Origin3d { x: blit.src_x, y: blit.src_y, z: 0 };
     let mut dst_copy = dst.as_image_copy();
-    dst_copy.origin = wgpu::Origin3d { x: blit.dst_x, y: blit.dst_y, z: 0 };
+    dst_copy.origin = rune_gpu::Origin3d { x: blit.dst_x, y: blit.dst_y, z: 0 };
     encoder.copy_texture_to_texture(
         src_copy,
         dst_copy,
-        wgpu::Extent3d {
+        rune_gpu::Extent3d {
             width: blit.width,
             height: blit.height,
             depth_or_array_layers: 1,
@@ -449,9 +449,9 @@ pub(super) fn encode_scroll_blit_copy(
 /// fullscreen-triangle draws (`<= 4` uncovered stationary complement strips at offset `(0, 0)` +
 /// `1` shifted interior `blit.dst_xywh()` at `shift_packed`) and returning the draw count.
 pub(super) fn encode_scroll_blit_pass(
-    pass: &mut wgpu::RenderPass<'_>,
-    pipeline: &wgpu::RenderPipeline,
-    kept_offset_blit_bind: &wgpu::BindGroup,
+    pass: &mut rune_gpu::RenderPass<'_>,
+    pipeline: &rune_gpu::RenderPipeline,
+    kept_offset_blit_bind: &rune_gpu::BindGroup,
     blit: ScrollBlit,
     shift_packed: u32,
     size: (u32, u32),

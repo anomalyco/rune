@@ -517,11 +517,34 @@ impl El {
     /// )
     /// # ;
     /// ```
-    pub fn virtual_sticky_headers(mut self, headers: impl IntoIterator<Item = usize>) -> Self {
-        let mut indices: Vec<usize> = headers.into_iter().collect();
-        indices.sort_unstable();
-        indices.dedup();
-        self.cold_mut().virtual_sticky_headers = (!indices.is_empty()).then(|| Rc::from(indices));
+    pub fn virtual_sticky_headers(self, headers: impl IntoIterator<Item = usize>) -> Self {
+        self.virtual_sticky_header_levels(headers.into_iter().map(|i| (i, 0)))
+    }
+
+    /// Marks row indices in an [`El::virtual_rows`], [`El::virtualize`], or [`El::virtual_grid`]
+    /// list as multi-depth nested sticky section headers (`(row_index, depth)` where `0` is the
+    /// outermost level, `1` nests directly beneath `0`, `2` beneath `1`, and so on).
+    ///
+    /// Active ancestor headers strictly above the mounted window stay mounted out of flow and
+    /// stack vertically below one another while scrolling. A header at depth `d` is smoothly
+    /// pushed out by the next sticky header with `depth <= d` (or an intervening non-sticky
+    /// full-width grid section break): entering a sibling header at depth `d` pushes out active
+    /// headers at depth `>= d`, while a parent header at depth `< d` pushes out the entire
+    /// child stack. The combined height of all actively stuck headers is reported as leading
+    /// occlusion to [`El::on_fully_visible_rows`] and [`El::on_visible_rows_detail`].
+    ///
+    /// Entries may be passed in any order; duplicate row indices keep the shallowest depth,
+    /// out-of-bounds indices are ignored, and an empty iterator clears sticky headers. For
+    /// single-level (depth `0`) headers, [`El::virtual_sticky_headers`] is shorthand for
+    /// `depth = 0`.
+    pub fn virtual_sticky_header_levels(
+        mut self,
+        headers: impl IntoIterator<Item = (usize, u8)>,
+    ) -> Self {
+        let mut entries: Vec<(usize, u8)> = headers.into_iter().collect();
+        entries.sort_unstable();
+        entries.dedup_by_key(|h| h.0);
+        self.cold_mut().virtual_sticky_headers = (!entries.is_empty()).then(|| Rc::from(entries));
         self
     }
 

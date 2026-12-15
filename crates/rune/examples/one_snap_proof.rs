@@ -15,7 +15,7 @@
 use rune::render::{Gpu, Offscreen, Renderer, write_png};
 use rune::{Align, Color, Cx, El, Env, Icon, Runtime, Shape, Side, Spring, canvas, col, el, icon, row};
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8Unorm;
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
 const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
 const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };

@@ -585,3 +585,100 @@ fn top_overscroll_excludes_bottom_clipped_row_from_fully_visible() {
     assert_eq!(rt.state.fully, 0..2);
     assert_eq!(rt.state.detail, VisibleRows { overlapping: 0..2, fully_visible: 0..2 });
 }
+
+#[test]
+fn multi_depth_virtual_sticky_headers_report_cumulative_stuck_inset() {
+    struct S {
+        custom_start: f32,
+        detail: VisibleRows,
+        fully: Range<usize>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                40,
+                40.0,
+                |_: &S, i| Cow::Owned(format!("r{i}")),
+                |_: &S, i| {
+                    let h = match i {
+                        0 | 30 => 30.0,
+                        1 | 15 => 24.0,
+                        2 => 20.0,
+                        _ => 40.0,
+                    };
+                    el().w_full().h(h)
+                },
+            )
+            .virtual_sticky_header_levels([(0, 0), (1, 1), (2, 2), (15, 1), (30, 0)])
+            .virtual_rows_version(0u32)
+            .on_fully_visible_rows(|s: &mut S, r| {
+                s.fully = r;
+                false
+            })
+            .on_visible_rows_detail(|s: &mut S, d| {
+                s.detail = d;
+                false
+            });
+        if s.custom_start > 0.0 {
+            list = list.visible_rows_inset(s.custom_start, 0.0);
+        }
+        col()
+            .key("scroll")
+            .size(300.0, 234.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list)
+    }
+
+    let mut rt = Runtime::new(
+        S { custom_start: 0.0, detail: VisibleRows::default(), fully: 0..0 },
+        view,
+        (300.0, 234.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_wheel_glide(false);
+    settle(&mut rt);
+
+    // At scroll = 0: unstuck; r0..r7 ([0, 234]) fit exactly.
+    assert_eq!(rt.state.detail.overlapping, 0..7);
+    assert_eq!(rt.state.detail.fully_visible, 0..7);
+
+    // Scroll to 80: 3-level stack r0(30) + r1(24) + r2(20) = 74 pt leading cover.
+    // Inset visible band is [80 + 74, 314] = [154, 314], matching r5..r9 exactly.
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 80.0));
+    settle(&mut rt);
+    assert_eq!(rt.state.detail.overlapping, 5..9);
+    assert_eq!(rt.state.detail.fully_visible, 5..9);
+    assert_eq!(rt.state.fully, 5..9);
+
+    // Scroll to 64: inset band [138, 298]; r4 ([114, 154]) and r8 ([274, 314]) are partial.
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 64.0));
+    settle(&mut rt);
+    assert_eq!(rt.state.detail.overlapping, 4..9);
+    assert_eq!(rt.state.detail.fully_visible, 5..8);
+    assert_eq!(rt.state.fully, 5..8);
+
+    // Scroll to 564 (inside r0 > r15, 2-level stack = 30 + 24 = 54 pt cover).
+    // Inset band is [564 + 54, 798] = [618, 798]; r16 ([578, 618]) is behind stack,
+    // r17..r21 ([618, 778]) are wholly clear, r21 ([778, 818]) is partially visible.
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 564.0));
+    settle(&mut rt);
+    assert_eq!(rt.state.detail.overlapping, 17..22);
+    assert_eq!(rt.state.detail.fully_visible, 17..21);
+    assert_eq!(rt.state.fully, 17..21);
+
+    // Custom visible_rows_inset combines via max with cumulative 74 pt stack without double-counting.
+    rt.update(|s, tx| {
+        s.custom_start = 50.0;
+        tx.scroll_to_instant("scroll", 0.0, 80.0);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.detail.fully_visible, 5..9, "max(74, 50) = 74");
+
+    rt.update(|s, _| s.custom_start = 114.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.detail.fully_visible, 6..9, "max(74, 114) = 114 excludes r5");
+}

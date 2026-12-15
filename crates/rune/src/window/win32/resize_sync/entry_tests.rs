@@ -198,17 +198,17 @@ fn render_exact_reference(
     renderer: &mut Renderer,
     rt: &mut crate::runtime::RuntimeCore,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) -> Vec<u8> {
     let (width, height) = size;
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("exact resize-sync reference"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
@@ -219,30 +219,30 @@ fn render_exact_reference(
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     let clear = rt.clear_color();
     crate::frame::host_step::draw_ui(renderer, gpu, &mut encoder, &view, rt, size, clear);
-    let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let row = (width * 4).div_ceil(rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        * rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let staging = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("exact resize-sync readback"),
         size: u64::from(row) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     encoder.copy_texture_to_buffer(
         tex.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout {
+            layout: rune_gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(row),
                 rows_per_image: Some(height),
             },
         },
-        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
     );
     renderer.submit(&gpu.queue, encoder);
     let slice = staging.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).expect("gpu poll");
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).expect("gpu poll");
     let mapped = slice.get_mapped_range().expect("mapped staging");
     let row_bytes = (width as usize) * 4;
     let mut out = vec![0u8; row_bytes * (height as usize)];
@@ -260,7 +260,7 @@ fn run_one_drag_step<S: 'static>(
     app: &mut TypedWindowApp<S>,
     seam: &mut RecordingSeam,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     phase: DragFramePhase,
 ) -> Result<DragFrameOutcome, String> {
     let now = crate::time::now();
@@ -300,7 +300,7 @@ fn run_one_drag_step<S: 'static>(
 #[test]
 fn begin_drag_suppresses_erase_waits_for_present_and_keeps_dcomp_until_dwm_advances() {
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.attach_gpu(&gpu);
     renderer.set_srgb_blend(true);
@@ -382,8 +382,8 @@ fn begin_drag_suppresses_erase_waits_for_present_and_keeps_dcomp_until_dwm_advan
 fn capacited_drag_target_matches_normal_across_overlay_layer_blur_cache_and_armed_damage() {
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     for (srgb_blend, format) in [
-        (true, wgpu::TextureFormat::Bgra8Unorm),
-        (false, wgpu::TextureFormat::Bgra8UnormSrgb),
+        (true, rune_gpu::TextureFormat::Bgra8Unorm),
+        (false, rune_gpu::TextureFormat::Bgra8UnormSrgb),
     ] {
         let mut renderer = Renderer::new(&gpu.device, format);
         renderer.attach_gpu(&gpu);
@@ -529,7 +529,7 @@ fn priming_gates_detach_on_two_dwm_compositions_and_handles_reset_and_unavailabi
 #[test]
 fn second_drag_never_exposes_previous_drag_redirection_pixels_before_two_dwm_frames() {
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.attach_gpu(&gpu);
     renderer.set_srgb_blend(true);
@@ -643,7 +643,7 @@ fn idle_compositor_reuses_capacited_drag_ring_and_switches_exact_when_active() {
     use crate::compose::{Compositor, Frame};
 
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.attach_gpu(&gpu);
     renderer.set_srgb_blend(true);
@@ -847,7 +847,7 @@ fn drag_resize_sync_records_damage_reason_and_drag_exec_path_when_observed() {
     use std::rc::Rc;
 
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.attach_gpu(&gpu);
     renderer.set_srgb_blend(true);

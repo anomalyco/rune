@@ -68,7 +68,7 @@ pub const MOTION_BLUR: [&[u8]; 2] = crate::uber_wgsl::MOTION_BLUR_DXBC_BYTES;
 /// The straight-alpha pass (render/surface_alpha.rs) from its precompiled stages, when they were
 /// compiled from `wgsl` and the driver takes them.
 pub fn surface_alpha<T>(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     wgsl: &str,
     make_pipeline: impl FnOnce(&Shaders) -> T,
 ) -> Option<(Shaders, T)> {
@@ -103,9 +103,9 @@ fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
 /// The backdrop blur's down and up passes (render/backdrop_blur.rs): its vertex stage and its
 /// `fs_down` and `fs_up` fragment stages, when they were compiled from `wgsl`.
 pub fn backdrop_blur<T>(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     wgsl: &str,
-    make_pipelines: impl FnOnce(&[wgpu::ShaderModule]) -> T,
+    make_pipelines: impl FnOnce(&[rune_gpu::ShaderModule]) -> T,
 ) -> Option<T> {
     let blobs = [
         (BACKDROP_BLUR[0], "vs"),
@@ -125,7 +125,7 @@ pub fn backdrop_blur<T>(
 /// The backdrop blur's composite stages, which bind the uber shader's group 0: when they were
 /// compiled from `wgsl` and for this build's uber layout. Its pipelines are made per target format
 /// later, each through [`super::checked`].
-pub fn backdrop_composite(device: &wgpu::Device, wgsl: &str) -> Option<Shaders> {
+pub fn backdrop_composite(device: &rune_gpu::Device, wgsl: &str) -> Option<Shaders> {
     let fresh = || {
         ABI_MATCHES && compiled_from(wgsl, BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3, "backdrop blur composite")
     };
@@ -145,9 +145,9 @@ pub fn backdrop_composite(device: &wgpu::Device, wgsl: &str) -> Option<Shaders> 
 /// The layer blur's vertex stage and its five fragment variants (render/layer_blur.rs `MODES`, the
 /// WGSL's `MODE` and `ADDITIVE` overrides each compiled in), when they were compiled from `wgsl`.
 pub fn layer_blur<T>(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     wgsl: &str,
-    make_pipelines: impl FnOnce(&[wgpu::ShaderModule]) -> T,
+    make_pipelines: impl FnOnce(&[rune_gpu::ShaderModule]) -> T,
 ) -> Option<T> {
     let blobs = [
         (LAYER_BLUR_VERTEX, "vs"),
@@ -223,7 +223,7 @@ fn stage_matches(blob: &[u8], recorded: &str, what: &str, stage: &str) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn load_paired_pass<T>(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     blobs: [&'static [u8]; 2],
     entries: [&'static str; 2],
     what: &str,
@@ -307,7 +307,7 @@ macro_rules! paired_dxbc_pass {
         };
         $(#[$doc])*
         pub fn $fn_name<T>(
-            device: &wgpu::Device,
+            device: &rune_gpu::Device,
             wgsl: &str,
             make_pipeline: impl FnOnce(&Shaders) -> T,
         ) -> Option<(Shaders, T)> {
@@ -561,7 +561,7 @@ macro_rules! paired_inline_dxbc_pass {
                 && same($build_fs, $rec_fs)
         };
         $(#[$doc])*
-        pub fn $fn_name(device: &wgpu::Device, wgsl: &str) -> Option<Shaders> {
+        pub fn $fn_name(device: &rune_gpu::Device, wgsl: &str) -> Option<Shaders> {
             load_paired_pass(
                 device,
                 $blobs,

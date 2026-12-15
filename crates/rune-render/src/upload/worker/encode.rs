@@ -19,8 +19,8 @@ use crate::upload::compressed::{all_mip_block_grids_match, block_wgpu_format};
 ///   `CommandEncoder` per batch flush instead of opening an encoder per texture/mip (#6505).
 pub(super) fn upload_batch(
     worker: &ImageUploadWorker,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     batch: &[GpuUploadPayload],
 ) {
     if batch.is_empty() {
@@ -54,8 +54,8 @@ fn any_half_write_hook(_device_key: u64, _batch: &[GpuUploadPayload]) -> bool {
 
 pub(super) fn upload_payload(
     worker: &ImageUploadWorker,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     payload: &GpuUploadPayload,
 ) {
     let device_key = worker.device_key();
@@ -110,7 +110,7 @@ pub(super) fn upload_payload(
         return;
     }
     let gpu_mips = (effective_mips - base_mip) as u32;
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let format = rune_gpu::TextureFormat::Rgba8UnormSrgb;
     let texture =
         Renderer::standalone_image_texture(device, format, base_dims.0, base_dims.1, gpu_mips);
     for lv in 0..gpu_mips {
@@ -176,8 +176,8 @@ pub(super) fn upload_payload(
 }
 
 fn write_rgba_region(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
+    queue: &rune_gpu::Queue,
+    texture: &rune_gpu::Texture,
     mip_level: u32,
     y: u32,
     width: u32,
@@ -187,26 +187,26 @@ fn write_rgba_region(
     #[cfg(any(test, feature = "test-hooks"))]
     super::note_texture_write();
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
+        rune_gpu::TexelCopyTextureInfo {
             texture,
             mip_level,
-            origin: wgpu::Origin3d { x: 0, y, z: 0 },
-            aspect: wgpu::TextureAspect::All,
+            origin: rune_gpu::Origin3d { x: 0, y, z: 0 },
+            aspect: rune_gpu::TextureAspect::All,
         },
         bytes,
-        wgpu::TexelCopyBufferLayout {
+        rune_gpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(width * 4),
             rows_per_image: Some(height),
         },
-        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
     );
 }
 
 fn upload_block_payload(
     worker: &ImageUploadWorker,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     payload: &GpuUploadPayload,
 ) {
     let device_key = worker.device_key();
@@ -219,9 +219,9 @@ fn upload_block_payload(
     let phys_base_h = info.base_size[1].next_multiple_of(bh);
     let feats = device.features();
     let native_ok = match info.format {
-        rune_image::BlockFormat::Bc7 => feats.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+        rune_image::BlockFormat::Bc7 => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_BC),
         rune_image::BlockFormat::Astc { .. } => {
-            feats.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC)
+            feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC)
         }
     };
     let target_format = block_wgpu_format(info.format, info.srgb);
@@ -273,19 +273,19 @@ fn upload_block_payload(
             #[cfg(any(test, feature = "test-hooks"))]
             super::note_texture_write();
             queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
+                rune_gpu::TexelCopyTextureInfo {
                     texture: &texture,
                     mip_level: lv,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
+                    origin: rune_gpu::Origin3d::ZERO,
+                    aspect: rune_gpu::TextureAspect::All,
                 },
                 bytes,
-                wgpu::TexelCopyBufferLayout {
+                rune_gpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row_bytes),
                     rows_per_image: Some(rows),
                 },
-                wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+                rune_gpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
             );
         }
         if !worker.is_live() || !payload.is_alive() {
@@ -346,9 +346,9 @@ fn upload_block_payload(
         return;
     };
     let fallback_format = if info.srgb {
-        wgpu::TextureFormat::Rgba8UnormSrgb
+        rune_gpu::TextureFormat::Rgba8UnormSrgb
     } else {
-        wgpu::TextureFormat::Rgba8Unorm
+        rune_gpu::TextureFormat::Rgba8Unorm
     };
     let gpu_mips = decoded_levels.len() as u32;
     let texture = Renderer::standalone_image_texture(device, fallback_format, bw0, bh0, gpu_mips);

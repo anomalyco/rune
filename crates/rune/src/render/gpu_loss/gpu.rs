@@ -8,7 +8,7 @@ impl Gpu {
     /// watches it for loss, and on a surface device logs its uncaptured errors rather than
     /// letting wgpu's default handler panic the app. That handler replaces any handler set on
     /// the device before it was handed over.
-    pub fn from_device(instance: wgpu::Instance, adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Gpu {
+    pub fn from_device(instance: rune_gpu::Instance, adapter: rune_gpu::Adapter, device: rune_gpu::Device, queue: rune_gpu::Queue) -> Gpu {
         Self::made(instance, adapter, device, queue, true)
     }
 
@@ -16,7 +16,7 @@ impl Gpu {
     /// `Overlay::attach`): only those log uncaptured errors. A headless device is usually a
     /// test's or an offscreen render's, where a validation error should still fail loudly, and
     /// under `cfg(test)` nothing logs so Rune's own tests see wgpu's panic.
-    pub(crate) fn made(instance: wgpu::Instance, adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue,
+    pub(crate) fn made(instance: rune_gpu::Instance, adapter: rune_gpu::Adapter, device: rune_gpu::Device, queue: rune_gpu::Queue,
         draws_surfaces: bool) -> Gpu {
         let info = adapter.get_info();
         let backend = info.backend;
@@ -67,7 +67,7 @@ impl Gpu {
     /// Cached wgpu backend for this device (avoids per-frame `adapter.get_info()` allocations).
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(crate) fn backend(&self) -> wgpu::Backend {
+    pub(crate) fn backend(&self) -> rune_gpu::Backend {
         self.backend
     }
 

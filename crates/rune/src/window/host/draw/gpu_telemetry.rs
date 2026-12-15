@@ -19,7 +19,7 @@ static NEXT_DAMAGE_PRODUCER_ID: AtomicU64 = AtomicU64::new(1);
 
 const PENDING_GPU_TIMES_CAP: usize = 8;
 
-type GpuMetaKey = (u64, wgpu::TextureFormat, wgpu::PresentMode, u32, bool);
+type GpuMetaKey = (u64, rune_gpu::TextureFormat, rune_gpu::PresentMode, u32, bool);
 
 /// Surface-acquisition miss category recorded into per-window pacing telemetry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,27 +212,27 @@ impl WindowGpuTelemetry {
 
 /// Maps `wgpu::Backend` to a stable lowercase static identifier for `meta.gpu.backend`.
 #[inline]
-pub(in crate::window::host) const fn backend_str(backend: wgpu::Backend) -> &'static str {
+pub(in crate::window::host) const fn backend_str(backend: rune_gpu::Backend) -> &'static str {
     match backend {
-        wgpu::Backend::Vulkan => "vulkan",
-        wgpu::Backend::Metal => "metal",
-        wgpu::Backend::Dx12 => "dx12",
-        wgpu::Backend::Gl => "gl",
-        wgpu::Backend::BrowserWebGpu => "webgpu",
-        wgpu::Backend::Noop => "noop",
+        rune_gpu::Backend::Vulkan => "vulkan",
+        rune_gpu::Backend::Metal => "metal",
+        rune_gpu::Backend::Dx12 => "dx12",
+        rune_gpu::Backend::Gl => "gl",
+        rune_gpu::Backend::BrowserWebGpu => "webgpu",
+        rune_gpu::Backend::Noop => "noop",
     }
 }
 
 /// Maps `wgpu::PresentMode` to a stable PascalCase static identifier for `meta.gpu.presentMode`.
 #[inline]
-pub(in crate::window::host) const fn present_mode_str(mode: wgpu::PresentMode) -> &'static str {
+pub(in crate::window::host) const fn present_mode_str(mode: rune_gpu::PresentMode) -> &'static str {
     match mode {
-        wgpu::PresentMode::Fifo => "Fifo",
-        wgpu::PresentMode::FifoRelaxed => "FifoRelaxed",
-        wgpu::PresentMode::Immediate => "Immediate",
-        wgpu::PresentMode::Mailbox => "Mailbox",
-        wgpu::PresentMode::AutoVsync => "AutoVsync",
-        wgpu::PresentMode::AutoNoVsync => "AutoNoVsync",
+        rune_gpu::PresentMode::Fifo => "Fifo",
+        rune_gpu::PresentMode::FifoRelaxed => "FifoRelaxed",
+        rune_gpu::PresentMode::Immediate => "Immediate",
+        rune_gpu::PresentMode::Mailbox => "Mailbox",
+        rune_gpu::PresentMode::AutoVsync => "AutoVsync",
+        rune_gpu::PresentMode::AutoNoVsync => "AutoNoVsync",
     }
 }
 
@@ -241,7 +241,7 @@ pub(in crate::window::host) const fn present_mode_str(mode: wgpu::PresentMode) -
 /// configuration changes.
 pub(in crate::window::host) fn build_gpu_meta(
     gpu: &crate::render::Gpu,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
 ) -> crate::GpuMeta {
     let info = gpu.adapter.get_info();
     crate::GpuMeta {
@@ -266,9 +266,9 @@ pub(in crate::window::host) fn build_gpu_meta(
 /// at least one ring slot is idle and falls back to `PollDevice` only if all 4 slots are occupied.
 /// Metal keeps `PollDevice` to wake `on_submitted_work_done` for `deferred_resolve`.
 #[inline]
-const fn post_frame_timer_poll_mode(backend: wgpu::Backend, has_idle_slot: bool) -> TimerPollMode {
+const fn post_frame_timer_poll_mode(backend: rune_gpu::Backend, has_idle_slot: bool) -> TimerPollMode {
     match backend {
-        wgpu::Backend::Dx12 if has_idle_slot => TimerPollMode::HarvestSignalsOnly,
+        rune_gpu::Backend::Dx12 if has_idle_slot => TimerPollMode::HarvestSignalsOnly,
         _ => TimerPollMode::PollDevice,
     }
 }
@@ -517,7 +517,7 @@ pub(in crate::window::host) fn begin_gpu_frame_telemetry(host: &mut Host, has_po
 /// timestamp query slot before submission (on non-Metal; Metal defers resolve until GPU completion).
 pub(in crate::window::host) fn finish_gpu_encode_telemetry(
     host: &mut Host,
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut rune_gpu::CommandEncoder,
     has_corners: bool,
     has_alpha: bool,
 ) {
@@ -680,19 +680,19 @@ mod tests {
     #[test]
     fn post_frame_timer_poll_mode_skips_dx12_device_poll_until_ring_saturates() {
         assert_eq!(
-            post_frame_timer_poll_mode(wgpu::Backend::Dx12, true),
+            post_frame_timer_poll_mode(rune_gpu::Backend::Dx12, true),
             TimerPollMode::HarvestSignalsOnly
         );
         assert_eq!(
-            post_frame_timer_poll_mode(wgpu::Backend::Dx12, false),
+            post_frame_timer_poll_mode(rune_gpu::Backend::Dx12, false),
             TimerPollMode::PollDevice
         );
         for backend in [
-            wgpu::Backend::Metal,
-            wgpu::Backend::Vulkan,
-            wgpu::Backend::Gl,
-            wgpu::Backend::BrowserWebGpu,
-            wgpu::Backend::Noop,
+            rune_gpu::Backend::Metal,
+            rune_gpu::Backend::Vulkan,
+            rune_gpu::Backend::Gl,
+            rune_gpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::Noop,
         ] {
             assert_eq!(
                 post_frame_timer_poll_mode(backend, true),

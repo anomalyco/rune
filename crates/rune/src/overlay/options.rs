@@ -455,7 +455,7 @@ pub struct OverlaySpec<T: 'static> {
     pub(crate) wide_color_blend: crate::WideColorBlend,
     pub(crate) wide_color_depth: crate::WideColorDepth,
     pub(crate) vsync: bool,
-    pub(crate) present_mode: Option<wgpu::PresentMode>,
+    pub(crate) present_mode: Option<rune_gpu::PresentMode>,
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
     pub(crate) pointer_dispatch: crate::PointerDispatch,
     pub(crate) on_materials: Option<crate::system_material::OnMaterials>,

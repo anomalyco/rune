@@ -39,7 +39,7 @@ impl LayerSlabs {
     /// `capacity > INITIAL_CAPACITY`) down to `next_slab_capacity(needed * 2)` (2× headroom) when
     /// a live `device` is supplied. Returns `true` when GPU slabs were reallocated (bumping
     /// `generation` so surviving targets rebind and upload their surviving CPU mirror bytes).
-    pub fn shrink_scratch(&mut self, device: Option<&wgpu::Device>) -> bool {
+    pub fn shrink_scratch(&mut self, device: Option<&rune_gpu::Device>) -> bool {
         let SlabStorage::Allocated(alloc) = &mut self.storage else {
             return false;
         };

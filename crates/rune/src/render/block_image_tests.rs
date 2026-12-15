@@ -170,9 +170,9 @@ fn astc_gpu_upload_no_expansion_gpu_only_and_software_fallback_parity() {
     assert_eq!(img.wait(), Ok([512, 288]));
     assert_eq!(img.decoded_bytes(), 196_752);
 
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let format = rune_gpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = Renderer::new(&gpu.device, format);
-    let has_astc = gpu.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+    let has_astc = gpu.device.features().contains(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC);
 
     let mut rt = Runtime::new(
         img.clone(),
@@ -219,7 +219,7 @@ fn astc_gpu_upload_no_expansion_gpu_only_and_software_fallback_parity() {
     // Force software fallback by disabling ASTC feature via test hook: readback matches within 1/255
     // and gauge grows by RGBA bytes (128 * 72 * 4 = 36,864).
     let mut ren_fb = Renderer::new(&gpu.device, format);
-    ren_fb.set_disabled_compression_features(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+    ren_fb.set_disabled_compression_features(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC);
     let mut rt_fb = Runtime::new(
         img_retained,
         |img, _| el().size(128.0, 72.0).pixels(img.pixels()).image_filter(ImageFilter::Linear),
@@ -274,7 +274,7 @@ fn display_p3_and_premul_vs_straight_block_images_match_pixels() {
     );
     rt.set_srgb_blend(false);
     rt.frame(0.0);
-    let format = wgpu::TextureFormat::Rgba16Float;
+    let format = rune_gpu::TextureFormat::Rgba16Float;
     let mut renderer = Renderer::new(&gpu.device, format);
     let target = Offscreen::with_format(&gpu.device, 16, 8, format);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
@@ -326,8 +326,8 @@ fn display_p3_and_premul_vs_straight_block_images_match_pixels() {
     let ref_pixels = Pixels::from_rgba(8, 8, [254, 254, 254, 128].repeat(64));
 
     for (fmt, srgb_blend) in [
-        (wgpu::TextureFormat::Rgba8Unorm, true),
-        (wgpu::TextureFormat::Rgba8UnormSrgb, false),
+        (rune_gpu::TextureFormat::Rgba8Unorm, true),
+        (rune_gpu::TextureFormat::Rgba8UnormSrgb, false),
     ] {
         for bg in [Color::WHITE, Color::BLACK] {
             let mut rt_a = Runtime::new(
@@ -408,10 +408,10 @@ fn linear_unorm_straight_alpha_encodes_under_srgb_blend_on_gpu_and_fallback() {
         },
     );
 
-    let all_comp = wgpu::Features::TEXTURE_COMPRESSION_ASTC | wgpu::Features::TEXTURE_COMPRESSION_BC;
+    let all_comp = rune_gpu::Features::TEXTURE_COMPRESSION_ASTC | rune_gpu::Features::TEXTURE_COMPRESSION_BC;
     for (disable, filter) in [
-        (wgpu::Features::empty(), ImageFilter::Nearest),
-        (wgpu::Features::empty(), ImageFilter::Linear),
+        (rune_gpu::Features::empty(), ImageFilter::Nearest),
+        (rune_gpu::Features::empty(), ImageFilter::Linear),
         (all_comp, ImageFilter::Linear),
     ] {
         for (bg, want_bc7) in [(Color::BLACK, 94i32), (Color::WHITE, 221i32)] {
@@ -432,7 +432,7 @@ fn linear_unorm_straight_alpha_encodes_under_srgb_blend_on_gpu_and_fallback() {
             rt.set_srgb_blend(true);
             rt.frame(0.0);
 
-            let fmt = wgpu::TextureFormat::Rgba8Unorm;
+            let fmt = rune_gpu::TextureFormat::Rgba8Unorm;
             let mut ren = Renderer::new(&gpu.device, fmt);
             ren.set_disabled_compression_features(disable);
             let off = Offscreen::with_format(&gpu.device, 48, 16, fmt);
@@ -566,7 +566,7 @@ fn cpu_boot_paints_ktx2_and_blocks_matching_gpu_and_cpu_backing() {
 
     // Optional GPU parity check when headless GPU is available.
     if let Some(gpu) = Gpu::test_headless() {
-        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let fmt = rune_gpu::TextureFormat::Rgba8Unorm;
         let mut ren = Renderer::new(&gpu.device, fmt);
         let off = Offscreen::with_format(&gpu.device, 24, 8, fmt);
         ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &off, &mut rt);
@@ -636,7 +636,7 @@ fn bt2020_block_image_sets_flag_and_converts_gamut_on_cpu_and_gpu() {
     }
 
     if let Some(gpu) = Gpu::test_headless() {
-        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let fmt = rune_gpu::TextureFormat::Rgba8Unorm;
         let mut ren = Renderer::new(&gpu.device, fmt);
         let off = Offscreen::with_format(&gpu.device, 8, 8, fmt);
         ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &off, &mut rt);

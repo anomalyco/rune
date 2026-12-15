@@ -623,7 +623,7 @@ fn android_preacquire_skips_unchanged_action_down_and_subslop_without_reporting_
         health: EmbedSurfaceHealth,
         surface_presented: bool,
         presented: Option<Presented>,
-        config: wgpu::SurfaceConfiguration,
+        config: rune_gpu::SurfaceConfiguration,
         acquires: u32,
         renders: u32,
         presents: u32,
@@ -658,14 +658,14 @@ fn android_preacquire_skips_unchanged_action_down_and_subslop_without_reporting_
                 health: EmbedSurfaceHealth::default(),
                 surface_presented: false,
                 presented: None,
-                config: wgpu::SurfaceConfiguration {
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                config: rune_gpu::SurfaceConfiguration {
+                    usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+                    format: rune_gpu::TextureFormat::Rgba8UnormSrgb,
                     width: 720,
                     height: 1280,
-                    present_mode: wgpu::PresentMode::Mailbox,
+                    present_mode: rune_gpu::PresentMode::Mailbox,
                     desired_maximum_frame_latency: 2,
-                    alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                    alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
                     view_formats: vec![],
                     color_space: Default::default(),
                 },
@@ -813,14 +813,14 @@ fn android_frame_is_unchanged_rejects_animating_repaints_async_shaders_and_captu
     );
     rt.wall_start = Some(t0);
     rt.frame(0.0);
-    let cfg = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+    let cfg = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Rgba8UnormSrgb,
         width: 240,
         height: 160,
-        present_mode: wgpu::PresentMode::Mailbox,
+        present_mode: rune_gpu::PresentMode::Mailbox,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     };

@@ -125,28 +125,28 @@ impl CompactGlyphStyle {
 }
 
 /// Vertex attributes matching `glyph_compact.wgsl`'s `struct In` (`24 B` stride).
-pub const COMPACT_GLYPH_VERTEX_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+pub const COMPACT_GLYPH_VERTEX_ATTRS: [rune_gpu::VertexAttribute; 3] = rune_gpu::vertex_attr_array![
     0 => Float32x4,
     1 => Uint16x2,
     2 => Uint32,
 ];
 
 /// Instance-stepped `24 B` vertex buffer layout for `vs_glyph_compact`.
-pub const fn compact_glyph_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<CompactGlyphInstance>() as wgpu::BufferAddress,
-        step_mode: wgpu::VertexStepMode::Instance,
+pub const fn compact_glyph_vertex_layout() -> rune_gpu::VertexBufferLayout<'static> {
+    rune_gpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<CompactGlyphInstance>() as rune_gpu::BufferAddress,
+        step_mode: rune_gpu::VertexStepMode::Instance,
         attributes: &COMPACT_GLYPH_VERTEX_ATTRS,
     }
 }
 
 /// Group 1 bind-group layout entry for `glyph_compact.wgsl`'s dynamic `4 KiB` style uniform block.
-pub const fn compact_glyph_style_bind_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
-    [wgpu::BindGroupLayoutEntry {
+pub const fn compact_glyph_style_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 1] {
+    [rune_gpu::BindGroupLayoutEntry {
         binding: 0,
-        visibility: wgpu::ShaderStages::VERTEX,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
+        visibility: rune_gpu::ShaderStages::VERTEX,
+        ty: rune_gpu::BindingType::Buffer {
+            ty: rune_gpu::BufferBindingType::Uniform,
             has_dynamic_offset: true,
             min_binding_size: std::num::NonZeroU64::new(COMPACT_STYLE_BLOCK_BYTES),
         },

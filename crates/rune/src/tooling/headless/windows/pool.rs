@@ -260,8 +260,8 @@ impl WindowPool {
         ran
     }
 
-    pub(in crate::tooling::headless) fn compositor_features(&self) -> wgpu::Features {
-        self.windows.iter().fold(wgpu::Features::empty(), |f, w| f | w.app.compositor_features())
+    pub(in crate::tooling::headless) fn compositor_features(&self) -> rune_gpu::Features {
+        self.windows.iter().fold(rune_gpu::Features::empty(), |f, w| f | w.app.compositor_features())
     }
 
     #[cold]

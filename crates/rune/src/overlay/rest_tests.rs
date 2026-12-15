@@ -145,7 +145,7 @@ fn visible_overlay_gives_back_spare_layer_targets_at_rest_and_reuses_them_across
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         overlay.render_offscreen(&gpu, &mut enc, &target.view, OFFSCREEN_FORMAT, (440, 208), 1.0 / 60.0);
         overlay.core.renderer.as_mut().unwrap().submit(&gpu.queue, enc);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     };
 
     // Initial frame + settle.
@@ -172,7 +172,7 @@ fn visible_overlay_gives_back_spare_layer_targets_at_rest_and_reuses_them_across
         }
         #[cfg(feature = "test-gpu-counters")]
         if flip == 10 {
-            gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("settle baseline HAL counters");
+            gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("settle baseline HAL counters");
             let c = gpu.device.get_internal_counters().hal;
             base_hal = Some((
                 c.textures.read(),
@@ -191,7 +191,7 @@ fn visible_overlay_gives_back_spare_layer_targets_at_rest_and_reuses_them_across
 
     #[cfg(feature = "test-gpu-counters")]
     {
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("settle post-swap HAL counters");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("settle post-swap HAL counters");
         let c = gpu.device.get_internal_counters().hal;
         let now_hal = (
             c.textures.read(),
@@ -264,7 +264,7 @@ fn hidden_overlay_keeping_renderer_gives_back_scratch_layers_on_unseen() {
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     overlay.render_offscreen(&gpu, &mut enc, &target.view, OFFSCREEN_FORMAT, (440, 208), 0.0);
     overlay.core.renderer.as_mut().unwrap().submit(&gpu.queue, enc);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 
     #[cfg(feature = "test-gpu-counters")]
     let base_textures = gpu.device.get_internal_counters().hal.textures.read();
@@ -275,7 +275,7 @@ fn hidden_overlay_keeping_renderer_gives_back_scratch_layers_on_unseen() {
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     overlay.render_offscreen(&gpu, &mut enc, &target.view, OFFSCREEN_FORMAT, (440, 208), 1.0 / 60.0);
     overlay.core.renderer.as_mut().unwrap().submit(&gpu.queue, enc);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 
     assert_eq!(overlay.core.renderer.as_ref().unwrap().layer_stats().targets, 2, "mid-fade holds 2 live scratch targets");
     #[cfg(feature = "test-gpu-counters")]
@@ -457,7 +457,7 @@ fn overlay_idle_rest_after_24_resizes_retires_metal_submissions_and_releases_spa
 
     // Warm baseline at (440, 208), settled and retired.
     draw_at(&mut overlay, 440, 208);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("baseline poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("baseline poll");
     #[cfg(all(target_os = "macos", feature = "test-gpu-counters"))]
     let base_textures = gpu.device.get_internal_counters().hal.textures.read();
 

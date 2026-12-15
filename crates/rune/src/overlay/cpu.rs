@@ -191,7 +191,7 @@ use crate::platform::win32_backdrop::BackdropInputs as WinBackdropInputs;
 pub(crate) const fn cpu_backdrop_inputs(requested: crate::WindowBackdrop, build: Option<u32>) -> WinBackdropInputs {
     WinBackdropInputs {
         requested, build, transparent: true,
-        swapchain: wgpu::Dx12SwapchainKind::DxgiFromVisual,
+        swapchain: rune_gpu::Dx12SwapchainKind::DxgiFromVisual,
         alpha_mode: None, cpu_painter: true, device_type: None,
     }
 }

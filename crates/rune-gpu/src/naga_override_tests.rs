@@ -2,6 +2,21 @@
 //! whose `let`-bound composites or overrides constant-fold to earlier expression handles during
 //! override resolution (`vendor/naga.patch`).
 
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "metal-wgsl-compiler",
+    not(feature = "wgpu-metal-fallback"),
+))]
+use ::naga::{
+    self,
+    back::pipeline_constants::process_overrides,
+    valid::{Capabilities, ValidationFlags, Validator},
+};
+#[cfg(not(all(
+    target_vendor = "apple",
+    feature = "metal-wgsl-compiler",
+    not(feature = "wgpu-metal-fallback"),
+)))]
 use wgpu::naga::{
     self,
     back::pipeline_constants::process_overrides,

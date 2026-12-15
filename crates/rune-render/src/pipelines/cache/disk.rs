@@ -18,13 +18,13 @@ use super::{CacheHandle, DevicePipelineCache, for_device};
 /// `note_pipeline_compiled`) so concurrent `give_back()` / `clear_for_park()` cannot detach the
 /// driver cache mid-compile.
 pub struct PipelineCacheGuard {
-    cache: wgpu::PipelineCache,
+    cache: rune_gpu::PipelineCache,
     #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     coordinator: Arc<SaveCoordinator>,
 }
 
 impl std::ops::Deref for PipelineCacheGuard {
-    type Target = wgpu::PipelineCache;
+    type Target = rune_gpu::PipelineCache;
 
     fn deref(&self) -> &Self::Target {
         &self.cache
@@ -125,9 +125,9 @@ fn flush_disk_cache_async(
 
 #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
 fn acquire_disk_cache(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     mode: AcquireMode,
-) -> Option<(wgpu::PipelineCache, Arc<SaveCoordinator>)> {
+) -> Option<(rune_gpu::PipelineCache, Arc<SaveCoordinator>)> {
     let cache = for_device(device)?;
     let acquire = cache.write_disk_cache(|dc| dc.map(|dc| dc.try_acquire(mode)))??;
     let (mut key, mut observed_reopen_gen) = match acquire {
@@ -195,7 +195,7 @@ impl DevicePipelineCache {
 /// Borrows the device's persistent `wgpu::PipelineCache` for an internal pipeline build, keeping
 /// `active_borrows > 0` until the guard drops so concurrent `give_back()` cannot detach the
 /// handle mid-compile. Lazily reopens from disk outside locks if previously released.
-pub fn borrow_pipeline_cache(device: &wgpu::Device) -> Option<PipelineCacheGuard> {
+pub fn borrow_pipeline_cache(device: &rune_gpu::Device) -> Option<PipelineCacheGuard> {
     #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     {
         acquire_disk_cache(device, AcquireMode::InternalBorrow)
@@ -211,7 +211,7 @@ pub fn borrow_pipeline_cache(device: &wgpu::Device) -> Option<PipelineCacheGuard
 /// Returns a long-lived clone of the device's persistent `wgpu::PipelineCache` for external callers
 /// (`Gpu::pipeline_cache`, `Frame::pipeline_cache`), pinning the store's handle open so
 /// `give_back()` does not detach while companion renderers still compile into the clone.
-pub fn wgpu_pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
+pub fn wgpu_pipeline_cache(device: &rune_gpu::Device) -> Option<rune_gpu::PipelineCache> {
     #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     {
         acquire_disk_cache(device, AcquireMode::ExternalPin).map(|(cache, _)| cache)
@@ -226,7 +226,7 @@ pub fn wgpu_pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache>
 /// Marks that a new render pipeline was created against `device`'s persistent `PipelineCache`.
 /// On macOS `MTLBinaryArchive`, only marks the cache dirty when a pipeline actually missed and
 /// was added to the archive.
-pub fn note_pipeline_compiled(device: &wgpu::Device) {
+pub fn note_pipeline_compiled(device: &rune_gpu::Device) {
     #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     if let Some(cache) = for_device(device) {
         cache.read_disk_cache(|dc| {
@@ -241,7 +241,7 @@ pub fn note_pipeline_compiled(device: &wgpu::Device) {
 
 /// Schedules a single-flight asynchronous save of `device`'s persistent `PipelineCache` when new
 /// pipelines have been compiled since the last save.
-pub fn flush_pipeline_cache_async(device: &wgpu::Device) {
+pub fn flush_pipeline_cache_async(device: &rune_gpu::Device) {
     #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     if let Some(cache) = for_device(device)
         && let Some((key, coordinator)) = cache
@@ -262,7 +262,7 @@ pub fn flush_pipeline_cache_async(device: &wgpu::Device) {
 
 /// Returns `true` when `device` has a persistent `wgpu::PipelineCache` initialized from a
 /// genuinely non-empty loaded disk blob (not a freshly created empty cache).
-pub(crate) fn has_loaded_disk_cache(device: &wgpu::Device) -> bool {
+pub(crate) fn has_loaded_disk_cache(device: &rune_gpu::Device) -> bool {
     #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     {
         for_device(device)

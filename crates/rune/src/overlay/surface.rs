@@ -280,7 +280,7 @@ pub(crate) fn overlay_rescale_size(size: (f32, f32), scale: f32, max_dim: u32) -
 /// Records an overlay's settled GPU `RendererKind` and `RenderTier` from its attached adapter.
 pub(in crate::overlay) fn apply_attached_gpu_renderer(
     rt: &mut RuntimeCore,
-    info: &wgpu::AdapterInfo,
+    info: &rune_gpu::AdapterInfo,
 ) {
     rt.set_renderer_kind(crate::RendererKind::Gpu);
     rt.set_render_tier(Some(crate::render::render_tier_for_adapter(info)));
@@ -320,7 +320,7 @@ impl Drop for OverlayCore {
         let shared = self.gpu.take().filter(|gpu| Arc::strong_count(gpu) > 1)
             .or_else(|| self.retire.take_gpu());
         if let Some(gpu) = shared && !gpu.is_lost() {
-            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
         }
     }
 }

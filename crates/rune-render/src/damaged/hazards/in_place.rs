@@ -259,14 +259,14 @@ impl Renderer {
         &self,
         d: &mut DamageState,
         slots: bool,
-        dst: &wgpu::Texture,
+        dst: &rune_gpu::Texture,
     ) -> Result<(), &'static str> {
         if d.scroll_blit.is_some() && slots {
             return Err("effect");
         }
         self.non_spatial_in_place(slots)?;
         let dst_size = (dst.width(), dst.height());
-        let dst_copy_src = dst.usage().contains(wgpu::TextureUsages::COPY_SRC);
+        let dst_copy_src = dst.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
         let armed_count = d.armed.len().min(MAX_RECTS);
         let mut count = armed_count;
         let mut buf = [[0i32; 4]; MAX_RECTS + 2];

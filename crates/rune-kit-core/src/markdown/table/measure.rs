@@ -167,11 +167,11 @@ pub(in crate::markdown) fn auto_layout(
     }
 }
 
-/// Cached unpadded running column max widths over a streaming table's settled prefix `0..settled`,
-/// so appending rows (`800 -> 801`) measures only the newly settled tail in `O(delta)`.
+/// Unpadded column maxima over a streaming table's measured prefix. Check its hash before
+/// extending it: the first row can contribute while its text is still changing.
 #[derive(Clone)]
 struct PrefixWidths {
-    settled: usize,
+    measured: usize,
     prefix_hash: u64,
     natural: Box<[f32]>,
     fit: Box<[f32]>,
@@ -214,9 +214,7 @@ fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
 }
 
 impl Renderer<'_> {
-    /// Column widths from the header and finished rows, cached by content and font. A last
-    /// row without a newline is still arriving only while the text streams; otherwise the
-    /// document is whole and it counts too. Settled non-streaming tables taller than
+    /// Column widths from the header and body, cached by content and font. Non-streaming tables taller than
     /// [`SAMPLE_ROW_THRESHOLD`] sample the leading rows plus the widest byte-length tail rows per
     /// column so initial mount avoids shaping every row upfront.
     pub(super) fn columns(
@@ -229,8 +227,14 @@ impl Renderer<'_> {
         n: usize,
     ) -> Rc<Columns> {
         let (head, body) = (self.head_font(), self.body_font());
-        let settled = if t.open && self.streaming { t.rows.len().saturating_sub(1) } else { t.rows.len() };
-        let rows = &t.rows[..settled];
+        // Hold the columns steady for earlier rows. With no earlier row, use the text
+        // already here instead of wrapping it to the headers until the first newline.
+        let open = self.streaming && t.open;
+        let hold_tail = open && t.rows.len() > 1;
+        // Replace the prefix entry as the first row grows. Don't also keep every
+        // partial value in the content-keyed row and table caches.
+        let open_first = open && t.rows.len() == 1;
+        let rows = if hold_tail { &t.rows[..t.rows.len() - 1] } else { t.rows.as_slice() };
         let sampled = !self.streaming && rows.len() > SAMPLE_ROW_THRESHOLD;
         let cap = self.s.table_min_column;
         let head_pad = self.head_pad();
@@ -249,7 +253,7 @@ impl Renderer<'_> {
             );
             // Check the O(1) pre-digest width cache BEFORE scanning tail rows so repeat lookups
             // avoid O(rows * cols) byte-length scans and per-row hashing.
-            let fast_key = (settled == t.rows.len())
+            let fast_key = (!open)
                 .then_some(pre_block)
                 .flatten()
                 .filter(|pb| pb.table().is_some_and(|pt| pt.rows.len() == rows.len()))
@@ -365,7 +369,7 @@ impl Renderer<'_> {
                 fit[j] = min + pad + 0.01;
             }
             let rw = Rc::new(RowWidths { natural: natural.into_boxed_slice(), fit: fit.into_boxed_slice() });
-            if can_cache {
+            if can_cache && (!open_first || kind == InlineBlockKind::TableHeader) {
                 caches.borrow_mut().row_widths.insert(rkey, rw.clone(), 8 * n + 48);
             }
             rw
@@ -373,7 +377,7 @@ impl Renderer<'_> {
         #[cfg(test)]
         LAST_TAIL_SCANNED.with(|c| c.set(sampled));
         // Streaming incremental prefix fast path: when rows append (`800 -> 801`), start from the
-        // cached settled-prefix max widths and measure ONLY the newly settled tail rows (`O(delta)`).
+        // cached prefix maxima and measure only the new rows (`O(delta)`).
         if self.streaming
             && can_cache
             && !sampled
@@ -411,13 +415,13 @@ impl Renderer<'_> {
             }
             let prefix_key = kh.finish128();
             let cached = caches.borrow_mut().prefix_widths.get(&prefix_key).cloned().filter(|c| {
-                c.settled <= rows.len()
+                c.measured <= rows.len()
                     && c.natural.len() == n
                     && c.fit.len() == n
-                    && pt.prefix_hash(c.settled) == Some(c.prefix_hash)
+                    && pt.prefix_hash(c.measured) == Some(c.prefix_hash)
             });
             let (start_idx, mut body_natural, mut body_fit) = match cached {
-                Some(c) => (c.settled, c.natural.into_vec(), c.fit.into_vec()),
+                Some(c) => (c.measured, c.natural.into_vec(), c.fit.into_vec()),
                 None => (0, vec![0.0f32; n], vec![0.0f32; n]),
             };
             #[cfg(test)]
@@ -448,7 +452,7 @@ impl Renderer<'_> {
             }
             if let Some(prefix_hash) = pt.prefix_hash(rows.len()) {
                 let entry = PrefixWidths {
-                    settled: rows.len(),
+                    measured: rows.len(),
                     prefix_hash,
                     natural: body_natural.clone().into_boxed_slice(),
                     fit: body_fit.clone().into_boxed_slice(),
@@ -585,7 +589,7 @@ impl Renderer<'_> {
             min: padded(&head_min, &body_min),
             fit: padded(&head_fit, &body_fit),
         });
-        if can_cache {
+        if can_cache && !open_first {
             caches.borrow_mut().widths.insert(key, cols.clone(), 12 * n + 64);
         }
         cols

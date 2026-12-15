@@ -17,12 +17,12 @@ const MAX_BATCH_STAGING_BYTES: usize = 8 * 1024 * 1024;
 const STAGING_SLICE_ALIGN: usize = 512;
 
 struct StagedCopy {
-    texture: wgpu::Texture,
+    texture: rune_gpu::Texture,
     mip_level: u32,
     offset: u64,
     bytes_per_row: u32,
     rows_per_image: u32,
-    extent: wgpu::Extent3d,
+    extent: rune_gpu::Extent3d,
 }
 
 struct PendingPublish<'a> {
@@ -37,11 +37,11 @@ struct PreparedLevel<'a> {
     bytes: std::borrow::Cow<'a, [u8]>,
     src_row_bytes: usize,
     rows: usize,
-    extent: wgpu::Extent3d,
+    extent: rune_gpu::Extent3d,
 }
 
 struct PreparedHead<'a> {
-    texture: wgpu::Texture,
+    texture: rune_gpu::Texture,
     uploaded: Arc<UploadedImageTexture>,
     logical_bytes: u64,
     budget_head: Option<(u64, Arc<dyn rune_image::GpuHeadControl>, bool)>,
@@ -74,7 +74,7 @@ fn append_staged_rows(
 ) -> (u64, u32) {
     let aligned_off = align_up(staging.len(), STAGING_SLICE_ALIGN);
     staging.resize(aligned_off, 0);
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
     let padded_row = align_up(src_row_bytes, align);
     if padded_row == src_row_bytes {
         staging.extend_from_slice(&src[..src_row_bytes * rows]);
@@ -102,8 +102,8 @@ fn cancel_pending_publishes(device_key: u64, publishes: &mut Vec<PendingPublish<
 
 fn flush_staged_batch(
     worker: &ImageUploadWorker,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     staging: &mut Vec<u8>,
     copies: &mut Vec<StagedCopy>,
     publishes: &mut Vec<PendingPublish<'_>>,
@@ -117,10 +117,10 @@ fn flush_staged_batch(
     }
     let buf_len = align_up(staging.len().max(4), 4);
     staging.resize(buf_len, 0);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("rune image batch staging"),
         size: buf_len as u64,
-        usage: wgpu::BufferUsages::COPY_SRC,
+        usage: rune_gpu::BufferUsages::COPY_SRC,
         mapped_at_creation: true,
     });
     {
@@ -134,26 +134,26 @@ fn flush_staged_batch(
     }
     buffer.unmap();
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+    let mut encoder = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
         label: Some("rune image batch upload"),
     });
     for copy in copies.drain(..) {
         #[cfg(any(test, feature = "test-hooks"))]
         super::note_texture_write();
         encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
+            rune_gpu::TexelCopyBufferInfo {
                 buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
+                layout: rune_gpu::TexelCopyBufferLayout {
                     offset: copy.offset,
                     bytes_per_row: Some(copy.bytes_per_row),
                     rows_per_image: Some(copy.rows_per_image),
                 },
             },
-            wgpu::TexelCopyTextureInfo {
+            rune_gpu::TexelCopyTextureInfo {
                 texture: &copy.texture,
                 mip_level: copy.mip_level,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
+                origin: rune_gpu::Origin3d::ZERO,
+                aspect: rune_gpu::TextureAspect::All,
             },
             copy.extent,
         );
@@ -184,8 +184,8 @@ fn flush_staged_batch(
 
 pub(super) fn upload_batch_shared_encoder(
     worker: &ImageUploadWorker,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     batch: &[GpuUploadPayload],
 ) {
     let device_key = worker.device_key();
@@ -263,12 +263,12 @@ pub(super) fn upload_batch_shared_encoder(
 
 fn prepare_staged_head<'a>(
     worker: &ImageUploadWorker,
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     payload: &'a GpuUploadPayload,
     budgeted: bool,
 ) -> Option<PreparedHead<'a>> {
     let device_key = worker.device_key();
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
     if payload.is_blocks() {
         let info = payload.block_info()?;
         let (bw, bh) = info.format.block_dimensions();
@@ -276,9 +276,9 @@ fn prepare_staged_head<'a>(
         let phys_base_h = info.base_size[1].next_multiple_of(bh);
         let feats = device.features();
         let native_ok = match info.format {
-            rune_image::BlockFormat::Bc7 => feats.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+            rune_image::BlockFormat::Bc7 => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_BC),
             rune_image::BlockFormat::Astc { .. } => {
-                feats.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC)
+                feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC)
             }
         };
         let target_format = block_wgpu_format(info.format, info.srgb);
@@ -321,7 +321,7 @@ fn prepare_staged_head<'a>(
                     bytes: std::borrow::Cow::Borrowed(bytes),
                     src_row_bytes: row_bytes,
                     rows,
-                    extent: wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+                    extent: rune_gpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
                 });
             }
             let texture = Renderer::block_image_texture(
@@ -376,9 +376,9 @@ fn prepare_staged_head<'a>(
         }
         let &(bw0, bh0, _) = decoded_levels.first()?;
         let fallback_format = if info.srgb {
-            wgpu::TextureFormat::Rgba8UnormSrgb
+            rune_gpu::TextureFormat::Rgba8UnormSrgb
         } else {
-            wgpu::TextureFormat::Rgba8Unorm
+            rune_gpu::TextureFormat::Rgba8Unorm
         };
         let gpu_mips = decoded_levels.len() as u32;
         let mut levels = Vec::with_capacity(decoded_levels.len());
@@ -394,7 +394,7 @@ fn prepare_staged_head<'a>(
                 bytes: std::borrow::Cow::Owned(rgba),
                 src_row_bytes: row_bytes,
                 rows,
-                extent: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                extent: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             });
         }
         let texture =
@@ -475,10 +475,10 @@ fn prepare_staged_head<'a>(
             bytes: std::borrow::Cow::Borrowed(bytes),
             src_row_bytes: row_bytes,
             rows,
-            extent: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            extent: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         });
     }
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let format = rune_gpu::TextureFormat::Rgba8UnormSrgb;
     let texture =
         Renderer::standalone_image_texture(device, format, base_dims.0, base_dims.1, gpu_mips);
     let logical_bytes = crate::residency::texture_logical_bytes(&texture);

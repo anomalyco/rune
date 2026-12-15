@@ -15,8 +15,8 @@ impl Renderer {
     /// `wgpu::TextureUsages::TEXTURE_BINDING` on Metal).
     pub fn draw_with(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         clear: [f32; 4],
         hook: &mut EffectHook<'_>,
     ) {
@@ -35,8 +35,8 @@ impl Renderer {
     /// `wgpu::TextureUsages::TEXTURE_BINDING` on Metal).
     pub fn draw_over_with(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         hook: &mut EffectHook<'_>,
     ) {
         self.draw_over_with_backdrop(encoder, view, &mut |phase, site| {
@@ -56,18 +56,18 @@ impl Renderer {
     /// `wgpu::TextureUsages::TEXTURE_BINDING` on Metal).
     pub fn draw_with_backdrop(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         clear: [f32; 4],
         hook: &mut EffectBackdropHook<'_>,
     ) {
-        let clear = wgpu::Color {
+        let clear = rune_gpu::Color {
             r: clear[0] as f64,
             g: clear[1] as f64,
             b: clear[2] as f64,
             a: clear[3] as f64,
         };
-        self.draw_with_backdrop_inner(encoder, view, wgpu::LoadOp::Clear(clear), hook);
+        self.draw_with_backdrop_inner(encoder, view, rune_gpu::LoadOp::Clear(clear), hook);
     }
 
     /// Like [`Self::draw_with_backdrop`], preserving what `view` already holds
@@ -78,11 +78,11 @@ impl Renderer {
     /// `wgpu::TextureUsages::TEXTURE_BINDING` on Metal).
     pub fn draw_over_with_backdrop(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         hook: &mut EffectBackdropHook<'_>,
     ) {
-        self.draw_with_backdrop_inner(encoder, view, wgpu::LoadOp::Load, hook);
+        self.draw_with_backdrop_inner(encoder, view, rune_gpu::LoadOp::Load, hook);
     }
 
     /// Like [`Self::draw_with_backdrop`], opening the frame pass with an explicit `load` operation
@@ -98,9 +98,9 @@ impl Renderer {
     /// `wgpu::TextureUsages::TEXTURE_BINDING` on Metal).
     pub fn draw_with_backdrop_load(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        load: wgpu::LoadOp<wgpu::Color>,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
         self.draw_with_backdrop_inner(encoder, view, load, hook);
@@ -108,15 +108,15 @@ impl Renderer {
 
     fn draw_with_backdrop_inner(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        load: wgpu::LoadOp<wgpu::Color>,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
         let ts = self.claim_active_gpu_timestamp_writes();
         let owns_ring = ts.is_some();
         match load {
-            wgpu::LoadOp::Clear(c) => {
+            rune_gpu::LoadOp::Clear(c) => {
                 let clear = [c.r as f32, c.g as f32, c.b as f32, c.a as f32];
                 // An opted-in compositor's partial frame (`Compositor::partial_frames`): only the
                 // armed rectangles, as `draw` does.
@@ -133,7 +133,7 @@ impl Renderer {
                     return;
                 }
             }
-            wgpu::LoadOp::Load | wgpu::LoadOp::DontCare(_) => {
+            rune_gpu::LoadOp::Load | rune_gpu::LoadOp::DontCare(_) => {
                 if self.armed() {
                     self.disarm_damage();
                 }
@@ -172,10 +172,10 @@ impl Renderer {
     /// caller-owned pass instead (no backdrop copies).
     pub fn draw_target_range_with(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: wgpu::LoadOp<wgpu::Color>,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
@@ -185,13 +185,13 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_target_range_with_timed(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: wgpu::LoadOp<wgpu::Color>,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        timestamps: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
         owns_ring: bool,
         allow_cached_blur: bool,
     ) -> Option<u64> {
@@ -204,13 +204,13 @@ impl Renderer {
             self.frame_draw_counters.mark_timestamps_written();
         }
         self.frame_draw_counters.add_pass();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("frame"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: timestamps.clone(),
@@ -236,14 +236,14 @@ impl Renderer {
     ///
     /// Backdrop copies (`El::backdrop_blur`) require the target texture backing `view` to include
     /// `wgpu::TextureUsages::COPY_SRC` (or `wgpu::TextureUsages::TEXTURE_BINDING` on Metal).
-    pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4]) {
+    pub fn draw(&self, encoder: &mut rune_gpu::CommandEncoder, view: &rune_gpu::TextureView, clear: [f32; 4]) {
         let ts = self.claim_active_gpu_timestamp_writes();
         let owns_ring = ts.is_some();
         if self.armed() && self.draw_armed_with_timed(encoder, view, None, ts.clone(), owns_ring) {
             return;
         }
-        let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-        let _ = self.draw_load_inner(encoder, view, wgpu::LoadOp::Clear(clear), ts, owns_ring, true);
+        let clear = rune_gpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+        let _ = self.draw_load_inner(encoder, view, rune_gpu::LoadOp::Clear(clear), ts, owns_ring, true);
     }
 
     /// Draws over what `view` already holds instead of clearing it (`wgpu::LoadOp::Load`),
@@ -252,13 +252,13 @@ impl Renderer {
     ///
     /// Backdrop copies (`El::backdrop_blur`) require the target texture backing `view` to include
     /// `wgpu::TextureUsages::COPY_SRC` (or `wgpu::TextureUsages::TEXTURE_BINDING` on Metal).
-    pub fn draw_over(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    pub fn draw_over(&self, encoder: &mut rune_gpu::CommandEncoder, view: &rune_gpu::TextureView) {
         if self.armed() {
             self.disarm_damage();
         }
         let ts = self.claim_active_gpu_timestamp_writes();
         let owns_ring = ts.is_some();
-        let _ = self.draw_load_inner(encoder, view, wgpu::LoadOp::Load, ts, owns_ring, true);
+        let _ = self.draw_load_inner(encoder, view, rune_gpu::LoadOp::Load, ts, owns_ring, true);
     }
 
     /// Encodes isolated layers and draws the frame into `view` (cleared to `clear`) with explicit
@@ -266,17 +266,17 @@ impl Renderer {
     ///
     /// Backdrop copies (`El::backdrop_blur`) require the target texture backing `view` to include
     /// `wgpu::TextureUsages::COPY_SRC` (or `wgpu::TextureUsages::TEXTURE_BINDING` on Metal).
-    pub fn draw_timed(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4], timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>) {
-        let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-        let _ = self.draw_load_inner(encoder, view, wgpu::LoadOp::Clear(clear), timestamps, false, true);
+    pub fn draw_timed(&self, encoder: &mut rune_gpu::CommandEncoder, view: &rune_gpu::TextureView, clear: [f32; 4], timestamps: Option<rune_gpu::RenderPassTimestampWrites<'_>>) {
+        let clear = rune_gpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+        let _ = self.draw_load_inner(encoder, view, rune_gpu::LoadOp::Clear(clear), timestamps, false, true);
     }
 
     pub(crate) fn draw_load_inner(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        load: wgpu::LoadOp<wgpu::Color>,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
+        timestamps: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
         owns_ring: bool,
         allow_cached_blur: bool,
     ) -> Option<u64> {
@@ -295,13 +295,13 @@ impl Renderer {
         let raw_range = 0..self.count;
         let range = self.cleared_range(view, &load, self.format, raw_range.clone());
         self.frame_draw_counters.add_pass();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("frame"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: timestamps.clone(),
@@ -335,6 +335,6 @@ impl Renderer {
 }
 
 /// Whether `load` initializes every destination pixel with opaque alpha (`>= 1.0`).
-fn load_is_opaque(load: &wgpu::LoadOp<wgpu::Color>) -> bool {
-    matches!(load, wgpu::LoadOp::Clear(c) if c.a >= 1.0)
+fn load_is_opaque(load: &rune_gpu::LoadOp<rune_gpu::Color>) -> bool {
+    matches!(load, rune_gpu::LoadOp::Clear(c) if c.a >= 1.0)
 }

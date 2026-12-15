@@ -658,8 +658,8 @@ impl Host {
             let gpu_drained = wants_demote && can_demote && self.retire.deadline().is_none()
                 && self.gpu.as_ref().is_some_and(|(gpu, _)| {
                     matches!(
-                        rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll),
-                        Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded)
+                        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll),
+                        Ok(rune_gpu::PollStatus::QueueEmpty | rune_gpu::PollStatus::WaitSucceeded)
                     )
                 });
             let (demote_to, pending) = {
@@ -750,7 +750,7 @@ pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
 /// Whether a rebinding DirectComposition swap chain's first frame finished on a live device and
 /// may be committed over the window's previous content.
 pub(in crate::window::host) fn should_commit_rebind(
-    polled: &Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
+    polled: &Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>,
     lost: bool,
 ) -> bool {
     polled.is_ok() && !lost

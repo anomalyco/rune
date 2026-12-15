@@ -704,6 +704,7 @@ pub(super) fn push_no_wrap(
 
 impl TextSystem {
     /// Computes monospace tab widening overrides for `text` when `first_tab.is_some()`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_tab_widening(
         &mut self,
         text: &str,
@@ -714,6 +715,7 @@ impl TextSystem {
         first_tab: Option<usize>,
         style: TextStyle,
         scale: f32,
+        keep: Keep,
     ) -> Vec<(std::ops::Range<usize>, f32)> {
         if mono_tab_columns.get() <= 1 || first_tab.is_none() {
             return Vec::new();
@@ -721,20 +723,12 @@ impl TextSystem {
         let tabs = if flat_styles.is_empty() {
             mono_tab_stops(text, spans, mono_style, mono_tab_columns)
         } else {
-            crate::layout::rich::mono_tab_stops_with_styles(
-                text,
-                spans,
-                flat_styles,
-                mono_style,
-                mono_tab_columns,
-            )
+            crate::layout::rich::mono_tab_stops_with_styles(text, spans, flat_styles, mono_style, mono_tab_columns)
         };
         if tabs.is_empty() {
             Vec::new()
-        } else if flat_styles.is_empty() {
-            self.mono_tab_widening(&tabs, spans, style, scale)
         } else {
-            self.mono_tab_widening_with_styles(&tabs, spans, flat_styles, style, scale)
+            self.mono_tab_widening_for_keep(&tabs, spans, flat_styles, style, scale, keep)
         }
     }
 

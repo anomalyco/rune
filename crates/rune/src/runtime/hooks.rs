@@ -418,9 +418,9 @@ pub(crate) struct VideoHooks {
     pub(in crate::runtime) inspect_videos:
         fn(&[types::Node]) -> HashMap<String, crate::video::Snapshot>,
     pub(in crate::runtime) build_gpu_surfaces:
-        fn(&mut crate::render::Renderer, &wgpu::Device, &RuntimeCore),
+        fn(&mut crate::render::Renderer, &rune_gpu::Device, &RuntimeCore),
     pub(in crate::runtime) prepare_gpu_surfaces:
-        fn(&mut crate::render::Renderer, &wgpu::Device, &wgpu::Queue, &RuntimeCore, (u32, u32)),
+        fn(&mut crate::render::Renderer, &rune_gpu::Device, &rune_gpu::Queue, &RuntimeCore, (u32, u32)),
     #[cfg(target_os = "windows")]
     pub(crate) video_layer:
         fn(&Arc<crate::video::Shared>, Option<(u32, u32)>) -> crate::video::LayerStatus,
@@ -436,7 +436,7 @@ static VIDEO_HOOK: HookSlot<VideoHooks> = HookSlot::new();
 #[cfg(feature = "media")]
 fn build_gpu_surfaces_impl(
     renderer: &mut crate::render::Renderer,
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     rt: &RuntimeCore,
 ) {
     renderer.build_surfaces(device, &rt.surfaces, rt.live_notifier());
@@ -445,8 +445,8 @@ fn build_gpu_surfaces_impl(
 #[cfg(feature = "media")]
 fn prepare_gpu_surfaces_impl(
     renderer: &mut crate::render::Renderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     rt: &RuntimeCore,
     size: (u32, u32),
 ) {
@@ -590,7 +590,7 @@ pub(in crate::runtime) fn inspect_videos(
 #[inline]
 pub(crate) fn build_gpu_surfaces(
     renderer: &mut crate::render::Renderer,
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     rt: &RuntimeCore,
 ) {
     let Some(h) = video() else {
@@ -607,8 +607,8 @@ pub(crate) fn build_gpu_surfaces(
 #[inline]
 pub(crate) fn prepare_gpu_surfaces(
     renderer: &mut crate::render::Renderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     rt: &RuntimeCore,
     size: (u32, u32),
 ) {

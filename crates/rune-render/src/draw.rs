@@ -35,7 +35,7 @@ impl Renderer {
     /// Draws uploaded instances `range` into a pass whose target has `format` (the renderer's
     /// own, or one added with `add_format`). Call `encode_layers` before opening the pass.
     /// Scopes are atomic: list/range boundaries must not bisect a layer.
-    pub fn draw_range(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>) {
+    pub fn draw_range(&self, pass: &mut rune_gpu::RenderPass<'_>, format: rune_gpu::TextureFormat, range: std::ops::Range<u32>) {
         if range.is_empty() && range.end != self.count { return; }
         self.submit_uploads();
         self.validate_layer_range(&range);
@@ -49,7 +49,7 @@ impl Renderer {
     /// Because `pass` is already open, `EffectSite::backdrop` is `None`; use `draw_with`,
     /// `draw_over_with`, `draw_with_backdrop`, `draw_over_with_backdrop`,
     /// `draw_with_backdrop_load`, or `draw_target_range_with` when slots request a backdrop copy.
-    pub fn draw_range_with(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, hook: &mut EffectHook<'_>) {
+    pub fn draw_range_with(&self, pass: &mut rune_gpu::RenderPass<'_>, format: rune_gpu::TextureFormat, range: std::ops::Range<u32>, hook: &mut EffectHook<'_>) {
         if range.is_empty() && range.end != self.count { return; }
         if !self.layers.plan.is_empty() {
             layers::register_layer_effects();
@@ -67,7 +67,7 @@ impl Renderer {
     pub(crate) fn draw_plain(
         &self,
         pass: &mut ActivePass<'_, '_>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         range: std::ops::Range<u32>,
         target: Option<usize>,
         include_end: bool,
@@ -100,7 +100,7 @@ impl Renderer {
     }
 
     /// `draw_instances`, split after each effect slot in `range` so `hook` runs at its place.
-    pub fn draw_with_effects(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
+    pub fn draw_with_effects(&self, pass: &mut ActivePass<'_, '_>, format: rune_gpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
         let first = self.effects.partition_point(|(at, _)| *at < range.start);
         let end_idx = first + self.effects[first..].partition_point(|(at, _)| *at < range.end);
         let mut cursor = range.start;
@@ -261,7 +261,7 @@ impl Renderer {
         self.draw_instances_inner(pass, format, cursor..range.end, target, range.end, unscaled);
     }
 
-    pub fn draw_instances(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, cull_end: u32) {
+    pub fn draw_instances(&self, pass: &mut rune_gpu::RenderPass<'_>, format: rune_gpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, cull_end: u32) {
         let mut active = ActivePass::borrowed(pass);
         self.draw_instances_inner(&mut active, format, range, target, cull_end, false);
     }
@@ -269,7 +269,7 @@ impl Renderer {
     fn draw_instances_inner(
         &self,
         pass: &mut ActivePass<'_, '_>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         range: std::ops::Range<u32>,
         target: Option<usize>,
         cull_end: u32,
@@ -624,7 +624,7 @@ impl Renderer {
     pub fn reset_glyph_pack_stats(&self) { self.uploads.glyph_pack.reset(); }
 
     /// The format of the target the renderer was built for (`draw_range` with this format).
-    pub fn format(&self) -> wgpu::TextureFormat { self.format }
+    pub fn format(&self) -> rune_gpu::TextureFormat { self.format }
 
     /// True when colours are sRGB-encoded for blending: the target is a non-sRGB view and every
     /// pass, offscreen layers included, holds encoded premultiplied values. False means linear
@@ -637,8 +637,8 @@ impl Renderer {
     #[inline]
     pub fn create_command_encoder(
         &self,
-        device: &wgpu::Device,
-        desc: &wgpu::CommandEncoderDescriptor<'_>,
+        device: &rune_gpu::Device,
+        desc: &rune_gpu::CommandEncoderDescriptor<'_>,
     ) -> TrackedEncoder {
         self.track_command_encoder(device.create_command_encoder(desc))
     }
@@ -646,7 +646,7 @@ impl Renderer {
     /// Wraps an already-created `wgpu::CommandEncoder` in a [`TrackedEncoder`] scoped to this
     /// renderer's descriptor-commit registry so independent `wgpu::Instance`s never share keys.
     #[inline]
-    pub fn track_command_encoder(&self, encoder: wgpu::CommandEncoder) -> TrackedEncoder {
+    pub fn track_command_encoder(&self, encoder: rune_gpu::CommandEncoder) -> TrackedEncoder {
         TrackedEncoder::from_encoder_for(encoder, self.layers.descriptor_commit.tracked_table())
     }
 
@@ -655,9 +655,9 @@ impl Renderer {
     /// synchronously after `Queue::submit` or dropping them unconfirmed on unwind.
     pub fn submit_tracked(
         &self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         mut tracked: TrackedEncoder,
-    ) -> wgpu::SubmissionIndex {
+    ) -> rune_gpu::SubmissionIndex {
         self.before_submit(tracked.encoder_mut());
         let encoder = tracked.take();
         #[cfg(feature = "media")]
@@ -676,7 +676,7 @@ impl Renderer {
         index
     }
 
-    pub fn submit(&self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+    pub fn submit(&self, queue: &rune_gpu::Queue, encoder: rune_gpu::CommandEncoder) -> rune_gpu::SubmissionIndex {
         self.submit_tracked(queue, self.track_command_encoder(encoder))
     }
 

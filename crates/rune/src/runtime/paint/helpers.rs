@@ -135,7 +135,7 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
         x -= single_line_scroll(scrolls, &n.path, input, content, layout, s, (x1 - x0) / scale.max(1e-4)) * scale;
     }
     let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-    let bb = layout.caret(caret_index(e, content), e.affinity, width_pt * s);
+    let bb = layout.caret(caret_index(e, content), crate::text::affinity_to_parley(e.affinity), width_pt * s);
     let (cx, cy) = (x + bb.x0 as f32 * scale, y + bb.y0 as f32 * scale);
     let line_h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
     let h = line_h * scale;
@@ -146,9 +146,10 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
     let area = if let Some((ta, tb)) = e.preedit_target() {
         let len = content.len();
         let start = e.display_preedit_start();
+        let aff = crate::text::affinity_to_parley(e.affinity);
         let (a, b) = (
-            layout.caret(start.saturating_add(ta).min(len), e.affinity, 0.0),
-            layout.caret(start.saturating_add(tb).min(len), e.affinity, 0.0),
+            layout.caret(start.saturating_add(ta).min(len), aff, 0.0),
+            layout.caret(start.saturating_add(tb).min(len), aff, 0.0),
         );
         let (ax, ay) = (x + a.x0 as f32 * scale, y + a.y0 as f32 * scale);
         let w = if (b.y0 - a.y0).abs() < 0.5 && b.x0 > a.x0 { (b.x0 - a.x0) as f32 * scale } else { 2.0 * scale * s };

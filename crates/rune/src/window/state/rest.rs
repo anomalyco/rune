@@ -215,11 +215,11 @@ pub(crate) const fn should_poll_on_idle_rest(is_macos: bool, oversized_in_flight
 /// on Metal/GL/WebGPU or on empty rests / no-op trims where `dropped_resources == false`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn should_poll_after_resource_drop(
-    backend: wgpu::Backend,
+    backend: rune_gpu::Backend,
     _vendor: u32,
     dropped_resources: bool,
 ) -> bool {
-    matches!(backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan) && dropped_resources
+    matches!(backend, rune_gpu::Backend::Dx12 | rune_gpu::Backend::Vulkan) && dropped_resources
 }
 
 #[cfg(not(target_arch = "wasm32"))]

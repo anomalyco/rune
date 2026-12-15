@@ -39,8 +39,8 @@ use super::super::pipelines::cache::ElementShaderPipelineKey;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct CompileJob {
-    pub device: wgpu::Device,
-    pub pipeline_layout: wgpu::PipelineLayout,
+    pub device: rune_gpu::Device,
+    pub pipeline_layout: rune_gpu::PipelineLayout,
     pub spec: ShaderSpec,
     pub device_cache: Option<WeakCache>,
     pub observer_id: Option<u64>,
@@ -57,9 +57,9 @@ pub type CompileStartHook = Arc<dyn Fn(ElementShaderPipelineKey, &AtomicBool) + 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct CompileWorker {
-    pub core: WorkerCore<CompileJob, wgpu::RenderPipeline>,
+    pub core: WorkerCore<CompileJob, rune_gpu::RenderPipeline>,
     pub prewarm_specs: Vec<ShaderSpec>,
-    pub prewarm_dispatched_format: Option<wgpu::TextureFormat>,
+    pub prewarm_dispatched_format: Option<rune_gpu::TextureFormat>,
     pub watched_hashes: Vec<u64>,
     pub watched_device_cache: Option<WeakCache>,
     pub watched_wake: Option<Weak<rune_core::live::Wake>>,
@@ -74,7 +74,7 @@ pub struct CompileWorker {
 #[derive(Default)]
 pub struct CompileWorker {
     pub prewarm_specs: Vec<ShaderSpec>,
-    pub prewarm_dispatched_format: Option<wgpu::TextureFormat>,
+    pub prewarm_dispatched_format: Option<rune_gpu::TextureFormat>,
     pub watched_device_cache: Option<WeakCache>,
     pub watched_wake: Option<Weak<rune_core::live::Wake>>,
 }
@@ -96,8 +96,8 @@ impl CompileWorker {
     /// stop waking on completion.
     pub fn sync_shared_watchers(
         &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
         watched: &[u64],
         wake: Option<&Arc<rune_core::live::Wake>>,
     ) {
@@ -164,7 +164,7 @@ impl CompileWorker {
         &self.prewarm_specs
     }
 
-    pub fn take_prewarm_batch_for(&mut self, format: wgpu::TextureFormat) -> Vec<ShaderSpec> {
+    pub fn take_prewarm_batch_for(&mut self, format: rune_gpu::TextureFormat) -> Vec<ShaderSpec> {
         if self.prewarm_specs.is_empty() || self.prewarm_dispatched_format == Some(format) {
             return Vec::new();
         }
@@ -178,8 +178,8 @@ impl CompileWorker {
     pub fn enqueue_demand(
         &mut self,
         key: ElementShaderPipelineKey,
-        device: &wgpu::Device,
-        pipeline_layout: &wgpu::PipelineLayout,
+        device: &rune_gpu::Device,
+        pipeline_layout: &rune_gpu::PipelineLayout,
         spec: &ShaderSpec,
         device_cache: Option<WeakCache>,
         wake: &Arc<rune_core::live::Wake>,
@@ -198,8 +198,8 @@ impl CompileWorker {
     pub fn enqueue_prewarm(
         &mut self,
         key: ElementShaderPipelineKey,
-        device: &wgpu::Device,
-        pipeline_layout: &wgpu::PipelineLayout,
+        device: &rune_gpu::Device,
+        pipeline_layout: &rune_gpu::PipelineLayout,
         spec: &ShaderSpec,
         device_cache: Option<WeakCache>,
         wake: Option<&Arc<rune_core::live::Wake>>,
@@ -236,8 +236,8 @@ impl CompileWorker {
         key: ElementShaderPipelineKey,
         priority: Priority,
         wake: Option<Arc<rune_core::live::Wake>>,
-        device: &wgpu::Device,
-        pipeline_layout: &wgpu::PipelineLayout,
+        device: &rune_gpu::Device,
+        pipeline_layout: &rune_gpu::PipelineLayout,
         spec: &ShaderSpec,
         device_cache: Option<WeakCache>,
     ) -> EnqueueStatus {
@@ -292,7 +292,7 @@ impl CompileWorker {
         self.core.wait_for(key)
     }
 
-    pub fn drain_completed(&mut self) -> Vec<CompletedJob<wgpu::RenderPipeline>> {
+    pub fn drain_completed(&mut self) -> Vec<CompletedJob<rune_gpu::RenderPipeline>> {
         self.core.drain_completed()
     }
 

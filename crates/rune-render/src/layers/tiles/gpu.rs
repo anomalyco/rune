@@ -382,7 +382,7 @@ impl Renderer {
     /// and recycle/allocate exact-bucket targets) so one layer can never evict another's warm hit.
     pub fn commit_tiled_layers(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
         instances: &[Instance],
         tiled_plan: TiledFramePlan,
@@ -644,7 +644,7 @@ impl Renderer {
     }
 
     /// Rebinds each active tile's composite bind group to its nearest materialized parent target.
-    pub fn rebind_tiled_composites(&mut self, device: &wgpu::Device) {
+    pub fn rebind_tiled_composites(&mut self, device: &rune_gpu::Device) {
         let slab_gen = self.layers.slabs.generation();
         for active_idx in 0..self.layers.tiled.active.len() {
             let layer_index = self.layers.tiled.active[active_idx].layer_index;

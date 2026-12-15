@@ -16,7 +16,7 @@ use crate::render::{
 use crate::render::csd_corners::CsdCorners;
 
 #[cfg(feature = "test-gpu-counters")]
-fn hal_counters(device: &wgpu::Device) -> (isize, isize) {
+fn hal_counters(device: &rune_gpu::Device) -> (isize, isize) {
     let c = device.get_internal_counters().hal;
     (c.shader_modules.read(), c.render_pipelines.read())
 }
@@ -303,7 +303,7 @@ fn cache_evicts_on_device_destroy_lost_callback() {
     assert!(cache.total_entries() > 0);
 
     gpu.device.destroy();
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
     assert!(gpu.is_lost(), "destroyed device triggers lost callback");
     assert!(!is_registered(&gpu.device), "lost callback must unregister the device");
     assert_eq!(cache.total_entries(), 0, "lost callback must clear all cached GPU handles");
@@ -356,7 +356,7 @@ fn live_surface_gpu_reuses_active_gpu_and_clears_on_loss_or_drop() {
 #[test]
 fn without_cache_isolates_throwaway_renderer_and_restores_on_nested_or_unwind() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let cache = for_device(&gpu.device).expect("registered cache");
     assert_eq!(cache.total_entries(), 0);
 

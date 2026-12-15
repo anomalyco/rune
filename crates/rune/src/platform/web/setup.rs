@@ -355,7 +355,7 @@ impl Browser {
                     {
                         c.style().remove_property("opacity").ok();
                     }
-                    started_webgl = side.backend == wgpu::Backend::Gl;
+                    started_webgl = side.backend == rune_gpu::Backend::Gl;
                     if let Some(shared) = islands::clone_shared_webgpu(&side.gpu) {
                         if self.shared_webgpu.is_none() {
                             self.shared_webgpu = Some(shared);

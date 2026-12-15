@@ -21,7 +21,7 @@ pub(super) static FIRST_GPU: AtomicBool = AtomicBool::new(false);
 /// Creates a plain HWND `wgpu::Surface` from a raw Win32 `hwnd` on a `DxgiFromHwnd` instance.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-pub(super) fn create_hwnd_surface(instance: &wgpu::Instance, hwnd: isize) -> Result<wgpu::Surface<'static>, String> {
+pub(super) fn create_hwnd_surface(instance: &rune_gpu::Instance, hwnd: isize) -> Result<rune_gpu::Surface<'static>, String> {
     let hwnd = std::num::NonZeroIsize::new(hwnd).ok_or_else(|| "window handle is null".to_owned())?;
     let raw_window_handle = winit::raw_window_handle::RawWindowHandle::Win32(
         winit::raw_window_handle::Win32WindowHandle::new(hwnd),
@@ -32,7 +32,7 @@ pub(super) fn create_hwnd_surface(instance: &wgpu::Instance, hwnd: isize) -> Res
     // SAFETY: `hwnd` is a live window of this process, and `Win` drops its `wgpu::Surface` before
     // dropping the native `winit::window::Window`.
     unsafe {
-        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+        instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(raw_display_handle),
             raw_window_handle,
         })
@@ -45,7 +45,7 @@ pub(super) fn create_hwnd_surface(instance: &wgpu::Instance, hwnd: isize) -> Res
 /// configured for `size`.
 #[cfg(target_os = "windows")]
 enum SetupOutcome {
-    Ready(Box<(wgpu::SurfaceConfiguration, Renderer)>),
+    Ready(Box<(rune_gpu::SurfaceConfiguration, Renderer)>),
     SoftwareDeferred,
     RetrySoftwareOnHwnd,
 }
@@ -62,14 +62,14 @@ fn prepare_warp_hwnd(
     wide_color: bool,
     wide_color_blend: crate::WideColorBlend,
     vsync: bool,
-    present_mode: Option<wgpu::PresentMode>,
+    present_mode: Option<rune_gpu::PresentMode>,
     frame_latency: u32,
-    features: wgpu::Features,
+    features: rune_gpu::Features,
     latest: &Mutex<super::WarmInstances>,
 ) -> PrepareOutcome {
     let hwnd_instance = Gpu::wgpu_dx12_hwnd_instance();
-    let make_surface = |instance: &wgpu::Instance| create_hwnd_surface(instance, hwnd);
-    let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<(wgpu::SurfaceConfiguration, Renderer), SurfaceSetupError> {
+    let make_surface = |instance: &rune_gpu::Instance| create_hwnd_surface(instance, hwnd);
+    let setup_surface = |gpu: &Gpu, surface: &rune_gpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<(rune_gpu::SurfaceConfiguration, Renderer), SurfaceSetupError> {
         let size = drawable_size(None, size, max_surface_dim(Some(gpu)));
         let (config, _translucent) = surface_config_with_present_mode(surface, &gpu.adapter, size, srgb, false, wide_color, wide_color_blend, vsync, present_mode, frame_latency)
             .ok_or_else(|| SurfaceSetupError::unsupported("the GPU can't present to this window"))?;
@@ -120,9 +120,9 @@ fn prepare_warp_hwnd(
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code, clippy::too_many_arguments)]
-pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: bool, wide_color_blend: crate::WideColorBlend, vsync: bool, present_mode: Option<wgpu::PresentMode>, frame_latency: u32, features: wgpu::Features, latest: &Mutex<super::WarmInstances>, defer_software: bool, direct_warp_hwnd: bool) -> PrepareOutcome {
+pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: bool, wide_color_blend: crate::WideColorBlend, vsync: bool, present_mode: Option<rune_gpu::PresentMode>, frame_latency: u32, features: rune_gpu::Features, latest: &Mutex<super::WarmInstances>, defer_software: bool, direct_warp_hwnd: bool) -> PrepareOutcome {
     let swapchain_kind = Gpu::dx12_swapchain_kind();
-    let env_override = wgpu::Dx12SwapchainKind::from_env();
+    let env_override = rune_gpu::Dx12SwapchainKind::from_env();
     let policy = crate::gpu::pick::env_policy();
     let prefer_warp_hwnd = should_prefer_warp_hwnd_handover(policy, env_override);
     if should_start_warp_hwnd_directly(direct_warp_hwnd, swapchain_kind, policy, env_override) {
@@ -130,8 +130,8 @@ pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: boo
     }
     let mut dcomp_fallback_error = None;
     let handover = match swapchain_kind {
-        wgpu::Dx12SwapchainKind::DxgiFromHwnd => None,
-        wgpu::Dx12SwapchainKind::DxgiFromVisual => match Handover::new(hwnd).map_err(with_wine_hwnd_hint) {
+        rune_gpu::Dx12SwapchainKind::DxgiFromHwnd => None,
+        rune_gpu::Dx12SwapchainKind::DxgiFromVisual => match Handover::new(hwnd).map_err(with_wine_hwnd_hint) {
             Ok(h) => Some(h),
             Err(error) => {
                 if should_fallback_dcomp_failure_to_hwnd(policy, env_override) {
@@ -143,16 +143,16 @@ pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: boo
             }
         },
     };
-    let make_surface = |instance: &wgpu::Instance| match &handover {
+    let make_surface = |instance: &rune_gpu::Instance| match &handover {
         Some(handover) => {
             // SAFETY: the visual stays alive while the surface does: the surface takes its own
             // reference to it, and the window keeps the `Handover` as long as it keeps the surface.
-            unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(handover.visual())) }
+            unsafe { instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::CompositionVisual(handover.visual())) }
                 .map_err(|e| e.to_string())
         }
         None => create_hwnd_surface(instance, hwnd),
     };
-    let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<SetupOutcome, SurfaceSetupError> {
+    let setup_surface = |gpu: &Gpu, surface: &rune_gpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<SetupOutcome, SurfaceSetupError> {
         let info = gpu.adapter.get_info();
         // Belt-and-suspenders: if an automatic idle handover on a non-D3D12 virtual adapter
         // fell through to a software GPU (WARP), stop before configuring any swap chain or
@@ -253,8 +253,8 @@ pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: boo
 pub(super) fn count_drift(gpu: Arc<Gpu>, readback: Readback, mut dib: Dib) {
     let spawned = std::thread::Builder::new().name("rune-drift".into()).spawn(move || {
         let slice = readback.buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        if rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).is_err() { return; }
+        slice.map_async(rune_gpu::MapMode::Read, |_| {});
+        if rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).is_err() { return; }
         let dib_size = dib.size();
         let stride = dib.stride();
         let Ok(gpu_px) = slice.get_mapped_range() else { return };
@@ -277,7 +277,7 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> {
     if hwnd.is_null() { return Err("no window could be made to warm the GPU on".into()); }
     // What a window's hand-over makes: the device, the frame and fill pipelines for its swap
     // chain's format, then (started by the warm frame's prepare) the pinned ones.
-    let made = run_prepare_guarded(|| prepare(hwnd as isize, (1280, 800), true, false, crate::WideColorBlend::Linear, true, None, FRAME_LATENCY, wgpu::Features::empty(), &Mutex::new(WarmInstances::default()), false, false));
+    let made = run_prepare_guarded(|| prepare(hwnd as isize, (1280, 800), true, false, crate::WideColorBlend::Linear, true, None, FRAME_LATENCY, rune_gpu::Features::empty(), &Mutex::new(WarmInstances::default()), false, false));
     let result = match made {
         PrepareOutcome::Ready(mut prepared) => {
             prepared.renderer.core.start_pinned(&prepared.gpu.device);

@@ -773,8 +773,8 @@ fn bulk_height_and_estimate_sync_matches_exact_sums_and_splice_remaps_sticky_hea
     assert_eq!(v.prefix(n), n as f64 * 20.0 + (n - 1) as f64 * 2.0);
     assert_eq!(v.extent_index().heap_bytes(), 0);
 
-    // splice_keys remaps sticky_headers and shrinks oversized backing Vec capacity after deletion.
-    v.set_sticky_headers(Some(Rc::from([0, 100, 1_500, 1_990])));
+    // splice_keys remaps sticky_headers (preserving depth) and shrinks oversized backing Vec capacity after deletion.
+    v.set_sticky_headers(Some(Rc::from([(0, 0), (100, 1), (1_500, 2), (1_990, 1)])));
     let cap_before = v.keys.capacity();
     assert!(cap_before >= 2_000);
     // Delete rows 50..1_950 (1,900 rows removed, leaving 100 rows; headers 100 & 1500 dropped, 1990 -> 90).
@@ -783,7 +783,7 @@ fn bulk_height_and_estimate_sync_matches_exact_sums_and_splice_remaps_sticky_hea
             .is_some()
     );
     assert_eq!(v.keys.len(), 100);
-    assert_eq!(v.sticky_headers.as_deref(), Some(&[0, 90][..]));
+    assert_eq!(v.sticky_headers.as_deref(), Some(&[(0, 0), (90, 1)][..]));
     assert!(
         v.keys.capacity() <= 512,
         "expected shrink_hysteresis after deleting 1900/2000 rows, got cap {}",

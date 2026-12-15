@@ -15,7 +15,7 @@ fn scene(frame: usize) -> Vec<Instance> {
 }
 
 #[cfg(feature = "test-gpu-counters")]
-fn live_buffers(device: &wgpu::Device) -> isize {
+fn live_buffers(device: &rune_gpu::Device) -> isize {
     device.get_internal_counters().hal.buffers.read()
 }
 
@@ -42,7 +42,7 @@ fn a_steady_animating_frame_creates_no_buffers_and_skips_unchanged_globals() {
         let created = live_buffers(device) - buffers;
         if frame == 23 { target.copy(&mut encoder); }
         renderer.submit(queue, encoder);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         if frame < 4 { continue; }
         let now = renderer.uploads.stats();
         assert_eq!(created, 0, "frame {frame} created buffers");
@@ -115,11 +115,11 @@ fn uploads_land_before_a_draw_into_a_callers_pass() {
         renderer.prepare(device, queue, &mut text.atlas, &[square(x, 4.0)], SIZE);
         let mut encoder = device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
             });
@@ -162,11 +162,11 @@ fn compositor_buffer_writes_land_in_order_and_reuse_staging() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
-    let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None, size: 16, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+    let uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
+        label: None, size: 16, usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
     });
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None, size: 32, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+    let readback = device.create_buffer(&rune_gpu::BufferDescriptor {
+        label: None, size: 32, usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ, mapped_at_creation: false,
     });
     for frame in 0..12u32 {
         let buffers = live_buffers(device);
@@ -182,8 +182,8 @@ fn compositor_buffer_writes_land_in_order_and_reuse_staging() {
         let created = live_buffers(device) - buffers;
         let idx = renderer.submit(queue, encoder);
         let slice = readback.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
+        slice.map_async(rune_gpu::MapMode::Read, |_| {});
+        device.poll(rune_gpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
         let words: Vec<u32> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
         readback.unmap();
         assert_eq!(words, [[frame; 4], [frame + 100; 4]].concat(), "frame {frame}: each write before the copy after it");
@@ -205,8 +205,8 @@ fn a_frame_with_nothing_to_upload_never_touches_the_staging() {
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     renderer.upload_images(device, queue, &mut ImageAtlas::default());
     assert!(renderer.uploads.staging.is_none(), "no images, no staging");
-    let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None, size: 16, usage: wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+    let uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
+        label: None, size: 16, usage: rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     renderer.write_buffer(device, queue, &mut encoder, &uniforms, 0, bytemuck::cast_slice(&[1u32; 4]));
@@ -224,19 +224,19 @@ fn a_frame_with_nothing_to_upload_never_touches_the_staging() {
 /// draw with `set_immediates`, no buffer written.
 #[test]
 fn a_device_asked_for_immediates_draws_with_them() {
-    let Some(gpu) = Gpu::test_with_features(wgpu::Features::IMMEDIATES) else { return };
+    let Some(gpu) = Gpu::test_with_features(rune_gpu::Features::IMMEDIATES) else { return };
     let device = &gpu.device;
-    if !device.features().contains(wgpu::Features::IMMEDIATES) { return; }
+    if !device.features().contains(rune_gpu::Features::IMMEDIATES) { return; }
     assert!(device.limits().max_immediate_size >= 16, "the limit came with the feature");
     let Some(plain) = Gpu::test_headless() else { return };
     if crate::gpu::backend::native(&plain.device) {
-        assert!(plain.device.features().contains(wgpu::Features::IMMEDIATES), "free on the native backend, so always there");
+        assert!(plain.device.features().contains(rune_gpu::Features::IMMEDIATES), "free on the native backend, so always there");
     } else {
         assert_eq!(plain.device.limits().max_immediate_size, 0, "only when asked");
     }
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: None,
-        source: wgpu::ShaderSource::Wgsl("
+        source: rune_gpu::ShaderSource::Wgsl("
             // A struct: naga's HLSL output has no immediates of other types (wgpu#5683).
             struct Fill { colour: vec4<f32> }
             var<immediate> fill: Fill;
@@ -246,11 +246,11 @@ fn a_device_asked_for_immediates_draws_with_them() {
             @fragment fn fs() -> @location(0) vec4<f32> { return fill.colour; }
         ".into()),
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[], immediate_size: 16 });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[], immediate_size: 16 });
+    let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: None, layout: Some(&layout),
-        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-        fragment: Some(wgpu::FragmentState {
+        vertex: rune_gpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(rune_gpu::FragmentState {
             module: &shader, entry_point: Some("fs"), compilation_options: Default::default(),
             targets: &[Some(OFFSCREEN_FORMAT.into())],
         }),
@@ -259,11 +259,11 @@ fn a_device_asked_for_immediates_draws_with_them() {
     let target = Offscreen::new(device, SIZE.0, SIZE.1);
     let mut encoder = device.create_command_encoder(&Default::default());
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view, resolve_target: None, depth_slice: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
             })],
             ..Default::default()
         });
@@ -393,14 +393,14 @@ fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
     let clear = [0.0, 0.0, 0.0, 1.0];
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("arm-loop-layer-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
@@ -561,7 +561,7 @@ fn give_back_drops_freed_image_pages_at_rest_and_all_pages_when_hidden_and_wakes
     rt.images.rest();
     renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
     gpu.queue.submit(std::iter::empty());
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     renderer.trim_uploads();
     assert!(!renderer.has_images(), "give_back(true) drops all GPU image textures");
     assert_eq!(renderer.image_texture_count(), 0);
@@ -620,7 +620,7 @@ fn give_back_truncates_trailing_empty_image_pages_at_rest() {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, [0.0; 4]);
         renderer.submit(&gpu.queue, enc);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     };
 
     // Frame 1: shelf page 0 uploaded (1024xIMAGE_PAGE_START_ROWS).
@@ -899,16 +899,16 @@ fn gpu_upload_drops_cpu_page_buffers_and_survives_growth_device_loss_and_cpu_pai
 #[test]
 fn write_rows_handles_multi_aspect_format_without_panicking() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    assert_eq!(wgpu::TextureFormat::Depth24PlusStencil8.block_copy_size(None), None);
+    assert_eq!(rune_gpu::TextureFormat::Depth24PlusStencil8.block_copy_size(None), None);
     let staging = Staging::new(&gpu.device, &gpu.queue);
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("depth-stencil-write-rows-test"),
-        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth24PlusStencil8,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Depth24PlusStencil8,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let data = [0u8; 64];

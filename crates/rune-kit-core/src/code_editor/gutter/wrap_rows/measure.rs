@@ -6,7 +6,7 @@ use std::ops::Range;
 use rune::text::RichLayoutOptions;
 use rune::{Direction, TextStyle};
 
-use super::compact::{DocFingerprints, VisualRowCounts, extract_line_ranges_into};
+use super::compact::{DocFingerprints, OVERFLOW_SENTINEL, VisualRowCounts, extract_line_ranges_into};
 use super::{CachedLineMetrics, WrapRowsDoc, WrapRowsScratch};
 
 /// Above this many changed logical lines, measure the contiguous changed slice in one batched call.
@@ -84,16 +84,6 @@ fn pick_modal_bits(counts: HashMap<u32, usize>, fallback: f32) -> f32 {
         .map_or(fallback, |(bits, _)| f32::from_bits(bits))
 }
 
-fn modal_row_height(heights: impl Iterator<Item = f32>, fallback: f32) -> f32 {
-    let mut counts: HashMap<u32, usize> = HashMap::new();
-    for h in heights {
-        if h.is_finite() && h > 0.0 {
-            *counts.entry(h.to_bits()).or_insert(0) += 1;
-        }
-    }
-    pick_modal_bits(counts, fallback)
-}
-
 /// Rebases dense sparse overrides (`> line_count / 2`) onto the dominant row height across all lines.
 fn rebase_overrides_if_dense(
     rows: &VisualRowCounts,
@@ -140,35 +130,210 @@ fn rebase_overrides_if_dense(
     }
 }
 
-#[inline]
-fn exact_subrow_height(line: &rune::text::MeasuredLineMetrics, line_px: f32) -> f32 {
-    if line.line_height.is_finite() && line.line_height > 0.0 {
-        line.line_height
-    } else if line.block_min.is_finite() && line.block_max.is_finite() && line.block_max > line.block_min {
-        line.block_max - line.block_min
-    } else {
-        line_px
+#[derive(Clone, Copy)]
+struct SubrowAcc {
+    count: u32,
+    first_h: f32,
+    sum: f64,
+}
+
+impl SubrowAcc {
+    #[inline]
+    const fn new() -> Self {
+        Self { count: 0, first_h: 0.0, sum: 0.0 }
+    }
+
+    #[inline]
+    fn push(&mut self, raw_h: f32, line_px: f32) {
+        let h = if raw_h.is_finite() && raw_h > 0.0 { raw_h } else { line_px };
+        if self.count == 0 {
+            self.first_h = h;
+        }
+        self.count = self.count.saturating_add(1);
+        self.sum += f64::from(h);
+    }
+
+    #[inline]
+    fn finish(self, line_px: f32) -> LineRowMetrics {
+        if self.count == 0 {
+            return LineRowMetrics::uniform(1, line_px);
+        }
+        let line_height = self.sum as f32;
+        LineRowMetrics {
+            visual_rows: self.count,
+            line_height: if line_height.is_finite() && line_height > 0.0 { line_height } else { line_px },
+            first_subrow_height: self.first_h,
+        }
     }
 }
 
-fn metrics_from_subrows(subrows: &[f32], line_px: f32) -> LineRowMetrics {
-    if subrows.is_empty() {
-        return LineRowMetrics::uniform(1, line_px);
-    }
-    let mut sum = 0.0f64;
-    let mut first_h = line_px;
-    for (idx, &raw_h) in subrows.iter().enumerate() {
-        let h = if raw_h.is_finite() && raw_h > 0.0 { raw_h } else { line_px };
-        if idx == 0 {
-            first_h = h;
+/// Incremental builder for [`CachedLineMetrics`] that streams logical lines into compact
+/// [`VisualRowCounts`] (`UniformOne -> Sparse -> Packed`), modal `first_subrow_height`, and exact
+/// `height_overrides` with zero heap allocation on uniform documents.
+struct StreamingMetricsBuilder {
+    line_count: usize,
+    next_idx: usize,
+    total_rows: usize,
+    non_one: Vec<(u32, u32)>,
+    packed: Vec<u8>,
+    overflow: Vec<(u32, u32)>,
+    base_h: Option<f32>,
+    base_count: usize,
+    extra_counts: Option<HashMap<u32, usize>>,
+    /// Sorted exact-bit deviations from `((vis * base_h) as f32, base_h)`.
+    deviations: Vec<(u32, f32, f32)>,
+}
+
+impl StreamingMetricsBuilder {
+    fn new(line_count: usize) -> Self {
+        Self {
+            line_count,
+            next_idx: 0,
+            total_rows: line_count,
+            non_one: Vec::new(),
+            packed: Vec::new(),
+            overflow: Vec::new(),
+            base_h: None,
+            base_count: 0,
+            extra_counts: None,
+            deviations: Vec::new(),
         }
-        sum += f64::from(h);
     }
-    let line_height = sum as f32;
-    LineRowMetrics {
-        visual_rows: subrows.len().min(u32::MAX as usize) as u32,
-        line_height: if line_height.is_finite() && line_height > 0.0 { line_height } else { line_px },
-        first_subrow_height: first_h,
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.next_idx
+    }
+
+    #[inline]
+    fn set_packed_row(&mut self, idx: usize, r: u32) {
+        if r < u32::from(OVERFLOW_SENTINEL) {
+            self.packed[idx] = r as u8;
+        } else {
+            self.packed[idx] = OVERFLOW_SENTINEL;
+            if let Ok(i32_u) = u32::try_from(idx) {
+                self.overflow.push((i32_u, r));
+            }
+        }
+    }
+
+    fn push_line(&mut self, m: LineRowMetrics) {
+        let idx = self.next_idx;
+        if idx >= self.line_count {
+            return;
+        }
+        self.next_idx = idx + 1;
+
+        let r = m.visual_rows.max(1);
+        if r > 1 {
+            self.total_rows = self.total_rows.saturating_add((r - 1) as usize);
+            if self.packed.is_empty() {
+                if self.non_one.len().saturating_add(1).saturating_mul(8) < self.line_count
+                    && let Ok(i32_u) = u32::try_from(idx)
+                {
+                    self.non_one.push((i32_u, r));
+                } else {
+                    self.packed.resize(self.line_count, 1u8);
+                    for (pi, pr) in self.non_one.drain(..) {
+                        if pr < u32::from(OVERFLOW_SENTINEL) {
+                            self.packed[pi as usize] = pr as u8;
+                        } else {
+                            self.packed[pi as usize] = OVERFLOW_SENTINEL;
+                            self.overflow.push((pi, pr));
+                        }
+                    }
+                    self.set_packed_row(idx, r);
+                }
+            } else {
+                self.set_packed_row(idx, r);
+            }
+        }
+
+        let fh = m.first_subrow_height;
+        let base = match self.base_h {
+            Some(b) => b,
+            None => {
+                self.base_h = Some(fh);
+                fh
+            }
+        };
+        if fh.is_finite() && fh > 0.0 {
+            if fh.to_bits() == base.to_bits() {
+                self.base_count += 1;
+            } else {
+                *self.extra_counts.get_or_insert_with(HashMap::new).entry(fh.to_bits()).or_insert(0) += 1;
+            }
+        }
+
+        let expected_lh = (f64::from(r) * f64::from(base)) as f32;
+        if (m.line_height.to_bits() != expected_lh.to_bits() || fh.to_bits() != base.to_bits())
+            && let Ok(idx_u32) = u32::try_from(idx)
+        {
+            self.deviations.push((idx_u32, m.line_height, fh));
+        }
+    }
+
+    fn finish(self, line_px: f32) -> CachedLineMetrics {
+        let rows = if !self.packed.is_empty() {
+            VisualRowCounts::Packed {
+                packed: self.packed.into(),
+                overflow: self.overflow.into(),
+                total_rows: self.total_rows,
+            }
+        } else if self.non_one.is_empty() {
+            VisualRowCounts::UniformOne { line_count: self.line_count }
+        } else {
+            VisualRowCounts::Sparse {
+                line_count: self.line_count,
+                non_one: self.non_one.into(),
+                total_rows: self.total_rows,
+            }
+        };
+
+        let Some(base) = self.base_h else {
+            return CachedLineMetrics::from_parts(rows, line_px, std::rc::Rc::from([]));
+        };
+
+        let default_row_height = match self.extra_counts {
+            None => {
+                if self.base_count > 0 {
+                    base
+                } else {
+                    line_px
+                }
+            }
+            Some(mut counts) => {
+                if self.base_count > 0 {
+                    *counts.entry(base.to_bits()).or_insert(0) += self.base_count;
+                }
+                pick_modal_bits(counts, line_px)
+            }
+        };
+
+        let mut overrides = Vec::new();
+        if default_row_height.to_bits() == base.to_bits() {
+            for (idx_u32, lh, fh) in self.deviations {
+                let idx = idx_u32 as usize;
+                let vis = rows.get(idx).max(1);
+                push_override_if_needed(idx, vis, lh, fh, default_row_height, &mut overrides);
+            }
+        } else {
+            let mut dev_pos = 0usize;
+            for idx in 0..self.line_count {
+                let vis = rows.get(idx).max(1);
+                let (lh, fh) = if let Some(&(di, dlh, dfh)) = self.deviations.get(dev_pos)
+                    && di as usize == idx
+                {
+                    dev_pos += 1;
+                    (dlh, dfh)
+                } else {
+                    ((f64::from(vis) * f64::from(base)) as f32, base)
+                };
+                push_override_if_needed(idx, vis, lh, fh, default_row_height, &mut overrides);
+            }
+        }
+
+        CachedLineMetrics::from_parts(rows, default_row_height, overrides.into())
     }
 }
 
@@ -194,38 +359,48 @@ fn measure_ranges_append(
             return;
         }
         record_measured_lines(count);
-        let lines = rune::text::measure_line_metrics_with(sub, style, wrap_width, options);
-        let mut per_line: Vec<Vec<f32>> = vec![Vec::new(); count];
         let sub_bytes = sub.as_bytes();
         let trailing_nl = sub_bytes.last() == Some(&b'\n');
         let last_rel = ranges[count - 1].start - slice_start;
+        let base_out = out.len();
+        out.reserve(count);
         let mut rel_idx = 0usize;
-        for line in lines {
-            let start = line.range.start.min(sub_bytes.len());
-            if line.range.is_empty() && start == sub_bytes.len() && trailing_nl && last_rel < sub_bytes.len() {
-                continue;
+        let mut acc = SubrowAcc::new();
+        rune::text::measure_line_heights_with(sub, style, wrap_width, options, false, |range, line_h| {
+            let start = range.start.min(sub_bytes.len());
+            if range.is_empty() && start == sub_bytes.len() && trailing_nl && last_rel < sub_bytes.len() {
+                return;
             }
-            while rel_idx + 1 < count && ranges[rel_idx + 1].start - slice_start <= start {
+            let mut target = rel_idx;
+            while target + 1 < count && ranges[target + 1].start - slice_start <= start {
+                target += 1;
+            }
+            while rel_idx < target {
+                out.push(acc.finish(line_px));
+                acc = SubrowAcc::new();
                 rel_idx += 1;
             }
-            per_line[rel_idx].push(exact_subrow_height(&line, line_px));
+            acc.push(line_h, line_px);
+        });
+        while out.len() - base_out < count {
+            out.push(acc.finish(line_px));
+            acc = SubrowAcc::new();
         }
-        out.extend(per_line.iter().map(|s| metrics_from_subrows(s, line_px)));
         return;
     }
 
     out.reserve(count);
-    let mut subrows = Vec::new();
     for r in ranges {
         let slice = &display_text[r.start..r.end];
         if slice.is_empty() {
             out.push(LineRowMetrics::uniform(1, line_px));
         } else {
             record_measured_lines(1);
-            let measured = rune::text::measure_line_metrics_with(slice, style, wrap_width, options);
-            subrows.clear();
-            subrows.extend(measured.iter().map(|l| exact_subrow_height(l, line_px)));
-            out.push(metrics_from_subrows(&subrows, line_px));
+            let mut acc = SubrowAcc::new();
+            rune::text::measure_line_heights_with(slice, style, wrap_width, options, false, |_, line_h| {
+                acc.push(line_h, line_px);
+            });
+            out.push(acc.finish(line_px));
         }
     }
 }
@@ -433,7 +608,8 @@ pub(super) fn build_spliced(
     CachedLineMetrics::from_parts(new_rows, default_row_height, new_overrides.into())
 }
 
-/// Full-document fallback used when `line_starts` land mid-UTF-8-codepoint or for `.secure()` editors.
+/// Full-document streaming measurement used on cold opens, when `line_starts` land
+/// mid-UTF-8-codepoint, or for `.secure()` editors.
 pub(super) fn full_measure_rows(
     display_text: &str,
     line_count: usize,
@@ -441,58 +617,63 @@ pub(super) fn full_measure_rows(
     wrap_width: Option<f32>,
     options: RichLayoutOptions,
     line_starts: Option<&[usize]>,
+    secure: bool,
 ) -> CachedLineMetrics {
     record_measured_lines(line_count);
     let line_px = style.line_px();
-    let lines = rune::text::measure_line_metrics_with(display_text, style, wrap_width, options);
-    let mut per_line: Vec<Vec<f32>> = vec![Vec::new(); line_count];
-    if !lines.is_empty() {
-        let bytes = display_text.as_bytes();
-        if let Some(starts) = line_starts {
-            let base = starts[0];
-            let last_rel = starts[starts.len() - 1].saturating_sub(base);
-            let trailing_nl = bytes.last() == Some(&b'\n');
-            let mut logical = 0usize;
-            for line in lines {
-                let start = line.range.start.min(bytes.len());
-                if line.range.is_empty() && start == bytes.len() && trailing_nl && last_rel < bytes.len() {
-                    continue;
-                }
-                while logical + 1 < starts.len() && starts[logical + 1].saturating_sub(base) <= start {
-                    logical += 1;
-                }
-                per_line[logical].push(exact_subrow_height(&line, line_px));
+    let bytes = display_text.as_bytes();
+    let mut builder = StreamingMetricsBuilder::new(line_count);
+    let mut acc = SubrowAcc::new();
+    if let Some(starts) = line_starts {
+        let base = starts[0];
+        let last_rel = starts[starts.len() - 1].saturating_sub(base);
+        let trailing_nl = bytes.last() == Some(&b'\n');
+        let mut logical = 0usize;
+        rune::text::measure_line_heights_with(display_text, style, wrap_width, options, secure, |range, line_h| {
+            let start = range.start.min(bytes.len());
+            if range.is_empty() && start == bytes.len() && trailing_nl && last_rel < bytes.len() {
+                return;
             }
-        } else {
-            let mut cursor = 0usize;
-            let mut logical = 0usize;
-            for line in lines {
-                let start = line.range.start.min(bytes.len());
-                while cursor < start {
-                    if bytes[cursor] == b'\n' {
-                        logical += 1;
-                    }
-                    cursor += 1;
-                }
-                if let Some(slot) = per_line.get_mut(logical) {
-                    slot.push(exact_subrow_height(&line, line_px));
-                }
+            let mut target = logical;
+            while target + 1 < starts.len() && starts[target + 1].saturating_sub(base) <= start {
+                target += 1;
             }
-        }
+            let clamped = target.min(line_count);
+            while logical < clamped {
+                builder.push_line(acc.finish(line_px));
+                acc = SubrowAcc::new();
+                logical += 1;
+            }
+            if target < line_count {
+                acc.push(line_h, line_px);
+            }
+        });
+    } else {
+        let mut cursor = 0usize;
+        let mut logical = 0usize;
+        rune::text::measure_line_heights_with(display_text, style, wrap_width, options, secure, |range, line_h| {
+            let start = range.start.min(bytes.len());
+            let mut target = logical;
+            while cursor < start {
+                if bytes[cursor] == b'\n' {
+                    target += 1;
+                }
+                cursor += 1;
+            }
+            let clamped = target.min(line_count);
+            while logical < clamped {
+                builder.push_line(acc.finish(line_px));
+                acc = SubrowAcc::new();
+                logical += 1;
+            }
+            if target < line_count {
+                acc.push(line_h, line_px);
+            }
+        });
     }
-    let measured: Vec<LineRowMetrics> = per_line.iter().map(|s| metrics_from_subrows(s, line_px)).collect();
-    let default_row_height = modal_row_height(measured.iter().map(|m| m.first_subrow_height), line_px);
-    let rows = VisualRowCounts::from_rows_fn(line_count, |idx| measured[idx].visual_rows.max(1));
-    let mut overrides = Vec::new();
-    for (idx, &m) in measured.iter().enumerate() {
-        push_override_if_needed(
-            idx,
-            m.visual_rows.max(1),
-            m.line_height,
-            m.first_subrow_height,
-            default_row_height,
-            &mut overrides,
-        );
+    while builder.len() < line_count {
+        builder.push_line(acc.finish(line_px));
+        acc = SubrowAcc::new();
     }
-    CachedLineMetrics::from_parts(rows, default_row_height, overrides.into())
+    builder.finish(line_px)
 }

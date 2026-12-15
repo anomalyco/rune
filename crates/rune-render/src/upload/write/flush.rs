@@ -43,7 +43,7 @@ impl WideWriteStats {
 #[inline]
 pub(super) fn stage_wide(
     batch: &mut StagingWriteGuard<'_>,
-    inst_buf: &wgpu::Buffer,
+    inst_buf: &rune_gpu::Buffer,
     stats: &mut WideWriteStats,
     track: bool,
     off: u64,
@@ -228,7 +228,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sync_compact_and_flush_wide(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &Staging,
         instances: &[Instance],
         dirty_spans: &[(Range<usize>, SpanImageScan)],

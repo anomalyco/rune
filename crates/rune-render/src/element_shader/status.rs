@@ -5,7 +5,7 @@ use super::{Cache, CompileState, ShaderSpec, ShaderStatus};
 impl Cache {
     /// Non-blocking readiness status for `hash` in this cache or the shared per-device cache
     /// (covering both `Ready` and `Failed` outcomes published by sibling renderers).
-    pub fn status_of_hash(&self, device: &wgpu::Device, hash: u64) -> ShaderStatus {
+    pub fn status_of_hash(&self, device: &rune_gpu::Device, hash: u64) -> ShaderStatus {
         if let Some(entry) = self.entries.iter().find(|e| e.hash == hash) {
             match entry.state {
                 CompileState::Working(_) => return ShaderStatus::Ready,
@@ -40,13 +40,13 @@ impl Cache {
 impl crate::Renderer {
     /// Non-blocking compilation readiness status for custom element shader `spec` on this
     /// renderer's active layer format (including the shared per-device pipeline cache).
-    pub fn shader_status(&self, device: &wgpu::Device, spec: &ShaderSpec) -> ShaderStatus {
+    pub fn shader_status(&self, device: &rune_gpu::Device, spec: &ShaderSpec) -> ShaderStatus {
         self.shader_status_by_hash(device, spec.content_hash())
     }
 
     /// Non-blocking compilation readiness status for a shader content hash on this renderer's
     /// active layer format (including the shared per-device pipeline cache).
-    pub fn shader_status_by_hash(&self, device: &wgpu::Device, hash: u64) -> ShaderStatus {
+    pub fn shader_status_by_hash(&self, device: &rune_gpu::Device, hash: u64) -> ShaderStatus {
         if let Some(cache) = &self.layers.element_shaders {
             return cache.status_of_hash(device, hash);
         }
@@ -76,7 +76,7 @@ impl crate::Renderer {
     /// current status of each `watched` shader hash to `report`.
     pub fn sync_element_shader_statuses(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         watched: &[u64],
         report: &mut dyn FnMut(u64, ShaderStatus),
     ) {
@@ -100,7 +100,7 @@ impl crate::Renderer {
     /// is already settled (`Ready` or `Failed`).
     pub fn watch_element_shaders(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         watched: &[u64],
         report: &mut dyn FnMut(u64, ShaderStatus),
     ) {

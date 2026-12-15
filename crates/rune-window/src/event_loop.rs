@@ -558,6 +558,10 @@ impl<T: Send + 'static> EventLoopBuilder<T> {
         {
             return crate::macos::build_event_loop(&self.macos);
         }
+        #[cfg(all(target_os = "windows", feature = "windows"))]
+        {
+            return crate::win32::event_loop::build_event_loop(self);
+        }
         #[cfg(all(target_arch = "wasm32", feature = "web"))]
         {
             return crate::web::WebEventLoop::new(self.web.clone())

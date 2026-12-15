@@ -7,19 +7,19 @@ use super::Gpu;
 #[ignore]
 fn gl_fence_behavior_child() {
     let mode = crate::env::var("RUNE_TEST_GL_FENCE_BEHAVIOR").expect("GL fence test mode");
-    let desc = Gpu::instance_descriptor(wgpu::Backends::GL, false);
+    let desc = Gpu::instance_descriptor(rune_gpu::Backends::GL, false);
     match mode.as_str() {
         "unset" | "normal" | "invalid" => {
             assert_eq!(
                 desc.backend_options.gl.fence_behavior,
-                wgpu::GlFenceBehavior::Normal,
+                rune_gpu::GlFenceBehavior::Normal,
                 "mode={mode} must keep GlFenceBehavior::Normal",
             );
         }
         "autofinish" | "autofinish-lower" => {
             assert_eq!(
                 desc.backend_options.gl.fence_behavior,
-                wgpu::GlFenceBehavior::AutoFinish,
+                rune_gpu::GlFenceBehavior::AutoFinish,
                 "mode={mode} must honor WGPU_GL_FENCE_BEHAVIOR=AutoFinish",
             );
         }
