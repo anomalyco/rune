@@ -77,3 +77,109 @@ pub(super) fn virtual_sticky_stack_inset(
     }
     sum
 }
+
+impl RuntimeCore {
+    /// Maximum device-pixel bottom edge across mounted active sticky ancestors (`depth_an < depth`)
+    /// of virtual top-sticky header `i` inside virtual list `parent`, so deeper headers pushed
+    /// upward behind their parent header(s) clip cleanly below the ancestor stack (for both paint
+    /// and hit testing) and never poke above an ancestor with a non-zero top inset.
+    pub(in crate::runtime) fn virtual_sticky_ancestor_clip_top_px(
+        &self,
+        i: usize,
+        parent: usize,
+        edge: StickyEdge,
+        s: f32,
+    ) -> Option<f32> {
+        let (v, row_idx, depth, _, _) =
+            virtual_sticky_section(&self.tree.nodes, &self.commit.virtuals, i, parent, edge)?;
+        if depth == 0 {
+            return None;
+        }
+        let ancestors = v.sticky_ancestors(row_idx);
+        if ancestors.is_empty() {
+            return None;
+        }
+        let inh = self.paint.inh_scratch.get(parent).copied()?;
+        let im = *self.paint.inh_mod_of(&inh);
+        let cold = *self.paint.inh_cold_of(&inh);
+        let anc_slice = ancestors.as_slice();
+        let mut matched = 0usize;
+        let mut max_bottom: Option<f32> = None;
+        let mut j = parent + 1;
+        while j < i && matched < anc_slice.len() {
+            let n = &self.tree.nodes[j];
+            if n.parent() == Some(parent)
+                && n.sticky.is_some()
+                && !n.hidden()
+                && let Some(key) = n.key.as_deref()
+                && let Some(rel) = anc_slice[matched..]
+                    .iter()
+                    .position(|&ah| v.keys[ah].as_str() == key)
+            {
+                let target = matched + rel;
+                let anc_row = anc_slice[target];
+                matched = target + 1;
+                if v.sticky_section(anc_row).is_none_or(|(d_an, _)| d_an >= depth) {
+                    continue;
+                }
+                let Some((StickyEdge::Top, inset, tail)) = self.sticky_y_of(j) else {
+                    continue;
+                };
+                let Some(p) = self.scene.presented(n.id) else {
+                    continue;
+                };
+                let own_off = self
+                    .scene
+                    .get(n.id, prop::OFFSET)
+                    .unwrap_or(rune_motion::Vec2::ZERO);
+                let row_dy = (f64::from(self.paint.row_dy_at(j))
+                    + self.virtual_growth_origin(j)) as f32;
+                let top = p.rect.y - own_off.y + inh.dy + row_dy;
+                let left = p.rect.x - own_off.x + inh.dx;
+                let row_h = self.paint.row_h_at(j);
+                let h = if row_h >= 0.0 { row_h } else { p.rect.h };
+                let eff_inset = if tail { inset - h } else { inset };
+                let (frame, viewport) = self.sticky_frame_of(j, StickyEdge::Top);
+                let dy = shift(
+                    StickyEdge::Top,
+                    eff_inset,
+                    [top, top + h, left, left + p.rect.w],
+                    frame,
+                );
+                let pinned_to_edge = frame[0].is_finite()
+                    && ((top + dy) - (frame[0] + eff_inset)).abs() <= 1e-3
+                    && (dy > 0.0 || frame[3] >= top + h - 1e-3);
+                if dy <= 0.0 && !pinned_to_edge {
+                    continue;
+                }
+                let raw_top = cold.anchor_to[1] + (top + dy - cold.anchor[1]) * im.scale;
+                let raw_bottom = cold.anchor_to[1] + (top + dy + h - cold.anchor[1]) * im.scale;
+                let can_snap = !inh.snap_off()
+                    && !n.vis_flags.no_pixel_snap()
+                    && im.turn == 0
+                    && p.transform.rotate == 0.0
+                    && !has_presented_3d(&self.scene, n)
+                    && !n.vis.has_layer_affine()
+                    && (im.scale - 1.0).abs() <= 1e-5;
+                let bottom_px = if can_snap {
+                    let mut rigid = inh.rigid;
+                    if pinned_to_edge && let Some(vp) = viewport {
+                        rigid[1] = self.sticky_pinned_base_y(vp).0;
+                    } else {
+                        rigid[1] += row_dy + dy;
+                    }
+                    let exact = [0.0, grid(raw_top, s) * s, 0.0, grid(raw_bottom, s) * s];
+                    paint::pixel_snap::snap(exact, [0.0; 4], rigid.map(|v| v * s), None, |_, c| c)
+                        .0[3]
+                } else {
+                    raw_bottom * s
+                };
+                if bottom_px.is_finite() {
+                    max_bottom = Some(max_bottom.map_or(bottom_px, |b| b.max(bottom_px)));
+                }
+            }
+            j += 1;
+        }
+        max_bottom
+    }
+}

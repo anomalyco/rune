@@ -551,3 +551,53 @@ fn host_trackpad_zero_velocity_momentum_impact_waits_for_measurable_delta() {
     settle(&mut rt, 120);
     assert_eq!(scroll_offset(&rt, "list").0, 0.0);
 }
+
+#[test]
+fn host_trackpad_small_15pt_slow_lift_pulls_rebound_smoothly_at_top_and_bottom() {
+    let mut rt = host_rt(OverscrollBehavior::Auto);
+    let max = scroll_max(&rt, "list").0;
+
+    // 1. Top 15 pt pull (-0.75 pt stretch) with slow stationary lift rebounds across >= 5 monotonic frames.
+    rt.wheel_event(wheel(0.0, 15.0, GesturePhase::Began));
+    assert!((scroll_offset(&rt, "list").0 - (-0.75)).abs() < 1e-6);
+    assert!(!rt.frame(DT), "held stretched pan stays stationary before lift");
+    rt.wheel_event(wheel(0.0, 0.0, GesturePhase::Ended));
+
+    let mut top_trace = vec![scroll_offset(&rt, "list").0];
+    for _ in 0..60 {
+        let active = rt.frame(DT);
+        top_trace.push(scroll_offset(&rt, "list").0);
+        if !active {
+            break;
+        }
+    }
+    assert_eq!(*top_trace.last().unwrap(), 0.0, "top pull must settle at 0.0");
+    let top_frames = top_trace.len() - 1;
+    assert!(top_frames >= 5, "15 pt top slow-lift pull must rebound across >= 5 frames, got {top_frames}: {top_trace:?}");
+    for w in top_trace.windows(2) {
+        assert!(w[1] > w[0] && w[1] <= 0.0, "top rebound must be strictly monotonic toward 0.0: {top_trace:?}");
+    }
+
+    // 2. Bottom 15 pt pull (max + 0.75 pt stretch) with slow stationary lift rebounds across >= 5 monotonic frames.
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, max as f32));
+    rt.frame(DT);
+    rt.wheel_event(wheel(0.0, -15.0, GesturePhase::Began));
+    assert!((scroll_offset(&rt, "list").0 - (max + 0.75)).abs() < 1e-6);
+    assert!(!rt.frame(DT));
+    rt.wheel_event(wheel(0.0, 0.0, GesturePhase::Ended));
+
+    let mut bot_trace = vec![scroll_offset(&rt, "list").0];
+    for _ in 0..60 {
+        let active = rt.frame(DT);
+        bot_trace.push(scroll_offset(&rt, "list").0);
+        if !active {
+            break;
+        }
+    }
+    assert_eq!(*bot_trace.last().unwrap(), max, "bottom pull must settle at max");
+    let bot_frames = bot_trace.len() - 1;
+    assert!(bot_frames >= 5, "15 pt bottom slow-lift pull must rebound across >= 5 frames, got {bot_frames}: {bot_trace:?}");
+    for w in bot_trace.windows(2) {
+        assert!(w[1] < w[0] && w[1] >= max, "bottom rebound must be strictly monotonic toward max: {bot_trace:?}");
+    }
+}

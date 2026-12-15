@@ -600,7 +600,7 @@ impl RuntimeCore {
                                     StretchCurve::Touch => disp.abs() < 0.1 && v.abs() < 1.0,
                                     StretchCurve::HostTrackpad => {
                                         (prev_disp != 0.0 && prev_disp * disp <= 0.0)
-                                            || (disp.abs() < 1.0
+                                            || (disp.abs() < 0.1
                                                 && disp * f64::from(v) <= 0.0
                                                 && !(host_impact && dt == 0.0))
                                     }
