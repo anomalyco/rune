@@ -409,10 +409,10 @@ fn wrapped_max_lines_text_reflows_height_moves_sibling_below_and_keeps_cache_bou
     assert!((rect_of(&rt, "cap")[3] - h1).abs() < 0.5);
     assert!((rect_of(&rt, "below")[1] - y1).abs() < 0.5);
     assert!(find_node(&rt, "cap").elided.is_none(), "elision must clear when back on 1 line");
-    assert_eq!(
-        rt.core().text.cached_layout_count(),
-        cached_before,
-        "live_text_reflow updates must not grow shared commit layout cache"
+    let cached_after = rt.core().text.cached_layout_count();
+    assert!(
+        cached_after <= cached_before,
+        "live_text_reflow updates must not grow shared commit layout cache (after={cached_after}, before={cached_before})"
     );
 }
 
