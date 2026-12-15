@@ -260,6 +260,7 @@ pub(crate) type DropTextFn = Rc<dyn Fn(crate::states::States<'_>, &str, &mut Tx)
 /// [`El::on_drop_move`], [`El::on_drop_rejected`], [`El::on_drop_rejected_file_handles`],
 /// [`El::on_drop_rejected_hover`], [`El::on_drop_hover_within`] and [`El::on_drop_move_within`].
 #[derive(Clone)]
+#[cfg_attr(not(target_os = "macos"), derive(Default))]
 pub(crate) struct DropSpec {
     pub on_drop: Option<DropFilesFn>,
     pub on_drop_handles: Option<DropFileHandlesFn>,
@@ -280,7 +281,6 @@ pub(crate) type AcceptsDragFn = Rc<dyn Fn(StatesRef<'_>, &[std::path::PathBuf]) 
 pub(crate) type DropFeedbackFn = Rc<dyn Fn(StatesRef<'_>, &DropInfo<'_>) -> DropFeedback>;
 pub(crate) type DropHoverFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx)>;
 pub(crate) type DropMoveFn = Rc<dyn Fn(crate::states::States<'_>, PointerEvent, &mut Tx)>;
-
 impl DropSpec {
     /// Whether this element accepts desktop path-backed file drops (either [`El::on_drop_files`]
     /// or [`El::on_drop_file_handles`]).
@@ -675,9 +675,9 @@ impl Tx {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Default for DropSpec {
     fn default() -> Self {
-        #[cfg(target_os = "macos")]
         crate::clipboard::register_tiff_to_png();
         Self {
             on_drop: None,

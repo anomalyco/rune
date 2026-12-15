@@ -180,7 +180,7 @@ fn register_layer_effects_cold() {
             layer_step_at: Layers::layer_step_at_impl,
             #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
             precheck_layer_features: Renderer::precheck_layer_features_impl,
-            new_layer_blur_uncached: layer_blur::Pipeline::new_uncached,
+            new_layer_blur_uncached: layer_blur::Pipeline::new_uncached_inner,
             build_blur_atlas_pipelines: Renderer::build_blur_atlas_pipelines_impl,
             clear_blur_atlas_all: clear_blur_atlas_all_impl,
             prewarm_layer_blur_for_cache: Renderer::prewarm_layer_blur_for_cache_impl,

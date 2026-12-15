@@ -327,7 +327,7 @@ impl Renderer {
         if super::layers::hooks::get().is_none() {
             return;
         }
-        for feature in [Feature::Isolation, Feature::PlusLighter] { self.run_breaker(device, feature, Event::ShaderChanged); }
+        for feature in FEATURES { self.run_breaker(device, feature, Event::ShaderChanged); }
         self.run_blur_atlas_breaker(device, Event::ShaderChanged);
     }
 
