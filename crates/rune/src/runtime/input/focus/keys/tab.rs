@@ -355,10 +355,10 @@ impl RuntimeCore {
         if !input_focus_changed || self.is_node_local_only(target) {
             tx.local_only = true;
         }
-        if input_focus_changed {
-            FocusKeyOutcome::Handled
-        } else {
+        if !input_focus_changed || (self.is_node_local_only(target) && tx.stays_local()) {
             FocusKeyOutcome::Local
+        } else {
+            FocusKeyOutcome::Handled
         }
     }
 
