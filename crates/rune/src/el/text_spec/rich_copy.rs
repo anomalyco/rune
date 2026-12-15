@@ -40,7 +40,7 @@ impl RichCopySpec {
 }
 
 /// Wipes the copied model text and pre-evaluated pill strings owned by a `RichCopySpec`.
-pub(super) fn wipe_rich_copy_spec(spec: &mut RichCopySpec) {
+pub(crate) fn wipe_rich_copy_spec(spec: &mut RichCopySpec) {
     wipe_string(&mut spec.edit.text);
     for (_, _, rep) in &mut spec.pill_replacements {
         wipe_string(rep);
