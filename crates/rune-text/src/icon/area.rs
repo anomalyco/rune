@@ -78,11 +78,13 @@ thread_local! {
 
 /// Releases this thread's icon stroking and dashing scratch buffers on idle rest.
 pub(crate) fn shrink_idle_scratch() {
-    let _ = ICON_SCRATCH.try_with(|cell| {
-        if let Ok(mut s) = cell.try_borrow_mut() {
-            *s = IconStrokeScratch::default();
-        }
-    });
+    ICON_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                *s = IconStrokeScratch::default();
+            }
+        })
+        .ok();
 }
 
 /// An icon element as Chromium hands it to Skia: a path, or a shape Blink draws as itself.

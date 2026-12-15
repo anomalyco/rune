@@ -32,11 +32,13 @@ thread_local! {
 
 /// Releases this thread's glyph-effect stroker scratch buffers on idle rest.
 pub(crate) fn shrink_idle_scratch() {
-    let _ = EFFECT_STROKER.try_with(|cell| {
-        if let Ok(mut s) = cell.try_borrow_mut() {
-            *s = PathStroker::new();
-        }
-    });
+    EFFECT_STROKER
+        .try_with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                *s = PathStroker::new();
+            }
+        })
+        .ok();
 }
 
 /// Glyph key tag for a stroked outline mask (`GlyphEffect::Stroke`).
