@@ -334,17 +334,6 @@ internal class RuneHlsEngine(
         if (closed.get()) return
         try {
             val mp = MediaPlayer()
-            mp.setAudioAttributes(buildAudioAttributes())
-            mp.setOnPreparedListener { player -> onPreparedOnHandler(player) }
-            mp.setOnVideoSizeChangedListener { player, w, h ->
-                onVideoSizeChangedOnHandler(player, w, h)
-            }
-            mp.setOnSeekCompleteListener { player -> onSeekCompleteOnHandler(player) }
-            mp.setOnCompletionListener { player -> onCompletionOnHandler(player) }
-            mp.setOnErrorListener { _, what, extra ->
-                failOnHandler("Android MediaPlayer HLS error ($what, $extra)")
-                true
-            }
             val published = synchronized(resourceLock) {
                 if (closed.get()) {
                     false
@@ -357,6 +346,17 @@ internal class RuneHlsEngine(
                 releaseHandlesOnWorker(mp, null)
                 return
             }
+            mp.setAudioAttributes(buildAudioAttributes())
+            mp.setOnPreparedListener { player -> onPreparedOnHandler(player) }
+            mp.setOnVideoSizeChangedListener { player, w, h ->
+                onVideoSizeChangedOnHandler(player, w, h)
+            }
+            mp.setOnSeekCompleteListener { player -> onSeekCompleteOnHandler(player) }
+            mp.setOnCompletionListener { player -> onCompletionOnHandler(player) }
+            mp.setOnErrorListener { _, what, extra ->
+                failOnHandler("Android MediaPlayer HLS error ($what, $extra)")
+                true
+            }
             configureDataSource(mp, appContext, sourceKind, source, headers)
             if (closed.get()) {
                 releaseResourcesOnWorker()
@@ -367,6 +367,7 @@ internal class RuneHlsEngine(
                 releaseResourcesOnWorker()
             }
         } catch (t: Throwable) {
+            releaseResourcesOnWorker()
             failOnHandler(t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName)
         }
     }
@@ -829,6 +830,18 @@ internal class RuneHlsEngine(
 
                 try {
                     val mp = MediaPlayer()
+                    val published = synchronized(stateLock) {
+                        if (closed.get()) {
+                            false
+                        } else {
+                            activeMp = mp
+                            true
+                        }
+                    }
+                    if (!published) {
+                        releaseHandlesOnWorker(mp, null)
+                        return@post
+                    }
                     mp.setAudioAttributes(buildAudioAttributes())
                     mp.setVolume(0f, 0f)
                     mp.setOnPreparedListener { player ->
@@ -874,18 +887,6 @@ internal class RuneHlsEngine(
                         errorRef.compareAndSet(null, "Android MediaPlayer HLS probe error ($what, $extra)")
                         latch.countDown()
                         true
-                    }
-                    val published = synchronized(stateLock) {
-                        if (closed.get()) {
-                            false
-                        } else {
-                            activeMp = mp
-                            true
-                        }
-                    }
-                    if (!published) {
-                        releaseHandlesOnWorker(mp, null)
-                        return@post
                     }
                     configureDataSource(mp, appContext, sourceKind, source, headers)
                     if (closed.get()) {
@@ -1070,6 +1071,18 @@ internal class RuneHlsEngine(
 
                 try {
                     val mp = MediaPlayer()
+                    val published = synchronized(stateLock) {
+                        if (closed.get()) {
+                            false
+                        } else {
+                            activeMp = mp
+                            true
+                        }
+                    }
+                    if (!published) {
+                        releaseHandlesOnWorker(mp, null)
+                        return@post
+                    }
                     mp.setAudioAttributes(buildAudioAttributes())
                     mp.setVolume(0f, 0f)
                     mp.setOnPreparedListener { player ->
@@ -1095,18 +1108,6 @@ internal class RuneHlsEngine(
                         errorRef.compareAndSet(null, "Android MediaPlayer HLS decode error ($what, $extra)")
                         latch.countDown()
                         true
-                    }
-                    val published = synchronized(stateLock) {
-                        if (closed.get()) {
-                            false
-                        } else {
-                            activeMp = mp
-                            true
-                        }
-                    }
-                    if (!published) {
-                        releaseHandlesOnWorker(mp, null)
-                        return@post
                     }
                     configureDataSource(mp, appContext, sourceKind, source, headers)
                     if (closed.get()) {
