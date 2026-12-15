@@ -22,33 +22,95 @@ impl RuntimeCore {
             .is_some_and(|&i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
     }
 
-    /// Whether any live, non-exiting, non-unmounted element with `El::on_mount` has not fired yet,
-    /// or any armed `El::on_unmount` element has left the live tree and is waiting to fire
-    /// (for example after hitting [`MAX_MOUNT_ROUNDS`] in a chained lifecycle round).
-    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
-    pub(in crate::runtime) fn mounts_pending(&self) -> bool {
-        if (!self.tree.has_mount && self.commit.unmount_armed_empty())
-            || self.commit.mounted_gen() == self.commit.commit_gen()
-        {
-            return false;
+    /// Synchronizes live `El::on_unmount` registrations at every commit boundary:
+    /// - Evicts non-live ids from `mounted_seen` so a remove + same-ID remount across commits
+    ///   before delivery keeps `on_mount` / `on_unmount` paired 1:1.
+    /// - Refreshes each live (non-exiting, non-unmounted) element's latest `on_unmount` closure,
+    ///   `local_only` flag, and tree order in `unmount_armed`.
+    /// - Disarms elements that stayed live while dropping their `on_unmount` prop.
+    /// - Enqueues previously armed elements that left the live tree into `pending_unmounts` in
+    ///   reverse tree order so subsequent commits or same-ID remounts before delivery never
+    ///   overwrite or stale-close them.
+    pub(in crate::runtime) fn sync_unmount_lifecycle_on_commit(&mut self) {
+        if !self.commit.mounted_seen_empty() {
+            let (prev_seen, mut live_seen) = self.commit.take_mounted_seen();
+            for id in prev_seen.iter().copied() {
+                if self.is_node_id_live(id) {
+                    live_seen.insert(id);
+                }
+            }
+            self.commit.set_mounted_seen(live_seen, prev_seen);
         }
-        let mount_pending = self.tree.has_mount
-            && self.tree.nodes.iter().enumerate().any(|(i, n)| {
-                n.handlers.get().is_some_and(|h| h.on_mount.is_some())
-                    && !self.subtree_exiting(i)
-                    && !self.subtree_unmounted(i)
-                    && !self.commit.is_mount_seen(n.id)
-            });
-        mount_pending
-            || (!self.commit.panic.is_panicked()
-                && self.commit.any_unmount_armed(|&id| !self.is_node_id_live(id)))
+        if !self.tree.has_unmount && self.commit.unmount_armed_empty() {
+            if self.commit.panic.is_panicked() {
+                self.commit.clear_pending_unmounts();
+            }
+            return;
+        }
+        let (mut prev_armed, mut next_armed) = self.commit.take_unmount_armed();
+        if self.tree.has_unmount {
+            for (i, n) in self.tree.nodes.iter().enumerate() {
+                let Some(f) = n.handlers.get().and_then(|h| h.on_unmount.clone()) else {
+                    continue;
+                };
+                if self.subtree_exiting(i) || self.subtree_unmounted(i) {
+                    continue;
+                }
+                prev_armed.remove(&n.id);
+                next_armed.insert(
+                    n.id,
+                    commit::ArmedUnmount {
+                        handler: f,
+                        local_only: self.is_node_local_only(i),
+                        order: i,
+                        key: n.key.clone(),
+                        path: n.path.clone(),
+                    },
+                );
+            }
+        }
+        if self.commit.panic.is_panicked() {
+            self.commit.clear_pending_unmounts();
+        } else if !prev_armed.is_empty() {
+            let mut batch = Vec::new();
+            for (id, armed) in prev_armed.drain() {
+                if !self.is_node_id_live(id) {
+                    batch.push(armed);
+                }
+            }
+            if batch.len() > 1 {
+                batch.sort_unstable_by(|a, b| b.order.cmp(&a.order));
+            }
+            if !batch.is_empty() {
+                self.commit.extend_pending_unmounts(batch);
+            }
+        }
+        self.commit.set_unmount_armed(next_armed, prev_armed);
     }
 
-    /// Fires `El::on_unmount` (in reverse tree order) for previously live elements that left the
-    /// live tree or entered `Exiting`/`Unmounted`, followed by `El::on_mount` (in tree order) for
-    /// newly mounted live elements, re-committing state changes in the same frame before scrolling
-    /// and painting, bounded to `max_rounds` (at most [`MAX_MOUNT_ROUNDS`] across a frame).
-    /// Returns the number of rounds used and whether any non-local-only change committed.
+    /// Whether any live, non-exiting, non-unmounted element with `El::on_mount` has not fired yet,
+    /// or any `El::on_unmount` callback is queued and waiting to fire (for example after hitting
+    /// [`MAX_MOUNT_ROUNDS`] in a chained lifecycle round).
+    pub(in crate::runtime) fn mounts_pending(&self) -> bool {
+        if !self.commit.panic.is_panicked() && self.commit.has_pending_unmounts() {
+            return true;
+        }
+        if !self.tree.has_mount || self.commit.mounted_gen() == self.commit.commit_gen() {
+            return false;
+        }
+        self.tree.nodes.iter().enumerate().any(|(i, n)| {
+            n.handlers.get().is_some_and(|h| h.on_mount.is_some())
+                && !self.subtree_exiting(i)
+                && !self.subtree_unmounted(i)
+                && !self.commit.is_mount_seen(n.id)
+        })
+    }
+
+    /// Fires queued `El::on_unmount` callbacks (in FIFO commit order, reverse tree order per
+    /// commit) ahead of newly mounted live `El::on_mount` callbacks (in tree order), re-committing
+    /// state changes in the same frame before scrolling and painting, bounded to `max_rounds`
+    /// (at most [`MAX_MOUNT_ROUNDS`] across a frame). Returns the number of rounds used and
+    /// whether any non-local-only change committed.
     pub(in crate::runtime) fn deliver_mounts(
         &mut self,
         app: &mut dyn AppDriver,
@@ -59,74 +121,47 @@ impl RuntimeCore {
     ) -> (usize, bool) {
         if max_rounds == 0
             || (!self.tree.has_mount
-                && !self.tree.has_unmount
                 && self.commit.mounted_seen_empty()
-                && self.commit.unmount_armed_empty())
+                && !self.commit.has_pending_unmounts())
         {
             return (0, false);
         }
-        if self.commit.mounted_gen() == self.commit.commit_gen() {
+        if self.commit.mounted_gen() == self.commit.commit_gen()
+            && !self.commit.has_pending_unmounts()
+        {
             return (0, false);
         }
         let mut rounds_used = 0usize;
         let mut any_shared = false;
         for _ in 0..max_rounds {
+            let unmounts_to_fire = if self.commit.panic.is_panicked() {
+                self.commit.clear_pending_unmounts();
+                Vec::new()
+            } else {
+                self.commit.take_pending_unmounts()
+            };
             let (prev_seen, mut live_seen) = self.commit.take_mounted_seen();
-            let (mut prev_armed, mut next_armed) = self.commit.take_unmount_armed();
             let mut mounts_to_fire = Vec::new();
-            if self.tree.has_mount || self.tree.has_unmount {
+            if self.tree.has_mount {
                 for (i, n) in self.tree.nodes.iter().enumerate() {
-                    let Some(h) = n.handlers.get() else {
+                    let Some(f) = n.handlers.get().and_then(|h| h.on_mount.clone()) else {
                         continue;
                     };
-                    let has_mount = h.on_mount.is_some();
-                    let has_unmount = h.on_unmount.is_some();
-                    if !has_mount && !has_unmount {
-                        continue;
-                    }
                     if self.subtree_exiting(i) || self.subtree_unmounted(i) {
                         continue;
                     }
-                    let node_local = self.is_node_local_only(i);
-                    if let Some(f) = h.on_mount.clone() {
-                        live_seen.insert(n.id);
-                        if !prev_seen.contains(&n.id) {
-                            mounts_to_fire.push(LifecycleCall {
-                                handler: f,
-                                local_only: node_local,
-                                key: n.key.clone(),
-                                path: n.path.clone(),
-                            });
-                        }
+                    live_seen.insert(n.id);
+                    if !prev_seen.contains(&n.id) {
+                        mounts_to_fire.push(LifecycleCall {
+                            handler: f,
+                            local_only: self.is_node_local_only(i),
+                            key: n.key.clone(),
+                            path: n.path.clone(),
+                        });
                     }
-                    if let Some(f) = h.on_unmount.clone() {
-                        prev_armed.remove(&n.id);
-                        next_armed.insert(
-                            n.id,
-                            commit::ArmedUnmount {
-                                handler: f,
-                                local_only: node_local,
-                                order: i,
-                                key: n.key.clone(),
-                                path: n.path.clone(),
-                            },
-                        );
-                    }
-                }
-            }
-            let mut unmounts_to_fire = Vec::new();
-            if !prev_armed.is_empty() && !self.commit.panic.is_panicked() {
-                for (id, armed) in prev_armed.drain() {
-                    if !self.is_node_id_live(id) {
-                        unmounts_to_fire.push(armed);
-                    }
-                }
-                if unmounts_to_fire.len() > 1 {
-                    unmounts_to_fire.sort_unstable_by(|a, b| b.order.cmp(&a.order));
                 }
             }
             self.commit.set_mounted_seen(live_seen, prev_seen);
-            self.commit.set_unmount_armed(next_armed, prev_armed);
             if unmounts_to_fire.is_empty() && mounts_to_fire.is_empty() {
                 self.commit.set_mounted_gen(self.commit.commit_gen());
                 return (rounds_used, any_shared);
@@ -206,7 +241,9 @@ impl RuntimeCore {
             merge(tx, round_tx);
 
             if !needs_commit {
-                self.commit.set_mounted_gen(self.commit.commit_gen());
+                if !self.commit.has_pending_unmounts() {
+                    self.commit.set_mounted_gen(self.commit.commit_gen());
+                }
                 return (rounds_used, any_shared);
             }
 
@@ -261,64 +298,36 @@ impl RuntimeCore {
     }
 
     /// After exhausting `max_rounds`, removes any node ids that are no longer live with
-    /// `El::on_mount` without marking newly mounted (un-fired) nodes as seen, refreshes live
-    /// armed `El::on_unmount` entries, and retains any armed entries that left the live tree so
-    /// their `El::on_unmount` still fires on the next frame. If no un-fired live mounts or
-    /// pending unmounts remain, marks the current commit generation synchronized.
+    /// `El::on_mount` without marking newly mounted (un-fired) nodes as seen. If any un-fired
+    /// live mounts or queued `pending_unmounts` remain, schedules an immediate next-frame wake so
+    /// deferred lifecycle callbacks run automatically on the next frame; otherwise marks the
+    /// current commit generation synchronized.
     fn prune_mounted_seen_after_cap(&mut self) {
         let (prev_seen, mut kept_seen) = self.commit.take_mounted_seen();
-        let (mut prev_armed, mut kept_armed) = self.commit.take_unmount_armed();
-        let mut any_pending = false;
-        if self.tree.has_mount || self.tree.has_unmount {
+        let mut any_pending =
+            !self.commit.panic.is_panicked() && self.commit.has_pending_unmounts();
+        if self.commit.panic.is_panicked() {
+            self.commit.clear_pending_unmounts();
+        }
+        if self.tree.has_mount {
             for (i, n) in self.tree.nodes.iter().enumerate() {
-                let Some(h) = n.handlers.get() else {
-                    continue;
-                };
-                let has_mount = h.on_mount.is_some();
-                let has_unmount = h.on_unmount.is_some();
-                if !has_mount && !has_unmount {
+                if n.handlers.get().is_none_or(|h| h.on_mount.is_none()) {
                     continue;
                 }
                 if self.subtree_exiting(i) || self.subtree_unmounted(i) {
                     continue;
                 }
-                let mut unfired_mount = false;
-                if has_mount {
-                    if prev_seen.contains(&n.id) {
-                        kept_seen.insert(n.id);
-                    } else {
-                        unfired_mount = true;
-                        any_pending = true;
-                    }
-                }
-                if let Some(f) = h.on_unmount.clone() {
-                    let was_armed = prev_armed.remove(&n.id).is_some();
-                    if was_armed || !unfired_mount {
-                        kept_armed.insert(
-                            n.id,
-                            commit::ArmedUnmount {
-                                handler: f,
-                                local_only: self.is_node_local_only(i),
-                                order: i,
-                                key: n.key.clone(),
-                                path: n.path.clone(),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        if !prev_armed.is_empty() && !self.commit.panic.is_panicked() {
-            for (id, armed) in prev_armed.drain() {
-                if !self.is_node_id_live(id) {
-                    kept_armed.insert(id, armed);
+                if prev_seen.contains(&n.id) {
+                    kept_seen.insert(n.id);
+                } else {
                     any_pending = true;
                 }
             }
         }
         self.commit.set_mounted_seen(kept_seen, prev_seen);
-        self.commit.set_unmount_armed(kept_armed, prev_armed);
-        if !any_pending {
+        if any_pending {
+            self.schedule_wakes([std::time::Duration::ZERO]);
+        } else {
             self.commit.set_mounted_gen(self.commit.commit_gen());
         }
     }

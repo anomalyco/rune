@@ -499,13 +499,18 @@ fn unmount_fires_on_removal_for_typed_handler_and_any_without_size_growth() {
     let el_h = el().on_unmount_handler(tx_h.clone());
     assert!(Rc::ptr_eq(el_h.handlers.get().unwrap().on_unmount.as_ref().unwrap(), &tx_h.0));
 
-    let any_hits = Rc::new(Cell::new(0usize));
-    let any_hits_v = Rc::clone(&any_hits);
-
     #[derive(Default)]
-    struct S { show: bool, counter: usize, offset_x: f32, typed: usize, handler: usize, unkeyed: usize }
-    let view = move |s: &S, _: &mut Cx<S>| {
-        let hits = Rc::clone(&any_hits_v);
+    struct S {
+        show: bool,
+        counter: usize,
+        offset_x: f32,
+        typed: usize,
+        handler: usize,
+        unkeyed: usize,
+        any_hits: Rc<Cell<usize>>,
+    }
+    let view = |s: &S, _: &mut Cx<S>| {
+        let hits = Rc::clone(&s.any_hits);
         col().size(260.0, 140.0).pl(s.offset_x)
             .child(text(format!("t={} h={} u={}", s.typed, s.handler, s.unkeyed)).key("summary"))
             .children(s.show.then(|| {
@@ -523,7 +528,7 @@ fn unmount_fires_on_removal_for_typed_handler_and_any_without_size_growth() {
 
     let mut rt = Runtime::new(S { show: true, ..S::default() }, view, (260.0, 140.0), Env::default());
     rt.frame(0.0);
-    assert_eq!((rt.state.typed, rt.state.handler, rt.state.unkeyed, any_hits.get()), (0, 0, 0, 0));
+    assert_eq!((rt.state.typed, rt.state.handler, rt.state.unkeyed, rt.state.any_hits.get()), (0, 0, 0, 0));
     assert!(rt.tree.has_unmount && !rt.commit.unmount_armed_empty());
     assert_eq!(rt.stats.commits, 1, "arming on_unmount alone requires no extra commit");
     assert!(rt.element_at_with(80.0, 40.0, Pick::new().interactive(true)).is_none());
@@ -537,12 +542,12 @@ fn unmount_fires_on_removal_for_typed_handler_and_any_without_size_growth() {
     rt.frame(1.0 / 60.0);
     rt.set_viewport((400.0, 240.0), 2.0);
     rt.frame(1.0 / 60.0);
-    assert_eq!((rt.state.typed, rt.state.handler, rt.state.unkeyed, any_hits.get()), (0, 0, 0, 0));
+    assert_eq!((rt.state.typed, rt.state.handler, rt.state.unkeyed, rt.state.any_hits.get()), (0, 0, 0, 0));
 
     // Removal fires all three APIs once and commits state updates in the same frame before paint.
     rt.update(|s, tx| { s.show = false; tx.instant(); });
     rt.frame(1.0 / 60.0);
-    assert_eq!((rt.state.typed, rt.state.handler, rt.state.unkeyed, any_hits.get()), (1, 1, 1, 1));
+    assert_eq!((rt.state.typed, rt.state.handler, rt.state.unkeyed, rt.state.any_hits.get()), (1, 1, 1, 1));
     assert_eq!(element_text(&rt, "summary").as_deref(), Some("t=1 h=1 u=1"));
     assert!(!rt.tree.has_unmount && rt.commit.unmount_armed_empty());
 
@@ -671,10 +676,12 @@ fn unmounts_fire_in_reverse_order_ahead_of_mounts_and_respect_round_cap() {
     crt.frame(1.0 / 60.0);
     assert_eq!(crt.state.unmounted, vec![5, 4, 3, 2], "chained unmounts cap at 4 rounds");
     assert!(crt.core().mounts_pending() && crt.core().layout_settle_pending());
+    assert!(crt.stale() && crt.wake_deadline().is_some(), "capped unmounts schedule next-frame wake");
 
     crt.frame(1.0 / 60.0);
     assert_eq!(crt.state.unmounted, vec![5, 4, 3, 2, 1, 0]);
-    assert!(!crt.core().mounts_pending() && crt.commit.unmount_armed_empty());
+    assert!(!crt.core().mounts_pending() && !crt.stale() && crt.wake_deadline().is_none());
+    assert!(crt.commit.unmount_armed_empty() && !crt.commit.has_pending_unmounts());
 }
 
 #[test]
@@ -825,4 +832,125 @@ fn unmount_honors_live_only_local_only_and_panic_recovery() {
     assert_eq!(report.message(), "unmount exploded");
     assert_eq!(report.context(), Some("element=doomed"));
     assert_eq!(report.count(), 1);
+}
+
+#[test]
+fn unmount_survives_same_id_remount_and_multi_commit_closure_refresh_before_delivery() {
+    // 1. Multi-commit before delivery: updating closure in Commit 1 then removing in Commit 2
+    //    before deliver_mounts runs must invoke Commit 1's latest closure, and disarming in
+    //    Commit 1 before removal in Commit 2 must not fire a stale closure.
+    struct MultiS { show: bool, attach: bool, version: usize, fired: Vec<usize> }
+    let multi_view = |s: &MultiS, _: &mut Cx<MultiS>| {
+        let ver = s.version;
+        col().size(200.0, 100.0).children(s.show.then(|| {
+            let mut item = el().key("item").size(80.0, 30.0);
+            if s.attach {
+                item = item.on_unmount(move |s: &mut MultiS, _| s.fired.push(ver));
+            }
+            item
+        }))
+    };
+    let mut mrt = Runtime::new(
+        MultiS { show: true, attach: true, version: 1, fired: Vec::new() },
+        multi_view,
+        (200.0, 100.0),
+        Env::default(),
+    );
+    mrt.frame(0.0);
+    assert!(mrt.state.fired.is_empty());
+
+    // Two raw commits before the next frame: Commit 1 refreshes v1 -> v2; Commit 2 removes item.
+    mrt.state.version = 2;
+    mrt.commit(&Tx::default());
+    mrt.state.show = false;
+    mrt.commit(&Tx { commit: Commit::Instant, ..Tx::default() });
+    assert!(mrt.state.fired.is_empty(), "raw commits defer delivery until frame");
+    assert!(mrt.core().mounts_pending() && mrt.stale());
+
+    mrt.frame(1.0 / 60.0);
+    assert_eq!(mrt.state.fired, vec![2], "multi-commit before delivery must fire latest v2 closure");
+    assert!(!mrt.core().mounts_pending() && !mrt.stale());
+
+    // Remount with v3, disarm in Commit 1 while live, then remove in Commit 2 before frame.
+    mrt.update(|s, tx| { s.show = true; s.attach = true; s.version = 3; tx.instant(); });
+    mrt.frame(1.0 / 60.0);
+    mrt.state.attach = false;
+    mrt.commit(&Tx::default());
+    mrt.state.show = false;
+    mrt.commit(&Tx { commit: Commit::Instant, ..Tx::default() });
+    mrt.frame(1.0 / 60.0);
+    assert_eq!(mrt.state.fired, vec![2], "disarming in Commit 1 before Commit 2 removal fires nothing");
+
+    // 2. Same-ID remount while deferred cleanup is still pending (both after MAX_MOUNT_ROUNDS cap
+    //    and across raw commits before delivery) must preserve the earlier cleanup without loss.
+    struct RemountS {
+        shown: usize,
+        reborn_ver: Option<usize>,
+        log: Vec<(char, usize)>,
+    }
+    let remount_view = |s: &RemountS, _: &mut Cx<RemountS>| {
+        let mut root = col().size(200.0, 200.0);
+        for step in 0..s.shown {
+            root = root.child(
+                el().key(format!("u-{step}")).size(20.0, 20.0).on_unmount(move |s: &mut RemountS, tx| {
+                    s.log.push(('c', step));
+                    if step > 0 {
+                        s.shown = s.shown.min(step - 1);
+                        if step == 2 {
+                            // Round 4 removes u-1 AND simultaneously leaves u-1's unmount deferred.
+                            s.reborn_ver = None;
+                        }
+                        tx.instant();
+                    }
+                }),
+            );
+        }
+        if let Some(ver) = s.reborn_ver {
+            root = root.child(
+                el().key("same-id").size(40.0, 20.0)
+                    .on_mount(move |s: &mut RemountS, _| s.log.push(('+', ver)))
+                    .on_unmount(move |s: &mut RemountS, _| s.log.push(('-', ver))),
+            );
+        }
+        root
+    };
+    let mut rrt = Runtime::new(
+        RemountS { shown: 6, reborn_ver: Some(1), log: Vec::new() },
+        remount_view,
+        (200.0, 200.0),
+        Env::default(),
+    );
+    rrt.frame(0.0);
+    assert_eq!(rrt.state.log, vec![('+', 1)]);
+
+    // Cascade 5 -> 4 -> 3 -> 2 hits MAX_MOUNT_ROUNDS (4 rounds); round 4 unmounts same-id (v1)
+    // and u-1, leaving their cleanups pending AND scheduling an automatic continuation wake!
+    rrt.update(|s, tx| { s.shown = 5; tx.instant(); });
+    rrt.frame(1.0 / 60.0);
+    assert!(rrt.core().mounts_pending(), "deferred unmounts after cap stay pending");
+    assert!(rrt.stale(), "pending deferred unmounts keep runtime stale");
+    assert!(rrt.wake_deadline().is_some(), "hitting MAX_MOUNT_ROUNDS with pending unmounts schedules a wake");
+
+    // Remount the EXACT SAME keyed element (same NodeId!) with v2 before Frame 2 runs.
+    rrt.state.reborn_ver = Some(2);
+    rrt.commit(&Tx { commit: Commit::Instant, ..Tx::default() });
+    rrt.frame(1.0 / 60.0);
+    assert!(rrt.state.log.contains(&('-', 1)), "same-ID remount must never overwrite pending v1 cleanup");
+    assert!(rrt.state.log.contains(&('+', 2)), "remounted same-ID element fires v2 on_mount");
+    let pos_u1 = rrt.state.log.iter().position(|&e| e == ('-', 1)).unwrap();
+    let pos_m2 = rrt.state.log.iter().position(|&e| e == ('+', 2)).unwrap();
+    assert!(pos_u1 < pos_m2, "deferred v1 unmount runs ahead of remounted v2 on_mount");
+
+    // Unmounting v2 later fires ('-', 2), completing strict 1:1 pairing.
+    rrt.update(|s, tx| { s.reborn_ver = None; tx.instant(); });
+    rrt.frame(1.0 / 60.0);
+    assert_eq!(
+        rrt.state.log.iter().filter(|&&e| e == ('-', 1)).count(), 1,
+        "v1 unmount fires exactly once"
+    );
+    assert_eq!(
+        rrt.state.log.iter().filter(|&&e| e == ('-', 2)).count(), 1,
+        "v2 unmount fires exactly once"
+    );
+    assert!(!rrt.core().mounts_pending() && !rrt.stale() && rrt.wake_deadline().is_none());
 }

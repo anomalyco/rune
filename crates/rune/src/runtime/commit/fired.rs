@@ -20,22 +20,25 @@ pub(in crate::runtime) struct ArmedUnmount {
 
 /// One commit's per-node report: what the last frame sent, and the emptied map the next frame
 /// fills. The pair swaps between frames, so a frame reuses the previous frame's allocations.
-#[derive(Default)]
 pub(in crate::runtime) struct Fired<V> {
     last: HashMap<NodeId, V>,
     spare: HashMap<NodeId, V>,
+}
+
+impl<V> Default for Fired<V> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            last: HashMap::default(),
+            spare: HashMap::default(),
+        }
+    }
 }
 
 impl<V> Fired<V> {
     #[inline]
     pub(in crate::runtime) fn is_empty(&self) -> bool {
         self.last.is_empty()
-    }
-
-    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
-    #[inline]
-    pub(in crate::runtime) fn any_key(&self, mut f: impl FnMut(&NodeId) -> bool) -> bool {
-        self.last.keys().any(&mut f)
     }
 
     #[inline]
@@ -260,12 +263,6 @@ impl CommitState {
         self.unmount_armed.is_empty()
     }
 
-    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
-    #[inline]
-    pub(in crate::runtime) fn any_unmount_armed(&self, f: impl FnMut(&NodeId) -> bool) -> bool {
-        self.unmount_armed.any_key(f)
-    }
-
     #[inline]
     pub(in crate::runtime) fn take_unmount_armed(&mut self) -> (UnmountMap, UnmountMap) {
         self.unmount_armed.take()
@@ -274,6 +271,29 @@ impl CommitState {
     #[inline]
     pub(in crate::runtime) fn set_unmount_armed(&mut self, armed: UnmountMap, prev: UnmountMap) {
         self.unmount_armed.set(armed, prev)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_pending_unmounts(&self) -> bool {
+        !self.pending_unmounts.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn extend_pending_unmounts(
+        &mut self,
+        batch: impl IntoIterator<Item = ArmedUnmount>,
+    ) {
+        self.pending_unmounts.extend(batch);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_pending_unmounts(&mut self) -> Vec<ArmedUnmount> {
+        std::mem::take(&mut self.pending_unmounts)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_pending_unmounts(&mut self) {
+        self.pending_unmounts.clear();
     }
 
     #[inline]

@@ -212,6 +212,8 @@ pub(crate) struct CommitState {
     mounted_seen_spare: HashSet<NodeId>,
     /// Live (non-exiting, non-unmounted) elements armed with an `El::on_unmount` handler.
     unmount_armed: Fired<ArmedUnmount>,
+    /// FIFO queue of triggered `El::on_unmount` callbacks awaiting delivery in `deliver_mounts`.
+    pending_unmounts: Vec<ArmedUnmount>,
     /// Commit generation at which `mounted_seen` and `unmount_armed` were last synchronized.
     mounted_gen: u64,
     /// Whether layout feedback may still cause a commit (see `layout_read`).
@@ -273,6 +275,7 @@ impl CommitState {
             mounted_seen: HashSet::default(),
             mounted_seen_spare: HashSet::default(),
             unmount_armed: Fired::default(),
+            pending_unmounts: Vec::new(),
             mounted_gen: 0,
             feedback: Default::default(),
             panic: Default::default(),
@@ -443,7 +446,7 @@ impl CommitState {
     pub(in crate::runtime) fn scene_gauge_bytes(&self) -> usize { self.gauges.scene_bytes() }
 
     fn shrink_tables(&mut self) {
-        use crate::runtime::rest::{shrink_map, shrink_set};
+        use crate::runtime::rest::{shrink_map, shrink_set, shrink_vec};
         self.apply_scratch.rest();
         self.eager_scroll_cull.shrink();
         self.layout_seen.shrink_tables();
@@ -455,6 +458,7 @@ impl CommitState {
         shrink_set(&mut self.mounted_seen, 64);
         shrink_set(&mut self.mounted_seen_spare, 64);
         self.unmount_armed.rest();
+        shrink_vec(&mut self.pending_unmounts, 16);
         shrink_map(&mut self.virtuals, 16);
         self.virtual_items.rest();
         self.resize_proportions.rest();
