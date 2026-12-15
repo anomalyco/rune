@@ -10,7 +10,7 @@ use rune::{Color, El, KeyEvent, KeyHandler, Shadow, Side, Transition, Tx, col, e
 mod arrow;
 
 #[cfg(test)]
-pub(crate) use self::arrow::arrow_span;
+pub(crate) use self::arrow::{arrow_span, arrow_span_inset};
 use self::arrow::{DEFAULT_ARROW_SIZE, build_arrow_el, read_cross_span};
 use super::overlay::{anchor_origin, anchor_trigger, content_key, scrim_key, trigger_key};
 use super::popover::{
@@ -68,6 +68,7 @@ pub struct Popover {
     shadows: Option<Vec<Shadow>>,
     arrow: bool,
     arrow_size: f32,
+    arrow_inset: Option<f32>,
     close_on_escape: Option<bool>,
     focus_return: bool,
     focus_return_key: Option<String>,
@@ -108,6 +109,7 @@ impl Popover {
             shadows: None,
             arrow: false,
             arrow_size: DEFAULT_ARROW_SIZE,
+            arrow_inset: None,
             close_on_escape: None,
             focus_return: true,
             focus_return_key: None,
@@ -239,7 +241,9 @@ impl Popover {
     /// corner radii, and offsets the [`crate::FloatingPlacement`] gap by the arrow height so the
     /// arrow tip stays [`Self::gutter`] points clear of the anchor.
     ///
-    /// Off by default (`false`). Adjust the arrow height with [`Self::arrow_size`] (default `6.0`).
+    /// Off by default (`false`). Adjust the arrow height with [`Self::arrow_size`] (default `6.0`)
+    /// and minimum corner inset with [`Self::arrow_inset`] (default `0.0` or
+    /// [`Metrics::popover_arrow_inset`](crate::Metrics::popover_arrow_inset)).
     pub fn arrow(mut self, enabled: bool) -> Self {
         self.arrow = enabled;
         self
@@ -250,6 +254,17 @@ impl Popover {
     /// `0.0`. May be called before or after [`Self::arrow`].
     pub fn arrow_size(mut self, size: f32) -> Self {
         self.arrow_size = crate::tokens::metrics::non_neg(size);
+        self
+    }
+
+    /// Minimum distance in points between the pointer arrow's base and each corner beyond the
+    /// surface's corner radius when [`Self::arrow`] is enabled. Defaults to
+    /// [`Metrics::popover_arrow_inset`](crate::Metrics::popover_arrow_inset) (or `0.0` when unset).
+    /// Passing `0.0` overrides a theme default; negative or non-finite values clamp to `0.0`.
+    /// When the inset plus the arrow base exceeds the flat edge, the arrow stays centred at full
+    /// size. May be called before or after [`Self::arrow`] and [`Self::arrow_size`].
+    pub fn arrow_inset(mut self, inset: f32) -> Self {
+        self.arrow_inset = Some(crate::tokens::metrics::non_neg(inset));
         self
     }
 
@@ -561,6 +576,7 @@ impl Popover {
         if let Some(size) = active_arrow {
             let fill = resolve_popup_fill(k, k.c.surface_raised, self.surface.surface_fill);
             let (border_width, border) = resolve_popup_border(k);
+            let inset = self.arrow_inset.unwrap_or_else(|| k.popover_arrow_inset());
             let horizontal = matches!(resolved_side, Side::Top | Side::Bottom);
             let anchor_span = match &resolved_anchor {
                 ResolvedAnchor::Key(key) => read_cross_span(key, horizontal),
@@ -575,6 +591,7 @@ impl Popover {
                 resolved_side,
                 resolved_align,
                 size,
+                inset,
                 k.radius.md,
                 fill,
                 border_width,
@@ -702,6 +719,8 @@ fn build_close_dismiss<S: 'static>(
     }
 }
 
+#[cfg(test)]
+mod arrow_tests;
 #[cfg(test)]
 #[path = "popover_dismiss_tests.rs"]
 mod dismiss_tests;

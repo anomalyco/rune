@@ -24,9 +24,26 @@ pub(super) fn read_cross_span(key: &str, horizontal: bool) -> Option<[f32; 2]> {
 /// Computes `(center, half_base)` along the popover edge facing its anchor, clamped strictly
 /// inside the flat span between the surface's corner radii. Returns `None` when no positive flat
 /// span remains (for example a pill-rounded or zero-length edge) or `size <= 0`.
+#[cfg(test)]
 pub(crate) fn arrow_span(
     edge_len: f32,
     radius: f32,
+    size: f32,
+    align: Align,
+    anchor_center_local: Option<f32>,
+) -> Option<(f32, f32)> {
+    arrow_span_inset(edge_len, radius, 0.0, size, align, anchor_center_local)
+}
+
+/// Computes `(center, half_base)` along the popover edge facing its anchor, clamped inside the
+/// flat span between the surface's corner radii with an additional `inset` from each corner.
+/// Returns `None` when no positive flat span remains (for example a pill-rounded or zero-length
+/// edge) or `size <= 0`. When `inset` leaves no room for clamping, the arrow stays centred at
+/// `edge_len * 0.5` with full `half_base` (capped only by half the flat span).
+pub(crate) fn arrow_span_inset(
+    edge_len: f32,
+    radius: f32,
+    inset: f32,
     size: f32,
     align: Align,
     anchor_center_local: Option<f32>,
@@ -35,22 +52,23 @@ pub(crate) fn arrow_span(
         return None;
     }
     let cr = radius.max(0.0).min(edge_len * 0.5);
-    let lo = cr;
-    let hi = edge_len - cr;
-    let hb = size.min((hi - lo).max(0.0) * 0.5);
+    let flat_lo = cr;
+    let flat_hi = edge_len - cr;
+    let hb = size.min((flat_hi - flat_lo).max(0.0) * 0.5);
     if hb <= 0.0 {
         return None;
     }
-    let cmin = lo + hb;
-    let cmax = hi - hb;
+    let ins = crate::tokens::metrics::non_neg(inset);
+    let cmin = flat_lo + ins + hb;
+    let cmax = flat_hi - ins - hb;
     let center = if cmin >= cmax {
-        (lo + hi) * 0.5
+        edge_len * 0.5
     } else if let Some(target) = anchor_center_local.filter(|v| v.is_finite()) {
         target.clamp(cmin, cmax)
     } else {
         match align {
             Align::Start => cmin,
-            Align::Center => (lo + hi) * 0.5,
+            Align::Center => edge_len * 0.5,
             Align::End => cmax,
         }
     };
@@ -184,6 +202,7 @@ pub(super) fn build_arrow_el(
     side: Side,
     align: Align,
     size: f32,
+    inset: f32,
     radius: f32,
     fill: Color,
     border_width: f32,
@@ -199,7 +218,7 @@ pub(super) fn build_arrow_el(
 
     if let Some([panel_pos, edge_len]) = panel_span {
         let anchor_center_local = anchor_span.map(|[ap, al]| (ap + al * 0.5) - panel_pos);
-        let (center, hb) = arrow_span(edge_len, radius, size, align, anchor_center_local)?;
+        let (center, hb) = arrow_span_inset(edge_len, radius, inset, size, align, anchor_center_local)?;
         let shape = arrow_shape(side, hb, pad_in, 0.0, fill, border_width, border);
         let base = el().key("arrow").unmirrored().a11y_hidden().shape(shape);
         let positioned = match side {
@@ -215,7 +234,7 @@ pub(super) fn build_arrow_el(
     // and place the arrow using the resolved alignment via `shape_with`.
     let strip = el().key("arrow").unmirrored().a11y_hidden().shape_with(move |[w, h], _| {
         let edge_len = if horizontal { w } else { h };
-        let Some((center, hb)) = arrow_span(edge_len, radius, size, align, None) else {
+        let Some((center, hb)) = arrow_span_inset(edge_len, radius, inset, size, align, None) else {
             return Shape::new();
         };
         arrow_shape(side, hb, pad_in, center - hb, fill, border_width, border)

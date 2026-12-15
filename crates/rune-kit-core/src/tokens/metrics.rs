@@ -254,6 +254,10 @@ pub struct Metrics {
     pub select: Option<SelectMetrics>,
     /// [`Popover`](crate::Popover) default width limits; else [`PopoverMetrics::kit`].
     pub popover: Option<PopoverMetrics>,
+    /// Minimum distance in points between a [`Popover`](crate::Popover) pointer arrow's base and
+    /// each corner beyond the surface's corner radius; `None` defaults to `0.0`. Overridden per
+    /// instance by [`Popover::arrow_inset`](crate::Popover::arrow_inset).
+    pub popover_arrow_inset: Option<f32>,
     /// [`Menu`](crate::Menu) padding, separator spacing, and standard inner border; else [`MenuMetrics::kit`].
     pub menu: Option<MenuMetrics>,
     /// Backdrop blur and surface tint shared by transient overlay surfaces ([`Menu`](crate::Menu),
@@ -411,6 +415,9 @@ impl Kit {
     }
     pub(crate) fn text_area_min_height(&self) -> f32 {
         non_neg(self.metrics.text_area_min_height.unwrap_or(80.0))
+    }
+    pub(crate) fn popover_arrow_inset(&self) -> f32 {
+        non_neg(self.metrics.popover_arrow_inset.unwrap_or(0.0))
     }
     pub(crate) fn standard_switch_metrics(&self) -> StandardSwitchMetrics {
         let m = self.metrics.standard_switch.unwrap_or_else(|| StandardSwitchMetrics::kit(self));
