@@ -1,0 +1,591 @@
+//! Text-run navigation (`TextPosition`, `TextRange`, `WeakPosition`, `WeakRange`) and inherited
+//! text styling attributes over `Role::TextRun` descendants.
+
+#![forbid(unsafe_code)]
+
+use core::cmp::Ordering;
+
+use crate::roles::{Role, TextPosition as RawPosition};
+use crate::tree::{NodeRef, PASSWORD_MASKING_CHARACTER, TreeView};
+
+pub use crate::roles::TextPosition as WeakPosition;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InnerPosition<'a> {
+    pub(crate) node: NodeRef<'a>,
+    pub(crate) character_index: usize,
+}
+
+impl<'a> InnerPosition<'a> {
+    pub(super) fn upgrade(tree: TreeView<'a>, weak: WeakPosition) -> Option<Self> {
+        let node = tree.node_by_id(weak.node)?;
+        if node.role() != Role::TextRun {
+            return None;
+        }
+        let character_index = weak.character_index;
+        if character_index > node.data().character_lengths().len() {
+            return None;
+        }
+        Some(Self { node, character_index })
+    }
+
+    pub(super) fn clamped_upgrade(tree: TreeView<'a>, weak: WeakPosition) -> Option<Self> {
+        let node = tree.node_by_id(weak.node)?;
+        if node.role() != Role::TextRun {
+            return None;
+        }
+        let character_index = weak
+            .character_index
+            .min(node.data().character_lengths().len());
+        Some(Self { node, character_index })
+    }
+
+    #[inline]
+    fn is_run_start(&self) -> bool {
+        self.character_index == 0
+    }
+
+    #[inline]
+    fn is_line_start(&self) -> bool {
+        self.is_run_start() && self.node.data().previous_on_line().is_none()
+    }
+
+    #[inline]
+    fn is_run_end(&self) -> bool {
+        self.character_index == self.node.data().character_lengths().len()
+    }
+
+    #[inline]
+    fn is_line_end(&self) -> bool {
+        self.is_run_end() && self.node.data().next_on_line().is_none()
+    }
+
+    #[inline]
+    fn is_paragraph_end(&self) -> bool {
+        self.is_line_end() && self.node.data().value().is_some_and(|v| v.ends_with('\n'))
+    }
+
+    fn is_document_start(&self, root_node: &NodeRef<'_>) -> bool {
+        self.is_run_start() && self.node.preceding_text_runs(root_node).next().is_none()
+    }
+
+    fn is_document_end(&self, root_node: &NodeRef<'_>) -> bool {
+        self.is_run_end() && self.node.following_text_runs(root_node).next().is_none()
+    }
+
+    pub(super) fn biased_to_start(&self, root_node: &NodeRef<'_>) -> Self {
+        if self.is_run_end()
+            && let Some(node) = self.node.following_text_runs(root_node).next()
+        {
+            return Self { node, character_index: 0 };
+        }
+        *self
+    }
+
+    pub(super) fn biased_to_end(&self, root_node: &NodeRef<'_>) -> Self {
+        if self.is_run_start()
+            && let Some(node) = self.node.preceding_text_runs(root_node).next()
+        {
+            return Self {
+                node,
+                character_index: node.data().character_lengths().len(),
+            };
+        }
+        *self
+    }
+
+    pub(super) fn comparable(&self, root_node: &NodeRef<'_>) -> (Vec<usize>, usize) {
+        let norm = self.biased_to_start(root_node);
+        (norm.node.relative_index_path(root_node.id()), norm.character_index)
+    }
+
+    fn line_start(&self) -> Self {
+        let mut node = self.node;
+        while let Some(id) = node.data().previous_on_line() {
+            if let Some(prev) = node.tree.node_by_id(id) {
+                node = prev;
+            } else {
+                break;
+            }
+        }
+        Self { node, character_index: 0 }
+    }
+
+    fn line_end(&self) -> Self {
+        let mut node = self.node;
+        while let Some(id) = node.data().next_on_line() {
+            if let Some(next) = node.tree.node_by_id(id) {
+                node = next;
+            } else {
+                break;
+            }
+        }
+        Self {
+            node,
+            character_index: node.data().character_lengths().len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn downgrade(&self) -> WeakPosition {
+        RawPosition {
+            node: self.node.id(),
+            character_index: self.character_index,
+        }
+    }
+}
+
+impl PartialEq for InnerPosition<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.node.id() == other.node.id() && self.character_index == other.character_index
+    }
+}
+
+impl Eq for InnerPosition<'_> {}
+
+/// A resolved position inside a text container backed by `Role::TextRun` children.
+#[derive(Clone, Copy, Debug)]
+pub struct TextPosition<'a> {
+    pub(super) root_node: NodeRef<'a>,
+    pub(crate) inner: InnerPosition<'a>,
+}
+
+impl<'a> TextPosition<'a> {
+    #[inline]
+    pub fn to_raw(self) -> WeakPosition {
+        self.inner.downgrade()
+    }
+
+    #[inline]
+    pub fn inner_node(&self) -> &NodeRef<'a> {
+        &self.inner.node
+    }
+
+    fn word_starts(&self, node: &NodeRef<'a>) -> &'a [u8] {
+        if self.root_node.is_password_input() {
+            &[]
+        } else {
+            node.data().word_starts()
+        }
+    }
+
+    pub fn is_format_start(&self) -> bool {
+        self.is_document_start()
+            || (self.inner.character_index == 0
+                && self
+                    .inner
+                    .node
+                    .preceding_text_runs(&self.root_node)
+                    .next()
+                    .is_some_and(|prev| self.inner.node.text_attributes_differ(&prev)))
+    }
+
+    pub fn is_word_start(&self) -> bool {
+        self.is_paragraph_start()
+            || self
+                .word_starts(&self.inner.node)
+                .binary_search(&(self.inner.character_index as u8))
+                .is_ok()
+    }
+
+    #[inline]
+    pub fn is_line_start(&self) -> bool {
+        self.inner.is_line_start()
+    }
+
+    #[inline]
+    pub fn is_line_end(&self) -> bool {
+        self.inner.is_line_end()
+    }
+
+    pub fn is_paragraph_start(&self) -> bool {
+        self.is_document_start()
+            || (self.is_line_start()
+                && self.inner.biased_to_end(&self.root_node).is_paragraph_end())
+    }
+
+    pub fn is_paragraph_end(&self) -> bool {
+        self.is_document_end() || self.inner.is_paragraph_end()
+    }
+
+    pub fn is_paragraph_separator(&self) -> bool {
+        if self.is_document_end() {
+            return false;
+        }
+        let next = self.forward_to_character_end();
+        !next.is_document_end() && next.is_paragraph_end()
+    }
+
+    #[inline]
+    pub fn is_page_start(&self) -> bool {
+        self.is_document_start()
+    }
+
+    #[inline]
+    pub fn is_document_start(&self) -> bool {
+        self.inner.is_document_start(&self.root_node)
+    }
+
+    #[inline]
+    pub fn is_document_end(&self) -> bool {
+        self.inner.is_document_end(&self.root_node)
+    }
+
+    #[inline]
+    pub fn to_degenerate_range(&self) -> TextRange<'a> {
+        TextRange::new(self.root_node, self.inner, self.inner)
+    }
+
+    pub fn to_global_usv_index(&self) -> usize {
+        let is_masked = self.root_node.text_runs_need_masking();
+        let mut total = 0usize;
+        for node in self.root_node.text_runs() {
+            if is_masked {
+                if node.id() == self.inner.node.id() {
+                    return total + self.inner.character_index;
+                }
+                total += node.data().character_lengths().len();
+                continue;
+            }
+            let text = node.data().value().unwrap_or_default();
+            if node.id() == self.inner.node.id() {
+                let lengths = node.data().character_lengths();
+                let byte_end: usize = lengths[..self.inner.character_index]
+                    .iter()
+                    .map(|&l| usize::from(l))
+                    .sum();
+                return total + text.get(..byte_end).map_or(0, |s| s.chars().count());
+            }
+            total += text.chars().count();
+        }
+        total
+    }
+
+    pub fn to_global_utf16_index(&self) -> usize {
+        let is_masked = self.root_node.text_runs_need_masking();
+        let mut total = 0usize;
+        for node in self.root_node.text_runs() {
+            if is_masked {
+                if node.id() == self.inner.node.id() {
+                    return total + self.inner.character_index * PASSWORD_MASKING_CHARACTER.len_utf16();
+                }
+                total += node.data().character_lengths().len() * PASSWORD_MASKING_CHARACTER.len_utf16();
+                continue;
+            }
+            let text = node.data().value().unwrap_or_default();
+            if node.id() == self.inner.node.id() {
+                let lengths = node.data().character_lengths();
+                let byte_end: usize = lengths[..self.inner.character_index]
+                    .iter()
+                    .map(|&l| usize::from(l))
+                    .sum();
+                return total
+                    + text
+                        .get(..byte_end)
+                        .map_or(0, |s| s.chars().map(char::len_utf16).sum());
+            }
+            total += text.chars().map(char::len_utf16).sum::<usize>();
+        }
+        total
+    }
+
+    pub fn to_line_index(&self) -> usize {
+        let mut pos = *self;
+        if !pos.is_line_start() {
+            pos = pos.backward_to_line_start();
+        }
+        let mut lines = 0usize;
+        while !pos.is_document_start() {
+            pos = pos.backward_to_line_start();
+            lines += 1;
+        }
+        lines
+    }
+
+    #[inline]
+    pub fn biased_to_start(&self) -> Self {
+        Self {
+            root_node: self.root_node,
+            inner: self.inner.biased_to_start(&self.root_node),
+        }
+    }
+
+    #[inline]
+    pub fn biased_to_end(&self) -> Self {
+        Self {
+            root_node: self.root_node,
+            inner: self.inner.biased_to_end(&self.root_node),
+        }
+    }
+
+    pub fn forward_to_character_start(&self) -> Self {
+        let pos = self.inner.biased_to_start(&self.root_node);
+        let max = pos.node.data().character_lengths().len();
+        Self {
+            root_node: self.root_node,
+            inner: InnerPosition {
+                node: pos.node,
+                character_index: (pos.character_index + 1).min(max),
+            }
+            .biased_to_start(&self.root_node),
+        }
+    }
+
+    pub fn forward_to_character_end(&self) -> Self {
+        let pos = self.inner.biased_to_start(&self.root_node);
+        let max = pos.node.data().character_lengths().len();
+        Self {
+            root_node: self.root_node,
+            inner: InnerPosition {
+                node: pos.node,
+                character_index: (pos.character_index + 1).min(max),
+            },
+        }
+    }
+
+    pub fn backward_to_character_start(&self) -> Self {
+        let pos = self.inner.biased_to_end(&self.root_node);
+        Self {
+            root_node: self.root_node,
+            inner: InnerPosition {
+                node: pos.node,
+                character_index: pos.character_index.saturating_sub(1),
+            }
+            .biased_to_start(&self.root_node),
+        }
+    }
+
+    pub fn forward_to_format_start(&self) -> Self {
+        for node in self.inner.node.following_text_runs(&self.root_node) {
+            if self.inner.node.text_attributes_differ(&node) {
+                return Self {
+                    root_node: self.root_node,
+                    inner: InnerPosition { node, character_index: 0 },
+                };
+            }
+        }
+        self.document_end()
+    }
+
+    #[inline]
+    pub fn forward_to_format_end(&self) -> Self {
+        self.forward_to_format_start().biased_to_end()
+    }
+
+    pub fn backward_to_format_start(&self) -> Self {
+        if self.inner.character_index != 0 {
+            let candidate = Self {
+                root_node: self.root_node,
+                inner: InnerPosition {
+                    node: self.inner.node,
+                    character_index: 0,
+                },
+            };
+            if candidate.is_format_start() {
+                return candidate;
+            }
+        }
+        for node in self.inner.node.preceding_text_runs(&self.root_node) {
+            let candidate = Self {
+                root_node: self.root_node,
+                inner: InnerPosition { node, character_index: 0 },
+            };
+            if candidate.is_format_start() {
+                return candidate;
+            }
+        }
+        self.document_start()
+    }
+
+    pub fn forward_to_word_start(&self) -> Self {
+        let pos = self.inner.biased_to_start(&self.root_node);
+        {
+            let starts = self.word_starts(&pos.node);
+            let idx = match starts.binary_search(&(pos.character_index as u8)) {
+                Ok(i) => i + 1,
+                Err(i) => i,
+            };
+            if let Some(&start) = starts.get(idx) {
+                return Self {
+                    root_node: self.root_node,
+                    inner: InnerPosition {
+                        node: pos.node,
+                        character_index: usize::from(start),
+                    },
+                };
+            }
+        }
+        for node in pos.node.following_text_runs(&self.root_node) {
+            let start_pos = Self {
+                root_node: self.root_node,
+                inner: InnerPosition { node, character_index: 0 },
+            };
+            if start_pos.is_paragraph_start() {
+                return start_pos;
+            }
+            if let Some(&start) = self.word_starts(&node).first() {
+                return Self {
+                    root_node: self.root_node,
+                    inner: InnerPosition {
+                        node,
+                        character_index: usize::from(start),
+                    },
+                };
+            }
+        }
+        self.document_end()
+    }
+
+    #[inline]
+    pub fn forward_to_word_end(&self) -> Self {
+        self.forward_to_word_start().biased_to_end()
+    }
+
+    pub fn backward_to_word_start(&self) -> Self {
+        {
+            let starts = self.word_starts(&self.inner.node);
+            let idx = match starts.binary_search(&(self.inner.character_index as u8)) {
+                Ok(i) | Err(i) => i,
+            };
+            if let Some(prev) = idx.checked_sub(1) {
+                return Self {
+                    root_node: self.root_node,
+                    inner: InnerPosition {
+                        node: self.inner.node,
+                        character_index: usize::from(starts[prev]),
+                    },
+                };
+            }
+        }
+        if self.inner.character_index != 0 {
+            let candidate = Self {
+                root_node: self.root_node,
+                inner: InnerPosition {
+                    node: self.inner.node,
+                    character_index: 0,
+                },
+            };
+            if candidate.is_paragraph_start() {
+                return candidate;
+            }
+        }
+        for node in self.inner.node.preceding_text_runs(&self.root_node) {
+            if let Some(&start) = self.word_starts(&node).last() {
+                return Self {
+                    root_node: self.root_node,
+                    inner: InnerPosition {
+                        node,
+                        character_index: usize::from(start),
+                    },
+                };
+            }
+            let candidate = Self {
+                root_node: self.root_node,
+                inner: InnerPosition { node, character_index: 0 },
+            };
+            if candidate.is_paragraph_start() {
+                return candidate;
+            }
+        }
+        self.document_start()
+    }
+
+    #[inline]
+    pub fn forward_to_line_start(&self) -> Self {
+        Self {
+            root_node: self.root_node,
+            inner: self.inner.line_end().biased_to_start(&self.root_node),
+        }
+    }
+
+    #[inline]
+    pub fn forward_to_line_end(&self) -> Self {
+        let pos = self.inner.biased_to_start(&self.root_node);
+        Self {
+            root_node: self.root_node,
+            inner: pos.line_end(),
+        }
+    }
+
+    #[inline]
+    pub fn backward_to_line_start(&self) -> Self {
+        let pos = self.inner.biased_to_end(&self.root_node);
+        Self {
+            root_node: self.root_node,
+            inner: pos.line_start().biased_to_start(&self.root_node),
+        }
+    }
+
+    pub fn forward_to_paragraph_start(&self) -> Self {
+        let mut cur = *self;
+        loop {
+            cur = cur.forward_to_line_start();
+            if cur.is_document_end() || cur.inner.biased_to_end(&self.root_node).is_paragraph_end() {
+                break;
+            }
+        }
+        cur
+    }
+
+    pub fn forward_to_paragraph_end(&self) -> Self {
+        let mut cur = *self;
+        loop {
+            cur = cur.forward_to_line_end();
+            if cur.is_document_end() || cur.inner.is_paragraph_end() {
+                break;
+            }
+        }
+        cur
+    }
+
+    pub fn backward_to_paragraph_start(&self) -> Self {
+        let mut cur = *self;
+        loop {
+            cur = cur.backward_to_line_start();
+            if cur.is_paragraph_start() {
+                break;
+            }
+        }
+        cur
+    }
+
+    #[inline]
+    pub fn document_start(&self) -> Self {
+        self.root_node.document_start()
+    }
+
+    #[inline]
+    pub fn document_end(&self) -> Self {
+        self.root_node.document_end()
+    }
+}
+
+impl PartialEq for TextPosition<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.root_node.id() == other.root_node.id() && self.inner == other.inner
+    }
+}
+
+impl Eq for TextPosition<'_> {}
+
+impl PartialOrd for TextPosition<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        if self.root_node.id() != other.root_node.id() {
+            return None;
+        }
+        Some(
+            self.inner
+                .comparable(&self.root_node)
+                .cmp(&other.inner.comparable(&self.root_node)),
+        )
+    }
+}
+
+mod node;
+mod range;
+
+pub use range::{TextRange, TextRangePropertyValue, WeakRange};
+
+#[cfg(test)]
+#[path = "text_tests.rs"]
+mod tests;

@@ -1,29 +1,28 @@
-// Copyright 2022 The AccessKit Authors. All rights reserved.
-// Licensed under the Apache License, Version 2.0 (found in
-// the LICENSE-APACHE file) or the MIT license (found in
-// the LICENSE-MIT file), at your option.
+//! Explicit `Inactive -> Placeholder -> Active` macOS accessibility adapter state machine.
 
-use crate::{
-    context::{ActionHandlerNoMut, ActionHandlerWrapper, Context},
-    event::{EventGenerator, QueuedEvents, focus_event},
-    filters::filter,
-    node::can_be_focused,
-    util::*,
-};
-use accesskit::{
-    ActionHandler, ActionRequest, ActivationHandler, Node, NodeId, Role, TreeId, TreeInfo,
-    TreeUpdate,
-};
-use accesskit_consumer::{FilterResult, Tree};
-use objc2::{
-    MainThreadMarker,
-    rc::{Retained, Weak},
-};
+#![allow(unsafe_code)]
+
+use std::ffi::c_void;
+use std::fmt::{Debug, Formatter};
+use std::ptr::null_mut;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use objc2::MainThreadMarker;
+use objc2::rc::{Retained, Weak};
 use objc2_app_kit::NSView;
 use objc2_foundation::{NSArray, NSObject, NSPoint};
-use std::fmt::{Debug, Formatter};
-use std::sync::{Arc, atomic::AtomicU64};
-use std::{ffi::c_void, ptr::null_mut, rc::Rc};
+
+use crate::{
+    A11yTree, ActionHandler, ActionRequest, ActivationHandler, FilterResult, Node, NodeId, Role,
+    TreeId, TreeInfo, TreeUpdate, UpdateKind, common_filter as filter,
+};
+
+use super::context::{ActionHandlerNoMut, ActionHandlerWrapper, Context};
+use super::event::{EventGenerator, QueuedEvents, focus_event};
+use super::node::from_ns_point;
+use super::roles::can_be_focused;
 
 const PLACEHOLDER_ROOT_ID: NodeId = NodeId(0);
 
@@ -76,20 +75,16 @@ impl ActionHandler for PlaceholderActionHandler {
     fn do_action(&mut self, _request: ActionRequest) {}
 }
 
+/// Core macOS `NSAccessibility` adapter owning the `Inactive -> Placeholder -> Active` lifecycle.
 #[derive(Debug)]
 pub struct Adapter {
     state: State,
     is_view_focused: bool,
-    // Rune (vendor/accesskit_macos.patch): per-adapter monotonic AX query timestamp shared with
-    // every `Context` and `SubclassingAdapter` created for this view.
     last_ax_query_ms: Arc<AtomicU64>,
 }
 
 impl Adapter {
-    /// Create a new macOS adapter. This function must be called on
-    /// the main thread.
-    ///
-    /// The action handler will always be called on the main thread.
+    /// Creates a new macOS adapter on the main thread.
     ///
     /// # Safety
     ///
@@ -99,6 +94,7 @@ impl Adapter {
         is_view_focused: bool,
         action_handler: impl 'static + ActionHandler,
     ) -> Self {
+        // SAFETY: caller guarantees `view` is a valid, live `NSView` pointer.
         let view = unsafe { Retained::retain(view as *mut NSView) }.unwrap();
         let view = Weak::from_retained(&view);
         let mtm = MainThreadMarker::new().unwrap();
@@ -115,25 +111,17 @@ impl Adapter {
         }
     }
 
-    // Rune (vendor/accesskit_macos.patch): whether the adapter currently holds a `Placeholder`
-    // or `Active` accessibility tree.
     pub(crate) fn is_active(&self) -> bool {
         !matches!(self.state, State::Inactive { .. })
     }
 
-    // Rune (vendor/accesskit_macos.patch): per-adapter monotonic AX query timestamp slot.
     pub(crate) fn last_ax_query_ms(&self) -> &Arc<AtomicU64> {
         &self.last_ax_query_ms
     }
 
-    /// If and only if the tree has been initialized, call the provided function
-    /// and apply the resulting update. Note: If the caller's implementation of
-    /// [`ActivationHandler::request_initial_tree`] initially returned `None`,
-    /// the [`TreeUpdate`] returned by the provided function must contain
-    /// a full tree.
+    /// Applies `update_factory()` when active (or promotes `Placeholder -> Active`).
     ///
-    /// If a [`QueuedEvents`] instance is returned, the caller must call
-    /// [`QueuedEvents::raise`] on it.
+    /// Callers must raise any returned [`QueuedEvents`] after releasing adapter borrows.
     pub fn update_if_active(
         &mut self,
         update_factory: impl FnOnce() -> TreeUpdate,
@@ -145,7 +133,7 @@ impl Adapter {
                 is_view_focused,
                 action_handler,
             } => {
-                let tree = Tree::new(update_factory(), *is_view_focused);
+                let tree = A11yTree::new(update_factory(), *is_view_focused);
                 let context = Context::with_ax_query_tracker(
                     placeholder_context.view.clone(),
                     tree,
@@ -153,7 +141,7 @@ impl Adapter {
                     placeholder_context.mtm,
                     Arc::clone(&self.last_ax_query_ms),
                 );
-                let result = context.tree.borrow().state().focus().map(|node| {
+                let result = context.tree.borrow().focus().map(|node| {
                     QueuedEvents::new(Rc::clone(&context), vec![focus_event(node.id())])
                 });
                 self.state = State::Active(context);
@@ -162,35 +150,25 @@ impl Adapter {
             State::Active(context) => {
                 let mut event_generator = EventGenerator::new(context.clone());
                 let mut tree = context.tree.borrow_mut();
-                tree.update_and_process_changes(update_factory(), &mut event_generator);
+                tree.apply_update(update_factory(), &mut event_generator);
                 Some(event_generator.into_result())
             }
         }
     }
 
-    /// Update the tree state based on whether the window is focused.
-    ///
-    /// If a [`QueuedEvents`] instance is returned, the caller must call
-    /// [`QueuedEvents::raise`] on it.
+    /// Updates host window focus state and returns any focus-change notifications.
     pub fn update_view_focus_state(&mut self, is_focused: bool) -> Option<QueuedEvents> {
         self.is_view_focused = is_focused;
         match &mut self.state {
-            State::Inactive {
-                is_view_focused, ..
-            } => {
-                *is_view_focused = is_focused;
-                None
-            }
-            State::Placeholder {
-                is_view_focused, ..
-            } => {
+            State::Inactive { is_view_focused, .. }
+            | State::Placeholder { is_view_focused, .. } => {
                 *is_view_focused = is_focused;
                 None
             }
             State::Active(context) => {
                 let mut event_generator = EventGenerator::new(context.clone());
                 let mut tree = context.tree.borrow_mut();
-                tree.update_host_focus_state_and_process_changes(is_focused, &mut event_generator);
+                tree.update_host_focus(is_focused, &mut event_generator);
                 Some(event_generator.into_result())
             }
         }
@@ -206,21 +184,21 @@ impl Adapter {
             tree: Some(TreeInfo::new(PLACEHOLDER_ROOT_ID)),
             tree_id: TreeId::ROOT,
             focus: PLACEHOLDER_ROOT_ID,
+            kind: UpdateKind::Full,
         };
-        let placeholder_tree = Tree::new(placeholder_update, false);
+        let placeholder_tree = A11yTree::new(placeholder_update, false);
         Context::with_ax_query_tracker(
             view,
             placeholder_tree,
-            Rc::new(ActionHandlerWrapper::new(PlaceholderActionHandler {})),
+            Rc::new(ActionHandlerWrapper::new(PlaceholderActionHandler)),
             mtm,
             last_ax_query_ms,
         )
     }
 
-    // Rune (vendor/accesskit_macos.patch): transition Inactive -> Placeholder on
-    // host-initiated activation (e.g. NSApplication AXManualAccessibility /
-    // AXEnhancedUserInterface) without re-invoking ActivationHandler, so the
-    // very next update_if_active populates the active tree.
+    /// Transitions `Inactive -> Placeholder` on host-initiated activation (such as
+    /// `NSApplication` `AXManualAccessibility` / `AXEnhancedUserInterface`) without invoking
+    /// `ActivationHandler`.
     pub fn activate_placeholder(&mut self) -> bool {
         let (placeholder_context, is_view_focused, action_handler) = match &self.state {
             State::Inactive {
@@ -247,9 +225,8 @@ impl Adapter {
         true
     }
 
-    // Rune (vendor/accesskit_macos.patch): reset Placeholder/Active -> Inactive
-    // and return the old Context so callers holding a RefCell borrow can drop it
-    // after releasing the borrow (Context::drop posts NSAccessibilityUIElementDestroyedNotification).
+    /// Resets `Placeholder`/`Active -> Inactive` and returns the previous [`Context`] so callers
+    /// can drop it outside any `RefCell` borrow.
     pub(crate) fn take_active_state(&mut self) -> Option<Rc<Context>> {
         let (view, action_handler, mtm) = match &self.state {
             State::Inactive { .. } => return None,
@@ -279,10 +256,7 @@ impl Adapter {
         );
         match prev {
             State::Active(context) => Some(context),
-            State::Placeholder {
-                placeholder_context,
-                ..
-            } => Some(placeholder_context),
+            State::Placeholder { placeholder_context, .. } => Some(placeholder_context),
             State::Inactive { .. } => None,
         }
     }
@@ -303,7 +277,7 @@ impl Adapter {
                 mtm,
             } => match activation_handler.request_initial_tree() {
                 Some(initial_state) => {
-                    let tree = Tree::new(initial_state, *is_view_focused);
+                    let tree = A11yTree::new(initial_state, *is_view_focused);
                     let context = Context::with_ax_query_tracker(
                         view.clone(),
                         tree,
@@ -330,10 +304,7 @@ impl Adapter {
                     result
                 }
             },
-            State::Placeholder {
-                placeholder_context,
-                ..
-            } => Rc::clone(placeholder_context),
+            State::Placeholder { placeholder_context, .. } => Rc::clone(placeholder_context),
             State::Active(context) => Rc::clone(context),
         }
     }
@@ -344,17 +315,16 @@ impl Adapter {
     ) -> *mut NSArray<NSObject> {
         let context = self.get_or_init_context(activation_handler);
         let tree = context.tree.borrow();
-        let state = tree.state();
-        let node = state.root();
+        let node = tree.root();
         let platform_nodes = if filter(&node) == FilterResult::Include {
             vec![Retained::into_super(Retained::into_super(
                 context.get_or_create_platform_node(node.id()),
             ))]
         } else {
             node.filtered_children(filter)
-                .map(|node| {
+                .map(|child| {
                     Retained::into_super(Retained::into_super(
-                        context.get_or_create_platform_node(node.id()),
+                        context.get_or_create_platform_node(child.id()),
                     ))
                 })
                 .collect::<Vec<Retained<NSObject>>>()
@@ -369,12 +339,11 @@ impl Adapter {
     ) -> *mut NSObject {
         let context = self.get_or_init_context(activation_handler);
         let tree = context.tree.borrow();
-        let state = tree.state();
-        if let Some(node) = state.focus() {
-            if can_be_focused(&node) {
-                return Retained::autorelease_return(context.get_or_create_platform_node(node.id()))
-                    as *mut _;
-            }
+        if let Some(node) = tree.focus()
+            && can_be_focused(&node)
+        {
+            return Retained::autorelease_return(context.get_or_create_platform_node(node.id()))
+                as *mut _;
         }
         null_mut()
     }
@@ -382,10 +351,7 @@ impl Adapter {
     fn weak_view(&self) -> &Weak<NSView> {
         match &self.state {
             State::Inactive { view, .. } => view,
-            State::Placeholder {
-                placeholder_context,
-                ..
-            } => &placeholder_context.view,
+            State::Placeholder { placeholder_context, .. } => &placeholder_context.view,
             State::Active(context) => &context.view,
         }
     }
@@ -395,17 +361,12 @@ impl Adapter {
         point: NSPoint,
         activation_handler: &mut H,
     ) -> *mut NSObject {
-        let view = match self.weak_view().load() {
-            Some(view) => view,
-            None => {
-                return null_mut();
-            }
+        let Some(view) = self.weak_view().load() else {
+            return null_mut();
         };
-
         let context = self.get_or_init_context(activation_handler);
         let tree = context.tree.borrow();
-        let state = tree.state();
-        let root = state.root();
+        let root = tree.root();
         let point = from_ns_point(&view, &root, point);
         let node = root.node_at_point(point, &filter).unwrap_or(root);
         Retained::autorelease_return(context.get_or_create_platform_node(node.id())) as *mut _

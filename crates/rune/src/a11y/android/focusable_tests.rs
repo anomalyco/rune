@@ -1,6 +1,6 @@
 //! Host-side unit tests for Android per-role `screenReaderFocusable` and `heading` grouping.
 
-use accesskit::{Action, Affine, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
+use rune_a11y::{Action, Affine, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
 
 use crate::el::{El, ScrollSpec, col, row, text};
 use crate::runtime::{Cx, Env, Runtime};
@@ -27,6 +27,7 @@ fn tree(root: NodeId, focus: NodeId, nodes: Vec<(NodeId, Node)>) -> TreeUpdate {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus,
+        kind: rune_a11y::UpdateKind::Full,
     }
 }
 
@@ -433,6 +434,7 @@ fn incremental_update_tracks_focus_and_mixed_list_item_with_switch() {
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(12),
+        kind: rune_a11y::UpdateKind::Full,
     });
     assert!(!index.focus_is_root());
 }

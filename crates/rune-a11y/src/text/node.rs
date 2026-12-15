@@ -1,0 +1,355 @@
+//! Inherited text properties and `NodeRef` text-range entry points.
+
+#![forbid(unsafe_code)]
+
+use crate::geometry::Point;
+use crate::model::Node;
+use crate::roles::{
+    Color, Role, TextAlign, TextDecoration, TextDirection, VerticalOffset,
+};
+use crate::tree::{NodeRef, PASSWORD_MASKING_CHARACTER, has_distinct_items};
+
+use super::range::{TextRange, TextRangePropertyValue, character_index_at_point, text_node_filter};
+use super::{InnerPosition, TextPosition};
+
+macro_rules! inherited_text_properties {
+    ($(($getter:ident, $ty:ty)),* $(,)?) => {
+        impl<'a> NodeRef<'a> {
+            $(
+                #[inline]
+                pub fn $getter(&self) -> Option<$ty> {
+                    self.fetch_inherited_property(Node::$getter)
+                }
+            )*
+        }
+        impl<'a> TextPosition<'a> {
+            $(
+                #[inline]
+                pub fn $getter(&self) -> Option<$ty> {
+                    self.inner.node.$getter()
+                }
+            )*
+        }
+        impl<'a> TextRange<'a> {
+            $(
+                #[inline]
+                pub fn $getter(&self) -> TextRangePropertyValue<Option<$ty>> {
+                    self.fetch_property(NodeRef::$getter)
+                }
+            )*
+        }
+    };
+}
+
+inherited_text_properties! {
+    (text_direction, TextDirection),
+    (font_family, &'a str),
+    (language, &'a str),
+    (font_size, f32),
+    (font_weight, f32),
+    (background_color, Color),
+    (foreground_color, Color),
+    (overline, TextDecoration),
+    (strikethrough, TextDecoration),
+    (underline, TextDecoration),
+    (text_align, TextAlign),
+    (vertical_offset, VerticalOffset),
+}
+
+impl<'a> NodeRef<'a> {
+    #[inline]
+    pub fn is_italic(&self) -> bool {
+        self.fetch_inherited_flag(Node::is_italic)
+    }
+
+    pub(crate) fn text_attributes_differ(&self, other: &Self) -> bool {
+        self.font_family() != other.font_family()
+            || self.language() != other.language()
+            || self.font_size() != other.font_size()
+            || self.font_weight() != other.font_weight()
+            || self.is_italic() != other.is_italic()
+            || self.background_color() != other.background_color()
+            || self.foreground_color() != other.foreground_color()
+            || self.overline() != other.overline()
+            || self.strikethrough() != other.strikethrough()
+            || self.underline() != other.underline()
+            || self.text_align() != other.text_align()
+            || self.vertical_offset() != other.vertical_offset()
+    }
+
+    pub(crate) fn text_runs(&self) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
+        let id = self.id();
+        self.filtered_children(move |node| text_node_filter(id, node))
+    }
+
+    fn characters(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        let value = self.data().value().unwrap_or_default();
+        let mut end = 0usize;
+        self.data().character_lengths().iter().map(move |&len| {
+            let start = end;
+            end += usize::from(len);
+            value.get(start..end).unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn text_runs_need_masking(&self) -> bool {
+        self.is_password_input()
+            && has_distinct_items(self.text_runs().flat_map(|n| n.characters()))
+    }
+
+    pub(crate) fn following_text_runs(
+        &self,
+        root_node: &NodeRef<'_>,
+    ) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
+        let id = root_node.id();
+        self.following_filtered_siblings(move |node| text_node_filter(id, node))
+    }
+
+    pub(crate) fn preceding_text_runs(
+        &self,
+        root_node: &NodeRef<'_>,
+    ) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
+        let id = root_node.id();
+        self.preceding_filtered_siblings(move |node| text_node_filter(id, node))
+    }
+
+    pub fn supports_text_ranges(&self) -> bool {
+        (self.is_text_input()
+            || matches!(self.role(), Role::Label | Role::Document | Role::Terminal))
+            && self.text_runs().next().is_some()
+    }
+
+    fn document_start_inner(&self) -> InnerPosition<'a> {
+        let node = self.text_runs().next().expect("text_runs must be non-empty");
+        InnerPosition { node, character_index: 0 }
+    }
+
+    pub fn document_start(&self) -> TextPosition<'a> {
+        TextPosition {
+            root_node: *self,
+            inner: self.document_start_inner(),
+        }
+    }
+
+    fn document_end_inner(&self) -> InnerPosition<'a> {
+        let node = self
+            .text_runs()
+            .next_back()
+            .expect("text_runs must be non-empty");
+        InnerPosition {
+            node,
+            character_index: node.data().character_lengths().len(),
+        }
+    }
+
+    pub fn document_end(&self) -> TextPosition<'a> {
+        TextPosition {
+            root_node: *self,
+            inner: self.document_end_inner(),
+        }
+    }
+
+    pub fn document_range(&self) -> TextRange<'a> {
+        TextRange::new(*self, self.document_start_inner(), self.document_end_inner())
+    }
+
+    pub fn text_selection(&self) -> Option<TextRange<'a>> {
+        let sel = self.data().text_selection()?;
+        let anchor = InnerPosition::clamped_upgrade(self.tree, sel.anchor)?;
+        let focus = InnerPosition::clamped_upgrade(self.tree, sel.focus)?;
+        Some(TextRange::new(*self, anchor, focus))
+    }
+
+    pub fn text_selection_anchor(&self) -> Option<TextPosition<'a>> {
+        let sel = self.data().text_selection()?;
+        let anchor = InnerPosition::clamped_upgrade(self.tree, sel.anchor)?;
+        Some(TextPosition {
+            root_node: *self,
+            inner: anchor,
+        })
+    }
+
+    pub fn text_selection_focus(&self) -> Option<TextPosition<'a>> {
+        let sel = self.data().text_selection()?;
+        let focus = InnerPosition::clamped_upgrade(self.tree, sel.focus)?;
+        Some(TextPosition {
+            root_node: *self,
+            inner: focus,
+        })
+    }
+
+    pub fn text_position_at_point(&self, point: Point) -> TextPosition<'a> {
+        let id = self.id();
+        if let Some((node, local_pt)) =
+            self.hit_test(point, &move |n| text_node_filter(id, n))
+            && node.role() == Role::TextRun
+        {
+            return TextPosition {
+                root_node: *self,
+                inner: InnerPosition {
+                    node,
+                    character_index: character_index_at_point(&node, self, local_pt),
+                },
+            };
+        }
+        if let Some(first) = self.text_runs().next()
+            && let Some(rect) = first.bounding_box_in_coordinate_space(self)
+        {
+            let origin = rect.origin();
+            if point.x < origin.x || point.y < origin.y {
+                return self.document_start();
+            }
+        }
+        for node in self.text_runs().rev() {
+            if let Some(rect) = node.bounding_box_in_coordinate_space(self)
+                && let Some(dir) = node.text_direction()
+            {
+                let past_end = match dir {
+                    TextDirection::LeftToRight => {
+                        point.y >= rect.y0 && point.y < rect.y1 && point.x >= rect.x1
+                    }
+                    TextDirection::RightToLeft => {
+                        point.y >= rect.y0 && point.y < rect.y1 && point.x < rect.x0
+                    }
+                    TextDirection::TopToBottom => {
+                        point.x >= rect.x0 && point.x < rect.x1 && point.y >= rect.y1
+                    }
+                    TextDirection::BottomToTop => {
+                        point.x >= rect.x0 && point.x < rect.x1 && point.y < rect.y0
+                    }
+                };
+                if past_end {
+                    return TextPosition {
+                        root_node: *self,
+                        inner: InnerPosition {
+                            node,
+                            character_index: node.data().character_lengths().len(),
+                        },
+                    };
+                }
+            }
+        }
+        self.document_end()
+    }
+
+    pub fn line_range_from_index(&self, line_index: usize) -> Option<TextRange<'a>> {
+        let mut pos = self.document_start();
+        if line_index > 0 {
+            if pos.is_document_end() || pos.forward_to_line_end().is_document_end() {
+                return None;
+            }
+            for _ in 0..line_index {
+                if pos.is_document_end() {
+                    return None;
+                }
+                pos = pos.forward_to_line_start();
+            }
+            if pos.is_document_end() {
+                return None;
+            }
+        }
+        let end = if pos.is_document_end() {
+            pos
+        } else {
+            pos.forward_to_line_end()
+        };
+        Some(TextRange::new(*self, pos.inner, end.inner))
+    }
+
+    pub fn text_position_from_global_usv_index(&self, index: usize) -> Option<TextPosition<'a>> {
+        let is_masked = self.text_runs_need_masking();
+        let mut total = 0usize;
+        for node in self.text_runs() {
+            if is_masked {
+                let next_total = total + node.data().character_lengths().len();
+                if index >= total && index < next_total {
+                    return Some(TextPosition {
+                        root_node: *self,
+                        inner: InnerPosition {
+                            node,
+                            character_index: index - total,
+                        },
+                    });
+                }
+                total = next_total;
+                continue;
+            }
+            let text = node.data().value().unwrap_or_default();
+            let run_len = text.chars().count();
+            let next_total = total + run_len;
+            if index >= total && index < next_total {
+                let rel = index - total;
+                let mut byte_off = 0usize;
+                let mut usv_off = 0usize;
+                for (ci, &clen) in node.data().character_lengths().iter().enumerate() {
+                    let next_byte = byte_off + usize::from(clen);
+                    let c_usv = text.get(byte_off..next_byte).map_or(0, |s| s.chars().count());
+                    if rel >= usv_off && rel < usv_off + c_usv {
+                        return Some(TextPosition {
+                            root_node: *self,
+                            inner: InnerPosition {
+                                node,
+                                character_index: ci,
+                            },
+                        });
+                    }
+                    byte_off = next_byte;
+                    usv_off += c_usv;
+                }
+                return None;
+            }
+            total = next_total;
+        }
+        (index == total).then(|| self.document_end())
+    }
+
+    pub fn text_position_from_global_utf16_index(&self, index: usize) -> Option<TextPosition<'a>> {
+        let is_masked = self.text_runs_need_masking();
+        let mut total = 0usize;
+        for node in self.text_runs() {
+            if is_masked {
+                let unit = PASSWORD_MASKING_CHARACTER.len_utf16();
+                let next_total = total + node.data().character_lengths().len() * unit;
+                if index >= total && index < next_total {
+                    return Some(TextPosition {
+                        root_node: *self,
+                        inner: InnerPosition {
+                            node,
+                            character_index: (index - total) / unit,
+                        },
+                    });
+                }
+                total = next_total;
+                continue;
+            }
+            let text = node.data().value().unwrap_or_default();
+            let run_u16: usize = text.chars().map(char::len_utf16).sum();
+            let next_total = total + run_u16;
+            if index >= total && index < next_total {
+                let rel = index - total;
+                let mut byte_off = 0usize;
+                let mut u16_off = 0usize;
+                for (ci, &clen) in node.data().character_lengths().iter().enumerate() {
+                    let next_byte = byte_off + usize::from(clen);
+                    let c_u16: usize = text
+                        .get(byte_off..next_byte)
+                        .map_or(0, |s| s.chars().map(char::len_utf16).sum());
+                    if rel >= u16_off && rel < u16_off + c_u16 {
+                        return Some(TextPosition {
+                            root_node: *self,
+                            inner: InnerPosition {
+                                node,
+                                character_index: ci,
+                            },
+                        });
+                    }
+                    byte_off = next_byte;
+                    u16_off += c_u16;
+                }
+                return None;
+            }
+            total = next_total;
+        }
+        (index == total).then(|| self.document_end())
+    }
+}

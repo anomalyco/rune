@@ -1,20 +1,24 @@
-// Copyright 2022 The AccessKit Authors. All rights reserved.
-// Licensed under the Apache License, Version 2.0 (found in
-// the LICENSE-APACHE file) or the MIT license (found in
-// the LICENSE-MIT file), at your option.
+//! Shared per-window macOS accessibility context holding the live [`A11yTree`], cached
+//! [`PlatformNode`] instances, and per-adapter AX query timestamp.
 
-use crate::node::PlatformNode;
-use accesskit::{ActionHandler, ActionRequest};
-use accesskit_consumer::{FullNodeId, Tree};
-use hashbrown::HashMap;
-use objc2::{
-    MainThreadMarker,
-    rc::{Retained, Weak},
-};
-use objc2_app_kit::*;
+#![allow(unsafe_code)]
+
+use std::cell::RefCell;
 use std::fmt::Debug;
-use std::sync::{Arc, atomic::AtomicU64};
-use std::{cell::RefCell, rc::Rc};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use objc2::MainThreadMarker;
+use objc2::rc::{Retained, Weak};
+use objc2_app_kit::{
+    NSAccessibilityPostNotification, NSAccessibilityUIElementDestroyedNotification, NSView,
+};
+use rune_core::fx::FxHashMap;
+
+use crate::{A11yTree, ActionHandler, ActionRequest, NodeId};
+
+use super::node::PlatformNode;
 
 pub(crate) trait ActionHandlerNoMut {
     fn do_action(&self, request: ActionRequest);
@@ -30,19 +34,19 @@ impl<H: 'static + ActionHandler> ActionHandlerWrapper<H> {
 
 impl<H: ActionHandler> ActionHandlerNoMut for ActionHandlerWrapper<H> {
     fn do_action(&self, request: ActionRequest) {
-        self.0.borrow_mut().do_action(request)
+        self.0.borrow_mut().do_action(request);
     }
 }
 
 pub(crate) struct Context {
     pub(crate) view: Weak<NSView>,
-    pub(crate) tree: RefCell<Tree>,
+    pub(crate) tree: RefCell<A11yTree>,
     pub(crate) action_handler: Rc<dyn ActionHandlerNoMut>,
-    platform_nodes: RefCell<HashMap<FullNodeId, Retained<PlatformNode>>>,
+    platform_nodes: RefCell<FxHashMap<NodeId, Retained<PlatformNode>>>,
     pub(crate) mtm: MainThreadMarker,
-    // Rune (vendor/accesskit_macos.patch): per-adapter monotonic timestamp (milliseconds since
-    // `AX_QUERY_EPOCH`, biased by `+1` so `0` means unobserved) updated by external `NSView`,
-    // `PlatformNode`, and `CustomActionTarget` selectors.
+    /// Per-adapter monotonic timestamp (milliseconds since `AX_QUERY_EPOCH`, biased by `+1` so
+    /// `0` means unobserved) updated by external `NSView`, `PlatformNode`, and `CustomActionTarget`
+    /// selectors.
     pub(crate) last_ax_query_ms: Arc<AtomicU64>,
 }
 
@@ -63,7 +67,7 @@ impl Context {
     #[allow(dead_code)]
     pub(crate) fn new(
         view: Weak<NSView>,
-        tree: Tree,
+        tree: A11yTree,
         action_handler: Rc<dyn ActionHandlerNoMut>,
         mtm: MainThreadMarker,
     ) -> Rc<Self> {
@@ -76,12 +80,9 @@ impl Context {
         )
     }
 
-    // Rune (vendor/accesskit_macos.patch): constructs a `Context` sharing the owning adapter's
-    // per-window AX query timestamp so `PlatformNode` and `CustomActionTarget` reads renew only
-    // that window's idle lease.
     pub(crate) fn with_ax_query_tracker(
         view: Weak<NSView>,
-        tree: Tree,
+        tree: A11yTree,
         action_handler: Rc<dyn ActionHandlerNoMut>,
         mtm: MainThreadMarker,
         last_ax_query_ms: Arc<AtomicU64>,
@@ -90,29 +91,24 @@ impl Context {
             view,
             tree: RefCell::new(tree),
             action_handler,
-            platform_nodes: RefCell::new(HashMap::new()),
+            platform_nodes: RefCell::new(FxHashMap::default()),
             mtm,
             last_ax_query_ms,
         })
     }
 
-    pub(crate) fn get_or_create_platform_node(
-        self: &Rc<Self>,
-        id: FullNodeId,
-    ) -> Retained<PlatformNode> {
+    pub(crate) fn get_or_create_platform_node(self: &Rc<Self>, id: NodeId) -> Retained<PlatformNode> {
         let mut platform_nodes = self.platform_nodes.borrow_mut();
         if let Some(result) = platform_nodes.get(&id) {
             return result.clone();
         }
-
         let result = PlatformNode::new(Rc::downgrade(self), id);
         platform_nodes.insert(id, result.clone());
         result
     }
 
-    pub(crate) fn remove_platform_node(&self, id: FullNodeId) -> Option<Retained<PlatformNode>> {
-        let mut platform_nodes = self.platform_nodes.borrow_mut();
-        platform_nodes.remove(&id)
+    pub(crate) fn remove_platform_node(&self, id: NodeId) -> Option<Retained<PlatformNode>> {
+        self.platform_nodes.borrow_mut().remove(&id)
     }
 
     pub(crate) fn do_action(&self, request: ActionRequest) {
@@ -124,12 +120,14 @@ impl Drop for Context {
     fn drop(&mut self) {
         let platform_nodes = self.platform_nodes.borrow();
         for platform_node in platform_nodes.values() {
+            // SAFETY: `Context` is main-thread-owned (`MainThreadMarker`) and `platform_node` is a
+            // live `NSAccessibilityElement` subclass.
             unsafe {
                 NSAccessibilityPostNotification(
                     platform_node,
                     NSAccessibilityUIElementDestroyedNotification,
-                )
-            };
+                );
+            }
         }
     }
 }

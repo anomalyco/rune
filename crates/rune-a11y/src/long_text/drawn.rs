@@ -1,0 +1,434 @@
+//! Drawn visual-line band extraction, spelling-span resolution, geometry, and hit testing for
+//! long text fields.
+
+#![forbid(unsafe_code)]
+
+use crate::geometry::{Point, Rect};
+use crate::roles::{Role, TextDirection};
+use crate::tree::NodeRef;
+
+use super::{LINE_CLASS, LINES_BOX_CLASS, Text, Unit};
+
+/// One visual line (or spelling segment) currently drawn on screen for a long text field.
+#[derive(Clone, Copy)]
+pub struct DrawnLine<'a> {
+    pub start: usize,
+    pub end: usize,
+    pub node: NodeRef<'a>,
+}
+
+/// Drawn-line metadata published on a long text field for the current tree snapshot.
+pub struct DrawnState<'a> {
+    pub lines: Vec<DrawnLine<'a>>,
+    pub content_key: u64,
+    pub upstream_caret: bool,
+    pub caret_byte: usize,
+}
+
+pub(super) struct Band {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) first: usize,
+    pub(super) count: usize,
+}
+
+/// Extracts sorted, non-overlapping drawn visual lines attached under `\x1frune-lines`.
+pub fn drawn_state<'a>(node: &NodeRef<'a>, text: Text<'a>) -> DrawnState<'a> {
+    let caret_byte = node
+        .data()
+        .text_selection()
+        .map_or(0, |s| text.clamp(s.focus.character_index));
+    let Some(box_node) = node
+        .children()
+        .find(|c| c.role() == Role::GenericContainer && c.data().class_name() == Some(LINES_BOX_CLASS))
+    else {
+        return DrawnState {
+            lines: Vec::new(),
+            content_key: 0,
+            upstream_caret: false,
+            caret_byte,
+        };
+    };
+    let (content_key, upstream_caret) = box_node
+        .author_id()
+        .and_then(|s| s.split_once(':'))
+        .map_or((0, false), |(k, u)| (u64::from_str_radix(k, 16).unwrap_or(0), u == "1"));
+
+    let mut raw = Vec::new();
+    for child in box_node.children() {
+        if child.role() != Role::GenericContainer || child.data().class_name() != Some(LINE_CLASS) {
+            continue;
+        }
+        let Some((a, b)) = child.author_id().and_then(|id| id.split_once(':')) else {
+            continue;
+        };
+        let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) else {
+            continue;
+        };
+        let start = text.clamp(a);
+        let end = text.clamp(b).max(start);
+        raw.push(DrawnLine { start, end, node: child });
+    }
+    raw.sort_by_key(|d| (d.start, d.end));
+    let mut lines: Vec<DrawnLine<'a>> = Vec::new();
+    for d in raw {
+        if let Some(prev) = lines.last()
+            && (d.start < prev.end || (d.start == prev.start && d.end == prev.end))
+        {
+            continue;
+        }
+        lines.push(d);
+    }
+    DrawnState {
+        lines,
+        content_key,
+        upstream_caret,
+        caret_byte,
+    }
+}
+
+pub fn drawn_lines<'a>(node: &NodeRef<'a>, text: Text<'a>) -> Vec<DrawnLine<'a>> {
+    drawn_state(node, text).lines
+}
+
+fn continues_prev(drawn: &[DrawnLine<'_>], k: usize) -> bool {
+    k > 0
+        && drawn[k].node.data().previous_on_line().is_some()
+        && drawn[k - 1].end == drawn[k].start
+}
+
+fn continues_next(drawn: &[DrawnLine<'_>], k: usize) -> bool {
+    k + 1 < drawn.len()
+        && drawn[k].node.data().next_on_line().is_some()
+        && drawn[k + 1].start == drawn[k].end
+}
+
+pub(super) fn visual_lines(drawn: &[DrawnLine<'_>]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(drawn.len());
+    for (k, d) in drawn.iter().enumerate() {
+        if continues_prev(drawn, k)
+            && let Some(last) = out.last_mut()
+        {
+            last.1 = d.end;
+        } else {
+            out.push((d.start, d.end));
+        }
+    }
+    out
+}
+
+/// Merged contiguous UTF-8 byte spans of drawn segments marked `is_spelling_error()`.
+pub fn spelling_spans(drawn: &[DrawnLine<'_>]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for d in drawn {
+        if d.start < d.end && d.node.data().is_spelling_error() {
+            if let Some(last) = out.last_mut()
+                && last.1 == d.start
+            {
+                last.1 = d.end;
+            } else {
+                out.push((d.start, d.end));
+            }
+        }
+    }
+    out
+}
+
+/// Contiguous `(start, end, is_spelling_error)` UTF-8 byte span containing byte offset `at`.
+pub fn spelling_run_at(drawn: &[DrawnLine<'_>], text_len: usize, at: usize) -> (usize, usize, bool) {
+    let at = at.min(text_len);
+    let spans = spelling_spans(drawn);
+    if spans.is_empty() {
+        return (0, text_len, false);
+    }
+    if at == text_len {
+        if let Some(&(ea, eb)) = spans.last() {
+            if eb == text_len {
+                return (ea, eb, true);
+            }
+            return (eb, text_len, false);
+        }
+        return (0, text_len, false);
+    }
+    let idx = spans.partition_point(|&(_, eb)| eb <= at);
+    if let Some(&(ea, eb)) = spans.get(idx)
+        && ea <= at
+    {
+        return (ea, eb, true);
+    }
+    let start = if idx > 0 { spans[idx - 1].1 } else { 0 };
+    let end = spans.get(idx).map_or(text_len, |&(ea, _)| ea);
+    (start, end, false)
+}
+
+/// Spelling state across byte range `a..b`: `Some(true)` = all misspelled, `Some(false)` = all
+/// clean, `None` = mixed.
+pub fn spelling_in_range(
+    drawn: &[DrawnLine<'_>],
+    text_len: usize,
+    a: usize,
+    b: usize,
+) -> Option<bool> {
+    let (a, b) = (a.min(b).min(text_len), a.max(b).min(text_len));
+    if a == b {
+        return Some(spelling_run_at(drawn, text_len, a).2);
+    }
+    let spans = spelling_spans(drawn);
+    let mut has_err = false;
+    let mut has_clean = false;
+    let mut cursor = a;
+    for (ea, eb) in spans {
+        let ov_start = cursor.max(a.max(ea));
+        let ov_end = b.min(eb);
+        if ov_start >= ov_end {
+            continue;
+        }
+        if ov_start > cursor {
+            has_clean = true;
+        }
+        has_err = true;
+        cursor = ov_end;
+        if has_err && has_clean {
+            return None;
+        }
+    }
+    if cursor < b {
+        has_clean = true;
+    }
+    if has_err && has_clean {
+        None
+    } else {
+        Some(has_err)
+    }
+}
+
+/// Whether byte `at` sits at the end of a non-empty drawn visual line.
+pub fn is_visual_line_end(drawn: &[DrawnLine<'_>], at: usize) -> bool {
+    drawn
+        .iter()
+        .enumerate()
+        .any(|(k, d)| d.end == at && d.start < at && !continues_next(drawn, k))
+}
+
+pub(super) fn bands(vlines: &[(usize, usize)]) -> Vec<Band> {
+    let mut out: Vec<Band> = Vec::new();
+    for (idx, &(start, end)) in vlines.iter().enumerate() {
+        if let Some(last) = out.last_mut()
+            && last.end == start
+        {
+            last.end = end;
+            last.count += 1;
+            continue;
+        }
+        out.push(Band { start, end, first: idx, count: 1 });
+    }
+    out
+}
+
+fn line_is_rtl(line: &NodeRef<'_>) -> bool {
+    line.data().text_direction() == Some(TextDirection::RightToLeft)
+}
+
+pub(super) fn line_is_hard_end(text: Text<'_>, end: usize) -> bool {
+    end > 0 && text.0.as_bytes().get(end - 1) == Some(&b'\n')
+}
+
+fn caret_x_in_line(line: &NodeRef<'_>, rel_byte: usize, trailing_edge: bool) -> f64 {
+    let data = line.data();
+    let rtl = line_is_rtl(line);
+    let w = data.bounds().map_or(0.0, |r| r.width());
+    if trailing_edge {
+        return if rtl { 0.0 } else { w };
+    }
+    let lengths = data.character_lengths();
+    let positions = data.character_positions().unwrap_or(&[]);
+    let widths = data.character_widths().unwrap_or(&[]);
+    if lengths.is_empty() || positions.len() < lengths.len() || widths.len() < lengths.len() {
+        return if (rel_byte == 0) != rtl { 0.0 } else { w };
+    }
+    let mut seen = 0usize;
+    for (k, &len) in lengths.iter().enumerate() {
+        let next = seen + usize::from(len);
+        if rel_byte < next || (rel_byte == seen && len == 0) {
+            let x0 = f64::from(positions[k]);
+            let x1 = x0 + f64::from(widths[k]);
+            let cluster_rtl = if k + 1 < lengths.len() && widths[k] > 0.0 && widths[k + 1] > 0.0 {
+                positions[k + 1] < positions[k]
+            } else if k > 0 && widths[k] > 0.0 && widths[k - 1] > 0.0 {
+                positions[k] < positions[k - 1]
+            } else {
+                rtl
+            };
+            return if cluster_rtl { x1 } else { x0 };
+        }
+        seen = next;
+    }
+    if rtl { 0.0 } else { w }
+}
+
+fn span_x_in_line(line: &NodeRef<'_>, rel_start: usize, rel_end: usize) -> (f64, f64) {
+    let data = line.data();
+    let w = data.bounds().map_or(0.0, |r| r.width());
+    let lengths = data.character_lengths();
+    let positions = data.character_positions().unwrap_or(&[]);
+    let widths = data.character_widths().unwrap_or(&[]);
+    if lengths.is_empty() || positions.len() < lengths.len() || widths.len() < lengths.len() {
+        return (0.0, w);
+    }
+    let mut seen = 0usize;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    for (k, &len) in lengths.iter().enumerate() {
+        let next = seen + usize::from(len);
+        if next > rel_start && seen < rel_end {
+            let x0 = f64::from(positions[k]);
+            let x1 = x0 + f64::from(widths[k]).max(0.0);
+            min_x = min_x.min(x0);
+            max_x = max_x.max(x1);
+        }
+        seen = next;
+    }
+    if min_x.is_finite() && max_x.is_finite() {
+        (min_x, max_x.max(min_x))
+    } else {
+        let x = caret_x_in_line(line, rel_start, false);
+        (x, x)
+    }
+}
+
+/// Transformed bounding boxes (in root/window coordinates) for the drawn portion of `a..b`.
+pub fn bounding_boxes(node: &NodeRef<'_>, text: Text<'_>, a: usize, b: usize) -> Vec<Rect> {
+    let (a, b) = (text.clamp(a.min(b)), text.clamp(a.max(b)));
+    let state = drawn_state(node, text);
+    let drawn = &state.lines;
+    if drawn.is_empty() {
+        return Vec::new();
+    }
+    if a == b {
+        if state.upstream_caret
+            && a == state.caret_byte
+            && let Some((_, d)) = drawn.iter().enumerate().find(|&(k, d)| {
+                a == d.end
+                    && d.start < d.end
+                    && !continues_next(drawn, k)
+                    && !line_is_hard_end(text, d.end)
+            })
+            && let Some(mut rect) = d.node.data().bounds()
+        {
+            let x = caret_x_in_line(&d.node, a - d.start, true);
+            let left = rect.x0 + x;
+            rect.x0 = left;
+            rect.x1 = left;
+            return vec![d.node.transform().transform_rect_bbox(rect)];
+        }
+        let hit = drawn.iter().enumerate().find(|&(k, d)| {
+            (d.start <= a && a < d.end)
+                || (d.start == a && d.end == a)
+                || (a == d.end
+                    && !line_is_hard_end(text, d.end)
+                    && drawn.get(k + 1).is_none_or(|nx| nx.start != a))
+        });
+        let Some((_, d)) = hit else {
+            return Vec::new();
+        };
+        let Some(mut rect) = d.node.data().bounds() else {
+            return Vec::new();
+        };
+        let x = caret_x_in_line(&d.node, a.saturating_sub(d.start), false);
+        let left = rect.x0 + x;
+        rect.x0 = left;
+        rect.x1 = left;
+        return vec![d.node.transform().transform_rect_bbox(rect)];
+    }
+    let mut out = Vec::new();
+    for d in drawn {
+        let ov_start = a.max(d.start);
+        let ov_end = b.min(d.end);
+        if ov_start >= ov_end {
+            continue;
+        }
+        let Some(mut rect) = d.node.data().bounds() else {
+            continue;
+        };
+        if ov_start > d.start || ov_end < d.end {
+            let orig_left = rect.x0;
+            let (x0, x1) = span_x_in_line(&d.node, ov_start - d.start, ov_end - d.start);
+            rect.x0 = orig_left + x0;
+            rect.x1 = orig_left + x1;
+        }
+        out.push(d.node.transform().transform_rect_bbox(rect));
+    }
+    out
+}
+
+/// Byte offset in `text` at `point` (in `node`'s local coordinate space).
+pub fn byte_at_point(node: &NodeRef<'_>, text: Text<'_>, point: Point, for_char: bool) -> Option<usize> {
+    let drawn = drawn_lines(node, text);
+    let d = drawn.iter().min_by(|a, b| {
+        let dist = |ln: &DrawnLine<'_>| match ln.node.data().bounds() {
+            Some(r) => {
+                let dy = if point.y < r.y0 {
+                    r.y0 - point.y
+                } else if point.y > r.y1 {
+                    point.y - r.y1
+                } else {
+                    0.0
+                };
+                let dx = if point.x < r.x0 {
+                    r.x0 - point.x
+                } else if point.x > r.x1 {
+                    point.x - r.x1
+                } else {
+                    0.0
+                };
+                (dy, dx)
+            }
+            None => (f64::INFINITY, f64::INFINITY),
+        };
+        let (ya, xa) = dist(a);
+        let (yb, xb) = dist(b);
+        ya.total_cmp(&yb).then_with(|| xa.total_cmp(&xb))
+    })?;
+    let bounds = d.node.data().bounds()?;
+    let rel_x = (point.x - bounds.x0) as f32;
+    let data = d.node.data();
+    let rtl = line_is_rtl(&d.node);
+    let lengths = data.character_lengths();
+    let positions = data.character_positions().unwrap_or(&[]);
+    let widths = data.character_widths().unwrap_or(&[]);
+    if lengths.is_empty() || positions.len() < lengths.len() || widths.len() < lengths.len() {
+        return Some(d.start);
+    }
+    let mut byte_off = 0usize;
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    for k in 0..lengths.len() {
+        let w = widths[k];
+        let x0 = positions[k];
+        let x1 = x0 + w;
+        if w > 0.0 {
+            min_x = min_x.min(x0);
+            max_x = max_x.max(x1);
+            if rel_x >= x0 && rel_x < x1 {
+                return Some(text.clamp(d.start + byte_off));
+            }
+        }
+        byte_off += usize::from(lengths[k]);
+    }
+    let trim = if d.end >= d.start + 2 && text.0.as_bytes().get(d.end - 2..d.end) == Some(b"\r\n") {
+        2
+    } else if d.end > d.start && text.0.as_bytes().get(d.end - 1) == Some(&b'\n') {
+        1
+    } else {
+        0
+    };
+    let line_end = text.clamp(d.end.saturating_sub(trim)).max(d.start);
+    let leading = if rtl { rel_x >= max_x } else { rel_x <= min_x };
+    if leading {
+        return Some(d.start);
+    }
+    if for_char && trim == 0 && line_end > d.start {
+        return Some(text.prev(line_end, Unit::Character).max(d.start));
+    }
+    Some(line_end)
+}

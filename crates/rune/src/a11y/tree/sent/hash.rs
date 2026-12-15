@@ -1,37 +1,12 @@
-//! 128-bit content fingerprint of an `accesskit::Node` for exact diffing without retaining it.
+//! 128-bit content fingerprint of an `rune_a11y::Node` for exact diffing without retaining it.
 
 use std::hash::Hasher;
 
-use accesskit::{Action, Color, Node as AkNode, NodeId as AkId, TextDecoration};
+use rune_a11y::{Color, Node as AkNode, NodeId as AkId, TextDecoration};
 use rune_core::fx::FxHasher;
 
-const ALL_ACTIONS: [Action; 22] = [
-    Action::Click,
-    Action::Focus,
-    Action::Blur,
-    Action::Collapse,
-    Action::Expand,
-    Action::CustomAction,
-    Action::Decrement,
-    Action::Increment,
-    Action::HideTooltip,
-    Action::ShowTooltip,
-    Action::ReplaceSelectedText,
-    Action::ScrollDown,
-    Action::ScrollLeft,
-    Action::ScrollRight,
-    Action::ScrollUp,
-    Action::ScrollIntoView,
-    Action::ScrollToPoint,
-    Action::SetScrollOffset,
-    Action::SetTextSelection,
-    Action::SetSequentialFocusNavigationStartingPoint,
-    Action::SetValue,
-    Action::ShowContextMenu,
-];
-
 /// Two-lane 128-bit streaming fingerprint combining `FxHasher` with an independent SplitMix64-mixed
-/// lane for zero-allocation diffing across `accesskit::Node` snapshots.
+/// lane for zero-allocation diffing across `rune_a11y::Node` snapshots.
 struct DualHasher {
     a: FxHasher,
     b: u64,
@@ -250,46 +225,9 @@ pub(in crate::a11y::tree) fn hash_node(node: &AkNode) -> [u64; 2] {
     let mut h = DualHasher::new();
     h.write_u8(node.role() as u8);
 
-    let mut actions = 0u32;
-    let mut child_actions = 0u32;
-    for (bit, &action) in ALL_ACTIONS.iter().enumerate() {
-        if node.supports_action(action) {
-            actions |= 1u32 << bit;
-        }
-        if node.child_supports_action(action) {
-            child_actions |= 1u32 << bit;
-        }
-    }
-    h.write_u32(actions);
-    h.write_u32(child_actions);
-
-    let flag_bits = [
-        node.is_hidden(),
-        node.is_multiselectable(),
-        node.is_required(),
-        node.is_visited(),
-        node.is_busy(),
-        node.is_live_atomic(),
-        node.is_modal(),
-        node.is_touch_transparent(),
-        node.is_read_only(),
-        node.is_disabled(),
-        node.is_italic(),
-        node.clips_children(),
-        node.is_line_breaking_object(),
-        node.is_page_breaking_object(),
-        node.is_spelling_error(),
-        node.is_grammar_error(),
-        node.is_search_match(),
-        node.is_suggestion(),
-    ];
-    let mut flags = 0u32;
-    for (bit, on) in flag_bits.into_iter().enumerate() {
-        if on {
-            flags |= 1u32 << bit;
-        }
-    }
-    h.write_u32(flags);
+    h.write_u32(node.action_mask().0);
+    h.write_u32(node.child_action_mask().0);
+    h.write_u32(node.flags().0);
 
     // NodeIdVec properties
     h.write_ids(node.children());
@@ -429,7 +367,7 @@ pub(in crate::a11y::tree) fn hash_node(node: &AkNode) -> [u64; 2] {
     match node.tree_id() {
         Some(tid) => {
             h.write_u8(1);
-            h.write_bytes(tid.0.as_bytes());
+            h.write_u32(tid.0);
         }
         None => h.write_u8(0),
     }

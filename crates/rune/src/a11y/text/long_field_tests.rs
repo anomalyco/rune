@@ -5,9 +5,9 @@
 //! short <-> long threshold transitions, secure-field redaction, and vendored
 //! `accesskit_atspi_common` patch parity (`#4686`).
 
-use accesskit::{Action as Ak, Role};
+use rune_a11y::{Action as Ak, Role};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-use accesskit::{ActionData, ActionRequest, TextPosition, TextSelection, TreeId};
+use rune_a11y::{ActionData, ActionRequest, TextPosition, TextSelection, TreeId};
 
 use super::RUN_MAX_BYTES;
 use super::super::tests_support::ak_node;
@@ -148,7 +148,7 @@ fn long_field_selection_transitions_cleanly_across_run_threshold() {
     let tree = rt.accessibility_tree();
     let (_, note) = ak_node(&tree, "note");
     let short_sel = note.text_selection().copied().expect("short field selection");
-    let role_of = |t: &accesskit::TreeUpdate, id| {
+    let role_of = |t: &rune_a11y::TreeUpdate, id| {
         t.nodes.iter().find(|(nid, _)| *nid == id).map(|(_, n)| n.role())
     };
     assert_eq!(
@@ -344,7 +344,7 @@ fn elided_field_over_64kib_still_emits_visible_drawn_and_spelling_runs() {
         .find_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
         .filter(|n| n.class_name() == Some(LINES_BOX_CLASS))
         .expect("missing \x1frune-lines container");
-    let lines: Vec<&accesskit::Node> = box_node
+    let lines: Vec<&rune_a11y::Node> = box_node
         .children()
         .iter()
         .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
@@ -417,7 +417,7 @@ fn long_field_spelling_splits_past_512_runs_without_dropping_marks() {
         .find_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
         .filter(|n| n.class_name() == Some(LINES_BOX_CLASS))
         .expect("missing \x1frune-lines container");
-    let lines: Vec<&accesskit::Node> = box_node
+    let lines: Vec<&rune_a11y::Node> = box_node
         .children()
         .iter()
         .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))

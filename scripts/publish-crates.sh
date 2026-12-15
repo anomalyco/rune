@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stage, package, verify, and (optionally) publish Rune's 30-crate development build
-# (`rune-ui`, nineteen `rune-ui-*` internal crates, four `rune-ui-*` vendored forks, and six
+# (`rune-ui`, twenty `rune-ui-*` internal crates, three `rune-ui-*` vendored forks, and six
 # public `rune-ui-*` companion crates) to crates.io without modifying any committed manifest in the repository.
 #
 # Usage:
@@ -18,8 +18,8 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 30-crate publish closure (rune-ui, nineteen rune-ui-*
-internal crates, four rune-ui-* vendored forks, and six public rune-ui-*
+staged manifests for the 30-crate publish closure (rune-ui, twenty rune-ui-*
+internal crates, three rune-ui-* vendored forks, and six public rune-ui-*
 companion crates), scans for public-repo hygiene and secrets, packages all 30
 .crate archives in dependency order, verifies an isolated unpacked consumer
 build, and publishes only when --publish is explicitly passed.
@@ -167,12 +167,12 @@ CRATES=(
   "crates/procwatch|procwatch|rune-ui-procwatch|rune_ui_procwatch|MIT"
   "crates/rune-taffy|rune-taffy|rune-ui-taffy|rune_ui_taffy|MIT"
   "vendor/accesskit_atspi_common|rune-accesskit-atspi-common|rune-ui-accesskit-atspi-common|accesskit_atspi_common|MIT OR Apache-2.0"
-  "vendor/accesskit_macos|rune-accesskit-macos|rune-ui-accesskit-macos|accesskit_macos|MIT OR Apache-2.0"
   "vendor/accesskit_windows|rune-accesskit-windows|rune-ui-accesskit-windows|accesskit_windows|MIT OR Apache-2.0"
   "vendor/accesskit_unix|rune-accesskit-unix|rune-ui-accesskit-unix|accesskit_unix|MIT OR Apache-2.0"
   "crates/rune-core|rune-core|rune-ui-core|rune_ui_core|MIT"
   "crates/rune-svg|rune-svg|rune-ui-svg|rune_ui_svg|MIT AND BSD-3-Clause"
   "crates/rune-window|rune-window|rune-ui-window|rune_ui_window|MIT"
+  "crates/rune-a11y|rune-a11y|rune-ui-a11y|rune_ui_a11y|MIT"
   "crates/rune-paint|rune-paint|rune-ui-paint|rune_ui_paint|MIT"
   "crates/rune-present|rune-present|rune-ui-present|rune_ui_present|MIT"
   "crates/rune-gpu|rune-gpu|rune-ui-gpu|rune_ui_gpu|MIT"
@@ -431,8 +431,8 @@ CRATES_SPEC="$CRATES_SPEC" awk -v ver="$VERSION" '
     if ($0 ~ /^exclude[ \t]*=[ \t]*\[/) {
       # Remove only the four path-dep vendor forks that become staged workspace members;
       # the [patch.crates-io] vendor forks stay excluded.
-      gsub(/"vendor\/accesskit_(atspi_common|macos|windows|unix)",[ \t]*/, "")
-      gsub(/,[ \t]*"vendor\/accesskit_(atspi_common|macos|windows|unix)"/, "")
+      gsub(/"vendor\/accesskit_(atspi_common|windows|unix)",[ \t]*/, "")
+      gsub(/,[ \t]*"vendor\/accesskit_(atspi_common|windows|unix)"/, "")
       print
       next
     }
@@ -461,7 +461,7 @@ CRATES_SPEC="$CRATES_SPEC" awk -v ver="$VERSION" '
 ' "$SRC/Cargo.toml" > "$SRC/Cargo.toml.tmp"
 mv "$SRC/Cargo.toml.tmp" "$SRC/Cargo.toml"
 
-# Stage the four AccessKit forks as crates.io's `rune-ui-accesskit-*`: their `[lib] name` stays
+# Stage the three remaining AccessKit forks as crates.io's `rune-ui-accesskit-*`: their `[lib] name` stays
 # `accesskit_*` (Rune imports them by those names), their manifests lose the crates.io packaging
 # artifacts and point at Rune, and `vendor/accesskit_unix`'s sibling dependency names the staged
 # `rune-ui-accesskit-atspi-common` at this version.
@@ -616,7 +616,7 @@ rewrite_crate_manifest() {
       }
       # The AccessKit adapters are path dependencies of crates/rune in the repo; publish them as the
       # staged rune-ui-accesskit-* crates.
-      if (pub_name == "rune-ui" && $0 ~ /^accesskit_(macos|windows|unix)[ \t]*=/) {
+      if (pub_name == "rune-ui" && $0 ~ /^accesskit_(windows|unix)[ \t]*=/) {
         line = $0
         gsub(/package = "rune-accesskit-/, "package = \"rune-ui-accesskit-", line)
         sub(/path = "/, "version = \"=" ver "\", path = \"", line)

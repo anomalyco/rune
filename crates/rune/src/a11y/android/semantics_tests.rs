@@ -1,7 +1,7 @@
 //! Host-side unit tests for Android TalkBack custom actions, collection/item info, and pane
 //! titles (`a11y::android::semantics` + `AndroidTreeIndex`).
 
-use accesskit::{
+use rune_a11y::{
     Action, ActionData, CustomAction, Node, NodeId, Orientation, Rect, Role, TreeId, TreeInfo,
     TreeUpdate,
 };
@@ -28,6 +28,7 @@ fn tree(root: NodeId, focus: NodeId, nodes: Vec<(NodeId, Node)>) -> TreeUpdate {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus,
+        kind: rune_a11y::UpdateKind::Full,
     }
 }
 
@@ -662,6 +663,7 @@ fn pane_titles_and_pane_transition_events_track_sheets_dialogs_and_pages() {
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(90),
+        kind: rune_a11y::UpdateKind::Full,
     });
     assert_eq!(ev1.len(), 1);
     assert_eq!(ev1[0].change_type, CONTENT_CHANGE_TYPE_PANE_APPEARED);
@@ -693,6 +695,7 @@ fn pane_titles_and_pane_transition_events_track_sheets_dialogs_and_pages() {
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(90),
+        kind: rune_a11y::UpdateKind::Incremental,
     });
     assert_eq!(ev2.len(), 1);
     assert_eq!(ev2[0].virtual_view_id, 15);

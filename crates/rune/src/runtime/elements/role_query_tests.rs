@@ -1,4 +1,4 @@
-use accesskit::Action;
+use rune_a11y::Action;
 
 use super::RoleQueryError;
 use crate::{
