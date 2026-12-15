@@ -35,10 +35,11 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize,
 };
 use windows::core::{Ref, implement};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DM_POINTERHITTEST, GetClientRect, PT_TOUCHPAD, WM_NCDESTROY,
+use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, PT_TOUCHPAD};
+use winit::platform::windows::{
+    Win32DirectManipulationHook, Win32HookOutcome, WindowExtWindows,
+    set_hwnd_direct_manipulation_hook,
 };
 
 use super::{
@@ -47,7 +48,6 @@ use super::{
     run_com_guarded, sanitize_viewport_size, should_claim_pointer_type, step,
 };
 
-const SUBCLASS_ID: usize = 0x5255_444d; // "RUDM"
 const IDENTITY_MATRIX: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 10.0;
@@ -160,8 +160,7 @@ struct Shared {
     pending: Vec<GestureStep>,
     viewport_size: (i32, i32),
     wake_pending: bool,
-    subclass_installed: bool,
-    subclass_ptr: *const RefCell<Shared>,
+    hook_installed: bool,
     com: Option<ComObjects>,
 }
 
@@ -341,8 +340,7 @@ impl DirectManipulation {
             pending: Vec::new(),
             viewport_size: initial_size,
             wake_pending: false,
-            subclass_installed: false,
-            subclass_ptr: std::ptr::null(),
+            hook_installed: false,
             com: None,
         }));
 
@@ -406,20 +404,14 @@ impl DirectManipulation {
 
         shared.borrow_mut().com = Some(com);
 
-        let data = Rc::into_raw(shared.clone());
-        // SAFETY: `data` is reclaimed once, by `Drop` or `WM_NCDESTROY`, whichever removes the subclass.
-        if unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, data as usize) } == 0 {
-            // SAFETY: `SetWindowSubclass` failed, so Windows does not hold `data`.
-            drop(unsafe { Rc::from_raw(data) });
+        let hook: Rc<dyn Win32DirectManipulationHook> =
+            Rc::new(DirectManipulationHook(Rc::clone(&shared)));
+        if !window.set_win32_direct_manipulation_hook(Some(hook)) {
             let com = shared.borrow_mut().com.take();
             drop(com);
             return None;
         }
-        {
-            let mut s = shared.borrow_mut();
-            s.subclass_installed = true;
-            s.subclass_ptr = data;
-        }
+        shared.borrow_mut().hook_installed = true;
         Some(Self { hwnd, shared })
     }
 
@@ -491,94 +483,32 @@ impl DirectManipulation {
 
 impl Drop for DirectManipulation {
     fn drop(&mut self) {
-        let subclass_ptr = self.shared.try_borrow_mut().ok().and_then(|mut s| {
+        let was_installed = self.shared.try_borrow_mut().ok().is_some_and(|mut s| {
             s.wake_pending = false;
             let _reset = s.apply_event(Event::Cancel);
             s.pending.clear();
-            if std::mem::take(&mut s.subclass_installed) {
-                Some(std::mem::replace(&mut s.subclass_ptr, std::ptr::null()))
-            } else {
-                None
-            }
+            std::mem::take(&mut s.hook_installed)
         });
-        if let Some(ptr) = subclass_ptr {
-            // SAFETY: removes the subclass on the owning UI thread only while `subclass_installed`
-            // is true (skipping stale/recycled `HWND`s after `WM_NCDESTROY`); if removed, reclaims
-            // the exact `Rc::into_raw` pointer handed to `SetWindowSubclass`.
-            unsafe {
-                if RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS_ID) != 0
-                    && !ptr.is_null()
-                {
-                    drop(Rc::from_raw(ptr));
-                }
-            }
+        if was_installed {
+            let _ = set_hwnd_direct_manipulation_hook(self.hwnd as isize, None);
         }
         let com = self.shared.try_borrow_mut().ok().and_then(|mut s| s.com.take());
         drop(com);
     }
 }
 
-unsafe extern "system" fn subclass(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _: usize,
-    data: usize,
-) -> LRESULT {
-    let mut handled = false;
-    let ok = run_com_guarded(|| {
-        let raw = data as *const RefCell<Shared>;
-        if raw.is_null() {
-            return;
-        }
-        if message == WM_NCDESTROY {
-            // SAFETY: comctl32 invokes `subclass` synchronously on the UI thread while installed,
-            // so `raw` points to a live `Rc<RefCell<Shared>>` allocation.
-            let (com, exact_ptr) = unsafe { &*raw }
-                .try_borrow_mut()
-                .ok()
-                .map(|mut s| {
-                    s.subclass_installed = false;
-                    s.wake_pending = false;
-                    s.pending.clear();
-                    let ptr = std::mem::replace(&mut s.subclass_ptr, std::ptr::null());
-                    (s.com.take(), ptr)
-                })
-                .unwrap_or((None, std::ptr::null()));
-            let reclaim = if exact_ptr.is_null() { raw } else { exact_ptr };
-            // SAFETY: removes this subclass on the owning UI thread; if still installed,
-            // reclaims the exact `Rc::into_raw` reference handed to `SetWindowSubclass`.
-            let removed = unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) } != 0;
-            let shared = if removed {
-                // SAFETY: balances the `Rc::into_raw` installed by `SetWindowSubclass`.
-                Some(unsafe { Rc::from_raw(reclaim) })
-            } else {
-                None
-            };
-            drop(com);
-            drop(shared);
-            return;
-        }
+struct DirectManipulationHook(Rc<RefCell<Shared>>);
 
-        if message == DM_POINTERHITTEST {
+impl Win32DirectManipulationHook for DirectManipulationHook {
+    fn on_pointer_hittest(&self, raw_hwnd: isize, wparam: usize, _lparam: isize) -> Win32HookOutcome {
+        let hwnd = raw_hwnd as HWND;
+        let mut handled = false;
+        let ok = run_com_guarded(|| {
             let pointer_id = pointer_id_from_wparam(wparam);
             let pointer_type = crate::platform::win32::touch_input::query_pointer_type(pointer_id);
             if should_claim_pointer_type(pointer_type) {
-                // SAFETY: `raw` is the live `Rc<RefCell<Shared>>` owned by this subclass until
-                // removal; prefer `subclass_ptr` for exact `Rc::into_raw` provenance.
-                let ptr = unsafe { &*raw }
-                    .try_borrow()
-                    .ok()
-                    .map(|s| s.subclass_ptr)
-                    .filter(|p| !p.is_null())
-                    .unwrap_or(raw);
-                // SAFETY: `ptr` stays valid with strong count >= 1 until `RemoveWindowSubclass`.
-                let shared: Rc<RefCell<Shared>> = unsafe {
-                    Rc::increment_strong_count(ptr);
-                    Rc::from_raw(ptr)
-                };
-                let viewport = shared
+                let viewport = self
+                    .0
                     .try_borrow()
                     .ok()
                     .and_then(|s| s.com.as_ref().map(|c| c.guard(c.viewport.clone())));
@@ -586,23 +516,32 @@ unsafe extern "system" fn subclass(
                     // SAFETY: live STA COM viewport; `pointer_id` came from `DM_POINTERHITTEST`,
                     // and `viewport` retains `Rc<ComApartment>` past `IUnknown::Release`.
                     if unsafe { viewport.value.SetContact(pointer_id) }.is_ok() {
-                        if let Ok(mut s) = shared.try_borrow_mut() {
+                        if let Ok(mut s) = self.0.try_borrow_mut() {
                             let _reset = s.apply_event(Event::ContactClaimed);
                             s.wake_pending = true;
                         }
-                        // Wakes the loop for the first poll without marking the OS update region dirty.
                         crate::platform::win32::paint_wake::request_internal_paint(hwnd);
                         handled = true;
                     }
                 }
             }
+        });
+        if ok && handled {
+            Win32HookOutcome::Handled(0)
+        } else {
+            Win32HookOutcome::Pass
         }
-    });
-
-    if ok && handled {
-        return 0;
     }
-    // SAFETY: forwards unhandled messages, `WM_NCDESTROY`, or post-panic fallthrough to the next
-    // procedure in this window's subclass chain.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+
+    fn on_ncdestroy(&self, _hwnd: isize) {
+        let _ = run_com_guarded(|| {
+            let com = self.0.try_borrow_mut().ok().and_then(|mut s| {
+                s.hook_installed = false;
+                s.wake_pending = false;
+                s.pending.clear();
+                s.com.take()
+            });
+            drop(com);
+        });
+    }
 }

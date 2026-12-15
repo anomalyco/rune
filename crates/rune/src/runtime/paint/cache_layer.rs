@@ -368,7 +368,7 @@ impl RuntimeCore {
         {
             let blink_armed = self.caret_blink_eligible() && self.host.system_caret_blink.is_some();
             let raw = tagged_hash(CACHE_TAG_BROWSE, self.tree.nodes[fi].id.0, |sh| {
-                (byte, matches!(aff, parley::Affinity::Upstream), blink_armed).hash(sh);
+                (byte, matches!(aff, crate::text::Affinity::Upstream), blink_armed).hash(sh);
                 sh.write_u32(self.edit.caret_blink.alpha().to_bits());
             });
             fold_cache_hash(&mut self.paint.cache_paint_scratch, fi, raw);

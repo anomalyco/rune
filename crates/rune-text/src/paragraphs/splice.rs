@@ -6,7 +6,7 @@ use super::*;
 mod classify;
 #[cfg(test)]
 pub(super) use classify::{CLASSIFIED_SPLICE_MAX_BYTES, CLASSIFIED_SPLICE_MAX_NEWLINES};
-pub(super) use classify::{clear_dirty_scratch, eager_edit_newline_cap};
+pub(super) use classify::eager_edit_newline_cap;
 use classify::{
     SplicedLazyCtx, can_classify_eager_splice, can_splice_waiting_old_mid, finish_spliced_lazy,
     has_waiting_outside, return_dirty_found, return_dirty_paragraphs, take_dirty_found,
@@ -499,9 +499,6 @@ impl TextSystem {
                 for (idx, new_p) in new_mid.drain(..).enumerate() {
                     let old_p = std::mem::replace(&mut vec[head_len + idx], new_p);
                     if idx >= before_mid && idx < sup_end && old_p.is_shaped() {
-                        if old_p.start < old_p.end && Rc::strong_count(&old_p.layout) == 1 {
-                            self.glyph_cache.retire_superseded(&old_p.layout);
-                        }
                         self.layouts.recycle_owned_layout(old_p.layout, &mut self.layout_ids);
                     }
                 }
@@ -509,9 +506,6 @@ impl TextSystem {
                 types::reserve_paragraph_growth(&mut vec, dirty_len.saturating_sub(old_mid_len));
                 for (idx, old_p) in vec.splice(head_len..tail_start, new_mid.drain(..)).enumerate() {
                     if idx >= before_mid && idx < sup_end && old_p.is_shaped() {
-                        if old_p.start < old_p.end && Rc::strong_count(&old_p.layout) == 1 {
-                            self.glyph_cache.retire_superseded(&old_p.layout);
-                        }
                         self.layouts.recycle_owned_layout(old_p.layout, &mut self.layout_ids);
                     }
                 }
@@ -523,7 +517,6 @@ impl TextSystem {
             let old_mid = &ps[head_len..tail_start];
             for superseded in &old_mid[before_mid..old_mid_len.saturating_sub(after_mid)] {
                 if superseded.is_shaped() && superseded.start < superseded.end && Rc::strong_count(&superseded.layout) == 1 {
-                    self.glyph_cache.retire_superseded(&superseded.layout);
                 }
             }
             let tail_count = ps.len() - tail_start;

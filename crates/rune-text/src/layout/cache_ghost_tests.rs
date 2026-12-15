@@ -59,9 +59,8 @@ fn ghost_ring_promotes_reshaped_keys_after_probationary_eviction_and_clears_on_r
         layouts.insert(k, Entry::new(Rc::new(BrokenParagraph::default()), 2 + i as u32, 100, shape));
         shapes.insert(shape, k);
     }
-    let mut glyph_cache = crate::atlas::glyph_cache::GlyphCache::default();
     let budget = 8 * unit + layouts.map_bytes() + paragraphs.map_bytes();
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, 8, budget, None, true);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, 8, budget, None, true);
 
     assert!(!layouts.contains_key(&10), "oldest probationary key evicted under 20% probationary cap");
     assert!(layouts.ghost_len() >= 3, "evicted probationary shape keys recorded in ghost ring");
@@ -80,7 +79,7 @@ fn ghost_ring_promotes_reshaped_keys_after_probationary_eviction_and_clears_on_r
     assert!(!layouts.get(&99).unwrap().is_promoted());
 
     // ColdTrim (`recycle = false`) clears the ghost ring immediately.
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, 9, budget, None, false);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, 9, budget, None, false);
     assert_eq!(layouts.ghost_len(), 0, "ColdTrim (recycle=false) must clear ghost ring");
     assert_eq!(layouts.ghost_gauge_bytes(), 0);
 }
@@ -485,14 +484,12 @@ fn oversized_probationary_entry_never_starves_promoted_working_set() {
         2,
         Entry::new(Rc::new(BrokenParagraph::default()), 1, 1, 2002).with_min_cost(3 << 20),
     );
-    let mut glyph_cache = crate::atlas::glyph_cache::GlyphCache::default();
     let budget = (16 << 20) + layouts.map_bytes() + paragraphs.map_bytes();
     evict_shared_slru(
         &mut layouts,
         &mut paragraphs,
         &mut shapes,
         &mut layout_ids,
-        &mut glyph_cache,
         2,
         budget,
         None,
@@ -577,7 +574,6 @@ fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_a
     let mut paragraphs: Cache<Rc<crate::ParagraphLayout>> = Cache::default();
     let mut shapes = ShapeIndex::default();
     let mut layout_ids = crate::layout::id::LayoutIds::default();
-    let mut glyph_cache = crate::atlas::glyph_cache::GlyphCache::default();
     // Commit 1: insert 20 entries at generation 1 and set budget to 4 entries + map_bytes so
     // `layouts.heap_bytes() > budget` while 1 stale entry still fits cleanly inside entry_budget.
     let unit = Entry::new(Rc::new(BrokenParagraph::default()), 1, 100, 1).cost as usize;
@@ -593,7 +589,7 @@ fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_a
     // Commit 1 end: all entries have `used == 1`, `oldest_prob_gen == 1` (`age == 0 <= 2`) ->
     // `max_stale == 0` -> skips `scan_stale` completely in O(1)!
     take_stale_scans();
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, 1, budget, None, true);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, 1, budget, None, true);
     assert_eq!(take_stale_scans(), 0, "all-current-gen commit must skip scan_stale in O(1)");
     assert_eq!(layouts.len(), 20);
 
@@ -601,7 +597,7 @@ fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_a
     for i in 0..20u64 {
         let _ = layouts.get_hit_rc(i + 1, 2).expect("warm hit");
     }
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, 2, budget, None, true);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, 2, budget, None, true);
     assert_eq!(take_stale_scans(), 0, "re-hit commit within PROB_MAX_AGE_COMMITS must skip scan_stale");
     assert_eq!(layouts.len(), 20);
 
@@ -610,14 +606,14 @@ fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_a
     for i in 0..20u64 {
         let _ = layouts.get_hit_rc(i + 1, 4).expect("warm hit");
     }
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, 4, budget, None, true);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, 4, budget, None, true);
     assert_eq!(take_stale_scans(), 1, "one scan clears has_probationary after promotion");
     assert!(!layouts.has_probationary());
 
     for i in 0..20u64 {
         let _ = layouts.get_hit_rc(i + 1, 5).expect("warm hit");
     }
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, 5, budget, None, true);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, 5, budget, None, true);
     assert_eq!(take_stale_scans(), 0, "steady promoted live cache must skip scan_stale in O(1)");
     assert_eq!(layouts.len(), 20);
 
@@ -631,14 +627,14 @@ fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_a
         for i in 0..20u64 {
             let _ = layouts.get_hit_rc(i + 1, g).expect("warm hit");
         }
-        evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, g, budget, None, true);
+        evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, g, budget, None, true);
         assert!(layouts.contains_key(&999), "probationary entry must survive at commit {g}");
     }
     let evict_gen = last_keep + 1;
     for i in 0..20u64 {
         let _ = layouts.get_hit_rc(i + 1, evict_gen).expect("warm hit");
     }
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, evict_gen, budget, None, true);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, evict_gen, budget, None, true);
     assert!(
         !layouts.contains_key(&999),
         "probationary entry must evict once age crosses PROB_MAX_AGE_COMMITS",

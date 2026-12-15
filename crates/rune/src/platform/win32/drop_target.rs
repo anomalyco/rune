@@ -45,7 +45,7 @@ use windows::Win32::System::Ole::{
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDropTargetHelper};
 use windows::core::{Ref, implement};
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::platform::windows::WindowExtWindows;
 
 use rune_core::machine::Attempt;
 
@@ -116,10 +116,7 @@ fn unmuted_data<'a>(data: &'a Ref<IDataObject>) -> Option<&'a IDataObject> {
 }
 
 fn hwnd(window: &winit::window::Window) -> Option<HWND> {
-    match window.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
-        _ => None,
-    }
+    window.win32_hwnd().map(|h| HWND(h as *mut _))
 }
 
 fn claim(hwnd: isize) -> Option<u64> {

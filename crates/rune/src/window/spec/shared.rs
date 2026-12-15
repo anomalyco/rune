@@ -62,6 +62,7 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) chrome: Chrome,
     pub(crate) titlebar: Option<Titlebar>,
     pub(crate) color_scheme: ColorScheme,
+    pub(crate) inhibit_shortcuts: bool,
     pub(crate) window_backdrop: WindowBackdrop,
     pub(crate) srgb_blend: Option<bool>,
     pub(crate) font_smoothing: Option<FontSmoothing>,
@@ -186,7 +187,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             windows_window: WindowsWindowOptions::default(), linux_window: LinuxWindowOptions::default(),
             resize_edges: ResizeEdges::Auto,
             transient: TransientSpec::default(), chrome: Chrome::DEFAULT, titlebar: None,
-            color_scheme: ColorScheme::System, window_backdrop: WindowBackdrop::None,
+            color_scheme: ColorScheme::System, inhibit_shortcuts: false, window_backdrop: WindowBackdrop::None,
             srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, ambient_period: None,
             unfocused_period: None, rest_after: None, prewarm_shaders: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
             fit_content_height: false, open_inactive: false, keep_running: false,
@@ -233,6 +234,8 @@ impl<S: 'static> SharedWindowSpec<S> {
         chrome(chrome: Chrome) => chrome;
         /// Overrides the light/dark appearance for this window.
         color_scheme(scheme: ColorScheme) => color_scheme;
+        /// Deliver system keyboard shortcuts to this window while focused, like [`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts).
+        inhibit_shortcuts(inhibit: bool) => inhibit_shortcuts;
         /// Sets the whole-window system backdrop material for this window.
         window_backdrop(backdrop: WindowBackdrop) => window_backdrop;
         /// Sets the anchor kept fixed during programmatic resizes.

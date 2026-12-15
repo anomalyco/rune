@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::num::NonZeroU8;
 use std::rc::Rc;
 
-use parley::layout::Affinity;
+use crate::Affinity;
 use rune_core::tok::{Family, TextStyle};
 
 use crate::{

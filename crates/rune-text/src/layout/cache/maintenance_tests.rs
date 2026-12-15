@@ -121,18 +121,11 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
 
         // An oversized shape (> 16 KiB) puts `layout_cx_scratch` into `Oversized`; desktop
         // `trim_unused()` still resets `layout_cx` back to `Normal` so multi-MiB scratch drops.
-        let huge = "x".repeat(super::super::evict::LAYOUT_CX_RESET_TEXT_BYTES + 256);
+        let huge = "x".repeat(crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES + 256);
         drop(text.layout_rich(&huge, &[], style, 1.0, Some(400.0)));
-        assert_ne!(
-            text.layout_cx_scratch,
-            super::super::LayoutCxScratch::Normal
-        );
+        assert!(text.engine_scratch.is_oversized());
         text.trim_unused();
-        assert_eq!(
-            text.layout_cx_scratch,
-            super::super::LayoutCxScratch::Normal,
-            "desktop trim_unused must reset oversized layout_cx scratch",
-        );
+        assert!(!text.engine_scratch.is_oversized(), "desktop trim_unused must reset oversized layout_cx scratch",);
     }
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     {
@@ -209,30 +202,22 @@ fn trim_after_view_close_reclaims_sub_2mib_stale_layouts_and_oversized_scratch_p
         );
     }
 
-    // Trigger oversized parley::LayoutContext scratch (>16 KiB) in Commit 2, then Commit 3 with
+    // Trigger oversized EngineScratch scratch (>16 KiB) in Commit 2, then Commit 3 with
     // only the current caption so the oversized layout is stale and scratch is still Oversized.
-    let huge = "x".repeat(super::super::evict::LAYOUT_CX_RESET_TEXT_BYTES + 256);
+    let huge = "x".repeat(crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES + 256);
     drop(text.layout_rich(&huge, &[], style, 1.0, Some(600.0)));
     text.touch_kept_layouts();
     text.end_commit();
     drop(text.layout_rich("Current mounted caption", &[], style, 1.0, Some(400.0)));
     text.touch_kept_layouts();
     text.end_commit();
-    assert_ne!(
-        text.layout_cx_scratch,
-        super::super::LayoutCxScratch::Normal,
-        "oversized shape must arm LayoutCxScratch::Oversized before cold trim",
-    );
+    assert!(text.engine_scratch.is_oversized(), "oversized shape must arm engine_scratch before cold trim");
 
     // Explicit post-close cold trim reclaims stale layouts down to <= 512 KiB (0 on mobile/web)
     // and resets oversized LayoutContext scratch immediately while keeping held + current intact.
     text.trim_after_view_close();
 
-    assert_eq!(
-        text.layout_cx_scratch,
-        super::super::LayoutCxScratch::Normal,
-        "trim_after_view_close must reset oversized LayoutContext scratch",
-    );
+    assert!(!text.engine_scratch.is_oversized(), "trim_after_view_close must reset oversized LayoutContext scratch",);
     let after_bytes = text.cached_layout_bytes();
     assert!(
         after_bytes <= (512 << 10) + (64 << 10),
@@ -342,7 +327,7 @@ fn evict_to_shrinks_oversized_sparse_table_after_large_to_small_transition() {
     assert!(cache.contains_key(&10_001));
 }
 #[test]
-fn parley_layout_recycle_pool_accounts_gauge_and_clears_on_trim_and_rest() {
+fn broken_layout_recycle_pool_accounts_gauge_and_clears_on_trim_and_rest() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(15.0, 400.0);
     assert_eq!(text.layouts.recycled_count(), 0);
@@ -630,7 +615,7 @@ fn byte_bounded_layout_pool_holds_many_slots_respects_byte_cap_and_bypasses_secr
 }
 
 #[test]
-fn evicted_paragraph_layouts_recycle_inner_parley_buffers_without_double_counting() {
+fn evicted_paragraph_layouts_recycle_inner_broken_buffers_without_double_counting() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0).mono();
     // 6 lines (<= LAZY_MIN = 8) shape eagerly into 6 owned inner `Rc<BrokenParagraph>` buffers.

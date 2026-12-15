@@ -717,7 +717,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         self.sync_macos_window_background();
         self.sync_subpixel_order();
-        self.sync_keep_awake();
+        self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
         self.sync_window_opacity_on_create();
         self.apply_placement(event_loop);
         #[cfg(target_os = "macos")]

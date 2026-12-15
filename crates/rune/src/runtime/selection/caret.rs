@@ -39,7 +39,7 @@ impl CaretFollowCheck {
 struct SingleCaretEntry {
     layout_id: std::num::NonZeroU64,
     byte: usize,
-    side: parley::Affinity,
+    side: crate::text::Affinity,
     size_bits: u32,
     bb: [f32; 4],
 }
@@ -280,7 +280,7 @@ impl TextInputState {
         inp: &crate::el::InputSpec,
         redacted: bool,
         byte: usize,
-        side: parley::Affinity,
+        side: crate::text::Affinity,
         size: f32,
     ) -> crate::text::BoundingBox {
         if inp.single_line
@@ -290,7 +290,7 @@ impl TextInputState {
             && let Some(rc) = laid.single()
             && let Some(layout_id) = text.layout_id(rc).and_then(std::num::NonZeroU64::new)
         {
-            let key_side = if rc.len() <= 1 { parley::Affinity::Downstream } else { side };
+            let key_side = if rc.len() <= 1 { crate::text::Affinity::Downstream } else { side };
             let size_bits = size.to_bits();
             if let Some(entry) = self.single_caret_cache.get()
                 && entry.layout_id == layout_id
@@ -533,7 +533,7 @@ impl RuntimeCore {
             let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
             let s = self.env.scale;
             let redacted = self.node_redacted(nodes, i, spec);
-            let bb = self.edit.single_line_caret_box(&self.text, laid, inp, redacted, caret_index(&inp.edit, spec.display_str(Some(inp))), crate::text::affinity_to_parley(inp.edit.affinity), width_pt * s);
+            let bb = self.edit.single_line_caret_box(&self.text, laid, inp, redacted, caret_index(&inp.edit, spec.display_str(Some(inp))), inp.edit.affinity, width_pt * s);
             let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) / s } else { spec.style.line_px() };
             let lx = if half > 0.0 { (bb.x0 / s - half).max(0.0) } else { bb.x0 / s };
             return Some([x + lx, y + bb.y0 / s, width_pt, h]);

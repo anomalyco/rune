@@ -5,8 +5,9 @@
 #![forbid(unsafe_code)]
 
 pub mod align;
+pub mod glyph_masks;
 
-use std::ops::Range;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -17,6 +18,10 @@ use super::unicode::Whitespace;
 use super::{Alignment, AlignmentOptions, BidiLevel, BreakReason, InlineBoxKind};
 
 pub use align::{FitLine, TotalFitConfig};
+pub use glyph_masks::{
+    BrokenGlyph, BrokenRunMeta, LARGE_BROKEN_GLYPH_ID, MASK_COLOR, MASK_EMPTY, MASK_PLACED,
+    MASK_UNKNOWN, MAX_INLINE_GLYPHS, MaskEpochStamp, PackedMask,
+};
 
 /// Compact `24 B` hot per-line record in [`BrokenParagraph::lines`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -224,6 +229,7 @@ impl Default for LineConstraint {
 pub struct BreakerScratch {
     raw_items: Vec<PendingItem>,
     sub_slices: Vec<(u32, u32, u32)>,
+    inline_bytes: Vec<u32>,
 }
 
 impl BreakerScratch {
@@ -232,6 +238,8 @@ impl BreakerScratch {
         self.raw_items.shrink_to(0);
         self.sub_slices.clear();
         self.sub_slices.shrink_to(0);
+        self.inline_bytes.clear();
+        self.inline_bytes.shrink_to(0);
     }
 }
 
@@ -253,6 +261,18 @@ pub struct BrokenParagraph {
     pub line_extras: Vec<LineExtra>,
     /// Lossless overflow table for lines with `>= u16::MAX` visual items `(line_idx, item_len)`.
     pub large_line_item_lens: Vec<(u32, u32)>,
+    /// Per-line `(glyph_start, glyph_end)` ranges into `broken_glyphs` / `glyph_masks`.
+    pub line_glyph_ranges: Vec<(u32, u32)>,
+    /// Per-run emission metadata (`16 B` each, referencing `shaped.runs` directly).
+    pub broken_runs: Vec<BrokenRunMeta>,
+    /// Inline `16 B` glyph pen records populated during `rebreak_inner` (`<= 32,768` glyphs).
+    pub broken_glyphs: Vec<BrokenGlyph>,
+    /// Inline `8 B` `Cell<PackedMask>` atlas-mask slots 1:1 with `broken_glyphs`.
+    pub glyph_masks: Vec<Cell<PackedMask>>,
+    /// Sparse `(glyph_idx, full_id)` overflow table for glyph IDs `>= u16::MAX`.
+    pub large_broken_glyph_ids: Vec<(u32, u32)>,
+    /// `104 B` `Cell<MaskEpochStamp>` validating `glyph_masks` across owner/atlas/color/scale changes.
+    pub mask_stamp: Cell<MaskEpochStamp>,
     pub width: f32,
     pub full_width: f32,
     pub height: f32,
@@ -267,84 +287,6 @@ impl Default for BrokenParagraph {
 }
 
 impl BrokenParagraph {
-    /// Creates an empty [`BrokenParagraph`] backed by the shared empty [`ShapedParagraph`].
-    pub fn empty() -> Self {
-        Self {
-            shaped: ShapedParagraph::empty(),
-            lines: Vec::new(),
-            line_byte_ranges: Vec::new(),
-            items: Vec::new(),
-            glyph_slices: Vec::new(),
-            line_extras: Vec::new(),
-            large_line_item_lens: Vec::new(),
-            width: 0.0,
-            full_width: 0.0,
-            height: 0.0,
-            alignment: Alignment::Start,
-            max_width: None,
-        }
-    }
-
-    /// Clears all Stage-2 arrays while preserving `Vec` capacities and releasing the Stage-1 `Arc`.
-    pub fn clear(&mut self) {
-        self.shaped = ShapedParagraph::empty();
-        self.lines.clear();
-        self.line_byte_ranges.clear();
-        self.items.clear();
-        self.glyph_slices.clear();
-        self.line_extras.clear();
-        self.large_line_item_lens.clear();
-        self.width = 0.0;
-        self.full_width = 0.0;
-        self.height = 0.0;
-        self.alignment = Alignment::Start;
-        self.max_width = None;
-    }
-
-    #[inline] pub fn is_rtl(&self) -> bool { self.shaped.base_level.is_rtl() }
-    #[inline] pub fn line_count(&self) -> usize { self.lines.len() }
-    #[inline] pub fn len(&self) -> usize { self.lines.len() }
-    #[inline] pub fn is_empty(&self) -> bool { self.lines.is_empty() }
-    #[inline] pub fn width(&self) -> f32 { self.width }
-    #[inline] pub fn full_width(&self) -> f32 { self.full_width }
-    #[inline] pub fn height(&self) -> f32 { self.height }
-    #[inline] pub fn text_len(&self) -> usize { self.shaped.text_len as usize }
-    #[inline] pub fn layout_max_advance(&self) -> f32 { self.max_width.unwrap_or(f32::MAX) }
-    #[inline] pub fn alignment(&self) -> Alignment { self.alignment }
-    #[inline] pub fn shaped(&self) -> &Arc<ShapedParagraph> { &self.shaped }
-    #[inline] pub fn has_styles_or_lines(&self) -> bool {
-        !self.lines.is_empty() || !self.shaped.span_metrics.is_empty() || self.shaped.text_len > 0
-    }
-    #[inline]
-    pub fn inline_boxes(&self) -> impl ExactSizeIterator<Item = &super::InlineBox> + '_ {
-        self.shaped.inline_boxes.iter().map(|b| &b.inline_box)
-    }
-
-    /// Lossless item range in `self.items` for line `line_idx`.
-    #[inline]
-    pub fn line_item_range(&self, line_idx: usize) -> Range<usize> {
-        let rec = self.lines[line_idx];
-        let start = rec.item_start as usize;
-        let len = if rec.item_len < u16::MAX {
-            usize::from(rec.item_len)
-        } else {
-            self.large_line_item_lens
-                .binary_search_by_key(&(line_idx as u32), |&(li, _)| li)
-                .map_or(usize::from(rec.item_len), |p| self.large_line_item_lens[p].1 as usize)
-        };
-        start..(start + len)
-    }
-
-    pub fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.lines.capacity() * std::mem::size_of::<LineRecord>()
-            + self.line_byte_ranges.capacity() * std::mem::size_of::<(u32, u32)>()
-            + self.items.capacity() * std::mem::size_of::<VisualItem>()
-            + self.glyph_slices.capacity() * std::mem::size_of::<GlyphSliceRecord>()
-            + self.line_extras.capacity() * std::mem::size_of::<LineExtra>()
-            + self.large_line_item_lens.capacity() * std::mem::size_of::<(u32, u32)>()
-    }
-
     /// Re-breaks `shaped` directly into `self`, reusing all `Vec` capacities with zero heap
     /// allocations once warm.
     pub fn rebreak_into(
@@ -390,6 +332,7 @@ impl BrokenParagraph {
         );
         self.alignment = params.alignment;
         self.max_width = params.max_width;
+        self.populate_inline_glyphs(&mut scratch.inline_bytes);
     }
 }
 

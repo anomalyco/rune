@@ -346,9 +346,9 @@ impl RuntimeCore {
             last_visible_any.or(first_any)?
         };
         let affinity = if byte > 0 {
-            parley::Affinity::Upstream
+            crate::text::Affinity::Upstream
         } else {
-            parley::Affinity::Downstream
+            crate::text::Affinity::Downstream
         };
         self.reveal_caret_for_text_node(target, byte, affinity)
     }
@@ -357,7 +357,7 @@ impl RuntimeCore {
         &self,
         i: usize,
         byte: usize,
-        affinity: parley::Affinity,
+        affinity: crate::text::Affinity,
     ) -> Option<[f32; 4]> {
         let n = &self.tree.nodes[i];
         let spec = n.text()?;

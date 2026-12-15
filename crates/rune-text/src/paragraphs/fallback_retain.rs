@@ -538,7 +538,6 @@ impl TextSystem {
                 let clean = is_paragraph_base_clean(&new_layout, words, primary, spans_vec.is_empty());
                 let paras = Rc::make_mut(&mut pl.paragraphs);
                 let old_layout = std::mem::replace(&mut paras[i].layout, new_layout);
-                if a < b { self.glyph_cache.retire_superseded(&old_layout); }
                 self.layouts.recycle_owned_layout(old_layout, &mut self.layout_ids);
                 let p = &mut paras[i];
                 (p.height, p.widths, p.y_frac) = (new_h, new_w, 0.0);
@@ -675,7 +674,7 @@ impl TextSystem {
     }
 
     /// Matches clean interior paragraphs between a poisoned unclean paragraph and an edit on an
-    /// edit+arrival frame, retiring only genuinely superseded layouts from `glyph_cache`.
+    /// edit+arrival frame, retaining surviving paragraphs cleanly.
     pub(super) fn match_poisoned_mid_and_retire(
         &mut self,
         found: &[Found],
@@ -705,7 +704,6 @@ impl TextSystem {
         }
         for (rel, superseded) in old[before..old_mid_end].iter().enumerate() {
             if !used_old[rel] && superseded.start < superseded.end {
-                self.glyph_cache.retire_superseded(&superseded.layout);
             }
         }
         mid_kept

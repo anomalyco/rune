@@ -413,19 +413,19 @@ fn advance_in(layout: &crate::BrokenParagraph, range: Range<usize>) -> f32 {
 /// overrides it and fallback runs in other tracked families do not inherit it.
 #[test]
 fn family_default_trak_zero_disables_tracking_consistently_with_style() {
-    let trak_tag = parley::setting::Tag::new(b"trak");
-    let ss01_tag = parley::setting::Tag::new(b"ss01");
-    let merged = super::merge_family_and_parley(&[(*b"trak", 0), (*b"ss01", 1)], &[], None, None, &[]);
+    let trak_tag = *b"trak";
+    let ss01_tag = *b"ss01";
+    let merged = super::merge_family_features(&[(*b"trak", 0), (*b"ss01", 1)], &[], None, None, &[]);
     assert_eq!(
         merged,
-        vec![parley::FontFeature::new(trak_tag, 0), parley::FontFeature::new(ss01_tag, 1)],
+        vec![crate::engine::Feature::new(trak_tag, 0), crate::engine::Feature::new(ss01_tag, 1)],
         "'trak' must be preserved in merged family defaults",
     );
-    let style_override = super::merge_family_and_parley(&[(*b"trak", 0)], &[], Some(true), None, &[]);
-    assert_eq!(style_override, vec![parley::FontFeature::new(trak_tag, 1)]);
+    let style_override = super::merge_family_features(&[(*b"trak", 0)], &[], Some(true), None, &[]);
+    assert_eq!(style_override, vec![crate::engine::Feature::new(trak_tag, 1)]);
     let span_override =
-        super::merge_family_and_parley(&[(*b"trak", 0)], &[], Some(true), None, &[(*b"trak", 0)]);
-    assert_eq!(span_override, vec![parley::FontFeature::new(trak_tag, 0)]);
+        super::merge_family_features(&[(*b"trak", 0)], &[], Some(true), None, &[(*b"trak", 0)]);
+    assert_eq!(span_override, vec![crate::engine::Feature::new(trak_tag, 0)]);
     assert!(!super::resolve_tracked(Some(&[(*b"trak", 0)]), None));
     assert!(super::resolve_tracked(Some(&[(*b"trak", 0)]), Some(true)));
     assert!(!super::resolve_tracked(None, Some(false)));
@@ -601,7 +601,7 @@ fn family_defaults_do_not_attach_to_emoji_or_system_fallback_runs() {
         "trailing Inter run must not be overridden",
     );
 
-    let tnum = [parley::FontFeature::new(parley::setting::Tag::new(b"tnum"), 1)];
+    let tnum = [crate::engine::Feature::new(*b"tnum", 1)];
     let styled_overrides = ts.family_feature_overrides(
         &layout,
         text,

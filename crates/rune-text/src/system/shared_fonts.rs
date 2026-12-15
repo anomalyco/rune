@@ -1,4 +1,4 @@
-//! Process-wide shared `fontique::Collection`, `SourceCache`, `FamilyAliases`, and `LoadedFiles`
+//! Process-wide shared `FontCollection`, `FamilyAliases`, and `LoadedFiles`
 //! for multi-window and thread-local `TextSystem`s constructed with default (`fonts.is_empty()`)
 //! or repeated custom `&'static [u8]` font slices.
 //!
@@ -14,8 +14,6 @@
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-
-use parley::fontique::{Collection as ParleyCollection, CollectionOptions, SourceCache};
 
 use crate::fonts::collection::{FamilyId, FontCollection as Collection};
 
@@ -53,7 +51,7 @@ fn slice_identity(data: &'static [u8]) -> (usize, usize) {
 }
 
 /// Tracks runtime-added faces (`full_faces::ARRIVED`) already swapped into a shared
-/// `fontique::Collection` and the deduplicated `FamilyId`s they registered, so sibling and
+/// `FontCollection` and the deduplicated `FamilyId`s they registered, so sibling and
 /// newly opened `TextSystem`s populate `fallbacks.own_families` identically to boot fonts.
 #[derive(Default)]
 pub(crate) struct SharedRuntimeFaces {
@@ -63,7 +61,7 @@ pub(crate) struct SharedRuntimeFaces {
 }
 
 /// Coordinates collection-wide mutations across every `TextSystem` sharing one
-/// `fontique::Collection` (either the default store or a cached custom `&'static [u8]` font set).
+/// `FontCollection` (either the default store or a cached custom `&'static [u8]` font set).
 pub(crate) struct SharedCollectionState {
     /// Count and registered `FamilyId`s of runtime-added faces (`full_faces::ARRIVED`) already
     /// swapped into the shared collection, so `add_font` / `add_static_font` / `arrive` swaps
@@ -76,8 +74,6 @@ pub(crate) struct SharedCollectionState {
     /// Serializes non-CJK script fallback appends so concurrent windows never append duplicate
     /// `FamilyId`s to a `FallbackKey`.
     pub(crate) script_fallbacks: Mutex<()>,
-    /// Serializes draining pending `FontCollection` ops into the shared `parley::FontContext`.
-    pub(crate) parley_sync_lock: Mutex<()>,
     /// Shared `rune.text.fonts` lease for this shared `Collection`'s metadata (counted once across
     /// all windows sharing the collection).
     collection_gauge: Mutex<procwatch::Lease>,
@@ -125,7 +121,6 @@ impl SharedCollectionState {
             faces_applied: Mutex::new(SharedRuntimeFaces::default()),
             cjk_fallbacks: Mutex::new(Vec::new()),
             script_fallbacks: Mutex::new(()),
-            parley_sync_lock: Mutex::new(()),
             collection_gauge: Mutex::new(procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE)),
             mutation_epoch: AtomicU64::new(0),
             #[cfg(all(
@@ -240,8 +235,6 @@ impl SharedCollectionState {
 /// Cloned per-`TextSystem` handles backed by one [`SharedDefaultFonts`] store.
 pub(crate) struct SharedFontParts {
     pub(crate) collection: Collection,
-    pub(crate) parley_collection: ParleyCollection,
-    pub(crate) source_cache: SourceCache,
     pub(crate) registered: Vec<FamilyId>,
     pub(crate) family_aliases: FamilyAliases,
     pub(crate) font_files: LoadedFiles,
@@ -250,13 +243,11 @@ pub(crate) struct SharedFontParts {
 }
 
 /// Process-wide template holding default bundled faces (`DEFAULT_FONTS`) or a cached custom
-/// `&'static [u8]` font set in a shared `fontique::Collection` and `SourceCache` alongside shared
+/// `&'static [u8]` font set in a shared `FontCollection` alongside shared
 /// alias and loaded-file tracking. Callers passing custom fonts should prefer `static` slices
 /// over `const` items so `(ptr, len)` cache keys remain address-stable across call sites.
 pub(crate) struct SharedDefaultFonts {
     collection: Collection,
-    parley_collection: ParleyCollection,
-    source_cache: SourceCache,
     registered: Box<[FamilyId]>,
     family_aliases: FamilyAliases,
     font_files: LoadedFiles,
@@ -280,7 +271,7 @@ impl SharedDefaultFonts {
     /// Builds a fresh shared font store containing `fonts` registered consistently against a
     /// single [`FaceWeights`] declaration snapshot `faces`.
     pub(crate) fn with_fonts_and_weights(fonts: &[&'static [u8]], faces: &[FaceWeights]) -> Self {
-        let mut collection = Collection::new_for_parley_sync();
+        let mut collection = Collection::new();
         let mut family_aliases = FamilyAliases::new_shared();
         #[cfg(all(
             not(all(target_arch = "wasm32", target_os = "unknown")),
@@ -312,18 +303,9 @@ impl SharedDefaultFonts {
         );
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         platform_face::register(&mut collection);
-        let mut parley_collection =
-            ParleyCollection::new(CollectionOptions { shared: false, system_fonts: false });
-        crate::system::fonts::apply_ops_to_parley(
-            &mut parley_collection,
-            collection.take_pending_ops(),
-        );
         collection.make_shared();
-        parley_collection.make_shared();
         Self {
             collection,
-            parley_collection,
-            source_cache: SourceCache::new_shared(),
             registered: registered.into_boxed_slice(),
             family_aliases,
             font_files: LoadedFiles::new_shared(),
@@ -373,20 +355,13 @@ impl SharedDefaultFonts {
     ))]
     pub(crate) fn warm_remaining_bundled_inter(&self) {
         let mut collection = self.collection.clone();
-        if self.state.ensure_bundled_inter(&mut collection, default_fonts::BundledInterMask::ALL) {
-            let _guard = self.state.parley_sync_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut parley = self.parley_collection.clone();
-            crate::system::fonts::apply_ops_to_parley(&mut parley, collection.take_pending_ops());
-            collection.finish_parley_sync();
-        }
+        let _ = self.state.ensure_bundled_inter(&mut collection, default_fonts::BundledInterMask::ALL);
     }
 
     /// Clones cheap shared handles for a new `TextSystem`.
     pub(crate) fn clone_parts(&self) -> SharedFontParts {
         SharedFontParts {
             collection: self.collection.clone(),
-            parley_collection: self.parley_collection.clone(),
-            source_cache: self.source_cache.clone(),
             registered: self.registered.to_vec(),
             family_aliases: self.family_aliases.clone(),
             font_files: self.font_files.clone(),

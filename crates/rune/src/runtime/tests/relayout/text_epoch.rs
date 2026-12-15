@@ -179,7 +179,7 @@ fn relayout_marks_stale_text_epoch_leaves_dirty_after_language_drop_shaped() {
     let stat0 = (node(&rt, "static_han").text_layout().unwrap().clone(), node(&rt, "static_han").epoch);
 
     // Trigger drop_shaped() via per-instance set_language without touching mark_all_dirty().
-    let ja = parley::fontique::Language::parse("ja").ok();
+    let ja = crate::text::Language::parse("ja").ok();
     assert!(rt.core_mut().text.set_language(ja));
     let epoch1 = rt.text.text_epoch();
     assert_ne!(epoch1, epoch0);
@@ -246,7 +246,7 @@ fn runtime_automatically_relayouts_when_text_epoch_advances_without_explicit_rel
     let stat0 = (node(&rt, "static_han").text_layout().unwrap().clone(), node(&rt, "static_han").epoch);
 
     // Advance text_epoch directly without setting commit.relayout or mark_all_dirty().
-    let ja = parley::fontique::Language::parse("ja").ok();
+    let ja = crate::text::Language::parse("ja").ok();
     assert!(rt.core_mut().text.set_language(ja));
     let epoch1 = rt.text.text_epoch();
     assert_ne!(epoch1, epoch0);

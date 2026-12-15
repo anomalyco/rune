@@ -140,6 +140,7 @@ impl RuntimeCore {
             edr_headroom_read: false,
             shader_status_reads: Vec::new(),
             network_status_read: false,
+            shortcuts_inhibit_status_read: false,
             clock_generation_read: false,
             view_wall_wake: None,
             app_drag_pointer: None,

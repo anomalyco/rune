@@ -1,5 +1,5 @@
 //! Zero-allocation UAX #29 extended grapheme cluster and pure rule-based word segmentation backed
-//! by ICU4X's compiled-data segmenter and property maps (already linked by `parley_engine` and
+//! by ICU4X's compiled-data segmenter and property maps (linked by `rune-text` and
 //! `rune-text`).
 
 use icu_properties::props::{ExtendedPictographic, GraphemeClusterBreak, WordBreak};

@@ -14,7 +14,7 @@ rune-headless = { workspace = true }
 rune-highlights = { workspace = true, optional = true }
 rune-mermaid = { workspace = true, optional = true }
 rune-motion = { workspace = true }
-# Search's accent folding (`search`): NFD, the data Parley already links.
+# Search's accent folding (`search`): NFD compiled data (shared with `rune-text`).
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 skrifa = { workspace = true, optional = true }

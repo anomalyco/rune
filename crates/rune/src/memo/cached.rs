@@ -634,6 +634,7 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::ClockGeneration(..) => "clock_generation".into(),
             Read::WallWake(..) => "wall_wake".into(),
             Read::SystemChrome(..) => "system_chrome".into(),
+            Read::ShortcutsInhibitStatus(..) => "shortcuts_inhibit_status".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }

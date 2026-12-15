@@ -82,6 +82,14 @@ pub(crate) fn read_system_chrome(
     record(|| Read::SystemChrome(Rc::clone(cell), value));
 }
 
+/// Records a `Cx::shortcuts_inhibit_status` read for the memo building, if any.
+pub(crate) fn read_shortcuts_inhibit_status(
+    cell: &Rc<Cell<crate::ShortcutsInhibitStatus>>,
+    value: crate::ShortcutsInhibitStatus,
+) {
+    record(|| Read::ShortcutsInhibitStatus(Rc::clone(cell), value));
+}
+
 /// Records a `Cx::caret` read for the memo building, if any.
 pub(crate) fn read_caret(key: &str, rect: Option<[f32; 4]>) {
     record(|| Read::Caret(key.to_owned(), rect));

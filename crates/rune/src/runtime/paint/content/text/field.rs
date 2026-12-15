@@ -57,7 +57,7 @@ impl RuntimeCore {
 
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint) fn caret_rect_for_flow(
-        flow: crate::text::TextFlow<'_>, spec: &crate::el::TextSpec, byte: usize, affinity: parley::Affinity,
+        flow: crate::text::TextFlow<'_>, spec: &crate::el::TextSpec, byte: usize, affinity: crate::text::Affinity,
         style: Option<crate::CaretStyle>, origin: [f32; 2], r0: f32, tk: f32, s: f32, gliding: bool,
     ) -> [f32; 4] {
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
@@ -107,7 +107,7 @@ impl RuntimeCore {
                     }
                 } else if input_caret.is_some() {
                     let byte = e.display_index(sf).min(spec.display_str(Some(inp)).len());
-                    extra_carets.push(Self::caret_rect_for_flow(flow, spec, byte, crate::text::affinity_to_parley(aff), inp.caret_style, origin, r0, tk, s, gliding));
+                    extra_carets.push(Self::caret_rect_for_flow(flow, spec, byte, aff, inp.caret_style, origin, r0, tk, s, gliding));
                 }
             }
         }
@@ -210,7 +210,7 @@ impl RuntimeCore {
                     inp.caret_style,
                 ),
                 None => {
-                    let (byte, aff) = self.caret_browse_collapsed_on(i).unwrap_or((0, parley::Affinity::Downstream));
+                    let (byte, aff) = self.caret_browse_collapsed_on(i).unwrap_or((0, crate::text::Affinity::Downstream));
                     (
                         spec.cold.caret.unwrap_or(color),
                         crate::runtime::selection::blink::CaretFingerprint::for_browse(n.id, byte, aff),

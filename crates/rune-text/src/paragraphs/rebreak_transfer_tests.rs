@@ -1,6 +1,6 @@
 //! Unit tests for Change 1 (`Transfer`): cross-width / alignment single-owner `ParagraphLayout`
 //! and unique-row `Rc<BrokenParagraph>` transfer, `#7515` shared-row preservation, snapshot
-//! immutability, `GlyphCache` invalidation on line-count growth, small-doc reversal cache hits,
+//! immutability, inline glyph-mask invalidation on line-count growth, small-doc reversal cache hits,
 //! and isolated `LAYOUTS_GAUGE` zeroing on teardown.
 
 use std::time::Duration;
@@ -237,7 +237,7 @@ fn owned_rebreak_leaves_external_row_span_proof_and_layout_snapshots_untouched()
 }
 
 #[test]
-fn owned_rebreak_invalidates_glyph_cache_when_narrow_wrap_grows_line_count() {
+fn owned_rebreak_invalidates_inline_masks_when_narrow_wrap_grows_line_count() {
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let mut lines: Vec<String> = (0..120).map(|i| format!("body row {i:03}")).collect();
     lines[0] = "Amber lantern orchard quiet harbor copper meadow signal drift pebble willow ember tide under a juniper kestrel nimbus opal prism.".to_owned();
@@ -255,10 +255,8 @@ fn owned_rebreak_invalidates_glyph_cache_when_narrow_wrap_grows_line_count() {
     let mut quads_wide = Vec::new();
     ts.glyphs_in_band_cached(&pl0.paragraphs[0].layout, [0.0, 0.0], 1.0, false, all.clone(), &mut quads_wide);
     assert!(!quads_wide.is_empty());
-    assert!(
-        Rc::weak_count(&pl0.paragraphs[0].layout) > 0,
-        "GlyphCache must hold a Weak handle before in-place transfer"
-    );
+    assert!(pl0.paragraphs[0].layout.has_inline_mask_stamp());
+    assert_eq!(Rc::weak_count(&pl0.paragraphs[0].layout), 0, "inline masks require zero Weak handles");
 
     let row0_ptr = Rc::as_ptr(&pl0.paragraphs[0].layout);
     let pl1 = expect_paragraphs(ts.layout_text_owned(
@@ -272,7 +270,7 @@ fn owned_rebreak_invalidates_glyph_cache_when_narrow_wrap_grows_line_count() {
     assert_eq!(
         Rc::as_ptr(&pl1.paragraphs[0].layout),
         row0_ptr,
-        "GlyphCache::forget must clear Weak so Rc::make_mut transfers in place"
+        "inline masks have zero Weak refs so Rc::make_mut transfers in place"
     );
     assert!(pl1.paragraphs[0].layout.len() >= 3, "row 0 must wrap to >= 3 lines at 180px");
 

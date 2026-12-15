@@ -11,10 +11,6 @@ mod rebreak_reuse;
 /// paragraphs via the pooled `Vec<Paragraph>` copy-on-write splice path.
 pub(super) const INPLACE_SPLICE_MIN_PARAS: usize = 256;
 
-pub(crate) fn clear_paragraph_scratch() {
-    keying::clear_edit_hints();
-    splice::clear_dirty_scratch();
-}
 
 #[cfg(test)]
 thread_local! {
@@ -430,9 +426,6 @@ impl TextSystem {
         let mid_kept = if prev_poisoned && before < n.saturating_sub(after) && before < old_mid_end {
             self.match_poisoned_mid_and_retire(&mid, source.old_slice(), before, after)
         } else {
-            for superseded in &source.old_slice()[before..old_mid_end] {
-                if superseded.start < superseded.end { self.glyph_cache.retire_superseded(&superseded.layout); }
-            }
             Vec::new()
         };
         let line = style.line_px() * scale;
@@ -578,7 +571,7 @@ impl TextSystem {
                     } else {
                         let mut l = if kept_is_again && a < b && !rebreak_shareable {
                             let oi = kept_idx.expect("checked Some");
-                            source.take_unique_layout(oi, &mut ts.glyph_cache).unwrap_or_else(|| source.old_slice()[oi].layout.clone())
+                            source.take_unique_layout(oi).unwrap_or_else(|| source.old_slice()[oi].layout.clone())
                         } else if kept_is_again {
                             source.old_slice()[kept_idx.expect("checked Some")].layout.clone()
                         } else {
@@ -762,7 +755,7 @@ impl TextSystem {
                 waiting_stats: (id, waiting),
             })
         });
-        source.finish(&mut self.layouts, &mut self.layout_ids, &mut self.glyph_cache);
+        source.finish(&mut self.layouts, &mut self.layout_ids);
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
         let stored_ll: Box<[LineLayout]> = if trimmed_ll.is_empty() { Box::default() } else { trimmed_ll.iter().map(|ll| ll.normalized()).collect() };
         (ParagraphLayout { id, paragraphs: Rc::new(paragraphs), line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: std::cell::Cell::new(stamped_epoch), newline, blank_box, disjoint_spans, span_proof, keyed, lazy }, was_promoted)

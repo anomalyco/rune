@@ -58,7 +58,7 @@ fn han_text_falls_back_to_the_languages_font() {
     }
     let fonts = |tag: &str| {
         let mut ts = TextSystem::default();
-        ts.set_language(parley::fontique::Language::parse(tag).ok());
+        ts.set_language(crate::Language::parse(tag).ok());
         let layout = ts.layout_rich("直骨", &[], TextStyle::new(13.0, 400.0), 2.0, None);
         let mut fonts = Vec::new();
         for line in layout.lines() {
@@ -280,7 +280,7 @@ fn italic_uses_the_real_face_or_a_synthetic_oblique() {
     assert!(b.rect[2] >= a.rect[2] + 3.0, "upright {:?}, oblique {:?}", a.rect, b.rect);
 
     let real = if cfg!(target_os = "macos") { "System Font" } else { "DejaVu Sans" };
-    if ts.font_cx.collection.family_id(real).is_none() {
+    if ts.fonts.family_id(real).is_none() {
         eprintln!("skipping real italic: {real} not loaded");
         return;
     }
@@ -806,7 +806,7 @@ fn generic_emoji_lookup_picks_first_color_font() {
 fn windows_system_font_weight_matches_for_ascii_and_unicode() {
     let mut ts = TextSystem::default();
     ts.load_installed("Segoe UI");
-    if ts.font_cx.collection.family_id("Segoe UI").is_none() {
+    if ts.fonts.family_id("Segoe UI").is_none() {
         eprintln!("skipping: Segoe UI not installed");
         return;
     }
@@ -853,14 +853,4 @@ fn windows_system_font_weight_matches_for_ascii_and_unicode() {
     let inter_ascii = first_face(&mut ts, "Sample", &[], inter, 0);
     assert_eq!(inter_ascii, first_face(&mut ts, "Sample…", &[], inter, 0));
     assert_eq!(inter_ascii.2, 500);
-}
-
-#[test]
-fn affinity_parley_roundtrip() {
-    assert_eq!(affinity_to_parley(Affinity::default()), parley::Affinity::default());
-    for aff in [Affinity::Downstream, Affinity::Upstream] {
-        let p = affinity_to_parley(aff);
-        assert_eq!(affinity_from_parley(p), aff);
-        assert_eq!(affinity_from_parley(p.invert()), aff.invert());
-    }
 }

@@ -30,26 +30,13 @@ struct TestParent(HWND);
 
 impl TestParent {
     fn new() -> Self {
-        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        // SAFETY: creates a hidden `STATIC` top-level popup window on this thread for testing.
-        let hwnd = unsafe {
-            let hinst = GetModuleHandleW(ptr::null());
-            CreateWindowExW(
-                0,
-                class.as_ptr(),
-                ptr::null(),
-                WS_POPUP | WS_CLIPCHILDREN,
-                0,
-                0,
-                400,
-                300,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                hinst,
-                ptr::null(),
-            )
-        };
-        assert!(!hwnd.is_null(), "CreateWindowExW for test parent failed");
+        let hwnd = winit::platform::windows::create_standalone_hwnd(
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            [0, 0, 400, 300],
+            false,
+        )
+        .expect("create_standalone_hwnd for test parent failed") as HWND;
         Self(hwnd)
     }
 

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use parley::FontFamilyName;
+use crate::fonts::css::FontFamilyName;
 use crate::fonts::collection::{FamilyId, FontCollection};
 use rune_core::HashMap as FxHashMap;
 use rune_core::tok::Family;
@@ -14,12 +14,30 @@ use crate::fonts::fallback::Route;
 use crate::{PillChip, PillMetrics, SpanBoxRun, TextSystem, family_list, named_list};
 
 mod letter_spacing;
-mod line_height;
 mod spans;
 mod variations;
 
 pub(crate) use letter_spacing::SpanLetterSpacings;
-pub(crate) use line_height::resized_span_ranges;
+/// Collects valid UTF-8 byte ranges of `spans` that override font size, when at least one
+/// flattened [`crate::SpanStyle`] requests [`crate::LineHeightMode::Relative`].
+pub(crate) fn resized_span_ranges(
+    text: &str,
+    spans: &[crate::Span],
+    flat_styles: &[crate::SpanStyle],
+) -> Vec<Range<usize>> {
+    if !flat_styles
+        .iter()
+        .any(|s| s.span_line_height_mode() == Some(crate::LineHeightMode::Relative))
+    {
+        return Vec::new();
+    }
+    spans
+        .iter()
+        .filter(|s| s.start < s.end && s.size.is_some())
+        .map(|s| (s.start as usize).min(text.len())..(s.end as usize).min(text.len()))
+        .filter(|r| !r.is_empty() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
+        .collect()
+}
 pub(crate) use spans::ResolvedSpanStyles;
 pub(super) use variations::resolve_variations;
 
@@ -98,14 +116,14 @@ pub(super) struct ShapeScratch {
     pub(super) routes: Vec<(Range<usize>, Route)>,
     pub(super) named_excluded: Vec<Range<usize>>,
     pub(super) span_spacing: Vec<Option<(f32, f32)>>,
-    pub(super) placed_boxes: Vec<(usize, usize, f32, f32, parley::VerticalAlign, Option<f32>)>,
-    pub(super) span_axes: Vec<Option<Rc<[parley::FontVariation]>>>,
+    pub(super) placed_boxes: Vec<(usize, usize, f32, f32, crate::engine::VerticalAlign, Option<f32>)>,
+    pub(super) span_axes: Vec<Option<Rc<[crate::engine::Variation]>>>,
     pub(super) resolved_styles: ResolvedSpanStyles,
     pub(super) stacks: [Vec<FontFamilyName<'static>>; 6],
     pub(super) routed: Vec<(Range<usize>, usize)>,
     pub(super) mono_ranges: Vec<Range<usize>>,
     pub(super) cuts: Vec<usize>,
-    pub(super) lang_overrides: Vec<(Range<usize>, Option<parley::fontique::Language>)>,
+    pub(super) lang_overrides: Vec<(Range<usize>, Option<crate::fonts::locale::Language>)>,
 }
 
 impl ShapeScratch {
@@ -334,18 +352,18 @@ pub(super) struct PlainAsciiPlanKey {
 }
 
 #[derive(Clone)]
-pub(super) enum PlainAsciiLigated { None, DefaultOn, Custom(Box<[parley::FontFeature]>) }
+pub(super) enum PlainAsciiLigated { None, DefaultOn, Custom(Box<[crate::engine::Feature]>) }
 
 pub(super) struct PlainAsciiReadyPlan {
     pub(super) hint: Option<crate::engine::shaper::AsciiFontHint>,
     pub(super) sans: Rc<[FontFamilyName<'static>]>,
-    pub(super) features: Box<[parley::FontFeature]>,
+    pub(super) features: Box<[crate::engine::Feature]>,
     pub(super) ligated: PlainAsciiLigated,
     pub(super) explicit_trak: Option<bool>,
     pub(super) stripped: bool,
-    pub(super) unligated: Option<Box<[parley::FontFeature]>>,
+    pub(super) unligated: Option<Box<[crate::engine::Feature]>>,
     pub(super) predicted_family_feats: Option<Rc<[([u8; 4], u16)]>>,
-    pub(super) base_axes: Rc<[parley::FontVariation]>,
+    pub(super) base_axes: Rc<[crate::engine::Variation]>,
 }
 
 #[derive(Clone)]

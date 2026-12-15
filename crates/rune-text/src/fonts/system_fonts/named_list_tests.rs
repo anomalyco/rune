@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use parley::FontFamilyName;
+use crate::fonts::css::FontFamilyName;
 use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 use skrifa::{FontRef, MetadataProvider, string::StringId};

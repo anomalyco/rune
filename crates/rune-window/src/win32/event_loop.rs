@@ -122,6 +122,10 @@ pub(crate) static DESTROY_MSG_ID: LazyMessageId = LazyMessageId::new(b"Rune::Des
 pub(crate) static SET_RETAIN_STATE_ON_SIZE_MSG_ID: LazyMessageId =
     LazyMessageId::new(b"Rune::SetRetainStateOnSize\0");
 pub(crate) static TASKBAR_CREATED_MSG_ID: LazyMessageId = LazyMessageId::new(b"TaskbarCreated\0");
+pub(crate) static TASKBAR_BUTTON_CREATED_MSG_ID: LazyMessageId =
+    LazyMessageId::new(b"TaskbarButtonCreated\0");
+pub(crate) static DEFERRED_ACTION_MSG_ID: LazyMessageId =
+    LazyMessageId::new(b"Rune::DeferredAction\0");
 
 /// Thread-safe closure dispatcher executing work on the Win32 UI thread.
 #[derive(Clone)]

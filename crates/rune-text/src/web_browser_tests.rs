@@ -55,16 +55,15 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
             "wasm32 dependency `{dep}` must be optional: {line}"
         );
     }
-    for non_optional in ["brotli-decompressor = {", "parley_engine = {"] {
-        let line = browser_section
-            .lines()
-            .find(|l| l.trim_start().starts_with(non_optional))
-            .unwrap_or_else(|| panic!("missing non-optional wasm32 dependency `{non_optional}`"));
-        assert!(
-            !line.contains("optional = true"),
-            "wasm32 dependency `{non_optional}` must remain non-optional: {line}"
-        );
-    }
+    let non_optional = "brotli-decompressor = {";
+    let line = browser_section
+        .lines()
+        .find(|l| l.trim_start().starts_with(non_optional))
+        .unwrap_or_else(|| panic!("missing non-optional wasm32 dependency `{non_optional}`"));
+    assert!(
+        !line.contains("optional = true"),
+        "wasm32 dependency `{non_optional}` must remain non-optional: {line}"
+    );
 
     let rune_manifest =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))

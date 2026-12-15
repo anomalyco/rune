@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use parley::layout::Affinity;
+use crate::text::Affinity;
 use rune_motion::{Spring, Transition};
 
 use crate::color::Color;

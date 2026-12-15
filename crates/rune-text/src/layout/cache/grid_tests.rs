@@ -122,7 +122,7 @@ fn grid_layout_cache_invalidates_on_font_and_epoch_mutations() {
     prev = next;
 
     // 2. set_language
-    let ja = parley::fontique::Language::parse("ja").ok();
+    let ja = crate::Language::parse("ja").ok();
     assert!(ts.set_language(ja));
     assert_eq!(ts.grid_layouts.len(), 0);
     let next = ts.layout_grid_spec(&input, 1.0, None, Alignment::Start);

@@ -226,6 +226,8 @@ pub(crate) struct Host {
     pub(in crate::window) meter: SurfaceMeter,
     /// Before `win`: drops and releases the platform hold (including Wayland `zwp_idle_inhibitor_v1`) before `Win` drops.
     pub(in crate::window) idle_inhibit: crate::platform::idle_inhibit::IdleInhibit,
+    /// Before `win`: drops and releases any active shortcut grab, hook, tap, or Wayland inhibitor before `Win` drops.
+    pub(in crate::window) shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit,
     pub(in crate::window) win: Option<Win>,
     pub(in crate::window) gpu: Option<(Arc<Gpu>, Renderer)>,
     /// Parked `(Arc<Gpu>, Renderer)` kept across `release_gpu_when_closed` while a live sibling
@@ -535,6 +537,7 @@ impl Host {
                 // While the window still shows its last frames.
                 trace.settle_presents(crate::frame::present_time::SETTLE);
                 self.idle_inhibit.release();
+                self.release_shortcuts_inhibit();
                 self.finish_host();
                 return true;
             }

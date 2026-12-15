@@ -1,7 +1,7 @@
 //! RTL and mixed BiDi caret, hit-testing, and line-edge tests for [`CustomTextLayout`] when
 //! providers omit `MeasuredLine::carets` (`carets: Vec::new()`).
 
-use parley::layout::Affinity;
+use crate::Affinity;
 
 use crate::{CustomTextLayout, LineEnd, MeasuredLine, MeasuredText, VisualCluster};
 

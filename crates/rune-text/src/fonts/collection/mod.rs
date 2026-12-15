@@ -1,14 +1,14 @@
 //! First-party in-memory font collection (`FontCollection`), 64-byte `FaceInfo`, COW private
-//! snapshots, live shared multi-window state, and pending-op journal for the Parley shaping bridge.
+//! snapshots, and live shared multi-window state.
 
 pub mod matching;
 pub mod scan;
 
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-use rune_core::fx::FxHashMap;
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 use crate::fonts::blob::FontBlob;
@@ -55,17 +55,6 @@ pub struct FontInfoOverride {
     pub weight: Option<FontWeight>,
 }
 
-impl FontInfoOverride {
-    pub(crate) fn to_fontique(&self) -> parley::fontique::FontInfoOverride<'_> {
-        parley::fontique::FontInfoOverride {
-            family_name: self.family_name.as_deref(),
-            width: self.width.map(FontWidth::into_fontique),
-            style: self.style.map(FontStyle::into_fontique),
-            weight: self.weight.map(FontWeight::into_fontique),
-            axes: None,
-        }
-    }
-}
 
 const STYLE_MASK: u16 = 0x0003;
 const STYLE_NORMAL: u16 = 0;
@@ -232,32 +221,6 @@ pub struct MatchedFace {
     pub synthesis: Synthesis,
 }
 
-/// Incremental mutation journal entry drained into `parley::FontContext` by the shaping bridge.
-#[derive(Clone)]
-pub(crate) enum PendingOp {
-    RegisterBlob {
-        blob: FontBlob,
-        info: Option<FontInfoOverride>,
-    },
-    UnregisterFont {
-        family_name: Arc<str>,
-        width: FontWidth,
-        style: FontStyle,
-        weight: FontWeight,
-    },
-    SetFallbacks {
-        key: FallbackKey,
-        family_names: Box<[Arc<str>]>,
-    },
-    AppendFallbacks {
-        key: FallbackKey,
-        family_names: Box<[Arc<str>]>,
-    },
-    SetGenericFamilies {
-        generic: GenericFamily,
-        family_names: Box<[Arc<str>]>,
-    },
-}
 
 #[derive(Clone)]
 struct FamilyEntry {
@@ -289,9 +252,11 @@ struct CollectionData {
     by_lower: FxHashMap<String, FamilyId>,
     generics: [Vec<FamilyId>; GenericFamily::COUNT],
     fallbacks: FxHashMap<Script, PerScriptFallbacks>,
+    blobs: FxHashMap<u64, FontBlob>,
+    /// Replaced/unregistered blobs retained until atlas reset or mask trim so live atlas masks,
+    /// outline rebuilds, and mask snapshots never resolve `None` after `add_font` replaces a face.
+    retired_blobs: FxHashMap<u64, FontBlob>,
     next_source_id: u32,
-    track_parley_ops: bool,
-    pending_ops: Vec<PendingOp>,
 }
 
 impl CollectionData {
@@ -323,9 +288,6 @@ impl CollectionData {
         })
     }
 
-    fn resolve_names(&self, ids: &[FamilyId]) -> Box<[Arc<str>]> {
-        ids.iter().filter_map(|&id| self.family_name(id)).collect()
-    }
 
     fn register_fonts(
         &mut self,
@@ -352,9 +314,8 @@ impl CollectionData {
         for (id, _) in &grouped {
             self.families[id.0 as usize].sync_frozen();
         }
-        if self.track_parley_ops {
-            self.pending_ops.push(PendingOp::RegisterBlob { blob, info });
-        }
+        self.retired_blobs.remove(&blob.id());
+        self.blobs.entry(blob.id()).or_insert(blob);
         grouped
     }
 
@@ -368,14 +329,26 @@ impl CollectionData {
         let Some(entry) = self.families.get_mut(id.0 as usize) else {
             return false;
         };
+        let mut removed_blobs: Vec<u64> = Vec::new();
         let before = entry.faces.len();
-        entry.faces.retain(|f| !(f.width() == width && f.style() == style && f.weight() == weight));
+        entry.faces.retain(|f| {
+            let drop = f.width() == width && f.style() == style && f.weight() == weight;
+            if drop {
+                removed_blobs.push(f.blob().id());
+            }
+            !drop
+        });
         let removed = entry.faces.len() != before;
         if removed {
             entry.sync_frozen();
-            if self.track_parley_ops {
-                let family_name = Arc::clone(&entry.name);
-                self.pending_ops.push(PendingOp::UnregisterFont { family_name, width, style, weight });
+            for bid in removed_blobs {
+                let still_used = self
+                    .families
+                    .iter()
+                    .any(|fam| fam.faces.iter().any(|f| f.blob().id() == bid));
+                if !still_used && let Some(blob) = self.blobs.remove(&bid) {
+                    self.retired_blobs.insert(bid, blob);
+                }
             }
         }
         removed
@@ -405,7 +378,6 @@ impl CollectionData {
         if !key.is_tracked() {
             return false;
         }
-        let family_names = self.track_parley_ops.then(|| self.resolve_names(&ids));
         let entry = self.fallbacks.entry(key.script()).or_default();
         if key.is_default() {
             let list = entry.default.get_or_insert_with(Vec::new);
@@ -419,21 +391,10 @@ impl CollectionData {
                 entry.others.push((locale, ids));
             }
         }
-        if let Some(family_names) = family_names {
-            self.pending_ops.push(if do_set {
-                PendingOp::SetFallbacks { key, family_names }
-            } else {
-                PendingOp::AppendFallbacks { key, family_names }
-            });
-        }
         true
     }
 
     fn set_generic_families(&mut self, generic: GenericFamily, ids: Vec<FamilyId>) {
-        if self.track_parley_ops {
-            let family_names = self.resolve_names(&ids);
-            self.pending_ops.push(PendingOp::SetGenericFamilies { generic, family_names });
-        }
         self.generics[generic.index()] = ids;
     }
 
@@ -473,13 +434,14 @@ impl CollectionData {
                         + p.others.iter().map(|(_, v)| v.capacity() * 4).sum::<usize>()
                 })
                 .sum::<usize>();
-        map_bytes + fam_vec + fam_inner + gen_bytes + fb_bytes
+        let blob_map = (self.blobs.capacity() + self.retired_blobs.capacity())
+            * (std::mem::size_of::<(u64, FontBlob)>() + 1);
+        map_bytes + fam_vec + fam_inner + gen_bytes + fb_bytes + blob_map
     }
 }
 
 struct SharedCollectionInner {
     data: RwLock<CollectionData>,
-    has_pending_ops: AtomicBool,
     family_count: AtomicUsize,
 }
 
@@ -520,25 +482,14 @@ impl FontCollection {
         Self { storage: CollectionStorage::Private(Arc::new(CollectionData::default())) }
     }
 
-    pub(crate) fn new_for_parley_sync() -> Self {
-        Self {
-            storage: CollectionStorage::Private(Arc::new(CollectionData {
-                track_parley_ops: true,
-                ..CollectionData::default()
-            })),
-        }
-    }
-
     /// Promotes a private collection into a live shared collection so all future clones observe
     /// mutations immediately across windows and threads.
     pub fn make_shared(&mut self) {
         if let CollectionStorage::Private(arc) = &self.storage {
             let data = (**arc).clone();
-            let has_pending = !data.pending_ops.is_empty();
             let count = data.families.len();
             self.storage = CollectionStorage::Shared(Arc::new(SharedCollectionInner {
                 data: RwLock::new(data),
-                has_pending_ops: AtomicBool::new(has_pending),
                 family_count: AtomicUsize::new(count),
             }));
         }
@@ -565,9 +516,6 @@ impl FontCollection {
             CollectionStorage::Shared(shared) => {
                 let mut guard = shared.data.write().unwrap_or_else(|e| e.into_inner());
                 let res = f(&mut guard);
-                if !guard.pending_ops.is_empty() {
-                    shared.has_pending_ops.store(true, Ordering::Release);
-                }
                 shared.family_count.store(guard.families.len(), Ordering::Release);
                 res
             }
@@ -745,32 +693,45 @@ impl FontCollection {
         self.with_read(CollectionData::heap_bytes)
     }
 
-    /// Lock-free check for whether mutations are waiting to sync into `parley::FontContext`.
-    #[inline]
-    pub(crate) fn has_pending_ops(&self) -> bool {
-        match &self.storage {
-            CollectionStorage::Private(arc) => !arc.pending_ops.is_empty(),
-            CollectionStorage::Shared(shared) => shared.has_pending_ops.load(Ordering::Acquire),
-        }
+    /// Returns the registered (or retired-but-still-live) [`FontBlob`] matching `blob_id`.
+    pub fn blob_by_id(&self, blob_id: u64) -> Option<FontBlob> {
+        self.with_read(|d| {
+            d.blobs
+                .get(&blob_id)
+                .or_else(|| d.retired_blobs.get(&blob_id))
+                .cloned()
+        })
     }
 
-    /// Drains pending mutations while keeping `has_pending_ops` set on shared collections until
-    /// `finish_parley_sync` runs after Parley replay finishes under `parley_sync_lock`.
-    pub(crate) fn take_pending_ops(&mut self) -> Vec<PendingOp> {
-        if !self.has_pending_ops() {
-            return Vec::new();
-        }
-        self.with_write(|d| std::mem::take(&mut d.pending_ops))
+    /// Whether any replaced/unregistered font blobs are retained pending atlas reset or trim.
+    pub(crate) fn has_retired_blobs(&self) -> bool {
+        self.with_read(|d| !d.retired_blobs.is_empty())
     }
 
-    /// Clears `has_pending_ops` after Parley replay completes under `parley_sync_lock`.
-    pub(crate) fn finish_parley_sync(&self) {
-        if let CollectionStorage::Shared(shared) = &self.storage {
-            let guard = shared.data.read().unwrap_or_else(|e| e.into_inner());
-            if guard.pending_ops.is_empty() {
-                shared.has_pending_ops.store(false, Ordering::Release);
+    /// Prunes retired font blobs no longer referenced by `live` atlas/color/outline font IDs.
+    pub(crate) fn retain_retired_blobs(&mut self, live: &FxHashSet<u64>) {
+        if !self.has_retired_blobs() {
+            return;
+        }
+        self.with_write(|d| {
+            if d.retired_blobs.is_empty() {
+                return;
             }
+            d.retired_blobs.retain(|id, _| live.contains(id));
+            if d.retired_blobs.is_empty() {
+                d.retired_blobs = FxHashMap::default();
+            }
+        });
+    }
+
+    /// Drops all retired font blobs after a full atlas reset/clear.
+    pub(crate) fn clear_retired_blobs(&mut self) {
+        if !self.has_retired_blobs() {
+            return;
         }
+        self.with_write(|d| {
+            d.retired_blobs = FxHashMap::default();
+        });
     }
 }
 

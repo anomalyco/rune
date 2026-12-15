@@ -435,7 +435,7 @@ mod unix_platform {
         static FC: OnceLock<Option<FcLib>> = OnceLock::new();
         FC.get_or_init(|| {
             // SAFETY: sonames are static NUL-terminated C strings. The handle stays open for the
-            // lifetime of the process because fontconfig keeps internal global state and `fontique`
+            // lifetime of the process because fontconfig keeps internal global state and Rune's font collection
             // already loads the same shared library.
             let handle = unsafe {
                 let h = libc::dlopen(c"libfontconfig.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);

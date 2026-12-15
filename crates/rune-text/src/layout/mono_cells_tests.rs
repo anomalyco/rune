@@ -1,6 +1,6 @@
 use std::num::NonZeroU8;
 
-use parley::Affinity;
+use crate::Affinity;
 use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 

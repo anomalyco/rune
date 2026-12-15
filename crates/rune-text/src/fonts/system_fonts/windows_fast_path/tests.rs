@@ -4,7 +4,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use crate::PositionedItem;
-use parley::fontique::Language;
+use crate::fonts::locale::Language;
 use crate::fonts::locale::{FallbackKey, Script};
 use rune_core::tok::TextStyle;
 use skrifa::{FontRef, MetadataProvider, string::StringId};

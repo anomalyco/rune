@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use parley::layout::Affinity;
+use crate::Affinity;
 
 use super::*;
 
@@ -251,7 +251,7 @@ fn filled_repeated_lines_match_cold_non_deferred_parity_and_isolate_snapshots() 
     ts_fb.set_glyph_inks(Color::WHITE, &[]);
     let mut quads = Vec::new();
     ts_fb.glyphs_in_band_cached(&pl_part.paragraphs[4].layout, [0.0, 0.0], 1.0, false, f32::NEG_INFINITY..f32::INFINITY, &mut quads);
-    assert_eq!(ts_fb.glyph_cache.len(), 1);
+    assert!(pl_part.paragraphs[4].layout.has_inline_mask_stamp());
     let mut prepended: Vec<String> = (0..10).map(|i| format!("inserted banner {i}")).collect();
     let mut fb_lines = lines.clone();
     fb_lines[4] = "INFO superseded first shared row".to_owned();
@@ -263,11 +263,11 @@ fn filled_repeated_lines_match_cold_non_deferred_parity_and_isolate_snapshots() 
         1.0,
         Some(640.0),
         Alignment::Start,
-        Some(&TextLayout::Paragraphs(pl_part)),
+        Some(&TextLayout::Paragraphs(pl_part.clone())),
     ));
     assert!(rebuilt.waiting());
     assert_eq!(rebuilt.cache_cost_fast(), rebuilt.cache_cost_parts_uncounted().0, "fallback rebuild cost_stats parity");
-    assert_eq!(ts_fb.glyph_cache.len(), 1, "retire_superseded must not evict glyph quads of surviving shared siblings");
+    assert!(pl_part.paragraphs[4].layout.has_inline_mask_stamp(), "surviving shared siblings keep inline glyph masks");
 }
 
 #[test]

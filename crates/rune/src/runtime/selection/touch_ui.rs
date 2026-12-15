@@ -129,7 +129,7 @@ impl RuntimeCore {
         }
         let clip = self.node_visible_clip(i, Some(rect));
         let zoom = self.host.zoom.k;
-        let anchor_at = |byte: usize, affinity: parley::Affinity| -> HandleAnchor {
+        let anchor_at = |byte: usize, affinity: crate::text::Affinity| -> HandleAnchor {
             let bb = flow.caret(byte, affinity, 0.0);
             let x = ox + (bb.x0 as f32 / s) * z;
             let top = oy + (bb.y0 as f32 / s) * z;
@@ -144,7 +144,7 @@ impl RuntimeCore {
         let can_select_all = !inp.edit.text.is_empty();
         if a == b {
             let byte = caret_index(&inp.edit, spec.display_str(Some(inp)));
-            let start = anchor_at(byte, crate::text::affinity_to_parley(inp.edit.affinity));
+            let start = anchor_at(byte, inp.edit.affinity);
             let content_rect = if start.visible {
                 [start.x, start.top, start.x, start.bottom]
             } else {
@@ -162,8 +162,8 @@ impl RuntimeCore {
             });
         }
         let (da, db) = inp.edit.display_selection_range(a, b);
-        let start = anchor_at(da, parley::Affinity::Downstream);
-        let end = anchor_at(db, parley::Affinity::Upstream);
+        let start = anchor_at(da, crate::text::Affinity::Downstream);
+        let end = anchor_at(db, crate::text::Affinity::Upstream);
         let mut content: Option<[f32; 4]> = None;
         for (bb, _) in flow.range_boxes(da, db, true) {
             let r = [
@@ -205,8 +205,8 @@ impl RuntimeCore {
         } else {
             ((f, sel.focus), (h, sel.anchor))
         };
-        let start = self.selectable_end_anchor(start_end, start_byte, parley::Affinity::Downstream);
-        let end = self.selectable_end_anchor(end_end, end_byte, parley::Affinity::Upstream);
+        let start = self.selectable_end_anchor(start_end, start_byte, crate::text::Affinity::Downstream);
+        let end = self.selectable_end_anchor(end_end, end_byte, crate::text::Affinity::Upstream);
         let zoom = self.host.zoom.k;
         let mut content: Option<[f32; 4]> = None;
         for (i, a, b) in self.selection_ranges() {
@@ -230,7 +230,7 @@ impl RuntimeCore {
         })
     }
 
-    fn selectable_end_anchor(&self, end: EndRef, byte: usize, affinity: parley::Affinity) -> HandleAnchor {
+    fn selectable_end_anchor(&self, end: EndRef, byte: usize, affinity: crate::text::Affinity) -> HandleAnchor {
         let EndRef::Mounted(i) = end else {
             return HandleAnchor::hidden();
         };

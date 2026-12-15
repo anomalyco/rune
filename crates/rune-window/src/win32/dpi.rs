@@ -13,10 +13,10 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI, PROCESS_PER_MONITOR_DPI_AWARE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, IsProcessDPIAware, IsZoomed, MINMAXINFO, SM_CXFRAME,
-    SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
-    SYSTEM_METRICS_INDEX, SetWindowPos, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT,
-    WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+    GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, IsProcessDPIAware, IsZoomed,
+    MINMAXINFO, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOZORDER, SYSTEM_METRICS_INDEX, SetWindowPos, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+    WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
 };
 
 use crate::dpi::PhysicalSize;
@@ -26,7 +26,7 @@ use super::dll;
 use super::event_loop::InternalEvent;
 use super::state::{WindowFlags, WindowState};
 use super::wndproc::{ProcResult, WindowData, should_refit_maximized_on_dpi_change};
-use super::{WindowArea, loword};
+use super::{WindowArea, is_maximized, loword};
 
 /// Standard Windows 100% scale DPI (`96`).
 pub(crate) const BASE_DPI: u32 = 96;
@@ -279,7 +279,7 @@ pub(crate) unsafe fn handle_dpichanged(
     });
 }
 
-/// Applies `resize_increments` snapping clamped to `[min_size, max_size]` during `WM_SIZING`.
+/// Applies `content_aspect_ratio` or `resize_increments` clamping during `WM_SIZING`.
 pub(crate) unsafe fn handle_sizing(
     window: HWND,
     wparam: WPARAM,
@@ -291,7 +291,7 @@ pub(crate) unsafe fn handle_sizing(
         half_one - (value - (inc - half_one)) % inc
     }
 
-    let (inc, flags, min_size, max_size) = {
+    let (aspect_ratio, inc, flags, min_size, max_size) = {
         let state = userdata.window_state_lock();
         let scale = state.scale_factor;
         let inc = state
@@ -299,12 +299,47 @@ pub(crate) unsafe fn handle_sizing(
             .map(|s| s.to_physical::<i32>(scale))
             .filter(|s| s.width > 0 && s.height > 0);
         (
+            state.content_aspect_ratio,
             inc,
             state.window_flags,
             state.min_size.map(|s| s.to_physical::<i32>(scale)),
             state.max_size.map(|s| s.to_physical::<i32>(scale)),
         )
     };
+
+    if let Some(ratio) = aspect_ratio
+        && ratio.0.is_finite()
+        && ratio.1.is_finite()
+        && ratio.0 > 0.0
+        && ratio.1 > 0.0
+        && lparam.0 != 0
+        && (WMSZ_LEFT..=WMSZ_BOTTOMRIGHT).contains(&(wparam.0 as u32))
+        && !is_maximized(window)
+    {
+        let (mut wr, mut cr) = (RECT::default(), RECT::default());
+        // SAFETY: queries outer and client rects of live `window` on this UI thread.
+        if unsafe { GetWindowRect(window, &mut wr).is_ok() && GetClientRect(window, &mut cr).is_ok() } {
+            let chrome_w = ((wr.right - wr.left) - (cr.right - cr.left)).max(0);
+            let chrome_h = ((wr.bottom - wr.top) - (cr.bottom - cr.top)).max(0);
+            let min_c = min_size.map(|s| (s.width.max(1), s.height.max(1)));
+            let max_c = max_size.map(|s| (s.width.max(1), s.height.max(1)));
+            let rect_ptr = std::ptr::with_exposed_provenance_mut::<RECT>(lparam.0 as usize);
+            // SAFETY: `lparam` addresses a live `RECT` during `WM_SIZING`.
+            let old = unsafe { rect_ptr.read() };
+            let [left, top, right, bottom] = crate::platform::windows::adjust_win32_aspect_sizing_rect(
+                [old.left, old.top, old.right, old.bottom],
+                wparam.0 as u32,
+                (chrome_w, chrome_h),
+                ratio,
+                min_c,
+                max_c,
+            );
+            // SAFETY: writes adjusted bounds back to `WM_SIZING` `RECT`.
+            unsafe { rect_ptr.write(RECT { left, top, right, bottom }) };
+            return ProcResult::Value(1);
+        }
+    }
+
     let Some(inc) = inc else { return ProcResult::Value(0) };
 
     let rect_ptr = std::ptr::with_exposed_provenance_mut::<RECT>(lparam.0 as usize);

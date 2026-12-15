@@ -755,42 +755,42 @@ fn home_end_preserves_soft_wrap_affinity_on_custom_layout() {
     // From (3, Upstream) at end of visual line 0, Home lands at (0, Downstream).
     e.set_caret(3);
     e.affinity = Upstream;
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, 2));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, 2));
     e.key_in_on(&plain(Key::Home), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (0, 0, Downstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, 2));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, 2));
 
     // End from (0, Downstream) lands at (3, Upstream) and stays on visual line 0.
     e.key_in_on(&plain(Key::End), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (3, 3, Upstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, 2));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, 2));
 
     // From (3, Downstream) at start of visual line 1, Home stays on line 1 and End reaches 6.
     e.set_caret(3);
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (1, 2));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (1, 2));
     e.key_in_on(&plain(Key::Home), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (3, 3, Downstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (1, 2));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (1, 2));
     e.key_in_on(&plain(Key::End), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (6, 6, Downstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (1, 2));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (1, 2));
 
     // Shift+End from byte 1 selects 1..3 with Upstream affinity; subsequent Shift+Home stays on line 0.
     e.set_caret(1);
     e.key_in_on(&key(Key::End, shift), some_flow, KeyPlatform::Linux);
     assert_eq!((e.anchor, e.focus, e.affinity), (1, 3, Upstream));
     assert_eq!(e.selected(), "bc");
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, 2));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, 2));
     e.key_in_on(&key(Key::Home, shift), some_flow, KeyPlatform::Linux);
     assert_eq!((e.anchor, e.focus, e.affinity), (1, 0, Downstream));
     assert_eq!(e.selected(), "a");
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, 2));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, 2));
 
     // macOS Cmd+Right / Cmd+Left and Ctrl+E / Ctrl+A preserve soft-wrap affinity too.
     e.set_caret(0);
     e.key_in_on(&key(Key::Right, cmd), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (3, 3, Upstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, 2));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, 2));
     e.key_in_on(&key(Key::Left, cmd), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (0, 0, Downstream));
 
@@ -831,7 +831,7 @@ fn home_end_preserves_soft_wrap_affinity_on_custom_layout() {
     e.set_caret(1);
     e.apply_command(EditCmd::MoveToEndOfLine { extend: true }, some_flow, false, None, 10);
     assert_eq!((e.anchor, e.focus, e.affinity), (1, 3, Upstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, 2));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, 2));
     e.apply_command(EditCmd::MoveToBeginningOfLine { extend: true }, some_flow, false, None, 10);
     assert_eq!((e.anchor, e.focus, e.affinity), (1, 0, Downstream));
     e.apply_command(EditCmd::MoveToEndOfLine { extend: false }, some_flow, false, None, 10);
@@ -841,7 +841,7 @@ fn home_end_preserves_soft_wrap_affinity_on_custom_layout() {
 }
 
 #[test]
-fn home_end_preserves_soft_wrap_affinity_on_parley_layout() {
+fn home_end_preserves_soft_wrap_affinity_on_engine_layout() {
     use crate::Affinity::{Downstream, Upstream};
 
     let mut ts = TextSystem::default();
@@ -868,30 +868,30 @@ fn home_end_preserves_soft_wrap_affinity_on_parley_layout() {
     e.set_caret(0);
     e.key_in_on(&plain(Key::End), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (wrap, wrap, Upstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, total));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, total));
     e.key_in_on(&plain(Key::Home), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (0, 0, Downstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, total));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, total));
 
     // From (wrap, Downstream) on line 1, Home stays at wrap and End reaches line 1's end.
     let line1_end_aff = if total > 2 { Upstream } else { Downstream };
     e.set_caret(wrap);
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (1, total));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (1, total));
     e.key_in_on(&plain(Key::Home), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (wrap, wrap, Downstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (1, total));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (1, total));
     e.key_in_on(&plain(Key::End), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (lines[1].end, lines[1].end, line1_end_aff));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (1, total));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (1, total));
 
     // Shift+End from byte 1 selects 1..wrap with Upstream affinity; Shift+Home returns to 1..0.
     e.set_caret(1);
     e.key_in_on(&key(Key::End, shift), some_flow, KeyPlatform::Linux);
     assert_eq!((e.anchor, e.focus, e.affinity), (1, wrap, Upstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, total));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, total));
     e.key_in_on(&key(Key::Home, shift), some_flow, KeyPlatform::Linux);
     assert_eq!((e.anchor, e.focus, e.affinity), (1, 0, Downstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, total));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, total));
 
     // Cmd+Right/Cmd+Left, Ctrl+E/Ctrl+A, and EditCmd line-edge commands also preserve affinity on Parley layouts.
     e.set_caret(0);
@@ -902,10 +902,10 @@ fn home_end_preserves_soft_wrap_affinity_on_parley_layout() {
 
     e.key_in_on(&key(Key::Text("e".into()), ctrl), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (wrap, wrap, Upstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, total));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, total));
     e.key_in_on(&key(Key::Text("a".into()), ctrl), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (0, 0, Downstream));
-    assert_eq!(flow.visual_line(e.focus, rune_text::affinity_to_parley(e.affinity)), (0, total));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, total));
 
     e.apply_command(EditCmd::MoveToEndOfLine { extend: false }, some_flow, false, None, 10);
     assert_eq!((e.anchor, e.focus, e.affinity), (wrap, wrap, Upstream));

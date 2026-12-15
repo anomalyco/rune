@@ -445,7 +445,7 @@ fn byte_order_ltr_ignores_bidi_override_and_reorders_nothing() {
     // Caret x positions are monotonically non-decreasing across every char boundary.
     let mut prev_x = -1.0f32;
     for (i, _) in spoof.char_indices().chain(std::iter::once((spoof.len(), '\0'))) {
-        let c = crate::Cursor::from_byte_index(&byte_ord, i, parley::Affinity::Downstream);
+        let c = crate::Cursor::from_byte_index(&byte_ord, i, crate::Affinity::Downstream);
         let x = crate::cursor_geometry(&c, &byte_ord, 1.0).x0;
         assert!(x >= prev_x - 1e-3, "caret x regressed at byte {i}: {x} < {prev_x}");
         prev_x = x;
@@ -454,8 +454,8 @@ fn byte_order_ltr_ignores_bidi_override_and_reorders_nothing() {
     // Hit-testing midpoints of 'a', 'd', 'e', 'f' returns exact logical bytes in order.
     for ch in ['a', 'b', 'c', 'd', 'e', 'f'] {
         let b = spoof.find(ch).unwrap();
-        let x0 = crate::cursor_geometry(&crate::Cursor::from_byte_index(&byte_ord, b, parley::Affinity::Downstream), &byte_ord, 1.0).x0;
-        let x1 = crate::cursor_geometry(&crate::Cursor::from_byte_index(&byte_ord, b + 1, parley::Affinity::Downstream), &byte_ord, 1.0).x0;
+        let x0 = crate::cursor_geometry(&crate::Cursor::from_byte_index(&byte_ord, b, crate::Affinity::Downstream), &byte_ord, 1.0).x0;
+        let x1 = crate::cursor_geometry(&crate::Cursor::from_byte_index(&byte_ord, b + 1, crate::Affinity::Downstream), &byte_ord, 1.0).x0;
         assert!(x1 > x0, "char '{ch}' must have positive LTR advance: {x0}..{x1}");
         let hit = crate::cursor_from_point(&byte_ord, x0 + (x1 - x0) * 0.25, 4.0);
         assert_eq!(hit.index(), b, "clicking left quarter of '{ch}' must hit byte {b}");
@@ -532,7 +532,7 @@ fn byte_order_ltr_multi_paragraph_layout_preserves_logical_order() {
     let line2_end = content.find("\nمرحبا").unwrap();
     for (rel, _) in content[line2_start..line2_end].char_indices() {
         let byte = line2_start + rel;
-        let x = flow.caret(byte, parley::Affinity::Downstream, 1.0).x0;
+        let x = flow.caret(byte, crate::Affinity::Downstream, 1.0).x0;
         assert!(x >= prev_x - 1e-3, "line 2 caret x must not regress at byte {byte}: {x} < {prev_x}");
         prev_x = x;
     }
@@ -668,13 +668,13 @@ fn multi_paragraph_layout_honors_and_invalidates_mono_tab_columns() {
     let laid2 = ts.layout_text(&spec2, true, 1.0, Some(600.0), Alignment::Start, None);
     let laid8 = ts.layout_text(&spec8, true, 1.0, Some(600.0), Alignment::Start, Some(&laid2));
 
-    let x2 = laid2.view().caret(1, parley::Affinity::Downstream, 1.0).x0;
-    let x8 = laid8.view().caret(1, parley::Affinity::Downstream, 1.0).x0;
+    let x2 = laid2.view().caret(1, crate::Affinity::Downstream, 1.0).x0;
+    let x8 = laid8.view().caret(1, crate::Affinity::Downstream, 1.0).x0;
     assert!(x8 > x2 * 3.5, "tab=8 caret x ({x8}) must be ~4x tab=2 caret x ({x2}) even when reusing prev layout");
 
     let line2_byte = content.find("second").unwrap();
-    let x2_b = laid2.view().caret(line2_byte, parley::Affinity::Downstream, 1.0).x0;
-    let x8_b = laid8.view().caret(line2_byte, parley::Affinity::Downstream, 1.0).x0;
+    let x2_b = laid2.view().caret(line2_byte, crate::Affinity::Downstream, 1.0).x0;
+    let x8_b = laid8.view().caret(line2_byte, crate::Affinity::Downstream, 1.0).x0;
     assert!((x2 - x2_b).abs() < 0.25 && (x8 - x8_b).abs() < 0.25);
 }
 

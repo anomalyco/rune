@@ -116,8 +116,8 @@ pub fn measure_line_metrics_with(
 }
 
 /// Maximum byte length of a single streaming measurement chunk (matches
-/// `LAYOUT_CX_RESET_TEXT_BYTES` so `layout_cx_scratch` stays `Normal` and `Shaper` stays warm).
-const MAX_STREAM_CHUNK_BYTES: usize = crate::layout::cache::LAYOUT_CX_RESET_TEXT_BYTES;
+/// `OVERSIZED_SCRATCH_TEXT_BYTES` so `engine_scratch` stays warm).
+const MAX_STREAM_CHUNK_BYTES: usize = crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES;
 /// Maximum logical lines per streaming measurement chunk so `Layout<Ink>` scratch stays bounded
 /// even on newline-dense documents (`"\n".repeat(N)`).
 const MAX_STREAM_CHUNK_LINES: usize = 512;
@@ -228,7 +228,7 @@ fn stream_empty_line_height(
 
 /// Streams each visual line's UTF-8 byte range (without trailing `\r` or `\n`) and exact unrounded
 /// typographic line height in logical points without populating `TextSystem`'s layout cache or
-/// growing `parley::LayoutContext` scratch past `LAYOUT_CX_RESET_TEXT_BYTES`.
+/// growing `EngineScratch` past `OVERSIZED_SCRATCH_TEXT_BYTES`.
 ///
 /// Produces bit-identical `(range, line_height)` pairs to [`measure_line_metrics_with`] while
 /// reusing a single scoped ephemeral `Layout<Ink>` across bounded `<= 16 KiB` / `<= 512`-line
@@ -522,7 +522,7 @@ fn measure_byte_x_custom(
     if options.text_dir_value() == crate::TextDir::Fixed(crate::Flow::Rtl) {
         return None;
     }
-    let align = crate::PlainAlign::from_parley(options.alignment())?;
+    let align = crate::PlainAlign::from_alignment(options.alignment())?;
     let req = crate::TextMeasureRequest {
         display: line_text,
         style,
@@ -536,7 +536,7 @@ fn measure_byte_x_custom(
     };
     let m = measurer.layout(&req)?;
     let layout = crate::CustomTextLayout::new(m, 1.0);
-    let bb = layout.caret(at, parley::layout::Affinity::Downstream, 0.0);
+    let bb = layout.caret(at, crate::Affinity::Downstream, 0.0);
     let x = bb.x0;
     Some(if x.is_finite() { x.max(0.0) } else { 0.0 })
 }
@@ -565,7 +565,7 @@ pub fn measure_byte_x_with(
             return x;
         }
         let l = t.layout_rich_with(line_text, &[], style, 1.0, None, options);
-        let cursor = crate::layout::cursor::Cursor::from_byte_index(&l, at, parley::layout::Affinity::Downstream);
+        let cursor = crate::layout::cursor::Cursor::from_byte_index(&l, at, crate::Affinity::Downstream);
         let bb = crate::layout::cursor::cursor_geometry(&cursor, &l, 0.0);
         let x = bb.x0;
         if x.is_finite() { x.max(0.0) } else { 0.0 }
@@ -597,7 +597,7 @@ pub fn measure_byte_x_with_measurer(
     }
     with_text(|t| {
         let l = t.layout_rich_with(line_text, &[], style, 1.0, None, options);
-        let cursor = crate::layout::cursor::Cursor::from_byte_index(&l, at, parley::layout::Affinity::Downstream);
+        let cursor = crate::layout::cursor::Cursor::from_byte_index(&l, at, crate::Affinity::Downstream);
         let bb = crate::layout::cursor::cursor_geometry(&cursor, &l, 0.0);
         let x = bb.x0;
         if x.is_finite() { x.max(0.0) } else { 0.0 }

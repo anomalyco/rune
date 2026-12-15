@@ -493,6 +493,16 @@ impl Tx {
     pub fn set_keep_awake(&mut self, keep_awake: bool) {
         self.cold_mut().keep_awake = Some(keep_awake);
     }
+    /// Requests (`true`) or releases (`false`) system keyboard shortcut inhibition while this
+    /// window is focused and visible (default `false`), overriding
+    /// [`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts).
+    ///
+    /// Observe the live platform status with
+    /// [`crate::Cx::shortcuts_inhibit_status`] and read the requested toggle with
+    /// [`WindowHandle::inhibits_shortcuts`](crate::WindowHandle::inhibits_shortcuts).
+    pub fn set_inhibit_shortcuts(&mut self, inhibit: bool) {
+        self.cold_mut().inhibit_shortcuts = Some(inhibit);
+    }
 
     /// Updates per-screen mobile system chrome preferences (supported orientations, status bar
     /// visibility and style, home indicator auto-hide, and deferred system-gesture edges); the

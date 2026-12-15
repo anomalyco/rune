@@ -312,14 +312,14 @@ impl crate::TextSystem {
         fn matches_list(
             collection: &FontCollection,
             aliases: &crate::fonts::aliases::FamilyAliases,
-            list: Vec<parley::FontFamilyName<'_>>,
+            list: Vec<crate::fonts::css::FontFamilyName<'_>>,
             family_key: &str,
         ) -> bool {
             list.into_iter().any(|f| match f {
-                parley::FontFamilyName::Named(name) => {
+                crate::fonts::css::FontFamilyName::Named(name) => {
                     matches_name(collection, aliases, name.as_ref(), family_key)
                 }
-                parley::FontFamilyName::Generic(_) => false,
+                crate::fonts::css::FontFamilyName::Generic(_) => false,
             })
         }
 

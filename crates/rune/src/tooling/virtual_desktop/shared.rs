@@ -83,6 +83,7 @@ impl Window {
                 resize_anchor: spec.resize_anchor,
                 aspect_ratio: spec.aspect_ratio,
                 keep_awake: false,
+                inhibit_shortcuts: spec.inhibit_shortcuts,
                 min_size,
                 initial_gpu: None,
                 frame_sink: None,

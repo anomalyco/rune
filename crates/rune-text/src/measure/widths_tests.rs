@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use rune_core::tok::TextStyle;
 
-use crate::layout::cache::{LayoutCxScratch, take_layout_cx_resets};
+use crate::layout::cache::take_layout_cx_resets;
 use crate::measure::{lend, measure_line_heights_with, measure_line_metrics_with};
 use crate::{
     CaretSide, CaretStop, Direction, LineEnd, LineHeightMode, MeasuredLine, MeasuredText,
@@ -56,11 +56,7 @@ fn assert_zero_ulp_parity(
     }
 
     assert!(!ts_stream.layouts.has_ephemeral(), "{ctx}: ephemeral slot must be cleared");
-    assert_eq!(
-        ts_stream.layout_cx_scratch,
-        LayoutCxScratch::Normal,
-        "{ctx}: layout_cx_scratch must remain Normal",
-    );
+    assert!(!ts_stream.engine_scratch.is_oversized(), "{ctx}: engine_scratch must remain normal");
     assert_eq!(
         ts_stream.layouts.recycled_bytes(),
         0,
