@@ -136,7 +136,10 @@ fn main() {
                     .map(std::path::PathBuf::from)
             };
             let cfg = rune_update::apply::ApplyHostConfig::new(data_dir).with_windows(move || {
-                let product = std::env::var_os("RUNE_UPDATE_TEST_PRODUCT_JSON")
+                let product = if std::env::var_os("RUNE_UPDATE_TEST_NO_PRODUCT").is_some() {
+                    None
+                } else {
+                    std::env::var_os("RUNE_UPDATE_TEST_PRODUCT_JSON")
                     .and_then(|v| v.into_string().ok())
                     .and_then(|raw| {
                         serde_json::from_str::<rune_update::win_install::SetupMeta>(&raw).ok()
@@ -156,7 +159,8 @@ fn main() {
                         spec.feed_channel = probe_stamp_ch.clone();
                         spec.build_channel = probe_stamp_ch;
                         Some(spec)
-                    });
+                    })
+                };
                 let mut sc = rune_update::windows::supervisor::SupervisorConfig::default();
                 sc.product = product;
                 sc

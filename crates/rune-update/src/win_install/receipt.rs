@@ -1,32 +1,65 @@
 //! Per-user installer receipt (`<root>\install.json`).
 //!
-//! Records `{"app", "artifact", "channel", "method": "direct", "root"}` atomically. Verification
-//! accepts `channel == spec.feed_channel || channel == spec.build_channel` so prerelease channels
-//! (such as `beta` tracking the `dev` feed) validate cleanly.
+//! Records `{"app", "artifact", "channel", "method": "direct", "root"}` atomically, along with
+//! optional `"scheme"`, `"extra_schemes"`, and `"file_types"` entries (omitted when empty for
+//! backwards compatibility) so `--uninstall` without an explicit host [`ProductSpec`] can still
+//! remove every registered custom scheme and file association. Verification accepts
+//! `channel == spec.feed_channel || channel == spec.build_channel` so prerelease channels (such
+//! as `beta` tracking the `dev` feed) validate cleanly.
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 
-use super::product::ProductSpec;
+use serde::{Deserialize, Serialize};
+
+use super::product::{ProductSpec, WinFileAssoc};
 use super::registry;
 use super::scheme::same_path;
 
 /// Filename of the installer receipt inside the install root.
 pub const RECEIPT: &str = "install.json";
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InstallReceiptDoc {
+    app: String,
+    artifact: String,
+    channel: String,
+    method: String,
+    root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_schemes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    file_types: Vec<WinFileAssoc>,
+}
+
+/// Optional URL-scheme and file-type associations persisted inside `<root>\install.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReceiptAssociations {
+    pub scheme: Option<String>,
+    pub extra_schemes: Vec<String>,
+    pub file_types: Vec<WinFileAssoc>,
+}
+
 /// Atomically writes `install.json` into `root` for `spec`.
 pub fn write_receipt(spec: &ProductSpec, root: &Path) -> Result<(), String> {
-    let receipt = serde_json::json!({
-        "app": spec.app,
-        "artifact": spec.artifact,
-        "channel": spec.feed_channel,
-        "method": "direct",
-        "root": root.to_string_lossy(),
-    });
+    let doc = InstallReceiptDoc {
+        app: spec.app.clone(),
+        artifact: spec.artifact.clone(),
+        channel: spec.feed_channel.clone(),
+        method: "direct".to_owned(),
+        root: root.to_string_lossy().into_owned(),
+        scheme: (!spec.scheme.is_empty()).then(|| spec.scheme.clone()),
+        extra_schemes: spec.extra_schemes.clone(),
+        file_types: spec.file_types.clone(),
+    };
+    let json = serde_json::to_string(&doc)
+        .map_err(|e| format!("couldn't serialize {RECEIPT}: {e}"))?;
     let path = root.join(RECEIPT);
     let partial = root.join(format!("{RECEIPT}.partial"));
-    std::fs::write(&partial, receipt.to_string())
+    std::fs::write(&partial, json)
         .and_then(|()| std::fs::rename(&partial, &path))
         .map_err(|e| {
             std::fs::remove_file(&partial).ok();
@@ -68,6 +101,17 @@ pub fn read_receipt_fields(root: &Path) -> Option<(String, String, String)> {
             .map(str::to_owned)
     };
     Some((field("app")?, field("artifact")?, field("channel")?))
+}
+
+/// Reads optional `scheme`, `extra_schemes`, and `file_types` recorded in `<root>\install.json`.
+pub fn read_receipt_associations(root: &Path) -> Option<ReceiptAssociations> {
+    let bytes = std::fs::read(root.join(RECEIPT)).ok()?;
+    let doc: InstallReceiptDoc = serde_json::from_slice(&bytes).ok()?;
+    Some(ReceiptAssociations {
+        scheme: doc.scheme.filter(|s| !s.trim().is_empty()),
+        extra_schemes: doc.extra_schemes,
+        file_types: doc.file_types,
+    })
 }
 
 /// Returns `true` when an `HKCU\...\Uninstall` entry for `spec`'s family points at `root`.

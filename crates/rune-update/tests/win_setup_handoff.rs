@@ -492,3 +492,93 @@ fn unregister_preserves_other_install_roots_uninstall_and_toast_identity_and_par
         );
     }
 }
+#[test]
+fn uninstall_without_explicit_product_spec_hydrates_and_removes_schemes_and_file_assocs() {
+    let env = IsolatedEnv::new("no-spec-uninstall");
+    let exe_name = "acme-app.exe";
+    let install_root = env.sandbox.join("Programs").join("AcmeHydrate");
+
+    let v1_exe = env.sandbox.join("build-hydrate").join(exe_name);
+    let v1_bytes = build_stamped_exe(&v1_exe, "1.0.0");
+    let payload_zip = build_test_zip(&[(exe_name, &v1_bytes)]);
+
+    let spec = make_product_spec(exe_name, "1.0.0");
+    let meta = SetupMeta::from_product(&spec);
+    let mut setup_bytes = std::fs::read(probe_bin()).expect("read probe binary");
+    append_overlay(&mut setup_bytes, &payload_zip, &meta).expect("append overlay");
+    let setup_exe = env.sandbox.join("acme-hydrate-setup.exe");
+    std::fs::write(&setup_exe, &setup_bytes).expect("write setup.exe");
+
+    let mut install_cmd = Command::new(&setup_exe);
+    env.apply_env(&mut install_cmd);
+    let install_out = install_cmd
+        .arg("--root")
+        .arg(&install_root)
+        .arg("--no-launch")
+        .arg("--quiet")
+        .output()
+        .expect("run setup.exe");
+    assert!(
+        install_out.status.success(),
+        "setup.exe failed: {}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+
+    // Seed a foreign ProgID on `.acmedoc` to prove ownership filtering still holds.
+    CURRENT_USER
+        .create(format!(r"{}\.acmedoc\OpenWithProgids", env.classes_key))
+        .unwrap()
+        .set_string("foreign.viewer.doc", "")
+        .unwrap();
+
+    // Confirm install.json persisted extra_schemes and file_types and that registry has them.
+    let receipt_val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(install_root.join(RECEIPT)).unwrap()).unwrap();
+    assert_eq!(receipt_val["scheme"], "acme-primary");
+    assert_eq!(receipt_val["extra_schemes"], serde_json::json!(["acme-secondary"]));
+    assert_eq!(receipt_val["file_types"][0]["ext"], "acmedoc");
+    assert!(assoc::scheme_command_under(&env.classes_key, "acme-primary").is_some());
+    assert!(assoc::scheme_command_under(&env.classes_key, "acme-secondary").is_some());
+    assert!(assoc::has_open_with_progid_under(
+        &env.classes_key,
+        "acmedoc",
+        "test.acme.winsetup.doc"
+    ));
+
+    // Invoke --uninstall with NO explicit ProductSpec (RUNE_UPDATE_TEST_NO_PRODUCT=1):
+    // registry::find_product_by_root_under must hydrate schemes + file_types from install.json!
+    let installed_exe = install_root.join(exe_name);
+    let mut uninstall_cmd = Command::new(&installed_exe);
+    env.apply_env(&mut uninstall_cmd);
+    let uninstall_out = uninstall_cmd
+        .env("RUNE_UPDATE_TEST_NO_PRODUCT", "1")
+        .env_remove("RUNE_UPDATE_TEST_PRODUCT_JSON")
+        .args(["--uninstall", "--quiet"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run --uninstall without ProductSpec");
+    assert!(
+        uninstall_out.status.success(),
+        "--uninstall without ProductSpec failed: {}",
+        String::from_utf8_lossy(&uninstall_out.stderr)
+    );
+
+    assert!(
+        wait_until_gone(&install_root, Duration::from_secs(15)),
+        "install_root {} was not removed",
+        install_root.display()
+    );
+    assert!(registry::entry_root_under(&env.uninstall_key, &spec.app_id).is_none());
+    assert!(assoc::scheme_command_under(&env.classes_key, "acme-primary").is_none());
+    assert!(assoc::scheme_command_under(&env.classes_key, "acme-secondary").is_none());
+    assert!(assoc::prog_id_command_under(&env.classes_key, "test.acme.winsetup.doc").is_none());
+    assert!(!assoc::has_open_with_progid_under(
+        &env.classes_key,
+        "acmedoc",
+        "test.acme.winsetup.doc"
+    ));
+    assert!(
+        assoc::has_open_with_progid_under(&env.classes_key, "acmedoc", "foreign.viewer.doc"),
+        "foreign OpenWithProgids entry must remain untouched"
+    );
+}

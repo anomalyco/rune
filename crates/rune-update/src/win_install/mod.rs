@@ -15,9 +15,12 @@
 //!    directory validated by [`InstallLocation::resolve`] that never overlaps protected Windows or
 //!    user-data folders).
 //! 2. **Atomic install receipt (`<root>\install.json`):** Written via `install.json.partial` +
-//!    atomic rename with schema:
-//!    `{"app": "<slug>", "artifact": "<artifact>", "channel": "<feed_channel>", "method": "direct", "root": "<root>"}`.
-//!    Verification accepts `channel == feed_channel || channel == build_channel` and
+//!    atomic rename with required schema:
+//!    `{"app": "<slug>", "artifact": "<artifact>", "channel": "<feed_channel>", "method": "direct", "root": "<root>"}`
+//!    plus optional backwards-compatible `"scheme"`, `"extra_schemes"`, and `"file_types"` fields
+//!    (omitted when empty) so `--uninstall` without an explicit host [`ProductSpec`] removes every
+//!    registered custom URL scheme and file association. Verification accepts
+//!    `channel == feed_channel || channel == build_channel` and
 //!    `artifact == spec.artifact || spec.accepted_artifacts.contains(artifact)`.
 //! 3. **Apps & features Uninstall entry:**
 //!    `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\<app_id>` carrying `DisplayName`,
