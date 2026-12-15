@@ -139,6 +139,9 @@ pub(in crate::platform::ios) trait IosApp {
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit);
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget);
     fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame>;
+    /// Runs a non-drawing background `poll` turn (zero Metal / layout work) and returns
+    /// `(dirty, wake_after_secs)` from `poll_wake_deadline`.
+    fn background_tick(&mut self) -> (bool, Option<f64>);
     /// Drains queued remote-notification callbacks without drawing or touching Metal (used when
     /// UIKit wakes the app in the background for a silent push or APNs token callback).
     fn drain_background_remote_notifications(&mut self);
@@ -156,7 +159,7 @@ pub(in crate::platform::ios) trait IosApp {
     #[cfg(feature = "accessibility")]
     fn send_escape(&mut self) -> bool;
     #[cfg(feature = "accessibility")]
-    fn perform_magic_tap(&mut self, target: Option<accesskit::NodeId>) -> bool;
+    fn perform_magic_tap(&mut self, target: Option<rune_a11y::NodeId>) -> bool;
     fn take_file_dialog(&mut self) -> Option<IosModalPick>;
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
     fn cancel_file_dialogs(&mut self);

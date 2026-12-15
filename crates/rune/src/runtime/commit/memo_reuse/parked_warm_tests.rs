@@ -869,3 +869,66 @@ fn selected_row_reveal_fails_closed_on_warm_virtual_list_return() {
         "reveal_selected virtual list must fail closed so note_selected_row runs"
     );
 }
+
+#[test]
+fn overflowing_scroll_panel_preserves_cold_final_compact_cache_across_park_and_splice() {
+    struct State {
+        use_memo: bool,
+        tab: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let tab = s.tab;
+        let pane = maybe_memo(s.use_memo, format!("cold-final-tab-{tab}"), tab, || {
+            let cards = (0..18).map(|i| {
+                row()
+                    .key(format!("row-{i}"))
+                    .w_full()
+                    .h(48.0)
+                    .padding(6.0)
+                    .child(text(format!("Overflow tab {tab} row {i}")).key("lbl"))
+            });
+            col()
+                .w_full()
+                .h(180.0)
+                .scroll(ScrollSpec::default())
+                .children(cards)
+        });
+        col().key("root").w_full().h_full().child(pane)
+    }
+
+    let mut rt_m = Runtime::new(
+        State { use_memo: true, tab: 0 },
+        view,
+        (360.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_f = Runtime::new(
+        State { use_memo: false, tab: 0 },
+        view,
+        (360.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt_m.frame(0.0);
+    rt_f.frame(0.0);
+    assert_parity(&rt_m, &rt_f, "cold-final-init");
+
+    for next_tab in [1usize, 0usize] {
+        for rt in [&mut rt_m, &mut rt_f] {
+            rt.update(|s, tx| {
+                tx.instant();
+                s.tab = next_tab;
+            });
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    assert_parity(&rt_m, &rt_f, "cold-final-return");
+    assert_eq!(rt_m.commit.memo.parked.splice_count(), 1);
+    #[cfg(not(feature = "baseline-taffy"))]
+    assert!(
+        rt_m.stats.layout_solver_visits < rt_f.stats.layout_solver_visits / 2,
+        "overflowing scroll panel must retain cold_final CompactCache (memo={} vs fresh={})",
+        rt_m.stats.layout_solver_visits,
+        rt_f.stats.layout_solver_visits
+    );
+}

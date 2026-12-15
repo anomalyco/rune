@@ -249,7 +249,7 @@ impl NodeIndex {
             }
             self.slots.shrink_to(target_slots.max(64));
             let ov_cap = (self.overflow.len().saturating_mul(2)).max(16);
-            if self.overflow.capacity() > ov_cap {
+            if self.overflow.capacity() > crate::runtime::hash_usable_cap(ov_cap) {
                 self.overflow.shrink_to(ov_cap);
             }
         }

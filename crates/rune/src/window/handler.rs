@@ -263,9 +263,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 WakeEvent::DisplaysChanged => {
                     this.display_watch.refresh(event_loop);
                     #[cfg(target_os = "windows")]
-                    for host in this.hosts.iter_mut().flatten() {
-                        if let Some(window_host) = host.as_inspect_host() {
-                            window_host.revalidate_surface();
+                    {
+                        crate::platform::win32::compositor_clock::notify_display_change();
+                        for host in this.hosts.iter_mut().flatten() {
+                            if let Some(window_host) = host.as_inspect_host() {
+                                window_host.revalidate_surface();
+                            }
                         }
                     }
                     this.cleanup(event_loop);

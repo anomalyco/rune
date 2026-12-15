@@ -6,7 +6,7 @@ license.workspace = true
 description = "Video and audio playback, zero-copy native surfaces (IOSurface, D3D shared textures, Linux dmabufs), and audio recording for Rune."
 
 [features]
-default = ["macos-media", "metal-backend", "web-video", "wgpu-metal-fallback", "windows-media", "rune-gpu/default"]
+default = ["ios-media", "macos-media", "metal-backend", "web-video", "wgpu-metal-fallback", "windows-media", "rune-gpu/default"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
 # windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
@@ -24,18 +24,27 @@ audio-decode = [
     "symphonia?/vorbis",
     "symphonia?/wav",
 ]
+# iOS: video playback (`Player`), media probing (`probe_media`), and thumbnail extraction
+# (`Thumbnails`) via AVFoundation and CoreMedia. Off, those operations report unsupported
+# (like platforms without a native media backend). Shares the optional `dispatch2`,
+# `objc2-av-foundation`, and `objc2-core-media` dependencies with `macos-media` (so those
+# crates are only omitted when both features are off; iOS `voice` also links `AVFoundation`
+# independently for `AVAudioSession`). No effect on other platforms.
+ios-media = ["dep:dispatch2", "dep:objc2-av-foundation", "dep:objc2-core-media"]
 # macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off,
-# AVFoundation and CoreMedia are not linked and those operations report unsupported (like
-# platforms without a native media backend). No effect on other platforms.
+# those operations report unsupported (like platforms without a native media backend). Shares
+# the optional `dispatch2`, `objc2-av-foundation`, and `objc2-core-media` dependencies with
+# `ios-media` (so those crates are only omitted when both features are off). No effect on other
+# platforms.
 macos-media = ["dep:dispatch2", "dep:objc2-av-foundation", "dep:objc2-core-media"]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-gpu/metal-backend"]
-# Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
-# can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off by
-# default so minimal builds avoid compiling symphonia and opuscule; those clips fail at once with
-# a clear message until enabled.
-ogg-audio = ["macos-media", "dep:symphonia", "dep:opuscule"]
+# Opt-in macOS and iOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which
+# AVFoundation can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the
+# PCM. Off by default so minimal builds avoid compiling symphonia and opuscule; those clips fail
+# at once with a clear message until enabled.
+ogg-audio = ["ios-media", "macos-media", "dep:symphonia", "dep:opuscule"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and upload decoded video frames into a pooled `Rgba8Unorm` GPU texture via
 # `Queue::copy_external_image_to_texture` (WebGPU and WebGL2). Off (for example with
@@ -43,7 +52,7 @@ ogg-audio = ["macos-media", "dep:symphonia", "dep:opuscule"]
 # `web-sys` media bindings are omitted, and `Player` fails as unsupported. No effect on native.
 web-video = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
 # macOS and iOS: enable `wgpu/metal` (`wgpu-hal/metal`) interop alongside `metal-backend`.
-wgpu-metal-fallback = ["wgpu/metal", "rune-gpu/wgpu-metal-fallback"]
+wgpu-metal-fallback = ["rune-gpu/wgpu-metal-fallback"]
 # Windows: video/audio playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), WASAPI audio output/input (`AudioOutput`, `AudioInputStream`), and microphone
 # recording (`Recorder`) via Media Foundation and WASAPI. Off (for example with
@@ -58,7 +67,6 @@ rune-core = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-staging = { workspace = true }
-wgpu = { workspace = true, features = ["std", "wgsl"] }
 # Pure-Rust audio demuxers and decoders (`audio-decode` / `ogg-audio`).
 symphonia = { version = "0.5.5", optional = true, default-features = false, features = ["ogg", "vorbis", "mkv"] }
 opuscule = { version = "0.2.2", optional = true }
@@ -70,21 +78,15 @@ js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }
 web-sys = { workspace = true, optional = true, features = ["Blob", "BlobPropertyBag", "CanvasRenderingContext2d", "Document", "Element", "Event", "EventTarget", "HtmlCanvasElement", "HtmlElement", "HtmlMediaElement", "HtmlVideoElement", "ImageBitmap", "MediaError", "OffscreenCanvas", "Url", "VideoFrame", "Window"] }
-wgpu = { workspace = true, features = ["webgpu"] }
 
 
-[target.'cfg(target_os = "ios")'.dependencies]
-# Duplex voice audio (`voice`): `AVAudioSession` voice-chat mode, `NSBundle` preflight, and
-# `NSNotificationCenter` observers. All crates are already in `Cargo.lock`.
-block2 = { workspace = true }
-objc2 = { workspace = true }
-objc2-foundation = { workspace = true, features = ["std", "NSError", "NSObject", "NSString", "NSValue"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 block2 = { workspace = true }
 dispatch2 = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 objc2 = { workspace = true }
-# Video playback (`Player`) and recording (`Recorder`): AVFoundation, CoreVideo, CoreMedia and CoreGraphics.
+# Video playback (`Player`), zero-copy Metal import (`NativeSurface`), duplex voice audio
+# (`voice`), and macOS recording (`Recorder`): AVFoundation, CoreVideo, CoreMedia, CoreGraphics,
+# IOSurface, and Metal.
 objc2-av-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "AVAsset", "AVAssetImageGenerator", "AVAssetReader", "AVAssetReaderOutput", "AVAssetResourceLoader", "AVAssetTrack", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "objc2-core-video"] }
 objc2-core-foundation = { workspace = true, features = ["std", "CFData", "CFCGTypes", "CFDictionary", "CFNumber", "CFString", "objc2"] }
 objc2-core-graphics = { workspace = true, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGImage"] }
@@ -95,7 +97,6 @@ objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSData", "
 objc2-io-surface = { version = "0.3", default-features = false, features = ["std", "IOSurfaceRef", "objc2-core-foundation"] }
 objc2-metal = { workspace = true, features = ["std", "MTLAllocation", "MTLDevice", "MTLEvent", "MTLPixelFormat", "MTLResource", "MTLTexture"] }
 [target.'cfg(target_os = "windows")'.dependencies]
-wgpu = { workspace = true, features = ["dx12"] }
 # The video pass's precompiled DX12 bytecode (`native_surface::dxbc`): the WGSL's hash, and the driver's answer.
 # D3D12 shared textures (`native_surface::windows`), Media Foundation, D3D11 and WASAPI (`video::windows`):
 # COM interfaces only; their DLLs load on the first clip through `GetProcAddress`, so the import table gains nothing.
@@ -110,9 +111,6 @@ windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_Syste
 ash = "0.38"
 libc = { workspace = true }
 
-# wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
-wgpu = { workspace = true, features = ["vulkan"] }
 
 [[test]]
 name = "media_stream_macos"

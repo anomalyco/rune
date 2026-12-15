@@ -7,7 +7,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::time::Duration;
 
-use accesskit::NodeId;
+use rune_a11y::NodeId;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ClassBuilder, ProtocolObject, Sel};
@@ -15,7 +15,7 @@ use objc2::{MainThreadMarker, sel};
 use objc2_foundation::{
     NSMutableArray, NSNotification, NSNotificationCenter, NSObjectProtocol, NSString,
 };
-use rustc_hash::FxHashSet;
+use rune_core::fx::FxHashSet;
 
 use crate::a11y::ios::{IosAdapter, IosNotification, IosTraits};
 use crate::machine::Attempt;

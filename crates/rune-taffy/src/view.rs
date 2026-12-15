@@ -91,12 +91,29 @@ pub fn register_css_grid_layout() {
 #[cold]
 #[inline(never)]
 fn register_css_grid_layout_cold() {
-    CSS_GRID_HOOK.set(compute_css_grid_layout as GridLayoutFn).ok();
+    CSS_GRID_HOOK
+        .set(compute_css_grid_layout as GridLayoutFn)
+        .ok();
 }
 
 #[cfg(test)]
 pub(crate) fn css_grid_hook_registered() -> bool {
     CSS_GRID_HOOK.get().is_some()
+}
+
+#[cfg(test)]
+thread_local! {
+    static GRID_OOF_SCANNED_CHILDREN: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn grid_oof_scanned_children() -> u64 {
+    GRID_OOF_SCANNED_CHILDREN.with(core::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_grid_oof_scanned_children() {
+    GRID_OOF_SCANNED_CHILDREN.with(|c| c.set(0));
 }
 
 fn compute_css_grid_layout(
@@ -106,9 +123,7 @@ fn compute_css_grid_layout(
 ) -> LayoutOutput {
     let has_oof = view.grid_has_oof_children(node_id);
     let want_detail = view.store.retain_grid_info || has_oof;
-    if !want_detail
-        && let Some(out) = crate::grid::try_compute_grid_layout(view, node_id, inputs)
-    {
+    if !want_detail && let Some(out) = crate::grid::try_compute_grid_layout(view, node_id, inputs) {
         if out.oof_candidates.is_empty() {
             out
         } else {
@@ -229,13 +244,66 @@ where
     }
 
     #[inline]
-    fn grid_has_oof_children(&self, node_id: NodeId) -> bool {
-        let s = self.slot(node_id);
-        let start = s.child_start as usize;
-        let end = start + s.child_len() as usize;
-        self.store.curr_children[start..end]
-            .iter()
-            .any(|&child| self.store.slots[child as usize].style.position().is_out_of_flow())
+    fn grid_has_oof_children(&mut self, node_id: NodeId) -> bool {
+        let node_key = u64::from(node_id);
+        let (start, child_len) = {
+            let s = self.slot(node_id);
+            (s.child_start as usize, s.child_len() as usize)
+        };
+        if !self.store.uniform_grids.is_empty()
+            && let Some(ug) = self.store.uniform_grids.get(&node_key)
+            && ug.sig.child_count == child_len
+            && let Some(dirty_slice) = ug.dirty.dirty_slice()
+        {
+            let mut has_oof = false;
+            for &ord in dirty_slice {
+                #[cfg(test)]
+                GRID_OOF_SCANNED_CHILDREN.with(|c| c.set(c.get().wrapping_add(1)));
+                let order = ord as usize;
+                if order >= child_len {
+                    has_oof = true;
+                    break;
+                }
+                let child = self.store.curr_children[start + order];
+                if self.store.slots[child as usize]
+                    .style
+                    .position()
+                    .is_out_of_flow()
+                {
+                    has_oof = true;
+                    break;
+                }
+            }
+            if has_oof {
+                self.store.uniform_grids.remove(&node_key);
+                return self.store.curr_children[start..start + child_len]
+                    .iter()
+                    .any(|&child| {
+                        self.store.slots[child as usize]
+                            .style
+                            .position()
+                            .is_out_of_flow()
+                    });
+            }
+            return false;
+        }
+        let mut has_oof = false;
+        for &child in &self.store.curr_children[start..start + child_len] {
+            #[cfg(test)]
+            GRID_OOF_SCANNED_CHILDREN.with(|c| c.set(c.get().wrapping_add(1)));
+            if self.store.slots[child as usize]
+                .style
+                .position()
+                .is_out_of_flow()
+            {
+                has_oof = true;
+                break;
+            }
+        }
+        if has_oof && !self.store.uniform_grids.is_empty() {
+            self.store.uniform_grids.remove(&node_key);
+        }
+        has_oof
     }
 
     #[inline(always)]
@@ -328,7 +396,8 @@ where
                             }
                             Display::Flex => {
                                 view.in_whole_rows_col = whole_col;
-                                let mut r = crate::flex::compute_flexbox_layout(view, node_id, inputs);
+                                let mut r =
+                                    crate::flex::compute_flexbox_layout(view, node_id, inputs);
                                 if let Some(avail_w) = fit_row_avail
                                     && r.size.width > avail_w
                                 {
@@ -344,9 +413,7 @@ where
                                     view.container_ctx =
                                         Some(ContainerCtx::new(node_id, &min_inputs));
                                     let min_w = crate::flex::compute_flexbox_layout(
-                                        view,
-                                        node_id,
-                                        min_inputs,
+                                        view, node_id, min_inputs,
                                     )
                                     .size
                                     .width;
@@ -498,7 +565,8 @@ where
 
     #[inline(always)]
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        self.store.set_box_layout(u64::from(node_id) as usize, layout);
+        self.store
+            .set_box_layout(u64::from(node_id) as usize, layout);
     }
 
     #[inline(always)]
@@ -591,7 +659,8 @@ where
         let idx = u64::from(node_id) as usize;
         let store = &mut *self.store;
         let slot = &mut store.slots[idx];
-        slot.cache.clear(&mut slot.cache_overflow, &mut store.cache_overflows);
+        slot.cache
+            .clear(&mut slot.cache_overflow, &mut store.cache_overflows);
     }
 }
 

@@ -82,6 +82,12 @@ impl From<Script> for ScriptTag {
     }
 }
 
+impl From<super::locale::Script> for ScriptTag {
+    fn from(script: super::locale::Script) -> Self {
+        Self::new(script.to_bytes())
+    }
+}
+
 /// Canonical per-script fallback map: ISO 15924 4-byte tag -> ordered, deduplicated family names.
 #[doc(hidden)]
 pub type ScriptFallbackMap = BTreeMap<[u8; 4], Vec<String>>;
@@ -185,6 +191,7 @@ pub fn choose_script_fallback(script: ScriptTag, family: Option<&str>) {
         };
         if changed {
             chosen.epoch += 1;
+            super::families::bump_global_font_epoch();
             Some(chosen.map.clone())
         } else {
             None
@@ -204,6 +211,7 @@ pub fn choose_script_fallbacks(map: ScriptFallbackMap) {
         }
         chosen.epoch += 1;
         chosen.map = map;
+        super::families::bump_global_font_epoch();
         Some(chosen.map.clone())
     });
     if let Some(map) = updated {
@@ -215,6 +223,7 @@ pub(crate) fn chosen_snapshot() -> (u64, ScriptFallbackMap) {
     CHOSEN_SCRIPTS.with_borrow(|c| (c.epoch, c.map.clone()))
 }
 
+#[inline]
 pub(crate) fn chosen_epoch() -> u64 {
     CHOSEN_SCRIPTS.with_borrow(|c| c.epoch)
 }

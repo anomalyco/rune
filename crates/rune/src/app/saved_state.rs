@@ -758,11 +758,16 @@ impl<S: 'static> crate::App<S> {
             state,
             viewport,
             env,
-            Arc::new(|| {}),
+            noop_waker(),
             Some(config),
         );
         SavedStateRuntime { runtime, hooks }
     }
+}
+
+#[inline(never)]
+fn noop_waker() -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(|| {})
 }
 
 #[cfg(test)]

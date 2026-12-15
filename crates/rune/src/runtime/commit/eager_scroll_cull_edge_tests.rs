@@ -529,3 +529,238 @@ fn incremental_cull_cache_reuses_row_spans_across_mutation_focus_swap_and_scroll
         );
     }
 }
+
+#[test]
+fn eager_auto_height_nowrap_grid_rows_activate_scroll_cull_and_match_unculled_parity() {
+    #[derive(Clone)]
+    struct State {
+        active: usize,
+    }
+    const ROWS: usize = 90;
+    const COLS: usize = 8;
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        col().w_full().h_full().fill(BG).child(
+            col()
+                .key("grid-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .key("grid-eager")
+                        .gap(2.0)
+                        .children((0..ROWS).map(|r| {
+                            let base = r * COLS;
+                            // Auto-height NoWrap Row whose height is derived from fixed 28pt cells.
+                            row()
+                                .key(format!("gr-{r}"))
+                                .gap(2.0)
+                                .children((0..COLS).map(|c| {
+                                    let idx = base + c;
+                                    row()
+                                        .key(format!("g-{idx}"))
+                                        .size(64.0, 28.0)
+                                        .px(4.0)
+                                        .center_y()
+                                        .fill(if idx == s.active { ROW_B } else { ROW_A })
+                                        .child(
+                                            text(format!("R{r}C{c}"))
+                                                .font(font)
+                                                .color(Color::WHITE)
+                                                .truncate(),
+                                        )
+                                }))
+                        })),
+                ),
+        )
+    }
+
+    let env = Env::new(true, 1.0);
+    let mut culled = Runtime::new(State { active: 0 }, view, (600.0, 240.0), env);
+    culled.set_paint_keep_strict(true);
+    let mut reference = Runtime::new(State { active: 0 }, view, (600.0, 240.0), env);
+    reference
+        .core_mut()
+        .commit
+        .eager_scroll_cull
+        .disable_for_test = true;
+
+    culled.frame(0.0);
+    reference.frame(0.0);
+    assert!(
+        !culled
+            .core()
+            .commit
+            .eager_scroll_cull
+            .viewports()
+            .is_empty(),
+        "Auto-height NoWrap grid rows must arm ScrollCullTarget"
+    );
+    assert!(
+        culled.tree.nodes.iter().any(|n| n.deferred_offscreen()),
+        "offscreen derived-height grid rows must defer interior layout"
+    );
+    assert_eq!(
+        culled.scroll_max_f64("grid-scroll").unwrap().1.to_bits(),
+        reference.scroll_max_f64("grid-scroll").unwrap().1.to_bits(),
+        "derived-grid-f0 scroll_max"
+    );
+    assert_instances_bit_identical(culled.instances(), reference.instances(), "derived-grid-f0");
+
+    // Scroll down so previously visible rows transition to deferred (`materialize.rs:371-378`),
+    // then trigger a partial-dirty commit (exercising N-child reuse + deferred placement zeroing).
+    for (step, (scroll_y, active)) in [
+        (900.0, 0usize),
+        (900.0, 32 * COLS + 3),
+        (1800.0, 62 * COLS + 5),
+        (0.0, 2 * COLS + 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        culled.update(|s, tx| {
+            tx.instant();
+            s.active = active;
+            tx.scroll_to_y("grid-scroll", scroll_y);
+        });
+        reference.update(|s, tx| {
+            tx.instant();
+            s.active = active;
+            tx.scroll_to_y("grid-scroll", scroll_y);
+        });
+        culled.frame(DT * (step + 1) as f64);
+        reference.frame(DT * (step + 1) as f64);
+        assert_eq!(culled.paint_keep_mismatches(), 0, "step {step} paint keep");
+        assert_instances_bit_identical(
+            culled.instances(),
+            reference.instances(),
+            &format!("derived-grid-step-{step}-y{scroll_y}"),
+        );
+    }
+}
+#[test]
+fn stale_focused_descendant_in_offscreen_row_unpins_when_removed_or_disabled() {
+    const N: usize = 400;
+
+    struct State {
+        has_child_btn: bool,
+        disable_child_btn: bool,
+        disable_row_ancestor: bool,
+        read_layout: bool,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        let style = TextStyle::new(13.0, 400.0);
+        cx.web_focus();
+        if s.read_layout {
+            let _ = cx.layout("title-10");
+        }
+        let rows = (0..N).map(|i| {
+            let mut r = row()
+                .key(format!("row-{i}"))
+                .w_full()
+                .h(ROW_H)
+                .fill(if i % 2 == 0 { ROW_A } else { ROW_B })
+                .child(
+                    text(format!("Item {i:03}"))
+                        .key(format!("title-{i}"))
+                        .font(style)
+                        .color(Color::WHITE),
+                );
+            if i == 280 && s.has_child_btn {
+                r = r.disabled(s.disable_row_ancestor).child(
+                    row()
+                        .key("row-btn")
+                        .size(48.0, 24.0)
+                        .focusable(true)
+                        .on_press(|_: &mut State| {})
+                        .disabled(s.disable_child_btn),
+                );
+            }
+            r
+        });
+        col().w_full().h_full().fill(BG).child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(col().key("rows").w_full().children(rows)),
+        )
+    }
+
+    for read_layout in [false, true] {
+        let mut rt = Runtime::new(
+            State {
+                has_child_btn: true,
+                disable_child_btn: false,
+                disable_row_ancestor: false,
+                read_layout,
+            },
+            view,
+            (960.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("row-btn", true));
+        rt.frame(DT);
+        assert!(
+            rt.core().commit.eager_scroll_cull.viewports()[0]
+                .pinned_children
+                .contains(&280),
+            "read_layout={read_layout}: focused offscreen child must pin row 280"
+        );
+
+        // Disabling the focused child must unpin row 280 on the very same commit.
+        rt.update(|s, _| s.disable_child_btn = true);
+        rt.frame(2.0 * DT);
+        assert!(
+            !rt.core().commit.eager_scroll_cull.viewports()[0]
+                .pinned_children
+                .contains(&280),
+            "read_layout={read_layout}: disabling focused descendant must unpin row 280"
+        );
+
+        // Re-enable and re-focus, then disable the row ancestor: descendant must not keep row pinned.
+        rt.update(|s, tx| {
+            s.disable_child_btn = false;
+            tx.focus("row-btn", true);
+        });
+        rt.frame(3.0 * DT);
+        assert!(rt.core().commit.eager_scroll_cull.viewports()[0].pinned_children.contains(&280));
+        rt.update(|s, _| s.disable_row_ancestor = true);
+        rt.frame(4.0 * DT);
+        assert!(
+            !rt.core().commit.eager_scroll_cull.viewports()[0]
+                .pinned_children
+                .contains(&280),
+            "read_layout={read_layout}: disabling row ancestor must unpin row 280"
+        );
+
+        // Re-enable and re-focus, then remove the child entirely: row 280 must unpin cleanly.
+        rt.update(|s, tx| {
+            s.disable_row_ancestor = false;
+            tx.focus("row-btn", true);
+        });
+        rt.frame(5.0 * DT);
+        assert!(
+            rt.core().commit.eager_scroll_cull.viewports()[0]
+                .pinned_children
+                .contains(&280),
+        );
+        rt.update(|s, _| s.has_child_btn = false);
+        rt.frame(6.0 * DT);
+        assert!(
+            !rt.core().commit.eager_scroll_cull.viewports()[0]
+                .pinned_children
+                .contains(&280),
+            "read_layout={read_layout}: removing focused descendant must unpin row 280"
+        );
+    }
+}

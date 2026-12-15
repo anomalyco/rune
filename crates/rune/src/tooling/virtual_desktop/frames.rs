@@ -258,6 +258,12 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                     desk.members[i].resolve_file_dialog_files(Some(paths.clone()))
                         .map_err(|e| script_failed("file dialog", e))?;
                 }
+                Kind::FileDialogChoice(choice) => {
+                    let open = desk.focus.key().into_iter().chain(desk.z.iter().rev().copied()).find(|&i| desk.members[i].file_dialog_open());
+                    let i = open.or(desk.focus.key()).or(selected).unwrap_or(0);
+                    desk.members[i].resolve_file_dialog_choice(Some(choice.clone()))
+                        .map_err(|e| script_failed("file dialog", e))?;
+                }
                 Kind::UserPresence(res) => {
                     let open = desk.focus.key().into_iter().chain(desk.z.iter().rev().copied()).find(|&i| desk.members[i].user_presence_open());
                     let i = open.or(desk.focus.key()).or(selected).unwrap_or(0);

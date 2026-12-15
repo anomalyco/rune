@@ -293,6 +293,7 @@ impl DropShadowPipelines {
         base_bind_layout: &wgpu::BindGroupLayout,
         uber_key: Option<cache::UberKey>,
     ) -> Self {
+        rune_gpu::register_effects_metallib();
         let align = device.limits().min_uniform_buffer_offset_alignment.max(1);
         let blur_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("drop shadow blur bind layout"),

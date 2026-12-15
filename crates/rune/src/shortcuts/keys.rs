@@ -1,6 +1,9 @@
 //! Stable physical key names. Display text is a separate, layout-dependent operation.
 use super::{Shortcut, ShortcutError, parse::{ALT, CTRL, SHIFT, SUPER}};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use winit::keyboard::KeyCode as PhysicalKeyCode;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub use crate::input::mobile_key_code::KeyCode as PhysicalKeyCode;
 
 const KEYS: &[(PhysicalKeyCode, &str)] = {
     use PhysicalKeyCode::*;

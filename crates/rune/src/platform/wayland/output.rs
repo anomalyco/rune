@@ -7,7 +7,7 @@
 //! origin, and fractional scale, falling back to winit's values when `zxdg_output_manager_v1` is
 //! unavailable.
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Rotation/reflection advertised by `wl_output.geometry`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

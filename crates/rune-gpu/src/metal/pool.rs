@@ -722,7 +722,6 @@ fn empty_texture_raw() -> Arc<TextureRaw> {
             shared_storage: false,
             uses: None,
             lazy_init: None,
-            #[cfg(test)]
             zero_count: AtomicU64::new(0),
             owner: None,
             live: None,

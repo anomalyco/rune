@@ -5,6 +5,8 @@ mod drag_drop;
 #[cfg(test)]
 mod erased_extra_tests;
 #[cfg(test)]
+mod erased_setters_tests;
+#[cfg(test)]
 mod erased_tests;
 mod handles;
 #[cfg(test)]
@@ -338,7 +340,7 @@ pub(crate) fn merge_chain_flags(tx: &mut Tx, (prev_live, prev_local): (bool, boo
 }
 
 pub(crate) type A11yActionFn =
-    Rc<dyn Fn(crate::states::States<'_>, &str, accesskit::Action, &mut Tx) -> bool>;
+    Rc<dyn Fn(crate::states::States<'_>, &str, rune_a11y::Action, &mut Tx) -> bool>;
 pub(crate) type MagicTapFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx) -> bool>;
 pub(crate) type BackGestureFn = Rc<dyn Fn(crate::states::States<'_>, crate::BackGestureEvent, &mut Tx) -> bool>;
 pub(crate) type AnimCompleteFn = Rc<dyn Fn(crate::states::States<'_>, u64, bool, &mut Tx)>;

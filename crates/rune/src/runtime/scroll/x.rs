@@ -24,6 +24,7 @@ pub(in crate::runtime) use lock::{WheelLock, WheelOwner};
 /// vertical delta when non-zero), as browsers and Windows and Linux apps do for a mouse wheel.
 /// macOS turns it itself (`shift` is false there), and a delta that already has a horizontal part
 /// was turned by the system or comes from a trackpad.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn wheel_delta_routed(
     delta: winit::event::MouseScrollDelta,
     scale: f32,
@@ -209,7 +210,7 @@ impl requests::ScrollTables {
     #[inline]
     pub(super) fn wheel_began_at(&mut self, now: f64, queued: bool, pending: Option<Attempt>) {
         let active = !matches!(self.wheel_lock.owner(), WheelOwner::Unpicked { .. });
-        let os_momentum = !self.trackpad_momentum();
+        let os_momentum = !self.trackpad_momentum() || self.host_trackpad_momentum();
         self.wheel_lock
             .began(now, active, queued, pending, os_momentum);
     }
@@ -287,12 +288,14 @@ impl RuntimeCore {
     ) {
         let (x, y) = (ev.x, ev.y);
         let (dx, dy) = shift_scroll_delta(ev);
-        let synth_trackpad =
-            self.scroll.trackpad_momentum() && phased && ev.precise && !ev.notch && !ev.momentum;
+        let synth_trackpad = self.scroll.trackpad_momentum()
+            && !self.scroll.host_trackpad_momentum()
+            && phased
+            && ev.precise
+            && !ev.notch
+            && !ev.momentum;
         if synth_trackpad {
-            if ev.phase == crate::GesturePhase::Began
-                && matches!(self.scroll.trackpad_state(), scroll_trackpad::State::Idle)
-            {
+            if ev.phase == crate::GesturePhase::Began && self.scroll.trackpad_state().is_pan_idle() {
                 self.trackpad_began(self.now_clock());
             }
             if dx != 0.0 || dy != 0.0 {
@@ -317,10 +320,12 @@ impl RuntimeCore {
             }
             return;
         }
-        if dx == 0.0 && dy == 0.0 {
-            return;
+        if dx != 0.0 || dy != 0.0 {
+            self.wheel_scroll_axes(gesture, x, y, ev, phased, start);
         }
-        self.wheel_scroll_axes(gesture, x, y, ev, phased, start);
+        if phased && self.uses_host_trackpad() && ev.phase == crate::GesturePhase::Ended {
+            self.host_trackpad_ended(self.input_clock(), ev.cancelled, ev.momentum);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -336,7 +341,13 @@ impl RuntimeCore {
         self.scroll.wheel_lock.sync_gesture(gesture);
         // Without phases, a delta wholly on the other axis is another wheel turning (Shift let
         // go, a tilt, a second device), so it picks afresh rather than being dropped.
-        let Some((horizontal, dx, dy)) = self.wheel_scroll_pick(gesture, ev, phased, false, start)
+        let host_rubber = self.uses_host_trackpad()
+            && phased
+            && ev.precise
+            && !ev.notch
+            && !self.reduced_motion
+            && !self.settled;
+        let Some((horizontal, dx, dy)) = self.wheel_scroll_pick(gesture, ev, phased, host_rubber, start)
         else {
             return;
         };
@@ -487,6 +498,13 @@ impl RuntimeCore {
         phased: bool,
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) {
+        if phased
+            && !notch
+            && self.uses_host_trackpad()
+            && self.host_trackpad_wheel_x(gesture, x, y, dx, momentum, start)
+        {
+            return;
+        }
         let latched = match self.scroll.wheel_lock.owner_of(gesture) {
             Some(WheelOwner::Horizontal(id)) => Some(*id),
             _ => None,

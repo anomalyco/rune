@@ -1,0 +1,1 @@
+- **Accessibility text runs avoid per-edit over-allocation.** Text-run and long-field visual-line extraction now pre-size output and per-character buffers, reuse a single cluster scratch buffer across pieces and visual lines, and move owned `LocalLines` vectors directly into AccessKit `TextRun` nodes instead of cloning four vectors per line. (#7499)

@@ -492,7 +492,7 @@ pub(crate) fn step_logind_locked_hint(
     Some(if locked { PowerEvent::ScreenLocked } else { PowerEvent::ScreenUnlocked })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 #[allow(dead_code)] // Variants hold RAII platform watchers for their Drop impls.
 enum PlatformPowerWatch {
@@ -510,14 +510,14 @@ enum PlatformPowerWatch {
 ///
 /// Starts lazily when at least one live host registers [`App::on_power`](crate::App::on_power)
 /// and tears down when no live host watches power events or the event loop exits.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(crate) struct PowerWatch {
     started: bool,
     platform: PlatformPowerWatch,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl PowerWatch {
     /// Starts the platform watcher once any live host has `App::on_power`, or tears it down if
     /// no live host remains that listens for power events.

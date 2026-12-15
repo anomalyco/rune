@@ -446,12 +446,12 @@ fn direct_view_expiry_followed_by_app_ax_activation_upgrades_to_reactivate() {
 }
 
 #[test]
-fn vendored_accesskit_macos_tracks_per_adapter_ax_queries_and_patch_preserves_it() {
-    const CONTEXT_RS: &str = include_str!("../../../../../vendor/accesskit_macos/src/context.rs");
-    const ADAPTER_RS: &str = include_str!("../../../../../vendor/accesskit_macos/src/adapter.rs");
-    const SUBCLASS_RS: &str = include_str!("../../../../../vendor/accesskit_macos/src/subclass.rs");
-    const NODE_RS: &str = include_str!("../../../../../vendor/accesskit_macos/src/node.rs");
-    const MACOS_PATCH: &str = include_str!("../../../../../vendor/accesskit_macos.patch");
+fn rune_a11y_macos_tracks_per_adapter_ax_queries() {
+    const CONTEXT_RS: &str = include_str!("../../../../rune-a11y/src/macos/context.rs");
+    const ADAPTER_RS: &str = include_str!("../../../../rune-a11y/src/macos/adapter.rs");
+    const SUBCLASS_RS: &str = include_str!("../../../../rune-a11y/src/macos/subclass.rs");
+    const NODE_RS: &str = include_str!("../../../../rune-a11y/src/macos/node.rs");
+    const NODE_ACTIONS_RS: &str = include_str!("../../../../rune-a11y/src/macos/node/actions.rs");
 
     for (file, src, snippets) in [
         (
@@ -485,17 +485,18 @@ fn vendored_accesskit_macos_tracks_per_adapter_ax_queries_and_patch_preserves_it
         (
             "node.rs",
             NODE_RS,
-            &["crate::subclass::note_ax_query(&context.last_ax_query_ms);"][..],
+            &["super::subclass::note_ax_query(&context.last_ax_query_ms);"][..],
+        ),
+        (
+            "node/actions.rs",
+            NODE_ACTIONS_RS,
+            &["super::super::subclass::note_ax_query(&context.last_ax_query_ms);"][..],
         ),
     ] {
         for snippet in snippets {
             assert!(
                 src.contains(snippet),
-                "vendor/accesskit_macos/src/{file} must include {snippet}"
-            );
-            assert!(
-                MACOS_PATCH.contains(snippet),
-                "vendor/accesskit_macos.patch must preserve {snippet}"
+                "crates/rune-a11y/src/macos/{file} must include {snippet}"
             );
         }
     }

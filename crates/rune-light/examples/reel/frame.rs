@@ -125,7 +125,7 @@ fn subframes(t: f32) -> u32 {
 
 impl Reel {
     /// One frame: the lit image (shutter-integrated while things move fast), the breakdown, bloom and captions.
-    pub(super) fn frame(&self, ctx: &mut Ctx, t: f32, bench: bool) -> (wgpu::TextureView, Bench) {
+    pub(super) fn frame(&self, ctx: &mut Ctx, t: f32, bench: bool) -> (rune_gpu::TextureView, Bench) {
         let n = if bench { 1 } else { subframes(t) };
         let (mut frame_tex, mut frame_view, b) = if n <= 1 {
             self.image(ctx, t, bench)
@@ -190,7 +190,7 @@ impl Reel {
 
     /// The lit UI with effects and glass at exactly time t.
     #[allow(clippy::too_many_lines)]
-    pub(super) fn image(&self, ctx: &mut Ctx, t: f32, bench: bool) -> (wgpu::Texture, wgpu::TextureView, Bench) {
+    pub(super) fn image(&self, ctx: &mut Ctx, t: f32, bench: bool) -> (rune_gpu::Texture, rune_gpu::TextureView, Bench) {
         let st = state(t);
         let built = build_ui(&mut ctx.ts, &st);
         let bgc = oklch(BG.0, BG.1, BG.2);
@@ -296,8 +296,8 @@ impl Reel {
             && let Some((_, _, read)) = &ctx.query
         {
             let s = read.slice(..);
-            s.map_async(wgpu::MapMode::Read, |_| {});
-            ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            s.map_async(rune_gpu::MapMode::Read, |_| {});
+            ctx.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
             let ticks: Vec<u64> = bytemuck::cast_slice(&s.get_mapped_range().unwrap()).to_vec();
             read.unmap();
             glass_ms = ticks[1].saturating_sub(ticks[0]) as f64 * ctx.period as f64 / 1e6;
@@ -362,7 +362,7 @@ impl Reel {
     }
 
     /// The breakdown: renders each real buffer into a layer texture and composes the 2.5D stack.
-    pub(super) fn breakdown(&self, ctx: &mut Ctx, t: f32, lit: &wgpu::Texture, ov: &mut Overlay) -> wgpu::TextureView {
+    pub(super) fn breakdown(&self, ctx: &mut Ctx, t: f32, lit: &rune_gpu::Texture, ov: &mut Overlay) -> rune_gpu::TextureView {
         let (gs, texel) = {
             let ins = ctx.light.inspect();
             (ins.gi_size, ins.texel)
@@ -389,7 +389,7 @@ impl Reel {
         ctx.means(&mut enc);
         // Layer content passes: slot 0 field, 1 scene, 2..7 cascades 0..4, 7 fluence, 8 lit UI.
         let expo = [0.9, 1.6, 2.6, 4.0, 6.0];
-        let mut content: Vec<(usize, &wgpu::RenderPipeline, usize)> = vec![(0, &ctx.viz.field, 0), (1, &ctx.viz.scene, 0)];
+        let mut content: Vec<(usize, &rune_gpu::RenderPipeline, usize)> = vec![(0, &ctx.viz.field, 0), (1, &ctx.viz.scene, 0)];
         for n in 0..CASCADES as usize {
             let own_to_merged = if n == CASCADES as usize - 1 { 1.0 } else { merge_k(n + 1) };
             let grow = rise(t, T_CASCADES + 0.25 + 0.5 * n as f32, 0.8);
@@ -469,7 +469,7 @@ impl Reel {
         ctx.queue.write_buffer(&ctx.viz.vp, 0, bytemuck::cast_slice(&vps));
         let bgc = oklch(BG.0, BG.1, BG.2);
         {
-            let bgs: Vec<wgpu::BindGroup> = order.iter().map(|&i| ctx.viz_bg(0, Some(&ctx.layers[stack[i].0].t.view))).collect();
+            let bgs: Vec<rune_gpu::BindGroup> = order.iter().map(|&i| ctx.viz_bg(0, Some(&ctx.layers[stack[i].0].t.view))).collect();
             let mut pass = Ctx::pass(&mut enc, &ctx.stack.view, Some([bgc.r, bgc.g, bgc.b, 1.0]));
             pass.set_pipeline(&ctx.viz.layer);
             for (k, bg) in bgs.iter().enumerate() {

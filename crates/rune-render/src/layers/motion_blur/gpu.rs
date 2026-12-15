@@ -119,6 +119,7 @@ impl MotionBlurPipelines {
         bind_layout: &wgpu::BindGroupLayout,
         uber_key: Option<cache::UberKey>,
     ) -> Self {
+        rune_gpu::register_effects_metallib();
         let mb_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("motion blur bind layout"),
             entries: &bind_entries(),

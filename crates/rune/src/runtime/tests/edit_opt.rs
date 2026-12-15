@@ -323,8 +323,8 @@ fn on_edit_opt_clicks_and_a11y_do_not_steal_focus_when_none() {
     rt.secondary_up(row_rect[0] + 10.0, row_rect[1] + row_rect[3] * 0.5);
     assert!(rt.accessibility_action(
         "row-0",
-        accesskit::Action::SetValue,
-        Some(accesskit::ActionData::Value("should-drop".into())),
+        rune_a11y::Action::SetValue,
+        Some(rune_a11y::ActionData::Value("should-drop".into())),
     ));
     rt.frame(0.0);
 

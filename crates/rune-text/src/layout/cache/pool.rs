@@ -282,9 +282,22 @@ impl Cache<Rc<Layout<Ink>>> {
         layout_ids: &mut crate::layout::id::LayoutIds,
         glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
         recycle: bool,
+        keep: impl FnMut(&u64, &mut Entry<Rc<Layout<Ink>>>) -> bool,
+    ) {
+        self.retain_evicting_with_ghost(shapes, layout_ids, glyph_cache, recycle, false, keep);
+    }
+
+    pub(super) fn retain_evicting_with_ghost(
+        &mut self,
+        shapes: &mut ShapeIndex,
+        layout_ids: &mut crate::layout::id::LayoutIds,
+        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
+        recycle: bool,
+        record_ghost: bool,
         mut keep: impl FnMut(&u64, &mut Entry<Rc<Layout<Ink>>>) -> bool,
     ) {
         let mut evicted = false;
+        let mut recorded_ghost = false;
         let tracker = &self.tracker;
         let map = &mut self.map;
         let bytes = &mut self.bytes;
@@ -292,6 +305,7 @@ impl Cache<Rc<Layout<Ink>>> {
         let used_gen_bytes = &mut self.used_gen_bytes;
         let prob_bytes = &mut self.prob_bytes;
         let pool = &mut self.recycle;
+        let ghost = &mut self.ghost;
         let l1 = &mut self.l1;
         let mut release = |mut tr: Option<&mut LayoutTracker>| {
             for (k, e) in map.extract_if(|k, e| !keep(k, e)) {
@@ -303,6 +317,10 @@ impl Cache<Rc<Layout<Ink>>> {
                     *prob_bytes = prob_bytes.saturating_sub(e.cost as u64);
                 }
                 evicted = true;
+                if record_ghost && e.shape != 0 {
+                    ghost.get_or_insert_with(Box::default).push_unsynced(e.shape);
+                    recorded_ghost = true;
+                }
                 if let Some(l1) = l1.as_deref_mut() {
                     l1.evict_slot(k);
                 }
@@ -329,6 +347,11 @@ impl Cache<Rc<Layout<Ink>>> {
         }
         if evicted {
             self.sync_gauge();
+            if recorded_ghost
+                && let Some(g) = self.ghost.as_deref_mut()
+            {
+                g.sync_gauge();
+            }
             if recycle {
                 self.sync_recycled_gauge();
             }
@@ -344,15 +367,29 @@ impl Cache<Rc<ParagraphLayout>> {
         layout_ids: &mut crate::layout::id::LayoutIds,
         glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
         recycle: bool,
+        keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool,
+    ) {
+        self.retain_evicting_with_ghost(layouts, layout_ids, glyph_cache, recycle, false, keep);
+    }
+
+    pub(super) fn retain_evicting_with_ghost(
+        &mut self,
+        layouts: &mut Cache<Rc<Layout<Ink>>>,
+        layout_ids: &mut crate::layout::id::LayoutIds,
+        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
+        recycle: bool,
+        record_ghost: bool,
         mut keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool,
     ) {
         let mut evicted = Vec::new();
+        let mut recorded_ghost = false;
         let tracker = &self.tracker;
         let map = &mut self.map;
         let bytes = &mut self.bytes;
         let used_gen = self.used_gen;
         let used_gen_bytes = &mut self.used_gen_bytes;
         let prob_bytes = &mut self.prob_bytes;
+        let ghost = &mut self.ghost;
         let mut release = |mut tr: Option<&mut LayoutTracker>| {
             for (_, e) in map.extract_if(|k, e| !keep(k, e)) {
                 *bytes -= e.cost as u64;
@@ -361,6 +398,10 @@ impl Cache<Rc<ParagraphLayout>> {
                 }
                 if !e.is_promoted() {
                     *prob_bytes = prob_bytes.saturating_sub(e.cost as u64);
+                }
+                if record_ghost && e.shape != 0 {
+                    ghost.get_or_insert_with(Box::default).push_unsynced(e.shape);
+                    recorded_ghost = true;
                 }
                 if let Some(tr) = tr.as_deref_mut() {
                     e.release_from_tracker(tr);
@@ -382,6 +423,11 @@ impl Cache<Rc<ParagraphLayout>> {
         // Active paragraph gauge bytes are already released above before admitting recycled inner
         // `Rc<Layout<Ink>>` boxes into `LayoutPool` so `LAYOUTS_GAUGE` never double-counts.
         self.sync_gauge();
+        if recorded_ghost
+            && let Some(g) = self.ghost.as_deref_mut()
+        {
+            g.sync_gauge();
+        }
         if recycle {
             for para in evicted {
                 LayoutPool::push_paragraph_deferred(

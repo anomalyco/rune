@@ -17,7 +17,7 @@ use super::{
     evict_to, retain_shapes,
 };
 use crate::layout::shaper_gauge;
-use crate::{Ink, Layout, TextStyle, TextSystem, shape_key};
+use crate::{Ink, Layout, ParagraphLayout, TextStyle, TextSystem, shape_key};
 
 /// Maximum commits a steady-state [`TextSystem::touch_kept_layouts`] scan may be deferred before
 /// running a full pass.
@@ -39,6 +39,10 @@ enum TrimMode {
     /// Idle rest (`TextSystem::rest`): drops every non-last-commit layout across all targets so
     /// idle windows, hidden surfaces, and OS memory warnings reclaim cleanly.
     IdleRest,
+    /// Runtime idle rest (`TextSystem::rest_held_only`): identical to `IdleRest` except layout
+    /// caches retain strictly `Rc::strong_count > 1` so unheld last-commit width probes,
+    /// pre-elision layouts, and idle-deferred overscan layouts evict immediately.
+    IdleRestHeldOnly,
     /// Periodic active soft trim (`TextSystem::trim_unused`): enforces stale byte budgets and
     /// commit-age bounds while keeping normal `layout_cx` / `parley_engine` caches warm on native
     /// desktop; drops unreferenced stale entries aggressively on `wasm32`, `ios`, and `android`.
@@ -225,6 +229,21 @@ impl TextSystem {
         self.trim_caches(TrimMode::IdleRest)
     }
 
+    /// Runtime idle rest: like [`Self::rest`], retaining only layout entries held by live
+    /// external `Rc` refs (`Rc::strong_count > 1`) so unheld last-commit width probes,
+    /// pre-elision layouts, and idle-deferred overscan layouts evict immediately.
+    #[doc(hidden)]
+    pub fn rest_held_only(&mut self) -> bool {
+        self.trim_caches(TrimMode::IdleRestHeldOnly)
+    }
+
+    /// Shrinks an oversized `Vec<Paragraph>` buffer on a uniquely held [`ParagraphLayout`] in
+    /// place during idle rest while preserving its `Rc` identities, layout id, and cache entry.
+    #[doc(hidden)]
+    pub fn trim_idle_paragraph_layout(&mut self, laid: &mut Rc<ParagraphLayout>) -> bool {
+        self.paragraphs.trim_idle_held(laid, &mut self.last_paragraphs)
+    }
+
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): on native
     /// desktop enforces each cache's stale byte budget and commit-age limit while keeping
     /// last-commit, mounted held (`Rc::strong_count > 1`), and recently visited inactive-tab
@@ -261,7 +280,7 @@ impl TextSystem {
             floor: usize,
         ) {
             let cap = (m.len().saturating_mul(2)).max(floor);
-            if m.capacity() > cap {
+            if m.capacity() > crate::hash_usable_cap(cap) {
                 m.shrink_to(cap);
             }
         }
@@ -271,7 +290,7 @@ impl TextSystem {
                 v.shrink_to(cap);
             }
         }
-        let idle_rest = mode == TrimMode::IdleRest;
+        let idle_rest = matches!(mode, TrimMode::IdleRest | TrimMode::IdleRestHeldOnly);
         let keep_held = !idle_rest;
         let trim_measurer = mode != TrimMode::LocalMeasurer;
         // Probe and recycled layout buffers live outside the display map. Keep `LayoutHints` and
@@ -304,6 +323,16 @@ impl TextSystem {
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value.layout) > 1);
                     self.runs
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                }
+                TrimMode::IdleRestHeldOnly => {
+                    self.layouts.retain(|_, e| Rc::strong_count(&e.value) > 1);
+                    if self.layouts.len() < layouts_before {
+                        self.shapes.mark_untracked();
+                    }
+                    self.paragraphs.retain(|_, e| Rc::strong_count(&e.value) > 1);
+                    self.elisions
+                        .retain(|_, e| Rc::strong_count(&e.value.layout) > 1);
+                    self.runs.retain(|_, e| Rc::strong_count(&e.value) > 1);
                 }
                 TrimMode::LocalMeasurer => {
                     self.layouts
@@ -371,13 +400,15 @@ impl TextSystem {
             }
         }
         match mode {
-            TrimMode::IdleRest | TrimMode::LocalMeasurer => self.grid_layouts.trim_idle(),
+            TrimMode::IdleRest | TrimMode::IdleRestHeldOnly | TrimMode::LocalMeasurer => {
+                self.grid_layouts.trim_idle()
+            }
             TrimMode::ColdTrim => self.grid_layouts.trim_cold(),
             TrimMode::ActiveSoft => self.grid_layouts.trim_active_soft(),
         }
         fn shrink_cache<T>(c: &mut Cache<T>, floor: usize) {
             let cap = c.len().saturating_add(c.len() >> 2).max(floor);
-            if c.capacity() > cap {
+            if c.capacity() > crate::hash_usable_cap(cap) {
                 c.shrink_to(cap);
             }
         }
@@ -391,7 +422,10 @@ impl TextSystem {
         self.last_paragraphs = None;
         self.last_diff = None;
         self.line_scan = None;
-        if matches!(mode, TrimMode::IdleRest | TrimMode::ColdTrim) {
+        if mode == TrimMode::IdleRest {
+            self.paragraphs.trim_idle_unpinned();
+        }
+        if matches!(mode, TrimMode::IdleRest | TrimMode::IdleRestHeldOnly | TrimMode::ColdTrim) {
             self.layouts.clear_l1();
         }
         shrink_cache(&mut self.layouts, 64);
@@ -443,7 +477,10 @@ impl TextSystem {
         shrink_vec(&mut self.cluster_scratch, 64);
         shrink_vec(&mut self.ink_spans, 64);
         shrink_vec(&mut self.coords_scratch, 32);
-        let reclaimed_atlas_pages = if matches!(mode, TrimMode::IdleRest | TrimMode::ColdTrim) {
+        let reclaimed_atlas_pages = if matches!(
+            mode,
+            TrimMode::IdleRest | TrimMode::IdleRestHeldOnly | TrimMode::ColdTrim
+        ) {
             self.atlas.reclaim_idle_pages()
         } else {
             false
@@ -458,6 +495,10 @@ impl TextSystem {
         self.trim_masks(idle_rest);
         self.paths.trim();
         crate::outline::trim_thread_scratch(idle_rest);
+        if idle_rest {
+            crate::icon::area::shrink_idle_scratch();
+            crate::raster::effects::shrink_idle_scratch();
+        }
         self.windows.trim(idle_rest);
         self.apple.trim();
         self.family_stacks.clear();

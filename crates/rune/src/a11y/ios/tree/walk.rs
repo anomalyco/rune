@@ -1,6 +1,6 @@
 //! Walks the mirrored tree in reading order and collects UIKit accessibility elements.
 
-use accesskit::{Action, Live, Node, NodeId, Role};
+use rune_a11y::{Action, Live, Node, NodeId, Role};
 
 use super::{IosTreeState, WalkAcc, WalkCtx};
 use crate::a11y::ios::{
@@ -342,7 +342,7 @@ impl IosTreeState {
         }
     }
 
-    fn mark_subtree_reachable(&self, node: &Node, reachable: &mut rustc_hash::FxHashSet<u64>) {
+    fn mark_subtree_reachable(&self, node: &Node, reachable: &mut rune_core::fx::FxHashSet<u64>) {
         for &cid in node.children() {
             if reachable.insert(cid.0)
                 && let Some(child) = self.nodes.get(&cid.0)
@@ -356,7 +356,7 @@ impl IosTreeState {
         &self,
         id: u64,
         node: &Node,
-        cache: &mut rustc_hash::FxHashMap<u64, Option<bool>>,
+        cache: &mut rune_core::fx::FxHashMap<u64, Option<bool>>,
     ) -> bool {
         self.has_interactive_descendant_inner(id, node, cache).0
     }
@@ -365,7 +365,7 @@ impl IosTreeState {
         &self,
         id: u64,
         node: &Node,
-        cache: &mut rustc_hash::FxHashMap<u64, Option<bool>>,
+        cache: &mut rune_core::fx::FxHashMap<u64, Option<bool>>,
     ) -> (bool, bool) {
         match cache.get(&id).copied() {
             Some(Some(val)) => return (val, false),

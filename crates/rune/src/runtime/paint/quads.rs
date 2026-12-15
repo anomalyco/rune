@@ -243,6 +243,9 @@ pub(in crate::runtime) struct TextQuads {
     spare_pool_bytes: usize,
     style_map_scratch: StyleMap,
     piece_color_scratch: Vec<crate::text::ColorSpan>,
+    /// Reusable scratch map for multi-piece / glided eviction in `trim_pass` so repeat `rest()`
+    /// calls allocate zero temporary maps.
+    newest_scratch: HashMap<NodeId, u64>,
     uncacheable_whole: Vec<LayoutId>,
     uncacheable_whole_next: usize,
     glide_entries: usize,
@@ -266,6 +269,7 @@ impl TextQuads {
             spare_pool_bytes: 0,
             style_map_scratch: HashMap::default(),
             piece_color_scratch: Vec::new(),
+            newest_scratch: HashMap::default(),
             uncacheable_whole: Vec::new(),
             uncacheable_whole_next: 0,
             glide_entries: 0,
@@ -349,6 +353,10 @@ impl TextQuads {
             .piece_color_scratch
             .capacity()
             .saturating_mul(size_of::<crate::text::ColorSpan>());
+        let newest_scratch_bytes = self
+            .newest_scratch
+            .capacity()
+            .saturating_mul(size_of::<(NodeId, u64)>() + 1);
         let uncacheable_bytes = self
             .uncacheable_whole
             .capacity()
@@ -362,6 +370,7 @@ impl TextQuads {
             + spare_vec_bytes
             + style_map_bytes
             + color_scratch_bytes
+            + newest_scratch_bytes
             + uncacheable_bytes
     }
 

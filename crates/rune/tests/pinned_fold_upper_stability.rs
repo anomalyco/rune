@@ -599,6 +599,7 @@ fn two_fold_middle_cohort_and_mid_fold_wheel_detach_handoff() {
 struct FracVpFoldState {
     open: bool,
     vp_h: f32,
+    wrapped: bool,
 }
 
 fn frac_vp_fold_view(s: &FracVpFoldState, _: &mut Cx<FracVpFoldState>) -> El {
@@ -633,11 +634,16 @@ fn frac_vp_fold_view(s: &FracVpFoldState, _: &mut Cx<FracVpFoldState>) -> El {
         );
     }
     stack = stack.child(fold);
-    col()
+    let vp = col()
         .key("vp")
         .size(400.0, s.vp_h)
         .scroll(ScrollSpec::stick_bottom())
-        .child(stack)
+        .child(stack);
+    if s.wrapped {
+        el().w_full().h_full().child(vp)
+    } else {
+        vp
+    }
 }
 
 #[test]
@@ -649,47 +655,55 @@ fn fractional_viewport_heights_tail_fold_stay_jump_free_at_dt0() {
         (1.8125_f32, 420.0_f32, 60.0_f64),
         (1.8125_f32, 380.40625_f32, 60.0_f64),
     ];
-    for (scale, vp_h, hz) in cases {
-        let dt = 1.0 / hz;
-        let mut rt = make_runtime(
-            FracVpFoldState { open: false, vp_h },
-            frac_vp_fold_view,
-            (400.0, vp_h.ceil() + 20.0),
-            scale,
-            FontSmoothing::WindfoilChromium,
-        );
-        assert_eq!(rt.scroll_pinned("vp"), Some(true));
-        let rest_closed = glyph_ys(&rt, is_upper);
-        assert!(!rest_closed.is_empty());
+    for wrapped in [false, true] {
+        for (scale, vp_h, hz) in cases {
+            let dt = 1.0 / hz;
+            let mut rt = make_runtime(
+                FracVpFoldState { open: false, vp_h, wrapped },
+                frac_vp_fold_view,
+                (400.0, vp_h.ceil() + 20.0),
+                scale,
+                FontSmoothing::WindfoilChromium,
+            );
+            assert_eq!(rt.scroll_pinned("vp"), Some(true));
+            let rest_closed = glyph_ys(&rt, is_upper);
+            assert!(!rest_closed.is_empty());
 
-        for (cycle, target_open) in [true, false, true, false].into_iter().enumerate() {
-            let before = glyph_ys(&rt, is_upper);
-            let dir = if target_open { -1.0_f32 } else { 1.0_f32 };
-            rt.update(move |s, tx| {
-                s.open = target_open;
-                tx.animated();
-            });
-            let mut prev = before.clone();
-            for f in 0..90 {
-                rt.frame(if f == 0 { 0.0 } else { dt });
-                let tag = format!("scale={scale} vp_h={vp_h} cycle={cycle} f={f}");
-                assert_eq!(rt.paint_keep_mismatches(), 0, "{tag}: PaintKeep mismatch");
-                assert_eq!(rt.scroll_pinned("vp"), Some(true), "{tag}: lost pin");
-                let ys = glyph_ys(&rt, is_upper);
-                if f == 0 {
-                    assert_exact_eq(&ys, &before, 1e-4, &format!("{tag} dt=0 jump"));
-                }
-                assert_spacing_invariant(&ys, &before, &tag);
-                assert_monotone_step(&ys, &prev, dir, &tag);
-                prev = ys;
-                if !rt.animating && f > 4 {
-                    break;
+            for (cycle, target_open) in [true, false, true, false].into_iter().enumerate() {
+                let before = glyph_ys(&rt, is_upper);
+                let dir = if target_open { -1.0_f32 } else { 1.0_f32 };
+                rt.update(move |s, tx| {
+                    s.open = target_open;
+                    tx.animated();
+                });
+                let mut prev = before.clone();
+                for f in 0..90 {
+                    rt.frame(if f == 0 { 0.0 } else { dt });
+                    let tag = format!("scale={scale} vp_h={vp_h} wrapped={wrapped} cycle={cycle} f={f}");
+                    assert_eq!(rt.paint_keep_mismatches(), 0, "{tag}: PaintKeep mismatch");
+                    assert_eq!(rt.scroll_pinned("vp"), Some(true), "{tag}: lost pin");
+                    let ys = glyph_ys(&rt, is_upper);
+                    if f == 0 {
+                        assert_exact_eq(&ys, &before, 1e-4, &format!("{tag} dt=0 jump"));
+                    }
+                    assert_spacing_invariant(&ys, &before, &tag);
+                    assert_monotone_step(&ys, &prev, dir, &tag);
+                    prev = ys;
+                    if !rt.animating && f > 4 {
+                        break;
+                    }
                 }
             }
+            assert_exact_eq(
+                &glyph_ys(&rt, is_upper),
+                &rest_closed,
+                1e-4,
+                &format!("scale={scale} vp_h={vp_h} wrapped={wrapped} closed rest matches baseline"),
+            );
         }
-        assert_exact_eq(&glyph_ys(&rt, is_upper), &rest_closed, 1e-4, "closed rest matches baseline");
     }
 }
+
 fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
         .unwrap_or_else(|| panic!("missing element {key:?}")).rect

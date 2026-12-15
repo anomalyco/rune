@@ -55,19 +55,19 @@ fn range_toggle_default_color_and_plane_copy_targets() {
 
     assert_eq!(
         copy_plane_formats(Format::Bgra),
-        ([wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8Unorm], false)
+        ([rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8Unorm], false)
     );
     assert_eq!(
         copy_plane_formats(Format::Rgba16Float),
-        ([wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float], false)
+        ([rune_gpu::TextureFormat::Rgba16Float, rune_gpu::TextureFormat::Rgba16Float], false)
     );
     assert_eq!(
         copy_plane_formats(Format::Nv12Video),
-        ([wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm], true)
+        ([rune_gpu::TextureFormat::R8Unorm, rune_gpu::TextureFormat::Rg8Unorm], true)
     );
     assert_eq!(
         copy_plane_formats(Format::P010Full),
-        ([wgpu::TextureFormat::R16Unorm, wgpu::TextureFormat::Rg16Unorm], true)
+        ([rune_gpu::TextureFormat::R16Unorm, rune_gpu::TextureFormat::Rg16Unorm], true)
     );
 }
 

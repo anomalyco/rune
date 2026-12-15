@@ -10,7 +10,7 @@
 //! - **Direct-sampled zero-copy:** single-plane RGB/f16 formats (`ARGB8888`, `ABGR8888`,
 //!   `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`, `XBGR16161616F`) whose
 //!   explicit modifier supports linear-filterable `SAMPLED_IMAGE` are wrapped directly as
-//!   `wgpu::TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) with zero per-frame GPU copy
+//!   `rune_gpu::TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) with zero per-frame GPU copy
 //!   (opaque `XRGB`/`XBGR` formats force alpha to `1.0` via `VkImageView` component swizzle) and
 //!   cached in a bounded LRU ring keyed by [`DmabufBuffer`] identity. Every sampling submission is
 //!   bracketed by `FOREIGN`/`EXTERNAL` <-> graphics-queue acquire and release barriers.
@@ -151,15 +151,15 @@ enum Release {
     Told,
 }
 
-type CopyEntry = (wgpu::Device, [wgpu::Texture; 2], Option<Arc<()>>);
+type CopyEntry = (rune_gpu::Device, [rune_gpu::Texture; 2], Option<Arc<()>>);
 
 /// Live direct-sampled Vulkan dmabuf binding attached to a [`DmabufState`].
 ///
 /// Dropped before `on_read` fires so the cached `DmabufSlotRing` lease releases first and any
 /// unsubmitted binary `wait_sem` is destroyed cleanly.
 struct DirectSampleState {
-    device: wgpu::Device,
-    textures: [wgpu::Texture; 2],
+    device: rune_gpu::Device,
+    textures: [rune_gpu::Texture; 2],
     raw_image: ash::vk::Image,
     aspects: BarrierAspects,
     external_queue_family: ExternalQueueFamily,
@@ -378,15 +378,15 @@ pub fn import_formats() -> Vec<(u32, u64)> {
 
 /// Queries explicit `(fourcc, modifier)` pairs `device` can import via
 /// `VK_EXT_image_drm_format_modifier`. Never contains [`DRM_FORMAT_MOD_INVALID`].
-pub fn import_formats_for_device(device: &wgpu::Device) -> Vec<(u32, u64)> {
+pub fn import_formats_for_device(device: &rune_gpu::Device) -> Vec<(u32, u64)> {
     vulkan::query_device_modifiers(device).pairs(device.features())
 }
 
 /// Remembers `device`'s GPU and importable DRM `(fourcc, modifier)` pairs for [`import_target`],
 /// [`import_formats`], and [`render_gpu_info`].
-pub(crate) fn note_device(device: &wgpu::Device) {
+pub(crate) fn note_device(device: &rune_gpu::Device) {
     let gpu = vulkan::render_gpu_info(device);
-    let supported = device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
+    let supported = device.features().contains(rune_gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
     let target = supported.then(|| ImportTarget {
         render_node: gpu.as_ref().and_then(|info| info.render_node.clone()),
     });
@@ -402,13 +402,13 @@ pub(crate) fn note_device(device: &wgpu::Device) {
 /// true, copy-fallback frames accumulate in one encoder until `Importer::flush_batch`.
 pub(crate) fn import(
     slot: &mut Option<Importer>,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     surface: usize,
     frame: &Dmabuf,
     max_texture_dimension_2d: u32,
     batch: bool,
-) -> Result<fence::ImportStep<([wgpu::Texture; 2], bool)>, String> {
+) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], bool)>, String> {
     let result = if frame.size().iter().any(|v| *v > max_texture_dimension_2d) {
         Err("video dimensions exceed this GPU device's texture limit".into())
     } else {
@@ -430,16 +430,16 @@ pub(crate) fn import(
 /// Acquire/release barrier command buffers bracketing a `SurfaceRenderer::submit` or
 /// `SurfaceImporter::submit` that samples one or more direct-imported Linux dmabufs.
 pub(crate) struct DirectBarriers {
-    acquire: Option<wgpu::CommandBuffer>,
-    release: Option<wgpu::CommandBuffer>,
+    acquire: Option<rune_gpu::CommandBuffer>,
+    release: Option<rune_gpu::CommandBuffer>,
 }
 
 /// Stages any pending `sync_file` wait semaphores on `queue` and records matching
 /// `FOREIGN/EXTERNAL <-> graphics_qfi` acquire and release barriers for all direct-sampled
 /// Linux dmabuf frames in `dmabufs`.
 pub(crate) fn prepare_direct_submit<'a>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     dmabufs: impl IntoIterator<Item = &'a Dmabuf>,
 ) -> (Option<DirectBarriers>, Option<acquire::WaitSemGuard>) {
     let mut raw_images: Vec<(ash::vk::Image, BarrierAspects)> = Vec::new();
@@ -491,10 +491,10 @@ pub(crate) fn prepare_direct_submit<'a>(
 /// Submits `encoder` on `queue`, bracketing it with `barriers` when direct-sampled Linux dmabufs
 /// were sampled by `encoder`.
 pub(crate) fn submit_with_barriers(
-    queue: &wgpu::Queue,
-    encoder: wgpu::CommandEncoder,
+    queue: &rune_gpu::Queue,
+    encoder: rune_gpu::CommandEncoder,
     barriers: Option<DirectBarriers>,
-) -> wgpu::SubmissionIndex {
+) -> rune_gpu::SubmissionIndex {
     match barriers {
         Some(DirectBarriers { acquire, release }) => {
             let mut cbs = Vec::with_capacity(3);

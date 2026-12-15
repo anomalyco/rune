@@ -388,9 +388,14 @@ impl GpuHandle {
 
     /// Runs `f` with the device and queue, or returns `None` once [`GpuHandle::is_lost`]. The
     /// device stays alive while `f` runs, even if Rune lets it go meanwhile, so keep `f` short.
-    pub fn with<R>(&self, f: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> R) -> Option<R> {
+    #[inline(never)]
+    fn upgrade_live(&self) -> Option<Arc<Lease>> {
         if self.lost.load(Ordering::Acquire) { return None }
-        let lease = self.lease.upgrade().filter(|lease| !lease.removal.removed())?;
+        self.lease.upgrade().filter(|lease| !lease.removal.removed())
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> R) -> Option<R> {
+        let lease = self.upgrade_live()?;
         Some(f(&lease.device, &lease.queue))
     }
 }
@@ -758,9 +763,14 @@ fn draw_scaled_range_core(ctx: ScaledDrawCtx<'_>, scaled: &ScaledPaint, view: &w
 pub use rune_render::EffectSlot;
 pub(crate) use rune_render::effect_slots_in;
 
+#[inline(never)]
+pub(crate) fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<EffectSlot<'_>> {
+    effect_slots_in(instances).find(|slot| slot.mark == mark)
+}
+
 impl<S: 'static> Runtime<S> {
     #[inline] pub fn effect_slots(&self) -> impl Iterator<Item = EffectSlot<'_>> { effect_slots_in(&self.instances) }
-    #[inline] pub fn effect_slot(&self, mark: u32) -> Option<EffectSlot<'_>> { self.effect_slots().find(|slot| slot.mark == mark) }
+    #[inline] pub fn effect_slot(&self, mark: u32) -> Option<EffectSlot<'_>> { find_effect_slot(&self.instances, mark) }
 }
 
 pub fn is_glyph(i: &Instance) -> bool {

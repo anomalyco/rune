@@ -2,7 +2,7 @@
 //! would rasterise for each, cut to its clip's reach. An opaque box that covers a whole tile
 //! starts that tile over: nothing before it there can show.
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::Scene;
 use super::cache::{CacheKey, CacheRef, LayerCache, MAX_LAYER_COORD};

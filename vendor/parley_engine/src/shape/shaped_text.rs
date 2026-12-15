@@ -239,14 +239,30 @@ impl ShapedText {
         Self::default()
     }
 
-    /// Reserve exact capacity for `additional_chars` characters and clusters.
+    /// Reserve quantized capacity for `additional_chars` characters and clusters, rounding up to a
+    /// 16-entry bucket when capacity must grow so recycled [`ShapedText`] buffers absorb small
+    /// length deltas (such as counter ticks crossing a digit boundary) without reallocating.
     ///
     /// Out-of-line `glyphs` stay unreserved until a multi-glyph or non-zero-offset cluster
     /// pushes into them, since single-glyph zero-offset clusters inline into [`ShapedCluster`].
     #[inline]
     pub(crate) fn reserve(&mut self, additional_chars: usize) {
-        self.characters.reserve_exact(additional_chars);
-        self.shaped_clusters.reserve_exact(additional_chars);
+        if additional_chars == 0 {
+            return;
+        }
+        let need_chars = self.characters.len().saturating_add(additional_chars);
+        if need_chars > self.characters.capacity() {
+            let target = need_chars.checked_next_multiple_of(16).unwrap_or(need_chars);
+            self.characters.reserve_exact(target - self.characters.len());
+        }
+        let need_clusters = self.shaped_clusters.len().saturating_add(additional_chars);
+        if need_clusters > self.shaped_clusters.capacity() {
+            let target = need_clusters
+                .checked_next_multiple_of(16)
+                .unwrap_or(need_clusters);
+            self.shaped_clusters
+                .reserve_exact(target - self.shaped_clusters.len());
+        }
     }
 
     /// Clear the result while retaining capacity.

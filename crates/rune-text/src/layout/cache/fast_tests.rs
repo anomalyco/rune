@@ -13,7 +13,7 @@ use crate::{Span, TextInput, TextSystem};
 #[test]
 fn no_hash_map_matches_fx_hash_map_across_layout_keys() {
     let mut fast: KeyMap<usize> = KeyMap::default();
-    let mut fx: rustc_hash::FxHashMap<u64, usize> = rustc_hash::FxHashMap::default();
+    let mut fx: rune_core::fx::FxHashMap<u64, usize> = rune_core::fx::FxHashMap::default();
     let styles = [
         TextStyle::new(13.0, 400.0),
         TextStyle::new(15.0, 600.0).italic(),
@@ -156,7 +156,7 @@ fn packed_style_hash_avoids_algebraic_float_lane_collisions() {
         "distinct (size, weight) pairs must not collide"
     );
     // Sweep across combinations of (size, weight, lh, tracking) ensuring zero collisions.
-    let mut seen = rustc_hash::FxHashSet::default();
+    let mut seen = rune_core::fx::FxHashSet::default();
     for size_i in 0..16 {
         let size = 10.0 + (size_i as f32) * 1.25;
         for weight_i in 0..8 {

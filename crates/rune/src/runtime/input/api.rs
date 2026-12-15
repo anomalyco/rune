@@ -296,7 +296,7 @@ impl<S: 'static> Runtime<S> {
         /// ```
         driver pub fn back_gesture(&mut self, event: crate::BackGestureEvent) -> bool;
         #[cfg(any(all(target_os = "ios", feature = "accessibility"), test))]
-        driver pub(crate) fn perform_magic_tap_node(&mut self, target: accesskit::NodeId) -> bool;
+        driver pub(crate) fn perform_magic_tap_node(&mut self, target: rune_a11y::NodeId) -> bool;
 
         // ── Keys, IME, physical & modifiers ────────────────────────────────────────────────────────
 
@@ -334,6 +334,24 @@ impl<S: 'static> Runtime<S> {
         core_mut pub(crate) fn paste_result_queued(&mut self, id: u64, content: Option<crate::ClipboardContent>) -> bool;
         #[cfg(test)]
         core_mut pub(crate) fn cancel_pending_pastes(&mut self);
+        /// The active input method's cursor or preedit area in view points
+        /// (`[x, y, width, height]`), or `None` when no editable text field (or
+        /// [`El::ime_cursor`](crate::El::ime_cursor)) owns the input method, or when the focused
+        /// field is secure or inside an [`El::secure`](crate::El::secure) subtree.
+        core pub fn ime_area(&self) -> Option<[f32; 4]>;
+        /// The active input method's cursor or preedit area in window points
+        /// (`[x, y, width, height]`), converted via [`Self::to_window`], or `None` when
+        /// [`Self::ime_area`] is `None`.
+        core pub fn window_ime_area(&self) -> Option<[f32; 4]>;
+        /// The focused editable field's text window around its selection for platform input
+        /// methods (reconversion and context-aware conversion), or `None` when no editable field
+        /// is focused, while a composition is open, or when the focused field is secure or inside
+        /// an [`El::secure`](crate::El::secure) subtree.
+        core pub fn ime_text(&self) -> Option<crate::edit::ImeText>;
+        /// The focused field's open IME composition (preedit) text and optional byte cursor range
+        /// within it, or `None` when no composition is open or when the focused field is secure or
+        /// inside an [`El::secure`](crate::El::secure) subtree.
+        core pub fn focused_preedit(&self) -> Option<(&str, Option<(usize, usize)>)>;
         core pub fn has_secure_focus(&self) -> bool;
         core pub fn has_focus(&self) -> bool;
         core_mut pub fn set_modifier_keys(&mut self, enabled: bool);

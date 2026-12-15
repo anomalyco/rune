@@ -6,7 +6,7 @@
 //! read that moved.
 
 #[cfg(debug_assertions)]
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Committing frames one source may take in a scroll, and the share of the scroll's frames
 /// (one in this many), before it warns. A list loading its next page commits a few times.

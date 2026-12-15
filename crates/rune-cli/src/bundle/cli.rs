@@ -28,7 +28,7 @@ Metadata & assets:
   --id <bundle-id>                Reverse-DNS application ID (e.g. com.example.app)
   --version <semver>              Application version (default: Cargo.toml version)
   --build-version <ver>           Platform build version / CFBundleVersion (default: --version)
-  --icon <file>                   Application icon file (.icns, .ico, .png, or .svg)
+  --icon <path>                   Application icon (.icon, .icns, .ico, .png, or .svg)
   --resource <src[:dst]>          Extra asset file or directory to bundle (repeatable)
   --scheme <scheme>               Custom URL scheme to register (repeatable or comma-separated)
   --file-type <ext:mime[:uti[:role]]>

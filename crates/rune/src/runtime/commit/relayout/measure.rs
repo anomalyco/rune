@@ -154,6 +154,7 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: None,
             wm_state_read: None,
+            window_focused_read: None,
             primary_pointer_read: None,
             edr_headroom_read: None,
             shader_status_reads: None,
@@ -189,48 +190,36 @@ impl Measurement<'_> {
         &mut self,
         mut include: impl FnMut(&str) -> bool,
     ) {
+        if self.virtuals.is_empty() { return; }
+        if self.virtuals.len() == 1 {
+            let Some((path, v)) = self.virtuals.iter_mut().next() else { return };
+            if !include(path.as_str()) { return; }
+            let (scroll_idx, list_idx, held, raw) = anchor_lookup(self.nodes, self.path_ids, self.node_index, self.scrolls, path, v);
+            let can_anchor = !v.nested || (raw.is_finite() && v.top.is_finite() && raw >= v.top);
+            apply_virtual_anchor(self.nodes, self.motion, v, list_idx, scroll_idx, raw, held, can_anchor);
+            return;
+        }
         // Anchor outer lists before nested ones so nested lists observe their ancestors' anchors.
-        let mut paths: Vec<String> = self.virtuals.keys().filter(|p| include(p)).cloned().collect();
-        if paths.len() > 1 {
-            paths.sort_unstable_by_key(String::len);
-        }
-        for path in paths {
-            let (scroll_idx, list_idx, held, raw) = {
-                let Some(v) = self.virtuals.get(path.as_str()) else { continue };
-                let scroll_idx = self.path_ids.get(v.scroll_path.as_str())
-                    .and_then(|id| self.node_index.get(id))
-                    .copied()
-                    .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == v.scroll_path))
-                    .or_else(|| self.nodes.iter().position(|n| n.path == v.scroll_path));
-                let list_idx = self.path_ids.get(path.as_str())
-                    .and_then(|id| self.node_index.get(id))
-                    .copied()
-                    .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == path && n.virtual_list()))
-                    .or_else(|| self.nodes.iter().position(|n| n.path == path && n.virtual_list()));
-                let scroll = scroll_idx.and_then(|si| self.scrolls.get(&self.nodes[si].id));
-                let sticky = || scroll_idx.and_then(|si| self.nodes[si].scroll).is_some_and(|s| s.stick_bottom);
-                let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
-                let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
-                (scroll_idx, list_idx, held, raw)
-            };
-            let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, &path, true, raw);
-            let Some(v) = self.virtuals.get_mut(path.as_str()) else { continue };
-            let (offset, pinned) = match (list_idx, scroll_idx) {
-                (Some(li), Some(si)) => virtual_list::enclosing_growth::locate_in_tree(
-                    self.nodes, li, si, self.motion, v, raw, held,
-                    virtual_list::enclosing_growth::TreeGrowthMode::Applied,
-                ),
-                _ => v.locate(raw, held),
-            };
-            v.anchor = if held || pinned || v.passed() || v.no_anchor || !can_anchor {
-                None
-            } else {
-                v.first_visible(offset.min(v.camera_max_offset()), |_| true)
-            };
-            if held || !can_anchor {
-                v.anchor_offset = None;
+        ANCHOR_PATHS.with(|cell| {
+            let mut paths = cell.borrow_mut();
+            let mut count = 0usize;
+            for p in self.virtuals.keys() {
+                if !include(p.as_str()) { continue; }
+                if let Some(slot) = paths.get_mut(count) { slot.clear(); slot.push_str(p); } else { paths.push(p.clone()); }
+                count += 1;
             }
-        }
+            if count > 1 { paths[..count].sort_unstable_by_key(String::len); }
+            for i in 0..count {
+                let path = paths[i].as_str();
+                let Some(v) = self.virtuals.get(path) else { continue };
+                let (scroll_idx, list_idx, held, raw) = anchor_lookup(self.nodes, self.path_ids, self.node_index, self.scrolls, path, v);
+                let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, path, true, raw);
+                let Some(v) = self.virtuals.get_mut(path) else { continue };
+                apply_virtual_anchor(self.nodes, self.motion, v, list_idx, scroll_idx, raw, held, can_anchor);
+            }
+            if paths.len() > 16 { paths.truncate(16); paths.shrink_to(16); }
+            for s in paths.iter_mut() { s.clear(); if s.capacity() > 128 { s.shrink_to(128); } }
+        });
     }
 
     /// Marks which nodes mount quietly, as `populate_virtual_children` marks a virtual list's rows.
@@ -240,8 +229,19 @@ impl Measurement<'_> {
         }
         for (path, v) in self.virtuals.iter_mut() {
             let Some(&list) = self.path_ids.get(path.as_str()).and_then(|id| self.node_index.get(id)) else { continue };
+            let all_quiet = v.has_quiet_mounts_at(self.commits);
+            let mut mounted = v.mounted_indices().peekable();
             for n in nodes.iter_mut().skip(list + 1).take_while(|n| n.parent() >= Some(list)).filter(|n| n.parent() == Some(list)) {
-                let q = n.key.as_deref().and_then(|k| v.index_of(k)).is_some_and(|row| v.mounts_quietly(row, self.commits));
+                let q = if all_quiet
+                    && mounted
+                        .peek()
+                        .is_some_and(|&r| n.key.as_deref() == Some(v.keys[r].as_str()))
+                {
+                    mounted.next();
+                    true
+                } else {
+                    n.key.as_deref().and_then(|k| v.index_of(k)).is_some_and(|row| v.mounts_quietly(row, self.commits))
+                };
                 n.set_virtual_mount(q);
             }
         }
@@ -275,22 +275,25 @@ impl Measurement<'_> {
             if list_idx.is_some_and(|i| nodes[i].hidden()) || scroll_idx.is_some_and(|i| nodes[i].hidden()) {
                 return false;
             }
-            self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
-                let (raw, held) = if v.horizontal { (s.x.offset, false) } else { (s.offset, s.pinned()) };
-                let (offset, pinned) = match (list_idx, scroll_idx) {
-                    (Some(li), Some(si)) => virtual_list::enclosing_growth::at_in_tree(
-                        nodes, li, si, self.motion, v, raw, held,
-                        virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
-                            tx: None,
-                            first: self.commits == 0,
-                            reduced_motion: self.reduced_motion,
-                            viewport: self.viewport,
-                        },
-                    ),
-                    _ => v.at(raw, held),
-                };
-                v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
-            })
+            let scroll = scroll_idx
+                .and_then(|si| self.scrolls.get(&nodes[si].id))
+                .or_else(|| self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id)));
+            if scroll.is_none() && scroll_idx.is_none() { return false; }
+            let (raw, held) = scroll.map_or_else(
+                || (0.0, !v.horizontal && scroll_idx.and_then(|si| nodes[si].scroll).is_some_and(|sc| sc.stick_bottom)),
+                |s| if v.horizontal { (s.x.offset, false) } else { (s.offset, s.pinned()) },
+            );
+            let (offset, pinned) = match (list_idx, scroll_idx) {
+                (Some(li), Some(si)) => virtual_list::enclosing_growth::at_in_tree(
+                    nodes, li, si, self.motion, v, raw, held,
+                    virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
+                        tx: None, first: self.commits == 0,
+                        reduced_motion: self.reduced_motion, viewport: self.viewport,
+                    },
+                ),
+                _ => v.at(raw, held),
+            };
+            v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
         }) || self.virtual_items.iter().any(|(path, c)| {
             !exclude(path)
                 && !node_idx_at(path, Node::virtual_items).is_some_and(|i| nodes[i].hidden())
@@ -748,4 +751,46 @@ fn restore_fit_styles_and_scan(
         has_auto_line_widgets,
         ..RelayoutScanCache::default()
     }
+}
+
+thread_local! {
+    static ANCHOR_PATHS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn anchor_lookup(
+    nodes: &[Node], path_ids: &HashMap<types::NodePath, NodeId>, node_index: &NodeIndex,
+    scrolls: &HashMap<NodeId, ScrollState>, path: &str, v: &crate::el::virtual_list::VirtualList,
+) -> (Option<usize>, Option<usize>, bool, f64) {
+    let scroll_idx = path_ids.get(v.scroll_path.as_str()).and_then(|id| node_index.get(id)).copied()
+        .filter(|&i| nodes.get(i).is_some_and(|n| n.path == v.scroll_path))
+        .or_else(|| nodes.iter().position(|n| n.path == v.scroll_path));
+    let list_idx = path_ids.get(path).and_then(|id| node_index.get(id)).copied()
+        .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path && n.virtual_list()))
+        .or_else(|| nodes.iter().position(|n| n.path == path && n.virtual_list()));
+    let scroll = scroll_idx.and_then(|si| scrolls.get(&nodes[si].id));
+    let sticky = || scroll_idx.and_then(|si| nodes[si].scroll).is_some_and(|s| s.stick_bottom);
+    let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
+    let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
+    (scroll_idx, list_idx, held, raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn apply_virtual_anchor(
+    nodes: &[Node], motion: Option<&tracks::MotionState>, v: &mut crate::el::virtual_list::VirtualList,
+    list_idx: Option<usize>, scroll_idx: Option<usize>, raw: f64, held: bool, can_anchor: bool,
+) {
+    let (offset, pinned) = match (list_idx, scroll_idx) {
+        (Some(li), Some(si)) => virtual_list::enclosing_growth::locate_in_tree(
+            nodes, li, si, motion, v, raw, held, virtual_list::enclosing_growth::TreeGrowthMode::Applied,
+        ),
+        _ => v.locate(raw, held),
+    };
+    if held || pinned || v.passed() || v.no_anchor || !can_anchor {
+        v.anchor = None;
+    } else {
+        v.update_first_visible_anchor(offset.min(v.camera_max_offset()));
+    }
+    if held || !can_anchor { v.anchor_offset = None; }
 }

@@ -1,39 +1,39 @@
 use crate::gpu::{DEFAULT_TOLERANCE, composite_tolerance};
 
-fn adapter(backend: wgpu::Backend, vendor: u32, name: &str) -> wgpu::AdapterInfo {
-    wgpu::AdapterInfo {
+fn adapter(backend: rune_gpu::Backend, vendor: u32, name: &str) -> rune_gpu::AdapterInfo {
+    rune_gpu::AdapterInfo {
         name: name.into(),
         vendor,
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, backend)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::DiscreteGpu, backend)
     }
 }
 
 #[test]
 fn composite_tolerance_is_three_only_for_nvidia_dx12() {
-    assert_eq!(composite_tolerance(&adapter(wgpu::Backend::Dx12, 0x10DE, "NVIDIA GeForce")), 3);
+    assert_eq!(composite_tolerance(&adapter(rune_gpu::Backend::Dx12, 0x10DE, "NVIDIA GeForce")), 3);
     assert_eq!(
-        composite_tolerance(&adapter(wgpu::Backend::Vulkan, 0x10DE, "NVIDIA GeForce")),
+        composite_tolerance(&adapter(rune_gpu::Backend::Vulkan, 0x10DE, "NVIDIA GeForce")),
         DEFAULT_TOLERANCE,
         "NVIDIA under Vulkan is not measured and stays at 2"
     );
     assert_eq!(
-        composite_tolerance(&adapter(wgpu::Backend::Gl, 0x10DE, "NVIDIA GeForce")),
+        composite_tolerance(&adapter(rune_gpu::Backend::Gl, 0x10DE, "NVIDIA GeForce")),
         DEFAULT_TOLERANCE
     );
     assert_eq!(
-        composite_tolerance(&adapter(wgpu::Backend::Dx12, 0x1002, "AMD Radeon Graphics")),
+        composite_tolerance(&adapter(rune_gpu::Backend::Dx12, 0x1002, "AMD Radeon Graphics")),
         DEFAULT_TOLERANCE
     );
     assert_eq!(
-        composite_tolerance(&adapter(wgpu::Backend::Dx12, 0x1414, "Microsoft Basic Render Driver")),
+        composite_tolerance(&adapter(rune_gpu::Backend::Dx12, 0x1414, "Microsoft Basic Render Driver")),
         DEFAULT_TOLERANCE
     );
     assert_eq!(
-        composite_tolerance(&adapter(wgpu::Backend::Dx12, 0x8086, "Intel Iris Xe")),
+        composite_tolerance(&adapter(rune_gpu::Backend::Dx12, 0x8086, "Intel Iris Xe")),
         DEFAULT_TOLERANCE
     );
     assert_eq!(
-        composite_tolerance(&adapter(wgpu::Backend::Metal, 0x106B, "Apple M4 Pro")),
+        composite_tolerance(&adapter(rune_gpu::Backend::Metal, 0x106B, "Apple M4 Pro")),
         DEFAULT_TOLERANCE
     );
 }

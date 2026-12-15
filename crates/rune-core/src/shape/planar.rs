@@ -5,7 +5,7 @@
 //! perturbation, and extracts non-crossing outer (positive area) and hole (negative area) boundary
 //! loops whose left side is filled under the requested [`FillRule`].
 
-use rustc_hash::FxHashMap;
+use crate::fx::FxHashMap;
 
 use super::FillRule;
 

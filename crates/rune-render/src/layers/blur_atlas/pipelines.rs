@@ -23,6 +23,7 @@ pub struct BlurAtlasPipelines {
 
 impl BlurAtlasPipelines {
     pub fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
+        rune_gpu::register_effects_metallib();
         let blur_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blur atlas inputs"),
             entries: &[

@@ -366,7 +366,7 @@ mod mac {
                 for pair in &pairs_kvo {
                     let source = pair.source as *mut AnyObject;
                     let reported: *const AnyClass = msg_send![source, class];
-                    if class_name(reported) != "WinitWindow" { fail(format!("-class with a KVO observer: {}", class_name(reported))); }
+                    if class_name(reported) != "RuneWindow" { fail(format!("-class with a KVO observer: {}", class_name(reported))); }
                     if !pair.overlay {
                         let before = TITLE_CHANGES.load(Ordering::SeqCst);
                         let title = objc2_foundation::NSString::from_str("retitled");

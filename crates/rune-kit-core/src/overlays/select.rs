@@ -536,7 +536,7 @@ impl Select {
     fn field_visual(&mut self, k: &Kit) -> El {
         let c = &k.c;
         let disabled = self.state == State::Disabled;
-        let open = self.headless.is_open();
+        let open = self.headless.is_open() && !disabled;
         let red = self.invalid && !disabled && k.invalid_text;
         let current_label = self.headless.resolve_current_label();
         let (label, ink) = match &current_label {

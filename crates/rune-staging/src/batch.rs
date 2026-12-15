@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use crate::{Chunk, Inner, ReturnedQueue, Staging, StagingAtomics, direct};
+use crate::{Chunk, Inner, ReturnedQueue, Staging, StagingAtomics};
 
 impl Inner {
     pub(crate) fn stage_buffer_write(
         &mut self,
-        buffer: &wgpu::Buffer,
+        buffer: &rune_gpu::Buffer,
         offset: u64,
         data: &[u8],
         atomics: &Arc<StagingAtomics>,
@@ -15,7 +15,7 @@ impl Inner {
         retired: &mut Vec<Chunk>,
     ) {
         let size = data.len() as u64;
-        let (src, at) = self.stage(size, wgpu::MAP_ALIGNMENT, atomics, returned, retired, |view| {
+        let (src, at) = self.stage(size, rune_gpu::MAP_ALIGNMENT, atomics, returned, retired, |view| {
             view.slice(..data.len()).copy_from_slice(data);
         });
         self.push_buffer_write(src, at, size, buffer, offset);
@@ -52,11 +52,11 @@ impl Staging {
 
 impl StagingWriteGuard<'_> {
     /// Stages a write of `data` to `buffer` at `offset` (both multiples of 4) under the batch lock.
-    pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+    pub fn write_buffer(&mut self, buffer: &rune_gpu::Buffer, offset: u64, data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        if let Some(direct) = direct::DIRECT.get() {
+        if let Some(direct) = rune_gpu::direct::try_direct() {
             // Never invoke an external Direct callback while holding Staging's mutex.
             #[cfg(not(target_arch = "wasm32"))]
             self.guard.take();

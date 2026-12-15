@@ -126,6 +126,13 @@ impl tracks::MotionState {
         if reduced_motion {
             for (key, from) in old.into_iter().rev() {
                 if let Some(i) = matched_arrival_index(&by_id, &key, from, nodes, tree, scene) {
+                    if nodes[i]
+                        .transition
+                        .as_deref()
+                        .is_some_and(|t| t.insertion == rune_motion::Effect::IDENTITY && t.springs.enter == rune_motion::Spring::NONE)
+                    {
+                        scene.enter_now(nodes[i].id);
+                    }
                     let token = matched_flight_anim(&nodes[i], tx).token;
                     if token != 0 {
                         scene.bind_reduced_match_completion(nodes[i].id, token);

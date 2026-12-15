@@ -935,3 +935,49 @@ fn relayout_scan_cache_gates_and_invalidates_across_rebuild() {
         }
     }
 }
+#[test]
+fn steady_state_virtual_relayout_reuses_anchor_buffer_and_marks_quiet_rows() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(400.0, 240.0)
+            .scroll(crate::ScrollSpec::default())
+            .child(
+                col().key("list").w_full().virtual_rows(
+                    200,
+                    24.0,
+                    |_: &(), i| std::borrow::Cow::Owned(format!("r{i:03}")),
+                    |_: &(), i| el().key(format!("r{i:03}")).w_full().h(24.0).child(text(format!("Row {i}"))),
+                ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 240.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    for _ in 0..8 {
+        rt.frame(DT);
+    }
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 120.0));
+    rt.frame(DT);
+
+    // Warm one Relayout resize so the anchor String buffer is established.
+    rt.set_viewport((440.0, 240.0), 1.0);
+    rt.frame(DT);
+    let anchor_ptr = rt.core().commit.virtuals.values().next().unwrap().anchor.as_ref().unwrap().0.as_ptr();
+    let rebuilds_before = rt.stats.rebuilds;
+    let relayouts_before = rt.stats.relayouts;
+
+    for w in [480.0, 420.0, 500.0] {
+        rt.set_viewport((w, 240.0), 1.0);
+        rt.frame(DT);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        let v = rt.core().commit.virtuals.values().next().unwrap();
+        assert_eq!(v.anchor.as_ref().unwrap().0.as_ptr(), anchor_ptr, "anchor buffer must not reallocate");
+    }
+    assert_eq!(rt.stats.rebuilds, rebuilds_before, "steady resize must stay on Relayout");
+    assert_eq!(rt.stats.relayouts, relayouts_before + 3);
+    let list_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("list")).unwrap();
+    let mounted_rows: Vec<_> = rt.core().tree.nodes.iter().filter(|n| n.parent() == Some(list_idx)).collect();
+    assert!(!mounted_rows.is_empty() && mounted_rows.iter().all(|n| n.virtual_mount()));
+}

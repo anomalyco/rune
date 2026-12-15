@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, Mutex};
 use rune_core::machine::{Attempt, Effects, Seq};
-use super::{Blend, Renderer, layer_blur};
+use super::{Blend, Renderer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
@@ -208,7 +208,10 @@ impl Renderer {
     pub fn check_features(&mut self, device: &wgpu::Device, wanted: impl Fn(Feature) -> bool) {
         for feature in FEATURES {
             if let Some(answer) = self.breakers.health(feature).answered() { self.run_breaker(device, feature, answer); }
-            if wanted(feature) { self.run_breaker(device, feature, Event::Wanted); }
+            if wanted(feature) {
+                super::layers::register_layer_effects();
+                self.run_breaker(device, feature, Event::Wanted);
+            }
         }
         if let Some(answer) = self.breakers.blur_atlas.answered() {
             self.run_blur_atlas_breaker(device, answer);
@@ -238,13 +241,28 @@ impl Renderer {
                     let v = checked(device, || self.build_blur_atlas_pipelines(device));
                     queue.extend(self.breakers.step_blur_atlas(Event::Built(v)));
                 }
-                Effect::Drop => self.layers.blur_atlas.clear_all(),
+                Effect::Drop => {
+                    if let Some(h) = super::layers::hooks::get() {
+                        (h.clear_blur_atlas_all)(&mut self.layers);
+                    }
+                }
                 Effect::Report(why) => report_blur_atlas(device, &why),
             }
         }
     }
 
     fn build_blur_atlas_pipelines(&mut self, device: &wgpu::Device) {
+        if let Some(h) = super::layers::hooks::get() {
+            (h.build_blur_atlas_pipelines)(self, device);
+        } else {
+            debug_assert!(
+                false,
+                "BlurAtlasPipelines built without LAYER_EFFECTS_HOOK registered"
+            );
+        }
+    }
+
+    pub(crate) fn build_blur_atlas_pipelines_impl(&mut self, device: &wgpu::Device) {
         #[cfg(any(test, feature = "test-hooks"))]
         let refused = self.breakers.refuse_blur_atlas;
         #[cfg(not(any(test, feature = "test-hooks")))]
@@ -303,7 +321,13 @@ impl Renderer {
     /// when a frame next needs them.
     pub fn shader_changed(&mut self, device: &wgpu::Device) {
         self.effect_warm.shader_changed();
-        for feature in [Feature::Isolation, Feature::PlusLighter] { self.run_breaker(device, feature, Event::ShaderChanged); }
+        // When `LAYER_EFFECTS_HOOK` is unset, no layer breaker can have left `Health::Untried`,
+        // so `Event::ShaderChanged` emits zero effects. Gating here lets Thin LTO dead-strip
+        // `run_breaker` and `run_blur_atlas_breaker` from flat apps that never build layers.
+        if super::layers::hooks::get().is_none() {
+            return;
+        }
+        for feature in FEATURES { self.run_breaker(device, feature, Event::ShaderChanged); }
         self.run_blur_atlas_breaker(device, Event::ShaderChanged);
     }
 
@@ -405,8 +429,17 @@ impl Renderer {
                 let blur = device_cache
                     .as_ref()
                     .and_then(|c| c.get_layer_blur(format, precompiled))
-                    .unwrap_or_else(|| layer_blur::Pipeline::new_uncached(device, format));
-                self.layers.blur = Some(blur);
+                    .or_else(|| {
+                        let h = super::layers::hooks::get()?;
+                        Some((h.new_layer_blur_uncached)(device, format))
+                    });
+                debug_assert!(
+                    blur.is_some(),
+                    "Feature::LayerBlur built without LAYER_EFFECTS_HOOK registered"
+                );
+                if let Some(blur) = blur {
+                    self.layers.blur = Some(blur);
+                }
                 if !refused {
                     self.run_blur_atlas_breaker(device, Event::Wanted);
                 }

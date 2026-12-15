@@ -17,7 +17,9 @@ mod buffer;
 #[cfg(test)]
 mod coalesce_tests;
 mod direct;
-pub mod health;
+pub mod health {
+    pub use rune_gpu::health::{PollFailed, poll, removed};
+}
 mod oversized;
 mod owned;
 mod ring;
@@ -60,7 +62,7 @@ const _: () = assert!(IDLE_KEEP_BYTES <= KEEP_CHUNK_MAX);
 /// flushes can't grow the chunks without bound.
 const MAX_PENDING: u64 = 16 << 20;
 /// Staged texture row stride alignment (`bytes_per_row` is a multiple of this, 256 bytes).
-const ROW_ALIGN: u64 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64;
+const ROW_ALIGN: u64 = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64;
 /// Buffer offset alignment for staged texture copies (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`),
 /// avoiding temporary `GpuOnly` intermediate copies (`buf_tex_intermediate`) on D3D12 GPUs
 /// without `UnrestrictedBufferTextureCopyPitchSupported`.
@@ -71,8 +73,8 @@ const TEX_OFFSET_ALIGN: u64 = 512;
 /// never enqueue a stale chunk after a concurrent trim invalidates and drains the queue.
 ///
 /// Kept in its own `Arc` (separate from `StagingAtomics`) so `StagingAtomics` stays `Send + Sync`
-/// on `wasm32` (where `wgpu::Buffer` is `!Send` and `on_submitted_work_done` still requires `Send`),
-/// while `map_buffer_on_submit` callbacks never retain `Inner` or its `wgpu::Device`.
+/// on `wasm32` (where `rune_gpu::Buffer` is `!Send` and `on_submitted_work_done` still requires `Send`),
+/// while `map_buffer_on_submit` callbacks never retain `Inner` or its `rune_gpu::Device`.
 pub(crate) struct ReturnedQueue {
     chunks: Mutex<Option<Vec<Chunk>>>,
 }
@@ -86,7 +88,7 @@ impl Default for ReturnedQueue {
 /// Cacheline-isolated fast-path flags, monotonic eviction generations, and residency counters.
 ///
 /// Kept in a separate `Arc` from `StagingShared` so in-flight `wgpu` completion callbacks never
-/// retain `Inner` (or its `wgpu::Device`) after all `Staging` handles drop and `LostGuard` stays
+/// retain `Inner` (or its `rune_gpu::Device`) after all `Staging` handles drop and `LostGuard` stays
 /// `Send` on `wasm32`.
 #[repr(align(64))]
 #[derive(Default)]
@@ -110,7 +112,7 @@ struct StagingShared {
     atomics: Arc<StagingAtomics>,
     returned: Arc<ReturnedQueue>,
     #[cfg(target_arch = "wasm32")]
-    wasm_queue: wgpu::Queue,
+    wasm_queue: rune_gpu::Queue,
     inner: Mutex<Inner>,
 }
 
@@ -168,22 +170,22 @@ impl Stats {
 }
 
 pub(crate) struct Chunk {
-    pub(crate) buffer: wgpu::Buffer,
+    pub(crate) buffer: rune_gpu::Buffer,
     used: u64,
     /// The whole chunk's mapping, made at its first write and dropped before it unmaps, so a
     /// write costs wgpu no mapped-range bookkeeping of its own.
-    view: Option<wgpu::BufferViewMut>,
+    view: Option<rune_gpu::BufferViewMut>,
     /// False for one-shot oversized chunks, which unmap and drop on encode without remapping.
     pub(crate) recyclable: bool,
 }
 
 #[cfg(test)]
 impl Chunk {
-    pub(crate) fn dummy(device: &wgpu::Device, size: u64) -> Self {
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+    pub(crate) fn dummy(device: &rune_gpu::Device, size: u64) -> Self {
+        let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("rune staging test chunk"),
             size,
-            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            usage: rune_gpu::BufferUsages::MAP_WRITE | rune_gpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         Self { buffer, used: 0, view: None, recyclable: true }
@@ -191,20 +193,20 @@ impl Chunk {
 }
 
 enum Dst {
-    Buffer(wgpu::Buffer, u64),
+    Buffer(rune_gpu::Buffer, u64),
     /// `width × height` texture rectangle at `(x, y)`, `bytes_per_row` apart in the chunk.
-    Rect { texture: wgpu::Texture, x: u32, y: u32, width: u32, height: u32, bytes_per_row: u32 },
+    Rect { texture: rune_gpu::Texture, x: u32, y: u32, width: u32, height: u32, bytes_per_row: u32 },
 }
 
 enum Pending {
-    Write { src: wgpu::Buffer, offset: u64, size: u64, dst: Dst },
+    Write { src: rune_gpu::Buffer, offset: u64, size: u64, dst: Dst },
     /// GPU-to-GPU copy of `width × height` texels at origin `(0, 0)` from `src` to `dst`.
-    CopyTexture { src: wgpu::Texture, dst: wgpu::Texture, width: u32, height: u32 },
+    CopyTexture { src: rune_gpu::Texture, dst: rune_gpu::Texture, width: u32, height: u32 },
 }
 
 struct Inner {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: rune_gpu::Device,
+    queue: rune_gpu::Queue,
     /// Mapped chunks holding pending writes.
     active: Vec<Chunk>,
     free: Vec<Chunk>,
@@ -282,7 +284,7 @@ impl Drop for LostGuard {
 }
 
 impl Staging {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
+    pub fn new(device: &rune_gpu::Device, queue: &rune_gpu::Queue) -> Staging {
         Staging {
             shared: Arc::new(StagingShared {
                 atomics: Arc::default(),
@@ -303,7 +305,7 @@ impl Staging {
         self.shared.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Runs `f` under `self.lock()` and drops any retired `wgpu::Buffer` chunks after unlocking.
+    /// Runs `f` under `self.lock()` and drops any retired `rune_gpu::Buffer` chunks after unlocking.
     fn with_locked<R>(
         &self,
         f: impl FnOnce(&mut Inner, &Arc<StagingAtomics>, &Arc<ReturnedQueue>, &mut Vec<Chunk>) -> R,
@@ -315,7 +317,7 @@ impl Staging {
     }
 
     #[inline]
-    fn write_buffer_wasm(&self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+    fn write_buffer_wasm(&self, buffer: &rune_gpu::Buffer, offset: u64, data: &[u8]) {
         #[cfg(target_arch = "wasm32")]
         self.shared.wasm_queue.write_buffer(buffer, offset, data);
         #[cfg(not(target_arch = "wasm32"))]
@@ -324,22 +326,22 @@ impl Staging {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn write_texture_wasm(&self, texture: &wgpu::Texture, x: u32, y: u32, width: u32, height: u32, row: u32, data: &[u8]) {
+    fn write_texture_wasm(&self, texture: &rune_gpu::Texture, x: u32, y: u32, width: u32, height: u32, row: u32, data: &[u8]) {
         #[cfg(target_arch = "wasm32")]
         self.shared.wasm_queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            rune_gpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: rune_gpu::Origin3d { x, y, z: 0 }, aspect: rune_gpu::TextureAspect::All },
             data,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
         #[cfg(not(target_arch = "wasm32"))]
         let _ = (texture, x, y, width, height, row, data);
     }
 
     /// Stages a write of `data` to `buffer` at `offset`. Both are multiples of 4.
-    pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+    pub fn write_buffer(&self, buffer: &rune_gpu::Buffer, offset: u64, data: &[u8]) {
         if data.is_empty() { return; }
-        if let Some(direct) = direct::DIRECT.get() && direct(buffer, offset, data) {
+        if let Some(direct) = rune_gpu::direct::try_direct() && direct(buffer, offset, data) {
             return self.lock().stats.record_direct(data.len() as u64);
         }
         if cfg!(target_arch = "wasm32") {
@@ -353,7 +355,7 @@ impl Staging {
     /// Stages a write of full-width rows of `texture` from row `y`. `rows` holds them tightly
     /// packed; its length is a whole number of rows. A format without a single block size
     /// (combined depth-stencil) writes nothing.
-    pub fn write_texture_rows(&self, texture: &wgpu::Texture, y: u32, rows: &[u8]) {
+    pub fn write_texture_rows(&self, texture: &rune_gpu::Texture, y: u32, rows: &[u8]) {
         let Some(block) = texture.format().block_copy_size(None) else { return; };
         let Some(row) = texture.width().checked_mul(block) else { return; };
         if row == 0 { return; }
@@ -366,7 +368,7 @@ impl Staging {
     /// Stages a write of a tightly packed `width × height` rectangle into `texture` at `(x, y)`.
     /// A rectangle past the texture's mip 0, or a format without a single block size (combined
     /// depth-stencil), writes nothing.
-    pub fn write_texture_rect(&self, texture: &wgpu::Texture, x: u32, y: u32, width: u32, height: u32, data: &[u8]) {
+    pub fn write_texture_rect(&self, texture: &rune_gpu::Texture, x: u32, y: u32, width: u32, height: u32, data: &[u8]) {
         if width == 0 || height == 0 { return; }
         let Some(block) = texture.format().block_copy_size(None) else { return; };
         let Some(row) = width.checked_mul(block) else { return; };
@@ -380,14 +382,14 @@ impl Staging {
         if data.len() < byte_len { return; }
         let data = &data[..byte_len];
         let full_width = x == 0 && width == texture.width();
-        if direct::DIRECT_TEXTURE_RECT.get().is_some()
-            || (full_width && direct::DIRECT_TEXTURE.get().is_some())
+        if rune_gpu::direct::try_direct_texture_rect().is_some()
+            || (full_width && rune_gpu::direct::try_direct_texture().is_some())
         {
             let has_pending = self.busy() && self.lock().has_pending_texture(texture);
             if !has_pending {
-                let wrote = if let Some(direct) = direct::DIRECT_TEXTURE_RECT.get() {
+                let wrote = if let Some(direct) = rune_gpu::direct::try_direct_texture_rect() {
                     direct(texture, x, y, width, height, data)
-                } else if full_width && let Some(direct) = direct::DIRECT_TEXTURE.get() {
+                } else if full_width && let Some(direct) = rune_gpu::direct::try_direct_texture() {
                     direct(texture, y, data)
                 } else {
                     false
@@ -419,7 +421,7 @@ impl Staging {
 
     /// Records the pending writes into `encoder` here, ahead of what is recorded after them.
     /// `encoder` must be submitted: dropped, the writes never land (`lost` counts it).
-    pub fn flush(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn flush(&self, encoder: &mut rune_gpu::CommandEncoder) {
         if !self.busy() && !self.shared.atomics.oversized_active.load(Ordering::Acquire) { return; }
         self.with_locked(|s, atomics, returned, retired| {
             if s.pending.is_empty() && s.active.is_empty() {
@@ -436,7 +438,7 @@ impl Staging {
     /// share them: one chunk unmapped and remapped per frame instead of one per write. The next
     /// `flush` unmaps them and must be into the same encoder (or one submitted after it); a
     /// `submit` before then would remap them before `encoder` copies out of them.
-    pub fn record(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn record(&self, encoder: &mut rune_gpu::CommandEncoder) {
         if !self.busy() { return; }
         let mut s = self.lock();
         if s.pending.is_empty() { return; }
@@ -483,7 +485,7 @@ impl Staging {
 
     /// Approximate Rust CPU-heap bytes owned by this staging ring's bookkeeping containers
     /// (`StagingShared`, `StagingAtomics`, `ReturnedQueue`, and chunk/pending vector capacities).
-    /// Strictly excludes GPU backing buffer sizes (`wgpu::Buffer::size()`, tracked in `GpuLogical`).
+    /// Strictly excludes GPU backing buffer sizes (`rune_gpu::Buffer::size()`, tracked in `GpuLogical`).
     pub fn cpu_heap_bytes(&self) -> usize {
         let inner = {
             let s = self.lock();
@@ -514,7 +516,7 @@ impl Staging {
 }
 
 impl Inner {
-    fn has_pending_texture(&self, texture: &wgpu::Texture) -> bool {
+    fn has_pending_texture(&self, texture: &rune_gpu::Texture) -> bool {
         self.pending.iter().any(|p| match p {
             Pending::Write { dst: Dst::Rect { texture: t, .. }, .. } => t == texture,
             Pending::CopyTexture { src, dst, .. } => src == texture || dst == texture,
@@ -526,10 +528,10 @@ impl Inner {
 
     fn alloc_chunk(&mut self, label: &'static str, size: u64, recyclable: bool) -> Chunk {
         self.stats.chunks += 1;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = self.device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some(label),
             size,
-            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            usage: rune_gpu::BufferUsages::MAP_WRITE | rune_gpu::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
         Chunk { buffer, used: 0, view: None, recyclable }
@@ -573,9 +575,9 @@ impl Inner {
         atomics: &Arc<StagingAtomics>,
         returned: &Arc<ReturnedQueue>,
         retired: &mut Vec<Chunk>,
-        fill: impl FnOnce(&mut wgpu::WriteOnly<'_, [u8]>),
-    ) -> (wgpu::Buffer, u64) {
-        let size = size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        fill: impl FnOnce(&mut rune_gpu::WriteOnly<'_, [u8]>),
+    ) -> (rune_gpu::Buffer, u64) {
+        let size = size.next_multiple_of(rune_gpu::COPY_BUFFER_ALIGNMENT);
         if self.pending_bytes + size > MAX_PENDING { self.submit(atomics, returned, retired); }
         let is_oversized = size > KEEP_CHUNK_MAX;
         if size > ring::ACTIVE_SMALL_FLUSH_BYTES {
@@ -661,7 +663,7 @@ impl Inner {
 
     /// Appends a buffer write to `pending`, coalescing with the previous `Pending::Write` when
     /// staging and destination offsets are both strictly contiguous on the same buffers.
-    fn push_buffer_write(&mut self, src: wgpu::Buffer, src_offset: u64, size: u64, dst: &wgpu::Buffer, dst_offset: u64) {
+    fn push_buffer_write(&mut self, src: rune_gpu::Buffer, src_offset: u64, size: u64, dst: &rune_gpu::Buffer, dst_offset: u64) {
         if let Some(Pending::Write { src: ps, offset: po, size: pz, dst: Dst::Buffer(pd, pdo) }) = self.pending.last_mut()
             && *ps == src && *pd == *dst
             && po.checked_add(*pz) == Some(src_offset) && pdo.checked_add(*pz) == Some(dst_offset)
@@ -696,7 +698,7 @@ impl Inner {
 
     fn encode(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         atomics: &Arc<StagingAtomics>,
         returned: &Arc<ReturnedQueue>,
         retired: &mut Vec<Chunk>,
@@ -761,7 +763,7 @@ impl Inner {
                 keep,
                 in_flight_size: size,
             };
-            encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Write, .., move |mapped| {
+            encoder.map_buffer_on_submit(&buffer, rune_gpu::MapMode::Write, .., move |mapped| {
                 let done_size = back.finish_in_flight();
                 if mapped.is_ok()
                     && let Some(chunk) = back.chunk.take()
@@ -777,7 +779,7 @@ impl Inner {
     }
 
     /// Records the pending copies; their chunks stay mapped and active.
-    fn copy(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    fn copy(&mut self, encoder: &mut rune_gpu::CommandEncoder) {
         for p in self.pending.drain(..) {
             match p {
                 Pending::Write { src, offset, size, dst: Dst::Buffer(buffer, dst_offset) } => {
@@ -785,17 +787,17 @@ impl Inner {
                 }
                 Pending::Write { src, offset, dst: Dst::Rect { texture, x, y, width, height, bytes_per_row }, .. } => {
                     encoder.copy_buffer_to_texture(
-                        wgpu::TexelCopyBufferInfo { buffer: &src, layout: wgpu::TexelCopyBufferLayout {
+                        rune_gpu::TexelCopyBufferInfo { buffer: &src, layout: rune_gpu::TexelCopyBufferLayout {
                             offset, bytes_per_row: Some(bytes_per_row), rows_per_image: None } },
-                        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
-                        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                        rune_gpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: rune_gpu::Origin3d { x, y, z: 0 }, aspect: rune_gpu::TextureAspect::All },
+                        rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
                     );
                 }
                 Pending::CopyTexture { src, dst, width, height } => {
                     encoder.copy_texture_to_texture(
                         src.as_image_copy(),
                         dst.as_image_copy(),
-                        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                        rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
                     );
                 }
             }
@@ -805,7 +807,7 @@ impl Inner {
 
     fn submit(&mut self, atomics: &Arc<StagingAtomics>, returned: &Arc<ReturnedQueue>, retired: &mut Vec<Chunk>) {
         if self.pending.is_empty() { return; }
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rune uploads") });
+        let mut encoder = self.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: Some("rune uploads") });
         self.encode(&mut encoder, atomics, returned, retired);
         self.queue.submit([encoder.finish()]);
         self.stats.submits += 1;
@@ -822,10 +824,10 @@ mod cpu_heap_tests {
         let staging = Staging::new(&device, &queue);
         let base = staging.cpu_heap_bytes();
         assert!(base > 0 && base < CHUNK as usize);
-        let dst = device.create_buffer(&wgpu::BufferDescriptor {
+        let dst = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("cpu_heap_bytes dst"),
             size: 4096,
-            usage: wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         for i in 0..16u64 {

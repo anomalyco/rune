@@ -322,8 +322,10 @@ fn landmark_of(nodes: &[Node], i: usize) -> Option<usize> {
 
 /// Window caption buttons and Linux frame resize edges stay outside modal isolation.
 fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
-    matches!(n.key.as_deref(), Some(crate::titlebar::BUTTONS_KEY | crate::titlebar::EDGES_KEY))
-        && n.parent().and_then(|p| nodes.get(p)).is_some_and(|p| p.key.as_deref() == Some(crate::titlebar::FRAME_KEY))
+    matches!(
+        n.key.as_deref(),
+        Some(crate::titlebar::BUTTONS_KEY | crate::titlebar::EDGES_KEY | crate::titlebar::HEADERBAR_KEY)
+    ) && n.parent().and_then(|p| nodes.get(p)).is_some_and(|p| p.key.as_deref() == Some(crate::titlebar::FRAME_KEY))
 }
 
 /// Whether `candidate` is `root` or a descendant of `root`.

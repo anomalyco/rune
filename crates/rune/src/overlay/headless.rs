@@ -204,6 +204,7 @@ impl HeadlessOverlay {
             rt.set_window_key(Some(name));
             rt.set_system_dark(dark);
             rt.set_respect_user_font_smoothing(false);
+            rt.set_host_trackpad_momentum(false);
             if let Some(mode) = args.font_smoothing {
                 rt.set_font_smoothing(mode);
             }
@@ -342,11 +343,11 @@ impl HeadlessOverlay {
     #[inline] pub(crate) fn compositor_features(&self) -> wgpu::Features { self.host.app.compositor_features() }
     pub(crate) fn render_compositor(&mut self, args: crate::frame::compositor::CompositorArgs<'_>) -> bool { self.host.app.render_compositor(args) }
     pub(crate) fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> { self.host.app.compositor_summary(device) }
-    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[cfg(any(feature = "devtools", test))]
     pub(crate) fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler { self.host.app.new_gate(hz) }
-    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[cfg(any(feature = "devtools", test))]
     pub(crate) fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) { self.host.app.gate_before(gate); }
-    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[cfg(any(feature = "devtools", test))]
     pub(crate) fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) { self.host.app.gate_frame(gate, awake); }
 
     fn notify_created_once(&mut self) {

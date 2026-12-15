@@ -608,8 +608,8 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
         assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "after emptied page 0 shrink");
     }
 
-    // 2. Non-Apple 4x hysteresis shrink on trim_unused preserves live texels GPU-to-GPU on
-    // secondary page 1 (which floors at ATLAS_START_ROWS = 256); Apple Silicon stays off COPY_SRC.
+    // 2. 4x hysteresis shrink on trim_unused preserves live texels on secondary page 1 (which
+    // floors at ATLAS_START_ROWS = 256) on both COPY_SRC and Apple Silicon Shared backends.
     text.release_masks_keeping_backing();
     text.begin_frame();
     assert!(text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
@@ -626,26 +626,106 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
     assert!(text.atlas.page_rows(1) <= ATLAS_START_ROWS);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     renderer.submit_uploads();
+    if gpu.backend() != wgpu::Backend::Noop {
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
+    }
     assert_eq!(renderer.atlas_pages[0].0.height(), 1024, "prepare defers non-empty 4x shrink until trim/rest");
 
+    let has_copy_src = renderer.atlas_pages[0].0.usage().contains(wgpu::TextureUsages::COPY_SRC);
+    let can_shrink = (has_copy_src && !cfg!(target_vendor = "apple"))
+        || rune_gpu::uses_shared_textures(device);
     renderer.trim_unused(&mut text.atlas.resident_caches, &images);
-    if cfg!(target_vendor = "apple")
-        || !renderer.atlas_pages[0].0.usage().contains(wgpu::TextureUsages::COPY_SRC)
-    {
+    if !can_shrink {
         assert_eq!(
             renderer.atlas_pages[0].0.height(),
             1024,
-            "Apple Silicon and non-COPY_SRC pages stay off blit shrink",
+            "non-COPY_SRC, non-Shared pages stay off shrink",
         );
     } else {
         assert_eq!(
             renderer.atlas_pages[0].0.height(),
             ATLAS_START_ROWS,
-            "non-Apple COPY_SRC trim_unused must shrink 4x oversized live glyph atlas page",
+            "trim_unused must shrink 4x oversized idle glyph atlas page (1024 -> 256)",
         );
-        if gpu.backend() != wgpu::Backend::Noop {
+        if gpu.backend() != wgpu::Backend::Noop && has_copy_src {
             assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "after 4x hysteresis shrink");
         }
+    }
+
+    // 2b. Apple Silicon MTLStorageMode::Shared (no COPY_SRC): in-flight pages stay unshrunk at
+    // 1024 rows while idle pages shrink 1024 -> 256 via zero-blit row copy preserving live glyphs.
+    if rune_gpu::uses_shared_textures(device) {
+        let mut shared_renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+        let mut shared_text = TextSystem::default();
+        shared_text.begin_frame();
+        assert!(shared_text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
+        assert!(shared_text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
+        shared_renderer.prepare(device, queue, &mut shared_text.atlas, &[], (256, 256));
+        assert_eq!(shared_renderer.atlas_pages[0].0.height(), 1024);
+        assert!(
+            !shared_renderer.atlas_pages[0].0.usage().contains(wgpu::TextureUsages::COPY_SRC),
+            "non-Windfoil Apple Shared glyph page must stay off COPY_SRC",
+        );
+
+        shared_text.release_masks_keeping_backing();
+        shared_text.begin_frame();
+        assert!(shared_text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
+        let q = shared_text.icon_quad(&ICON, 200, [0.0, 0.0]).expect("page-1 surviving icon");
+        assert_eq!(q.atlas_page(), 1);
+        let [ux, uy] = q.atlas_uv();
+        let glyph_inst = Instance {
+            rect: q.rect,
+            radii: [q.lcd as u8 as f32, 0.0, 0.0, 0.0],
+            fill: [1.0, 1.0, 1.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_GLYPH, 1.0, 1.0],
+            uv: [ux, uy, 0.0, 0.0],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        };
+        shared_renderer.prepare(device, queue, &mut shared_text.atlas, &[glyph_inst], (256, 256));
+        shared_renderer.submit_uploads();
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
+
+        // Hold an unsubmitted draw referencing page 1 so is_shared_texture_idle is false.
+        let target = Offscreen::new(device, 256, 256);
+        let mut inflight = device.create_command_encoder(&Default::default());
+        shared_renderer.draw(&mut inflight, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        assert!(
+            !rune_gpu::is_shared_texture_idle(&shared_renderer.atlas_pages[0].0),
+            "recorded draw must mark Shared glyph page in-flight",
+        );
+        shared_renderer.trim_unused(&mut shared_text.atlas.resident_caches, &images);
+        assert_eq!(
+            shared_renderer.atlas_pages[0].0.height(),
+            1024,
+            "in-flight Apple Shared glyph page must stay unshrunk",
+        );
+
+        // Finish the draw, read baseline pixels, wait for idle, then shrink 1024 -> 256.
+        target.copy(&mut inflight);
+        shared_renderer.submit(queue, inflight);
+        let before_px = target.read(device);
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
+        assert!(rune_gpu::is_shared_texture_idle(&shared_renderer.atlas_pages[0].0));
+
+        shared_renderer.trim_unused(&mut shared_text.atlas.resident_caches, &images);
+        assert_eq!(
+            shared_renderer.atlas_pages[0].0.height(),
+            ATLAS_START_ROWS,
+            "idle Apple Shared glyph page must shrink 1024 -> 256 with zero blits",
+        );
+        assert!(!shared_renderer.atlas_pages[0].0.usage().contains(wgpu::TextureUsages::COPY_SRC));
+
+        // Redrawing the surviving page-1 icon after zero-blit shrink must match pre-shrink pixels.
+        shared_renderer.prepare(device, queue, &mut shared_text.atlas, &[glyph_inst], (256, 256));
+        let mut after_enc = device.create_command_encoder(&Default::default());
+        shared_renderer.draw(&mut after_enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut after_enc);
+        shared_renderer.submit(queue, after_enc);
+        let after_px = target.read(device);
+        assert!(before_px.chunks_exact(4).any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0), "surviving page-1 icon must draw lit pixels");
+        assert_eq!(after_px, before_px, "zero-blit Apple Shared shrink must preserve live glyph pixels");
     }
 
     // 3. Windfoil outline texture keeps Apple off COPY_SRC and shrinks when emptied or <= height/4.

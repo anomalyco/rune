@@ -552,7 +552,7 @@ fn accessibility_tree_exposes_native_view_host_as_group() {
         .find(|(_, node)| node.label() == Some("City map"));
     assert!(found.is_some(), "hosted native view node must appear in accessibility tree");
     if let Some((_, node)) = found {
-        assert_eq!(node.role(), accesskit::Role::Group);
+        assert_eq!(node.role(), rune_a11y::Role::Group);
     }
 }
 

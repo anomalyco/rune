@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::super::commit_generation;
 
@@ -299,9 +299,15 @@ fn wrap_slot_callback<T: 'static>(cb: Option<fn(&mut T, u64)>) -> Option<SlotCal
 
 /// Returns the active runtime's per-runtime slot of type `T`, creating it with `init` on first
 /// access and registering an optional per-runtime `rest(slot, runtime_commit_gen)` callback.
-/// Outside a `Runtime` view build, uses a detached thread-local store so standalone builders and
-/// unit tests never touch any live `Runtime`.
-#[doc(hidden)]
+///
+/// Each live `Runtime` owns an isolated companion store keyed by [`std::any::TypeId`]. Dropping
+/// the `Runtime` releases the runtime's own `Rc` handle to every slot; any caller retaining a
+/// cloned `Rc` keeps that slot's value alive until all handles drop. Outside an active `Runtime`
+/// view build, this falls back to a detached thread-local store so standalone builders and unit
+/// tests never touch any live `Runtime`.
+///
+/// Equivalent to `runtime_slot_with_trim(init, rest, None)`. See [`runtime_slot_with_trim`] for
+/// one-time callback binding and re-entrancy details.
 pub fn runtime_slot<T: 'static>(
     init: impl FnOnce() -> T,
     rest: Option<fn(&mut T, u64)>,
@@ -313,10 +319,29 @@ pub fn runtime_slot<T: 'static>(
 /// access and registering optional per-runtime `rest(slot, runtime_commit_gen)` and periodic
 /// active `trim(slot, runtime_commit_gen)` callbacks.
 ///
-/// The `rest` and `trim` callbacks are bound once when the slot is first created for `T` in a
-/// runtime; subsequent lookups return the existing slot without replacing its callbacks, so each
-/// slot type should be accessed through a single canonical helper.
-#[doc(hidden)]
+/// # Per-runtime isolation and detached fallback
+///
+/// Each live `Runtime` owns its own isolated companion store keyed by [`std::any::TypeId`], so
+/// sibling runtimes on the same thread never collide. Dropping a `Runtime` releases the runtime's
+/// own `Rc` handle to each slot, whereas any caller retaining a cloned `Rc` keeps the slot value
+/// alive until all handles drop. Outside an active `Runtime` view build, lookups fall back to a
+/// detached thread-local store so standalone builders and unit tests never observe or mutate any
+/// live `Runtime`'s slots (and live `Runtime` trim/rest passes never invoke detached slot
+/// callbacks).
+///
+/// # One-time callback binding
+///
+/// The `rest` and `trim` callbacks are bound once per [`std::any::TypeId`] when the slot is first
+/// created in a store; subsequent lookups return the existing slot without replacing its
+/// callbacks. Access each slot type `T` through a single canonical helper so the same callbacks
+/// are always bound.
+///
+/// # Re-entrancy
+///
+/// During `rest` and `trim` passes, the runtime acquires the slot via [`RefCell::try_borrow_mut`].
+/// If the returned `RefCell<T>` is already borrowed, that callback invocation is skipped rather
+/// than panicking. Callbacks should likewise guard any additional thread-local `RefCell` accesses
+/// with `try_borrow_mut()` to avoid overlapping-borrow panics.
 pub fn runtime_slot_with_trim<T: 'static>(
     init: impl FnOnce() -> T,
     rest: Option<fn(&mut T, u64)>,
@@ -345,8 +370,10 @@ pub fn runtime_slot_with_trim<T: 'static>(
 }
 
 /// Returns the active building runtime's own 1-based commit generation, or
-/// [`commit_generation`] when called outside a `Runtime` view build.
-#[doc(hidden)]
+/// [`commit_generation`] when called outside an active `Runtime` view build.
+///
+/// Pair this with per-runtime slots from [`runtime_slot`] or [`runtime_slot_with_trim`] so each
+/// runtime tracks cache recency independently of sibling runtimes on the same thread.
 pub fn runtime_commit_generation() -> u64 {
     ACTIVE_COMPANION
         .try_with(|cell| cell.borrow().as_ref().map(|s| s.borrow().commit_gen.get()))
@@ -355,9 +382,14 @@ pub fn runtime_commit_generation() -> u64 {
         .unwrap_or_else(commit_generation)
 }
 
-/// Whether global `commit` matches the most recent commit of any live runtime on this thread
+/// Whether global `commit` matches the most recent commit of any live `Runtime` on this thread
 /// (falling back to `commit == commit_generation()` when no committed runtime is live).
-#[doc(hidden)]
+///
+/// Always returns `false` for `commit == 0`—even when [`runtime_commit_generation`] (and
+/// [`commit_generation`]) is `0`—so uncommitted sentinel stamps are never treated as live.
+///
+/// Thread-shared caches registered with [`register_thread_trim_hook`] can use this predicate to
+/// retain entries still needed by active sibling runtimes while evicting stale entries.
 pub fn is_live_commit(commit: u64) -> bool {
     if commit == 0 {
         return false;
@@ -377,9 +409,18 @@ pub fn is_live_commit(commit: u64) -> bool {
         .unwrap_or_else(|| commit == commit_generation())
 }
 
-/// Registers a thread-local cache rest callback (for companion crates such as `rune-kit`).
-/// Deduplicated by function pointer; runs once every live runtime on this thread is at rest.
-#[doc(hidden)]
+/// Registers a thread-local cache rest callback for companion crates and applications.
+///
+/// Registrations are deduplicated by function pointer. Unlike per-runtime `rest` callbacks bound
+/// via [`runtime_slot`] or [`runtime_slot_with_trim`], thread rest hooks only fire once every
+/// live `Runtime` on this thread is at rest—so resting one window never evicts thread-shared
+/// caches still serving an active sibling window.
+///
+/// # Re-entrancy
+///
+/// Hooks run on the UI thread alongside other companion rest callbacks. Guard any thread-local
+/// `RefCell` accesses inside `hook` with [`RefCell::try_borrow_mut`] so overlapping or re-entrant
+/// borrows skip cleanly instead of panicking.
 pub fn register_thread_rest_hook(hook: fn()) {
     REST_HOOKS
         .try_with(|hooks| {
@@ -405,12 +446,20 @@ pub(super) fn run_thread_rest_hooks() {
     }
 }
 
-/// Registers a thread-local cache soft-trim callback (for companion crates such as `rune-kit`).
-/// Deduplicated by function pointer; runs on periodic active `trim_unused` and when a window
-/// rests while a sibling runtime on this thread remains active. Callbacks must preserve live
-/// entries belonging to active sibling runtimes (for example via [`is_live_commit`]) and guard
-/// thread-local borrows with `try_borrow_mut()`.
-#[doc(hidden)]
+/// Registers a thread-local cache soft-trim callback for companion crates and applications.
+///
+/// Registrations are deduplicated by function pointer. Thread trim hooks run on periodic active
+/// `trim_unused` passes and when a `Runtime` rests while a sibling `Runtime` on this thread
+/// remains active (when every live runtime rests, [`register_thread_rest_hook`] callbacks run
+/// instead).
+///
+/// # Sibling isolation and re-entrancy
+///
+/// Callbacks must preserve live entries belonging to active sibling runtimes (for example via
+/// [`is_live_commit`]) rather than draining thread-shared caches wholesale. Guard any
+/// thread-local `RefCell` accesses inside `hook` with [`RefCell::try_borrow_mut`] so overlapping
+/// borrows never panic. Nested trim-hook passes on the same thread are guarded so each registered
+/// hook runs at most once per pass.
 pub fn register_thread_trim_hook(hook: fn()) {
     TRIM_HOOKS
         .try_with(|hooks| {

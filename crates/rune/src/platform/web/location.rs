@@ -4,7 +4,7 @@
 use std::{cell::RefCell, rc::Weak, sync::Arc};
 
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-use winit::window::Window;
+use rune_window::window::Window;
 
 use crate::platform::web_history::UrlSyncOutcome;
 

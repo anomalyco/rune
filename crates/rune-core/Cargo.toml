@@ -22,9 +22,7 @@ json = ["dep:serde", "dep:serde_json"]
 jspi = []
 
 [dependencies]
-portable-atomic = "1"
 rune-motion = { workspace = true }
-rustc-hash = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 

@@ -186,3 +186,398 @@ fn lazy_fill_pass_reports_zero_resources_until_initialized() {
     fill.clear_last_fill_instances();
     assert!(!fill.is_ready());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod fill_coord_tests {
+    use std::collections::HashMap;
+    use std::sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::thread::ThreadId;
+
+    use crate::pipelines::cache::UberKey;
+    use crate::pipelines::cache::fill_coord::{
+        FillPipelineCoordinator, FillPublishOutcome, FillWork,
+    };
+
+    fn cache_get(
+        cache: &Arc<Mutex<HashMap<UberKey, usize>>>,
+        key: UberKey,
+    ) -> Option<usize> {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+    }
+
+    #[test]
+    fn fill_coordinator_deduplicates_concurrent_submits_for_same_key() {
+        let coord = Arc::new(FillPipelineCoordinator::<usize>::new());
+        let cache = Arc::new(Mutex::new(HashMap::<UberKey, usize>::new()));
+        let key = UberKey::Windfoil { precompiled: false };
+
+        let compile_calls = Arc::new(AtomicUsize::new(0));
+        let flush_calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let cc = Arc::clone(&compile_calls);
+        let fc = Arc::clone(&flush_calls);
+        let c_pub = Arc::clone(&cache);
+        let first = coord.submit(
+            key,
+            || cache_get(&cache, key),
+            move || FillWork {
+                build: Box::new(move |_cancel| {
+                    cc.fetch_add(1, Ordering::AcqRel);
+                    started_tx.send(()).ok();
+                    release_rx.recv().ok();
+                    Some(42)
+                }),
+                publish: Box::new(move |val| {
+                    let prev = c_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, val);
+                    FillPublishOutcome::Published(prev)
+                }),
+                post_publish: Box::new(move || {
+                    fc.fetch_add(1, Ordering::AcqRel);
+                }),
+            },
+        );
+        assert!(first, "first submit on empty cache must enqueue warmup");
+        started_rx.recv().expect("worker must enter build");
+
+        // Same-thread duplicate submit must deduplicate without invoking `make_work`.
+        let second = coord.submit(
+            key,
+            || cache_get(&cache, key),
+            || panic!("duplicate submit for the same UberKey must not create work"),
+        );
+        assert!(!second, "duplicate submit for in-flight key must return false");
+
+        // Concurrent cross-thread duplicate submit must also deduplicate.
+        let coord_t2 = Arc::clone(&coord);
+        let cache_t2 = Arc::clone(&cache);
+        let barrier = Arc::new(Barrier::new(2));
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            coord_t2.submit(
+                key,
+                || cache_get(&cache_t2, key),
+                || panic!("concurrent duplicate submit must not create work"),
+            )
+        });
+        barrier.wait();
+        assert!(!t2.join().expect("thread 2 must not panic"));
+
+        release_tx.send(()).ok();
+        assert_eq!(coord.join_or_take(key), Some(42));
+        assert_eq!(compile_calls.load(Ordering::Acquire), 1);
+        assert_eq!(flush_calls.load(Ordering::Acquire), 1);
+        assert_eq!(cache_get(&cache, key), Some(42));
+    }
+
+    #[test]
+    fn fill_coordinator_join_or_take_awaits_in_flight_and_publishes_into_cache() {
+        let coord = Arc::new(FillPipelineCoordinator::<usize>::new());
+        let cache = Arc::new(Mutex::new(HashMap::<UberKey, usize>::new()));
+        let key = UberKey::Windfoil { precompiled: false };
+        let missing_key = UberKey::Classic { precompiled: false };
+
+        assert_eq!(
+            coord.join_or_take(missing_key),
+            None,
+            "join_or_take on an unsubmitted key must return None immediately",
+        );
+
+        let compile_calls = Arc::new(AtomicUsize::new(0));
+        let flush_calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let cc = Arc::clone(&compile_calls);
+        let fc = Arc::clone(&flush_calls);
+        let c_pub = Arc::clone(&cache);
+        assert!(coord.submit(
+            key,
+            || cache_get(&cache, key),
+            move || FillWork {
+                build: Box::new(move |_cancel| {
+                    cc.fetch_add(1, Ordering::AcqRel);
+                    started_tx.send(()).ok();
+                    release_rx.recv().ok();
+                    Some(99)
+                }),
+                publish: Box::new(move |val| {
+                    let prev = c_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, val);
+                    FillPublishOutcome::Published(prev)
+                }),
+                post_publish: Box::new(move || {
+                    fc.fetch_add(1, Ordering::AcqRel);
+                }),
+            },
+        ));
+        started_rx.recv().expect("worker must enter build");
+
+        let join_done = Arc::new(AtomicUsize::new(0));
+
+        let coord1 = Arc::clone(&coord);
+        let done1 = Arc::clone(&join_done);
+        let waiter1 = std::thread::spawn(move || {
+            let got = coord1.join_or_take(key);
+            done1.fetch_add(1, Ordering::AcqRel);
+            got
+        });
+
+        let coord2 = Arc::clone(&coord);
+        let done2 = Arc::clone(&join_done);
+        let waiter2 = std::thread::spawn(move || {
+            let got = coord2.join_or_take(key);
+            done2.fetch_add(1, Ordering::AcqRel);
+            got
+        });
+
+        // Wait until both threads have registered on the in-flight slot inside join_or_take
+        // before unblocking the worker, eliminating any scheduler race.
+        coord.wait_for_waiters_for_test(key, 2);
+        assert_eq!(
+            join_done.load(Ordering::Acquire),
+            0,
+            "waiters must block until the in-flight worker finishes",
+        );
+
+        release_tx.send(()).ok();
+        assert_eq!(waiter1.join().expect("waiter 1"), Some(99));
+        assert_eq!(waiter2.join().expect("waiter 2"), Some(99));
+        assert_eq!(cache_get(&cache, key), Some(99));
+        assert_eq!(compile_calls.load(Ordering::Acquire), 1);
+        assert_eq!(flush_calls.load(Ordering::Acquire), 1);
+
+        // A build whose publish is rejected by concurrent eviction returns None and skips flush.
+        let rejected_key = UberKey::Windfoil { precompiled: true };
+        let rejected_flushes = Arc::new(AtomicUsize::new(0));
+        let rf = Arc::clone(&rejected_flushes);
+        assert!(coord.submit(
+            rejected_key,
+            || None,
+            move || FillWork {
+                build: Box::new(|_| Some(777)),
+                publish: Box::new(FillPublishOutcome::Rejected),
+                post_publish: Box::new(move || {
+                    rf.fetch_add(1, Ordering::AcqRel);
+                }),
+            },
+        ));
+        assert_eq!(coord.join_or_take(rejected_key), None);
+        assert_eq!(rejected_flushes.load(Ordering::Acquire), 0);
+
+        // Once shut down/evicted, join_or_take must never return a previously completed warmup.
+        let completed_key = UberKey::Classic { precompiled: true };
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(coord.submit(
+            completed_key,
+            || None,
+            move || FillWork {
+                build: Box::new(|_| Some(555)),
+                publish: Box::new(|_| FillPublishOutcome::Published(None)),
+                post_publish: Box::new(move || {
+                    done_tx.send(()).ok();
+                }),
+            },
+        ));
+        done_rx.recv().expect("completed warmup published");
+        coord.mark_shutdown();
+        assert!(coord.is_shutdown());
+        assert_eq!(
+            coord.join_or_take(completed_key),
+            None,
+            "join_or_take must discard completed results after shutdown/eviction",
+        );
+    }
+
+    #[test]
+    fn fill_coordinator_handles_distinct_uber_keys_independently() {
+        let coord = FillPipelineCoordinator::<usize>::new();
+        let cache = Arc::new(Mutex::new(HashMap::<UberKey, usize>::new()));
+        let key_a = UberKey::Windfoil { precompiled: false };
+        let key_b = UberKey::Windfoil { precompiled: true };
+        let key_c = UberKey::Classic { precompiled: false };
+
+        let worker_ids = Arc::new(Mutex::new(Vec::<ThreadId>::new()));
+        let (a_started_tx, a_started_rx) = mpsc::channel();
+        let (a_release_tx, a_release_rx) = mpsc::channel();
+        let (b_started_tx, b_started_rx) = mpsc::channel();
+        let (b_release_tx, b_release_rx) = mpsc::channel();
+
+        let make_job = |key: UberKey,
+                        val: usize,
+                        started: Option<mpsc::Sender<()>>,
+                        release: Option<mpsc::Receiver<()>>| {
+            let c_pub = Arc::clone(&cache);
+            let wids = Arc::clone(&worker_ids);
+            move || FillWork {
+                build: Box::new(move |_cancel| {
+                    wids.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(std::thread::current().id());
+                    if let Some(tx) = started {
+                        tx.send(()).ok();
+                    }
+                    if let Some(rx) = release {
+                        rx.recv().ok();
+                    }
+                    Some(val)
+                }),
+                publish: Box::new(move |v| {
+                    let prev = c_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, v);
+                    FillPublishOutcome::Published(prev)
+                }),
+                post_publish: Box::new(|| {}),
+            }
+        };
+
+        assert!(coord.submit(
+            key_a,
+            || cache_get(&cache, key_a),
+            make_job(key_a, 101, Some(a_started_tx), Some(a_release_rx)),
+        ));
+        a_started_rx.recv().expect("key_a entered build");
+
+        assert!(coord.submit(
+            key_b,
+            || cache_get(&cache, key_b),
+            make_job(key_b, 202, Some(b_started_tx), Some(b_release_rx)),
+        ));
+        assert!(coord.submit(
+            key_c,
+            || cache_get(&cache, key_c),
+            make_job(key_c, 303, None, None),
+        ));
+
+        a_release_tx.send(()).ok();
+        assert_eq!(coord.join_or_take(key_a), Some(101));
+        assert_eq!(cache_get(&cache, key_a), Some(101));
+        assert_eq!(cache_get(&cache, key_b), None);
+
+        b_started_rx.recv().expect("key_b entered build");
+        b_release_tx.send(()).ok();
+        assert_eq!(coord.join_or_take(key_b), Some(202));
+        assert_eq!(coord.join_or_take(key_c), Some(303));
+        assert_eq!(cache_get(&cache, key_b), Some(202));
+        assert_eq!(cache_get(&cache, key_c), Some(303));
+
+        let ids = worker_ids.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(ids.len(), 3);
+        assert!(
+            ids.iter().all(|id| *id == ids[0]),
+            "distinct keys must serialize on one background worker thread",
+        );
+    }
+
+    #[test]
+    fn fill_coordinator_drop_joins_in_flight_worker_before_device_teardown() {
+        struct MockDevice {
+            alive: Arc<AtomicBool>,
+            worker_finished: Arc<AtomicBool>,
+        }
+
+        impl Drop for MockDevice {
+            fn drop(&mut self) {
+                assert!(
+                    self.worker_finished.load(Ordering::Acquire),
+                    "FillPipelineCoordinator::drop must join the in-flight worker before device teardown",
+                );
+                self.alive.store(false, Ordering::Release);
+            }
+        }
+
+        struct DeviceWithCoord {
+            coord: FillPipelineCoordinator<usize>,
+            _device: MockDevice,
+        }
+
+        let device_alive = Arc::new(AtomicBool::new(true));
+        let worker_finished = Arc::new(AtomicBool::new(false));
+        let worker_saw_device_alive = Arc::new(AtomicBool::new(false));
+        let queued_ran = Arc::new(AtomicBool::new(false));
+        let publish_calls = Arc::new(AtomicUsize::new(0));
+        let flush_calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+
+        let owner = DeviceWithCoord {
+            coord: FillPipelineCoordinator::new(),
+            _device: MockDevice {
+                alive: Arc::clone(&device_alive),
+                worker_finished: Arc::clone(&worker_finished),
+            },
+        };
+
+        let alive_w = Arc::clone(&device_alive);
+        let finished_w = Arc::clone(&worker_finished);
+        let saw_alive_w = Arc::clone(&worker_saw_device_alive);
+        let pc = Arc::clone(&publish_calls);
+        let fc = Arc::clone(&flush_calls);
+        assert!(owner.coord.submit(
+            UberKey::Windfoil { precompiled: false },
+            || None,
+            move || FillWork {
+                build: Box::new(move |cancel| {
+                    started_tx.send(()).ok();
+                    while !cancel.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    saw_alive_w.store(alive_w.load(Ordering::Acquire), Ordering::Release);
+                    finished_w.store(true, Ordering::Release);
+                    Some(1)
+                }),
+                publish: Box::new(move |val| {
+                    pc.fetch_add(1, Ordering::AcqRel);
+                    FillPublishOutcome::Published(Some(val))
+                }),
+                post_publish: Box::new(move || {
+                    fc.fetch_add(1, Ordering::AcqRel);
+                }),
+            },
+        ));
+        started_rx.recv().expect("worker entered active build");
+
+        let qr = Arc::clone(&queued_ran);
+        assert!(owner.coord.submit(
+            UberKey::Windfoil { precompiled: true },
+            || None,
+            move || FillWork {
+                build: Box::new(move |_cancel| {
+                    qr.store(true, Ordering::Release);
+                    Some(2)
+                }),
+                publish: Box::new(|_| FillPublishOutcome::Published(None)),
+                post_publish: Box::new(|| {}),
+            },
+        ));
+
+        // Dropping `owner` drops `coord` before `_device`, joining the worker before `_device` drops.
+        drop(owner);
+
+        assert!(worker_saw_device_alive.load(Ordering::Acquire));
+        assert!(worker_finished.load(Ordering::Acquire));
+        assert!(!device_alive.load(Ordering::Acquire));
+        assert!(
+            !queued_ran.load(Ordering::Acquire),
+            "queued warmup must be aborted on Drop without compiling",
+        );
+        assert_eq!(publish_calls.load(Ordering::Acquire), 0);
+        assert_eq!(flush_calls.load(Ordering::Acquire), 0);
+    }
+}

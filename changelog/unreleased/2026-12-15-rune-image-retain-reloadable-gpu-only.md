@@ -1,0 +1,1 @@
+- Retain live reloadable GPU-only `Pixels` slots on non-overflow shelf pages across the 90-frame unshown grace window and periodic active `trim_unused()` passes until atlas capacity pressure or idle `rest()`/`clear()`/`invalidate()`, and document synchronous UI-thread `Pixels::on_reload` worker hand-off.

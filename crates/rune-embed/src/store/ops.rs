@@ -1,6 +1,6 @@
 //! Incremental structural and property mutation handlers for [`TreeStore`].
 
-use rustc_hash::FxHashSet;
+use rune_core::fx::FxHashSet;
 
 use crate::props::{
     NodeProps, PropChange, PropsPatch, apply_props_patch, check_str, sanitize_props,

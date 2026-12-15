@@ -16,7 +16,7 @@ use crate::{
     LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyEvent, MagnifyHandler, Mods,
     PhysicalInput, PhysicalInputHandler, PhysicalKeyCode, PointerEvent, PointerHandler,
     PointerPress, Runtime, StateAccess, TextEdit, TextStyle, Tx, WheelEvent, WheelHandler,
-    accesskit, col, el, text, text_input,
+    col, el, text, text_input,
 };
 
 fn key_input(key: PhysicalKeyCode) -> PhysicalInput {
@@ -519,7 +519,7 @@ fn chain_on_bool_handlers_short_circuit_and_tx_took_semantics() {
         .chain_on_a11y_action_handler(A11yActionHandler::any(|_, _, _| true));
     let af = a11y_node.handlers.on_a11y_action.as_ref().unwrap();
     let mut tx = Tx::default();
-    assert!(af(States::one(&mut s), "k", accesskit::Action::Click, &mut tx));
+    assert!(af(States::one(&mut s), "k", rune_a11y::Action::Click, &mut tx));
     assert!(!tx.live_only && !tx.local_only);
 }
 
@@ -593,7 +593,7 @@ fn chain_on_bool_handlers_runtime_dispatch() {
     );
     rt.wheel_event(WheelEvent::new(0.0, 12.0).at(40.0, 40.0));
     rt.magnify_event(MagnifyEvent::new(0.1).at(40.0, 40.0));
-    assert!(rt.accessibility_action("item", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("item", rune_a11y::Action::Click, None));
     rt.frame(0.0);
     assert_eq!(
         rt.state.log,
@@ -610,7 +610,7 @@ fn chain_on_bool_handlers_runtime_dispatch() {
     );
     rt.wheel_event(WheelEvent::new(0.0, 12.0).at(40.0, 40.0));
     rt.magnify_event(MagnifyEvent::new(0.1).at(40.0, 40.0));
-    assert!(rt.accessibility_action("item", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("item", rune_a11y::Action::Click, None));
     rt.frame(0.0);
     assert_eq!(rt.state.log, ["phys1", "w1", "mag1", "a1"]);
 }

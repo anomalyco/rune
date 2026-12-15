@@ -79,11 +79,18 @@ pub struct RemoteNotificationCompletion {
 impl RemoteNotificationCompletion {
     /// Creates a completion token backed by `on_complete`, which runs at most once.
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[inline]
     pub(crate) fn new(
         on_complete: impl FnOnce(RemoteNotificationFetchResult) + Send + 'static,
     ) -> Self {
+        Self::from_boxed(Box::new(on_complete))
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[inline(never)]
+    fn from_boxed(on_complete: FetchCallback) -> Self {
         Self {
-            on_complete: Mutex::new(Some(Box::new(on_complete))),
+            on_complete: Mutex::new(Some(on_complete)),
         }
     }
 
@@ -271,15 +278,91 @@ impl<T: Send + 'static> Drop for ChannelGuard<T> {
     }
 }
 
+/// Non-generic queue and subscription owner shared across all `RemoteNotificationHost<S>`.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+struct RemoteNotificationQueues {
+    pending_tokens: Arc<Mutex<VecDeque<Result<Vec<u8>, String>>>>,
+    pending_notifications: Arc<Mutex<VecDeque<IncomingRemoteNotification>>>,
+    token_guard: Option<ChannelGuard<Result<Vec<u8>, String>>>,
+    notification_guard: Option<ChannelGuard<IncomingRemoteNotification>>,
+}
+
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+impl RemoteNotificationQueues {
+    #[inline(never)]
+    fn subscribe(
+        want_token: bool,
+        want_notification: bool,
+        core: &Arc<SharedCore>,
+        token_channel: &'static Channel<Result<Vec<u8>, String>>,
+        notification_channel: &'static Channel<IncomingRemoteNotification>,
+    ) -> Self {
+        let pending_tokens = Arc::new(Mutex::new(VecDeque::new()));
+        let pending_notifications = Arc::new(Mutex::new(VecDeque::new()));
+
+        let token_guard = want_token.then(|| {
+            let queue = Arc::clone(&pending_tokens);
+            let core = Arc::clone(core);
+            token_channel.listen(Arc::new(move |result| {
+                lock_unpoisoned(&queue).push_back(result);
+                core.wake();
+            }))
+        });
+
+        let notification_guard = want_notification.then(|| {
+            let queue = Arc::clone(&pending_notifications);
+            let core = Arc::clone(core);
+            notification_channel.listen(Arc::new(move |note| {
+                lock_unpoisoned(&queue).push_back(note);
+                core.wake();
+            }))
+        });
+
+        Self {
+            pending_tokens,
+            pending_notifications,
+            token_guard,
+            notification_guard,
+        }
+    }
+
+    #[inline(never)]
+    fn has_pending(&self) -> bool {
+        !lock_unpoisoned(&self.pending_tokens).is_empty()
+            || !lock_unpoisoned(&self.pending_notifications).is_empty()
+    }
+
+    #[inline(never)]
+    fn take_pending(
+        &self,
+    ) -> (
+        VecDeque<Result<Vec<u8>, String>>,
+        VecDeque<IncomingRemoteNotification>,
+    ) {
+        let tokens = std::mem::take(&mut *lock_unpoisoned(&self.pending_tokens));
+        let notifications = std::mem::take(&mut *lock_unpoisoned(&self.pending_notifications));
+        (tokens, notifications)
+    }
+
+    #[inline(never)]
+    fn shutdown(&mut self) {
+        self.token_guard = None;
+        self.notification_guard = None;
+        let dropped_tokens = std::mem::take(&mut *lock_unpoisoned(&self.pending_tokens));
+        let dropped_notes = std::mem::take(&mut *lock_unpoisoned(&self.pending_notifications));
+        drop(dropped_tokens);
+        drop(dropped_notes);
+    }
+}
+
+
+
 /// Per-host owner of `App`'s remote-notification hooks, pending FIFO queues, and channel guards.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub(crate) struct RemoteNotificationHost<S: 'static> {
     on_token: Option<OnRemoteNotificationToken<S>>,
     on_notification: Option<OnRemoteNotification<S>>,
-    pending_tokens: Arc<Mutex<VecDeque<Result<Vec<u8>, String>>>>,
-    pending_notifications: Arc<Mutex<VecDeque<IncomingRemoteNotification>>>,
-    token_guard: Option<ChannelGuard<Result<Vec<u8>, String>>>,
-    notification_guard: Option<ChannelGuard<IncomingRemoteNotification>>,
+    queues: RemoteNotificationQueues,
 }
 
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
@@ -299,49 +382,31 @@ impl<S: 'static> RemoteNotificationHost<S> {
     ) -> Self {
         let on_token = app.on_remote_notification_token.take();
         let on_notification = app.on_remote_notification.take();
-        let pending_tokens = Arc::new(Mutex::new(VecDeque::new()));
-        let pending_notifications = Arc::new(Mutex::new(VecDeque::new()));
-
-        let token_guard = on_token.as_ref().map(|_| {
-            let queue = Arc::clone(&pending_tokens);
-            let core: Arc<SharedCore> = Arc::clone(&app.shared.core);
-            token_channel.listen(Arc::new(move |result| {
-                lock_unpoisoned(&queue).push_back(result);
-                core.wake();
-            }))
-        });
-
-        let notification_guard = on_notification.as_ref().map(|_| {
-            let queue = Arc::clone(&pending_notifications);
-            let core: Arc<SharedCore> = Arc::clone(&app.shared.core);
-            notification_channel.listen(Arc::new(move |note| {
-                lock_unpoisoned(&queue).push_back(note);
-                core.wake();
-            }))
-        });
-
+        let queues = RemoteNotificationQueues::subscribe(
+            on_token.is_some(),
+            on_notification.is_some(),
+            &app.shared.core,
+            token_channel,
+            notification_channel,
+        );
         Self {
             on_token,
             on_notification,
-            pending_tokens,
-            pending_notifications,
-            token_guard,
-            notification_guard,
+            queues,
         }
     }
 
     /// Whether any token results or silent-push payloads are queued for delivery.
+    #[inline]
     pub(crate) fn has_pending(&self) -> bool {
-        !lock_unpoisoned(&self.pending_tokens).is_empty()
-            || !lock_unpoisoned(&self.pending_notifications).is_empty()
+        self.queues.has_pending()
     }
 
     /// Runs every queued token callback and silent-push callback in FIFO order inside normal
     /// `Runtime::update` transactions. Mutexes are released before running user hooks so hooks
     /// can safely re-enter or trigger new registrations. Returns `true` if any callback ran.
     pub(crate) fn drain(&self, rt: &mut crate::Runtime<S>) -> bool {
-        let tokens = std::mem::take(&mut *lock_unpoisoned(&self.pending_tokens));
-        let notifications = std::mem::take(&mut *lock_unpoisoned(&self.pending_notifications));
+        let (tokens, notifications) = self.queues.take_pending();
         let mut ran = false;
 
         if let Some(hook) = self.on_token.as_ref() {
@@ -365,19 +430,15 @@ impl<S: 'static> RemoteNotificationHost<S> {
 
     /// Unsubscribes from both channels and drops any undelivered payloads outside the queue locks
     /// so queued [`RemoteNotificationCompletion`] tokens complete with `NoData` immediately.
+    #[inline]
     pub(crate) fn shutdown(&mut self) {
-        self.token_guard = None;
-        self.notification_guard = None;
-        let dropped_tokens = std::mem::take(&mut *lock_unpoisoned(&self.pending_tokens));
-        let dropped_notes = std::mem::take(&mut *lock_unpoisoned(&self.pending_notifications));
-        drop(dropped_tokens);
-        drop(dropped_notes);
+        self.queues.shutdown();
     }
 }
 
 impl<S: 'static> Drop for RemoteNotificationHost<S> {
     fn drop(&mut self) {
-        self.shutdown();
+        self.queues.shutdown();
     }
 }
 

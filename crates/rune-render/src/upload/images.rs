@@ -24,6 +24,10 @@ impl Renderer {
     }
 
     fn upload_images_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas, retain_cpu: bool) {
+        super::hooks::upload_images_dispatch(self, device, queue, images, retain_cpu);
+    }
+
+    pub(super) fn upload_images_inner_impl(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas, retain_cpu: bool) {
         crate::upload::drain_pending_head_drops();
         let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
         self.uploads.pinned_budget_atlases.pin(images.atlas_id());
@@ -117,14 +121,7 @@ impl Renderer {
                 }
             }
         }
-        if old_len != new_len {
-            self.images.resize_with(new_len, || None);
-            self.uploads.block_images.mip_levels.resize(new_len, 0);
-            self.uploads.block_images.keys.resize(new_len, None);
-            self.uploads.block_images.page_kinds.resize(new_len, None);
-            self.uploads.block_images.page_rings.resize_with(new_len, || None);
-            self.layers.resize_image_versions(new_len);
-        }
+        super::hooks::sync_image_page_vectors(self, new_len);
 
         let mut to_visit = std::mem::take(&mut self.uploads.block_images.dirty_scratch);
         to_visit.clear();
@@ -182,20 +179,12 @@ impl Renderer {
             }
             let is_new_append = index >= old_len;
             if let Some(meta) = block_meta {
-                let retry = self.upload_block_page(
-                    device,
-                    queue,
-                    images,
-                    index,
-                    meta,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    uploader_key,
-                    is_new_append,
-                    &mut dropped_or_replaced,
+                let retry = super::hooks::upload_block_page_dispatch(
+                    self, device, queue, images, index, meta,
+                    #[cfg(not(target_arch = "wasm32"))] uploader_key,
+                    is_new_append, &mut dropped_or_replaced,
                 );
-                if retry {
-                    next_retry.push(index);
-                }
+                if retry { next_retry.push(index); }
                 continue;
             }
             if let Some(meta) = standalone_meta {
@@ -233,19 +222,10 @@ impl Renderer {
             #[cfg(target_arch = "wasm32")]
             let _ = shared_tail;
             if let Some(rune_image::TailPageMeta::Block { format, srgb, .. }) = tail_meta {
-                let retry = self.upload_block_tail_page(
-                    device,
-                    queue,
-                    images,
-                    index,
-                    format,
-                    srgb,
-                    is_new_append,
-                    &mut dropped_or_replaced,
+                let retry = super::hooks::upload_block_tail_page_dispatch(
+                    self, device, queue, images, index, format, srgb, is_new_append, &mut dropped_or_replaced,
                 );
-                if retry {
-                    next_retry.push(index);
-                }
+                if retry { next_retry.push(index); }
                 continue;
             }
             if self.uploads.block_images.keys[index].is_some()
@@ -387,16 +367,7 @@ impl Renderer {
         let Some(device) = self.live_device_for_trim() else { return false };
         let wide_shrunk = self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
         let compact_shrunk = self.shrink_compact_glyphs_if_oversized(&device);
-        let fill_shrunk = if matches!(self.uber, crate::variant::Uber::Windfoil { .. }) {
-            self.submit_fills();
-            if let crate::variant::Uber::Windfoil { fill, .. } = &mut self.uber {
-                fill.shrink_if_oversized(&device)
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let fill_shrunk = crate::outlines::shrink_fill_if_oversized(self, &device);
         if wide_shrunk || compact_shrunk {
             self.forget_instances();
             #[cfg(not(target_arch = "wasm32"))]
@@ -414,9 +385,7 @@ impl Renderer {
     pub(crate) fn reset_drawn_frame_buffers_for_give_back(&mut self) -> bool {
         self.count = 0;
         self.reset_compact_glyphs_to_inactive();
-        if let crate::variant::Uber::Windfoil { fill, .. } = &mut self.uber {
-            fill.clear_last_fill_instances();
-        }
+        crate::outlines::clear_last_fill_instances(self);
         self.image_batches.clear();
         self.effects.clear();
         self.uploads.batched = false;
@@ -470,6 +439,17 @@ impl Renderer {
         self.trim_compact_glyph_cpu_shadow(Some(rune_core::time::now()));
         let used_bytes = u64::from(self.count).saturating_mul(std::mem::size_of::<Instance>() as u64);
         let shrunk = self.shrink_instance_buffer_if_oversized(used_bytes);
+        if self.images.is_empty() && self.uploads.block_images.page_rings.is_empty() {
+            #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
+            if shrunk { self.report_pools(); }
+            #[cfg(not(all(feature = "alloc-sites", not(target_arch = "wasm32"))))]
+            let _ = shrunk;
+            return false;
+        }
+        super::hooks::prune_images_dispatch(self, images, shrunk)
+    }
+
+    pub(super) fn prune_images_pages_impl(&mut self, images: &ImageAtlas, shrunk: bool) -> bool {
         let mut dropped = false;
         let mut changed = self.images.len() > images.pages.len();
         if changed {

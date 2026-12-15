@@ -768,9 +768,7 @@ impl Host {
         crate::window::rest::maybe_trim_heap();
     }
 
-    fn give_back(&mut self, all: bool) {
-        self.give_back_with_warning(all, false); #[cfg(target_os = "macos")] { self.on_macos_drawable_rest(all); crate::platform::macos::launch::on_window_rest(self.slot as u64); }
-    }
+    fn give_back(&mut self, all: bool) { self.give_back_with_warning(all, false); }
 
     pub(in crate::window) fn give_back_with_warning(&mut self, all: bool, memory_warning: bool) {
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
@@ -793,6 +791,8 @@ impl Host {
             if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut())
                 && p.give_back(all, &mut self.app.rt_mut().text.atlas.resident_caches) { self.app.rt_mut().invalidate(); }
         }
+        #[cfg(target_os = "macos")]
+        if !memory_warning { self.on_macos_drawable_rest(all); crate::platform::macos::launch::on_window_rest(self.slot as u64); }
         crate::window::rest::maybe_trim_heap();
     }
 }

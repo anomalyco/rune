@@ -2,7 +2,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Barrier, OnceLock, mpsc};
 use std::time::Duration;
 
-use parley::fontique::{Collection, CollectionOptions};
+use crate::fonts::blob::FontBlob;
+use crate::fonts::collection::FontCollection as Collection;
 
 use super::WarmSlot;
 
@@ -125,9 +126,9 @@ fn warm_slot_prewarm_handles_collection_across_threads() {
 
     fn build() -> Collection {
         INITS.fetch_add(1, Ordering::SeqCst);
-        let mut col = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+        let mut col = Collection::new();
         const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
-        col.register_fonts(parley::fontique::Blob::new(std::sync::Arc::new(INTER)), None);
+        col.register_fonts(FontBlob::from_static(INTER), None);
         col
     }
 

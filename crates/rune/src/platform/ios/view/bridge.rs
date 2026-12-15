@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 #[cfg(feature = "accessibility")]
-use accesskit::NodeId;
+use rune_a11y::NodeId;
 #[cfg(feature = "accessibility")]
 use objc2::msg_send;
 use objc2::rc::Retained;

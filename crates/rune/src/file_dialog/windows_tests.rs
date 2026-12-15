@@ -281,3 +281,25 @@ fn cancelled_answer_maps_single_multi_folder_and_save_variants() {
     assert!(matches!(cancelled_answer(FileDialogKind::Save, false), DialogAnswer::Saved(None)));
     assert!(matches!(cancelled_answer(FileDialogKind::Save, true), DialogAnswer::Saved(None)));
 }
+
+#[test]
+fn format_checkboxes_assigns_unique_nonzero_ids_and_skips_invalid_entries() {
+    let opts = FileDialogOptions::new()
+        .checkbox("", "Missing id", true)
+        .checkbox("blank", "   ", true)
+        .checkbox("nul\0id", "Bad id", true)
+        .checkbox("nul_label", "Bad\0label", true)
+        .checkbox("readonly", "Open read-only", false)
+        .checkbox("hidden", "Include hidden", true)
+        .checkbox("readonly", "Duplicate", true);
+    let formatted = format_checkboxes(&opts);
+    assert_eq!(formatted.len(), 2);
+    assert_eq!(formatted[0].0, 1000);
+    assert_eq!(formatted[0].1, "readonly");
+    assert_eq!(formatted[0].2, encode_wide_label(Some("Open read-only")).unwrap());
+    assert!(!formatted[0].3);
+    assert_eq!(formatted[1].0, 1001);
+    assert_eq!(formatted[1].1, "hidden");
+    assert_eq!(formatted[1].2, encode_wide_label(Some("Include hidden")).unwrap());
+    assert!(formatted[1].3);
+}

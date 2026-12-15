@@ -218,7 +218,7 @@ impl EditLens {
     #[inline]
     pub fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut TextEdit {
         let Some(edit) = self.try_call(state) else {
-            panic!("EditLens returned None; use EditLens::try_call for fallible lenses");
+            edit_lens_none_panic();
         };
         edit
     }
@@ -235,6 +235,13 @@ impl EditLens {
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn edit_lens_none_panic() -> ! {
+    panic!("EditLens returned None; use EditLens::try_call for fallible lenses");
 }
 
 impl_erased_handler_debug!(EditLens);
@@ -322,8 +329,8 @@ define_erased_handler! {
     "a" MagnifyHandler(MagnifyFn): fn(event: MagnifyEvent, tx: &mut Tx) -> bool;
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
-    /// `(&mut S, &str, accesskit::Action, &mut Tx) -> bool`.
+    /// `(&mut S, &str, rune_a11y::Action, &mut Tx) -> bool`.
     ///
     /// Fits `on_a11y_action_handler`.
-    "an" A11yActionHandler(A11yActionFn): fn(key: &str, action: accesskit::Action, tx: &mut Tx) -> bool;
+    "an" A11yActionHandler(A11yActionFn): fn(key: &str, action: rune_a11y::Action, tx: &mut Tx) -> bool;
 }

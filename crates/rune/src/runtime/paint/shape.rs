@@ -431,8 +431,8 @@ fn ready_triangles(
     let quant = |p: [f32; 2]| [(p[0] * 64.0).round() as i64, (p[1] * 64.0).round() as i64];
     let edge = |u: [i64; 2], v: [i64; 2]| if u <= v { (u, v) } else { (v, u) };
 
-    let mut edges: rustc_hash::FxHashMap<([i64; 2], [i64; 2]), u32> =
-        rustc_hash::FxHashMap::with_capacity_and_hasher(count * 3, Default::default());
+    let mut edges: rune_core::fx::FxHashMap<([i64; 2], [i64; 2]), u32> =
+        rune_core::fx::FxHashMap::with_capacity_and_hasher(count * 3, Default::default());
     let mut kept = Vec::with_capacity(count);
     let mut fills = Vec::with_capacity(count);
 

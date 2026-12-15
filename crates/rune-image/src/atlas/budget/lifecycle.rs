@@ -207,12 +207,13 @@ impl ImageAtlas {
             return;
         }
         let mut to_remove: Vec<crate::slots::SlotKey> = Vec::new();
-        for &key in &self.unmanaged_slots {
-            let Some(s) = self.slots.get(&key) else {
+        let Self { pages, slots, unmanaged_slots, .. } = self;
+        for &key in unmanaged_slots.iter() {
+            let Some(s) = slots.get_mut(&key) else {
                 to_remove.push(key);
                 continue;
             };
-            let page = &self.pages[s.page];
+            let page = &pages[s.page];
             if page.is_standalone_image() || page.is_tail_page() {
                 to_remove.push(key);
                 continue;
@@ -221,6 +222,7 @@ impl ImageAtlas {
                 || (s.live.strong_count() > 0
                     && if s.page < IMAGE_ATLAS_MAX_PAGES {
                         frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
+                            || s.keep_unshown_gpu_only_reloadable(page, IMAGE_ATLAS_MAX_PAGES)
                     } else {
                         page.touched
                     });
@@ -260,6 +262,7 @@ impl ImageAtlas {
                     || (s.live.strong_count() > 0
                         && if s.page < IMAGE_ATLAS_MAX_PAGES {
                             frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
+                                || s.keep_unshown_gpu_only_reloadable(page, IMAGE_ATLAS_MAX_PAGES)
                         } else {
                             page.touched
                         })
@@ -412,6 +415,7 @@ impl ImageAtlas {
     /// unmanaged `Pixels` slots and shrinking sparse tables.
     pub(in crate::atlas) fn trim_unused_budgeted(&mut self) {
         let scope = self.budget_scope();
+        let mut no_shrink: Vec<bool> = Vec::new();
         let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |&(source_id, _), s, pages| {
@@ -424,19 +428,35 @@ impl ImageAtlas {
                 s.exposure.is_active() || s.live.strong_count() > 0
             } else {
                 s.exposure.is_active()
+                    || s.keep_unshown_gpu_only_reloadable(page, IMAGE_ATLAS_MAX_PAGES)
             };
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
                 Self::collect_gpu_only_reload(s, &mut reloads);
+            } else if page.is_shelf()
+                && page.data().is_empty()
+                && (s.live.strong_count() == 0 || s.refresh_gpu_only_reloadable())
+            {
+                if no_shrink.is_empty() {
+                    no_shrink.resize(pages.len(), false);
+                }
+                if let Some(flag) = no_shrink.get_mut(s.page) {
+                    *flag = true;
+                }
             }
             keep
         });
         let deferred = self.all_deferred_pages();
         let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
+        let skip_shrink = |i: usize| no_shrink.get(i).copied().unwrap_or(false);
         for i in 0..self.pages.len() {
             if self.pages[i].is_active() && self.pages[i].live_slots == 0 && !held(i) {
                 self.empty_page_at(i);
-            } else if !held(i) && self.pages[i].is_shelf() {
+            } else if !held(i)
+                && self.pages[i].is_shelf()
+                && !(self.pages[i].data().is_empty()
+                    && (skip_shrink(i) || self.pages[i].has_pending_patch()))
+            {
                 let prev_h = self.pages[i].height;
                 self.pages[i].shrink_if_oversized();
                 if self.pages[i].height != prev_h {
@@ -607,7 +627,7 @@ impl ImageAtlas {
                 && (!self.pages[i].data().is_empty() || self.page_allows_gpu_relocation(i, pinned))
             {
                 let prev_h = self.pages[i].height;
-                self.pages[i].shrink_to_fit_rows();
+                self.pages[i].shrink_to_tight_rows();
                 if self.pages[i].height != prev_h {
                     self.mark_page_dirty(i);
                     if self.pages[i].data().is_empty() {

@@ -22,7 +22,7 @@ use objc2_app_kit::{
     NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardTypeURL,
 };
 use objc2_foundation::{NSObject, NSString};
-use rustc_hash::FxHashSet;
+use rune_core::fx::FxHashSet;
 
 use crate::app::service::{ServiceInput, ServiceRequest, is_valid_service_message};
 use crate::sync::lock_unpoisoned;

@@ -373,3 +373,39 @@ fn validate_stage_ray_query(
     }
     Ok(())
 }
+
+/// The MSL this backend compiles `wgsl`'s `vs` and `fs` to, in MSL `lang`, for a render
+/// pipeline whose one bind group has `entries`.
+#[doc(hidden)]
+pub fn render_msl(
+    wgsl: &str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+    lang: (u8, u8),
+) -> [String; 2] {
+    register();
+    let ir = super::shader::Ir::parse("render_msl", wgsl, wgpu::ShaderRuntimeChecks::checked());
+    let group = super::layout::BindGroupLayout::from_entries_unchecked(entries);
+    let layout = super::layout::PipelineLayout::try_from_groups(&[Some(&group)], 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    [
+        (super::shader::ShaderStage::Vertex, "vs", 0),
+        (super::shader::ShaderStage::Fragment, "fs", 1),
+    ]
+    .map(|(kind, entry, s)| {
+        let point = super::shader::Point {
+            kind,
+            entry: Some(entry),
+            constants: &[],
+        };
+        super::shader::translate_with_lengths(
+            &ir,
+            &point,
+            &layout.raw.stages[s],
+            &layout.raw.binding_array_lengths,
+            false,
+            lang,
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .source
+    })
+}

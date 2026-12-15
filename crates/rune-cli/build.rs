@@ -14,7 +14,6 @@ const FALLBACK_PATCHES: &[&str] = &[
     "wgpu-hal",
     "naga",
     "winit",
-    "sctk-adwaita",
     "parley_engine",
 ];
 

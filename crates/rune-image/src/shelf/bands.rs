@@ -15,11 +15,11 @@ pub(crate) enum ShelfShrinkState {
 /// Input event for [`ShelfShrinkState::step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShelfShrinkEvent {
-    /// Active trim tick observing the page's current `(used_rows, height)` and rounded `target_h`.
+    /// Active trim tick observing the page's current `(used_rows, height)` and quantized `target_h`.
     Trim { used_rows: u32, height: u32, target_h: u32 },
     /// An allocation pushed `used_rows` above `height / 2` (or grew the page's height).
     Dense,
-    /// The page was emptied, reset, or shrunk directly (`rest` / `shrink_to_fit_rows`).
+    /// The page was emptied, reset, or shrunk directly (`rest` / `shrink_to_fit_rows` / `shrink_to_tight_rows`).
     Reset,
 }
 

@@ -745,3 +745,106 @@ fn text_input_zero_copy_shared_spans_fast_path_and_slow_path_parity() {
         "text_input with ColorShared must keep syntax color during IME preedit"
     );
 }
+
+#[test]
+fn text_str_from_args_and_text_fmt_cover_empty_inline_pooled_and_owned_tiers() {
+    use crate::el::pool::{clear_pool, pool_stats, reset_pool_stats};
+    use crate::el::text_fmt;
+
+    clear_pool();
+    reset_pool_stats();
+
+    // 1. Static literal `format_args!` stays zero-alloc `TextStr::Static` regardless of length.
+    let before = allocs();
+    let lit = TextStr::from_args(format_args!(
+        "static literal well beyond inline capacity of 22 bytes"
+    ));
+    let empty_lit = TextStr::from_args(format_args!(""));
+    let empty_dyn = TextStr::from_args(format_args!("{}", std::hint::black_box("")));
+    assert_eq!(
+        allocs() - before,
+        0,
+        "literal and empty TextStr::from_args must allocate 0 bytes",
+    );
+    assert!(lit.is_static() && lit.heap_bytes() == 0);
+    assert!(empty_lit.is_static() && empty_lit.is_empty());
+    assert!(empty_dyn.is_static() && empty_dyn.is_empty());
+
+    // 2. Dynamic `<= INLINE_CAP` (22 B on 64-bit, 10 B on 32-bit) writes directly into
+    //    `InlineTextStr` on the stack with 0 heap allocations.
+    let slot = "slot-4";
+    let tick = 12u64;
+    let max_inline_str = "a".repeat(INLINE_CAP - 1);
+    let dyn_seven = std::hint::black_box(7u8);
+    let before = allocs();
+    let short_dyn = TextStr::from_args(format_args!("{slot} #{tick}"));
+    let exact_cap = TextStr::from_args(format_args!("{max_inline_str}Z"));
+    let utf8_inline = TextStr::from_args(format_args!("é{dyn_seven}"));
+    assert_eq!(
+        allocs() - before,
+        0,
+        "<= INLINE_CAP TextStr::from_args must allocate 0 bytes on heap",
+    );
+    assert!(short_dyn.is_inline() && short_dyn == "slot-4 #12" && short_dyn.heap_bytes() == 0);
+    assert!(exact_cap.is_inline() && exact_cap.len() == INLINE_CAP && exact_cap.heap_bytes() == 0);
+    assert!(utf8_inline.is_inline() && utf8_inline == "é7");
+
+    // 2b. A `Display` impl returning `Err(fmt::Error)` returns `TextStr::EMPTY` without panicking.
+    struct FailingDisplay;
+    impl fmt::Display for FailingDisplay {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            Err(fmt::Error)
+        }
+    }
+    let failed = TextStr::from_args(format_args!("prefix {}", FailingDisplay));
+    assert_eq!(failed, "");
+    assert!(failed.is_static() && failed.is_empty() && failed.heap_bytes() == 0);
+
+    // 3. Dynamic `23..=96 B` (11..=96 B on 32-bit) formats on stack and reuses `EL_POOL.exact_str_bufs`.
+    let mid_prefix = "x".repeat(30);
+    let mid_el = text_fmt(format_args!("{mid_prefix}#1"));
+    assert_eq!(mid_el.text.as_deref().unwrap().content.as_str().len(), 32);
+    drop(mid_el); // parks the exact 32-byte buffer + TextSpec in EL_POOL
+
+    reset_pool_stats();
+    let before = allocs();
+    let mid_reused = text_fmt(format_args!("{mid_prefix}#2"));
+    assert_eq!(
+        allocs() - before,
+        0,
+        "warm pooled 23..=96 B text_fmt must reuse exact_str_bufs + TextSpec with 0 heap allocs",
+    );
+    assert_eq!(mid_reused.text.as_deref().unwrap().content.as_str(), format!("{mid_prefix}#2"));
+    let stats = pool_stats();
+    assert_eq!(stats.exact_str_hits, 1);
+    assert_eq!(stats.exact_str_misses, 0);
+    drop(mid_reused);
+
+    // Exact 96-byte boundary uses the exact-str pool rather than overflowing to `String`.
+    let edge96_prefix = "y".repeat(94);
+    let edge96 = text_fmt(format_args!("{edge96_prefix}#9"));
+    assert_eq!(edge96.text.as_deref().unwrap().content.as_str().len(), 96);
+    drop(edge96);
+    reset_pool_stats();
+    let before = allocs();
+    let edge96_reused = text_fmt(format_args!("{edge96_prefix}#8"));
+    assert_eq!(allocs() - before, 0);
+    assert_eq!(pool_stats().exact_str_hits, 1);
+    drop(edge96_reused);
+
+    // 4. Dynamic `> 96 B` falls back cleanly to owned exact-fit `Box<str>` (including UTF-8).
+    let long_prefix = "α".repeat(55); // 110 bytes > 96
+    let long_str = TextStr::from_args(format_args!("{long_prefix} #{tick}"));
+    let expected_long = format!("{long_prefix} #{tick}");
+    assert_eq!(long_str.as_str(), expected_long);
+    assert_eq!(long_str.capacity(), expected_long.len());
+    assert!(!long_str.is_inline() && !long_str.is_static());
+
+    // 5. `IntoTextStr` / `From<fmt::Arguments>` parity with `el::text_fmt`.
+    let via_fmt = text_fmt(format_args!("{slot} #{tick}"));
+    let via_text = text(format_args!("{slot} #{tick}"));
+    assert_eq!(
+        via_fmt.text.as_deref().unwrap().content,
+        via_text.text.as_deref().unwrap().content,
+    );
+}

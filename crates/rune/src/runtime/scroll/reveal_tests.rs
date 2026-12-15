@@ -670,7 +670,7 @@ mod visual_viewport_and_keyboard_inset {
         // 5. A11y ScrollIntoView on keyboard-occluded r10 scrolls it above y=300.
         rt.update(|_, tx| tx.scroll_to_y("vp", 0.0));
         rt.frame(DT);
-        assert!(rt.accessibility_action("r10", accesskit::Action::ScrollIntoView, None));
+        assert!(rt.accessibility_action("r10", rune_a11y::Action::ScrollIntoView, None));
         rt.frame(DT);
         assert!((scroll_offset(&rt, "vp") - 140.0).abs() < 0.5, "A11y ScrollIntoView scrolls r10 above keyboard");
 
