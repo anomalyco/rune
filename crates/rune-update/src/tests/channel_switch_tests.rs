@@ -147,6 +147,16 @@ fn poll_until(svc: &mut UpdaterService, pred: impl Fn(&UpdaterService) -> bool) 
     );
 }
 
+fn wait_until(pred: impl Fn() -> bool) {
+    for _ in 0..300 {
+        if pred() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for background worker persistence condition");
+}
+
 #[test]
 fn anomaly_feed_with_channel_release_v1_and_unified_and_version_policy() {
     let tx = MapTransport::new();
@@ -169,6 +179,9 @@ fn anomaly_feed_with_channel_release_v1_and_unified_and_version_policy() {
     assert!(feed.with_channel("../etc", VersionPolicy::Different).is_none());
     assert!(feed.with_channel("a/b", VersionPolicy::SemverNewer).is_none());
     assert!(feed.with_channel("beta\n", VersionPolicy::Different).is_none());
+    assert!(feed.with_channel("beta\r", VersionPolicy::Different).is_none());
+    assert!(feed.with_channel(" beta", VersionPolicy::Different).is_none());
+    assert!(feed.with_channel("beta ", VersionPolicy::Different).is_none());
 
     let ctx_for = |ch: &'static str| CheckCtx {
         transport: &tx,
@@ -354,6 +367,16 @@ fn per_channel_sequences_legacy_seeding_and_dev_to_stable_without_false_downgrad
         "dev",
     ));
     let engine = UpdateEngine::new(cfg, feed, tx.clone(), store.clone());
+    // Eagerly seeded on engine initialization before any check/verify!
+    assert_eq!(
+        store
+            .load()
+            .unwrap()
+            .sequences_by_channel
+            .get("dev")
+            .map(|s| s.last_sequence),
+        Some(100)
+    );
 
     // 1. Legacy anti-rollback still rejects sequence 99 < 100 on startup channel `dev`.
     let err = engine
@@ -363,8 +386,8 @@ fn per_channel_sequences_legacy_seeding_and_dev_to_stable_without_false_downgrad
         matches!(
             err.kind(),
             UpdateErrorKind::DowngradeRejected {
-                expected_min: 100,
-                got: 99
+                current: 100,
+                offered: 99
             }
         ),
         "unexpected error: {err:?}"
@@ -407,8 +430,8 @@ fn per_channel_sequences_legacy_seeding_and_dev_to_stable_without_false_downgrad
     assert!(matches!(
         stable_err.kind(),
         UpdateErrorKind::DowngradeRejected {
-            expected_min: 12,
-            got: 11
+            current: 12,
+            offered: 11
         }
     ));
 
@@ -422,8 +445,8 @@ fn per_channel_sequences_legacy_seeding_and_dev_to_stable_without_false_downgrad
     assert!(matches!(
         dev_err.kind(),
         UpdateErrorKind::DowngradeRejected {
-            expected_min: 100,
-            got: 99
+            current: 100,
+            offered: 99
         }
     ));
 
@@ -445,6 +468,59 @@ fn per_channel_sequences_legacy_seeding_and_dev_to_stable_without_false_downgrad
             .map(|s| s.last_sequence),
         Some(101)
     );
+
+    // 5. Eager seeding survives switch -> UpToDate -> restart on new channel without inheriting
+    //    the old channel's legacy last_sequence.
+    let fresh_store = Arc::new(MemoryUpdateStore::new(StoreData {
+        rollout_bucket: Some(10),
+        last_sequence: Some(SequenceState {
+            last_sequence: 100,
+            last_digest: format!("sha256:{}", "99".repeat(32)),
+        }),
+        ..StoreData::default()
+    }));
+    let mut dev_cfg = UpdaterConfig::new("acme", "2.0.0-dev.100");
+    dev_cfg.feed_channel = "dev".to_owned();
+    dev_cfg.trust.signature_mode = SignatureMode::Disabled;
+    dev_cfg.trust.enforce_monotonic_sequence = true;
+    let eng1 = UpdateEngine::new(
+        dev_cfg,
+        Arc::new(AnomalyFeed::new(
+            "https://releases.example.com/release",
+            "acme",
+            "desktop",
+            "dev",
+        )),
+        tx.clone(),
+        fresh_store.clone(),
+    );
+    eng1.set_feed_channel("stable", ChannelSwitch { allow_downgrade: false }, None)
+        .unwrap();
+    tx.route(
+        "https://releases.example.com/release/acme/desktop/stable.json",
+        release_v1_manifest("stable", "1.8.0", 12, &sha_stable),
+    );
+    assert_eq!(eng1.check_feed(linux_plat(), &[]).unwrap(), FeedOutcome::UpToDate);
+    // Restart on `stable` with running version 1.0.0: stable seq 12 must NOT be rejected by dev 100!
+    let mut stable_cfg = UpdaterConfig::new("acme", "1.0.0");
+    stable_cfg.feed_channel = "stable".to_owned();
+    stable_cfg.trust.signature_mode = SignatureMode::Disabled;
+    stable_cfg.trust.enforce_monotonic_sequence = true;
+    let eng2 = UpdateEngine::new(
+        stable_cfg,
+        Arc::new(AnomalyFeed::new(
+            "https://releases.example.com/release",
+            "acme",
+            "desktop",
+            "stable",
+        )),
+        tx,
+        fresh_store,
+    );
+    assert!(matches!(
+        eng2.check_feed(linux_plat(), &[]).unwrap(),
+        FeedOutcome::Available(_)
+    ));
 }
 
 struct EnginePlatform {
@@ -455,6 +531,7 @@ struct EnginePlatform {
     gate: Option<Arc<(Mutex<bool>, Condvar)>>,
     check_started: Option<Arc<AtomicBool>>,
     switch_calls: AtomicUsize,
+    cancel_calls: AtomicUsize,
 }
 
 impl EnginePlatform {
@@ -467,6 +544,7 @@ impl EnginePlatform {
             gate: None,
             check_started: None,
             switch_calls: AtomicUsize::new(0),
+            cancel_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -519,6 +597,24 @@ impl Platform for EnginePlatform {
 
     fn has_staged(&self) -> bool {
         self.staged.lock().unwrap().is_some()
+    }
+
+    fn cancel_in_flight(&self) {
+        self.cancel_calls.fetch_add(1, Ordering::AcqRel);
+        self.engine.cancel_in_flight();
+    }
+
+    fn resolve_feed_channel(
+        &self,
+        channel: &str,
+        switch: ChannelSwitch,
+        feed: Option<&Arc<dyn Feed>>,
+    ) -> Option<Result<Arc<dyn Feed>, String>> {
+        Some(
+            self.engine
+                .resolve_feed_channel(channel, switch, feed)
+                .map_err(|e| e.to_string()),
+        )
     }
 
     fn set_feed_channel(
@@ -595,7 +691,7 @@ fn service_set_feed_channel_updates_snapshot_discards_stage_cancels_inflight_and
     poll_until(&mut svc, |s| s.snapshot().state == View::Ready("2.1.0".into()));
     assert_eq!(svc.take_answer(t0), Some(Answer::Checked(View::Ready("2.1.0".into()))));
     assert!(plat.has_staged());
-    assert_eq!(store.read_ready().as_deref(), Some("2.1.0"));
+    wait_until(|| store.read_ready().as_deref() == Some("2.1.0"));
 
     // 1. Switch to `stable` with allow_downgrade = false: snapshot updates IMMEDIATELY, old stage
     //    is discarded, and 1.5.0 < 2.0.0 settles as UpToDate.
@@ -608,7 +704,7 @@ fn service_set_feed_channel_updates_snapshot_discards_stage_cancels_inflight_and
         Some(Answer::Checked(View::UpToDate))
     );
     assert!(!plat.has_staged(), "cross-channel stage must be discarded");
-    assert_eq!(store.read_ready(), None);
+    wait_until(|| store.read_ready().is_none());
 
     // 2. Switch to `stable` with allow_downgrade = true: older 1.5.0 is accepted and staged.
     let t_down = svc.set_feed_channel("stable", ChannelSwitch { allow_downgrade: true });
@@ -632,6 +728,10 @@ fn service_set_feed_channel_updates_snapshot_discards_stage_cancels_inflight_and
 
     let t_beta = svc.set_feed_channel("beta", ChannelSwitch { allow_downgrade: false });
     assert_eq!(svc.snapshot().channel, "beta");
+    assert!(
+        plat.cancel_calls.load(Ordering::Acquire) >= 1,
+        "switching channels mid-check must invoke cancel_in_flight"
+    );
     // Old waiter was resolved immediately as superseded/Idle.
     assert_eq!(svc.take_answer(t_stale), Some(Answer::Checked(View::Idle)));
 
@@ -687,7 +787,7 @@ impl Feed for NoSwitchCustomFeed {
 }
 
 #[test]
-fn service_set_feed_channel_with_fails_closed_when_custom_feed_lacks_with_channel() {
+fn service_set_feed_channel_with_fails_closed_preserves_ready_and_enforces_policy() {
     let tx = Arc::new(MapTransport::new());
     let store = Arc::new(MemoryUpdateStore::default());
     let mut cfg = UpdaterConfig::new("acme", "2.0.0");
@@ -707,16 +807,34 @@ fn service_set_feed_channel_with_fails_closed_when_custom_feed_lacks_with_channe
     let mut svc = UpdaterService::start(
         &cfg,
         Box::new(move || Some(plat_w)),
-        Some(store),
+        Some(store.clone()),
         None,
         None,
         None,
     );
     poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
 
-    // 1. Without explicit replacement feed, custom feed (with_channel -> None) fails closed!
+    // Stage 2.1.0 on `dev` so we have a working Ready update and persisted readiness.
+    let t_init = svc.check();
+    poll_until(&mut svc, |s| s.snapshot().state == View::Ready("2.1.0".into()));
+    assert_eq!(
+        svc.take_answer(t_init),
+        Some(Answer::Checked(View::Ready("2.1.0".into())))
+    );
+    wait_until(|| store.read_ready().as_deref() == Some("2.1.0"));
+
+    // 1. Control chars / whitespace in channel name fail closed without disturbing Ready.
+    let t_bad = svc.set_feed_channel("beta\n", ChannelSwitch::default());
+    assert!(matches!(
+        svc.take_answer(t_bad),
+        Some(Answer::Checked(View::Error(_)))
+    ));
+    assert_eq!(svc.snapshot().state, View::Ready("2.1.0".into()));
+    assert_eq!(svc.snapshot().channel, "dev");
+
+    // 2. Without explicit replacement feed, custom feed (with_channel -> None) fails closed
+    //    AND leaves existing Ready state + persisted readiness 100% intact!
     let t_fail = svc.set_feed_channel("stable", ChannelSwitch { allow_downgrade: true });
-    poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Error(_)));
     match svc.take_answer(t_fail) {
         Some(Answer::Checked(View::Error(msg))) => {
             assert!(
@@ -724,17 +842,53 @@ fn service_set_feed_channel_with_fails_closed_when_custom_feed_lacks_with_channe
                 "unexpected fail-closed message: {msg}"
             );
         }
-        other => panic!("expected Checked(View::Error(_)), got {other:?}"),
+        other => panic!("expected immediate Checked(View::Error(_)), got {other:?}"),
     }
-    // Snapshot channel rolled back cleanly to active channel `dev`.
+    assert_eq!(svc.snapshot().state, View::Ready("2.1.0".into()));
     assert_eq!(svc.snapshot().channel, "dev");
     assert_eq!(plat.engine.feed_channel(), "dev");
+    assert!(plat.has_staged(), "failed switch must not discard staged bundle");
+    assert_eq!(store.read_ready().as_deref(), Some("2.1.0"));
 
-    // 2. Providing an explicit replacement feed via `set_feed_channel_with` succeeds!
+    // 3. Explicit replacement feed whose candidate channel mismatches active `stable` is rejected.
+    let wrong_ch_feed: Arc<dyn Feed> = Arc::new(NoSwitchCustomFeed {
+        version: "2.5.0".to_owned(),
+        channel: "dev".to_owned(),
+    });
+    let t_wrong_ch = svc.set_feed_channel_with(
+        "stable",
+        ChannelSwitch { allow_downgrade: false },
+        Some(wrong_ch_feed),
+    );
+    poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Error(_)));
+    match svc.take_answer(t_wrong_ch) {
+        Some(Answer::Checked(View::Error(msg))) => {
+            assert!(
+                msg.contains("does not match active feed channel"),
+                "unexpected channel-mismatch message: {msg}"
+            );
+        }
+        other => panic!("expected channel-mismatch error, got {other:?}"),
+    }
+
+    // 4. Explicit replacement feed offering older 1.9.0 with allow_downgrade = false is filtered
+    //    to UpToDate by the engine's switch_policy!
     let custom_stable: Arc<dyn Feed> = Arc::new(NoSwitchCustomFeed {
         version: "1.9.0".to_owned(),
         channel: "stable".to_owned(),
     });
+    let t_strict = svc.set_feed_channel_with(
+        "stable",
+        ChannelSwitch { allow_downgrade: false },
+        Some(custom_stable.clone()),
+    );
+    poll_until(&mut svc, |s| s.snapshot().state == View::UpToDate);
+    assert_eq!(
+        svc.take_answer(t_strict),
+        Some(Answer::Checked(View::UpToDate))
+    );
+
+    // 5. Same explicit replacement feed with allow_downgrade = true succeeds and stages 1.9.0!
     let t_ok = svc.set_feed_channel_with(
         "stable",
         ChannelSwitch { allow_downgrade: true },

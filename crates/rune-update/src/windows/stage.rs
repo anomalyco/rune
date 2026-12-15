@@ -130,6 +130,8 @@ impl WindowsPlatform {
         delta: Option<(&DeltaPatch, &Path)>,
         report: Report<'_>,
     ) -> Result<Staged, UpdateError> {
+        let cancel_gen = self.engine.cancellation_generation();
+        self.engine.check_cancelled(cancel_gen)?;
         let pid = std::process::id();
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let unpack = beside(&self.root, &format!("staging-{pid}-{seq}"));
@@ -184,6 +186,7 @@ impl WindowsPlatform {
         )
         .map_err(UpdateError::verification)?;
 
+        self.engine.check_cancelled(cancel_gen)?;
         let dest = beside(&self.root, &format!("ready-{target_sha}-{pid}-{seq}"));
         if std::fs::symlink_metadata(&dest).is_ok() {
             return Err(UpdateError::io(format!(

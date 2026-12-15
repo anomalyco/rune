@@ -6,7 +6,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 
@@ -41,41 +41,42 @@ fn is_ready_view(view: &View) -> bool {
 
 /// Host service driving the updater state machine and off-UI task queue.
 pub struct UpdaterService {
-    pub(super) state: State,
-    pub(super) snapshot: Snapshot,
-    pub(super) revision: u64,
+    state: State,
+    snapshot: Snapshot,
+    revision: u64,
     progress_revision: u64,
     apply_error: Option<String>,
-    pub(super) platform: OnceCell<Arc<dyn Platform>>,
-    pub(super) hooks: Arc<dyn UpdateHooks>,
+    platform: OnceCell<Arc<dyn Platform>>,
+    hooks: Arc<dyn UpdateHooks>,
     quit_requester: Option<QuitRequester>,
-    pub(super) pending_quit_attempt: Option<Attempt>,
+    pending_quit_attempt: Option<Attempt>,
     jobs: rune_core::task::Queue<Job>,
     msg_tx: Sender<Message>,
     messages: Receiver<Message>,
     progress: Arc<Mutex<Published>>,
     observed: Arc<AtomicBool>,
     wakers: Arc<Mutex<Vec<Waker>>>,
-    pub(super) stopped: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    cancelled_before: Arc<AtomicU64>,
     next: Ticket,
-    pub(super) own: HashSet<Ticket>,
-    pub(super) answers: HashMap<Ticket, Answer>,
+    own: HashSet<Ticket>,
+    answers: HashMap<Ticket, Answer>,
     build_channel: BuildChannel,
     auto_check_enabled: bool,
     auto_install_on_ready: bool,
-    pub(super) auto_install_attempted: Option<(String, Option<String>)>,
+    auto_install_attempted: Option<(String, Option<String>)>,
     install_on_quit_opt_in: bool,
     auto_check: AutoCheckState,
-    pub(super) stage_backoff: StageBackoff,
+    stage_backoff: StageBackoff,
     failed_apply: Option<FailedApply>,
-    pub(super) checked_digest: Option<(String, Option<String>)>,
-    pub(super) staged_digest: Option<(String, Option<String>)>,
-    pub(super) pending_staged_digest: Option<Option<String>>,
-    pub(super) pending_channel_switch: Option<PendingChannelSwitch>,
-    pub(super) pending_channel_job: Option<ChannelSwitchPayload>,
+    checked_digest: Option<(String, Option<String>)>,
+    staged_digest: Option<(String, Option<String>)>,
+    pending_staged_digest: Option<Option<String>>,
+    pending_channel_switch: Option<PendingChannelSwitch>,
+    pending_channel_job: Option<ChannelSwitchPayload>,
     handoff_quit: bool,
-    pub(super) install_on_quit_active: bool,
-    pub(super) quit_handle: Option<std::thread::JoinHandle<()>>,
+    install_on_quit_active: bool,
+    quit_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for UpdaterService {
@@ -101,6 +102,7 @@ impl UpdaterService {
         let observed = Arc::new(AtomicBool::new(false));
         let wakers = Arc::new(Mutex::new(waker.into_iter().collect()));
         let stopped = Arc::new(AtomicBool::new(false));
+        let cancelled_before = Arc::new(AtomicU64::new(0));
         let store: Arc<dyn UpdateStore> =
             store.unwrap_or_else(|| Arc::new(MemoryUpdateStore::default()));
         let hooks: Arc<dyn UpdateHooks> = hooks.unwrap_or_else(|| Arc::new(DefaultHooks));
@@ -111,6 +113,7 @@ impl UpdaterService {
             progress: progress.clone(),
             observed: observed.clone(),
             stopped: stopped.clone(),
+            cancelled_before: cancelled_before.clone(),
             store: store.clone(),
             hooks: hooks.clone(),
             initial_delay: config.initial_delay,
@@ -147,6 +150,7 @@ impl UpdaterService {
             observed,
             wakers,
             stopped,
+            cancelled_before,
             next: 0,
             own: HashSet::new(),
             answers: HashMap::new(),
@@ -488,7 +492,7 @@ impl UpdaterService {
         }
     }
 
-    pub(super) fn ticket(&mut self) -> Ticket {
+    fn ticket(&mut self) -> Ticket {
         self.next += 1;
         self.next
     }
@@ -537,7 +541,7 @@ impl UpdaterService {
         !waiters.is_empty() && waiters.iter().all(|w| self.own.contains(w))
     }
 
-    pub(super) fn dispatch(&mut self, mut event: Event) {
+    fn dispatch(&mut self, mut event: Event) {
         let was_ready = is_ready_view(&self.snapshot.state);
         let stage_succeeded = matches!(&event, Event::StageSucceeded(_));
         let check_settled = matches!(
@@ -679,7 +683,12 @@ impl UpdaterService {
                 self.send(Job::Install(a, target_ver));
             }
             Effect::External(a, url) => self.send(Job::External(a, url)),
-            Effect::Cancel(_) => {}
+            Effect::Cancel(a) => {
+                self.cancelled_before.fetch_max(a, Ordering::AcqRel);
+                if let Some(platform) = self.platform.get() {
+                    platform.cancel_in_flight();
+                }
+            }
             Effect::Log(is_error, msg) => self.hooks.on_log(is_error, &msg),
             Effect::PersistSet(version) => {
                 self.send(Job::PersistReady(version));

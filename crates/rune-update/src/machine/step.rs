@@ -284,15 +284,6 @@ fn channel_switch_requested(state: &State, w: Waiter) -> Transition {
     if let Some(old_attempt) = active_attempt(state) {
         effects.push(Effect::Cancel(old_attempt));
     }
-    if matches!(
-        state,
-        State::Downloading { .. }
-            | State::Ready { .. }
-            | State::DownloadRequired(_)
-            | State::Installing { .. }
-    ) {
-        effects.push(Effect::PersistClear);
-    }
     if let State::Installing { info, .. } = state {
         push_reject_installs(&mut effects, &info.installs, CHANNEL_CHANGED.into());
     }

@@ -20,6 +20,7 @@ use crate::store::UpdateStore;
 use crate::transport::Transport;
 
 pub mod appimage;
+mod channel;
 pub mod clone;
 pub mod delta;
 pub mod detect;
@@ -366,42 +367,13 @@ impl Linux {
                 e.to_string()
             })
         };
-        delta::finalize_stage_result(
+        channel::finalize_stage_result(
             &self.updates,
             &self.staged,
             res,
             &stage_root,
             persisted_ready_dir,
         )
-    }
-
-    fn resolve_external_url(&self, cand: Option<&FeedCandidate>) -> Option<String> {
-        let (slug, prefer_fallback) = match self.kind {
-            InstallKind::UnpackedInPlace { .. } => (self.appimage_fallback_key.as_str(), true),
-            InstallKind::AppImageInPlace { .. }
-            | InstallKind::AppImageExternal
-            | InstallKind::Deb
-            | InstallKind::Rpm => (self.target_key.as_str(), false),
-        };
-        self.engine
-            .external_download_url_for(cand, slug, prefer_fallback)
-    }
-
-    /// Resolves **strictly** the canonical external installer URL (AppImage / `.deb` / `.rpm`)
-    /// without ever falling back to an in-app `.tar.zst` archive URL.
-    fn canonical_installer_url(&self) -> Option<String> {
-        let (primary, legacy) = match self.kind {
-            InstallKind::UnpackedInPlace { .. } | InstallKind::AppImageInPlace { .. } => (
-                self.appimage_fallback_key.as_str(),
-                self.legacy_appimage_fallback_key.as_str(),
-            ),
-            InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => {
-                (self.target_key.as_str(), self.legacy_target_key.as_str())
-            }
-        };
-        self.engine
-            .external_installer_url_strict(primary)
-            .or_else(|| self.engine.external_installer_url_strict(legacy))
     }
 
     fn hand_off(&self, relaunch: bool) -> Result<(), String> {
@@ -423,7 +395,7 @@ impl Linux {
             .ok()
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
-        delta::verify_staged_channel(
+        channel::verify_staged_channel(
             &self.updates,
             &staged,
             &self.staged,
@@ -769,13 +741,28 @@ impl Platform for Linux {
     fn stage_allows_external_fallback(&self) -> bool {
         self.last_stage_allows_fallback.load(Ordering::Acquire)
     }
+    fn cancel_in_flight(&self) {
+        self.engine.cancel_in_flight();
+    }
+    fn resolve_feed_channel(
+        &self,
+        channel: &str,
+        switch: crate::feed::ChannelSwitch,
+        feed: Option<&Arc<dyn Feed>>,
+    ) -> Option<Result<Arc<dyn Feed>, String>> {
+        Some(
+            self.engine
+                .resolve_feed_channel(channel, switch, feed)
+                .map_err(|e| e.to_string()),
+        )
+    }
     fn set_feed_channel(
         &self,
         channel: &str,
         switch: crate::feed::ChannelSwitch,
         feed: Option<Arc<dyn Feed>>,
     ) -> Result<(), String> {
-        delta::switch_feed_channel(
+        channel::switch_feed_channel(
             &self.engine,
             &self.updates,
             &self.last_candidate,

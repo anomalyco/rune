@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -176,6 +176,7 @@ pub(super) struct Worker {
     pub(super) progress: Arc<Mutex<Published>>,
     pub(super) observed: Arc<AtomicBool>,
     pub(super) stopped: Arc<AtomicBool>,
+    pub(super) cancelled_before: Arc<AtomicU64>,
     pub(super) store: Arc<dyn UpdateStore>,
     pub(super) hooks: Arc<dyn UpdateHooks>,
     pub(super) initial_delay: Duration,
@@ -185,6 +186,10 @@ pub(super) struct Worker {
 impl Worker {
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    fn is_cancelled(&self, attempt: Attempt) -> bool {
+        self.cancelled_before.load(Ordering::Acquire) >= attempt
     }
 
     /// Atomically persists an apply failure into `self.store` while retaining any on-disk receipt
@@ -323,10 +328,17 @@ impl Worker {
                 ControlFlow::Continue(())
             }
             Job::Check(a) => {
+                if self.is_cancelled(a) {
+                    return ControlFlow::Continue(());
+                }
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
-                let event = match platform.check() {
+                let check_res = platform.check();
+                if self.is_cancelled(a) {
+                    return ControlFlow::Continue(());
+                }
+                let event = match check_res {
                     Ok(target) => {
                         if let Some(Target::Restart(ref ver)) = target
                             && let Some((pv, digest)) = platform.pending_version_digest()
@@ -347,26 +359,36 @@ impl Worker {
                 }
             }
             Job::Stage(a) => {
+                if self.is_cancelled(a) {
+                    return ControlFlow::Continue(());
+                }
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
-                let event =
-                    match platform.stage(&|step, done, total| self.staged(step, done, total)) {
-                        Ok(()) => {
-                            let _ = self.send(Message::StagedDigest(a, platform.staged_digest()));
-                            Event::StageSucceeded(a)
+                let stage_res = platform.stage(&|step, done, total| {
+                    if !self.is_cancelled(a) {
+                        self.staged(step, done, total);
+                    }
+                });
+                if self.is_cancelled(a) {
+                    return ControlFlow::Continue(());
+                }
+                let event = match stage_res {
+                    Ok(()) => {
+                        let _ = self.send(Message::StagedDigest(a, platform.staged_digest()));
+                        Event::StageSucceeded(a)
+                    }
+                    Err(e) => match platform
+                        .fallback_download_url()
+                        .map(|u| u.trim().to_owned())
+                        .filter(|u| !u.is_empty())
+                    {
+                        Some(url) if platform.stage_allows_external_fallback() => {
+                            Event::StageFallback(a, url, e)
                         }
-                        Err(e) => match platform
-                            .fallback_download_url()
-                            .map(|u| u.trim().to_owned())
-                            .filter(|u| !u.is_empty())
-                        {
-                            Some(url) if platform.stage_allows_external_fallback() => {
-                                Event::StageFallback(a, url, e)
-                            }
-                            _ => Event::StageFailed(a, e),
-                        },
-                    };
+                        _ => Event::StageFailed(a, e),
+                    },
+                };
                 let ok = self.send(Message::Event(event));
                 rune_core::task::idle();
                 if ok {
@@ -464,6 +486,9 @@ impl Worker {
                 feed,
                 ..
             } => {
+                if self.is_cancelled(attempt) {
+                    return ControlFlow::Continue(());
+                }
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
@@ -488,7 +513,14 @@ impl Worker {
                     }
                     *active_channel = channel;
                 }
-                let event = match platform.check() {
+                if self.is_cancelled(attempt) {
+                    return ControlFlow::Continue(());
+                }
+                let check_res = platform.check();
+                if self.is_cancelled(attempt) {
+                    return ControlFlow::Continue(());
+                }
+                let event = match check_res {
                     Ok(target) => {
                         if let Some(Target::Restart(ref ver)) = target
                             && let Some((pv, digest)) = platform.pending_version_digest()

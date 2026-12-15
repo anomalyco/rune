@@ -304,6 +304,8 @@ pub(super) fn stage_appimage_attempt(
     delta: Option<(&DeltaPatch, &Path)>,
     report: Report<'_>,
 ) -> Result<Staged, UpdateError> {
+    let cancel_gen = engine.cancellation_generation();
+    engine.check_cancelled(cancel_gen)?;
     let target_sha = payload.checksum.to_hex();
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage_dir =
@@ -426,6 +428,7 @@ pub(super) fn stage_appimage_attempt(
         )
         .map_err(UpdateError::verification)?;
 
+        engine.check_cancelled(cancel_gen)?;
         if fs::symlink_metadata(&ready_dir).is_ok() {
             return Err(UpdateError::io(format!(
                 "could not promote staged AppImage: {} exists",
@@ -516,6 +519,8 @@ pub(super) fn stage_unpacked_attempt(
     delta_opt: Option<(&DeltaPatch, &Path)>,
     report: Report<'_>,
 ) -> Result<Staged, UpdateError> {
+    let cancel_gen = engine.cancellation_generation();
+    engine.check_cancelled(cancel_gen)?;
     let target_sha = payload.checksum.to_hex();
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage_dir =
@@ -633,6 +638,7 @@ pub(super) fn stage_unpacked_attempt(
             }
         }
 
+        engine.check_cancelled(cancel_gen)?;
         if fs::symlink_metadata(&ready_dir).is_ok() {
             return Err(UpdateError::io(format!(
                 "could not promote staged update: {} exists",
@@ -690,102 +696,4 @@ pub(super) fn stage_unpacked_attempt(
         fs::remove_dir_all(if promoted { &ready_dir } else { &stage_dir }).ok();
     }
     attempt
-}
-
-pub(super) fn finalize_stage_result(
-    updates: &Path,
-    staged_slot: &std::sync::Mutex<Option<Staged>>,
-    res: Result<Staged, String>,
-    stage_root: &Path,
-    persisted_ready_dir: Option<PathBuf>,
-) -> Result<(), String> {
-    let staged = res?;
-    let keep_dir = staged.dir.clone();
-    let prev = staged_slot.lock().ok().and_then(|mut s| s.replace(staged));
-    if let Some(prev) = prev
-        && prev.dir != keep_dir
-    {
-        fs::remove_dir_all(prev.dir).ok();
-    }
-    if let Some(old_dir) = persisted_ready_dir
-        && old_dir != keep_dir
-    {
-        fs::remove_dir_all(old_dir).ok();
-    }
-    receipt::sweep_old_stages(updates, updates);
-    if stage_root != updates {
-        receipt::sweep_old_stages(stage_root, updates);
-    }
-    Ok(())
-}
-
-pub(super) fn verify_staged_channel(
-    updates: &Path,
-    staged: &Staged,
-    staged_slot: &std::sync::Mutex<Option<Staged>>,
-    active_channel: &str,
-) -> Result<(), String> {
-    let in_mem_mismatch = staged
-        .channel
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|ch| ch != active_channel.trim());
-    let disk_mismatch =
-        receipt::read_staged_receipt(updates).is_some_and(|r| !r.matches_channel(active_channel));
-    if in_mem_mismatch || disk_mismatch {
-        receipt::clear_staged_receipt(updates);
-        fs::remove_dir_all(&staged.dir).ok();
-        if let Ok(mut slot) = staged_slot.lock() {
-            *slot = None;
-        }
-        return Err(format!(
-            "refusing to apply staged update from a different channel (active channel: '{active_channel}')"
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn switch_feed_channel(
-    engine: &UpdateEngine,
-    updates: &Path,
-    last_candidate: &std::sync::Mutex<Option<FeedCandidate>>,
-    staged_slot: &std::sync::Mutex<Option<Staged>>,
-    channel: &str,
-    switch: crate::feed::ChannelSwitch,
-    feed: Option<std::sync::Arc<dyn crate::feed::Feed>>,
-) -> Result<(), String> {
-    let previous = engine.feed_channel();
-    engine
-        .set_feed_channel(channel, switch, feed)
-        .map_err(|e| e.to_string())?;
-    let next = engine.feed_channel();
-    if let Ok(mut slot) = last_candidate.lock() {
-        *slot = None;
-    }
-    let switched = previous.trim() != next.trim();
-    let prev = staged_slot.lock().ok().and_then(|mut slot| {
-        let drop_it = slot.as_ref().is_some_and(|st| {
-            switched
-                || st
-                    .channel
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|ch| ch != next.trim())
-        });
-        drop_it.then(|| slot.take()).flatten()
-    });
-    if let Some(st) = prev {
-        fs::remove_dir_all(&st.dir).ok();
-    }
-    if let Some(r) = receipt::read_staged_receipt(updates)
-        && (switched || !r.matches_channel(&next))
-    {
-        receipt::clear_staged_receipt(updates);
-        if let Some(dir) = r.ready_dir(updates) {
-            fs::remove_dir_all(&dir).ok();
-        }
-    }
-    Ok(())
 }

@@ -5,11 +5,14 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::config::{DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT, UpdaterConfig};
-use crate::feed::{ChannelSwitch, CheckCtx, Feed, FeedCandidate, FeedOutcome, ManifestCache};
+use crate::feed::{
+    ChannelSwitch, CheckCtx, Feed, FeedCandidate, FeedOutcome, ManifestCache, VersionPolicy,
+};
 use crate::model::{
     DeltaPatch, InstallKind, LinuxPkgKind, Payload, StagePhase, TargetArch, TargetOs,
     TargetPlatform, UpdateError,
@@ -57,6 +60,27 @@ impl Transport for ConfiguredTransport<'_> {
 struct ActiveFeed {
     channel: String,
     feed: Arc<dyn Feed>,
+    switch_policy: Option<VersionPolicy>,
+}
+
+/// Reader wrapper aborting in-flight streaming reads as soon as `cancel_gen` advances past
+/// `expected_gen`.
+pub(super) struct CancelReader<R> {
+    inner: R,
+    cancel_gen: Arc<AtomicU64>,
+    expected_gen: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for CancelReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel_gen.load(Ordering::Acquire) != self.expected_gen {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "update operation cancelled",
+            ));
+        }
+        self.inner.read(buf)
+    }
 }
 
 /// Coordinates feed checks, Ed25519 + monotonic-sequence validation, and streaming verified
@@ -64,6 +88,7 @@ struct ActiveFeed {
 pub struct UpdateEngine {
     config: UpdaterConfig,
     active: RwLock<ActiveFeed>,
+    cancel_gen: Arc<AtomicU64>,
     transport: Arc<dyn Transport>,
     store: Arc<dyn UpdateStore>,
     cache: ManifestCache,
@@ -76,13 +101,19 @@ impl UpdateEngine {
         transport: Arc<dyn Transport>,
         store: Arc<dyn UpdateStore>,
     ) -> Self {
+        // Eagerly migrate legacy top-level `last_sequence` into `sequences_by_channel` for the
+        // startup channel so switching channels and hitting `UpToDate` before restart never causes
+        // the new channel to inherit the old channel's high-water mark.
+        let _ = store.modify(&mut |data| data.seed_legacy_sequence(&config.feed_channel));
         let active = RwLock::new(ActiveFeed {
             channel: config.feed_channel.clone(),
             feed,
+            switch_policy: None,
         });
         Self {
             config,
             active,
+            cancel_gen: Arc::new(AtomicU64::new(0)),
             transport,
             store,
             cache: ManifestCache::new(),
@@ -125,16 +156,79 @@ impl UpdateEngine {
             .clone()
     }
 
-    fn active_snapshot(&self) -> (String, Arc<dyn Feed>) {
+    /// Advances the cancellation generation so any in-flight check, download, or staging work
+    /// aborts before committing stale artifacts or receipts to disk.
+    pub fn cancel_in_flight(&self) -> u64 {
+        self.cancel_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Returns the current cancellation generation snapshot.
+    pub fn cancellation_generation(&self) -> u64 {
+        self.cancel_gen.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when `expected_gen` was superseded by [`Self::cancel_in_flight`] or
+    /// [`Self::set_feed_channel`].
+    pub fn is_cancelled(&self, expected_gen: u64) -> bool {
+        self.cancel_gen.load(Ordering::Acquire) != expected_gen
+    }
+
+    pub(crate) fn check_cancelled(&self, expected_gen: u64) -> Result<(), UpdateError> {
+        if self.is_cancelled(expected_gen) {
+            return Err(UpdateError::cancelled("update operation cancelled"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn wrap_cancellable<R>(&self, inner: R, expected_gen: u64) -> CancelReader<R> {
+        CancelReader {
+            inner,
+            cancel_gen: self.cancel_gen.clone(),
+            expected_gen,
+        }
+    }
+
+    fn active_snapshot(&self) -> (String, Arc<dyn Feed>, Option<VersionPolicy>) {
         let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
-        (guard.channel.clone(), guard.feed.clone())
+        (guard.channel.clone(), guard.feed.clone(), guard.switch_policy)
+    }
+
+    /// Validates `channel` and resolves the replacement [`Feed`] without mutating active state.
+    pub fn resolve_feed_channel(
+        &self,
+        channel: impl AsRef<str>,
+        switch: ChannelSwitch,
+        replacement: Option<&Arc<dyn Feed>>,
+    ) -> Result<Arc<dyn Feed>, UpdateError> {
+        let next_channel = channel.as_ref();
+        if !crate::feed::is_valid_channel_segment(next_channel) {
+            return Err(UpdateError::format(format!(
+                "invalid feed channel: {next_channel:?}"
+            )));
+        }
+        match replacement {
+            Some(feed) => Ok(feed.clone()),
+            None => {
+                let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .feed
+                    .with_channel(next_channel, switch.version_policy())
+                    .ok_or_else(|| {
+                        UpdateError::unsupported(format!(
+                            "feed '{}' does not support runtime channel switching to '{next_channel}'",
+                            guard.feed.id()
+                        ))
+                    })
+            }
+        }
     }
 
     /// Atomically switches this engine's active feed channel and underlying [`Feed`].
     ///
     /// Uses `replacement` when supplied; otherwise derives a replacement feed via
-    /// [`Feed::with_channel`] using `switch.version_policy()`. Clears the ETag manifest cache on
-    /// success and fails closed without mutating state if `channel` is invalid or neither
+    /// [`Feed::with_channel`] using `switch.version_policy()`. Seeds any legacy `last_sequence`
+    /// into `sequences_by_channel`, bumps the cancellation generation, clears the ETag manifest
+    /// cache, and fails closed without mutating state if `channel` is invalid or neither
     /// `replacement` nor [`Feed::with_channel`] produces a feed.
     pub fn set_feed_channel(
         &self,
@@ -142,7 +236,7 @@ impl UpdateEngine {
         switch: ChannelSwitch,
         replacement: Option<Arc<dyn Feed>>,
     ) -> Result<(), UpdateError> {
-        let next_channel = channel.as_ref().trim();
+        let next_channel = channel.as_ref();
         if !crate::feed::is_valid_channel_segment(next_channel) {
             return Err(UpdateError::format(format!(
                 "invalid feed channel: {next_channel:?}"
@@ -161,9 +255,14 @@ impl UpdateEngine {
                     ))
                 })?,
         };
+        let _ = self
+            .store
+            .modify(&mut |data| data.seed_legacy_sequence(&self.config.feed_channel));
         guard.channel = next_channel.to_owned();
         guard.feed = new_feed;
+        guard.switch_policy = Some(switch.version_policy());
         drop(guard);
+        self.cancel_in_flight();
         self.cache.clear();
         Ok(())
     }
@@ -182,7 +281,8 @@ impl UpdateEngine {
         let mut snapshot = StoreData::default();
         let mut chosen = 0_u8;
         self.store.modify(&mut |data| {
-            let dirty = if let Some(bucket) = data.rollout_bucket
+            let seeded = data.seed_legacy_sequence(&self.config.feed_channel);
+            let bucket_dirty = if let Some(bucket) = data.rollout_bucket
                 && bucket < 100
             {
                 chosen = bucket;
@@ -194,7 +294,7 @@ impl UpdateEngine {
                 true
             };
             snapshot = data.clone();
-            dirty
+            seeded || bucket_dirty
         })?;
         Ok((snapshot, chosen))
     }
@@ -214,7 +314,8 @@ impl UpdateEngine {
             default_timeout: self.config.effective_manifest_timeout(),
         };
 
-        let (active_channel, active_feed) = self.active_snapshot();
+        let cancel_gen = self.cancellation_generation();
+        let (active_channel, active_feed, switch_policy) = self.active_snapshot();
         let ctx = CheckCtx {
             transport: &configured_transport,
             platform,
@@ -228,11 +329,34 @@ impl UpdateEngine {
         };
 
         let outcome = active_feed.check(&ctx)?;
+        self.check_cancelled(cancel_gen)?;
         if let FeedOutcome::Available(ref cand) = outcome {
-            let seq_channel = if cand.channel.trim().is_empty() {
+            let cand_ch = cand.channel.trim();
+            if let Some(policy) = switch_policy {
+                if !cand_ch.is_empty() && cand_ch != active_channel {
+                    return Err(UpdateError::verification(format!(
+                        "feed candidate channel '{cand_ch}' does not match active feed channel '{active_channel}'"
+                    )));
+                }
+                let blocked_by_policy = match policy {
+                    VersionPolicy::Different => false,
+                    VersionPolicy::SemverNewer => match crate::feed::compare_semver(
+                        &cand.offer.version,
+                        &self.config.current_version,
+                    ) {
+                        Some(std::cmp::Ordering::Greater) => false,
+                        Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Less) => true,
+                        None => cand.offer.version == self.config.current_version,
+                    },
+                };
+                if blocked_by_policy {
+                    return Ok(FeedOutcome::UpToDate);
+                }
+            }
+            let seq_channel = if cand_ch.is_empty() {
                 active_channel.as_str()
             } else {
-                cand.channel.as_str()
+                cand_ch
             };
             let prev_seq =
                 store_data.sequence_for_channel(seq_channel, &self.config.feed_channel);
@@ -261,7 +385,7 @@ impl UpdateEngine {
 
     /// Resolves an external manual-download URL for `target_slug` from the configured [`Feed`].
     pub fn external_download_url(&self, target_slug: &str) -> Option<String> {
-        let (active_channel, active_feed) = self.active_snapshot();
+        let (active_channel, active_feed, _) = self.active_snapshot();
         let os = TargetOs::current().unwrap_or(TargetOs::Linux);
         let arch = TargetArch::current().unwrap_or(TargetArch::X86_64);
         let install = match os {
@@ -421,6 +545,8 @@ impl UpdateEngine {
         filename: &str,
         mut on_phase: impl FnMut(StagePhase),
     ) -> Result<PathBuf, UpdateError> {
+        let cancel_gen = self.cancellation_generation();
+        self.check_cancelled(cancel_gen)?;
         std::fs::create_dir_all(dest_dir)
             .map_err(|e| UpdateError::io(format!("creating download dir: {e}")))?;
         let dest = dest_dir.join(filename);
@@ -428,6 +554,7 @@ impl UpdateEngine {
             .transport
             .get(&self.download_request(&payload.url))
             .map_err(UpdateError::from)?;
+        self.check_cancelled(cancel_gen)?;
         if resp.status != 200 {
             return Err(UpdateError::io(format!(
                 "payload download failed with HTTP status {}",
@@ -440,8 +567,9 @@ impl UpdateEngine {
         })?;
         let mut guard = TempFileGuard::new(dest);
 
-        copy_verified(
-            resp.body,
+        let reader = self.wrap_cancellable(resp.body, cancel_gen);
+        let copy_res = copy_verified(
+            reader,
             &mut file,
             payload.size,
             payload.checksum,
@@ -451,10 +579,13 @@ impl UpdateEngine {
                     total: Some(total),
                 });
             },
-        )?;
+        );
+        self.check_cancelled(cancel_gen)?;
+        copy_res?;
         file.sync_data()
             .map_err(|e| UpdateError::io(format!("syncing verified download: {e}")))?;
         drop(file);
+        self.check_cancelled(cancel_gen)?;
         on_phase(StagePhase::Verifying);
         Ok(guard.disarm())
     }
@@ -477,12 +608,15 @@ impl UpdateEngine {
 
         static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+        let cancel_gen = self.cancellation_generation();
+        self.check_cancelled(cancel_gen)?;
         std::fs::create_dir_all(dest_dir)
             .map_err(|e| UpdateError::io(format!("creating download dir: {e}")))?;
         let resp = self
             .transport
             .get(&self.download_request(&payload.url))
             .map_err(UpdateError::from)?;
+        self.check_cancelled(cancel_gen)?;
         if resp.status != 200 {
             return Err(UpdateError::io(format!(
                 "payload download failed with HTTP status {}",
@@ -522,8 +656,9 @@ impl UpdateEngine {
             })?
         };
 
-        copy_verified(
-            resp.body,
+        let reader = self.wrap_cancellable(resp.body, cancel_gen);
+        let copy_res = copy_verified(
+            reader,
             &mut file,
             payload.size,
             payload.checksum,
@@ -533,10 +668,13 @@ impl UpdateEngine {
                     total: Some(total),
                 });
             },
-        )?;
+        );
+        self.check_cancelled(cancel_gen)?;
+        copy_res?;
         file.sync_data()
             .map_err(|e| UpdateError::io(format!("syncing verified download: {e}")))?;
         drop(file);
+        self.check_cancelled(cancel_gen)?;
         on_phase(StagePhase::Verifying);
         Ok(guard)
     }

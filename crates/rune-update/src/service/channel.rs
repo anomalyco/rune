@@ -26,19 +26,18 @@ impl UpdaterService {
     /// Like [`Self::set_feed_channel`], optionally supplying an explicit replacement [`Feed`]
     /// instead of synthesizing one via [`Feed::with_channel`].
     ///
-    /// Fails closed cleanly on the returned [`Ticket`] without mutating the active feed if
-    /// `channel` is invalid, a restart handoff is already in progress, or neither `feed` nor
-    /// [`Feed::with_channel`] produces a replacement feed.
+    /// Fails closed cleanly on the returned [`Ticket`] without mutating the active feed or
+    /// disturbing an existing `Ready` update if `channel` is invalid, a restart handoff is already
+    /// in progress, or neither `feed` nor [`Feed::with_channel`] produces a replacement feed.
     pub fn set_feed_channel_with(
         &mut self,
         channel: impl Into<String>,
         switch: ChannelSwitch,
         feed: Option<Arc<dyn Feed>>,
     ) -> Ticket {
-        let raw = channel.into();
-        let next_channel = raw.trim().to_owned();
+        let next_channel = channel.into();
         if !is_valid_channel_segment(&next_channel) {
-            return self.resolve_immediate_error(format!("Invalid feed channel: {raw:?}"));
+            return self.resolve_immediate_error(format!("Invalid feed channel: {next_channel:?}"));
         }
         match &self.state {
             State::Disposed(_) | State::Disabled => {
@@ -87,6 +86,18 @@ impl UpdaterService {
             _ => {}
         }
 
+        // Pre-validate replacement feed availability BEFORE cancelling in-flight work or tearing
+        // down an existing Ready state and persisted readiness.
+        let resolved_feed = if let Some(platform) = self.platform.get() {
+            match platform.resolve_feed_channel(&next_channel, switch, feed.as_ref()) {
+                Some(Ok(resolved)) => Some(resolved),
+                Some(Err(err)) => return self.resolve_immediate_error(err),
+                None => feed,
+            }
+        } else {
+            feed
+        };
+
         let t = self.ticket();
         let previous_channel = self.snapshot.channel.clone();
         self.begin_channel_switch(
@@ -95,7 +106,7 @@ impl UpdaterService {
                 channel: next_channel,
                 previous_channel,
                 switch,
-                feed,
+                feed: resolved_feed,
             },
         );
         t
@@ -133,6 +144,28 @@ impl UpdaterService {
         let Some(mut pending) = self.pending_channel_switch.take() else {
             return;
         };
+        if let Some(platform) = self.platform.get() {
+            match platform.resolve_feed_channel(
+                &pending.payload.channel,
+                pending.payload.switch,
+                pending.payload.feed.as_ref(),
+            ) {
+                Some(Ok(resolved)) => pending.payload.feed = Some(resolved),
+                Some(Err(err)) => {
+                    if self.snapshot.channel != pending.previous_channel {
+                        self.snapshot.channel = pending.previous_channel;
+                        self.revision += 1;
+                    }
+                    if !self.own.remove(&pending.ticket) {
+                        self.answers
+                            .insert(pending.ticket, Answer::Checked(View::Error(err)));
+                        self.revision += 1;
+                    }
+                    return;
+                }
+                None => {}
+            }
+        }
         pending.payload.previous_channel = pending.previous_channel;
         self.begin_channel_switch(pending.ticket, pending.payload);
     }

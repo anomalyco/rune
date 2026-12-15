@@ -55,14 +55,15 @@ impl ChannelSwitch {
     }
 }
 
-/// Validates that a feed channel name is a single safe URL path segment.
+/// Validates that a feed channel name is a single safe URL path segment with no whitespace,
+/// path separators, query/fragment delimiters, or ASCII control bytes.
 pub(crate) fn is_valid_channel_segment(channel: &str) -> bool {
-    let ch = channel.trim();
-    !ch.is_empty()
-        && !ch.contains(['/', '\\', '?', '#'])
-        && ch != "."
-        && ch != ".."
-        && !ch.bytes().any(|b| b < 0x20 || b == 0x7f)
+    !channel.is_empty()
+        && !channel.chars().any(char::is_whitespace)
+        && !channel.contains(['/', '\\', '?', '#'])
+        && channel != "."
+        && channel != ".."
+        && !channel.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 /// Cached manifest response keyed by manifest URL.

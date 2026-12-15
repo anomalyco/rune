@@ -719,6 +719,23 @@ impl Platform for WindowsPlatform {
         plain::open_external_system(url)
     }
 
+    fn cancel_in_flight(&self) {
+        self.engine.cancel_in_flight();
+    }
+
+    fn resolve_feed_channel(
+        &self,
+        channel: &str,
+        switch: crate::feed::ChannelSwitch,
+        feed: Option<&Arc<dyn Feed>>,
+    ) -> Option<Result<Arc<dyn Feed>, String>> {
+        Some(
+            self.engine
+                .resolve_feed_channel(channel, switch, feed)
+                .map_err(|e| e.to_string()),
+        )
+    }
+
     fn set_feed_channel(
         &self,
         channel: &str,

@@ -181,6 +181,21 @@ impl StoreData {
         None
     }
 
+    /// Migrates a legacy top-level [`Self::last_sequence`] into [`Self::sequences_by_channel`] for
+    /// `startup_channel` when `sequences_by_channel` is still empty. Returns `true` if persisted
+    /// state changed.
+    pub fn seed_legacy_sequence(&mut self, startup_channel: &str) -> bool {
+        let ch = startup_channel.trim();
+        if ch.is_empty() || !self.sequences_by_channel.is_empty() {
+            return false;
+        }
+        let Some(legacy) = self.last_sequence.clone() else {
+            return false;
+        };
+        self.sequences_by_channel.insert(ch.to_owned(), legacy);
+        true
+    }
+
     /// Records a verified monotonic sequence high-water mark for `channel`.
     ///
     /// When upgrading from a legacy store (`sequences_by_channel` empty and `last_sequence` set),
@@ -193,15 +208,7 @@ impl StoreData {
         startup_channel: &str,
         seq: SequenceState,
     ) -> bool {
-        let mut dirty = false;
-        if self.sequences_by_channel.is_empty()
-            && !startup_channel.is_empty()
-            && let Some(legacy) = self.last_sequence.clone()
-        {
-            self.sequences_by_channel
-                .insert(startup_channel.to_owned(), legacy);
-            dirty = true;
-        }
+        let mut dirty = self.seed_legacy_sequence(startup_channel);
         if self.sequences_by_channel.get(channel) != Some(&seq) {
             self.sequences_by_channel
                 .insert(channel.to_owned(), seq.clone());

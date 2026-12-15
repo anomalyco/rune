@@ -350,6 +350,7 @@ impl MacPlatform {
         channel: Option<&str>,
         build: impl FnOnce(&Path, &Path) -> Result<PathBuf, UpdateError>,
     ) -> Result<Staged, UpdateError> {
+        let cancel_gen = self.engine.as_ref().map(|e| e.cancellation_generation());
         let root = self.stage_root();
         std::fs::create_dir_all(&root)
             .map_err(|e| UpdateError::io(format!("could not create update dir: {e}")))?;
@@ -377,6 +378,9 @@ impl MacPlatform {
                     UpdateError::verification("staged app bundle escaped stage directory")
                 })?
                 .to_path_buf();
+            if let (Some(engine), Some(gen)) = (self.engine.as_ref(), cancel_gen) {
+                engine.check_cancelled(gen)?;
+            }
             if std::fs::symlink_metadata(&ready_dir).is_ok() {
                 return Err(UpdateError::io(format!(
                     "could not promote staged bundle: {} already exists",

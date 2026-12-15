@@ -640,6 +640,29 @@ impl Platform for MacPlatform {
         self.last_stage_allows_fallback.load(Ordering::Acquire)
     }
 
+    fn cancel_in_flight(&self) {
+        if let Some(ref engine) = self.engine {
+            engine.cancel_in_flight();
+        }
+    }
+
+    fn resolve_feed_channel(
+        &self,
+        channel: &str,
+        switch: crate::feed::ChannelSwitch,
+        feed: Option<&Arc<dyn crate::feed::Feed>>,
+    ) -> Option<Result<Arc<dyn crate::feed::Feed>, String>> {
+        Some(
+            self.engine
+                .as_ref()
+                .ok_or_else(|| "No update feed engine configured".to_owned())
+                .and_then(|e| {
+                    e.resolve_feed_channel(channel, switch, feed)
+                        .map_err(|err| err.to_string())
+                }),
+        )
+    }
+
     fn set_feed_channel(
         &self,
         channel: &str,
