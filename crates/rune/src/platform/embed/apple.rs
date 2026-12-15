@@ -123,6 +123,7 @@ impl LayerHostCore {
         layer: *mut c_void,
         viewport: (f32, f32),
         scale: f32,
+        on_release_gpu: &mut dyn FnMut(),
     ) -> Result<(), String> {
         if layer.is_null() {
             return Err("null CAMetalLayer pointer".into());
@@ -131,7 +132,7 @@ impl LayerHostCore {
         self.detach_surface();
         if self.gpu.is_lost() {
             // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
-            return unsafe { self.replace_lost_gpu_for_layer(rt, layer, viewport, scale, true) };
+            return unsafe { self.replace_lost_gpu_for_layer(rt, layer, viewport, scale, true, on_release_gpu) };
         }
         // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
         let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&self.gpu.instance, layer) }?;
@@ -139,8 +140,9 @@ impl LayerHostCore {
     }
 
     /// Acquires a fresh shared Metal GPU, recreates and configures a `wgpu::Surface` on `layer`,
-    /// rebuilds `self.renderer`, resets `self.damage`, invalidates GPU-resident text/image
-    /// atlases, and syncs `rt.set_outline_gliding`.
+    /// rebuilds `self.renderer`, releases compositor GPU resources via `on_release_gpu` before
+    /// swapping devices, resets `self.damage`, invalidates GPU-resident text/image atlases, and
+    /// syncs `rt.set_outline_gliding`.
     ///
     /// # Safety
     /// `layer` must be a valid, non-null `CAMetalLayer` pointer outliving the attached surface
@@ -152,6 +154,7 @@ impl LayerHostCore {
         viewport: (f32, f32),
         scale: f32,
         update_viewport: bool,
+        on_release_gpu: &mut dyn FnMut(),
     ) -> Result<(), String> {
         let gpu = shared_gpu()?;
         // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
@@ -187,10 +190,11 @@ impl LayerHostCore {
         crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, target_format, rt);
         rt.invalidate_text_atlas();
         rt.images.invalidate();
+        on_release_gpu();
         self.gpu = gpu;
         self.renderer = renderer;
         self.wide_color_depth = wide_color_depth;
-        self.surface = Some(AttachedSurface { surface, config, copy_src: Default::default(), layer });
+        self.surface = Some(AttachedSurface { surface, config, pending_resize_px: None, copy_src: Default::default(), layer });
         self.damage.reset();
         self.surface_health.step(EmbedSurfaceEvent::Resized);
         self.suspended = vp.suspended;
@@ -204,6 +208,7 @@ impl LayerHostCore {
         &mut self,
         rt: &mut RuntimeCore,
         target_px: Option<(u32, u32)>,
+        on_release_gpu: &mut dyn FnMut(),
     ) -> Result<(), String> {
         let Some(attached) = self.surface.as_ref() else {
             return Err("cannot recover lost Apple GPU without an attached CAMetalLayer".into());
@@ -212,7 +217,9 @@ impl LayerHostCore {
         if layer.is_null() {
             return Err("null CAMetalLayer pointer".into());
         }
-        let (px_w, px_h) = target_px.unwrap_or((attached.config.width, attached.config.height));
+        let (px_w, px_h) = target_px
+            .or(attached.pending_resize_px)
+            .unwrap_or((attached.config.width, attached.config.height));
         if px_w == 0 || px_h == 0 {
             return Err("cannot recover lost Apple GPU for a zero-sized surface".into());
         }
@@ -220,11 +227,17 @@ impl LayerHostCore {
         let viewport = (px_w as f32 / scale, px_h as f32 / scale);
         // SAFETY: `layer` is the non-owning `CAMetalLayer` pointer stored on `AttachedSurface`
         // under `from_core_animation_layer` / `attach_core_animation_layer`'s safety contract.
-        unsafe { self.replace_lost_gpu_for_layer(rt, layer, viewport, scale, false) }
+        unsafe { self.replace_lost_gpu_for_layer(rt, layer, viewport, scale, false, on_release_gpu) }
     }
 
-    pub(super) fn try_recover_lost_gpu(&mut self, rt: &mut RuntimeCore, target_px: Option<(u32, u32)>, context: &str) -> bool {
-        match self.recover_lost_gpu(rt, target_px) {
+    pub(super) fn try_recover_lost_gpu(
+        &mut self,
+        rt: &mut RuntimeCore,
+        target_px: Option<(u32, u32)>,
+        context: &str,
+        on_release_gpu: &mut dyn FnMut(),
+    ) -> bool {
+        match self.recover_lost_gpu(rt, target_px, on_release_gpu) {
             Ok(()) => true,
             Err(error) => {
                 Self::emit_configure_failed(rt, &format!("embedded layer failed to recover lost Apple GPU {context}: {error}"));
@@ -566,8 +579,17 @@ impl<S: 'static> LayerHost<S> {
         viewport: (f32, f32),
         scale: f32,
     ) -> Result<(), String> {
+        let comp = &mut self.compositor;
         // SAFETY: caller upholds `attach_core_animation_layer`'s safety contract.
-        unsafe { self.core.attach_core_animation_layer(self.rt.core_mut(), layer, viewport, scale) }
+        unsafe {
+            self.core.attach_core_animation_layer(
+                self.rt.core_mut(),
+                layer,
+                viewport,
+                scale,
+                &mut || if let Some(c) = comp.as_mut() { c.release_gpu(); },
+            )
+        }
     }
 }
 

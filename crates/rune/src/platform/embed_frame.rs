@@ -113,6 +113,9 @@ pub(crate) trait EmbedSurface {
     /// Whether the embedding host drains `rt.shell_request` and `rt.host.user_close_request`
     /// itself after the frame (Android page stack) instead of discarding them in `flush_requests`.
     fn preserve_shell_requests(&self) -> bool { false }
+    /// Returns `true` once when post-present GPU-loss recovery replaced the swapchain surface and
+    /// requires a replacement redraw on the next tick instead of treating this frame as presented.
+    fn take_post_present_redraw(&mut self) -> bool { false }
     /// Synchronizes lazy Metal `COPY_SRC` usage before acquiring a drawable.
     #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
     fn sync_copy_src_before_acquire(&mut self) -> bool { true }
@@ -305,10 +308,16 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let t0 = self.t0.unwrap_or(submitted);
         self.surface.surface_health_mut().step(EmbedSurfaceEvent::Presented);
+        let needs_redraw = self.surface.take_post_present_redraw();
         #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
-        self.surface.settle_copy_src();
+        if !needs_redraw {
+            self.surface.settle_copy_src();
+        }
         let (_, rt) = self.surface.clock_and_rt_mut();
-        let mut summary = frame_summary_presented(rt, submitted, t0, info.animating);
+        let mut summary = frame_summary_presented(rt, submitted, t0, info.animating || needs_redraw);
+        if needs_redraw {
+            summary.drew = false;
+        }
         summary.cpu_us = summary.cpu_us.saturating_sub(self.acquire_us);
         self.summary = summary;
     }

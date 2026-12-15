@@ -3,7 +3,8 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use objc2::{
     MainThreadMarker,
@@ -289,40 +290,23 @@ fn layer_host_recovers_from_simulated_gpu_loss_across_resize_and_partial_redraw_
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
     assert!(fb_only());
 
-    // 1. A failed resize configure/recovery must leave attached.config at its last live size.
-    let failed_gpu = Arc::clone(&host.core.gpu);
-    failed_gpu.mark_lost();
-    host.core.surface.as_mut().expect("attached").layer = std::ptr::null_mut();
+    // 1. Live candidate-configure refusal must keep attached.config at its last live size while
+    // recording the pending resize for subsequent recovery.
+    let prev_format = host.core.surface.as_ref().expect("attached").config.format;
+    host.core.surface.as_mut().expect("attached").config.format = wgpu::TextureFormat::Bc1RgbaUnorm;
     host.resize((300.0, 240.0), 1.0);
+    host.core.surface.as_mut().expect("attached").config.format = prev_format;
+    assert!(!host.core.gpu.is_lost(), "validation refusal must exercise candidate-configure path without losing GPU");
     let attached = host.core.surface.as_ref().expect("attached");
     assert_eq!(
         (attached.config.width, attached.config.height),
         (240, 240),
-        "failed resize must not desynchronize attached.config from the live CAMetalLayer size",
+        "failed candidate configure must not desynchronize attached.config from the live CAMetalLayer size",
     );
-    host.core.surface.as_mut().expect("attached").layer = layer_ptr;
+    assert_eq!(attached.pending_resize_px, Some((300, 240)), "failed resize must preserve pending requested size");
 
-    // 2. Simulated GPU loss followed by resize evicts/reacquires shared_gpu(), rebuilds the
-    // renderer and surface at the new size, syncs outline_gliding, and resumes partial redraw.
-    let flipped = !host.core.gpu.outline_gliding();
-    host.runtime_mut().core_mut().set_outline_gliding(flipped);
-    host.resize((260.0, 240.0), 1.0);
-    assert!(!host.core.gpu.is_lost(), "resize must recover from lost shared Metal GPU");
-    assert!(!Arc::ptr_eq(&host.core.gpu, &failed_gpu), "recovery must replace the lost Arc<Gpu>");
-    assert_eq!(
-        host.runtime().outline_gliding(),
-        host.core.gpu.outline_gliding(),
-        "GPU-loss recovery must resync runtime outline_gliding",
-    );
-    let attached = host.core.surface.as_ref().expect("attached");
-    assert_eq!((attached.config.width, attached.config.height), (260, 240));
-    assert_eq!(toggle(&mut host), Some(Err("not armed")));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
-    assert!(fb_only(), "recovered partial redraw must preserve framebufferOnly = YES");
-
-    // 3. Simulated GPU loss observed directly before acquire (without resize) recovers in-frame.
+    // 2. Subsequent GPU loss observed before acquire (without another resize) recovers directly
+    // at the preserved pending resize (300, 240), resyncs outline_gliding, and resumes partial redraw.
     let lost_before_acquire = Arc::clone(&host.core.gpu);
     let flipped = !host.core.gpu.outline_gliding();
     host.runtime_mut().core_mut().set_outline_gliding(flipped);
@@ -330,13 +314,78 @@ fn layer_host_recovers_from_simulated_gpu_loss_across_resize_and_partial_redraw_
     assert_eq!(toggle(&mut host), Some(Err("not armed")));
     assert!(!host.core.gpu.is_lost(), "frame acquire must recover from lost shared Metal GPU");
     assert!(!Arc::ptr_eq(&host.core.gpu, &lost_before_acquire));
+    assert_eq!(
+        host.runtime().outline_gliding(),
+        host.core.gpu.outline_gliding(),
+        "GPU-loss recovery must resync runtime outline_gliding",
+    );
+    let attached = host.core.surface.as_ref().expect("attached");
+    assert_eq!((attached.config.width, attached.config.height), (300, 240));
+    assert_eq!(attached.pending_resize_px, None);
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
+    assert!(fb_only(), "recovered partial redraw must preserve framebufferOnly = YES");
+
+    // 3. Simulated GPU loss followed by resize (including failed recovery preserving pending size
+    // before succeeding) rebuilds at (260, 240) and resumes partial redraw cleanly.
+    let lost_before_resize = Arc::clone(&host.core.gpu);
+    lost_before_resize.mark_lost();
+    host.core.surface.as_mut().expect("attached").layer = std::ptr::null_mut();
+    host.resize((260.0, 240.0), 1.0);
+    let attached = host.core.surface.as_ref().expect("attached");
+    assert_eq!((attached.config.width, attached.config.height), (300, 240));
+    assert_eq!(attached.pending_resize_px, Some((260, 240)));
+    host.core.surface.as_mut().expect("attached").layer = layer_ptr;
+
+    let flipped = !host.core.gpu.outline_gliding();
+    host.runtime_mut().core_mut().set_outline_gliding(flipped);
+    host.resize((260.0, 240.0), 1.0);
+    assert!(!host.core.gpu.is_lost(), "resize must recover from lost shared Metal GPU");
+    assert!(!Arc::ptr_eq(&host.core.gpu, &lost_before_resize));
     assert_eq!(host.runtime().outline_gliding(), host.core.gpu.outline_gliding());
     let attached = host.core.surface.as_ref().expect("attached");
     assert_eq!((attached.config.width, attached.config.height), (260, 240));
+    assert_eq!(attached.pending_resize_px, None);
+    assert_eq!(toggle(&mut host), Some(Err("not armed")));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
     assert!(fb_only());
+
+    // 4. Post-present GPU-loss recovery calls Compositor::release_gpu() before device replacement
+    // and schedules a replacement redraw (drew = false, animating = true) instead of stopping idle.
+    struct ReleaseProbe {
+        releases: Arc<AtomicUsize>,
+        gpu_to_lose: Arc<Mutex<Option<Arc<crate::render::Gpu>>>>,
+    }
+    impl crate::compose::Compositor<bool> for ReleaseProbe {
+        fn render(&mut self, f: &mut crate::compose::Frame<'_, bool>) {
+            f.draw_ui();
+            if let Some(gpu) = self.gpu_to_lose.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                gpu.mark_lost();
+            }
+        }
+        fn release_gpu(&mut self) {
+            self.releases.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    let releases = Arc::new(AtomicUsize::new(0));
+    let gpu_to_lose = Arc::new(Mutex::new(None));
+    let mut host = host.with_compositor(ReleaseProbe {
+        releases: Arc::clone(&releases),
+        gpu_to_lose: Arc::clone(&gpu_to_lose),
+    });
+    assert!(draw_frame(&mut host).drew);
+    let lost_post_present = Arc::clone(&host.core.gpu);
+    *gpu_to_lose.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&lost_post_present));
+    let after_loss = draw_frame(&mut host);
+    assert!(!after_loss.drew, "post-present GPU-loss recovery must not report drew = true on a blank replacement surface");
+    assert!(after_loss.animating, "post-present GPU-loss recovery must schedule a replacement redraw");
+    assert_eq!(releases.load(Ordering::Acquire), 1, "GPU replacement must invoke Compositor::release_gpu");
+    assert!(!host.core.gpu.is_lost());
+    assert!(!Arc::ptr_eq(&host.core.gpu, &lost_post_present));
+    assert!(draw_frame(&mut host).drew, "replacement frame after post-present recovery must present cleanly");
 
     drop(host);
     drop(layer);
