@@ -638,6 +638,31 @@ fn for_each_matching_face_matches_matching_faces_across_60_plus_queries() {
     ];
 
     let face_sig = |f: &FaceInfo| (f.blob().id(), f.index(), f.weight(), f.width(), f.style());
+    // Independent reference implementing the bucket + `Attributes::default()` fallback algorithm
+    // directly over `FamilyInfo::fonts()` without delegating through `visit_matching_faces`.
+    let reference_matching = |col: &FontCollection, fid: super::FamilyId, attrs: Attributes| -> Vec<_> {
+        let Some(fam) = col.family(fid) else { return Vec::new() };
+        let faces = fam.fonts();
+        let mut indices: Vec<usize> = match super::matching::match_face(faces, attrs, true) {
+            Some(best_idx) => {
+                let b = &faces[best_idx];
+                let bucket = (b.width_range(), b.style(), b.weight_range());
+                faces
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| ((f.width_range(), f.style(), f.weight_range()) == bucket).then_some(i))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        if let Some(def_idx) = super::matching::match_face(faces, Attributes::default(), true)
+            && !indices.contains(&def_idx)
+        {
+            indices.push(def_idx);
+        }
+        indices.into_iter().map(|i| face_sig(&faces[i])).collect()
+    };
+
     let mut query_count = 0_usize;
 
     for col in [&private, &shared] {
@@ -646,14 +671,16 @@ fn for_each_matching_face_matches_matching_faces_across_60_plus_queries() {
                 for &style in &styles {
                     for &weight in &weights {
                         let attrs = Attributes::new(width, style, weight);
-                        let expected: Vec<_> = col.matching_faces(fid, attrs).iter().map(face_sig).collect();
+                        let expected = reference_matching(col, fid, attrs);
+                        let materialized: Vec<_> = col.matching_faces(fid, attrs).iter().map(face_sig).collect();
                         let mut visited = Vec::new();
                         let cf = col.for_each_matching_face(fid, attrs, |f| {
                             visited.push(face_sig(f));
                             ControlFlow::<()>::Continue(())
                         });
                         assert!(cf.is_continue());
-                        assert_eq!(expected, visited, "sequence mismatch for {fid:?} {attrs:?}");
+                        assert_eq!(expected, visited, "visitor mismatch vs independent reference for {fid:?} {attrs:?}");
+                        assert_eq!(expected, materialized, "matching_faces mismatch for {fid:?} {attrs:?}");
                         query_count += 1;
 
                         // Verify early Break stops strictly after the first visited face.
@@ -668,6 +695,23 @@ fn for_each_matching_face_matches_matching_faces_across_60_plus_queries() {
                         }
                     }
                 }
+            }
+            // NaN weight causes `match_face` to return `None` on multi-face families; must still
+            // fall back to the family's `Attributes::default()` face rather than returning empty.
+            let nan_attrs = Attributes::new(FontWidth::NORMAL, FontStyle::Normal, FontWeight::new(f32::NAN));
+            let expected_nan = reference_matching(col, fid, nan_attrs);
+            let mut visited_nan = Vec::new();
+            assert!(col.for_each_matching_face(fid, nan_attrs, |f| {
+                visited_nan.push(face_sig(f));
+                ControlFlow::<()>::Continue(())
+            }).is_continue());
+            assert_eq!(expected_nan, visited_nan, "NaN weight fallback mismatch for {fid:?}");
+            assert_eq!(
+                expected_nan,
+                col.matching_faces(fid, nan_attrs).iter().map(face_sig).collect::<Vec<_>>(),
+            );
+            if fid != super::FamilyId::new(9999) {
+                assert_eq!(visited_nan.len(), 1, "NaN weight must still visit default face for {fid:?}");
             }
         }
     }
@@ -710,36 +754,36 @@ fn shared_collection_face_walk_releases_lock_before_callback_and_sees_live_mutat
 
     // Subsequent walk immediately sees the newly registered SemiBold face.
     let mut after_add = Vec::new();
-    let _ = col.for_each_matching_face(
+    assert!(col.for_each_matching_face(
         id,
         Attributes::new(FontWidth::NORMAL, FontStyle::Normal, FontWeight::new(600.0)),
         |face| {
             after_add.push(face.weight().value());
             ControlFlow::<()>::Continue(())
         },
-    );
+    ).is_continue());
     assert_eq!(after_add, vec![600.0, 400.0]);
 
     // Unregister SemiBold inside a `for_each_generic_family` callback to prove its lock is also
     // released prior to invoking the visitor.
     let mut saw_generic = 0_usize;
-    let _ = col.for_each_generic_family(GenericFamily::SansSerif, |gid| {
+    assert!(col.for_each_generic_family(GenericFamily::SansSerif, |gid| {
         saw_generic += 1;
         assert_eq!(gid, id);
         assert!(writer.unregister_font(id, FontWidth::NORMAL, FontStyle::Normal, FontWeight::new(600.0)));
         ControlFlow::<()>::Continue(())
-    });
+    }).is_continue());
     assert_eq!(saw_generic, 1);
 
     let mut after_remove = Vec::new();
-    let _ = col.for_each_matching_face(
+    assert!(col.for_each_matching_face(
         id,
         Attributes::new(FontWidth::NORMAL, FontStyle::Normal, FontWeight::new(600.0)),
         |face| {
             after_remove.push(face.weight().value());
             ControlFlow::<()>::Continue(())
         },
-    );
+    ).is_continue());
     assert_eq!(after_remove, vec![400.0]);
 }
 

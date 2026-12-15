@@ -202,7 +202,7 @@ pub fn select_face_for_cluster(
     collection.populate_cluster_families(families, is_emoji, script, language, family_buf);
 
     let mut best: Option<(SelectedFace, Coverage)> = None;
-    let mut try_family = |fid: FamilyId, best: &mut Option<(SelectedFace, Coverage)>| -> ControlFlow<()> {
+    let try_family = |fid: FamilyId, best: &mut Option<(SelectedFace, Coverage)>| -> ControlFlow<()> {
         collection.for_each_matching_face(fid, attrs, |face| {
             let Some(cm) = face.charmap_index().charmap(face.blob().data()) else {
                 return ControlFlow::Continue(());

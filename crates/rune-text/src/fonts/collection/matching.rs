@@ -388,22 +388,25 @@ pub(crate) fn visit_matching_faces<B>(
         1 => return visit(&faces[0]),
         _ => {}
     }
-    let Some(best_idx) = match_face(faces, attrs, synthesize_style) else {
-        return ControlFlow::Continue(());
-    };
-    let best = &faces[best_idx];
-    let bucket = (best.width_range(), best.style(), best.weight_range());
-    for face in faces {
-        if (face.width_range(), face.style(), face.weight_range()) == bucket {
-            visit(face)?;
+    let winning_bucket = if let Some(best_idx) = match_face(faces, attrs, synthesize_style) {
+        let best = &faces[best_idx];
+        let bucket = (best.width_range(), best.style(), best.weight_range());
+        for face in faces {
+            if (face.width_range(), face.style(), face.weight_range()) == bucket {
+                visit(face)?;
+            }
         }
-    }
+        Some(bucket)
+    } else {
+        None
+    };
     let default_attrs = Attributes::default();
-    if attrs != default_attrs
+    if (winning_bucket.is_none() || attrs != default_attrs)
         && let Some(def_idx) = match_face(faces, default_attrs, synthesize_style)
     {
         let def = &faces[def_idx];
-        if (def.width_range(), def.style(), def.weight_range()) != bucket {
+        let def_bucket = (def.width_range(), def.style(), def.weight_range());
+        if winning_bucket != Some(def_bucket) {
             visit(def)?;
         }
     }

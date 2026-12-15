@@ -184,7 +184,7 @@ impl Shaper {
     }
 
     #[doc(hidden)] #[inline]
-    pub fn harf_bytes_submitted(&self) -> usize { self.harf_bytes_submitted + self.seg_scratch.harf_bytes() }
+    pub fn harf_bytes_submitted(&self) -> usize { self.harf_bytes_submitted.saturating_add(self.seg_scratch.harf_bytes()) }
 
     #[doc(hidden)] #[inline]
     pub fn ascii_segmented_harf_calls(&self) -> usize { self.seg_scratch.harf_calls() }
@@ -573,7 +573,7 @@ impl Shaper {
         buffer.set_direction(direction);
         buffer.set_script(hb_script);
         if let Some(lang) = hb_lang { buffer.set_language(lang); }
-        self.harf_bytes_submitted += run_text.len();
+        self.harf_bytes_submitted = self.harf_bytes_submitted.saturating_add(run_text.len());
         let gbuf = harf_shaper.shape(
             buffer,
             harfrust::ShapeOptions::new()

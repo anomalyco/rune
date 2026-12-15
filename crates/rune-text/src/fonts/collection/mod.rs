@@ -664,10 +664,12 @@ impl FontCollection {
     /// fallback if not already in the winning bucket (matching Fontique's `Query::matches_with`).
     pub fn matching_faces(&self, id: FamilyId, attrs: Attributes) -> Vec<FaceInfo> {
         let mut out = Vec::new();
-        let _ = self.for_each_matching_face(id, attrs, |face| {
+        match self.for_each_matching_face(id, attrs, |face| {
             out.push(face.clone());
             ControlFlow::<()>::Continue(())
-        });
+        }) {
+            ControlFlow::Continue(()) | ControlFlow::Break(()) => {}
+        }
         out
     }
 

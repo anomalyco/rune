@@ -424,8 +424,11 @@ impl TextSystem {
         );
         self.follow_global_epochs();
         let cache = keep == Keep::Cached;
-        let saved_scratch = (keep == Keep::Secret)
-            .then(|| std::mem::replace(&mut *self.engine_scratch, crate::engine::EngineScratch::new()));
+        let saved_scratch = (keep == Keep::Secret).then(|| {
+            let mut secret = crate::engine::EngineScratch::new();
+            secret.shaper.set_ascii_segment_reuse_enabled(false);
+            std::mem::replace(&mut *self.engine_scratch, secret)
+        });
         let (has_indented_blocks, fit, pretty) = Self::layout_mode_flags(spec, max_width, align);
         let (shape_key, key) = if cache {
             self.compute_layout_keys(spec, scale, max_width, align, has_indented_blocks, fit, pretty)

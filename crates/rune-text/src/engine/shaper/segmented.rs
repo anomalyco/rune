@@ -96,6 +96,14 @@ struct CachedDirtySpan {
     ctx: SpanContext,
 }
 
+impl zeroize::Zeroize for CachedDirtySpan {
+    fn zeroize(&mut self) {
+        self.text_end.zeroize();
+        self.glyph_end.zeroize();
+        self.ctx.zeroize();
+    }
+}
+
 struct RetainedSegmentedRun {
     plan_key: PlanKey,
     font_size_bits: u32,
@@ -172,8 +180,8 @@ impl ShapeRunner<'_, '_, '_> {
         if let Some(lang) = self.ctx.language {
             buffer.set_language(lang.clone());
         }
-        self.harf_calls += 1;
-        self.harf_bytes += d_len;
+        self.harf_calls = self.harf_calls.saturating_add(1);
+        self.harf_bytes = self.harf_bytes.saturating_add(d_len);
         let gbuf = self.ctx.harf_shaper.shape(
             buffer,
             harfrust::ShapeOptions::new()
@@ -207,11 +215,10 @@ impl ShapeRunner<'_, '_, '_> {
         let run_bytes = self.ctx.run_bytes();
         for &(s_u32, e_u32) in spans {
             let (d_start, d_end) = (s_u32 as usize, e_u32 as usize);
-            let Some((ctx, gbuf)) = self.shape_one(d_start, d_end) else {
-                return false;
-            };
+            let Some((mut ctx, gbuf)) = self.shape_one(d_start, d_end) else { return false; };
             let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
             let Some(local_end) = checked_u32_sum(dst_infos.len(), infos.len()) else {
+                ctx.zeroize();
                 self.buffer = Some(gbuf.clear());
                 return false;
             };
@@ -229,10 +236,13 @@ impl ShapeRunner<'_, '_, '_> {
                     checked_u32_sum(*glyph_base, dst_infos.len()),
                     checked_u32_sum(*text_base, bytes.len()),
                 ) else {
+                    ctx.zeroize();
                     self.buffer = Some(gbuf.clear());
                     return false;
                 };
                 cached.push(CachedDirtySpan { text_end, glyph_end, ctx });
+            } else {
+                ctx.zeroize();
             }
             self.buffer = Some(gbuf.clear());
         }
@@ -292,24 +302,12 @@ impl SegmentedAsciiScratch {
     pub(super) fn output(&self) -> (&[(u32, u32, u32)], &[harfrust::GlyphInfo], &[harfrust::GlyphPosition]) {
         (&self.span_glyphs, &self.glyph_infos, &self.glyph_positions)
     }
-
-    pub(super) const fn harf_calls(&self) -> usize {
-        self.harf_calls
-    }
-
-    pub(super) const fn harf_bytes(&self) -> usize {
-        self.harf_bytes
-    }
-
-    pub(super) const fn reused_spans(&self) -> usize {
-        self.reused_spans
-    }
-
+    pub(super) const fn harf_calls(&self) -> usize { self.harf_calls }
+    pub(super) const fn harf_bytes(&self) -> usize { self.harf_bytes }
+    pub(super) const fn reused_spans(&self) -> usize { self.reused_spans }
     pub(super) fn set_reuse_enabled(&mut self, enabled: bool) {
         self.reuse_enabled = enabled;
-        if !enabled {
-            self.clear_retained();
-        }
+        if !enabled { self.clear_retained(); }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -339,21 +337,15 @@ impl SegmentedAsciiScratch {
 
     pub(super) fn clear_retained(&mut self) {
         self.retained = None;
-        for span in &mut self.cached_spans {
-            span.ctx.zeroize();
-        }
-        self.cached_spans.clear();
+        self.cached_spans.zeroize();
         self.cached_bytes.zeroize();
     }
 
     pub(super) fn clear_and_shrink(&mut self) {
         self.clear_retained();
-        self.glyph_infos.clear();
-        self.glyph_positions.clear();
-        self.span_glyphs.clear();
-        self.glyph_infos.shrink_to(0);
-        self.glyph_positions.shrink_to(0);
-        self.span_glyphs.shrink_to(0);
+        self.glyph_infos.clear(); self.glyph_infos.shrink_to(0);
+        self.glyph_positions.clear(); self.glyph_positions.shrink_to(0);
+        self.span_glyphs.clear(); self.span_glyphs.shrink_to(0);
         self.cached_spans.shrink_to(0);
         self.cached_bytes.shrink_to(0);
         self.oversized_quiet_runs = 0;
@@ -438,8 +430,8 @@ impl SegmentedAsciiScratch {
         }
         replace_slice(&mut self.glyph_infos, gs, ge, p.infos);
         replace_slice(&mut self.glyph_positions, gs, ge, p.positions);
-        replace_slice(&mut self.cached_bytes, ts, te, p.bytes);
-        replace_slice(&mut self.cached_spans, prefix, m_prev - suffix, p.spans);
+        replace_slice_zeroize(&mut self.cached_bytes, ts, te, p.bytes);
+        replace_slice_zeroize(&mut self.cached_spans, prefix, m_prev - suffix, p.spans);
         if old_mt != new_mt || old_mg != new_mg {
             for span in &mut self.cached_spans[prefix + p.spans.len()..] {
                 span.text_end = shift_u32(span.text_end, old_mt, new_mt);
@@ -447,46 +439,34 @@ impl SegmentedAsciiScratch {
             }
         }
         self.rebuild_span_glyphs(dirty_spans);
-        self.reused_spans += reused;
+        self.reused_spans = self.reused_spans.saturating_add(reused);
         Some(gs)
     }
 
     fn finish_ok(&mut self, runner: ShapeRunner<'_, '_, '_>) -> (SegmentedShapeResult, harfrust::UnicodeBuffer) {
-        self.harf_calls += runner.harf_calls;
-        self.harf_bytes += runner.harf_bytes;
+        self.harf_calls = self.harf_calls.saturating_add(runner.harf_calls);
+        self.harf_bytes = self.harf_bytes.saturating_add(runner.harf_bytes);
         (SegmentedShapeResult::Retained, runner.into_buffer())
     }
 
     fn fail_and_clear(&mut self, runner: ShapeRunner<'_, '_, '_>) -> (SegmentedShapeResult, harfrust::UnicodeBuffer) {
-        self.harf_calls += runner.harf_calls;
-        self.harf_bytes += runner.harf_bytes;
+        self.harf_calls = self.harf_calls.saturating_add(runner.harf_calls);
+        self.harf_bytes = self.harf_bytes.saturating_add(runner.harf_bytes);
         self.clear_retained();
         self.shrink_oversized();
         (SegmentedShapeResult::Fallback, runner.into_buffer())
     }
 
-    fn shape_transient(
-        &mut self,
-        mut runner: ShapeRunner<'_, '_, '_>,
-        plan: &SegmentPlan,
-    ) -> (SegmentedShapeResult, harfrust::UnicodeBuffer) {
+    fn shape_transient(&mut self, mut runner: ShapeRunner<'_, '_, '_>, plan: &SegmentPlan) -> (SegmentedShapeResult, harfrust::UnicodeBuffer) {
         let dirty_spans = plan.dirty_spans();
         let mut glyph_infos = Vec::with_capacity(plan.dirty_bytes());
         let mut glyph_positions = Vec::with_capacity(plan.dirty_bytes());
         let mut span_glyphs = Vec::with_capacity(dirty_spans.len());
-        let ok = runner.shape_spans_into(
-            dirty_spans,
-            &mut glyph_infos,
-            &mut glyph_positions,
-            Some(&mut span_glyphs),
-            None,
-        );
-        self.harf_calls += runner.harf_calls;
-        self.harf_bytes += runner.harf_bytes;
+        let ok = runner.shape_spans_into(dirty_spans, &mut glyph_infos, &mut glyph_positions, Some(&mut span_glyphs), None);
+        self.harf_calls = self.harf_calls.saturating_add(runner.harf_calls);
+        self.harf_bytes = self.harf_bytes.saturating_add(runner.harf_bytes);
         let buf = runner.into_buffer();
-        if !ok {
-            return (SegmentedShapeResult::Fallback, buf);
-        }
+        if !ok { return (SegmentedShapeResult::Fallback, buf); }
         (SegmentedShapeResult::Transient { span_glyphs, glyph_infos, glyph_positions }, buf)
     }
 
@@ -600,10 +580,10 @@ impl SegmentedAsciiScratch {
         if mid_new == 0 {
             if mid_prev > 0 {
                 let empty = SplicePayload { infos: &[], positions: &[], bytes: &[], spans: &[] };
-                let _ = self.splice_retained(dirty_spans, prefix, suffix, reused, empty);
+                self.splice_retained(dirty_spans, prefix, suffix, reused, empty);
             } else {
                 self.rebuild_span_glyphs(dirty_spans);
-                self.reused_spans += reused;
+                self.reused_spans = self.reused_spans.saturating_add(reused);
             }
             return self.finish_ok(runner);
         }
@@ -614,9 +594,7 @@ impl SegmentedAsciiScratch {
 
         if mid_new == 1 {
             let (d_start, d_end) = (dirty_spans[prefix].0 as usize, dirty_spans[prefix].1 as usize);
-            let Some((ctx, gbuf)) = runner.shape_one(d_start, d_end) else {
-                return self.fail_and_clear(runner);
-            };
+            let Some((ctx, gbuf)) = runner.shape_one(d_start, d_end) else { return self.fail_and_clear(runner); };
             let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
             let span_bytes = &run_bytes[d_start..d_end];
             let (Some(glyph_end), Some(text_end)) = (
@@ -635,9 +613,7 @@ impl SegmentedAsciiScratch {
             if !infos.is_empty() {
                 apply_right_seam_delta(
                     &mut self.glyph_positions[insert_at + infos.len() - 1],
-                    run_bytes[d_end - 1],
-                    ctx.right_seam_byte,
-                    table,
+                    run_bytes[d_end - 1], ctx.right_seam_byte, table,
                 );
             }
             runner.buffer = Some(gbuf.clear());
@@ -645,17 +621,17 @@ impl SegmentedAsciiScratch {
         }
 
         // Stage all replacement spans locally (both `suffix == 0` and `suffix > 0`) and verify
-        // every boundary guard before mutating retained buffers.
+        // every boundary guard before mutating retained buffers; zeroize staging buffers on drop.
         let extra = if suffix == 0 { plan.dirty_bytes().saturating_sub(old_text_start) } else { 0 };
         let mut s_infos = Vec::with_capacity(extra);
         let mut s_pos = Vec::with_capacity(extra);
-        let mut s_bytes = Vec::with_capacity(extra);
-        let mut s_spans = Vec::with_capacity(mid_new);
-        let targets = Some((&mut s_bytes, &mut s_spans, old_glyph_start, old_text_start));
+        let mut s_bytes = zeroize::Zeroizing::new(Vec::with_capacity(extra));
+        let mut s_spans = zeroize::Zeroizing::new(Vec::with_capacity(mid_new));
+        let targets = Some((&mut *s_bytes, &mut *s_spans, old_glyph_start, old_text_start));
         if !runner.shape_spans_into(&dirty_spans[prefix..(m_new - suffix)], &mut s_infos, &mut s_pos, None, targets) {
             return self.fail_and_clear(runner);
         }
-        let payload = SplicePayload { infos: &s_infos, positions: &s_pos, bytes: &s_bytes, spans: &s_spans };
+        let payload = SplicePayload { infos: &s_infos, positions: &s_pos, bytes: s_bytes.as_slice(), spans: s_spans.as_slice() };
         if self.splice_retained(dirty_spans, prefix, suffix, reused, payload).is_none() {
             return self.fail_and_clear(runner);
         }
@@ -761,17 +737,32 @@ fn replace_slice<T: Copy>(vec: &mut Vec<T>, start: usize, end: usize, replacemen
     } else if new_len < old_len {
         let new_total = vec.len() - (old_len - new_len);
         vec[start..start + new_len].copy_from_slice(replacement);
-        if tail_len > 0 {
-            vec.copy_within(end.., start + new_len);
-        }
+        if tail_len > 0 { vec.copy_within(end.., start + new_len); }
         vec.truncate(new_total);
     } else {
         let (diff, old_total) = (new_len - old_len, vec.len());
         vec.reserve(diff);
         vec.resize(old_total + diff, replacement[0]);
-        if tail_len > 0 {
-            vec.copy_within(end..old_total, start + new_len);
-        }
+        if tail_len > 0 { vec.copy_within(end..old_total, start + new_len); }
+        vec[start..start + new_len].copy_from_slice(replacement);
+    }
+}
+
+fn replace_slice_zeroize<T: Copy + zeroize::Zeroize>(vec: &mut Vec<T>, start: usize, end: usize, replacement: &[T]) {
+    let (old_len, new_len, tail_len) = (end - start, replacement.len(), vec.len() - end);
+    if new_len == old_len {
+        vec[start..end].copy_from_slice(replacement);
+    } else if new_len < old_len {
+        let new_total = vec.len() - (old_len - new_len);
+        vec[start..start + new_len].copy_from_slice(replacement);
+        if tail_len > 0 { vec.copy_within(end.., start + new_len); }
+        for item in &mut vec[new_total..] { item.zeroize(); }
+        vec.truncate(new_total);
+    } else {
+        let (diff, old_total) = (new_len - old_len, vec.len());
+        vec.reserve(diff);
+        vec.resize(old_total + diff, replacement[0]);
+        if tail_len > 0 { vec.copy_within(end..old_total, start + new_len); }
         vec[start..start + new_len].copy_from_slice(replacement);
     }
 }
