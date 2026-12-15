@@ -182,7 +182,7 @@ pub(crate) fn apply_visibility(
 ) -> VisibilityAction {
     let visible = event["visible"].as_bool().unwrap_or(false);
     let focused = event["focused"].as_bool().unwrap_or(false);
-    let was_visible = shared.is_visible();
+    let was_visible = if rt.stats.commits > 0 { rt.live_visible() } else { shared.is_visible() };
     if visible == was_visible {
         return if visible && focused && rt.window_focus(app, true) {
             VisibilityAction::Redraw
