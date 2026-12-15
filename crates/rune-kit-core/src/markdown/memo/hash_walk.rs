@@ -430,7 +430,7 @@ impl Renderer<'_> {
     }
 
     /// Computes an `O(1)` table-level column-width cache key from `pb.digest` when the table is
-    /// fully settled and no per-URL or custom-inline callbacks require row-level inspection.
+    /// measured in full and no per-URL or custom-inline callbacks require row-level inspection.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::markdown) fn table_widths_fast_key(
         &self,

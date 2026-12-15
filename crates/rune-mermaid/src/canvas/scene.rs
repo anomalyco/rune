@@ -103,6 +103,9 @@ impl Scene {
     /// the frame it mounts.
     pub(crate) fn el(&self, paint: &DiagramStyle, streaming: bool) -> El {
         let still = |t: Transition| if streaming { t } else { Transition::none() };
+        // The same card can fold while streaming, after the fence closes, or in history.
+        // Only wide drawings need a side fade. The bottom follows the moving rim.
+        let side = if self.size[0] > room(paint) + 0.5 { CARD_PAD } else { 0.0 };
         let mut card = col()
             .w_full()
             .items_center()
@@ -111,18 +114,14 @@ impl Scene {
             .fill(paint.surface)
             .border(0.5, paint.surface_border)
             .clip_rounded(6.0)
-            // The row can still be rising after the last line arrives.
-            .growth_card(0.0, 2.0 * CARD_PAD)
+            .growth_card(0.0, 0.0)
+            .clip_fade(side, 0.0, side, CARD_PAD)
+            .clip_fade_while_moving()
             .animate_layout()
             .transition(still(Transition::opacity()));
         if streaming {
             let rank = self.rank_motion();
             card = card.reflow_motion(FIT).reflow_turn(rank, rank);
-        }
-        if self.size[0] > room(paint) + 0.5 {
-            // Shrunk as far as `min_scale` lets it and still too wide: its sides fade out under
-            // the card's padding rather than stopping at a hard edge.
-            card = card.clip_fade(CARD_PAD, 0.0, CARD_PAD, 0.0);
         }
         if let Some(title) = self.title_el(paint, streaming, None) {
             card = card.gap(TITLE_GAP).child(title);

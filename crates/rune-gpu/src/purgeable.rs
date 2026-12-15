@@ -64,7 +64,7 @@ impl PurgeableState {
 #[cfg_attr(not(all(target_vendor = "apple", any(feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(unused_variables))]
 #[allow(unsafe_code)]
 pub fn set_texture_purgeable(
-    texture: &wgpu::Texture,
+    texture: &crate::Texture,
     state: PurgeableState,
 ) -> Option<PurgeableState> {
     #[cfg(target_vendor = "apple")]
@@ -92,7 +92,7 @@ pub fn set_texture_purgeable(
 /// Whether `device` supports purgeable GPU textures via [`set_texture_purgeable`].
 #[cfg_attr(not(all(target_vendor = "apple", any(feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(unused_variables))]
 #[allow(unsafe_code)]
-pub fn supports_purgeable_textures(device: &wgpu::Device) -> bool {
+pub fn supports_purgeable_textures(device: &crate::Device) -> bool {
     #[cfg(target_vendor = "apple")]
     {
         #[cfg(feature = "metal-backend")]

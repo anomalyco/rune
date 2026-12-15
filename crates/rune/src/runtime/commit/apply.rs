@@ -12,6 +12,7 @@ pub(in crate::runtime) use growth::nested::{
 };
 pub(in crate::runtime::commit) use growth::{resolve_margin_len, resolve_stack_margins};
 mod keep_epoch;
+mod reflow;
 pub(in crate::runtime) mod scan;
 mod unkeyed;
 
@@ -347,11 +348,14 @@ impl RuntimeCore {
                 let enters_unseen = if !already_initial || (tracing && !first) { self.mounts_unseen(&nodes, &unseen, i) } else { false };
                 let mount = if already_initial || enters_unseen { Mount::Initial } else { Mount::Animated };
                 if tracing && !first && (enters_unseen || instant_child_enter) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
+                // An instant entrance can still need a frame spring to follow a moving sibling.
+                let join_edge = reflow && !was_present && !tx.relayout && !has_parent_virtual && !nodes[i].virtual_mount();
                 if !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
                     && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(&nodes[i])
                     && !(reflow && !tx.relayout && !has_parent_virtual && nodes[i].in_flow() && apply_scratch::precedes_reflowing_sibling(&nodes, i, &self.scene))
                 {
                     apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &nodes, i, scene_rect, fit_ride, &rides_y);
+                    if join_edge { self.join_reflow_edge(&nodes, i); }
                     if !slid.is_empty() && nodes[i].parent().is_some_and(|p| slid[p]) { slid[i] = true; }
                     continue;
                 }
@@ -363,9 +367,7 @@ impl RuntimeCore {
                 if let Some(pid) = parent_id { spec = spec.parent(pid); }
                 exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
                 self.scene.insert_delayed(id, spec, mount, nodes[i].vis.enter_delay);
-                if reflow && !was_present && !tx.relayout && !has_parent_virtual && nodes[i].in_flow() {
-                    scan::join_reflow_edge(&nodes, i, &mut self.scene);
-                }
+                if join_edge { self.join_reflow_edge(&nodes, i); }
                 if self.scene.phase(id) != Some(PresencePhase::Present) { scratch.entering_ids.insert(id); }
             } else if tx.commit.lands() { self.scene.enter_now(id); }
             if nodes.get(i + 1).and_then(Node::parent) == Some(i)
@@ -435,11 +437,12 @@ impl RuntimeCore {
                     if let Some([[x, y], _]) = turn {
                         LayoutAnim::axes(x, y)
                     // A fitted frame keeps its own spring between turns, even if the
-                    // row already has room. Plain cards grow with an enclosing vertical
-                    // growth row, and spring vertically on their own outside one.
+                    // row already has room. Plain cards grow with their growth row.
+                    // On instant appends the new rows mount at full height, so their
+                    // clip must also grow at once while the columns keep springing.
                     } else if nodes[i].vis.reflow_turn.is_none()
                         && nodes[i].vis.growth_card.is_some()
-                        && apply_scratch::in_vertical_growth_row(&nodes, &self.commit.virtuals, i)
+                        && (instant || apply_scratch::in_vertical_growth_row(&nodes, &self.commit.virtuals, i))
                         && old.is_some_and(|o| {
                             self.paint.drawn.get(o).is_some_and(|r| r[3] <= scene_rect.h * self.paint.drawn_scale_at(o) + 0.5)
                         })
@@ -577,12 +580,8 @@ impl RuntimeCore {
                         self.scene.set_frame(id, scene_rect, frame_anim);
                         if reflow && changed { self.scene.store_mut().mark_reflow(id, prop::FRAME); }
                     }
-                    if (reflow || (reflowing && !land_reflow)) && nodes[i].text().is_some_and(|t| t.wrap)
-                        && self.scene.store().is_animating(id, prop::FRAME)
-                    {
-                        let live = nodes[i].text_spec().is_some_and(|s| s.cold.live.is_some())
-                            && nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some());
-                        self.motion.reflow_widths.insert(id, tracks::ReflowState { width: nodes[i].local.w, live });
+                    if (reflow || (reflowing && !land_reflow)) && nodes[i].has_text() {
+                        self.track_reflow_text(&nodes, i, old, reflowing, was);
                     }
                 }
                 let quiet = (lands && !riding) || out_of_sight || hidden_snap;

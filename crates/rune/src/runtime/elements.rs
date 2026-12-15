@@ -424,6 +424,9 @@ impl RuntimeCore {
                     {
                         return Some([w, crate::text::spec_height(&r.layout, spec.style, s, spec.exact_lines) / s]);
                     }
+                    if let Some(glide) = self.motion.wrap_glides.get(&n.id) {
+                        return Some(glide.size());
+                    }
                     let laid = n.text_layout()?;
                     let l = laid.view();
                     // Parley shapes an empty string as a synthetic space to hold line metrics;
@@ -750,6 +753,26 @@ impl RuntimeCore {
         let n = self.tree.nodes.get(self.tree.app_root())?;
         let c = self.color(n.id, P_FILL, n.vis.fill);
         (c.a > 0.5).then_some(c.luminance() < 0.25)
+    }
+
+    /// Returns `(text_ptr_addr, text_capacity)` for the first live mounted input node whose key
+    /// equals `key_or_path` or whose path contains `key_or_path`, reading `NodeCold` immutably
+    /// without triggering CoW clones.
+    pub(crate) fn input_snapshot_buffer(&self, key_or_path: &str) -> Option<(usize, usize)> {
+        let present = self.commit.memo.present_len.min(self.tree.nodes.len());
+        self.tree.nodes[..present].iter().find_map(|n| {
+            let matches =
+                n.key.as_deref() == Some(key_or_path) || n.path.as_str().contains(key_or_path);
+            if !matches {
+                return None;
+            }
+            let inp = n
+                .cold
+                .get()
+                .and_then(|c| c.rare.get())
+                .and_then(|r| r.input.as_deref())?;
+            Some((inp.edit.text.as_ptr().addr(), inp.edit.text.capacity()))
+        })
     }
 }
 

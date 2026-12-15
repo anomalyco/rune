@@ -12,6 +12,7 @@ compile_error!(
 
 #[cfg(any(
     target_os = "macos",
+    target_os = "windows",
     target_arch = "wasm32",
     all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
 ))]

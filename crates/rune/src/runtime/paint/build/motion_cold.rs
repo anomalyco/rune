@@ -377,7 +377,6 @@ pub(super) fn apply_hairline_and_growth_card_cold(
     } else {
         1.0
     };
-    let mut growth_card_clamped = false;
     if let Some([inset_b, min_h]) = cold.growth_card
         && !n.instant_changes()
         && let Some(gb) = growth_bottom
@@ -386,10 +385,10 @@ pub(super) fn apply_hairline_and_growth_card_cold(
         if r[3] > target_b + 0.5 && target_b >= r[1] {
             r[3] = target_b;
             r_exact[3] = target_b;
-            growth_card_clamped = true;
         }
+        return (hairline_alpha, gb >= r[1]);
     }
-    (hairline_alpha, growth_card_clamped)
+    (hairline_alpha, false)
 }
 
 #[cold]

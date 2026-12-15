@@ -3,7 +3,8 @@
 //! as a browser's caret moves through mixed Arabic or Hebrew and Latin; a word back and forward
 //! go by the text's order; Up and Down keep the column they started in.
 
-use parley::{Affinity, Layout};
+use rune_core::Affinity;
+use rune_text::parley::Layout;
 
 use rune_text::Ink;
 
@@ -473,7 +474,7 @@ pub fn classify_caret_key_on(ev: &super::KeyEvent, platform: super::KeyPlatform,
 #[doc(hidden)]
 pub fn collapse_edge(layout: Option<rune_text::TextFlow<'_>>, a: usize, b: usize, focus: usize, right: bool) -> usize {
     let Some(l) = layout else { return if right { b } else { a } };
-    let (ca, cb) = (l.caret(a, Affinity::Downstream, 0.0), l.caret(b, Affinity::Upstream, 0.0));
+    let (ca, cb) = (l.caret(a, rune_text::affinity_to_parley(Affinity::Downstream), 0.0), l.caret(b, rune_text::affinity_to_parley(Affinity::Upstream), 0.0));
     if (ca.y0 - cb.y0).abs() < 1.0 {
         return if (ca.x0 <= cb.x0) != right { a } else { b };
     }
@@ -506,9 +507,9 @@ pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow
     };
     let (mut from, mut side) = (p.shaped(at), side);
     for _ in 0..4 {
-        match rune_text::visual_step(p.layout, from, side, right, word) {
-            Some((j, s)) if p.content(j) == at && j != from => (from, side) = (j, s),
-            Some((j, s)) => return Some((Landing::At(p.content(j), s), p.flow)),
+        match rune_text::visual_step(p.layout, from, rune_text::affinity_to_parley(side), right, word) {
+            Some((j, s)) if p.content(j) == at && j != from => (from, side) = (j, rune_text::affinity_from_parley(s)),
+            Some((j, s)) => return Some((Landing::At(p.content(j), rune_text::affinity_from_parley(s)), p.flow)),
             None => return Some((Landing::Edge, p.flow)),
         }
     }
@@ -524,7 +525,7 @@ pub fn space_ahead(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, rig
         return false;
     }
     let p = text.piece_at(at);
-    rune_text::space_ahead(p.layout, p.shaped(at), side, right)
+    rune_text::space_ahead(p.layout, p.shaped(at), rune_text::affinity_to_parley(side), right)
 }
 
 #[cfg(test)]

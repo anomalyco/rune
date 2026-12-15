@@ -124,6 +124,7 @@ impl RuntimeCore {
     ) -> bool {
         let interaction_active = self.pointer.pos.is_some()
             || self.kbd.focus.keyboard()
+            || self.kbd.armed_space.is_held()
             || !self.pointer.active_tracks_empty()
             || self.pointer.captured();
         let paint_ready = if allow_slide_moved {
