@@ -85,14 +85,14 @@ impl Tx {
     fn set_copy(&mut self, write: crate::ClipboardWrite, cb: Option<CopyImageCallback>) {
         super::register_clipboard();
         let cold = self.cold_mut();
-        if let Some(old_copy) = cold.copy.take() {
-            old_copy.fire_lost();
-        }
+        if let Some(old_copy) = cold.copy.take() { old_copy.fire_lost(); }
         if let Some(old) = cold.copy_image_callback.take() {
             cold.superseded_copy_images.push(old);
         }
         cold.copy = Some(write);
         cold.copy_image_callback = cb;
+        // Count writes queued on this Tx so hooks can detect an in-hook clipboard takeover.
+        cold.copy_writes = cold.copy_writes.wrapping_add(1);
     }
 
     fn map_copy_result(result: Result<(), crate::CopyImageError>) -> Result<(), crate::CopyError> {
@@ -623,5 +623,13 @@ impl Tx {
         }
         cold.copy = Some(crate::ClipboardWrite::new(crate::ClipboardContent::new(text)));
         cold.copy_image_callback = None;
+    }
+
+    pub(crate) fn copy_write_count(&self) -> u32 {
+        self.cold().map_or(0, |c| c.copy_writes)
+    }
+
+    pub(crate) fn has_pending_copy(&self) -> bool {
+        self.cold().is_some_and(|c| c.copy.as_ref().is_some_and(|w| !w.is_cancelled()))
     }
 }

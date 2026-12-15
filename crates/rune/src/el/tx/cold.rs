@@ -387,6 +387,8 @@ tx_cold_fields! {
             keymap_snapshot: Option<Rc<super::KeymapSnapshot>>,
             /// `Tx::retained_only`: this handler only mutated state read by queued retained regions.
             retained_only: bool,
+            /// Number of clipboard writes queued on this `Tx` via `Tx::set_copy`.
+            copy_writes: u32,
         }
     }
 
