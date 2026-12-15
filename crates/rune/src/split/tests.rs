@@ -11,7 +11,8 @@ use rune_core::machine::Attempt;
 use super::error::SplitError;
 use super::hook;
 use super::loader::{
-    CallerId, ChunkState, DEFAULT_SPLIT_DEADLINE, SplitEffect, SplitLoader, ensure_loaded,
+    BUILD_ID_LEN, CallerId, ChunkState, DEFAULT_SPLIT_DEADLINE, SplitEffect, SplitLoader,
+    ensure_loaded, is_valid_build_id, validate_chunk_build_id,
 };
 
 struct NoopWake;
@@ -78,6 +79,78 @@ fn split_error_compact_size_and_display() {
     let as_err: &dyn std::error::Error = &stale;
     assert!(as_err.source().is_none());
     assert_eq!(stale.clone(), SplitError::stale("build-a", "build-b"));
+}
+
+#[test]
+fn build_id_validation_enforces_16_lowercase_hex_and_fails_closed() {
+    assert_eq!(BUILD_ID_LEN, 16);
+    assert!(is_valid_build_id("0123456789abcdef"));
+    assert!(is_valid_build_id("deadbeefcafebabe"));
+    assert!(is_valid_build_id("0000000000000000"));
+
+    for bad in [
+        "",
+        "not-hex",
+        "1234",
+        "0123456789ABCDEF",
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789abcdeg",
+        "0123456789abcd f",
+    ] {
+        assert!(
+            !is_valid_build_id(bad),
+            "malformed build_id `{bad}` must be rejected"
+        );
+        assert_eq!(
+            validate_chunk_build_id(Some("0123456789abcdef"), Some(bad)),
+            Err(SplitError::stale("0123456789abcdef", bad))
+        );
+        assert_eq!(
+            validate_chunk_build_id(None, Some(bad)),
+            Err(SplitError::stale("", bad))
+        );
+    }
+
+    assert_eq!(
+        validate_chunk_build_id(Some("0123456789abcdef"), None),
+        Err(SplitError::stale("0123456789abcdef", ""))
+    );
+    assert_eq!(
+        validate_chunk_build_id(None, None),
+        Err(SplitError::stale("", ""))
+    );
+    assert_eq!(
+        validate_chunk_build_id(Some("not-hex"), Some("0123456789abcdef")),
+        Err(SplitError::stale("not-hex", "0123456789abcdef"))
+    );
+    assert_eq!(
+        validate_chunk_build_id(Some("0123456789abcdef"), Some("fedcba9876543210")),
+        Err(SplitError::stale("0123456789abcdef", "fedcba9876543210"))
+    );
+    assert_eq!(
+        validate_chunk_build_id(Some("0123456789abcdef"), Some("0123456789abcdef")),
+        Ok(Box::from("0123456789abcdef"))
+    );
+    assert_eq!(
+        validate_chunk_build_id(None, Some("0123456789abcdef")),
+        Ok(Box::from("0123456789abcdef"))
+    );
+
+    // Pure SplitLoader also fails closed on empty build_id rather than accepting "" == "".
+    let mut empty_loader = SplitLoader::new("");
+    let c = empty_loader.next_caller();
+    let start = collect_effects(empty_loader.request(c, "editor", 0.0));
+    let attempt = start_attempt(&start);
+    let res = collect_effects(empty_loader.complete("editor", attempt, ""));
+    assert_eq!(
+        res,
+        vec![SplitEffect::Resolve {
+            caller: c,
+            chunk: Box::from("editor"),
+            result: Err(SplitError::stale("", "")),
+        }]
+    );
 }
 
 #[test]

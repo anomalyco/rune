@@ -1,9 +1,14 @@
 //! Browser `wasm32` bridge for lazy split-chunk loading via `window.__runeSplitLoad`.
 //!
-//! The `window.__runeSplitLoad(logical_name)` helper and `window.__runeBuildId` identifier are
-//! emitted into the page bootstrap shell by `scripts/web-build.sh --split` (`#6720`). When absent
-//! (for example on a non-split build), [`ensure_loaded`] and [`load_chunk`] fail closed with
-//! [`SplitError::Compile`].
+//! `window.__runeSplitLoad(logical_name)` is emitted by `scripts/web-build.sh --split` (`#6720`)
+//! and backed by `web-chunk-loader.mjs` (`#7574`), which validates `main`'s `rune_build_id`
+//! against `split-manifest.json`'s `build_id` and either resolves with `{ exports, buildId }` (or
+//! a 16-char lowercase hex build ID string) or rejects with a `Stale` error carrying
+//! `{ code: "stale", expected, found }`.
+//!
+//! When `window.__runeSplitLoad` is absent (for example on a non-split build), [`ensure_loaded`]
+//! and [`load_chunk`] fail closed with [`SplitError::Compile`]. Any missing, malformed (not 16
+//! lowercase ASCII hex characters), or mismatched build ID fails closed with [`SplitError::Stale`].
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,7 +21,9 @@ use rune_core::machine::Attempt;
 use wasm_bindgen::{JsCast, JsValue};
 
 use super::error::SplitError;
-use super::loader::{CallerId, ChunkState, SplitEffect, SplitLoader};
+use super::loader::{
+    CallerId, ChunkState, SplitEffect, SplitLoader, validate_chunk_build_id,
+};
 
 struct WaiterSlot {
     result: Option<Result<(), SplitError>>,
@@ -25,15 +32,22 @@ struct WaiterSlot {
 
 struct WebSplitRuntime {
     start: rune_core::time::Instant,
+    /// `Some(id)` when the page shell exposed `window.__runeBuildId` / `window.rune_build_id` (or
+    /// once pinned from the first validated `#7574` chunk load). `None` initially when
+    /// `web-chunk-loader.mjs` verifies `main`'s WASM `rune_build_id` export directly.
+    expected_build_id: Option<Box<str>>,
     loader: SplitLoader,
     waiters: HashMap<CallerId, WaiterSlot>,
 }
 
 impl WebSplitRuntime {
     fn new() -> Self {
+        let main_build = read_main_build_id();
+        let initial_loader_id = main_build.as_deref().unwrap_or("");
         Self {
             start: rune_core::time::now(),
-            loader: SplitLoader::new(read_main_build_id()),
+            expected_build_id: main_build,
+            loader: SplitLoader::new(initial_loader_id),
             waiters: HashMap::new(),
         }
     }
@@ -61,14 +75,14 @@ pub fn set_deadline(deadline: Duration) {
 }
 
 /// Directly invokes `window.__runeSplitLoad(logical_name)` (emitted by
-/// `scripts/web-build.sh --split`, `#6720`) and validates the returned chunk build ID.
+/// `scripts/web-build.sh --split`, `#6720` / `web-chunk-loader.mjs`, `#7574`) and validates the
+/// returned 16-char lowercase hex chunk build ID.
 ///
-/// Fails closed if `window.__runeSplitLoad` is missing ([`SplitError::Compile`]), if the resolved
-/// payload omits a build ID ([`SplitError::Stale`]), or if the payload is malformed
-/// ([`SplitError::Compile`]).
+/// Fails closed if `window.__runeSplitLoad` is missing ([`SplitError::Compile`]), or if the
+/// resolved payload omits or returns a malformed/mismatched build ID ([`SplitError::Stale`]).
 pub async fn load_chunk(logical_name: &str) -> Result<Box<str>, SplitError> {
     let expected_build = read_main_build_id();
-    invoke_js_load(logical_name, &expected_build).await
+    invoke_js_load(logical_name, expected_build.as_deref()).await
 }
 
 /// Ensures `logical_name` is loaded in the browser, deduplicating concurrent callers through
@@ -138,11 +152,11 @@ impl Drop for ChunkLoadFuture {
 
 fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
     let mut to_wake: Vec<Waker> = Vec::new();
-    let mut to_fetch: Vec<(Box<str>, Attempt, Box<str>)> = Vec::new();
+    let mut to_fetch: Vec<(Box<str>, Attempt, Option<Box<str>>)> = Vec::new();
     let mut to_arm: Vec<(Box<str>, Attempt, f64)> = Vec::new();
 
     with_runtime(|rt| {
-        let build_id: Box<str> = Box::from(rt.loader.build_id());
+        let expected_build = rt.expected_build_id.clone();
         for effect in effects {
             match effect {
                 SplitEffect::Resolve { caller, result, .. } => {
@@ -154,7 +168,7 @@ fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
                     }
                 }
                 SplitEffect::StartFetch { chunk, attempt, .. } => {
-                    to_fetch.push((chunk, attempt, build_id.clone()));
+                    to_fetch.push((chunk, attempt, expected_build.clone()));
                 }
                 SplitEffect::WakeAt {
                     chunk,
@@ -173,14 +187,20 @@ fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
 
     for (chunk, attempt, expected_build) in to_fetch {
         wasm_bindgen_futures::spawn_local(async move {
-            let outcome = invoke_js_load(&chunk, &expected_build).await;
+            let outcome = invoke_js_load(&chunk, expected_build.as_deref()).await;
             let (timeout_effects, follow_up) = with_runtime(|rt| {
                 // Enforce the deadline against elapsed time BEFORE settling a late fetch
                 // completion (even if the browser timer callback has not fired yet).
                 let now = rt.now_secs();
                 let timeout_effects = rt.loader.tick(now);
                 let follow_up = match outcome {
-                    Ok(chunk_build) => rt.loader.complete(chunk, attempt, chunk_build),
+                    Ok(chunk_build) => {
+                        if rt.expected_build_id.is_none() {
+                            rt.expected_build_id = Some(chunk_build.clone());
+                            rt.loader.set_build_id(chunk_build.clone());
+                        }
+                        rt.loader.complete(chunk, attempt, chunk_build)
+                    }
                     Err(err) => rt.loader.fail(chunk, attempt, err),
                 };
                 (timeout_effects, follow_up)
@@ -232,20 +252,21 @@ fn arm_deadline_timer(chunk: Box<str>, attempt: Attempt, deadline_at: f64) -> bo
         .is_ok()
 }
 
-fn read_main_build_id() -> Box<str> {
-    let Some(window) = web_sys::window() else {
-        return Box::from("");
-    };
-    js_sys::Reflect::get(&window, &JsValue::from_str("__runeBuildId"))
-        .ok()
-        .and_then(|v| v.as_string())
-        .unwrap_or_default()
-        .into_boxed_str()
+fn read_main_build_id() -> Option<Box<str>> {
+    let window = web_sys::window()?;
+    for key in ["__runeBuildId", "rune_build_id"] {
+        if let Ok(prop) = js_sys::Reflect::get(&window, &JsValue::from_str(key)) {
+            if !prop.is_undefined() && !prop.is_null() {
+                return Some(prop.as_string().unwrap_or_default().into_boxed_str());
+            }
+        }
+    }
+    None
 }
 
 async fn invoke_js_load(
     logical_name: &str,
-    expected_build_id: &str,
+    expected_build_id: Option<&str>,
 ) -> Result<Box<str>, SplitError> {
     let promise = start_js_load(logical_name)?;
     match wasm_bindgen_futures::JsFuture::from(promise).await {
@@ -270,44 +291,43 @@ fn start_js_load(logical_name: &str) -> Result<js_sys::Promise, SplitError> {
         .map_err(|_| SplitError::Compile)
 }
 
-/// Extracts a mandatory non-empty chunk build ID from the Promise resolution value.
+/// Extracts and validates the 16-char lowercase ASCII hex build ID returned by
+/// `window.__runeSplitLoad` (`{ exports, buildId }`, `{ build_id }`, or a bare hex string).
 ///
-/// Fails closed instead of substituting `expected_build_id`:
-/// - Missing, `null`, `undefined`, or empty build ID -> [`SplitError::Stale`] with `found: ""`
-/// - Malformed non-string build ID or unexpected value type -> [`SplitError::Compile`]
-fn extract_build_id(val: &JsValue, expected_build_id: &str) -> Result<Box<str>, SplitError> {
+/// Any missing, malformed, or mismatched build ID fails closed with [`SplitError::Stale`].
+fn extract_build_id(
+    val: &JsValue,
+    expected_build_id: Option<&str>,
+) -> Result<Box<str>, SplitError> {
     if val.is_undefined() || val.is_null() {
-        return Err(SplitError::stale(expected_build_id, ""));
+        return validate_chunk_build_id(expected_build_id, None);
     }
     if let Some(s) = val.as_string() {
-        return if s.is_empty() {
-            Err(SplitError::stale(expected_build_id, ""))
-        } else {
-            Ok(s.into_boxed_str())
-        };
+        return validate_chunk_build_id(expected_build_id, Some(&s));
     }
     if val.is_object() {
-        let prop = js_sys::Reflect::get(val, &JsValue::from_str("buildId"))
+        let mut prop = js_sys::Reflect::get(val, &JsValue::from_str("buildId"))
             .map_err(|_| SplitError::Compile)?;
         if prop.is_undefined() || prop.is_null() {
-            return Err(SplitError::stale(expected_build_id, ""));
+            prop = js_sys::Reflect::get(val, &JsValue::from_str("build_id"))
+                .map_err(|_| SplitError::Compile)?;
         }
-        return match prop.as_string() {
-            Some(s) if !s.is_empty() => Ok(s.into_boxed_str()),
-            Some(_) => Err(SplitError::stale(expected_build_id, "")),
-            None => Err(SplitError::Compile),
-        };
+        if prop.is_undefined() || prop.is_null() {
+            return validate_chunk_build_id(expected_build_id, None);
+        }
+        let found = prop.as_string();
+        return validate_chunk_build_id(expected_build_id, found.as_deref());
     }
     Err(SplitError::Compile)
 }
 
 fn classify_js_error(err: &JsValue) -> SplitError {
     if err.is_object() {
-        if let Some(kind) = js_sys::Reflect::get(err, &JsValue::from_str("kind"))
-            .ok()
-            .and_then(|v| v.as_string())
-        {
-            match kind.as_str() {
+        // Align with `#7574`'s `web-chunk-loader.mjs` (`{ code: "stale", expected, found }`)
+        // as well as `{ kind: "fetch" | "compile" | "timeout" | "stale", ... }`.
+        let tag = read_opt_str_prop(err, "code").or_else(|| read_opt_str_prop(err, "kind"));
+        if let Some(tag) = tag {
+            match tag.to_ascii_lowercase().as_str() {
                 "fetch" => return SplitError::Fetch(read_u16_prop(err, "status")),
                 "compile" => return SplitError::Compile,
                 "timeout" => return SplitError::Timeout,
@@ -323,13 +343,16 @@ fn classify_js_error(err: &JsValue) -> SplitError {
         if let Some(status) = try_read_u16_prop(err, "status") {
             return SplitError::Fetch(status);
         }
-        if let Some(name) = js_sys::Reflect::get(err, &JsValue::from_str("name"))
-            .ok()
-            .and_then(|v| v.as_string())
-        {
+        if let Some(name) = read_opt_str_prop(err, "name") {
             match name.as_str() {
                 "CompileError" | "LinkError" | "RuntimeError" => return SplitError::Compile,
                 "TimeoutError" | "AbortError" => return SplitError::Timeout,
+                "StaleError" | "SplitStaleError" => {
+                    return SplitError::Stale {
+                        expected: read_str_prop(err, "expected"),
+                        found: read_str_prop(err, "found"),
+                    };
+                }
                 _ => {}
             }
         }
@@ -352,10 +375,14 @@ fn read_u16_prop(obj: &JsValue, key: &str) -> u16 {
     try_read_u16_prop(obj, key).unwrap_or(0)
 }
 
-fn read_str_prop(obj: &JsValue, key: &str) -> Box<str> {
+fn read_opt_str_prop(obj: &JsValue, key: &str) -> Option<String> {
     js_sys::Reflect::get(obj, &JsValue::from_str(key))
         .ok()
         .and_then(|v| v.as_string())
+}
+
+fn read_str_prop(obj: &JsValue, key: &str) -> Box<str> {
+    read_opt_str_prop(obj, key)
         .unwrap_or_default()
         .into_boxed_str()
 }

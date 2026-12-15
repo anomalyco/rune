@@ -15,6 +15,39 @@ use super::error::SplitError;
 /// Default deadline applied to an in-flight split chunk load (15 seconds).
 pub const DEFAULT_SPLIT_DEADLINE: Duration = Duration::from_secs(15);
 
+/// Required length of a split build identifier (16 lowercase ASCII hex characters).
+pub const BUILD_ID_LEN: usize = 16;
+
+/// Returns `true` iff `id` is exactly 16 lowercase ASCII hexadecimal characters.
+#[inline]
+pub fn is_valid_build_id(id: &str) -> bool {
+    id.len() == BUILD_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Validates a chunk's reported build identifier under the 16-char lowercase hex contract.
+///
+/// Both `found` and any present `expected` identifier must satisfy [`is_valid_build_id`] and
+/// match; missing, malformed, or mismatched IDs fail closed with [`SplitError::Stale`].
+pub fn validate_chunk_build_id(
+    expected: Option<&str>,
+    found: Option<&str>,
+) -> Result<Box<str>, SplitError> {
+    let found_str = found.unwrap_or("");
+    let expected_str = expected.unwrap_or("");
+    if !is_valid_build_id(found_str) {
+        return Err(SplitError::stale(expected_str, found_str));
+    }
+    if let Some(exp) = expected {
+        if !is_valid_build_id(exp) || found_str != exp {
+            return Err(SplitError::stale(exp, found_str));
+        }
+    }
+    Ok(Box::from(found_str))
+}
+
 /// Opaque caller handle used to correlate [`SplitEvent::Request`] with [`SplitEffect::Resolve`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CallerId(pub u64);
@@ -131,6 +164,12 @@ impl SplitLoader {
     /// Returns the main module's expected build identifier.
     pub fn build_id(&self) -> &str {
         &self.build_id
+    }
+
+    /// Updates the expected build identifier (used when the browser shell pins the build ID from
+    /// the first verified chunk load).
+    pub fn set_build_id(&mut self, build_id: impl Into<Box<str>>) {
+        self.build_id = build_id.into();
     }
 
     /// Allocates a fresh [`CallerId`] for a new chunk load request.
@@ -309,7 +348,7 @@ impl SplitLoader {
             return Effects::none();
         }
 
-        if found_build_id.as_ref() == self.build_id.as_ref() {
+        if !self.build_id.is_empty() && found_build_id.as_ref() == self.build_id.as_ref() {
             let Some(ChunkPhase::Loading { waiters, .. }) =
                 self.chunks.insert(chunk.clone(), ChunkPhase::Loaded)
             else {

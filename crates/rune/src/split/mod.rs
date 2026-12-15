@@ -15,6 +15,6 @@ mod tests;
 pub use error::SplitError;
 pub use hook::{SplitHook, SplitHookFuture, SplitHookGuard};
 pub use loader::{
-    CallerId, ChunkState, DEFAULT_SPLIT_DEADLINE, SplitEffect, SplitEvent, SplitLoader,
-    ensure_loaded,
+    BUILD_ID_LEN, CallerId, ChunkState, DEFAULT_SPLIT_DEADLINE, SplitEffect, SplitEvent,
+    SplitLoader, ensure_loaded, is_valid_build_id, validate_chunk_build_id,
 };

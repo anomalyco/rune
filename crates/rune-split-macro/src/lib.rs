@@ -7,24 +7,41 @@
 //!   zero allocation when no test hook is installed.
 //! - Under split WebAssembly builds (`all(target_arch = "wasm32", rune_wasm_split)`), the macro
 //!   emits a `.rune_split_points` custom-section entry (`<symbol>\t<logical_name>\n`), exports the
-//!   concrete body entrypoint (`__rune_split_impl_<chunk>_<fn>_<hash8>`), awaits
+//!   concrete body entrypoint (`__rune_split_impl_<chunk>_<key>_<hash8>`), awaits
 //!   `rune::split::loader::ensure_loaded(logical_name)`, and invokes the indirect split import.
+//!
+//! # Symbol uniqueness
+//!
+//! Each split entrypoint symbol is deterministically hashed from `(logical_name, symbol_key,
+//! fn_name, canonical_type_signature)` without relying on source spans. Functions with the same
+//! name in different logical chunks (`#[rune::split("chunk_a")]` vs `#[rune::split("chunk_b")]`)
+//! or with different signatures never collide. If two modules place identically named, identically
+//! typed functions into the **same** logical chunk, disambiguate them with
+//! `#[rune::split("shared", symbol = "mod_a_open")]`; otherwise the linker fails with a duplicate
+//! symbol error instead of silently overwriting either entrypoint.
 
 #![forbid(unsafe_code)]
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
+use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{FnArg, ItemFn, LitByteStr, LitStr, Pat, ReturnType, Type};
+use syn::{FnArg, ItemFn, LitByteStr, LitStr, Pat, ReturnType, Token, Type};
 
 const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Marks a concrete-typed `async fn` as a lazy WebAssembly code-splitting boundary.
 ///
-/// Accepts either `#[rune::split]` (using the function name as the logical chunk name) or
-/// `#[rune::split("logical_chunk")]`. Rewrites `async fn foo(args...) -> T` to
+/// Supported attribute forms:
+/// - `#[rune::split]` — uses the function name as the logical chunk name.
+/// - `#[rune::split("logical_chunk")]` — assigns the function to `logical_chunk`.
+/// - `#[rune::split("logical_chunk", symbol = "unique_key")]` (or `#[rune::split(symbol = "...")]`)
+///   — disambiguates identically named and typed functions placed in the same logical chunk across
+///   different modules.
+///
+/// Rewrites `async fn foo(args...) -> T` to
 /// `async fn foo(args...) -> Result<T, rune::split::SplitError>`.
 #[proc_macro_attribute]
 pub fn split(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -34,9 +51,108 @@ pub fn split(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
+struct SplitAttrArgs {
+    logical_name: Option<LitStr>,
+    symbol: Option<LitStr>,
+}
+
+impl Parse for SplitAttrArgs {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let mut logical_name: Option<LitStr> = None;
+        let mut symbol: Option<LitStr> = None;
+
+        if input.is_empty() {
+            return Ok(Self {
+                logical_name,
+                symbol,
+            });
+        }
+
+        if input.peek(LitStr) {
+            logical_name = Some(input.parse::<LitStr>()?);
+            if input.is_empty() {
+                return Ok(Self {
+                    logical_name,
+                    symbol,
+                });
+            }
+            let _comma: Token![,] = input.parse()?;
+        }
+
+        while !input.is_empty() {
+            let key: syn::Ident = input.parse().map_err(|err| {
+                syn::Error::new(
+                    err.span(),
+                    "expected `#[rune::split]`, `#[rune::split(\"logical_chunk\")]`, or `#[rune::split(\"logical_chunk\", symbol = \"name\")]`",
+                )
+            })?;
+            if key != "symbol" {
+                return Err(syn::Error::new_spanned(
+                    key,
+                    "unknown `#[rune::split]` option; only `symbol = \"...\"` is supported",
+                ));
+            }
+            let _eq: Token![=] = input.parse()?;
+            let value: LitStr = input.parse()?;
+            if symbol.is_some() {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    "duplicate `symbol` option in `#[rune::split]`",
+                ));
+            }
+            symbol = Some(value);
+
+            if !input.is_empty() {
+                let _comma: Token![,] = input.parse()?;
+            }
+        }
+
+        Ok(Self {
+            logical_name,
+            symbol,
+        })
+    }
+}
+
+fn validate_attr_str(lit: &LitStr, label: &str) -> syn::Result<String> {
+    let value = lit.value();
+    if value.is_empty() {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!("#[rune::split] {label} cannot be empty"),
+        ));
+    }
+    if value
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!("#[rune::split] {label} cannot contain whitespace or control characters"),
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_split_attr(
+    attr: TokenStream2,
+    fn_ident: &syn::Ident,
+) -> syn::Result<(String, Option<String>)> {
+    let parsed = syn::parse2::<SplitAttrArgs>(attr)?;
+    let logical_name = match parsed.logical_name {
+        Some(lit) => validate_attr_str(&lit, "logical chunk name")?,
+        None => fn_ident.to_string(),
+    };
+    let symbol_override = match parsed.symbol {
+        Some(lit) => Some(validate_attr_str(&lit, "symbol name")?),
+        None => None,
+    };
+    Ok((logical_name, symbol_override))
+}
+
 fn expand_split(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
     let func = syn::parse2::<ItemFn>(item)?;
-    let logical_name = parse_logical_name(attr, &func.sig.ident)?;
+    let (logical_name, symbol_override) = parse_split_attr(attr, &func.sig.ident)?;
     validate_signature(&func)?;
 
     let attrs = &func.attrs;
@@ -102,8 +218,16 @@ fn expand_split(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
         }
     }
 
-    let symbol_name = split_symbol_name(&logical_name, &fn_ident.to_string(), &arg_tys, &ret_ty);
+    let symbol_name = split_symbol_name(
+        &logical_name,
+        symbol_override.as_deref(),
+        &fn_ident.to_string(),
+        &arg_tys,
+        &ret_ty,
+    );
     let impl_ident = format_ident!("{symbol_name}");
+    let suffix = &symbol_name["__rune_split_impl_".len()..];
+    let guard_symbol_name = format!("__rune_split_guard_{suffix}");
 
     let section_entry = format!("{symbol_name}\t{logical_name}\n");
     let section_len = section_entry.len();
@@ -134,9 +258,15 @@ fn expand_split(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
         #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
         #[allow(unexpected_cfgs, unsafe_code)]
         const _: () = {
+            const _RUNE_SPLIT_MODULE: &str = ::core::module_path!();
             #[used]
             #[unsafe(link_section = ".rune_split_points")]
             static __RUNE_SPLIT_POINT: [u8; #section_len] = *#section_bytes;
+            // Enforces link-time uniqueness per `(chunk, symbol_or_fn, signature)` so duplicate
+            // split points in the same logical chunk fail loudly instead of silently colliding.
+            #[used]
+            #[unsafe(export_name = #guard_symbol_name)]
+            static __RUNE_SPLIT_UNIQUE_GUARD: u8 = 0;
         };
 
         #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
@@ -206,35 +336,6 @@ fn expand_split(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
             }
         }
     })
-}
-
-fn parse_logical_name(attr: TokenStream2, fn_ident: &syn::Ident) -> syn::Result<String> {
-    if attr.is_empty() {
-        return Ok(fn_ident.to_string());
-    }
-    let lit = syn::parse2::<LitStr>(attr).map_err(|err| {
-        syn::Error::new(
-            err.span(),
-            "expected either `#[rune::split]` or `#[rune::split(\"logical_chunk\")]`",
-        )
-    })?;
-    let name = lit.value();
-    if name.is_empty() {
-        return Err(syn::Error::new(
-            lit.span(),
-            "#[rune::split] logical chunk name cannot be empty",
-        ));
-    }
-    if name
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err(syn::Error::new(
-            lit.span(),
-            "#[rune::split] logical chunk name cannot contain whitespace or control characters",
-        ));
-    }
-    Ok(name)
 }
 
 fn validate_signature(func: &ItemFn) -> syn::Result<()> {
@@ -375,28 +476,33 @@ fn canonical_type_signature(arg_tys: &[Type], ret_ty: &Type) -> String {
     out
 }
 
-/// Builds a deterministic, span-independent symbol `__rune_split_impl_<chunk>_<fn>_<hash8>`
-/// using a 64-bit FNV-1a hash folded to 32 bits over `logical_name`, `fn_ident`, and normalized
-/// parameter/return type signature tokens.
+/// Builds a deterministic, span-independent symbol `__rune_split_impl_<chunk>_<key>_<hash8>`
+/// using a 64-bit FNV-1a hash folded to 32 bits over `logical_name`, optional explicit `symbol`,
+/// `fn_ident`, and normalized parameter/return type signature tokens.
 fn split_symbol_name(
     logical_name: &str,
+    symbol_override: Option<&str>,
     fn_ident: &str,
     arg_tys: &[Type],
     ret_ty: &Type,
 ) -> String {
     let chunk_slug = slugify(logical_name);
-    let fn_slug = slugify(fn_ident);
+    let key_slug = slugify(symbol_override.unwrap_or(fn_ident));
     let sig = canonical_type_signature(arg_tys, ret_ty);
 
     let mut hash = FNV1A_64_OFFSET;
     hash = fnv1a_update(hash, logical_name.as_bytes());
+    hash = fnv1a_update(hash, &[0]);
+    if let Some(sym) = symbol_override {
+        hash = fnv1a_update(hash, sym.as_bytes());
+    }
     hash = fnv1a_update(hash, &[0]);
     hash = fnv1a_update(hash, fn_ident.as_bytes());
     hash = fnv1a_update(hash, &[0]);
     hash = fnv1a_update(hash, sig.as_bytes());
     let folded = ((hash >> 32) ^ hash) as u32;
 
-    format!("__rune_split_impl_{chunk_slug}_{fn_slug}_{folded:08x}")
+    format!("__rune_split_impl_{chunk_slug}_{key_slug}_{folded:08x}")
 }
 
 #[cfg(test)]
@@ -414,6 +520,7 @@ mod tests {
     fn default_logical_name_uses_fn_ident_and_deterministic_hash() {
         let sym = split_symbol_name(
             "open_editor",
+            None,
             "open_editor",
             &[syn::parse_quote!(u32)],
             &syn::parse_quote!(String),
@@ -436,6 +543,7 @@ mod tests {
         assert!(out.contains("Result < String , :: rune :: split :: SplitError >"));
         assert!(out.contains(":: rune :: split :: hook :: dispatch (\"open_editor\""));
         assert!(out.contains(".rune_split_points"));
+        assert!(out.contains("__rune_split_guard_"));
         assert!(out.contains(&sym));
         assert!(out.contains(&format!("b\"{sym}\\topen_editor\\n\"")));
         assert!(out.contains(":: rune :: split :: loader :: ensure_loaded (\"open_editor\")"));
@@ -445,6 +553,7 @@ mod tests {
     fn explicit_logical_name_and_unit_return() {
         let sym = split_symbol_name(
             "feature/charts",
+            None,
             "build_chart",
             &[],
             &syn::parse_quote!(()),
@@ -465,14 +574,78 @@ mod tests {
     }
 
     #[test]
+    fn explicit_symbol_option_disambiguates_same_chunk_same_fn() {
+        let sym_a = split_symbol_name(
+            "shared",
+            Some("mod_a::open"),
+            "open",
+            &[],
+            &syn::parse_quote!(()),
+        );
+        let sym_b = split_symbol_name(
+            "shared",
+            Some("mod_b::open"),
+            "open",
+            &[],
+            &syn::parse_quote!(()),
+        );
+        assert_ne!(sym_a, sym_b);
+        assert!(sym_a.starts_with("__rune_split_impl_shared_mod_a_open_"));
+        assert!(sym_b.starts_with("__rune_split_impl_shared_mod_b_open_"));
+
+        let out_a = expand_and_parse(
+            quote! { "shared", symbol = "mod_a::open" },
+            quote! { async fn open() {} },
+        );
+        let out_b = expand_and_parse(
+            quote! { "shared", symbol = "mod_b::open" },
+            quote! { async fn open() {} },
+        );
+        assert!(out_a.contains(&sym_a));
+        assert!(out_b.contains(&sym_b));
+        assert!(out_a.contains(":: rune :: split :: hook :: dispatch (\"shared\""));
+
+        let sym_only = expand_and_parse(
+            quote! { symbol = "custom_open" },
+            quote! { async fn open() {} },
+        );
+        assert!(sym_only.contains("__rune_split_impl_open_custom_open_"));
+        assert!(sym_only.contains(":: rune :: split :: hook :: dispatch (\"open\""));
+    }
+
+    #[test]
     fn symbol_hashes_prevent_collisions_and_are_deterministic() {
-        let a1 = split_symbol_name("a/b", "open", &[syn::parse_quote!(u32)], &syn::parse_quote!(()));
-        let a2 = split_symbol_name("a/b", "open", &[syn::parse_quote!(u32)], &syn::parse_quote!(()));
-        let b = split_symbol_name("a_b", "open", &[syn::parse_quote!(u32)], &syn::parse_quote!(()));
-        let diff_sig =
-            split_symbol_name("a/b", "open", &[syn::parse_quote!(i64)], &syn::parse_quote!(()));
+        let a1 = split_symbol_name(
+            "a/b",
+            None,
+            "open",
+            &[syn::parse_quote!(u32)],
+            &syn::parse_quote!(()),
+        );
+        let a2 = split_symbol_name(
+            "a/b",
+            None,
+            "open",
+            &[syn::parse_quote!(u32)],
+            &syn::parse_quote!(()),
+        );
+        let b = split_symbol_name(
+            "a_b",
+            None,
+            "open",
+            &[syn::parse_quote!(u32)],
+            &syn::parse_quote!(()),
+        );
+        let diff_sig = split_symbol_name(
+            "a/b",
+            None,
+            "open",
+            &[syn::parse_quote!(i64)],
+            &syn::parse_quote!(()),
+        );
         let diff_ret = split_symbol_name(
             "a/b",
+            None,
             "open",
             &[syn::parse_quote!(u32)],
             &syn::parse_quote!(String),
@@ -539,7 +712,16 @@ mod tests {
             .expect_err("self receiver must fail");
         assert!(err.to_string().contains("self"));
 
-        for bad_attr in [quote! { "" }, quote! { "bad\nname" }, quote! { 123 }, quote! { "a", "b" }] {
+        for bad_attr in [
+            quote! { "" },
+            quote! { "bad\nname" },
+            quote! { 123 },
+            quote! { "a", "b" },
+            quote! { "a", unknown = "x" },
+            quote! { "a", symbol = "" },
+            quote! { "a", symbol = "has space" },
+            quote! { "a", symbol = "x", symbol = "y" },
+        ] {
             assert!(
                 expand_split(bad_attr, quote! { async fn ok() {} }).is_err(),
                 "invalid attribute must fail"
