@@ -1,0 +1,297 @@
+use std::borrow::Cow;
+
+use rune::{ClipboardContent, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, text};
+
+use super::*;
+use crate::Kit;
+
+fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v.get("key").and_then(|k| k.as_str()) == Some(key) {
+        return Some(v);
+    }
+    v.get("children")?.as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+fn find_role<'a>(v: &'a serde_json::Value, role: &str) -> Option<&'a serde_json::Value> {
+    if v.get("role").and_then(|r| r.as_str()) == Some(role) {
+        return Some(v);
+    }
+    v.get("children")?.as_array()?.iter().find_map(|c| find_role(c, role))
+}
+
+fn settle<S: 'static>(rt: &mut Runtime<S>) {
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+}
+
+#[derive(Clone)]
+struct RowData {
+    id: String,
+    name: String,
+    qty: String,
+    note: String,
+}
+
+struct SheetApp {
+    rows: Vec<RowData>,
+    grid: GridEditState,
+    cell_commits: Vec<(GridCommitKind, GridCellEdit)>,
+    batch_commits: Vec<(GridCommitKind, Vec<GridCellEdit>)>,
+    undo_stack: Vec<(GridCommitKind, Vec<GridCellEdit>)>,
+    use_custom_editor: bool,
+}
+
+impl SheetApp {
+    fn new(count: usize) -> Self {
+        let rows = (0..count)
+            .map(|i| RowData {
+                id: format!("r{i}"),
+                name: format!("Item {i}"),
+                qty: format!("{}", (i + 1) * 10),
+                note: format!("note-{i}"),
+            })
+            .collect();
+        let mut grid = GridEditState::new().key("sheet");
+        grid.select_cell(CellCoord::new(0, 1));
+        Self {
+            rows,
+            grid,
+            cell_commits: Vec::new(),
+            batch_commits: Vec::new(),
+            undo_stack: Vec::new(),
+            use_custom_editor: false,
+        }
+    }
+
+    fn value_at(&self, row: usize, col: &str) -> String {
+        let r = &self.rows[row];
+        match col {
+            "id" => r.id.clone(),
+            "name" => r.name.clone(),
+            "qty" => r.qty.clone(),
+            _ => r.note.clone(),
+        }
+    }
+
+    fn apply_edit(&mut self, coord: CellCoord, value: String) {
+        let r = &mut self.rows[coord.row];
+        match coord.col {
+            1 => r.name = value,
+            2 => r.qty = value,
+            3 => r.note = value,
+            _ => {}
+        }
+    }
+
+    fn undo_last(&mut self) {
+        if let Some((_kind, edits)) = self.undo_stack.pop() {
+            for e in edits.into_iter().rev() {
+                self.apply_edit(e.coord, e.previous);
+            }
+        }
+    }
+}
+
+fn sheet_view(s: &SheetApp, _: &mut Cx<SheetApp>) -> El {
+    let k = Kit::neutral(true);
+    let custom = s.use_custom_editor;
+    let mut grid = EditableGrid::new(
+        |a: &SheetApp| &a.grid,
+        |a: &mut SheetApp| &mut a.grid,
+        |a: &SheetApp| a.rows.len(),
+        |a: &SheetApp, i| Cow::Borrowed(a.rows[i].id.as_str()),
+    )
+    .name("Inventory")
+    .zebra(true)
+    .column(GridColumn::new("id", "ID").width(64.0).editable(false))
+    .column(GridColumn::new("name", "Name").flex(1.0).placeholder("Enter name"))
+    .column(GridColumn::new("qty", "Qty").width(80.0))
+    .column(GridColumn::new("note", "Note").flex(1.0))
+    .cell_text(|a: &SheetApp, row, col| a.value_at(row, col))
+    .validate(|_a: &SheetApp, _coord, col, draft| {
+        if col == "qty" && draft.parse::<i64>().is_err() {
+            return Some("Must be an integer".to_owned());
+        }
+        None
+    })
+    .on_commit_cell(|a: &mut SheetApp, edit, kind, _| {
+        a.apply_edit(edit.coord, edit.value.clone());
+        a.cell_commits.push((kind, edit.clone()));
+        a.undo_stack.push((kind, vec![edit]));
+    })
+    .on_commit_batch(|a: &mut SheetApp, edits, kind, _| {
+        for e in &edits {
+            a.apply_edit(e.coord, e.value.clone());
+        }
+        a.batch_commits.push((kind, edits.clone()));
+        a.undo_stack.push((kind, edits));
+    });
+    if custom {
+        grid = grid.cell_editor(|_a, _coord, col, _edit, _k| {
+            (col == "note").then(|| text("CUSTOM-EDITOR").key("custom-note-editor"))
+        });
+    }
+    col().size(480.0, 220.0).child(grid.build(s, &k).h(220.0))
+}
+
+#[test]
+fn editable_grid_emits_aria_grid_roles_coords_and_labeled_inline_textbox() {
+    let mut rt = Runtime::new(SheetApp::new(4), sheet_view, (480.0, 220.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("sheet", true));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    let grid = find_a11y(&tree, "sheet").expect("grid node");
+    assert_eq!(grid["role"], "grid");
+    assert_eq!(grid["name"], "Inventory");
+    assert_eq!(grid["rowCount"], 5); // 1 header + 4 body rows
+    assert_eq!(grid["columnCount"], 4);
+    assert_eq!(grid["activeDescendant"], "sheet-cell-0-1");
+
+    let r0 = find_a11y(&tree, "sheet-row-r0").expect("row 0");
+    assert_eq!(r0["role"], "row");
+    assert_eq!(r0["rowIndex"], 2);
+    let c01 = find_a11y(r0, "sheet-cell-0-1").expect("cell (0,1)");
+    assert_eq!(c01["role"], "grid-cell");
+    assert_eq!(c01["columnIndex"], 2);
+
+    // Enter inline editing on qty (0, 2) and enter an invalid string.
+    rt.key(KeyEvent::from(Key::Right));
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt);
+    assert_eq!(rt.state.grid.editing_cell(), Some(CellCoord::new(0, 2)));
+
+    rt.key(KeyEvent::from(Key::Text("abc".into())));
+    rt.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt);
+    assert!(rt.state.grid.is_editing(), "invalid qty blocks Enter commit");
+
+    let edit_tree = rt.accessibility_json();
+    let cell = find_a11y(&edit_tree, "sheet-cell-0-2").expect("editing gridcell");
+    let input = find_role(cell, "text-input").expect("labeled inner textbox");
+    assert_eq!(input["name"], "Qty, row 1");
+    assert_eq!(input["description"], "Must be an integer");
+}
+
+#[test]
+fn editable_grid_atomic_edit_paste_clear_callbacks_and_app_owned_undo() {
+    let mut rt = Runtime::new(SheetApp::new(4), sheet_view, (480.0, 220.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("sheet", true));
+    settle(&mut rt);
+
+    // 1. Single-cell edit (Enter -> type -> Tab) fires on_commit_cell(Edit) once, NOT on_commit_batch.
+    rt.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Text("Renamed".into())));
+    rt.key(KeyEvent::from(Key::Tab));
+    settle(&mut rt);
+    assert!(!rt.state.grid.is_editing());
+    assert_eq!(rt.state.rows[0].name, "Renamed");
+    assert_eq!(rt.state.grid.active_cell(), Some(CellCoord::new(0, 2)));
+    assert_eq!(rt.state.cell_commits.len(), 1);
+    assert_eq!(rt.state.cell_commits[0].0, GridCommitKind::Edit);
+    assert_eq!(rt.state.cell_commits[0].1.previous, "Item 0");
+    assert_eq!(rt.state.cell_commits[0].1.value, "Renamed");
+    assert!(rt.state.batch_commits.is_empty(), "single Edit must not double-fire batch callback");
+
+    // 2. Escape cancels edit without committing.
+    rt.key(KeyEvent::from(Key::Function(2)));
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Text("999".into())));
+    rt.key(KeyEvent::from(Key::Escape));
+    settle(&mut rt);
+    assert!(!rt.state.grid.is_editing());
+    assert_eq!(rt.state.rows[0].qty, "10");
+    assert_eq!(rt.state.cell_commits.len(), 1);
+
+    // 3. Shift+Arrow selects a 2x2 block ((0,1)..=(1,2)) and Cmd/Ctrl+C copies 2D TSV.
+    rt.key(KeyEvent::from(Key::Left)); // (0, 1)
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::SHIFT }); // (0,1)..=(0,2)
+    rt.key(KeyEvent { key: Key::Down, mods: Mods::SHIFT }); // (0,1)..=(1,2)
+    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods::CMD });
+    settle(&mut rt);
+    let copied = rt.take_copy_request().expect("copy request");
+    assert_eq!(copied.content().text(), "Renamed\t10\nItem 1\t20");
+
+    // 4. Move to (2, 0) (col 0 is non-editable ID!) and paste a 2x2 TSV block via Cmd/Ctrl+V.
+    //    Col 0 must be skipped; col 1 ("Name") receives the second column of the TSV atomically.
+    rt.update(|s, _| s.grid.select_cell(CellCoord::new(2, 0)));
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Command('v'), mods: Mods::CMD });
+    settle(&mut rt);
+    let reads = rt.take_clipboard_read_requests();
+    assert_eq!(reads.len(), 1);
+    assert!(rt.complete_clipboard_read(
+        reads[0].id,
+        ClipboardContent::new("skip0\t\"Pasted\tTab\"\nskip1\tPasted2"),
+    ));
+    settle(&mut rt);
+    assert_eq!(rt.state.rows[2].id, "r2", "non-editable ID column stays untouched");
+    assert_eq!(rt.state.rows[3].id, "r3", "non-editable ID column stays untouched");
+    assert_eq!(rt.state.rows[2].name, "Pasted\tTab");
+    assert_eq!(rt.state.rows[3].name, "Pasted2");
+    assert_eq!(rt.state.batch_commits.len(), 1);
+    assert_eq!(rt.state.batch_commits[0].0, GridCommitKind::Paste);
+    assert_eq!(rt.state.batch_commits[0].1.len(), 2);
+
+    // 5. Select (2,1)..=(3,1) and press Delete -> atomic GridCommitKind::Clear batch.
+    rt.update(|s, _| s.grid.select_cell(CellCoord::new(2, 1)));
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Down, mods: Mods::SHIFT });
+    rt.key(KeyEvent::from(Key::Delete));
+    settle(&mut rt);
+    assert_eq!(rt.state.rows[2].name, "");
+    assert_eq!(rt.state.rows[3].name, "");
+    assert_eq!(rt.state.batch_commits.len(), 2);
+    assert_eq!(rt.state.batch_commits[1].0, GridCommitKind::Clear);
+    assert_eq!(rt.state.batch_commits[1].1.len(), 2);
+
+    // 6. App-owned undo rolls back Clear, then Paste, then Edit atomically.
+    rt.update(|s, _| s.undo_last());
+    assert_eq!(rt.state.rows[2].name, "Pasted\tTab");
+    assert_eq!(rt.state.rows[3].name, "Pasted2");
+    rt.update(|s, _| s.undo_last());
+    assert_eq!(rt.state.rows[2].name, "Item 2");
+    assert_eq!(rt.state.rows[3].name, "Item 3");
+    rt.update(|s, _| s.undo_last());
+    assert_eq!(rt.state.rows[0].name, "Item 0");
+}
+
+#[test]
+fn editable_grid_custom_cell_editor_and_virtualized_traversal() {
+    let mut app = SheetApp::new(80);
+    app.use_custom_editor = true;
+    app.grid.select_cell(CellCoord::new(0, 3));
+    let mut rt = Runtime::new(app, sheet_view, (480.0, 220.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("sheet", true));
+    settle(&mut rt);
+
+    // Custom editor renders on column "note" when editing starts.
+    rt.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt);
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("custom-note-editor")),
+        "custom cell_editor must mount in place of default TextInput"
+    );
+
+    // Cancel and jump to unmounted row 79 via Cmd/Ctrl+End; virtualizer mounts row 79.
+    rt.update(|s, tx| {
+        s.grid.cancel_edit(true, Some(tx));
+    });
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::End, mods: Mods::CMD });
+    settle(&mut rt);
+    assert_eq!(rt.state.grid.active_cell(), Some(CellCoord::new(79, 3)));
+    let tree = rt.accessibility_json();
+    assert!(
+        find_a11y(&tree, "sheet-row-r79").is_some(),
+        "virtualized row 79 must mount after navigation reveal"
+    );
+    assert_eq!(find_a11y(&tree, "sheet").unwrap()["activeDescendant"], "sheet-cell-79-3");
+}

@@ -19,11 +19,13 @@
                   "role": "splitter"
                 }
               ],
+              "columnIndex": 1,
               "key": "name",
               "name": "Name",
               "role": "column-header"
             },
             {
+              "columnIndex": 2,
               "key": "size",
               "name": "Size",
               "role": "column-header"
@@ -64,6 +66,7 @@
                           "role": "label"
                         }
                       ],
+                      "columnIndex": 1,
                       "key": "name",
                       "name": "alpha.rs",
                       "role": "grid-cell"
@@ -81,6 +84,7 @@
                           "role": "label"
                         }
                       ],
+                      "columnIndex": 2,
                       "key": "size",
                       "name": "1 KB",
                       "role": "grid-cell"
@@ -89,7 +93,8 @@
                   "key": "f0",
                   "name": "alpha.rs 1 KB",
                   "position": 1,
-                  "role": "row"
+                  "role": "row",
+                  "rowIndex": 1
                 },
                 {
                   "actions": [
@@ -110,6 +115,7 @@
                           "role": "label"
                         }
                       ],
+                      "columnIndex": 1,
                       "key": "name",
                       "name": "beta.rs",
                       "role": "grid-cell"
@@ -127,6 +133,7 @@
                           "role": "label"
                         }
                       ],
+                      "columnIndex": 2,
                       "key": "size",
                       "name": "2 KB",
                       "role": "grid-cell"
@@ -136,6 +143,7 @@
                   "name": "beta.rs 2 KB",
                   "position": 2,
                   "role": "row",
+                  "rowIndex": 2,
                   "states": [
                     "selected"
                   ]
@@ -159,6 +167,7 @@
                           "role": "label"
                         }
                       ],
+                      "columnIndex": 1,
                       "key": "name",
                       "name": "gamma.rs",
                       "role": "grid-cell"
@@ -176,6 +185,7 @@
                           "role": "label"
                         }
                       ],
+                      "columnIndex": 2,
                       "key": "size",
                       "name": "3 KB",
                       "role": "grid-cell"
@@ -184,7 +194,8 @@
                   "key": "f2",
                   "name": "gamma.rs 3 KB",
                   "position": 3,
-                  "role": "row"
+                  "role": "row",
+                  "rowIndex": 3
                 },
                 {
                   "actions": [
@@ -205,6 +216,7 @@
                           "role": "label"
                         }
                       ],
+                      "columnIndex": 1,
                       "key": "name",
                       "name": "delta.rs",
                       "role": "grid-cell"
@@ -222,6 +234,7 @@
                           "role": "label"
                         }
                       ],
+                      "columnIndex": 2,
                       "key": "size",
                       "name": "4 KB",
                       "role": "grid-cell"
@@ -230,7 +243,8 @@
                   "key": "f3",
                   "name": "delta.rs 4 KB",
                   "position": 4,
-                  "role": "row"
+                  "role": "row",
+                  "rowIndex": 4
                 }
               ],
               "key": "rows",
@@ -245,9 +259,11 @@
           ]
         }
       ],
+      "columnCount": 2,
       "key": "table",
       "name": "Files",
-      "role": "grid"
+      "role": "grid",
+      "rowCount": 4
     },
     {
       "role": "status",

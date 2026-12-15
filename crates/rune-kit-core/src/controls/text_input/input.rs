@@ -39,6 +39,7 @@ pub struct TextInput {
     state: State,
     edits: EditActs,
     copy_acts: Acts,
+    key_preview: Option<Box<dyn FnOnce(El) -> El>>,
 }
 
 impl TextInput {
@@ -67,12 +68,48 @@ impl TextInput {
             state: State::Rest,
             edits: EditActs::default(),
             copy_acts: Acts::default(),
+            key_preview: None,
         }
     }
 
     /// The trailing copy or clear button's press.
     pub fn on_action<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.copy_acts.press_tx(f);
+        self
+    }
+
+    /// Intercept key-down events on the outer field container before [`Self::on_key`], focus
+    /// navigation, and editor text handling ([`El::on_key_preview`](rune::El::on_key_preview)).
+    /// Runs outermost-first while the inner editor (or a [`Self::trailing`] accessory) holds
+    /// focus. Return `true` to consume the key before the editor sees it (for example, to commit
+    /// or cancel an inline grid cell edit on `Tab` / `Enter` / `Escape`). Never runs on key-up,
+    /// stops at an active modal or inert boundary, and does not make the outer container
+    /// focusable. Skipped when disabled.
+    ///
+    /// ```
+    /// # use rune::{Key, KeyEvent, TextEdit, Tx};
+    /// # use rune_kit_core::{Kit, TextInput};
+    /// # struct App { draft: TextEdit, cancelled: bool }
+    /// # let s = App { draft: TextEdit::default(), cancelled: false };
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// TextInput::new(&s.draft)
+    ///     .on_edit(|s: &mut App| &mut s.draft)
+    ///     .on_key_preview(|s: &mut App, ev: &KeyEvent, _| {
+    ///         if ev.key == Key::Escape {
+    ///             s.cancelled = true;
+    ///             return true;
+    ///         }
+    ///         false
+    ///     })
+    ///     .build(&k)
+    /// # ;
+    /// ```
+    pub fn on_key_preview<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.key_preview = Some(Box::new(move |e: El| e.on_key_preview(f)));
         self
     }
 
@@ -258,6 +295,10 @@ impl TextInput {
             }
             e = e.child(b);
         }
-        field_shell(k, e, self.plain, self.state, self.invalid, edit_focused)
+        let mut e = field_shell(k, e, self.plain, self.state, self.invalid, edit_focused);
+        if !disabled && let Some(preview) = self.key_preview {
+            e = preview(e);
+        }
+        e
     }
 }

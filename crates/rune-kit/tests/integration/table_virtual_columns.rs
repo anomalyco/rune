@@ -113,7 +113,20 @@ fn defaults_off_leave_cells_visuals_and_accessibility_tree_unchanged() {
     let a11y_plain = rt_plain.accessibility_json();
     assert_eq!(a11y_plain, rt_explicit.accessibility_json());
     let grid = find_a11y(&a11y_plain, "grid", "grid").unwrap();
-    assert!(grid["columnCount"].is_null(), "defaults off must not alter a11y tree");
+    assert_eq!(grid["rowCount"], 6, "plain Table always emits 1-based ARIA rowCount");
+    assert_eq!(grid["columnCount"], 12, "plain Table always emits 1-based ARIA columnCount");
+    let h0 = find_a11y(&a11y_plain, "column-header", "c0").expect("c0 header");
+    let h11 = find_a11y(&a11y_plain, "column-header", "c11").expect("c11 header");
+    assert_eq!(h0["columnIndex"], 1);
+    assert_eq!(h11["columnIndex"], 12);
+    let r0 = find_a11y(&a11y_plain, "row", "r0").expect("r0 row");
+    let r5 = find_a11y(&a11y_plain, "row", "r5").expect("r5 row");
+    assert_eq!(r0["rowIndex"], 1);
+    assert_eq!(r5["rowIndex"], 6);
+    let cell_r0_c0 = find_a11y(r0, "grid-cell", "c0").expect("r0 c0 cell");
+    let cell_r5_c11 = find_a11y(r5, "grid-cell", "c11").expect("r5 c11 cell");
+    assert_eq!(cell_r0_c0["columnIndex"], 1);
+    assert_eq!(cell_r5_c11["columnIndex"], 12);
 }
 
 #[test]
