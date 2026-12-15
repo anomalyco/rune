@@ -324,6 +324,11 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn node_press_disabled(self, i: usize) -> bool {
+        self.core.node_press_disabled(i)
+    }
+
+    #[inline(always)]
     pub(crate) fn node_is_secure(self, i: usize) -> bool {
         self.core.tree.node_is_secure(i)
     }
