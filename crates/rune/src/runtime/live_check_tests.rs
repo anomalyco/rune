@@ -620,9 +620,10 @@ fn scrolled_anchored_live_only_mutation_still_warns() {
     }
 }
 
-/// A non-fit sibling anchored to a clamped `anchored_fit` overlay must stay verifiable: scrolling
-/// horizontally without mutations produces zero warnings, while mutating the sibling's width in a
-/// `Tx::live_only()` handler still emits a `"layout rect"` warning on that sibling.
+/// A non-fit sibling anchored to a reclamped `anchored_fit` overlay (`200 -> 140`, fitted height
+/// `187 -> 127`) uses `SizeOnly` comparison: scrolling without mutations emits zero false-positive
+/// warnings even as the sibling shifts with the reclamped height, while mutating the sibling's
+/// width in a `Tx::live_only()` handler still emits a `"layout rect"` warning on that sibling.
 #[test]
 fn non_fit_sibling_anchored_to_clamped_fit_overlay_still_warns() {
     struct State {
@@ -638,7 +639,7 @@ fn non_fit_sibling_anchored_to_clamped_fit_overlay_still_warns() {
             .key("scroll")
             .size(400.0, 240.0)
             .scroll_xy()
-            .child(el().key("track").size(900.0, 240.0).child(target));
+            .child(el().key("track").size(400.0, 800.0).child(target));
         let rows = col().key("rows").children((0..20).map(|k| el().key(format!("r{k}")).w(100.0).h(20.0)));
         let list = col().key("list").shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(rows);
         let fit_pop = col()
@@ -646,11 +647,12 @@ fn non_fit_sibling_anchored_to_clamped_fit_overlay_still_warns() {
             .w(100.0)
             .child(list)
             .anchored_fit("target", crate::el::Side::Bottom, Align::Start, 4.0);
+        // Anchored to `fit_pop`'s bottom so reclamping `fit_pop` (`187 -> 127`) shifts `badge` by 60pt.
         let badge = col()
             .key("badge")
             .w(if s.wide { 80.0 } else { 40.0 })
             .h(24.0)
-            .anchored("fit_pop", crate::el::Side::Right, Align::Start, 4.0);
+            .anchored("fit_pop", crate::el::Side::Bottom, Align::Start, 4.0);
         let cell = el()
             .key("cell")
             .w(400.0)
@@ -664,16 +666,21 @@ fn non_fit_sibling_anchored_to_clamped_fit_overlay_still_warns() {
 
     for mutate in [false, true] {
         let mut rt = Runtime::new(State { wide: false, mutate }, view, (400.0, 300.0), Env::new(true, 1.0));
+        rt.set_wheel_glide(false);
         rt.frame(0.0);
         assert!(!rt.commit.reuse.above_fit_styles.is_empty(), "fit_pop must be clamped");
-        rt.wheel_xy(360.0, 40.0, -60.0, 0.0);
-        for _ in 0..60 { rt.frame(1.0 / 60.0); }
-        assert!(rt.scroll_offset_f64("scroll").unwrap().0 > 1.0);
+        let fit_h = |rt: &Runtime<State>| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fit_pop")).unwrap().local.h;
+        assert!((fit_h(&rt) - 187.0).abs() < 0.5, "expected initial clamped height 187, got {}", fit_h(&rt));
+        rt.wheel_xy(360.0, 40.0, 0.0, -60.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0);
+        assert!((rt.scroll_offset_f64("scroll").unwrap().1 - 60.0).abs() < 1e-3);
         let (cx, cy) = rt.find("cell").unwrap();
         let checks = rt.frame.live_checks();
         rt.pointer_move(cx, cy);
         rt.frame(1.0 / 60.0);
         assert!(rt.frame.live_checks() > checks, "mutate={mutate}: hover was checked");
+        assert!((fit_h(&rt) - 127.0).abs() < 0.5, "expected reclamped height 127, got {}", fit_h(&rt));
         if mutate {
             assert_eq!(rt.frame.live_only_warnings().len(), 1, "{:#?}", rt.frame.live_only_warnings());
             let w = &rt.frame.live_only_warnings()[0];
@@ -734,11 +741,11 @@ fn anchored_rect_with_moving_anchored_boundary_does_not_warn() {
 }
 
 /// A `span_y_of` descendant (offset `1.0`) tracking an anchored overlay scrolled across a
-/// fractional move (`200.0 -> 60.1`) must stay bit-exact (`61.099998`, not `61.100006`) and emit
-/// zero false-positive `Tx::live_only()` warnings.
+/// fractional move (`200.0 -> 60.1`) must normalize bit-identically in both `before` and `after`
+/// snapshots (for both `orig_y = 0.0` and non-zero `orig_y = 10.0`) with zero false warnings.
 #[test]
 fn span_y_of_child_under_fractional_anchor_scroll_does_not_warn() {
-    fn view(_: &(), _: &mut Cx<()>) -> El {
+    fn view(orig_y: &f32, _: &mut Cx<f32>) -> El {
         let thumb = el()
             .key("thumb")
             .pin(Some(40.0), Some(200.0), None, None)
@@ -754,7 +761,7 @@ fn span_y_of_child_under_fractional_anchor_scroll_does_not_warn() {
             .anchored("thumb", crate::el::Side::Right, Align::Start, 4.0);
         let span_bg = col()
             .key("span_bg")
-            .pin(Some(200.0), Some(0.0), None, None)
+            .pin(Some(200.0), Some(*orig_y), None, None)
             .w(60.0)
             .span_y_of("overlay")
             .child(el().key("span_child").pin(Some(0.0), Some(1.0), None, None).size(20.0, 10.0));
@@ -762,22 +769,24 @@ fn span_y_of_child_under_fractional_anchor_scroll_does_not_warn() {
             .key("cell")
             .w(400.0)
             .h(60.0)
-            .on_hover_change(|_: &mut (), _, tx: &mut Tx| { tx.live_only(); });
+            .on_hover_change(|_: &mut f32, _, tx: &mut Tx| { tx.live_only(); });
         col().size(400.0, 320.0).child(scroll).child(overlay).child(span_bg).child(cell)
     }
 
-    let mut rt = Runtime::new((), view, (400.0, 320.0), Env::new(true, 1.0));
-    rt.set_wheel_glide(false);
-    rt.frame(0.0);
-    rt.wheel_xy(320.0, 100.0, 0.0, -139.9);
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0);
-    let oy = rt.scroll_offset_f64("scroll").unwrap().1;
-    assert!((oy - 139.9).abs() < 1e-3, "expected exact fractional scroll offset, got {oy}");
-    let (cx, cy) = rt.find("cell").unwrap();
-    let checks = rt.frame.live_checks();
-    rt.pointer_move(cx, cy);
-    rt.frame(1.0 / 60.0);
-    assert!(rt.frame.live_checks() > checks, "live-only hover must be checked");
-    assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+    for orig_y in [0.0f32, 10.0] {
+        let mut rt = Runtime::new(orig_y, view, (400.0, 320.0), Env::new(true, 1.0));
+        rt.set_wheel_glide(false);
+        rt.frame(0.0);
+        rt.wheel_xy(320.0, 100.0, 0.0, -139.9);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0);
+        let oy = rt.scroll_offset_f64("scroll").unwrap().1;
+        assert!((oy - 139.9).abs() < 1e-3, "orig_y={orig_y}: expected exact fractional scroll offset, got {oy}");
+        let (cx, cy) = rt.find("cell").unwrap();
+        let checks = rt.frame.live_checks();
+        rt.pointer_move(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.frame.live_checks() > checks, "orig_y={orig_y}: live-only hover must be checked");
+        assert!(rt.frame.live_only_warnings().is_empty(), "orig_y={orig_y}: {:#?}", rt.frame.live_only_warnings());
+    }
 }
