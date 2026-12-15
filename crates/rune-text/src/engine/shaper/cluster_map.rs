@@ -440,19 +440,8 @@ pub fn emit_harfrust_run(
                 run_multi_span = true;
                 builder.has_multi_span_cluster = true;
             }
-            if matches!(info.whitespace, Whitespace::OtherSpaceSeparator | Whitespace::None) {
-                if info.is_l1_resettable() {
-                    builder.l1_resettable_clusters.push(cluster_idx & L1_ENTRY_INDEX_MASK);
-                } else if info.is_l1_x9_transparent() {
-                    builder.l1_resettable_clusters.push((cluster_idx & L1_ENTRY_INDEX_MASK) | L1_ENTRY_X9_BIT);
-                }
-            }
             let c_ch = text[b_start as usize..].chars().next().unwrap_or('\0');
-            match c_ch {
-                '\u{2066}' | '\u{2067}' | '\u{2068}' => builder.isolate_events.push((cluster_idx, 1)),
-                '\u{2069}' => builder.isolate_events.push((cluster_idx, -1)),
-                _ => {}
-            }
+            record_cluster_l1(builder, cluster_idx, info, c_ch);
             let (glyph_data, glyph_len, is_inline) = if gi == 0 && !is_newline {
                 if let Some(ig) = inline_glyph {
                     (ig.id, 1, true)
@@ -506,6 +495,29 @@ pub fn emit_harfrust_run(
         synth_bold: style.synth_bold,
         flags,
     });
+}
+
+/// Records UAX #9 Rule L1 classification and isolate depth events for one emitted cluster
+/// outside the `Whitespace` fast path (shared by HarfRust and browser platform-font emitters).
+#[inline]
+pub(super) fn record_cluster_l1(
+    builder: &mut ShapedParagraphBuilder,
+    cluster_idx: u32,
+    info: CharInfo,
+    first_ch: char,
+) {
+    if matches!(info.whitespace, Whitespace::OtherSpaceSeparator | Whitespace::None) {
+        if info.is_l1_resettable() {
+            builder.l1_resettable_clusters.push(cluster_idx & L1_ENTRY_INDEX_MASK);
+        } else if info.is_l1_x9_transparent() {
+            builder.l1_resettable_clusters.push((cluster_idx & L1_ENTRY_INDEX_MASK) | L1_ENTRY_X9_BIT);
+        }
+    }
+    match first_ch {
+        '\u{2066}' | '\u{2067}' | '\u{2068}' => builder.isolate_events.push((cluster_idx, 1)),
+        '\u{2069}' => builder.isolate_events.push((cluster_idx, -1)),
+        _ => {}
+    }
 }
 
 /// Fast single-pass emitter for HarfRust-verified plain-ASCII LTR runs via [`AsciiShapeTable`].

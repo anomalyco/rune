@@ -263,27 +263,23 @@ pub struct PositionedRunGlyphs<'a> {
     pub(super) sub_update_x: bool,
 }
 
-impl Iterator for PositionedRunGlyphs<'_> {
-    type Item = Glyph;
-
-    fn next(&mut self) -> Option<Glyph> {
+impl PositionedRunGlyphs<'_> {
+    /// Advances the iterator, returning `(pen_x, relative_glyph)` with exact LTR/RTL
+    /// split-ligature pen positioning (`pen_x`) and glyph-local `(x, y, advance)`.
+    #[inline]
+    pub fn next_with_pen(&mut self) -> Option<(f32, Glyph)> {
         loop {
             if self.sub_start < self.sub_end {
                 let g = self.shaped.glyphs[self.sub_start];
                 self.sub_start += 1;
                 let extra = if self.sub_start == self.sub_end { self.sub_j_extra } else { 0.0 };
                 let adv = g.advance + extra;
-                let out = Glyph {
-                    id: g.id,
-                    x: self.sub_gx + g.x,
-                    y: self.baseline + g.y,
-                    advance: adv,
-                };
+                let gx = self.sub_gx;
                 self.sub_gx += adv;
                 if self.sub_update_x {
                     self.x = self.sub_gx;
                 }
-                return Some(out);
+                return Some((gx, Glyph { id: g.id, x: g.x, y: g.y, advance: adv }));
             }
 
             if !self.is_rtl {
@@ -326,7 +322,7 @@ impl Iterator for PositionedRunGlyphs<'_> {
                     if is_complete {
                         self.x += full_adv;
                     }
-                    return Some(Glyph { id: c.glyph_data, x: gx, y: self.baseline, advance: full_adv });
+                    return Some((gx, Glyph { id: c.glyph_data, x: 0.0, y: 0.0, advance: full_adv }));
                 }
                 let gs = c.glyph_data as usize;
                 let gl = self.shaped.cluster_glyph_len(ci);
@@ -389,7 +385,7 @@ impl Iterator for PositionedRunGlyphs<'_> {
                     if is_complete {
                         self.x += full_adv;
                     }
-                    return Some(Glyph { id: c.glyph_data, x: gx, y: self.baseline, advance: full_adv });
+                    return Some((gx, Glyph { id: c.glyph_data, x: 0.0, y: 0.0, advance: full_adv }));
                 }
                 let gs = c.glyph_data as usize;
                 let gl = self.shaped.cluster_glyph_len(ci);
@@ -404,6 +400,16 @@ impl Iterator for PositionedRunGlyphs<'_> {
                 }
             }
         }
+    }
+}
+
+impl Iterator for PositionedRunGlyphs<'_> {
+    type Item = Glyph;
+
+    #[inline]
+    fn next(&mut self) -> Option<Glyph> {
+        let (gx, g) = self.next_with_pen()?;
+        Some(Glyph { id: g.id, x: gx + g.x, y: self.baseline + g.y, advance: g.advance })
     }
 }
 

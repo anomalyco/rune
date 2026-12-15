@@ -609,6 +609,8 @@ fn emit_platform_run(
         let (gid, adv, _x_off) = glyphs.get(gi).copied().unwrap_or((1, 0.0, 0.0));
         let is_nl = info.whitespace == super::unicode::Whitespace::Newline;
         let first_ch = text[b_start..].chars().next().unwrap_or('\0');
+        let cluster_idx = builder.clusters.len() as u32;
+        cluster_map::record_cluster_l1(builder, cluster_idx, info, first_ch);
         let spacing_extra = if is_nl {
             0.0
         } else {

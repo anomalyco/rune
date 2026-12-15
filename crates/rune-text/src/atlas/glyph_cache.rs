@@ -401,13 +401,12 @@ impl Entry {
             self.coords.extend_from_slice(coords);
             self.faces.push((face, at, self.coords.len() as u32));
             let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
-            let mut rel = glyph_run.offset();
-            for g in glyph_run.glyphs() {
+            let mut glyphs = glyph_run.positioned_glyphs();
+            while let Some((rel, g)) = glyphs.next_with_pen() {
                 let byte = table.get(gi).copied().unwrap_or(0);
                 gi += 1;
                 let gy = mark_y.next_y(&glyph_run, g);
                 self.push_glyph(g.id, rel, g.x + shift_x, gy, byte, face_idx);
-                rel += g.advance;
             }
         }
         debug_assert_eq!(gi, table.len());
