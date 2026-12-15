@@ -376,16 +376,20 @@ fn direct_runtime_preedit_cancelled_through_host_still_redraws() {
 }
 
 #[test]
-fn should_reread_dark_on_focus_skips_blur_cli_theme_and_pinned_color_scheme() {
-    use crate::ColorScheme;
+fn should_reread_dark_on_focus_preserves_cx_system_dark_and_elides_unchanged_redraw() {
     use crate::window::host::Host;
 
-    // Only focused windows without --theme whose effective scheme is System re-sample OS dark mode.
-    assert!(Host::should_reread_dark_on_focus(true, false, ColorScheme::System, ColorScheme::System));
-    assert!(!Host::should_reread_dark_on_focus(false, false, ColorScheme::System, ColorScheme::System));
-    assert!(!Host::should_reread_dark_on_focus(true, true, ColorScheme::System, ColorScheme::System));
-    assert!(!Host::should_reread_dark_on_focus(true, false, ColorScheme::Dark, ColorScheme::System));
-    assert!(!Host::should_reread_dark_on_focus(true, false, ColorScheme::Light, ColorScheme::System));
-    assert!(!Host::should_reread_dark_on_focus(true, false, ColorScheme::System, ColorScheme::Dark));
-    assert!(!Host::should_reread_dark_on_focus(true, false, ColorScheme::System, ColorScheme::Light));
+    // Re-sample OS dark mode on focus unless --theme overrides it (even with pinned chrome, so
+    // Cx::system_dark() stays accurate); unchanged values leave the runtime clean with zero redraw.
+    assert!(Host::should_reread_dark_on_focus(true, false));
+    assert!(!Host::should_reread_dark_on_focus(false, false));
+    assert!(!Host::should_reread_dark_on_focus(true, true));
+
+    let mut rt = Runtime::new((), |_: &(), _: &mut Cx<()>| el().size(120.0, 80.0), (120.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(!rt.core().stale());
+    rt.core_mut().set_system_dark(true);
+    assert!(!rt.core().stale(), "unchanged system_dark on focus must not dirty the view");
+    rt.core_mut().set_system_dark(false);
+    assert!(rt.core().stale(), "real system_dark flip on focus must dirty the view");
 }

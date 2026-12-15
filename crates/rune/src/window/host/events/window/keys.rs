@@ -67,19 +67,15 @@ impl Host {
     }
 
     /// Whether `Host::on_focus` should re-sample the OS light/dark preference on macOS/Windows:
-    /// skipped on blur, when `--theme` pins the scheme, or when the window's effective
-    /// [`crate::ColorScheme`] explicitly pins `Light` or `Dark` (avoiding spurious post-launch
-    /// `Focused(true)` redraws while WindowServer still holds Drawable #0).
+    /// skipped on blur or when `--theme` overrides the OS preference, and still sampled when
+    /// window chrome is pinned via `ColorScheme` so `Cx::system_dark()` stays accurate
+    /// (`RuntimeCore::set_system_dark` suppresses unchanged values with zero redraw).
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub(in crate::window) const fn should_reread_dark_on_focus(
         focused: bool,
         has_theme_arg: bool,
-        window_scheme: crate::ColorScheme,
-        app_scheme: crate::ColorScheme,
     ) -> bool {
-        focused
-            && !has_theme_arg
-            && matches!(window_scheme.effective_for_window(app_scheme), crate::ColorScheme::System)
+        focused && !has_theme_arg
     }
 
     /// The focus a window gains or loses before the rest of its event: false when the event
@@ -166,13 +162,8 @@ impl Host {
         let rt = app.rt_mut();
         host_events::refresh_focus_preferences(rt, self.args.scroll_bars);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if Self::should_reread_dark_on_focus(
-            focused,
-            self.args.theme.is_some(),
-            self.color_scheme,
-            crate::window::app_color_scheme(),
-        ) && let Some(dark) = crate::platform::preferences::reread_dark()
-            && dark != rt.env.system_dark
+        if Self::should_reread_dark_on_focus(focused, self.args.theme.is_some())
+            && let Some(dark) = crate::platform::preferences::reread_dark()
         {
             rt.set_system_dark(dark);
         }

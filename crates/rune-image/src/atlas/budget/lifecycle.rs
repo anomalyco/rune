@@ -607,7 +607,7 @@ impl ImageAtlas {
                 && (!self.pages[i].data().is_empty() || self.page_allows_gpu_relocation(i, pinned))
             {
                 let prev_h = self.pages[i].height;
-                self.pages[i].shrink_to_fit_rows();
+                self.pages[i].shrink_to_tight_rows();
                 if self.pages[i].height != prev_h {
                     self.mark_page_dirty(i);
                     if self.pages[i].data().is_empty() {

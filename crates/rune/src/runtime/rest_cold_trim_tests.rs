@@ -182,7 +182,11 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
 fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scroll() {
     use crate::ScrollSpec;
 
-    fn list_view(_: &(), _: &mut Cx<()>) -> El {
+    struct ListState {
+        clicked: Option<usize>,
+    }
+
+    fn list_view(_: &ListState, _: &mut Cx<ListState>) -> El {
         col()
             .key("scroll")
             .size(320.0, 200.0)
@@ -191,33 +195,40 @@ fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scr
                 el().key(format!("row-{i}"))
                     .h(40.0)
                     .w_full()
+                    .on_press(move |s: &mut ListState, _| s.clicked = Some(i))
                     .child(text(format!("Eager scroll row {i:02} body text")).key(format!("t-{i}")))
             }))
     }
 
-    let mut rt = Runtime::new((), list_view, (320.0, 200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(ListState { clicked: None }, list_view, (320.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert!(!rt.core().commit.eager_scroll_cull.is_empty());
 
-    let cached_before = rt.core().text.cached_layout_count();
-    let held_before = rt
+    let t6_idx = rt
         .core()
         .tree
         .nodes
         .iter()
-        .filter(|n| n.text_layout().is_some())
-        .count();
+        .position(|n| n.named("t-6"))
+        .expect("row 6 text node");
+    assert!(
+        !rt.core().tree.nodes[t6_idx].deferred_offscreen()
+            && rt.core().tree.nodes[t6_idx].text_layout().is_some(),
+        "row 6 starts materialized inside initial 1x overscan (y = 240..280)",
+    );
+
+    let cached_before = rt.core().text.cached_layout_count();
+    let held_before = rt.core().tree.nodes.iter().filter(|n| n.text_layout().is_some()).count();
     assert!(held_before >= 8, "initial frame materializes visible + overscan rows: {held_before}");
 
     rt.rest();
     assert!(!rt.stale(), "idle rest must not mark the runtime stale");
-    let held_after = rt
-        .core()
-        .tree
-        .nodes
-        .iter()
-        .filter(|n| n.text_layout().is_some())
-        .count();
+    assert!(
+        rt.core().tree.nodes[t6_idx].deferred_offscreen()
+            && rt.core().tree.nodes[t6_idx].text_layout().is_none(),
+        "idle rest must defer offscreen overscan row 6 and drop its TextLayout",
+    );
+    let held_after = rt.core().tree.nodes.iter().filter(|n| n.text_layout().is_some()).count();
     assert!(
         held_after < held_before,
         "idle rest must drop unseen overscan TextLayouts (before={held_before}, after={held_after})",
@@ -228,20 +239,48 @@ fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scr
         rt.core().text.cached_layout_count(),
     );
 
-    // Scrolling into the deferred overscan band immediately re-materializes rows before paint.
-    rt.wheel(160.0, 100.0, -6.0);
+    // Scroll > 100 pt down so deferred row 6 (y = 240..280) enters the 200 pt viewport squarely.
+    let vp_id = rt.core().commit.eager_scroll_cull.viewports()[0].vp_id;
+    let mut scroll_y = 0.0f32;
+    for _ in 0..32 {
+        rt.wheel(160.0, 100.0, -2.0);
+        rt.frame(1.0 / 60.0);
+        scroll_y = rt.core().scroll.scrolls.get(&vp_id).map_or(0.0, |st| st.offset as f32);
+        if scroll_y >= 110.0 {
+            break;
+        }
+    }
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    scroll_y = rt.core().scroll.scrolls.get(&vp_id).map_or(0.0, |st| st.offset as f32);
+    assert!(
+        (100.0..240.0).contains(&scroll_y),
+        "expected scroll_y inside 100..240 so row 6 is visible, got {scroll_y}",
+    );
+
+    let t6_now = rt.core().tree.nodes.iter().position(|n| n.named("t-6")).expect("row 6 text node");
+    assert!(
+        rt.core().paint.seen().get(t6_now).copied().unwrap_or(false),
+        "scrolled row 6 must be visible in paint.seen()",
+    );
+    assert!(
+        !rt.core().tree.nodes[t6_now].deferred_offscreen()
+            && rt.core().tree.nodes[t6_now].text_layout().is_some(),
+        "scrolled row 6 must re-materialize and shape before paint",
+    );
+    let (row6_top, row6_bot) = (240.0 - scroll_y, 280.0 - scroll_y);
+    let painted_row6_glyphs = rt.instances.iter().any(|inst| {
+        inst.kind() == Some(crate::render::Kind::Glyph)
+            && inst.rect[1] < row6_bot
+            && inst.rect[3] > row6_top
+    });
+    assert!(painted_row6_glyphs, "re-materialized row 6 must paint glyph quads inside {row6_top}..{row6_bot}");
+
+    // Clicking the re-materialized row confirms hit-testing works immediately.
+    rt.click("row-6");
     rt.frame(1.0 / 60.0);
-    let visible_without_layout = rt
-        .core()
-        .tree
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|&(i, n)| {
-            rt.core().paint.seen().get(i).copied().unwrap_or(false)
-                && n.text().is_some()
-                && n.text_layout().is_none()
-        })
-        .count();
-    assert_eq!(visible_without_layout, 0, "re-entering scrolled rows must paint with zero blank text");
+    assert_eq!(rt.state.clicked, Some(6), "re-materialized row 6 must be hittable");
 }
