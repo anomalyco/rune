@@ -12,7 +12,7 @@ use rune_objc::core_graphics::{
     CGAcquireDisplayFadeReservation, CGDisplayCapture, CGDisplayRelease, CGDisplaySetDisplayMode,
     CGError, CGReleaseDisplayFadeReservation, CGRestorePermanentDisplayConfiguration,
     CGShieldingWindowLevel, display_fade, kCGDisplayBlendNormal, kCGDisplayBlendSolidColor,
-    kCGDisplayFadeReservationInvalidToken, kCGNormalWindowLevel,
+    kCGDisplayFadeReservationInvalidToken, kCGFloatingWindowLevel, kCGNormalWindowLevel,
 };
 use rune_objc::foundation::NSArray;
 use rune_objc::{
@@ -28,10 +28,37 @@ use super::window_delegate::RuneWindowDelegate;
 use crate::dpi::{LogicalSize, Size};
 use crate::monitor::{MonitorHandle, MonitorNativeId, VideoModeInfo};
 use crate::platform::macos::OptionAsAlt;
-use crate::window::{Fullscreen, Theme};
+use crate::window::{Fullscreen, Theme, WindowLevel};
 
 pub(crate) const DEFAULT_STANDARD_FRAME: NSRect =
     NSRect::new(NSPoint::new(50.0, 50.0), NSSize::new(800.0, 600.0));
+
+pub(crate) fn window_level_to_ns(level: WindowLevel) -> NSWindowLevel {
+    match level {
+        WindowLevel::AlwaysOnTop => kCGFloatingWindowLevel as NSWindowLevel,
+        WindowLevel::AlwaysOnBottom => (kCGNormalWindowLevel - 1) as NSWindowLevel,
+        WindowLevel::Normal => kCGNormalWindowLevel as NSWindowLevel,
+    }
+}
+
+pub(crate) fn fullscreen_target_window_level(
+    fullscreen: Option<&Fullscreen>,
+    base: WindowLevel,
+    shielding_level: NSWindowLevel,
+) -> NSWindowLevel {
+    match fullscreen {
+        Some(Fullscreen::Exclusive(_)) => shielding_level + 1,
+        Some(Fullscreen::Borderless(_)) => kCGNormalWindowLevel as NSWindowLevel,
+        None => window_level_to_ns(base),
+    }
+}
+
+pub(crate) fn rects_approx_eq(a: NSRect, b: NSRect) -> bool {
+    (a.origin.x - b.origin.x).abs() < 0.5
+        && (a.origin.y - b.origin.y).abs() < 0.5
+        && (a.size.width - b.size.width).abs() < 0.5
+        && (a.size.height - b.size.height).abs() < 0.5
+}
 
 /// Explicit native macOS full-screen transition and deferred-hide state machine.
 ///
@@ -323,7 +350,7 @@ impl RuneWindowDelegate {
                 if self.state().fullscreen.borrow().is_some() {
                     self.set_fullscreen(None);
                 } else {
-                    self.window().set_level(kCGNormalWindowLevel as NSWindowLevel);
+                    self.window().set_level(window_level_to_ns(self.state().window_level.get()));
                     self.window().toggle_full_screen(None);
                 }
             }
@@ -412,18 +439,40 @@ impl RuneWindowDelegate {
         });
     }
 
+    pub(crate) fn reassert_exclusive_fullscreen_level(&self) {
+        let target = {
+            let fs = self.state().fullscreen.borrow();
+            matches!(*fs, Some(Fullscreen::Exclusive(_))).then(|| {
+                // SAFETY: Stateless CoreGraphics query for the shielding window level.
+                let shield = unsafe { CGShieldingWindowLevel() };
+                fullscreen_target_window_level(
+                    fs.as_ref(),
+                    self.state().window_level.get(),
+                    shield as NSWindowLevel,
+                )
+            })
+        };
+        if let Some(level) = target {
+            self.window().set_level(level);
+        }
+    }
+
     pub(crate) fn is_zoomed(&self) -> bool {
-        let curr = self.window().style_mask();
-        let required = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
-        let temp = !curr.contains(required);
-        if temp {
-            self.set_style_mask(required);
+        if self
+            .window()
+            .style_mask()
+            .contains(NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable)
+        {
+            return self.window().is_zoomed();
         }
-        let zoomed = self.window().is_zoomed();
-        if temp {
-            self.set_style_mask(curr);
-        }
-        zoomed
+        let screen = self.window().screen().or_else(|| {
+            // SAFETY: `RuneWindowDelegate` runs on the main thread.
+            unsafe { NSScreen::main_screen() }
+        });
+        let Some(screen) = screen else {
+            return false;
+        };
+        rects_approx_eq(self.window().frame(), screen.visible_frame())
     }
 
     pub(crate) fn saved_style(&self) -> NSWindowStyleMask {
@@ -437,6 +486,7 @@ impl RuneWindowDelegate {
         if let Some(Fullscreen::Exclusive(mode)) = prev {
             restore_and_release_display(&mode.monitor());
         }
+        self.window().set_level(window_level_to_ns(self.state().window_level.get()));
         self.state().deferred_maximized.set(None);
         let maximized = self.state().maximized.get();
         let mask = self.saved_style();
@@ -459,10 +509,7 @@ impl RuneWindowDelegate {
         let deferred = self.state().fullscreen.borrow().is_some()
             || self.state().pending_fullscreen.borrow().is_some();
         if deferred {
-            if maximized
-                && self.state().fullscreen.borrow().is_none()
-                && !self.window().is_zoomed()
-            {
+            if maximized && self.state().fullscreen.borrow().is_none() && !self.is_zoomed() {
                 self.state().standard_frame.set(Some(self.window().frame()));
             }
             self.state().maximized.set(maximized);
@@ -470,8 +517,11 @@ impl RuneWindowDelegate {
             return;
         }
 
-        let resizable = self.window().style_mask().contains(NSWindowStyleMask::Resizable);
-        let non_resizable_rect = if !resizable && maximized {
+        let native_zoom = self
+            .window()
+            .style_mask()
+            .contains(NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable);
+        let fallback_rect = if !native_zoom && maximized {
             let screen = self.window().screen().or_else(|| {
                 // SAFETY: `RuneWindowDelegate` runs on the main thread.
                 unsafe { NSScreen::main_screen() }
@@ -495,10 +545,10 @@ impl RuneWindowDelegate {
         self.state().maximized.set(maximized);
         self.state().deferred_maximized.set(None);
 
-        if resizable {
+        if native_zoom {
             self.window().zoom(None);
         } else {
-            let rect = non_resizable_rect.unwrap_or_else(|| {
+            let rect = fallback_rect.unwrap_or_else(|| {
                 self.state().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME)
             });
             self.window().set_frame(rect, false);
@@ -604,30 +654,40 @@ impl RuneWindowDelegate {
 
         self.state().fullscreen.replace(fullscreen.clone());
 
-        match (old_fullscreen, fullscreen) {
-            (None, Some(ref next)) => {
+        let base_level = self.state().window_level.get();
+        // SAFETY: Stateless CoreGraphics query for the shielding window level.
+        let shield = unsafe { CGShieldingWindowLevel() };
+        let target_level = fullscreen_target_window_level(
+            fullscreen.as_ref(),
+            base_level,
+            shield as NSWindowLevel,
+        );
+        match (old_fullscreen.as_ref(), fullscreen.as_ref()) {
+            (None, Some(next)) => {
                 let curr = self.window().style_mask();
                 let required = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
                 if !curr.contains(required) {
-                    self.set_style_mask(required);
+                    self.set_style_mask((curr & !NSWindowStyleMask::Borderless) | required);
                     self.state().saved_style.set(Some(curr));
                 }
-                if self.is_borderless_game() && matches!(next, Fullscreen::Borderless(_)) {
+                if matches!(next, Fullscreen::Exclusive(_)) {
+                    self.state().save_presentation_opts.set(Some(app.presentation_options()));
+                } else if self.is_borderless_game() {
                     app.set_presentation_options(
                         NSApplicationPresentationOptions::HideDock
                             | NSApplicationPresentationOptions::HideMenuBar,
                     );
                 }
-                self.window().set_level(kCGNormalWindowLevel as NSWindowLevel);
+                self.window().set_level(target_level);
                 self.window().toggle_full_screen(None);
             }
             (Some(Fullscreen::Borderless(_)), None) => {
-                self.window().set_level(kCGNormalWindowLevel as NSWindowLevel);
+                self.window().set_level(target_level);
                 self.window().toggle_full_screen(None);
             }
-            (Some(Fullscreen::Exclusive(ref mode)), None) => {
+            (Some(Fullscreen::Exclusive(mode)), None) => {
                 restore_and_release_display(&mode.monitor());
-                self.window().set_level(kCGNormalWindowLevel as NSWindowLevel);
+                self.window().set_level(target_level);
                 self.window().toggle_full_screen(None);
             }
             (Some(Fullscreen::Borderless(_)), Some(Fullscreen::Exclusive(_))) => {
@@ -637,12 +697,9 @@ impl RuneWindowDelegate {
                         | NSApplicationPresentationOptions::HideDock
                         | NSApplicationPresentationOptions::HideMenuBar,
                 );
-                // SAFETY: Stateless CoreGraphics query for the shielding window level.
-                let shield = unsafe { CGShieldingWindowLevel() };
-                let level = shield as NSWindowLevel + 1;
-                self.window().set_level(level);
+                self.window().set_level(target_level);
             }
-            (Some(Fullscreen::Exclusive(ref mode)), Some(Fullscreen::Borderless(_))) => {
+            (Some(Fullscreen::Exclusive(mode)), Some(Fullscreen::Borderless(_))) => {
                 let opts = self.state().save_presentation_opts.get().unwrap_or(
                     NSApplicationPresentationOptions::FullScreen
                         | NSApplicationPresentationOptions::AutoHideDock
@@ -650,7 +707,7 @@ impl RuneWindowDelegate {
                 );
                 app.set_presentation_options(opts);
                 restore_and_release_display(&mode.monitor());
-                self.window().set_level(kCGNormalWindowLevel as NSWindowLevel);
+                self.window().set_level(target_level);
             }
             _ => {}
         }
@@ -677,9 +734,7 @@ impl RuneWindowDelegate {
             let Some(screen) = screen else {
                 return false;
             };
-            self.state()
-                .standard_frame
-                .set(Some(self.window().content_rect_for_frame_rect(self.window().frame())));
+            self.state().standard_frame.set(Some(self.window().frame()));
             self.state().saved_style.set(Some(self.window().style_mask()));
             self.state().save_presentation_opts.set(Some(app.presentation_options()));
             self.state().is_simple_fullscreen.set(true);
@@ -708,12 +763,12 @@ impl RuneWindowDelegate {
                 app.set_presentation_options(opts);
             }
             let frame = self.state().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME);
+            self.set_style_mask(new_mask);
             self.window().set_frame(frame, true);
             // SAFETY: `self.window()` is a live `RuneWindow` on the main thread.
             unsafe {
                 let (): () = msg_send![self.window(), setMovable: objc_bool(true)];
             }
-            self.set_style_mask(new_mask);
         }
         true
     }
