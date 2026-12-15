@@ -190,8 +190,18 @@ mod output_timing {
     use super::super::machine::duration_to_frames;
     use rune_core::time::Instant;
 
-    /// Number of pre-allocated `AudioQueueBuffer`s cycled between the worker thread and AudioToolbox.
-    pub(crate) const NUM_AUDIO_QUEUE_BUFFERS: usize = 3;
+    /// Fixed upper bound on pre-allocated `AudioQueueBuffer`s held in `PoolState` (zero heap
+    /// allocations during steady-state playback).
+    pub(crate) const MAX_AUDIO_QUEUE_BUFFERS: usize = 8;
+    /// Default macOS `AudioQueue` output buffer count (low-latency triple-buffered pool).
+    pub(crate) const MACOS_AUDIO_QUEUE_BUFFERS: usize = 3;
+    /// Default iOS `AudioQueue` output buffer count (~170 ms at 48 kHz / 1024-frame I/O slices so
+    /// locked-screen and background playback absorb scheduling jitter without underruns).
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) const IOS_AUDIO_QUEUE_BUFFERS: usize = 8;
+    /// Legacy alias for the 3-buffer macOS pool used by CoreAudio input capture and macOS pool tests.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) const NUM_AUDIO_QUEUE_BUFFERS: usize = MACOS_AUDIO_QUEUE_BUFFERS;
     /// Conservative CoreAudio HAL I/O cycle fallback (frames) when the platform I/O slice size
     /// cannot be queried (matches macOS built-in speakers/headphones default 512-frame HAL slice).
     pub(crate) const DEFAULT_HAL_BUFFER_FRAMES: u32 = 512;
@@ -219,6 +229,7 @@ mod output_timing {
     /// Computed `AudioQueue` buffer-pool sizing and start-threshold plan for a CoreAudio output stream.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct CoreAudioPoolPlan {
+        pub(crate) buffer_count: usize,
         pub(crate) frames_per_buf: usize,
         #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) hal_slice_frames: usize,
@@ -270,18 +281,24 @@ mod output_timing {
         scaled.min(u128::from(u64::MAX)) as u64
     }
 
-    /// Plans the `AudioQueue` per-buffer frame size and start threshold for `stream_rate` Hz and
-    /// `target_latency_ms` ms against the active device's `timing`.
+    /// Plans the `AudioQueue` buffer count, per-buffer frame size, and start threshold for
+    /// `stream_rate` Hz and `target_latency_ms` ms against the active device's `timing`.
     ///
     /// Floors each `AudioQueueBuffer` to at least one scaled I/O cycle (plus resampler lookahead
-    /// when `stream_rate != timing.nominal_sample_rate`) so pull mode's 10 ms default target never
-    /// shrinks the 3-buffer pool below a 512-frame macOS HAL slice or a 1024-frame (`21.33 ms`)
-    /// iOS `AVAudioSession` I/O period.
-    pub(crate) fn plan_coreaudio_pool(
+    /// when `stream_rate != timing.nominal_sample_rate`). Keeps macOS at
+    /// [`MACOS_AUDIO_QUEUE_BUFFERS`] (3 buffers, `start_enqueued_buffers = 2`), defaults iOS
+    /// (`explicit_target_latency == false`) to [`IOS_AUDIO_QUEUE_BUFFERS`] (8 buffers with the same
+    /// `start_enqueued_buffers = 2` fast startup), and clamps iOS streams with an explicit
+    /// `target_latency` to `3..=8` buffers matching the requested latency budget.
+    pub(crate) fn plan_coreaudio_pool_for(
         stream_rate: u32,
         target_latency_ms: u64,
         timing: CoreAudioOutputTiming,
+        default_buffers: usize,
+        explicit_target_latency: bool,
     ) -> CoreAudioPoolPlan {
+        let max_buffers =
+            default_buffers.clamp(MACOS_AUDIO_QUEUE_BUFFERS, MAX_AUDIO_QUEUE_BUFFERS);
         let dev_buf = if timing.buffer_frame_size == 0 {
             DEFAULT_HAL_BUFFER_FRAMES
         } else {
@@ -304,16 +321,41 @@ mod output_timing {
             .saturating_mul(u128::from(target_latency_ms))
             .div_ceil(1_000)
             .min(usize::MAX as u128) as usize;
-        let requested_per_buf = target_total_frames.div_ceil(NUM_AUDIO_QUEUE_BUFFERS);
+        let buffer_count = if explicit_target_latency && max_buffers > MACOS_AUDIO_QUEUE_BUFFERS {
+            let min_buf = min_hal_buf.max(MIN_QUEUE_BUFFER_FRAMES);
+            target_total_frames
+                .div_ceil(min_buf)
+                .clamp(MACOS_AUDIO_QUEUE_BUFFERS, max_buffers)
+        } else {
+            max_buffers
+        };
+        let requested_per_buf = target_total_frames.div_ceil(buffer_count);
         let frames_per_buf = requested_per_buf
             .max(min_hal_buf)
             .clamp(MIN_QUEUE_BUFFER_FRAMES, MAX_QUEUE_BUFFER_FRAMES);
-        let start_enqueued_buffers = NUM_AUDIO_QUEUE_BUFFERS.saturating_sub(1).max(1);
+        let start_enqueued_buffers = buffer_count.saturating_sub(1).clamp(1, 2);
         CoreAudioPoolPlan {
+            buffer_count,
             frames_per_buf,
             hal_slice_frames,
             start_enqueued_buffers,
         }
+    }
+
+    /// Plans a default 3-buffer macOS `AudioQueue` pool.
+    #[cfg(test)]
+    pub(crate) fn plan_coreaudio_pool(
+        stream_rate: u32,
+        target_latency_ms: u64,
+        timing: CoreAudioOutputTiming,
+    ) -> CoreAudioPoolPlan {
+        plan_coreaudio_pool_for(
+            stream_rate,
+            target_latency_ms,
+            timing,
+            MACOS_AUDIO_QUEUE_BUFFERS,
+            false,
+        )
     }
 
     /// Estimates the downstream CoreAudio mixer + HAL + device + stream hardware tail (in stream

@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use winit::event_loop::EventLoopProxy;
+use rune_window::event_loop::EventLoopProxy;
 
 use super::super::{Wake, error, web_math};
 use super::IslandManager;

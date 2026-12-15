@@ -1,6 +1,6 @@
 //! Per-slot browser (`wasm32`) DOM host owning an outer clip `<div>` and an inner app-facing
 //! container `<div>` exposed via [`NativeView::html_element`](super::super::NativeView::html_element)
-//! and [`HasWindowHandle`](winit::raw_window_handle::HasWindowHandle) (`WebWindowHandle`).
+//! and [`HasWindowHandle`](rune_window::raw_window_handle::HasWindowHandle) (`WebWindowHandle`).
 
 #![allow(unsafe_code)]
 
@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use wasm_bindgen::JsCast;
-use winit::raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WebDisplayHandle, WebWindowHandle, WindowHandle};
+use rune_window::raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WebDisplayHandle, WebWindowHandle, WindowHandle};
 
 use super::super::NativeViewId;
 

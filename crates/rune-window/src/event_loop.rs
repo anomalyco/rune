@@ -554,6 +554,12 @@ impl<T: 'static> EventLoopBuilder<T> {
     ///
     /// Returns [`EventLoopError::NotSupported`] when built without a concrete OS backend module.
     pub fn build(&mut self) -> Result<EventLoop<T>, EventLoopError> {
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        {
+            crate::web::WebEventLoop::new(self.web.clone())
+                .map(|el| EventLoop::from_platform(Box::new(el)))
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
         Err(EventLoopError::NotSupported(NotSupportedError::with_reason(
             "no platform event-loop backend enabled",
         )))
