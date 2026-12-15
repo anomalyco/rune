@@ -36,6 +36,15 @@ enum Slot {
     Custom(El),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum LabelFlow {
+    #[default]
+    SingleLine,
+    Truncate,
+    Wrap,
+    WrapAnywhere,
+}
+
 /// A standalone inline link control: `Link::new("See all").trailing_icon(&glyphs::ARROW_RIGHT).build(&kit)`.
 ///
 /// Renders `role("link")` with [`Cursor::Pointer`], accent ink, underline on hover/focus, and
@@ -64,7 +73,9 @@ pub struct Link {
     trailing: Option<Slot>,
     href: Option<String>,
     help: Option<String>,
-    truncate: bool,
+    flow: LabelFlow,
+    label_el: Option<Box<dyn FnOnce(TextStyle, Color) -> El>>,
+    a11y_label: Option<String>,
     state: State,
     acts: Acts,
 }
@@ -88,7 +99,9 @@ impl Link {
             trailing: None,
             href: None,
             help: None,
-            truncate: false,
+            flow: LabelFlow::default(),
+            label_el: None,
+            a11y_label: None,
             state: State::Rest,
             acts: Acts::default(),
         }
@@ -110,8 +123,38 @@ impl Link {
         [some_into] href(url: impl Into<String>) => href;
         /// Tooltip text shown after the hover delay (`El::help`), and the accessible description.
         [some_into] help(text: impl Into<String>) => help;
-        /// Truncates the label with an ellipsis when constrained horizontally.
-        [flag] truncate() => truncate;
+        /// Overrides the accessible name exposed to assistive technology (defaults to the label
+        /// passed to [`Self::new`]).
+        [some_into] a11y_label(label: impl Into<String>) => a11y_label;
+    }
+
+    /// Truncates the label with an ellipsis when constrained horizontally.
+    pub fn truncate(mut self) -> Self {
+        self.flow = LabelFlow::Truncate;
+        self
+    }
+
+    /// Wraps the label at word boundaries when constrained horizontally.
+    pub fn wrap(mut self) -> Self {
+        self.flow = LabelFlow::Wrap;
+        self
+    }
+
+    /// Wraps the label at word boundaries and breaks long unbroken tokens (such as URLs or file
+    /// paths) anywhere when constrained horizontally.
+    pub fn wrap_anywhere(mut self) -> Self {
+        self.flow = LabelFlow::WrapAnywhere;
+        self
+    }
+
+    /// Replaces the built-in text label with a custom element built from the link's resolved
+    /// typography and text ink.
+    ///
+    /// The returned element is marked [`El::a11y_hidden`] so assistive technology reads only the
+    /// link's accessible name (see [`Self::a11y_label`]) without duplicating child text.
+    pub fn label_with(mut self, f: impl FnOnce(TextStyle, Color) -> El + 'static) -> Self {
+        self.label_el = Some(Box::new(f));
+        self
     }
 
     /// Places a leading vector icon before the label, tinted with the link's icon ink.
@@ -174,8 +217,13 @@ impl Link {
         let icon_ink = if forced_active { hover_icon.unwrap_or(rest_icon) } else { rest_icon };
         let ul_color = hover_ink.unwrap_or(ink);
 
-        let mut e = row().role("link").label(self.label.clone()).center_y().gap(gap).radius(k.radius.xs);
-        if self.truncate {
+        let a11y_name = self.a11y_label.unwrap_or_else(|| self.label.clone());
+        let wrapped = matches!(self.flow, LabelFlow::Wrap | LabelFlow::WrapAnywhere);
+
+        let mut e = row().role("link").label(a11y_name).center_y().gap(gap).radius(k.radius.xs);
+        if wrapped || self.label_el.is_some() {
+            e = e.shrink().min_w(0.0).max_w_full();
+        } else if self.flow == LabelFlow::Truncate {
             e = e.shrink().min_w(0.0);
         }
         if let Some(h) = self.help.and_then(nonblank) {
@@ -211,35 +259,58 @@ impl Link {
             e = e.child(build_slot(leading, "leading"));
         }
 
-        let mut label_el = text(self.label.clone()).key("label").font(font).color(ink);
-        if self.underline == LinkUnderline::Always && !self.label.is_empty() {
-            label_el = label_el.spans([Span::new(0, self.label.len()).underline(ink)]);
-        }
-        if live && let Some(hi) = hover_ink {
-            label_el = label_el.group_color(hi);
-        }
-        if self.truncate {
-            label_el = label_el.truncate();
-        }
-
-        let mut label_wrap = el().key("label-wrap").a11y_hidden().child(label_el);
-        if self.truncate {
-            label_wrap = label_wrap.shrink().min_w(0.0);
-        }
-        if self.underline == LinkUnderline::Hover && !self.label.is_empty() && enabled {
-            let ul_bottom = ((font.line_height - font.size) * 0.5 - 1.0).max(0.0);
-            let mut ul = el()
-                .key("underline")
-                .pin(Some(0.0), None, Some(0.0), Some(ul_bottom))
-                .h(1.0)
-                .fill(ul_color)
-                .a11y_hidden();
-            if live {
-                ul = ul.group_opacity(0.0, 1.0);
+        if let Some(build_label) = self.label_el {
+            e = e.child(build_label(font, ink).a11y_hidden());
+        } else {
+            let mut label_el = text(self.label.clone()).key("label").font(font).color(ink);
+            if self.underline == LinkUnderline::Always && !self.label.is_empty() {
+                label_el = label_el.spans([Span::new(0, self.label.len()).underline(ink)]);
             }
-            label_wrap = label_wrap.child(ul);
+            if live && let Some(hi) = hover_ink {
+                label_el = label_el.group_color(hi);
+            }
+            label_el = match self.flow {
+                LabelFlow::SingleLine => label_el,
+                LabelFlow::Truncate => label_el.truncate(),
+                LabelFlow::Wrap => label_el.wrap().shrink().min_w(0.0),
+                LabelFlow::WrapAnywhere => label_el.wrap_anywhere().shrink().min_w(0.0),
+            };
+
+            let mut label_wrap = el().key("label-wrap").a11y_hidden().child(label_el);
+            if self.flow != LabelFlow::SingleLine {
+                label_wrap = label_wrap.shrink().min_w(0.0);
+            }
+            if self.underline == LinkUnderline::Hover && !self.label.is_empty() && enabled {
+                let mut ul = if wrapped {
+                    let ul = text(self.label.clone())
+                        .key("underline")
+                        .font(font)
+                        .color(Color::TRANSPARENT)
+                        .text_decoration(rune::TextDecoration::underline(0..self.label.len()).color(ul_color))
+                        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                        .inert()
+                        .a11y_hidden();
+                    match self.flow {
+                        LabelFlow::Wrap => ul.wrap(),
+                        LabelFlow::WrapAnywhere => ul.wrap_anywhere(),
+                        LabelFlow::SingleLine | LabelFlow::Truncate => ul,
+                    }
+                } else {
+                    let ul_bottom = ((font.line_height - font.size) * 0.5 - 1.0).max(0.0);
+                    el()
+                        .key("underline")
+                        .pin(Some(0.0), None, Some(0.0), Some(ul_bottom))
+                        .h(1.0)
+                        .fill(ul_color)
+                        .a11y_hidden()
+                };
+                if live {
+                    ul = ul.group_opacity(0.0, 1.0);
+                }
+                label_wrap = label_wrap.child(ul);
+            }
+            e = e.child(label_wrap);
         }
-        e = e.child(label_wrap);
 
         if let Some(trailing) = self.trailing {
             e = e.child(build_slot(trailing, "trailing"));
@@ -249,3 +320,7 @@ impl Link {
         self.acts.apply(e.disabled(!enabled), enabled)
     }
 }
+
+#[cfg(test)]
+#[path = "link_tests.rs"]
+mod tests;
