@@ -39,8 +39,6 @@ pub(super) struct LiveSlide {
     pub(super) drag_active: Cell<bool>,
     pub(super) last_attempt: Cell<Option<Attempt>>,
     pub(super) last_focus_gen: Cell<Option<u64>>,
-    pub(super) pending_focus_ring: Cell<Option<bool>>,
-    pub(super) tx_nav_handled: Cell<bool>,
     pub(super) focus_returns: RefCell<Vec<Option<String>>>,
     pub(super) pending_focus_return: RefCell<Option<(u64, String)>>,
     pub(super) focus_sync: Cell<Option<FocusSync>>,
@@ -73,8 +71,6 @@ impl LiveSlide {
             drag_active: Cell::new(false),
             last_attempt: Cell::new(None),
             last_focus_gen: Cell::new(None),
-            pending_focus_ring: Cell::new(None),
-            tx_nav_handled: Cell::new(false),
             focus_returns: RefCell::new(Vec::new()),
             pending_focus_return: RefCell::new(None),
             focus_sync: Cell::new(None),
@@ -392,51 +388,9 @@ pub(super) fn update_unmanaged(sw: &mut UnmanagedSwipe, travel: f32, width: f32,
     sw.last_time = now;
 }
 
-thread_local! {
-    static PENDING_TX_NAV: RefCell<Vec<(usize, u64, bool)>> = const { RefCell::new(Vec::new()) };
-}
-
-pub(super) enum NavSlot<'a> {
-    Live(&'a LiveSlide),
-    State { addr: usize, focus_gen: u64 },
-}
-
-pub(super) fn state_addr<Id>(state: &NavigationStackState<Id>) -> usize {
-    state as *const NavigationStackState<Id> as usize
-}
-
-pub(super) fn take_tx_nav_focus(addr: usize, focus_gen: u64) -> Option<bool> {
-    PENDING_TX_NAV.with(|cell| {
-        let mut list = cell.borrow_mut();
-        let mut matched = None;
-        list.retain(|&(a, g, ring)| {
-            if a == addr {
-                if g == focus_gen {
-                    matched = Some(ring);
-                }
-                false
-            } else {
-                true
-            }
-        });
-        matched
-    })
-}
-
-fn record_tx_nav_focus(addr: usize, focus_gen: u64, ring: bool) {
-    PENDING_TX_NAV.with(|cell| {
-        let mut list = cell.borrow_mut();
-        list.retain(|&(a, _, _)| a != addr);
-        if list.len() >= KEPT_STACKS {
-            list.remove(0);
-        }
-        list.push((addr, focus_gen, ring));
-    });
-}
-
 pub(super) fn consume_nav_effects<Id>(
+    state: &mut NavigationStackState<Id>,
     effects: Effects<NavigationEffect<Id>>,
-    slot: NavSlot<'_>,
     tx: &mut Tx,
 ) -> Option<Id> {
     let mut popped = None;
@@ -445,16 +399,7 @@ pub(super) fn consume_nav_effects<Id>(
             NavigationEffect::Popped(id) => popped = Some(id),
             NavigationEffect::WakeAt { due, .. } => tx.wake_at(due),
             NavigationEffect::FocusTop => {
-                let ring = tx.by_keys() || tx.focus_visible();
-                match slot {
-                    NavSlot::Live(s) => {
-                        s.pending_focus_ring.set(Some(ring));
-                        s.tx_nav_handled.set(true);
-                    }
-                    NavSlot::State { addr, focus_gen } => {
-                        record_tx_nav_focus(addr, focus_gen, ring);
-                    }
-                }
+                state.mark_tx_nav_focus(tx.by_keys() || tx.focus_visible());
                 tx.blur();
             }
             NavigationEffect::Pushed(_)
@@ -469,6 +414,7 @@ pub(super) fn consume_nav_effects<Id>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_swipe_end_effects<Id>(
+    state: &mut NavigationStackState<Id>,
     effects: Effects<NavigationEffect<Id>>,
     slot: &LiveSlide,
     width: f32,
@@ -504,9 +450,7 @@ pub(super) fn apply_swipe_end_effects<Id>(
             NavigationEffect::Popped(id) => popped = Some(id),
             NavigationEffect::WakeAt { due, .. } => tx.wake_at(due),
             NavigationEffect::FocusTop => {
-                let ring = tx.by_keys() || tx.focus_visible();
-                slot.pending_focus_ring.set(Some(ring));
-                slot.tx_nav_handled.set(true);
+                state.mark_tx_nav_focus(tx.by_keys() || tx.focus_visible());
                 tx.blur();
             }
             NavigationEffect::Pushed(_)

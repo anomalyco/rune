@@ -862,3 +862,92 @@ fn push_and_pop_helpers_preserve_caller_tx_focus_and_container_initial_focus() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.presented_focus_key(), Some("container-first"));
 }
+
+#[test]
+fn moving_state_between_navigation_and_render_preserves_tx_focus_override() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step { Root, Form }
+
+    struct MoveApp {
+        use_secondary: bool,
+        primary: Option<NavigationStackState<Step>>,
+        secondary: Option<NavigationStackState<Step>>,
+    }
+
+    fn move_view(s: &MoveApp, cx: &mut Cx<MoveApp>) -> El {
+        let k = Kit::neutral(true);
+        let state = if s.use_secondary {
+            s.secondary.as_ref().expect("secondary stack")
+        } else {
+            s.primary.as_ref().expect("primary stack")
+        };
+        NavigationStack::new("moved", state)
+            .with_cx(cx)
+            .reduced_motion(true)
+            .page(|step| match step {
+                Step::Root => NavigationPage::new(
+                    "root",
+                    "Root",
+                    col().key("root-body")
+                        .child(Button::new("Open").on_press(|_: &mut MoveApp| {}).build(&k).key("root-open"))
+                        .child(Button::new("Alt").on_press(|_: &mut MoveApp| {}).build(&k).key("root-alt")),
+                ),
+                Step::Form => NavigationPage::new(
+                    "form",
+                    "Form",
+                    col().key("form-body")
+                        .child(Button::new("Primary").on_press(|_: &mut MoveApp| {}).build(&k).key("form-primary"))
+                        .child(Button::new("Secondary").on_press(|_: &mut MoveApp| {}).build(&k).key("form-secondary")),
+                )
+                .initial_focus("form-primary")
+                .focus_return("root-open"),
+            })
+            .build(&k)
+    }
+
+    let mut rt = Runtime::new(
+        MoveApp {
+            use_secondary: false,
+            primary: Some(NavigationStackState::new(Step::Root)),
+            secondary: None,
+        },
+        move_view,
+        (360.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    // Push + explicit tx.focus, then move NavigationStackState to a distinct field before render.
+    rt.update(|s, tx| {
+        let nav = s.primary.as_mut().expect("primary stack");
+        let before = nav as *const _ as usize;
+        NavigationStack::push(nav, Step::Form, tx);
+        tx.focus("form-secondary", true);
+        s.secondary = s.primary.take();
+        s.use_secondary = true;
+        let after = s.secondary.as_ref().expect("secondary stack") as *const _ as usize;
+        assert_ne!(before, after, "state must move to a distinct address before render");
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("form-secondary"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("form-secondary"));
+
+    // Pop + explicit tx.focus, then move NavigationStackState back before render.
+    rt.update(|s, tx| {
+        let nav = s.secondary.as_mut().expect("secondary stack");
+        let before = nav as *const _ as usize;
+        assert_eq!(NavigationStack::pop(nav, tx), Some(Step::Form));
+        tx.focus("root-alt", true);
+        s.primary = s.secondary.take();
+        s.use_secondary = false;
+        let after = s.primary.as_ref().expect("primary stack") as *const _ as usize;
+        assert_ne!(before, after, "state must move back to a distinct address before render");
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("root-alt"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("root-alt"));
+}
