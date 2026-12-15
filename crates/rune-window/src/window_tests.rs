@@ -1,6 +1,6 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::cursor::{BadImage, Cursor, CursorIcon, CustomCursor, MAX_CURSOR_SIZE};
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
@@ -327,4 +327,109 @@ fn refcell_pop_before_dispatch_allows_reentrant_enqueue_and_restore() {
         *app_slot.borrow_mut() = Some(seen);
     }
     assert_eq!(app_slot.borrow().as_deref(), Some(&[1, 2, 3][..]));
+}
+
+#[test]
+fn monitor_handle_lazy_video_modes_defers_load_and_keeps_identity_stable() {
+    static LOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn load_modes(info: &MonitorInfo) -> Vec<VideoModeInfo> {
+        LOAD_CALLS.fetch_add(1, Ordering::SeqCst);
+        vec![
+            VideoModeInfo {
+                size: info.size,
+                bit_depth: 32,
+                refresh_rate_millihertz: info.refresh_rate_millihertz.unwrap_or(60_000),
+            },
+            VideoModeInfo {
+                size: PhysicalSize::new(1920, 1080),
+                bit_depth: 32,
+                refresh_rate_millihertz: 60_000,
+            },
+        ]
+    }
+
+    let hash_of = |m: &MonitorHandle| {
+        let mut h = DefaultHasher::new();
+        m.hash(&mut h);
+        h.finish()
+    };
+
+    LOAD_CALLS.store(0, Ordering::SeqCst);
+    let base = MonitorInfo {
+        name: Some("\\\\.\\DISPLAY1".into()),
+        size: PhysicalSize::new(2560, 1440),
+        position: PhysicalPosition::new(0, 0),
+        scale_factor: 1.5,
+        refresh_rate_millihertz: Some(144_000),
+        native_id: MonitorNativeId::Windows {
+            hmonitor: 0x1001,
+            device_name: "\\\\.\\DISPLAY1".into(),
+        },
+        video_modes: vec![VideoModeInfo {
+            size: PhysicalSize::new(800, 600),
+            bit_depth: 32,
+            refresh_rate_millihertz: 60_000,
+        }],
+    };
+    let mut other_base = base.clone();
+    other_base.native_id = MonitorNativeId::Windows {
+        hmonitor: 0x2002,
+        device_name: "\\\\.\\DISPLAY2".into(),
+    };
+
+    let mon = MonitorHandle::with_lazy_video_modes(base.clone(), load_modes);
+    let mon_other = MonitorHandle::with_lazy_video_modes(other_base, load_modes);
+    assert!(mon.has_lazy_video_modes());
+    assert!(!mon.has_loaded_lazy_video_modes());
+
+    // Metadata accessors, cloning, Debug, Eq, Ord, and Hash must never invoke the lazy loader.
+    assert_eq!(mon.name().as_deref(), Some("\\\\.\\DISPLAY1"));
+    assert_eq!(mon.size(), PhysicalSize::new(2560, 1440));
+    assert_eq!(mon.position(), PhysicalPosition::new(0, 0));
+    assert_eq!(mon.refresh_rate_millihertz(), Some(144_000));
+    assert_eq!(mon.scale_factor(), 1.5);
+    assert_eq!(
+        mon.native_id_info(),
+        &MonitorNativeId::Windows { hmonitor: 0x1001, device_name: "\\\\.\\DISPLAY1".into() }
+    );
+    let cloned = mon.clone();
+    let debug_before = format!("{mon:?}");
+    let hash_before = hash_of(&mon);
+    let ord_before = mon.cmp(&mon_other);
+    assert_eq!(mon, cloned);
+    assert_ne!(mon, mon_other);
+    assert_eq!(hash_of(&cloned), hash_before);
+    assert_eq!(LOAD_CALLS.load(Ordering::SeqCst), 0);
+    assert!(!mon.has_loaded_lazy_video_modes());
+
+    // First video_modes() call invokes the loader exactly once; subsequent video_modes()/info()
+    // calls on both original and cloned handles reuse the cached OnceLock value.
+    let modes: Vec<_> = mon.video_modes().collect();
+    assert_eq!(LOAD_CALLS.load(Ordering::SeqCst), 1);
+    assert!(mon.has_loaded_lazy_video_modes());
+    assert!(cloned.has_loaded_lazy_video_modes());
+    assert_eq!(modes.len(), 2);
+    assert_eq!(modes[0].size(), PhysicalSize::new(2560, 1440));
+    assert_eq!(modes[0].refresh_rate_millihertz(), 144_000);
+    assert_eq!(modes[0].monitor(), mon);
+    assert_eq!(mon.video_modes().count(), 2);
+    assert_eq!(cloned.video_modes().count(), 2);
+    assert_eq!(mon.info().video_modes.len(), 2);
+    assert_eq!(cloned.info().video_modes.len(), 2);
+    assert_eq!(LOAD_CALLS.load(Ordering::SeqCst), 1);
+
+    // Hash, Eq, Ord, and Debug remain identical before and after lazy loading, even against a
+    // fresh unloaded handle built from the same base metadata.
+    let mon_unloaded = MonitorHandle::with_lazy_video_modes(base, load_modes);
+    assert_eq!(hash_of(&mon), hash_before);
+    assert_eq!(hash_of(&cloned), hash_before);
+    assert_eq!(hash_of(&mon_unloaded), hash_before);
+    assert_eq!(mon, cloned);
+    assert_eq!(mon, mon_unloaded);
+    assert_eq!(mon.cmp(&mon_other), ord_before);
+    assert_eq!(mon.cmp(&mon_unloaded), std::cmp::Ordering::Equal);
+    assert_eq!(format!("{mon:?}"), debug_before);
+    assert_eq!(LOAD_CALLS.load(Ordering::SeqCst), 1);
+    assert!(!mon_unloaded.has_loaded_lazy_video_modes());
 }

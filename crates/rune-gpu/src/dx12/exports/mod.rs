@@ -82,7 +82,7 @@ impl Instance {
     #[must_use]
     pub fn new(desc: InstanceDescriptor) -> Self {
         let raw = if desc.backends.contains(Backends::DX12) {
-            Dx12Instance::new(desc.flags).ok()
+            Dx12Instance::new_with_options(desc.flags, &desc.backend_options.dx12).ok()
         } else {
             None
         };
