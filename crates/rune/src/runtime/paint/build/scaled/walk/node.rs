@@ -235,7 +235,7 @@ impl RuntimeCore {
         let mut unused_growth = None;
         let mixed_mask_fade = if !p.mask.is_none() {
             self.apply_node_mask_and_row_fade(
-                i, &p, r, sc * s, -1.0, false, None, &mut unused_growth,
+                i, &p, r, sc * s, -1.0, &mut unused_growth,
                 (&mut clip, &mut fade, &mut fade_origin),
             )
         } else {
