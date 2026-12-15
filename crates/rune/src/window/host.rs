@@ -31,6 +31,7 @@ mod init;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 pub(in crate::window) mod inspect;
 pub(in crate::window) mod lifecycle;
+pub(in crate::window) mod minimized_gpu;
 mod opacity;
 pub(in crate::window) mod present;
 pub(in crate::window) mod render;
@@ -172,6 +173,9 @@ pub(crate) struct Host {
     /// Its place among the windows receiving links (`App::on_open_url`) and files (`App::on_open_files`).
     pub(in crate::window) _incoming: crate::open_url::incoming::Listeners,
     pub(in crate::window) release_gpu: bool,
+    pub(in crate::window) release_gpu_minimized: Option<std::time::Duration>,
+    pub(in crate::window) minimized_gpu: minimized_gpu::MinimizedGpu,
+    pub(in crate::window) minimized_gpu_seq: crate::machine::Seq,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(in crate::window) cpu_first: crate::CpuFirst,
     pub(in crate::window) keyboard_dispatch: crate::KeyboardDispatch,

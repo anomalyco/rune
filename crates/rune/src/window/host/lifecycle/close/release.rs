@@ -18,6 +18,7 @@ impl Host {
     }
 
     fn release_inner(&mut self, allow_park: bool) {
+        self.reset_minimized_gpu();
         self.idle_inhibit.release();
         self.reset_frame_hold();
         self.assert_no_live_frame_texture();

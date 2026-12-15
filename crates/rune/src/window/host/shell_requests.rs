@@ -122,6 +122,9 @@ impl Host {
         { w.native.prime.stop(); }
         w.window.set_minimized(true);
         self.placement_watch.mark_dirty();
+        if self.is_minimized_now() {
+            self.note_window_minimized(crate::time::now());
+        }
     }
 
     /// `Tx::set_title`: shows a title set since the window last showed one, hidden or covered

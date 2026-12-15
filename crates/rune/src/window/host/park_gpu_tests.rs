@@ -213,3 +213,154 @@ fn clear_for_park_drops_surface_textures_while_preserving_renderer_for_reopen() 
         assert!(got.abs_diff(want) <= 1, "reopened pixel {got} != {want}");
     }
 }
+
+#[test]
+fn minimized_gpu_intentional_release_is_immune_to_terminal_loss_latch_and_rearms_on_restore() {
+    use std::time::Duration;
+    use super::minimized_gpu::{
+        MinimizedGpu, MinimizedGpuEffect, MinimizedGpuEvent, should_evict_gpu_pool, step,
+    };
+    use crate::gpu::fallback::GpuMode;
+    use crate::machine::{Effects, Seq};
+    use crate::render::loss_latch::{GpuLossPolicy, TerminalLoss};
+    use crate::time::Instant;
+
+    if !Gpu::test_adapter_available() {
+        return;
+    }
+    let tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+    let mut seq = Seq::new();
+    let mut state = MinimizedGpu::default();
+    let t0 = Instant::now();
+    let after = Duration::from_secs(30);
+
+    // 1. Minimize -> deadline wake -> intentional release (sole owner).
+    let gpu1 = Arc::new(
+        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+            .expect("initial display wgpu device"),
+    );
+    let pool = RefCell::new(Arc::downgrade(&gpu1));
+    tl.attach_gpu(&gpu1);
+
+    assert_eq!(
+        step(&mut seq, &mut state, MinimizedGpuEvent::Minimized { now: t0, after }),
+        Effects::none(),
+    );
+    let (attempt, due) = state.waiting().expect("waiting for minimized release");
+    assert_eq!(
+        step(&mut seq, &mut state, MinimizedGpuEvent::Woke { attempt, now: due, mode: GpuMode::Hardware }),
+        Effects::one(MinimizedGpuEffect::Release),
+    );
+    assert_eq!(state, MinimizedGpu::Released { mode: GpuMode::Hardware });
+
+    // Clean teardown detaches LossLatch before dropping the sole Arc<Gpu> and evicts gpu_pool.
+    tl.prepare_clean_gpu_drop(Some(&gpu1));
+    assert!(should_evict_gpu_pool(Arc::strong_count(&gpu1), gpu1.is_lost()));
+    assert!(evict_stale_gpu_pool(&pool, Some(&gpu1)));
+    assert!(pool.borrow().upgrade().is_none(), "unshared release must evict gpu_pool");
+    drop(gpu1);
+    assert!(!tl.is_failed(), "intentional minimized GPU drop must never trip TerminalLoss");
+
+    // 2. Restore reattaches in remembered Hardware mode and re-arms TerminalLoss.
+    assert_eq!(
+        step(&mut seq, &mut state, MinimizedGpuEvent::Restored),
+        Effects::one(MinimizedGpuEffect::Reattach(GpuMode::Hardware)),
+    );
+    let gpu2 = Arc::new(
+        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+            .expect("restored display wgpu device"),
+    );
+    tl.attach_gpu(&gpu2);
+    *pool.borrow_mut() = Arc::downgrade(&gpu2);
+    assert_eq!(step(&mut seq, &mut state, MinimizedGpuEvent::Reattached), Effects::none());
+    assert_eq!(state, MinimizedGpu::Kept);
+    assert!(!tl.is_failed());
+
+    // 3. A genuine device loss after restore must still trip the re-armed TerminalLoss.
+    gpu2.device.destroy();
+    rune_gpu::health::poll(&gpu2.device, wgpu::PollType::Poll).ok();
+    assert!(tl.is_failed(), "re-armed TerminalLoss must still catch genuine loss after restore");
+}
+
+#[test]
+fn minimized_gpu_shared_release_preserves_sibling_pool_and_terminal_detection() {
+    use super::minimized_gpu::should_evict_gpu_pool;
+    use crate::render::loss_latch::{GpuLossPolicy, TerminalLoss};
+
+    if !Gpu::test_adapter_available() {
+        return;
+    }
+    let gpu_b = Arc::new(
+        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+            .expect("shared display wgpu device"),
+    );
+    let gpu_a = Arc::clone(&gpu_b);
+    let pool = RefCell::new(Arc::downgrade(&gpu_b));
+
+    let tl_a = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+    let tl_b = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+    tl_a.attach_gpu(&gpu_a);
+    tl_b.attach_gpu(&gpu_b);
+
+    // Minimized Window A releases while Window B still owns the shared healthy Gpu.
+    assert!(!should_evict_gpu_pool(Arc::strong_count(&gpu_a), gpu_a.is_lost()));
+    tl_a.prepare_clean_gpu_drop(Some(&gpu_a));
+    drop(gpu_a);
+    assert!(!tl_a.is_failed());
+    assert!(!tl_b.is_failed());
+    assert!(
+        pool.borrow().upgrade().is_some_and(|g| Arc::ptr_eq(&g, &gpu_b)),
+        "shared release must preserve gpu_pool for live siblings",
+    );
+
+    // A later genuine loss on the shared Gpu still latches live sibling Window B.
+    gpu_b.device.destroy();
+    rune_gpu::health::poll(&gpu_b.device, wgpu::PollType::Poll).ok();
+    assert!(!tl_a.is_failed(), "detached minimized window must stay unlatched");
+    assert!(tl_b.is_failed(), "live sibling must still catch real device loss");
+}
+
+#[test]
+fn minimized_gpu_repeated_cycles_never_charge_surface_retries_or_trigger_software_fallback() {
+    use std::time::Duration;
+    use super::minimized_gpu::{MinimizedGpu, MinimizedGpuEffect, MinimizedGpuEvent, step};
+    use crate::gpu::fallback::{GpuMode, Policy};
+    use crate::machine::{Effects, Seq};
+    use crate::time::Instant;
+    use crate::window::surface::{SurfaceRetries, SurfaceStep};
+
+    let mut seq = Seq::new();
+    let mut state = MinimizedGpu::default();
+    let mut retries = SurfaceRetries::for_mode(GpuMode::Hardware);
+    let mut now = Instant::now();
+    let after = Duration::from_secs(10);
+
+    // 10 intentional minimize -> release -> restore cycles (> SURFACE_TRIES = 3) must record 0 losses.
+    for _ in 0..10 {
+        assert_eq!(
+            step(&mut seq, &mut state, MinimizedGpuEvent::Minimized { now, after }),
+            Effects::none(),
+        );
+        let (attempt, due) = state.waiting().expect("waiting");
+        now = due;
+        let mode = retries.mode().unwrap_or(GpuMode::Hardware);
+        assert_eq!(
+            step(&mut seq, &mut state, MinimizedGpuEvent::Woke { attempt, now, mode }),
+            Effects::one(MinimizedGpuEffect::Release),
+        );
+        assert_eq!(
+            step(&mut seq, &mut state, MinimizedGpuEvent::Restored),
+            Effects::one(MinimizedGpuEffect::Reattach(GpuMode::Hardware)),
+        );
+        assert_eq!(step(&mut seq, &mut state, MinimizedGpuEvent::Reattached), Effects::none());
+        assert_eq!(retries.failures(now), 0, "intentional minimize release must never burn loss strikes");
+        assert_eq!(retries.mode(), Some(GpuMode::Hardware));
+        now += Duration::from_secs(1);
+    }
+
+    // First real loss afterward still gets Hardware recovery without premature software fallback.
+    assert_eq!(
+        retries.attempt(now, Policy::Automatic, true),
+        SurfaceStep::Replace { mode: GpuMode::Hardware, switched_to_software: false },
+    );
+}

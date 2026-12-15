@@ -114,6 +114,7 @@ pub(super) struct HostInit {
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) inspect_socket: bool,
     pub(super) release_gpu: bool,
+    pub(super) release_gpu_minimized: Option<std::time::Duration>,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) keyboard_dispatch: crate::KeyboardDispatch,
@@ -220,8 +221,8 @@ impl Host {
         let pointer_dispatch = app.pointer_dispatch;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         let resize_sync = app.resize_sync;
-        let (open, keep_running, release_gpu, prewarm_effects, fit_height, float_on_open) = (
-            app.open, app.keep_running, app.release_gpu, app.prewarm_effects, app.fit_content_height, app.float_on_open,
+        let (open, keep_running, release_gpu, release_gpu_minimized, prewarm_effects, fit_height, float_on_open) = (
+            app.open, app.keep_running, app.release_gpu, app.release_gpu_minimized, app.prewarm_effects, app.fit_content_height, app.float_on_open,
         );
         let app_id = app.app_id.take();
         let flash_wait = app.flash_wait;
@@ -383,6 +384,7 @@ impl Host {
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             inspect_socket,
             release_gpu,
+            release_gpu_minimized,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
@@ -460,6 +462,7 @@ impl Host {
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             inspect_socket,
             release_gpu,
+            release_gpu_minimized,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
@@ -666,6 +669,9 @@ impl Host {
             a11y_turn: super::events::A11yTurnState::default(),
             _incoming: incoming,
             release_gpu,
+            release_gpu_minimized,
+            minimized_gpu: super::minimized_gpu::MinimizedGpu::default(),
+            minimized_gpu_seq: crate::machine::Seq::new(),
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
