@@ -8,6 +8,25 @@ use crate::Color;
 /// Maximum backdrop saturation multiplier supported by [`MaterialParams::saturation`].
 pub(crate) const MAX_MATERIAL_SATURATION: f32 = 4.0;
 
+/// Maximum backdrop Gaussian blur radius in points supported by [`MaterialParams::blur`].
+pub(crate) const MAX_MATERIAL_BLUR: f32 = 128.0;
+
+/// Maximum backdrop brightness gain supported by [`MaterialParams::brightness`].
+pub(crate) const MAX_MATERIAL_BRIGHTNESS: f32 = 4.0;
+
+/// Default Gaussian blur radius in points for [`SystemMaterial::Backdrop`] when
+/// [`MaterialParams::blur`] is unset.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) const DEFAULT_BACKDROP_BLUR: f32 = 24.0;
+
+/// Rec. 709 luma weights for [`SystemMaterial::Backdrop`] saturation matrices.
+#[cfg_attr(not(any(test, all(target_os = "macos", feature = "macos-backdrop"))), allow(dead_code))]
+const BACKDROP_LUMA_R: f32 = 0.2126;
+#[cfg_attr(not(any(test, all(target_os = "macos", feature = "macos-backdrop"))), allow(dead_code))]
+const BACKDROP_LUMA_G: f32 = 0.7152;
+#[cfg_attr(not(any(test, all(target_os = "macos", feature = "macos-backdrop"))), allow(dead_code))]
+const BACKDROP_LUMA_B: f32 = 0.0722;
+
 /// Width (or height for Y-only) in pixels of a 1D linear fade mask (`1024 × 1` or `1 × 1024`,
 /// `4 KiB` of 16-bit premultiplied `DeviceGray` + alpha).
 #[cfg(any(test, target_os = "macos"))]
@@ -33,6 +52,20 @@ const fn clamp_param(v: f32, max: f32) -> Option<f32> {
         Some(0.0)
     } else if v > max {
         Some(max)
+    } else {
+        Some(v)
+    }
+}
+
+const fn clamp_signed(v: f32, min: f32, max: f32) -> Option<f32> {
+    if !v.is_finite() {
+        None
+    } else if v < min {
+        Some(min)
+    } else if v > max {
+        Some(max)
+    } else if v == 0.0 {
+        Some(0.0)
     } else {
         Some(v)
     }
@@ -197,11 +230,16 @@ pub struct MaterialParams {
     pub(crate) macos_material: Option<MacVisualEffectMaterial>,
     pub(crate) fade_x: Option<(f32, f32)>,
     pub(crate) fade_y: Option<(f32, f32)>,
+    pub(crate) blur: Option<f32>,
+    pub(crate) brightness: Option<f32>,
+    pub(crate) lift: Option<f32>,
+    pub(crate) highlights: Option<f32>,
+    pub(crate) shadows: Option<f32>,
 }
 
 impl MaterialParams {
-    /// Empty overrides: keep every platform preset's default material, mask, tint, luminosity, and
-    /// saturation.
+    /// Empty overrides: keep every platform preset's default material, mask, tint, luminosity,
+    /// saturation, blur, brightness, lift, highlights, and shadows.
     pub const fn new() -> Self {
         Self {
             tint: None,
@@ -211,6 +249,11 @@ impl MaterialParams {
             macos_material: None,
             fade_x: None,
             fade_y: None,
+            blur: None,
+            brightness: None,
+            lift: None,
+            highlights: None,
+            shadows: None,
         }
     }
 
@@ -269,6 +312,46 @@ impl MaterialParams {
         self
     }
 
+    /// Override the backdrop Gaussian blur radius in window points (`0.0..=128.0`; `0.0` disables
+    /// blur, non-finite clears the override). Applied on macOS [`SystemMaterial::Backdrop`] when
+    /// the `macos-backdrop` feature is enabled.
+    pub const fn blur(mut self, pts: f32) -> Self {
+        self.blur = clamp_param(pts, MAX_MATERIAL_BLUR);
+        self
+    }
+
+    /// Override the backdrop RGB brightness gain (`0.0..=4.0`; `1.0` = unchanged, `< 1.0` darkens,
+    /// `> 1.0` brightens; non-finite clears the override). Applied on macOS
+    /// [`SystemMaterial::Backdrop`] when the `macos-backdrop` feature is enabled.
+    pub const fn brightness(mut self, gain: f32) -> Self {
+        self.brightness = clamp_param(gain, MAX_MATERIAL_BRIGHTNESS);
+        self
+    }
+
+    /// Override the additive RGB lift offset (`-1.0..=1.0`; `0.0` = unchanged, positive lifts
+    /// shadows, negative deepens; non-finite clears the override). Applied on macOS
+    /// [`SystemMaterial::Backdrop`] when the `macos-backdrop` feature is enabled.
+    pub const fn lift(mut self, offset: f32) -> Self {
+        self.lift = clamp_signed(offset, -1.0, 1.0);
+        self
+    }
+
+    /// Override the highlight roll-off ceiling (`0.0..=1.0`; `1.0` = unclamped full white,
+    /// `< 1.0` compresses bright highlights; non-finite clears the override). Applied on macOS
+    /// [`SystemMaterial::Backdrop`] when the `macos-backdrop` feature is enabled.
+    pub const fn highlights(mut self, ceiling: f32) -> Self {
+        self.highlights = clamp_param(ceiling, 1.0);
+        self
+    }
+
+    /// Override the shadow roll-off floor (`0.0..=1.0`; `0.0` = unclamped pure black,
+    /// `> 0.0` lifts deep shadows; non-finite clears the override). Applied on macOS
+    /// [`SystemMaterial::Backdrop`] when the `macos-backdrop` feature is enabled.
+    pub const fn shadows(mut self, floor: f32) -> Self {
+        self.shadows = clamp_param(floor, 1.0);
+        self
+    }
+
     /// Configured RGB tint colour override, or `None` to keep the platform preset's theme colour.
     pub const fn get_tint(&self) -> Option<Color> {
         self.tint
@@ -302,6 +385,31 @@ impl MaterialParams {
     /// Configured vertical opacity fade `(top, bottom)` in `0.0..=1.0`, or `None` when unmasked.
     pub const fn get_fade_y(&self) -> Option<(f32, f32)> {
         self.fade_y
+    }
+
+    /// Configured backdrop blur radius in points (`0.0..=128.0`), or `None` for the default.
+    pub const fn get_blur(&self) -> Option<f32> {
+        self.blur
+    }
+
+    /// Configured backdrop brightness gain (`0.0..=4.0`), or `None` for unchanged (`1.0`).
+    pub const fn get_brightness(&self) -> Option<f32> {
+        self.brightness
+    }
+
+    /// Configured additive RGB lift offset (`-1.0..=1.0`), or `None` for unchanged (`0.0`).
+    pub const fn get_lift(&self) -> Option<f32> {
+        self.lift
+    }
+
+    /// Configured highlight ceiling (`0.0..=1.0`), or `None` for unclamped (`1.0`).
+    pub const fn get_highlights(&self) -> Option<f32> {
+        self.highlights
+    }
+
+    /// Configured shadow floor (`0.0..=1.0`), or `None` for unclamped (`0.0`).
+    pub const fn get_shadows(&self) -> Option<f32> {
+        self.shadows
     }
 
     /// Quantized 16-bit mask cache key for active fades, or `None` when no fade is active.
@@ -461,4 +569,162 @@ impl<V> BoundedMaskCache<V> {
     pub(crate) fn contains(&self, key: FadeMaskKey) -> bool {
         self.entries.iter().any(|(k, _, _)| *k == key)
     }
+}
+
+/// Resolved per-slot filter parameters for [`SystemMaterial::Backdrop`].
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BackdropConfig {
+    pub(crate) blur: f32,
+    pub(crate) saturation: f32,
+    pub(crate) brightness: f32,
+    pub(crate) lift: f32,
+    pub(crate) highlights: f32,
+    pub(crate) shadows: f32,
+}
+
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+impl BackdropConfig {
+    pub(crate) const fn from_params(params: MaterialParams) -> Self {
+        Self {
+            blur: match params.blur {
+                Some(v) => v,
+                None => DEFAULT_BACKDROP_BLUR,
+            },
+            saturation: match params.saturation {
+                Some(v) => v,
+                None => 1.0,
+            },
+            brightness: match params.brightness {
+                Some(v) => v,
+                None => 1.0,
+            },
+            lift: match params.lift {
+                Some(v) => v,
+                None => 0.0,
+            },
+            highlights: match params.highlights {
+                Some(v) => v,
+                None => 1.0,
+            },
+            shadows: match params.shadows {
+                Some(v) => v,
+                None => 0.0,
+            },
+        }
+    }
+}
+
+/// Row-major 4×5 `CAColorMatrix` (`m11..m15, m21..m25, m31..m35, m41..m45`) for QuartzCore's
+/// `colorMatrix` filter.
+#[cfg_attr(not(any(test, all(target_os = "macos", feature = "macos-backdrop"))), allow(dead_code))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BackdropColorMatrix(pub(crate) [f32; 20]);
+
+/// Builds the combined Rec. 709 saturation, brightness gain, and additive lift `colorMatrix`
+/// for `config`, or `None` when all three are identity (`saturation == 1`, `brightness == 1`,
+/// `lift == 0`).
+#[cfg_attr(not(any(test, all(target_os = "macos", feature = "macos-backdrop"))), allow(dead_code))]
+pub(crate) fn backdrop_color_matrix(config: BackdropConfig) -> Option<BackdropColorMatrix> {
+    let s = config.saturation;
+    let g = config.brightness;
+    let l = config.lift;
+    if (s - 1.0).abs() <= 1e-6 && (g - 1.0).abs() <= 1e-6 && l.abs() <= 1e-6 {
+        return None;
+    }
+    let inv = 1.0 - s;
+    let sr = inv * BACKDROP_LUMA_R;
+    let sg = inv * BACKDROP_LUMA_G;
+    let sb = inv * BACKDROP_LUMA_B;
+    Some(BackdropColorMatrix([
+        g * (sr + s), g * sg,       g * sb,       0.0, l,
+        g * sr,       g * (sg + s), g * sb,       0.0, l,
+        g * sr,       g * sg,       g * (sb + s), 0.0, l,
+        0.0,          0.0,          0.0,          1.0, 0.0,
+    ]))
+}
+
+/// Builds the optional highlight/shadow dynamic-range roll-off `colorMatrix` mapping `[0, 1]`
+/// linearly into `[shadows, highlights]`, or `None` when both endpoints are unclamped
+/// (`shadows == 0` and `highlights == 1`).
+#[cfg_attr(not(any(test, all(target_os = "macos", feature = "macos-backdrop"))), allow(dead_code))]
+pub(crate) fn backdrop_tone_matrix(config: BackdropConfig) -> Option<BackdropColorMatrix> {
+    let floor = config.shadows.clamp(0.0, 1.0);
+    let ceiling = config.highlights.clamp(0.0, 1.0);
+    if floor <= 1e-6 && (1.0 - ceiling).abs() <= 1e-6 {
+        return None;
+    }
+    let (lo, hi) = if floor <= ceiling {
+        (floor, ceiling)
+    } else {
+        let mid = 0.5 * (floor + ceiling);
+        (mid, mid)
+    };
+    let scale = hi - lo;
+    Some(BackdropColorMatrix([
+        scale, 0.0,   0.0,   0.0, lo,
+        0.0,   scale, 0.0,   0.0, lo,
+        0.0,   0.0,   scale, 0.0, lo,
+        0.0,   0.0,   0.0,   1.0, 0.0,
+    ]))
+}
+
+/// One overlapping upper [`SystemMaterial::Backdrop`] cutout rectangle expressed in a lower
+/// backdrop's local window-point coordinate space, with its corner radius in points.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BackdropCutout {
+    pub(crate) rect: [f64; 4],
+    pub(crate) radius: f64,
+}
+
+/// Computes local-space cutouts punched out of `lower_rect` (`[x, y, w, h]` in window points) by
+/// higher paint-order `Backdrop` draws `(rect, radius, alpha)` whose interior strictly intersects
+/// `lower_rect`.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn compute_backdrop_cutouts(
+    lower_rect: [f64; 4],
+    upper_backdrops: &[([f64; 4], f64, f64)],
+) -> Vec<BackdropCutout> {
+    let [lx, ly, lw, lh] = lower_rect;
+    if lw <= 0.0 || lh <= 0.0 {
+        return Vec::new();
+    }
+    let lx1 = lx + lw;
+    let ly1 = ly + lh;
+    let mut out = Vec::new();
+    for &([ux, uy, uw, uh], ur, alpha) in upper_backdrops {
+        if alpha <= 0.0 || uw <= 0.0 || uh <= 0.0 {
+            continue;
+        }
+        let ux1 = ux + uw;
+        let uy1 = uy + uh;
+        if ux < lx1 && ux1 > lx && uy < ly1 && uy1 > ly {
+            let radius = ur.max(0.0).min(uw.min(uh) * 0.5);
+            out.push(BackdropCutout { rect: [ux - lx, uy - ly, uw, uh], radius });
+        }
+    }
+    out
+}
+
+/// Deterministic digest of a backdrop slot's active overlap cutouts (`0` when unmasked).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn backdrop_cutout_digest(cutouts: &[BackdropCutout]) -> u64 {
+    if cutouts.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: f64| {
+        let bits = if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
+        h ^= bits;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for c in cutouts {
+        for v in c.rect {
+            mix(v);
+        }
+        mix(c.radius);
+    }
+    if h == 0 { 1 } else { h }
 }

@@ -367,14 +367,14 @@ fn srgb_blend_frost_over_a_native_material_reads_as_core_animation() {
 
 #[test]
 fn sidebar_material_resolves_unchanged_and_uses_sidebar_visual_effect_config() {
-    assert_eq!(Mode::Synced.resolve_with(SystemMaterial::Sidebar, true), SystemMaterial::Sidebar);
-    assert_eq!(Mode::Synced.resolve_with(SystemMaterial::Sidebar, false), SystemMaterial::Sidebar);
-    assert_eq!(Mode::Legacy.resolve_with(SystemMaterial::Sidebar, true), SystemMaterial::Sidebar);
-    assert_eq!(Mode::Legacy.resolve_with(SystemMaterial::Sidebar, false), SystemMaterial::Sidebar);
-    assert_eq!(Mode::Legacy.resolve_with(SystemMaterial::Glass, true), SystemMaterial::Popover);
-    assert_eq!(Mode::Synced.resolve_with(SystemMaterial::Glass, false), SystemMaterial::Popover);
-    assert_eq!(Mode::Synced.resolve_with(SystemMaterial::Glass, true), SystemMaterial::Glass);
-    assert_eq!(Mode::Legacy.resolve_with(SystemMaterial::Popover, true), SystemMaterial::Popover);
+    assert_eq!(Mode::Synced.resolve_with(SystemMaterial::Sidebar, true, false), SystemMaterial::Sidebar);
+    assert_eq!(Mode::Synced.resolve_with(SystemMaterial::Sidebar, false, false), SystemMaterial::Sidebar);
+    assert_eq!(Mode::Legacy.resolve_with(SystemMaterial::Sidebar, true, true), SystemMaterial::Sidebar);
+    assert_eq!(Mode::Legacy.resolve_with(SystemMaterial::Sidebar, false, false), SystemMaterial::Sidebar);
+    assert_eq!(Mode::Legacy.resolve_with(SystemMaterial::Glass, true, true), SystemMaterial::Popover);
+    assert_eq!(Mode::Synced.resolve_with(SystemMaterial::Glass, false, true), SystemMaterial::Popover);
+    assert_eq!(Mode::Synced.resolve_with(SystemMaterial::Glass, true, false), SystemMaterial::Glass);
+    assert_eq!(Mode::Legacy.resolve_with(SystemMaterial::Popover, true, true), SystemMaterial::Popover);
     // AppKit NSVisualEffectMaterialSidebar (7), BehindWindow (0), FollowsWindowActiveState (0).
     assert_eq!(visual_effect_config(SystemMaterial::Sidebar, MaterialParams::new()), (7, 0, 0));
     // AppKit NSVisualEffectMaterialPopover (6), BehindWindow (0), Active (1).
@@ -947,6 +947,8 @@ fn slots_match_draws_and_static_settle_flag_drop_transactions_on_static_material
         shown: Some(1.0),
         ve_config: Some((6, 0, 1)),
         fade: None,
+        backdrop: None,
+        backdrop_cutout_digest: 0,
     };
     let spare = MaterialSlotState {
         material: SystemMaterial::Sidebar,
@@ -955,8 +957,10 @@ fn slots_match_draws_and_static_settle_flag_drop_transactions_on_static_material
         shown: None,
         ve_config: Some((7, 0, 0)),
         fade: None,
+        backdrop: None,
+        backdrop_cutout_digest: 0,
     };
-    let resolve = |m| Mode::Legacy.resolve_with(m, true);
+    let resolve = |m| Mode::Legacy.resolve_with(m, true, false);
     assert!(slots_match_draws(&[slot, spare], &[draw], 2.0, resolve));
     assert!(!slots_match_draws(&[slot], &[draw], 1.0, resolve), "scale change updates points");
     assert!(!slots_match_draws(&[slot], &[MaterialDraw { rect: [22.0, 40.0, 200.0, 100.0], ..draw }], 2.0, resolve));

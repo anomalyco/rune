@@ -3,8 +3,11 @@
 
 use super::views::{make_view, rect};
 use super::{Materials, Slot, host_class};
+#[cfg(feature = "macos-backdrop")]
+use crate::system_material::{BackdropConfig, backdrop_cutout_digest, compute_backdrop_cutouts};
 use crate::system_material::{
-    CONTENT_LAYER_Z_POSITION, MAX_NATIVE_MATERIALS_CAP, MaterialDraw, assign, visual_effect_config,
+    CONTENT_LAYER_Z_POSITION, MAX_NATIVE_MATERIALS_CAP, MaterialDraw, SystemMaterial, assign,
+    visual_effect_config,
 };
 use objc2::msg_send;
 use objc2::rc::Retained;
@@ -27,7 +30,13 @@ impl Materials {
         let wanted: Vec<_> = draws.iter().map(|d| (mode.resolve(d.material), d.id)).collect();
         let views: Vec<_> = self.slots.iter().map(|s| (s.material, s.owner)).collect();
         let mut taken = vec![false; self.slots.len()];
-        for (draw, (at, &(material, id))) in draws.iter().zip(assign(&views, &wanted).into_iter().zip(&wanted)) {
+        for (draw_idx, (draw, (at, &(material, id)))) in draws
+            .iter()
+            .zip(assign(&views, &wanted).into_iter().zip(&wanted))
+            .enumerate()
+        {
+            #[cfg(not(feature = "macos-backdrop"))]
+            let _ = draw_idx;
             let k = match at {
                 Some(k) => k,
                 None => {
@@ -42,10 +51,12 @@ impl Materials {
                 let slot = &self.slots[k];
                 (slot.glass, slot.ve_config, slot.fade)
             };
-            let next_ve = (!is_glass).then(|| visual_effect_config(material, draw.params));
-            let next_fade = (!is_glass).then(|| draw.params.fade_mask_key()).flatten();
-            let ve_changed = !is_glass && cur_ve_config != next_ve;
-            let fade_changed = !is_glass && cur_fade != next_fade;
+            let is_backdrop = material == SystemMaterial::Backdrop;
+            let is_ve = !is_glass && !is_backdrop;
+            let next_ve = is_ve.then(|| visual_effect_config(material, draw.params));
+            let next_fade = is_ve.then(|| draw.params.fade_mask_key()).flatten();
+            let ve_changed = is_ve && cur_ve_config != next_ve;
+            let fade_changed = is_ve && cur_fade != next_fade;
             let next_mask = if fade_changed {
                 next_fade.and_then(|key| self.masks.get(key))
             } else {
@@ -58,9 +69,10 @@ impl Materials {
             let alpha = f64::from(draw.opacity.clamp(0.0, 1.0));
             let shape_changed = slot.shape != Some(shape);
             let view = &*slot.view;
-            // SAFETY: NSView, NSVisualEffectView, and NSGlassEffectView setters and CALayer
-            // properties on the main thread; `ve_changed` and `fade_changed` are always false
-            // when `slot.glass` is true so NSGlassEffectView never receives visual-effect setters.
+            // SAFETY: NSView, NSVisualEffectView, NSGlassEffectView, and opt-in backdrop view
+            // setters and CALayer properties on the main thread; `ve_changed` and `fade_changed`
+            // are always false when `!is_ve` so non-visual-effect views never receive
+            // NSVisualEffectView selectors.
             unsafe {
                 if slot.shown != Some(alpha) { let _: () = msg_send![view, setAlphaValue: alpha]; }
                 let mut needs_redraw = false;
@@ -102,6 +114,43 @@ impl Materials {
                     }
                     needs_redraw = true;
                 }
+                #[cfg(feature = "macos-backdrop")]
+                if is_backdrop {
+                    let next_backdrop = BackdropConfig::from_params(draw.params);
+                    if slot.shown != Some(alpha) {
+                        super::backdrop::set_enabled(view, alpha > 0.0);
+                    }
+                    if slot.backdrop != Some(next_backdrop) {
+                        super::backdrop::apply_filters(view, next_backdrop);
+                        slot.backdrop = Some(next_backdrop);
+                        needs_redraw = true;
+                    }
+                    let upper: Vec<([f64; 4], f64, f64)> = draws[draw_idx + 1..]
+                        .iter()
+                        .zip(&wanted[draw_idx + 1..])
+                        .filter(|(_, (m, _))| *m == SystemMaterial::Backdrop)
+                        .map(|(upper_draw, _)| {
+                            let (uf, ur) = upper_draw.points(scale);
+                            let ua = f64::from(upper_draw.opacity.clamp(0.0, 1.0));
+                            (uf, ur, ua)
+                        })
+                        .collect();
+                    let cutouts = compute_backdrop_cutouts(frame, &upper);
+                    let next_digest = backdrop_cutout_digest(&cutouts);
+                    if slot.backdrop_cutout_digest != next_digest
+                        || (next_digest != 0 && shape_changed)
+                    {
+                        super::backdrop::apply_cutout_mask(
+                            view,
+                            frame[2],
+                            frame[3],
+                            &cutouts,
+                            f64::from(scale.max(1e-3)),
+                        );
+                        slot.backdrop_cutout_digest = next_digest;
+                        needs_redraw = true;
+                    }
+                }
                 if needs_redraw {
                     let _: () = msg_send![view, layoutSubtreeIfNeeded];
                     let _: () = msg_send![view, displayIfNeeded];
@@ -111,18 +160,24 @@ impl Materials {
             slot.shown = Some(alpha);
         }
         for (slot, _) in self.slots.iter_mut().zip(taken).filter(|(s, taken)| !taken && s.shown.is_some()) {
-            // SAFETY: NSView / NSVisualEffectView setters on the main thread. Zero alpha rather
-            // than hidden keeps the view's backdrop layers, as at creation; clearing `maskImage`
-            // releases any mask on an unused visual-effect view before it rests in the spare pool.
+            // SAFETY: NSView / NSVisualEffectView / backdrop setters on the main thread. Zero
+            // alpha rather than hidden keeps the view's backdrop layers, as at creation; clearing
+            // `maskImage` / cutout masks releases masks before the slot rests in the spare pool.
             unsafe {
                 let _: () = msg_send![&*slot.view, setAlphaValue: 0.0f64];
-                if !slot.glass && slot.fade.is_some() {
+                if !slot.glass && slot.material != SystemMaterial::Backdrop && slot.fade.is_some() {
                     let _: () = msg_send![&*slot.view, setMaskImage: std::ptr::null::<AnyObject>()];
+                }
+                #[cfg(feature = "macos-backdrop")]
+                if slot.material == SystemMaterial::Backdrop {
+                    super::backdrop::clear_cutout_mask(&slot.view);
+                    super::backdrop::set_enabled(&slot.view, false);
                 }
             }
             slot.shown = None;
             slot.owner = None;
             slot.fade = None;
+            slot.backdrop_cutout_digest = 0;
         }
         // At most one spare view per material: unmounting a few elements needn't keep their views.
         let mut k = self.slots.len();

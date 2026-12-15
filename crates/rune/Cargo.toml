@@ -77,6 +77,12 @@ hot = ["dep:subsecond", "dep:dioxus-devtools", "devtools"]
 # reject an app built with it. Off, the lookup isn't compiled in, and a non-key overlay's
 # cursor shows only while its app is frontmost.
 macos-background-cursor = []
+# macOS: opt-in tunable behind-window blur (`SystemMaterial::Backdrop`) via runtime-probed
+# QuartzCore `CABackdropLayer` and `CAFilter` classes for explicit blur radius, saturation,
+# brightness, lift, and highlight/shadow shaping. Private API: App Store review may reject an app
+# built with it. Off by default: no private QuartzCore class or selector names are compiled in, and
+# `SystemMaterial::Backdrop` falls back cleanly to `SystemMaterial::Popover`.
+macos-backdrop = []
 # Windows 11 Build 22000+: opt-in per-element behind-window blur for `El::system_material` on
 # transparent DirectComposition windows and overlays using documented `DWMWA_USE_HOSTBACKDROPBRUSH`
 # and `Windows.UI.Composition` (`Compositor::CreateHostBackdropBrush`). Off by default while live

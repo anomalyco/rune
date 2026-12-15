@@ -20,7 +20,16 @@ mod tests;
 use crate::Color;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) use params::{BoundedMaskCache, build_fade_mask_pixels};
-pub(crate) use params::{FadeMaskKey, visual_effect_config};
+#[cfg(any(test, all(target_os = "macos", feature = "macos-backdrop")))]
+pub(crate) use params::{
+    BackdropColorMatrix, BackdropCutout, backdrop_color_matrix, backdrop_tone_matrix,
+};
+#[cfg(test)]
+pub(crate) use params::{DEFAULT_BACKDROP_BLUR, MAX_MATERIAL_BLUR, MAX_MATERIAL_BRIGHTNESS};
+pub(crate) use params::{
+    BackdropConfig, FadeMaskKey, backdrop_cutout_digest, compute_backdrop_cutouts,
+    visual_effect_config,
+};
 #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
 pub(crate) use params::MAX_MATERIAL_SATURATION;
 pub use params::{MacVisualEffectMaterial, MaterialParams};
@@ -68,6 +77,16 @@ pub enum SystemMaterial {
     /// matching Finder and Mail sidebars). Kept as `.sidebar` in legacy mode and before
     /// macOS 26.
     Sidebar,
+    /// Tunable behind-window blur (`CABackdropLayer` + `CAFilter` on macOS when built with
+    /// the opt-in `macos-backdrop` feature, not disabled via `RUNE_MACOS_BACKDROP=off` or
+    /// `RUNE_SYSTEM_MATERIAL=legacy`, and backed by runtime QuartzCore classes). Tune blur
+    /// radius, saturation, brightness, lift, highlights, and shadows via [`MaterialParams`].
+    ///
+    /// Falls back cleanly to [`SystemMaterial::Popover`] on macOS when `macos-backdrop` is
+    /// disabled, opted out, in legacy mode, or unavailable at runtime. Maps to chromatic
+    /// Acrylic on Windows 11 (`windows-system-material`) and uses standard platform fallback
+    /// everywhere else.
+    Backdrop,
 }
 
 /// Default native material views per window. Elements past the window's limit draw their
@@ -300,6 +319,8 @@ pub(crate) struct MaterialSlotState {
     pub(crate) shown: Option<f64>,
     pub(crate) ve_config: Option<(isize, isize, isize)>,
     pub(crate) fade: Option<FadeMaskKey>,
+    pub(crate) backdrop: Option<BackdropConfig>,
+    pub(crate) backdrop_cutout_digest: u64,
 }
 
 /// Whether applying `draws` (at window backing `scale`, with `resolve` mapping each draw's
@@ -321,15 +342,34 @@ pub(crate) fn slots_match_draws_by(
     if shown_count != draws.len() {
         return false;
     }
+    let resolved: Vec<SystemMaterial> = draws.iter().map(|d| resolve(d.material)).collect();
     let mut matched = 0u128;
-    for draw in draws {
-        let material = resolve(draw.material);
+    for (draw_idx, (draw, &material)) in draws.iter().zip(&resolved).enumerate() {
         let (frame, radius) = draw.points(scale);
         let shape = (frame, radius, draw.continuous);
         let alpha = f64::from(draw.opacity.clamp(0.0, 1.0));
         let is_glass = material == SystemMaterial::Glass;
-        let expected_ve_config = (!is_glass).then(|| visual_effect_config(material, draw.params));
-        let expected_fade = (!is_glass).then(|| draw.params.fade_mask_key()).flatten();
+        let is_backdrop = material == SystemMaterial::Backdrop;
+        let is_ve = !is_glass && !is_backdrop;
+        let expected_ve_config = is_ve.then(|| visual_effect_config(material, draw.params));
+        let expected_fade = is_ve.then(|| draw.params.fade_mask_key()).flatten();
+        let expected_backdrop = is_backdrop.then(|| BackdropConfig::from_params(draw.params));
+        let expected_cutout_digest = if is_backdrop {
+            let upper: Vec<([f64; 4], f64, f64)> = draws[draw_idx + 1..]
+                .iter()
+                .zip(&resolved[draw_idx + 1..])
+                .filter(|(_, m)| **m == SystemMaterial::Backdrop)
+                .map(|(upper_draw, _)| {
+                    let (uf, ur) = upper_draw.points(scale);
+                    let ua = f64::from(upper_draw.opacity.clamp(0.0, 1.0));
+                    (uf, ur, ua)
+                })
+                .collect();
+            let cutouts = compute_backdrop_cutouts(frame, &upper);
+            backdrop_cutout_digest(&cutouts)
+        } else {
+            0
+        };
         let Some(idx) = (0..slot_count).find(|&i| {
             if (matched & (1u128 << i)) != 0 {
                 return false;
@@ -341,6 +381,8 @@ pub(crate) fn slots_match_draws_by(
                 && s.shown == Some(alpha)
                 && s.ve_config == expected_ve_config
                 && s.fade == expected_fade
+                && s.backdrop == expected_backdrop
+                && s.backdrop_cutout_digest == expected_cutout_digest
         }) else {
             return false;
         };
@@ -531,14 +573,46 @@ impl Mode {
         Mode::parse(rune_core::env::var("RUNE_SYSTEM_MATERIAL").as_deref())
     }
 
-    /// Resolves which native material backs `material` given whether `NSGlassEffectView` is
-    /// available: `Glass` falls back to `Popover` before macOS 26 and in legacy mode, while
-    /// `Popover` and `Sidebar` stay as requested.
+    /// Resolves which native material backs `material` given whether `NSGlassEffectView` and
+    /// opt-in `SystemMaterial::Backdrop` (`macos-backdrop`) are available: `Glass` falls back
+    /// to `Popover` before macOS 26 and in legacy mode; `Backdrop` falls back to `Popover` when
+    /// unavailable (feature off, `RUNE_MACOS_BACKDROP=off`, or missing runtime classes) and in
+    /// legacy mode; `Popover` and `Sidebar` stay as requested.
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-    pub(crate) fn resolve_with(self, material: SystemMaterial, has_glass: bool) -> SystemMaterial {
+    pub(crate) fn resolve_with(
+        self,
+        material: SystemMaterial,
+        has_glass: bool,
+        has_backdrop: bool,
+    ) -> SystemMaterial {
         match material {
             SystemMaterial::Glass if self == Mode::Legacy || !has_glass => SystemMaterial::Popover,
+            SystemMaterial::Backdrop if self == Mode::Legacy || !has_backdrop => {
+                SystemMaterial::Popover
+            }
             other => other,
         }
     }
+}
+
+/// Parses `RUNE_MACOS_BACKDROP`: `"off"`, `"0"`, or `"false"` (trimmed, ASCII
+/// case-insensitive) disables the opt-in macOS backdrop path and falls back to `Popover`.
+#[cfg_attr(not(any(test, all(target_os = "macos", feature = "macos-backdrop"))), allow(dead_code))]
+pub(crate) fn backdrop_env_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::trim),
+        Some(v) if v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false")
+    )
+}
+
+/// Whether `SystemMaterial::Backdrop` is available given compile-time `macos-backdrop` feature
+/// enablement, the `RUNE_MACOS_BACKDROP` environment override, and runtime QuartzCore class
+/// availability.
+#[cfg_attr(not(any(test, all(target_os = "macos", feature = "macos-backdrop"))), allow(dead_code))]
+pub(crate) fn backdrop_available(
+    feature_enabled: bool,
+    env_value: Option<&str>,
+    runtime_classes_present: bool,
+) -> bool {
+    feature_enabled && backdrop_env_enabled(env_value) && runtime_classes_present
 }
