@@ -224,45 +224,6 @@ pub(super) fn build_into_with_scratch(
     Some(bbox.map(|v| v as f32))
 }
 
-/// Builds `commands` (y up, `unit` font units each) leaning `skew` (tan of the oblique angle),
-/// or None for an empty outline.
-#[cfg(test)]
-pub(crate) fn build(commands: impl Iterator<Item = Command>, unit: f64, skew: f64) -> Option<Built> {
-    let mut texels = Vec::new();
-    let bbox = build_into(commands, unit, skew, &mut texels)?;
-    Some(Built { texels, bbox, upem: 0.0 })
-}
-
-/// Reference non-scratch builder kept for 0-ULP parity verification against
-/// [`build_into_with_scratch`].
-#[cfg(test)]
-pub(crate) fn build_into(
-    commands: impl Iterator<Item = Command>,
-    unit: f64,
-    skew: f64,
-    out_texels: &mut Vec<[u32; 4]>,
-) -> Option<[f32; 4]> {
-    let contours = contours(commands, unit, skew);
-    if contours.iter().all(|c| c.is_empty()) {
-        return None;
-    }
-    let contours = if signed_area(&contours) < 0.0 { reverse(contours) } else { contours };
-    let mut elements = Vec::new();
-    let mut pieces = Vec::new();
-    for contour in &contours {
-        dilation_elements_with_scratch(contour, &mut pieces, &mut elements);
-    }
-    let bbox = contours.iter().flatten().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, q| {
-        [b[0].min(q[0]).min(q[2]).min(q[4]), b[1].min(q[1]).min(q[3]).min(q[5]), b[2].max(q[0]).max(q[2]).max(q[4]), b[3].max(q[1]).max(q[3]).max(q[5])]
-    });
-    if !(bbox[2] >= bbox[0] && bbox[3] >= bbox[1]) {
-        return None;
-    }
-    let mut buckets = Vec::new();
-    bands_into_with_scratch(&elements, bbox[1], bbox[3], &mut buckets, out_texels);
-    Some(bbox.map(|v| v as f32))
-}
-
 /// One drawn element: a moved monotone piece, or a connector at `q[0..2]`.
 struct Element {
     q: Quad,
@@ -275,7 +236,7 @@ impl Element {
     fn x_max(&self) -> f64 { self.q[0].max(self.q[2]).max(self.q[4]) }
 }
 
-/// Flat scratch variant of [`contours`]: appends quads into `quads` and records each contour's
+/// Converts `commands` into flat quads in `quads` and records each contour's
 /// slice span in `ranges` with identical post-`Close` trailing-segment behavior.
 fn contours_into(
     commands: impl Iterator<Item = Command>,
@@ -333,51 +294,6 @@ fn contours_into(
         }
     }
     if open { close(quads, ranges, cur, start); }
-}
-
-/// The contours of `commands` as quads, cubics split into quads within a tenth of a font unit,
-/// each closed by a line back to its start. That line has zero length where the contour already
-/// ends on its start, and stays: CoreGraphics' dilator emits it too.
-#[cfg(test)]
-fn contours(commands: impl Iterator<Item = Command>, unit: f64, skew: f64) -> Vec<Vec<Quad>> {
-    let p = |v: zeno::Point| [(v.x as f64 + v.y as f64 * skew) * unit, v.y as f64 * unit];
-    let mut out: Vec<Vec<Quad>> = Vec::new();
-    let (mut cur, mut start, mut open) = ([0.0; 2], [0.0; 2], false);
-    let close = |out: &mut Vec<Vec<Quad>>, cur: [f64; 2], start: [f64; 2]| {
-        if let Some(c) = out.last_mut() && !c.is_empty() {
-            c.push([cur[0], cur[1], (cur[0] + start[0]) / 2.0, (cur[1] + start[1]) / 2.0, start[0], start[1]]);
-        }
-    };
-    for command in commands {
-        match command {
-            Command::MoveTo(a) => {
-                if open { close(&mut out, cur, start); }
-                (cur, start, open) = (p(a), p(a), true);
-                out.push(Vec::new());
-            }
-            Command::LineTo(a) => {
-                let a = p(a);
-                if let Some(c) = out.last_mut() { c.push([cur[0], cur[1], (cur[0] + a[0]) / 2.0, (cur[1] + a[1]) / 2.0, a[0], a[1]]); }
-                cur = a;
-            }
-            Command::QuadTo(c1, a) => {
-                let (c1, a) = (p(c1), p(a));
-                if let Some(c) = out.last_mut() { c.push([cur[0], cur[1], c1[0], c1[1], a[0], a[1]]); }
-                cur = a;
-            }
-            Command::CurveTo(c1, c2, a) => {
-                let (c1, c2, a) = (p(c1), p(c2), p(a));
-                if let Some(c) = out.last_mut() { cubic_quads([cur, c1, c2, a], c); }
-                cur = a;
-            }
-            Command::Close => {
-                if open { close(&mut out, cur, start); }
-                (cur, open) = (start, false);
-            }
-        }
-    }
-    if open { close(&mut out, cur, start); }
-    out
 }
 
 /// A cubic as quadratics, as many as keep the error under `TOLERANCE` font units.
