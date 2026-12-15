@@ -21,10 +21,10 @@ pub(super) type FitWithFn<S> = Rc<dyn Fn(&mut S, &str, ColumnFit, &mut Tx)>;
 const MAX_MEASURE_BYTES: usize = 8192;
 /// Tables with at most this many rows measure every row; larger tables sample an O(window) slice.
 const FULL_SCAN_LIMIT: usize = 128;
-/// Probes allocated to each edge band (`first..` and `..=last`) on wide mounted windows.
-const EDGE_ANCHOR_PROBES: usize = 128;
-/// Probes allocated to radial midpoint search on wide mounted windows (`128 + 256 + 128 == 512`).
-const MID_ANCHOR_PROBES: usize = 256;
+/// Default `El::virtual_overscan` viewport multiplier when [`Table::virtual_overscan`] is unset.
+pub(super) const DEFAULT_OVERSCAN: f32 = 2.0;
+/// Maximum `El::virtual_overscan` viewport multiplier (matching `rune`'s `MAX_OVERSCAN`).
+const MAX_OVERSCAN: f32 = 8.0;
 /// Hard cap on `row_id` probes while resolving a live virtual-list anchor key back to its index.
 const MAX_ANCHOR_PROBES: usize = 512;
 /// Extra rows sampled above and below the estimated viewport window on large tables.
@@ -65,6 +65,7 @@ pub(super) struct FitTarget {
     pub(super) has_custom_header: bool,
     pub(super) tree_indent: Option<f32>,
     pub(super) rows_path: Option<Rc<str>>,
+    pub(super) overscan: f32,
 }
 
 /// Handler bundle captured by `on_double_press` when [`Table::fit_on_double_click`] or
@@ -149,9 +150,18 @@ impl<S: 'static> FitDoubleClick<S> {
             )
         };
         let s_ref: &S = &*s;
-        let anchor_idx = anchor_id
-            .and_then(|id| resolve_anchor_index(id, built_window, count, &|i| (self.row_id)(s_ref, i)));
-        let range = sample_row_range(count, anchor_idx, built_window, viewport, row_h);
+        let anchor_idx = anchor_id.and_then(|id| {
+            resolve_anchor_index(
+                id,
+                built_window,
+                count,
+                viewport,
+                row_h,
+                target.overscan,
+                &|i| (self.row_id)(s_ref, i),
+            )
+        });
+        let range = sample_row_range(count, anchor_idx, built_window, viewport, row_h, target.overscan);
         let fit = measure_column_with_range(
             s,
             left,
@@ -201,8 +211,59 @@ fn measure_unwrapped(s: &str, font: TextStyle) -> f32 {
     if w.is_finite() { w.max(0.0).ceil() } else { 0.0 }
 }
 
-fn probe_radial<'a>(
+fn clamp_overscan(overscan: f32) -> f32 {
+    if !overscan.is_finite() || overscan <= 0.0 {
+        0.0
+    } else {
+        overscan.min(MAX_OVERSCAN)
+    }
+}
+
+fn estimated_visible_rows(viewport_h: f32, row_h: f32, count: usize) -> usize {
+    let row_h = if row_h.is_finite() && row_h > 0.0 { row_h } else { 28.0 };
+    if viewport_h.is_finite() && viewport_h > 0.0 {
+        let raw = (viewport_h / row_h).ceil();
+        if raw.is_finite() {
+            raw.clamp(1.0, count.max(1) as f32) as usize
+        } else {
+            count.max(1)
+        }
+    } else {
+        32.min(count.max(1))
+    }
+}
+
+/// Estimates the top visible row index inside `[first..=last]` given the table's visible row count
+/// and `virtual_overscan` multiplier, staying exact even when overscan is asymmetrically clipped at
+/// the top or bottom of the list (e.g. `anchor == 200` with `vis == 80` and `8x` overscan).
+fn estimate_viewport_top(
+    first: usize,
+    last: usize,
+    count: usize,
+    visible: usize,
+    overscan: f32,
+) -> usize {
+    let ov_f = (clamp_overscan(overscan) * visible as f32).ceil();
+    let ov = if ov_f.is_finite() && ov_f > 0.0 {
+        ov_f.min(count as f32) as usize
+    } else {
+        0
+    };
+    let raw = if first > 0 && last.saturating_add(1) < count {
+        first.saturating_add((last - first).saturating_sub(visible) / 2)
+    } else if last.saturating_add(1) < count {
+        last.saturating_add(1).saturating_sub(ov.saturating_add(visible))
+    } else if first > 0 {
+        first.saturating_add(ov)
+    } else {
+        0
+    };
+    raw.clamp(first, last)
+}
+
+fn probe_radial_from<'a>(
     anchor_id: &str,
+    center: usize,
     lo_bound: usize,
     hi_bound: usize,
     budget: usize,
@@ -211,14 +272,14 @@ fn probe_radial<'a>(
     if budget == 0 || lo_bound > hi_bound {
         return None;
     }
-    let mid = lo_bound + (hi_bound - lo_bound) / 2;
-    if row_id(mid).as_ref() == anchor_id {
-        return Some(mid);
+    let center = center.clamp(lo_bound, hi_bound);
+    if row_id(center).as_ref() == anchor_id {
+        return Some(center);
     }
     let mut probes = 1usize;
-    let max_d = (mid - lo_bound).max(hi_bound - mid);
+    let max_d = (center - lo_bound).max(hi_bound - center);
     for d in 1..=max_d {
-        if let Some(lo) = mid.checked_sub(d)
+        if let Some(lo) = center.checked_sub(d)
             && lo >= lo_bound
         {
             if probes >= budget {
@@ -229,7 +290,7 @@ fn probe_radial<'a>(
                 return Some(lo);
             }
         }
-        if let Some(hi) = mid.checked_add(d)
+        if let Some(hi) = center.checked_add(d)
             && hi <= hi_bound
         {
             if probes >= budget {
@@ -248,6 +309,9 @@ pub(super) fn resolve_anchor_index<'a>(
     anchor_id: &str,
     built_window: Option<(usize, usize)>,
     count: usize,
+    viewport_h: f32,
+    row_h: f32,
+    overscan: f32,
     row_id: &impl Fn(usize) -> Cow<'a, str>,
 ) -> Option<usize> {
     if count == 0 {
@@ -260,32 +324,9 @@ pub(super) fn resolve_anchor_index<'a>(
             return (0..end).find(|&i| row_id(i).as_ref() == anchor_id);
         }
     };
-    let top_pinned = first == 0 && last.saturating_add(1) < count;
-    let bottom_pinned = last.saturating_add(1) == count && first > 0;
-    let window_len = last - first + 1;
-    if window_len <= MAX_ANCHOR_PROBES {
-        return if top_pinned {
-            (first..=last).find(|&i| row_id(i).as_ref() == anchor_id)
-        } else if bottom_pinned {
-            (first..=last).rev().find(|&i| row_id(i).as_ref() == anchor_id)
-        } else {
-            probe_radial(anchor_id, first, last, MAX_ANCHOR_PROBES, row_id)
-        };
-    }
-    // Wide window (> 512 rows): partition into three disjoint bands — top edge (128), interior
-    // midpoint radial (256), and bottom edge (128) — totaling <= 512 deduplicated probes.
-    let top_end = first + EDGE_ANCHOR_PROBES;
-    let bot_start = last + 1 - EDGE_ANCHOR_PROBES;
-    let probe_top = || (first..top_end).find(|&i| row_id(i).as_ref() == anchor_id);
-    let probe_bot = || (bot_start..=last).rev().find(|&i| row_id(i).as_ref() == anchor_id);
-    let probe_mid = || probe_radial(anchor_id, top_end, bot_start - 1, MID_ANCHOR_PROBES, row_id);
-    if top_pinned {
-        probe_top().or_else(probe_mid).or_else(probe_bot)
-    } else if bottom_pinned {
-        probe_bot().or_else(probe_mid).or_else(probe_top)
-    } else {
-        probe_mid().or_else(probe_top).or_else(probe_bot)
-    }
+    let visible = estimated_visible_rows(viewport_h, row_h, count);
+    let est_top = estimate_viewport_top(first, last, count, visible, overscan);
+    probe_radial_from(anchor_id, est_top, first, last, MAX_ANCHOR_PROBES, row_id)
 }
 
 pub(super) fn sample_row_range(
@@ -294,34 +335,20 @@ pub(super) fn sample_row_range(
     built_window: Option<(usize, usize)>,
     viewport_h: f32,
     row_h: f32,
+    overscan: f32,
 ) -> Range<usize> {
     if count <= FULL_SCAN_LIMIT {
         return 0..count;
     }
-    let row_h = if row_h.is_finite() && row_h > 0.0 { row_h } else { 28.0 };
-    let visible = if viewport_h.is_finite() && viewport_h > 0.0 {
-        let raw = (viewport_h / row_h).ceil();
-        if raw.is_finite() {
-            raw.clamp(1.0, FULL_SCAN_LIMIT as f32) as usize
-        } else {
-            FULL_SCAN_LIMIT
-        }
-    } else {
-        32
-    };
+    let visible_est = estimated_visible_rows(viewport_h, row_h, count);
+    let visible = visible_est.min(FULL_SCAN_LIMIT);
     let span = visible.saturating_add(2usize.saturating_mul(WINDOW_MARGIN)).min(FULL_SCAN_LIMIT);
+    let before = WINDOW_MARGIN.min(span.saturating_sub(visible));
     let start = if let Some(anchor) = anchor_idx {
-        let before = WINDOW_MARGIN.min(span.saturating_sub(visible));
         anchor.saturating_sub(before).min(count.saturating_sub(span))
     } else if let Some((first, last)) = built_window {
-        if first == 0 && last.saturating_add(1) < count {
-            0
-        } else if last.saturating_add(1) == count && first > 0 {
-            count.saturating_sub(span)
-        } else {
-            let mid = first + (last - first) / 2;
-            mid.saturating_sub(span / 2).min(count.saturating_sub(span))
-        }
+        let est_top = estimate_viewport_top(first, last, count, visible_est, overscan);
+        est_top.saturating_sub(before).min(count.saturating_sub(span))
     } else {
         0
     };
@@ -452,16 +479,19 @@ impl<S: 'static> Table<S> {
             (resolve_tree_column_index(&visible, self.core.tree_column.as_deref()) == idx)
                 .then_some(self.core.tree_indent)
         });
+        let overscan = self.core.resolved_overscan();
         let target = FitTarget {
             style,
             sort_chevron_w: k.text_size(14.0).ceil(),
             has_custom_header,
             tree_indent,
             rows_path: None,
+            overscan,
         };
         let count = (self.handlers.len)(s);
         let row_h = if state.row_height > 0.0 { state.row_height } else { style.row_height };
-        let range = sample_row_range(count, None, state.built_row_window(count), state.viewport, row_h);
+        let range =
+            sample_row_range(count, None, state.built_row_window(count), state.viewport, row_h, overscan);
         Some(measure_column_with_range(
             s,
             col,

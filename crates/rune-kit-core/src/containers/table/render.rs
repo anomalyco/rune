@@ -210,6 +210,7 @@ pub(super) fn header_row(
     bind: &dyn TableBind,
     tree: Option<&TreeVisuals>,
     rows_path: Option<&Rc<str>>,
+    overscan: f32,
     custom_header: &mut dyn FnMut(&str) -> Option<El>,
 ) -> El {
     let (columns, sizes) = (&layout.columns, &layout.sizes);
@@ -292,6 +293,7 @@ pub(super) fn header_row(
                 has_custom_header: is_custom,
                 tree_indent: tree.filter(|tv| tv.column_index == j).map(|tv| tv.indent),
                 rows_path: rows_path.cloned(),
+                overscan,
             };
             cell = cell.child(resize_handle(c.clone(), next, fit_target, style.rule, j == last, bind));
         } else if j != last {

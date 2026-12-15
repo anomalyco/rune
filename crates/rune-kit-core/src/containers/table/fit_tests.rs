@@ -571,18 +571,18 @@ fn virtual_100k_rows_fits_visible_window_on_same_frame_in_bounded_cell_and_row_i
 
 #[test]
 fn anchor_lookup_never_scans_unbounded_and_tiny_row_height_clamps_without_overflow() {
-    // Large-overscan built window (2,001 rows): anchor near midpoint resolves quickly, while a
-    // miss stays strictly bounded (<= 512 row_id probes) without truncating the tracked range.
+    // Large-overscan interior window (2,001 rows): anchor near estimated top resolves quickly,
+    // while a miss stays strictly bounded (<= 512 row_id probes) without truncating built_window.
     let probes = StdCell::new(0usize);
-    let hit = resolve_anchor_index("r-50005", Some((49_000, 51_000)), 100_000, &|i| {
+    let hit = resolve_anchor_index("r-49965", Some((49_000, 51_000)), 100_000, 80.0 * 28.0, 28.0, 8.0, &|i| {
         probes.set(probes.get() + 1);
         Cow::Owned(format!("r-{i}"))
     });
-    assert_eq!(hit, Some(50_005));
-    assert!(probes.get() <= 20, "near-midpoint anchor should resolve quickly, got {}", probes.get());
+    assert_eq!(hit, Some(49_965));
+    assert!(probes.get() <= 20, "near-viewport anchor should resolve quickly, got {}", probes.get());
 
     probes.set(0);
-    let miss = resolve_anchor_index("missing", Some((49_000, 51_000)), 100_000, &|i| {
+    let miss = resolve_anchor_index("missing", Some((49_000, 51_000)), 100_000, 80.0 * 28.0, 28.0, 8.0, &|i| {
         probes.set(probes.get() + 1);
         Cow::Owned(format!("r-{i}"))
     });
@@ -590,61 +590,57 @@ fn anchor_lookup_never_scans_unbounded_and_tiny_row_height_clamps_without_overfl
     assert!(probes.get() <= 512, "large-overscan anchor miss must probe <= 512 rows, got {}", probes.get());
 
     probes.set(0);
-    let miss_no_window = resolve_anchor_index("missing", None, 100_000, &|i| {
+    let miss_no_window = resolve_anchor_index("missing", None, 100_000, 240.0, 28.0, 2.0, &|i| {
         probes.set(probes.get() + 1);
         Cow::Owned(format!("r-{i}"))
     });
     assert_eq!(miss_no_window, None);
     assert!(probes.get() <= 512, "unbuilt anchor miss must probe <= 512 rows, got {}", probes.get());
 
-    // Edge-pinned asymmetric overscan windows (top 0..720 and bottom 9280..10000): anchor lookup
-    // hits the pinned edge immediately and fallback sampling covers the visible edge, not midpoint.
-    probes.set(0);
-    assert_eq!(
-        resolve_anchor_index("r-0", Some((0, 719)), 10_000, &|i| {
-            probes.set(probes.get() + 1);
-            Cow::Owned(format!("r-{i}"))
-        }),
-        Some(0)
-    );
-    assert!(probes.get() <= 2, "top-pinned anchor 0 must resolve immediately, got {}", probes.get());
-    let top_fallback = sample_row_range(10_000, None, Some((0, 719)), 80.0 * 28.0, 28.0);
-    assert_eq!(top_fallback.start, 0, "top-pinned fallback must start at row 0: {top_fallback:?}");
-    assert!(top_fallback.contains(&0) && top_fallback.contains(&79));
-
-    probes.set(0);
-    assert_eq!(
-        resolve_anchor_index("r-9920", Some((9_280, 9_999)), 10_000, &|i| {
-            probes.set(probes.get() + 1);
-            Cow::Owned(format!("r-{i}"))
-        }),
-        Some(9_920)
-    );
-    assert!(probes.get() <= 128, "bottom-pinned anchor must resolve in bottom edge band, got {}", probes.get());
-    let bot_fallback = sample_row_range(10_000, None, Some((9_280, 9_999)), 80.0 * 28.0, 28.0);
-    assert_eq!(bot_fallback.end, 10_000, "bottom-pinned fallback must reach end of list: {bot_fallback:?}");
-    assert!(bot_fallback.contains(&9_920) && bot_fallback.contains(&9_999));
+    // Asymmetric overscan (vis=80, overscan=8.0 -> ov=640): exact viewport top at anchor=0
+    // (0..720), partially-clipped top anchor=200 (0..920), and near-bottom anchor=4920 (4280..5000).
+    for (anchor, win, count) in [
+        (0usize, (0usize, 719usize), 5_000usize),
+        (200, (0, 919), 5_000),
+        (4_920, (4_280, 4_999), 5_000),
+    ] {
+        probes.set(0);
+        let key = format!("r-{anchor}");
+        assert_eq!(
+            resolve_anchor_index(&key, Some(win), count, 80.0 * 28.0, 28.0, 8.0, &|i| {
+                probes.set(probes.get() + 1);
+                Cow::Owned(format!("r-{i}"))
+            }),
+            Some(anchor)
+        );
+        assert!(probes.get() <= 2, "anchor={anchor} must resolve immediately, got {} probes", probes.get());
+        let fallback = sample_row_range(count, None, Some(win), 80.0 * 28.0, 28.0, 8.0);
+        assert!(fallback.contains(&anchor), "anchor={anchor} must be inside fallback {fallback:?}");
+        assert!(fallback.len() <= 128);
+    }
 
     // Tiny positive row_height values saturate/clamp cleanly without usize::MAX overflow.
     for tiny in [f32::MIN_POSITIVE, 1e-30, 1e-12] {
-        let r = sample_row_range(100_000, None, Some((49_980, 50_024)), 240.0, tiny);
+        let r = sample_row_range(100_000, None, Some((49_980, 50_024)), 240.0, tiny, 2.0);
         assert!(r.len() <= 128, "tiny row_height={tiny}: len={}", r.len());
-        assert!(r.contains(&50_002), "tiny row_height={tiny}: range {r:?} must center on midpoint 50,002");
+        assert!(r.contains(&50_002), "tiny row_height={tiny}: range {r:?} must cover visible rows");
     }
 }
 
 #[test]
-fn top_edge_large_asymmetric_overscan_fits_row_zero_for_measure_and_double_click() {
-    const WIDE_ROW0: &str = "row-0-asymmetric-overscan-edge-regression-wide-telemetry-payload";
+fn asymmetric_large_overscan_fits_row_zero_and_scrolled_anchor_200_within_bounded_probes() {
+    const WIDE_TEXT: &str = "asymmetric-overscan-edge-regression-wide-telemetry-payload-value";
 
     struct EdgeApp {
         table: TableState,
+        table_h: f32,
+        wide_row: usize,
         row_id_calls: Rc<StdCell<usize>>,
         hook_row_ids: Option<usize>,
         fits: Vec<(String, ColumnFit)>,
     }
 
-    fn build_edge_table(row_id_calls: Rc<StdCell<usize>>) -> Table<EdgeApp> {
+    fn build_edge_table(wide_row: usize, row_id_calls: Rc<StdCell<usize>>) -> Table<EdgeApp> {
         Table::new(
             |s: &EdgeApp| &s.table,
             |s: &mut EdgeApp| &mut s.table,
@@ -657,9 +653,9 @@ fn top_edge_large_asymmetric_overscan_fits_row_zero_for_measure_and_double_click
         .virtual_overscan(8.0, 0.25)
         .column(TableColumn::new("msg", "Message").width(80.0).min(48.0).max(600.0))
         .column(TableColumn::new("val", "Value").width(80.0))
-        .cell(|_: &EdgeApp, i, col| {
-            if col == "msg" && i == 0 {
-                Cell::text(WIDE_ROW0)
+        .cell(move |_: &EdgeApp, i, col| {
+            if col == "msg" && i == wide_row {
+                Cell::text(WIDE_TEXT)
             } else {
                 Cell::text("x")
             }
@@ -671,65 +667,80 @@ fn top_edge_large_asymmetric_overscan_fits_row_zero_for_measure_and_double_click
         })
     }
 
+    fn edge_view(s: &EdgeApp, _: &mut Cx<EdgeApp>) -> El {
+        let k = Kit::neutral(true);
+        col().size(700.0, s.table_h).child(
+            build_edge_table(s.wide_row, s.row_id_calls.clone())
+                .build(s, &k)
+                .h(s.table_h),
+        )
+    }
+
     let k = Kit::neutral(true);
     let style = TableStyle::from_kit(&k);
-    // 80 visible rows + header so 8x overscan mounts ~720 rows (0..~720, midpoint ~359).
+    // 80 visible rows + header so 8x overscan mounts ~720 rows at row 0 and ~920 rows at row 200.
     let table_h = style.header_height + 80.0 * style.row_height;
+    let want_min = 2.0 * style.cell_pad + rune::text::measure(WIDE_TEXT, &[], style.font, None).0.ceil();
 
-    let mut rt = Runtime::new(
-        EdgeApp {
-            table: TableState::new(),
-            row_id_calls: Rc::new(StdCell::new(0)),
-            hook_row_ids: None,
-            fits: Vec::new(),
-        },
-        move |s: &EdgeApp, _: &mut Cx<EdgeApp>| {
-            let k = Kit::neutral(true);
-            col().size(700.0, table_h).child(
-                build_edge_table(s.row_id_calls.clone())
-                    .build(s, &k)
-                    .h(table_h),
-            )
-        },
-        (700.0, table_h),
-        Env::new(true, 1.0),
-    );
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
+    for target_anchor in [0usize, 200usize] {
+        let mut rt = Runtime::new(
+            EdgeApp {
+                table: TableState::new(),
+                table_h,
+                wide_row: target_anchor,
+                row_id_calls: Rc::new(StdCell::new(0)),
+                hook_row_ids: None,
+                fits: Vec::new(),
+            },
+            edge_view,
+            (700.0, table_h),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
 
-    let want_min = 2.0 * style.cell_pad + rune::text::measure(WIDE_ROW0, &[], style.font, None).0.ceil();
+        if target_anchor > 0 {
+            let y = target_anchor as f32 * style.row_height;
+            rt.update(move |_, tx| tx.scroll_to_instant("table/viewport", 0.0, y));
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+        }
 
-    // 1. Direct `measure_column_fit` anchors at top edge (row 0), not midpoint (~359).
-    rt.state.row_id_calls.set(0);
-    let direct = build_edge_table(rt.state.row_id_calls.clone())
-        .measure_column_fit(&rt.state, &k, "msg")
-        .expect("direct top-edge fit");
-    assert_eq!(rt.state.row_id_calls.get(), 0);
-    assert!(
-        direct.suggested >= want_min,
-        "direct measure_column_fit ({}) must include row 0 under 8x overscan ({want_min})",
-        direct.suggested
-    );
+        // 1. Direct `measure_column_fit` estimates viewport top from overscan and fits `target_anchor`.
+        rt.state.row_id_calls.set(0);
+        let direct = build_edge_table(target_anchor, rt.state.row_id_calls.clone())
+            .measure_column_fit(&rt.state, &k, "msg")
+            .expect("direct asymmetric overscan fit");
+        assert_eq!(rt.state.row_id_calls.get(), 0);
+        assert!(
+            direct.suggested >= want_min,
+            "anchor={target_anchor}: direct measure_column_fit ({}) must cover wide row ({want_min})",
+            direct.suggested
+        );
 
-    // 2. Double-click fit resolves anchor 0 within <= 512 row_id probes and fits row 0 on the same frame.
-    rt.state.row_id_calls.set(0);
-    let h = handle_rect(&rt, "Resize Message");
-    let (x, y) = (h[0] + h[2] * 0.5, h[1] + h[3] * 0.5);
-    for _ in 0..2 {
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        // 2. Double-click fit resolves `target_anchor` within <= 512 row_id probes on the same frame.
+        rt.state.row_id_calls.set(0);
+        let h = handle_rect(&rt, "Resize Message");
+        let (x, y) = (h[0] + h[2] * 0.5, h[1] + h[3] * 0.5);
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        }
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.fits.len(), 1, "anchor={target_anchor}: fit ran on same frame");
+        let hook_probes = rt.state.hook_row_ids.expect("fit hook ran");
+        assert!(
+            hook_probes <= 512,
+            "anchor={target_anchor}: lookup must use <= 512 row_id probes, got {hook_probes}"
+        );
+        assert!(
+            rt.state.fits[0].1.suggested >= want_min,
+            "anchor={target_anchor}: double-click fit ({}) must cover wide row ({want_min})",
+            rt.state.fits[0].1.suggested
+        );
+        let row_el = find_all(&rt, |e| e.text.as_deref() == Some(WIDE_TEXT));
+        assert_eq!(row_el.len(), 1, "anchor={target_anchor}: wide row mounted in viewport");
+        assert!(!row_el[0].text_cut, "anchor={target_anchor}: wide row must not truncate after fit");
     }
-    rt.frame(0.0);
-
-    assert_eq!(rt.state.fits.len(), 1);
-    let hook_probes = rt.state.hook_row_ids.expect("fit hook ran");
-    assert!(hook_probes <= 512, "top-edge anchor lookup must use <= 512 row_id probes, got {hook_probes}");
-    assert!(
-        rt.state.fits[0].1.suggested >= want_min,
-        "double-click fit ({}) must cover row 0 ({want_min})",
-        rt.state.fits[0].1.suggested
-    );
-    let row0 = find_all(&rt, |e| e.text.as_deref() == Some(WIDE_ROW0));
-    assert_eq!(row0.len(), 1, "row 0 mounted in viewport");
-    assert!(!row0[0].text_cut, "row 0 must not truncate after top-edge fit");
 }

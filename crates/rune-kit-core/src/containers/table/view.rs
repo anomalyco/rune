@@ -359,6 +359,10 @@ impl TableCore {
         self.style.unwrap_or_else(|| TableStyle::from_kit(k))
     }
 
+    pub(super) fn resolved_overscan(&self) -> f32 {
+        self.virtual_overscan.map_or(super::fit::DEFAULT_OVERSCAN, |(o, _)| o)
+    }
+
     fn header(
         self,
         state: &TableState,
@@ -368,12 +372,13 @@ impl TableCore {
         custom_header: &mut dyn FnMut(&str) -> Option<El>,
     ) -> El {
         let style = self.style.unwrap_or_else(|| TableStyle::from_kit(k));
+        let overscan = self.resolved_overscan();
         let layout = Layout::new(self.columns, state);
         let plan = ColumnPlan::all(&layout.columns);
         let tree = has_nesting.then(|| {
             tree::resolve_tree_visuals(k, &layout.columns, self.tree_column.as_deref(), self.tree_indent)
         });
-        header_row(k, state, &layout, &plan, &style, bind, tree.as_ref(), None, custom_header)
+        header_row(k, state, &layout, &plan, &style, bind, tree.as_ref(), None, overscan, custom_header)
     }
 
     fn build(self, state: &TableState, count: usize, k: &Kit, bind: &dyn TableBind, has_nesting: bool, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
@@ -418,7 +423,8 @@ impl TableCore {
             };
             Rc::from(p)
         });
-        let header = header_row(k, state, &layout, &plan, &style, bind, tree.as_ref(), rows_path.as_ref(), custom_header);
+        let overscan = virtual_overscan.map_or(super::fit::DEFAULT_OVERSCAN, |(o, _)| o);
+        let header = header_row(k, state, &layout, &plan, &style, bind, tree.as_ref(), rows_path.as_ref(), overscan, custom_header);
         let Layout { columns, sizes, .. } = layout;
         let rows_base = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(selectable_cells);
         let built_gen = state.next_built_gen();
