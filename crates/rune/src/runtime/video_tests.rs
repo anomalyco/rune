@@ -34,8 +34,14 @@ fn failures_draw_a_placeholder_and_stop_drawing() {
     let mut rt = crate::Runtime::new(v.clone(), view, (32.0, 18.0), crate::Env::new(true, 2.0));
     rt.frame(0.0);
     let PlayerState::Failed(message) = v.state() else { panic!("{:?}", v.state()) };
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media")))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
     assert!(message.contains("no such file"), "{message}");
+    #[cfg(target_os = "ios")]
+    if crate::video::IOS_MEDIA_ENABLED {
+        assert!(message.contains("no such file"), "{message}");
+    } else {
+        assert_eq!(message, "video playback isn't supported on this platform yet");
+    }
     #[cfg(target_os = "linux")]
     assert!(
         message.contains("no such file") || message.contains("GStreamer runtime library"),
@@ -75,16 +81,27 @@ fn seek_fast_and_is_seeking_work_through_rune_reexport_and_keep_idle_paused_wind
     v.seek_fast(0.6);
     assert!(!v.is_seeking(), "headless runs report is_seeking() == false");
     rt.frame(0.0);
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media")))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
     {
+        assert_eq!(v.state(), PlayerState::Ready);
+        assert!((v.time() - 0.6).abs() < 1e-6, "{}", v.time());
+        assert!(!rt.frame(0.2), "a paused clip after seek_fast requests no frames");
+    }
+    #[cfg(target_os = "ios")]
+    if crate::video::IOS_MEDIA_ENABLED {
         assert_eq!(v.state(), PlayerState::Ready);
         assert!((v.time() - 0.6).abs() < 1e-6, "{}", v.time());
         assert!(!rt.frame(0.2), "a paused clip after seek_fast requests no frames");
     }
     v.seek(0.3);
     rt.frame(0.0);
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media")))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
     {
+        assert!((v.time() - 0.3).abs() < 1e-6, "{}", v.time());
+        assert!(!v.is_seeking());
+    }
+    #[cfg(target_os = "ios")]
+    if crate::video::IOS_MEDIA_ENABLED {
         assert!((v.time() - 0.3).abs() < 1e-6, "{}", v.time());
         assert!(!v.is_seeking());
     }
@@ -110,7 +127,7 @@ fn assert_ready_frame_step(v: &Video, rt: &mut crate::Runtime<Video>) {
     assert!((v.presented_time().unwrap() - 0.5).abs() < 1e-3, "{:?}", v.presented_time());
 }
 
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media"))))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"))))]
 fn assert_unavailable_frame_step(v: &Video) {
     assert_eq!(v.frame_duration(), None);
     assert_eq!(v.presented_time(), None);
@@ -125,8 +142,14 @@ fn frame_duration_presented_time_and_step_work_through_rune_reexport() {
     assert_eq!(v.presented_time(), None);
     let mut rt = crate::Runtime::new(v.clone(), view, (32.0, 18.0), crate::Env::new(true, 2.0));
     rt.frame(0.0);
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media")))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
     assert_ready_frame_step(&v, &mut rt);
+    #[cfg(target_os = "ios")]
+    if crate::video::IOS_MEDIA_ENABLED {
+        assert_ready_frame_step(&v, &mut rt);
+    } else {
+        assert_unavailable_frame_step(&v);
+    }
     #[cfg(target_os = "linux")]
     match v.state() {
         PlayerState::Ready => assert_ready_frame_step(&v, &mut rt),
@@ -158,10 +181,20 @@ fn thumbnails_reexport_paints_via_pixels_fit_and_keeps_idle_window_still() {
     assert!(strip.is_done());
     assert_eq!(strip.len(), 2);
 
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media")))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
     for frame in strip.frames() {
         assert!(frame.is_ready(), "{:?}", frame.error());
         assert_eq!(frame.size(), Some((64, 36)));
+    }
+    #[cfg(target_os = "ios")]
+    for frame in strip.frames() {
+        if crate::video::IOS_MEDIA_ENABLED {
+            assert!(frame.is_ready(), "{:?}", frame.error());
+            assert_eq!(frame.size(), Some((64, 36)));
+        } else {
+            assert!(!frame.is_ready());
+            assert!(frame.error().is_some());
+        }
     }
     #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media"))))]
     for frame in strip.frames() {

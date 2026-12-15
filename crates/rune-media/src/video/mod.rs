@@ -382,6 +382,11 @@ pub fn playback_enabled() -> bool {
     PLAYBACK_GATE.is_enabled()
 }
 
+/// Whether this build includes the iOS AVFoundation media backend (`ios-media`).
+#[cfg(target_os = "ios")]
+#[doc(hidden)]
+pub const IOS_MEDIA_ENABLED: bool = cfg!(feature = "ios-media");
+
 #[cfg(target_os = "linux")]
 pub(crate) fn note_surface_submitted(shared: &Shared, frame_id: u64) {
     linux::note_surface_submitted(shared, frame_id);
