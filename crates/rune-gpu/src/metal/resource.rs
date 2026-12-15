@@ -5,9 +5,7 @@
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 
 use objc2_foundation::NSRange;
 #[cfg(debug_assertions)]
