@@ -21,7 +21,7 @@ impl OverlayCore {
             let _prewarm = panel.prewarm();
             self.dirty = true;
             self.draw_frame(app, None, true);
-            if let Some(gpu) = &self.gpu { rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok(); }
+            if let Some(gpu) = &self.gpu { rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok(); }
             let _ = self.poll_terminal_gpu_loss(app);
             return;
         }
@@ -33,10 +33,10 @@ impl OverlayCore {
         if self.poll_device_for_terminal_loss(app) { return; }
         let (enc, _target) = {
             let (Some(renderer), Some(gpu)) = (&mut self.renderer, &self.gpu) else { return };
-            let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("overlay prewarm"), size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-                format: renderer.format(), usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+            let target = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
+                label: Some("overlay prewarm"), size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2,
+                format: renderer.format(), usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
             });
             let view = target.create_view(&Default::default());
             let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -53,7 +53,7 @@ impl OverlayCore {
         if self.poll_device_for_terminal_loss(app) { return; }
         if let (Some(renderer), Some(gpu)) = (&mut self.renderer, &self.gpu) {
             renderer.submit(&gpu.queue, enc);
-            rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
         }
         let _ = self.poll_terminal_gpu_loss(app);
     }

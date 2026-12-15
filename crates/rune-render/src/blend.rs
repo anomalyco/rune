@@ -2,114 +2,114 @@
 
 use crate::{Blend, BlendMode};
 
-const PREMUL_ALPHA_OVER: wgpu::BlendComponent = wgpu::BlendComponent {
-    src_factor: wgpu::BlendFactor::One,
-    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-    operation: wgpu::BlendOperation::Add,
+const PREMUL_ALPHA_OVER: rune_gpu::BlendComponent = rune_gpu::BlendComponent {
+    src_factor: rune_gpu::BlendFactor::One,
+    dst_factor: rune_gpu::BlendFactor::OneMinusSrcAlpha,
+    operation: rune_gpu::BlendOperation::Add,
 };
 
 /// Fixed-function [`wgpu::BlendState`] preset for a premultiplied [`BlendMode`].
-pub fn blend_mode_state(mode: BlendMode) -> wgpu::BlendState {
+pub fn blend_mode_state(mode: BlendMode) -> rune_gpu::BlendState {
     match mode {
-        BlendMode::Normal => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        BlendMode::Normal => rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         BlendMode::PlusLighter => {
-            let add = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
+            let add = rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::One,
+                dst_factor: rune_gpu::BlendFactor::One,
+                operation: rune_gpu::BlendOperation::Add,
             };
-            wgpu::BlendState {
+            rune_gpu::BlendState {
                 color: add,
                 alpha: add,
             }
         }
-        BlendMode::Multiply => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Dst,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
+        BlendMode::Multiply => rune_gpu::BlendState {
+            color: rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::Dst,
+                dst_factor: rune_gpu::BlendFactor::OneMinusSrcAlpha,
+                operation: rune_gpu::BlendOperation::Add,
             },
             alpha: PREMUL_ALPHA_OVER,
         },
-        BlendMode::Screen => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                operation: wgpu::BlendOperation::Add,
+        BlendMode::Screen => rune_gpu::BlendState {
+            color: rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::One,
+                dst_factor: rune_gpu::BlendFactor::OneMinusSrc,
+                operation: rune_gpu::BlendOperation::Add,
             },
             alpha: PREMUL_ALPHA_OVER,
         },
-        BlendMode::Darken => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Min,
+        BlendMode::Darken => rune_gpu::BlendState {
+            color: rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::One,
+                dst_factor: rune_gpu::BlendFactor::One,
+                operation: rune_gpu::BlendOperation::Min,
             },
             alpha: PREMUL_ALPHA_OVER,
         },
-        BlendMode::Lighten => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Max,
+        BlendMode::Lighten => rune_gpu::BlendState {
+            color: rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::One,
+                dst_factor: rune_gpu::BlendFactor::One,
+                operation: rune_gpu::BlendOperation::Max,
             },
             alpha: PREMUL_ALPHA_OVER,
         },
         BlendMode::DstOver => {
-            let c = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
+            let c = rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: rune_gpu::BlendFactor::One,
+                operation: rune_gpu::BlendOperation::Add,
             };
-            wgpu::BlendState { color: c, alpha: c }
+            rune_gpu::BlendState { color: c, alpha: c }
         }
-        BlendMode::SrcAtop => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::DstAlpha,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
+        BlendMode::SrcAtop => rune_gpu::BlendState {
+            color: rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::DstAlpha,
+                dst_factor: rune_gpu::BlendFactor::OneMinusSrcAlpha,
+                operation: rune_gpu::BlendOperation::Add,
             },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
+            alpha: rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::Zero,
+                dst_factor: rune_gpu::BlendFactor::One,
+                operation: rune_gpu::BlendOperation::Add,
             },
         },
         BlendMode::DstOut => {
-            let c = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
+            let c = rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::Zero,
+                dst_factor: rune_gpu::BlendFactor::OneMinusSrcAlpha,
+                operation: rune_gpu::BlendOperation::Add,
             };
-            wgpu::BlendState { color: c, alpha: c }
+            rune_gpu::BlendState { color: c, alpha: c }
         }
         BlendMode::Xor => {
-            let c = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
+            let c = rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: rune_gpu::BlendFactor::OneMinusSrcAlpha,
+                operation: rune_gpu::BlendOperation::Add,
             };
-            wgpu::BlendState { color: c, alpha: c }
+            rune_gpu::BlendState { color: c, alpha: c }
         }
         BlendMode::SrcIn => {
-            let c = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::DstAlpha,
-                dst_factor: wgpu::BlendFactor::Zero,
-                operation: wgpu::BlendOperation::Add,
+            let c = rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::DstAlpha,
+                dst_factor: rune_gpu::BlendFactor::Zero,
+                operation: rune_gpu::BlendOperation::Add,
             };
-            wgpu::BlendState { color: c, alpha: c }
+            rune_gpu::BlendState { color: c, alpha: c }
         }
         BlendMode::DstIn => {
-            let c = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::SrcAlpha,
-                operation: wgpu::BlendOperation::Add,
+            let c = rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::Zero,
+                dst_factor: rune_gpu::BlendFactor::SrcAlpha,
+                operation: rune_gpu::BlendOperation::Add,
             };
-            wgpu::BlendState { color: c, alpha: c }
+            rune_gpu::BlendState { color: c, alpha: c }
         }
     }
 }
 
-pub fn blend_state(blend: Blend) -> wgpu::BlendState {
+pub fn blend_state(blend: Blend) -> rune_gpu::BlendState {
     blend_mode_state(BlendMode::from(blend))
 }

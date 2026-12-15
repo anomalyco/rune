@@ -40,7 +40,7 @@ fn render_cpu_rt<S: 'static>(rt: &mut Runtime<S>, w: u32, h: u32, clear: [f32; 4
 }
 
 fn render_gpu_rt<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, w: u32, h: u32, clear: [f32; 4]) -> Vec<u8> {
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(true);
     let core = rt.core_mut();
@@ -288,7 +288,7 @@ fn gpu_filtered_backdrop_blur_matches_cpu_boot_on_opaque_and_alpha_modifying_mat
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
-    use wgpu::naga::{
+    use naga::{
         Binding, TypeInner, front::wgsl, proc::Layouter,
         valid::{Capabilities, ValidationFlags, Validator},
     };
@@ -415,7 +415,7 @@ fn backdrop_filter_pipelines_cache_in_device_cache_and_survive_idle_shader_drop(
 
     // Cache-bypassed Classic renderer must compile WGSL against its Classic layout, never Windfoil DXBC.
     crate::render::pipelines::cache::without_cache(|| {
-        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
         let classic = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
         let mut classic_filter = crate::render::backdrop_blur::filter::BackdropFilterGpu::new(
             &gpu.device,

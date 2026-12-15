@@ -161,7 +161,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         && !l.compositor_forces_whole_present()
         && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
         // SAFETY: only names the rectangles the next present changed.
-        && let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() }
+        && let Some(hal) = unsafe { surface.as_hal::<rune_gpu::hal::api::Dx12>() }
     {
         if let Some([left, top, right, bottom]) = coalesce_dx12_present_rects(rects.as_slice()) {
             hal.set_present_rects(&[windows::Win32::Foundation::RECT {
@@ -346,7 +346,7 @@ pub(in crate::window::host) fn submit_and_present_window(
     #[cfg(target_os = "windows")]
     if matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. })
         && idle_wait.wait_live(
-            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()),
             || gpu.is_lost(),
         )
         && let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode)
@@ -379,7 +379,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. }),
         l.native.mode.handover().map(|h| h.generation()),
         || {
-            let poll = wgpu::PollType::Wait { submission_index: Some(frame_submission.clone()), timeout: None };
+            let poll = rune_gpu::PollType::Wait { submission_index: Some(frame_submission.clone()), timeout: None };
             idle_wait.wait_submission_live(|| rune_gpu::health::poll(&gpu.device, poll), || gpu.is_lost())
         },
     ) && let Some(handover) = l.native.mode.handover()
@@ -391,7 +391,7 @@ pub(in crate::window::host) fn submit_and_present_window(
     #[cfg(target_os = "windows")]
     let drag_exit_completed = if l.native.resize_sync.is_leaving() {
         Some(idle_wait.wait_live(
-            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()),
             || gpu.is_lost(),
         ))
     } else {
@@ -410,7 +410,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         }
     } else if !l.first_frame.ready()
         && idle_wait.wait_live(
-            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()),
             || gpu.is_lost(),
         )
     {
@@ -432,7 +432,7 @@ pub(in crate::window::host) fn submit_and_present_window(
             )
         }
         && idle_wait.wait_live(
-            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()),
             || gpu.is_lost(),
         )
     {
@@ -755,7 +755,7 @@ pub(in crate::window::host) struct FrameIdleWait {
     submission_ok: Option<bool>,
 }
 
-type PollOut = Result<wgpu::PollStatus, rune_gpu::health::PollFailed>;
+type PollOut = Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>;
 
 impl FrameIdleWait {
     fn latch_lost(&mut self) -> bool {

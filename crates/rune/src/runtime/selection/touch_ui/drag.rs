@@ -259,7 +259,7 @@ impl RuntimeCore {
             match handle {
                 Handle::Caret => {
                     e.set_caret(at);
-                    e.affinity = h.side;
+                    e.affinity = crate::text::affinity_from_parley(h.side);
                 }
                 Handle::Start => {
                     let fixed = fixed.min(e.text.len());

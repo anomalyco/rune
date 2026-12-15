@@ -402,9 +402,7 @@ impl TextSystem {
                         if proof_changed {
                             let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
                             (pl.id, pl.disjoint_spans, pl.span_proof) = (new_id, want_disjoint, want_proof);
-                            if let Some(lz) = pl.lazy.as_mut() && lz.cost_stats.0 == old_id {
-                                Rc::make_mut(lz).cost_stats.0 = new_id;
-                            }
+                            Lazy::roll_owner_id(&mut pl.lazy, old_id, new_id);
                         }
                         entry.value.clone()
                     };
@@ -432,9 +430,7 @@ impl TextSystem {
                 if let Some(pl) = Rc::get_mut(&mut pl_rc) {
                     let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
                     (pl.id, pl.disjoint_spans, pl.span_proof) = (new_id, want_disjoint, want_proof);
-                    if let Some(lz) = pl.lazy.as_mut() && lz.cost_stats.0 == old_id {
-                        Rc::make_mut(lz).cost_stats.0 = new_id;
-                    }
+                    Lazy::roll_owner_id(&mut pl.lazy, old_id, new_id);
                 } else {
                     pl_rc = Rc::new(pl_rc.with_span_proof(want_disjoint, want_proof));
                 }
@@ -583,13 +579,17 @@ impl TextSystem {
             k.set_metrics(width_top2, full_width_top2, exact_int_y);
             k.set_fallback_summary(Some(primary), next_unclean);
             k.cost_units.set(0);
+            k.cost_shaped.set(None);
         }
-        if let Some(lz) = pl.lazy.as_mut() && lz.cost_stats.0 == old_id {
-            Rc::make_mut(lz).cost_stats.0 = new_id;
+        if let Some(lz) = pl.lazy.as_mut() && lz.waiting_stats.0 == old_id {
+            Rc::make_mut(lz).waiting_stats.0 = new_id;
         }
-
-        let cost = pl_rc.cache_cost_fast();
-        if let Some(k) = pl_rc.keyed.as_ref() { k.cost_units.set(cost.min(u32::MAX as usize) as u32); }
+        let (cost, sb, sc, extra_bytes) = pl.cache_cost_parts();
+        if extra_bytes == 0 {
+            if let Some(lz) = pl.lazy.as_mut() { Rc::make_mut(lz).cost_stats = (new_id, sb, sc); }
+            if let Some(k) = pl.keyed.as_ref() { k.cost_shaped.set(Some((sb, sc))); }
+        }
+        if let Some(k) = pl.keyed.as_ref() { k.cost_units.set(cost.min(u32::MAX as usize) as u32); }
         let pl_whole = pl_rc.whole;
         self.paragraphs.insert(key, Entry::new(pl_rc.clone(), g, cost, pl_whole).with_promoted(was_promoted));
         if in_last { self.last_paragraphs = Some(pl_rc.clone()); }

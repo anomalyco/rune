@@ -23,15 +23,15 @@ fn solid_rgba(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
     c.repeat((w * h) as usize)
 }
 
-fn surface_config(width: u32, height: u32) -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+fn surface_config(width: u32, height: u32) -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width,
         height,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     }

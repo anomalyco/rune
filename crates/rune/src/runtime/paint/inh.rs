@@ -601,6 +601,9 @@ pub(in crate::runtime) fn store_inh_mod_in(mods: &mut Vec<InhMod>, parent_mod_id
     if let Some(off) = mods[start..].iter().rposition(|e| e.eq_bits(&m)) {
         return (start + off) as u32 + 1;
     }
+    if mods.is_empty() {
+        keep::reserve_twin_headroom(mods, 1, 32);
+    }
     mods.push(m);
     mods.len() as u32
 }

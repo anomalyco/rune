@@ -83,6 +83,10 @@ pub use ::wgpu::{
     ComputePassTimestampWrites,
     ComputePipeline,
     ComputePipelineDescriptor,
+    ContextBlasAabbGeometry,
+    ContextBlasBuildEntry,
+    ContextBlasGeometries,
+    ContextBlasTriangleGeometry,
     CooperativeMatrixProperties,
     CooperativeScalarType,
     CopyExternalImageDestInfo,
@@ -277,14 +281,27 @@ pub use ::wgpu::{
     wgt,
 };
 
+#[allow(deprecated)]
+pub use ::wgpu::VERTEX_STRIDE_ALIGNMENT;
+
 #[cfg(any(
     all(not(target_arch = "wasm32"), not(target_vendor = "apple")),
     all(target_vendor = "apple", feature = "wgpu-metal-fallback"),
+    all(target_arch = "wasm32", feature = "webgl"),
+    feature = "test-gpu-noop",
 ))]
-pub use ::wgpu::{hal, naga};
+pub use ::wgpu::{hal, naga, wgc};
+
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "metal-wgsl-compiler",
+    not(feature = "wgpu-metal-fallback"),
+    not(feature = "test-gpu-noop"),
+))]
+pub use ::naga;
 
 #[cfg(target_vendor = "apple")]
 pub use ::wgpu::custom;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub use ::wgpu::{CopyExternalImageSourceInfo, ExternalImageSource, web_sys};
+pub use ::wgpu::{CopyExternalImageSourceInfo, ExternalImageSource, web_sys, webgpu};

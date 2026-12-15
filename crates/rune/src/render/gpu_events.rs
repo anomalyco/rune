@@ -32,10 +32,10 @@ impl ReadyInstant {
     fn record_if(
         &self,
         draws_surfaces: bool,
-        backend: wgpu::Backend,
+        backend: rune_gpu::Backend,
         now: impl FnOnce() -> crate::time::Instant,
     ) -> bool {
-        if !draws_surfaces || backend == wgpu::Backend::Noop {
+        if !draws_surfaces || backend == rune_gpu::Backend::Noop {
             return false;
         }
         let mut recorded = false;
@@ -74,7 +74,7 @@ pub fn gpu_ready_instant() -> Option<crate::time::Instant> {
     READY_INSTANT.get()
 }
 
-pub(crate) fn record_ready(draws_surfaces: bool, backend: wgpu::Backend) {
+pub(crate) fn record_ready(draws_surfaces: bool, backend: rune_gpu::Backend) {
     let _ = READY_INSTANT.record_if(draws_surfaces, backend, crate::time::now);
 }
 
@@ -124,27 +124,27 @@ mod tests {
         assert_eq!(slot.get(), None);
 
         // Headless devices on real backends are ignored.
-        for backend in [wgpu::Backend::Dx12, wgpu::Backend::Vulkan, wgpu::Backend::Metal, wgpu::Backend::Gl, wgpu::Backend::BrowserWebGpu] {
+        for backend in [rune_gpu::Backend::Dx12, rune_gpu::Backend::Vulkan, rune_gpu::Backend::Metal, rune_gpu::Backend::Gl, rune_gpu::Backend::BrowserWebGpu] {
             assert!(!slot.record_if(false, backend, || t0));
             assert_eq!(slot.get(), None);
         }
 
         // Noop backend is ignored even when draws_surfaces is true.
-        assert!(!slot.record_if(true, wgpu::Backend::Noop, || t0));
+        assert!(!slot.record_if(true, rune_gpu::Backend::Noop, || t0));
         assert_eq!(slot.get(), None);
 
         // First real non-headless, non-Noop device wins and stays fixed across later recreations.
-        assert!(slot.record_if(true, wgpu::Backend::Dx12, || t1));
+        assert!(slot.record_if(true, rune_gpu::Backend::Dx12, || t1));
         assert_eq!(slot.get(), Some(t1));
-        assert!(!slot.record_if(true, wgpu::Backend::Vulkan, || t2));
+        assert!(!slot.record_if(true, rune_gpu::Backend::Vulkan, || t2));
         assert_eq!(slot.get(), Some(t1));
     }
 
     #[test]
     fn public_gpu_ready_instant_is_monotonic_and_stable_once_recorded() {
-        record_ready(true, wgpu::Backend::Dx12);
+        record_ready(true, rune_gpu::Backend::Dx12);
         let first = crate::gpu_ready_instant().expect("real surface device records gpu_ready_instant");
-        record_ready(true, wgpu::Backend::Vulkan);
+        record_ready(true, rune_gpu::Backend::Vulkan);
         assert_eq!(crate::gpu_ready_instant(), Some(first));
     }
 }

@@ -48,14 +48,14 @@ struct StageKey {
 struct GpuSurface {
     wp: u32,
     hp: u32,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     target: Offscreen,
     readback: crate::tooling::record::Readback<()>,
     alpha: Option<crate::render::surface_alpha::AlphaSurface>,
 }
 
 impl GpuSurface {
-    fn new(device: &wgpu::Device, wp: u32, hp: u32, format: wgpu::TextureFormat, transparent: bool) -> Self {
+    fn new(device: &rune_gpu::Device, wp: u32, hp: u32, format: rune_gpu::TextureFormat, transparent: bool) -> Self {
         let target = Offscreen::with_format(device, wp, hp, format);
         let readback = crate::tooling::record::Readback::new(device, &target, 1);
         let alpha = transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(device, format, (wp, hp)));
@@ -243,7 +243,7 @@ pub(super) fn run<S: 'static>(
 
     win.app.rt_mut().interaction_flush();
     writer.finish().map_err(StartError::Headless)?;
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
 
     if let Some(last) = shots.last() {
         let last_size = resolve_shot_size(&mut win, last.sizing, base).unwrap_or(default_size);
@@ -267,7 +267,7 @@ pub(super) fn run<S: 'static>(
 
 fn init_gpu_and_renderer(
     win: &mut HostedWindow,
-    target_format: wgpu::TextureFormat,
+    target_format: rune_gpu::TextureFormat,
 ) -> Result<(Arc<Gpu>, Renderer), StartError> {
     let features = win.app.compositor_features();
     match win.initial_gpu.take() {
@@ -443,10 +443,10 @@ fn settle_shot_frame(
 }
 
 fn sync_srgb_blend(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     renderer: &mut Renderer,
     rt: &mut crate::runtime::RuntimeCore,
-    target_format: &mut wgpu::TextureFormat,
+    target_format: &mut rune_gpu::TextureFormat,
     surface: &mut Option<GpuSurface>,
 ) {
     let rt_srgb = rt.srgb_blend();

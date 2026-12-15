@@ -74,6 +74,7 @@ pub mod caps {
     pub const APPROACH_MIN: f32 = 3.0;
 }
 
+mod cadence;
 #[path = "growth/pace.rs"]
 mod pace_mod;
 
@@ -467,21 +468,6 @@ impl GrowTrack {
     #[doc(hidden)]
     pub fn shut(&self) -> bool { matches!(self.motion, Motion::Fold { shut: true, .. }) }
 
-    /// Whether it climbs on a stream's pace.
-    #[doc(hidden)]
-    pub fn paced(&self) -> bool { matches!(self.pace, Pace::Climbing { .. }) }
-
-    /// Whether a finished streaming climb is handing off to a waiting zero-height row below it.
-    #[doc(hidden)]
-    pub fn superseded(&self) -> bool { matches!(self.pace, Pace::Climbing { superseded: true, .. }) }
-
-    #[doc(hidden)]
-    pub fn set_superseded(&mut self, superseded: bool) {
-        if let Pace::Climbing { superseded: s, .. } = &mut self.pace {
-            *s = !self.streaming && superseded;
-        }
-    }
-
     /// What a shut fold held has left: let go of its lift and of the shut flag that kept it.
     #[doc(hidden)]
     pub fn forget_folded(&mut self) {
@@ -549,7 +535,7 @@ impl GrowTrack {
             match &mut self.pace {
                 Pace::Rest => {
                     let restart = if self.h <= 1e-4 { pace::RESTART_DECAY } else { 0.0 };
-                    self.pace = Pace::Climbing { ended: 0.0, restart, active: 0.0, quiet: 0.0, superseded: false };
+                    self.pace = Pace::Climbing { ended: 0.0, restart, active: 0.0, quiet: 0.0, superseded: false, cadence: cadence::Cadence::Off };
                 }
                 Pace::Climbing { superseded, .. } => *superseded = false,
             }
@@ -745,6 +731,8 @@ impl GrowTrack {
     }
 }
 
+#[cfg(test)]
+mod cadence_tests;
 #[cfg(test)]
 mod tests;
 

@@ -15,7 +15,7 @@ pub(super) struct Printed {
     pub(super) silenced: bool,
 }
 
-pub(super) fn format_device_lost_message(reason: wgpu::DeviceLostReason, message: &str) -> String {
+pub(super) fn format_device_lost_message(reason: rune_gpu::DeviceLostReason, message: &str) -> String {
     if message.trim().is_empty() {
         format!("the GPU device was lost ({reason:?})")
     } else {
@@ -23,7 +23,7 @@ pub(super) fn format_device_lost_message(reason: wgpu::DeviceLostReason, message
     }
 }
 
-pub(super) fn report_device_lost(intentional_drop: bool, reason: wgpu::DeviceLostReason, message: &str) {
+pub(super) fn report_device_lost(intentional_drop: bool, reason: rune_gpu::DeviceLostReason, message: &str) {
     if intentional_drop {
         return;
     }
@@ -80,12 +80,12 @@ pub(super) fn print_once(printed: &Mutex<Printed>, message: String) {
 /// further ones are not shown. A scoped error (a `push_error_scope`, as `window::configure`
 /// uses) still goes to its scope first; this is the fallback for errors nothing else caught.
 pub(super) fn install_uncaptured_terminal(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     printed: Arc<Mutex<Printed>>,
     terminal: TerminalLatches,
     error_gen: Arc<AtomicU64>,
 ) {
-    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+    device.on_uncaptured_error(Arc::new(move |error: rune_gpu::Error| {
         error_gen.fetch_add(1, Ordering::Release);
         let message = error.to_string();
         // Only real DeviceLost/DeviceRemoved sets `callbacks.lost = true`. On an uncaptured
@@ -105,8 +105,8 @@ pub(super) fn install_uncaptured_terminal(
     }));
 }
 
-pub(super) fn log_uncaptured(device: &wgpu::Device, printed: Arc<Mutex<Printed>>, error_gen: Arc<AtomicU64>) {
-    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+pub(super) fn log_uncaptured(device: &rune_gpu::Device, printed: Arc<Mutex<Printed>>, error_gen: Arc<AtomicU64>) {
+    device.on_uncaptured_error(Arc::new(move |error: rune_gpu::Error| {
         error_gen.fetch_add(1, Ordering::Release);
         print_once(&printed, error.to_string());
     }));

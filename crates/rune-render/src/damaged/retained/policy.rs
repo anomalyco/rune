@@ -106,11 +106,11 @@ fn is_intel_pre_xe_name(name: &str) -> bool {
 ///
 /// Discrete GPUs, Apple Silicon GPUs (governed by [`RetainedDamagePolicy::AppleTbdr`]), and
 /// modern Intel Iris Xe / Arc GPUs return `false`.
-pub fn is_low_fill_rate_uma(info: &wgpu::AdapterInfo) -> bool {
-    if info.device_type == wgpu::DeviceType::Cpu || rune_gpu::present_policy::is_dx12_warp(info) {
+pub fn is_low_fill_rate_uma(info: &rune_gpu::AdapterInfo) -> bool {
+    if info.device_type == rune_gpu::DeviceType::Cpu || rune_gpu::present_policy::is_dx12_warp(info) {
         return true;
     }
-    if info.device_type != wgpu::DeviceType::IntegratedGpu {
+    if info.device_type != rune_gpu::DeviceType::IntegratedGpu {
         return false;
     }
     if info.vendor != rune_gpu::present_policy::INTEL_VENDOR_ID {
@@ -166,7 +166,7 @@ impl RetainedDamagePolicy {
 
     /// Selects the retained-damage policy for `adapter` (or [`Self::platform_default`] when
     /// detached).
-    pub fn for_adapter(adapter: Option<&wgpu::Adapter>) -> Self {
+    pub fn for_adapter(adapter: Option<&rune_gpu::Adapter>) -> Self {
         if USE_TBDR_RETAINED_GATE {
             return Self::AppleTbdr;
         }
@@ -177,14 +177,14 @@ impl RetainedDamagePolicy {
     }
 
     /// Selects the retained-damage policy for `info` on the current build target.
-    pub fn for_adapter_info(info: &wgpu::AdapterInfo) -> Self {
+    pub fn for_adapter_info(info: &rune_gpu::AdapterInfo) -> Self {
         Self::for_adapter_info_for_target(info, USE_TBDR_RETAINED_GATE, cfg!(target_os = "android"))
     }
 
     /// Pure policy selector parameterized by `use_apple_tbdr` so unit tests can verify Apple
     /// Silicon, `wasm32`, mobile TBDR, low-fill-rate UMA, and discrete/modern adapters on every
     /// host OS.
-    pub fn for_adapter_info_with(info: &wgpu::AdapterInfo, use_apple_tbdr: bool) -> Self {
+    pub fn for_adapter_info_with(info: &rune_gpu::AdapterInfo, use_apple_tbdr: bool) -> Self {
         Self::for_adapter_info_for_target(info, use_apple_tbdr, false)
     }
 
@@ -195,14 +195,14 @@ impl RetainedDamagePolicy {
     /// targets, mobile GPU detection is restricted to Vulkan/GLES backends so Windows DX12
     /// Snapdragon laptops stay on [`Self::Standard`].
     pub fn for_adapter_info_for_target(
-        info: &wgpu::AdapterInfo,
+        info: &rune_gpu::AdapterInfo,
         use_apple_tbdr: bool,
         is_android: bool,
     ) -> Self {
         if use_apple_tbdr {
             Self::AppleTbdr
         } else if is_android
-            || (matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Gl)
+            || (matches!(info.backend, rune_gpu::Backend::Vulkan | rune_gpu::Backend::Gl)
                 && rune_gpu::present_policy::is_mobile_gpu(info))
         {
             Self::MobileTbdr
@@ -215,7 +215,7 @@ impl RetainedDamagePolicy {
 
     /// Whether this policy skips retained-damage allocation completely for `(size, format)`.
     #[inline]
-    pub fn exceeds_cap_for(self, size: (u32, u32), format: wgpu::TextureFormat) -> bool {
+    pub fn exceeds_cap_for(self, size: (u32, u32), format: rune_gpu::TextureFormat) -> bool {
         match self {
             Self::AppleTbdr => RetainedSpec::exceeds_apple_tbdr_cap_for(size, format),
             Self::MobileTbdr => {
@@ -232,7 +232,7 @@ impl RetainedDamagePolicy {
     /// (`Standard` and `LowFillRateUma`) return `false`, keeping 2-frame priming and full-area
     /// partial reuse.
     #[inline]
-    pub fn gates_small_area_for(self, size: (u32, u32), format: wgpu::TextureFormat) -> bool {
+    pub fn gates_small_area_for(self, size: (u32, u32), format: rune_gpu::TextureFormat) -> bool {
         matches!(self, Self::AppleTbdr | Self::MobileTbdr)
             && RetainedSpec::logical_bytes_for(size, format) > APPLE_TBDR_GATE_MIN_BYTES
     }
@@ -243,7 +243,7 @@ impl RetainedDamagePolicy {
     pub fn shortens_behind_release_for(
         self,
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
     ) -> bool {
         let bytes = RetainedSpec::logical_bytes_for(size, format);
         match self {

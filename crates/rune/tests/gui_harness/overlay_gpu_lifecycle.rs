@@ -107,14 +107,14 @@ mod lazy {
                 hide("full screen", &full, true);
                 std::thread::sleep(Duration::from_millis(300));
 
-                warm_gpu(wgpu::Features::empty());
+                warm_gpu(rune_gpu::Features::empty());
                 std::thread::sleep(Duration::from_millis(800));
                 show("full screen, warmed 800 ms ahead", &full, &mut r);
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1, "warm_gpu makes nothing while a device waits");
                 hide("full screen", &full, true);
                 std::thread::sleep(Duration::from_millis(300));
 
-                warm_gpu(wgpu::Features::empty());
+                warm_gpu(rune_gpu::Features::empty());
                 show("full screen, warmed at the show", &full, &mut r);
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1);
                 hide("full screen", &full, true);
@@ -124,7 +124,7 @@ mod lazy {
                 hide("hud", &small, false);
                 show("hud, shown again within release_gpu_after", &small, &mut r);
                 hide("hud", &small, false);
-                warm_gpu(wgpu::Features::empty());
+                warm_gpu(rune_gpu::Features::empty());
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1, "warm_gpu makes nothing while the hud holds the device");
                 show("full screen, on the hud's device", &full, &mut r);
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1, "the full-screen overlay shares the hud's device");

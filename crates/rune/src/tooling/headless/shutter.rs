@@ -281,12 +281,12 @@ impl ShutterAccumulator {
     pub(crate) fn accumulate_raw(
         &mut self,
         raw: &[u8],
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         premultiplied: bool,
         srgb_blend: bool,
     ) {
         match format {
-            wgpu::TextureFormat::Rgba16Float => {
+            rune_gpu::TextureFormat::Rgba16Float => {
                 for (dst, px) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(raw.as_chunks::<8>().0) {
                     let r = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]]));
                     let g = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[2], px[3]]));
@@ -305,7 +305,7 @@ impl ShutterAccumulator {
                     }
                 }
             }
-            wgpu::TextureFormat::Rgb10a2Unorm => {
+            rune_gpu::TextureFormat::Rgb10a2Unorm => {
                 for (dst, px) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(raw.as_chunks::<4>().0) {
                     let v = u32::from_le_bytes(*px);
                     let r = (v & 0x3ff) as f32 / 1023.0;
@@ -325,8 +325,8 @@ impl ShutterAccumulator {
                     }
                 }
             }
-            wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb => {
-                let bgra = matches!(format, wgpu::TextureFormat::Bgra8UnormSrgb);
+            rune_gpu::TextureFormat::Rgba8UnormSrgb | rune_gpu::TextureFormat::Bgra8UnormSrgb => {
+                let bgra = matches!(format, rune_gpu::TextureFormat::Bgra8UnormSrgb);
                 for (dst, px) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(raw.as_chunks::<4>().0) {
                     let (rb, gb, bb, ab) = if bgra { (px[2], px[1], px[0], px[3]) } else { (px[0], px[1], px[2], px[3]) };
                     let a = f32::from(ab) / 255.0;
@@ -345,7 +345,7 @@ impl ShutterAccumulator {
                 }
             }
             _ => {
-                let bgra = matches!(format, wgpu::TextureFormat::Bgra8Unorm);
+                let bgra = matches!(format, rune_gpu::TextureFormat::Bgra8Unorm);
                 for (dst, px) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(raw.as_chunks::<4>().0) {
                     let (rb, gb, bb, ab) = if bgra { (px[2], px[1], px[0], px[3]) } else { (px[0], px[1], px[2], px[3]) };
                     let a = f32::from(ab) / 255.0;
@@ -471,7 +471,7 @@ impl ShutterAccumulator {
     /// [`super::LinearRgbaFrame::raw_bytes`] and [`crate::tooling::GpuFrameSink`] upload).
     pub(crate) fn resolve_target_bytes(
         &self,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         premultiplied_output: bool,
         srgb_blend: bool,
     ) -> Vec<u8> {
@@ -482,7 +482,7 @@ impl ShutterAccumulator {
         }
         let inv = 1.0 / self.samples as f32;
         match format {
-            wgpu::TextureFormat::Rgba16Float => {
+            rune_gpu::TextureFormat::Rgba16Float => {
                 let linear = self.resolve_linear_f32(premultiplied_output);
                 let mut out = Vec::with_capacity(pixels.saturating_mul(8));
                 for c in linear {
@@ -490,7 +490,7 @@ impl ShutterAccumulator {
                 }
                 out
             }
-            wgpu::TextureFormat::Rgb10a2Unorm => {
+            rune_gpu::TextureFormat::Rgb10a2Unorm => {
                 let linear = self.resolve_linear_f32(premultiplied_output);
                 let mut out = Vec::with_capacity(pixels.saturating_mul(4));
                 for px in linear.as_chunks::<4>().0 {
@@ -503,8 +503,8 @@ impl ShutterAccumulator {
                 }
                 out
             }
-            wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb => {
-                let bgra = matches!(format, wgpu::TextureFormat::Bgra8UnormSrgb);
+            rune_gpu::TextureFormat::Rgba8UnormSrgb | rune_gpu::TextureFormat::Bgra8UnormSrgb => {
+                let bgra = matches!(format, rune_gpu::TextureFormat::Bgra8UnormSrgb);
                 let mut out = Vec::with_capacity(pixels.saturating_mul(4));
                 for src in self.rgba.as_chunks::<4>().0 {
                     let (r, g, b, a) = if premultiplied_output {
@@ -534,7 +534,7 @@ impl ShutterAccumulator {
                 out
             }
             _ => {
-                let bgra = matches!(format, wgpu::TextureFormat::Bgra8Unorm);
+                let bgra = matches!(format, rune_gpu::TextureFormat::Bgra8Unorm);
                 let mut out = Vec::with_capacity(pixels.saturating_mul(4));
                 for src in self.rgba.as_chunks::<4>().0 {
                     let a = (src[3] * inv).clamp(0.0, 1.0);

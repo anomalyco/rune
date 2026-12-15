@@ -466,6 +466,14 @@ impl RuntimeCore {
                         let idle_dt = ((self.clock - prev).max(0.0) * eff_k - post_commit).max(0.0) as f32;
                         g.advance_rest(idle_dt);
                     }
+                    if g.paced() {
+                        let clearance = nodes[j].vis.adaptive_stream.filter(|_| {
+                            !resized && !row_reading && nodes[c].growth.as_deref()
+                                .is_some_and(|s| s.edge.clip && !s.edge.overflow && s.edge.mask_max > 0.0)
+                        });
+                        let clock = if node_k != 1.0 { self.scene.store().node_time(id) } else { now };
+                        g.observe_text(clock, t, clearance);
+                    }
                     g.retarget(t);
                     if retarget && !is_new && g.glide().is_some() && hidden.is_none()
                         && let Some(st) = sticky_viewport.and_then(|vp| self.scroll.scrolls.get_mut(&vp))

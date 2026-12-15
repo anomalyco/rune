@@ -77,6 +77,7 @@ pub use multi_caret::{Caret, SavedCaret};
 pub use multi_caret::CaretStamp;
 #[doc(hidden)]
 pub use replace::{next_char, prev_backspace, prev_char};
+pub use rune_core::Affinity;
 pub use secret::{SecretInput, SecretString, SecretVisibility};
 #[doc(hidden)]
 pub use secure::{LastEdit, MULTILINE_SECURE_MASK, Masking};
@@ -144,7 +145,7 @@ pub struct TextEdit {
     /// a byte there has a place at the end of one run and at the start of the other. Arrows
     /// and presses set it; anything else puts it before the byte that follows.
     #[doc(hidden)]
-    pub affinity: parley::Affinity,
+    pub affinity: Affinity,
     /// The direction Ctrl+Left Shift or Ctrl+Right Shift set (`direction_keys`).
     dir: FieldDir,
     /// Sorted, disjoint byte ranges of `text` concealed from layout, caret stops and a11y.
@@ -549,7 +550,7 @@ impl TextEdit {
         *edited_tag = EditedTag(false);
         content_rev.reset();
         *column = Column::Free;
-        *affinity = parley::Affinity::Downstream;
+        *affinity = Affinity::Downstream;
         *dir = FieldDir::default();
         *concealed = Vec::new();
         *replacements = Vec::new();
@@ -623,7 +624,7 @@ impl TextEdit {
         self.snap_off_rules(forward);
         self.typing = Typing::Inherited;
         self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
     }
 
     pub fn selected(&self) -> &str {

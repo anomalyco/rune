@@ -273,8 +273,8 @@ fn disc_64x64_straight_and_premul_gauge_and_multimip_edge_parity() {
     }
     let feats = gpu.device.features();
     let formats: &[(u32, bool, bool)] = match (
-        feats.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
-        feats.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+        feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC),
+        feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_BC),
     ) {
         (true, true) => &[(158, true, true), (146, false, true)],
         (true, false) => &[(158, true, true)],
@@ -330,7 +330,7 @@ fn disc_64x64_straight_and_premul_gauge_and_multimip_edge_parity() {
             ("premul_64", &premul_1_img, 4_096),
             ("premul_chain", &premul_chain_img, 5_488),
         ] {
-            let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let fmt = rune_gpu::TextureFormat::Rgba8UnormSrgb;
             let mut rt = Runtime::new(
                 img.clone(),
                 |i, _| el().size(64.0, 64.0).pixels(i.pixels()).image_filter(ImageFilter::Linear),
@@ -361,7 +361,7 @@ fn disc_64x64_straight_and_premul_gauge_and_multimip_edge_parity() {
         // (>= 10/255), and live proof that mip 1/2 are sampled instead of mip 0 (>= 8/255 vs
         // single-mip `premul_1_img`).
         for (fmt, srgb_blend) in
-            [(wgpu::TextureFormat::Rgba8UnormSrgb, false), (wgpu::TextureFormat::Rgba8Unorm, true)]
+            [(rune_gpu::TextureFormat::Rgba8UnormSrgb, false), (rune_gpu::TextureFormat::Rgba8Unorm, true)]
         {
             for bg in [Color::WHITE, Color::BLACK] {
                 for (side, want_mip) in [(64u32, 0usize), (32, 1), (16, 2)] {

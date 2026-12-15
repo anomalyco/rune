@@ -1,0 +1,1 @@
+- Streaming Markdown tables size their first row to the text that has arrived, so words that fit on one line no longer stack up and climb into place at the next newline.

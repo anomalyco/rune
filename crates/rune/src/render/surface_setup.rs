@@ -70,10 +70,10 @@ impl SurfaceSetupError {
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn append_wine_hwnd_hint(
     message: String,
-    swapchain: wgpu::Dx12SwapchainKind,
+    swapchain: rune_gpu::Dx12SwapchainKind,
     under_wine: bool,
 ) -> String {
-    if swapchain == wgpu::Dx12SwapchainKind::DxgiFromVisual && under_wine {
+    if swapchain == rune_gpu::Dx12SwapchainKind::DxgiFromVisual && under_wine {
         format!(
             "{message}; under Wine/Proton without DirectComposition, set WGPU_DX12_PRESENTATION_SYSTEM=hwnd"
         )
@@ -87,7 +87,7 @@ pub(crate) fn append_wine_hwnd_hint(
 #[cfg(target_os = "windows")]
 pub(crate) fn with_wine_hwnd_hint(message: String) -> String {
     let swapchain = Gpu::dx12_swapchain_kind();
-    if swapchain != wgpu::Dx12SwapchainKind::DxgiFromVisual {
+    if swapchain != rune_gpu::Dx12SwapchainKind::DxgiFromVisual {
         return message;
     }
     append_wine_hwnd_hint(message, swapchain, crate::platform::win32::running_under_wine())
@@ -109,19 +109,19 @@ pub(crate) fn format_window_setup_error(err: SurfaceSetupError) -> String {
 pub(super) enum InstanceFallback {
     /// Linux single-driver Vulkan widened to all installed drivers: keep `tried` so the failed
     /// driver is skipped.
-    Widen(wgpu::Instance),
+    Widen(rune_gpu::Instance),
     /// Apple native Metal backend could not initialize on this driver (for example, no
     /// `MTLSharedEvent`): switch to wgpu's instance and pick/enumerate fresh without excluding
     /// the same GPU name.
     #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
-    SwitchBackend(wgpu::Instance),
+    SwitchBackend(rune_gpu::Instance),
 }
 
 impl Gpu {
     /// Latches direct Linux Vulkan driver loading as bypassed, logs once for this switch, and
     /// returns the cached unlimited `wgpu::Instance` with all installed drivers.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn widen_to_unlimited_instance(reason: &str) -> wgpu::Instance {
+    pub(crate) fn widen_to_unlimited_instance(reason: &str) -> rune_gpu::Instance {
         Self::mark_direct_vulkan_bypassed();
         let msg = format!(
             "direct Vulkan driver could not draw this surface ({reason}); retrying with all installed Vulkan drivers"
@@ -140,7 +140,7 @@ impl Gpu {
     /// Latches Rune's native Metal backend unavailable on this host, logs once, and returns the
     /// cached wgpu `wgpu::Instance`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn fallback_from_native_metal(reason: &str) -> wgpu::Instance {
+    pub(super) fn fallback_from_native_metal(reason: &str) -> rune_gpu::Instance {
         #[cfg(test)]
         if super::shader_check::refuse_classic() {
             return Self::wgpu_instance();
@@ -181,14 +181,14 @@ impl Gpu {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn instance_fallback(
-        instance: &wgpu::Instance,
+        instance: &rune_gpu::Instance,
     ) -> impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback> + use<> {
         Self::instance_fallback_with_policy(instance, true)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn instance_fallback_with_policy(
-        instance: &wgpu::Instance,
+        instance: &rune_gpu::Instance,
         allow_software_gl: bool,
     ) -> impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback> + use<> {
         #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
@@ -218,11 +218,11 @@ impl Gpu {
     /// are enumerated, `make_surface` is called once, and no fallback instance is created.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn for_surface_setup<'w, T>(
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         translucent: bool,
-        make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-        setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
         Self::for_surface_setup_with_latch(None, wanted, translucent, make_surface, setup)
     }
 
@@ -233,11 +233,11 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn for_surface_setup_with_latch<'w, T>(
         latch: Option<&std::sync::Arc<super::loss_latch::GpuLossLatch>>,
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         translucent: bool,
-        make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-        setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
         Self::for_surface_setup_with_latch_policy(latch, wanted, translucent, true, make_surface, setup)
     }
 
@@ -269,12 +269,12 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn for_surface_setup_with_latch_policy<'w, T>(
         latch: Option<&std::sync::Arc<super::loss_latch::GpuLossLatch>>,
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         translucent: bool,
         allow_software_gl: bool,
-        make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-        setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
         let early = Self::take_prewarm_with_latch(latch)?;
         Self::for_surface_setup_from_policy(
             early,
@@ -295,12 +295,12 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn for_surface_setup_on<'w, T>(
-        instance: wgpu::Instance,
-        wanted: wgpu::Features,
+        instance: rune_gpu::Instance,
+        wanted: rune_gpu::Features,
         translucent: bool,
-        mut make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-        setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        mut make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
         let initial_surface = make_surface(&instance).map_err(|message| SurfaceSetupError {
             kind: crate::gpu::fallback::Failure::SurfaceCreate,
             message,
@@ -313,7 +313,7 @@ impl Gpu {
     /// fallback-eligible failure such as `Failure::ShaderRejected`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn for_headless_setup<T>(
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, T), SurfaceSetupError> {
         Self::for_headless_setup_with_policy(wanted, true, setup)
@@ -324,7 +324,7 @@ impl Gpu {
     /// automatic selection while preserving hardware Vulkan, hardware GL, `lavapipe`, and WARP.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn for_headless_setup_with_policy<T>(
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         allow_software_gl: bool,
         mut setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, T), SurfaceSetupError> {
@@ -355,10 +355,10 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     #[inline(never)]
     fn for_surface_setup_software_dyn<'w>(
-        wanted: wgpu::Features,
-        make_surface: &mut dyn FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-        setup: &mut dyn FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<(), SurfaceSetupError>,
-    ) -> Result<(Gpu, wgpu::Surface<'w>), SurfaceSetupError> {
+        wanted: rune_gpu::Features,
+        make_surface: &mut dyn FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        setup: &mut dyn FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<(), SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>), SurfaceSetupError> {
         if let Some(err) = apple_unavailable_backend_error() {
             return Err(err);
         }
@@ -399,7 +399,7 @@ impl Gpu {
                 }
             }
             if can_switch_gl && retryable(first_err.kind) {
-                let gl = Self::wgpu_instance_for(wgpu::Backends::GL);
+                let gl = Self::wgpu_instance_for(rune_gpu::Backends::GL);
                 return Self::for_surface_setup_software_on_dyn(gl, wanted, make_surface, setup);
             }
             Err(first_err)
@@ -411,11 +411,11 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     #[inline(never)]
     fn for_surface_setup_software_on_dyn<'w>(
-        instance: wgpu::Instance,
-        wanted: wgpu::Features,
-        make_surface: &mut dyn FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-        setup: &mut dyn FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<(), SurfaceSetupError>,
-    ) -> Result<(Gpu, wgpu::Surface<'w>), SurfaceSetupError> {
+        instance: rune_gpu::Instance,
+        wanted: rune_gpu::Features,
+        make_surface: &mut dyn FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        setup: &mut dyn FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<(), SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>), SurfaceSetupError> {
         use crate::gpu::fallback::Failure;
         let surface = make_surface(&instance)
             .map_err(|message| SurfaceSetupError { kind: Failure::SurfaceCreate, message })?;
@@ -433,10 +433,10 @@ impl Gpu {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn for_surface_setup_software<'w, T>(
-        wanted: wgpu::Features,
-        mut make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-        mut setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        wanted: rune_gpu::Features,
+        mut make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        mut setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
         let mut out = None;
         let (gpu, surface) = Self::for_surface_setup_software_dyn(
             wanted,
@@ -453,11 +453,11 @@ impl Gpu {
     /// `Gpu::wgpu_dx12_hwnd_instance` for Windows WARP plain-HWND swap chains).
     #[cfg(target_os = "windows")]
     pub(crate) fn for_surface_setup_software_on<'w, T>(
-        instance: wgpu::Instance,
-        wanted: wgpu::Features,
-        mut make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-        mut setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        instance: rune_gpu::Instance,
+        wanted: rune_gpu::Features,
+        mut make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        mut setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
         let mut out = None;
         let (gpu, surface) = Self::for_surface_setup_software_on_dyn(
             instance,
@@ -475,10 +475,10 @@ impl Gpu {
     /// fallback without opening a native window.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn try_software_setup_on<S, T>(
-        instance: wgpu::Instance,
+        instance: rune_gpu::Instance,
         surface: S,
-        wanted: wgpu::Features,
-        surface_ref: impl Fn(&S) -> Option<&wgpu::Surface<'_>>,
+        wanted: rune_gpu::Features,
+        surface_ref: impl Fn(&S) -> Option<&rune_gpu::Surface<'_>>,
         mut setup: impl FnMut(&Gpu, &S) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, S, T), SurfaceSetupError> {
         let adapter = Self::pick_software_adapter(&instance, surface_ref(&surface))?;
@@ -513,7 +513,7 @@ impl Gpu {
 
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn for_headless_setup<T>(
-        _: wgpu::Features,
+        _: rune_gpu::Features,
         _: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, T), SurfaceSetupError> {
         Err(SurfaceSetupError {
@@ -524,7 +524,7 @@ impl Gpu {
 
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn for_headless_setup_with_policy<T>(
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         _allow_software_gl: bool,
         setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, T), SurfaceSetupError> {
@@ -575,10 +575,10 @@ pub(super) const fn should_refresh_stale_instance(
 #[cold]
 #[inline(never)]
 fn report_surface_adapter_fallback(
-    first: &wgpu::AdapterInfo,
+    first: &rune_gpu::AdapterInfo,
     what: &str,
     first_error: &str,
-    chosen: &wgpu::AdapterInfo,
+    chosen: &rune_gpu::AdapterInfo,
 ) {
     let msg = format!(
         "{} ({:?}) could not draw {what} ({first_error}); falling back to {} ({:?}, {:?})",

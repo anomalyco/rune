@@ -597,10 +597,11 @@ impl RuntimeCore {
             }
             if (a == b || e.is_composing()) && let Some(rect) = input_caret {
                 let drawn_byte = crate::runtime::caret_index(e, content).min(content.len());
+                let primary_aff = crate::text::affinity_to_parley(e.affinity);
                 let primary = if let Some(g) = inp.geometry.as_deref() {
-                    geometry_snapshot_caret(g, content, drawn_byte, e.affinity, Some(rect), inp.caret_style, r, tk, s, inv_s)
+                    geometry_snapshot_caret(g, content, drawn_byte, primary_aff, Some(rect), inp.caret_style, r, tk, s, inv_s)
                 } else {
-                    Some(flow_snapshot_caret(flow, rect, drawn_byte, e.affinity, origin[0], tk, inv_s))
+                    Some(flow_snapshot_caret(flow, rect, drawn_byte, primary_aff, origin[0], tk, inv_s))
                 };
                 carets.primary = primary.map(apply_hidden_secure);
             }
@@ -616,6 +617,7 @@ impl RuntimeCore {
                         }
                     } else if input_caret.is_some() {
                         let drawn_byte = e.display_index(sf).min(content.len());
+                        let aff = crate::text::affinity_to_parley(aff);
                         let secondary = if let Some(g) = inp.geometry.as_deref() {
                             geometry_snapshot_caret(g, content, drawn_byte, aff, None, inp.caret_style, r, tk, s, inv_s)
                         } else {

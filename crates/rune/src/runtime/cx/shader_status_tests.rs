@@ -356,11 +356,11 @@ fn worker_core_attach_wake_wakes_in_flight_prewarm_and_detects_already_completed
     let mut worker: WorkerCore<u32, u32> = WorkerCore::default();
     let key_inflight = ElementShaderPipelineKey {
         content_hash: 0xAA,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
     };
     let key_done = ElementShaderPipelineKey {
         content_hash: 0xBB,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
     };
 
     let (started_tx, started_rx) = mpsc::channel();
@@ -581,7 +581,7 @@ fn worker_core_detach_unwatched_prewarm_wakes_stops_prewarm_but_keeps_demand() {
     use crate::render::pipelines::cache::ElementShaderPipelineKey;
 
     let mut worker: WorkerCore<u32, u32> = WorkerCore::default();
-    let fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let fmt = rune_gpu::TextureFormat::Rgba8Unorm;
     let key_active = ElementShaderPipelineKey { content_hash: 0x101, format: fmt };
     let key_queued = ElementShaderPipelineKey { content_hash: 0x102, format: fmt };
     let key_demand = ElementShaderPipelineKey { content_hash: 0x103, format: fmt };

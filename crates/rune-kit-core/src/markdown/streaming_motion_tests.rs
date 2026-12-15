@@ -204,7 +204,7 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
     // 1. Open streaming table: keeps structural incomplete-row exclusion while disabling column springs.
     let run_table = |motion: bool| -> bool {
         let mut rt = Runtime::new(
-            StreamState { src: "| A | B |\n|---|---|\n| xxxxxxxxxxxxxxxxxxxxxxxxxxxx | y".to_owned(), motion },
+            StreamState { src: "| A | B |\n|---|---|\n| a | b |\n| xxxxxxxxxxxxxxxxxxxxxxxxxxxx | y".to_owned(), motion },
             |s: &StreamState, _| {
                 col().size(680.0, 800.0).child(
                     Markdown::new(s.src.as_str())

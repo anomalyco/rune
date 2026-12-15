@@ -225,7 +225,7 @@ impl HeadlessLoop<'_> {
         &self,
         shot: FrameShot,
         raw: Vec<u8>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         premultiplied: bool,
     ) -> DecodedFrame {
         let (need_rgba8, need_rgba16) = self.frame_pixel_needs(shot.shot);

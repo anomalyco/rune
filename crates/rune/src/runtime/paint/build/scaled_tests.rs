@@ -503,7 +503,7 @@ fn frame_draw_ui_at_scale_renders_3x_offscreen_and_1x_window_on_same_encoder() {
             .draw_ui_at_scale(
                 &plane_target.view,
                 OFFSCREEN_FORMAT,
-                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
                 3.0,
             )
             .expect("draw_ui_at_scale 3x");

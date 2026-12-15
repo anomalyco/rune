@@ -237,8 +237,8 @@ impl crate::render::Renderer {
     /// blocking the UI thread.
     pub fn capture_subtree_pixels<S: 'static>(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         rt: &mut crate::Runtime<S>,
         key: &str,
     ) -> Result<crate::Pixels, String> {

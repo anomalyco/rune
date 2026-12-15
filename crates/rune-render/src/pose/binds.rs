@@ -11,16 +11,16 @@ use super::PoseGpuState;
 use crate::{BatchBind, Renderer};
 
 impl Renderer {
-    pub(super) fn ensure_pose_state(&mut self, device: &wgpu::Device) -> &mut PoseGpuState {
+    pub(super) fn ensure_pose_state(&mut self, device: &rune_gpu::Device) -> &mut PoseGpuState {
         let (layout, globals, atlas) = (&self.bind_layout, &self.globals, &self.atlas);
         let (outlines, stand_in, sampler) =
             (self.uber.outlines(), &self.stand_in, &self.image_sampler);
         self.pose
             .get_or_insert_with(|| {
-                let projection_buf = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+                let projection_buf = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
                     label: Some("retained pose projection"),
                     size: POSE_PROJECTION_UNIFORM_BYTES,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
                 let target = Some(&*projection_buf);
@@ -50,7 +50,7 @@ impl Renderer {
     /// by `self.image_batches` overlapping `retained_range`.
     pub(super) fn rebuild_pose_binds_for_range(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         retained_range: Range<u32>,
     ) {
         // Refill last range's per-page vectors in place: their capacity carries over, and the
@@ -63,7 +63,7 @@ impl Renderer {
         glyph_binds.clear();
         let (layout, globals, sampler) = (&self.bind_layout, &self.globals, &self.image_sampler);
         let outlines = self.uber.outlines();
-        let bind = |atlas: &wgpu::Texture, image: &wgpu::Texture, is_image_atlas: bool, mip: u32| {
+        let bind = |atlas: &rune_gpu::Texture, image: &rune_gpu::Texture, is_image_atlas: bool, mip: u32| {
             let target = Some(&proj_buf);
             if is_image_atlas {
                 Self::image_bind_group_mip(

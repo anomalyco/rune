@@ -44,10 +44,10 @@ use super::{BlendMode, dxbc};
 #[cfg(not(target_arch = "wasm32"))]
 pub struct WarmedIsolation {
     /// Uber pipeline targeting `Renderer::layer_format()`.
-    pub target: wgpu::RenderPipeline,
+    pub target: rune_gpu::RenderPipeline,
     /// Layer composite pipelines using the `"vs"` vertex entry; empty when `vertex_entry == "vs"`
     /// because the renderer clones its main / `extra` pipelines instead of compiling duplicates.
-    pub composites: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pub composites: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
 }
 
 /// Pipelines the background worker has handed over so far, held aside until first use. The
@@ -59,7 +59,7 @@ pub struct WarmedEffects {
     /// Primary effects the worker has answered for, built or failed.
     pub reported: PrewarmEffects,
     pub isolation: Option<Result<WarmedIsolation, String>>,
-    pub plus_lighter: Option<Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), String>>,
+    pub plus_lighter: Option<Result<(rune_gpu::RenderPipeline, rune_gpu::RenderPipeline), String>>,
     pub layer_blur: Option<Result<layer_blur::Pipeline, String>>,
     pub backdrop_blur: Option<backdrop_blur::WarmedBackdropBlur>,
     /// Optional secondary pipelines built after primary `ISOLATION` / `LAYER_BLUR` are published.
@@ -290,13 +290,13 @@ pub fn step<W, H>(state: &mut State<W, H>, event: Event<W, H>) -> Effects<Effect
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct WarmJob {
-    pub device: wgpu::Device,
-    pub layout: wgpu::PipelineLayout,
-    pub bind_layout: wgpu::BindGroupLayout,
+    pub device: rune_gpu::Device,
+    pub layout: rune_gpu::PipelineLayout,
+    pub bind_layout: rune_gpu::BindGroupLayout,
     pub shader: Option<dxbc::Shaders>,
     pub uber_key: super::pipelines::cache::UberKey,
-    pub format: wgpu::TextureFormat,
-    pub layer_format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
+    pub layer_format: rune_gpu::TextureFormat,
     pub vertex_entry: &'static str,
     /// The named effects still unbuilt when the worker starts.
     pub plan: PrewarmEffects,
@@ -615,7 +615,7 @@ impl Renderer {
     #[doc(hidden)]
     pub fn prewarm_effect_pipelines_for_cache(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         effects: PrewarmEffects,
     ) {
         use crate::pipelines::cache;
@@ -625,7 +625,7 @@ impl Renderer {
             || effects.contains(PrewarmEffects::PLUS_LIGHTER)
         {
             let mut shader = self.shader.clone();
-            let mut ensure_uber = |fmt: wgpu::TextureFormat, entry: &'static str, blend: Blend| {
+            let mut ensure_uber = |fmt: rune_gpu::TextureFormat, entry: &'static str, blend: Blend| {
                 let key = cache::UberPipelineKey {
                     uber: self.uber_key,
                     format: fmt,
@@ -693,7 +693,7 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn prewarm_backdrop_blur_for_cache_impl(&mut self, device: &wgpu::Device) {
+    pub(crate) fn prewarm_backdrop_blur_for_cache_impl(&mut self, device: &rune_gpu::Device) {
         let layer_fmt = self.layer_format();
         let mut blur = backdrop_blur::WarmedBackdropBlur::new(
             device,
@@ -708,7 +708,7 @@ impl Renderer {
         blur.drop_shader_module();
     }
 
-    pub(crate) fn prewarm_layer_blur_for_cache_impl(&mut self, device: &wgpu::Device) {
+    pub(crate) fn prewarm_layer_blur_for_cache_impl(&mut self, device: &rune_gpu::Device) {
         let layer_fmt = self.layer_format();
         let _ = layer_blur::Pipeline::new(device, layer_fmt);
     }
@@ -718,14 +718,14 @@ impl Renderer {
     /// so the first blurred frame skips synchronous compilation.
     #[doc(hidden)]
     #[inline]
-    pub fn prewarm_blur_atlas_for_cache(&mut self, device: &wgpu::Device, install: bool) {
+    pub fn prewarm_blur_atlas_for_cache(&mut self, device: &rune_gpu::Device, install: bool) {
         layers::register_layer_effects();
         if let Some(h) = layers::hooks::get() {
             (h.prewarm_blur_atlas_for_cache)(self, device, install);
         }
     }
 
-    pub(crate) fn prewarm_blur_atlas_for_cache_impl(&mut self, device: &wgpu::Device, install: bool) {
+    pub(crate) fn prewarm_blur_atlas_for_cache_impl(&mut self, device: &rune_gpu::Device, install: bool) {
         let layer_fmt = self.layer_format();
         let mut ba = layers::blur_atlas::BlurAtlasPipelines::new(device, &self.bind_layout);
         ba.ensure_blur(device, layer_fmt);
@@ -744,7 +744,7 @@ impl Renderer {
     /// `warm_frame`.
     #[doc(hidden)]
     #[inline]
-    pub fn warm_backdrop_blur_pipelines(&mut self, device: &wgpu::Device, include_filter: bool) {
+    pub fn warm_backdrop_blur_pipelines(&mut self, device: &rune_gpu::Device, include_filter: bool) {
         if let Some(h) = backdrop_blur::hooks::get() {
             (h.warm_backdrop_blur_pipelines)(self, device, include_filter);
         } else {
@@ -755,7 +755,7 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn warm_backdrop_blur_pipelines_impl(&mut self, device: &wgpu::Device, include_filter: bool) {
+    pub(crate) fn warm_backdrop_blur_pipelines_impl(&mut self, device: &rune_gpu::Device, include_filter: bool) {
         let layer_fmt = self.layer_format();
         let mut blur = backdrop_blur::WarmedBackdropBlur::new(
             device,

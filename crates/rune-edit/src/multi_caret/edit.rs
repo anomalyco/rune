@@ -110,7 +110,7 @@ impl TextEdit {
             }
         }
         self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
         self.sync_invariants();
         self.mark_edited();
         self.record_change_with_shifts(before, kind, &shifts);
