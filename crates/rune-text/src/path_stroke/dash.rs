@@ -1,10 +1,12 @@
+// Copyright 2014 Google Inc.
+// Copyright 2020 Yevhenii Reizner
+//
+// Derived from Skia (`SkDashPath`, `SkContourMeasure`) and `tiny-skia-path`
+// under the BSD-3-Clause license; see `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+
 #![forbid(unsafe_code)]
 //! Fused single-pass bounded contour measurement and path dashing writing directly into a
 //! caller-supplied [`PathBuf`] scratch buffer.
-//!
-//! Combines Skia's `SkContourMeasure` adaptive curve subdivision (`0.5 / res_scale`) with
-//! bounded step budgets and direct dashed sub-segment emission so icon dashing runs in ONE
-//! subdivision pass with zero intermediate `StrokeDash` or per-contour `Vec` allocations.
 
 use zeno::Point;
 
@@ -15,7 +17,6 @@ use super::geom::{
 use super::{PathBuf, PathBuilder, Segment, Verb};
 
 const MAX_T_VALUE: u32 = 0x3FFF_FFFF;
-const MAX_DASH_COUNT: usize = 1_000_000;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum SegKind {
@@ -49,6 +50,17 @@ struct ContourSpan {
     pt_end: usize,
     length: f32,
     is_closed: bool,
+}
+
+/// Result of emitting dashed subpaths from measured contours into `out`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum EmitDashResult {
+    /// At least one non-empty dashed subpath was written into `out`.
+    Dashed,
+    /// Dash pattern produced no visible subpaths (`out` is cleared).
+    Empty,
+    /// Emitting across all contours exceeded the caller's global `max_segments` cap (`out` cleared).
+    BudgetExceeded,
 }
 
 /// Reusable scratch storage for single-pass bounded contour measurement and dashing.
@@ -85,13 +97,16 @@ impl DashScratch {
     }
 }
 
+struct MeasureCtx<'a> {
+    segments: &'a mut Vec<MeasuredSeg>,
+    point_index: usize,
+    tol: f32,
+    budget: &'a mut usize,
+}
+
 /// Measures all contours of `path` in a single bounded pass, populating `scratch` with measured
 /// contour spans and returning the total arc length (accumulated as per-contour `f32` summed in
 /// `f64`, matching Skia / Chromium).
-///
-/// Decrements `budget` once per path segment verb and once per curve subdivision. Returns `None`
-/// if `res_scale` is invalid, any coordinate or intermediate value is non-finite, or `budget`
-/// reaches zero.
 pub(crate) fn measure_contours(
     path: &PathBuf,
     res_scale: f32,
@@ -161,16 +176,13 @@ pub(crate) fn measure_contours(
                     return None;
                 }
                 let prev_d = distance;
-                distance = push_quad_segs(
-                    &mut scratch.segments,
-                    [prev_p, p0, p1],
-                    distance,
-                    0,
-                    MAX_T_VALUE,
+                let mut ctx = MeasureCtx {
+                    segments: &mut scratch.segments,
                     point_index,
-                    tolerance,
+                    tol: tolerance,
                     budget,
-                )?;
+                };
+                distance = push_quad_segs(&mut ctx, [prev_p, p0, p1], distance, 0, MAX_T_VALUE)?;
                 if distance > prev_d {
                     scratch.points.push(p0);
                     scratch.points.push(p1);
@@ -183,16 +195,14 @@ pub(crate) fn measure_contours(
                     return None;
                 }
                 let prev_d = distance;
-                distance = push_cubic_segs(
-                    &mut scratch.segments,
-                    [prev_p, p0, p1, p2],
-                    distance,
-                    0,
-                    MAX_T_VALUE,
+                let mut ctx = MeasureCtx {
+                    segments: &mut scratch.segments,
                     point_index,
-                    tolerance,
+                    tol: tolerance,
                     budget,
-                )?;
+                };
+                distance =
+                    push_cubic_segs(&mut ctx, [prev_p, p0, p1, p2], distance, 0, MAX_T_VALUE)?;
                 if distance > prev_d {
                     scratch.points.push(p0);
                     scratch.points.push(p1);
@@ -283,30 +293,30 @@ fn finish_measured_contour(
     Some(())
 }
 
-/// Emits dashed subpaths from the contours previously measured into `scratch` directly into `out`.
-/// Returns `true` if at least one non-empty dashed subpath was written into `out`.
+/// Emits dashed subpaths from the contours previously measured into `scratch` directly into `out`,
+/// enforcing a global `max_segments` cap across all contour restarts.
 pub(crate) fn emit_dashed(
     scratch: &mut DashScratch,
     intervals: &[f32],
     offset: f32,
+    max_segments: usize,
     out: &mut PathBuf,
-) -> bool {
+) -> EmitDashResult {
     if intervals.len() < 2 || (intervals.len() & 1) != 0 || !offset.is_finite() {
         out.clear();
-        return false;
+        return EmitDashResult::Empty;
     }
     let interval_len: f32 = intervals.iter().sum();
     if !interval_len.is_finite() || interval_len <= 0.0 {
         out.clear();
-        return false;
+        return EmitDashResult::Empty;
     }
 
     let adj_offset = adjust_dash_offset(offset, interval_len);
     let (first_len, first_index) = find_first_interval(intervals, adj_offset);
 
     scratch.builder.clear();
-    let mut dash_count = 0.0f32;
-    let half_intervals = (intervals.len() >> 1) as f32;
+    let mut emitted_segments = 0usize;
 
     for contour_idx in 0..scratch.contours.len() {
         let c = scratch.contours[contour_idx];
@@ -314,25 +324,19 @@ pub(crate) fn emit_dashed(
         let mut added_segment = false;
         let length = c.length;
         let mut index = first_index;
-
-        dash_count += length * half_intervals / interval_len;
-        if !dash_count.is_finite() || dash_count > MAX_DASH_COUNT as f32 {
-            scratch.builder.clear();
-            out.clear();
-            return false;
-        }
-
         let mut distance = 0.0f32;
         let mut d_len = first_len;
-        let mut guard = 0usize;
+        let mut no_progress_steps = 0usize;
 
         while distance < length {
-            guard += 1;
-            if guard > MAX_DASH_COUNT * 2 {
-                break;
-            }
             added_segment = false;
             if (index & 1) == 0 && !skip_first_segment {
+                emitted_segments += 1;
+                if emitted_segments > max_segments {
+                    scratch.builder.clear();
+                    out.clear();
+                    return EmitDashResult::BudgetExceeded;
+                }
                 added_segment = true;
                 push_contour_segment(
                     &scratch.segments[c.seg_start..c.seg_end],
@@ -345,9 +349,16 @@ pub(crate) fn emit_dashed(
                 );
             }
 
+            // Advance through sub-ULP entries (e.g. `4.0 + 1e-8 == 4.0` in `f32`) and only stop
+            // if a full pattern cycle makes zero forward progress.
             let next_dist = distance + d_len;
-            if d_len > 0.0 && next_dist == distance {
-                break;
+            if next_dist > distance {
+                no_progress_steps = 0;
+            } else {
+                no_progress_steps += 1;
+                if no_progress_steps >= intervals.len() {
+                    break;
+                }
             }
             distance = next_dist;
             skip_first_segment = false;
@@ -360,6 +371,14 @@ pub(crate) fn emit_dashed(
         }
 
         if c.is_closed && (first_index & 1) == 0 && first_len >= 0.0 {
+            if !added_segment {
+                emitted_segments += 1;
+                if emitted_segments > max_segments {
+                    scratch.builder.clear();
+                    out.clear();
+                    return EmitDashResult::BudgetExceeded;
+                }
+            }
             push_contour_segment(
                 &scratch.segments[c.seg_start..c.seg_end],
                 &scratch.points[c.pt_start..c.pt_end],
@@ -372,7 +391,11 @@ pub(crate) fn emit_dashed(
         }
     }
 
-    scratch.builder.finish_into(out)
+    if scratch.builder.finish_into(out) {
+        EmitDashResult::Dashed
+    } else {
+        EmitDashResult::Empty
+    }
 }
 
 fn adjust_dash_offset(mut offset: f32, len: f32) -> f32 {
@@ -633,45 +656,23 @@ fn push_line_seg(
     Some(next.max(distance))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_quad_segs(
-    segments: &mut Vec<MeasuredSeg>,
+    ctx: &mut MeasureCtx<'_>,
     pts: [Point; 3],
     distance: f32,
     min_t: u32,
     max_t: u32,
-    point_index: usize,
-    tol: f32,
-    budget: &mut usize,
 ) -> Option<f32> {
-    if ((max_t - min_t) >> 10) != 0 && quad_too_curvy(pts[0], pts[1], pts[2], tol)? {
-        consume_budget(budget)?;
+    if ((max_t - min_t) >> 10) != 0 && quad_too_curvy(pts[0], pts[1], pts[2], ctx.tol)? {
+        consume_budget(ctx.budget)?;
         let mut tmp = [Point::ZERO; 5];
         let half_t = (min_t + max_t) >> 1;
         chop_quad_at(&pts, NormalizedF32Exclusive::HALF, &mut tmp);
         if !tmp.iter().copied().all(pt_is_finite) {
             return None;
         }
-        let d = push_quad_segs(
-            segments,
-            [tmp[0], tmp[1], tmp[2]],
-            distance,
-            min_t,
-            half_t,
-            point_index,
-            tol,
-            budget,
-        )?;
-        push_quad_segs(
-            segments,
-            [tmp[2], tmp[3], tmp[4]],
-            d,
-            half_t,
-            max_t,
-            point_index,
-            tol,
-            budget,
-        )
+        let d = push_quad_segs(ctx, [tmp[0], tmp[1], tmp[2]], distance, min_t, half_t)?;
+        push_quad_segs(ctx, [tmp[2], tmp[3], tmp[4]], d, half_t, max_t)
     } else {
         let d = pt_distance(pts[0], pts[2]);
         if !d.is_finite() {
@@ -682,9 +683,9 @@ fn push_quad_segs(
             return None;
         }
         if next > distance {
-            segments.push(MeasuredSeg {
+            ctx.segments.push(MeasuredSeg {
                 distance: next,
-                point_index,
+                point_index: ctx.point_index,
                 t_value: max_t,
                 kind: SegKind::Quad,
             });
@@ -693,19 +694,15 @@ fn push_quad_segs(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_cubic_segs(
-    segments: &mut Vec<MeasuredSeg>,
+    ctx: &mut MeasureCtx<'_>,
     pts: [Point; 4],
     distance: f32,
     min_t: u32,
     max_t: u32,
-    point_index: usize,
-    tol: f32,
-    budget: &mut usize,
 ) -> Option<f32> {
-    if ((max_t - min_t) >> 10) != 0 && cubic_too_curvy(pts[0], pts[1], pts[2], pts[3], tol)? {
-        consume_budget(budget)?;
+    if ((max_t - min_t) >> 10) != 0 && cubic_too_curvy(pts[0], pts[1], pts[2], pts[3], ctx.tol)? {
+        consume_budget(ctx.budget)?;
         let mut tmp = [Point::ZERO; 7];
         let half_t = (min_t + max_t) >> 1;
         chop_cubic_at2(&pts, NormalizedF32Exclusive::HALF, &mut tmp);
@@ -713,25 +710,13 @@ fn push_cubic_segs(
             return None;
         }
         let d = push_cubic_segs(
-            segments,
+            ctx,
             [tmp[0], tmp[1], tmp[2], tmp[3]],
             distance,
             min_t,
             half_t,
-            point_index,
-            tol,
-            budget,
         )?;
-        push_cubic_segs(
-            segments,
-            [tmp[3], tmp[4], tmp[5], tmp[6]],
-            d,
-            half_t,
-            max_t,
-            point_index,
-            tol,
-            budget,
-        )
+        push_cubic_segs(ctx, [tmp[3], tmp[4], tmp[5], tmp[6]], d, half_t, max_t)
     } else {
         let d = pt_distance(pts[0], pts[3]);
         if !d.is_finite() {
@@ -742,9 +727,9 @@ fn push_cubic_segs(
             return None;
         }
         if next > distance {
-            segments.push(MeasuredSeg {
+            ctx.segments.push(MeasuredSeg {
                 distance: next,
-                point_index,
+                point_index: ctx.point_index,
                 t_value: max_t,
                 kind: SegKind::Cubic,
             });

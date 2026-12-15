@@ -24,7 +24,7 @@
 //! One remaining difference: Chromium sends a `<circle>` whose float box isn't exactly square
 //! to the path renderers rather than the circle op. SVG path arcs keep their conic weights.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 
 use super::convex::{El, V};
 use super::dash::DashResult;
@@ -48,7 +48,13 @@ struct IconStrokeScratch {
 }
 
 impl IconStrokeScratch {
-    fn shrink_if_large(&mut self) {
+    fn clear_and_shrink(&mut self) {
+        self.builder.clear();
+        self.user.clear();
+        self.dashed.clear();
+        self.stroked.clear();
+        self.stroker.clear_scratch();
+        self.dash.clear();
         self.builder.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
         self.user.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
         self.dashed.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
@@ -58,8 +64,25 @@ impl IconStrokeScratch {
     }
 }
 
+struct IconScratchGuard<'a>(RefMut<'a, IconStrokeScratch>);
+
+impl Drop for IconScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear_and_shrink();
+    }
+}
+
 thread_local! {
     static ICON_SCRATCH: RefCell<IconStrokeScratch> = RefCell::new(IconStrokeScratch::default());
+}
+
+/// Releases this thread's icon stroking and dashing scratch buffers on idle rest.
+pub(crate) fn shrink_idle_scratch() {
+    let _ = ICON_SCRATCH.try_with(|cell| {
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            *s = IconStrokeScratch::default();
+        }
+    });
 }
 
 /// An icon element as Chromium hands it to Skia: a path, or a shape Blink draws as itself.
@@ -328,9 +351,9 @@ pub(super) fn render_aaa(shape: &Shape<'_>, pen: Option<&Pen>, fill: Fill, ctm: 
         return;
     }
     ICON_SCRATCH.with(|cell| {
-        if let Ok(mut scratch) = cell.try_borrow_mut() {
-            render_aaa_with_scratch(shape, pen, fill, ctm, origin, px, out, &mut scratch);
-            scratch.shrink_if_large();
+        if let Ok(scratch) = cell.try_borrow_mut() {
+            let mut guard = IconScratchGuard(scratch);
+            render_aaa_with_scratch(shape, pen, fill, ctm, origin, px, out, &mut guard.0);
         } else {
             let mut scratch = IconStrokeScratch::default();
             render_aaa_with_scratch(shape, pen, fill, ctm, origin, px, out, &mut scratch);
@@ -424,7 +447,13 @@ fn render_aaa_with_scratch(
     let (dx, dy) = (l.floor(), t.floor());
     let (span_w, span_h) = (r.ceil() - dx, btm.ceil() - dy);
     let max_dim = (px as usize).saturating_mul(4).clamp(256, 2048);
-    if !(span_w.is_finite() && span_h.is_finite()) || span_w < 0.0 || span_h < 0.0 {
+    let max_span = (max_dim - 2) as f32;
+    if !(span_w.is_finite() && span_h.is_finite())
+        || span_w < 0.0
+        || span_h < 0.0
+        || span_w > max_span
+        || span_h > max_span
+    {
         return;
     }
     let (w, h) = (span_w as usize + 2, span_h as usize + 2);

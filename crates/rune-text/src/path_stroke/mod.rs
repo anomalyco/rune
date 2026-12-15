@@ -1,3 +1,12 @@
+// Copyright 2006 The Android Open Source Project
+// Copyright 2008 The Android Open Source Project
+// Copyright 2011 Google Inc.
+// Copyright 2014 Google Inc.
+// Copyright 2020 Yevhenii Reizner
+//
+// Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license.
+// Full license text: `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+
 #![forbid(unsafe_code)]
 //! Purpose-built Skia-matched Bezier path container, builder, curve math, and stroker operating
 //! directly on `zeno::{Point, Transform, Cap, Join}` with reusable scratch buffers.

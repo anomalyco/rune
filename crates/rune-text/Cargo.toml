@@ -2,8 +2,9 @@
 name = "rune-text"
 version = "0.0.1"
 edition.workspace = true
-# Crate code is MIT; bundled Inter and IBM Plex Mono fonts under assets/ are OFL-1.1.
-license = "MIT AND OFL-1.1"
+# Crate code is MIT (`src/path_stroke` is derived from Skia / `tiny-skia-path`, BSD-3-Clause;
+# see `LICENSE-BSD-3-CLAUSE`); bundled Inter and IBM Plex Mono fonts under assets/ are OFL-1.1.
+license = "MIT AND BSD-3-Clause AND OFL-1.1"
 description = "GPU-free text shaping, layout, font discovery, glyph rasterization, outline filling, and icon rendering for Rune."
 
 [features]

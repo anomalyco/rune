@@ -1,3 +1,9 @@
+// Copyright 2006-2014 Google Inc. / The Android Open Source Project
+// Copyright 2020 Yevhenii Reizner
+//
+// Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license;
+// see `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+
 #![forbid(unsafe_code)]
 //! Skia-matched path stroker (`SkStroke.cpp`) operating directly on `zeno::{Point, Cap, Join}`
 //! and writing into caller-supplied [`PathBuf`] scratch buffers.
@@ -122,6 +128,13 @@ impl PathStroker {
             found_tangents: false,
             join_completed: false,
         }
+    }
+
+    /// Clears internal scratch builders while retaining backing capacities.
+    pub(crate) fn clear_scratch(&mut self) {
+        self.inner.clear();
+        self.outer.clear();
+        self.cusper.clear();
     }
 
     /// Shrinks oversized internal scratch builders back to a steady-state cap.

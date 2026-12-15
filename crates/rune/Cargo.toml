@@ -373,8 +373,8 @@ objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "
 # and include native AppKit subviews on it (so an embedded `WKWebView` stays reachable); a field
 # past Rune's 64 KiB text-run limit keeps its line, string and selection ranges, answered from its
 # value; and a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`)
-# for a merged cell. Renamed to `rune-accesskit-macos` and depended on by path, as
-# `vendor/tiny-skia-path` is, not patched, so an app that builds Rune patches nothing of
+# for a merged cell. Renamed to `rune-accesskit-macos` and depended on by path,
+# not patched, so an app that builds Rune patches nothing of
 # AccessKit. Re-made by `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped.
 accesskit_macos = { package = "rune-accesskit-macos", path = "../../vendor/accesskit_macos", optional = true }
 rfd = { version = "0.17", optional = true, default-features = false }
@@ -418,7 +418,7 @@ wgpu = { workspace = true, features = ["dx12"] }
 # and `Adapter::drop` detaches the HWND (`UiaReturnRawElementProvider(hwnd, 0, 0, None)`) and
 # disconnects all cached UIA COM providers on window teardown; and table cells and tables have
 # UIA's GridItem and Grid patterns (a merged cell's span). Renamed to `rune-accesskit-windows`
-# and depended on by path, as `vendor/tiny-skia-path` is, not patched, so an app that builds Rune
+# and depended on by path, not patched, so an app that builds Rune
 # patches nothing of AccessKit. Re-made by `scripts/vendor-accesskit-windows.sh <version>` when
 # AccessKit is bumped.
 accesskit_windows = { package = "rune-accesskit-windows", path = "../../vendor/accesskit_windows", optional = true }
@@ -443,7 +443,7 @@ winit = { workspace = true, features = ["android-native-activity"] }
 # accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and
 # column reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged
 # cell; the published adapter registers none. Renamed to `rune-accesskit-unix` and depended on by
-# path, as `vendor/tiny-skia-path` is, not patched, so an app that builds Rune patches nothing of
+# path, not patched, so an app that builds Rune patches nothing of
 # AccessKit; on Linux its own manifest points at `vendor/accesskit_atspi_common`
 # (`rune-accesskit-atspi-common`, renamed the same way), whose patch lists the TableCell interface
 # this one serves (without it, Linux readers are told of an interface nobody answers).

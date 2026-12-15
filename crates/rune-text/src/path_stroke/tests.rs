@@ -3,6 +3,7 @@
 use zeno::{Cap, Join, Point, Transform};
 
 use super::conic::AutoConicToQuads;
+use super::dash::{DashScratch, EmitDashResult, emit_dashed, measure_contours};
 use super::geom::{
     NormalizedF32, SCALAR_ROOT_2_OVER_2, eval_cubic_pos_at, eval_cubic_tangent_at,
     find_cubic_max_curvature, set_point_length,
@@ -243,9 +244,52 @@ fn cubic_eval_curvature_and_single_round_set_point_length() {
 
     assert_eq!(compute_resolution_scale(&Transform::scale(2.0, 3.0)), 3.0);
 
-    // Non-finite coordinates are rejected cleanly by `PathBuilder::finish`.
+    // Non-finite coordinates and overflowing spans (`[-f32::MAX, f32::MAX]`) are rejected cleanly.
     let mut nan_pb = PathBuilder::new();
     nan_pb.move_to(0.0, 0.0);
     nan_pb.line_to(f32::NAN, 1.0);
     assert!(nan_pb.finish().is_none());
+
+    let mut overflow_pb = PathBuilder::new();
+    overflow_pb.move_to(-f32::MAX, 0.0);
+    overflow_pb.line_to(f32::MAX, 0.0);
+    assert!(overflow_pb.finish().is_none());
+    assert!(Rect::from_points(&[Point::new(-f32::MAX, 0.0), Point::new(f32::MAX, 0.0)]).is_none());
+}
+
+#[test]
+fn sub_ulp_gap_does_not_truncate_dash_pattern() {
+    let mut pb = PathBuilder::new();
+    pb.move_to(0.0, 0.0);
+    pb.line_to(16.0, 0.0);
+    let path = pb.finish().unwrap();
+
+    let mut scratch = DashScratch::default();
+    let mut budget = 1024usize;
+    let len = measure_contours(&path, 1.0, &mut budget, &mut scratch).unwrap();
+    assert!((len - 16.0).abs() < 1e-4);
+
+    // `4.0f32 + 1e-8f32 == 4.0f32`, so a single sub-ULP gap must not abort before completing the
+    // full 16-unit line with all four 4-unit dashes.
+    let mut dashed = PathBuf::new();
+    let res = emit_dashed(&mut scratch, &[4.0, 1e-8], 0.0, 64, &mut dashed);
+    assert_eq!(res, EmitDashResult::Dashed);
+
+    let mut moves = 0usize;
+    let mut max_x = 0.0f32;
+    for seg in dashed.segments() {
+        match seg {
+            Segment::MoveTo(p) => {
+                moves += 1;
+                max_x = max_x.max(p.x);
+            }
+            Segment::LineTo(p) => max_x = max_x.max(p.x),
+            _ => {}
+        }
+    }
+    assert_eq!(moves, 4, "expected 4 dashes across the 16-unit line");
+    assert!(
+        (max_x - 16.0).abs() < 1e-4,
+        "expected dashes to reach x=16, got {max_x}"
+    );
 }

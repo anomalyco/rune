@@ -1,3 +1,9 @@
+// Copyright 2006-2014 Google Inc. / The Android Open Source Project
+// Copyright 2020 Yevhenii Reizner
+//
+// Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license;
+// see `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+
 #![forbid(unsafe_code)]
 //! Curve linearity reduction, conic evaluation, and stroke-quad geometric tests for
 //! [`super::PathStroker`].
@@ -227,7 +233,7 @@ pub(super) fn intersect_quad_ray<'a>(
     for n in 0..3 {
         r[n] = (quad[n].y - line[0].y) * vec.x - (quad[n].x - line[0].x) * vec.y;
     }
-    let a = r[2] + r[0] - 2.0 * r[1];
+    let a = r[2] + (r[0] - 2.0 * r[1]);
     let b = r[1] - r[0];
     let len = find_unit_quad_roots(a, 2.0 * b, r[0], roots);
     &roots[0..len]

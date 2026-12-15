@@ -9,7 +9,7 @@
 use zeno::Cap;
 
 use crate::path_stroke::PathBuf;
-use crate::path_stroke::dash::{self as path_dash, DashScratch};
+use crate::path_stroke::dash::{self as path_dash, DashScratch, EmitDashResult};
 
 /// Maximum entries in a normalized (even-length) `stroke-dasharray`.
 pub(crate) const MAX_DASH_ARRAY: usize = 32;
@@ -337,10 +337,13 @@ pub(crate) fn apply_dash_into(
         return if all_on_zero && cap == Cap::Butt { DashResult::Empty } else { DashResult::Solid };
     }
 
-    if path_dash::emit_dashed(scratch, scaled_slice, scaled_offset, out) {
-        DashResult::Dashed
-    } else {
-        DashResult::Empty
+    match path_dash::emit_dashed(scratch, scaled_slice, scaled_offset, MAX_DASH_SEGMENTS, out) {
+        EmitDashResult::Dashed => DashResult::Dashed,
+        EmitDashResult::Empty => DashResult::Empty,
+        EmitDashResult::BudgetExceeded => {
+            let all_on_zero = scaled_slice.iter().step_by(2).all(|&v| v == 0.0);
+            if all_on_zero && cap == Cap::Butt { DashResult::Empty } else { DashResult::Solid }
+        }
     }
 }
 

@@ -581,4 +581,44 @@ fn huge_and_off_canvas_dashed_svg_icons_render_safely() {
     // Legitimate curve whose control points extend slightly above the viewBox still renders.
     let arch = icon_coverage(&ARCH_NEAR_EDGE, 48);
     assert!(ink_sum(&arch) > 0, "arch with slightly off-canvas control points must still paint");
+
+    // Many short contours with a huge dash interval bypass per-length `est_segments` unless
+    // emitted segments are bounded globally across contour restarts.
+    let mut multi_pb = crate::path_stroke::PathBuilder::new();
+    for i in 0..=dash::MAX_DASH_SEGMENTS {
+        let x = (i * 2) as f32;
+        multi_pb.move_to(x, 0.0);
+        multi_pb.line_to(x + 1.0, 0.0);
+    }
+    let multi = multi_pb.finish().unwrap();
+    let huge_interval = StrokeDashSpec {
+        array: dash::parse_dash_array("65536 65536", 24.0, false).unwrap(),
+        offset: 0.0,
+        path_length: None,
+    };
+    assert!(matches!(dash::apply_dash(&multi, &huge_interval, Cap::Butt, 1.0), DashOutcome::Solid));
+
+    // A finite [0.0, f32::MAX] contour whose bounds span equals f32::MAX must not overflow
+    // `span as usize + 2` during AAA rasterization.
+    let mut max_span_out = vec![0u8; (px * px) as usize];
+    let max_els = [
+        super::convex::El::Move(super::convex::V::new(0.0, 0.0)),
+        super::convex::El::Line(super::convex::V::new(f32::MAX, 0.0)),
+        super::convex::El::Line(super::convex::V::new(0.0, 1.0)),
+        super::convex::El::Close,
+        super::convex::El::Move(super::convex::V::new(0.0, 2.0)),
+        super::convex::El::Line(super::convex::V::new(1.0, 2.0)),
+        super::convex::El::Line(super::convex::V::new(0.0, 3.0)),
+        super::convex::El::Close,
+    ];
+    super::area::render_aaa(
+        &super::area::Shape::Path(&max_els),
+        None,
+        zeno::Fill::NonZero,
+        zeno::Transform::IDENTITY,
+        zeno::Point::ZERO,
+        px,
+        &mut max_span_out,
+    );
+    assert_eq!(ink_sum(&max_span_out), 0);
 }

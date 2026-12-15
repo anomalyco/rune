@@ -1,3 +1,9 @@
+// Copyright 2006-2014 Google Inc. / The Android Open Source Project
+// Copyright 2020 Yevhenii Reizner
+//
+// Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license;
+// see `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+
 #![forbid(unsafe_code)]
 //! Scalar helpers, safe normalized float wrappers, and `zeno::{Point, Transform}` math matching
 //! Skia's conventions.

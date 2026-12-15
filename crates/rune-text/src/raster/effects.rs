@@ -2,7 +2,7 @@
 //! `path_stroke`'s stroker and `icon::aaa`'s analytic scan converter, with separable 1D
 //! Gaussian blur for soft shadows.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
@@ -17,8 +17,26 @@ use crate::path_stroke::{PathBuf, PathBuilder, PathStroker, Stroke};
 use crate::raster::coretext_match;
 use crate::{ATLAS_SIZE, GlyphKey, GlyphQuad, Rasterized, TextSystem};
 
+struct StrokerScratchGuard<'a>(RefMut<'a, PathStroker>);
+
+impl Drop for StrokerScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear_scratch();
+        self.0.shrink_scratch(4096);
+    }
+}
+
 thread_local! {
     static EFFECT_STROKER: RefCell<PathStroker> = RefCell::new(PathStroker::new());
+}
+
+/// Releases this thread's glyph-effect stroker scratch buffers on idle rest.
+pub(crate) fn shrink_idle_scratch() {
+    let _ = EFFECT_STROKER.try_with(|cell| {
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            *s = PathStroker::new();
+        }
+    });
 }
 
 /// Glyph key tag for a stroked outline mask (`GlyphEffect::Stroke`).
@@ -145,10 +163,9 @@ fn stroke_path(path: &PathBuf, stroke_width: f32) -> Option<PathBuf> {
     };
     let mut out = PathBuf::new();
     let ok = EFFECT_STROKER.with(|cell| {
-        if let Ok(mut stroker) = cell.try_borrow_mut() {
-            let ok = stroker.stroke_into(path, &stroke, 1.0, &mut out);
-            stroker.shrink_scratch(4096);
-            ok
+        if let Ok(stroker) = cell.try_borrow_mut() {
+            let mut guard = StrokerScratchGuard(stroker);
+            guard.0.stroke_into(path, &stroke, 1.0, &mut out)
         } else {
             PathStroker::new().stroke_into(path, &stroke, 1.0, &mut out)
         }
