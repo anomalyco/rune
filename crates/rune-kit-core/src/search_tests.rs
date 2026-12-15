@@ -1,0 +1,189 @@
+//! Unit tests for [`crate::search::Fold`]: canonical NFD/NFC equivalence, grapheme boundary
+//! integrity, compatibility ligatures, Unicode full case folding, and Markdown integration.
+
+use super::Fold;
+
+#[test]
+fn issue_7769_nfd_and_ligature_reproductions() {
+    let f = Fold::default();
+    assert_eq!(f.find("koc\u{030C}ka", "kocka"), vec![0..7]);
+    assert_eq!(f.find("cafe\u{0301}", "cafe"), vec![0..6]);
+    assert_eq!(f.find("cafe\u{0301}", "café"), vec![0..6]);
+    assert_eq!(f.find("café", "cafe\u{0301}"), vec![0..5]);
+    assert_eq!(f.find("\u{FB01}rma", "firma"), vec![0..6]);
+    assert_eq!(f.find("e\u{FB00}ect", "effect"), vec![0..7]);
+}
+
+#[test]
+fn reordered_combining_marks_and_asymmetric_accents() {
+    let f = Fold::default();
+    // Combining acute (CCC 230) and dot below (CCC 220) in either order fold identically.
+    assert_eq!(f.find("e\u{0301}\u{0323}", "e\u{0323}\u{0301}"), vec![0..5]);
+    assert_eq!(f.find("e\u{0323}\u{0301}", "e\u{0301}\u{0323}"), vec![0..5]);
+    // Precomposed 'ệ' (U+1EC7 = e + dot below + circumflex) matches both decomposed orders.
+    assert_eq!(f.find("ệ", "e\u{0302}\u{0323}"), vec![0..3]);
+    assert_eq!(f.find("ệ", "e\u{0323}\u{0302}"), vec![0..3]);
+    assert_eq!(f.find("e\u{0302}\u{0323}", "ệ"), vec![0..5]);
+    assert_eq!(f.find("e\u{0323}\u{0302}", "ệ"), vec![0..5]);
+    assert_eq!(f.find("e\u{0302}\u{0323}", "e\u{0323}\u{0302}"), vec![0..5]);
+    // Unaccented query covers the entire multi-mark grapheme; accented query skips plain text.
+    assert_eq!(f.find("Ve\u{0302}\u{0323}t", "vet"), vec![0..7]);
+    assert!(f.find("tieng", "tiếng").is_empty());
+    assert!(f.find("cafe", "cafe\u{0301}").is_empty());
+    // Cyrillic combining marks (0x0483..=0x0489, 0x2DE0..=0x2DFF) fold asymmetrically too.
+    assert_eq!(f.find("а\u{0483}б", "аб"), vec![0..6]);
+    assert!(f.find("аб", "а\u{0483}б").is_empty());
+}
+
+#[test]
+fn mid_grapheme_boundaries_are_strictly_rejected() {
+    let f = Fold::default();
+    // "tiê" (e + U+0302) is a folded prefix of "tiếng" (e + U+0302 + U+0301), never a match.
+    assert!(f.find("tiếng", "tiê").is_empty());
+    // "하" (L + V) is a folded prefix of "한" (L + V + T), never a match.
+    assert!(f.find("한", "하").is_empty());
+    // Standalone combining mark never matches inside a composed or decomposed grapheme.
+    assert!(f.find("cafe\u{0301}", "\u{0301}").is_empty());
+    assert!(f.find("café", "\u{0301}").is_empty());
+    // Katakana base never half-matches its voiced form.
+    assert!(f.find("ガ", "カ").is_empty());
+    assert!(f.find("カ\u{3099}", "カ").is_empty());
+    // Rejected overlapping prefix must not skip a valid match right after it (KMP fallback).
+    assert_eq!(f.find("éée", "ée"), vec![2..5]);
+    assert_eq!(f.find("e\u{0301}e\u{0301}e", "ée"), vec![3..7]);
+}
+
+#[test]
+fn hangul_and_kana_dakuten_canonical_and_width_equivalence() {
+    let f = Fold::default();
+    let nfd_han = "\u{1112}\u{1161}\u{11AB}";
+    assert_eq!(f.find("한", nfd_han), vec![0..3]);
+    assert_eq!(f.find(nfd_han, "한"), vec![0..9]);
+    assert_eq!(f.find("한글", "\u{1112}\u{1161}\u{11AB}글"), vec![0..6]);
+
+    // NFC katakana, NFD katakana + combining dakuten, and half-width katakana + voiced mark.
+    let forms = ["ガ", "カ\u{3099}", "ｶﾞ"];
+    for hay in forms {
+        for needle in forms {
+            assert_eq!(f.find(hay, needle), vec![0..hay.len()], "{hay:?} vs {needle:?}");
+        }
+    }
+    // Handakuten across NFC, NFD, and half-width.
+    let p_forms = ["パ", "ハ\u{309A}", "ﾊﾟ"];
+    for hay in p_forms {
+        for needle in p_forms {
+            assert_eq!(f.find(hay, needle), vec![0..hay.len()], "{hay:?} vs {needle:?}");
+        }
+    }
+    // Hiragana dakuten canonical equivalence stays distinct from katakana.
+    assert_eq!(f.find("が", "か\u{3099}"), vec![0..3]);
+    assert_eq!(f.find("か\u{3099}", "が"), vec![0..6]);
+    assert!(f.find("ガ", "が").is_empty());
+    assert_eq!(f.find("ﾃｽﾄ", "テスト"), vec![0..9]);
+}
+
+#[test]
+fn turkic_dotted_and_dotless_i_nfc_and_nfd() {
+    let default = Fold::default();
+    // Both NFC 'İ' and NFD "I\u{0307}" fold to plain 'i' and keep queries unaccented.
+    assert_eq!(default.find("İstanbul", "I\u{0307}stanbul"), vec![0..9]);
+    assert_eq!(default.find("I\u{0307}stanbul", "İstanbul"), vec![0..10]);
+    assert_eq!(default.find("I\u{0307}stanbul", "istanbul"), vec![0..10]);
+    assert_eq!(default.find("İ café", "I\u{0307} cafe"), vec![0..8]);
+
+    let tr = Fold::for_language("tr");
+    assert_eq!(tr.find("İstanbul", "I\u{0307}stanbul"), vec![0..9]);
+    assert_eq!(tr.find("I\u{0307}stanbul", "istanbul"), vec![0..10]);
+    assert_eq!(tr.find("Istanbul", "ıstanbul"), vec![0..8]);
+    assert!(tr.find("Istanbul", "istanbul").is_empty());
+    assert!(tr.find("İstanbul", "ıstanbul").is_empty());
+    // Circumflexed Î/î still match each other in Turkic mode.
+    assert_eq!(tr.find("Îman", "îman"), vec![0..5]);
+}
+
+#[test]
+fn compatibility_ligatures_and_widening_ranges() {
+    let f = Fold::default();
+    // All U+FB00..=U+FB06 ligatures match ASCII equivalents in both directions.
+    for (lig, ascii) in [
+        ("\u{FB00}", "ff"),
+        ("\u{FB01}", "fi"),
+        ("\u{FB02}", "fl"),
+        ("\u{FB03}", "ffi"),
+        ("\u{FB04}", "ffl"),
+        ("\u{FB05}", "st"),
+        ("\u{FB06}", "st"),
+    ] {
+        assert_eq!(f.find(lig, ascii), vec![0..lig.len()], "{lig:?} vs {ascii:?}");
+        assert_eq!(f.find(ascii, lig), vec![0..ascii.len()], "{ascii:?} vs {lig:?}");
+    }
+
+    // Prefix, suffix, interior, and non-overlapping deduplication inside ligatures.
+    assert_eq!(f.find("\u{FB01}rma", "f"), vec![0..3]);
+    assert_eq!(f.find("\u{FB01}rma", "fi"), vec![0..3]);
+    assert_eq!(f.find("\u{FB01}rma", "ir"), vec![0..4]);
+    assert_eq!(f.find("\u{FB01}rma", "rma"), vec![3..6]);
+
+    assert_eq!(f.find("e\u{FB00}ect", "ef"), vec![0..4]);
+    assert_eq!(f.find("e\u{FB00}ect", "fe"), vec![1..5]);
+    assert_eq!(f.find("e\u{FB00}ect", "f"), vec![1..4]);
+
+    assert_eq!(f.find("o\u{FB03}ce", "office"), vec![0..6]);
+    assert_eq!(f.find("o\u{FB03}ce", "ff"), vec![1..4]);
+    assert_eq!(f.find("o\u{FB03}ce", "fi"), vec![1..4]);
+    assert_eq!(f.find("o\u{FB03}ce", "f"), vec![1..4]);
+    assert_eq!(f.find("ba\u{FB04}e", "baffle"), vec![0..6]);
+    assert_eq!(f.find("\u{FB05}op \u{FB06}op", "stop"), vec![0..5, 6..11]);
+
+    // Adjacent ligature + plain letter produces two distinct non-overlapping matches.
+    assert_eq!(f.find("\u{FB00}f", "f"), vec![0..3, 3..4]);
+    assert_eq!(f.find("Straße", "ss"), vec![4..6]);
+    assert_eq!(f.find("Straße", "s"), vec![0..1, 4..6]);
+    assert_eq!(f.find("Æther", "aether"), vec![0..6]);
+    assert_eq!(f.find("Æther", "et"), vec![0..3]);
+    assert!(f.find("aether", "æther").is_empty());
+}
+
+#[test]
+fn unicode_full_case_folding_and_crlf_offsets() {
+    let f = Fold::default();
+    // Long s, final sigma, Greek symbol variants, Armenian ligatures, and ŉ / ẚ.
+    assert_eq!(f.find("\u{017F}ong", "song"), vec![0..5]);
+    assert_eq!(f.find("ΟΣ ος οσ", "ος"), vec![0..4, 5..9, 10..14]);
+    assert_eq!(f.find("ϐϑϕϖϰϱϵι", "βθφπκρει"), vec![0.."ϐϑϕϖϰϱϵι".len()]);
+    assert_eq!(f.find("\u{0587}", "\u{0565}\u{0582}"), vec![0..2]);
+    assert_eq!(f.find("\u{FB13}\u{FB14}\u{FB15}\u{FB16}\u{FB17}", "մնմեմիվնմխ"), vec![0..15]);
+    assert_eq!(f.find("\u{0149}", "\u{02BC}n"), vec![0..2]);
+    assert_eq!(f.find("\u{1E9A}", "a\u{02BE}"), vec![0..3]);
+
+    // CRLF inside non-ASCII text keeps byte-exact offsets for '\r' and '\n'.
+    let crlf = "café\r\nb";
+    assert_eq!(f.find(crlf, "\r"), vec![5..6]);
+    assert_eq!(f.find(crlf, "\n"), vec![6..7]);
+    assert_eq!(f.find(crlf, "cafe\r\nb"), vec![0..8]);
+}
+
+#[cfg(feature = "markdown")]
+#[test]
+fn markdown_find_folded_round_trips_nfd_and_ligatures() {
+    use crate::{Case, Markdown};
+
+    let src = "See **cafe\u{0301}** and *\u{FB01}rma* for koc\u{030C}ka e\u{FB00}ect.";
+    let fold = Case::Folded(Fold::default());
+
+    let cafe = Markdown::find(src, "café", fold);
+    assert_eq!(cafe.len(), 1);
+    assert_eq!(&src[cafe[0][0].clone()], "cafe\u{0301}");
+
+    let firma = Markdown::find(src, "firma", fold);
+    assert_eq!(firma.len(), 1);
+    assert_eq!(&src[firma[0][0].clone()], "\u{FB01}rma");
+
+    let kocka = Markdown::find(src, "kocka", fold);
+    assert_eq!(kocka.len(), 1);
+    assert_eq!(&src[kocka[0][0].clone()], "koc\u{030C}ka");
+
+    let effect = Markdown::find(src, "effect", fold);
+    assert_eq!(effect.len(), 1);
+    assert_eq!(&src[effect[0][0].clone()], "e\u{FB00}ect");
+}
