@@ -683,6 +683,17 @@ unsafe fn run_event(
                         });
                     }
                 }
+                Effect::BackgroundTick => {
+                    wake_deadline = None;
+                    let (dirty, wake_after_secs) = inner.app.background_tick();
+                    queue.push_back(Event::BackgroundTickDone {
+                        dirty,
+                        wake_after_secs,
+                    });
+                }
+                Effect::SetBackgroundTask(active) => {
+                    inner.bg_task.sync(active, slot);
+                }
                 Effect::Shutdown => {
                     slot.mark_destroying();
                     inner.inspect.shutdown(&mut *inner.app);
@@ -706,6 +717,7 @@ unsafe fn run_event(
                     if let Some(active) = inner.active_picker.take() {
                         active.dismiss_and_cleanup();
                     }
+                    inner.bg_task.end();
                     inner.network_monitor = None;
                     inner.security_scopes.clear();
                     // SAFETY: main-thread teardown of QuartzCore link, sentinel, and observers.
