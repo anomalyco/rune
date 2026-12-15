@@ -379,13 +379,22 @@ pub fn step(
     event: ScrubEvent,
     ctx: ScrubContext<'_>,
 ) -> Effects<ScrubEffect> {
+    step_with_grouping(state, event, ctx, None)
+}
+
+pub(super) fn step_with_grouping(
+    state: &mut ScrubState,
+    event: ScrubEvent,
+    ctx: ScrubContext<'_>,
+    group: Option<char>,
+) -> Effects<ScrubEffect> {
     step_scrub_machine!(
         state, event, ctx.rate,
         state: ScrubState, effect: ScrubEffect,
         activate: |x, dx, shift, alt, rate, grip| {
             let start_numeric = ctx
                 .spec
-                .effective_number_raw(ctx.current_text, ctx.current_value)
+                .effective_number_raw_with_grouping(ctx.current_text, ctx.current_value, group)
                 .unwrap_or_else(|| ctx.spec.clamp(0.0));
             let (raw, precision, next) = advance_numeric_scrub(
                 ctx.spec,

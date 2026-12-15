@@ -65,9 +65,9 @@ impl SegmentLook {
     }
 }
 
-/// Builds a muted non-interactive separator (`:`, `-`, `/`) between segments.
-pub(crate) fn separator_el(glyph: &'static str, style: TextStyle, color: Color) -> El {
-    text(glyph).font(style).color(color).unselectable().a11y_hidden()
+/// Builds a muted non-interactive separator (`:`, `-`, `/`, `.`, `". "`, etc.) between segments.
+pub(crate) fn separator_el(glyph: &str, style: TextStyle, color: Color) -> El {
+    text(glyph.to_owned()).font(style).color(color).unselectable().a11y_hidden()
 }
 
 /// Builds a time separator slot (`:` or spacing gap before AM/PM).

@@ -214,7 +214,11 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
 fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
     let mut bytes = std::mem::size_of::<crate::el::ElColdSlotInner>();
     if let Some(f) = c.focus.get() {
-        bytes = bytes.saturating_add(std::mem::size_of_val(f));
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(f))
+            .saturating_add(
+                usize::from(f.on_group_move.is_some()).saturating_mul(CLOSURE_BOX_BYTES),
+            );
     }
     if let Some(lbl) = &c.label {
         bytes = bytes.saturating_add(lbl.len());

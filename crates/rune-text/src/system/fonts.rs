@@ -358,25 +358,43 @@ impl TextSystem {
             any(test, feature = "embedded-sans"),
         ))]
         {
-            if !weight.is_finite() || weight <= 400.0 {
-                return;
-            }
-            let Some(shared) = self.shared_fonts.as_ref() else {
-                return;
-            };
-            let has_overrides = !fonts::face_weights::declared_snapshot().is_empty();
-            let needed = fonts::default_fonts::BundledInterMask::for_weight(weight, has_overrides);
-            if shared.ensure_bundled_inter(&mut self.fonts, needed) {
-                self.primary_traks.clear();
-                self.primary_axes.clear();
-                self.sync_fonts_gauge();
-            }
+            let has_overrides = fonts::face_weights::has_declared();
+            self.ensure_bundled_inter_for_weight_with(
+                weight,
+                has_overrides,
+                fonts::face_weights::declared_snapshot,
+            );
         }
         #[cfg(not(all(
             not(all(target_arch = "wasm32", target_os = "unknown")),
             any(test, feature = "embedded-sans"),
         )))]
         let _ = weight;
+    }
+
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    #[inline]
+    pub(crate) fn ensure_bundled_inter_for_weight_with(
+        &mut self,
+        weight: f32,
+        has_overrides: bool,
+        faces: impl FnOnce() -> &'static [fonts::face_weights::FaceWeights],
+    ) {
+        if !has_overrides && (!weight.is_finite() || weight <= 400.0) {
+            return;
+        }
+        let Some(shared) = self.shared_fonts.as_ref() else {
+            return;
+        };
+        let needed = fonts::default_fonts::BundledInterMask::for_weight(weight, has_overrides);
+        if shared.ensure_bundled_inter_with_faces(&mut self.fonts, needed, faces) {
+            self.primary_traks.clear();
+            self.primary_axes.clear();
+            self.sync_fonts_gauge();
+        }
     }
 
     /// The `trak` table of the font text in `family` at `weight` shapes with first.

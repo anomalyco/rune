@@ -6,6 +6,7 @@ use super::machine::{
     apply_no_effect, next_field_id, step_segment,
 };
 use super::value::{HourCycle, TimeValue};
+use super::wiring::PasteSlot;
 
 /// State for an editable [`TimeField`](super::TimeField): holds the validated [`TimeValue`]
 /// (`None` when empty or incomplete), partial segment drafts, and the active segment / digit-entry
@@ -22,6 +23,7 @@ pub struct TimeFieldState {
     pub(crate) second: Option<u8>,
     pub(crate) pm: Option<bool>,
     pub(crate) phase: SegmentEditPhase<TimeSegment>,
+    pub(crate) paste: PasteSlot,
     out_of_range: bool,
 }
 
@@ -42,6 +44,7 @@ impl TimeFieldState {
             second: None,
             pm: None,
             phase: SegmentEditPhase::Idle,
+            paste: PasteSlot::default(),
             out_of_range: false,
         };
         s.set_value(value);
