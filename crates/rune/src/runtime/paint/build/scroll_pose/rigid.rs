@@ -230,10 +230,9 @@ impl RuntimeCore {
         if !st.pinned() || !self.tree.nodes[i].scroll.is_some_and(|sp| sp.stick_bottom) {
             return None;
         }
-        let raw_aim = st
+        let raw_overflow = st
             .prev_layout_overflow
-            .unwrap_or_else(|| self.scroll_layout_overflow(i))
-            .max(0.0);
+            .unwrap_or_else(|| self.scroll_layout_overflow(i));
         let rest_rect = |id| self.scene.rest(id).or_else(|| self.scene.presented(id).map(|p| p.rect));
         let rest_lag = self
             .scroll_content(i)
@@ -246,7 +245,7 @@ impl RuntimeCore {
             })
             .filter(|l| l.is_finite())
             .unwrap_or(0.0);
-        let aim = (raw_aim + rest_lag).max(0.0);
+        let aim = (raw_overflow + rest_lag).max(0.0);
         aim.is_finite().then_some(aim)
     }
 

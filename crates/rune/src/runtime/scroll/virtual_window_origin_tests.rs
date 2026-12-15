@@ -140,6 +140,23 @@ fn start(tail: f32, lazy: bool, outer_lazy: bool, snap: bool) -> Runtime<State> 
     rt
 }
 
+fn start_cold(tail: f32, lazy: bool, outer_lazy: bool, snap: bool) -> Runtime<State> {
+    let s = State {
+        shape: Shape {
+            expanded: false,
+            tail,
+            overscan: 2.,
+        },
+        lazy,
+        outer_lazy,
+        snap,
+        scroll: Rc::default(),
+    };
+    let mut rt = Runtime::new(s, view, (300., 1030.), Env::new(true, SCALE));
+    advance(&mut rt);
+    rt
+}
+
 #[derive(Debug)]
 struct Sample {
     head: f32,
@@ -572,25 +589,30 @@ fn virtual_window_slide_invariant_under_scale_change_and_transforms() {
 /// `snap_phase_err` introduced by an enclosing virtual list origin.
 #[test]
 fn virtual_window_remount_and_rebuild_agree_with_eager_control() {
-    for snap in [false, true] {
-        let eager = start(64., false, false, snap);
-        let mut lazy = start(64., true, false, snap);
-        let mut both = start(64., true, true, snap);
-        let se = sample(&eager, true);
-        let sl = sample(&lazy, true);
-        let sb = sample(&both, true);
-        assert_eq!(delta(&se, &sl), [0.; 2], "snap={snap}: lazy must match eager");
-        assert_eq!(delta(&se, &sb), [0.; 2], "snap={snap}: both-lazy must match eager");
-        // Scroll up and back down via remount path (no view version change) and compare with eager.
-        let max = sl.offset;
-        lazy.update(move |_, tx| tx.scroll_to_y("scroll", max - 400.));
-        advance(&mut lazy);
-        lazy.update(move |_, tx| tx.scroll_to_y("scroll", max));
-        advance(&mut lazy);
-        let sl_after = sample(&lazy, true);
-        assert_eq!(delta(&se, &sl_after), [0.; 2], "snap={snap}: remount round trip must match eager");
-        both.update(|s, _| s.shape.overscan = 1.);
-        advance(&mut both);
-        assert_eq!(delta(&se, &sample(&both, true)), [0.; 2], "snap={snap}: rebuild overscan must match eager");
+    for (label, starter) in [
+        ("warm", start as fn(f32, bool, bool, bool) -> Runtime<State>),
+        ("cold", start_cold as fn(f32, bool, bool, bool) -> Runtime<State>),
+    ] {
+        for snap in [false, true] {
+            let eager = starter(64., false, false, snap);
+            let mut lazy = starter(64., true, false, snap);
+            let mut both = starter(64., true, true, snap);
+            let se = sample(&eager, true);
+            let sl = sample(&lazy, true);
+            let sb = sample(&both, true);
+            assert_eq!(delta(&se, &sl), [0.; 2], "{label} snap={snap}: lazy must match eager");
+            assert_eq!(delta(&se, &sb), [0.; 2], "{label} snap={snap}: both-lazy must match eager");
+            // Scroll up and back down via remount path (no view version change) and compare with eager.
+            let max = sl.offset;
+            lazy.update(move |_, tx| tx.scroll_to_y("scroll", max - 400.));
+            advance(&mut lazy);
+            lazy.update(move |_, tx| tx.scroll_to_y("scroll", max));
+            advance(&mut lazy);
+            let sl_after = sample(&lazy, true);
+            assert_eq!(delta(&se, &sl_after), [0.; 2], "{label} snap={snap}: remount round trip must match eager");
+            both.update(|s, _| s.shape.overscan = 1.);
+            advance(&mut both);
+            assert_eq!(delta(&se, &sample(&both, true)), [0.; 2], "{label} snap={snap}: rebuild overscan must match eager");
+        }
     }
 }

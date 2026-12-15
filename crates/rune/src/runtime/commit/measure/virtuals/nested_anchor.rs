@@ -109,13 +109,13 @@ pub(super) fn scrollport_logical_end(
 }
 
 /// Returns `true` when `row_idx` contains (without crossing a nested `.scroll` container) a live
-/// nested [`VirtualList`] sharing `(scroll_path, horizontal)` whose window is empty
-/// (`range.is_empty() && !keys.is_empty()`) or does not yet cover the scroll viewport's current
-/// position inside it (`viewport_uncovered(local_off, false)`).
+/// nested [`VirtualList`] sharing `(scroll_path, horizontal)` whose mounted window does not yet
+/// cover the scroll viewport's current position inside it (`viewport_uncovered(local_off, false)`,
+/// or an empty window while `local_off` still falls inside the list's extent and needs rows).
 ///
-/// While an inner virtual list is unsettled, its enclosing outer row's laid-out extent reflects
-/// stale/empty placeholder padding rather than measured inner rows, so the outer list defers
-/// recording that row's height until the inner window settles (unless the pass is forced).
+/// Scrolled-past-overscan nested lists legitimately evict all rows (`range.is_empty()`) with
+/// `local_off >= extent()` and `!needs_window(local_off, false)`, so they remain settled and allow
+/// the enclosing outer row to measure cleanly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn row_has_unsettled_nested_virtual(
     nodes: &[Node],
@@ -144,9 +144,6 @@ pub(super) fn row_has_unsettled_nested_virtual(
             && inner.scroll_path == scroll_path
             && inner.horizontal == horizontal
         {
-            if inner.range.is_empty() && !inner.keys.is_empty() {
-                return true;
-            }
             let local_off = if held {
                 let vp = if inner.viewport > 0.0 {
                     inner.viewport
@@ -174,7 +171,11 @@ pub(super) fn row_has_unsettled_nested_virtual(
                 let inner_top = (f64::from(c_pos - s_pos) + origin_above).max(0.0);
                 (raw_off - inner_top).max(0.0)
             };
-            if inner.viewport_uncovered(local_off, false) {
+            let empty_wanted = inner.range.is_empty()
+                && !inner.keys.is_empty()
+                && local_off < inner.extent()
+                && (inner.viewport <= 0.0 || inner.needs_window(local_off, false));
+            if empty_wanted || inner.viewport_uncovered(local_off, false) {
                 return true;
             }
         }
