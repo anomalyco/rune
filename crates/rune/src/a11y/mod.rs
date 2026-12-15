@@ -29,6 +29,11 @@ mod aria_tests;
 mod auto_complete_tests;
 #[cfg(test)]
 mod checked_tests;
+pub(crate) mod config;
+#[cfg(test)]
+mod config_tests;
+pub(crate) use config::env_a11y_disabled;
+pub(super) use config::log;
 pub(crate) mod covered;
 #[cfg(test)]
 mod covered_tests;
@@ -82,11 +87,11 @@ mod macos;
 /// can activate Rune's accessibility tree before querying any window's `NSView`.
 #[cfg(all(feature = "accessibility", target_os = "macos"))]
 pub(crate) fn install_macos_app_accessibility() {
-    macos::install_app_accessibility();
+    if !env_a11y_disabled() { macos::install_app_accessibility(); }
 }
 /// Whether macOS reports an active assistive client (VoiceOver, Switch Control, or app-level AX).
 #[cfg(all(feature = "accessibility", target_os = "macos"))]
-pub(crate) fn macos_assistive_client_active() -> bool { macos::assistive_client_active() }
+pub(crate) fn macos_assistive_client_active() -> bool { !env_a11y_disabled() && macos::assistive_client_active() }
 #[cfg(all(not(feature = "accessibility"), target_os = "macos"))]
 pub(crate) fn macos_assistive_client_active() -> bool { false }
 
@@ -95,6 +100,7 @@ pub(crate) fn macos_assistive_client_active() -> bool { false }
 /// `ScreenReaderEnabled` on Linux); `AXManualAccessibility`-only tools return `false`.
 #[cfg_attr(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux"))), allow(dead_code))]
 pub(crate) fn system_screen_reader_active() -> bool {
+    if env_a11y_disabled() { return false; }
     #[cfg(all(feature = "accessibility", target_os = "macos"))]
     return macos::screen_reader_active();
     #[cfg(all(feature = "accessibility", target_os = "windows"))]
@@ -579,6 +585,7 @@ impl Adapter {
     /// An adapter for `window`, waking its host with `wake`.
     #[allow(unused_variables)]
     pub(crate) fn new(window: &winit::window::Window, wake: crate::Waker) -> Option<Self> {
+        if env_a11y_disabled() { return None; }
         let link = AccessibilityLink::with_wake(wake);
         #[cfg(target_os = "windows")]
         return windows::Adapter::new(window, Activation(link.shared.clone()), Actions(link.shared.clone()))
@@ -594,6 +601,12 @@ impl Adapter {
     /// the tree needs no window handle.
     #[allow(unused_variables, dead_code)]
     pub(crate) fn windowless(wake: crate::Waker) -> Option<Self> {
+        Self::windowless_gated(wake, env_a11y_disabled())
+    }
+
+    #[allow(unused_variables, dead_code)]
+    pub(crate) fn windowless_gated(wake: crate::Waker, env_disabled: bool) -> Option<Self> {
+        if env_disabled { return None; }
         #[cfg(target_os = "linux")]
         return Self::surface(AccessibilityLink::with_wake(wake));
         #[cfg(not(target_os = "linux"))]
@@ -770,32 +783,16 @@ pub(crate) enum Adapter {}
 #[cfg(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux"))))]
 #[allow(dead_code)]
 impl Adapter {
-    #[inline(always)]
-    pub(crate) fn new(_window: &winit::window::Window, _wake: crate::Waker) -> Option<Self> { None }
-    #[inline(always)]
-    pub(crate) fn windowless(_wake: crate::Waker) -> Option<Self> { None }
-    #[inline(always)]
-    pub(crate) fn focus(&mut self, _focused: bool) { match *self {} }
-    #[inline(always)]
-    pub(crate) fn bounds(&mut self, _outer: [f64; 4], _inner: [f64; 4]) { match *self {} }
-    #[inline(always)]
-    pub(crate) fn service_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }
-    #[inline(always)]
-    pub(crate) fn receive_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }
+    #[inline(always)] pub(crate) fn new(_window: &winit::window::Window, _wake: crate::Waker) -> Option<Self> { None }
+    #[inline(always)] pub(crate) fn windowless(_wake: crate::Waker) -> Option<Self> { None }
+    #[inline(always)] pub(crate) fn windowless_gated(_wake: crate::Waker, _env_disabled: bool) -> Option<Self> { None }
+    #[inline(always)] pub(crate) fn focus(&mut self, _focused: bool) { match *self {} }
+    #[inline(always)] pub(crate) fn bounds(&mut self, _outer: [f64; 4], _inner: [f64; 4]) { match *self {} }
+    #[inline(always)] pub(crate) fn service_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }
+    #[inline(always)] pub(crate) fn receive_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }
     #[cfg(target_os = "windows")]
-    #[inline(always)]
-    pub(crate) fn notify_structure(&self) { match *self {} }
-    #[inline(always)]
-    pub(crate) fn sync_deadline(&self) -> Option<crate::time::Instant> { match *self {} }
-    #[inline(always)]
-    pub(crate) fn is_deferred(&self) -> bool { match *self {} }
-    #[inline(always)]
-    pub(crate) fn sync_core(&mut self, _rt: &mut crate::runtime::RuntimeCore) { match *self {} }
+    #[inline(always)] pub(crate) fn notify_structure(&self) { match *self {} }
+    #[inline(always)] pub(crate) fn sync_deadline(&self) -> Option<crate::time::Instant> { match *self {} }
+    #[inline(always)] pub(crate) fn is_deferred(&self) -> bool { match *self {} }
+    #[inline(always)] pub(crate) fn sync_core(&mut self, _rt: &mut crate::runtime::RuntimeCore) { match *self {} }
 }
-
-/// `RUNE_A11Y_LOG=1`: log activations, actions and updates to stderr.
-pub(super) fn log() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RUNE_A11Y_LOG").is_some_and(|v| v != "0"))
-}
-

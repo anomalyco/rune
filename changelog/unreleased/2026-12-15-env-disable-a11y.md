@@ -1,0 +1,1 @@
+- Accessibility: added the `RUNE_DISABLE_A11Y=1` (also `true`/`on`/`yes`, ASCII case-insensitive) environment opt-out to skip OS accessibility adapter creation and `FrameStage::A11y` turns across windows and overlays so assistive tools never latch accessibility active, while keeping direct `Runtime::accessibility_tree()` snapshots unaffected (#6839).

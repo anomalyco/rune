@@ -196,15 +196,17 @@ impl Host {
         // AT-SPI's D-Bus thread and session bus connection past Frame 1. On macOS, when no system
         // assistive client (VoiceOver / Switch Control / app-level AX) is active, the adapter
         // waits until right after `flush_launch_transaction()` on the same startup turn.
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        let a11y_disabled = crate::a11y::env_a11y_disabled();
         #[cfg(target_os = "windows")]
-        let a11y_start = if crate::platform::win32::screen_reader() { native::A11yStart::Made } else { native::A11yStart::AfterFirstFrame };
+        let a11y_start = a11y::initial_a11y_start(!a11y_disabled && crate::platform::win32::screen_reader(), a11y_disabled);
         #[cfg(target_os = "linux")]
-        let a11y_start = native::A11yStart::AfterFirstFrame;
+        let a11y_start = a11y::initial_a11y_start(false, a11y_disabled);
         #[cfg(target_os = "macos")]
-        let a11y_start = if crate::a11y::macos_assistive_client_active() { native::A11yStart::Made } else { native::A11yStart::AfterFirstFrame };
+        let a11y_start = a11y::initial_a11y_start(!a11y_disabled && crate::a11y::macos_assistive_client_active(), a11y_disabled);
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         #[cfg_attr(target_os = "linux", allow(unused_mut))]
-        let mut a11y = if a11y_start == native::A11yStart::Made { self.a11y_adapter(&window) } else { None };
+        let mut a11y = if !a11y_disabled && a11y_start == native::A11yStart::Made { self.a11y_adapter(&window) } else { None };
         #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         #[allow(unused_mut)]
         let mut a11y = self.a11y_adapter(&window);
