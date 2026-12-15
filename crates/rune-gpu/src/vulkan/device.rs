@@ -169,7 +169,12 @@ impl VulkanDeviceShared {
 
 impl Drop for VulkanDeviceShared {
     fn drop(&mut self) {
-        self.sync.shutdown(self);
+        if !self.sync.shutdown(self) {
+            // Non-device-loss idle wait failure: conservatively leak the parent `VkInstance` ref
+            // and skip destroying child pools/allocations/`VkDevice` while live children may run.
+            core::mem::forget(Arc::clone(&self.instance));
+            return;
+        }
         self.upload_ring.destroy_all(&self.raw, &self.allocator);
         self.descriptor_arena.destroy_all(&self.raw);
         self.command_pools.destroy_all(&self.raw);
