@@ -130,7 +130,7 @@ impl ApplicationDelegate {
         if !is_bundled && !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
             return;
         }
-        if should_install_default_menu(self.ivars().default_menu, || app.mainMenu().is_some()) {
+        if self.ivars().default_menu {
             menu::initialize(&app);
         }
         self.ivars().waker.borrow_mut().start();
@@ -177,7 +177,7 @@ impl ApplicationDelegate {
 
         // `will_finish_launching` did the rest already.
         if !self.ivars().init_dispatched.get() {
-            if should_install_default_menu(self.ivars().default_menu, || app.mainMenu().is_some()) {
+            if self.ivars().default_menu {
                 // The menubar initialization should be before the `NewEvents` event, to allow
                 // overriding of the default menu even if it's created
                 menu::initialize(&app);
@@ -495,11 +495,6 @@ fn min_timeout(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 /// If this becomes too bothersome to maintain, it can probably be removed
 /// without too much damage.
 #[inline]
-fn should_install_default_menu(default_menu: bool, has_main_menu: impl FnOnce() -> bool) -> bool {
-    default_menu && !has_main_menu()
-}
-
-#[inline]
 fn should_activate_window_on_launch(
     visible: bool,
     already_key: bool,
@@ -562,15 +557,6 @@ mod tests {
         }));
         assert!(device_events_allowed(DeviceEvents::WhenFocused, || true));
         assert!(!device_events_allowed(DeviceEvents::WhenFocused, || false));
-    }
-
-    #[test]
-    fn default_menu_install_short_circuits_when_disabled_or_already_present() {
-        assert!(!should_install_default_menu(false, || {
-            panic!("default_menu == false must not query NSApplication::mainMenu")
-        }));
-        assert!(!should_install_default_menu(true, || true));
-        assert!(should_install_default_menu(true, || false));
     }
 
     #[test]

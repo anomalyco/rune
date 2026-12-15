@@ -17,11 +17,94 @@ pub const UNIFORM_MEDIA_H: f32 = 196.0;
 pub const UNIFORM_CARD_H: f32 = UNIFORM_MEDIA_H + CARD_FOOTER_H;
 pub const STRIP_H: f32 = 480.0;
 pub const SHELF_OVERSCAN_VP: f32 = 2.0;
-/// Pre-window Frame-0 tile prewarm overscan (`1.15x` viewport) so Frame 0 displays 100% of initial
-/// visible tiles plus a safety guard while post-Frame-0 `VirtualFill::Budgeted` hydrates the full
-/// `SHELF_OVERSCAN_VP` scroll window.
+/// Frame-0 prewarm and initial mount overscan (`1.15x` viewport) so Frame 0 displays 100% of
+/// initial visible tiles plus a safety guard with zero synchronous UI-thread tile rasterization,
+/// before promoting to `SHELF_OVERSCAN_VP` (`2.0x`) once Frame 0 presents.
 pub const SHELF_FRAME0_PREWARM_OVERSCAN_VP: f32 = 0.15;
 pub const SHELF_OVERSCAN_EDGE: f32 = 0.5;
+
+/// Explicit launch-overscan state machine for the shelf's virtual list and grid.
+///
+/// Both Masonry (`virtual_row_heights`) and Uniform (`virtual_grid`) mount their full target
+/// window synchronously on Frame 0, so keeping overscan at `SHELF_FRAME0_PREWARM_OVERSCAN_VP`
+/// until Frame 0 presents ensures every mounted Frame-0 card hits the parallel prewarm cache,
+/// then promotes to `SHELF_OVERSCAN_VP` for post-launch scrolling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LaunchOverscanState {
+    #[default]
+    Frame0Pending,
+    Frame0Armed,
+    Runtime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchOverscanEvent {
+    PollFrame0,
+    FirstFramePresented,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchOverscanEffect {
+    ArmAfterPresented,
+    PromoteOverscan,
+}
+
+impl LaunchOverscanState {
+    #[inline]
+    pub const fn overscan_vp(self) -> f32 {
+        match self {
+            Self::Frame0Pending | Self::Frame0Armed => SHELF_FRAME0_PREWARM_OVERSCAN_VP,
+            Self::Runtime => SHELF_OVERSCAN_VP,
+        }
+    }
+
+    pub fn step(&mut self, event: LaunchOverscanEvent) -> Option<LaunchOverscanEffect> {
+        match (*self, event) {
+            (Self::Frame0Pending, LaunchOverscanEvent::PollFrame0) => {
+                *self = Self::Frame0Armed;
+                Some(LaunchOverscanEffect::ArmAfterPresented)
+            }
+            (Self::Frame0Pending | Self::Frame0Armed, LaunchOverscanEvent::FirstFramePresented) => {
+                *self = Self::Runtime;
+                Some(LaunchOverscanEffect::PromoteOverscan)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `Send` launch bundle prewarmed off the UI thread via `App::init_send`.
+pub struct PrewarmedShelf {
+    pub catalog: Catalog,
+    pub visible: Vec<usize>,
+    pub masonry: MasonryPlan,
+}
+
+impl PrewarmedShelf {
+    pub fn build(mode: LayoutMode) -> Self {
+        let catalog = Catalog::build();
+        let visible: Vec<usize> = (0..catalog.items.len()).collect();
+        let mut masonry = MasonryPlan::empty();
+        if mode == LayoutMode::Masonry {
+            masonry.ensure(&catalog, &visible, WINDOW_W - SHELF_PAD * 2.0, 1);
+        }
+        let initial_tiles = tile_mask_for_band(
+            &catalog,
+            &visible,
+            mode,
+            &masonry,
+            (WINDOW_W, WINDOW_H),
+            0.0,
+            SHELF_FRAME0_PREWARM_OVERSCAN_VP,
+        );
+        catalog.prewarm_tiles(initial_tiles);
+        Self {
+            catalog,
+            visible,
+            masonry,
+        }
+    }
+}
 
 /// Visual layout mode for the 7,300-item image shelf.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -672,5 +755,43 @@ mod tests {
             masonry_catalog.materialized_tile_count(),
             masonry_vis.count_ones() as usize
         );
+    }
+
+    #[test]
+    fn launch_overscan_state_and_prewarmed_shelf_cover_frame0_without_ui_thread_misses() {
+        let mut state = LaunchOverscanState::default();
+        assert_eq!(state.overscan_vp(), SHELF_FRAME0_PREWARM_OVERSCAN_VP);
+        assert_eq!(
+            state.step(LaunchOverscanEvent::PollFrame0),
+            Some(LaunchOverscanEffect::ArmAfterPresented)
+        );
+        assert_eq!(state, LaunchOverscanState::Frame0Armed);
+        assert_eq!(state.overscan_vp(), SHELF_FRAME0_PREWARM_OVERSCAN_VP);
+        assert_eq!(state.step(LaunchOverscanEvent::PollFrame0), None);
+        assert_eq!(
+            state.step(LaunchOverscanEvent::FirstFramePresented),
+            Some(LaunchOverscanEffect::PromoteOverscan)
+        );
+        assert_eq!(state, LaunchOverscanState::Runtime);
+        assert_eq!(state.overscan_vp(), SHELF_OVERSCAN_VP);
+        assert_eq!(state.step(LaunchOverscanEvent::FirstFramePresented), None);
+
+        for mode in [LayoutMode::Uniform, LayoutMode::Masonry] {
+            let prewarmed = PrewarmedShelf::build(mode);
+            let frame0_mask = tile_mask_for_band(
+                &prewarmed.catalog,
+                &prewarmed.visible,
+                mode,
+                &prewarmed.masonry,
+                (WINDOW_W, WINDOW_H),
+                0.0,
+                LaunchOverscanState::Frame0Armed.overscan_vp(),
+            );
+            assert_eq!(
+                prewarmed.catalog.materialized_tile_count(),
+                frame0_mask.count_ones() as usize,
+                "PrewarmedShelf::build({mode:?}) must prewarm 100% of Frame-0 mounted tiles",
+            );
+        }
     }
 }
