@@ -160,7 +160,6 @@ pub(crate) fn step_windfoil_warm(
 pub(crate) struct RetainedWarmedEffects {
     pub(crate) format: rune_gpu::TextureFormat,
     pub(crate) layer_format: rune_gpu::TextureFormat,
-    pub(crate) wanted: crate::effect_warm::PrewarmEffects,
     pub(crate) effects: crate::effect_warm::WarmedEffects,
 }
 
@@ -242,24 +241,21 @@ impl WindfoilWarmCoordinator {
         self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).warmed_effects.is_some()
     }
 
-    /// Harvests retained chained `WarmedEffects` matching `(format, layer_format, wanted)`.
-    /// Non-matching targets leave the retained bundle intact for a matching renderer.
+    /// Harvests retained chained `WarmedEffects` whenever `(format, layer_format)` matches,
+    /// without brittle exact-`wanted` equality (overlapping or subset masks still harvest all
+    /// already-warmed pipelines cleanly). Non-matching formats leave the bundle intact.
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub(crate) fn take_warmed_effects_for(
         &self,
         format: rune_gpu::TextureFormat,
         layer_format: rune_gpu::TextureFormat,
-        wanted: crate::effect_warm::PrewarmEffects,
     ) -> Option<crate::effect_warm::WarmedEffects> {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let matches = st.warmed_effects.as_ref().is_some_and(|r| {
-            r.format == format && r.layer_format == layer_format && r.wanted == wanted
-        });
-        if matches {
-            st.warmed_effects.take().map(|r| r.effects)
-        } else {
-            None
-        }
+        let matches = st
+            .warmed_effects
+            .as_ref()
+            .is_some_and(|r| r.format == format && r.layer_format == layer_format);
+        if matches { st.warmed_effects.take().map(|r| r.effects) } else { None }
     }
 
     pub(crate) fn mark_shutdown(&self) {
@@ -455,20 +451,33 @@ pub(crate) const fn should_defer_effect_warm_for_android(
 /// Installs harvested chained `WarmedEffects` directly into `effect_warm` so subsequent
 /// `warm_effects()` calls see `State::Ready` (or `State::Consumed` if empty) and never spawn a
 /// duplicate `rune-effect-warm` worker.
+/// Harvests retained chained `WarmedEffects` matching `(format, layer_format)`, prunes any
+/// pipelines already built on the renderer's active layout, and installs the remainder directly
+/// into `effect_warm` (`State::Ready` or `State::Consumed`) so normal `EffectWarm` never spawns
+/// a duplicate worker.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-pub(crate) fn install_retained_warmed_effects(
+pub(crate) fn harvest_retained_effects_into(
+    coord: &WindfoilWarmCoordinator,
     effect_warm: &mut crate::effect_warm::EffectWarm,
-    warmed: crate::effect_warm::WarmedEffects,
-) {
-    if !matches!(effect_warm.state, crate::effect_warm::State::Idle) {
-        return;
+    format: rune_gpu::TextureFormat,
+    layer_format: rune_gpu::TextureFormat,
+    built: crate::effect_warm::PrewarmEffects,
+    has_blur_atlas: bool,
+) -> bool {
+    if !matches!(effect_warm.state, crate::effect_warm::State::Idle) || effect_warm.wanted.is_empty() {
+        return false;
     }
+    let Some(mut warmed) = coord.take_warmed_effects_for(format, layer_format) else {
+        return false;
+    };
+    warmed.prune(built, has_blur_atlas);
     effect_warm.state = if warmed.is_empty() {
         crate::effect_warm::State::Consumed
     } else {
         crate::effect_warm::State::Ready(warmed)
     };
+    true
 }
 
 /// Copyable snapshot of `EffectWarm` configuration passed to the background Windfoil worker so
@@ -531,7 +540,6 @@ fn run_chained_effect_warm(
     (!cancel.load(Ordering::Acquire)).then_some(RetainedWarmedEffects {
         format: plan.format,
         layer_format: plan.layer_format,
-        wanted: plan.wanted,
         effects: merged,
     })
 }
@@ -613,20 +621,27 @@ impl DevicePipelineCache {
                 drop(built);
                 return WarmWorkResult::Failed;
             };
-            #[cfg(any(target_os = "linux", target_os = "android"))]
             if c.get_fill_pipeline(uber_key).is_none() {
                 let shader = built.shader.clone().unwrap_or_else(|| {
                     crate::dxbc::Shaders::from_wgsl(&device, Some("uber"), super::windfoil_wgsl())
                 });
-                c.submit_fill_pipeline_warmup(
-                    uber_key,
-                    device.clone(),
-                    built.layout.clone(),
-                    shader,
-                );
-                if c.join_fill_pipeline(uber_key).is_none() || cancel.load(Ordering::Acquire) {
-                    drop(built);
-                    return WarmWorkResult::Failed;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    c.submit_fill_pipeline_warmup(uber_key, device.clone(), built.layout.clone(), shader);
+                    if c.join_fill_pipeline(uber_key).is_none() || cancel.load(Ordering::Acquire) {
+                        drop(built);
+                        return WarmWorkResult::Failed;
+                    }
+                }
+                #[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
+                {
+                    let Ok(fill_pipe) = crate::shader_check::checked_sync(&device, || {
+                        crate::fill::FillPass::build_pipeline(&device, &built.layout, &shader)
+                    }) else {
+                        drop(built);
+                        return WarmWorkResult::Failed;
+                    };
+                    c.put_fill_pipeline(uber_key, fill_pipe);
                 }
             }
             drop(c);
@@ -675,22 +690,19 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub(crate) fn harvest_chained_warmed_effects(&mut self, device: &rune_gpu::Device) -> bool {
-        if !matches!(self.effect_warm.state, crate::effect_warm::State::Idle) {
-            return false;
-        }
         let Some(c) = cache::for_device(device) else {
             return false;
         };
-        let wanted = self.effect_warm.wanted.without(self.built_effects());
-        let Some(warmed) = c.windfoil_coordinator.take_warmed_effects_for(
+        let built = self.built_effects();
+        let has_blur_atlas = self.layers.blur_atlas.pipelines.is_some();
+        harvest_retained_effects_into(
+            &c.windfoil_coordinator,
+            &mut self.effect_warm,
             self.format,
             self.layer_format(),
-            wanted,
-        ) else {
-            return false;
-        };
-        install_retained_warmed_effects(&mut self.effect_warm, warmed);
-        true
+            built,
+            has_blur_atlas,
+        )
     }
 
     /// Opportunistically adopts already-warmed Windfoil on a `Classic` renderer without blocking,
@@ -742,7 +754,7 @@ impl Renderer {
         let phase = match c.windfoil_warm_phase() {
             WindfoilWarmPhase::Idle if is_classic => {
                 let effect_plan = (!self.effect_warm.wanted.is_empty()).then(|| DeferredEffectPlan {
-                    wanted: self.effect_warm.wanted.without(self.built_effects()),
+                    wanted: self.effect_warm.wanted,
                     format: self.format,
                     layer_format: self.layer_format(),
                     prefer_backdrop_blit: self.prefer_backdrop_blit,

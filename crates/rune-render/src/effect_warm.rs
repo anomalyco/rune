@@ -100,7 +100,7 @@ impl WarmedEffects {
     }
 
     /// Drops what the renderer built itself meanwhile.
-    fn prune(&mut self, built: PrewarmEffects, blur_atlas: bool) {
+    pub(crate) fn prune(&mut self, built: PrewarmEffects, blur_atlas: bool) {
         if built.contains(PrewarmEffects::ISOLATION) { self.isolation = None; }
         if built.contains(PrewarmEffects::PLUS_LIGHTER) { self.plus_lighter = None; }
         if built.contains(PrewarmEffects::LAYER_BLUR) { self.layer_blur = None; }

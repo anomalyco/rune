@@ -11,7 +11,7 @@ use std::sync::{
 use super::{
     RetainedWarmedEffects, WarmWorkResult, WindfoilWarmAction, WindfoilWarmCoordinator,
     WindfoilWarmEvent, WindfoilWarmPhase, adopt_windfoil_preserving_atlas,
-    atlas_needs_replacement, effective_outline_support_for, install_retained_warmed_effects,
+    atlas_needs_replacement, effective_outline_support_for,
     is_windfoil_cache_ready, should_adopt_windfoil_on_android,
     should_defer_effect_warm_for_android, step_windfoil_warm,
 };
@@ -170,7 +170,6 @@ fn coordinator_eviction_cancels_worker_drops_retained_effects_and_drop_joins() {
         warmed_effects: Some(RetainedWarmedEffects {
             format: OFFSCREEN_FORMAT,
             layer_format: OFFSCREEN_FORMAT,
-            wanted,
             effects: WarmedEffects {
                 reported: wanted,
                 isolation: Some(Err("placeholder".into())),
@@ -232,32 +231,28 @@ fn android_frame1_outline_support_and_adoption_gate_match_cleanly() {
 }
 
 #[test]
-fn chained_warmed_effects_are_retained_harvested_and_suppress_duplicate_effect_warm_spawn() {
+fn chained_warmed_effects_harvest_handles_subset_wanted_and_suppresses_duplicate_spawn() {
     let coord = WindfoilWarmCoordinator::new();
-    let wanted = PrewarmEffects::ISOLATION | PrewarmEffects::BACKDROP_BLUR;
+    let original_wanted = PrewarmEffects::ISOLATION | PrewarmEffects::BACKDROP_BLUR | PrewarmEffects::AFFINE;
     let format = OFFSCREEN_FORMAT;
     let layer_format = rune_gpu::TextureFormat::Rgba16Float;
 
-    // 1. Background Windfoil -> FillPass -> chained EffectWarm job publishes retained WarmedEffects.
+    // 1. Chained worker publishes WarmedEffects for the full initial mask (`ISOLATION | BACKDROP_BLUR | AFFINE`).
     assert!(coord.submit_work(false, move |cancel| {
         assert!(!cancel.load(Ordering::Acquire));
         let mut merged = WarmedEffects::default();
         merged.merge(WarmedEffects {
             reported: PrewarmEffects::ISOLATION,
-            isolation: Some(Err("chained isolation sentinel".into())),
+            isolation: Some(Err("chained isolation".into())),
             ..WarmedEffects::default()
         });
         merged.merge(WarmedEffects {
-            reported: PrewarmEffects::BACKDROP_BLUR,
+            reported: PrewarmEffects::LAYER_BLUR,
+            layer_blur: Some(Err("chained layer blur".into())),
             ..WarmedEffects::default()
         });
         WarmWorkResult::Published {
-            warmed_effects: Some(RetainedWarmedEffects {
-                format,
-                layer_format,
-                wanted,
-                effects: merged,
-            }),
+            warmed_effects: Some(RetainedWarmedEffects { format, layer_format, effects: merged }),
         }
     }));
 
@@ -268,34 +263,39 @@ fn chained_warmed_effects_are_retained_harvested_and_suppress_duplicate_effect_w
     assert_eq!(coord.phase(), WindfoilWarmPhase::Ready);
     assert!(coord.has_retained_effects(), "chained WarmedEffects must be retained on coordinator");
 
-    // 2. Non-matching target format or wanted mask must not steal or drop the retained bundle.
-    assert!(
-        coord
-            .take_warmed_effects_for(rune_gpu::TextureFormat::Bgra8Unorm, layer_format, wanted)
-            .is_none()
-    );
-    assert!(
-        coord
-            .take_warmed_effects_for(format, layer_format, PrewarmEffects::LAYER_BLUR)
-            .is_none()
-    );
-    assert!(coord.has_retained_effects(), "mismatched probe must leave retained bundle intact");
+    // 2. Surface/layer format mismatch must NOT steal or drop the retained bundle.
+    let mut wrong_ew = EffectWarm::default();
+    wrong_ew.wanted = original_wanted;
+    assert!(!super::harvest_retained_effects_into(
+        &coord,
+        &mut wrong_ew,
+        rune_gpu::TextureFormat::Bgra8Unorm,
+        layer_format,
+        PrewarmEffects::NONE,
+        false,
+    ));
+    assert!(coord.has_retained_effects(), "format mismatch must leave retained bundle intact");
 
-    // 3. Matching harvest consumes the retained WarmedEffects once and installs it into EffectWarm.
-    let harvested = coord
-        .take_warmed_effects_for(format, layer_format, wanted)
-        .expect("matching harvest must return chained WarmedEffects");
-    assert!(!coord.has_retained_effects(), "harvest must consume retained slot once");
-    assert_eq!(harvested.reported, wanted);
-    assert!(harvested.isolation.is_some());
-
+    // 3. Even when `ISOLATION` was already built during warming (so remaining wanted is a strict
+    // subset of the original mask), harvesting MUST still succeed without brittle mask equality,
+    // pruning the already-built `ISOLATION` entry while preserving remaining warmed pipelines.
     let mut ew = EffectWarm::default();
-    ew.wanted = wanted;
-    assert!(matches!(ew.state, effect_warm::State::Idle));
-    install_retained_warmed_effects(&mut ew, harvested);
+    ew.wanted = PrewarmEffects::LAYER_BLUR;
+    assert!(super::harvest_retained_effects_into(
+        &coord,
+        &mut ew,
+        format,
+        layer_format,
+        PrewarmEffects::ISOLATION,
+        false,
+    ));
+    assert!(!coord.has_retained_effects(), "harvest must consume retained slot once");
     assert!(
-        matches!(&ew.state, effect_warm::State::Ready(w) if w.reported == wanted && w.isolation.is_some()),
-        "harvested WarmedEffects must move EffectWarm directly to State::Ready",
+        matches!(
+            &ew.state,
+            effect_warm::State::Ready(w) if w.isolation.is_none() && w.layer_blur.is_some()
+        ),
+        "harvest must prune already-built effects while keeping remaining warmed effects Ready",
     );
 
     // 4. Subsequent `FirstFrameFinished` on EffectWarm MUST NOT spawn a duplicate worker.
@@ -308,9 +308,34 @@ fn chained_warmed_effects_are_retained_harvested_and_suppress_duplicate_effect_w
         "EffectWarm must not spawn a second worker after harvesting chained WarmedEffects",
     );
 
-    // 5. Empty retained WarmedEffects transitions directly to State::Consumed and also suppresses spawn.
+    // 5. When every retained effect was already built during warming, pruning yields empty ->
+    // `State::Consumed` and also suppresses duplicate spawn.
+    let coord_empty = WindfoilWarmCoordinator::new();
+    assert!(coord_empty.submit_work(false, move |_| WarmWorkResult::Published {
+        warmed_effects: Some(RetainedWarmedEffects {
+            format,
+            layer_format,
+            effects: WarmedEffects {
+                reported: PrewarmEffects::ISOLATION,
+                isolation: Some(Err("already built".into())),
+                ..WarmedEffects::default()
+            },
+        }),
+    }));
+    let deadline = rune_core::time::now() + std::time::Duration::from_secs(2);
+    while coord_empty.phase() == WindfoilWarmPhase::Warming && rune_core::time::now() < deadline {
+        std::thread::yield_now();
+    }
     let mut empty_ew = EffectWarm::default();
-    install_retained_warmed_effects(&mut empty_ew, WarmedEffects::default());
+    empty_ew.wanted = PrewarmEffects::ISOLATION;
+    assert!(super::harvest_retained_effects_into(
+        &coord_empty,
+        &mut empty_ew,
+        format,
+        layer_format,
+        PrewarmEffects::ISOLATION,
+        false,
+    ));
     assert!(matches!(empty_ew.state, effect_warm::State::Consumed));
     let empty_effects = effect_warm::step(
         &mut empty_ew.state,
@@ -320,6 +345,68 @@ fn chained_warmed_effects_are_retained_harvested_and_suppress_duplicate_effect_w
 }
 
 #[test]
+fn production_windfoil_warmup_chains_effect_warm_harvests_on_adopt_and_blocks_duplicate_launch() {
+    let Some((adapter, device, _queue)) = test_adapter_device_and_queue() else { return };
+    let _guard = crate::pipelines::cache::DevicePipelineGuard::register(&adapter, &device);
+    let Some(cache) = crate::pipelines::cache::for_device(&device) else { return };
+
+    let initial_wanted = PrewarmEffects::ISOLATION | PrewarmEffects::LAYER_BLUR;
+    effect_warm::register_for_effects(initial_wanted);
+
+    let mut renderer =
+        Renderer::try_create(&device, OFFSCREEN_FORMAT, true).expect("create Classic renderer");
+    renderer.atlas = Renderer::atlas_texture(&device, true, ATLAS_PAGE0_START_ROWS).into();
+    renderer.set_prewarm_effects(initial_wanted);
+    renderer.note_first_frame_submitted();
+
+    // Drive the actual production `DevicePipelineCache::submit_windfoil_warmup` path with a
+    // chained `DeferredEffectPlan` (Windfoil -> FillPass -> EffectWarm on the background worker).
+    let plan = super::DeferredEffectPlan {
+        wanted: initial_wanted,
+        format: renderer.format,
+        layer_format: renderer.layer_format(),
+        prefer_backdrop_blit: renderer.prefer_backdrop_blit,
+        observer_id: None,
+    };
+    assert!(cache.submit_windfoil_warmup(device.clone(), renderer.format, Some(plan)));
+    let deadline = rune_core::time::now() + std::time::Duration::from_secs(10);
+    while cache.windfoil_warm_phase() == WindfoilWarmPhase::Warming
+        && rune_core::time::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(cache.windfoil_warm_phase(), WindfoilWarmPhase::Ready);
+    assert!(
+        cache.windfoil_coordinator.has_retained_effects(),
+        "production chained warmup must retain WarmedEffects on coordinator until harvested",
+    );
+
+    // Narrow `wanted` to a subset (`LAYER_BLUR` only) before adoption to prove harvest succeeds
+    // without brittle exact-mask equality when masks diverge during warming.
+    renderer.effect_warm.wanted = PrewarmEffects::LAYER_BLUR;
+
+    let mut atlas = rune_text::Atlas::new();
+    let (adopted, _, _) = renderer.try_adopt_warmed_windfoil(&device, &mut atlas);
+    assert!(adopted, "production try_adopt_warmed_windfoil must adopt once Windfoil+FillPass ready");
+    assert!(matches!(renderer.uber, Uber::Windfoil { .. }));
+    assert!(
+        !cache.windfoil_coordinator.has_retained_effects(),
+        "adoption must harvest retained WarmedEffects from coordinator",
+    );
+    assert!(
+        renderer.effect_warm.is_ready(),
+        "harvested WarmedEffects must install directly into EffectWarm::Ready",
+    );
+
+    // Calling `warm_effects` after adoption MUST NOT spawn a duplicate `rune-effect-warm` worker.
+    renderer.warm_effects(&device);
+    assert!(
+        !renderer.has_active_effect_warm_worker(),
+        "normal EffectWarm must not spawn a duplicate worker after harvesting chained WarmedEffects",
+    );
+    assert!(renderer.effect_warm.is_ready());
+}
+#[test]
 fn atlas_replacement_predicate_requires_render_attachment() {
     let classic_usage = rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST;
     let android_usage = classic_usage | rune_gpu::TextureUsages::RENDER_ATTACHMENT;
@@ -327,14 +414,14 @@ fn atlas_replacement_predicate_requires_render_attachment() {
     assert!(!atlas_needs_replacement(android_usage));
 }
 
-fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+fn test_adapter_device_and_queue() -> Option<(rune_gpu::Adapter, rune_gpu::Device, rune_gpu::Queue)> {
     let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
         rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
-        && let Ok(pair) =
+        && let Ok((device, queue)) =
             rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
     {
-        return Some(pair);
+        return Some((adapter, device, queue));
     }
     #[cfg(feature = "test-gpu-noop")]
     {
@@ -345,12 +432,19 @@ fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
         let adapter =
             rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
                 .ok()?;
-        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
+        let (device, queue) =
+            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
+                .ok()?;
+        Some((adapter, device, queue))
     }
     #[cfg(not(feature = "test-gpu-noop"))]
     {
         None
     }
+}
+
+fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    test_adapter_device_and_queue().map(|(_, d, q)| (d, q))
 }
 
 #[test]
