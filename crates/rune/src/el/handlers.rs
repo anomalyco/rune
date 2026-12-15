@@ -56,7 +56,7 @@ pub use system_context_menu::{SystemContextMenuActionHandler, SystemContextMenuB
 pub(crate) use system_context_menu::{SystemContextMenuActionFn, SystemContextMenuBuildFn};
 pub use text::{
     FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler,
-    InputPressHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
+    HoverOffsetHandler, InputPressHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
     PasteHandler, PillPressHandler,
 };
 

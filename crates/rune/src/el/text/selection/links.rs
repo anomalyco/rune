@@ -139,6 +139,25 @@ impl El {
         }
         self
     }
+    /// Called when the pointer moves onto a different authored UTF-8 source byte offset in this
+    /// text or text field (`Some(byte)`), or with `None` when the pointer moves over blank space,
+    /// newlines, an elision ellipsis, or leaves the text (including scroll-under-pointer,
+    /// occlusion, disabled/inert, touch, pointer drag, or unmount).
+    ///
+    /// Fires only on transitions: moving inside the same glyph or across empty space neither
+    /// invokes the handler nor schedules a redraw. Secure texts and active IME preedits never
+    /// report byte offsets. Windows without an `on_hover_offset` handler pay no pointer-move work.
+    pub fn on_hover_offset<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<usize>, &mut Tx) + 'static,
+    ) -> Self {
+        if let Some(t) = &mut self.text {
+            t.cold.on_hover_offset = Some(HoverOffsetFn(Rc::new(move |s, offset, tx| {
+                f(downcast::<S>(s), offset, tx)
+            })));
+        }
+        self
+    }
     /// Whether right-clicking (or pressing the context-menu key on) an inline [`Link`] span with
     /// a real address opens Rune's default Open Link / Copy Link context menu (`true` by default).
     ///

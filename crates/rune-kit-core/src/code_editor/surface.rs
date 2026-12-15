@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::panic::Location;
 use std::rc::Rc;
 
-use rune::{Color, LineFill, SelectionStyle, Span, TextHighlight, TextStyle};
+use rune::{Color, HoverOffsetHandler, LineFill, SelectionStyle, Span, TextDecoration, TextHighlight, TextStyle};
 
 use super::fold::{FoldLabelsFn, FoldToggleFn};
 use super::gutter::{GutterCaches, GutterPressFn, resolve_gutter_width_with_folds};
@@ -56,12 +56,14 @@ pub(crate) struct CodeSurfaceOpts {
     pub(crate) extra_spans: Vec<Span>,
     pub(crate) line_fills: Vec<LineFill>,
     pub(crate) text_highlights: Vec<TextHighlight>,
+    pub(crate) text_decorations: Vec<TextDecoration>,
     pub(crate) selection_color: Option<Color>,
     pub(crate) selection_style: Option<SelectionStyle>,
     pub(crate) folds: Vec<FoldRange>,
     pub(crate) on_fold_toggle: Option<FoldToggleFn>,
     pub(crate) fold_labels: Option<FoldLabelsFn>,
     pub(crate) on_gutter_press: Option<GutterPressFn>,
+    pub(crate) on_hover_offset: Option<HoverOffsetHandler>,
     pub(crate) layout_handle: Option<CodeLayoutHandle>,
 }
 
@@ -91,12 +93,14 @@ impl CodeSurfaceOpts {
             extra_spans: Vec::new(),
             line_fills: Vec::new(),
             text_highlights: Vec::new(),
+            text_decorations: Vec::new(),
             selection_color: None,
             selection_style: None,
             folds: Vec::new(),
             on_fold_toggle: None,
             fold_labels: None,
             on_gutter_press: None,
+            on_hover_offset: None,
             layout_handle: None,
         }
     }
@@ -461,6 +465,22 @@ macro_rules! impl_code_surface_builders {
             self
         }
 
+        /// Adds a paint-only [`TextDecoration`](rune::TextDecoration) over a byte range (for
+        /// example wavy diagnostic underlines).
+        pub fn text_decoration(mut self, decoration: rune::TextDecoration) -> Self {
+            self.surface.text_decorations.push(decoration);
+            self
+        }
+
+        /// Adds multiple paint-only [`TextDecoration`](rune::TextDecoration)s.
+        pub fn text_decorations(
+            mut self,
+            decorations: impl IntoIterator<Item = rune::TextDecoration>,
+        ) -> Self {
+            self.surface.text_decorations.extend(decorations);
+            self
+        }
+
         /// Attaches kit scroll bars to the internal scroll viewport(s) (`false` by default).
         pub fn scroll_bar(mut self, on: bool) -> Self {
             self.surface.scroll_bar =
@@ -549,6 +569,17 @@ macro_rules! impl_code_surface_builders {
             f: impl Fn(&mut S, crate::code_editor::GutterEvent, &mut rune::Tx) -> bool + 'static,
         ) -> Self {
             self.surface.on_gutter_press = Some(crate::code_editor::gutter::erase_gutter_press(f));
+            self
+        }
+
+        /// Called when the pointer moves onto a different authored UTF-8 source byte offset in the
+        /// code text (`Some(byte)`), or with `None` when over blank space, the gutter, fold
+        /// buttons, padding, or outside the text.
+        pub fn on_hover_offset<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, Option<usize>, &mut rune::Tx) + 'static,
+        ) -> Self {
+            self.surface.on_hover_offset = Some(rune::HoverOffsetHandler::new(f));
             self
         }
 

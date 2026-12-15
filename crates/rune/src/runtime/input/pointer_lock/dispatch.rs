@@ -63,6 +63,7 @@ impl RuntimeCore {
             self.pointer.clear_hover_cache();
             self.refresh_hover_within();
             self.refresh_link_hover(false);
+            self.refresh_text_hover(false);
         }
     }
 
