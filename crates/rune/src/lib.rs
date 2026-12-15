@@ -277,6 +277,7 @@ pub mod rewind;
 pub(crate) use devtools::rewind;
 pub mod runtime;
 pub mod share;
+pub mod split;
 pub mod spotlight;
 pub mod taskbar;
 pub mod text;
@@ -665,6 +666,8 @@ pub use rune_speech::{
     SpeechOptions, SpeechState, SpeechVoice, SpeechVoiceQuality, UtteranceId,
 };
 pub use rune_spell as spell;
+#[cfg(feature = "split")]
+pub use rune_split_macro::split;
 pub use runtime::elements::inspect::{
     FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage,
 };

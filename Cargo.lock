@@ -4151,6 +4151,7 @@ dependencies = [
  "rune-render",
  "rune-speech",
  "rune-spell",
+ "rune-split-macro",
  "rune-staging",
  "rune-taffy",
  "rune-text",
@@ -4698,6 +4699,15 @@ dependencies = [
  "web-sys",
  "windows",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rune-split-macro"
+version = "0.0.1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

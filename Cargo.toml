@@ -15,6 +15,7 @@ members = [
     "crates/rune-render",
     "crates/rune-speech",
     "crates/rune-spell",
+    "crates/rune-split-macro",
     "crates/rune-text",
     "crates/rune-transfer",
     "crates/rune-update",
@@ -225,6 +226,7 @@ rune-register = { path = "crates/rune-register" }
 rune-render = { path = "crates/rune-render", default-features = false }
 rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
+rune-split-macro = { path = "crates/rune-split-macro" }
 rune-staging = { path = "crates/rune-staging" }
 rune-taffy = { path = "crates/rune-taffy" }
 rune-text = { path = "crates/rune-text", default-features = false }
