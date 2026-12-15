@@ -414,9 +414,10 @@ impl HeadlessLoop<'_> {
         if self.gpu.is_some() || self.cpu.is_some() {
             return Ok(());
         }
+        let has_gpu_only_comp = self.has_comp && !app.compositor_supports_cpu();
         let cpu_eligible = cfg!(feature = "cpu-boot")
             && headless_cpu_eligible(
-                self.has_comp,
+                has_gpu_only_comp,
                 false,
                 false,
                 self.args.cpu_boot.is_some(),
@@ -495,7 +496,7 @@ impl HeadlessLoop<'_> {
                     .map_err(|err| format!("CPU renderer cannot draw {} and GPU promotion failed: {err}", hard.name()))?;
             }
             if let Some(c) = self.cpu.as_deref_mut() {
-                c.paint_runtime(win.app.rt_mut())
+                c.paint_app(win.app.as_mut(), 0.0, 0.0)
                     .map_err(|why| format!("headless CPU renderer could not paint final snapshot ({})", why.name()))?;
                 #[cfg(test)]
                 super::run_pool::note_headless_raster_frame();

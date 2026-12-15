@@ -15,8 +15,8 @@ use std::collections::HashMap;
 
 use super::paint::draw_default_ui;
 use super::{
-    Compositor, DeviceKey, EffectSlot, Frame, GpuHandle, PaintBuffers, ScaledPaint,
-    effect_slots_in,
+    Compositor, CpuEffectSite, CpuFrame, CpuPaintFrame, DeviceKey, EffectSlot, Frame, GpuHandle,
+    PaintBuffers, ScaledPaint, effect_slots_in,
 };
 use crate::frame::stage::{FrameStage, StageGuard};
 use crate::render::{EffectBackdropHook, EffectSite, Instance, Renderer};
@@ -392,6 +392,16 @@ pub trait EffectCompositor: 'static {
     /// Draws the frame into `f.target`.
     fn render(&mut self, f: &mut PaintFrame<'_>);
 
+    /// Whether this compositor can render frames on the CPU via [`EffectCompositor::render_cpu`].
+    fn supports_cpu(&self) -> bool {
+        false
+    }
+
+    /// Draws the frame on the CPU when [`EffectCompositor::supports_cpu`] returns `true`.
+    fn render_cpu(&mut self, f: &mut CpuPaintFrame<'_>) {
+        let _ = f.draw_ui();
+    }
+
     /// Drops GPU resources owned by this compositor when Rune drops its `wgpu::Device`.
     fn release_gpu(&mut self) {}
 
@@ -423,6 +433,14 @@ impl EffectCompositor for Box<dyn EffectCompositor> {
 
     fn render(&mut self, f: &mut PaintFrame<'_>) {
         (**self).render(f);
+    }
+
+    fn supports_cpu(&self) -> bool {
+        (**self).supports_cpu()
+    }
+
+    fn render_cpu(&mut self, f: &mut CpuPaintFrame<'_>) {
+        (**self).render_cpu(f);
     }
 
     fn release_gpu(&mut self) {
@@ -486,6 +504,15 @@ impl<S: 'static, C: EffectCompositor> Compositor<S> for StatelessCompositor<C> {
         self.0.render(&mut paint_frame);
     }
 
+    fn supports_cpu(&self) -> bool {
+        self.0.supports_cpu()
+    }
+
+    fn render_cpu(&mut self, f: &mut CpuFrame<'_, S>) {
+        let mut paint_frame = f.paint_frame();
+        self.0.render_cpu(&mut paint_frame);
+    }
+
     fn release_gpu(&mut self) {
         self.0.release_gpu();
     }
@@ -519,6 +546,17 @@ pub trait EffectPainter: 'static {
 
     /// Paints into Rune's render pass at an `El::effect` slot whose `site.mark` matches.
     fn draw(&mut self, pass: &mut rune_gpu::RenderPass<'_>, site: &EffectSite<'_>);
+
+    /// Whether this painter implements [`Self::draw_cpu`] for CPU rendering.
+    fn supports_cpu(&self) -> bool {
+        false
+    }
+
+    /// Runs once per CPU frame before Rune's UI pass opens.
+    fn prepare_cpu(&mut self, _f: &mut CpuPaintFrame<'_>) {}
+
+    /// Paints on the CPU at an `El::effect` slot whose `site.mark` matches.
+    fn draw_cpu(&mut self, _site: &mut CpuEffectSite<'_>) {}
 
     /// Drops GPU resources owned by this painter on device loss or release.
     fn release_gpu(&mut self) {}
@@ -629,6 +667,26 @@ impl EffectCompositor for EffectRegistry {
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
             if let Some(painter) = painters.get_mut(&site.mark) {
                 painter.draw(pass, site);
+            }
+        });
+    }
+
+    fn supports_cpu(&self) -> bool {
+        self.painters.is_empty() || self.painters.values().all(|p| p.supports_cpu())
+    }
+
+    fn render_cpu(&mut self, f: &mut CpuPaintFrame<'_>) {
+        if self.painters.is_empty() {
+            let _ = f.draw_ui();
+            return;
+        }
+        for painter in self.painters.values_mut() {
+            painter.prepare_cpu(f);
+        }
+        let painters = &mut self.painters;
+        let _ = f.draw_ui_with(&mut |site| {
+            if let Some(painter) = painters.get_mut(&site.mark) {
+                painter.draw_cpu(site);
             }
         });
     }

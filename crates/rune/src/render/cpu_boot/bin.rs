@@ -18,6 +18,7 @@ mod patch;
 #[path = "bin_tests.rs"]
 mod tests;
 
+pub(super) use bounds::Barrier;
 use cutout::detect_inline_cutouts;
 pub(super) use cutout::{InlineCutoutSpec, layer_counts};
 pub(super) use patch::{MAX_PATCH_TILES, may_occlude_full_tile, pack_edit};
@@ -44,7 +45,13 @@ pub(super) struct Bins {
     /// The frame's backdrop blurs (all outside layers, `Scene::needs_gpu`), in painter order:
     /// each must see everything before it painted in its region first.
     pub blurs: Vec<(u32, super::backdrop::Record)>,
-    /// Tiles a blur reads: no later box stands in for what's under it there.
+    /// Sorted merge of top-level `BackdropBlur` and `Kind::Effect` phase barriers.
+    pub barriers: Vec<Barrier>,
+    /// Flat member storage indexed by `Barrier::Effect::members`.
+    pub effect_members: Vec<super::effect::EffectMember>,
+    /// Whether this frame contains any active CPU effect slot (top-level or isolated layer).
+    pub has_effects: bool,
+    /// Tiles a blur or CPU effect reads/writes: no later box stands in for what's under it there.
     pub quiet: Vec<bool>,
     pub culled: usize,
     /// Each layer scope as the renderer plans it (`layers.rs`), and which plan each scope's
@@ -130,6 +137,8 @@ pub(in crate::render) struct Layer {
     pub cache: Option<CacheKey>,
     /// Resident CPU layer-cache entry assigned by `LayerCache::plan_and_rasterize` for this frame.
     pub cache_ref: Option<CacheRef>,
+    /// Whether this isolated `Show::Render` layer contains a `Kind::Effect` when `scene.cpu_effects`.
+    pub cpu_effect: bool,
 }
 
 /// A layer turned a multiple of 90° (`Instance::turned`).
@@ -265,7 +274,7 @@ fn plan_layers_inner(
             scope.insert(index as u32, plan_id);
             marks.push((index as u32, plan_id));
             open.push(OpenLayer { at: plans.len(), edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]], clip: i.clip, limit, cache, turn, free, frame });
-            plans.push(Layer { begin: index as u32, end: 0, show, bounds: [0; 4], vis: [0; 4], edges: [0; 4], additive, blend_mode, hole, turn: None, cache: cache_key, cache_ref: None });
+            plans.push(Layer { begin: index as u32, end: 0, show, bounds: [0; 4], vis: [0; 4], edges: [0; 4], additive, blend_mode, hole, turn: None, cache: cache_key, cache_ref: None, cpu_effect: false });
         }
         Some(Kind::LayerEnd) => {
             let Some(o) = open.pop() else { continue };
@@ -391,6 +400,9 @@ impl Bins {
         self.covered.clear();
         self.within.clear();
         self.blurs.clear();
+        self.barriers.clear();
+        self.effect_members.clear();
+        self.has_effects = false;
         self.quiet.clear();
         self.culled = 0;
         self.layers.clear();
@@ -415,6 +427,7 @@ impl Bins {
         self.rows = rows;
         plan_layers_inner(scene.instances, (w, h), &mut self.layers, &mut self.scope, &mut scratch.open, &mut scratch.scope_marks);
         detect_inline_cutouts(scene.instances, &mut self.layers, &mut self.inline_cutouts);
+        let layer_has_effect = bounds::mark_cpu_effect_layers(scene, &mut self.layers);
         let wide = match cache {
             Some((layer_cache, stamps, wide)) => {
                 layer_cache.plan_and_rasterize(scene, &mut self.layers, stamps, wide);
@@ -433,6 +446,9 @@ impl Bins {
         self.within.clear();
         self.within.resize(count, TOP);
         self.blurs.clear();
+        self.barriers.clear();
+        self.effect_members.clear();
+        self.has_effects = false;
         self.quiet.clear();
         self.quiet.resize(tiles, false);
         scratch.stack.clear();
@@ -480,8 +496,8 @@ impl Bins {
                             self.within[end] = within_val;
                             n = end + 1; continue;
                         }
-                        Show::Render if l.turn.is_some() || l.cache_ref.is_some() => {
-                            let (end, rect) = (l.end as usize, if l.turn.is_some() { l.bounds } else { l.vis });
+                        Show::Render if l.turn.is_some() || l.cache_ref.is_some() || l.cpu_effect => {
+                            let (end, rect) = (l.end as usize, if l.turn.is_some() || l.cpu_effect { l.bounds } else { l.vis });
                             self.bounds[end] = inside.map_or(rect, |o| cut(rect, o));
                             self.within[end] = within_val;
                             n = end + 1; continue;
@@ -511,19 +527,11 @@ impl Bins {
             n = run_end;
         }
         bounds::compute_bounds(
-            scene,
-            &scratch.runs,
-            total_non_scope,
-            (w, h),
-            cols,
-            rows,
-            wide,
-            &mut self.bounds,
-            &mut self.within,
-            &mut self.quiet,
-            &mut self.blurs,
-            &mut scratch.full_tile,
+            scene, &scratch.runs, total_non_scope, (w, h), cols, rows, wide, &self.layers,
+            &self.scope, &mut self.bounds, &mut self.within, &mut self.quiet, &mut self.blurs,
+            &mut self.effect_members, &mut self.barriers, &mut scratch.full_tile,
         );
+        self.has_effects = scene.cpu_effects && (layer_has_effect || !self.effect_members.is_empty());
         // The last opaque instance covering each tile whole, plus one (0: none).
         scratch.first.clear();
         scratch.first.resize(tiles, 0);
@@ -531,7 +539,7 @@ impl Bins {
             let n = n_u32 as usize;
             let i = &scene.instances[n];
             let b = self.bounds[n];
-            if let Some(solid) = opaque_box(i) {
+            if let Some(solid) = opaque_box_for(i, scene.cpu_effects) {
                 let clip = Clip::of(i);
                 let (tx0, tx1, ty0, ty1) = covered_tile_range(b, w, h, cols, rows);
                 for ty in ty0..ty1 {
@@ -602,7 +610,10 @@ impl Bins {
 }
 
 #[inline]
-fn non_scope_bounds(i: &Instance, w: i32, h: i32, inside: Option<[i32; 4]>) -> [i32; 4] {
+fn non_scope_bounds(scene: &Scene<'_>, idx: usize, i: &Instance, w: i32, h: i32, inside: Option<[i32; 4]>) -> [i32; 4] {
+    if scene.cpu_effects && i.kind() == Some(Kind::Effect) {
+        return bounds::effect_slot_bounds(scene, idx as u32, (w as u32, h as u32), inside);
+    }
     let b = pixel_bounds(i, w, h);
     let b = if b[2] == 0 && let Some(fb) = i.effect_fallback_rect() {
         fb.pixel_bounds(w, h)
@@ -742,10 +753,17 @@ pub(super) fn clip_row_span(clip: &Clip, y: f32) -> ((f32, f32), f32) {
 /// The region a box kind paints in one colour, if it's opaque there: the interior of a
 /// `KIND_RECT` (inside its border, when it has one) whose colour there has alpha 1.
 pub(super) fn opaque_box(i: &Instance) -> Option<Solid> {
+    opaque_box_for(i, false)
+}
+
+/// Like [`opaque_box`], returning `None` for `Kind::Effect` when `cpu_effects` is `true` so a
+/// packed fallback never culls backdrop pixels underneath an active CPU effect hook.
+#[inline]
+pub(super) fn opaque_box_for(i: &Instance, cpu_effects: bool) -> Option<Solid> {
     if i.kind() == Some(Kind::Rect) {
         return (i.fill[3] >= 1.0).then(|| interior(i)).flatten();
     }
-    if let Some(fb) = i.effect_fallback_rect() && fb.fill[3] >= 1.0 {
+    if !cpu_effects && let Some(fb) = i.effect_fallback_rect() && fb.fill[3] >= 1.0 {
         return interior(&fb);
     }
     None

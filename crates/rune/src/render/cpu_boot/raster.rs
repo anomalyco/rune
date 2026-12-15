@@ -35,10 +35,11 @@ pub(super) use scratch::ScratchPool;
 #[cfg(test)]
 pub(super) use scratch::ScratchPoolStats;
 
-use super::bin::{Bins, Solid, TILE_H, TILE_W, interior};
 use super::backdrop;
+use super::bin::{Barrier, Bins, Solid, TILE_H, TILE_W, interior};
 use super::blend::q;
 use super::cache::LayerCache;
+use super::effect::{self, CpuEffectHook, CpuEffectLayer, CpuEffectScratch};
 use super::shade::{self, Clip};
 use super::{Report, Scene, Target};
 use crate::render::instance::shader_consts;
@@ -46,11 +47,23 @@ use crate::render::{Instance, Kind};
 
 const TILE_PX: usize = (TILE_W * TILE_H) as usize;
 
-/// Optional persistent state shared with [`run_with_cache`] across frames.
-#[derive(Default)]
-pub(super) struct RunScratch<'a> {
+/// Optional persistent state and CPU effect hook shared with [`run_with_cache`] across frames.
+pub(super) struct RunScratch<'a, 'h> {
     pub cached: Option<&'a LayerCache>,
     pub blur: Option<&'a mut backdrop::BlurScratch>,
+    pub effect_scratch: Option<&'a mut CpuEffectScratch>,
+    pub effect_hook: Option<&'a mut CpuEffectHook<'h>>,
+}
+
+impl Default for RunScratch<'_, '_> {
+    fn default() -> Self {
+        Self {
+            cached: None,
+            blur: None,
+            effect_scratch: None,
+            effect_hook: None,
+        }
+    }
 }
 
 /// Paints tiles on exec's threads; backdrop blurs, taken between phases, go on wide's.
@@ -58,8 +71,9 @@ pub(super) fn run(scene: &Scene<'_>, bins: &Bins, target: &mut Target<'_>, tiles
     run_with_cache(scene, bins, target, tiles, exec, wide, RunScratch::default())
 }
 
-/// Paints tiles on `exec`'s threads, compositing any resident `El::cache()` bitmaps and reusing
-/// persistent backdrop-blur scratch when provided in `ctx`.
+/// Paints tiles on `exec`'s threads, compositing any resident `El::cache()` bitmaps, executing
+/// `Kind::Effect` hooks at their painter-order barriers, and reusing persistent scratch when
+/// provided in `ctx`.
 pub(super) fn run_with_cache(
     scene: &Scene<'_>,
     bins: &Bins,
@@ -67,42 +81,55 @@ pub(super) fn run_with_cache(
     tiles: &[u32],
     exec: &dyn Exec,
     wide: &dyn Exec,
-    ctx: RunScratch<'_>,
+    ctx: RunScratch<'_, '_>,
 ) -> Report {
-    let RunScratch { cached, blur } = ctx;
-    let surface = Surface { base: target.pixels.as_mut_ptr(), len: target.pixels.len(), stride: target.stride };
+    let RunScratch { cached, blur, effect_scratch, mut effect_hook } = ctx;
     let clear = scene.clear.map(|c| c.clamp(0.0, 1.0) * 255.0);
     let clear = [q(clear[2]), q(clear[1]), q(clear[0]), q(clear[3])];
     let mut report = Report { threads: exec.threads(), ..Report::default() };
     if tiles.is_empty() { return report; }
-    let turned = turn::prerender(scene, bins, tiles, exec, wide);
+    let mut local_effect = CpuEffectScratch::default();
+    let effect_scratch = effect_scratch.unwrap_or(&mut local_effect);
+    let turned = turn::prerender(scene, bins, tiles, exec, wide, effect_scratch, effect_hook.as_deref_mut());
+    let effect_layers = effect::prerender_effect_layers(
+        scene,
+        bins,
+        tiles,
+        exec,
+        wide,
+        effect_scratch,
+        effect_hook.as_deref_mut(),
+    );
     let mut local_blur = backdrop::BlurScratch::default();
     let blur = blur.unwrap_or(&mut local_blur);
-    // Scope multi-phase backdrop-blur barriers strictly to dirty tiles overlapping a blur's
-    // sampled region (`bins.quiet`); every other dirty tile paints its full `0..u32::MAX`
-    // instance range in phase 0 and is never revisited.
-    let mut blur_tiles = Vec::new();
-    if !bins.blurs.is_empty() {
+    // Scope multi-phase blur and effect barriers strictly to dirty tiles overlapping a barrier's
+    // read/write region (`bins.quiet`); every other dirty tile paints `0..u32::MAX` in phase 0.
+    let mut barrier_tiles = Vec::new();
+    if !bins.barriers.is_empty() {
         for &t in tiles {
             if bins.quiet[t as usize] {
-                blur_tiles.push(t);
+                barrier_tiles.push(t);
             }
         }
     }
-    let active_blurs = !blur_tiles.is_empty();
+    let active_barriers = !barrier_tiles.is_empty();
+    let active_blurs = active_barriers && !bins.blurs.is_empty();
     if active_blurs {
         blur.begin_frame();
     }
-    let phases = if active_blurs { bins.blurs.len() } else { 0 };
+    let phases = if active_barriers { bins.barriers.len() } else { 0 };
     let mut from = 0u32;
     let scratch_pool = exec.scratch_pool();
     for phase in 0..=phases {
-        let until = if active_blurs {
-            bins.blurs.get(phase).map_or(u32::MAX, |(n, _)| *n)
+        // Fresh `Surface` per phase for strict pointer provenance across worker join & mutable
+        // barrier access to `target.pixels`.
+        let surface = Surface { base: target.pixels.as_mut_ptr(), len: target.pixels.len(), stride: target.stride };
+        let until = if active_barriers {
+            bins.barriers.get(phase).map_or(u32::MAX, Barrier::at)
         } else {
             u32::MAX
         };
-        let phase_tiles: &[u32] = if phase == 0 { tiles } else { &blur_tiles };
+        let phase_tiles: &[u32] = if phase == 0 { tiles } else { &barrier_tiles };
         let next = AtomicUsize::new(0);
         let done = blur.current();
         let sum_span_px = AtomicU64::new(0);
@@ -136,12 +163,9 @@ pub(super) fn run_with_cache(
                     segs: std::mem::take(&mut scratch.segs),
                     blurred: done,
                     turned: &turned,
+                    effect_layers: &effect_layers,
                     cached,
                 };
-                // A big sparse frame goes out a page-wide run of tiles at a time (16 tiles: 1,024
-                // pixels of each row, about a page), so threads fault in pages of their own rather
-                // than all queuing on the same ones (a fresh buffer: 12,969 to 9,992 µs); a small or
-                // instance-dense frame goes one tile at a time so skewed canvases stay balanced.
                 let chunk = if phase_tiles.len() > 512 && bins.len() <= phase_tiles.len().saturating_mul(64) { 16 } else { 1 };
                 loop {
                     let at = next.fetch_add(chunk, Ordering::Relaxed);
@@ -155,7 +179,7 @@ pub(super) fn run_with_cache(
                             painter.stats.cleared += 1;
                         }
                         let list = bins.tile(t);
-                        let tile_until = if phase == 0 && (!active_blurs || !bins.quiet[t]) {
+                        let tile_until = if phase == 0 && (!active_barriers || !bins.quiet[t]) {
                             u32::MAX
                         } else {
                             until
@@ -201,29 +225,50 @@ pub(super) fn run_with_cache(
         report.glyph_px += sum_glyph_px.into_inner();
         report.cleared += sum_cleared.into_inner();
         report.slowest_tile_ns = report.slowest_tile_ns.max(sum_slowest_tile_ns.into_inner());
-        if active_blurs && let Some((n, rec)) = bins.blurs.get(phase) {
-            let px: &[u8] = &*target.pixels;
-            let stride = target.stride;
-            let b = bins.bounds[*n as usize];
-            let shown = blur_tiles.iter().any(|&t| {
-                let (tx, ty) = (t % bins.cols, t / bins.cols);
-                ((tx * TILE_W) as i32) < b[2] && (((tx + 1) * TILE_W) as i32) > b[0] && ((ty * TILE_H) as i32) < b[3] && (((ty + 1) * TILE_H) as i32) > b[1]
-            });
-            let began = crate::time::now();
-            if shown {
-                blur.compute(*n, rec, scene.size, wide, |x, y| {
-                    let at = y as usize * stride + x as usize * 4;
-                    [px[at + 2] as f32 / 255.0, px[at + 1] as f32 / 255.0, px[at] as f32 / 255.0, px[at + 3] as f32 / 255.0]
-                });
-            } else {
-                blur.clear_current();
+        if active_barriers && let Some(barrier) = bins.barriers.get(phase) {
+            match barrier {
+                Barrier::Blur { at, blur_idx } => {
+                    let (_, ref rec) = bins.blurs[*blur_idx];
+                    let px: &[u8] = &*target.pixels;
+                    let stride = target.stride;
+                    let b = bins.bounds[*at as usize];
+                    let shown = effect::tiles_overlap_bounds(&barrier_tiles, bins.cols, b);
+                    let began = crate::time::now();
+                    if shown {
+                        blur.compute(*at, rec, scene.size, wide, |x, y| {
+                            let off = y as usize * stride + x as usize * 4;
+                            [px[off + 2] as f32 / 255.0, px[off + 1] as f32 / 255.0, px[off] as f32 / 255.0, px[off + 3] as f32 / 255.0]
+                        });
+                    } else {
+                        blur.clear_current();
+                    }
+                    report.blur_ns += super::ns(began.elapsed());
+                    from = *at;
+                }
+                Barrier::Effect { at, members } => {
+                    if let Some(hook) = effect_hook.as_deref_mut() {
+                        effect::run_effect_batch(
+                            scene,
+                            &bins.effect_members[members.clone()],
+                            &barrier_tiles,
+                            bins.cols,
+                            target,
+                            effect_scratch,
+                            hook,
+                        );
+                    }
+                    from = at.saturating_add(1);
+                }
             }
-            report.blur_ns += super::ns(began.elapsed());
+        } else {
+            from = until;
         }
-        from = until;
     }
     if active_blurs {
         blur.end_frame();
+    }
+    if scene.cpu_effects {
+        effect_scratch.end_frame();
     }
     report
 }
@@ -257,6 +302,8 @@ struct Painter<'p, 's> {
     blurred: &'p backdrop::BlurredSlot,
     /// Each turned layer's upright contents, by plan (`turn::prerender`).
     turned: &'p [Option<turn::Turned>],
+    /// Pre-rendered unturned isolated `Show::Render` layers containing `Kind::Effect`.
+    effect_layers: &'p [Option<CpuEffectLayer>],
     /// Retained offscreen bitmaps for `El::cache()` layers (`cache::LayerCache`).
     cached: Option<&'p LayerCache>,
 }
@@ -339,6 +386,7 @@ impl Painter<'_, '_> {
             Some(Kind::Layer) => self.open(n),
             Some(Kind::LayerEnd) => match self.bins.scope.get(&n).copied() {
                 Some(p) if self.bins.layers[p as usize].turn.is_some() => self.turned(p as usize, r),
+                Some(p) if self.bins.layers[p as usize].cpu_effect => self.cpu_effect_layer(p as usize, r),
                 Some(p) if self.bins.layers[p as usize].cache_ref.is_some() => self.cached_layer(p as usize, r),
                 Some(p) if matches!(self.bins.layers[p as usize].show, super::bin::Show::InlineCutout(_)) => self.inline_cutout(p as usize, r),
                 _ => self.close(i, r),
@@ -387,7 +435,7 @@ impl Painter<'_, '_> {
             }
             Some(Kind::BackdropBlur) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.backdrop(i, r, &clip); }
             Some(Kind::Effect) => {
-                if let Some(fb) = i.effect_fallback_rect() {
+                if !self.scene.cpu_effects && let Some(fb) = i.effect_fallback_rect() {
                     let clip = Clip::of_stops(&fb, self.scene.fade_stops);
                     self.shaded(&fb, Kind::Rect, r, &clip, interior(&fb));
                 }

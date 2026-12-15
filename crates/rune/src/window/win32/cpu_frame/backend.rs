@@ -160,16 +160,14 @@ impl CpuFrameBackend for Win32CpuFrame {
     fn prepare_render(
         &mut self,
         host: &mut Host,
-        _state: &mut CpuFrameState,
+        state: &mut CpuFrameState,
     ) -> RenderPrep<PreparedFrame> {
-        let has_comp = host.app.has_compositor();
         let mode = host.effective_cpu_first();
         let policy = crate::gpu::pick::env_policy();
         let Some(l) = host.win.as_mut() else {
             return RenderPrep::Abort;
         };
         let (width, height) = (l.config.width, l.config.height);
-        let rt = host.app.rt_mut();
         let first_frame_ready = l.first_frame.ready();
         let handing_over = matches!(l.native.mode, SurfaceMode::HandingOver { .. });
         let gpu_state = match &l.native.mode {
@@ -200,7 +198,7 @@ impl CpuFrameBackend for Win32CpuFrame {
         else {
             return RenderPrep::Abort;
         };
-        fill_cpu_masks(&mut cpu.painter, rt);
+        fill_cpu_masks(&mut cpu.painter, host.app.rt_mut());
         let Cpu {
             buffer,
             painter,
@@ -260,14 +258,15 @@ impl CpuFrameBackend for Win32CpuFrame {
         let stride = dib.stride();
         let opts = CpuPaintOpts {
             size: (width, height),
-            has_comp,
+            dt: state.dt,
+            update_ms: state.update_ms,
             sync_resident_caches: !handing_over,
             report_degraded_blocker: false,
         };
         let mut decision: Option<Win32NeedsGpuDecision> = None;
         let outcome = paint_cpu_buffer(
             painter,
-            rt,
+            &mut *host.app,
             &host.frame_capture,
             (dib.bytes(), stride),
             opts,
@@ -285,7 +284,8 @@ impl CpuFrameBackend for Win32CpuFrame {
             },
             |_, _, _| {},
         );
-        let has_under = crate::window::win32::alpha::draws_need_under_alpha(rt.native_views());
+        let has_under =
+            crate::window::win32::alpha::draws_need_under_alpha(host.app.rt().native_views());
         match outcome {
             CpuPaintOutcome::Exact(plan) => {
                 cpu.last_frame = CpuLastFrame::Exact;
