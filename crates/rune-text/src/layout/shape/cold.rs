@@ -581,7 +581,7 @@ impl TextSystem {
         let (mut layout_rc, recycled_cap) = if keep == Keep::Secret {
             (Rc::new(Layout::default()), 0)
         } else {
-            self.layouts.take_recycled(text.len())
+            self.layouts.take_recycled(text.len(), keep == Keep::Owned)
         };
         self.sync_parley_fonts();
         let layout = Rc::make_mut(&mut layout_rc);

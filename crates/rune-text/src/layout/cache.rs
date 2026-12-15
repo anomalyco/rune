@@ -53,6 +53,7 @@ pub(crate) struct Cache<T> {
     tracker: LayoutTrackerHandle,
     hints: Option<Box<LayoutHints>>,
     recycle: Option<Box<LayoutPool>>,
+    ephemeral: Option<Rc<Layout<Ink>>>,
     ghost: Option<Box<evict::ShapeGhostRing>>,
     l1: Option<Box<L1Cache>>,
     l1_len: usize,
@@ -69,6 +70,7 @@ impl<T> Cache<T> {
         Self {
             hints: None,
             recycle: None,
+            ephemeral: None,
             ghost: None,
             l1: None,
             l1_len: 0,
@@ -267,7 +269,7 @@ pub(super) fn take_shapes_retains() -> usize {
 }
 
 #[cfg(test)]
-pub(super) fn take_layout_cx_resets() -> usize {
+pub(crate) fn take_layout_cx_resets() -> usize {
     LAYOUT_CX_RESETS.with(|c| c.replace(0))
 }
 
@@ -410,7 +412,21 @@ impl Cache<Rc<Layout<Ink>>> {
         self.recycle.as_ref().map_or(0, |p| p.gauge_bytes())
     }
 
-    pub(super) fn take_recycled(&mut self, text_len: usize) -> (Rc<Layout<Ink>>, usize) {
+    #[cfg(test)]
+    pub(crate) fn has_ephemeral(&self) -> bool {
+        self.ephemeral.is_some()
+    }
+
+    pub(super) fn take_recycled(
+        &mut self,
+        text_len: usize,
+        allow_ephemeral: bool,
+    ) -> (Rc<Layout<Ink>>, usize) {
+        if allow_ephemeral
+            && let Some(rc) = self.ephemeral.take()
+        {
+            return (rc, 0);
+        }
         let want = estimate_layout_bytes(text_len);
         self.recycle
             .as_mut()

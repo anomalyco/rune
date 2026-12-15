@@ -115,6 +115,318 @@ pub fn measure_line_metrics_with(
     })
 }
 
+/// Maximum byte length of a single streaming measurement chunk (matches
+/// `LAYOUT_CX_RESET_TEXT_BYTES` so `layout_cx_scratch` stays `Normal` and `Shaper` stays warm).
+const MAX_STREAM_CHUNK_BYTES: usize = crate::layout::cache::LAYOUT_CX_RESET_TEXT_BYTES;
+/// Maximum logical lines per streaming measurement chunk so `Layout<Ink>` scratch stays bounded
+/// even on newline-dense documents (`"\n".repeat(N)`).
+const MAX_STREAM_CHUNK_LINES: usize = 512;
+
+#[inline]
+fn strip_cr(bytes: &[u8], start: usize, nl: usize) -> usize {
+    if nl > start && bytes[nl - 1] == b'\r' {
+        nl - 1
+    } else {
+        nl
+    }
+}
+
+#[inline]
+fn ascii_printable_or_tab_sample(bytes: &[u8], out: &mut [u8; 96]) -> Option<usize> {
+    let mut mask = 0u128;
+    for &b in bytes {
+        if (0x20..=0x7E).contains(&b) {
+            mask |= 1u128 << b;
+        } else if b == b'\t' {
+            mask |= 1u128 << b' ';
+        } else {
+            return None;
+        }
+    }
+    let mut n = 0usize;
+    for b in 0x20u8..=0x7Eu8 {
+        if (mask & (1u128 << b)) != 0 {
+            out[n] = b;
+            n += 1;
+        }
+    }
+    (n > 0).then_some(n)
+}
+
+#[inline]
+fn make_stream_input<'a>(
+    content: &'a str,
+    style: TextStyle,
+    options: RichLayoutOptions,
+) -> crate::TextInput<'a> {
+    crate::TextInput {
+        mono_tab_columns: options.mono_tab_columns_value(),
+        line_height_mode: options.line_height_mode_value(),
+        wrap_anywhere: options.is_wrap_anywhere(),
+        dir: options.text_dir_value(),
+        ..crate::TextInput::plain(content, &[], style)
+    }
+}
+
+fn shape_stream_chunk(
+    t: &mut crate::TextSystem,
+    chunk: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+    keep: crate::layout::cache::Keep,
+    ephemeral_primed: &mut bool,
+) -> std::rc::Rc<crate::Layout<crate::Ink>> {
+    if keep == crate::layout::cache::Keep::Owned && !*ephemeral_primed {
+        t.layouts.put_ephemeral(std::rc::Rc::new(crate::Layout::default()));
+        *ephemeral_primed = true;
+    }
+    let input = make_stream_input(chunk, style, options);
+    t.layout_input_mode(&input, 1.0, max_width, options.alignment(), keep, false, false, true)
+}
+
+fn emit_layout_heights(
+    layout: &parley::Layout<crate::Ink>,
+    chunk_bytes: &[u8],
+    base_offset: usize,
+    on_line: &mut impl FnMut(Range<usize>, f32),
+) {
+    for line in layout.lines() {
+        let range = strip_trailing_line_break(line.text_range(), chunk_bytes);
+        on_line((base_offset + range.start)..(base_offset + range.end), line.metrics().line_height);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_empty_line_height(
+    t: &mut crate::TextSystem,
+    cached: &mut Option<f32>,
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+    secure: bool,
+    ephemeral_primed: &mut bool,
+) -> f32 {
+    if let Some(h) = *cached {
+        return h;
+    }
+    let keep = if secure {
+        crate::layout::cache::Keep::Secret
+    } else {
+        crate::layout::cache::Keep::Owned
+    };
+    let layout = shape_stream_chunk(t, "\n", style, max_width, options, keep, ephemeral_primed);
+    let h = layout
+        .get(0)
+        .map_or_else(|| style.line_px(), |line| line.metrics().line_height);
+    if !secure {
+        t.layouts.put_ephemeral(layout);
+    }
+    *cached = Some(h);
+    h
+}
+
+/// Streams each visual line's UTF-8 byte range (without trailing `\r` or `\n`) and exact unrounded
+/// typographic line height in logical points without populating `TextSystem`'s layout cache or
+/// growing `parley::LayoutContext` scratch past `LAYOUT_CX_RESET_TEXT_BYTES`.
+///
+/// Produces bit-identical `(range, line_height)` pairs to [`measure_line_metrics_with`] while
+/// reusing a single scoped ephemeral `Layout<Ink>` across bounded `<= 16 KiB` / `<= 512`-line
+/// chunks. When `secure` is `true`, every chunk shapes in a throwaway `Keep::Secret` context.
+#[doc(hidden)]
+pub fn measure_line_heights_with(
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+    secure: bool,
+    mut on_line: impl FnMut(Range<usize>, f32),
+) {
+    if text.is_empty() {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    with_text(|t| {
+        if t.has_measurer() && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl) {
+            let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
+            if let Some(m) = t.try_measure_custom(
+                text,
+                style,
+                width,
+                wrap,
+                options.alignment(),
+                options.line_height_mode_value(),
+                true,
+                options.mono_tab_columns_value(),
+                1.0,
+            ) {
+                for line in m.lines {
+                    let range = strip_trailing_line_break(line.bytes, bytes);
+                    let height = if line.height.is_finite() && line.height > 0.0 {
+                        line.height
+                    } else {
+                        0.0
+                    };
+                    on_line(range, height);
+                }
+                return;
+            }
+        }
+
+        struct EphemeralGuard<'a>(&'a mut crate::TextSystem);
+        impl Drop for EphemeralGuard<'_> {
+            fn drop(&mut self) {
+                self.0.layouts.clear_ephemeral();
+            }
+        }
+
+        let mut guard = EphemeralGuard(t);
+        let mut ephemeral_primed = false;
+        let mut empty_h: Option<f32> = None;
+        let normal_keep = if secure {
+            crate::layout::cache::Keep::Secret
+        } else {
+            crate::layout::cache::Keep::Owned
+        };
+
+        let mut chunk_start = 0usize;
+        while chunk_start < len {
+            let limit = len.min(chunk_start.saturating_add(MAX_STREAM_CHUNK_BYTES));
+            let mut last_nl: Option<usize> = None;
+            let mut lines_in_chunk = 0usize;
+            let mut hit_line_cap = false;
+            let mut pos = chunk_start;
+            while pos < limit {
+                let Some(rel) = bytes[pos..limit].iter().position(|&b| b == b'\n') else {
+                    break;
+                };
+                let nl = pos + rel;
+                last_nl = Some(nl);
+                lines_in_chunk += 1;
+                pos = nl + 1;
+                if lines_in_chunk >= MAX_STREAM_CHUNK_LINES {
+                    hit_line_cap = true;
+                    break;
+                }
+            }
+
+            // Final chunk fits within both byte and line caps (never split right before a final
+            // trailing `\n` when the whole tail fits, so Parley emits the trailing empty line).
+            if limit == len && (!hit_line_cap || pos == len) {
+                let chunk = &text[chunk_start..len];
+                let layout = shape_stream_chunk(
+                    guard.0,
+                    chunk,
+                    style,
+                    max_width,
+                    options,
+                    normal_keep,
+                    &mut ephemeral_primed,
+                );
+                emit_layout_heights(&layout, chunk.as_bytes(), chunk_start, &mut on_line);
+                if !secure {
+                    guard.0.layouts.put_ephemeral(layout);
+                }
+                break;
+            }
+
+            if let Some(nl) = last_nl {
+                let chunk_end = strip_cr(bytes, chunk_start, nl);
+                if chunk_end == chunk_start {
+                    let h = stream_empty_line_height(
+                        guard.0,
+                        &mut empty_h,
+                        style,
+                        max_width,
+                        options,
+                        secure,
+                        &mut ephemeral_primed,
+                    );
+                    on_line(chunk_start..chunk_start, h);
+                } else {
+                    let chunk = &text[chunk_start..chunk_end];
+                    let layout = shape_stream_chunk(
+                        guard.0,
+                        chunk,
+                        style,
+                        max_width,
+                        options,
+                        normal_keep,
+                        &mut ephemeral_primed,
+                    );
+                    emit_layout_heights(&layout, chunk.as_bytes(), chunk_start, &mut on_line);
+                    if !secure {
+                        guard.0.layouts.put_ephemeral(layout);
+                    }
+                }
+                chunk_start = nl + 1;
+                continue;
+            }
+
+            // Oversized single line (`> MAX_STREAM_CHUNK_BYTES` without `\n`).
+            let first_nl = bytes[limit..].iter().position(|&b| b == b'\n').map(|o| limit + o);
+            let line_end = match first_nl {
+                Some(nl) => strip_cr(bytes, chunk_start, nl),
+                None => len,
+            };
+            let line_text = &text[chunk_start..line_end];
+            let mut sample_buf = [0u8; 96];
+            if !secure
+                && max_width.is_none()
+                && let Some(sample_len) =
+                    ascii_printable_or_tab_sample(line_text.as_bytes(), &mut sample_buf)
+                && let Ok(sample) = std::str::from_utf8(&sample_buf[..sample_len])
+            {
+                let layout = shape_stream_chunk(
+                    guard.0,
+                    sample,
+                    style,
+                    None,
+                    options,
+                    crate::layout::cache::Keep::Owned,
+                    &mut ephemeral_primed,
+                );
+                let h = layout
+                    .get(0)
+                    .map_or_else(|| style.line_px(), |line| line.metrics().line_height);
+                guard.0.layouts.put_ephemeral(layout);
+                on_line(chunk_start..line_end, h);
+            } else {
+                let layout = shape_stream_chunk(
+                    guard.0,
+                    line_text,
+                    style,
+                    max_width,
+                    options,
+                    crate::layout::cache::Keep::Secret,
+                    &mut ephemeral_primed,
+                );
+                emit_layout_heights(&layout, line_text.as_bytes(), chunk_start, &mut on_line);
+            }
+
+            match first_nl {
+                Some(nl) => {
+                    if nl + 1 == len {
+                        let h = stream_empty_line_height(
+                            guard.0,
+                            &mut empty_h,
+                            style,
+                            max_width,
+                            options,
+                            secure,
+                            &mut ephemeral_primed,
+                        );
+                        on_line(len..len, h);
+                    }
+                    chunk_start = nl + 1;
+                }
+                None => break,
+            }
+        }
+    });
+}
+
 /// Like [`measure_line_metrics_with`], applying per-range [`Span`] overrides (weight, size,
 /// monospace, italic, and decorations) during shaping and line breaking.
 ///
@@ -455,3 +767,7 @@ pub fn line_starts(text: &str, size: f32, weight: f32, width: f32) -> Vec<usize>
         l.lines().map(|line| line.text_range().start).collect()
     })
 }
+
+#[cfg(test)]
+#[path = "widths_tests.rs"]
+mod tests;
