@@ -559,7 +559,10 @@ impl Renderer {
         let mut compiled = false;
         let fill_pipe = device_cache
             .as_ref()
-            .and_then(|c| c.get_fill_pipeline(self.uber_key))
+            .and_then(|c| {
+                c.get_fill_pipeline(self.uber_key)
+                    .or_else(|| c.join_fill_pipeline(self.uber_key))
+            })
             .unwrap_or_else(|| {
                 compiled = true;
                 let p = match &self.shader {
