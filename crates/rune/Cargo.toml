@@ -231,6 +231,10 @@ heif = ["rune-image/heif"]
 # browser `wasm32`, and deterministic `FakeSpeech` everywhere. Off by default so apps
 # that do not synthesize speech pay zero compile and link overhead.
 speech = ["dep:rune-speech"]
+# Opt-in `#[rune::split]` attribute proc-macro (`rune-split-macro`) for lazy WebAssembly
+# code-splitting boundaries. Off by default so default builds compile zero proc-macros;
+# `rune::split::{SplitError, SplitLoader, hook, loader}` stays available without this feature.
+split = ["dep:rune-split-macro"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
 # dictionaries via `spellbook` (MPL-2.0) and `unicode-segmentation` (installed system dictionaries
 # on Linux, fetched `spell/<tag>.aff`/`.dic` files on web). Off (for example with
@@ -324,6 +328,7 @@ rune-preview = { workspace = true, optional = true }
 rune-render = { workspace = true }
 rune-speech = { workspace = true, optional = true }
 rune-spell = { workspace = true, default-features = false }
+rune-split-macro = { workspace = true, optional = true }
 rune-staging = { workspace = true }
 rune-taffy = { workspace = true }
 rune-text = { workspace = true }
