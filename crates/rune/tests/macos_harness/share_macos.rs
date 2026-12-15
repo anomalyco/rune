@@ -193,7 +193,7 @@ mod mac {
                 let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
                 let Some(&rune_window) = baseline.iter().find(|&&w| {
                     let class: *const AnyObject = msg_send![w as *mut AnyObject, className];
-                    (*(class as *const NSString)).to_string().starts_with("Winit")
+                    (*(class as *const NSString)).to_string().starts_with("RuneWindow")
                 }) else {
                     panic!("no winit window to click");
                 };

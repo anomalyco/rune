@@ -3,7 +3,7 @@
 
 mod walk;
 
-use accesskit::{
+use rune_a11y::{
     Action, ActionData, ActionRequest, Affine, Node, NodeId, Role, ScrollUnit, TreeId,
     TreeUpdate,
 };

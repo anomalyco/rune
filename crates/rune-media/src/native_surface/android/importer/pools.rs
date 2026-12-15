@@ -13,7 +13,7 @@ const COPY_SLOTS: usize = 3;
 
 #[derive(Clone)]
 pub(super) struct DirectAhbEntry {
-    pub(super) texture: wgpu::Texture,
+    pub(super) texture: rune_gpu::Texture,
     pub(super) raw_image: ash::vk::Image,
 }
 
@@ -39,14 +39,14 @@ pub(super) struct BlitSourcePool {
 }
 
 pub(super) struct CopySlot {
-    pub(super) texture: wgpu::Texture,
+    pub(super) texture: rune_gpu::Texture,
     pub(super) in_use: Weak<()>,
 }
 
 pub(super) struct CopyPool {
     pub(super) surface: usize,
     pub(super) size: [u32; 2],
-    pub(super) format: wgpu::TextureFormat,
+    pub(super) format: rune_gpu::TextureFormat,
     pub(super) needs_render_target: bool,
     pub(super) slots: Vec<CopySlot>,
 }
@@ -59,7 +59,7 @@ pub(super) struct BlitSlot {
 pub(super) struct BlitPool {
     pub(super) surface: usize,
     pub(super) size: [u32; 2],
-    pub(super) format: wgpu::TextureFormat,
+    pub(super) format: rune_gpu::TextureFormat,
     pub(super) slots: Vec<BlitSlot>,
 }
 
@@ -168,9 +168,9 @@ impl Importer {
         &mut self,
         surface: usize,
         size: [u32; 2],
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         needs_render_target: bool,
-    ) -> (wgpu::Texture, Option<Arc<()>>) {
+    ) -> (rune_gpu::Texture, Option<Arc<()>>) {
         let i = match self.copies.iter().position(|p| p.surface == surface) {
             Some(i) => i,
             None => {
@@ -204,9 +204,9 @@ impl Importer {
         }
         let mut desc = pipeline::descriptor(size[0], size[1], format);
         desc.usage |= if needs_render_target {
-            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT
+            rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::RENDER_ATTACHMENT
         } else {
-            wgpu::TextureUsages::COPY_DST
+            rune_gpu::TextureUsages::COPY_DST
         };
         let tex = self.device.create_texture(&desc);
         if pool.slots.len() < COPY_SLOTS {
@@ -222,8 +222,8 @@ impl Importer {
         &mut self,
         surface: usize,
         size: [u32; 2],
-        format: wgpu::TextureFormat,
-    ) -> Result<(wgpu::Texture, ash::vk::Framebuffer, Option<Arc<()>>), String> {
+        format: rune_gpu::TextureFormat,
+    ) -> Result<(rune_gpu::Texture, ash::vk::Framebuffer, Option<Arc<()>>), String> {
         let i = match self.blits.iter().position(|p| p.surface == surface) {
             Some(i) => i,
             None => {

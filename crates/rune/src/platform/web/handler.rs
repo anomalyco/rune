@@ -2,7 +2,7 @@
 
 use std::{sync::{Arc, atomic::Ordering}, time::Duration};
 use wasm_bindgen::JsCast;
-use winit::{
+use rune_window::{
     application::ApplicationHandler,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow},
@@ -142,7 +142,7 @@ impl ApplicationHandler<Wake> for Browser {
         // full-window canvas itself, without scrolling.
         let mut attrs = Window::default_attributes().with_title(app.title).with_prevent_default(false).with_active(false);
         attrs = match &existing {
-            Some(c) => attrs.with_canvas(Some(c.clone())).with_append(false),
+            Some(c) => attrs.with_html_canvas(Some(c.clone())).with_append(false),
             None => attrs.with_append(true),
         };
         let window = match event_loop.create_window(attrs) {
@@ -150,7 +150,7 @@ impl ApplicationHandler<Wake> for Browser {
             Err(e) => { error(&e.to_string(), existing.as_ref(), self.embedded, self.document); self.end(event_loop); return; }
         };
         crate::window::displays::track(&window);
-        let canvas = window.canvas().expect("winit web canvas");
+        let canvas = window.html_canvas().expect("winit web canvas");
         // The app's own canvas, for pages and tests to find beside the CPU-first one (`data-rune-cpu`).
         canvas.remove_attribute(web_math::panic::PANIC_DOM_ATTR).ok();
         canvas.remove_attribute(web_math::panic::PANIC_SOURCE_DOM_ATTR).ok();
@@ -475,56 +475,42 @@ impl ApplicationHandler<Wake> for Browser {
                         !self.shared.is_visible(),
                         r.suspended,
                     );
-                    let plan = web_math::raf_wake::plan_web_app_wake(web_math::raf_wake::WebAppWakeInput {
-                        is_app_wake,
-                        covered,
-                        host_changed,
-                        had_updates,
-                        updates_changed,
-                        explicit_wake: requests.woken,
-                        compositor_animating: r.app.compositor_animating(),
-                    });
-                    match plan {
-                        web_math::raf_wake::WebAppWakePlan::QuietNoOp => {
-                            r.commit_requests(window);
-                            should_end |= r.take_quit_or_consent();
-                            r.app.rt_mut().schedule_pending_wakes();
-                        }
-                        web_math::raf_wake::WebAppWakePlan::TryQuietAppPoll => {
-                            let _island = r.panic_target.enter();
+                    let compositor_animating = r.app.compositor_animating();
+                    let panic_target = &r.panic_target;
+                    let outcome = r.app.apply_app_wake(
+                        web_math::raf_wake::WebAppWakeInput {
+                            is_app_wake,
+                            covered,
+                            host_changed,
+                            had_updates,
+                            updates_changed,
+                            explicit_wake: requests.woken,
+                            compositor_animating,
+                        },
+                        |poll| {
+                            let _island = panic_target.enter();
                             let _phase = panic_hook::enter_phase(crate::PanicPhase::Poll);
-                            r.app.rt_mut().cancel_timer_frame();
-                            match r.app.app_wake() {
-                                Some(false) => {
-                                    r.commit_requests(window);
-                                    should_end |= r.take_quit_or_consent();
-                                }
-                                Some(true) | None => {
-                                    if r.app.rt_mut().take_urgent_frame() {
-                                        r.frame_cap.arm_urgent();
-                                        urgent_redraw = true;
-                                    }
-                                    r.frame_touch.mark_full();
-                                    needs_redraw = true;
-                                }
+                            poll()
+                        },
+                    );
+                    if outcome.urgent_frame {
+                        r.frame_cap.arm_urgent();
+                        urgent_redraw = true;
+                    }
+                    if outcome.mark_frame_full {
+                        r.frame_touch.mark_full();
+                    }
+                    if outcome.needs_redraw {
+                        needs_redraw = true;
+                    } else {
+                        if matches!(outcome.plan, web_math::raf_wake::WebAppWakePlan::Redraw { .. }) && covered {
+                            if outcome.covered_dirty || in_canvas_changed {
+                                r.note_covered_dirty();
                             }
+                            let _ = r.note_covered_trim_wake(Instant::now());
                         }
-                        web_math::raf_wake::WebAppWakePlan::Redraw { invalidate } => {
-                            r.frame_touch.mark_full();
-                            if invalidate {
-                                r.app.rt_mut().invalidate();
-                            }
-                            if covered {
-                                if r.app.covered_wake() || in_canvas_changed || r.app.rt().needs_commit() {
-                                    r.note_covered_dirty();
-                                }
-                                let _ = r.note_covered_trim_wake(Instant::now());
-                                r.commit_requests(window);
-                                should_end |= r.take_quit_or_consent();
-                            } else {
-                                needs_redraw = true;
-                            }
-                        }
+                        r.commit_requests(window);
+                        should_end |= r.take_quit_or_consent();
                     }
                 }
             }
@@ -610,7 +596,7 @@ impl ApplicationHandler<Wake> for Browser {
                 self.resize_redraw.resized();
             }
             WindowEvent::ThemeChanged(theme) => {
-                let dark = theme == winit::window::Theme::Dark;
+                let dark = theme == rune_window::window::Theme::Dark;
                 r.frame_touch.mark_full();
                 r.frame_cap.arm_urgent();
                 r.app.rt_mut().set_system_dark(dark);
@@ -713,7 +699,7 @@ impl ApplicationHandler<Wake> for Browser {
             earliest = Some(at);
         }
         let flow = match earliest {
-            Some(at) => ControlFlow::WaitUntil(crate::time::for_winit(at)),
+            Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
         };
         if self.waiting != earliest || earliest.is_none() && !matches!(event_loop.control_flow(), ControlFlow::Wait) {
@@ -722,10 +708,10 @@ impl ApplicationHandler<Wake> for Browser {
         }
     }
 
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: rune_window::event::StartCause) {
         if panic_hook::is_panicked() { event_loop.exit(); return; }
         if self.terminal.failed() { return; }
-        if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) {
+        if matches!(cause, rune_window::event::StartCause::ResumeTimeReached { .. }) {
             let now = Instant::now();
             let (covered, primary_due) = self.running.borrow().as_ref().map_or((false, false), |r| {
                 let covered = web_math::raf_wake::web_timer_wake_covered(
@@ -785,7 +771,7 @@ impl ApplicationHandler<Wake> for Browser {
             ready.gpu.device.destroy();
         }
         if let Some(shared) = self.shared_webgpu.take() { shared.gpu.device.destroy(); }
-        if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.canvas() { canvas.remove(); }
+        if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.html_canvas() { canvas.remove(); }
         std::mem::take(&mut self.borrowed).give_back();
         INSETS.set([0.0; 4]);
         LARGE_VIEWPORT.set(0.0);

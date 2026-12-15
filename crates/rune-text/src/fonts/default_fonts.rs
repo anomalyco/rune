@@ -5,12 +5,14 @@
 //! none of their bytes — or, even with them enabled, pays zero decompression and zero heap RAM when
 //! custom fonts are supplied.
 
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+use std::sync::Arc;
 #[cfg(any(test, feature = "embedded-sans"))]
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 #[cfg(any(test, feature = "embedded-sans"))]
-use parley::fontique::Blob;
-use parley::fontique::{Collection, FamilyId};
+use super::blob::FontBlob as Blob;
+use super::collection::{FamilyId, FontCollection as Collection};
 
 use super::aliases::FamilyAliases;
 use super::face_weights;
@@ -177,34 +179,34 @@ pub(crate) fn native_inter_bytes(index: usize) -> &'static Arc<[u8]> {
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(test, feature = "embedded-sans")))]
-static NATIVE_INTER_BLOBS: [OnceLock<Blob<u8>>; 3] =
+static NATIVE_INTER_BLOBS: [OnceLock<Blob>; 3] =
     [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
-/// Returns the cached `fontique::Blob` handle for native bundled Inter face `index` (`0..3`:
+/// Returns the cached `FontBlob` handle for native bundled Inter face `index` (`0..3`:
 /// Regular, Medium, SemiBold), inflating that face lazily on first load.
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(test, feature = "embedded-sans")))]
-pub(crate) fn native_inter_blob(index: usize) -> &'static Blob<u8> {
+pub(crate) fn native_inter_blob(index: usize) -> &'static Blob {
     NATIVE_INTER_BLOBS[index].get_or_init(|| {
         #[cfg(feature = "embedded-sans")]
         {
-            Blob::new(Arc::new(Arc::clone(native_inter_bytes(index))))
+            Blob::from_arc_slice(Arc::clone(native_inter_bytes(index)))
         }
         #[cfg(not(feature = "embedded-sans"))]
         {
-            Blob::new(Arc::new(DEFAULT_FONTS[index]))
+            Blob::from_static(DEFAULT_FONTS[index])
         }
     })
 }
 
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), test))]
-static EMBEDDED_INTER_BLOBS: OnceLock<[Blob<u8>; EMBEDDED_INTER_COUNT]> = OnceLock::new();
+static EMBEDDED_INTER_BLOBS: OnceLock<[Blob; EMBEDDED_INTER_COUNT]> = OnceLock::new();
 
-/// Returns the cached `fontique::Blob` handle for cut-Inter face `index` (`0..3`: Regular, Medium,
+/// Returns the cached `FontBlob` handle for cut-Inter face `index` (`0..3`: Regular, Medium,
 /// SemiBold) so shared and isolated collections share canonical blob IDs for O(1) detection.
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), test))]
-pub(crate) fn embedded_inter_blob(index: usize) -> &'static Blob<u8> {
+pub(crate) fn embedded_inter_blob(index: usize) -> &'static Blob {
     let blobs = EMBEDDED_INTER_BLOBS
-        .get_or_init(|| EMBEDDED_INTER_BYTES.map(|bytes| Blob::new(Arc::new(bytes))));
+        .get_or_init(|| EMBEDDED_INTER_BYTES.map(Blob::from_static));
     &blobs[index]
 }
 

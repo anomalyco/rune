@@ -108,7 +108,7 @@ pub(super) use {
 ///
 /// Fits every `El` slot backed by that signature (`on_press`, `set_on_press`, `chain_on_press`,
 /// `on_background_press`, `on_double_press`, `on_middle_press`, `on_hover_handler`,
-/// `on_drag_start_handler`, `on_escape_handler`, `on_mount_handler`,
+/// `on_drag_start_handler`, `on_escape_handler`, `on_mount_handler`, `on_unmount_handler`,
 /// `on_growth_settled_handler`, `on_focus_lost_handler`, `on_submit_handler`,
 /// `chain_on_submit_handler`, `on_input_change_handler`, `chain_on_input_change_handler`,
 /// `on_input_selection_handler`, `chain_on_input_selection_handler`, `chain_on_escape_handler`,
@@ -329,8 +329,8 @@ define_erased_handler! {
     "a" MagnifyHandler(MagnifyFn): fn(event: MagnifyEvent, tx: &mut Tx) -> bool;
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
-    /// `(&mut S, &str, accesskit::Action, &mut Tx) -> bool`.
+    /// `(&mut S, &str, rune_a11y::Action, &mut Tx) -> bool`.
     ///
     /// Fits `on_a11y_action_handler`.
-    "an" A11yActionHandler(A11yActionFn): fn(key: &str, action: accesskit::Action, tx: &mut Tx) -> bool;
+    "an" A11yActionHandler(A11yActionFn): fn(key: &str, action: rune_a11y::Action, tx: &mut Tx) -> bool;
 }

@@ -42,6 +42,9 @@ impl Renderer {
         for d in &ly.pending_backdrop_filters {
             out.push(d.instance as usize, d.instance as usize + 1);
         }
+        for d in &ly.effect_backdrops.pending {
+            out.push(d.at as usize, d.at as usize + 1);
+        }
         out.finalize();
         out
     }

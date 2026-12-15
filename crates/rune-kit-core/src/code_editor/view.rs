@@ -18,7 +18,7 @@ use super::gutter::{
     EditorGutterSelect, GutterCaches, GutterOptions, GutterPlan, active_line_bg, build_gutter, gutter_caches_slot,
 };
 use super::{CodeEditor, CodeSurfaceOpts};
-use crate::controls::text_input::{editor_input_owned, field_shell, name_field};
+use crate::controls::text_input::{editor_input_spec, field_shell, name_field};
 use crate::{Kit, ScrollBar, ScrollBarStyle, State};
 
 /// Chains `$field = $field.$method(v)` for every `Some(v)` option, in order.
@@ -90,8 +90,9 @@ impl CodeEditor {
         let red = self.invalid && !disabled && (k.invalid_text || self.surface.plain);
         let (ink, hint) = if red { (c.danger.fg, c.danger.fg) } else { (c.text_base, k.field_placeholder_color()) };
 
-        let mut edit = self.edit;
-        edit.sync_invariants();
+        let mut spec = self.spec;
+        spec.edit.sync_invariants();
+        let edit = &mut spec.edit;
 
         // Compute wrap width and gutter/active-line plan only when needed.
         let lang = self.language.as_deref();
@@ -158,7 +159,7 @@ impl CodeEditor {
                 };
                 (display_text, source_line_count, active_src)
             } else {
-                let (display_text, display_caret) = display_text_and_caret(&edit);
+                let (display_text, display_caret) = display_text_and_caret(edit);
                 let bytes = display_text.as_bytes();
                 let caret_clamped = display_caret.min(bytes.len());
                 let active_line = count_newlines(&bytes[..caret_clamped]);
@@ -242,7 +243,7 @@ impl CodeEditor {
                 self.highlighter.as_ref(),
                 self.highlight_key,
                 lang,
-                &edit,
+                edit,
                 active_line,
             )
         };
@@ -256,7 +257,7 @@ impl CodeEditor {
             .then(|| find_matching_bracket(&edit.text, edit.focus))
             .flatten();
 
-        let mut field = editor_input_owned(k, edit, style, ink, self.placeholder.clone(), hint)
+        let mut field = editor_input_spec(k, spec, style, ink, self.placeholder.clone(), hint)
             .dir(Direction::Ltr)
             .w_full()
             .min_h(min_inner)

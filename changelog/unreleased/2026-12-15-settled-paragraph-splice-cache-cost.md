@@ -1,0 +1,1 @@
+- Maintain `Keyed::cost_units` incrementally in O(1) across settled and waiting-to-settled plain-block paragraph splices (`ParagraphLayout::try_settled_splice_cache_cost`), avoiding linear full-document `cache_cost_parts` rescans on keystrokes, pastes, deletions, undo/redo, and IME edits in large settled documents.

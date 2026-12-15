@@ -82,6 +82,12 @@ impl From<Script> for ScriptTag {
     }
 }
 
+impl From<super::locale::Script> for ScriptTag {
+    fn from(script: super::locale::Script) -> Self {
+        Self::new(script.to_bytes())
+    }
+}
+
 /// Canonical per-script fallback map: ISO 15924 4-byte tag -> ordered, deduplicated family names.
 #[doc(hidden)]
 pub type ScriptFallbackMap = BTreeMap<[u8; 4], Vec<String>>;

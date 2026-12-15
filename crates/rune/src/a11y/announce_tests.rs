@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use accesskit::{Live, TreeUpdate};
+use rune_a11y::{Live, TreeUpdate};
 
 use super::throttle::State as ThrottleState;
 use super::tree::ANNOUNCER;

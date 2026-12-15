@@ -95,7 +95,7 @@ fn line_widget_reserves_gap_shifts_lines_and_mounts_child_at_exact_rect() {
             r.accessibility_tree()
                 .nodes
                 .into_iter()
-                .find(|(_, n)| matches!(n.role(), accesskit::Role::MultilineTextInput | accesskit::Role::TextInput))
+                .find(|(_, n)| matches!(n.role(), rune_a11y::Role::MultilineTextInput | rune_a11y::Role::TextInput))
                 .and_then(|(_, n)| n.value().map(str::to_owned))
         };
         assert_eq!(a11y_val(&rt), a11y_val(&rt_plain));

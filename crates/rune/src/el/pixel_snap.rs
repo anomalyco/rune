@@ -78,7 +78,7 @@ impl El {
         self
     }
 
-    /// Clamps this card's painted bottom to its enclosing streaming growth row's presented bottom
+    /// Clamps this card's painted bottom to its enclosing streaming or folding row's presented bottom
     /// minus `inset_bottom` (clamped above `min_h`), clearing the row's bottom feather on the card
     /// frame so its rounded bottom border stays complete and crisp while content streams inside.
     pub fn growth_card(mut self, inset_bottom: f32, min_h: f32) -> Self {

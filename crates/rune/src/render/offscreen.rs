@@ -151,6 +151,7 @@ impl super::Renderer {
         self.set_layer_drop_shadows(rt.layer_drop_shadows());
         self.set_backdrop_filters(rt.backdrop_filters());
         self.set_presence_blur_cohort(rt.presence_blur_cohort());
+        self.set_effect_backdrops(rt.effect_backdrops());
         self.core.prepare_offscreen_instances(
             device,
             queue,

@@ -187,6 +187,7 @@ pub(super) fn encode_default_ui_pass_core(
     renderer.set_layer_drop_shadows(rt_core.layer_drop_shadows());
     renderer.set_presence_blur_cohort(rt_core.presence_blur_cohort());
     renderer.set_backdrop_filters(rt_core.backdrop_filters());
+    renderer.set_effect_backdrops(rt_core.effect_backdrops());
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt_core.text.atlas, &rt_core.instances, (wp, hp));
     #[cfg(not(target_arch = "wasm32"))]
     let timestamps = gpu_timer.map(GpuTimer::pass_writes);

@@ -1,7 +1,7 @@
 //! Headless tests for `El::role_description` and `El::role_description_static` across AccessKit,
 //! `accessibility_json()`, incremental updates, the web DOM mirror + focus proxy, and static HTML export.
 
-use accesskit::Role;
+use rune_a11y::Role;
 use serde_json::Value;
 
 use crate::runtime::web_a11y::A11yMirror;
@@ -15,7 +15,7 @@ fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     v["children"].as_array()?.iter().find_map(|c| find(c, key))
 }
 
-fn ak_node<'a>(tree: &'a accesskit::TreeUpdate, key: &str) -> Option<&'a accesskit::Node> {
+fn ak_node<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> Option<&'a rune_a11y::Node> {
     tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).map(|(_, n)| n)
 }
 

@@ -56,10 +56,10 @@ impl std::error::Error for GradeError {}
 pub struct GradeConfig {
     /// Texture format used for ping-pong intermediate render targets (`Rgba16Float` by default,
     /// or `Rgba8Unorm` on downlevel devices lacking filterable half-float render targets).
-    pub intermediate_format: wgpu::TextureFormat,
+    pub intermediate_format: rune_gpu::TextureFormat,
     /// Texture format used when uploading 3D LUTs (`Rgba16Float` by default, or `Rgba8Unorm`
     /// fallback).
-    pub lut_format: wgpu::TextureFormat,
+    pub lut_format: rune_gpu::TextureFormat,
     /// Byte budget for pooled intermediate render targets.
     pub pool_budget_bytes: u64,
     /// Maximum compiled pipelines retained in the LRU cache.
@@ -71,8 +71,8 @@ pub struct GradeConfig {
 impl Default for GradeConfig {
     fn default() -> Self {
         Self {
-            intermediate_format: wgpu::TextureFormat::Rgba16Float,
-            lut_format: wgpu::TextureFormat::Rgba16Float,
+            intermediate_format: rune_gpu::TextureFormat::Rgba16Float,
+            lut_format: rune_gpu::TextureFormat::Rgba16Float,
             pool_budget_bytes: DEFAULT_TARGET_POOL_BUDGET,
             max_cached_pipelines: DEFAULT_MAX_PIPELINES,
             max_cached_luts: DEFAULT_MAX_CACHED_LUTS,
@@ -84,19 +84,19 @@ impl GradeConfig {
     /// Selects `Rgba16Float` when `adapter` supports filterable half-float render attachments,
     /// falling back cleanly to `Rgba8Unorm` on constrained/downlevel backends.
     #[must_use]
-    pub fn for_adapter(adapter: &wgpu::Adapter) -> Self {
+    pub fn for_adapter(adapter: &rune_gpu::Adapter) -> Self {
         let format = choose_intermediate_format(adapter);
         Self { intermediate_format: format, lut_format: format, ..Self::default() }
     }
 
     #[must_use]
-    pub const fn with_intermediate_format(mut self, format: wgpu::TextureFormat) -> Self {
+    pub const fn with_intermediate_format(mut self, format: rune_gpu::TextureFormat) -> Self {
         self.intermediate_format = format;
         self
     }
 
     #[must_use]
-    pub const fn with_lut_format(mut self, format: wgpu::TextureFormat) -> Self {
+    pub const fn with_lut_format(mut self, format: rune_gpu::TextureFormat) -> Self {
         self.lut_format = format;
         self
     }
@@ -122,15 +122,15 @@ impl GradeConfig {
 
 /// Inspects `adapter` and returns `Rgba16Float` when filterable + renderable, else `Rgba8Unorm`.
 #[must_use]
-pub fn choose_intermediate_format(adapter: &wgpu::Adapter) -> wgpu::TextureFormat {
-    let ff = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+pub fn choose_intermediate_format(adapter: &rune_gpu::Adapter) -> rune_gpu::TextureFormat {
+    let ff = adapter.get_texture_format_features(rune_gpu::TextureFormat::Rgba16Float);
     let required_usages =
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING;
     if ff.allowed_usages.contains(required_usages)
-        && ff.flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+        && ff.flags.contains(rune_gpu::TextureFormatFeatureFlags::FILTERABLE)
     {
-        wgpu::TextureFormat::Rgba16Float
+        rune_gpu::TextureFormat::Rgba16Float
     } else {
-        wgpu::TextureFormat::Rgba8Unorm
+        rune_gpu::TextureFormat::Rgba8Unorm
     }
 }

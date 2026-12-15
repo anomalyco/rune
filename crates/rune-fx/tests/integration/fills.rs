@@ -37,42 +37,42 @@ fn external_struct_update_and_emitted_rust_compile() {
 fn linear_backdrop_views_are_not_double_decoded_in_srgb_frames() {
     use rune::render::Offscreen;
     let Some(Gpu { device, queue, .. }) = Gpu::test_headless() else { return };
-    let mut fx = FxRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, FxOptions::default());
+    let mut fx = FxRenderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm, FxOptions::default());
     fx.set_srgb_blend(true);
     let layers = [Fx::distort(DistortParams::chroma_split([1e-6, 0.0]))
         .on(Shape::rounded(0.0, 0.0, 32.0, 32.0, 0.0))];
-    for format in [wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rgba16Float] {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+    for format in [rune_gpu::TextureFormat::Rgba8UnormSrgb, rune_gpu::TextureFormat::Rgba16Float] {
+        let texture = device.create_texture(&rune_gpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            size: rune_gpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2,
+            format, usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
         // Direct frame input retains the old linear-samples contract; a hook can also
         // override the pass-copy convention for its own linear or hardware-decoded view.
         for per_slot in [false, true] {
-            let target = Offscreen::with_format(&device, 32, 32, wgpu::TextureFormat::Rgba8Unorm);
+            let target = Offscreen::with_format(&device, 32, 32, rune_gpu::TextureFormat::Rgba8Unorm);
             let frame = FxFrame { viewport: [32, 32], scale: 1.0, layers: &layers,
                 backdrop: (!per_slot).then_some(&view), sources: &[] };
             let slots = if per_slot { vec![FxSlot::default().backdrop_srgb(false)] } else { vec![] };
             assert_eq!(fx.prepare_with_slots(&device, &queue, &frame, &slots).drawn, 1);
             let mut encoder = device.create_command_encoder(&Default::default());
             {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                let _pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &view, depth_slice: None, resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.25, g: 0.125, b: 0.0625, a: 1.0 }), store: wgpu::StoreOp::Store },
+                        ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: 0.25, g: 0.125, b: 0.0625, a: 1.0 }), store: rune_gpu::StoreOp::Store },
                     })], ..Default::default()
                 });
             }
             fx.blur_backdrop(&device, &queue, &mut encoder, &view, 0);
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &target.view, depth_slice: None, resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                        ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), store: rune_gpu::StoreOp::Store },
                     })], ..Default::default()
                 });
                 fx.draw_layer(&mut pass, 0);
@@ -92,17 +92,17 @@ fn linear_backdrop_views_are_not_double_decoded_in_srgb_frames() {
 #[test]
 fn gpu_fills_are_finite_at_extremes_degenerate_params_and_large_time() {
     let Some(Gpu { device, queue, .. }) = Gpu::test_headless() else { return };
-    let fmt = wgpu::TextureFormat::Rgba16Float;
+    let fmt = rune_gpu::TextureFormat::Rgba16Float;
     let mut fx = FxRenderer::new(&device, fmt, FxOptions { dither: true });
     let (w, h) = (32u32, 32u32);
     let row_bytes = w * 8; // 256 bytes: aligned to COPY_BYTES_PER_ROW_ALIGNMENT
-    let mk_tex = |usage: wgpu::TextureUsages| {
-        let t = device.create_texture(&wgpu::TextureDescriptor {
+    let mk_tex = |usage: rune_gpu::TextureUsages| {
+        let t = device.create_texture(&rune_gpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: fmt,
             usage,
             view_formats: &[],
@@ -110,13 +110,13 @@ fn gpu_fills_are_finite_at_extremes_degenerate_params_and_large_time() {
         let v = t.create_view(&Default::default());
         (t, v)
     };
-    let (target, target_view) = mk_tex(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
-    let (_bd, bd_view) = mk_tex(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
-    let (_src, src_view) = mk_tex(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+    let (target, target_view) = mk_tex(rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC);
+    let (_bd, bd_view) = mk_tex(rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING);
+    let (_src, src_view) = mk_tex(rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING);
+    let readback = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: None,
         size: (row_bytes * h) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
 
@@ -135,13 +135,13 @@ fn gpu_fills_are_finite_at_extremes_degenerate_params_and_large_time() {
         let mut enc = device.create_command_encoder(&Default::default());
         fx.blur_backdrop(&device, &queue, &mut enc, &bd_view, 0);
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target_view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -152,16 +152,16 @@ fn gpu_fills_are_finite_at_extremes_degenerate_params_and_large_time() {
         }
         enc.copy_texture_to_buffer(
             target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
+            rune_gpu::TexelCopyBufferInfo {
                 buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
+                layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
             },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         queue.submit([enc.finish()]);
         let slice = readback.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        slice.map_async(rune_gpu::MapMode::Read, |_| {});
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         let words: Vec<u16> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
         readback.unmap();
         for &word in &words {
@@ -231,7 +231,7 @@ fn render(w: u32, h: u32, scale: f32, srgb: bool, layers: &[FxLayer]) -> Vec<[f3
 
 fn render_at(w: u32, h: u32, scale: f32, srgb: bool, origin: [f32; 2], layers: &[FxLayer]) -> Vec<[f32; 4]> {
     static CTX: std::sync::Mutex<Option<(Gpu, FxRenderer)>> = std::sync::Mutex::new(None);
-    let fmt = wgpu::TextureFormat::Rgba16Float;
+    let fmt = rune_gpu::TextureFormat::Rgba16Float;
     let mut guard = CTX.lock().unwrap();
     let (gpu, fx) = guard.get_or_insert_with(|| {
         let gpu = Gpu::headless();
@@ -241,31 +241,31 @@ fn render_at(w: u32, h: u32, scale: f32, srgb: bool, origin: [f32; 2], layers: &
     let (device, queue) = (&gpu.device, &gpu.queue);
     fx.set_srgb_blend(srgb);
     assert_eq!(w * 8 % 256, 0, "row alignment");
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: fmt,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
-    let readback = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * 8 * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let readback = device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: (w * 8 * h) as u64, usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let vw = w + origin[0].ceil() as u32;
     let vh = h + origin[1].ceil() as u32;
     let stats = fx.prepare(device, queue, &FxFrame { viewport: [vw, vh], scale, layers, backdrop: None, sources: &[] });
     assert_eq!(stats.drawn as usize, layers.len());
     let mut enc = device.create_command_encoder(&Default::default());
     {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -278,13 +278,13 @@ fn render_at(w: u32, h: u32, scale: f32, srgb: bool, origin: [f32; 2], layers: &
     }
     enc.copy_texture_to_buffer(
         target.as_image_copy(),
-        wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 8), rows_per_image: Some(h) } },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        rune_gpu::TexelCopyBufferInfo { buffer: &readback, layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 8), rows_per_image: Some(h) } },
+        rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     queue.submit([enc.finish()]);
     let slice = readback.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let words: Vec<u16> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
     words.chunks(4).map(|p| std::array::from_fn(|c| f16(p[c]))).collect()
 }

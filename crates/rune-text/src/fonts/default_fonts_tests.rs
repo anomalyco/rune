@@ -93,10 +93,10 @@ fn web_fonts_shape_like_the_native_ones() {
 
 #[test]
 fn canonical_bundled_inter_registers_all_three_weights_without_scanning_name_aliases() {
-    use parley::fontique::{Blob, Collection, CollectionOptions, FontWeight};
-    use std::sync::Arc;
-
-    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    use crate::fonts::blob::FontBlob as Blob;
+    use crate::fonts::collection::FontCollection as Collection;
+    use crate::fonts::locale::FontWeight;
+    let mut collection = Collection::new();
     let mut aliases = crate::fonts::aliases::FamilyAliases::default();
     let (registered, _) = crate::fonts::default_fonts::register_boot_fonts(&mut collection, &mut aliases, &[]);
     assert!(!registered.is_empty(), "bundled Inter must register at least one family id");
@@ -115,9 +115,9 @@ fn canonical_bundled_inter_registers_all_three_weights_without_scanning_name_ali
     }
 
     // O(1) FaceWeights override works identically via register_canonical_blob_with.
-    let mut custom = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut custom = Collection::new();
     let overrides = [FaceWeights { family: "Inter", weight: 500.0, range: (450.0, 550.0) }];
-    let blob = Blob::new(Arc::new(NATIVE[1]));
+    let blob = Blob::from_static(NATIVE[1]);
     let ids = crate::fonts::face_weights::register_canonical_blob_with(
         &mut custom,
         blob,
@@ -846,10 +846,10 @@ const MISSING: &[u8] = include_bytes!("../../assets/DoesNotExist.ttf");
 
 #[test]
 fn web_boot_registration_honors_all_four_embedded_family_combinations() {
-    use parley::fontique::{Collection, CollectionOptions};
+    use crate::fonts::collection::FontCollection as Collection;
 
     let run = |fonts: &[&'static [u8]], embed_inter: bool, embed_mono: bool| {
-        let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+        let mut collection = Collection::new();
         let mut aliases = crate::fonts::aliases::FamilyAliases::default();
         let (registered, has_embedded_inter) = super::register_web_boot_fonts_with(
             &mut collection,

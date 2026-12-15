@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 /// Writes `data` to `buffer` at `offset` in place, for the commands recorded after it, or
 /// returns false to have it staged. Commands recorded before it keep reading what they would
 /// have, so the write lands no later than a flush would land it.
-pub type Direct = fn(&wgpu::Buffer, u64, &[u8]) -> bool;
+pub type Direct = fn(&crate::Buffer, u64, &[u8]) -> bool;
 
 static DIRECT: OnceLock<Direct> = OnceLock::new();
 
@@ -27,7 +27,7 @@ pub fn try_direct() -> Option<Direct> {
 /// Writes tightly packed full-width rows of `texture` starting at row `y` in place, for the
 /// commands recorded after it, or returns false to have them staged. Commands recorded before it
 /// keep reading what they would have, so the write lands no later than a flush would land it.
-pub type DirectTexture = fn(&wgpu::Texture, u32, &[u8]) -> bool;
+pub type DirectTexture = fn(&crate::Texture, u32, &[u8]) -> bool;
 
 static DIRECT_TEXTURE: OnceLock<DirectTexture> = OnceLock::new();
 
@@ -46,7 +46,7 @@ pub fn try_direct_texture() -> Option<DirectTexture> {
 /// place, for the commands recorded after it, or returns false to have it staged. Commands
 /// recorded before it keep reading what they would have, so the write lands no later than a
 /// flush would land it.
-pub type DirectTextureRect = fn(&wgpu::Texture, u32, u32, u32, u32, &[u8]) -> bool;
+pub type DirectTextureRect = fn(&crate::Texture, u32, u32, u32, u32, &[u8]) -> bool;
 
 static DIRECT_TEXTURE_RECT: OnceLock<DirectTextureRect> = OnceLock::new();
 
@@ -64,7 +64,7 @@ pub fn try_direct_texture_rect() -> Option<DirectTextureRect> {
 /// Copies rows `0..rows` from `src` into `dst` in place (for example between two Apple Silicon
 /// `MTLStorageMode::Shared` textures without `COPY_SRC` or an `MTLBlitCommandEncoder`), or
 /// returns `false` to fall back to a GPU-to-GPU copy.
-pub type DirectCopyTextureRows = fn(&wgpu::Texture, &wgpu::Texture, u32) -> bool;
+pub type DirectCopyTextureRows = fn(&crate::Texture, &crate::Texture, u32) -> bool;
 
 static DIRECT_COPY_TEXTURE_ROWS: OnceLock<DirectCopyTextureRows> = OnceLock::new();
 

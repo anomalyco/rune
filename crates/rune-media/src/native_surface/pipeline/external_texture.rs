@@ -1,4 +1,4 @@
-//! Exposes a [`NativeSurface`]'s current frame as a `wgpu::ExternalTexture` (`texture_external`)
+//! Exposes a [`NativeSurface`]'s current frame as a `rune_gpu::ExternalTexture` (`texture_external`)
 //! whose YCbCr range/matrix, transfer function, gamut matrix, and orientation/mirror transforms
 //! match Rune's own `SurfaceRenderer` draw.
 
@@ -32,7 +32,7 @@ pub enum ExternalTextureColorSpace {
     /// Matches [`SurfaceRenderer`]'s default linear-light output onto `*Srgb` and floating-point
     /// render targets, as well as [`nv12_reference`] and [`p010_reference`]. Rejects
     /// [`Transfer::Pq`] and [`Transfer::Hlg`], which cannot be represented by WebGPU's
-    /// 4-parameter [`wgpu::ExternalTextureTransferFunction`].
+    /// 4-parameter [`rune_gpu::ExternalTextureTransferFunction`].
     #[default]
     LinearSrgb,
     /// Gamma-encoded sRGB (D65 white point, IEC 61966-2-1 transfer curve).
@@ -59,7 +59,7 @@ pub enum ExternalTextureColorSpace {
 }
 
 /// Configuration controlling how a [`NativeSurface`] frame is described as a
-/// `wgpu::ExternalTexture`.
+/// `rune_gpu::ExternalTexture`.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExternalTextureOptions {
@@ -106,8 +106,8 @@ impl ExternalTextureOptions {
     }
 }
 
-/// A [`NativeSurface`]'s current frame wrapped as a `wgpu::ExternalTexture` ready to bind to a
-/// WGSL `texture_external` slot (`wgpu::BindingType::ExternalTexture`).
+/// A [`NativeSurface`]'s current frame wrapped as a `rune_gpu::ExternalTexture` ready to bind to a
+/// WGSL `texture_external` slot (`rune_gpu::BindingType::ExternalTexture`).
 ///
 /// Cloning is cheap (reference-counted). Holding an `ExternalSurface` keeps the underlying
 /// [`ImportedSurface`] — and therefore any CoreVideo texture mapping, `PixelBuffer::on_release`
@@ -119,16 +119,16 @@ impl ExternalTextureOptions {
 /// retires.
 ///
 /// Underlying GPU plane textures are reused from [`SurfaceImporter`]'s per-device cache when the
-/// frame is unchanged. Each accessor call creates a fresh `wgpu::ExternalTexture` handle so
+/// frame is unchanged. Each accessor call creates a fresh `rune_gpu::ExternalTexture` handle so
 /// calling [`Self::destroy`] on one handle never invalidates another caller's handle; compositors
 /// running faster than video cadence can keep an `ExternalSurface` across frames while
 /// [`Self::revision`] and device identity remain unchanged.
 #[derive(Clone)]
 pub struct ExternalSurface {
-    texture: wgpu::ExternalTexture,
+    texture: rune_gpu::ExternalTexture,
     surface: ImportedSurface,
     dimensions: [u32; 2],
-    external_format: wgpu::ExternalTextureFormat,
+    external_format: rune_gpu::ExternalTextureFormat,
     options: ExternalTextureOptions,
 }
 
@@ -150,25 +150,25 @@ impl std::fmt::Debug for ExternalSurface {
 }
 
 impl ExternalSurface {
-    /// The underlying `wgpu::ExternalTexture` handle.
-    pub fn external_texture(&self) -> &wgpu::ExternalTexture {
+    /// The underlying `rune_gpu::ExternalTexture` handle.
+    pub fn external_texture(&self) -> &rune_gpu::ExternalTexture {
         &self.texture
     }
 
-    /// Unwraps the bare `wgpu::ExternalTexture`, dropping the retained [`ImportedSurface`] guard.
+    /// Unwraps the bare `rune_gpu::ExternalTexture`, dropping the retained [`ImportedSurface`] guard.
     ///
-    /// For macOS `PixelBuffer` and portable `ByteFrame` surfaces, `wgpu::ExternalTexture` retains
+    /// For macOS `PixelBuffer` and portable `ByteFrame` surfaces, `rune_gpu::ExternalTexture` retains
     /// the plane views and CoreVideo owners directly. For pooled copy targets (Linux dmabuf and
     /// Windows shared textures), either keep `ExternalSurface` / [`ImportedSurface`] alive or
     /// submit through [`SurfaceImporter::submit`] / [`SurfaceRenderer::submit`] so the slot is
     /// not recycled before GPU reads finish.
-    pub fn into_external_texture(self) -> wgpu::ExternalTexture {
+    pub fn into_external_texture(self) -> rune_gpu::ExternalTexture {
         self.texture
     }
 
-    /// Borrowed bind-group entry resource (`wgpu::BindingResource::ExternalTexture`).
-    pub fn binding_resource(&self) -> wgpu::BindingResource<'_> {
-        wgpu::BindingResource::ExternalTexture(&self.texture)
+    /// Borrowed bind-group entry resource (`rune_gpu::BindingResource::ExternalTexture`).
+    pub fn binding_resource(&self) -> rune_gpu::BindingResource<'_> {
+        rune_gpu::BindingResource::ExternalTexture(&self.texture)
     }
 
     /// The underlying imported plane textures and frame metadata.
@@ -176,7 +176,7 @@ impl ExternalSurface {
         &self.surface
     }
 
-    /// Dimensions `[width, height]` configured on the `wgpu::ExternalTextureDescriptor` and
+    /// Dimensions `[width, height]` configured on the `rune_gpu::ExternalTextureDescriptor` and
     /// returned by WGSL `textureDimensions`. Equal to [`Self::upright_size`] when
     /// [`Self::orient_applied`] is `true`, or [`Self::size`] when `false`.
     pub fn dimensions(&self) -> [u32; 2] {
@@ -198,9 +198,9 @@ impl ExternalSurface {
         self.surface.format()
     }
 
-    /// `wgpu::ExternalTextureFormat` selected for this frame (`Rgba` for single-plane formats,
+    /// `rune_gpu::ExternalTextureFormat` selected for this frame (`Rgba` for single-plane formats,
     /// `Nv12` for biplanar NV12 and P010 formats).
-    pub fn external_format(&self) -> wgpu::ExternalTextureFormat {
+    pub fn external_format(&self) -> rune_gpu::ExternalTextureFormat {
         self.external_format
     }
 
@@ -243,7 +243,7 @@ impl ExternalSurface {
     /// `wgpu`/Naga 30.0.x returns raw plane-0 texels directly (while still applying
     /// `sample_transform`, `load_transform`, and `size`).
     pub fn color_converted_in_shader(&self) -> bool {
-        self.external_format != wgpu::ExternalTextureFormat::Rgba
+        self.external_format != rune_gpu::ExternalTextureFormat::Rgba
     }
 
     /// Whether shader samples from this external texture already lie in [`Self::color_space`].
@@ -265,7 +265,7 @@ impl ExternalSurface {
         self.surface.revision()
     }
 
-    /// Explicitly destroys the underlying `wgpu::ExternalTexture`, releasing retained plane views
+    /// Explicitly destroys the underlying `rune_gpu::ExternalTexture`, releasing retained plane views
     /// as soon as submitted GPU work finishes.
     pub fn destroy(&self) {
         self.texture.destroy();
@@ -298,16 +298,16 @@ pub(crate) fn format_matches_target_color_space(
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-fn require_external_texture_support(device: &wgpu::Device) -> Result<(), String> {
+fn require_external_texture_support(device: &rune_gpu::Device) -> Result<(), String> {
     #[cfg(target_arch = "wasm32")]
     {
-        Err("wgpu::Device::create_external_texture is not implemented on wasm32".into())
+        Err("rune_gpu::Device::create_external_texture is not implemented on wasm32".into())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if !device.features().contains(wgpu::Features::EXTERNAL_TEXTURE) {
+        if !device.features().contains(rune_gpu::Features::EXTERNAL_TEXTURE) {
             return Err(
-                "creating an external texture requires wgpu::Features::EXTERNAL_TEXTURE to be enabled on the device"
+                "creating an external texture requires rune_gpu::Features::EXTERNAL_TEXTURE to be enabled on the device"
                     .into(),
             );
         }
@@ -320,7 +320,7 @@ impl SurfaceRenderer {
     /// Uninhabited on `wasm32` without the `web-video` feature.
     pub fn surface_external_texture(
         &mut self,
-        _: &wgpu::Queue,
+        _: &rune_gpu::Queue,
         _: &NativeSurface,
     ) -> Result<Option<ExternalSurface>, String> {
         match self.0 {}
@@ -329,7 +329,7 @@ impl SurfaceRenderer {
     /// Uninhabited on `wasm32` without the `web-video` feature.
     pub fn surface_external_texture_with(
         &mut self,
-        _: &wgpu::Queue,
+        _: &rune_gpu::Queue,
         _: &NativeSurface,
         _: ExternalTextureOptions,
     ) -> Result<Option<ExternalSurface>, String> {
@@ -340,13 +340,13 @@ impl SurfaceRenderer {
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 impl SurfaceRenderer {
     /// Imports `surface`'s current frame through this renderer's shared per-device cache and
-    /// wraps it as an [`ExternalSurface`] (`wgpu::ExternalTexture`) using default options
+    /// wraps it as an [`ExternalSurface`] (`rune_gpu::ExternalTexture`) using default options
     /// ([`ExternalTextureColorSpace::LinearSrgb`], orientation and mirroring applied).
     ///
     /// Shares the plane texture cache with [`Self::prepare`] and [`Self::surface_texture`].
     pub fn surface_external_texture(
         &mut self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         surface: &NativeSurface,
     ) -> Result<Option<ExternalSurface>, String> {
         self.surface_external_texture_with(queue, surface, ExternalTextureOptions::default())
@@ -355,7 +355,7 @@ impl SurfaceRenderer {
     /// Like [`Self::surface_external_texture`], with explicit [`ExternalTextureOptions`].
     pub fn surface_external_texture_with(
         &mut self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         surface: &NativeSurface,
         options: ExternalTextureOptions,
     ) -> Result<Option<ExternalSurface>, String> {
@@ -372,7 +372,7 @@ impl SurfaceRenderer {
 
 impl NativeSurface {
     /// Imports this surface's current frame via `importer` and returns it wrapped as an
-    /// [`ExternalSurface`] (`wgpu::ExternalTexture`) configured to match [`SurfaceRenderer`]'s
+    /// [`ExternalSurface`] (`rune_gpu::ExternalTexture`) configured to match [`SurfaceRenderer`]'s
     /// default draw ([`ExternalTextureColorSpace::LinearSrgb`], with [`Orient`] and
     /// [`Self::is_mirrored`] applied).
     ///
@@ -386,7 +386,7 @@ impl NativeSurface {
     pub fn external_texture(
         &self,
         importer: &mut SurfaceImporter,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
     ) -> Result<Option<ExternalSurface>, String> {
         importer.import_external(queue, self)
     }
@@ -395,7 +395,7 @@ impl NativeSurface {
     pub fn external_texture_with(
         &self,
         importer: &mut SurfaceImporter,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         options: ExternalTextureOptions,
     ) -> Result<Option<ExternalSurface>, String> {
         importer.import_external_with(queue, self, options)

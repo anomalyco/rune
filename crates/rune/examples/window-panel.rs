@@ -30,7 +30,7 @@ fn app(name: &'static str) -> App<State> {
 #[allow(unsafe_code)]
 fn inspect(s: &State) -> serde_json::Value {
     use objc2::{class, msg_send, runtime::AnyObject};
-    use winit::raw_window_handle::RawWindowHandle;
+    use raw_window_handle::RawWindowHandle;
     let native = s.native.as_ref().and_then(|h| h.with_raw_handle(|raw| {
         let RawWindowHandle::AppKit(raw) = raw.as_raw() else { return serde_json::Value::Null };
         // SAFETY: update closure runs on the event thread, the WindowHandle holds the view.

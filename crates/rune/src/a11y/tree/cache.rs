@@ -3,7 +3,7 @@
 //! announcements while reusing scratch `Vec` buffers and maintaining bit-exact parity with a fresh
 //! full-tree [`super::walk::walk`].
 
-use accesskit::NodeId as AkId;
+use rune_a11y::NodeId as AkId;
 use rune_motion::NodeId;
 
 use super::super::key_index::NodeIx;

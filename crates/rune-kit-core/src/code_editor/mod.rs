@@ -92,7 +92,7 @@ pub(super) const PAD_X: f32 = 10.0;
 /// - 4-space indentation with `Tab`/`Shift+Tab` indent/outdent and auto-indent on `Enter`.
 /// - Line-based `Home`/`End` on ([`Self::line_home_end`]), spellcheck off, double-click trailing whitespace off on Windows ([`Self::trailing_space_on_double_click`]), and additive multi-caret click on ([`Self::multi_caret_click`], defaulting to [`MultiCaretClick::Primary`]).
 pub struct CodeEditor {
-    pub(super) edit: TextEdit,
+    pub(super) spec: Box<rune::el::InputSpec>,
     pub(super) surface: CodeSurfaceOpts,
     pub(super) language: Option<String>,
     highlighter: Option<HighlightSource>,
@@ -141,7 +141,7 @@ impl CodeEditor {
     #[track_caller]
     pub fn new(edit: &TextEdit) -> CodeEditor {
         CodeEditor {
-            edit: edit.view_snapshot(),
+            spec: rune::el::InputSpec::acquire_snapshot(edit),
             surface: CodeSurfaceOpts::new(Location::caller(), Some(8)),
             language: None,
             highlighter: None,

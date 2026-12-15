@@ -1,7 +1,7 @@
 //! Android TalkBack node semantics derived from an AccessKit tree:
 //! - Custom accessibility actions (`El::a11y_action`) mapped into a non-colliding Android
 //!   `AccessibilityAction` ID range (`0x3F00_0000..=0x3FFF_FFFF`) and routed back to
-//!   `accesskit::Action::CustomAction`.
+//!   `rune_a11y::Action::CustomAction`.
 //! - Collection container metadata (`AccessibilityNodeInfo.CollectionInfo`) and item positions
 //!   (`AccessibilityNodeInfo.CollectionItemInfo`) from AccessKit `size_of_set`, `position_in_set`,
 //!   and table/grid row/column attributes.
@@ -15,7 +15,7 @@
 
 use std::fmt::Write as _;
 
-use accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Orientation, Role, TreeId};
+use rune_a11y::{Action, ActionData, ActionRequest, Node, NodeId, Orientation, Role, TreeId};
 
 use crate::a11y::roles;
 use crate::runtime::HashMap;

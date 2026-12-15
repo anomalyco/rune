@@ -1,0 +1,669 @@
+//! Node-level AT-SPI2 tests: item-first `size_of_set`, heading `level`, `aria-current`,
+//! custom actions + `do_action`, scoped `TableCell` headers/spans, and `invalid:spelling`.
+
+use std::sync::{Arc, Mutex};
+
+use crate::geometry::Rect;
+use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
+use crate::roles::{
+    Action, ActionData, ActionHandler, ActionRequest, AriaCurrent, CustomAction, Role,
+    TextPosition, TextSelection,
+};
+use crate::tree::{A11yTree, NodeRef};
+
+use super::adapter::{EventSink, TreeAdapter, next_adapter_id};
+use super::context::{ActionHandlerMutex, AppContext};
+use super::node::PlatformNode;
+use super::wire::{Error, Interface, WindowBounds};
+use super::wrapper::NodeWrapper;
+
+struct CaptureActions {
+    actions: Arc<Mutex<Vec<ActionRequest>>>,
+}
+
+impl ActionHandler for CaptureActions {
+    fn do_action(&mut self, request: ActionRequest) {
+        self.actions.lock().unwrap().push(request);
+    }
+}
+
+fn build_adapter_with_actions(
+    nodes: Vec<(NodeId, Node)>,
+) -> (TreeAdapter, Arc<Mutex<Vec<ActionRequest>>>) {
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let app_context = AppContext::new(None);
+    let adapter = TreeAdapter::new(
+        next_adapter_id(),
+        &app_context,
+        EventSink::Test(Arc::new(Mutex::new(Vec::new()))),
+        TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Full,
+        },
+        true,
+        WindowBounds::default(),
+        Arc::new(ActionHandlerMutex::new(CaptureActions {
+            actions: Arc::clone(&actions),
+        })),
+    );
+    (adapter, actions)
+}
+
+fn build_adapter(nodes: Vec<(NodeId, Node)>) -> TreeAdapter {
+    build_adapter_with_actions(nodes).0
+}
+
+fn find_platform_node(adapter: &TreeAdapter, id: NodeId, key: &str) -> Option<PlatformNode> {
+    let node = adapter.platform_node(id);
+    if node.accessible_id().ok().as_deref() == Some(key) {
+        return Some(node);
+    }
+    let children: Vec<NodeId> = node.map_children(|c| c).ok()?;
+    for child in children {
+        if let Some(found) = find_platform_node(adapter, child, key) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn node_by_key(adapter: &TreeAdapter, key: &str) -> PlatformNode {
+    find_platform_node(adapter, adapter.root_id(), key)
+        .unwrap_or_else(|| panic!("missing node with author_id {key:?}"))
+}
+
+fn header_keys(adapter: &TreeAdapter, ids: Vec<NodeId>) -> Vec<String> {
+    ids.into_iter()
+        .map(|id| adapter.platform_node(id).accessible_id().unwrap())
+        .collect()
+}
+
+fn make_cell(
+    role: Role,
+    key: &str,
+    row: Option<usize>,
+    col: Option<usize>,
+    row_span: Option<usize>,
+    col_span: Option<usize>,
+) -> Node {
+    let mut n = Node::new(role);
+    n.set_author_id(key);
+    if let Some(r) = row {
+        n.set_row_index(r);
+    }
+    if let Some(c) = col {
+        n.set_column_index(c);
+    }
+    if let Some(rs) = row_span {
+        n.set_row_span(rs);
+    }
+    if let Some(cs) = col_span {
+        n.set_column_span(cs);
+    }
+    n
+}
+
+fn find_ref<'a>(node: NodeRef<'a>, key: &str) -> Option<NodeRef<'a>> {
+    if node.author_id() == Some(key) {
+        return Some(node);
+    }
+    node.children().find_map(|c| find_ref(c, key))
+}
+
+#[test]
+fn item_size_of_set_overrides_container_without_leaking_onto_containers() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(6), NodeId(8), NodeId(10)]);
+
+    let mut tree = Node::new(Role::Tree);
+    tree.set_author_id("tree");
+    tree.set_size_of_set(2);
+    tree.set_children(vec![NodeId(2), NodeId(3)]);
+
+    let mut level1 = Node::new(Role::TreeItem);
+    level1.set_author_id("level1");
+    level1.set_level(0);
+    level1.set_position_in_set(0);
+    level1.set_size_of_set(2);
+
+    let mut level2 = Node::new(Role::TreeItem);
+    level2.set_author_id("level2");
+    level2.set_level(1);
+    level2.set_position_in_set(2);
+    level2.set_size_of_set(3);
+
+    let mut listbox = Node::new(Role::ListBox);
+    listbox.set_author_id("listbox");
+    listbox.set_size_of_set(4);
+    listbox.set_children(vec![NodeId(7)]);
+
+    let mut option = Node::new(Role::ListBoxOption);
+    option.set_author_id("option");
+    option.set_position_in_set(1);
+
+    let mut treegrid = Node::new(Role::TreeGrid);
+    treegrid.set_author_id("treegrid");
+    treegrid.set_size_of_set(2);
+    treegrid.set_children(vec![NodeId(9)]);
+
+    let mut row = Node::new(Role::Row);
+    row.set_author_id("row");
+    row.set_level(1);
+    row.set_position_in_set(0);
+    row.set_size_of_set(5);
+
+    let mut group = Node::new(Role::Group);
+    group.set_author_id("group");
+    group.set_size_of_set(3);
+
+    let update = TreeUpdate {
+        nodes: vec![
+            (NodeId(0), root),
+            (NodeId(1), tree),
+            (NodeId(2), level1),
+            (NodeId(3), level2),
+            (NodeId(6), listbox),
+            (NodeId(7), option),
+            (NodeId(8), treegrid),
+            (NodeId(9), row),
+            (NodeId(10), group),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    };
+    let t = A11yTree::new(update, false);
+    let attrs = |key: &str| {
+        let node = find_ref(t.root(), key).unwrap();
+        NodeWrapper(&node).attributes()
+    };
+
+    assert_eq!(attrs("tree").get("setsize"), None);
+    assert_eq!(attrs("level1").get("setsize").map(String::as_str), Some("2"));
+    assert_eq!(attrs("level2").get("setsize").map(String::as_str), Some("3"));
+    assert_eq!(attrs("level2").get("posinset").map(String::as_str), Some("3"));
+    assert_eq!(attrs("listbox").get("setsize"), None);
+    assert_eq!(attrs("option").get("setsize").map(String::as_str), Some("4"));
+    assert_eq!(attrs("treegrid").get("setsize"), None);
+    assert_eq!(attrs("row").get("setsize").map(String::as_str), Some("5"));
+    assert_eq!(attrs("group").get("setsize"), None);
+}
+
+#[test]
+fn a_heading_reports_its_level_and_aria_default_and_other_roles_none() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4)]);
+    let mut h1 = Node::new(Role::Heading);
+    h1.set_author_id("h1");
+    h1.set_level(0);
+    let mut h6 = Node::new(Role::Heading);
+    h6.set_author_id("h6");
+    h6.set_level(5);
+    let mut plain = Node::new(Role::Heading);
+    plain.set_author_id("plain");
+    let mut item = Node::new(Role::TreeItem);
+    item.set_author_id("item");
+    item.set_level(1);
+
+    let t = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), h1),
+                (NodeId(2), h6),
+                (NodeId(3), plain),
+                (NodeId(4), item),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Full,
+        },
+        false,
+    );
+    let attrs = |key: &str| {
+        let node = t.root().children().find(|c| c.author_id() == Some(key)).unwrap();
+        NodeWrapper(&node).attributes()
+    };
+    assert_eq!(attrs("h1").get("level").map(String::as_str), Some("1"));
+    assert_eq!(attrs("h6").get("level").map(String::as_str), Some("6"));
+    assert_eq!(attrs("plain").get("level").map(String::as_str), Some("2"));
+    assert_eq!(attrs("item").get("level"), None);
+}
+
+#[test]
+fn aria_current_maps_to_atspi_current_attribute_and_omits_false() {
+    let cases = [
+        ("none", None, None),
+        ("false", Some(AriaCurrent::False), None),
+        ("page", Some(AriaCurrent::Page), Some("page")),
+        ("step", Some(AriaCurrent::Step), Some("step")),
+        ("location", Some(AriaCurrent::Location), Some("location")),
+        ("date", Some(AriaCurrent::Date), Some("date")),
+        ("time", Some(AriaCurrent::Time), Some("time")),
+        ("true", Some(AriaCurrent::True), Some("true")),
+    ];
+    let mut root = Node::new(Role::Window);
+    root.set_children((1..=cases.len()).map(|i| NodeId(i as u64)).collect::<Vec<_>>());
+    let mut nodes = vec![(NodeId(0), root)];
+    for (idx, (key, cur, _)) in cases.iter().enumerate() {
+        let mut n = Node::new(Role::Link);
+        n.set_author_id(*key);
+        if let Some(cur) = *cur {
+            n.set_aria_current(cur);
+        }
+        nodes.push((NodeId((idx + 1) as u64), n));
+    }
+    let t = A11yTree::new(
+        TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Full,
+        },
+        false,
+    );
+    for (key, _, expected) in cases {
+        let node = t.root().children().find(|c| c.author_id() == Some(key)).unwrap();
+        let attrs = NodeWrapper(&node).attributes();
+        assert_eq!(attrs.get("current").map(String::as_str), expected, "mismatch for {key}");
+    }
+}
+
+#[test]
+fn custom_actions_exposed_and_dispatched_on_atspi_action_interface() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(2)]);
+
+    let mut row = Node::new(Role::Article);
+    row.set_author_id("row");
+    row.add_action(Action::CustomAction);
+    row.set_custom_actions(vec![
+        CustomAction { id: 10, description: "Open".into() },
+        CustomAction { id: 20, description: "More".into() },
+    ]);
+
+    let mut btn = Node::new(Role::Button);
+    btn.set_author_id("btn");
+    btn.add_action(Action::Click);
+    btn.add_action(Action::CustomAction);
+    btn.set_custom_actions(vec![
+        CustomAction { id: 30, description: "Pin".into() },
+    ]);
+
+    let (adapter, actions) = build_adapter_with_actions(vec![
+        (NodeId(0), root),
+        (NodeId(1), row),
+        (NodeId(2), btn),
+    ]);
+
+    let row_node = node_by_key(&adapter, "row");
+    assert!(row_node.interfaces().unwrap().contains(Interface::Action));
+    assert_eq!(row_node.n_actions().unwrap(), 2);
+    assert_eq!(row_node.action_name(0).unwrap(), "Open");
+    assert_eq!(row_node.action_name(1).unwrap(), "More");
+    assert_eq!(row_node.action_name(2).unwrap(), "");
+    assert!(row_node.do_action(1).unwrap());
+    assert!(!row_node.do_action(2).unwrap());
+
+    let btn_node = node_by_key(&adapter, "btn");
+    assert_eq!(btn_node.n_actions().unwrap(), 2);
+    assert_eq!(btn_node.action_name(0).unwrap(), "click");
+    assert_eq!(btn_node.action_name(1).unwrap(), "Pin");
+    assert_eq!(btn_node.action_name(-1).unwrap(), "");
+    assert!(btn_node.do_action(0).unwrap());
+    assert!(btn_node.do_action(1).unwrap());
+
+    let recorded = actions.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].action, Action::CustomAction);
+    assert_eq!(recorded[0].data, Some(ActionData::CustomAction(20)));
+    assert_eq!(recorded[1].action, Action::Click);
+    assert_eq!(recorded[2].action, Action::CustomAction);
+    assert_eq!(recorded[2].data, Some(ActionData::CustomAction(30)));
+}
+
+#[test]
+fn table_cell_headers_resolve_regular_table_and_exclude_self() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut table = Node::new(Role::Table);
+    table.set_author_id("table");
+    table.set_children(vec![NodeId(2), NodeId(3), NodeId(4)]);
+
+    let mut r0 = Node::new(Role::Row);
+    r0.set_children(vec![NodeId(10), NodeId(11), NodeId(12)]);
+    let mut r1 = Node::new(Role::Row);
+    r1.set_children(vec![NodeId(20), NodeId(21), NodeId(22)]);
+    let mut r2 = Node::new(Role::Row);
+    r2.set_children(vec![NodeId(30), NodeId(31), NodeId(32)]);
+
+    let adapter = build_adapter(vec![
+        (NodeId(0), root),
+        (NodeId(1), table),
+        (NodeId(2), r0),
+        (NodeId(3), r1),
+        (NodeId(4), r2),
+        (NodeId(10), make_cell(Role::ColumnHeader, "h_item", Some(0), Some(0), None, None)),
+        (NodeId(11), make_cell(Role::ColumnHeader, "h_price", Some(0), Some(1), None, None)),
+        (NodeId(12), make_cell(Role::ColumnHeader, "h_qty", Some(0), Some(2), None, None)),
+        (NodeId(20), make_cell(Role::RowHeader, "r_apples", Some(1), Some(0), None, None)),
+        (NodeId(21), make_cell(Role::Cell, "c_apple_price", Some(1), Some(1), None, None)),
+        (NodeId(22), make_cell(Role::Cell, "c_apple_qty", Some(1), Some(2), None, None)),
+        (NodeId(30), make_cell(Role::RowHeader, "r_pears", Some(2), Some(0), None, None)),
+        (NodeId(31), make_cell(Role::GridCell, "c_pear_price", Some(2), Some(1), None, None)),
+        (NodeId(32), make_cell(Role::GridCell, "c_pear_qty", Some(2), Some(2), None, None)),
+    ]);
+
+    let table_node = node_by_key(&adapter, "table");
+    let apple_price = node_by_key(&adapter, "c_apple_price");
+    assert!(apple_price.interfaces().unwrap().contains(Interface::TableCell));
+    assert_eq!(apple_price.table_cell_table().unwrap(), Some(table_node.id()));
+    assert_eq!(
+        header_keys(&adapter, apple_price.table_cell_column_header_cells().unwrap()),
+        vec!["h_price"]
+    );
+    assert_eq!(
+        header_keys(&adapter, apple_price.table_cell_row_header_cells().unwrap()),
+        vec!["r_apples"]
+    );
+
+    let pear_qty = node_by_key(&adapter, "c_pear_qty");
+    assert_eq!(
+        header_keys(&adapter, pear_qty.table_cell_column_header_cells().unwrap()),
+        vec!["h_qty"]
+    );
+    assert_eq!(
+        header_keys(&adapter, pear_qty.table_cell_row_header_cells().unwrap()),
+        vec!["r_pears"]
+    );
+
+    let h_price = node_by_key(&adapter, "h_price");
+    assert!(h_price.table_cell_column_header_cells().unwrap().is_empty());
+    assert!(h_price.table_cell_row_header_cells().unwrap().is_empty());
+
+    let r_apples = node_by_key(&adapter, "r_apples");
+    assert_eq!(
+        header_keys(&adapter, r_apples.table_cell_column_header_cells().unwrap()),
+        vec!["h_item"]
+    );
+    assert!(r_apples.table_cell_row_header_cells().unwrap().is_empty());
+}
+
+#[test]
+fn table_cell_headers_resolve_spanned_headers_and_merged_cells() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut table = Node::new(Role::Table);
+    table.set_author_id("table");
+    table.set_children(vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6), NodeId(7)]);
+
+    let mut r0 = Node::new(Role::Row);
+    r0.set_children(vec![NodeId(10), NodeId(11)]);
+    let mut r1 = Node::new(Role::Row);
+    r1.set_children(vec![NodeId(12), NodeId(13)]);
+    let mut r2 = Node::new(Role::Row);
+    r2.set_children(vec![NodeId(20), NodeId(21), NodeId(22)]);
+    let mut r3 = Node::new(Role::Row);
+    r3.set_children(vec![NodeId(23)]);
+    let mut r4 = Node::new(Role::Row);
+    r4.set_children(vec![NodeId(30), NodeId(31)]);
+    let mut r5 = Node::new(Role::Row);
+    r5.set_children(vec![NodeId(32)]);
+
+    let adapter = build_adapter(vec![
+        (NodeId(0), root),
+        (NodeId(1), table),
+        (NodeId(2), r0),
+        (NodeId(3), r1),
+        (NodeId(4), r2),
+        (NodeId(5), r3),
+        (NodeId(6), r4),
+        (NodeId(7), r5),
+        (NodeId(10), make_cell(Role::ColumnHeader, "corner", Some(0), Some(0), Some(2), None)),
+        (NodeId(11), make_cell(Role::ColumnHeader, "sales", Some(0), Some(1), None, Some(2))),
+        (NodeId(12), make_cell(Role::ColumnHeader, "q1", Some(1), Some(1), None, None)),
+        (NodeId(13), make_cell(Role::ColumnHeader, "q2", Some(1), Some(2), None, None)),
+        (NodeId(20), make_cell(Role::RowHeader, "region_east", Some(2), Some(0), Some(2), None)),
+        (NodeId(21), make_cell(Role::Cell, "east_q1", Some(2), Some(1), None, None)),
+        (NodeId(22), make_cell(Role::Cell, "east_q2", Some(2), Some(2), None, None)),
+        (NodeId(23), make_cell(Role::Cell, "east_total", Some(3), Some(1), None, Some(2))),
+        (NodeId(30), make_cell(Role::RowHeader, "west_a", Some(4), Some(0), None, None)),
+        (NodeId(31), make_cell(Role::Cell, "west_merged", Some(4), Some(1), Some(2), None)),
+        (NodeId(32), make_cell(Role::RowHeader, "west_b", Some(5), Some(0), None, None)),
+    ]);
+
+    let east_q1 = node_by_key(&adapter, "east_q1");
+    assert_eq!(header_keys(&adapter, east_q1.table_cell_column_header_cells().unwrap()), vec!["sales", "q1"]);
+    assert_eq!(header_keys(&adapter, east_q1.table_cell_row_header_cells().unwrap()), vec!["region_east"]);
+
+    let east_total = node_by_key(&adapter, "east_total");
+    assert_eq!(east_total.table_cell_position().unwrap(), (3, 1));
+    assert_eq!(east_total.table_cell_span().unwrap(), (1, 2));
+    assert_eq!(header_keys(&adapter, east_total.table_cell_column_header_cells().unwrap()), vec!["sales", "q1", "q2"]);
+    assert_eq!(header_keys(&adapter, east_total.table_cell_row_header_cells().unwrap()), vec!["region_east"]);
+
+    let west_merged = node_by_key(&adapter, "west_merged");
+    assert_eq!(header_keys(&adapter, west_merged.table_cell_column_header_cells().unwrap()), vec!["sales", "q1"]);
+    assert_eq!(header_keys(&adapter, west_merged.table_cell_row_header_cells().unwrap()), vec!["west_a", "west_b"]);
+
+    let sales = node_by_key(&adapter, "sales");
+    assert!(sales.table_cell_column_header_cells().unwrap().is_empty());
+    let q1 = node_by_key(&adapter, "q1");
+    assert_eq!(header_keys(&adapter, q1.table_cell_column_header_cells().unwrap()), vec!["sales"]);
+    let region_east = node_by_key(&adapter, "region_east");
+    assert_eq!(header_keys(&adapter, region_east.table_cell_column_header_cells().unwrap()), vec!["corner"]);
+    assert!(region_east.table_cell_row_header_cells().unwrap().is_empty());
+}
+
+#[test]
+fn table_cell_headers_do_not_cross_nested_tables() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut outer = Node::new(Role::Grid);
+    outer.set_author_id("outer_grid");
+    outer.set_children(vec![NodeId(2), NodeId(3)]);
+
+    let mut or0 = Node::new(Role::Row);
+    or0.set_children(vec![NodeId(10), NodeId(11)]);
+    let mut or1 = Node::new(Role::Row);
+    or1.set_children(vec![NodeId(12), NodeId(13)]);
+
+    let mut outer_host = make_cell(Role::GridCell, "outer_host", Some(1), Some(1), None, None);
+    outer_host.set_children(vec![NodeId(100)]);
+
+    let mut inner = Node::new(Role::TreeGrid);
+    inner.set_author_id("inner_treegrid");
+    inner.set_children(vec![NodeId(101), NodeId(102)]);
+
+    let mut ir0 = Node::new(Role::Row);
+    ir0.set_children(vec![NodeId(110), NodeId(111)]);
+    let mut ir1 = Node::new(Role::Row);
+    ir1.set_children(vec![NodeId(112), NodeId(113)]);
+
+    let adapter = build_adapter(vec![
+        (NodeId(0), root),
+        (NodeId(1), outer),
+        (NodeId(2), or0),
+        (NodeId(3), or1),
+        (NodeId(10), make_cell(Role::ColumnHeader, "outer_c0", Some(0), Some(0), None, None)),
+        (NodeId(11), make_cell(Role::ColumnHeader, "outer_c1", Some(0), Some(1), None, None)),
+        (NodeId(12), make_cell(Role::RowHeader, "outer_r1", Some(1), Some(0), None, None)),
+        (NodeId(13), outer_host),
+        (NodeId(100), inner),
+        (NodeId(101), ir0),
+        (NodeId(102), ir1),
+        (NodeId(110), make_cell(Role::ColumnHeader, "inner_c0", Some(0), Some(0), None, None)),
+        (NodeId(111), make_cell(Role::ColumnHeader, "inner_c1", Some(0), Some(1), None, None)),
+        (NodeId(112), make_cell(Role::RowHeader, "inner_r1", Some(1), Some(0), None, None)),
+        (NodeId(113), make_cell(Role::GridCell, "inner_val", Some(1), Some(1), None, None)),
+    ]);
+
+    let outer_cell = node_by_key(&adapter, "outer_host");
+    assert_eq!(header_keys(&adapter, outer_cell.table_cell_column_header_cells().unwrap()), vec!["outer_c1"]);
+    assert_eq!(header_keys(&adapter, outer_cell.table_cell_row_header_cells().unwrap()), vec!["outer_r1"]);
+
+    let inner_cell = node_by_key(&adapter, "inner_val");
+    assert_eq!(header_keys(&adapter, inner_cell.table_cell_column_header_cells().unwrap()), vec!["inner_c1"]);
+    assert_eq!(header_keys(&adapter, inner_cell.table_cell_row_header_cells().unwrap()), vec!["inner_r1"]);
+}
+
+#[test]
+fn table_cell_headers_handle_missing_explicit_indices_and_non_table_cells() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(50), NodeId(51)]);
+    let mut table = Node::new(Role::Table);
+    table.set_author_id("implicit_table");
+    table.set_children(vec![NodeId(2), NodeId(3), NodeId(4)]);
+
+    let mut r0 = Node::new(Role::Row);
+    r0.set_children(vec![NodeId(10), NodeId(11)]);
+    let mut r1 = Node::new(Role::Row);
+    r1.set_children(vec![NodeId(20), NodeId(21), NodeId(22)]);
+    let mut r2 = Node::new(Role::Row);
+    r2.set_children(vec![NodeId(30), NodeId(31)]);
+
+    let mut v3 = make_cell(Role::Cell, "v3", None, None, None, None);
+    v3.set_children(vec![NodeId(32)]);
+    let mut inner_btn = Node::new(Role::Button);
+    inner_btn.set_author_id("inner_btn");
+
+    let mut outside_btn = Node::new(Role::Button);
+    outside_btn.set_author_id("outside_btn");
+    let orphan_cell = make_cell(Role::Cell, "orphan_cell", Some(0), Some(0), None, None);
+
+    let adapter = build_adapter(vec![
+        (NodeId(0), root),
+        (NodeId(1), table),
+        (NodeId(2), r0),
+        (NodeId(3), r1),
+        (NodeId(4), r2),
+        (NodeId(10), make_cell(Role::ColumnHeader, "h_cat", None, None, None, None)),
+        (NodeId(11), make_cell(Role::ColumnHeader, "h_vals", None, None, None, Some(2))),
+        (NodeId(20), make_cell(Role::RowHeader, "r_group", None, None, Some(2), None)),
+        (NodeId(21), make_cell(Role::Cell, "v1", None, None, None, None)),
+        (NodeId(22), make_cell(Role::Cell, "v2", None, None, None, None)),
+        (NodeId(30), v3),
+        (NodeId(31), make_cell(Role::Cell, "v4", None, None, None, None)),
+        (NodeId(32), inner_btn),
+        (NodeId(50), outside_btn),
+        (NodeId(51), orphan_cell),
+    ]);
+
+    let v1_node = node_by_key(&adapter, "v1");
+    assert_eq!(header_keys(&adapter, v1_node.table_cell_column_header_cells().unwrap()), vec!["h_vals"]);
+    assert_eq!(header_keys(&adapter, v1_node.table_cell_row_header_cells().unwrap()), vec!["r_group"]);
+
+    let v3_node = node_by_key(&adapter, "v3");
+    assert_eq!(header_keys(&adapter, v3_node.table_cell_column_header_cells().unwrap()), vec!["h_vals"]);
+    assert_eq!(header_keys(&adapter, v3_node.table_cell_row_header_cells().unwrap()), vec!["r_group"]);
+
+    for key in ["inner_btn", "outside_btn", "orphan_cell"] {
+        let n = node_by_key(&adapter, key);
+        assert!(n.table_cell_column_header_cells().unwrap().is_empty(), "{key}");
+        assert!(n.table_cell_row_header_cells().unwrap().is_empty(), "{key}");
+    }
+    assert_eq!(node_by_key(&adapter, "orphan_cell").table_cell_table().unwrap(), None);
+}
+
+#[test]
+fn text_attribute_value_reports_invalid_spelling_for_misspelled_and_clean_runs() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(2)]);
+
+    let mut short_field = Node::new(Role::MultilineTextInput);
+    short_field.set_author_id("short_field");
+    short_field.set_value("Hello wrnog world");
+    short_field.set_children(vec![NodeId(10), NodeId(11), NodeId(12)]);
+    short_field.set_text_selection(TextSelection {
+        anchor: TextPosition { node: NodeId(10), character_index: 0 },
+        focus: TextPosition { node: NodeId(10), character_index: 0 },
+    });
+
+    let make_run = |text: &str, x0: f64, is_err: bool, prev: Option<NodeId>, next: Option<NodeId>| {
+        let mut run = Node::new(Role::TextRun);
+        run.set_value(text);
+        let lengths: Vec<u8> = text.chars().map(|c| c.len_utf8() as u8).collect();
+        let positions: Vec<f32> = (0..lengths.len()).map(|k| k as f32 * 8.0).collect();
+        let widths: Vec<f32> = vec![8.0; lengths.len()];
+        run.set_bounds(Rect::new(x0, 0.0, x0 + lengths.len() as f64 * 8.0, 16.0));
+        run.set_character_lengths(lengths);
+        run.set_character_positions(positions);
+        run.set_character_widths(widths);
+        run.set_word_starts(vec![0]);
+        if is_err {
+            run.set_is_spelling_error();
+        }
+        if let Some(p) = prev {
+            run.set_previous_on_line(p);
+        }
+        if let Some(n) = next {
+            run.set_next_on_line(n);
+        }
+        run
+    };
+
+    let mut long_field = Node::new(Role::MultilineTextInput);
+    long_field.set_author_id("long_field");
+    long_field.set_value("Hello wrnog world");
+    long_field.set_children(vec![NodeId(20)]);
+    long_field.set_text_selection(TextSelection {
+        anchor: TextPosition { node: NodeId(2), character_index: 0 },
+        focus: TextPosition { node: NodeId(2), character_index: 0 },
+    });
+    let mut lbox = Node::new(Role::GenericContainer);
+    lbox.set_class_name("\x1frune-lines");
+    lbox.set_author_id("1234:0");
+    lbox.set_children(vec![NodeId(21), NodeId(22), NodeId(23)]);
+
+    let make_long_seg =
+        |start: usize, end: usize, x0: f64, is_err: bool, prev: Option<NodeId>, next: Option<NodeId>| {
+            let mut ln = Node::new(Role::GenericContainer);
+            ln.set_class_name("\x1frune-line");
+            ln.set_author_id(format!("{start}:{end}"));
+            let len = end - start;
+            ln.set_bounds(Rect::new(x0, 0.0, x0 + len as f64 * 8.0, 16.0));
+            ln.set_character_lengths(vec![1; len]);
+            ln.set_character_positions((0..len).map(|k| k as f32 * 8.0).collect::<Vec<_>>());
+            ln.set_character_widths(vec![8.0; len]);
+            if is_err {
+                ln.set_is_spelling_error();
+            }
+            if let Some(p) = prev {
+                ln.set_previous_on_line(p);
+            }
+            if let Some(n) = next {
+                ln.set_next_on_line(n);
+            }
+            ln
+        };
+
+    let adapter = build_adapter(vec![
+        (NodeId(0), root),
+        (NodeId(1), short_field),
+        (NodeId(10), make_run("Hello ", 0.0, false, None, Some(NodeId(11)))),
+        (NodeId(11), make_run("wrnog", 48.0, true, Some(NodeId(10)), Some(NodeId(12)))),
+        (NodeId(12), make_run(" world", 88.0, false, Some(NodeId(11)), None)),
+        (NodeId(2), long_field),
+        (NodeId(20), lbox),
+        (NodeId(21), make_long_seg(0, 6, 0.0, false, None, Some(NodeId(22)))),
+        (NodeId(22), make_long_seg(6, 11, 48.0, true, Some(NodeId(21)), Some(NodeId(23)))),
+        (NodeId(23), make_long_seg(11, 17, 88.0, false, Some(NodeId(22)), None)),
+    ]);
+
+    for key in ["short_field", "long_field"] {
+        let field = node_by_key(&adapter, key);
+        assert_eq!(field.text_attribute_value(0, "invalid").unwrap(), "", "{key} clean start");
+        assert_eq!(field.text_attribute_value(5, "invalid").unwrap(), "", "{key} clean end");
+        assert_eq!(field.text_attribute_value(6, "invalid").unwrap(), "spelling", "{key} misspelled start");
+        assert_eq!(field.text_attribute_value(10, "invalid").unwrap(), "spelling", "{key} misspelled end");
+        assert_eq!(field.text_attribute_value(11, "invalid").unwrap(), "", "{key} trailing clean");
+        assert_eq!(field.text_attribute_value(17, "invalid").unwrap(), "", "{key} doc end");
+        assert!(matches!(field.text_attribute_value(99, "invalid"), Err(Error::IndexOutOfRange)));
+    }
+}
