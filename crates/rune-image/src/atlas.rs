@@ -700,7 +700,7 @@ impl ImageAtlas {
                 page, x, y, w, h, generation: 0, gpu_alloc_id: 0, upload_rev: 0, frame: 0,
                 live: Arc::downgrade(&pixels.inner),
                 exposure: SlotExposure::Cold, last_frame: self.frame, relocate: false,
-                gamut: crate::ColorGamut::Srgb, static_rgba: false,
+                gamut: crate::ColorGamut::Srgb, static_rgba: false, gpu_only_reloadable: false,
             });
         }
         let touched_page = self.touch_slot_key(key).unwrap();

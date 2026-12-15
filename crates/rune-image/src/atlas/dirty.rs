@@ -516,7 +516,7 @@ impl ImageAtlas {
             if let Some(inner) = rgba.release()
                 && let Some(slot) = self.slots.get_mut(&(inner.source_id, 0))
             {
-                slot.gpu_only_reloadable = slot.static_rgba && inner.is_gpu_only_reloadable();
+                slot.gpu_only_reloadable = slot.static_rgba && slot.generation != 0 && inner.is_gpu_only_reloadable();
             }
         }
         self.sync_gauge();

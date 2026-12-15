@@ -229,6 +229,7 @@ impl ImageAtlas {
                             for key in rb.missing_slots {
                                 if let Some(slot) = self.slots.get_mut(&key) {
                                     slot.generation = 0;
+                                    slot.gpu_only_reloadable = false;
                                 }
                             }
                             if any_missing {
@@ -294,6 +295,7 @@ impl ImageAtlas {
             {
                 if reset_generation {
                     slot.generation = 0;
+                    slot.gpu_only_reloadable = false;
                 }
                 out.push(inner);
             }
@@ -305,7 +307,8 @@ impl ImageAtlas {
             if let Some(inner) = item.release()
                 && let Some(slot) = self.slots.get_mut(&(inner.source_id, 0))
             {
-                slot.gpu_only_reloadable = slot.static_rgba && inner.is_gpu_only_reloadable();
+                slot.gpu_only_reloadable =
+                    slot.static_rgba && slot.generation != 0 && inner.is_gpu_only_reloadable();
             }
         }
     }
@@ -622,6 +625,7 @@ impl ImageAtlas {
             }
             LiveSlotResult::RgbaGpuOnlyMissing(inner) => {
                 slot.generation = 0;
+                slot.gpu_only_reloadable = false;
                 UploadLiveOutcome::RgbaGpuOnlyReloadNeeded(inner)
             }
         }
@@ -758,6 +762,7 @@ impl ImageAtlas {
                 && inner.is_gpu_only_released()
             {
                 slot.generation = 0;
+                slot.gpu_only_reloadable = false;
                 reloads.push(inner);
             }
         }

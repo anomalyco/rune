@@ -666,18 +666,22 @@ fn reloadable_gpu_only_retains_across_grace_and_trim_while_reaping_drop_rest_cle
     assert_eq!(reloads.load(Ordering::SeqCst), 0);
     assert!(!reloadable.needs_reload());
 
-    // Periodic trim_unused() also keeps the live reloadable slot and evicts non-reloadable/CPU slots.
+    // Periodic trim_unused() keeps the live reloadable slot (even on a sparse >=4x oversized page
+    // without shrinking/invalidating it) while evicting non-reloadable/CPU slots.
     let non_reload2 = Pixels::from_rgba_gpu_only(32, 32, filled_rgba(32, 32, [10, 20, 30, 255]));
-    let cpu2 = Pixels::from_rgba(32, 32, filled_rgba(32, 32, [40, 50, 60, 255]));
+    let tall_cpu = Pixels::from_rgba(IMAGE_ATLAS_SIZE, 512, filled_rgba(IMAGE_ATLAS_SIZE, 512, [40, 50, 60, 255]));
     let p_n2 = atlas.place(&non_reload2, [32.0, 32.0]).unwrap();
-    let _ = atlas.place(&cpu2, [32.0, 32.0]).unwrap();
+    let p_tall = atlas.place(&tall_cpu, [IMAGE_ATLAS_SIZE as f32, 512.0]).unwrap();
+    assert_eq!(p_tall.page, p_rel.page);
+    assert_eq!(atlas.pages[p_rel.page].height, IMAGE_ATLAS_SIZE);
     atlas.drain_page_uploads(p_n2.page, false, |_, _, _, _, _| {});
     atlas.end_frame();
     atlas.end_frame();
     atlas.trim_unused();
     assert!(atlas.has_slot(&reloadable, 0), "trim_unused() must retain live reloadable GPU-only slot");
+    assert_eq!(atlas.pages[p_rel.page].height, IMAGE_ATLAS_SIZE, "sparse trim must not shrink/invalidate retained reloadable GPU-only page");
     assert!(!atlas.has_slot(&non_reload2, 0), "trim_unused() must still evict unshown non-reloadable GPU-only slot");
-    assert!(!atlas.has_slot(&cpu2, 0), "trim_unused() must still evict unshown CPU-backed slot");
+    assert!(!atlas.has_slot(&tall_cpu, 0), "trim_unused() must still evict unshown CPU-backed slot");
     assert_eq!(reloads.load(Ordering::SeqCst), 0);
 
     // Re-entering the viewport hits the existing GPU slot lock-free with 0 reloads.
@@ -711,6 +715,11 @@ fn reloadable_gpu_only_retains_across_grace_and_trim_while_reaping_drop_rest_cle
     atlas.invalidate();
     assert_eq!(reloads.load(Ordering::SeqCst), 3, "invalidate() must fire on_reload for retained slot");
     assert!(reloadable.needs_reload());
+    assert_eq!(atlas.slots.get(&(reloadable.id, 0)).unwrap().generation, 0);
+    assert!(!atlas.slots.get(&(reloadable.id, 0)).unwrap().gpu_only_reloadable);
+    // Invalidated (generation == 0) slot is no longer exempt and reaps on trim_unused().
+    atlas.trim_unused();
+    assert!(!atlas.has_slot(&reloadable, 0), "invalidated slot (generation == 0) must not stay exempt");
 
     // Dropping the Pixels handle (strong_count == 0) reaps immediately on the next end_frame().
     let mut drop_atlas = ImageAtlas::default();
@@ -845,6 +854,42 @@ fn reloadable_gpu_only_capacity_pressure_evicts_oldest_last_frame_lru_and_overfl
     paged.end_frame();
     assert!(!paged.has_slot(&overflow, 0), "untouched overflow-page reloadable slot must still evict");
     assert_eq!(ov_n.load(Ordering::SeqCst), 1);
+
+    // 3. Multi-page idle reclamation picks oldest-last_frame idle page (page 1) over lower-index newer page 0.
+    let mut idle_lru = ImageAtlas::default();
+    idle_lru.set_backing(Backing::Gpu);
+    let p0_newer = Pixels::from_rgba_gpu_only(IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE, filled_rgba(IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE, [20, 30, 40, 255]));
+    let p0_n = Arc::new(AtomicUsize::new(0));
+    let p0_cb = Arc::clone(&p0_n);
+    p0_newer.on_reload(move |_| { p0_cb.fetch_add(1, Ordering::SeqCst); });
+    let p1_older = Pixels::from_rgba_gpu_only(IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE, filled_rgba(IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE, [50, 60, 70, 255]));
+    let p1_n = Arc::new(AtomicUsize::new(0));
+    let p1_cb = Arc::clone(&p1_n);
+    p1_older.on_reload(move |_| { p1_cb.fetch_add(1, Ordering::SeqCst); });
+    let active_rest: Vec<Pixels> = (2..IMAGE_ATLAS_MAX_PAGES)
+        .map(|i| Pixels::from_rgba(IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE, filled_rgba(IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE, [i as u8, 2, 3, 255])))
+        .collect();
+    assert_eq!(idle_lru.place(&p0_newer, [IMAGE_ATLAS_SIZE as f32; 2]).unwrap().page, 0);
+    assert_eq!(idle_lru.place(&p1_older, [IMAGE_ATLAS_SIZE as f32; 2]).unwrap().page, 1);
+    for (idx, fp) in active_rest.iter().enumerate() {
+        assert_eq!(idle_lru.place(fp, [IMAGE_ATLAS_SIZE as f32; 2]).unwrap().page, idx + 2);
+    }
+    for i in 0..IMAGE_ATLAS_MAX_PAGES { idle_lru.drain_page_uploads(i, false, |_, _, _, _, _| {}); }
+    idle_lru.end_frame();
+    // Touch p0_newer on frame 1 so page 0 is newer than idle page 1, then leave both idle past grace.
+    idle_lru.place(&p0_newer, [IMAGE_ATLAS_SIZE as f32; 2]).unwrap();
+    for fp in &active_rest { idle_lru.place(fp, [IMAGE_ATLAS_SIZE as f32; 2]).unwrap(); }
+    idle_lru.end_frame();
+    for _ in 0..=UNSHOWN_GRACE_FRAMES + 2 {
+        for fp in &active_rest { idle_lru.place(fp, [IMAGE_ATLAS_SIZE as f32; 2]).unwrap(); }
+        idle_lru.end_frame();
+    }
+    assert!(idle_lru.has_slot(&p0_newer, 0) && idle_lru.has_slot(&p1_older, 0));
+    for fp in &active_rest { idle_lru.place(fp, [IMAGE_ATLAS_SIZE as f32; 2]).unwrap(); }
+    let fresh = Pixels::from_rgba(512, 512, filled_rgba(512, 512, [1, 1, 1, 255]));
+    assert_eq!(idle_lru.place(&fresh, [512.0, 512.0]).unwrap().page, 1, "must reclaim older idle page 1 before newer page 0");
+    assert!(idle_lru.has_slot(&p0_newer, 0) && !idle_lru.has_slot(&p1_older, 0));
+    assert_eq!((p0_n.load(Ordering::SeqCst), p1_n.load(Ordering::SeqCst)), (0, 1));
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -875,14 +920,16 @@ fn budgeted_reap_unmanaged_and_trim_retain_reloadable_gpu_only_slots() {
     let reloads_cb = Arc::clone(&reloads);
     reloadable.on_reload(move |_| { reloads_cb.fetch_add(1, Ordering::SeqCst); });
     let non_reload = Pixels::from_rgba_gpu_only(64, 64, filled_rgba(64, 64, [180, 40, 90, 255]));
-    let cpu_backed = Pixels::from_rgba(64, 64, filled_rgba(64, 64, [70, 190, 80, 255]));
+    let cpu_backed = Pixels::from_rgba(IMAGE_ATLAS_SIZE, 512, filled_rgba(IMAGE_ATLAS_SIZE, 512, [70, 190, 80, 255]));
     let ephemeral = Pixels::from_rgba_gpu_only(32, 32, filled_rgba(32, 32, [12, 34, 56, 255]));
     ephemeral.on_reload(|_| {});
     let ephemeral_id = ephemeral.id;
 
     let p_rel = atlas.place(&reloadable, [64.0, 64.0]).unwrap();
     let _ = atlas.place(&non_reload, [64.0, 64.0]).unwrap();
-    let _ = atlas.place(&cpu_backed, [64.0, 64.0]).unwrap();
+    let p_cpu = atlas.place(&cpu_backed, [IMAGE_ATLAS_SIZE as f32, 512.0]).unwrap();
+    assert_eq!(p_cpu.page, p_rel.page);
+    assert_eq!(atlas.pages[p_rel.page].height, IMAGE_ATLAS_SIZE);
     let _ = atlas.place(&ephemeral, [32.0, 32.0]).unwrap();
     atlas.drain_page_uploads(p_rel.page, false, |_, _, _, _, _| {});
     atlas.end_frame();
@@ -892,9 +939,10 @@ fn budgeted_reap_unmanaged_and_trim_retain_reloadable_gpu_only_slots() {
     atlas.end_frame();
     assert!(!atlas.slots.contains_key(&(ephemeral_id, 0)), "dropped reloadable slot must reap in budgeted mode");
 
-    // trim_unused_budgeted retains live reloadable GPU-only shelf slot and drops non-reloadable/CPU slots.
+    // trim_unused_budgeted retains live reloadable GPU-only shelf slot without sparse shrink/invalidation.
     atlas.trim_unused();
     assert!(atlas.has_slot(&reloadable, 0), "trim_unused_budgeted must retain live reloadable GPU-only slot");
+    assert_eq!(atlas.pages[p_rel.page].height, IMAGE_ATLAS_SIZE, "budgeted sparse trim must not shrink retained reloadable page");
     assert!(!atlas.has_slot(&non_reload, 0), "trim_unused_budgeted must evict non-reloadable GPU-only slot");
     assert!(!atlas.has_slot(&cpu_backed, 0), "trim_unused_budgeted must evict CPU-backed slot");
     assert_eq!(reloads.load(Ordering::SeqCst), 0);
@@ -903,7 +951,7 @@ fn budgeted_reap_unmanaged_and_trim_retain_reloadable_gpu_only_slots() {
     // evicts them while keeping live reloadable GPU-only slot intact.
     non_reload.set_gpu_only(64, 64, filled_rgba(64, 64, [180, 40, 90, 255]));
     let p_n = atlas.place(&non_reload, [64.0, 64.0]).unwrap();
-    let _ = atlas.place(&cpu_backed, [64.0, 64.0]).unwrap();
+    let _ = atlas.place(&cpu_backed, [IMAGE_ATLAS_SIZE as f32, 512.0]).unwrap();
     atlas.drain_page_uploads(p_n.page, false, |_, _, _, _, _| {});
     for _ in 0..=UNSHOWN_GRACE_FRAMES + 5 {
         atlas.end_frame();

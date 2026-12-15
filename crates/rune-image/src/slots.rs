@@ -158,7 +158,7 @@ impl Slot {
     /// with an `on_reload` callback registered, lock-free against the frame's atomic mirrors.
     #[inline]
     pub(crate) fn refresh_gpu_only_reloadable(&mut self) -> bool {
-        if !self.static_rgba {
+        if !self.static_rgba || self.generation == 0 {
             self.gpu_only_reloadable = false;
             return false;
         }
@@ -171,7 +171,7 @@ impl Slot {
     /// grace expiry and periodic `trim_unused()` eviction.
     #[inline]
     pub(crate) fn keep_unshown_gpu_only_reloadable(&mut self, page: &ImagePage, max_pages: usize) -> bool {
-        if self.page >= max_pages || !page.is_shelf() || self.live.strong_count() == 0 {
+        if self.page >= max_pages || self.generation == 0 || !page.is_shelf() || self.live.strong_count() == 0 {
             return false;
         }
         self.refresh_gpu_only_reloadable()

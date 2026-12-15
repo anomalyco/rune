@@ -284,6 +284,7 @@ impl ImageAtlas {
         if let Some(slot) = self.slots.get_mut(&key) && let Some(inner) = slot.live.upgrade() {
             if inner.is_gpu_only_released() {
                 slot.generation = 0;
+                slot.gpu_only_reloadable = false;
                 reloads.push(inner);
                 self.pages[page_idx].mark_dirty_rows(ny, ny + h);
                 self.pages[page_idx].bump_content_gen();
@@ -570,13 +571,11 @@ impl ImageAtlas {
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
                 Self::collect_gpu_only_reload(s, &mut reloads);
-            } else if s.live.strong_count() == 0 {
-                if unrecoverable.is_empty() {
-                    unrecoverable.resize(pages.len(), false);
-                }
-                if let Some(flag) = unrecoverable.get_mut(s.page) {
-                    *flag = true;
-                }
+            } else if s.live.strong_count() == 0
+                || (pages[s.page].data().is_empty() && s.refresh_gpu_only_reloadable())
+            {
+                if unrecoverable.is_empty() { unrecoverable.resize(pages.len(), false); }
+                if let Some(flag) = unrecoverable.get_mut(s.page) { *flag = true; }
             }
             keep
         });
@@ -772,6 +771,7 @@ impl ImageAtlas {
                 && slot.y > 0
                 && slot.y.saturating_add(slot.h) > cut
                 && slot.live.strong_count() > 0
+                && !(pages[slot.page].data().is_empty() && slot.refresh_gpu_only_reloadable())
                 && pages[slot.page]
                     .shelves
                     .can_fit_below(slot.w, slot.h, (pages[slot.page].height / 2).min(slot.y))

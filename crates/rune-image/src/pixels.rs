@@ -434,13 +434,16 @@ impl Pixels {
     ///
     /// # Example (non-blocking worker hand-off)
     /// ```no_run
-    /// use std::sync::mpsc;
+    /// use std::sync::{Mutex, mpsc};
     /// use rune_image::Pixels;
     ///
-    /// let (tx, rx) = mpsc::sync_channel::<Pixels>(16);
+    /// let (tx, rx) = mpsc::channel::<Pixels>();
+    /// let tx = Mutex::new(tx);
     /// let pixels = Pixels::from_rgba_gpu_only(64, 64, vec![255; 64 * 64 * 4]);
     /// pixels.on_reload(move |px| {
-    ///     let _ = tx.try_send(px.clone());
+    ///     if let Ok(tx) = tx.lock() {
+    ///         let _ = tx.send(px.clone());
+    ///     }
     /// });
     ///
     /// std::thread::spawn(move || {
