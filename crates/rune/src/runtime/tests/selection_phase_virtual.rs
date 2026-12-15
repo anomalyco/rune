@@ -15,8 +15,10 @@ use crate::runtime::selectable::Unit;
 use crate::runtime::selectable::phase::Phase;
 use crate::{GrowthSpec, Key, KeyEvent, Mods, ScrollSpec, TextStyle, text};
 
-/// Sequences of up to this many letters.
-const LENGTH: usize = 5;
+/// Default walk depth: keeps `-O0` unit runs fast while covering multi-step sequences.
+const LENGTH: usize = 4;
+/// Exhaustive walk depth: run with `cargo test -p rune --lib -- --ignored`.
+const DEEP: usize = 5;
 const ROWS: usize = 40;
 const ROW_H: f32 = 40.0;
 const LIST: &str = "root/scroll/list";
@@ -343,6 +345,12 @@ impl Walker for Walk {
 #[test]
 fn every_short_sequence_over_virtual_rows_leaves_what_dev_left() {
     walk_support::walk_all(Walk::new, &[()], &ALPHABET, LENGTH, Prefixes::Covered);
+}
+
+#[ignore = "exhaustive walk; run with --ignored"]
+#[test]
+fn every_deeper_sequence_over_virtual_rows_leaves_what_dev_left() {
+    walk_support::walk_all(Walk::new, &[()], &ALPHABET, DEEP, Prefixes::Covered);
 }
 
 /// The facts the reference takes as constants: the row under each spot at either end of the

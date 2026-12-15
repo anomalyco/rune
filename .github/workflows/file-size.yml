@@ -1,11 +1,10 @@
 name: file size
 
-# Fast repository hygiene checks on pull requests and pushes to dev (seconds on Linux, no Rust
-# toolchain): Rust file-size and folder-shape (scripts/file-size.sh) and the generated API index
-# (scripts/gen-api-index.py).
+# Fast repository hygiene checks on pull requests (seconds on Linux, no Rust toolchain):
+# Rust file-size and folder-shape (scripts/file-size.sh), API index drift
+# (scripts/gen-api-index.py), Win32 lParam pointer convention guard
+# (scripts/check-win32-lparam-casts.mjs), and motion-audit/shell script sanity checks.
 on:
-  push:
-    branches: [dev]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
@@ -13,21 +12,25 @@ permissions:
   contents: read
 
 concurrency:
-  group: file-size-${{ github.ref }}
+  group: file-size-${{ github.event.pull_request.head.ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  size:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - run: bash scripts/file-size.sh
-  api-index:
+  hygiene:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
+      - name: Check Rust file sizes and folder shape
+        run: bash scripts/file-size.sh
       - name: Verify docs/api-index.md generator and drift check
         run: |
           python3 scripts/gen-api-index.test.py -v
           python3 scripts/gen-api-index.py --check
+      - name: Check Win32 lParam pointer convention
+        run: node scripts/check-win32-lparam-casts.mjs
+      - name: Check motion-audit tests and shell script syntax
+        run: |
+          python3 scripts/motion-audit/test_analyze.py
+          python3 scripts/motion-audit/test_retargets.py
+          bash -n scripts/app-audit scripts/motion-audit/gate scripts/motion-audit/run.sh

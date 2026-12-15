@@ -27,8 +27,7 @@ fn view(s: &Chat, _: &mut Cx<Chat>) -> El {
 }
 
 /// When each word arrives, in seconds.
-fn pace(name: &str) -> Vec<f64> {
-    let n = 160;
+fn pace(name: &str, n: usize) -> Vec<f64> {
     match name {
         "slow" | "slow, wide" => (0..n).map(|i| i as f64 * 0.3).collect(),
         "medium" => (0..n).map(|i| i as f64 * 0.05).collect(),
@@ -105,30 +104,42 @@ fn only_a_row_ending_in_its_wrapped_text_holds_back_the_last_line() {
     assert!((trailing - trailing_h).abs() < 0.5, "a row ending in another element keeps its full height: {trailing} of {trailing_h}");
 }
 
+fn assert_stream_climbs(name: &str, words: usize) {
+    let at = pace(name, words);
+    let (ys, lags) = climb(&at, if name.ends_with("wide") { 1000.0 } else { 420.0 });
+    let steps: Vec<f32> = ys.windows(2).map(|w| w[0] - w[1]).collect();
+    // (Drawn rects move in 1/128 pt steps, so a climb has to be underway to show each frame.)
+    let first = steps.iter().position(|&d| d > 0.02).expect("the reply overflows");
+    let last = (at[at.len() - 1] * 120.0) as usize;
+    // Drawn rects move in 1/128 pt steps, so at a wide window's slowest climb a single
+    // frame can round to no movement. A stop is a run of them: two quiet frames together.
+    let quiet: Vec<usize> = (first..last).filter(|&k| steps[k] < 0.005).collect();
+    let stalls: Vec<(usize, usize)> = quiet.windows(2).filter(|w| w[1] == w[0] + 1).map(|w| (w[0], w[1])).collect();
+    assert!(stalls.is_empty(), "{name}: rests {} times, stalls at {:?}", quiet.len(), stalls);
+    if name != "fast" {
+        let most = lags.iter().copied().fold(0.0, f32::max);
+        assert!(most < 20.0, "{name}: trails its text by {most} pt");
+    }
+    let landed = last + 60;
+    assert!(lags[landed..].iter().all(|&l| l < 0.05), "{name}: still {} pt short 0.5 s after the last word", lags[landed]);
+}
+
 /// Once a reply overflows, a pinned timeline climbs without resting until its last word lands,
 /// however fast or unevenly the words come: no stop and kick per line or per word. A steady
 /// stream trails its text by under a line, and the last of it lands within half a second.
 #[test]
 fn a_stream_climbs_steadily_at_any_pace() {
     // A wide window's last line fills, and its reveal rises, a fraction of a point a word.
+    for (name, words) in [("slow", 64), ("slow, wide", 64), ("medium", 80), ("fast", 80), ("bursty", 80)] {
+        assert_stream_climbs(name, words);
+    }
+}
+
+#[ignore = "exhaustive walk; run with --ignored"]
+#[test]
+fn a_long_stream_climbs_steadily_at_any_pace() {
     for name in ["slow", "slow, wide", "medium", "fast", "bursty"] {
-        let at = pace(name);
-        let (ys, lags) = climb(&at, if name.ends_with("wide") { 1000.0 } else { 420.0 });
-        let steps: Vec<f32> = ys.windows(2).map(|w| w[0] - w[1]).collect();
-        // (Drawn rects move in 1/128 pt steps, so a climb has to be underway to show each frame.)
-        let first = steps.iter().position(|&d| d > 0.02).expect("the reply overflows");
-        let last = (at[at.len() - 1] * 120.0) as usize;
-        // Drawn rects move in 1/128 pt steps, so at a wide window's slowest climb a single
-        // frame can round to no movement. A stop is a run of them: two quiet frames together.
-        let quiet: Vec<usize> = (first..last).filter(|&k| steps[k] < 0.005).collect();
-        let stalls: Vec<(usize, usize)> = quiet.windows(2).filter(|w| w[1] == w[0] + 1).map(|w| (w[0], w[1])).collect();
-        assert!(stalls.is_empty(), "{name}: rests {} times, stalls at {:?}", quiet.len(), stalls);
-        if name != "fast" {
-            let most = lags.iter().copied().fold(0.0, f32::max);
-            assert!(most < 20.0, "{name}: trails its text by {most} pt");
-        }
-        let landed = last + 60;
-        assert!(lags[landed..].iter().all(|&l| l < 0.05), "{name}: still {} pt short 0.5 s after the last word", lags[landed]);
+        assert_stream_climbs(name, 160);
     }
 }
 

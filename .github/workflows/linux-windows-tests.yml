@@ -1,27 +1,27 @@
 name: Linux and Windows tests
 
-# Scheduled and manual unit test runs for Linux (Mesa lavapipe Vulkan) and Windows (MSVC + D3D12
-# WARP), matching macos-tests.yml's cadence: every six hours, `changes` starts the test jobs only
-# when dev is on a commit no completed run has tested yet; workflow_dispatch always runs. Per-PR
-# compile checks live in check.yml.
+# Scheduled (2-hourly, SHA-gated) and manual sharded nextest runs for Linux (Mesa lavapipe Vulkan)
+# and Windows (MSVC + D3D12 WARP). Four feature-consistent shards per OS eliminate duplicate
+# recompilations of `rune` and `rune-kit` and absorb the heavy matrix/motion/web-split checks
+# moved off pull requests.
 on:
   schedule:
-    - cron: "41 */6 * * *"
+    - cron: "0 */2 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
   actions: read
 
-# One run per branch at a time: a newer run on the same branch cancels an older one still testing.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_PROFILE_TEST_STRIP: debuginfo
+  BINARYEN_VERSION: "133"
 
 jobs:
   changes:
@@ -48,88 +48,265 @@ jobs:
             echo "test=true" >> "$GITHUB_OUTPUT"
           fi
 
-  linux-tests:
+  linux-foundation:
+    name: Linux — Shard 1 (foundation)
     needs: changes
     if: needs.changes.outputs.test == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v5
-      - name: Install Vulkan lavapipe and Linux link libraries
+      - name: Install Vulkan lavapipe, Linux link libraries, and mold
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev mold
       - name: Rust toolchain
         run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: linux-tests
+          shared-key: linux-shard-1-foundation
           cache-on-failure: true
-      - name: Add swap headroom for opt-level=2 test codegen
-        run: |
-          if [ -d /mnt ] && [ "$(df -BG --output=avail /mnt | tail -1 | tr -dc 0-9)" -ge 16 ]; then
-            sudo fallocate -l 8G /mnt/swapfile
-            sudo chmod 600 /mnt/swapfile
-            sudo mkswap /mnt/swapfile
-            sudo swapon /mnt/swapfile
-          fi
-      - name: Run unit test suites (lavapipe)
-        # Cap jobserver parallelism (-j 2) for rune and rune-kit because [profile.test] compiles
-        # with opt-level = 2: 4 concurrent LLVM codegen workers on rune (lib test) alone can trip
-        # the 16 GB ubuntu-latest runner OOM killer (exit 143).
-        run: |
-          status=0
-          cargo test -p rune-core -p rune-paint -p rune-present -p rune-preview -p rune-render -p rune-edit -p rune-image -p rune-speech -p rune-spell -p rune-text -p rune-transfer --lib --no-fail-fast || status=1
-          cargo test -j 2 -p rune --features speech --test integration speech --no-fail-fast || status=1
-          cargo test -j 2 -p rune --features keys-overlay --lib --no-fail-fast || status=1
-          cargo test -j 2 -p rune --test pixel_stability --test nested_fold_stability --test stationary_fold_paint_stability --test motion_gate_ci --test public_api --no-fail-fast || status=1
-          cargo test -p rune-headless -p rune-mermaid --lib --no-fail-fast || status=1
-          cargo test -j 2 -p rune-kit-core -p rune-kit --lib --no-fail-fast || status=1
-          cargo test -p rune-perf-monitor --features ui --lib --no-fail-fast || status=1
-          exit "$status"
-      - name: Run rune-cli unit and integration tests
-        run: cargo test -p rune-cli --all-targets --no-fail-fast
-      - name: Run rune-psychoscript tests
-        run: |
-          cargo test -p rune-psychoscript --all-features --no-fail-fast
-          cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
-          cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
-      - name: Run psychoscript-panel tests
-        run: cargo test -p psychoscript-panel --no-fail-fast
-      - name: Run rune-update tests
-        run: cargo test --locked -p rune-update --all-features --no-fail-fast
+      - name: Run foundation crate tests (lavapipe)
+        run: >-
+          cargo nextest run --profile ci --no-fail-fast
+          -p rune-core -p rune-paint -p rune-present -p rune-preview -p rune-render
+          -p rune-edit -p rune-gpu -p rune-image -p rune-media -p rune-speech
+          -p rune-spell -p rune-text -p rune-transfer -p rune-window -p rune-a11y
+          -p rune-svg -p rune-motion -p rune-fx -p rune-knobs -p procwatch
+          -p rune-perf -p rune-perf-monitor -p rune-taffy -p rune-staging -p rune-light
+          -p rune-justify -p rune-highlights -p rune-theme-opencode -p rune-register
+          --features rune-perf-monitor/ui
 
-  windows-tests:
+  linux-rune-core:
+    name: Linux — Shard 2 (rune-core-suite)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Vulkan lavapipe, Linux link libraries, and mold
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev mold
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-shard-2-rune-core
+          cache-on-failure: true
+      - name: Run unified rune unit, integration, and motion stability tests (lavapipe)
+        run: >-
+          cargo nextest run --profile ci --no-fail-fast
+          -p rune
+          --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+
+  linux-kit-and-web-apps:
+    name: Linux — Shard 3 (kit-and-web-apps)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Vulkan lavapipe, Linux link libraries, and mold
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev mold
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-shard-3-kit-web
+          cache-on-failure: true
+      - name: Run rune-kit, rune-headless, rune-mermaid, rune-www, and kit-gallery tests
+        run: >-
+          cargo nextest run --profile ci --no-fail-fast
+          -p rune-headless -p rune-mermaid -p rune-kit-core -p rune-kit -p rune-www -p kit-gallery
+          --features rune-kit/markdown,rune-kit/mermaid
+
+  linux-tools-and-matrix:
+    name: Linux — Shard 4 (tools-and-matrix)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Scoped to native Linux so wasm32 checks and web-split builds never receive -fuse-ld=mold.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Vulkan lavapipe, Linux link libraries, and mold
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev mold
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - name: wasm-bindgen version from Cargo.lock
+        id: bindgen
+        run: echo "version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
+      - uses: actions/cache@v4
+        id: binaryen
+        with:
+          path: ~/.binaryen
+          key: binaryen-${{ env.BINARYEN_VERSION }}
+      - name: Install binaryen
+        if: steps.binaryen.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.binaryen
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/binaryen-version_$BINARYEN_VERSION-x86_64-linux.tar.gz" \
+            | tar -xz -C ~/.binaryen --strip-components=1
+      - run: echo "$HOME/.binaryen/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-shard-4-tools-matrix
+          cache-on-failure: true
+      - name: Run CLI, updater, ref, i18n, and psychoscript tests
+        run: |
+          cargo nextest run --profile ci --no-fail-fast -p rune-cli --all-targets
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-update --all-features
+          cargo nextest run --profile ci --no-fail-fast -p rune-ref
+          cargo nextest run --profile ci --no-fail-fast -p rune-i18n
+          cargo nextest run --profile ci --no-fail-fast -p rune-psychoscript --all-features
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-psychoscript --no-default-features --features runtime,serde
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-psychoscript --no-default-features --features compiler
+          cargo nextest run --profile ci --no-fail-fast -p psychoscript-panel
+      - name: Run doc tests
+        run: cargo test --doc --no-fail-fast
+      - name: Feature-matrix check and Clippy loops (moved off PRs)
+        run: |
+          cargo check -p rune-kit-core -p rune-theme-opencode
+          cargo check -p rune-kit-core --no-default-features --tests
+          cargo check -p rune-kit-core --features syntax,markdown,mermaid,math --tests
+          for feat in ansi-log chart code-editor media-viewer node-graph number-pad sortable swipe-row timeline wheel-picker zoom-pan; do
+            cargo check -p rune-kit-core --no-default-features --features "$feat" --tests
+          done
+          cargo check -p rune-kit --no-default-features --tests
+          cargo check -p rune --no-default-features --lib --tests
+          cargo check -p rune --no-default-features --features dbus,accessibility,embedded-fonts,hunspell,ogg-audio,png,svg,wayland-csd-title --lib
+          cargo check --locked -p rune-update --no-default-features --lib
+          cargo clippy -p rune-perf-monitor --features ui --all-targets --no-deps -- -D warnings
+          cargo clippy -p rune-kit-core --all-targets --no-deps -- -D warnings
+          cargo clippy -p rune-kit-core --features syntax,markdown,mermaid,math --all-targets --no-deps -- -D warnings
+          cargo clippy -p rune-theme-opencode --lib --no-deps -- -D warnings
+          cargo clippy --locked -p rune-i18n --target wasm32-unknown-unknown --lib --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --no-default-features --features runtime,serde --target wasm32-unknown-unknown --lib --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --no-default-features --features runtime,serde --tests --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --no-default-features --features compiler --all-targets --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --all-features --all-targets --no-deps -- -D warnings
+          cargo clippy --locked -p rune-update --all-features --all-targets --no-deps -- -D warnings
+      - name: Run motion audit suite
+        run: sh scripts/motion-audit/run.sh
+      - name: Verify WebAssembly code-splitting
+        run: |
+          cargo nextest run --profile ci --no-fail-fast -p web-split
+          node scripts/check-web-split.mjs
+
+  windows-foundation:
+    name: Windows — Shard 1 (foundation)
     needs: changes
     if: needs.changes.outputs.test == 'true'
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
       - name: Rust toolchain
         run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-tests
+          shared-key: windows-shard-1-foundation
           cache-on-failure: true
-      - name: Run unit test suites (WARP)
+      - name: Run foundation crate tests (WARP)
         run: >-
-          cargo test -p rune -p rune-core -p rune-paint -p rune-present -p rune-preview -p rune-render -p rune-edit -p rune-image -p rune-speech -p rune-spell -p rune-text -p rune-transfer -p rune-headless -p rune-mermaid -p rune-kit-core -p rune-kit
-          --lib --no-fail-fast
-      - name: Run rune public-API integration tests (WARP)
+          cargo nextest run --profile ci --no-fail-fast
+          -p rune-core -p rune-paint -p rune-present -p rune-preview -p rune-render
+          -p rune-edit -p rune-gpu -p rune-image -p rune-media -p rune-speech
+          -p rune-spell -p rune-text -p rune-transfer -p rune-window -p rune-a11y
+          -p rune-svg -p rune-motion -p rune-fx -p rune-knobs -p procwatch
+          -p rune-perf -p rune-perf-monitor -p rune-taffy -p rune-staging -p rune-light
+          -p rune-justify -p rune-highlights -p rune-theme-opencode -p rune-register
+          --features rune-perf-monitor/ui
+
+  windows-rune-core:
+    name: Windows — Shard 2 (rune-core-suite)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-shard-2-rune-core
+          cache-on-failure: true
+      - name: Run unified rune unit, integration, and motion stability tests (WARP)
+        run: >-
+          cargo nextest run --profile ci --no-fail-fast
+          -p rune
+          --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+
+  windows-kit-and-web-apps:
+    name: Windows — Shard 3 (kit-and-web-apps)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-shard-3-kit-web
+          cache-on-failure: true
+      - name: Run rune-kit, rune-headless, rune-mermaid, rune-www, and kit-gallery tests
+        run: >-
+          cargo nextest run --profile ci --no-fail-fast
+          -p rune-headless -p rune-mermaid -p rune-kit-core -p rune-kit -p rune-www -p kit-gallery
+          --features rune-kit/markdown,rune-kit/mermaid
+
+  windows-tools-and-matrix:
+    name: Windows — Shard 4 (tools-and-matrix)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-shard-4-tools-matrix
+          cache-on-failure: true
+      - name: Run CLI, updater, ref, i18n, and psychoscript tests
+        shell: bash
         run: |
-          cargo test -p rune --test pixel_stability --test nested_fold_stability --test stationary_fold_paint_stability --test motion_gate_ci --test public_api --no-fail-fast
-          cargo test -p rune --features speech --test integration speech --no-fail-fast
-      - name: Run rune-perf-monitor ui tests
-        run: cargo test -p rune-perf-monitor --features ui --lib --no-fail-fast
-      - name: Run rune-cli unit and integration tests
-        run: cargo test -p rune-cli --all-targets --no-fail-fast
-      - name: Run rune-psychoscript tests
-        run: |
-          cargo test -p rune-psychoscript --all-features --no-fail-fast
-          cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
-          cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
-      - name: Run psychoscript-panel tests
-        run: cargo test -p psychoscript-panel --no-fail-fast
-      - name: Run rune-update tests
-        run: cargo test --locked -p rune-update --all-features --no-fail-fast
+          set -euo pipefail
+          cargo nextest run --profile ci --no-fail-fast -p rune-cli --all-targets
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-update --all-features
+          cargo nextest run --profile ci --no-fail-fast -p rune-ref
+          cargo nextest run --profile ci --no-fail-fast -p rune-i18n
+          cargo nextest run --profile ci --no-fail-fast -p rune-psychoscript --all-features
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-psychoscript --no-default-features --features runtime,serde
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-psychoscript --no-default-features --features compiler
+          cargo nextest run --profile ci --no-fail-fast -p psychoscript-panel
