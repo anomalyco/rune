@@ -41,5 +41,5 @@ jobs:
         run: cargo clippy --workspace --all-targets --no-deps
       - name: Clippy wasm32 and WebGL2 disallowed APIs
         run: |
-          cargo clippy -p rune --no-default-features --target wasm32-unknown-unknown --no-deps -- -A warnings -A clippy::all -A clippy::let_underscore_must_use -D clippy::disallowed_methods -D clippy::disallowed_types
-          cargo clippy -p rune --no-default-features --features webgl --target wasm32-unknown-unknown --no-deps -- -A warnings -A clippy::all -A clippy::let_underscore_must_use -D clippy::disallowed_methods -D clippy::disallowed_types
+          cargo lint-wasm
+          cargo lint-webgl
