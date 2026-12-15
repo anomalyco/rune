@@ -105,6 +105,8 @@ fn enabled_gate_delivers_ui_events_with_seq_and_drains_warm_thread_builds() {
         Some("main"),
     );
 
+    assert_eq!(active_observer_session(None), None, "untagged build must never attach to sole observer");
+    assert_eq!(active_observer_session(Some(0)), None, "zero observer id must never match");
     let session = active_observer_session(obs.observer_id()).expect("active session");
     let warm_done = rune_core::time::now();
     #[cfg(not(target_arch = "wasm32"))]

@@ -121,43 +121,27 @@ fn snapshot_active_sessions() -> Vec<ObserverSession> {
 
 /// Resolves the active [`ObserverSession`] for a background pipeline build.
 ///
+/// - Untagged builds (`None` or `Some(0)`) always return `None` and are dropped rather than
+///   risking misattribution to an unrelated active observer.
 /// - Fast path: returns `None` after a single relaxed atomic load when no `FrameGate` is enabled.
-/// - When `preferred_observer_id` is `Some(id)`, matches strictly that observer (never stealing
-///   another window's session).
-/// - When `preferred_observer_id` is `None`, succeeds only when exactly one observer is currently
-///   enabled; if multiple windows are recording simultaneously without an explicit origin, returns
-///   `None` rather than misattributing the build.
+/// - Matches strictly `observer_id` (never stealing another window's session).
 pub fn active_observer_session(preferred_observer_id: Option<u64>) -> Option<ObserverSession> {
+    let id = preferred_observer_id.filter(|&id| id != 0)?;
     if !any_gate_enabled() {
         return None;
     }
     let mut observers = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
     observers.retain(|(_, g)| g.is_alive());
-    if let Some(id) = preferred_observer_id {
-        return observers.iter().find_map(|(obs_id, gate)| {
-            if *obs_id != id {
-                return None;
-            }
-            let (enabled, epoch) = gate.state()?;
-            enabled.then_some(ObserverSession {
-                observer_id: id,
-                epoch,
-            })
-        });
-    }
-    let mut sole: Option<ObserverSession> = None;
-    for (id, gate) in observers.iter() {
-        if let Some((true, epoch)) = gate.state() {
-            if sole.is_some() {
-                return None;
-            }
-            sole = Some(ObserverSession {
-                observer_id: *id,
-                epoch,
-            });
+    observers.iter().find_map(|(obs_id, gate)| {
+        if *obs_id != id {
+            return None;
         }
-    }
-    sole
+        let (enabled, epoch) = gate.state()?;
+        enabled.then_some(ObserverSession {
+            observer_id: id,
+            epoch,
+        })
+    })
 }
 
 /// Returns `true` strictly while `session`'s originating observer is still alive, enabled, and on
