@@ -128,10 +128,21 @@ impl RadioItem {
             control = control.child(indicator);
         }
         control = k.disabled_dim(control, disabled);
-        let mut root = row()
-            .gap(8.0)
-            .items_start()
-            .child(el().key("stack").size(look.size, stack_h).child(control).a11y_hidden());
+        let mut root = row().gap(8.0);
+        if k.touch_controls() {
+            root = root
+                .min_w(crate::tokens::metrics::TOUCH_TARGET_MIN)
+                .min_h(crate::tokens::metrics::TOUCH_TARGET_MIN);
+            if self.description.is_some() {
+                let pad_y = ((crate::tokens::metrics::TOUCH_TARGET_MIN - (stack_h + 6.0 + k.text_size(11.0))) * 0.5).max(0.0);
+                root = root.items_start().py(pad_y);
+            } else {
+                root = root.center_y();
+            }
+        } else {
+            root = root.items_start();
+        }
+        root = root.child(el().key("stack").size(look.size, stack_h).child(control).a11y_hidden());
         if let Some(key) = key {
             root = root.key(key);
         }

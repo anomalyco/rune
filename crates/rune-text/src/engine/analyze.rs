@@ -111,7 +111,6 @@ impl Analysis {
 }
 
 /// Reusable single-pass text analyzer.
-#[derive(Default)]
 pub struct Analyzer {
     bidi: BidiResolver,
     line_bounds: Vec<usize>,
@@ -119,10 +118,39 @@ pub struct Analyzer {
     dict_runs: Vec<(usize, usize, bool)>,
     analyze_calls: usize,
     analyzed_bytes: usize,
+    edit_headroom_enabled: bool,
+}
+
+impl Default for Analyzer {
+    fn default() -> Self {
+        Self {
+            bidi: BidiResolver::default(),
+            line_bounds: Vec::new(),
+            dict_bounds: Vec::new(),
+            dict_runs: Vec::new(),
+            analyze_calls: 0,
+            analyzed_bytes: 0,
+            edit_headroom_enabled: true,
+        }
+    }
 }
 
 impl Analyzer {
     pub fn new() -> Self { Self::default() }
+
+    #[inline]
+    pub(crate) fn set_edit_headroom_enabled(&mut self, enabled: bool) {
+        self.edit_headroom_enabled = enabled;
+    }
+
+    #[inline]
+    fn reserve_ascii_info(&self, out: &mut Analysis, len: usize) {
+        if self.edit_headroom_enabled {
+            super::ascii_table::reserve_ascii_edit_headroom(&mut out.info, len);
+        } else {
+            out.info.reserve(len);
+        }
+    }
 
     /// Total number of [`Analyzer::analyze`] invocations on this analyzer instance.
     #[doc(hidden)]
@@ -173,7 +201,7 @@ impl Analyzer {
         let data = UnicodeData::new();
         let mut needs_bidi = false;
         if text.is_ascii() {
-            out.info.reserve(text.len());
+            self.reserve_ascii_info(out, text.len());
             let mut prev_cr = false;
             for &b in text.as_bytes() {
                 let mut info = ascii_base_info(b);
@@ -203,7 +231,7 @@ impl Analyzer {
         out: &mut Analysis,
     ) -> bool {
         let bytes = text.as_bytes();
-        out.info.reserve(bytes.len());
+        self.reserve_ascii_info(out, bytes.len());
         let (mut pp_ch, mut p_ch) = (None, None);
         let (mut pp_wb, mut p_wb) = (WB_OTHER, WB_OTHER);
         let (mut prev_cr, mut prev_mand) = (false, false);
