@@ -17,6 +17,13 @@ fn editor_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> Te
     }
 }
 
+fn by_line_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> TextInput<'a> {
+    TextInput {
+        by_line: true,
+        ..editor_input(content, spans, style)
+    }
+}
+
 fn build_doc(count: usize, sep: &str, make_line: impl Fn(usize) -> String) -> (String, Vec<(usize, usize)>) {
     let mut doc = String::new();
     let mut ranges = Vec::with_capacity(count);
@@ -48,12 +55,16 @@ fn settle(ts: &mut TextSystem, mut pl: Rc<ParagraphLayout>) -> Rc<ParagraphLayou
     pl
 }
 
-fn cold_settled(content: &str, style: TextStyle, scale: f32, max_w: Option<f32>) -> Rc<ParagraphLayout> {
+fn cold_settled_spec(spec: &TextInput<'_>, scale: f32, max_w: Option<f32>) -> Rc<ParagraphLayout> {
     let mut ts = local_text_system();
-    let TextLayout::Paragraphs(pl) = ts.layout_text(&editor_input(content, &[], style), true, scale, max_w, Alignment::Start, None) else {
+    let TextLayout::Paragraphs(pl) = ts.layout_text(spec, true, scale, max_w, Alignment::Start, None) else {
         panic!("expected cold ParagraphLayout");
     };
     settle(&mut ts, pl)
+}
+
+fn cold_settled(content: &str, style: TextStyle, scale: f32, max_w: Option<f32>) -> Rc<ParagraphLayout> {
+    cold_settled_spec(&editor_input(content, &[], style), scale, max_w)
 }
 
 fn relayout_owned(
@@ -199,10 +210,11 @@ fn settled_splice_whole_doc_empty_old_mid_and_crlf_lf_zero_scans() {
     let max_w = Some(480.0);
 
     // (a) Whole-doc replacements (`head_len == 0 && tail_count == 0`), including 1-para shrink
-    // where `prev_cost < old_charge` (no -32 underflow).
+    // where `prev_cost < old_charge` (no -32 underflow). Use `by_line: true` so single-line
+    // inputs stay on `TextLayout::Paragraphs` instead of taking the `TextLayout::Single` fast path.
     let mut ts = local_text_system();
     let d0 = "alpha beta gamma";
-    let TextLayout::Paragraphs(mut pl) = ts.layout_text(&editor_input(d0, &[], style), true, scale, max_w, Alignment::Start, None) else {
+    let TextLayout::Paragraphs(mut pl) = ts.layout_text(&by_line_input(d0, &[], style), true, scale, max_w, Alignment::Start, None) else {
         panic!("expected ParagraphLayout");
     };
     pl = settle(&mut ts, pl);
@@ -211,11 +223,12 @@ fn settled_splice_whole_doc_empty_old_mid_and_crlf_lf_zero_scans() {
         ("whole-doc-1-to-3", "one\ntwo\nthree"),
         ("whole-doc-3-to-1", "single replacement paragraph"),
     ] {
+        let spec = by_line_input(next_doc, &[], style);
         let _ = types::take_cache_cost_scans();
-        pl = relayout_owned(&mut ts, &editor_input(next_doc, &[], style), scale, max_w, pl, label);
+        pl = relayout_owned(&mut ts, &spec, scale, max_w, pl, label);
         assert_eq!(types::take_cache_cost_scans(), 0, "{label} must stay O(1)");
         assert_o1_cost_exact(&pl, label);
-        assert_eq!(pl.cache_cost_fast(), cold_settled(next_doc, style, scale, max_w).cache_cost(), "{label} cold parity");
+        assert_eq!(pl.cache_cost_fast(), cold_settled_spec(&spec, scale, max_w).cache_cost(), "{label} cold parity");
     }
 
     // (b) Empty `old_mid` newline insertion (`head_len == tail_start`, `old_mid_shaped_count == 0`).
@@ -364,9 +377,13 @@ fn try_settled_splice_cache_cost_edge_cases() {
     assert_eq!(ParagraphLayout::try_settled_splice_cache_cost(u32::MAX - 4, 10, 10, 0, 1, 10, 1), None);
     assert_eq!(ParagraphLayout::try_settled_splice_cache_cost(10, 1, 1, 100, 1, 1, 1), None);
     assert_eq!(ParagraphLayout::try_settled_splice_cache_cost(500, usize::MAX, 10, 5, 1, 6, 1), None);
+    #[cfg(target_pointer_width = "64")]
     assert_eq!(ParagraphLayout::try_settled_splice_cache_cost(500, 10, usize::MAX, 5, 1, 6, 1), None);
+    // Saturates >= u32::MAX on 32-bit (56 B Paragraph) and overflows u64::checked_mul on 64-bit.
+    assert_eq!(ParagraphLayout::try_settled_splice_cache_cost(600_000_000, 10, usize::MAX, 5, 1, 6, 1), None);
     assert_eq!(ParagraphLayout::try_settled_splice_cache_cost(500, 10, 10, usize::MAX, 1, 6, 1), None);
     assert_eq!(ParagraphLayout::try_settled_splice_cache_cost(500, 10, 10, 5, 1, usize::MAX, 1), None);
+    assert_eq!(ParagraphLayout::try_settled_splice_cache_cost(500, 10, 10, 5, 1, 6, usize::MAX), None);
 
     // Whole-doc 1-paragraph shrink where `prev_cost < old_charge` (-32 cancellation in u64).
     let prev_1 = ParagraphLayout::cache_cost_from_stats(1, 3, 1);
