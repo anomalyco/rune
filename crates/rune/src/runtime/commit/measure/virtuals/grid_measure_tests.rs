@@ -105,7 +105,7 @@ fn lockstep_grid_measurement_matches_hashmap_reference_for_uniform_ragged_sectio
         None,
         false,
     );
-    sec_actual.pinned_header = Some(0);
+    sec_actual.pinned_headers = crate::el::virtual_list::PinnedHeaders::one(0);
     sec_actual.range = 6..15;
     let mut sec_expected = sec_actual.clone();
     let sec_items: Vec<(Option<String>, f32, bool)> = sec_actual

@@ -131,7 +131,7 @@ fn append_keys_anchoring_mounted_and_sticky_preserve_f64_past_2_pow_25() {
     }
 
     // Sticky section bounds stay distinct for 1 pt sections past 2^25 pt.
-    assert!(v.set_sticky_headers(Some(Rc::from([34, 35, 37]))));
+    assert!(v.set_sticky_headers(Some(Rc::from([(34, 0), (35, 0), (37, 0)]))));
     assert_eq!(v.section_end(34), Some(34_000_001.0_f64));
     assert_eq!(v.section_end(35), Some(34_000_003.0_f64));
     assert_eq!(v.section_end(37), Some(34_000_016.0_f64));

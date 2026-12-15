@@ -36,6 +36,8 @@ use opt_extent::OptExtent;
 use places::Places;
 pub(crate) use reconcile::{ExactNeed, SyncContext};
 pub(crate) use row_key::{RowKey, RowKeySet};
+pub use sticky::PinnedHeaders;
+pub(crate) use sticky::{PinnedSlot, StickyIndex};
 pub(crate) use undo::VirtualListUndo;
 
 /// How an index-built virtual list ([`El::virtual_rows`](crate::El::virtual_rows),
@@ -202,11 +204,14 @@ pub(crate) struct VirtualList {
     pub pad_bottom: f32,
     pub pad_left: f32,
     pub pad_right: f32,
-    /// Sorted, deduplicated row indices of sticky section headers (`El::virtual_sticky_headers`).
-    pub sticky_headers: Option<Rc<[usize]>>,
-    /// The out-of-window sticky header row mounted alongside `range` (always `< range.start`),
-    /// if any.
-    pub pinned_header: Option<usize>,
+    /// Sorted, row-deduplicated `(row_index, depth)` entries of sticky section headers
+    /// (`El::virtual_sticky_headers` / `El::virtual_sticky_header_levels`, depth `0` = outermost).
+    pub sticky_headers: Option<Rc<[(usize, u8)]>>,
+    /// Precomputed `O(1)` parent/section-end metadata and non-sticky grid breaks.
+    pub(crate) sticky_index: Option<Rc<StickyIndex>>,
+    /// Active out-of-window sticky ancestor headers mounted alongside `range` (strictly ascending,
+    /// all `< range.start`), stored inline for `0–2` entries with zero heap allocation.
+    pub pinned_headers: PinnedHeaders,
     gap: f32,
     /// `El::no_scroll_anchor` on the virtual list or its scroll viewport: disables anchoring.
     pub no_anchor: bool,
@@ -251,8 +256,8 @@ pub(crate) struct VirtualList {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Mounted {
     range: Range<usize>,
-    pinned_header: Option<usize>,
-    pinned_top: Option<f64>,
+    pinned_headers: PinnedHeaders,
+    pinned_tops: PinnedSlot<f64>,
     before: f64,
     after: f64,
     layout_origin: f64,
@@ -268,8 +273,8 @@ impl Mounted {
     pub(crate) fn of(v: &VirtualList) -> Self {
         Mounted {
             range: v.range.clone(),
-            pinned_header: v.pinned_header,
-            pinned_top: v.pinned_header.map(|h| f64::from(v.pad_top) + v.item_offset(h)),
+            pinned_headers: v.pinned_headers.clone(),
+            pinned_tops: v.pinned_headers.map(|&h| f64::from(v.pad_top) + v.item_offset(h)),
             before: v.before_f64,
             after: v.after_f64,
             layout_origin: v.layout_origin,
@@ -451,14 +456,14 @@ impl VirtualList {
 
     #[inline]
     pub(crate) fn is_mounted(&self, index: usize) -> bool {
-        self.range.contains(&index) || self.pinned_header == Some(index)
+        self.range.contains(&index) || self.pinned_headers.contains(index)
     }
 
-    /// Every mounted row index in strictly ascending order (`pinned_header` first if present,
+    /// Every mounted row index in strictly ascending order (`pinned_headers` first if present,
     /// followed by `range`).
     #[inline]
     pub(crate) fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
-        self.pinned_header.into_iter().chain(self.range.clone())
+        self.pinned_headers.into_iter_owned().chain(self.range.clone())
     }
 
     #[inline]

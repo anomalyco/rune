@@ -71,7 +71,7 @@ struct CompiledSections {
     total_items: usize,
     header_items: Rc<[usize]>,
     full_rows: Option<Rc<[GridFullRow]>>,
-    sticky_headers: Option<Rc<[usize]>>,
+    sticky_headers: Option<Rc<[(usize, u8)]>>,
 }
 
 fn compile_sections(sections: impl IntoIterator<Item = GridSection>) -> CompiledSections {
@@ -89,7 +89,7 @@ fn compile_sections(sections: impl IntoIterator<Item = GridSection>) -> Compiled
             height: GridFullRow::sanitize_height(sec.header_height),
         });
         if sec.sticky {
-            sticky.push(header_item);
+            sticky.push((header_item, 0));
         }
         total_items = total_items.saturating_add(1).saturating_add(sec.count);
     }
