@@ -196,11 +196,10 @@ impl RuntimeCore {
         if m_start < m_end {
             candidates.extend(m_start..m_end);
         }
-        if let Some(ph) = v.pinned_header
-            && ph >= row_start
-            && ph <= row_end
-        {
-            candidates.push(ph);
+        for ph in v.pinned_headers.iter() {
+            if ph >= row_start && ph <= row_end {
+                candidates.push(ph);
+            }
         }
         for key in v.selection.pins.rows() {
             if let Some(idx) = v.index_of(key)

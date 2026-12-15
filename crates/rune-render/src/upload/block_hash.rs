@@ -209,7 +209,7 @@ impl Baseline {
 
     pub fn diff_non_ui(
         &mut self,
-        buffer: &wgpu::Buffer,
+        buffer: &rune_gpu::Buffer,
         promoted: &mut Vec<Instance>,
         staging: &Staging,
         instances: &[Instance],
@@ -292,7 +292,7 @@ pub fn diff_shadow_with_edges(
 /// same-offset prefix `[0..skip_prefix)` and returning `(outcome, compared_instances)`.
 #[allow(clippy::too_many_arguments)]
 pub fn diff_with_shadow_from(
-    buffer: &wgpu::Buffer, held: &mut Vec<Instance>, scratch: &mut Vec<Instance>, staging: &Staging,
+    buffer: &rune_gpu::Buffer, held: &mut Vec<Instance>, scratch: &mut Vec<Instance>, staging: &Staging,
     instances: &[Instance], occ_valid: bool, layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
 ) -> (DiffOutcome, u64) {
     diff_with_shadow_from_with(held, scratch, instances, occ_valid, layer_scopes, skip_prefix, |off, bytes| {
@@ -313,7 +313,7 @@ pub(super) fn diff_with_shadow_from_occ_spans(
 /// changed spans, updating `held`, and returning a [`DiffOutcome`] tracking rebatch, occlusion,
 /// and layer-scope impact.
 pub fn diff_with_shadow(
-    buffer: &wgpu::Buffer, held: &mut Vec<Instance>, scratch: &mut Vec<Instance>, staging: &Staging,
+    buffer: &rune_gpu::Buffer, held: &mut Vec<Instance>, scratch: &mut Vec<Instance>, staging: &Staging,
     instances: &[Instance], occ_valid: bool, layer_scopes: Option<&[(u32, u32)]>,
 ) -> DiffOutcome {
     diff_with_shadow_from(buffer, held, scratch, staging, instances, occ_valid, layer_scopes, 0).0
@@ -479,7 +479,7 @@ fn write_patched_slots_dyn(
 /// updating `held` and returning a [`DiffOutcome`].
 #[allow(clippy::too_many_arguments)]
 pub fn write_patched_slots(
-    buffer: &wgpu::Buffer,
+    buffer: &rune_gpu::Buffer,
     held: &mut [Instance],
     scratch: &mut Vec<Instance>,
     staging: &Staging,

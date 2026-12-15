@@ -221,13 +221,13 @@ impl CpuFirst {
         policy: crate::gpu::fallback::Policy,
         transparent: bool,
         has_gpu: bool,
-        pool_gpu: Option<wgpu::DeviceType>,
+        pool_gpu: Option<rune_gpu::DeviceType>,
     ) -> bool {
         let live_pool_gpu = match (self, policy, pool_gpu) {
             (
                 Self::Auto | Self::Gpu,
                 crate::gpu::fallback::Policy::Automatic,
-                Some(wgpu::DeviceType::Cpu),
+                Some(rune_gpu::DeviceType::Cpu),
             ) => false,
             (_, _, Some(_)) => true,
             (_, _, None) => false,

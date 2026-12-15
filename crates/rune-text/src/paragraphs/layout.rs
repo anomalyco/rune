@@ -458,7 +458,7 @@ impl TextSystem {
 
         let pretty = spec.by_line && spec.pretty && !input;
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
-        let mut waiting = 0;
+        let mut waiting = 0usize;
         let active_blocks = &spec.blocks[..n.min(spec.blocks.len())];
         let code_vgap = f64::from(spec.code_block.margin_y_px(scale) + spec.code_block.layout_pad_y_px(scale));
         // Widgets sharing a line keep their declared order (stable sort); already-sorted input
@@ -516,7 +516,7 @@ impl TextSystem {
                     exact_int_y &= line_h.fract() == 0.0 && height.fract() == 0.0;
                     width_top2.push(w);
                     full_width_top2.push(w);
-                    let para = Paragraph { start: Paragraph::sat_u32(a), end: Paragraph::sat_u32(b), y: y.round() as f32, y_frac: 0.0, height, widths: [w, w], key, extra: Paragraph::pack_extra(isolates, pad), layout, lines, line_offset, flags: Paragraph::pack_flags(flow, false, run) };
+                    let para = Paragraph::waiting_record(a, b, y, height, w, key, Paragraph::pack_extra(isolates, pad), layout, lines, line_offset, flow, run);
                     line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
                     paragraphs.push(para);
                     y = lazy::advance_waiting_y(y, lines, line_h);
@@ -723,6 +723,7 @@ impl TextSystem {
         let mut keyed = no_pills_or_blocks.then(|| Keyed::new(Keyed::snapshot_source(self.last_paragraphs.as_deref(), prev, whole), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
         if let Some(k) = keyed.as_mut() {
             k.set_fallback_summary(final_primary_face, unclean_shaped);
+            if !has_shaped_blank { k.cost_shaped.set(Some((shaped_bytes, shaped_count))); }
             #[cfg(debug_assertions)]
             if paragraphs.len() <= 1024 {
                 let actual = paragraphs.iter().filter(|p| p.is_shaped() && !p.is_base_clean()).count() as u32;
@@ -758,6 +759,7 @@ impl TextSystem {
                 disjoint_spans: layout_disjoint,
                 style, scale, wrap_anywhere: spec.wrap_anywhere, cache_key, style_key, forced, start_flow, element_features: Box::from(spec.element_features), mono_tab_columns: spec.mono_tab_columns, byte_order: spec.is_byte_order(), ascii,
                 cost_stats: if has_shaped_blank { (types::ParagraphLayoutId::next(), 0, 0) } else { (id, shaped_bytes, shaped_count) },
+                waiting_stats: (id, waiting),
             })
         });
         source.finish(&mut self.layouts, &mut self.layout_ids, &mut self.glyph_cache);

@@ -217,10 +217,7 @@ impl RuntimeCore {
                             && !spec.cold.has_negative_line_layout()
                             && !layout.is_rtl()
                             && crate::runtime::commit::text_layout::line_alignment(spec) == parley::Alignment::Start;
-                        let quarter_pens = quads::quarter_pens_mode(text_sys);
-                        let (lead, min_half_dist, dyadic_pens) =
-                            quads::band_pen_metrics(layout, band_key, origin, tk, raster, quarter_pens);
-                        quads = Some(((n.id, piece.index, glide_key), layout_id, (key, margin, lead, min_half_dist, dyadic_pens, ltr_unindented, em, emit_key, page_gens_before, missed_before), instances.len()));
+                        quads = Some(((n.id, piece.index, glide_key), layout_id, (key, band_key, margin, ltr_unindented, em, emit_key, page_gens_before, missed_before), instances.len()));
                         pages_scratch.clear();
                     }
                 }
@@ -355,7 +352,9 @@ impl RuntimeCore {
             let base = premul(color, o, srgb);
             let all_alpha_atlas = !has_grad
                 && self.paint.glyph_scratch.iter().all(|q| q.color == 0 && q.outline.is_none());
-            let cacheable = quads.is_some() && all_alpha_atlas;
+            let cacheable = quads.is_some()
+                && all_alpha_atlas
+                && self.paint.text_quads.can_admit_instances(self.paint.glyph_scratch.len());
             let mut any_culled = false;
             let mut cull = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
@@ -550,7 +549,7 @@ impl RuntimeCore {
                     .map(|g| zoom_glyph(g, origin, r_origin, zoom)));
                 *glyph_count += 1;
             }
-            if let Some(((node, piece_index, glide_key), layout_id, (key, margin, lead, min_half_dist, dyadic_pens, ltr_unindented, em, emit_key, page_gens_before, missed_before), start)) = quads {
+            if let Some(((node, piece_index, glide_key), layout_id, (key, band_key, margin, ltr_unindented, em, emit_key, page_gens_before, missed_before), start)) = quads {
                 if cacheable {
                     let page_gens_after = self.text.atlas.page_gens();
                     let pages_intact = self.paint.pages_scratch.iter().all(|&(p, _)| {
@@ -568,6 +567,9 @@ impl RuntimeCore {
                     if whole_piece && !complete {
                         self.paint.text_quads.mark_whole_uncacheable(layout_id);
                     }
+                    let quarter_pens = quads::quarter_pens_mode(&mut self.text);
+                    let (lead, min_half_dist, dyadic_pens) =
+                        quads::band_pen_metrics(layout, band_key, origin, tk, raster, quarter_pens);
                     let meta = quads::QuadMeta { key, origin, cull, bounds, margin, lead, min_half_dist, dyadic_pens, ltr_unindented };
                     let src = if any_culled { &self.paint.quad_inst_scratch[..] } else { &self.instances[start..] };
                     self.paint.text_quads.insert_glided_with_pages(node, piece_index, glide_key, layout_id, meta, complete, src, &self.paint.pages_scratch, &page_gens_after);
@@ -575,7 +577,11 @@ impl RuntimeCore {
                     if whole_piece {
                         self.paint.text_quads.mark_whole_uncacheable(layout_id);
                     }
-                    self.paint.text_quads.remove(node, piece_index);
+                    if all_alpha_atlas {
+                        self.paint.text_quads.remove_glided(node, piece_index, glide_key);
+                    } else {
+                        self.paint.text_quads.remove(node, piece_index);
+                    }
                 }
             }
         }

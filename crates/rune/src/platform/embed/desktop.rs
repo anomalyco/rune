@@ -205,12 +205,12 @@ pub(super) fn acquire_or_create_gpu<G, S>(
 /// `display` and `window` must name a live native window that outlives the returned surface, and
 /// must be called from a thread permitted by the windowing system (the window's UI thread).
 unsafe fn create_desktop_surface(
-    instance: &wgpu::Instance,
+    instance: &rune_gpu::Instance,
     display: RawDisplayHandle,
     window: RawWindowHandle,
-) -> Result<wgpu::Surface<'static>, String> {
+) -> Result<rune_gpu::Surface<'static>, String> {
     validate_desktop_handles(display, window)?;
-    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+    let target = rune_gpu::SurfaceTargetUnsafe::RawHandle {
         raw_display_handle: Some(display),
         raw_window_handle: window,
     };
@@ -230,7 +230,7 @@ unsafe fn create_desktop_surface(
 unsafe fn desktop_gpu_and_surface(
     display: RawDisplayHandle,
     window: RawWindowHandle,
-) -> Result<(Arc<Gpu>, wgpu::Surface<'static>), String> {
+) -> Result<(Arc<Gpu>, rune_gpu::Surface<'static>), String> {
     validate_desktop_handles(display, window)?;
     acquire_or_create_gpu(
         &DESKTOP_SHARED_GPU,

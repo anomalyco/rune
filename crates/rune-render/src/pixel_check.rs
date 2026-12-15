@@ -35,11 +35,11 @@ pub fn on() -> bool {
 
 /// The scratch target, the two readback buffers, and what the last encode left in them.
 pub struct Check {
-    device: wgpu::Device,
+    device: rune_gpu::Device,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     texture: rune_staging::OwnedTexture,
-    view: wgpu::TextureView,
+    view: rune_gpu::TextureView,
     kept: rune_staging::Readback,
     whole: rune_staging::Readback,
     /// The rectangles of the frame whose pictures the buffers hold, and how many frames have ended
@@ -50,18 +50,18 @@ pub struct Check {
 }
 
 impl Check {
-    fn new(device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat, view_format: wgpu::TextureFormat) -> Check {
-        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+    fn new(device: &rune_gpu::Device, size: (u32, u32), format: rune_gpu::TextureFormat, view_format: rune_gpu::TextureFormat) -> Check {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("loop pixel check"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[view_format],
         }));
-        let view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(view_format), ..Default::default() });
+        let view = texture.create_view(&rune_gpu::TextureViewDescriptor { format: Some(view_format), ..Default::default() });
         let kept = rune_staging::Readback::new(device, "loop pixel check: kept", size.0, size.1, 4);
         let whole = rune_staging::Readback::new(device, "loop pixel check: whole", size.0, size.1, 4);
         Check { device: device.clone(), size, format, texture, view, kept, whole, pending: None, checks: 0, differ: 0 }
@@ -72,9 +72,9 @@ impl Check {
         let Some((rects, _)) = self.pending.take() else { return };
         let device = self.device.clone();
         let (a, b) = (self.kept.buffer().slice(..), self.whole.buffer().slice(..));
-        a.map_async(wgpu::MapMode::Read, |_| {});
-        b.map_async(wgpu::MapMode::Read, |_| {});
-        if rune_gpu::health::poll(&device, wgpu::PollType::wait_indefinitely()).is_err() { return; }
+        a.map_async(rune_gpu::MapMode::Read, |_| {});
+        b.map_async(rune_gpu::MapMode::Read, |_| {});
+        if rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).is_err() { return; }
         let row = self.kept.padded_row();
         let row_bytes = self.kept.row_bytes();
         let width_bytes = self.size.0 as usize * 4;
@@ -136,7 +136,7 @@ impl Drop for Check {
 impl Renderer {
     /// `arm_loop`'s part: compares the last loop-only frame's pictures, and has a scratch target
     /// for this frame's.
-    pub fn pixel_check_arm(&self, device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat) {
+    pub fn pixel_check_arm(&self, device: &rune_gpu::Device, size: (u32, u32), format: rune_gpu::TextureFormat) {
         // Resolving waits on the GPU and `Check::new` creates textures: never hold the damage lock.
         let mut pixel = self.lock_damage().pixel.take();
         if let Some(c) = pixel.as_mut() {
@@ -162,16 +162,16 @@ impl Renderer {
     /// target, and both copied out for the next `pixel_check_arm`.
     /// `hook`: an opted-in compositor's (`Compositor::partial_frames`), whose effect slots the
     /// whole frame paints as its partial one did.
-    pub fn pixel_check_encode(&self, encoder: &mut wgpu::CommandEncoder, c: &mut Check, kept: &wgpu::Texture, clear: [f32; 4], rects: &[[u32; 4]], hook: Option<&mut EffectBackdropHook<'_>>) {
+    pub fn pixel_check_encode(&self, encoder: &mut rune_gpu::CommandEncoder, c: &mut Check, kept: &rune_gpu::Texture, clear: [f32; 4], rects: &[[u32; 4]], hook: Option<&mut EffectBackdropHook<'_>>) {
         if (kept.width(), kept.height()) != c.size { return; }
-        let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+        let clear = rune_gpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
         match hook {
             Some(hook) => {
                 self.encode_layers_with_backdrop(encoder, hook);
-                let _ = self.draw_target_range_with_timed(encoder, &c.view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook, None, false, false);
+                let _ = self.draw_target_range_with_timed(encoder, &c.view, self.format, rune_gpu::LoadOp::Clear(clear), 0..self.count, hook, None, false, false);
             }
             None => {
-                let _ = self.draw_load_inner(encoder, &c.view, wgpu::LoadOp::Clear(clear), None, false, false);
+                let _ = self.draw_load_inner(encoder, &c.view, rune_gpu::LoadOp::Clear(clear), None, false, false);
             }
         }
         c.kept.copy_from(encoder, kept);

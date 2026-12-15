@@ -348,7 +348,7 @@ impl<S: 'static> Runtime<S> {
 
     /// 0-based visual line `(line, total)` holding the caret of the text field named `key`
     /// (focused or not), accounting for soft wrapping, explicit newlines, IME preedit, and
-    /// [`Affinity`](crate::text::parley::Affinity). Returns `None` when `key` is empty, missing,
+    /// [`Affinity`](crate::text::Affinity). Returns `None` when `key` is empty, missing,
     /// exiting, unmounted, not a text field, secure, or not yet laid out. Inside key handlers,
     /// call [`Tx::input_visual_line`](crate::Tx::input_visual_line) synchronously.
     #[inline(always)]

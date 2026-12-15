@@ -32,14 +32,14 @@ fn sustained_unfocus_releases_retained_damage_and_spare_layers_and_recovers_on_r
     let mut rt = Runtime::new(true, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("unfocus-retained-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let tex_view = tex.create_view(&Default::default());

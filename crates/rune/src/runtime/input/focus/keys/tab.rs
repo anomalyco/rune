@@ -321,24 +321,35 @@ impl RuntimeCore {
         } else {
             order[next]
         };
-        let prev_is_input = self
-            .focused_index()
-            .is_some_and(|fi| self.tree.nodes[fi].input.is_some())
-            || self
+        let (prev_is_input, prev_is_shared_input) = match self.focused_index() {
+            Some(fi) if self.tree.nodes[fi].input.is_some() => (true, !self.is_node_local_only(fi)),
+            _ => match self
                 .kbd
                 .focus
                 .path()
-                .is_some_and(|p| self.commit.virtual_inputs.contains_key(p));
+                .and_then(|p| self.commit.virtual_inputs.get(p))
+            {
+                Some(inp) => (true, !inp.local_only),
+                None => (false, false),
+            },
+        };
         let target_is_input = self.tree.nodes[target].input.is_some();
-        let input_focus_changed = if let Some(host) = self
+        let target_is_shared_input = target_is_input && !self.is_node_local_only(target);
+        let (input_focus_changed, shared_input_focus_changed) = if let Some(host) = self
             .caret_row_stops_host_of(target)
             .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
         {
             self.enter_caret_row_stops_host(app, host, shift, &tab_ctx, tx);
-            let after_is_input = self
-                .focused_index()
-                .is_some_and(|ni| self.tree.nodes[ni].input.is_some());
-            prev_is_input || after_is_input
+            let (after_is_input, after_is_shared_input) = match self.focused_index() {
+                Some(ni) if self.tree.nodes[ni].input.is_some() => {
+                    (true, !self.is_node_local_only(ni))
+                }
+                _ => (false, false),
+            };
+            (
+                prev_is_input || after_is_input,
+                prev_is_shared_input || after_is_shared_input,
+            )
         } else {
             self.kbd
                 .native_view_focus
@@ -350,9 +361,12 @@ impl RuntimeCore {
                 link_focus::LinkFocusEntry::Enter { backward: shift },
                 tx,
             );
-            changed && (prev_is_input || target_is_input)
+            (
+                changed && (prev_is_input || target_is_input),
+                changed && (prev_is_shared_input || target_is_shared_input),
+            )
         };
-        if !input_focus_changed || self.is_node_local_only(target) {
+        if !shared_input_focus_changed {
             tx.local_only = true;
         }
         if input_focus_changed {

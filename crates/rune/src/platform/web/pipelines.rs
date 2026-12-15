@@ -64,9 +64,9 @@ pub(super) fn browser_compiles_async() -> bool { compiles_async() }
 /// `Start::GpuFirst` pages and newly spawned islands can warm pipelines before `start_app`.
 pub(super) fn surface_render_format(
     gpu: &crate::render::Gpu,
-    surface: &wgpu::Surface<'static>,
+    surface: &rune_gpu::Surface<'static>,
     srgb_blend: bool,
-) -> Option<wgpu::TextureFormat> {
+) -> Option<rune_gpu::TextureFormat> {
     let caps = surface.get_capabilities(&gpu.adapter);
     let default_format = *caps.formats.first()?;
     let backend = gpu.adapter.get_info().backend;
@@ -111,7 +111,7 @@ fn discover_optional_group(diverted: &JsValue, device_js: &JsValue, build: impl 
 /// unsupported or any core pipeline failed (leaving `DevicePipelineCache` untouched); any failed
 /// optional group is isolated in its own error scope and skipped cleanly (transitioning
 /// `CompactGlyphState` to `Failed` when `CompactGlyphGpu` warming fails).
-pub(super) async fn warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Renderer> {
+pub(super) async fn warm(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Option<Renderer> {
     use crate::render::PrewarmEffects;
 
     let js: &JsValue = device.as_webgpu()?.as_ref();
@@ -253,21 +253,21 @@ pub(super) enum WebGlWarm {
 
 #[cfg(feature = "webgl")]
 #[allow(unsafe_code)]
-fn supports_parallel_compile(device: &wgpu::Device) -> bool {
+fn supports_parallel_compile(device: &rune_gpu::Device) -> bool {
     // SAFETY: `as_hal` borrows the underlying GLES HAL device without modifying ownership.
     unsafe {
         device
-            .as_hal::<wgpu::hal::api::Gles>()
+            .as_hal::<rune_gpu::hal::api::Gles>()
             .is_some_and(|hal| hal.supports_parallel_shader_compile())
     }
 }
 
 #[cfg(feature = "webgl")]
 #[allow(unsafe_code)]
-fn set_defer_links(device: &wgpu::Device, defer: bool) {
+fn set_defer_links(device: &rune_gpu::Device, defer: bool) {
     // SAFETY: toggles the atomic deferred-link flag on the GLES HAL device.
     unsafe {
-        if let Some(hal) = device.as_hal::<wgpu::hal::api::Gles>() {
+        if let Some(hal) = device.as_hal::<rune_gpu::hal::api::Gles>() {
             hal.set_defer_program_links(defer);
         }
     }
@@ -275,22 +275,22 @@ fn set_defer_links(device: &wgpu::Device, defer: bool) {
 
 #[cfg(feature = "webgl")]
 #[allow(unsafe_code)]
-fn pending_links(device: &wgpu::Device) -> usize {
+fn pending_links(device: &rune_gpu::Device) -> usize {
     // SAFETY: reads the count of pending deferred links without issuing GL queries.
     unsafe {
         device
-            .as_hal::<wgpu::hal::api::Gles>()
+            .as_hal::<rune_gpu::hal::api::Gles>()
             .map_or(0, |hal| hal.pending_deferred_links())
     }
 }
 
 #[cfg(feature = "webgl")]
 #[allow(unsafe_code)]
-fn poll_links(device: &wgpu::Device) -> super::super::gl_links::LinkPollOutcome {
+fn poll_links(device: &rune_gpu::Device) -> super::super::gl_links::LinkPollOutcome {
     // SAFETY: non-blocking `COMPLETION_STATUS_KHR` poll on the current thread's GLES device.
     let status = unsafe {
         device
-            .as_hal::<wgpu::hal::api::Gles>()
+            .as_hal::<rune_gpu::hal::api::Gles>()
             .map(|hal| hal.poll_deferred_links())
             .unwrap_or_default()
     };
@@ -303,11 +303,11 @@ fn poll_links(device: &wgpu::Device) -> super::super::gl_links::LinkPollOutcome 
 
 #[cfg(feature = "webgl")]
 fn build_deferred(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
     classic: bool,
 ) -> Result<(Renderer, usize), String> {
-    struct DeferGuard<'a>(&'a wgpu::Device);
+    struct DeferGuard<'a>(&'a rune_gpu::Device);
     impl Drop for DeferGuard<'_> {
         fn drop(&mut self) {
             set_defer_links(self.0, false);
@@ -337,8 +337,8 @@ fn build_deferred(
 /// thread when `KHR_parallel_shader_compile` is supported.
 #[cfg(feature = "webgl")]
 pub(super) async fn warm_webgl2(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
     quitting: &std::sync::atomic::AtomicBool,
 ) -> WebGlWarm {
     use std::sync::atomic::Ordering;

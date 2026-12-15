@@ -37,7 +37,7 @@ pub(crate) fn gpu_render_runtime<S: 'static>(gpu: &Gpu, renderer: &mut Renderer,
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, rt.clear_color());
     renderer.submit(&gpu.queue, encoder);
-    if let Err(err) = gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
+    if let Err(err) = gpu.device.poll(rune_gpu::PollType::wait_indefinitely()) {
         panic!("device poll failed: {err}");
     }
 }
@@ -129,7 +129,7 @@ pub(crate) fn bench_canvas_12500(gpu: &Gpu) {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, clear);
         renderer.submit(&gpu.queue, enc);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     }
 
     let (mut cpu_ms, mut gpu_ms) = (Vec::with_capacity(FRAME_ROUNDS), Vec::with_capacity(FRAME_ROUNDS));
@@ -155,7 +155,7 @@ pub(crate) fn bench_canvas_12500(gpu: &Gpu) {
                 let mut enc = gpu.device.create_command_encoder(&Default::default());
                 renderer.draw(&mut enc, &target.view, clear);
                 renderer.submit(&gpu.queue, enc);
-                gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+                gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
                 times.push(t0.elapsed().as_secs_f64() * 1e3);
             }
             gpu_ms.push(stats(&times).0);
@@ -394,7 +394,7 @@ pub(crate) fn run_handover_sample(kind: &str) {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, clear);
         renderer.submit(&gpu.queue, enc);
-        if let Err(err) = gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
+        if let Err(err) = gpu.device.poll(rune_gpu::PollType::wait_indefinitely()) {
             panic!("device poll failed: {err}");
         }
         let t3 = rune::time::now();

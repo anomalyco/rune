@@ -54,7 +54,7 @@ pub(super) struct DragFrameConsumers<'a> {
     pub refresh_hz: Option<f64>,
     pub paced_for_stats: bool,
     pub next_tick: Option<Instant>,
-    pub base_format: wgpu::TextureFormat,
+    pub base_format: rune_gpu::TextureFormat,
     pub damage_snapshot: Option<&'a mut crate::DamageFastPathSnapshot>,
 }
 
@@ -213,7 +213,7 @@ fn run_drag_frame_inner<S: DragSeam>(
     }
     let mut encoder = gpu
         .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        .create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
             label: Some("rune drag resize frame"),
         });
     // Disarm any stray pending partial-damage rects before encoding so drag frames always render
@@ -273,7 +273,7 @@ fn run_drag_frame_inner<S: DragSeam>(
     };
     // Reclaim finished wgpu command allocators and staging buffers continuously during drags
     // without blocking the UI thread; any device loss surfaces via `gpu.is_lost()`.
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
 
     let submitted = crate::time::now();
     crate::window::frame_presented();

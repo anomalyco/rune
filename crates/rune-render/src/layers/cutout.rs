@@ -227,7 +227,7 @@ impl Renderer {
 
     /// Ensures the lazy inline cutout pipeline exists for every active target format when this
     /// frame contains at least one inline leaf cutout.
-    pub fn ensure_inline_cutout_pipelines(&mut self, device: &wgpu::Device) {
+    pub fn ensure_inline_cutout_pipelines(&mut self, device: &rune_gpu::Device) {
         if self.layers.inline_cutouts.is_empty() {
             return;
         }
@@ -251,7 +251,7 @@ impl Renderer {
     }
 
     /// Uploads uniform blocks for this frame's inline leaf cutouts.
-    pub fn upload_inline_cutouts(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging) {
+    pub fn upload_inline_cutouts(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging) {
         if self.layers.cutout.is_some() && !self.layers.inline_cutouts.is_empty() {
             let ctx = self.descriptor_ctx(staging);
             let layers = &mut self.layers;
@@ -271,7 +271,7 @@ impl Renderer {
     pub fn draw_inline_cutout(
         &self,
         pass: &mut ActivePass<'_, '_>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         slot: u32,
         target: Option<usize>,
     ) {
@@ -313,8 +313,8 @@ impl Renderer {
     /// Draws an inline leaf cutout inside a scroll-fade-blur strip render pass.
     pub fn draw_inline_cutout_strip(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         slot: u32,
         target: &Target,
     ) {
@@ -347,8 +347,8 @@ impl Renderer {
     /// `TileCaptureSlot` projection.
     pub(crate) fn draw_inline_cutout_into_atlas(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         slot: u32,
         tile: &super::blur_atlas::TileCaptureSlot,
     ) {

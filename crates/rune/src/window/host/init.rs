@@ -97,7 +97,7 @@ pub(super) struct HostInit {
     pub(super) wide_color_blend: crate::WideColorBlend,
     pub(super) wide_color_depth: crate::WideColorDepth,
     pub(super) vsync: bool,
-    pub(super) present_mode: Option<wgpu::PresentMode>,
+    pub(super) present_mode: Option<rune_gpu::PresentMode>,
     pub(super) native_handle: WindowHandle,
     pub(super) hooks: crate::window::geometry::WindowHooks,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,

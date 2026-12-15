@@ -567,7 +567,7 @@ impl RuntimeCore {
             }
             let layers::LayerScope {
                 o, skip_paint, in_cache, open_cache, blur_hole, effect_emitted, glyphs_clear,
-                hit_clip, hit_fade, hit_origin, primitive_start, surface_start, own_round, layer_round,
+                mut hit_clip, hit_fade, hit_origin, primitive_start, surface_start, own_round, layer_round,
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
@@ -577,7 +577,7 @@ impl RuntimeCore {
                 clip: &mut clip, fade: &mut fade, fade_origin: &mut fade_origin, rounded: &mut rounded,
                 isolate: &mut isolate, mixed_mask_fade: mixed_mask_fade.as_ref(), layers: &mut layers, active_cache: &mut active_cache,
             });
-
+            if row_mask >= 0.0 { hit_clip[3] = hit_clip[3].min(r[3]); }
             let first_instance = self.instances.len();
             // Native input readiness follows focus, not entrance opacity. An input
             // mounting at opacity zero still needs its IME area in this frame.

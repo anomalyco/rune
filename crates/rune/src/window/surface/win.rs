@@ -144,8 +144,8 @@ pub(in crate::window) struct Win {
     /// has to go before the new one is made (a DX12 surface takes the window's one
     /// DirectComposition target, `Dx12SwapchainKind::DxgiFromVisual`) and before the device it
     /// drew with.
-    pub(in crate::window) surface: Option<wgpu::Surface<'static>>,
-    pub(in crate::window) config: wgpu::SurfaceConfiguration,
+    pub(in crate::window) surface: Option<rune_gpu::Surface<'static>>,
+    pub(in crate::window) config: rune_gpu::SurfaceConfiguration,
     /// Whether the surface's last configuration took. False after a refused one, and for a lost
     /// device: no drawable can be taken from it (`acquire`), and its next frame replaces the
     /// surface and the device it drew with (`Host::reattach`).

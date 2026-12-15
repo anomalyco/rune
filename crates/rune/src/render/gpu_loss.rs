@@ -156,8 +156,8 @@ pub(crate) struct GpuCallbacks {
 /// — never a `wgpu::Device` or `Arc<Gpu>` — so dropping `Gpu` and `Renderer` on Windows D3D12 never pins
 /// a removed `ID3D12Device`.
 pub(crate) struct GpuHost {
-    pub(super) instance: wgpu::Instance,
-    pub(super) adapter: wgpu::Adapter,
+    pub(super) instance: rune_gpu::Instance,
+    pub(super) adapter: rune_gpu::Adapter,
     pub(super) outline_gliding: bool,
     pub(super) callbacks: GpuCallbacks,
     /// The `Gpu`'s device and queue, weakly: `Frame::gpu_handle` lends them to workers.
@@ -166,7 +166,7 @@ pub(crate) struct GpuHost {
 
 impl GpuCallbacks {
     pub(crate) fn new(
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         draws_surfaces: bool,
         pipelines: &super::pipelines::cache::DevicePipelineGuard,
         #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
@@ -234,7 +234,7 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn attach_terminal_latch(
         &self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         latch: Arc<super::loss_latch::GpuLossLatch>,
     ) {
         {
@@ -313,7 +313,7 @@ impl GpuCallbacks {
         fire_recover_wakes(&self.recover);
     }
 
-    pub(crate) fn install_surface_error_policy(&self, device: &wgpu::Device) {
+    pub(crate) fn install_surface_error_policy(&self, device: &rune_gpu::Device) {
         if self.uncaptured_logged.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -361,7 +361,7 @@ impl GpuCallbacks {
     }
 
     /// Re-installs Rune's device-lost and (where enabled) uncaptured-error callbacks on `device`.
-    pub(crate) fn restore(&self, device: &wgpu::Device) {
+    pub(crate) fn restore(&self, device: &rune_gpu::Device) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             install_lost_callback(
@@ -396,7 +396,7 @@ impl GpuCallbacks {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn install_lost_callback(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     lost: &Arc<AtomicBool>,
     pipelines: super::pipelines::cache::WeakCache,
     image_uploader_key: u64,
@@ -413,7 +413,7 @@ fn install_lost_callback(
         if let Some(cache) = pipelines.upgrade() {
             cache.evict();
         }
-        let destroyed = matches!(reason, wgpu::DeviceLostReason::Destroyed);
+        let destroyed = matches!(reason, rune_gpu::DeviceLostReason::Destroyed);
         let intentional_drop = destroyed && clean_drop.load(Ordering::Acquire);
         if !intentional_drop {
             let latches = terminal.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -435,7 +435,7 @@ fn install_lost_callback(
 
 #[cfg(target_arch = "wasm32")]
 fn install_lost_callback_web(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     lost: &Arc<AtomicBool>,
     pipeline_id: Option<super::pipelines::cache::DeviceId>,
 ) {

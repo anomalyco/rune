@@ -441,20 +441,20 @@ fn tiled_and_retained_cache_layer_pools_reconcile_with_layer_surfaces() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn draw_armed(gpu: &Gpu, renderer: &mut Renderer, rt: &mut crate::Runtime<u8>, size: (u32, u32)) {
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("layer-pools-damage-target"),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: size.0,
             height: size.1,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -549,7 +549,7 @@ fn retained_damage_texture_is_its_own_layer_surface_class() {
     }
     gpu.queue.submit(std::iter::empty());
     gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .expect("rest retire poll");
     assert!(!renderer.has_retained_damage());
     let rested = capture(&renderer, "retained damage rested");

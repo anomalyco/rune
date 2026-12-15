@@ -430,7 +430,7 @@ impl RuntimeCore {
             let (spec, laid) = (n.text()?, n.text_layout()?);
             let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
             let s = self.env.scale;
-            let bb = laid.view().caret(caret_index(&inp.edit, spec.display_str(Some(inp))), inp.edit.affinity, width_pt * s);
+            let bb = laid.view().caret(caret_index(&inp.edit, spec.display_str(Some(inp))), crate::text::affinity_to_parley(inp.edit.affinity), width_pt * s);
             let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
             let lx = if half > 0.0 { (bb.x0 as f32 / s - half).max(0.0) } else { bb.x0 as f32 / s };
             return Some([x + lx, y + bb.y0 as f32 / s, width_pt, h]);

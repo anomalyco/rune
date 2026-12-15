@@ -11,6 +11,7 @@ pub mod backend;
 mod binding_array;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod builtin_lib;
+pub mod builtin_spv;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod bundle_check;
 mod compact_wide_color;
@@ -59,10 +60,12 @@ mod shared_texture;
 mod surface_hdr;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod texture_clear;
-#[cfg(direct_dx12)]
+#[cfg(any(direct_dx12, direct_vulkan))]
 pub mod types;
-#[cfg(all(not(direct_dx12), any(test, direct_metal, direct_webgpu, apple_stub)))]
+#[cfg(all(not(any(direct_dx12, direct_vulkan)), any(test, direct_metal, direct_webgpu, apple_stub)))]
 pub(crate) mod types;
+#[cfg(direct_vulkan)]
+pub mod vulkan;
 #[cfg(any(direct_webgpu, test))]
 pub mod webgpu;
 #[cfg(wgpu_backend)]
@@ -70,6 +73,10 @@ mod wgpu_backend;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
+pub use builtin_spv::{
+    AlignedSpv, BuiltinSpvEntry, lookup_builtin_spv, lookup_builtin_spv_with_constants,
+    register_builtin_spv_library, register_effects_spv_library,
+};
 pub use compact_wide_color::{
     CompactWideColorFormat, set_surface_compact_wide_color, surface_compact_wide_color,
     texture_compact_wide_color,
@@ -128,6 +135,8 @@ pub fn register_builtin_metal_library(
 pub fn register_effects_metallib() {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     metal::register_effects_metallib();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    builtin_spv::register_effects_spv_library();
 }
 
 /// Registers Rune's native Metal runtime WGSL->MSL compiler hook when compiled on Apple with

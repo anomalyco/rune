@@ -1,6 +1,62 @@
 use super::*;
 
 #[test]
+fn the_first_streamed_row_does_not_unwrap_from_header_widths() {
+    let k = Kit::neutral(true);
+    let style = MarkdownStyle::from_kit(&k)
+        .table_card(&k)
+        .table_font(TextStyle { weight: 440.0, tracking: -0.04, ..k.ty.ui_compact }.lh(18.0))
+        .table_cell_padding(12.0, 9.0)
+        .table_full_width(false)
+        .text_width(680.0);
+    let mut rt = new_rt(
+        StreamDoc {
+            src: "### Measured frame budget\n\n".into(),
+            style,
+            width: 680.0,
+            streaming: true,
+            streaming_motion: true,
+            scroll_wide: true,
+        },
+        2.0,
+    );
+    // The label grows across packets before the next row supplies its newline.
+    rt.update(|d, _| d.src.push_str(concat!(
+        "| Regime | Batch | Work ms | Feather | Smoothness |\n",
+        "| --- | --- | --- | --- | --- |\n",
+        "| Slow",
+    )));
+    let first_cell = |rt: &Runtime<StreamDoc>| by_suffix(rt, "/r0/c0/#0");
+    rt.frame(1.0 / 120.0);
+    let short_width = first_cell(&rt).target[2];
+    push_chunk(&mut rt, " (18");
+    rt.frame(1.0 / 120.0);
+    assert_eq!(first_cell(&rt).text_size.unwrap()[1], 18.0);
+    push_chunk(&mut rt, " tok/s) | 100 ms | 2.1 ms | Steady 24 pt | Zero word jumps |");
+    for tick in 0..80 {
+        if tick == 17 {
+            push_chunk(&mut rt, "\n| Medium (65 tok/s) | 100 ms | 2.4 ms | Steady 24 pt | Continuous climb |");
+        }
+        if tick == 33 { push_chunk(&mut rt, "\n"); }
+        rt.frame(1.0 / 120.0);
+        let first = first_cell(&rt);
+        assert!(first.text.as_deref().unwrap().contains("tok/s"), "missing value at {tick}");
+        assert!(first.target[2] > short_width);
+        for j in 0..5 {
+            let text = by_suffix(&rt, &format!("/r0/c{j}/#0"));
+            assert_eq!(text.text_size.unwrap()[1], 18.0, "tick {tick}: {:?} in {:?}", text.text, text.rect);
+        }
+    }
+    rt.update(|d, tx| {
+        tx.instant();
+        let end = d.src.find("| Slow").unwrap() + "| Slow".len();
+        d.src.truncate(end);
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(first_cell(&rt).target[2], short_width, "retained the longer prefix");
+}
+
+#[test]
 fn a_new_card_row_clears_wrapped_text_on_an_animated_append() {
     let k = Kit::neutral(true);
     let mut rt = new_rt(
@@ -278,7 +334,8 @@ fn open_value(align: &str, value: &str, stretch: bool) -> Runtime<StreamDoc> {
     let kit = Kit::neutral(true);
     let mut rt = new_rt(
         StreamDoc {
-            src: format!("| ID | Qty |\n|---|{align}|\n| 1 | {value}"),
+            // A settled row establishes the narrow column before the value arrives.
+            src: format!("| ID | Qty |\n|---|{align}|\n| 0 | 0 |\n| 1 | {value}"),
             style: MarkdownStyle::from_kit(&kit).table_card(&kit).table_full_width(stretch).text_width(680.0),
             width: if stretch { 140.0 } else { 680.0 },
             streaming: true,
@@ -292,11 +349,11 @@ fn open_value(align: &str, value: &str, stretch: bool) -> Runtime<StreamDoc> {
     rt
 }
 
-// The last cell of the only body row. Include partial masks at either
+// The last cell of the open row. Include partial masks at either
 // edge, even if the rounded card puts the cell's clip on a layer.
 // Report the mask origin, width and alpha in cell coordinates.
 fn value_ink(rt: &Runtime<StreamDoc>, tick: usize) -> Vec<[f32; 4]> {
-    let [x, y, w, h] = by_suffix(rt, "/r0/c1").rect;
+    let [x, y, w, h] = by_suffix(rt, "/r1/c1").rect;
     rt.instances.iter().filter_map(|g| {
         if g.params[1] != rune::render::KIND_GLYPH || g.fill[3] <= 0.0 { return None; }
         let [gx, gy, gw, gh] = g.rect.map(|v| v / 2.0);
@@ -319,7 +376,7 @@ fn streamed_value_and_newline_together_keep_the_measured_line() {
         ("---", "`1", " 55555555` |\n", 9),
     ] {
         let mut rt = open_value(align, value, false);
-        let before = by_suffix(&rt, "/r0/c1/#0");
+        let before = by_suffix(&rt, "/r1/c1/#0");
         let prefix = value_ink(&rt, 0);
         assert_eq!(prefix.len(), usize::from(!value.is_empty()));
         push_chunk(&mut rt, chunk);
@@ -327,7 +384,7 @@ fn streamed_value_and_newline_together_keep_the_measured_line() {
         let mut moving = false;
         for tick in 0..75 {
             rt.frame(1.0 / 120.0);
-            let label = by_suffix(&rt, "/r0/c1/#0");
+            let label = by_suffix(&rt, "/r1/c1/#0");
             if tick == 0 {
                 assert_eq!(label.path, before.path);
                 assert!(before.rect[2] < label.rect[2] && label.rect[2] < label.target[2] - 20.0);
@@ -367,7 +424,7 @@ fn streamed_value_already_measured_at_both_widths_does_not_fade_again() {
 // Measure the ink inside each mask: the quad can grow by a pixel when
 // the pen crosses an atlas phase, without moving the letter by a pixel.
 fn value_centers(rt: &Runtime<StreamDoc>) -> Vec<[f32; 2]> {
-    let [x, y, ..] = by_suffix(rt, "/r0/c1").rect;
+    let [x, y, ..] = by_suffix(rt, "/r1/c1").rect;
     rt.instances.iter().filter_map(|g| {
         let [l, t, w, h] = g.rect;
         if g.params[1] != rune::render::KIND_GLYPH || g.fill[3] <= 0.0 || l + w <= 2.0 * x || t + h <= 2.0 * y {

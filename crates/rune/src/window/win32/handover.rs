@@ -141,9 +141,9 @@ pub(crate) fn idle_handover_action(
 /// Whether `prepare` should abort and defer when the picked adapter is a software GPU.
 pub(crate) const fn should_defer_prepared_adapter(
     defer_software: bool,
-    device_type: wgpu::DeviceType,
+    device_type: rune_gpu::DeviceType,
 ) -> bool {
-    defer_software && matches!(device_type, wgpu::DeviceType::Cpu)
+    defer_software && matches!(device_type, rune_gpu::DeviceType::Cpu)
 }
 
 /// Whether an automatic Windows `Cpu -> Gpu` handover (or opaque `Software` reattach without a
@@ -155,7 +155,7 @@ pub(crate) const fn should_defer_prepared_adapter(
 /// `WGPU_DX12_PRESENTATION_SYSTEM=visual` override.
 pub(crate) const fn should_prefer_warp_hwnd_handover(
     policy: Policy,
-    env_override: Option<wgpu::Dx12SwapchainKind>,
+    env_override: Option<rune_gpu::Dx12SwapchainKind>,
 ) -> bool {
     matches!(policy, Policy::Automatic)
         && rune_gpu::present_policy::warp_handover_prefers_hwnd(env_override)
@@ -166,12 +166,12 @@ pub(crate) const fn should_prefer_warp_hwnd_handover(
 /// `CpuFirst::Gpu` idle handover on a confirmed software-only DXGI host).
 pub(crate) const fn should_start_warp_hwnd_directly(
     direct_warp_hwnd: bool,
-    swapchain_kind: wgpu::Dx12SwapchainKind,
+    swapchain_kind: rune_gpu::Dx12SwapchainKind,
     policy: Policy,
-    env_override: Option<wgpu::Dx12SwapchainKind>,
+    env_override: Option<rune_gpu::Dx12SwapchainKind>,
 ) -> bool {
     direct_warp_hwnd
-        && matches!(swapchain_kind, wgpu::Dx12SwapchainKind::DxgiFromVisual)
+        && matches!(swapchain_kind, rune_gpu::Dx12SwapchainKind::DxgiFromVisual)
         && should_prefer_warp_hwnd_handover(policy, env_override)
 }
 
@@ -184,7 +184,7 @@ pub(crate) const fn should_start_warp_hwnd_directly(
 /// requests preserve the original DirectComposition error unchanged.
 pub(crate) const fn should_fallback_dcomp_failure_to_hwnd(
     policy: Policy,
-    env_override: Option<wgpu::Dx12SwapchainKind>,
+    env_override: Option<rune_gpu::Dx12SwapchainKind>,
 ) -> bool {
     should_prefer_warp_hwnd_handover(policy, env_override)
 }
@@ -195,7 +195,7 @@ pub(crate) const fn should_fallback_dcomp_failure_to_hwnd(
 pub(crate) fn should_retry_warp_on_hwnd(
     has_dcomp_handover: bool,
     prefer_warp_hwnd: bool,
-    info: &wgpu::AdapterInfo,
+    info: &rune_gpu::AdapterInfo,
 ) -> bool {
     has_dcomp_handover
         && prefer_warp_hwnd

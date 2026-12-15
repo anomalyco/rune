@@ -63,7 +63,7 @@ fn isolated_layers_match_scalar_overlap_crossfade_and_nesting() {
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (32, 16));
     let out = pixels(&gpu, &renderer, &target);
     for x in [6, 16, 26] { near(&out[(8 * 32 + x) * 4..(8 * 32 + x + 1) * 4], rgba([0.5; 4])); }
-    assert_eq!(renderer.layer_format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+    assert_eq!(renderer.layer_format(), rune_gpu::TextureFormat::Rgba8UnormSrgb);
     assert_eq!(renderer.layer_stats().targets, 1);
     assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 4, "minimum bucket");
     let allocations = renderer.layer_stats().allocations;
@@ -153,7 +153,7 @@ fn dissolve_keeps_opaque_coverage_and_isolates_each_state() {
     }
     let Some(gpu) = Gpu::test_headless() else { return };
     // Linear destination makes the exact colour-average assertion independent of sRGB encoding.
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     let target = Offscreen::with_format(&gpu.device, 32, 16, format);
     let mut rt = Runtime::new((Live::new(0.5), Live::new(0.5)), view, (32.0, 16.0), Env { scale: 1.0, system_dark: true });
@@ -237,7 +237,7 @@ fn dissolve_samples_sequence_opacity_before_selecting_scopes() {
 fn dissolve_adds_direct_primitives_and_native_surfaces_then_clamps_before_opacity() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit};
     let Some(gpu) = Gpu::test_headless() else { return };
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     let target = Offscreen::with_format(&gpu.device, 32, 16, format);
     let mut atlas = crate::text::TextSystem::default().atlas;
@@ -476,16 +476,16 @@ fn isolated_layers_preserve_image_video_and_list_order() {
         planes: [[255, 0, 0, 255].repeat(4), vec![]] }, 1).unwrap();
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { fit: SurfaceFit::Fill,
         before_instance: 4, ..SurfaceDraw::new(surface, [22.0, 6.0, 2.0, 2.0]) }], (32, 16));
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     renderer.add_format(&gpu.device, format);
     let target = Offscreen::with_format(&gpu.device, 32, 16, format);
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     renderer.encode_layers(&mut enc);
     {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None, color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            label: None, color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view, depth_slice: None, resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
             })], depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
         });
         for range in ranges { renderer.draw_range(&mut pass, format, range); }
@@ -654,14 +654,14 @@ fn pinned_layer_composite_matches_uber_shader_pixels() {
         renderer.prepare(device, queue, &mut atlas, &instances, (48, 32));
         let reference = pixels(&gpu, &renderer, &target);
 
-        let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("test pinned layer"),
-            source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+            source: rune_gpu::ShaderSource::Wgsl(wgsl.as_str().into()),
         }));
         let pinned_layer = Renderer::pipeline_with(
             device, &renderer.layout, &shader, format, renderer.vertex_entry, "test pinned layer", blend_state(Blend::SourceOver),
         );
-        let mut slots: Vec<Option<wgpu::RenderPipeline>> = (0..variant::PINNED_SLOTS).map(|_| None).collect();
+        let mut slots: Vec<Option<rune_gpu::RenderPipeline>> = (0..variant::PINNED_SLOTS).map(|_| None).collect();
         slots[variant::PINNED_SLOT_LAYER] = Some(pinned_layer);
         renderer.pinned = Some(slots);
         let specialized = pixels(&gpu, &renderer, &target);

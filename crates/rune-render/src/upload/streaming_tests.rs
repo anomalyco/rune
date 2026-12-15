@@ -414,25 +414,25 @@ fn occlusion_streaming_tail_fast_path_matches_full_rebuild() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
-        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
         && let Ok(pair) =
-            rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
     {
         return Some(pair);
     }
     #[cfg(feature = "test-gpu-noop")]
     {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::NOOP;
+        let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = rune_gpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
-        let instance = wgpu::Instance::new(descriptor);
+        let instance = rune_gpu::Instance::new(descriptor);
         let adapter =
-            rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
                 .ok()?;
-        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
     }
     #[cfg(not(feature = "test-gpu-noop"))]
     {
@@ -450,7 +450,7 @@ fn prepare_flushes_pending_bgr_masks_before_gpu_atlas_upload() {
         return;
     };
     let Ok(mut renderer) =
-        crate::Renderer::try_new(&device, wgpu::TextureFormat::Bgra8UnormSrgb)
+        crate::Renderer::try_new(&device, rune_gpu::TextureFormat::Bgra8UnormSrgb)
     else {
         return;
     };

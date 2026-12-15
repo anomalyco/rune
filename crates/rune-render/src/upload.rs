@@ -66,8 +66,8 @@ fn pack((w, h): (u32, u32)) -> u64 {
 /// or Mesa `llvmpipe`/`lavapipe`) whose Windfoil atlas masks must fill on CPU instead of GPU
 /// `FillPass`.
 #[inline]
-pub(crate) const fn is_software_device_type(device_type: wgpu::DeviceType) -> bool {
-    matches!(device_type, wgpu::DeviceType::Cpu)
+pub(crate) const fn is_software_device_type(device_type: rune_gpu::DeviceType) -> bool {
+    matches!(device_type, rune_gpu::DeviceType::Cpu)
 }
 
 /// Flushes queued Windfoil masks that must be rasterized on CPU before `sync_glyph_atlas_pages`:
@@ -175,7 +175,7 @@ impl Renderer {
 
     /// Records pending uploads into `encoder`, ahead of the renderer's commands in it, and the
     /// atlas fills staged after them.
-    pub fn flush_uploads(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn flush_uploads(&self, encoder: &mut rune_gpu::CommandEncoder) {
         rune_staging::track_encoder(encoder);
         self.uploads
             .unsubmitted_flush
@@ -225,7 +225,7 @@ impl Renderer {
     /// Callers must invoke `before_submit` immediately prior to `queue.submit` in exact GPU
     /// submission order (do not reorder finished command buffers across `before_submit` calls),
     /// so layer target reuse confirmation matches the actual GPU write order.
-    pub fn before_submit(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn before_submit(&self, encoder: &mut rune_gpu::CommandEncoder) {
         self.submit_uploads();
         self.layers.encode_tracker.confirm_submit(encoder);
         self.layers.descriptor_commit.attach_to_encoder(encoder);
@@ -239,10 +239,10 @@ impl Renderer {
     /// `before_submit` hands back to the GPU.
     pub fn write_buffer(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        buffer: &wgpu::Buffer,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        buffer: &rune_gpu::Buffer,
         offset: u64,
         data: &[u8],
     ) {
@@ -261,8 +261,8 @@ impl Renderer {
     /// each list's instance range for `draw_range`. A compositor's version of `prepare`.
     pub fn prepare_lists(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         lists: &[&[Instance]],
         viewport: (u32, u32),
@@ -289,11 +289,11 @@ impl Renderer {
         ranges
     }
 
-    pub fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
+    pub fn instance_buffer(device: &rune_gpu::Device, capacity: usize) -> rune_gpu::Buffer {
+        device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("instances"),
             size: (capacity * std::mem::size_of::<Instance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     }
@@ -334,8 +334,8 @@ impl Renderer {
 
     pub fn prepare(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -358,8 +358,8 @@ impl Renderer {
     /// have their own projection and keep their source precision in the shader.
     pub fn prepare_ui(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -367,7 +367,7 @@ impl Renderer {
         let bytes = self.srgb_blend
             && matches!(
                 self.format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
         let _ = self.prepare_inner(
             device, queue, atlas, instances, viewport, bytes, true, false,
@@ -379,8 +379,8 @@ impl Renderer {
     #[cfg(target_os = "windows")]
     pub fn prepare_ui_retaining_cpu(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -388,15 +388,15 @@ impl Renderer {
         let bytes = self.srgb_blend
             && matches!(
                 self.format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
         let _ = self.prepare_inner(device, queue, atlas, instances, viewport, bytes, true, true);
     }
 
     pub fn prepare_with_precision(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -418,8 +418,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_inner_for_pose_arm(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -442,8 +442,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn prepare_inner(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -468,8 +468,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_inner_impl(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),

@@ -143,7 +143,7 @@ impl OverlayCore {
                 return;
             }
             let alpha_mode = Some(live.config.alpha_mode);
-            let translucent = live.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
+            let translucent = live.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque;
             // Bind the shared manager-only controller on translucent Wayland overlays before
             // Frame 1's view builds so `Cx::window_backdrop_supported(WindowBackdrop::Blur)`
             // and `El::system_material` blur mode are accurate on Frame 1. Never creates a

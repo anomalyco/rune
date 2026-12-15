@@ -103,14 +103,14 @@ mod metal_gpu_tests {
         h: u32,
         compact: Option<CompactWideColorFormat>,
     ) -> LinearFramePixels {
-        let desc = wgpu::TextureDescriptor {
+        let desc = rune_gpu::TextureDescriptor {
             label: Some("wide color compact test target"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::Rgba16Float,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         };
         let texture = match compact {
@@ -142,7 +142,7 @@ mod metal_gpu_tests {
             &mut encoder,
             &texture,
             true,
-            wgpu::TextureFormat::Rgba16Float,
+            rune_gpu::TextureFormat::Rgba16Float,
             renderer.srgb_blend(),
             (w, h),
             core.env.scale,
@@ -177,7 +177,7 @@ mod metal_gpu_tests {
                 Env::new(true, 1.0),
             );
             rt.set_srgb_blend(srgb_blend);
-            let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+            let mut renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
             renderer.set_srgb_blend(srgb_blend);
             let px = render_and_capture_linear(&gpu, &mut renderer, &mut rt, 32, 32, Some(compact_fmt));
             let [r, g, b, a] = px.pixel(16, 16).expect("center pixel");
@@ -217,7 +217,7 @@ mod metal_gpu_tests {
         ] {
             let mut rt = Runtime::new((), view, (w as f32, h as f32), Env::new(true, 1.0));
             rt.set_srgb_blend(srgb_blend);
-            let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+            let mut renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
             renderer.set_srgb_blend(srgb_blend);
             let px = render_and_capture_linear(&gpu, &mut renderer, &mut rt, w, h, Some(compact_fmt));
             let mut prev = -1.0f32;
@@ -287,7 +287,7 @@ mod metal_gpu_tests {
 
             let mut rt_compact = make_rt();
             let mut rt_f16 = make_rt();
-            let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+            let mut renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
             renderer.set_srgb_blend(srgb_blend);
 
             let compact_px =
@@ -334,7 +334,7 @@ mod metal_gpu_tests {
             Env::new(true, 1.0),
         );
         rt.set_srgb_blend(false);
-        let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+        let mut renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
         renderer.set_srgb_blend(false);
 
         let compact_px = render_and_capture_linear(

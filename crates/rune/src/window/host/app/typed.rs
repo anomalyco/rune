@@ -576,8 +576,8 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
 
     fn has_compositor(&self) -> bool { self.comp.is_some() }
 
-    fn compositor_features(&self) -> wgpu::Features {
-        self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
+    fn compositor_features(&self) -> rune_gpu::Features {
+        self.comp.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
 
     fn compositor_animating(&self) -> bool {

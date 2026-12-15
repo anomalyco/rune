@@ -41,7 +41,7 @@ pub struct Uploads {
     /// Device cached on first upload so standalone renderers without an attached host `GpuHandle`
     /// (and `wasm32` renderers where `wgpu::Device` is `!Send`) can still recreate an oversized
     /// instance buffer on `trim_unused` / `give_back`.
-    pub device: Option<wgpu::Device>,
+    pub device: Option<rune_gpu::Device>,
     /// A compositor's `Frame::write_buffer`s, recorded into the frame's encoder as they come and
     /// sealed when it's submitted. Apart from `staging`, whose `submit` would seal them early.
     pub frame_writes: Option<Staging>,
@@ -281,7 +281,7 @@ impl Uploads {
         self.atlas_page_epochs[page] = state;
     }
 
-    pub fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
+    pub fn staging(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue) -> Staging {
         if self.device.is_none() {
             self.device = Some(device.clone());
         }

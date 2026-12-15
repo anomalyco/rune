@@ -10,18 +10,18 @@ use crate::dxbc;
 pub(super) struct CompactStore {
     pub(super) compact_glyph_base: BoundedList<UberKey, CompactGlyphBase>,
     pub(super) compact_glyph_pipelines:
-        BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
+        BoundedList<(UberKey, rune_gpu::TextureFormat), rune_gpu::RenderPipeline>,
     pub(super) compact_glyph_unfaded_pipelines:
-        BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
+        BoundedList<(UberKey, rune_gpu::TextureFormat), rune_gpu::RenderPipeline>,
     pub(super) compact_glyph_lcd_pipelines:
-        BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
+        BoundedList<(UberKey, rune_gpu::TextureFormat), rune_gpu::RenderPipeline>,
     pub(super) compact_glyph_lcd_unfaded_pipelines:
-        BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
+        BoundedList<(UberKey, rune_gpu::TextureFormat), rune_gpu::RenderPipeline>,
     pub(super) compact_glyph_lcd_gray_pipelines:
-        BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
+        BoundedList<(UberKey, rune_gpu::TextureFormat), rune_gpu::RenderPipeline>,
     pub(super) backdrop_filter_base: BoundedList<(UberKey, bool), BackdropFilterBase>,
     pub(super) backdrop_filter_pipelines:
-        BoundedList<(UberKey, wgpu::TextureFormat, bool), BackdropFilterPipelines>,
+        BoundedList<(UberKey, rune_gpu::TextureFormat, bool), BackdropFilterPipelines>,
 }
 
 impl CompactStore {
@@ -71,13 +71,13 @@ impl CompactStore {
     pub(super) fn container_bytes(&self) -> usize {
         let lb = |len: usize, elem: usize| len.saturating_mul(elem);
         lb(self.compact_glyph_base.entries.capacity(), std::mem::size_of::<(UberKey, CompactGlyphBase)>())
-            .saturating_add(lb(self.compact_glyph_pipelines.entries.capacity(), std::mem::size_of::<((UberKey, wgpu::TextureFormat), wgpu::RenderPipeline)>()))
-            .saturating_add(lb(self.compact_glyph_unfaded_pipelines.entries.capacity(), std::mem::size_of::<((UberKey, wgpu::TextureFormat), wgpu::RenderPipeline)>()))
-            .saturating_add(lb(self.compact_glyph_lcd_pipelines.entries.capacity(), std::mem::size_of::<((UberKey, wgpu::TextureFormat), wgpu::RenderPipeline)>()))
-            .saturating_add(lb(self.compact_glyph_lcd_unfaded_pipelines.entries.capacity(), std::mem::size_of::<((UberKey, wgpu::TextureFormat), wgpu::RenderPipeline)>()))
-            .saturating_add(lb(self.compact_glyph_lcd_gray_pipelines.entries.capacity(), std::mem::size_of::<((UberKey, wgpu::TextureFormat), wgpu::RenderPipeline)>()))
+            .saturating_add(lb(self.compact_glyph_pipelines.entries.capacity(), std::mem::size_of::<((UberKey, rune_gpu::TextureFormat), rune_gpu::RenderPipeline)>()))
+            .saturating_add(lb(self.compact_glyph_unfaded_pipelines.entries.capacity(), std::mem::size_of::<((UberKey, rune_gpu::TextureFormat), rune_gpu::RenderPipeline)>()))
+            .saturating_add(lb(self.compact_glyph_lcd_pipelines.entries.capacity(), std::mem::size_of::<((UberKey, rune_gpu::TextureFormat), rune_gpu::RenderPipeline)>()))
+            .saturating_add(lb(self.compact_glyph_lcd_unfaded_pipelines.entries.capacity(), std::mem::size_of::<((UberKey, rune_gpu::TextureFormat), rune_gpu::RenderPipeline)>()))
+            .saturating_add(lb(self.compact_glyph_lcd_gray_pipelines.entries.capacity(), std::mem::size_of::<((UberKey, rune_gpu::TextureFormat), rune_gpu::RenderPipeline)>()))
             .saturating_add(lb(self.backdrop_filter_base.entries.capacity(), std::mem::size_of::<((UberKey, bool), BackdropFilterBase)>()))
-            .saturating_add(lb(self.backdrop_filter_pipelines.entries.capacity(), std::mem::size_of::<((UberKey, wgpu::TextureFormat, bool), BackdropFilterPipelines)>()))
+            .saturating_add(lb(self.backdrop_filter_pipelines.entries.capacity(), std::mem::size_of::<((UberKey, rune_gpu::TextureFormat, bool), BackdropFilterPipelines)>()))
     }
 
     pub(super) fn pipeline_count(&self) -> usize {
@@ -140,11 +140,11 @@ macro_rules! compact_accessors {
 
 compact_accessors! {
     compact_glyph_base: get_compact_glyph_base / put_compact_glyph_base (uber: UberKey) -> CompactGlyphBase;
-    compact_glyph_pipelines: get_compact_glyph_pipeline / put_compact_glyph_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
-    compact_glyph_unfaded_pipelines: get_compact_glyph_unfaded_pipeline / put_compact_glyph_unfaded_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
-    compact_glyph_lcd_pipelines: get_compact_glyph_lcd_pipeline / put_compact_glyph_lcd_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
-    compact_glyph_lcd_unfaded_pipelines: get_compact_glyph_lcd_unfaded_pipeline / put_compact_glyph_lcd_unfaded_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
-    compact_glyph_lcd_gray_pipelines: get_compact_glyph_lcd_gray_pipeline / put_compact_glyph_lcd_gray_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
+    compact_glyph_pipelines: get_compact_glyph_pipeline / put_compact_glyph_pipeline (uber: UberKey, format: rune_gpu::TextureFormat) -> rune_gpu::RenderPipeline;
+    compact_glyph_unfaded_pipelines: get_compact_glyph_unfaded_pipeline / put_compact_glyph_unfaded_pipeline (uber: UberKey, format: rune_gpu::TextureFormat) -> rune_gpu::RenderPipeline;
+    compact_glyph_lcd_pipelines: get_compact_glyph_lcd_pipeline / put_compact_glyph_lcd_pipeline (uber: UberKey, format: rune_gpu::TextureFormat) -> rune_gpu::RenderPipeline;
+    compact_glyph_lcd_unfaded_pipelines: get_compact_glyph_lcd_unfaded_pipeline / put_compact_glyph_lcd_unfaded_pipeline (uber: UberKey, format: rune_gpu::TextureFormat) -> rune_gpu::RenderPipeline;
+    compact_glyph_lcd_gray_pipelines: get_compact_glyph_lcd_gray_pipeline / put_compact_glyph_lcd_gray_pipeline (uber: UberKey, format: rune_gpu::TextureFormat) -> rune_gpu::RenderPipeline;
     backdrop_filter_base: get_backdrop_filter_base / put_backdrop_filter_base (uber: UberKey, precompiled: bool) -> BackdropFilterBase;
-    backdrop_filter_pipelines: get_backdrop_filter_pipeline / put_backdrop_filter_pipeline (uber: UberKey, format: wgpu::TextureFormat, precompiled: bool) -> BackdropFilterPipelines;
+    backdrop_filter_pipelines: get_backdrop_filter_pipeline / put_backdrop_filter_pipeline (uber: UberKey, format: rune_gpu::TextureFormat, precompiled: bool) -> BackdropFilterPipelines;
 }

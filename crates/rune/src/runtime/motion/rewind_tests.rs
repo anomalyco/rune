@@ -2,12 +2,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::*;
-use crate::edit::{Key, KeyEvent};
 use crate::frame::stage::{FrameStage, StageBoundary, new_host_observability};
 use crate::rewind::Rewind;
 use crate::{
-    App, AppSpec, Color, Cx, El, Env, Mods, Runtime, TextEdit, TextStyle, Transition, col, el,
-    memo, text, text_input,
+    App, AppSpec, Color, Cx, El, Env, Runtime, TextEdit, TextStyle, Transition, col, el, memo,
+    text, text_input,
 };
 
 #[test]
@@ -308,21 +307,6 @@ fn in_place_focus_sync_promotes_secure_input_without_commit_and_invalidates_prev
             .any(|n| n.as_str() == "promoted-second")
     );
 
-    let commits_before = rt.stats.commits;
-    // Mutate `second` to secure in app state WITHOUT marking a commit dirty, then Tab focus into
-    // `promoted-second` (which is `local_only()`, so `sync_input_focus` mutates the mounted `Node`
-    // in place with zero rebuild commits!).
-    rt.state.second.set_secure(true);
-    rt.key(KeyEvent {
-        key: Key::Tab,
-        mods: Mods::default(),
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(
-        rt.stats.commits, commits_before,
-        "local_only Tab focus move must not run a commit"
-    );
-
     let second_idx = rt
         .tree
         .nodes
@@ -330,6 +314,18 @@ fn in_place_focus_sync_promotes_secure_input_without_commit_and_invalidates_prev
         .position(|n| n.key.as_deref() == Some("promoted-second"))
         .unwrap();
     let second_path = rt.tree.nodes[second_idx].path.to_string();
+
+    let commits_before = rt.stats.commits;
+    // Mutate `second` to secure in app state WITHOUT marking a commit dirty, then run an in-place
+    // focus sync into `promoted-second` so `sync_input_focus` mutates the mounted `Node` in place
+    // with zero rebuild commits.
+    rt.state.second.set_secure(true);
+    rt.set_focus(Some(second_path.clone()), true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.stats.commits, commits_before,
+        "in-place focus sync must not run a commit"
+    );
     assert!(rt.tree.has_secure_nodes);
     assert!(rt.motion.has_secure_nodes);
     assert!(rt.tree.nodes[second_idx].in_secure());

@@ -843,8 +843,8 @@ fn ime_area_uses_display_preedit_start_with_conceal_and_replace_range() {
     assert_eq!(node.text().unwrap().display_str(Some(inp)), "CDxy");
     assert_eq!(inp.edit.display_preedit_start(), 2);
     let layout = node.text_layout().unwrap().view();
-    let x_start = field_x + layout.caret(2, inp.edit.affinity, 0.0).x0 as f32;
-    let x_end = field_x + layout.caret(4, inp.edit.affinity, 0.0).x0 as f32;
+    let x_start = field_x + layout.caret(2, crate::text::affinity_to_parley(inp.edit.affinity), 0.0).x0 as f32;
+    let x_end = field_x + layout.caret(4, crate::text::affinity_to_parley(inp.edit.affinity), 0.0).x0 as f32;
     let expected_w = x_end - x_start;
     let area = rt.ime_area.expect("ime_area during concealed preedit");
     assert!(expected_w > 4.0, "expected non-trivial clause width for \"xy\", got {expected_w}");
@@ -867,9 +867,9 @@ fn ime_area_uses_display_preedit_start_with_conceal_and_replace_range() {
     assert_eq!(node.text().unwrap().display_str(Some(inp)), "LONG_PREFIXBCDxy");
     assert_eq!(inp.edit.display_preedit_start(), 14);
     let layout = node.text_layout().unwrap().view();
-    let x_model = field_x + layout.caret(4, inp.edit.affinity, 0.0).x0 as f32;
-    let x_start = field_x + layout.caret(14, inp.edit.affinity, 0.0).x0 as f32;
-    let x_end = field_x + layout.caret(16, inp.edit.affinity, 0.0).x0 as f32;
+    let x_model = field_x + layout.caret(4, crate::text::affinity_to_parley(inp.edit.affinity), 0.0).x0 as f32;
+    let x_start = field_x + layout.caret(14, crate::text::affinity_to_parley(inp.edit.affinity), 0.0).x0 as f32;
+    let x_end = field_x + layout.caret(16, crate::text::affinity_to_parley(inp.edit.affinity), 0.0).x0 as f32;
     let expected_w = x_end - x_start;
     let area = rt.ime_area.expect("ime_area during replace_range preedit");
     assert!(x_start > x_model, "display_preedit_start must sit past expanded replacement");

@@ -111,7 +111,7 @@ impl WindowFrame<'_> {
                         l.native.mode,
                         crate::window::win32::handover::SurfaceMode::Rebinding { .. }
                     ),
-                    is_premultiplied: l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                    is_premultiplied: l.config.alpha_mode == rune_gpu::CompositeAlphaMode::PreMultiplied,
                     fixed_premultiplied: crate::window::win32::handover::hold_premultiplied(
                         transparent,
                         vendor,
@@ -205,7 +205,7 @@ impl WindowFrame<'_> {
                         matches!(
                             l.native.under_alpha,
                             crate::window::win32::alpha::WinUnderAlpha::Active
-                        ) && l.config.alpha_mode != wgpu::CompositeAlphaMode::PreMultiplied
+                        ) && l.config.alpha_mode != rune_gpu::CompositeAlphaMode::PreMultiplied
                             && l.native.mode.handover().is_some()
                     });
                     if needs_upgrade && let Err(error) = self.host.rebind_alpha(true) {
@@ -239,7 +239,7 @@ impl WindowFrame<'_> {
                         }
                         let suppress = crate::window::win32::alpha::should_suppress_under_punch(
                             l.native.mode.handover().is_some(),
-                            l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                            l.config.alpha_mode == rune_gpu::CompositeAlphaMode::PreMultiplied,
                             l.native.under_alpha.is_refused(),
                         );
                         self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
@@ -524,7 +524,7 @@ impl WindowFrame<'_> {
 
     pub(super) fn prepare_render_inner(
         &mut self,
-        drawable: wgpu::SurfaceTexture,
+        drawable: rune_gpu::SurfaceTexture,
         info: &mut StepInfo,
     ) -> RenderPrep<PreparedWindowFrame> {
         #[cfg(feature = "media")]
@@ -669,7 +669,7 @@ impl WindowFrame<'_> {
         self.host
             .gpu
             .as_ref()
-            .is_some_and(|(gpu, _)| gpu.backend() == wgpu::Backend::Metal)
+            .is_some_and(|(gpu, _)| gpu.backend() == rune_gpu::Backend::Metal)
             && self
                 .host
                 .win
