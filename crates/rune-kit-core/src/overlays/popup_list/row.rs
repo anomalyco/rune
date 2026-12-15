@@ -1,8 +1,6 @@
 //! Row items, lazy row sources, height resolution, and row element building for [`super::PopupList`].
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Color, El, Transition, el, row, text};
@@ -226,9 +224,6 @@ pub(crate) trait PopupRows {
     /// True when items are constructed lazily on demand (`from_count` / `from_count_keyed`), so
     /// mounted rows may carry explicit [`PopupItem::height`] without upfront inspection.
     fn lazy_items(&self) -> bool { false }
-    /// Checks whether row `i` is an option (for lazy sources, caches the built item for this
-    /// commit so mounting row `i` does not invoke `row_fn` twice).
-    fn peek_is_option(&self, i: usize) -> bool { self.kind(i) == PopupItemKind::Option }
 }
 
 impl PopupRows for Vec<PopupItem> {
@@ -248,25 +243,9 @@ impl PopupRows for Vec<PopupItem> {
 }
 
 pub(super) struct IndexedRows {
-    count: usize,
-    id: Option<RowKey>,
-    build: Rc<dyn Fn(usize) -> PopupItem>,
-    cache: RefCell<HashMap<usize, PopupItem>>,
-}
-
-impl IndexedRows {
-    pub(super) fn new(count: usize, id: Option<RowKey>, build: Rc<dyn Fn(usize) -> PopupItem>) -> Self {
-        Self { count, id, build, cache: RefCell::new(HashMap::new()) }
-    }
-
-    fn get_cached(&self, i: usize) -> PopupItem {
-        if let Some(item) = self.cache.borrow().get(&i) {
-            return item.clone();
-        }
-        let item = (self.build)(i);
-        self.cache.borrow_mut().insert(i, item.clone());
-        item
-    }
+    pub(super) count: usize,
+    pub(super) id: Option<RowKey>,
+    pub(super) build: Rc<dyn Fn(usize) -> PopupItem>,
 }
 
 impl PopupRows for IndexedRows {
@@ -277,16 +256,10 @@ impl PopupRows for IndexedRows {
             None => Cow::Owned(i.to_string()),
         }
     }
-    fn disabled(&self, i: usize) -> bool { !self.get_cached(i).is_selectable() }
-    fn item(&self, i: usize) -> Cow<'_, PopupItem> {
-        if let Some(item) = self.cache.borrow().get(&i) {
-            return Cow::Owned(item.clone());
-        }
-        Cow::Owned((self.build)(i))
-    }
+    fn disabled(&self, i: usize) -> bool { !(self.build)(i).is_selectable() }
+    fn item(&self, i: usize) -> Cow<'_, PopupItem> { Cow::Owned((self.build)(i)) }
     fn index_keyed(&self) -> bool { self.id.is_none() }
     fn lazy_items(&self) -> bool { true }
-    fn peek_is_option(&self, i: usize) -> bool { self.get_cached(i).is_option() }
 }
 
 /// Resolved vertical sizing applied to a single mounted popup row.
@@ -368,7 +341,7 @@ pub(super) fn build_row(
     k: &Kit,
     list_key: &str,
     row_id: &str,
-    wrap_option: bool,
+    outer_is_row: bool,
     option: &PopupItem,
     i: usize,
     option_pos: Option<(usize, usize)>,
@@ -455,7 +428,7 @@ pub(super) fn build_row(
     };
 
     let has_actions = !option.trailing_actions.is_empty();
-    if !has_actions && !wrap_option {
+    if !has_actions && !outer_is_row {
         let mut item = apply_row_height(
             row()
                 .w_full()
@@ -504,8 +477,16 @@ pub(super) fn build_row(
             opt_visual = k.apply_hover_motion(opt_visual.hover(k.c.hover));
         }
     }
-    let opt_el = make_option(populate_option_body(k, opt_visual, option))
-        .key(format!("{list_key}-option-{row_id}"));
+    // When `outer_is_row` is true (always for eager lists and for lazy lists paired with
+    // `row_is_composite`), outer carries `{list_key}-row-{id}` and inner `role="option"` carries
+    // `{list_key}-option-{id}`. If a lazy caller omitted `row_is_composite`, avoid a duplicate
+    // key collision against the outer virtual row defensively.
+    let inner_key = if outer_is_row {
+        format!("{list_key}-option-{row_id}")
+    } else {
+        format!("{list_key}-option-{row_id}-content")
+    };
+    let opt_el = make_option(populate_option_body(k, opt_visual, option)).key(inner_key);
     let opt_el = if option.disabled {
         bind.bind_disabled_item(k.disabled_dim(opt_el, true))
     } else {

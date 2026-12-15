@@ -497,7 +497,7 @@ fn popup_list_anchor_and_key_exclusion_opt_in_preserves_default_contract() {
 }
 
 #[test]
-fn lazy_from_count_and_from_count_keyed_support_headers_dividers_composite_rows_and_set_pos() {
+fn lazy_from_count_and_from_count_keyed_stay_lazy_with_row_is_option_and_row_is_composite() {
     use std::cell::Cell;
 
     struct S {
@@ -525,7 +525,17 @@ fn lazy_from_count_and_from_count_keyed_support_headers_dividers_composite_rows_
                     return PopupItem::divider(format!("div-{i}"));
                 }
                 if !mixed {
-                    return PopupItem::new(format!("item-{i}"), format!("Item {i}"));
+                    let item = PopupItem::new(format!("item-{i}"), format!("Item {i}"));
+                    return if offscreen_divider.is_some() && i == 1 {
+                        item.trailing_action(
+                            Button::new("Pin")
+                                .on_press(|s: &mut S| s.pinned.push("item-1".into()))
+                                .build(&k)
+                                .key("lazy-pin-1"),
+                        )
+                    } else {
+                        item
+                    };
                 }
                 match i {
                     0 => PopupItem::section_header("hdr-0", "Recent"),
@@ -561,6 +571,15 @@ fn lazy_from_count_and_from_count_keyed_support_headers_dividers_composite_rows_
         } else {
             list.from_count(s.count, build_item)
         };
+        if mixed {
+            list = list
+                .row_is_option(|i| i != 0 && i != 2)
+                .row_is_composite(|i| i == 1);
+        } else if let Some(div_idx) = offscreen_divider {
+            list = list
+                .row_is_option(move |i| i != div_idx)
+                .row_is_composite(|i| i == 1);
+        }
         list.build(&k, &mut layer);
         root(
             el().size(400.0, 320.0).child(el().key("anc").absolute(16.0, 16.0).size(80.0, 24.0)),
@@ -568,15 +587,14 @@ fn lazy_from_count_and_from_count_keyed_support_headers_dividers_composite_rows_
         )
     }
 
-    // 1. Small mixed `from_count_keyed` (count = 6):
-    //    - composite row keys outer `lz-row-item-1` + inner `role="option"` `lz-option-item-1` (no `-inner`)
-    //    - exact option-only `setSize = 4` and `position = 1, 2, 3, 4` skipping header & divider.
+    // 1. 1,000-row option-only lazy `from_count`:
+    //    100% lazy (builds only mounted window << 1,000) AND reports exact `setSize = 1000`.
     let built = Rc::new(Cell::new(0));
     let mut rt = Runtime::new(
         S {
-            keyed: true,
-            count: 6,
-            mixed: true,
+            keyed: false,
+            count: 1_000,
+            mixed: false,
             offscreen_divider: None,
             active: Some(0),
             built: Rc::clone(&built),
@@ -588,25 +606,69 @@ fn lazy_from_count_and_from_count_keyed_support_headers_dividers_composite_rows_
         Env::new(true, 1.0),
     );
     settle(&mut rt);
+    assert!(built.get() > 0 && built.get() < 40, "1000-row option-only list must stay lazy, built={}", built.get());
+    let opt_only_tree = rt.accessibility_json();
+    assert_eq!(find_a11y(&opt_only_tree, "viewport").unwrap()["setSize"], 1_000);
+    assert_eq!(find_a11y(&opt_only_tree, "lz-option-0").unwrap()["position"], 1);
+    assert_eq!(find_a11y(&opt_only_tree, "lz-option-1").unwrap()["position"], 2);
 
-    assert_eq!(live_el(&rt, "lz-row-hdr-0").expect("lazy header").role, "none");
-    assert_eq!(live_el(&rt, "lz-row-div-2").expect("lazy divider").role, "separator");
-    let outer = live_el(&rt, "lz-row-item-1").expect("lazy composite outer");
-    let inner = live_el(&rt, "lz-option-item-1").expect("lazy composite inner");
-    assert_eq!(outer.role, "none");
+    // 2. 60-row lazy `from_count` with offscreen divider at index 40 + composite row 1
+    //    via `row_is_option(|i| i != 40)` + `row_is_composite(|i| i == 1)`:
+    //    - 100% lazy (`built < 35`, never builds all 60 rows!)
+    //    - row 0 reports exact `setSize = 59` (NOT `60`!)
+    //    - composite row 1 has canonical outer `lz-row-1` + inner `role="option"` `lz-option-1`.
+    built.set(0);
+    rt.update(|s, _| {
+        s.keyed = false;
+        s.mixed = false;
+        s.offscreen_divider = Some(40);
+        s.count = 60;
+        s.active = Some(1);
+    });
+    settle(&mut rt);
+    assert!(built.get() > 0 && built.get() < 35, "60-row mixed lazy list must stay lazy, built={}", built.get());
+    assert_eq!(live_el(&rt, "lz-row-1").expect("lazy composite outer").role, "none");
+    let opt1 = live_el(&rt, "lz-option-1").expect("lazy composite inner");
+    assert_eq!(opt1.role, "option");
+    assert!(opt1.item_selected);
+    let div40_tree = rt.accessibility_json();
+    assert_eq!(
+        find_a11y(&div40_tree, "viewport").unwrap()["setSize"],
+        59,
+        "60-row lazy list with divider at index 40 must report setSize = 59, not 60"
+    );
+    assert_eq!(find_a11y(&div40_tree, "lz-option-0").unwrap()["position"], 1);
+    assert_eq!(find_a11y(&div40_tree, "lz-option-1").unwrap()["position"], 2);
+
+    // 3. Mixed `from_count_keyed` with header (0), composite row with trailing action (1), divider (2):
+    //    - canonical `lz-row-item-1` outer + `lz-option-item-1` inner (no `-inner` suffix)
+    //    - active on header (0) clamps to None
+    //    - trailing action sits outside `role="option"`, fires pin without on_choose; option fires on_choose.
+    built.set(0);
+    rt.update(|s, _| {
+        s.keyed = true;
+        s.mixed = true;
+        s.offscreen_divider = None;
+        s.count = 60;
+        s.active = Some(0);
+    });
+    settle(&mut rt);
+    assert!(built.get() > 0 && built.get() < 35, "keyed mixed lazy list must stay lazy, built={}", built.get());
+    assert_eq!(live_el(&rt, "lz-option-hdr-0").expect("lazy header").role, "none");
+    assert_eq!(live_el(&rt, "lz-option-div-2").expect("lazy divider").role, "separator");
+    assert_eq!(live_el(&rt, "lz-row-item-1").expect("keyed composite outer").role, "none");
+    let inner = live_el(&rt, "lz-option-item-1").expect("keyed composite inner");
     assert_eq!(inner.role, "option");
     assert!(!inner.item_selected, "active on section header must clamp to None");
 
-    let tree = rt.accessibility_json();
-    let vp = find_a11y(&tree, "viewport").expect("lazy viewport");
-    assert_eq!(vp["setSize"], 4, "small mixed lazy list counts options only: {vp}");
-    let opt1_a11y = find_a11y(&tree, "lz-option-item-1").expect("composite option in a11y");
+    let mixed_tree = rt.accessibility_json();
+    assert_eq!(find_a11y(&mixed_tree, "viewport").unwrap()["setSize"], 58);
+    let opt1_a11y = find_a11y(&mixed_tree, "lz-option-item-1").expect("composite option in a11y");
     assert_eq!(opt1_a11y["position"], 1);
-    assert_eq!(find_a11y(&tree, "lz-option-item-3").unwrap()["position"], 2);
+    assert_eq!(find_a11y(&mixed_tree, "lz-option-item-3").unwrap()["position"], 2);
     assert!(!contains_role(opt1_a11y, "button"), "trailing action must sit outside role=option");
-    assert!(find_a11y(&tree, "lz-row-div-2").is_none(), "lazy divider is a11y_hidden");
+    assert!(find_a11y(&mixed_tree, "lz-option-div-2").is_none(), "lazy divider is a11y_hidden");
 
-    // Clicking trailing action fires pin only; clicking `lz-option-item-1` fires on_choose only.
     let (px, py) = rt.find("lazy-pin-1").expect("lazy-pin-1");
     rt.pointer_down(px, py);
     rt.pointer_up(px, py);
@@ -619,69 +681,6 @@ fn lazy_from_count_and_from_count_keyed_support_headers_dividers_composite_rows_
     rt.pointer_up(ox, oy);
     settle(&mut rt);
     assert_eq!(rt.state.chosen, vec!["item-1"]);
-
-    // 2. Index-keyed `from_count` composite row keys outer `lz-row-1` + inner `lz-option-1`.
-    rt.update(|s, _| {
-        s.keyed = false;
-        s.active = Some(1);
-    });
-    settle(&mut rt);
-    assert_eq!(live_el(&rt, "lz-row-1").expect("index outer").role, "none");
-    let opt = live_el(&rt, "lz-option-1").expect("index inner option");
-    assert_eq!(opt.role, "option");
-    assert!(opt.item_selected);
-
-    // 3. Option-only lazy list within exact-scan cap (`count = 60 <= 256`):
-    //    emits exact `setSize = 60` and `position = 1, 2, ...`.
-    rt.update(|s, _| {
-        s.keyed = true;
-        s.mixed = false;
-        s.offscreen_divider = None;
-        s.count = 60;
-        s.active = Some(0);
-    });
-    settle(&mut rt);
-    let opt_only_tree = rt.accessibility_json();
-    assert_eq!(find_a11y(&opt_only_tree, "viewport").unwrap()["setSize"], 60);
-    assert_eq!(find_a11y(&opt_only_tree, "lz-option-item-0").unwrap()["position"], 1);
-    assert_eq!(find_a11y(&opt_only_tree, "lz-option-item-1").unwrap()["position"], 2);
-
-    // 4. 60-row lazy `from_count` list with an offscreen `PopupItem::divider` at index 40:
-    //    row 0 must NOT falsely report `setSize = 60`; it reports exact `setSize = 59` (skipping divider 40).
-    rt.update(|s, _| {
-        s.keyed = false;
-        s.mixed = false;
-        s.offscreen_divider = Some(40);
-        s.count = 60;
-        s.active = Some(0);
-    });
-    settle(&mut rt);
-    let offscreen_div_tree = rt.accessibility_json();
-    assert_eq!(
-        find_a11y(&offscreen_div_tree, "viewport").unwrap()["setSize"],
-        59,
-        "60-row lazy list with divider at index 40 must report setSize = 59, not 60"
-    );
-    assert_eq!(find_a11y(&offscreen_div_tree, "lz-option-0").unwrap()["position"], 1);
-
-    // 5. Large lazy list (`count = 400 > 256`) with header/divider/composite:
-    //    stays strictly lazy (never scans unmounted rows), keeps `lz-row-item-1` + `lz-option-item-1`,
-    //    and omits `setSize`/`position` rather than assuming unscanned rows are option-only.
-    built.set(0);
-    rt.update(|s, _| {
-        s.keyed = true;
-        s.mixed = true;
-        s.offscreen_divider = None;
-        s.count = 400;
-        s.active = Some(1);
-    });
-    settle(&mut rt);
-    assert!(built.get() < 40, "large lazy list (>256) must stay lazy, built={}", built.get());
-    assert_eq!(live_el(&rt, "lz-row-item-1").expect("large lazy composite outer").role, "none");
-    assert_eq!(live_el(&rt, "lz-option-item-1").expect("large lazy composite inner").role, "option");
-    let large_tree = rt.accessibility_json();
-    assert!(find_a11y(&large_tree, "viewport").unwrap()["setSize"].is_null());
-    assert!(find_a11y(&large_tree, "lz-option-item-1").unwrap()["position"].is_null());
 }
 
 #[test]

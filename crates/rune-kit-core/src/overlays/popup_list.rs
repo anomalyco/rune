@@ -50,6 +50,8 @@ pub(super) struct PopupListCore {
     pub(super) items: Vec<PopupItem>,
     /// Rows to show instead of `items`, built as they mount.
     pub(super) rows: Option<Rc<dyn PopupRows>>,
+    pub(super) row_is_option: Option<Rc<dyn Fn(usize) -> bool>>,
+    pub(super) row_is_composite: Option<Rc<dyn Fn(usize) -> bool>>,
     pub(super) header: Option<El>,
     pub(super) footer: Option<El>,
     pub(super) header_divider: bool,
@@ -73,7 +75,8 @@ impl PopupListCore {
         Self {
             key, anchor, anchor_rect: None, open: true, side: Side::Top, align: Align::Start, gutter: 4.0,
             boundary: None, width: 260.0, max_height: 240.0, padding: 4.0, row_radius: None,
-            auto_row_height: false, items: Vec::new(), rows: None, header: None, footer: None,
+            auto_row_height: false, items: Vec::new(), rows: None, row_is_option: None,
+            row_is_composite: None, header: None, footer: None,
             header_divider: true, footer_divider: true, animate_filtering: false,
             active: None, reveal_selected: true, viewport_key: None, empty: "No results".into(),
             label: None, surface: PopupSurface::default(), modal_wheel_outside: false,
@@ -92,13 +95,18 @@ impl PopupListCore {
         };
         let count = items.len();
         let lazy_items = items.lazy_items();
-        let active = headless::Listbox::clamp_active(self.active, count, |i| items.disabled(i));
+        let row_is_option = lazy_items.then(|| self.row_is_option.take()).flatten();
+        let row_is_composite = lazy_items.then(|| self.row_is_composite.take()).flatten();
+        let active = headless::Listbox::clamp_active(self.active, count, |i| {
+            row_is_option.as_ref().is_some_and(|f| !f(i)) || items.disabled(i)
+        });
         let list_key: Rc<str> = self.key.as_str().into();
         let key: RowKey = {
-            let (items, list_key) = (items.clone(), list_key.clone());
+            let (items, list_key, is_composite) =
+                (items.clone(), list_key.clone(), row_is_composite.clone());
             Rc::new(move |i| {
                 let id = items.id(i);
-                if lazy_items || items.has_trailing_actions(i) {
+                if items.has_trailing_actions(i) || is_composite.as_ref().is_some_and(|f| f(i)) {
                     format!("{list_key}-row-{id}")
                 } else {
                     match items.kind(i) {
@@ -109,12 +117,6 @@ impl PopupListCore {
                 }
             })
         };
-        // Exact option-only ordinals can be computed for eager lists and small lazy lists without
-        // defeating virtualization on large (500–10k) lazy sources. Above this cap we never assume
-        // unscanned rows are option-only, so `position_in_set` / `setSize` are cleanly omitted.
-        const LAZY_EXACT_SCAN_LIMIT: usize = 256;
-        let scan_lazy = lazy_items && count <= LAZY_EXACT_SCAN_LIMIT;
-        let large_lazy = lazy_items && !scan_lazy;
         let option_map: Option<(Rc<[Option<usize>]>, usize)> = if !lazy_items && items.has_non_options() {
             let mut next_opt = 0usize;
             let mut map = Vec::with_capacity(count);
@@ -127,12 +129,12 @@ impl PopupListCore {
                 }
             }
             Some((map.into(), next_opt))
-        } else if scan_lazy {
+        } else if let Some(is_opt) = &row_is_option {
             let mut has_non_opt = false;
             let mut next_opt = 0usize;
             let mut map = Vec::with_capacity(count);
             for i in 0..count {
-                if items.peek_is_option(i) {
+                if is_opt(i) {
                     map.push(Some(next_opt));
                     next_opt += 1;
                 } else {
@@ -148,7 +150,8 @@ impl PopupListCore {
         let auto_row_height = self.auto_row_height;
         let selected = active.map(|i| key(i));
         let build: RowBuild = {
-            let (items, k, list_key) = (items.clone(), Rc::new(k.clone()), list_key.clone());
+            let (items, k, list_key, is_composite) =
+                (items.clone(), Rc::new(k.clone()), list_key.clone(), row_is_composite.clone());
             Rc::new(move |i, callback_h, bind| {
                 let option = items.item(i);
                 let default_h = default_item_height(option.kind, row_h);
@@ -161,19 +164,18 @@ impl PopupListCore {
                     },
                 };
                 let row_height = resolve_row_height(override_h, auto_row_height, default_h);
-                let option_pos = if let Some((map, total)) = &option_map {
-                    map[i].map(|pos| (pos, *total))
-                } else if large_lazy {
-                    None
-                } else {
-                    Some((i, count))
+                let option_pos = match &option_map {
+                    Some((map, total)) => map[i].map(|pos| (pos, *total)),
+                    None => Some((i, count)),
                 };
                 let row_id = items.id(i);
+                let outer_is_row =
+                    items.has_trailing_actions(i) || is_composite.as_ref().is_some_and(|f| f(i));
                 build_row(
                     &k,
                     &list_key,
                     &row_id,
-                    lazy_items,
+                    outer_is_row,
                     &option,
                     i,
                     option_pos,
@@ -196,10 +198,7 @@ impl PopupListCore {
             )
             .reveal_selected(self.reveal_selected)
             .virtual_selected_row(selected.as_deref());
-        if large_lazy {
-            rows = rows.virtual_row_set_pos(|_| None);
-        }
-        if items.index_keyed() {
+        if items.index_keyed() && row_is_composite.is_none() {
             rows = rows.virtual_rows_version((self.key.as_str(), count));
         }
         // The viewport and the empty state both stay mounted, so the popover's height springs
@@ -637,7 +636,7 @@ impl<S: 'static> PopupList<S> {
     }
     fn set_indexed(mut self, count: usize, id: Option<RowKey>, row_fn: impl Fn(usize) -> PopupItem + 'static) -> Self {
         self.core.items.clear();
-        self.core.rows = Some(Rc::new(IndexedRows::new(count, id, Rc::new(row_fn))));
+        self.core.rows = Some(Rc::new(IndexedRows { count, id, build: Rc::new(row_fn) }));
         self
     }
     /// Supplies `count` lazy rows built on demand by `row_fn` as `virtual_rows` mounts them,
@@ -645,9 +644,10 @@ impl<S: 'static> PopupList<S> {
     ///
     /// Row elements are keyed by index (`{key}-option-{i}`), so `row_fn` is never called for
     /// unmounted rows when reconciling keys (at most one extra call checks `disabled` on the
-    /// current [`Self::active`] index). [`Self::on_choose`] still receives the
-    /// [`PopupItem::id`] returned by `row_fn(i)`. Replaces any rows set by [`Self::items`],
-    /// [`Self::item`], or [`Self::from_count_keyed`].
+    /// current [`Self::active`] index). Pair with [`Self::row_is_option`] and
+    /// [`Self::row_is_composite`] when lazy rows include section headers, dividers, or trailing
+    /// actions. [`Self::on_choose`] still receives the [`PopupItem::id`] returned by `row_fn(i)`.
+    /// Replaces any rows set by [`Self::items`], [`Self::item`], or [`Self::from_count_keyed`].
     ///
     /// ```
     /// # extern crate rune_kit_core as rune_kit;
@@ -683,6 +683,22 @@ impl<S: 'static> PopupList<S> {
         row_fn: impl Fn(usize) -> PopupItem + 'static,
     ) -> Self {
         self.set_indexed(count, Some(Rc::new(id_fn)), row_fn)
+    }
+    /// Supplies a lightweight predicate for lazy [`Self::from_count`] / [`Self::from_count_keyed`]
+    /// lists telling which indices are options (`true`) versus section headers or dividers
+    /// (`false`), keeping offscreen rows unbuilt while computing exact option-only `position` /
+    /// `setSize` and active-row clamping. Ignored for eager [`Self::items`] lists.
+    pub fn row_is_option(mut self, f: impl Fn(usize) -> bool + 'static) -> Self {
+        self.core.row_is_option = Some(Rc::new(f));
+        self
+    }
+    /// Supplies a lightweight predicate for lazy [`Self::from_count`] / [`Self::from_count_keyed`]
+    /// lists telling which indices carry [`PopupItem::trailing_action`]s without building offscreen
+    /// rows, keying their outer virtual row `{key}-row-{id}` and inner `role="option"`
+    /// `{key}-option-{id}`. Ignored for eager [`Self::items`] lists.
+    pub fn row_is_composite(mut self, f: impl Fn(usize) -> bool + 'static) -> Self {
+        self.core.row_is_composite = Some(Rc::new(f));
+        self
     }
     pub fn item(mut self, item: impl Into<PopupItem>) -> Self {
         self.core.rows = None;
