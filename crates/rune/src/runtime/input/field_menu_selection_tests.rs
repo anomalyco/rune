@@ -223,10 +223,9 @@ fn overflowing_single_line_scroll_and_field_selection_rects_stay_invariant_under
         root
     }
 
-    let long = "abcdefghij".repeat(16);
-    let len = long.len();
-    let spec = AppSpec::new("field-menu-scroll", (400.0, 260.0), move || State {
-        edit: TextEdit::new(&long), menu: None, rects: RefCell::new(Vec::new()),
+    let len = "abcdefghij".len() * 16;
+    let spec = AppSpec::new("field-menu-scroll", (400.0, 260.0), || State {
+        edit: TextEdit::new(&"abcdefghij".repeat(16)), menu: None, rects: RefCell::new(Vec::new()),
     }, view);
     let mut rt = App::new(spec)
         .on_field_menu(|s: &mut State, req: FieldMenuRequest, _| s.menu = Some(req))
