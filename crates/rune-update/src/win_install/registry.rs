@@ -206,6 +206,15 @@ pub fn remove_entry_under(base_key: &str, id: &str) -> Option<String> {
         .map(|()| format!(r"removed HKCU\{key}"))
 }
 
+/// Removes `HKCU\<base_key>\<id>` ONLY when its `InstallLocation` points at `root`.
+pub fn remove_entry_if_ours_under(base_key: &str, id: &str, root: &Path) -> Option<String> {
+    let registered = entry_root_under(base_key, id)?;
+    if !same_path(&registered, root) {
+        return None;
+    }
+    remove_entry_under(base_key, id)
+}
+
 /// Registers `scheme://` under `HKCU\Software\Classes\<scheme>` pointing at `exe`.
 pub fn write_scheme(scheme: &str, name: &str, exe: &Path) -> Result<(), String> {
     super::assoc::write_scheme_under(super::assoc::CLASSES_KEY, scheme, name, exe)
@@ -291,4 +300,29 @@ pub fn remove_identity_under(
         .filter(|key| CURRENT_USER.open(key).is_ok() && CURRENT_USER.remove_tree(key).is_ok())
         .map(|key| format!(r"removed HKCU\{key}"))
         .collect()
+}
+
+/// Returns `true` when `HKCU\<classes_base>\CLSID\<toast_activator>\LocalServer32` points
+/// inside `root`.
+pub fn identity_owned_by_root_under(classes_base: &str, spec: &ProductSpec, root: &Path) -> bool {
+    let local_server = format!(r"{}\LocalServer32", clsid_key_under(classes_base, spec));
+    CURRENT_USER
+        .open(&local_server)
+        .and_then(|k| k.get_string(""))
+        .is_ok_and(|cmd| super::assoc::command_points_inside(&cmd, root))
+}
+
+/// Removes toast notification identity and COM activator CLSID under `HKCU\<classes_base>` (and
+/// Windows notification settings when `clear_notifications_key` is `true`) ONLY when the
+/// activator's `LocalServer32` command points inside `root`.
+pub fn remove_identity_if_ours_under(
+    classes_base: &str,
+    spec: &ProductSpec,
+    root: &Path,
+    clear_notifications_key: bool,
+) -> Vec<String> {
+    if !identity_owned_by_root_under(classes_base, spec, root) {
+        return Vec::new();
+    }
+    remove_identity_under(classes_base, spec, clear_notifications_key)
 }

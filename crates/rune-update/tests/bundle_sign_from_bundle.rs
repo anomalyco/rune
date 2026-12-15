@@ -40,7 +40,6 @@ impl Transport for StaticTransport {
             status,
             headers: Vec::new(),
             body: Box::new(Cursor::new(body)),
-            final_url: req.url.clone(),
         })
     }
 }

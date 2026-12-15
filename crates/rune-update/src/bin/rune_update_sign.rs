@@ -352,6 +352,13 @@ fn run_manifest(
         .enumerate()
         .map(|(idx, t)| (t.target_key.clone(), idx))
         .collect();
+    if let (Some(explicit), Some(from_bundle)) = (version.as_deref(), bundle_version.as_deref())
+        && explicit != from_bundle
+    {
+        return Err(CliError::Usage(format!(
+            "conflicting --version '{explicit}' vs --from-bundle version '{from_bundle}'"
+        )));
+    }
     let version = require_opt(version.or(bundle_version), "--version")?;
 
     for spec in target_specs {

@@ -401,3 +401,87 @@ fn uninstall_refuses_unowned_dir_and_purge_removes_verified_data_dir() {
     assert!(!install_root.exists());
     assert!(!data_dir.exists(), "--purge must remove verified data_dir");
 }
+#[test]
+fn unregister_preserves_other_install_roots_uninstall_and_toast_identity_and_partial_overrides_fail_closed() {
+    use rune_update::win_install::{InstallTargets, register_in, unregister_in};
+
+    let env = IsolatedEnv::new("ownership");
+    let exe_name = "acme-app.exe";
+    let root_a = env.sandbox.join("RootA");
+    let root_b = env.sandbox.join("RootB");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    build_stamped_exe(&root_a.join(exe_name), "1.0.0");
+    build_stamped_exe(&root_b.join(exe_name), "1.0.0");
+
+    let spec = make_product_spec(exe_name, "1.0.0");
+    let targets = InstallTargets {
+        uninstall_key: env.uninstall_key.clone(),
+        classes_key: env.classes_key.clone(),
+        start_menu_dir: Some(env.start_menu_dir.clone()),
+        desktop_dir: Some(env.desktop_dir.clone()),
+        taskbar_pins_dir: None,
+        notify_shell: false,
+        clear_toast_history: false,
+    };
+    register_in(&targets, &spec, &root_a, true).expect("register root_a");
+
+    // Unregistering for a DIFFERENT root_b must leave every root_a registration untouched.
+    let removed = unregister_in(&targets, &spec, &root_b);
+    assert!(
+        removed.is_empty(),
+        "unregister for another root must remove nothing, got: {removed:?}"
+    );
+    assert_eq!(
+        registry::read_display_version_under(&env.uninstall_key, &spec.app_id).as_deref(),
+        Some("1.0.0")
+    );
+    assert!(registry::identity_owned_by_root_under(
+        &env.classes_key,
+        &spec,
+        &root_a
+    ));
+    assert!(assoc::scheme_command_under(&env.classes_key, "acme-primary").is_some());
+    assert!(assoc::has_open_with_progid_under(
+        &env.classes_key,
+        "acmedoc",
+        "test.acme.winsetup.doc"
+    ));
+    assert!(shortcut::target_of(&env.start_menu_dir.join("Acme App.lnk")).is_some());
+
+    // Unregistering for the true owner root_a removes Uninstall, Toast identity, associations, and shortcuts.
+    let removed_a = unregister_in(&targets, &spec, &root_a);
+    assert!(!removed_a.is_empty());
+    assert!(registry::entry_root_under(&env.uninstall_key, &spec.app_id).is_none());
+    assert!(!registry::identity_owned_by_root_under(
+        &env.classes_key,
+        &spec,
+        &root_a
+    ));
+    assert!(assoc::scheme_command_under(&env.classes_key, "acme-primary").is_none());
+    assert!(!env.start_menu_dir.join("Acme App.lnk").exists());
+
+    // Partial test-hooks override (setting ONLY TEST_UNINSTALL_KEY_ENV without CLASSES/START_MENU)
+    // must fail closed with a clear error rather than falling back to real HKCU/Start menu.
+    let spec_json = serde_json::to_string(&SetupMeta::from_product(&spec)).unwrap();
+    let partial_out = Command::new(probe_bin())
+        .env(TEST_UNINSTALL_KEY_ENV, &env.uninstall_key)
+        .env_remove(TEST_CLASSES_KEY_ENV)
+        .env_remove(TEST_START_MENU_DIR_ENV)
+        .env_remove(TEST_DESKTOP_DIR_ENV)
+        .env("RUNE_UPDATE_TEST_PRODUCT_JSON", &spec_json)
+        .arg("--uninstall")
+        .arg("--root")
+        .arg(&root_a)
+        .output()
+        .expect("run probe with partial test override");
+    assert!(
+        !partial_out.status.success(),
+        "partial test-hooks override must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&partial_out.stderr).contains("partial test-hooks install override"),
+        "expected partial override diagnostic, got: {}",
+        String::from_utf8_lossy(&partial_out.stderr)
+    );
+}

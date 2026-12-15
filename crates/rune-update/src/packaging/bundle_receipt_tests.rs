@@ -34,14 +34,12 @@ impl Transport for MapTransport {
                 status: 404,
                 headers: Vec::new(),
                 body: Box::new(Cursor::new(Vec::new())),
-                final_url: req.url.clone(),
             });
         };
         Ok(HttpResponse {
             status: 200,
             headers: vec![("etag".to_owned(), "\"v1\"".to_owned())],
             body: Box::new(Cursor::new(body.as_bytes().to_vec())),
-            final_url: req.url.clone(),
         })
     }
 }
@@ -261,5 +259,52 @@ fn load_bundle_receipt_hashes_from_disk_and_parses_url_base() {
     let loaded = load_bundle_receipt(&receipt_path, None).expect("load directly");
     assert_eq!(loaded.targets[0].url, "acme-1.5.0-windows-aarch64-setup.exe");
 
+    std::fs::remove_dir_all(&sb).ok();
+}
+#[test]
+fn ingest_bundle_specs_rejects_conflicting_release_versions() {
+    let sb = std::env::temp_dir().join(format!(
+        "rune-bundle-rcpt-ver-conflict-{}",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&sb).ok();
+    std::fs::create_dir_all(&sb).unwrap();
+
+    let sha_a = sha256_checksum(b"win-a").to_hex();
+    let sha_b = sha256_checksum(b"mac-b").to_hex();
+    let r1 = sb.join("win.bundle.json");
+    let r2 = sb.join("mac.bundle.json");
+    std::fs::write(
+        &r1,
+        serde_json::json!({
+            "schema": 1,
+            "target": "windows-x86_64",
+            "version": "1.5.0",
+            "artifacts": [{ "format": "win-setup", "path": "a-setup.exe", "bytes": 5, "sha256": sha_a }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &r2,
+        serde_json::json!({
+            "schema": 1,
+            "target": "aarch64-apple-darwin",
+            "version": "2.0.0",
+            "artifacts": [{ "format": "app-zip", "path": "b.app.zip", "bytes": 5, "sha256": sha_b }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let err = ingest_bundle_specs(&[
+        FromBundleSpec { path: r1, url_base: None },
+        FromBundleSpec { path: r2, url_base: None },
+    ])
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("conflicting release versions"),
+        "expected conflicting release versions error, got: {err}"
+    );
     std::fs::remove_dir_all(&sb).ok();
 }

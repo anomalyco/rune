@@ -316,11 +316,21 @@ pub fn ingest_bundle_specs(
 ) -> Result<(Vec<TargetArtifactInput>, Option<String>), UpdateError> {
     let mut seen = std::collections::HashSet::new();
     let mut targets = Vec::new();
-    let mut version = None;
+    let mut version: Option<String> = None;
     for spec in specs {
         let ingested = load_bundle_receipt(&spec.path, spec.url_base.as_deref())?;
-        if version.is_none() && !ingested.receipt.version.is_empty() {
-            version = Some(ingested.receipt.version);
+        let receipt_ver = ingested.receipt.version.trim();
+        if !receipt_ver.is_empty() {
+            match &version {
+                None => version = Some(receipt_ver.to_owned()),
+                Some(prev) if prev != receipt_ver => {
+                    return Err(UpdateError::format(format!(
+                        "conflicting release versions across --from-bundle receipts: '{prev}' vs '{receipt_ver}' (in '{}')",
+                        spec.path.display()
+                    )));
+                }
+                Some(_) => {}
+            }
         }
         for target in ingested.targets {
             if !seen.insert(target.target_key.clone()) {

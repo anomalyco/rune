@@ -126,7 +126,15 @@ pub fn run_if_asked_with_product(
                 }
             };
             let host_spec = make_product();
-            let targets = active_targets();
+            let targets = match active_targets() {
+                Ok(t) => t,
+                Err(msg) => {
+                    if !opts.quiet {
+                        eprintln!("error: {msg}");
+                    }
+                    std::process::exit(1);
+                }
+            };
             match run_install_with_overlay(&exe, Some(overlay), host_spec, &opts, &targets) {
                 Ok(()) => std::process::exit(0),
                 Err(msg) => {
@@ -154,7 +162,15 @@ pub fn run_if_asked_with_product(
                 }
             };
             let host_spec = make_product();
-            let targets = active_targets();
+            let targets = match active_targets() {
+                Ok(t) => t,
+                Err(msg) => {
+                    if !opts.quiet {
+                        eprintln!("error: {msg}");
+                    }
+                    std::process::exit(1);
+                }
+            };
             match run_install_with_overlay(&exe, overlay, host_spec, &opts, &targets) {
                 Ok(()) => std::process::exit(0),
                 Err(msg) => {
@@ -168,7 +184,15 @@ pub fn run_if_asked_with_product(
         ParsedAction::Uninstall(opts) => {
             let host_spec = make_product();
             let user_data = if opts.purge { data_dir() } else { None };
-            let targets = active_targets();
+            let targets = match active_targets() {
+                Ok(t) => t,
+                Err(msg) => {
+                    if !opts.quiet {
+                        eprintln!("error: {msg}");
+                    }
+                    std::process::exit(1);
+                }
+            };
             match run_uninstall(host_spec, user_data.as_deref(), &opts, &targets) {
                 Ok(()) => std::process::exit(0),
                 Err(msg) => {
@@ -189,14 +213,14 @@ pub fn run_if_asked_with_product(
     }
 }
 
-fn active_targets() -> InstallTargets {
+fn active_targets() -> Result<InstallTargets, String> {
     #[cfg(any(test, feature = "test-hooks"))]
     {
         InstallTargets::from_env_or_system()
     }
     #[cfg(not(any(test, feature = "test-hooks")))]
     {
-        InstallTargets::system()
+        Ok(InstallTargets::system())
     }
 }
 

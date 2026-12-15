@@ -158,7 +158,6 @@ mod ops {
         pub taskbar_pins_dir: Option<PathBuf>,
         pub notify_shell: bool,
         pub clear_toast_history: bool,
-        pub isolated: bool,
     }
 
     impl InstallTargets {
@@ -172,14 +171,17 @@ mod ops {
                 taskbar_pins_dir: folders::taskbar_pins(),
                 notify_shell: true,
                 clear_toast_history: true,
-                isolated: false,
             }
         }
 
         /// Builds isolated test targets when any `RUNE_UPDATE_TEST_*` override env var is present,
-        /// falling back to [`Self::system`] otherwise.
+        /// falling back to [`Self::system`] ONLY when no test override env var is set.
+        ///
+        /// Fails closed if overrides are only partially configured (or point at real `HKCU` hives /
+        /// real Start menu or Desktop folders) so tests can never accidentally mutate real user
+        /// registrations.
         #[cfg(any(test, feature = "test-hooks"))]
-        pub fn from_env_or_system() -> Self {
+        pub fn from_env_or_system() -> Result<Self, String> {
             let env_str = |k: &str| {
                 std::env::var_os(k)
                     .and_then(|v| v.into_string().ok())
@@ -195,18 +197,56 @@ mod ops {
             let start = env_path(TEST_START_MENU_DIR_ENV);
             let desktop = env_path(TEST_DESKTOP_DIR_ENV);
             if uninstall.is_none() && classes.is_none() && start.is_none() && desktop.is_none() {
-                return Self::system();
+                return Ok(Self::system());
             }
-            Self {
-                uninstall_key: uninstall.unwrap_or_else(|| registry::UNINSTALL_KEY.to_owned()),
-                classes_key: classes.unwrap_or_else(|| assoc::CLASSES_KEY.to_owned()),
-                start_menu_dir: start,
+            let uninstall_key = uninstall.ok_or_else(|| {
+                format!(
+                    "partial test-hooks install override: {TEST_UNINSTALL_KEY_ENV} must be set alongside {TEST_CLASSES_KEY_ENV} and {TEST_START_MENU_DIR_ENV}"
+                )
+            })?;
+            let classes_key = classes.ok_or_else(|| {
+                format!(
+                    "partial test-hooks install override: {TEST_CLASSES_KEY_ENV} must be set alongside {TEST_UNINSTALL_KEY_ENV} and {TEST_START_MENU_DIR_ENV}"
+                )
+            })?;
+            let start_menu_dir = start.ok_or_else(|| {
+                format!(
+                    "partial test-hooks install override: {TEST_START_MENU_DIR_ENV} must be set alongside {TEST_UNINSTALL_KEY_ENV} and {TEST_CLASSES_KEY_ENV}"
+                )
+            })?;
+            if uninstall_key.eq_ignore_ascii_case(registry::UNINSTALL_KEY) {
+                return Err(format!(
+                    "{TEST_UNINSTALL_KEY_ENV} must not point at real {}",
+                    registry::UNINSTALL_KEY
+                ));
+            }
+            if classes_key.eq_ignore_ascii_case(assoc::CLASSES_KEY) {
+                return Err(format!(
+                    "{TEST_CLASSES_KEY_ENV} must not point at real {}",
+                    assoc::CLASSES_KEY
+                ));
+            }
+            if folders::programs().is_some_and(|real| same_path(&real, &start_menu_dir)) {
+                return Err(format!(
+                    "{TEST_START_MENU_DIR_ENV} must not point at the real Start menu folder"
+                ));
+            }
+            if let Some(ref d) = desktop
+                && folders::desktop().is_some_and(|real| same_path(&real, d))
+            {
+                return Err(format!(
+                    "{TEST_DESKTOP_DIR_ENV} must not point at the real Desktop folder"
+                ));
+            }
+            Ok(Self {
+                uninstall_key,
+                classes_key,
+                start_menu_dir: Some(start_menu_dir),
                 desktop_dir: desktop,
                 taskbar_pins_dir: None,
                 notify_shell: false,
                 clear_toast_history: false,
-                isolated: true,
-            }
+            })
         }
     }
 
@@ -252,31 +292,31 @@ mod ops {
         let clsid = spec.toast_activator();
         let workdir = folders::profile().unwrap_or_else(|| root.to_path_buf());
         let link_file = spec.shortcut_file_name()?;
-        if let Some(ref start_dir) = targets.start_menu_dir {
+        let start_dir = targets
+            .start_menu_dir
+            .as_deref()
+            .ok_or_else(|| "no Start menu folder configured".to_owned())?;
+        shortcut::create(
+            &start_dir.join(&link_file),
+            &exe,
+            &spec.app_id,
+            Some(clsid.as_str()),
+            &spec.name,
+            &workdir,
+        )?;
+        if desktop_shortcut {
+            let desktop_dir = targets
+                .desktop_dir
+                .as_deref()
+                .ok_or_else(|| "no Desktop folder configured".to_owned())?;
             shortcut::create(
-                &start_dir.join(&link_file),
+                &desktop_dir.join(&link_file),
                 &exe,
                 &spec.app_id,
                 Some(clsid.as_str()),
                 &spec.name,
                 &workdir,
             )?;
-        } else if !targets.isolated {
-            return Err("no Start menu folder".to_owned());
-        }
-        if desktop_shortcut {
-            if let Some(ref desktop_dir) = targets.desktop_dir {
-                shortcut::create(
-                    &desktop_dir.join(&link_file),
-                    &exe,
-                    &spec.app_id,
-                    Some(clsid.as_str()),
-                    &spec.name,
-                    &workdir,
-                )?;
-            } else if !targets.isolated {
-                return Err("no Desktop folder".to_owned());
-            }
         }
         registry::write_entry_under(&targets.uninstall_key, spec, root, size_kb(root))?;
         assoc::write_all_under(&targets.classes_key, spec, &exe)?;
@@ -414,14 +454,20 @@ mod ops {
                 }
             }
         }
-        done.extend(registry::remove_entry_under(&targets.uninstall_key, &spec.app_id));
+        done.extend(registry::remove_entry_if_ours_under(
+            &targets.uninstall_key,
+            &spec.app_id,
+            root,
+        ));
         done.extend(assoc::remove_all_if_ours_under(&targets.classes_key, spec, root));
-        done.extend(registry::remove_identity_under(
+        let identity_ours = registry::identity_owned_by_root_under(&targets.classes_key, spec, root);
+        done.extend(registry::remove_identity_if_ours_under(
             &targets.classes_key,
             spec,
+            root,
             targets.clear_toast_history,
         ));
-        if targets.clear_toast_history && clear_notifications(spec) {
+        if targets.clear_toast_history && identity_ours && clear_notifications(spec) {
             done.push(format!(
                 "cleared {}'s notifications from the notification center",
                 spec.app_id
