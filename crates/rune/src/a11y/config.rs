@@ -29,7 +29,7 @@ pub(crate) fn env_a11y_disabled() -> bool {
 }
 
 /// `RUNE_A11Y_LOG=1`: log activations, actions and updates to stderr.
-pub(super) fn log() -> bool {
+pub(crate) fn log() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| rune_core::env::var_os("RUNE_A11Y_LOG").is_some_and(|v| v != "0"))
 }

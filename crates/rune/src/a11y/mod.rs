@@ -33,7 +33,7 @@ pub(crate) mod config;
 #[cfg(test)]
 mod config_tests;
 pub(crate) use config::env_a11y_disabled;
-pub(super) use config::log;
+use config::log;
 pub(crate) mod covered;
 #[cfg(test)]
 mod covered_tests;
