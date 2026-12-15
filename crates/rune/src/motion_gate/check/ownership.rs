@@ -138,13 +138,26 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
 
     let mut span = FindingSpan::default();
     let mut previous = None;
-    let mut source_words = None;
+    let first = spec.frames.map_or(rec.start, |(start, _)| start);
+    let promise = spec.promised_destination.as_ref().filter(|(pf, _)| *pf < rec.frames);
+    // A suffix can match both ends. Identify the actual landing tracks once.
+    let mut destinations = Vec::new();
+    if let Some((pf, selector)) = promise {
+        for (ti, t) in rec.tracks.iter().enumerate() {
+            if matches_selector(&t.path, &t.semantic_id, selector)
+                && t.at(*pf).is_some_and(|s| legible(spec, s, size))
+            {
+                destinations.push(ti);
+            }
+        }
+    }
+    let mut source = None;
 
     for k in rec.start..rec.frames {
         let watching = in_frame_range(k, spec.frames);
         // Carry the last visible owner into the window, even across clipped frames.
         if !watching && !spec.continuous { continue; }
-        if spec.frames.is_some_and(|(_, last)| k > last) { break; }
+        if spec.frames.is_some_and(|(_, last)| k > last) && promise.is_none_or(|(pf, _)| k > *pf) { break; }
         let raw_active: Vec<(usize, Snap)> = candidates
             .iter()
             .filter_map(|&ti| {
@@ -176,11 +189,12 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
                     (s.flags & EXITING == 0, arriving, Some(*i) == current)
                 });
             if let Some(&(ti, _)) = owner {
-                // At the window boundary, keep the words that were actually
-                // visible. An older, clipped reel may still be mounted.
-                if watching && source_words.is_none() && spec.promised_destination.is_some() {
-                    let (frame, source) = previous.unwrap_or((k, ti));
-                    source_words = rec.tracks[source].words_at(frame);
+                // Follow the last visible source even across gaps. A destination
+                // already on screen can be the reference, but not at arrival.
+                if let Some((pf, _)) = promise && k <= *pf
+                    && (k < first || !destinations.contains(&ti) || (source.is_none() && k < *pf))
+                {
+                    source = Some((k, ti));
                 }
                 if let Some(prev) = previous.replace((k, ti)) && watching {
                     check_handoff(rec, spec, prev, (k, ti), out);
@@ -233,24 +247,25 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
     span.flush("exclusive-ink", out);
 
     // Promised landing destination check.
-    if let Some((pf, dest_sel)) = &spec.promised_destination
-        && *pf < rec.frames
-    {
-        if !spec.continuous {
-            source_words = candidates.iter().find_map(|&ti| rec.tracks[ti].words_at(*pf));
+    if let Some((pf, dest_sel)) = promise {
+        // A separate destination can have taken over before the watched window.
+        if spec.continuous && source.is_none_or(|(k, _)| k < first) {
+            for &ti in &destinations {
+                let frames = &rec.tracks[ti].frames;
+                let end = frames.partition_point(|(k, _)| *k < first.min(*pf));
+                if let Some(&(k, _)) = frames[..end].iter().rev().find(|(_, s)| legible(spec, s, size))
+                    && source.is_none_or(|(old, _)| k > old)
+                {
+                    source = Some((k, ti));
+                }
+            }
         }
-        let dest_matches: Vec<(usize, Snap)> = rec
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| matches_selector(&t.path, &t.semantic_id, dest_sel))
-            .filter_map(|(ti, t)| {
-                let s = t.at(*pf)?;
-                legible(spec, s, size).then_some((ti, *s))
-            })
-            .collect();
-
-        if dest_matches.is_empty() {
+        let source_words = if spec.continuous {
+            source.and_then(|(k, ti)| rec.tracks[ti].words_at(k))
+        } else {
+            candidates.iter().find_map(|&ti| rec.tracks[ti].words_at(*pf))
+        };
+        if destinations.is_empty() {
             out.push(Finding {
                 kind: "exclusive-ink",
                 element: short(dest_sel),
@@ -261,7 +276,7 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
                 ),
             });
         } else if let Some(sw) = source_words {
-            let any_token_ok = dest_matches.iter().any(|&(ti, _)| {
+            let any_token_ok = destinations.iter().any(|&ti| {
                 match rec.tracks[ti].words_at(*pf) {
                     None => true,
                     Some(dw) => dw == sw || dw.contains(sw) || sw.contains(dw) || dw.contains(&spec.token),
@@ -270,7 +285,7 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
             if !any_token_ok {
                 out.push(Finding {
                     kind: "exclusive-ink",
-                    element: short(&rec.tracks[dest_matches[0].0].path),
+                    element: short(&rec.tracks[destinations[0]].path),
                     frame: *pf,
                     detail: format!(
                         "token {:?} promised destination {:?} mounted with mismatched text at frame {pf} (expected {:?})",

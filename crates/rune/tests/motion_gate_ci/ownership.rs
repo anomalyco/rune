@@ -194,3 +194,66 @@ fn a_landing_checks_the_visible_source_not_an_older_hidden_reel() {
         }
     }
 }
+
+#[test]
+fn a_retiring_label_cannot_speak_for_its_successor() {
+    for gap in [false, true] {
+        let mut rec = Recording::new((800.0, 600.0), 120.0);
+        let mut old = title("stack/row-7/header/title", 20.0, 151.0);
+        old.text = Some("Earlier".into());
+        rec.sample(&[old.clone()]);
+        old.exiting = true;
+        if gap { rec.sample(&[]); } else { rec.sample(&[old]); }
+        rec.sample(&[title(SOURCE, 20.0, 151.0)]);
+        rec.sample(&[title(TARGET, 20.0, 151.0)]);
+        for dest in [TARGET, "row-7/header/title"] {
+            rec.declare_exclusive_ink(witness().during(if gap { 2 } else { 1 }, 3).promise_destination(3, dest));
+        }
+        assert!(events(&check(&rec)).is_empty());
+    }
+}
+
+#[test]
+fn a_separate_destination_must_match_the_last_visible_source_across_a_gap() {
+    let mut rec = Recording::new((800.0, 600.0), 120.0);
+    rec.sample(&[title(SOURCE, 20.0, 151.0)]);
+    rec.sample(&[]);
+    rec.sample(&[]);
+    let mut target = title(TARGET, 20.0, 151.0);
+    target.text = Some("Earlier".into());
+    rec.sample(&[target]);
+    rec.declare_exclusive_ink(ExclusiveInkSpec::new("row 7", [SOURCE])
+        .continuous().during(1, 2).promise_destination(3, TARGET));
+    assert_eq!(events(&check(&rec)), [("exclusive-ink", 3)]);
+}
+
+#[test]
+fn a_promise_checks_the_source_even_when_the_selectors_overlap() {
+    let mut rec = Recording::new((800.0, 600.0), 120.0);
+    rec.sample(&[title(SOURCE, 20.0, 151.0)]);
+    let mut target = title(TARGET, 20.0, 151.0);
+    target.text = Some("Earlier".into());
+    rec.sample(&[target]);
+    rec.declare_exclusive_ink(witness().promise_destination(1, "row-7/header/title"));
+    assert_eq!(events(&check(&rec)), [("exclusive-ink", 1)]);
+}
+
+#[test]
+fn a_promise_can_outlive_the_overlap_check() {
+    for later in [true, false] {
+        let mut rec = Recording::new((800.0, 600.0), 120.0);
+        let mut old = title(SOURCE, 20.0, 151.0);
+        old.text = Some("Earlier".into());
+        rec.sample(&[old]);
+        rec.sample(&[title(TARGET, 20.0, 151.0)]);
+        rec.sample(&[]);
+        if later { rec.sample(&[title(SOURCE, 20.0, 151.0)]); } else { rec.sample(&[]); }
+        let mut dest = title(TARGET, 20.0, 151.0);
+        if later { dest.text = Some("Earlier".into()); }
+        rec.sample(&[dest]);
+        rec.declare_exclusive_ink(ExclusiveInkSpec::new("row 7", [SOURCE])
+            .continuous().during(2, 2).promise_destination(4, TARGET));
+        let found = events(&check(&rec));
+        if later { assert_eq!(found, [("exclusive-ink", 4)]); } else { assert!(found.is_empty(), "{found:?}"); }
+    }
+}
