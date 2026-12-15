@@ -349,7 +349,6 @@ pub use layout::underline::underline_edges;
 pub use layout::underline::underline_edges_with_end;
 pub use measure::FamiliesGuard;
 pub use measure::FontsGuard;
-#[doc(hidden)]
 pub use measure::MeasuredLineMetrics;
 pub use measure::MiddleFit;
 pub use measure::MiddleTruncate;
@@ -377,17 +376,14 @@ pub use measure::measure_byte_x_with;
 pub use measure::measure_byte_x_with_measurer;
 pub use measure::measure_inline;
 pub use measure::measure_inline_with;
-#[doc(hidden)]
 pub use measure::measure_line_metrics;
-#[doc(hidden)]
+pub use measure::measure_line_metrics_styled;
 pub use measure::measure_line_metrics_with;
-#[doc(hidden)]
 pub use measure::measure_lines;
-#[doc(hidden)]
+pub use measure::measure_lines_styled;
 pub use measure::measure_lines_with;
 pub use measure::measure_styled;
 pub use measure::measure_with;
-#[doc(hidden)]
 pub use measure::primary_extents;
 pub use measure::with_families;
 pub use measure::with_fonts;
