@@ -451,8 +451,9 @@ impl IslandManager {
     /// Returns the earliest pending timer wake across all mounted islands, requesting immediate
     /// redraws for any visible idle island whose deadline has already arrived while avoiding
     /// `ControlFlow::WaitUntil` churn for visible islands with an armed rAF redraw.
-    pub(super) fn earliest_deadline(&self) -> Option<Instant> {
+    pub(super) fn earliest_deadline(&mut self) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
+        let mut to_unmount = Vec::new();
         for slot in &self.slots {
             let mut needs_redraw = false;
             {
@@ -462,6 +463,10 @@ impl IslandManager {
                 let now = Instant::now();
                 let hidden = !slot.shared.is_visible();
                 let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
+                if r.poll_first_ready_fallback(&slot.window, now) {
+                    to_unmount.push(slot.id);
+                    continue;
+                }
                 if !covered {
                     r.reset_covered_trim();
                     let rest_redraw = r.step_rest(crate::window::RestEvent::Woke { now });
@@ -477,6 +482,7 @@ impl IslandManager {
                         r.commit_requests(&slot.window);
                     }
                 }
+                r.fold_first_ready_deadline(&mut earliest);
                 let rt = r.app.rt();
                 let Some(wall_start) = rt.wall_start else { continue };
                 let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
@@ -512,6 +518,9 @@ impl IslandManager {
                 slot.window.request_redraw();
             }
         }
+        for id in to_unmount {
+            self.unmount_island(id);
+        }
         earliest
     }
 
@@ -529,6 +538,10 @@ impl IslandManager {
             );
             let _island = r.panic_target.enter();
             let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Poll);
+            if r.poll_first_ready_fallback(&slot.window, now) {
+                to_unmount.push(slot.id);
+                continue;
+            }
             if covered {
                 if r.handle_covered_timer_wake(&slot.window, now) {
                     to_unmount.push(slot.id);

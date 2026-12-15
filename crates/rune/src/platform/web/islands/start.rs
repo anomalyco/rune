@@ -486,6 +486,11 @@ impl IslandManager {
                 css,
                 fit_height,
             );
+            let start_covered = web_math::web_surface_covered(
+                !doc_visible,
+                initial_suspended,
+                slot.occluded,
+            );
             let draw = match ready {
                 Some(ready) => {
                     let side = match gpu::gpu_side(
@@ -493,11 +498,7 @@ impl IslandManager {
                         gpu::GpuSideConfig {
                             canvas: Some(canvas.clone()),
                             size: physical,
-                            start_covered: web_math::web_surface_covered(
-                                !doc_visible,
-                                initial_suspended,
-                                slot.occluded,
-                            ),
+                            start_covered,
                             transparent,
                             policy: gpu_loss_policy,
                         },
@@ -592,7 +593,9 @@ impl IslandManager {
                 idle_surface: Default::default(),
                 suspended: initial_suspended, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(slot.occluded, !doc_visible), embedded: true, document: false,
                 presented: false, cpu_blocked_on_gpu: false, last_presented: None,
-                window_key, window_handle, owns_gpu_device, shares_gpu_device, gpu_device_lost: false, on_ready, frame_reports, observability,
+                window_key, window_handle, owns_gpu_device, shares_gpu_device, gpu_device_lost: false, on_ready,
+                first_ready: web_math::ready::WebFirstReady::default(), ready_alive: Rc::new(std::cell::Cell::new(true)), initial_covered_polled: false,
+                frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
                 lifecycle,
                 quit_consent: Default::default(),
@@ -620,6 +623,7 @@ impl IslandManager {
             spawned_sub_islands.extend(run.app.take_queued_web_islands());
             if had_targeted && !should_unmount && initial_suspended {
                 let _island = run.panic_target.enter();
+                run.initial_covered_polled = true;
                 if run.app.covered_wake() || run.app.rt().needs_commit() {
                     run.note_covered_dirty();
                 }
@@ -627,11 +631,22 @@ impl IslandManager {
                 run.sync_input(false);
                 should_unmount |= slot.control.is_closed() || run.take_quit_or_consent();
             }
-            run.note_redraw_requested();
+            if should_unmount {
+                run.disarm_first_ready();
+            } else {
+                should_unmount |= run.init_first_ready(now, start_covered, &slot.window)
+                    || slot.control.is_closed();
+                if should_unmount {
+                    run.disarm_first_ready();
+                }
+            }
+            if !should_unmount && !start_covered {
+                run.note_redraw_requested();
+            }
             *slot.running.borrow_mut() = Some(run);
             if should_unmount {
                 failed_ids.push(slot.id);
-            } else {
+            } else if !start_covered {
                 slot.window.request_redraw();
             }
         }
