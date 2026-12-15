@@ -160,7 +160,7 @@ fn edges(key: &'static str, zoom: f32, sides: linux::Sides) -> El {
     if ne { parts.extend(arms("ne-x", "ne-y", NorthEast, [None, near, near, None])); }
     if sw { parts.extend(arms("sw-x", "sw-y", SouthWest, [near, None, None, near])); }
     if se { parts.extend(arms("se-x", "se-y", SouthEast, [None, None, near, near])); }
-    el().key(key).dir(crate::Direction::Ltr).pin(near, near, near, near).children(parts)
+    el().key(key).dir(crate::Direction::Ltr).pin(near, near, near, near).transition(crate::Transition::none()).children(parts)
 }
 /// Rune's compact 36 pt GPU system headerbar strip for default Wayland windows on compositors
 /// without server-side decorations: draggable titlebar fill, centered truncated window title
@@ -193,6 +193,7 @@ fn system_headerbar(
         .a11y_hidden();
     let bar = row()
         .key(HEADERBAR_KEY)
+        .transition(crate::Transition::none())
         .pin(Some(0.0), Some(0.0), Some(0.0), None)
         .h(bar_h)
         .px(inset_x)
@@ -220,7 +221,7 @@ fn buttons(caption: &Caption, symbol: Color, scale: f32, zoom: f32) -> El {
     let (left, right) = if caption.mirrored { (Some(0.0), None) } else { (None, Some(0.0)) };
     let buttons: Vec<El> = caption.buttons().iter().map(|&button| caption_button(caption, button, symbol, (w, h), (scale, window))).collect();
     let buttons = if caption.mirrored { buttons.into_iter().rev().collect() } else { buttons };
-    row().key(BUTTONS_KEY).dir(crate::Direction::Ltr).pin(left, Some(0.0), right, None).children(buttons)
+    row().key(BUTTONS_KEY).dir(crate::Direction::Ltr).pin(left, Some(0.0), right, None).transition(crate::Transition::none()).children(buttons)
 }
 
 fn caption_button(caption: &Caption, button: CaptionButton, symbol: Color, (w, h): (f32, f32), scales: (f32, f32)) -> El {
@@ -317,7 +318,7 @@ fn round_buttons(caption: &Caption, symbol: Color, scale: f32, zoom: f32) -> El 
         .collect();
     let cells: Vec<El> = if caption.mirrored { cells.into_iter().rev().collect() } else { cells };
     let (left, right) = if caption.mirrored { (Some(0.0), None) } else { (None, Some(0.0)) };
-    let bar = row().key(BUTTONS_KEY).dir(crate::Direction::Ltr).pin(left, Some(0.0), right, None).gap(snap(ROUND_GAP));
+    let bar = row().key(BUTTONS_KEY).dir(crate::Direction::Ltr).pin(left, Some(0.0), right, None).transition(crate::Transition::none()).gap(snap(ROUND_GAP));
     let bar = if caption.mirrored { bar.pl(snap(ROUND_PAD)) } else { bar.pr(snap(ROUND_PAD)) };
     bar.children(cells)
 }

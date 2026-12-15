@@ -31,15 +31,15 @@ pub(super) use pending::pending_from_shared;
 /// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue
 /// with the target-sized `profile` negotiated by `health::probe_webgpu_canvas`.
 fn share_webgpu_canvas(
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    instance: rune_gpu::Instance,
+    adapter: rune_gpu::Adapter,
+    device: rune_gpu::Device,
+    queue: rune_gpu::Queue,
     profile: web_math::WebGpuCanvasProfile,
     canvas: &web_sys::HtmlCanvasElement,
 ) -> Result<gpu::ReadyGpu, String> {
     let surface = instance
-        .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
+        .create_surface(rune_gpu::SurfaceTarget::Canvas(canvas.clone()))
         .map_err(|e| e.to_string())?;
     let gpu = crate::render::Gpu::from_device(instance, adapter, device, queue);
     gpu.set_web_canvas_profile(profile);
@@ -49,7 +49,7 @@ fn share_webgpu_canvas(
 /// Clones the WebGPU handles from `gpu` when its backend is `BrowserWebGpu` so sibling islands
 /// can create surfaces on the same device without requesting a second adapter or device.
 pub(super) fn clone_shared_webgpu(gpu: &crate::render::Gpu) -> Option<super::SharedWebGpu> {
-    if gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
+    if gpu.adapter.get_info().backend != rune_gpu::Backend::BrowserWebGpu {
         return None;
     }
     let cloned = crate::render::Gpu::from_device(
@@ -127,7 +127,7 @@ impl IslandSlot {
         let pending = self.pending_gpu.borrow_mut().take();
         if let Some(Ok(ready)) = pending {
             let own_device = !self.adopted_gpu
-                && ready.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu;
+                && ready.gpu.adapter.get_info().backend != rune_gpu::Backend::BrowserWebGpu;
             drop(ready.renderer);
             if own_device {
                 ready.gpu.device.destroy();

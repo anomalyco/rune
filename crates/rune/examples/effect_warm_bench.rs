@@ -174,7 +174,7 @@ fn render_frame(
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, rt.clear_color());
     renderer.submit(&gpu.queue, encoder);
-    if let Err(err) = gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
+    if let Err(err) = gpu.device.poll(rune_gpu::PollType::wait_indefinitely()) {
         panic!("device poll failed: {err}");
     }
 }
@@ -208,7 +208,7 @@ fn run_sample(warm: bool, frames: usize) {
         if warm {
             renderer.bench_wait_effect_warm();
         }
-        if let Err(err) = gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
+        if let Err(err) = gpu.device.poll(rune_gpu::PollType::wait_indefinitely()) {
         panic!("device poll failed: {err}");
     }
         std::thread::sleep(Duration::from_millis(50));

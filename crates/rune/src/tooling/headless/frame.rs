@@ -182,7 +182,7 @@ pub(super) struct FrameShot {
 /// needs GPU rendering mid-run. Left `None` for `--tree`-only structure runs.
 pub(super) struct HeadlessGpu {
     pub(super) gpu: Arc<Gpu>,
-    pub(super) target_format: wgpu::TextureFormat,
+    pub(super) target_format: rune_gpu::TextureFormat,
     pub(super) renderer: Renderer,
     pub(super) target: Offscreen,
     pub(super) readback: Option<crate::tooling::record::Readback<FrameShot>>,
@@ -197,7 +197,7 @@ impl HeadlessGpu {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_new_with_policy(
         initial_gpu: Option<Arc<Gpu>>,
-        features: wgpu::Features,
+        features: rune_gpu::Features,
         gpu_sink: Option<super::gpu_sink::GpuSinkDriver>,
         rt_srgb_blend: bool,
         size: (f32, f32),
@@ -230,7 +230,7 @@ impl HeadlessGpu {
                             return None;
                         }
                         if !allow_software_gl
-                            && gpu.backend() == wgpu::Backend::Gl
+                            && gpu.backend() == rune_gpu::Backend::Gl
                             && crate::gpu::pick::is_software_info(&gpu.adapter.get_info())
                         {
                             return None;
@@ -294,7 +294,7 @@ impl HeadlessGpu {
 }
 
 pub(super) struct PreparedGpuFrame {
-    encoder: wgpu::CommandEncoder,
+    encoder: rune_gpu::CommandEncoder,
     shot: FrameShot,
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
     gpu_frame: Option<super::gpu_sink::AcquiredGpuFrame>,

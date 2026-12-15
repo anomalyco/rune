@@ -84,7 +84,7 @@ const fn resets_grouping_scope(role: Role) -> bool {
     matches!(role, Role::Window | Role::Dialog | Role::AlertDialog | Role::ScrollView)
 }
 
-/// Whether `accesskit_android` maps `class_name` from a role that can ever carry Android focus
+/// Whether `rune_a11y::android` maps `class_name` from a role that can ever carry Android focus
 /// or heading overrides (`Label`, `Image`, or a grouping role mapped to `android.view.View`).
 #[cfg_attr(not(test), allow(dead_code))]
 #[inline]
@@ -95,7 +95,7 @@ pub(crate) fn needs_flag_lookup(class_name: &str) -> bool {
     )
 }
 
-/// Android class name matching `accesskit_android::node::NodeWrapper::class_name`.
+/// Android class name matching `rune_a11y::android::node::NodeWrapper::class_name`.
 pub(crate) fn android_class_name(node: &Node) -> &'static str {
     match node.role() {
         Role::TextInput
@@ -142,7 +142,7 @@ pub(crate) fn android_class_name(node: &Node) -> &'static str {
     }
 }
 
-/// Lookup key extracted from an `AccessibilityNodeInfo` produced by `accesskit_android`.
+/// Lookup key extracted from an `AccessibilityNodeInfo` produced by `rune_a11y::android`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NodeQuery<'a> {
     pub(crate) class_name: &'a str,
@@ -170,7 +170,7 @@ struct IndexedNode {
 
 /// Live mirror of the active AccessKit tree used to compute per-role `screenReaderFocusable` /
 /// `isHeading` flags, custom actions, collection metadata, and pane titles without patching
-/// `accesskit_android`.
+/// `rune_a11y::android`.
 #[derive(Default)]
 pub(crate) struct AndroidTreeIndex {
     root: Option<NodeId>,
@@ -211,22 +211,65 @@ impl AndroidTreeIndex {
         self.apply_update(update);
         self.ensure_indexed();
         let next = std::mem::take(&mut self.pending_panes);
-        if !self.has_initial_panes {
+        let events = if !self.has_initial_panes {
             self.active_panes = next;
             self.has_initial_panes = true;
-            return Vec::new();
-        }
-        let events = diff_pane_events(&self.active_panes, &next, |id| {
-            self.node_to_vvid.get(&id.0).copied()
-        });
-        self.active_panes = next;
+            Vec::new()
+        } else {
+            let events = diff_pane_events(&self.active_panes, &next, |id| {
+                self.node_to_vvid.get(&id.0).copied()
+            });
+            self.active_panes = next;
+            events
+        };
+        // Prune removed nodes AFTER deriving pane-disappearance events so disappearing panes
+        // keep their bound virtual view ID for `CONTENT_CHANGE_TYPE_PANE_DISAPPEARED`.
+        self.prune_removed_mappings();
         events
     }
 
-    /// True before the first tree update or while keyboard focus sits on the root `Window` node.
+    fn prune_removed_mappings(&mut self) {
+        let live = &self.semantics_by_id;
+        let a11y_focus = self.accessibility_focus;
+        let mut pruned_focus = false;
+        self.vvid_to_node.retain(|&vvid, node_id| {
+            let keep = live.contains_key(&node_id.0);
+            if !keep && a11y_focus == Some(vvid) {
+                pruned_focus = true;
+            }
+            keep
+        });
+        self.node_to_vvid
+            .retain(|node_raw, _| live.contains_key(node_raw));
+        if pruned_focus {
+            self.accessibility_focus = None;
+        }
+    }
+
+    /// Resolves effective keyboard focus by following `active_descendant()` links (cycle-safe,
+    /// matching `rune_a11y::A11yTree::focus_in_tree`).
+    fn resolved_focus(&self) -> Option<NodeId> {
+        let mut cur_id = self.focus?;
+        let mut cur_node = self.nodes.get(&cur_id.0)?;
+        let mut hops = 0u8;
+        while let Some(desc_id) = cur_node.active_descendant() {
+            if desc_id == cur_id || hops >= 32 {
+                break;
+            }
+            let Some(next_node) = self.nodes.get(&desc_id.0) else {
+                break;
+            };
+            cur_id = desc_id;
+            cur_node = next_node;
+            hops += 1;
+        }
+        Some(cur_id)
+    }
+
+    /// True before the first tree update or while resolved keyboard focus sits on the root `Window`.
     #[inline]
     pub(crate) fn focus_is_root(&self) -> bool {
-        match (self.root, self.focus) {
+        match (self.root, self.resolved_focus().or(self.focus)) {
             (Some(root), Some(focus)) => root == focus,
             _ => true,
         }
@@ -288,7 +331,7 @@ impl AndroidTreeIndex {
     }
 
     /// Resolves the full [`AndroidNodeSemantics`] for an `AccessibilityNodeInfo` produced by
-    /// `accesskit_android` and caches `virtual_view_id -> NodeId` for custom-action dispatch.
+    /// `rune_a11y::android` and caches `virtual_view_id -> NodeId` for custom-action dispatch.
     pub(crate) fn semantics_for_query(
         &mut self,
         virtual_view_id: Option<i32>,
@@ -345,7 +388,7 @@ impl AndroidTreeIndex {
         self.ensure_indexed();
         if focus_type == FOCUS_INPUT {
             return self
-                .focus
+                .resolved_focus()
                 .filter(|&id| Some(id) != self.root && self.semantics_by_id.contains_key(&id.0));
         }
         let effective_vvid = if focus_type == FOCUS_ACCESSIBILITY {

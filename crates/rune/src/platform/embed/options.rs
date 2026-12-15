@@ -106,18 +106,18 @@ impl From<EmbedError> for String {
 ///   when neither is supported.
 pub(super) fn select_embed_alpha_mode(
     transparent: bool,
-    supported: &[wgpu::CompositeAlphaMode],
-) -> Result<wgpu::CompositeAlphaMode, EmbedError> {
+    supported: &[rune_gpu::CompositeAlphaMode],
+) -> Result<rune_gpu::CompositeAlphaMode, EmbedError> {
     if !transparent {
-        return Ok(if supported.contains(&wgpu::CompositeAlphaMode::Opaque) {
-            wgpu::CompositeAlphaMode::Opaque
+        return Ok(if supported.contains(&rune_gpu::CompositeAlphaMode::Opaque) {
+            rune_gpu::CompositeAlphaMode::Opaque
         } else {
-            wgpu::CompositeAlphaMode::Auto
+            rune_gpu::CompositeAlphaMode::Auto
         });
     }
     [
-        wgpu::CompositeAlphaMode::PreMultiplied,
-        wgpu::CompositeAlphaMode::PostMultiplied,
+        rune_gpu::CompositeAlphaMode::PreMultiplied,
+        rune_gpu::CompositeAlphaMode::PostMultiplied,
     ]
     .into_iter()
     .find(|mode| supported.contains(mode))

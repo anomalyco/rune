@@ -1,0 +1,1 @@
+- Reduced `CodeEditor` cold-open scratch memory by streaming gutter line-height measurement in bounded chunks without growing shared Parley scratch buffers or allocating per-line subrow vectors during full-document scans.

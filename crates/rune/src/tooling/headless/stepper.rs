@@ -64,7 +64,7 @@ pub struct HeadlessStepper<S: 'static> {
     pub(super) sink_failed: bool,
     pub(super) sink_frame_index: usize,
     pub(super) config: HeadlessStepperConfig,
-    pub(super) target_format: wgpu::TextureFormat,
+    pub(super) target_format: rune_gpu::TextureFormat,
     size: (f32, f32),
     pub(super) wp: u32,
     pub(super) hp: u32,
@@ -149,7 +149,7 @@ impl<S: 'static> HeadlessStepper<S> {
         let comp_features = app
             .compositor
             .as_ref()
-            .map_or(wgpu::Features::empty(), |c| c.features());
+            .map_or(rune_gpu::Features::empty(), |c| c.features());
         let (gpu, renderer) = core::create_headless_gpu_and_renderer(
             gpu_sink.as_ref(),
             &config,
@@ -556,8 +556,8 @@ pub(super) fn resolve_stepper_capture_plan(
     }
     if pixel_format == HeadlessPixelFormat::LinearRgba16F {
         return CapturePlan {
-            render_format: wgpu::TextureFormat::Rgba16Float,
-            sink_format: wgpu::TextureFormat::Rgba16Float,
+            render_format: rune_gpu::TextureFormat::Rgba16Float,
+            sink_format: rune_gpu::TextureFormat::Rgba16Float,
             srgb_blend: false,
             needs_hdr_pass: false,
         };

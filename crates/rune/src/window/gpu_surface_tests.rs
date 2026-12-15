@@ -2,44 +2,44 @@ use super::*;
 
 /// A GPU-free wgpu instance.
 #[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]
-fn noop_instance() -> wgpu::Instance {
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = wgpu::Backends::NOOP;
+fn noop_instance() -> rune_gpu::Instance {
+    let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = rune_gpu::Backends::NOOP;
     descriptor.backend_options.noop.enable = true;
-    wgpu::Instance::new(descriptor)
+    rune_gpu::Instance::new(descriptor)
 }
 
 /// A GPU on wgpu's noop backend: its device takes anything and refuses every surface.
 #[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]
 #[allow(unsafe_code)]
-fn noop_gpu(instance: &wgpu::Instance) -> (Gpu, wgpu::Surface<'static>) {
+fn noop_gpu(instance: &rune_gpu::Instance) -> (Gpu, rune_gpu::Surface<'static>) {
     use std::num::NonZeroU32;
     use std::ptr::NonNull;
     use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
     // SAFETY: `instance` uses only wgpu's NOOP backend, which never dereferences the raw handles.
     let surface = unsafe {
-        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+        instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(RawDisplayHandle::Xcb(XcbDisplayHandle::new(Some(NonNull::dangling()), 0))),
             raw_window_handle: RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(1).unwrap())),
         })
     }
     .unwrap();
-    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-    let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).unwrap();
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).unwrap();
     (Gpu::from_device(instance.clone(), adapter, device, queue), surface)
 }
 
 /// What the noop backend takes for a surface: the format the test configures it in.
 #[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]
-fn noop_config() -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+fn noop_config() -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 200,
         height: 80,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+        alpha_mode: rune_gpu::CompositeAlphaMode::PreMultiplied,
         view_formats: vec![],
         color_space: Default::default(),
     }
@@ -174,7 +174,7 @@ fn a_lost_device_is_reported_and_never_drawn_with() {
     assert!(!gpu.is_lost());
     gpu.device.destroy();
     // wgpu loses a destroyed device once its queues drain, when the device next maintains itself.
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
     assert!(gpu.is_lost(), "the device's lost callback marks it");
     let error = configure(&surface, &gpu, &config).unwrap_err();
     assert!(error.starts_with("the GPU device was lost"), "{error}");
@@ -190,12 +190,12 @@ fn a_lost_device_is_reported_and_never_drawn_with() {
 #[test]
 fn a_new_gpus_device_equals_the_old_one_but_its_key_differs() {
     let device = || {
-        let adapter = rune_core::task::block_on(noop_instance().request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap().0
+        let adapter = rune_core::task::block_on(noop_instance().request_adapter(&rune_gpu::RequestAdapterOptions::default())).unwrap();
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).unwrap().0
     };
     let (old, new) = (device(), device());
     assert!(old == new, "wgpu tells devices of separate instances apart by now: device equality may do");
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let (old, new) = (crate::render::Renderer::new(&old, format), crate::render::Renderer::new(&new, format));
     assert_ne!(old.device_key(), new.device_key());
 }
@@ -205,7 +205,7 @@ fn a_new_gpus_device_equals_the_old_one_but_its_key_differs() {
 #[test]
 fn the_surface_alpha_mode_follows_what_the_window_asked_for() {
     use crate::window::host::create::alpha_mode;
-    use wgpu::CompositeAlphaMode::{Inherit, Opaque, PostMultiplied, PreMultiplied};
+    use rune_gpu::CompositeAlphaMode::{Inherit, Opaque, PostMultiplied, PreMultiplied};
 
     // An app that asked for a translucent window keeps every mode it always had, straight alpha
     // included — Metal offers only `PostMultiplied` — and a surface with none draws it opaque.
@@ -242,13 +242,13 @@ fn a_square_window_never_fades_its_corners() {
     let target = Offscreen::new(&gpu.device, size.0, size.1);
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     {
-        let _clear = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let _clear = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::RED), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::RED), store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -600,7 +600,7 @@ fn a_renderer_after_a_failed_hand_over_draws_the_text_the_first_one_did() {
     let painter = CpuPainter::new(1);
     painter.fill_masks(&mut rt.core_mut().text.atlas);
     let Some(gpu) = Gpu::test_headless() else { return };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     // One try's renderer: its GPU thread draws a warm frame on an empty atlas (`warm_frame`, which
     // builds only for Windows and Linux), then `gpu_ready` takes it and it draws the hand-over frame.
     let draw = |rt: &mut RuntimeCore| {
@@ -748,33 +748,33 @@ fn configure_and_acquire_checked_skip_zero_sized_surface_without_calling_wgpu() 
     use crate::window::surface::configure::{ConfigureErrorKind, configure_checked, generation};
     use crate::window::surface::pacing::acquire_checked;
 
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = wgpu::Backends::NOOP;
+    let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = rune_gpu::Backends::NOOP;
     descriptor.backend_options.noop.enable = true;
-    let instance = wgpu::Instance::new(descriptor);
+    let instance = rune_gpu::Instance::new(descriptor);
     #[allow(unsafe_code)]
     // SAFETY: NOOP backend never dereferences raw handles on any platform.
     let surface = unsafe {
-        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+        instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(RawDisplayHandle::Xcb(XcbDisplayHandle::new(Some(NonNull::dangling()), 0))),
             raw_window_handle: RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(1).unwrap())),
         })
     }
     .unwrap();
-    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-    let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).unwrap();
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).unwrap();
     let gpu = Gpu::from_device(instance, adapter, device, queue);
 
     let mut meter = SurfaceMeter::new("zero-noop", Arc::default());
     for (width, height) in [(0, 0), (0, 120), (200, 0)] {
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        let config = rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
             width,
             height,
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: rune_gpu::PresentMode::AutoVsync,
             desired_maximum_frame_latency: 1,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: vec![],
             color_space: Default::default(),
         };

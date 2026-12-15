@@ -615,29 +615,29 @@ fn post_step_hold_drops_drawable_and_skips_without_missing() {
 #[test]
 fn encoder_poll_order_matches_backend_and_vendor() {
     for vendor in [0x10de_u32, 0x1002, 0x8086, 0x1414, 0] {
-        assert_eq!(encoder_poll_order(wgpu::Backend::Vulkan, vendor, false), EncoderPoll::AfterCreate);
-        assert_eq!(encoder_poll_order(wgpu::Backend::Vulkan, vendor, true), EncoderPoll::Skip);
+        assert_eq!(encoder_poll_order(rune_gpu::Backend::Vulkan, vendor, false), EncoderPoll::AfterCreate);
+        assert_eq!(encoder_poll_order(rune_gpu::Backend::Vulkan, vendor, true), EncoderPoll::Skip);
     }
     for vendor in [0x10de_u32, 0x1002, 0x1414, 0] {
         assert_eq!(
-            encoder_poll_order(wgpu::Backend::Dx12, vendor, false),
+            encoder_poll_order(rune_gpu::Backend::Dx12, vendor, false),
             EncoderPoll::BeforeCreate,
             "non-Intel D3D12 vendor 0x{vendor:04x} must poll before encoder creation"
         );
-        assert_eq!(encoder_poll_order(wgpu::Backend::Dx12, vendor, true), EncoderPoll::Skip);
+        assert_eq!(encoder_poll_order(rune_gpu::Backend::Dx12, vendor, true), EncoderPoll::Skip);
     }
     assert_eq!(
-        encoder_poll_order(wgpu::Backend::Dx12, INTEL_VENDOR_ID, false),
+        encoder_poll_order(rune_gpu::Backend::Dx12, INTEL_VENDOR_ID, false),
         EncoderPoll::Periodic(INTEL_DX12_POLL_INTERVAL),
         "Intel D3D12 must poll periodically every 60 frames"
     );
-    assert_eq!(encoder_poll_order(wgpu::Backend::Dx12, INTEL_VENDOR_ID, true), EncoderPoll::Skip);
+    assert_eq!(encoder_poll_order(rune_gpu::Backend::Dx12, INTEL_VENDOR_ID, true), EncoderPoll::Skip);
 
     for backend in [
-        wgpu::Backend::Metal,
-        wgpu::Backend::Gl,
-        wgpu::Backend::BrowserWebGpu,
-        wgpu::Backend::Noop,
+        rune_gpu::Backend::Metal,
+        rune_gpu::Backend::Gl,
+        rune_gpu::Backend::BrowserWebGpu,
+        rune_gpu::Backend::Noop,
     ] {
         assert_eq!(encoder_poll_order(backend, 0x10de, false), EncoderPoll::Skip, "{backend:?} must skip poll");
         assert_eq!(encoder_poll_order(backend, 0x10de, true), EncoderPoll::Skip, "lost {backend:?} must skip poll");
@@ -652,7 +652,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
     let counter = AtomicU32::new(0);
     let events = RefCell::new(Vec::new());
     let encoder = create_frame_encoder_with(
-        wgpu::Backend::Vulkan,
+        rune_gpu::Backend::Vulkan,
         0x10de,
         false,
         &counter,
@@ -662,7 +662,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
         },
         || {
             events.borrow_mut().push("poll");
-            Ok(wgpu::PollStatus::QueueEmpty)
+            Ok(rune_gpu::PollStatus::QueueEmpty)
         },
         || events.borrow_mut().push("mark_lost"),
     );
@@ -671,7 +671,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
 
     events.borrow_mut().clear();
     let dx_enc = create_frame_encoder_with(
-        wgpu::Backend::Dx12,
+        rune_gpu::Backend::Dx12,
         0x10de,
         false,
         &counter,
@@ -681,7 +681,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
         },
         || {
             events.borrow_mut().push("poll");
-            Ok(wgpu::PollStatus::QueueEmpty)
+            Ok(rune_gpu::PollStatus::QueueEmpty)
         },
         || events.borrow_mut().push("mark_lost"),
     );
@@ -690,7 +690,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
 
     events.borrow_mut().clear();
     create_frame_encoder_with(
-        wgpu::Backend::Dx12,
+        rune_gpu::Backend::Dx12,
         0x10de,
         false,
         &counter,
@@ -705,7 +705,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
 
     events.borrow_mut().clear();
     create_frame_encoder_with(
-        wgpu::Backend::Vulkan,
+        rune_gpu::Backend::Vulkan,
         0x10de,
         false,
         &counter,
@@ -719,12 +719,12 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
     assert_eq!(*events.borrow(), vec!["create", "poll", "mark_lost"]);
 
     for (backend, vendor, lost) in [
-        (wgpu::Backend::Vulkan, 0x10de, true),
-        (wgpu::Backend::Dx12, 0x10de, true),
-        (wgpu::Backend::Dx12, INTEL_VENDOR_ID, true),
-        (wgpu::Backend::Metal, 0x106b, false),
-        (wgpu::Backend::Gl, 0x10de, false),
-        (wgpu::Backend::Noop, 0, false),
+        (rune_gpu::Backend::Vulkan, 0x10de, true),
+        (rune_gpu::Backend::Dx12, 0x10de, true),
+        (rune_gpu::Backend::Dx12, INTEL_VENDOR_ID, true),
+        (rune_gpu::Backend::Metal, 0x106b, false),
+        (rune_gpu::Backend::Gl, 0x10de, false),
+        (rune_gpu::Backend::Noop, 0, false),
     ] {
         events.borrow_mut().clear();
         create_frame_encoder_with(
@@ -735,7 +735,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
             || events.borrow_mut().push("create"),
             || {
                 events.borrow_mut().push("poll");
-                Ok(wgpu::PollStatus::QueueEmpty)
+                Ok(rune_gpu::PollStatus::QueueEmpty)
             },
             || events.borrow_mut().push("mark_lost"),
         );
@@ -753,7 +753,7 @@ fn intel_dx12_polls_non_blockingly_every_60th_frame_and_marks_lost() {
     for frame in 1..INTEL_DX12_POLL_INTERVAL {
         let events = RefCell::new(Vec::new());
         create_frame_encoder_with(
-            wgpu::Backend::Dx12,
+            rune_gpu::Backend::Dx12,
             INTEL_VENDOR_ID,
             false,
             &counter,
@@ -761,7 +761,7 @@ fn intel_dx12_polls_non_blockingly_every_60th_frame_and_marks_lost() {
             || {
                 events.borrow_mut().push("poll");
                 polls_1_to_59 += 1;
-                Ok(wgpu::PollStatus::QueueEmpty)
+                Ok(rune_gpu::PollStatus::QueueEmpty)
             },
             || events.borrow_mut().push("mark_lost"),
         );
@@ -772,14 +772,14 @@ fn intel_dx12_polls_non_blockingly_every_60th_frame_and_marks_lost() {
     // Frame 60: polls once before encoder creation.
     let events = RefCell::new(Vec::new());
     create_frame_encoder_with(
-        wgpu::Backend::Dx12,
+        rune_gpu::Backend::Dx12,
         INTEL_VENDOR_ID,
         false,
         &counter,
         || events.borrow_mut().push("create"),
         || {
             events.borrow_mut().push("poll");
-            Ok(wgpu::PollStatus::QueueEmpty)
+            Ok(rune_gpu::PollStatus::QueueEmpty)
         },
         || events.borrow_mut().push("mark_lost"),
     );
@@ -790,7 +790,7 @@ fn intel_dx12_polls_non_blockingly_every_60th_frame_and_marks_lost() {
     for frame in (INTEL_DX12_POLL_INTERVAL + 1)..(INTEL_DX12_POLL_INTERVAL * 2) {
         let events = RefCell::new(Vec::new());
         create_frame_encoder_with(
-            wgpu::Backend::Dx12,
+            rune_gpu::Backend::Dx12,
             INTEL_VENDOR_ID,
             false,
             &counter,
@@ -798,7 +798,7 @@ fn intel_dx12_polls_non_blockingly_every_60th_frame_and_marks_lost() {
             || {
                 events.borrow_mut().push("poll");
                 polls_61_to_119 += 1;
-                Ok(wgpu::PollStatus::QueueEmpty)
+                Ok(rune_gpu::PollStatus::QueueEmpty)
             },
             || events.borrow_mut().push("mark_lost"),
         );
@@ -809,7 +809,7 @@ fn intel_dx12_polls_non_blockingly_every_60th_frame_and_marks_lost() {
     // Frame 120: polls once before encoder creation and marks lost on PollFailed::Lost.
     events.borrow_mut().clear();
     create_frame_encoder_with(
-        wgpu::Backend::Dx12,
+        rune_gpu::Backend::Dx12,
         INTEL_VENDOR_ID,
         false,
         &counter,
@@ -830,14 +830,14 @@ fn intel_dx12_polls_non_blockingly_every_60th_frame_and_marks_lost() {
     let at_boundary = AtomicU32::new(INTEL_DX12_POLL_INTERVAL - 1);
     events.borrow_mut().clear();
     create_frame_encoder_with(
-        wgpu::Backend::Dx12,
+        rune_gpu::Backend::Dx12,
         INTEL_VENDOR_ID,
         true,
         &at_boundary,
         || events.borrow_mut().push("create"),
         || {
             events.borrow_mut().push("poll");
-            Ok(wgpu::PollStatus::QueueEmpty)
+            Ok(rune_gpu::PollStatus::QueueEmpty)
         },
         || events.borrow_mut().push("mark_lost"),
     );
@@ -848,14 +848,14 @@ fn intel_dx12_polls_non_blockingly_every_60th_frame_and_marks_lost() {
     for frame in 1..=3u32 {
         events.borrow_mut().clear();
         create_frame_encoder_with(
-            wgpu::Backend::Dx12,
+            rune_gpu::Backend::Dx12,
             0x10de,
             false,
             &non_intel_counter,
             || events.borrow_mut().push("create"),
             || {
                 events.borrow_mut().push("poll");
-                Ok(wgpu::PollStatus::QueueEmpty)
+                Ok(rune_gpu::PollStatus::QueueEmpty)
             },
             || events.borrow_mut().push("mark_lost"),
         );

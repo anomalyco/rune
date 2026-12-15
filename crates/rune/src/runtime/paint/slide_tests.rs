@@ -679,15 +679,15 @@ fn arm_loop_rebuilds_loop_units_so_overlapping_cycle_does_not_erase_moved_marque
     let size = (128u32, 48u32);
     let render_whole = |rt: &mut Runtime<u8>, copy_dst: bool| -> Vec<u8> {
         let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | if copy_dst { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() };
-        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | if copy_dst { rune_gpu::TextureUsages::COPY_DST } else { rune_gpu::TextureUsages::empty() };
+        let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("mq-whole"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
             usage,
             view_formats: &[],
@@ -711,15 +711,15 @@ fn arm_loop_rebuilds_loop_units_so_overlapping_cycle_does_not_erase_moved_marque
         let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
         let draw = |renderer: &mut Renderer, rt: &mut Runtime<u8>, looped: Option<&Vec<u32>>| {
-            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | if copy_dst { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() };
-            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_SRC
+                | if copy_dst { rune_gpu::TextureUsages::COPY_DST } else { rune_gpu::TextureUsages::empty() };
+            let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some("mq-loop"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format: OFFSCREEN_FORMAT,
                 usage,
                 view_formats: &[],

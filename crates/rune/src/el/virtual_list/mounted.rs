@@ -58,6 +58,7 @@ impl<'a> SelectBudget<'a> {
         spreads: bool,
         budgets_fresh_retry: bool,
         rescaled: bool,
+        relayout_resize: bool,
         pinned: bool,
         no_anchor: bool,
         lands: bool,
@@ -79,7 +80,7 @@ impl<'a> SelectBudget<'a> {
                 return Self::UnpinnedFirst(shown);
             }
         }
-        if !spreads {
+        if !spreads || (!fresh_window && relayout_resize) {
             Self::None
         } else if pinned && committing && deferred_overscan_fill {
             Self::PinnedFill(shown)
@@ -652,7 +653,8 @@ impl VirtualList {
         self.tail = 0.0;
         self.passed = false;
         self.sticky_headers = None;
-        self.pinned_header = None;
+        self.sticky_index = None;
+        self.pinned_headers.clear();
         self.visible_inset = (0.0, 0.0);
         self.anchor = None;
         self.anchor_offset = None;
@@ -695,7 +697,14 @@ impl VirtualList {
             .sticky_headers
             .as_ref()
             .filter(|h| Rc::strong_count(h) == 1)
-            .map_or(0, |h| h.len().saturating_mul(size_of::<usize>()));
+            .map_or(0, |h| h.len().saturating_mul(size_of::<(usize, u8)>()))
+            .saturating_add(
+                self.sticky_index
+                    .as_ref()
+                    .filter(|m| Rc::strong_count(m) == 1)
+                    .map_or(0, |m| m.heap_bytes()),
+            )
+            .saturating_add(self.pinned_headers.heap_bytes());
         let full_rows = self
             .grid_full_rows
             .as_ref()

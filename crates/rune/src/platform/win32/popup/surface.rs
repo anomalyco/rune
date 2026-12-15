@@ -35,9 +35,9 @@ enum DcompCommitState {
 pub(crate) fn prefers_direct_composition() -> bool {
     matches!(
         Gpu::dx12_swapchain_kind(),
-        wgpu::Dx12SwapchainKind::DxgiFromVisual
+        rune_gpu::Dx12SwapchainKind::DxgiFromVisual
     ) && crate::render::live_surface_gpu()
-        .is_some_and(|gpu| gpu.adapter.get_info().backend == wgpu::Backend::Dx12)
+        .is_some_and(|gpu| gpu.adapter.get_info().backend == rune_gpu::Backend::Dx12)
 }
 
 /// Rune-owned Win32 popup GPU surface sharing the parent window's live [`Gpu`].
@@ -75,7 +75,7 @@ impl Win32PopupSurface {
             // and the caller guarantees both drop strictly before `DestroyWindow(hwnd)`.
             let surface = unsafe {
                 gpu.instance
-                    .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual))
+                    .create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::CompositionVisual(visual))
             }
             .map_err(|_| PopupFallbackReason::SurfaceCreationFailed)?;
             (surface, Some(handover), DcompCommitState::Pending)
@@ -86,7 +86,7 @@ impl Win32PopupSurface {
             // before calling `DestroyWindow(hwnd)`.
             let surface = unsafe {
                 gpu.instance
-                    .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    .create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::RawHandle {
                         raw_display_handle: Some(raw_display_handle),
                         raw_window_handle,
                     })

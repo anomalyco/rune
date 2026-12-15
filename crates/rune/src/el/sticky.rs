@@ -24,6 +24,8 @@ pub(crate) struct StickyY {
     pub(crate) inset: f32,
     /// `inset` counts from the element's bottom (`El::sticky_top_showing`).
     pub(crate) tail: bool,
+    /// Virtual sticky nesting depth (`0` = outermost, from `El::virtual_sticky_header_levels`).
+    pub(crate) depth: u8,
 }
 
 /// Horizontal sticky constraint (`El::sticky_left`, `El::sticky_right`).
@@ -78,12 +80,29 @@ impl Sticky {
         }
     }
 
-    /// Ensure a vertical constraint is present, defaulting to `sticky_top(0.0)` without
-    /// disturbing any existing vertical or horizontal sticky constraint.
+    /// Virtual sticky nesting depth (`0` = outermost, `1+` = nested beneath shallower headers).
     #[inline]
-    pub(crate) fn ensure_top(&mut self) {
-        if self.y.is_none() {
-            self.y = Some(StickyY { edge: StickyEdge::Top, inset: 0.0, tail: false });
+    pub(crate) const fn depth(&self) -> u8 {
+        match self.y {
+            Some(y) if matches!(y.edge, StickyEdge::Top) => y.depth,
+            _ => 0,
+        }
+    }
+
+    /// Ensure a vertical constraint is present, defaulting to `sticky_top(0.0)` without
+    /// disturbing any existing vertical or horizontal sticky constraint, and tag its virtual
+    /// sticky nesting `depth`.
+    #[inline]
+    pub(crate) fn ensure_top_with_depth(&mut self, depth: u8) {
+        match &mut self.y {
+            Some(y) => {
+                if y.edge == StickyEdge::Top {
+                    y.depth = depth;
+                }
+            }
+            None => {
+                self.y = Some(StickyY { edge: StickyEdge::Top, inset: 0.0, tail: false, depth });
+            }
         }
     }
 }
@@ -123,7 +142,7 @@ impl El {
     /// Cached subtrees containing sticky elements draw live rather than baking their shifts.
     pub fn sticky_top(mut self, inset: f32) -> Self {
         let s = self.cold_mut().sticky.get_or_insert_with(Default::default);
-        s.y = Some(StickyY { edge: StickyEdge::Top, inset: finite_inset(inset), tail: false });
+        s.y = Some(StickyY { edge: StickyEdge::Top, inset: finite_inset(inset), tail: false, depth: 0 });
         self
     }
     /// [`El::sticky_top`] held with only its bottom `show` points in view: an item page's header
@@ -134,7 +153,7 @@ impl El {
     /// [`El::sticky_right`].
     pub fn sticky_top_showing(mut self, show: f32) -> Self {
         let s = self.cold_mut().sticky.get_or_insert_with(Default::default);
-        s.y = Some(StickyY { edge: StickyEdge::Top, inset: finite_inset(show), tail: true });
+        s.y = Some(StickyY { edge: StickyEdge::Top, inset: finite_inset(show), tail: true, depth: 0 });
         self
     }
     /// [`El::sticky_top`] against the viewport's bottom edge: held `inset` points above it while
@@ -142,7 +161,7 @@ impl El {
     /// Combines independently with [`El::sticky_left`] or [`El::sticky_right`].
     pub fn sticky_bottom(mut self, inset: f32) -> Self {
         let s = self.cold_mut().sticky.get_or_insert_with(Default::default);
-        s.y = Some(StickyY { edge: StickyEdge::Bottom, inset: finite_inset(inset), tail: false });
+        s.y = Some(StickyY { edge: StickyEdge::Bottom, inset: finite_inset(inset), tail: false, depth: 0 });
         self
     }
     /// Hold this element `inset` points from the start edge (left in LTR, mirrored to right under

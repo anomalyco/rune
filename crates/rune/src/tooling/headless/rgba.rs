@@ -106,7 +106,7 @@ pub struct LinearRgbaFrame {
     /// Uncompressed raw GPU texture readback bytes in [`Self::format`].
     pub raw_bytes: Vec<u8>,
     /// GPU texture format of [`Self::raw_bytes`].
-    pub format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
 }
 
 impl LinearRgbaFrame {
@@ -153,11 +153,11 @@ pub enum HeadlessPixelFormat {
 impl HeadlessPixelFormat {
     /// Underlying [`wgpu::TextureFormat`] for the offscreen render target.
     #[inline]
-    pub const fn texture_format(self) -> wgpu::TextureFormat {
+    pub const fn texture_format(self) -> rune_gpu::TextureFormat {
         match self {
             Self::SrgbRgba8 => OFFSCREEN_FORMAT,
             Self::LinearBlendSrgbRgba8 => OFFSCREEN_FORMAT_LINEAR,
-            Self::LinearRgba16F => wgpu::TextureFormat::Rgba16Float,
+            Self::LinearRgba16F => rune_gpu::TextureFormat::Rgba16Float,
         }
     }
 
@@ -326,9 +326,9 @@ fn not_finite_positive_err(field: &str, got: &dyn std::fmt::Display) -> String {
 
 /// Decodes raw offscreen readback bytes from `format` into linear-light `f32` RGBA channels.
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-pub(super) fn decode_raw_to_linear_f32(raw: &[u8], format: wgpu::TextureFormat) -> Vec<f32> {
+pub(super) fn decode_raw_to_linear_f32(raw: &[u8], format: rune_gpu::TextureFormat) -> Vec<f32> {
     match format {
-        wgpu::TextureFormat::Rgba16Float => {
+        rune_gpu::TextureFormat::Rgba16Float => {
             let mut out = Vec::with_capacity((raw.len() / 8) * 4);
             for px in raw.as_chunks::<8>().0 {
                 out.push(crate::render::f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]])));
@@ -338,7 +338,7 @@ pub(super) fn decode_raw_to_linear_f32(raw: &[u8], format: wgpu::TextureFormat) 
             }
             out
         }
-        wgpu::TextureFormat::Rgb10a2Unorm => {
+        rune_gpu::TextureFormat::Rgb10a2Unorm => {
             let mut out = Vec::with_capacity(raw.len());
             for px in raw.as_chunks::<4>().0 {
                 let v = u32::from_le_bytes(*px);
@@ -349,7 +349,7 @@ pub(super) fn decode_raw_to_linear_f32(raw: &[u8], format: wgpu::TextureFormat) 
             }
             out
         }
-        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+        rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb => {
             let mut out = Vec::with_capacity(raw.len());
             for px in raw.as_chunks::<4>().0 {
                 out.push(crate::color::srgb_decode(f32::from(px[2]) / 255.0));

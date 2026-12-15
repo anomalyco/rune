@@ -55,7 +55,7 @@ pub(crate) trait Member {
     fn shadow(&self) -> bool;
     /// True when this window renders premultiplied sRGB bytes into `Slot::srgb_blend_view`.
     fn srgb_blend(&self) -> bool { true }
-    fn features(&self) -> wgpu::Features;
+    fn features(&self) -> rune_gpu::Features;
     fn take_initial_gpu(&mut self) -> Option<Arc<Gpu>> { None }
     fn take_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::FrameSink>> { None }
     /// Its first frame: where it opens on `desktop` when it has no position.
@@ -113,7 +113,7 @@ pub(crate) trait Member {
     fn backdrop_dark(&self) -> Option<bool>;
     fn tree(&self, t: f64) -> Value;
     fn trace(&mut self, trace: &mut Trace, t_ms: f64, cpu_ms: f64);
-    fn summary(&mut self, device: &wgpu::Device) -> Option<String>;
+    fn summary(&mut self, device: &rune_gpu::Device) -> Option<String>;
 }
 
 type DesktopRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
@@ -134,10 +134,10 @@ pub(super) trait DesktopApp {
     fn has_pending_shared_windows(&self) -> bool;
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn has_compositor(&self) -> bool;
-    fn compositor_features(&self) -> wgpu::Features;
+    fn compositor_features(&self) -> rune_gpu::Features;
     fn render_compositor(&mut self, args: DesktopRenderArgs<'_>) -> bool;
     fn drop_compositor(&mut self);
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String>;
     #[cfg(test)]
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
@@ -235,8 +235,8 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
         self.rt.take_pending_shared_windows(Arc::new(|| {}), self.shared_defaults.as_ref(), from_handle)
     }
     fn has_compositor(&self) -> bool { self.comp.is_some() }
-    fn compositor_features(&self) -> wgpu::Features {
-        self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
+    fn compositor_features(&self) -> rune_gpu::Features {
+        self.comp.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
     fn render_compositor(&mut self, args: DesktopRenderArgs<'_>) -> bool {
         let Some(comp) = self.comp.as_deref_mut() else { return false };
@@ -247,7 +247,7 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
             c.release_gpu();
         }
     }
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))
     }
     #[cfg(test)]

@@ -194,7 +194,7 @@ fn dirty_under_dcomp_waits_once_and_commits_only_when_submission_finishes_live()
             ok_wait.wait_submission_live(
                 || {
                     polls.set(polls.get() + 1);
-                    Ok(wgpu::PollStatus::WaitSucceeded)
+                    Ok(rune_gpu::PollStatus::WaitSucceeded)
                 },
                 || lost,
             )
@@ -234,14 +234,14 @@ fn frame_idle_wait_cross_memoizes_full_device_and_submission_waits() {
     assert!(after_live_ok.wait_live(
         || {
             live_polls.set(live_polls.get() + 1);
-            Ok(wgpu::PollStatus::QueueEmpty)
+            Ok(rune_gpu::PollStatus::QueueEmpty)
         },
         || false,
     ));
     assert!(after_live_ok.wait_submission_live(
         || {
             sub_polls.set(sub_polls.get() + 1);
-            Ok(wgpu::PollStatus::WaitSucceeded)
+            Ok(rune_gpu::PollStatus::WaitSucceeded)
         },
         || false,
     ));
@@ -249,7 +249,7 @@ fn frame_idle_wait_cross_memoizes_full_device_and_submission_waits() {
         !after_live_ok.wait_submission_live(
             || {
                 sub_polls.set(sub_polls.get() + 1);
-                Ok(wgpu::PollStatus::WaitSucceeded)
+                Ok(rune_gpu::PollStatus::WaitSucceeded)
             },
             || true,
         ),
@@ -265,7 +265,7 @@ fn frame_idle_wait_cross_memoizes_full_device_and_submission_waits() {
     assert!(!after_live_err.wait_submission_live(
         || {
             sub_after_err.set(sub_after_err.get() + 1);
-            Ok(wgpu::PollStatus::WaitSucceeded)
+            Ok(rune_gpu::PollStatus::WaitSucceeded)
         },
         || false,
     ));
@@ -278,21 +278,21 @@ fn frame_idle_wait_cross_memoizes_full_device_and_submission_waits() {
     assert!(sub_then_live.wait_submission_live(
         || {
             s_polls.set(s_polls.get() + 1);
-            Ok(wgpu::PollStatus::WaitSucceeded)
+            Ok(rune_gpu::PollStatus::WaitSucceeded)
         },
         || false,
     ));
     assert!(sub_then_live.wait_live(
         || {
             l_polls.set(l_polls.get() + 1);
-            Ok(wgpu::PollStatus::QueueEmpty)
+            Ok(rune_gpu::PollStatus::QueueEmpty)
         },
         || false,
     ));
     assert!(sub_then_live.wait_live(
         || {
             l_polls.set(l_polls.get() + 1);
-            Ok(wgpu::PollStatus::QueueEmpty)
+            Ok(rune_gpu::PollStatus::QueueEmpty)
         },
         || false,
     ));
@@ -313,7 +313,7 @@ fn frame_idle_wait_cross_memoizes_full_device_and_submission_waits() {
     assert!(!sub_err_then_live.wait_live(
         || {
             le_polls.set(le_polls.get() + 1);
-            Ok(wgpu::PollStatus::QueueEmpty)
+            Ok(rune_gpu::PollStatus::QueueEmpty)
         },
         || false,
     ));
@@ -328,14 +328,14 @@ fn frame_idle_wait_cross_memoizes_full_device_and_submission_waits() {
     assert!(!sub_ok_then_lost.wait_submission_live(
         || {
             lost_sub_polls.set(lost_sub_polls.get() + 1);
-            Ok(wgpu::PollStatus::WaitSucceeded)
+            Ok(rune_gpu::PollStatus::WaitSucceeded)
         },
         || true,
     ));
     assert!(!sub_ok_then_lost.wait_live(
         || {
             lost_live_polls.set(lost_live_polls.get() + 1);
-            Ok(wgpu::PollStatus::QueueEmpty)
+            Ok(rune_gpu::PollStatus::QueueEmpty)
         },
         || false,
     ));
@@ -354,17 +354,17 @@ fn dirty_under_dcomp_waits_for_live_wgpu_submission_index() {
     }
     let gpu = crate::render::Gpu::try_for_display(
         crate::render::Gpu::wgpu_instance(),
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
     )
     .expect("display wgpu device");
 
     let enc1 = gpu
         .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("under-dcomp-sub1") });
+        .create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: Some("under-dcomp-sub1") });
     let sub1 = gpu.queue.submit([enc1.finish()]);
     let enc2 = gpu
         .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("under-dcomp-sub2") });
+        .create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: Some("under-dcomp-sub2") });
     let _sub2 = gpu.queue.submit([enc2.finish()]);
 
     let mut wait = FrameIdleWait::default();
@@ -376,7 +376,7 @@ fn dirty_under_dcomp_waits_for_live_wgpu_submission_index() {
                 polls.set(polls.get() + 1);
                 rune_gpu::health::poll(
                     &gpu.device,
-                    wgpu::PollType::Wait {
+                    rune_gpu::PollType::Wait {
                         submission_index: Some(sub1.clone()),
                         timeout: None,
                     },
@@ -390,7 +390,7 @@ fn dirty_under_dcomp_waits_for_live_wgpu_submission_index() {
 
     // Full-device wait after the targeted submission wait drains the remaining queue cleanly.
     assert!(wait.wait_live(
-        || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+        || rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()),
         || gpu.is_lost(),
     ));
 }

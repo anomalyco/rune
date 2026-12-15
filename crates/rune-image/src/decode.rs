@@ -231,9 +231,7 @@ fn decode_jobs() {
                 };
                 match outcome {
                     crate::image::DecodeOutcome::Decoded(decoded) => {
-                        if Image::new(state).finish_from_worker(decoded) {
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
-                        }
+                        Image::new(state).finish_from_worker(decoded, &job.waker);
                     }
                     crate::image::DecodeOutcome::Followed(canonical) => {
                         enum AttachState { Decoding, AwaitingTail, Done }
@@ -256,12 +254,10 @@ fn decode_jobs() {
                         match attach {
                             AttachState::Decoding => {}
                             AttachState::AwaitingTail => {
-                                Image::new(state).populate_decoded_from_canonical(&canonical);
+                                Image::new(state).populate_decoded_from_canonical(&canonical, true);
                             }
                             AttachState::Done => {
-                                if Image::new(state).finish_from_canonical(&canonical) {
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
-                                }
+                                Image::new(state).finish_from_canonical(&canonical, Some(&job.waker));
                             }
                         }
                     }

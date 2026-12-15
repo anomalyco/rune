@@ -449,10 +449,10 @@ fn sample_desktop_settle_grid(
         not(target_os = "android")
     ),
 ))]
-const fn present_mode_vsync_enabled(mode: wgpu::PresentMode) -> bool {
+const fn present_mode_vsync_enabled(mode: rune_gpu::PresentMode) -> bool {
     !matches!(
         mode,
-        wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+        rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate
     )
 }
 

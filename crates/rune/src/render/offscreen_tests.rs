@@ -3,22 +3,22 @@ use crate::render::{Gpu, Renderer};
 use crate::{Color, Env, Runtime, el};
 
 fn make_texture(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     width: u32,
     height: u32,
-    format: wgpu::TextureFormat,
-    usage: wgpu::TextureUsages,
-) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
+    format: rune_gpu::TextureFormat,
+    usage: rune_gpu::TextureUsages,
+) -> rune_gpu::Texture {
+    device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("offscreen-from-texture-test"),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width,
             height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
         usage,
         view_formats: &[],
@@ -31,12 +31,12 @@ fn from_texture_skips_readback_across_capture_formats_and_runs_before_submit() {
         return;
     };
     let formats = [
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        wgpu::TextureFormat::Rgb10a2Unorm,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8UnormSrgb,
+        rune_gpu::TextureFormat::Bgra8Unorm,
+        rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        rune_gpu::TextureFormat::Rgb10a2Unorm,
+        rune_gpu::TextureFormat::Rgba16Float,
     ];
     for format in formats {
         let tex = make_texture(
@@ -44,7 +44,7 @@ fn from_texture_skips_readback_across_capture_formats_and_runs_before_submit() {
             16,
             12,
             format,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         );
         let target = Offscreen::from_texture(tex);
         assert!(
@@ -89,7 +89,7 @@ fn from_texture_skips_readback_across_capture_formats_and_runs_before_submit() {
         // Reuse the same GPU target across a second frame without readback.
         rt.frame(1.0 / 60.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-        rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).unwrap();
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).unwrap();
         let returned = target.into_texture();
         assert_eq!(returned.format(), format);
     }
@@ -100,13 +100,13 @@ fn from_texture_with_readback_reads_rendered_pixels_including_10bit_and_f16() {
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
-    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+    let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
 
     // Rgba8Unorm (sRGB-encoded blending by default)
-    let tex8 = make_texture(&gpu.device, 8, 8, wgpu::TextureFormat::Rgba8Unorm, usage);
+    let tex8 = make_texture(&gpu.device, 8, 8, rune_gpu::TextureFormat::Rgba8Unorm, usage);
     let target8 = Offscreen::from_texture(tex8).with_readback(&gpu.device);
     assert!(target8.has_readback());
-    let mut r8 = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut r8 = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
     let mut rt8 = Runtime::new(
         (),
         |_: &(), _| {
@@ -135,9 +135,9 @@ fn from_texture_with_readback_reads_rendered_pixels_including_10bit_and_f16() {
     assert_eq!(px8[3], 255);
 
     // Rgb10a2Unorm (linear light blending by default)
-    let tex10 = make_texture(&gpu.device, 8, 8, wgpu::TextureFormat::Rgb10a2Unorm, usage);
+    let tex10 = make_texture(&gpu.device, 8, 8, rune_gpu::TextureFormat::Rgb10a2Unorm, usage);
     let target10 = Offscreen::from_texture(tex10).with_readback(&gpu.device);
-    let mut r10 = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgb10a2Unorm);
+    let mut r10 = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgb10a2Unorm);
     assert!(
         !r10.srgb_blend(),
         "Rgb10a2Unorm defaults to linear-light blending"
@@ -171,9 +171,9 @@ fn from_texture_with_readback_reads_rendered_pixels_including_10bit_and_f16() {
     assert_eq!((packed >> 30) & 0x3, 3, "alpha full scale");
 
     // Rgba16Float (8 bytes per pixel, linear extended sRGB preserving wide-gamut P3 red)
-    let tex16 = make_texture(&gpu.device, 8, 8, wgpu::TextureFormat::Rgba16Float, usage);
+    let tex16 = make_texture(&gpu.device, 8, 8, rune_gpu::TextureFormat::Rgba16Float, usage);
     let target16 = Offscreen::from_texture(tex16).with_readback(&gpu.device);
-    let mut r16 = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    let mut r16 = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
     assert!(
         !r16.srgb_blend(),
         "Rgba16Float defaults to linear-light blending"
@@ -210,8 +210,8 @@ fn from_texture_without_readback_panics_cleanly_on_read() {
         &gpu.device,
         4,
         4,
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     );
     let target = Offscreen::from_texture(tex);
     let err =
@@ -231,8 +231,8 @@ fn from_texture_rejects_missing_render_attachment_usage() {
         &gpu.device,
         4,
         4,
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureUsages::COPY_SRC,
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureUsages::COPY_SRC,
     );
     let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Offscreen::from_texture(tex)
@@ -252,11 +252,11 @@ fn from_texture_without_copy_src_rejects_frame_capture_without_wgpu_error() {
         &gpu.device,
         16,
         16,
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     );
     let target = Offscreen::from_texture(tex);
-    let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
     let mut rt = Runtime::new(
         None::<bool>,
         |_: &Option<bool>, _| el().w_full().h_full().fill(Color::WHITE),

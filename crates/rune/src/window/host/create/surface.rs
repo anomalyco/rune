@@ -120,7 +120,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         let (target_plan, mut fresh_handover, visual) = {
             let policy = Gpu::env_fallback_policy();
-            let env_swapchain = wgpu::Dx12SwapchainKind::from_env();
+            let env_swapchain = rune_gpu::Dx12SwapchainKind::from_env();
             let swapchain_kind = Gpu::dx12_swapchain_kind();
             let desired_handover = super::gpu::dcomp_handover_plan(
                 transparent,
@@ -193,17 +193,17 @@ impl Host {
         let frame_latency = crate::window::window_frame_latency(self.frame_latency, &window);
         let frame_callback_paced = self.wayland;
         let client_frame = self.client_frame(&window);
-        let make_surface = |instance: &wgpu::Instance| {
+        let make_surface = |instance: &rune_gpu::Instance| {
             #[cfg(target_os = "windows")]
             if let Some(visual) = visual {
                 // SAFETY: the window or `fresh_handover` keeps the visual's `Handover` alive as
                 // long as this surface.
-                return unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual)) }.map_err(|e| e.to_string());
+                return unsafe { instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::CompositionVisual(visual)) }.map_err(|e| e.to_string());
             }
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
         let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, present_mode, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
-        let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| {
+        let setup_surface = |gpu: &Gpu, surface: &rune_gpu::Surface<'_>, prewarmed: Option<Renderer>| {
             let size = drawable_size(prev, raw_size, max_surface_dim(Some(gpu)));
             let (config, ()) = configure_surface(
                 gpu, surface, size, &params, "the GPU adapter can't present to this window",
@@ -228,7 +228,7 @@ impl Host {
                     if should_fallback_reattach_to_warp_hwnd(
                         transparent,
                         Gpu::env_fallback_policy(),
-                        wgpu::Dx12SwapchainKind::from_env(),
+                        rune_gpu::Dx12SwapchainKind::from_env(),
                         visual.is_some(),
                         &gpu.adapter.get_info(),
                     ) {
@@ -306,7 +306,7 @@ impl Host {
         self.meter.configured();
         let gpu = Arc::new(gpu);
         // A surface that fell back to opaque draws an opaque window, as the first one did.
-        self.app.rt_mut().transparent = transparent && config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
+        self.app.rt_mut().transparent = transparent && config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque;
         let effective_srgb_blend = effective_srgb_blend_for_config(&config, srgb_blend);
         if effective_srgb_blend != srgb_blend {
             self.app.rt_mut().set_srgb_blend(effective_srgb_blend);
@@ -396,7 +396,7 @@ impl Host {
             w.surface_ok = false;
             return Err("the window's DirectComposition device was lost".into());
         }
-        let alpha = if premultiplied { wgpu::CompositeAlphaMode::PreMultiplied } else { wgpu::CompositeAlphaMode::Opaque };
+        let alpha = if premultiplied { rune_gpu::CompositeAlphaMode::PreMultiplied } else { rune_gpu::CompositeAlphaMode::Opaque };
         if w.config.alpha_mode == alpha {
             return Ok(false);
         }
@@ -415,7 +415,7 @@ impl Host {
         let meter = &mut self.meter;
         let res = (|| -> Result<bool, String> {
             // SAFETY: the window keeps the visual's `Handover` as long as it keeps this surface.
-            let surface = unsafe { gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual)) }.map_err(|e| e.to_string())?;
+            let surface = unsafe { gpu.instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::CompositionVisual(visual)) }.map_err(|e| e.to_string())?;
             let mut config = w.config.clone();
             config.alpha_mode = alpha;
             configure(&surface, gpu, &config)?;
@@ -523,7 +523,7 @@ impl Host {
         match self.reattach(mode) {
             Ok(()) => {
                 let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
-                let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu);
+                let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == rune_gpu::DeviceType::Cpu);
                 if let Some(w) = self.win.as_mut() {
                     w.backoff_step(BackoffEvent::Lapsed);
                     if on_software { w.surface_retries.note_software(); }
@@ -600,17 +600,17 @@ impl Host {
 pub(crate) fn alpha_mode(
     transparent: bool,
     client_frame: bool,
-    supports: Option<wgpu::CompositeAlphaMode>,
-) -> wgpu::CompositeAlphaMode {
+    supports: Option<rune_gpu::CompositeAlphaMode>,
+) -> rune_gpu::CompositeAlphaMode {
     if transparent {
-        return supports.unwrap_or(wgpu::CompositeAlphaMode::Opaque);
+        return supports.unwrap_or(rune_gpu::CompositeAlphaMode::Opaque);
     }
     if !client_frame {
-        return wgpu::CompositeAlphaMode::Opaque;
+        return rune_gpu::CompositeAlphaMode::Opaque;
     }
     match supports {
-        Some(wgpu::CompositeAlphaMode::PreMultiplied) => wgpu::CompositeAlphaMode::PreMultiplied,
-        _ => wgpu::CompositeAlphaMode::Opaque,
+        Some(rune_gpu::CompositeAlphaMode::PreMultiplied) => rune_gpu::CompositeAlphaMode::PreMultiplied,
+        _ => rune_gpu::CompositeAlphaMode::Opaque,
     }
 }
 
@@ -670,11 +670,11 @@ pub(in crate::window) fn apply_reattach_failure_render_tier(
 /// `alpha_mode` for a transparent window or one with a client-side frame; on Windows, an opaque
 /// window's mode is the VRR guard's (`handover::vrr_alpha_mode`).
 pub(in crate::window::host) fn set_window_alpha(
-    config: &mut wgpu::SurfaceConfiguration,
+    config: &mut rune_gpu::SurfaceConfiguration,
     gpu: &Gpu,
     transparent: bool,
     client_frame: bool,
-    translucent: Option<wgpu::CompositeAlphaMode>,
+    translucent: Option<rune_gpu::CompositeAlphaMode>,
 ) {
     if transparent || client_frame {
         config.alpha_mode = alpha_mode(transparent, client_frame, translucent);
