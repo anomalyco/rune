@@ -954,3 +954,40 @@ fn unmount_survives_same_id_remount_and_multi_commit_closure_refresh_before_deli
     );
     assert!(!rrt.core().mounts_pending() && !rrt.stale() && rrt.wake_deadline().is_none());
 }
+
+#[test]
+fn paired_mount_unmount_created_at_round_cap_and_removed_before_mount_fires_neither() {
+    #[derive(Default)]
+    struct S { depth: usize, show_tail: bool, log: Vec<&'static str> }
+    let view = |s: &S, _: &mut Cx<S>| {
+        let mut root = col().size(200.0, 200.0);
+        for step in 0..=s.depth.min(4) {
+            root = root.child(
+                el().key(format!("cap-{step}")).size(20.0, 20.0).on_mount(move |s: &mut S, _| {
+                    if step < 4 { s.depth = s.depth.max(step + 1); }
+                    if step == 3 { s.show_tail = true; }
+                }),
+            );
+        }
+        if s.show_tail {
+            root = root.child(
+                el().key("tail").size(20.0, 20.0)
+                    .on_mount(|s: &mut S, _| s.log.push("+tail"))
+                    .on_unmount(|s: &mut S, _| s.log.push("-tail")),
+            );
+        }
+        root
+    };
+    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::default());
+    // Frame 1 exhausts MAX_MOUNT_ROUNDS (steps 0..=3); round 4 mounts `tail` without firing its on_mount.
+    rt.frame(0.0);
+    assert!(rt.state.show_tail && rt.state.log.is_empty(), "tail on_mount deferred at round cap");
+    assert!(rt.commit.unmount_armed_empty(), "tail on_unmount must stay unarmed until on_mount fires");
+
+    // Removing `tail` before its deferred on_mount ever delivers must fire NEITHER on_mount NOR on_unmount.
+    rt.state.show_tail = false;
+    rt.commit(&Tx { commit: Commit::Instant, ..Tx::default() });
+    assert!(!rt.commit.has_pending_unmounts(), "unmounted-before-mount node queues no on_unmount");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.log.is_empty(), "neither on_mount nor on_unmount may fire: {:?}", rt.state.log);
+}

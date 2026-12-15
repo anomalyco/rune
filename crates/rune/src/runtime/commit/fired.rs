@@ -274,6 +274,11 @@ impl CommitState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn insert_unmount_armed(&mut self, id: NodeId, armed: ArmedUnmount) {
+        self.unmount_armed.insert_in_place(id, armed)
+    }
+
+    #[inline]
     pub(in crate::runtime) fn has_pending_unmounts(&self) -> bool {
         !self.pending_unmounts.is_empty()
     }

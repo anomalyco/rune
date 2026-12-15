@@ -11,6 +11,7 @@ struct LifecycleCall {
     local_only: bool,
     key: types::NodeKey,
     path: types::NodePath,
+    arm_unmount: Option<(NodeId, commit::ArmedUnmount)>,
 }
 
 impl RuntimeCore {
@@ -50,23 +51,28 @@ impl RuntimeCore {
         let (mut prev_armed, mut next_armed) = self.commit.take_unmount_armed();
         if self.tree.has_unmount {
             for (i, n) in self.tree.nodes.iter().enumerate() {
-                let Some(f) = n.handlers.get().and_then(|h| h.on_unmount.clone()) else {
+                let Some(h) = n.handlers.get() else {
+                    continue;
+                };
+                let Some(f) = h.on_unmount.clone() else {
                     continue;
                 };
                 if self.subtree_exiting(i) || self.subtree_unmounted(i) {
                     continue;
                 }
-                prev_armed.remove(&n.id);
-                next_armed.insert(
-                    n.id,
-                    commit::ArmedUnmount {
-                        handler: f,
-                        local_only: self.is_node_local_only(i),
-                        order: i,
-                        key: n.key.clone(),
-                        path: n.path.clone(),
-                    },
-                );
+                let was_armed = prev_armed.remove(&n.id).is_some();
+                if was_armed || h.on_mount.is_none() || self.commit.is_mount_seen(n.id) {
+                    next_armed.insert(
+                        n.id,
+                        commit::ArmedUnmount {
+                            handler: f,
+                            local_only: self.is_node_local_only(i),
+                            order: i,
+                            key: n.key.clone(),
+                            path: n.path.clone(),
+                        },
+                    );
+                }
             }
         }
         if self.commit.panic.is_panicked() {
@@ -144,7 +150,10 @@ impl RuntimeCore {
             let mut mounts_to_fire = Vec::new();
             if self.tree.has_mount {
                 for (i, n) in self.tree.nodes.iter().enumerate() {
-                    let Some(f) = n.handlers.get().and_then(|h| h.on_mount.clone()) else {
+                    let Some(h) = n.handlers.get() else {
+                        continue;
+                    };
+                    let Some(f) = h.on_mount.clone() else {
                         continue;
                     };
                     if self.subtree_exiting(i) || self.subtree_unmounted(i) {
@@ -152,11 +161,25 @@ impl RuntimeCore {
                     }
                     live_seen.insert(n.id);
                     if !prev_seen.contains(&n.id) {
+                        let local_only = self.is_node_local_only(i);
+                        let arm_unmount = h.on_unmount.clone().map(|uh| {
+                            (
+                                n.id,
+                                commit::ArmedUnmount {
+                                    handler: uh,
+                                    local_only,
+                                    order: i,
+                                    key: n.key.clone(),
+                                    path: n.path.clone(),
+                                },
+                            )
+                        });
                         mounts_to_fire.push(LifecycleCall {
                             handler: f,
-                            local_only: self.is_node_local_only(i),
+                            local_only,
                             key: n.key.clone(),
                             path: n.path.clone(),
+                            arm_unmount,
                         });
                     }
                 }
@@ -176,9 +199,13 @@ impl RuntimeCore {
                     local_only: a.local_only,
                     key: a.key,
                     path: a.path,
+                    arm_unmount: None,
                 })
                 .chain(mounts_to_fire);
             for call in calls {
+                if let Some((id, armed)) = call.arm_unmount {
+                    self.commit.insert_unmount_armed(id, armed);
+                }
                 let mut one = self.transaction(app);
                 let f = call.handler;
                 if self.panic_recovery_enabled() {
