@@ -2,11 +2,13 @@
 //! [`SinkDevice`](super::SinkDevice).
 //!
 //! Activates `AVAudioSession` in `AVAudioSessionCategoryPlayback` without downgrading an active
-//! `AVAudioSessionCategoryPlayAndRecord` voice session, negotiates sample rate and channel count
-//! from `AVAudioSession`, feeds `IOBufferDuration` and `outputLatency` into
-//! [`CoreAudioOutputTiming`] / [`super::coreaudio::plan_coreaudio_pool`], opens a shared
-//! [`super::apple`] `AudioQueue` output sink, and registers `NSNotificationCenter` observers for
-//! route changes, interruptions, and media-services resets (unregistered cleanly on `Drop`).
+//! `AVAudioSessionCategoryPlayAndRecord` voice session, reference-counts active playback leases so
+//! the session deactivates cleanly on final drop or open failure without disturbing voice,
+//! negotiates sample rate and channel count from `AVAudioSession`, feeds `IOBufferDuration` and
+//! `outputLatency` into [`CoreAudioOutputTiming`] / [`super::coreaudio::plan_coreaudio_pool`],
+//! opens a shared [`super::apple`] `AudioQueue` output sink, and registers `NSNotificationCenter`
+//! observers for route changes, interruptions, and media-services resets (unregistered cleanly on
+//! `Drop`).
 
 #![allow(unsafe_code)]
 
@@ -23,11 +25,17 @@ use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_foundation::{NSError, NSString};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
+use std::sync::{Mutex, PoisonError};
+
+/// `AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation`.
+const NOTIFY_OTHERS_ON_DEACTIVATION: usize = 1;
 
 /// `AVAudioSessionInterruptionTypeBegan` (`Ended` is `0`).
 const INTERRUPTION_TYPE_BEGAN: usize = 1;
 /// `AVAudioSessionInterruptionTypeEnded`.
 const INTERRUPTION_TYPE_ENDED: usize = 0;
+/// `AVAudioSessionInterruptionOptionShouldResume`.
+const INTERRUPTION_OPTION_SHOULD_RESUME: usize = 1;
 
 #[link(name = "AVFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -36,6 +44,7 @@ unsafe extern "C" {
     static AVAudioSessionModeDefault: &'static NSString;
     static AVAudioSessionInterruptionNotification: &'static NSString;
     static AVAudioSessionInterruptionTypeKey: &'static NSString;
+    static AVAudioSessionInterruptionOptionKey: &'static NSString;
     static AVAudioSessionRouteChangeNotification: &'static NSString;
     static AVAudioSessionRouteChangeReasonKey: &'static NSString;
     static AVAudioSessionMediaServicesWereResetNotification: &'static NSString;
@@ -44,9 +53,33 @@ unsafe extern "C" {
 /// Whether this backend can open real OS audio devices.
 pub(super) const IS_SUPPORTED: bool = true;
 
+/// Reference count of live iOS `AudioOutput` sinks holding a playback session activation.
+/// Serialized by a mutex so activation and final deactivation cannot interleave across opens,
+/// rebinds, and drops.
+static ACTIVE_PLAYBACK_SESSIONS: Mutex<usize> = Mutex::new(0);
+
 struct IosSessionInfo {
     timing: CoreAudioOutputTiming,
     output_channels: u16,
+}
+
+/// RAII lease on an activated iOS playback `AVAudioSession`. Deactivates the shared session with
+/// `NotifyOthersOnDeactivation` when the final lease drops (including on `AudioQueue` open
+/// failure), unless an active voice session (`PlayAndRecord`) owns the category.
+struct IosSessionLease {
+    _private: (),
+}
+
+impl Drop for IosSessionLease {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_PLAYBACK_SESSIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            deactivate_playback_session();
+        }
+    }
 }
 
 /// Owns iOS `NSNotificationCenter` observer tokens for a live `AudioQueue` output sink and
@@ -74,13 +107,22 @@ impl IosSessionObservers {
                 let sig = signal.clone();
                 let block = RcBlock::new(move |note: *mut AnyObject| {
                     let _ok = catch_unwind(AssertUnwindSafe(|| {
-                        // SAFETY: `AVAudioSessionInterruptionTypeKey` is an immutable static
-                        // `NSString` constant exported by AVFoundation.
-                        let kind =
-                            unsafe { notification_uint(note, AVAudioSessionInterruptionTypeKey) };
+                        // SAFETY: `AVAudioSessionInterruptionTypeKey` and `OptionKey` are immutable
+                        // static `NSString` constants exported by AVFoundation.
+                        let (kind, opts) = unsafe {
+                            (
+                                notification_uint(note, AVAudioSessionInterruptionTypeKey),
+                                notification_uint(note, AVAudioSessionInterruptionOptionKey)
+                                    .unwrap_or(0),
+                            )
+                        };
                         match kind {
                             Some(INTERRUPTION_TYPE_BEGAN) => sig.interruption_began(),
-                            Some(INTERRUPTION_TYPE_ENDED) => sig.interruption_ended(),
+                            Some(INTERRUPTION_TYPE_ENDED) => {
+                                sig.interruption_ended(
+                                    (opts & INTERRUPTION_OPTION_SHOULD_RESUME) != 0,
+                                );
+                            }
                             _ => {}
                         }
                     }))
@@ -94,7 +136,7 @@ impl IosSessionObservers {
             }
 
             // Route changes (headphones, AirPods, Bluetooth, AirPlay, speaker override, route
-            // config change). Ignore `CategoryChange` (`3`) to avoid rebinding on our own
+            // config change `8`). Ignore `CategoryChange` (`3`) to avoid rebinding on our own
             // `setCategory:` call.
             {
                 let sig = signal.clone();
@@ -104,7 +146,7 @@ impl IosSessionObservers {
                         // `NSString` constant exported by AVFoundation.
                         let reason =
                             unsafe { notification_uint(note, AVAudioSessionRouteChangeReasonKey) };
-                        if matches!(reason, Some(1 | 2 | 4 | 6 | 7)) {
+                        if matches!(reason, Some(1 | 2 | 4 | 6 | 8)) {
                             sig.request_rebind(RebindReason::RouteChanged);
                         }
                     }))
@@ -155,6 +197,13 @@ impl Drop for IosSessionObservers {
     }
 }
 
+/// Drops `NSNotificationCenter` observers first, then releases the refcounted `AVAudioSession`
+/// lease (after `CoreAudioSink::drop` has stopped and disposed the `AudioQueue`).
+struct IosSessionGuard {
+    _observers: IosSessionObservers,
+    _lease: IosSessionLease,
+}
+
 fn add_observer(
     center: &AnyObject,
     name: &NSString,
@@ -194,8 +243,53 @@ unsafe fn notification_uint(note: *mut AnyObject, key: &NSString) -> Option<usiz
     Some(number)
 }
 
-fn activate_and_query_session(spec: &ReopenSpec) -> Result<IosSessionInfo, AudioOutputError> {
+/// # Safety
+/// `session` must be the live `AVAudioSession.sharedInstance`.
+unsafe fn is_play_and_record_category(session: &AnyObject) -> bool {
+    // SAFETY: `category` returns the current `AVAudioSessionCategory` (`NSString`).
+    let current_category: Option<Retained<NSString>> = unsafe { msg_send![session, category] };
+    // SAFETY: `AVAudioSessionCategoryPlayAndRecord` is an immutable static `NSString` constant.
+    let play_and_record: &NSString = unsafe { AVAudioSessionCategoryPlayAndRecord };
+    match current_category.as_deref() {
+        Some(cat) => {
+            // SAFETY: Both `cat` and `play_and_record` are valid `NSString` references.
+            let eq: Bool = unsafe { msg_send![cat, isEqualToString: play_and_record] };
+            eq.as_bool()
+        }
+        None => false,
+    }
+}
+
+fn deactivate_playback_session() {
     autoreleasepool(|_| {
+        let Some(cls) = AnyClass::get(c"AVAudioSession") else {
+            return;
+        };
+        // SAFETY: `AVAudioSession.sharedInstance` is a process-lifetime singleton; avoid
+        // deactivating while a duplex voice session (`PlayAndRecord`) is active.
+        unsafe {
+            let session: Retained<AnyObject> = msg_send![cls, sharedInstance];
+            if is_play_and_record_category(&session) {
+                return;
+            }
+            let res: Result<(), Retained<NSError>> = msg_send![
+                &*session,
+                setActive: Bool::NO,
+                withOptions: NOTIFY_OTHERS_ON_DEACTIVATION,
+                error: _
+            ];
+            let _ok = res.is_ok();
+        }
+    });
+}
+
+fn activate_and_query_session(
+    spec: &ReopenSpec,
+) -> Result<(IosSessionInfo, IosSessionLease), AudioOutputError> {
+    let mut active = ACTIVE_PLAYBACK_SESSIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let info = autoreleasepool(|_| {
         let cls = AnyClass::get(c"AVAudioSession").ok_or_else(|| {
             AudioOutputError::OpenFailed("AVAudioSession class is unavailable".to_owned())
         })?;
@@ -203,16 +297,7 @@ fn activate_and_query_session(spec: &ReopenSpec) -> Result<IosSessionInfo, Audio
         // category, activation, and timing selectors match AVFAudio's Objective-C signatures.
         unsafe {
             let session: Retained<AnyObject> = msg_send![cls, sharedInstance];
-            let current_category: Option<Retained<NSString>> = msg_send![&*session, category];
-            let play_and_record: &NSString = AVAudioSessionCategoryPlayAndRecord;
-            let preserve_voice_category = match current_category.as_deref() {
-                Some(cat) => {
-                    let eq: Bool = msg_send![cat, isEqualToString: play_and_record];
-                    eq.as_bool()
-                }
-                None => false,
-            };
-            if !preserve_voice_category {
+            if !is_play_and_record_category(&session) {
                 let cat: &NSString = AVAudioSessionCategoryPlayback;
                 let mode: &NSString = AVAudioSessionModeDefault;
                 let res: Result<(), Retained<NSError>> = msg_send![
@@ -261,12 +346,15 @@ fn activate_and_query_session(spec: &ReopenSpec) -> Result<IosSessionInfo, Audio
                 output_channels,
             })
         }
-    })
+    })?;
+    *active += 1;
+    drop(active);
+    Ok((info, IosSessionLease { _private: () }))
 }
 
 /// Opens a Core Audio / AudioToolbox output queue backed by the shared iOS `AVAudioSession`.
 pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
-    let session = activate_and_query_session(spec)?;
+    let (session, lease) = activate_and_query_session(spec)?;
 
     let (mut rate, mut channels) = (spec.sample_rate, spec.channels);
     if spec.negotiate_format {
@@ -280,7 +368,11 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
         }
     }
 
-    open_audio_queue(spec, rate, channels, session.timing, |signal| {
-        Some(Box::new(IosSessionObservers::new(signal)) as Box<dyn Send>)
+    open_audio_queue(spec, rate, channels, session.timing, move |signal| {
+        let observers = IosSessionObservers::new(signal);
+        Some(Box::new(IosSessionGuard {
+            _observers: observers,
+            _lease: lease,
+        }) as Box<dyn Send>)
     })
 }

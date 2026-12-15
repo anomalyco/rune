@@ -306,16 +306,19 @@ impl Drop for DefaultOutputDeviceListener {
     fn drop(&mut self) {
         let address =
             AudioObjectPropertyAddress::global(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE);
-        // SAFETY: Removes the exact listener registered in `register_default_output_listener`
-        // before reclaiming its `Arc<QueueSignal>` allocation.
+        // SAFETY: Removes the exact listener registered in `register_default_output_listener`.
+        // Reclaim the `Arc<QueueSignal>` context only when CoreAudio confirms removal (`noErr`);
+        // if removal fails, intentionally leak it so CoreAudio never invokes a dangling pointer.
         unsafe {
-            let _ = AudioObjectRemovePropertyListener(
+            let status = AudioObjectRemovePropertyListener(
                 K_AUDIO_OBJECT_SYSTEM_OBJECT,
                 &address,
                 default_output_device_listener,
                 self.ctx.cast_mut().cast::<c_void>(),
             );
-            drop(Arc::from_raw(self.ctx));
+            if status == 0 {
+                drop(Arc::from_raw(self.ctx));
+            }
         }
     }
 }

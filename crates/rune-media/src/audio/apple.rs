@@ -26,10 +26,11 @@ use std::time::Duration;
 const K_AUDIO_HARDWARE_BAD_DEVICE_ERROR: i32 = i32::from_be_bytes(*b"!dev");
 const K_AUDIO_HARDWARE_BAD_OBJECT_ERROR: i32 = i32::from_be_bytes(*b"!obj");
 const K_AUDIO_QUEUE_ERR_INVALID_DEVICE: i32 = -66680;
+const K_AUDIO_QUEUE_ERR_QUEUE_INVALIDATED: i32 = -66671;
 #[cfg(target_os = "ios")]
 const K_AUDIO_QUEUE_ERR_CANNOT_START: i32 = -66681;
 #[cfg(target_os = "ios")]
-const K_AUDIO_QUEUE_ERR_CANNOT_START_YET: i32 = -66686;
+const K_AUDIO_QUEUE_ERR_CANNOT_START_YET: i32 = -66665;
 #[cfg(target_os = "ios")]
 const K_AV_AUDIO_SESSION_ERR_CANNOT_START_PLAYING: i32 = i32::from_be_bytes(*b"!pla");
 #[cfg(target_os = "ios")]
@@ -41,6 +42,12 @@ const DEFAULT_PUSH_BUFFER_MS: u64 = 36;
 const WAIT_TIMEOUT: Duration = Duration::from_millis(5);
 
 const REBIND_NONE: u8 = 0;
+#[cfg(target_os = "ios")]
+const INTERRUPTION_NONE: u8 = 0;
+#[cfg(target_os = "ios")]
+const INTERRUPTION_ACTIVE: u8 = 1;
+#[cfg(target_os = "ios")]
+const INTERRUPTION_HOLDING: u8 = 2;
 
 /// Platform event requesting a transparent [`SinkError::Rebind`] on the active `AudioQueue`.
 #[repr(u8)]
@@ -84,7 +91,9 @@ impl QueueSignal {
         }
         #[cfg(target_os = "ios")]
         if reason == RebindReason::MediaServicesReset {
-            self.pool.interrupted.store(false, Ordering::Release);
+            self.pool
+                .interruption_state
+                .store(INTERRUPTION_NONE, Ordering::Release);
         }
         self.pool.rebind_reason.store(reason as u8, Ordering::Release);
         self.pool.ready.notify_all();
@@ -95,19 +104,29 @@ impl QueueSignal {
         if self.pool.stopping.load(Ordering::Acquire) {
             return;
         }
-        self.pool.interrupted.store(true, Ordering::Release);
+        self.pool
+            .interruption_state
+            .store(INTERRUPTION_ACTIVE, Ordering::Release);
         self.pool.ready.notify_all();
     }
 
     #[cfg(target_os = "ios")]
-    pub(super) fn interruption_ended(&self) {
+    pub(super) fn interruption_ended(&self, should_resume: bool) {
         if self.pool.stopping.load(Ordering::Acquire) {
             return;
         }
-        self.pool.interrupted.store(false, Ordering::Release);
-        self.pool
-            .rebind_reason
-            .store(RebindReason::InterruptionEnded as u8, Ordering::Release);
+        if should_resume {
+            self.pool
+                .interruption_state
+                .store(INTERRUPTION_NONE, Ordering::Release);
+            self.pool
+                .rebind_reason
+                .store(RebindReason::InterruptionEnded as u8, Ordering::Release);
+        } else {
+            self.pool
+                .interruption_state
+                .store(INTERRUPTION_HOLDING, Ordering::Release);
+        }
         self.pool.ready.notify_all();
     }
 }
@@ -169,7 +188,7 @@ struct Pool {
     stopping: AtomicBool,
     rebind_reason: AtomicU8,
     #[cfg(target_os = "ios")]
-    interrupted: AtomicBool,
+    interruption_state: AtomicU8,
 }
 
 unsafe extern "C" fn output_callback(
@@ -220,6 +239,7 @@ fn is_rebind_osstatus(status: i32) -> bool {
         K_AUDIO_HARDWARE_BAD_DEVICE_ERROR
             | K_AUDIO_HARDWARE_BAD_OBJECT_ERROR
             | K_AUDIO_QUEUE_ERR_INVALID_DEVICE
+            | K_AUDIO_QUEUE_ERR_QUEUE_INVALIDATED
     )
 }
 
@@ -253,11 +273,10 @@ impl Drop for CoreAudioSink {
         self.pool.stopping.store(true, Ordering::Release);
         self.pool.ready.notify_all();
         self.staging = None;
-        // Unregister OS device/session observers before tearing down the AudioQueue.
-        self.observer = None;
         if !self.queue.is_null() {
             // SAFETY: Synchronous `AudioQueueStop` + `AudioQueueDispose` ensure `output_callback`
-            // cannot run again before `callback_ctx`'s `Arc` clone is released.
+            // cannot run again before `callback_ctx`'s `Arc` clone is released, and finish
+            // releasing hardware resources before platform session teardown runs.
             unsafe {
                 let _ = AudioQueueStop(self.queue, 1);
                 let _ = AudioQueueDispose(self.queue, 1);
@@ -265,6 +284,9 @@ impl Drop for CoreAudioSink {
             }
             self.queue = std::ptr::null_mut();
         }
+        // Unregister OS device/session observers and release any iOS AVAudioSession lease now
+        // that the AudioQueue has stopped and disposed cleanly.
+        self.observer = None;
     }
 }
 
@@ -272,7 +294,7 @@ impl CoreAudioSink {
     fn is_interrupted(&self) -> bool {
         #[cfg(target_os = "ios")]
         {
-            self.pool.interrupted.load(Ordering::Acquire)
+            self.pool.interruption_state.load(Ordering::Acquire) != INTERRUPTION_NONE
         }
         #[cfg(not(target_os = "ios"))]
         {
@@ -582,6 +604,23 @@ impl SinkDevice for CoreAudioSink {
         let mut g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
         g.enqueued_buffers = 0;
         g.tail.reset();
+        drop(g);
+        #[cfg(target_os = "ios")]
+        if self
+            .pool
+            .interruption_state
+            .compare_exchange(
+                INTERRUPTION_HOLDING,
+                INTERRUPTION_NONE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.pool
+                .rebind_reason
+                .store(RebindReason::InterruptionEnded as u8, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -627,7 +666,7 @@ pub(super) fn open_audio_queue(
         stopping: AtomicBool::new(false),
         rebind_reason: AtomicU8::new(REBIND_NONE),
         #[cfg(target_os = "ios")]
-        interrupted: AtomicBool::new(false),
+        interruption_state: AtomicU8::new(INTERRUPTION_NONE),
     });
     let callback_ctx = Arc::into_raw(pool.clone());
     let mut queue: *mut c_void = std::ptr::null_mut();
