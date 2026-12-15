@@ -6,6 +6,8 @@ mod wrap_rows;
 #[cfg(test)]
 mod wrap_open_tests;
 #[cfg(test)]
+mod wrap_site_tests;
+#[cfg(test)]
 mod wrap_rows_tests;
 #[cfg(test)]
 #[path = "gutter/wrap_rows_rest_tests.rs"]

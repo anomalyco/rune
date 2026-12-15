@@ -96,7 +96,8 @@ impl CodeEditor {
 
         // Compute wrap width and gutter/active-line plan only when needed.
         let lang = self.language.as_deref();
-        let site_key = self.surface.site_key(lang);
+        let model_id = self.lens.is_some().then(|| edit.model_id());
+        let base_site_key = self.surface.site_key(lang, self.highlight_key, model_id);
         let show_active_line = self.highlight_active_line && !disabled;
         let has_plan = self.surface.line_numbers || show_active_line;
         let need_source_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some();
@@ -125,6 +126,9 @@ impl CodeEditor {
         let pad_y = self.surface.pad_y;
         let explicit_wrap_width = self.surface.wrap_width;
         let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
+        let site_key = gutter_slot
+            .as_ref()
+            .map_or(base_site_key, |slot| slot.borrow_mut().claim_site_key(base_site_key));
         let consumed_wrap = has_plan || self.surface.layout_handle.is_some();
 
         let mut used_wrap_width = None;
@@ -435,6 +439,9 @@ impl CodeEditor {
         );
 
         let mut root = col().role("textbox").dir(Direction::Ltr).child(content);
+        if let Some(k_id) = self.surface.key {
+            root = root.key(k_id);
+        }
         if let Some((pending_rev, step_seq)) = syntax_pending {
             root = root.child(
                 el().key(format!("syntax-tick-{pending_rev}-{step_seq}"))
@@ -495,7 +502,8 @@ pub(super) fn attach_layout_observer(
         })
     } else if let Some(h) = layout_handle {
         el.on_layout_any(move |rect, tx| {
-            h.record_text_rect(rect, true);
+            let settled = !wrap || (rect[2].is_finite() && rect[2] > 0.0);
+            h.record_text_rect(rect, settled);
             tx.live_only();
         })
     } else {

@@ -119,7 +119,7 @@ impl<'a> CodeView<'a> {
         let pad_x = self.surface.pad_x;
         let pad_y = self.surface.pad_y;
 
-        let site_key = self.surface.site_key(self.language.as_deref());
+        let base_site_key = self.surface.site_key(self.language.as_deref(), self.highlight_key, None);
         let explicit_wrap_width = self.surface.wrap_width;
 
         let line_starts = self.line_starts.filter(|s| !s.is_empty());
@@ -144,6 +144,9 @@ impl<'a> CodeView<'a> {
             .then(|| fold_map.byte_map_with_starts(self.source, resolved_starts.as_deref().unwrap_or(&[])));
 
         let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
+        let site_key = gutter_slot
+            .as_ref()
+            .map_or(base_site_key, |slot| slot.borrow_mut().claim_site_key(base_site_key));
         let (resolved_wrap_width, wrap_confirmed, expected_gutter_w, pad_x2) = if consumed_wrap {
             let resolved = self.surface.resolve_wrap_width(
                 self.wrap,
@@ -274,6 +277,9 @@ impl<'a> CodeView<'a> {
         );
 
         let mut root = col().role("code").dir(Direction::Ltr).child(content);
+        if let Some(k_id) = self.surface.key {
+            root = root.key(k_id);
+        }
         if let Some(l) = self.surface.label.filter(|s| !s.is_empty()) {
             root = root.label(l);
         }

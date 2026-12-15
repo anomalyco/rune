@@ -34,6 +34,8 @@ fn sanitize_chrome(v: f32) -> f32 {
 
 pub(crate) struct GutterCaches {
     wrap_widths: HashMap<u64, Rc<Cell<Option<CachedWrapWidth>>>, BuildHasherDefault<rune_motion::Fx>>,
+    claim_gen: u64,
+    claimed_ordinals: HashMap<u64, u32, BuildHasherDefault<rune_motion::Fx>>,
     pub(super) wrap_rows: Budget<u64, WrapRowsBucket>,
     pub(super) active_drag: Option<ActiveGutterDrag>,
 }
@@ -42,6 +44,8 @@ impl GutterCaches {
     pub(super) fn new() -> Self {
         Self {
             wrap_widths: HashMap::default(),
+            claim_gen: 0,
+            claimed_ordinals: HashMap::default(),
             wrap_rows: Budget::per_runtime_with_gauge(WRAP_ROWS_BUDGET, &crate::syntax::SYNTAX_GAUGE),
             active_drag: None,
         }
@@ -50,11 +54,35 @@ impl GutterCaches {
     fn rest(&mut self, commit_gen: u64) {
         self.wrap_widths.retain(|_, cell| Rc::strong_count(cell) > 1);
         self.wrap_widths.shrink_to_fit();
+        self.claim_gen = 0;
+        self.claimed_ordinals.clear();
+        self.claimed_ordinals.shrink_to_fit();
         self.wrap_rows.rest_at(commit_gen);
     }
 
     pub(super) fn trim_unused(&mut self, commit_gen: u64) {
         self.wrap_rows.trim_unused_at(commit_gen);
+    }
+
+    /// Assigns a per-instance site key within the current runtime commit so sibling editors or
+    /// code views sharing one helper call site never collide in `wrap_widths`.
+    pub(crate) fn claim_site_key(&mut self, base_site: u64) -> u64 {
+        let commit_gen = rune::runtime_commit_generation();
+        if commit_gen == 0 {
+            return base_site;
+        }
+        if commit_gen != self.claim_gen {
+            self.claim_gen = commit_gen;
+            self.claimed_ordinals.clear();
+        }
+        let next = self.claimed_ordinals.entry(base_site).or_insert(0);
+        let ordinal = *next;
+        *next = next.saturating_add(1);
+        if ordinal == 0 {
+            base_site
+        } else {
+            crate::syntax::hash_of((base_site, ordinal))
+        }
     }
 
     /// Pins `site` in the wrap-width table for the lifetime of a mounted layout observer.

@@ -34,6 +34,8 @@ pub(crate) enum EditorScrollBar {
 /// Shared presentation, gutter, fold, and scroll configuration for [`CodeEditor`](super::CodeEditor) and [`CodeView`](super::CodeView).
 pub(crate) struct CodeSurfaceOpts {
     pub(crate) site: &'static Location<'static>,
+    pub(crate) key: Option<String>,
+    pub(crate) cache_key: Option<u64>,
     pub(crate) label: Option<String>,
     pub(crate) description: Option<String>,
     pub(crate) syntax_theme: Option<SyntaxTheme>,
@@ -67,6 +69,8 @@ impl CodeSurfaceOpts {
     pub(crate) fn new(site: &'static Location<'static>, rows: Option<usize>) -> Self {
         Self {
             site,
+            key: None,
+            cache_key: None,
             label: None,
             description: None,
             syntax_theme: None,
@@ -97,11 +101,15 @@ impl CodeSurfaceOpts {
         }
     }
 
-    pub(crate) fn site_key(&self, language: Option<&str>) -> u64 {
+    pub(crate) fn site_key(&self, language: Option<&str>, highlight_key: Option<u64>, model_id: Option<u64>) -> u64 {
         hash_of((
             self.site.file(),
             self.site.line(),
             self.site.column(),
+            self.key.as_deref(),
+            self.cache_key,
+            highlight_key,
+            model_id,
             self.label.as_deref(),
             language,
             self.width.map(f32::to_bits),
@@ -330,6 +338,26 @@ macro_rules! impl_code_surface_builders {
             if on {
                 self.wrap = true;
             }
+            self
+        }
+
+        /// Sets the element key on the built root [`El`](rune::El) and disambiguates per-instance
+        /// wrap-width caching when multiple instances share a call site.
+        pub fn key(mut self, key: impl Into<String>) -> Self {
+            let key = key.into();
+            self.surface.key = (!key.is_empty()).then_some(key);
+            self
+        }
+
+        /// Disambiguates per-instance wrap-width caching without changing the root element key
+        /// when multiple wrapped instances share a helper call site (for example inside
+        /// `rune::memo` splits).
+        pub fn cache_key(mut self, key: impl std::hash::Hash) -> Self {
+            let k = crate::syntax::hash_of(key);
+            self.surface.cache_key = Some(match self.surface.cache_key {
+                Some(prev) => crate::syntax::hash_of((prev, k)),
+                None => k,
+            });
             self
         }
 
