@@ -1,25 +1,64 @@
 name: android
 
 # Cross-check core crates (rune and rune-kit) and package examples/android-hello for Android.
+# Runs on Android-touching PRs and on a SHA-gated 2-hourly schedule against dev.
 on:
-  push:
-    branches: [dev]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "examples/android-*/**"
+      - "scripts/android-*"
+      - "scripts/check_android_so*"
+      - "crates/rune/src/platform/android.rs"
+      - "crates/rune/src/platform/android/**"
+      - ".github/workflows/android.yml"
+  schedule:
+    - cron: "0 */2 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          # pull_request and workflow_dispatch intentionally bypass SHA dedup so manual re-runs always execute.
+          if [ "$EVENT" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Only skip when a previous run on dev succeeded at this SHA; failed runs retry on the next 2-hourly tick.
+          last=$(gh api "repos/$REPO/actions/workflows/android.yml/runs?branch=dev&per_page=50" \
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .conclusion == \"success\")][0].head_sha // empty" || true)
+          if [ "$last" = "$SHA" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "dev is still at ${SHA:0:9}, which the last Android run already checked." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   check:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -60,6 +99,8 @@ jobs:
           --features rune/embedded-fonts,rune/accessibility,rune/tooling,rune/segmenter-dictionaries,rune/speech,rune/svg,rune/avif,rune-kit/markdown,rune-kit/mermaid
 
   apk:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
