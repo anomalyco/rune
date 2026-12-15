@@ -311,9 +311,10 @@ pub fn measure_line_heights_with(
                 }
             }
 
-            // Final chunk fits within both byte and line caps (never split right before a final
-            // trailing `\n` when the whole tail fits, so Parley emits the trailing empty line).
-            if limit == len && (!hit_line_cap || pos == len) {
+            // Final chunk fits within both byte and line caps: `lines_in_chunk` newlines produce
+            // `lines_in_chunk + 1` logical rows (including a trailing empty row), so only fold
+            // the tail when `!hit_line_cap` (`<= MAX_STREAM_CHUNK_LINES` total logical rows).
+            if limit == len && !hit_line_cap {
                 let chunk = &text[chunk_start..len];
                 let layout = shape_stream_chunk(
                     guard.0,
@@ -359,6 +360,18 @@ pub fn measure_line_heights_with(
                     if !secure {
                         guard.0.layouts.put_ephemeral(layout);
                     }
+                }
+                if nl + 1 == len {
+                    let h = stream_empty_line_height(
+                        guard.0,
+                        &mut empty_h,
+                        style,
+                        max_width,
+                        options,
+                        secure,
+                        &mut ephemeral_primed,
+                    );
+                    on_line(len..len, h);
                 }
                 chunk_start = nl + 1;
                 continue;

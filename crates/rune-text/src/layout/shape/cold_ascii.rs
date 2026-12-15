@@ -494,8 +494,8 @@ impl TextSystem {
             self.layout_cx_scratch
                 .step(crate::layout::cache::LayoutCxScratchEvent::OversizedShape);
         }
-        let (mut layout_rc, recycled_cap) = if keep == Keep::Secret {
-            (Rc::new(Layout::default()), 0)
+        let (mut layout_rc, recycled_cap, from_ephemeral) = if keep == Keep::Secret {
+            (Rc::new(Layout::default()), 0, false)
         } else {
             self.layouts.take_recycled(text.len(), keep == Keep::Owned)
         };
@@ -575,14 +575,18 @@ impl TextSystem {
         }
         layout.break_all_lines(max_width);
         if !self.plain_ascii_single_face_clean(
-            layout,
+            &layout_rc,
             plan.predicted_family_feats.as_deref(),
             false,
         ) {
+            if from_ephemeral {
+                self.layouts.put_ephemeral(layout_rc);
+            }
             return None;
         }
         #[cfg(test)]
         PLAIN_ASCII_FAST_HITS.with(|c| c.set(c.get() + 1));
+        let layout = Rc::make_mut(&mut layout_rc);
         layout.align(align, justify::alignment(false));
         let may_have_on_demand = {
             #[cfg(test)]

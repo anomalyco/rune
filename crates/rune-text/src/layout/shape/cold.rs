@@ -127,6 +127,7 @@ impl TextSystem {
             first_tab,
             style,
             scale,
+            keep,
         );
         // Parley has no tab stops and fonts draw a tab as a missing glyph (or nothing): shape it
         // as a space, one byte like the tab, so every byte range still holds. Monospace tabs
@@ -578,8 +579,8 @@ impl TextSystem {
         } else {
             Vec::new()
         };
-        let (mut layout_rc, recycled_cap) = if keep == Keep::Secret {
-            (Rc::new(Layout::default()), 0)
+        let (mut layout_rc, recycled_cap, _) = if keep == Keep::Secret {
+            (Rc::new(Layout::default()), 0, false)
         } else {
             self.layouts.take_recycled(text.len(), keep == Keep::Owned)
         };

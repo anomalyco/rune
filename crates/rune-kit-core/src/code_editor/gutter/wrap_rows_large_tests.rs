@@ -708,7 +708,7 @@ fn streaming_full_measure_matches_measure_line_metrics_across_edge_cases() {
         assert_metrics_eq(&got_bad, &oracle_bad, "mid-UTF-8 line_starts !scan_ok");
 
         // 3. CRLF + trailing empty lines spanning > 64 KiB.
-        let crlf_doc = format!("{}\r\n\r\n", (0..1_600).map(|i| format!("crlf_row_{i:04}_content_abcdefghij")).collect::<Vec<_>>().join("\r\n"));
+        let crlf_doc = format!("{}\r\n\r\n", (0..2_200).map(|i| format!("crlf_row_{i:04}_content_abcdefghij")).collect::<Vec<_>>().join("\r\n"));
         assert!(crlf_doc.len() > 65_536);
         let crlf_lines = crlf_doc.bytes().filter(|&b| b == b'\n').count() + 1;
         let got_crlf = line_metrics_per_logical_line(&crlf_doc, crlf_lines, style, None, false, None);

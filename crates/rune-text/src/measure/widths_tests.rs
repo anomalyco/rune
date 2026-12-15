@@ -66,10 +66,10 @@ fn assert_zero_ulp_parity(
         0,
         "{ctx}: streaming must not populate LayoutPool",
     );
-    assert!(
-        ts_stream.cached_layout_count() <= 1,
-        "{ctx}: cached_layout_count must stay <= 1, got {}",
+    assert_eq!(
         ts_stream.cached_layout_count(),
+        0,
+        "{ctx}: streaming must not populate TextSystem::layouts",
     );
     for _ in 0..6 {
         ts_stream.end_commit();
@@ -94,6 +94,10 @@ fn streaming_heights_match_oracle_across_breaks_empty_lines_and_oversized_bounda
         ("cr_crlf_mix", "a\r\r\nb\r\nc\r\r\n".into(), mono, None, ltr),
         ("trailing_lf", "line1\nline2\n".into(), mono, None, ltr),
         ("trailing_crlf", "line1\r\nline2\r\n".into(), mono, None, ltr),
+        ("exact_511_empty_lf", "\n".repeat(511), mono, None, ltr),
+        ("exact_512_empty_lf", "\n".repeat(512), mono, None, ltr),
+        ("exact_512_lf_lines", "a\n".repeat(512), mono, None, ltr),
+        ("exact_512_crlf_lines", "a\r\n".repeat(512), mono, None, ltr),
         ("over_512_empty_lf", "\n".repeat(600), mono, None, ltr),
         ("over_512_empty_crlf", "\r\n".repeat(520), mono, None, font_metrics),
         (

@@ -421,17 +421,19 @@ impl Cache<Rc<Layout<Ink>>> {
         &mut self,
         text_len: usize,
         allow_ephemeral: bool,
-    ) -> (Rc<Layout<Ink>>, usize) {
+    ) -> (Rc<Layout<Ink>>, usize, bool) {
         if allow_ephemeral
             && let Some(rc) = self.ephemeral.take()
         {
-            return (rc, 0);
+            return (rc, 0, true);
         }
         let want = estimate_layout_bytes(text_len);
-        self.recycle
+        let (rc, cap) = self
+            .recycle
             .as_mut()
             .and_then(|p| p.take(want))
-            .unwrap_or_else(|| (Rc::new(Layout::default()), 0))
+            .unwrap_or_else(|| (Rc::new(Layout::default()), 0));
+        (rc, cap, false)
     }
 
     #[cfg(test)]

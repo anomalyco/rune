@@ -139,19 +139,25 @@ fn code_editor_open_gutter_leaves_no_deferred_scratch_during_typing() {
     assert!(multiline.len() >= 2 * 1024 * 1024);
     run_open_type_close_check("multiline_2mib", multiline);
 
-    // 2. 512 KiB single-line fixture (below 64 short viewport lines so ParagraphLayout stays on
-    // its lazy path at line 0 and isolates gutter open measurement of the 512 KiB single line).
-    let mut single_line = String::with_capacity(512 * 1024 + 4096);
+    // 2. 512 KiB single-line fixture placed in the middle (outside both the initial viewport/head
+    // and ParagraphLayout's eager bottom 24-line tail so editor body shaping stays lazy and
+    // isolates gutter open measurement of the 512 KiB single line).
+    let mut single_line = String::with_capacity(512 * 1024 + 8192);
     for i in 0..64 {
         single_line.push_str("let header_line_");
         single_line.push_str(&i.to_string());
-        single_line.push_str(" = 0usize;
-");
+        single_line.push_str(" = 0usize;\n");
     }
     let line_start = single_line.len();
     while single_line.len() - line_start < 512 * 1024 {
         single_line.push_str("const FIELD_TOKEN_0123456789: u64 = 0xDEAD_BEEF; ");
     }
     single_line.truncate(line_start + 512 * 1024);
+    single_line.push('\n');
+    for i in 0..64 {
+        single_line.push_str("let footer_line_");
+        single_line.push_str(&i.to_string());
+        single_line.push_str(" = 0usize;\n");
+    }
     run_open_type_close_check("single_line_512kib", single_line);
 }
