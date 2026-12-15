@@ -751,7 +751,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
 
             let center = row().key([chrome_prefix.as_str(), "-bar-center"].concat()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center().px(TITLE_CLEARANCE_X).child(title_el);
-            let bar_h = self.bar_height.unwrap_or_else(|| NAV_BAR_HEIGHT + k.text_size(28.0) - 28.0);
+            let bar_h = self.bar_height.unwrap_or_else(|| k.touch_floor(NAV_BAR_HEIGHT + k.text_size(28.0) - 28.0));
             let mut band = row().key([chrome_prefix.as_str(), "-bar-row"].concat()).w_full().h(bar_h)
                 .pl(BAR_PAD_X + safe_left).pr(BAR_PAD_X + safe_right).gap(8.0).center_y()
                 .child(center)
