@@ -13,15 +13,15 @@ use crate::time::Instant;
 use crate::window::surface::Presented;
 use crate::{Color, Cx, El, Env, GesturePhase, Live, Runtime, ScrollSpec, WheelEvent, col, el};
 
-fn surface_config() -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+fn surface_config() -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 800,
         height: 600,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     }

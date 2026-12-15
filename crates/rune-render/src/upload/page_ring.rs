@@ -24,7 +24,7 @@ const MAX_SPLIT_RECTS: usize = 64;
 
 struct RingSpare {
     texture: super::ImageSlotTexture,
-    bind: wgpu::BindGroup,
+    bind: rune_gpu::BindGroup,
     bind_gen: u64,
     synced_seq: u64,
 }
@@ -64,7 +64,7 @@ impl PageTextureRing {
         self.spares.is_empty() && self.free_fences.is_empty()
     }
 
-    pub(crate) fn spares(&self) -> impl Iterator<Item = &wgpu::Texture> {
+    pub(crate) fn spares(&self) -> impl Iterator<Item = &rune_gpu::Texture> {
         self.spares.iter().map(|s| &*s.texture)
     }
 
@@ -235,20 +235,20 @@ fn subtract_all(mut rects: Vec<[u32; 4]>, cuts: &[[u32; 4]]) -> Vec<[u32; 4]> {
 #[inline]
 fn write_shared_rgba_rect(
     staging: &Staging,
-    texture: &wgpu::Texture,
+    texture: &rune_gpu::Texture,
     x: u32,
     y: u32,
     w: u32,
     h: u32,
     bytes: &[u8],
 ) {
-    let origin = wgpu::Origin3d { x, y, z: 0 };
-    let layout = wgpu::TexelCopyBufferLayout {
+    let origin = rune_gpu::Origin3d { x, y, z: 0 };
+    let layout = rune_gpu::TexelCopyBufferLayout {
         offset: 0,
         bytes_per_row: Some(w * 4),
         rows_per_image: Some(h),
     };
-    let size = wgpu::Extent3d {
+    let size = rune_gpu::Extent3d {
         width: w,
         height: h,
         depth_or_array_layers: 1,
@@ -276,7 +276,7 @@ impl Renderer {
 
     /// Seals newly freed shelf spans against each active texture's current GPU submission fence
     /// and advances `ImageAtlas` retirement serials strictly when hardware fences complete.
-    pub(super) fn poll_shared_shelf_fences(&mut self, device: &wgpu::Device, images: &mut ImageAtlas) {
+    pub(super) fn poll_shared_shelf_fences(&mut self, device: &rune_gpu::Device, images: &mut ImageAtlas) {
         rune_gpu::reap_shared_device(device);
         let len = self.images.len().min(images.pages.len());
         for index in 0..len {
@@ -333,7 +333,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn upload_shared_shelf_page(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &Staging,
         images: &mut ImageAtlas,
         index: usize,

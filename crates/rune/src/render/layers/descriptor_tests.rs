@@ -585,7 +585,7 @@ mod gpu_tests {
         assert_eq!(px_a2, expected_late_a);
 
         gpu.queue.submit([enc_b.finish()]);
-        rune_staging::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely())
+        rune_staging::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely())
             .expect("poll GPU after late submit");
         assert_eq!(late.uploads.staging(&gpu.device, &gpu.queue).lost(), 0, "submitted late encoder must not bump lost()");
 
@@ -616,7 +616,7 @@ mod gpu_tests {
         let px_ta1 = render_and_poll(&gpu, &mut trim_late, &mut trim_atlas, &target, &scene_late_a, size);
         assert_eq!(px_ta1, expected_late_a);
         gpu.queue.submit([enc_trim_b.finish()]);
-        rune_staging::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely())
+        rune_staging::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely())
             .expect("poll GPU after trim+late B submit");
         assert_eq!(trim_late.uploads.staging(&gpu.device, &gpu.queue).lost(), 0);
 

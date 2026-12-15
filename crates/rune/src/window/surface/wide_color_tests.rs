@@ -1,29 +1,29 @@
 use super::{blend_target, is_wide_color_config, select_surface_format, supports_wide_color};
 
-fn apple_metal_caps(with_extended_linear: bool) -> wgpu::SurfaceCapabilities {
-    use wgpu::TextureFormat as F;
+fn apple_metal_caps(with_extended_linear: bool) -> rune_gpu::SurfaceCapabilities {
+    use rune_gpu::TextureFormat as F;
     let formats = vec![F::Bgra8Unorm, F::Bgra8UnormSrgb, F::Rgba16Float, F::Rgb10a2Unorm];
     let format_capabilities = formats
         .iter()
         .map(|&format| {
-            let mut color_spaces = wgpu::SurfaceColorSpaces::SRGB;
+            let mut color_spaces = rune_gpu::SurfaceColorSpaces::SRGB;
             if with_extended_linear && format == F::Rgba16Float {
-                color_spaces |= wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR;
+                color_spaces |= rune_gpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR;
             }
-            wgpu::SurfaceFormatCapabilities { format, color_spaces }
+            rune_gpu::SurfaceFormatCapabilities { format, color_spaces }
         })
         .collect();
-    wgpu::SurfaceCapabilities {
+    rune_gpu::SurfaceCapabilities {
         formats,
         format_capabilities,
-        present_modes: vec![wgpu::PresentMode::Fifo],
-        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        present_modes: vec![rune_gpu::PresentMode::Fifo],
+        alpha_modes: vec![rune_gpu::CompositeAlphaMode::Opaque],
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     }
 }
 
-fn win32_dx12_scrgb_caps() -> wgpu::SurfaceCapabilities {
-    use wgpu::TextureFormat as F;
+fn win32_dx12_scrgb_caps() -> rune_gpu::SurfaceCapabilities {
+    use rune_gpu::TextureFormat as F;
     let formats = vec![
         F::Bgra8UnormSrgb,
         F::Bgra8Unorm,
@@ -36,55 +36,55 @@ fn win32_dx12_scrgb_caps() -> wgpu::SurfaceCapabilities {
         .iter()
         .map(|&format| {
             let color_spaces = match format {
-                F::Rgba16Float => wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+                F::Rgba16Float => rune_gpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
                 F::Rgb10a2Unorm => {
-                    wgpu::SurfaceColorSpaces::SRGB | wgpu::SurfaceColorSpaces::BT2100_PQ
+                    rune_gpu::SurfaceColorSpaces::SRGB | rune_gpu::SurfaceColorSpaces::BT2100_PQ
                 }
-                _ => wgpu::SurfaceColorSpaces::SRGB,
+                _ => rune_gpu::SurfaceColorSpaces::SRGB,
             };
-            wgpu::SurfaceFormatCapabilities { format, color_spaces }
+            rune_gpu::SurfaceFormatCapabilities { format, color_spaces }
         })
         .collect();
-    wgpu::SurfaceCapabilities {
+    rune_gpu::SurfaceCapabilities {
         formats,
         format_capabilities,
-        present_modes: vec![wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo],
+        present_modes: vec![rune_gpu::PresentMode::Mailbox, rune_gpu::PresentMode::Fifo],
         alpha_modes: vec![
-            wgpu::CompositeAlphaMode::Opaque,
-            wgpu::CompositeAlphaMode::PreMultiplied,
+            rune_gpu::CompositeAlphaMode::Opaque,
+            rune_gpu::CompositeAlphaMode::PreMultiplied,
         ],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST,
     }
 }
 
-fn vulkan_linux_caps(with_extended_linear: bool) -> wgpu::SurfaceCapabilities {
-    use wgpu::TextureFormat as F;
+fn vulkan_linux_caps(with_extended_linear: bool) -> rune_gpu::SurfaceCapabilities {
+    use rune_gpu::TextureFormat as F;
     let mut formats = vec![F::Bgra8UnormSrgb, F::Bgra8Unorm];
     let mut format_capabilities = vec![
-        wgpu::SurfaceFormatCapabilities {
+        rune_gpu::SurfaceFormatCapabilities {
             format: F::Bgra8UnormSrgb,
-            color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
         },
-        wgpu::SurfaceFormatCapabilities {
+        rune_gpu::SurfaceFormatCapabilities {
             format: F::Bgra8Unorm,
-            color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
         },
     ];
     if with_extended_linear {
         formats.push(F::Rgba16Float);
-        format_capabilities.push(wgpu::SurfaceFormatCapabilities {
+        format_capabilities.push(rune_gpu::SurfaceFormatCapabilities {
             format: F::Rgba16Float,
-            color_spaces: wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+            color_spaces: rune_gpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
         });
     }
-    wgpu::SurfaceCapabilities {
+    rune_gpu::SurfaceCapabilities {
         formats,
         format_capabilities,
-        present_modes: vec![wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo],
-        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        present_modes: vec![rune_gpu::PresentMode::Mailbox, rune_gpu::PresentMode::Fifo],
+        alpha_modes: vec![rune_gpu::CompositeAlphaMode::Opaque],
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     }
 }
 
@@ -97,11 +97,11 @@ fn default_wide_color_off_keeps_standard_srgb_surface_format() {
     ] {
         assert_eq!(
             select_surface_format(&caps, true, false),
-            Some((wgpu::TextureFormat::Bgra8Unorm, vec![], wgpu::SurfaceColorSpace::Auto)),
+            Some((rune_gpu::TextureFormat::Bgra8Unorm, vec![], rune_gpu::SurfaceColorSpace::Auto)),
         );
         assert_eq!(
             select_surface_format(&caps, false, false),
-            Some((wgpu::TextureFormat::Bgra8UnormSrgb, vec![], wgpu::SurfaceColorSpace::Auto)),
+            Some((rune_gpu::TextureFormat::Bgra8UnormSrgb, vec![], rune_gpu::SurfaceColorSpace::Auto)),
         );
     }
 }
@@ -120,9 +120,9 @@ fn opt_in_wide_color_selects_rgba16float_extended_linear_srgb_when_supported() {
             assert_eq!(
                 select_surface_format(&caps, srgb_blend, true),
                 Some((
-                    wgpu::TextureFormat::Rgba16Float,
+                    rune_gpu::TextureFormat::Rgba16Float,
                     vec![],
-                    wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+                    rune_gpu::SurfaceColorSpace::ExtendedSrgbLinear,
                 )),
                 "{label} srgb_blend={srgb_blend}",
             );
@@ -140,12 +140,12 @@ fn wide_color_falls_back_to_sdr_when_extended_linear_is_unsupported() {
         assert!(!supports_wide_color(&caps), "{label} must not advertise wide color");
         assert_eq!(
             select_surface_format(&caps, true, true),
-            Some((wgpu::TextureFormat::Bgra8Unorm, vec![], wgpu::SurfaceColorSpace::Auto)),
+            Some((rune_gpu::TextureFormat::Bgra8Unorm, vec![], rune_gpu::SurfaceColorSpace::Auto)),
             "{label} falls back cleanly to 8-bit non-sRGB for srgb_blend=true",
         );
         assert_eq!(
             select_surface_format(&caps, false, true),
-            Some((wgpu::TextureFormat::Bgra8UnormSrgb, vec![], wgpu::SurfaceColorSpace::Auto)),
+            Some((rune_gpu::TextureFormat::Bgra8UnormSrgb, vec![], rune_gpu::SurfaceColorSpace::Auto)),
             "{label} falls back cleanly to 8-bit sRGB for srgb_blend=false",
         );
     }
@@ -153,93 +153,93 @@ fn wide_color_falls_back_to_sdr_when_extended_linear_is_unsupported() {
 
 #[test]
 fn wide_color_falls_back_with_view_format_on_srgb_only_sdr_surface() {
-    use wgpu::TextureFormat as F;
-    let caps = wgpu::SurfaceCapabilities {
+    use rune_gpu::TextureFormat as F;
+    let caps = rune_gpu::SurfaceCapabilities {
         formats: vec![F::Rgba8UnormSrgb],
-        format_capabilities: vec![wgpu::SurfaceFormatCapabilities {
+        format_capabilities: vec![rune_gpu::SurfaceFormatCapabilities {
             format: F::Rgba8UnormSrgb,
-            color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
         }],
-        present_modes: vec![wgpu::PresentMode::Fifo],
-        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        present_modes: vec![rune_gpu::PresentMode::Fifo],
+        alpha_modes: vec![rune_gpu::CompositeAlphaMode::Opaque],
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     };
     assert!(!supports_wide_color(&caps));
     assert_eq!(
         select_surface_format(&caps, true, true),
-        Some((F::Rgba8UnormSrgb, vec![F::Rgba8Unorm], wgpu::SurfaceColorSpace::Auto)),
+        Some((F::Rgba8UnormSrgb, vec![F::Rgba8Unorm], rune_gpu::SurfaceColorSpace::Auto)),
     );
     assert_eq!(
         select_surface_format(&caps, false, true),
-        Some((F::Rgba8UnormSrgb, vec![], wgpu::SurfaceColorSpace::Auto)),
+        Some((F::Rgba8UnormSrgb, vec![], rune_gpu::SurfaceColorSpace::Auto)),
     );
 }
 
 #[test]
 fn wide_color_requires_rgba16float_with_extended_srgb_linear_in_both_lists() {
-    use wgpu::TextureFormat as F;
+    use rune_gpu::TextureFormat as F;
 
     // Non-linear / HDR-only color spaces on Rgba16Float must not trigger ExtendedSrgbLinear.
-    let non_linear_only = wgpu::SurfaceCapabilities {
+    let non_linear_only = rune_gpu::SurfaceCapabilities {
         formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm, F::Rgba16Float],
-        format_capabilities: vec![wgpu::SurfaceFormatCapabilities {
+        format_capabilities: vec![rune_gpu::SurfaceFormatCapabilities {
             format: F::Rgba16Float,
-            color_spaces: wgpu::SurfaceColorSpaces::SRGB
-                | wgpu::SurfaceColorSpaces::DISPLAY_P3
-                | wgpu::SurfaceColorSpaces::EXTENDED_SRGB
-                | wgpu::SurfaceColorSpaces::BT2100_PQ,
+            color_spaces: rune_gpu::SurfaceColorSpaces::SRGB
+                | rune_gpu::SurfaceColorSpaces::DISPLAY_P3
+                | rune_gpu::SurfaceColorSpaces::EXTENDED_SRGB
+                | rune_gpu::SurfaceColorSpaces::BT2100_PQ,
         }],
-        present_modes: vec![wgpu::PresentMode::Fifo],
-        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        present_modes: vec![rune_gpu::PresentMode::Fifo],
+        alpha_modes: vec![rune_gpu::CompositeAlphaMode::Opaque],
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     };
     assert!(!supports_wide_color(&non_linear_only));
     assert_eq!(
         select_surface_format(&non_linear_only, true, true),
-        Some((F::Bgra8Unorm, vec![], wgpu::SurfaceColorSpace::Auto)),
+        Some((F::Bgra8Unorm, vec![], rune_gpu::SurfaceColorSpace::Auto)),
     );
 
     // EXTENDED_SRGB_LINEAR on a non-Rgba16Float format must not select Rgba16Float.
-    let wrong_format = wgpu::SurfaceCapabilities {
+    let wrong_format = rune_gpu::SurfaceCapabilities {
         formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm, F::Rgb10a2Unorm],
-        format_capabilities: vec![wgpu::SurfaceFormatCapabilities {
+        format_capabilities: vec![rune_gpu::SurfaceFormatCapabilities {
             format: F::Rgb10a2Unorm,
-            color_spaces: wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+            color_spaces: rune_gpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
         }],
-        present_modes: vec![wgpu::PresentMode::Fifo],
-        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        present_modes: vec![rune_gpu::PresentMode::Fifo],
+        alpha_modes: vec![rune_gpu::CompositeAlphaMode::Opaque],
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     };
     assert!(!supports_wide_color(&wrong_format));
     assert_eq!(
         select_surface_format(&wrong_format, true, true),
-        Some((F::Bgra8Unorm, vec![], wgpu::SurfaceColorSpace::Auto)),
+        Some((F::Bgra8Unorm, vec![], rune_gpu::SurfaceColorSpace::Auto)),
     );
 
     // format_capabilities advertising Rgba16Float when absent from caps.formats falls back.
-    let missing_from_formats = wgpu::SurfaceCapabilities {
+    let missing_from_formats = rune_gpu::SurfaceCapabilities {
         formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm],
-        format_capabilities: vec![wgpu::SurfaceFormatCapabilities {
+        format_capabilities: vec![rune_gpu::SurfaceFormatCapabilities {
             format: F::Rgba16Float,
-            color_spaces: wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+            color_spaces: rune_gpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
         }],
-        present_modes: vec![wgpu::PresentMode::Fifo],
-        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        present_modes: vec![rune_gpu::PresentMode::Fifo],
+        alpha_modes: vec![rune_gpu::CompositeAlphaMode::Opaque],
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     };
     assert!(!supports_wide_color(&missing_from_formats));
     assert_eq!(
         select_surface_format(&missing_from_formats, true, true),
-        Some((F::Bgra8Unorm, vec![], wgpu::SurfaceColorSpace::Auto)),
+        Some((F::Bgra8Unorm, vec![], rune_gpu::SurfaceColorSpace::Auto)),
     );
 
     // Empty capabilities return None.
-    let empty = wgpu::SurfaceCapabilities {
+    let empty = rune_gpu::SurfaceCapabilities {
         formats: vec![],
         format_capabilities: vec![],
         present_modes: vec![],
         alpha_modes: vec![],
-        usages: wgpu::TextureUsages::empty(),
+        usages: rune_gpu::TextureUsages::empty(),
     };
     assert!(!supports_wide_color(&empty));
     assert_eq!(select_surface_format(&empty, true, true), None);
@@ -247,32 +247,32 @@ fn wide_color_requires_rgba16float_with_extended_srgb_linear_in_both_lists() {
 
 #[test]
 fn is_wide_color_config_only_matches_rgba16float_extended_linear_srgb() {
-    let base = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8Unorm,
+    let base = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8Unorm,
         width: 64,
         height: 64,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
-        color_space: wgpu::SurfaceColorSpace::Auto,
+        color_space: rune_gpu::SurfaceColorSpace::Auto,
     };
     assert!(!is_wide_color_config(&base));
-    assert!(!is_wide_color_config(&wgpu::SurfaceConfiguration {
-        format: wgpu::TextureFormat::Rgba16Float,
+    assert!(!is_wide_color_config(&rune_gpu::SurfaceConfiguration {
+        format: rune_gpu::TextureFormat::Rgba16Float,
         ..base.clone()
     }));
-    assert!(is_wide_color_config(&wgpu::SurfaceConfiguration {
-        format: wgpu::TextureFormat::Rgba16Float,
-        color_space: wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+    assert!(is_wide_color_config(&rune_gpu::SurfaceConfiguration {
+        format: rune_gpu::TextureFormat::Rgba16Float,
+        color_space: rune_gpu::SurfaceColorSpace::ExtendedSrgbLinear,
         ..base
     }));
 }
 
 #[test]
 fn blend_target_renders_through_the_unencoded_view_only_when_blending_in_srgb() {
-    use wgpu::TextureFormat as F;
+    use rune_gpu::TextureFormat as F;
     let caps = apple_metal_caps(false);
     let (srgb_surface, ..) = select_surface_format(&caps, true, false).unwrap();
     let (linear_surface, ..) = select_surface_format(&caps, false, false).unwrap();
@@ -283,62 +283,62 @@ fn blend_target_renders_through_the_unencoded_view_only_when_blending_in_srgb() 
     assert_eq!(blend_target(F::Rgba16Float, true), F::Rgba16Float);
 }
 
-fn apple_metal_caps_full() -> wgpu::SurfaceCapabilities {
-    use wgpu::TextureFormat as F;
+fn apple_metal_caps_full() -> rune_gpu::SurfaceCapabilities {
+    use rune_gpu::TextureFormat as F;
     let formats = vec![F::Bgra8Unorm, F::Bgra8UnormSrgb, F::Rgba16Float, F::Rgb10a2Unorm];
     let format_capabilities = formats
         .iter()
         .map(|&format| {
             let color_spaces = if format == F::Rgba16Float {
-                wgpu::SurfaceColorSpaces::SRGB
-                    | wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR
-                    | wgpu::SurfaceColorSpaces::EXTENDED_SRGB
+                rune_gpu::SurfaceColorSpaces::SRGB
+                    | rune_gpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR
+                    | rune_gpu::SurfaceColorSpaces::EXTENDED_SRGB
             } else {
-                wgpu::SurfaceColorSpaces::SRGB
+                rune_gpu::SurfaceColorSpaces::SRGB
             };
-            wgpu::SurfaceFormatCapabilities { format, color_spaces }
+            rune_gpu::SurfaceFormatCapabilities { format, color_spaces }
         })
         .collect();
-    wgpu::SurfaceCapabilities {
+    rune_gpu::SurfaceCapabilities {
         formats,
         format_capabilities,
-        present_modes: vec![wgpu::PresentMode::Fifo],
-        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        present_modes: vec![rune_gpu::PresentMode::Fifo],
+        alpha_modes: vec![rune_gpu::CompositeAlphaMode::Opaque],
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     }
 }
 
-fn vulkan_extended_srgb_caps(with_linear: bool, with_nonlinear: bool) -> wgpu::SurfaceCapabilities {
-    use wgpu::TextureFormat as F;
-    let mut spaces = wgpu::SurfaceColorSpaces::empty();
+fn vulkan_extended_srgb_caps(with_linear: bool, with_nonlinear: bool) -> rune_gpu::SurfaceCapabilities {
+    use rune_gpu::TextureFormat as F;
+    let mut spaces = rune_gpu::SurfaceColorSpaces::empty();
     if with_linear {
-        spaces |= wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR;
+        spaces |= rune_gpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR;
     }
     if with_nonlinear {
-        spaces |= wgpu::SurfaceColorSpaces::EXTENDED_SRGB;
+        spaces |= rune_gpu::SurfaceColorSpaces::EXTENDED_SRGB;
     }
-    wgpu::SurfaceCapabilities {
+    rune_gpu::SurfaceCapabilities {
         formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm, F::Rgba16Float],
         format_capabilities: vec![
-            wgpu::SurfaceFormatCapabilities { format: F::Bgra8UnormSrgb, color_spaces: wgpu::SurfaceColorSpaces::SRGB },
-            wgpu::SurfaceFormatCapabilities { format: F::Bgra8Unorm, color_spaces: wgpu::SurfaceColorSpaces::SRGB },
-            wgpu::SurfaceFormatCapabilities { format: F::Rgba16Float, color_spaces: spaces },
+            rune_gpu::SurfaceFormatCapabilities { format: F::Bgra8UnormSrgb, color_spaces: rune_gpu::SurfaceColorSpaces::SRGB },
+            rune_gpu::SurfaceFormatCapabilities { format: F::Bgra8Unorm, color_spaces: rune_gpu::SurfaceColorSpaces::SRGB },
+            rune_gpu::SurfaceFormatCapabilities { format: F::Rgba16Float, color_spaces: spaces },
         ],
-        present_modes: vec![wgpu::PresentMode::Fifo],
-        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        present_modes: vec![rune_gpu::PresentMode::Fifo],
+        alpha_modes: vec![rune_gpu::CompositeAlphaMode::Opaque],
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     }
 }
 
-fn make_cfg(format: wgpu::TextureFormat, color_space: wgpu::SurfaceColorSpace) -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+fn make_cfg(format: rune_gpu::TextureFormat, color_space: rune_gpu::SurfaceColorSpace) -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         format,
         width: 64,
         height: 64,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space,
     }
@@ -371,7 +371,7 @@ fn wide_color_blend_srgb_selects_extended_srgb_and_preserves_linear_default() {
         WideColorBlend, effective_srgb_blend_for_config, select_surface_format_with,
         supports_wide_color_srgb, wide_color_space_of,
     };
-    use wgpu::{SurfaceColorSpace as CS, TextureFormat as F};
+    use rune_gpu::{SurfaceColorSpace as CS, TextureFormat as F};
 
     for (label, caps) in [
         ("apple_metal", apple_metal_caps_full()),
@@ -414,7 +414,7 @@ fn wide_color_blend_srgb_fallback_and_live_reblend_matrix() {
         WideColorBlend, effective_srgb_blend_for_config, resolve_wide_color_reblend,
         select_surface_format_with, supports_wide_color_srgb,
     };
-    use wgpu::{SurfaceColorSpace as CS, TextureFormat as F};
+    use rune_gpu::{SurfaceColorSpace as CS, TextureFormat as F};
 
     // DX12 scRGB / linear-only Vulkan: falls back to linear wide-color (`srgb_blend == false`).
     let dx12 = win32_dx12_scrgb_caps();
@@ -525,11 +525,11 @@ fn offscreen_rgba16float_srgb_blend_matches_sdr_and_preserves_p3_gamut() {
 
     // 2. Wide `Rgba16Float` with `srgb_blend = true` (ExtendedSrgb gamma blending).
     let mut wide_srgb_rt = Runtime::new((), view, (w as f32, h as f32), Env::new(true, 1.0));
-    let mut wide_srgb_renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    let mut wide_srgb_renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
     assert!(!wide_srgb_renderer.srgb_blend(), "Rgba16Float defaults to linear-light blending");
     wide_srgb_renderer.set_srgb_blend(true);
     assert!(wide_srgb_renderer.srgb_blend());
-    let wide_srgb_target = Offscreen::with_format(&gpu.device, w, h, wgpu::TextureFormat::Rgba16Float);
+    let wide_srgb_target = Offscreen::with_format(&gpu.device, w, h, rune_gpu::TextureFormat::Rgba16Float);
     wide_srgb_rt.frame(0.0);
     wide_srgb_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &wide_srgb_target, &mut wide_srgb_rt);
     let wide_srgb_raw = wide_srgb_target.read(&gpu.device);
@@ -574,8 +574,8 @@ fn offscreen_rgba16float_srgb_blend_matches_sdr_and_preserves_p3_gamut() {
     // 3. Wide `Rgba16Float` with default linear-light blending (`srgb_blend = false`) stays distinct.
     let mut wide_lin_rt = Runtime::new((), view, (w as f32, h as f32), Env::new(true, 1.0));
     wide_lin_rt.set_srgb_blend(false);
-    let mut wide_lin_renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
-    let wide_lin_target = Offscreen::with_format(&gpu.device, w, h, wgpu::TextureFormat::Rgba16Float);
+    let mut wide_lin_renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    let wide_lin_target = Offscreen::with_format(&gpu.device, w, h, rune_gpu::TextureFormat::Rgba16Float);
     wide_lin_rt.frame(0.0);
     wide_lin_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &wide_lin_target, &mut wide_lin_rt);
     let lin_blend_px = sample_f16(&wide_lin_target.read(&gpu.device), 8, 8);
@@ -584,11 +584,11 @@ fn offscreen_rgba16float_srgb_blend_matches_sdr_and_preserves_p3_gamut() {
 
     // 4. Frame capture on gamma `Rgba16Float` avoids double-gamma and decodes linear P3 accurately.
     let srgb8_cap = crate::frame::capture::decode_region_to_straight_rgba_with(
-        &wide_srgb_raw, (w * 8) as usize, [8, 8, 1, 1], wgpu::TextureFormat::Rgba16Float, true,
+        &wide_srgb_raw, (w * 8) as usize, [8, 8, 1, 1], rune_gpu::TextureFormat::Rgba16Float, true,
     ).unwrap();
     assert!(srgb8_cap[0].abs_diff(sdr_blend_r) <= 1, "capture srgb8 {srgb8_cap:?} vs sdr {sdr_blend_r}");
     let lin_cap = crate::frame::capture::decode_region_to_straight_linear_with(
-        &wide_srgb_raw, (w * 8) as usize, [24, 8, 1, 1], wgpu::TextureFormat::Rgba16Float, true,
+        &wide_srgb_raw, (w * 8) as usize, [24, 8, 1, 1], rune_gpu::TextureFormat::Rgba16Float, true,
     ).unwrap();
     assert!((lin_cap[0][0] - p3_red.r).abs() < 0.005 && (lin_cap[0][1] - p3_red.g).abs() < 0.005, "lin cap: {:?}", lin_cap[0]);
 }

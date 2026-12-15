@@ -229,7 +229,7 @@ mod live {
                 _miniaturize: miniaturize_observer,
             };
             let init = CpuWinInit {
-                size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                size, scale, usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
                 has_alpha, visible, settle_reveal: (self.shown || launcher) && !built, launcher,
                 render_tier: initial_cpu_render_tier(self.effective_cpu_first(), false, false),
             };

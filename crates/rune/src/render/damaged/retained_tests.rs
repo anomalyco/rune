@@ -7,7 +7,7 @@ use crate::render::{Gpu, Renderer};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{Color, Cx, El, Env, Runtime, el};
 
-fn spec(size: (u32, u32), format: wgpu::TextureFormat, needs_blit: bool) -> RetainedSpec {
+fn spec(size: (u32, u32), format: rune_gpu::TextureFormat, needs_blit: bool) -> RetainedSpec {
     RetainedSpec { size, format, view_format: format, needs_blit }
 }
 
@@ -69,13 +69,13 @@ fn apple_tbdr_bypasses_retained_damage_above_8_mib_and_keeps_small_overlays_fast
     assert_eq!(APPLE_TBDR_SMALL_AREA_FRAMES, 8);
     assert_eq!(APPLE_TBDR_BEHIND_RELEASE_FRAMES, 16);
     assert_eq!(IS_APPLE_SILICON_TBDR, cfg!(all(target_vendor = "apple", target_arch = "aarch64")));
-    let small_popup = spec((1280, 720), wgpu::TextureFormat::Bgra8Unorm, true);
-    let exact_gate = spec((2048, 1024), wgpu::TextureFormat::Bgra8Unorm, true);
-    let macbook_air = spec((2940, 1847), wgpu::TextureFormat::Bgra8Unorm, true);
-    let macbook_pro_14 = spec((3024, 1964), wgpu::TextureFormat::Bgra8Unorm, true);
-    let uhd_4k_sdr = spec((3840, 2160), wgpu::TextureFormat::Bgra8Unorm, true);
-    let retina_5k = spec((5120, 2696), wgpu::TextureFormat::Bgra8Unorm, true);
-    let uhd_4k_hdr = spec((3840, 2160), wgpu::TextureFormat::Rgba16Float, true);
+    let small_popup = spec((1280, 720), rune_gpu::TextureFormat::Bgra8Unorm, true);
+    let exact_gate = spec((2048, 1024), rune_gpu::TextureFormat::Bgra8Unorm, true);
+    let macbook_air = spec((2940, 1847), rune_gpu::TextureFormat::Bgra8Unorm, true);
+    let macbook_pro_14 = spec((3024, 1964), rune_gpu::TextureFormat::Bgra8Unorm, true);
+    let uhd_4k_sdr = spec((3840, 2160), rune_gpu::TextureFormat::Bgra8Unorm, true);
+    let retina_5k = spec((5120, 2696), rune_gpu::TextureFormat::Bgra8Unorm, true);
+    let uhd_4k_hdr = spec((3840, 2160), rune_gpu::TextureFormat::Rgba16Float, true);
 
     assert_eq!(exact_gate.logical_bytes(), APPLE_TBDR_GATE_MIN_BYTES);
     assert!(!small_popup.exceeds_apple_tbdr_gate());
@@ -123,14 +123,14 @@ fn apple_tbdr_bypasses_retained_damage_above_8_mib_and_keeps_small_overlays_fast
 #[test]
 fn apple_tbdr_resize_above_32_mib_retires_existing_retained_texture_to_cold() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("apple-tbdr-retire-test"),
-        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
@@ -146,7 +146,7 @@ fn apple_tbdr_resize_above_32_mib_retires_existing_retained_texture_to_cold() {
     assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true).0, RetainedEffect::None);
     assert!(st.is_current());
 
-    let retina_5k = spec((5120, 2696), wgpu::TextureFormat::Bgra8Unorm, true);
+    let retina_5k = spec((5120, 2696), rune_gpu::TextureFormat::Bgra8Unorm, true);
     let (effect, retired) = st.step_with_apple_tbdr(arm(retina_5k), true);
     assert_eq!(effect, RetainedEffect::None);
     assert!(retired.is_some(), "resizing onto a 5K Apple TBDR display must retire the smaller texture");
@@ -158,14 +158,14 @@ fn apple_tbdr_resize_above_32_mib_retires_existing_retained_texture_to_cold() {
 fn retained_behind_expires_to_cold_after_threshold_and_resets_on_recovery() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let s1 = spec((64, 64), OFFSCREEN_FORMAT, false);
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("retained-behind-test"),
-        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
@@ -228,14 +228,14 @@ fn disarm_damage_clears_pending_rects_without_advancing_behind_frames() {
     let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("disarm-damage-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let tex_view = tex.create_view(&Default::default());
@@ -279,14 +279,14 @@ fn sustained_whole_frames_expire_renderer_retained_damage_texture() {
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("behind-expire-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let tex_view = tex.create_view(&Default::default());
@@ -355,20 +355,20 @@ fn sparse_boot_and_whole_frame_bursts_never_allocate_retained_damage_texture() {
     let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("baseline poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("baseline poll");
 
     #[cfg(feature = "test-gpu-counters")]
     let base_textures = gpu.device.get_internal_counters().hal.textures.read();
 
     let draw_once = |renderer: &mut Renderer, rt: &mut Runtime<u8>, arm: bool| {
-        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("defer-damage-target"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let tex_view = tex.create_view(&Default::default());
@@ -408,7 +408,7 @@ fn sparse_boot_and_whole_frame_bursts_never_allocate_retained_damage_texture() {
     }
     #[cfg(feature = "test-gpu-counters")]
     {
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("idle poll");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("idle poll");
         assert_eq!(
             gpu.device.get_internal_counters().hal.textures.read(),
             base_textures,
@@ -428,42 +428,42 @@ fn sparse_boot_and_whole_frame_bursts_never_allocate_retained_damage_texture() {
 #[test]
 fn give_back_clears_dx12_hal_shader_cache_while_keeping_pipelines_valid() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    if gpu.backend() != wgpu::Backend::Dx12 {
+    if gpu.backend() != rune_gpu::Backend::Dx12 {
         return;
     }
 
     // Compile a tiny WGSL shader into a pipeline so wgpu-hal's DX12 `shader_cache` holds entries.
-    let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let module = gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("dx12-shader-cache-test"),
-        source: wgpu::ShaderSource::Wgsl(
+        source: rune_gpu::ShaderSource::Wgsl(
             "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4(0.0, 0.0, 0.0, 1.0); } \
              @fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }"
                 .into(),
         ),
     });
-    let layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = gpu.device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("dx12-shader-cache-test-layout"),
         bind_group_layouts: &[],
         immediate_size: 0,
     });
-    let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline = gpu.device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some("dx12-shader-cache-test-pso"),
         layout: Some(&layout),
-        vertex: wgpu::VertexState {
+        vertex: rune_gpu::VertexState {
             module: &module,
             entry_point: Some("vs"),
             compilation_options: Default::default(),
             buffers: &[],
         },
-        fragment: Some(wgpu::FragmentState {
+        fragment: Some(rune_gpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
             compilation_options: Default::default(),
             targets: &[Some(OFFSCREEN_FORMAT.into())],
         }),
-        primitive: wgpu::PrimitiveState::default(),
+        primitive: rune_gpu::PrimitiveState::default(),
         depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
+        multisample: rune_gpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
     });
@@ -481,26 +481,26 @@ fn give_back_clears_dx12_hal_shader_cache_while_keeping_pipelines_valid() {
     );
 
     // Pre-eviction compiled pipeline remains valid and draws cleanly after cache eviction.
-    let rt_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let rt_tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("dx12-shader-cache-post-evict-rt"),
-        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let rt_view = rt_tex.create_view(&Default::default());
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("dx12-shader-cache-post-evict"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &rt_view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -511,35 +511,35 @@ fn give_back_clears_dx12_hal_shader_cache_while_keeping_pipelines_valid() {
         pass.draw(0..3, 0..1);
     }
     gpu.queue.submit([enc.finish()]);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("post-eviction draw");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("post-eviction draw");
 
     // Compiling a fresh WGSL shader repopulates the cache, and direct clear drains >= 2 entries (vs + fs).
-    let module2 = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let module2 = gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("dx12-shader-cache-test-2"),
-        source: wgpu::ShaderSource::Wgsl(
+        source: rune_gpu::ShaderSource::Wgsl(
             "@vertex fn vs2(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4(0.5, 0.0, 0.0, 1.0); } \
              @fragment fn fs2() -> @location(0) vec4<f32> { return vec4(0.5); }"
                 .into(),
         ),
     });
-    let _pipeline2 = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let _pipeline2 = gpu.device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some("dx12-shader-cache-test-pso-2"),
         layout: Some(&layout),
-        vertex: wgpu::VertexState {
+        vertex: rune_gpu::VertexState {
             module: &module2,
             entry_point: Some("vs2"),
             compilation_options: Default::default(),
             buffers: &[],
         },
-        fragment: Some(wgpu::FragmentState {
+        fragment: Some(rune_gpu::FragmentState {
             module: &module2,
             entry_point: Some("fs2"),
             compilation_options: Default::default(),
             targets: &[Some(OFFSCREEN_FORMAT.into())],
         }),
-        primitive: wgpu::PrimitiveState::default(),
+        primitive: rune_gpu::PrimitiveState::default(),
         depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
+        multisample: rune_gpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
     });
@@ -583,14 +583,14 @@ fn retained_state_machine_idle_and_active_trim_retire_allocated_textures() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let s1 = spec((64, 64), OFFSCREEN_FORMAT, false);
     let make_retained = || {
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("retained-trim-test"),
-            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -677,14 +677,14 @@ fn give_back_false_releases_retained_damage_on_all_platforms_and_keeps_psos_warm
     let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("idle-trim-damage-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let tex_view = tex.create_view(&Default::default());
@@ -757,14 +757,14 @@ fn trim_unused_expires_current_after_16_non_partial_frames_and_keeps_active_part
     let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("active-trim-damage-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let tex_view = tex.create_view(&Default::default());
@@ -843,7 +843,7 @@ fn trim_unused_expires_current_after_16_non_partial_frames_and_keeps_active_part
 
 #[test]
 fn apple_tbdr_large_viewport_gates_on_8_small_area_frames_and_resets_on_large_or_whole() {
-    let air = spec((2940, 1847), wgpu::TextureFormat::Bgra8Unorm, true);
+    let air = spec((2940, 1847), rune_gpu::TextureFormat::Bgra8Unorm, true);
     let viewport_px = u64::from(air.size.0) * u64::from(air.size.1);
     let exact_20_pct = viewport_px / 5;
     let over_20_pct = exact_20_pct + 1;
@@ -855,7 +855,7 @@ fn apple_tbdr_large_viewport_gates_on_8_small_area_frames_and_resets_on_large_or
 
     // AppleTbdr bypasses retained allocation on > 8 MiB targets (`APPLE_TBDR_RETAINED_MAX_BYTES`),
     // so both 4K (31.64 MiB) and 2940×1847 (20.70 MiB) stay Cold even on tiny areas.
-    let uhd_4k = spec((3840, 2160), wgpu::TextureFormat::Bgra8Unorm, true);
+    let uhd_4k = spec((3840, 2160), rune_gpu::TextureFormat::Bgra8Unorm, true);
     let mut apple_st = RetainedState::Cold;
     for _ in 0..=APPLE_TBDR_SMALL_AREA_FRAMES {
         assert_eq!(apple_st.step_with_apple_tbdr(arm_px(uhd_4k, 128), true).0, RetainedEffect::None);
@@ -916,14 +916,14 @@ fn retained_behind_threshold_releases_all_viewport_sizes_at_16_frames() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     for (height, tbdr, limit) in [(1024, false, 16), (1024, true, 16), (1025, false, 16), (1025, true, 16)] {
         // At four bytes per pixel, 2048 x 1024 is exactly 8 MiB.
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("behind-release-threshold"),
-            size: wgpu::Extent3d { width: 2048, height, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: 2048, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());

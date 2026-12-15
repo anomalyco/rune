@@ -268,14 +268,14 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
         Env::default(),
     );
 
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("gpu-res-target"),
-        size: wgpu::Extent3d { width: 200, height: 200, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 200, height: 200, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view_tex = target.create_view(&Default::default());
@@ -291,7 +291,7 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
         let mut enc = device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &view_tex, rt.clear_color());
         queue.submit([enc.finish()]);
-        rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
+        rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok();
     };
 
     // 2. Active frame: cached layer + blurred transient layer + image + backdrop blur.
@@ -340,7 +340,7 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
         let core = rt.core_mut();
         core.rest();
         renderer.give_back(true, &mut core.text.atlas.resident_caches, &core.images);
-        rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
+        rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok();
         renderer.trim_uploads();
     }
     let rested = renderer.gpu_resource_usage();
@@ -371,23 +371,23 @@ fn renderer_gpu_resource_usage_tracks_damage_copy_allocation_resize_and_release(
     rt.frame(0.0);
 
     let make_target = |w: u32, h: u32| {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("gpu-res-dmg-target"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_DST
+                | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());
         (tex, view)
     };
 
-    let draw_armed = |rt: &mut Runtime<()>, renderer: &mut Renderer, view: &wgpu::TextureView, size: (u32, u32)| {
+    let draw_armed = |rt: &mut Runtime<()>, renderer: &mut Renderer, view: &rune_gpu::TextureView, size: (u32, u32)| {
         let clear = rt.clear_color();
         {
             let core = rt.core_mut();
@@ -398,7 +398,7 @@ fn renderer_gpu_resource_usage_tracks_damage_copy_allocation_resize_and_release(
         renderer.draw(&mut enc, view, clear);
         let drawn = renderer.damage_drawn();
         renderer.submit(queue, enc);
-        rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
+        rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok();
         drawn
     };
 

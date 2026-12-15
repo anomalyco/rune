@@ -4,7 +4,7 @@ use crate::render::cpu_boot::{self, Scene, Target};
 use crate::render::{Gpu, Offscreen, Renderer};
 use crate::{Cx, El, Env, Pixels, Runtime, SurfaceFit, Tx, col, el, row, rule};
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8Unorm;
 
 fn render_gpu<S: 'static>(rt: &mut Runtime<S>, w: u32, h: u32) -> Option<Vec<u8>> {
     let gpu = Gpu::test_headless()?;

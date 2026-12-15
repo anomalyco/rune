@@ -70,7 +70,7 @@ impl Browser {
                 .running
                 .borrow()
                 .as_ref()
-                .is_some_and(|r| r.draw.gpu().is_some_and(|s| s.backend == wgpu::Backend::Gl))
+                .is_some_and(|r| r.draw.gpu().is_some_and(|s| s.backend == rune_gpu::Backend::Gl))
         {
             loss = Some(Loss::WebGl("WebGL2 context lost".into()));
         }

@@ -65,17 +65,17 @@ pub(crate) type PopupSurfaceFactory = Box<
 ///   `xdg_surface.destroy` -> `wl_surface.destroy`.
 #[allow(unsafe_code)]
 unsafe fn create_wayland_wgpu_surface(
-    instance: &wgpu::Instance,
+    instance: &rune_gpu::Instance,
     wl_display: NonNull<c_void>,
     wl_surface: NonNull<c_void>,
-) -> Option<wgpu::Surface<'static>> {
+) -> Option<rune_gpu::Surface<'static>> {
     let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(wl_display));
     let raw_window_handle = RawWindowHandle::Wayland(WaylandWindowHandle::new(wl_surface));
     // SAFETY: `wl_display` and `wl_surface` are valid live pointers on the owning UI thread, and
     // `PopupProxies::destroy` + field drop order guarantee `wgpu::Surface` is dropped (or forgotten
     // on dead display) strictly before `wl_surface.destroy` executes.
     unsafe {
-        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+        instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(raw_display_handle),
             raw_window_handle,
         })

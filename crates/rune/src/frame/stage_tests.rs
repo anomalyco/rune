@@ -885,7 +885,7 @@ fn upload_decomposes_damage_occlude_and_layers_stages_cleanly() {
     // Exercise real Renderer::prepare_ui when a headless wgpu adapter is available.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(gpu) = crate::render::Gpu::test_headless_wgpu() {
-        let mut renderer = crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+        let mut renderer = crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
         let mut rt = Runtime::new(
             (),
             |_, _| el().size(80.0, 40.0).fill(crate::Color::WHITE),

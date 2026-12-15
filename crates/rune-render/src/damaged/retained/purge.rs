@@ -57,7 +57,7 @@ pub fn mark_volatile(retained: &Retained) {
 #[inline]
 pub fn promote_with(
     retained: &mut Retained,
-    mut promote: impl FnMut(&wgpu::Texture) -> Option<PurgeableState>,
+    mut promote: impl FnMut(&rune_gpu::Texture) -> Option<PurgeableState>,
 ) -> PromoteResult {
     retained
         .hazards
@@ -77,7 +77,7 @@ pub fn promote_with(
 #[inline]
 pub(crate) fn promote_non_volatile_with(
     retained: &mut Retained,
-    promote: impl FnMut(&wgpu::Texture) -> Option<PurgeableState>,
+    promote: impl FnMut(&rune_gpu::Texture) -> Option<PurgeableState>,
 ) -> PromoteResult {
     if !retained
         .hazards
@@ -104,7 +104,7 @@ impl super::RetainedState {
     /// to `Cold` (preserving unfocused state) so purged backing storage is never sampled.
     pub fn promote_or_invalidate_with(
         &mut self,
-        promote: impl FnMut(&wgpu::Texture) -> Option<PurgeableState>,
+        promote: impl FnMut(&rune_gpu::Texture) -> Option<PurgeableState>,
     ) -> Option<Retained> {
         let purged = self
             .as_allocated_mut()

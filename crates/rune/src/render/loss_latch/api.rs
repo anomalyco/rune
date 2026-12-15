@@ -107,8 +107,8 @@ impl<S: 'static> crate::AppHandle<S> {
     /// ```
     pub fn warm_gpu_with(
         &self,
-        features: wgpu::Features,
-        prepare: impl FnOnce(&wgpu::Device) + Send + 'static,
+        features: rune_gpu::Features,
+        prepare: impl FnOnce(&rune_gpu::Device) + Send + 'static,
     ) {
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {

@@ -20,9 +20,9 @@ use crate::{Color, Cx, El, col};
 
 /// Polls Metal work to completion before and after presenting so tight test loops retire frames cleanly.
 fn draw_frame<S: 'static>(host: &mut LayerHost<S>) -> super::EmbedFrame {
-    let _ = host.core.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let _ = host.core.gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
     let frame = host.frame();
-    let _ = host.core.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let _ = host.core.gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
     frame
 }
 
@@ -68,7 +68,7 @@ fn layer_host_preserves_framebuffer_only_and_upgrades_lazily_for_backdrop_blur_o
     assert!(framebuffer_only(), "initial LayerHost surface should keep framebufferOnly = YES");
     assert_eq!(
         host.core.surface.as_ref().expect("attached").config.usage,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     );
     assert!(draw_frame(&mut host).drew);
     assert!(framebuffer_only(), "plain frame should keep framebufferOnly = YES");
@@ -80,9 +80,9 @@ fn layer_host_preserves_framebuffer_only_and_upgrades_lazily_for_backdrop_blur_o
     let caps_usages = attached.surface.get_capabilities(&host.core.gpu.adapter).usages;
     assert_eq!(
         attached.config.usage,
-        wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | (caps_usages & wgpu::TextureUsages::TEXTURE_BINDING),
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | (caps_usages & rune_gpu::TextureUsages::TEXTURE_BINDING),
     );
     assert!(!framebuffer_only(), "backdrop_blur frame requires framebufferOnly = NO");
 
@@ -95,7 +95,7 @@ fn layer_host_preserves_framebuffer_only_and_upgrades_lazily_for_backdrop_blur_o
     assert!(draw_frame(&mut host).drew);
     assert_eq!(
         host.core.surface.as_ref().expect("attached").config.usage,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     );
     assert!(framebuffer_only(), "LayerHost should restore framebufferOnly = YES after idle cooldown");
 
@@ -293,7 +293,7 @@ fn layer_host_recovers_from_simulated_gpu_loss_across_resize_and_partial_redraw_
     // 1. Live candidate-configure refusal must keep attached.config at its last live size while
     // recording the pending resize for subsequent recovery.
     let prev_format = host.core.surface.as_ref().expect("attached").config.format;
-    host.core.surface.as_mut().expect("attached").config.format = wgpu::TextureFormat::Bc1RgbaUnorm;
+    host.core.surface.as_mut().expect("attached").config.format = rune_gpu::TextureFormat::Bc1RgbaUnorm;
     host.resize((300.0, 240.0), 1.0);
     host.core.surface.as_mut().expect("attached").config.format = prev_format;
     assert!(!host.core.gpu.is_lost(), "validation refusal must exercise candidate-configure path without losing GPU");

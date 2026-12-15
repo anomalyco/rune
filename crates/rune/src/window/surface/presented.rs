@@ -199,8 +199,8 @@ struct PresentedMeta {
     clear: [f32; 4],
     fade_stops: [u32; 2],
     size: (u32, u32),
-    format: wgpu::TextureFormat,
-    alpha_mode: wgpu::CompositeAlphaMode,
+    format: rune_gpu::TextureFormat,
+    alpha_mode: rune_gpu::CompositeAlphaMode,
     swap: u64,
     has_alpha: bool,
     corners_bits: u32,
@@ -219,7 +219,7 @@ impl PresentedMeta {
     #[inline]
     fn sample(
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         surface: PresentedSurface,
         composed: bool,
     ) -> Self {
@@ -382,7 +382,7 @@ impl Presented {
     pub(in crate::window) fn settle<S: 'static>(
         this: &mut Option<Self>,
         rt: &Runtime<S>,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         moving: bool,
         next_tick: Option<crate::time::Instant>,
         rests: bool,
@@ -396,7 +396,7 @@ impl Presented {
     pub(crate) fn settle_core(
         this: &mut Option<Self>,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         moving: bool,
         next_tick: Option<crate::time::Instant>,
         rests: bool,
@@ -419,7 +419,7 @@ impl Presented {
     pub(crate) fn settle_surface(
         this: &mut Option<Self>,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         surface: PresentedSurface,
         moving: bool,
         next_tick: Option<crate::time::Instant>,
@@ -483,7 +483,7 @@ impl Presented {
     pub(crate) fn settle_with_policy(
         this: &mut Option<Self>,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         surface: PresentedSurface,
         moving: bool,
         next_tick: Option<crate::time::Instant>,
@@ -505,7 +505,7 @@ impl Presented {
     pub(crate) fn record<S: 'static>(
         this: &mut Option<Self>,
         rt: &Runtime<S>,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         composed: bool,
     ) {
         Self::record_core(this, rt.core(), config, composed);
@@ -515,7 +515,7 @@ impl Presented {
     pub(crate) fn record_core(
         this: &mut Option<Self>,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         composed: bool,
     ) {
         Self::record_surface(this, rt, config, PresentedSurface::default(), composed);
@@ -528,7 +528,7 @@ impl Presented {
     pub(crate) fn record_shown_core(
         this: &mut Option<Self>,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         composed: bool,
     ) {
         Self::record_surface_inner(this, rt, config, PresentedSurface::default(), composed, false);
@@ -538,7 +538,7 @@ impl Presented {
     pub(crate) fn record_surface(
         this: &mut Option<Self>,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         surface: PresentedSurface,
         composed: bool,
     ) {
@@ -548,7 +548,7 @@ impl Presented {
     fn record_surface_inner(
         this: &mut Option<Self>,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         surface: PresentedSurface,
         composed: bool,
         resting: bool,
@@ -620,7 +620,7 @@ impl Presented {
     pub(crate) fn unchanged<S: 'static>(
         &self,
         rt: &Runtime<S>,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         animating: bool,
         next_tick: Option<crate::time::Instant>,
     ) -> bool {
@@ -631,7 +631,7 @@ impl Presented {
     pub(crate) fn unchanged_core(
         &self,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         animating: bool,
         next_tick: Option<crate::time::Instant>,
     ) -> bool {
@@ -647,7 +647,7 @@ impl Presented {
     pub(crate) fn unchanged_surface(
         &self,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         surface: PresentedSurface,
         animating: bool,
         next_tick: Option<crate::time::Instant>,
@@ -677,7 +677,7 @@ impl Presented {
     pub(crate) fn unchanged_tick_core(
         &self,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
     ) -> bool {
         self.unchanged_tick_surface(rt, config, PresentedSurface::default())
     }
@@ -691,7 +691,7 @@ impl Presented {
     pub(crate) fn unchanged_tick_surface(
         &self,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         surface: PresentedSurface,
     ) -> bool {
         self.unchanged_tick_surface_with(rt, config, surface, false)
@@ -703,7 +703,7 @@ impl Presented {
     pub(crate) fn unchanged_tick_surface_with(
         &self,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         surface: PresentedSurface,
         allow_sole_virtual_fill: bool,
     ) -> bool {
@@ -731,14 +731,14 @@ impl Presented {
     pub(in crate::window) fn same<S: 'static>(
         &self,
         rt: &Runtime<S>,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
     ) -> bool {
         self.same_core(rt.core(), config)
     }
 
     #[cfg(test)]
     #[inline(always)]
-    fn same_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration) -> bool {
+    fn same_core(&self, rt: &RuntimeCore, config: &rune_gpu::SurfaceConfiguration) -> bool {
         self.same_surface(rt, config, PresentedSurface::default())
     }
 
@@ -746,7 +746,7 @@ impl Presented {
     pub(crate) fn same_surface(
         &self,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         surface: PresentedSurface,
     ) -> bool {
         self.valid && self.same_shown_surface(rt, config, surface, false)
@@ -755,7 +755,7 @@ impl Presented {
     fn same_shown_surface(
         &self,
         rt: &RuntimeCore,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         surface: PresentedSurface,
         allow_sole_virtual_fill: bool,
     ) -> bool {

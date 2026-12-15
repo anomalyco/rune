@@ -458,7 +458,7 @@ fn gpu_invalid_wgsl_falls_back_gracefully_to_unshaded() {
 #[test]
 fn gpu_pipeline_cache_reuses_content_hash_and_bounds_entries() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut cache = Cache::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut cache = Cache::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
     let a = ShaderSpec::new(INVERT_WGSL);
     let b = ShaderSpec::new(INVERT_WGSL.to_string());
     assert!(cache.prepare_pipeline(&gpu.device, &a).is_some());
@@ -551,7 +551,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
 }
 
 #[cfg(feature = "test-gpu-counters")]
-fn hal_counters(device: &wgpu::Device) -> (isize, isize) {
+fn hal_counters(device: &rune_gpu::Device) -> (isize, isize) {
     let c = device.get_internal_counters().hal;
     (c.shader_modules.read(), c.render_pipelines.read())
 }
@@ -703,7 +703,7 @@ fn gpu_shared_element_shader_cache_lru_bound_without_cache_and_eviction() {
     use pipeline_cache::ElementShaderPipelineKey;
 
     let Some(gpu) = Gpu::test_headless() else { return };
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let device_cache = pipeline_cache::for_device(&gpu.device).expect("registered device cache");
     let invert = ShaderSpec::new(INVERT_WGSL);
     let key_of = |spec: &ShaderSpec| ElementShaderPipelineKey {

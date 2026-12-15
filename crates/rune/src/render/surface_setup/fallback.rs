@@ -10,16 +10,16 @@ impl Gpu {
     /// `Decision::MoveOn`, excluding `excluded` so the failed adapter is not tried again.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn for_surface_setup_excluding<'w, T>(
-        instance: wgpu::Instance,
+        instance: rune_gpu::Instance,
         excluded: crate::gpu::fallback::Candidate,
-        first_info: wgpu::AdapterInfo,
+        first_info: rune_gpu::AdapterInfo,
         first_kind: crate::gpu::fallback::Failure,
         first_error: String,
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         translucent: bool,
-        mut make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-        mut setup: impl FnMut(&Gpu, &wgpu::Surface<'w>) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        mut make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        mut setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
         use crate::gpu::fallback::State;
         let state = State::need_fallbacks(first_error);
         let mut fallback = Self::instance_fallback(&instance);
@@ -46,11 +46,11 @@ impl Gpu {
     #[cfg(all(test, target_os = "macos"))]
     pub(in crate::render) fn for_surface_setup_from<'w, T>(
         early: Option<(Gpu, Renderer)>,
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         translucent: bool,
-        make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-        setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
         Self::for_surface_setup_from_policy(early, true, wanted, translucent, true, make_surface, setup)
     }
 
@@ -58,12 +58,12 @@ impl Gpu {
     pub(in crate::render) fn for_surface_setup_from_policy<'w, T>(
         early: Option<(Gpu, Renderer)>,
         allow_fallback: bool,
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         translucent: bool,
         allow_software_gl: bool,
-        mut make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-        mut setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        mut make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        mut setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
         use crate::gpu::fallback::{self, Decision, Failure};
         let early = early.filter(|(gpu, _)| {
             !gpu.is_lost() && crate::gpu::backend::serves(&gpu.device, wanted)
@@ -173,16 +173,16 @@ impl Gpu {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_surface_setup_on<'w, T>(
-        instance: wgpu::Instance,
-        initial_surface: wgpu::Surface<'w>,
+        instance: rune_gpu::Instance,
+        initial_surface: rune_gpu::Surface<'w>,
         allow_fallback: bool,
         allow_stale_refresh: bool,
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         translucent: bool,
         allow_software_gl: bool,
-        make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-        mut setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        mut setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
         gpu_events::starting();
         let fallback = Self::instance_fallback_with_policy(&instance, allow_software_gl);
         let policy_override = (!allow_fallback).then_some(crate::gpu::fallback::Policy::Pinned);
@@ -209,14 +209,14 @@ impl Gpu {
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::render) fn try_setup_on_with_fallback<S, T>(
-        instance: wgpu::Instance,
+        instance: rune_gpu::Instance,
         surface: S,
         policy_override: Option<crate::gpu::fallback::Policy>,
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         translucent: bool,
-        make_surface: impl FnMut(&wgpu::Instance) -> Result<S, String>,
+        make_surface: impl FnMut(&rune_gpu::Instance) -> Result<S, String>,
         fallback_instance: impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback>,
-        surface_ref: impl Fn(&S) -> Option<&wgpu::Surface<'_>>,
+        surface_ref: impl Fn(&S) -> Option<&rune_gpu::Surface<'_>>,
         setup: impl FnMut(&Gpu, &S) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, S, T), SurfaceSetupError> {
         Self::try_setup_on_with_fallback_inner(
@@ -236,16 +236,16 @@ impl Gpu {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_setup_on_with_fallback_inner<S, T>(
-        mut instance: wgpu::Instance,
+        mut instance: rune_gpu::Instance,
         mut surface: S,
         policy_override: Option<crate::gpu::fallback::Policy>,
         mut refreshed_stale: bool,
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         translucent: bool,
         allow_software_gl: bool,
-        mut make_surface: impl FnMut(&wgpu::Instance) -> Result<S, String>,
+        mut make_surface: impl FnMut(&rune_gpu::Instance) -> Result<S, String>,
         mut fallback_instance: impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback>,
-        surface_ref: impl Fn(&S) -> Option<&wgpu::Surface<'_>>,
+        surface_ref: impl Fn(&S) -> Option<&rune_gpu::Surface<'_>>,
         mut setup: impl FnMut(&Gpu, &S) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, S, T), SurfaceSetupError> {
         use crate::gpu::fallback::{self, Effect, Event, Failure, Policy, State};
@@ -391,19 +391,19 @@ impl Gpu {
 
     #[allow(clippy::too_many_arguments)]
     fn run_fallback_chain<S, T>(
-        mut instance: wgpu::Instance,
+        mut instance: rune_gpu::Instance,
         mut state: crate::gpu::fallback::State,
         first_kind: crate::gpu::fallback::Failure,
         mut pending_surface: Option<S>,
         mut tried: Vec<crate::gpu::fallback::Candidate>,
-        first_info: wgpu::AdapterInfo,
+        first_info: rune_gpu::AdapterInfo,
         compositor: Option<String>,
-        wanted: wgpu::Features,
+        wanted: rune_gpu::Features,
         translucent: bool,
         allow_software_gl: bool,
-        make_surface: &mut impl FnMut(&wgpu::Instance) -> Result<S, String>,
+        make_surface: &mut impl FnMut(&rune_gpu::Instance) -> Result<S, String>,
         fallback_instance: &mut impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback>,
-        surface_ref: impl Fn(&S) -> Option<&wgpu::Surface<'_>>,
+        surface_ref: impl Fn(&S) -> Option<&rune_gpu::Surface<'_>>,
         setup: &mut impl FnMut(&Gpu, &S) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, S, T), SurfaceSetupError> {
         #[cfg(not(target_os = "linux"))]
@@ -525,7 +525,7 @@ impl Gpu {
                             let ordered: Vec<usize> = if !allow_software_gl {
                                 ordered
                                     .into_iter()
-                                    .filter(|&i| !(candidates[i].backend == wgpu::Backend::Gl && candidates[i].is_software()))
+                                    .filter(|&i| !(candidates[i].backend == rune_gpu::Backend::Gl && candidates[i].is_software()))
                                     .collect()
                             } else {
                                 ordered
@@ -547,13 +547,13 @@ impl Gpu {
     }
 
     #[cfg(target_os = "linux")]
-    fn can_switch_linux_gl_surface(instance: &wgpu::Instance) -> bool {
+    fn can_switch_linux_gl_surface(instance: &rune_gpu::Instance) -> bool {
         crate::gpu::backend::linux_lazy_gl_enabled() && Self::is_cached_vulkan_instance(instance)
     }
 
     #[cfg(target_os = "linux")]
-    fn probe_linux_gl_surface() -> GlProbe<wgpu::Instance, Vec<wgpu::Adapter>> {
-        let gl = Self::wgpu_instance_for(wgpu::Backends::GL);
+    fn probe_linux_gl_surface() -> GlProbe<rune_gpu::Instance, Vec<rune_gpu::Adapter>> {
+        let gl = Self::wgpu_instance_for(rune_gpu::Backends::GL);
         let gl_adapters = Self::enumerate_adapters_serialized(&gl);
         let has_any = !gl_adapters.is_empty();
         let has_hardware = gl_adapters
@@ -563,7 +563,7 @@ impl Gpu {
     }
 
     #[cfg(target_os = "linux")]
-    fn gl_surface_supports_hardware(gl_adapters: &[wgpu::Adapter], gl_surface: &wgpu::Surface<'_>) -> bool {
+    fn gl_surface_supports_hardware(gl_adapters: &[rune_gpu::Adapter], gl_surface: &rune_gpu::Surface<'_>) -> bool {
         gl_adapters.iter().any(|a| {
             a.is_surface_supported(gl_surface)
                 && !crate::gpu::fallback::is_software_adapter(&a.get_info())
@@ -577,11 +577,11 @@ impl Gpu {
     /// Fast path: returns immediately on the first `Ok(surface)` with zero extra probes and zero
     /// `libEGL` loading on healthy Vulkan, macOS, Windows, and Android.
     fn make_initial_surface_for_setup<'w>(
-        instance: wgpu::Instance,
+        instance: rune_gpu::Instance,
         allow_fallback: bool,
         allow_software_gl: bool,
-        make_surface: &mut impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-    ) -> Result<(wgpu::Instance, wgpu::Surface<'w>), SurfaceSetupError> {
+        make_surface: &mut impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+    ) -> Result<(rune_gpu::Instance, rune_gpu::Surface<'w>), SurfaceSetupError> {
         #[cfg(target_os = "linux")]
         {
             create_initial_surface_with_fallback(
@@ -609,12 +609,12 @@ impl Gpu {
     }
 
     fn recover_initial_surface_for_setup<'w>(
-        instance: wgpu::Instance,
+        instance: rune_gpu::Instance,
         first_err: String,
         allow_fallback: bool,
         allow_software_gl: bool,
-        make_surface: &mut impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
-    ) -> Result<(wgpu::Instance, wgpu::Surface<'w>), SurfaceSetupError> {
+        make_surface: &mut impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+    ) -> Result<(rune_gpu::Instance, rune_gpu::Surface<'w>), SurfaceSetupError> {
         #[cfg(target_os = "linux")]
         {
             recover_initial_surface_with_fallback(

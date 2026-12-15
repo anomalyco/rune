@@ -57,8 +57,8 @@ pub(crate) fn is_software_adapter_name(text: &str) -> bool {
 /// Returns `true` if `info` describes a software/fallback adapter (`DeviceType::Cpu`, which wgpu
 /// maps from WebGPU `GPUAdapterInfo.isFallbackAdapter` and WebGL2 software renderer strings, or
 /// a known software rasterizer name/driver).
-pub(crate) fn is_software_adapter(info: &wgpu::AdapterInfo) -> bool {
-    info.device_type == wgpu::DeviceType::Cpu
+pub(crate) fn is_software_adapter(info: &rune_gpu::AdapterInfo) -> bool {
+    info.device_type == rune_gpu::DeviceType::Cpu
         || is_software_adapter_name(&info.name)
         || is_software_adapter_name(&info.driver)
         || is_software_adapter_name(&info.driver_info)
@@ -66,7 +66,7 @@ pub(crate) fn is_software_adapter(info: &wgpu::AdapterInfo) -> bool {
 
 /// Validates an acquired web adapter against the `reject_software` policy before creating a
 /// device or locking the canvas to a GPU context.
-pub(crate) fn check_adapter(info: &wgpu::AdapterInfo, reject_software: bool) -> Result<(), String> {
+pub(crate) fn check_adapter(info: &rune_gpu::AdapterInfo, reject_software: bool) -> Result<(), String> {
     if reject_software && is_software_adapter(info) {
         let label = if info.name.is_empty() { "fallback" } else { info.name.as_str() };
         return Err(format!("software/fallback GPU adapter rejected ({label})"));

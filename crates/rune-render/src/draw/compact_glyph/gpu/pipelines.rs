@@ -12,11 +12,11 @@ use crate::pipelines::cache::UberKey;
 
 impl CompactGlyphGpu {
     pub fn try_new(
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
-        extra_formats: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
+        uber_bgl: &rune_gpu::BindGroupLayout,
+        format: rune_gpu::TextureFormat,
+        extra_formats: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
         want_lcd: bool,
     ) -> Option<Self> {
         if !supports_compact_glyphs(device) {
@@ -67,7 +67,7 @@ impl CompactGlyphGpu {
     }
 
     #[inline]
-    pub fn pipeline_for(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
+    pub fn pipeline_for(&self, format: rune_gpu::TextureFormat) -> Option<&rune_gpu::RenderPipeline> {
         if format == self.pipeline_format {
             Some(&self.pipeline)
         } else {
@@ -81,8 +81,8 @@ impl CompactGlyphGpu {
     #[inline]
     pub fn unfaded_pipeline_for(
         &self,
-        format: wgpu::TextureFormat,
-    ) -> Option<&wgpu::RenderPipeline> {
+        format: rune_gpu::TextureFormat,
+    ) -> Option<&rune_gpu::RenderPipeline> {
         if format == self.pipeline_format {
             self.unfaded_pipeline.as_ref()
         } else {
@@ -98,9 +98,9 @@ impl CompactGlyphGpu {
     #[inline]
     pub fn pipeline_for_run(
         &self,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         unfaded: bool,
-    ) -> Option<&wgpu::RenderPipeline> {
+    ) -> Option<&rune_gpu::RenderPipeline> {
         if unfaded
             && let Some(p) = self.unfaded_pipeline_for(format)
         {
@@ -110,7 +110,7 @@ impl CompactGlyphGpu {
     }
 
     #[inline]
-    pub fn lcd_pipeline_for(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
+    pub fn lcd_pipeline_for(&self, format: rune_gpu::TextureFormat) -> Option<&rune_gpu::RenderPipeline> {
         if format != self.pipeline_format {
             return None;
         }
@@ -125,9 +125,9 @@ impl CompactGlyphGpu {
     #[inline]
     pub fn lcd_pipeline_for_run(
         &self,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         unfaded: bool,
-    ) -> Option<&wgpu::RenderPipeline> {
+    ) -> Option<&rune_gpu::RenderPipeline> {
         if format != self.pipeline_format {
             return None;
         }
@@ -143,8 +143,8 @@ impl CompactGlyphGpu {
     #[inline]
     pub fn lcd_gray_pipeline_for(
         &self,
-        format: wgpu::TextureFormat,
-    ) -> Option<&wgpu::RenderPipeline> {
+        format: rune_gpu::TextureFormat,
+    ) -> Option<&rune_gpu::RenderPipeline> {
         self.lcd_gray_pipelines
             .iter()
             .find(|(f, _)| *f == format)
@@ -152,7 +152,7 @@ impl CompactGlyphGpu {
     }
 
     #[inline]
-    pub fn can_draw_lcd(&self, format: wgpu::TextureFormat) -> bool {
+    pub fn can_draw_lcd(&self, format: rune_gpu::TextureFormat) -> bool {
         self.lcd_pipeline_for(format).is_some()
     }
 
@@ -165,10 +165,10 @@ impl CompactGlyphGpu {
     /// transitioning `lcd_pipeline` to `Built` or `Unsupported`.
     pub fn ensure_lcd_format(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
+        uber_bgl: &rune_gpu::BindGroupLayout,
+        format: rune_gpu::TextureFormat,
     ) -> bool {
         if format != self.pipeline_format {
             return false;
@@ -204,10 +204,10 @@ impl CompactGlyphGpu {
     /// LCD runs across a format switch or secondary format registration.
     pub fn ensure_lcd_gray_fallback(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
+        uber_bgl: &rune_gpu::BindGroupLayout,
+        format: rune_gpu::TextureFormat,
     ) -> bool {
         if self.lcd_gray_pipelines.iter().any(|(f, _)| *f == format) {
             return true;
@@ -227,10 +227,10 @@ impl CompactGlyphGpu {
     /// Ensures a cached compact pipeline exists for `format`.
     pub fn ensure_extra_format(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
+        uber_bgl: &rune_gpu::BindGroupLayout,
+        format: rune_gpu::TextureFormat,
     ) -> bool {
         if format == self.pipeline_format || self.extra_pipelines.iter().any(|(f, _)| *f == format)
         {
@@ -253,10 +253,10 @@ impl CompactGlyphGpu {
     /// and stashes the previous primary in `extra_pipelines`.
     pub fn promote_format(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        new_primary: wgpu::TextureFormat,
+        uber_bgl: &rune_gpu::BindGroupLayout,
+        new_primary: rune_gpu::TextureFormat,
     ) -> bool {
         if self.pipeline_format == new_primary {
             return true;
@@ -306,11 +306,11 @@ impl CompactGlyphGpu {
     /// `breaker` or `effect_warm`) have compact pipelines before wide writes are skipped.
     pub fn reconcile_extra_formats(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        primary: wgpu::TextureFormat,
-        extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
+        uber_bgl: &rune_gpu::BindGroupLayout,
+        primary: rune_gpu::TextureFormat,
+        extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
     ) -> bool {
         if !self.promote_format(device, uber_key, uber_bgl, primary) {
             return false;
@@ -327,11 +327,11 @@ impl CompactGlyphGpu {
     /// group 0's `BindGroupLayout`). Preserves `style_buffer` and `vertex_buffer` contents.
     pub fn rebuild_for_uber(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        primary: wgpu::TextureFormat,
-        extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
+        uber_bgl: &rune_gpu::BindGroupLayout,
+        primary: rune_gpu::TextureFormat,
+        extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
         want_lcd: bool,
     ) -> bool {
         let mut base = get_or_build_base(device, uber_key, uber_bgl);

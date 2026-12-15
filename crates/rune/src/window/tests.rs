@@ -87,14 +87,14 @@ fn a_frame_that_draws_the_same_pixels_is_the_same() {
     }
     let mut rt = Runtime::new(0u32, view, (200.0, 100.0), crate::Env::new(false, 2.0));
     rt.frame(0.0);
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 400,
         height: 200,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     };
@@ -107,7 +107,7 @@ fn a_frame_that_draws_the_same_pixels_is_the_same() {
     rt.frame(0.0);
     assert!(p.same(&rt, &config), "a rebuild that draws the same pixels presents nothing");
 
-    let resized = wgpu::SurfaceConfiguration { width: 402, ..config.clone() };
+    let resized = rune_gpu::SurfaceConfiguration { width: 402, ..config.clone() };
     assert!(!p.same(&rt, &resized), "a resized surface draws again");
     rt.text.atlas.dirty = Some((0, 1));
     assert!(!p.same(&rt, &config), "a glyph upload draws again");
@@ -178,14 +178,14 @@ fn a_timer_frame_that_draws_the_same_still_draws_while_a_poll_steps() {
     rt.poll = Some(poll);
     rt.wall_start = Some(crate::time::now());
     rt.frame(0.0);
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 20,
         height: 20,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     };
@@ -206,14 +206,14 @@ fn a_timer_frame_that_draws_the_same_still_draws_while_a_poll_steps() {
 fn drawable_count_policy_holds_two_until_motion_and_demotes_on_idle_rest() {
     use crate::window::surface::launch_drawables::DrawableCountPolicy;
 
-    let mut config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let mut config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 1960,
         height: 1520,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     };
@@ -348,7 +348,7 @@ impl crate::Compositor<u32> for FlagComp {
 struct CompHost {
     rt: Runtime<u32>,
     presented: Option<Presented>,
-    config: wgpu::SurfaceConfiguration,
+    config: rune_gpu::SurfaceConfiguration,
     idle: bool,
     comp: Option<Box<dyn crate::Compositor<u32>>>,
     /// Whether `comp` animates.
@@ -364,14 +364,14 @@ impl CompHost {
         fn view(_: &u32, _: &mut crate::Cx<u32>) -> crate::El { crate::el().key("box").size(20.0, 20.0).fill(crate::Color::WHITE) }
         let mut rt = Runtime::new(0u32, view, (20.0, 20.0), crate::Env::default());
         rt.frame.set_test_clock(crate::ManualClock::new(1.0 / crate::frame::clock::RESUME_STEP));
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        let config = rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
             width: 20,
             height: 20,
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: rune_gpu::PresentMode::AutoVsync,
             desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: vec![],
             color_space: Default::default(),
         };
@@ -555,7 +555,7 @@ fn hidden_pace_renders_a_change_at_once_then_at_most_every_refresh() {
 
 #[test]
 fn missed_frames_never_poll() {
-    use wgpu::CurrentSurfaceTexture as S;
+    use rune_gpu::CurrentSurfaceTexture as S;
     let now = crate::time::now();
     for status in [S::Occluded, S::Timeout, S::Outdated, S::Lost, S::Validation] {
         let missed = Missed::of(status).expect_err("a miss");

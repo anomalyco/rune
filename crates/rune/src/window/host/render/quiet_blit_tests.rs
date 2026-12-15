@@ -60,17 +60,17 @@ fn empty_damage_blit_matches_retained_pixels_with_single_pass_and_fails_closed()
         let clear = rt.clear_color();
         renderer.set_fade_stops(rt.fade_stops());
 
-        let make_target = |label: &'static str, sz: (u32, u32), fmt: wgpu::TextureFormat| {
-            let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        let make_target = |label: &'static str, sz: (u32, u32), fmt: rune_gpu::TextureFormat| {
+            let mut usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
             if copy_dst {
-                usage |= wgpu::TextureUsages::COPY_DST;
+                usage |= rune_gpu::TextureUsages::COPY_DST;
             }
-            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: sz.0, height: sz.1, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: sz.0, height: sz.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format: fmt,
                 usage,
                 view_formats: &[],
@@ -281,16 +281,16 @@ fn active_unfocused_synthetic_present_primes_blits_and_releases_on_idle_rest() {
         assert!(!renderer.core.has_retained_damage());
 
         let make_target = |label: &'static str| {
-            let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+            let mut usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
             if copy_dst {
-                usage |= wgpu::TextureUsages::COPY_DST;
+                usage |= rune_gpu::TextureUsages::COPY_DST;
             }
-            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format: OFFSCREEN_FORMAT,
                 usage,
                 view_formats: &[],
