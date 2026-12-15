@@ -182,7 +182,7 @@ fn painted_bits(out: &[PaintedDeco]) -> Vec<([u32; 4], [u32; 4], u32, u32, u32, 
 fn range_box_cache_and_styled_line_are_linear_and_bit_exact_across_bidi_images_and_paragraphs() {
     use crate::layout::rich::TextInput;
     use crate::{BareIcon, Flow, PillChip, Replace, TextDir, TextHighlight};
-    use parley::Alignment;
+    use crate::Alignment;
 
     let mut ts = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0).lh(22.0);

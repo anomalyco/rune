@@ -26,7 +26,7 @@ fn scalar_cache_matches_cold_measurements_bit_for_bit() {
     let opts_cases = [
         RichLayoutOptions::default(),
         RichLayoutOptions::new().wrap_anywhere(),
-        RichLayoutOptions::new().align(parley::Alignment::Center),
+        RichLayoutOptions::new().align(crate::Alignment::Center),
         RichLayoutOptions::new().direction(Direction::Rtl),
         RichLayoutOptions::new().line_height_mode(LineHeightMode::FontMetrics),
     ];

@@ -27,6 +27,7 @@ pub(crate) fn resized_span_ranges(
 
 /// Pushes the paragraph-default `LineHeight` (and `VerticalAlign::TOP` across `0..text.len()` for
 /// [`crate::LineHeightMode::TopAligned`]) onto Parley's `RangedBuilder`.
+#[allow(dead_code)]
 pub(crate) fn push_default_line_height(
     b: &mut parley::RangedBuilder<'_, crate::Ink>,
     mode: crate::LineHeightMode,
@@ -51,6 +52,7 @@ pub(crate) fn push_default_line_height(
 
 /// Applies per-range [`SpanStyle::line_height_mode`] overrides from `flat_styles` onto Parley's
 /// `RangedBuilder` after `Span` sizes and defaults have been pushed.
+#[allow(dead_code)]
 pub(crate) fn push_span_line_height_modes(
     b: &mut parley::RangedBuilder<'_, crate::Ink>,
     text: &str,

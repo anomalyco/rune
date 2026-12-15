@@ -35,8 +35,15 @@ impl TextSystem {
     pub(crate) fn new_local(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
         // Platform word/line dictionaries for complex scripts (Windows `icu.dll`, Apple `libicucore`, Linux `libicuuc`).
-        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
+        #[cfg(any(
+            all(
+                any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
+                not(feature = "segmenter-dictionaries"),
+            ),
+            all(target_arch = "wasm32", target_os = "unknown"),
+        ))]
         crate::segmenter::install();
+
         #[cfg(not(test))]
         if fonts.is_empty() {
             return Self::finish_new_shared(super::shared_fonts::SharedDefaultFonts::global(), families, true);
@@ -54,8 +61,7 @@ impl TextSystem {
         families: (&str, &str),
     ) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
-        crate::segmenter::install();
+
         Self::finish_new_shared(shared, families, true)
     }
 
@@ -66,8 +72,7 @@ impl TextSystem {
         families: (&str, &str),
     ) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
-        crate::segmenter::install();
+
         Self::finish_new_shared(shared, families, false)
     }
 
@@ -239,11 +244,11 @@ impl TextSystem {
         TextSystem {
             fonts: Collection::new_for_parley_sync(),
             font_cx: FontContext { collection: parley_collection, source_cache: SourceCache::default() },
-            layout_cx: layout::shaper_gauge::TrackedLayoutCx::new(),
+            engine_scratch: layout::shaper_gauge::TrackedEngineScratch::new(),
             layout_cx_scratch: layout::cache::LayoutCxScratch::Normal,
             layouts: Cache::with_tracker(layout_tracker.clone()),
             grid_layouts: layout::cache::GridLayoutCache::with_tracker(layout_tracker.clone()),
-            shapes: Default::default(),
+            shape_index: Default::default(),
             superseded: Default::default(),
             elisions: Cache::with_tracker(layout_tracker.clone()),
             paragraphs: Cache::with_tracker(layout_tracker.clone()),
@@ -466,6 +471,7 @@ impl TextSystem {
     /// Syncs any pending mutations from Rune's first-party `FontCollection` into Parley's
     /// `FontContext` with zero byte copies (sharing the exact same backing `Arc` and blob ID).
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn sync_parley_fonts(&mut self) {
         if !self.fonts.has_pending_ops() {
             return;
@@ -595,7 +601,7 @@ impl TextSystem {
             .saturating_add(self.paragraphs.heap_bytes())
             .saturating_add(self.elisions.heap_bytes())
             .saturating_add(self.runs.heap_bytes())
-            .saturating_add(self.shapes.map_bytes())
+            .saturating_add(self.shape_index.map_bytes())
             .saturating_add(self.tabular.bytes())
             .saturating_add(self.family_stacks.heap_bytes())
             .saturating_add(self.feature_cache.heap_bytes())

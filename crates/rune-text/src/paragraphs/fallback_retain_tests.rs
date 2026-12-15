@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use parley::fontique::{Blob, Language};
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 
 use super::*;
 use crate::fonts::full_faces::TestFaceRegistry;
@@ -43,14 +43,14 @@ fn layout_ptrs(pl: &ParagraphLayout) -> Vec<usize> {
         .collect()
 }
 
-fn glyph_snapshot(layout: &Layout<Ink>) -> Vec<(u64, u32, parley::fontique::Synthesis, Vec<(u32, u32, u32)>)> {
+fn glyph_snapshot(layout: &BrokenParagraph) -> Vec<(u64, u32, crate::fonts::locale::Synthesis, Vec<(u32, u32, u32)>)> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 let run = gr.run();
                 let font = run.font();
-                let face_hash = keying::fx_hash_bytes(font.data.as_ref());
+                let face_hash = keying::fx_hash_bytes(font.blob.as_ref());
                 let glyphs = gr
                     .positioned_glyphs()
                     .map(|g| (g.id, g.x.to_bits(), g.y.to_bits()))
@@ -62,11 +62,11 @@ fn glyph_snapshot(layout: &Layout<Ink>) -> Vec<(u64, u32, parley::fontique::Synt
     out
 }
 
-fn count_notdef(layout: &Layout<Ink>) -> usize {
+fn count_notdef(layout: &BrokenParagraph) -> usize {
     let mut n = 0;
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 n += gr.glyphs().filter(|g| g.id == 0).count();
             }
         }

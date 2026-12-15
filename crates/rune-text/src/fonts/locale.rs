@@ -575,6 +575,7 @@ impl Synthesis {
         if self.skew != 0 { Some(self.skew as f32) } else { None }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn from_fontique(s: parley::fontique::Synthesis) -> Self {
         let mut out = Self {
             vars: [([0; 4], 0.0); 3],

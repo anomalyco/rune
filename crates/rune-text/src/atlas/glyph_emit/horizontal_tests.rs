@@ -29,7 +29,7 @@ fn assert_quads_draw_bits_eq(actual: &[GlyphQuad], expected: &[GlyphQuad], check
 
 #[allow(clippy::too_many_arguments)]
 fn assert_horizontal_cull_parity(
-    layout: &Rc<Layout<Ink>>,
+    layout: &Rc<BrokenParagraph>,
     spans: &[Span],
     origin: [f32; 2],
     k: f32,
@@ -319,7 +319,7 @@ fn clipped_base_with_stacked_marks_crossing_band_edge_and_certified_bounds() {
     let gr = line0
         .items()
         .find_map(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => Some(gr),
+            PositionedItem::GlyphRun(gr) => Some(gr),
             _ => None,
         })
         .expect("glyph run");

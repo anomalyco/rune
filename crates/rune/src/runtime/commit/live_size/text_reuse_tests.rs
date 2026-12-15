@@ -1,4 +1,4 @@
-//! Parity and in-place `Rc<Layout<Ink>>` reuse tests for `live_size` and `live_text_reflow`
+//! Parity and in-place `Rc<BrokenParagraph>` reuse tests for `live_size` and `live_text_reflow`
 //! interactive divider reflow.
 
 use std::rc::Rc;
@@ -83,7 +83,7 @@ struct TextNodeParity {
     full_width: u32,
     height: u32,
     lines: Vec<LineMetricsSnap>,
-    carets: Vec<[u64; 4]>,
+    carets: Vec<[u32; 4]>,
     hits: Vec<(usize, Affinity, Option<usize>)>,
 }
 

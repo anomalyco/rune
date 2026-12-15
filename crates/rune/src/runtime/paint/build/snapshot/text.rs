@@ -3,7 +3,7 @@
 //!
 //! Strictly avoids every glyph-atlas and image-atlas rasterization method on `TextSystem` and
 //! `ImageAtlas`, emitting UTF-8 [`PaintTextRun`]s and logical-point geometry directly from the
-//! shaped `parley::Layout<Ink>` runs and visual clusters, or from provider-measured
+//! shaped `crate::text::BrokenParagraph` runs and visual clusters, or from provider-measured
 //! [`crate::text::CustomTextLayout`] lines and clusters.
 
 mod atoms;
@@ -15,10 +15,6 @@ mod redacted;
 
 use super::*;
 use super::super::*;
-
-/// Low 21 bits carry the layout-span ordinal inside `Ink(u32)`; bits 21..=31 are reserved by
-/// `rune-text` for monospace cell-centering shift (bits 21..=30) and synthetic bold (bit 31).
-const INK_INDEX_MASK: u32 = 0x001F_FFFF;
 
 use atoms::{RunDeco, resolve_byte_deco};
 
@@ -45,7 +41,7 @@ pub(super) struct SnapshotTextArgs {
     pub(super) shown_x: [f32; 2],
 }
 
-fn line_band(layout: &parley::Layout<Ink>, band: &std::ops::Range<f32>) -> (usize, usize) {
+fn line_band(layout: &crate::text::BrokenParagraph, band: &std::ops::Range<f32>) -> (usize, usize) {
     let len = layout.len();
     if len == 0 {
         return (0, 0);
@@ -149,7 +145,7 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_layout_runs(
     rec: &mut SnapshotRecorder,
-    layout: &parley::Layout<Ink>,
+    layout: &crate::text::BrokenParagraph,
     vis_lines: std::ops::Range<usize>,
     base_line: usize,
     origin_px: [f32; 2],
@@ -177,18 +173,10 @@ pub(super) fn emit_layout_runs(
     let is_whole = piece.is_none_or(crate::text::Piece::is_whole);
     let layout_spans: Vec<&crate::text::Span> = spans
         .iter()
-        .filter(|s| {
-            s.start < s.end
-                && (s.weight.is_some()
-                    || s.mono
-                    || s.size.is_some()
-                    || s.italic
-                    || s.bg.is_some()
-                    || s.underline.is_some())
-        })
+        .filter(|s| s.start < s.end && (s.weight.is_some() || s.mono || s.size.is_some() || s.italic || s.bg.is_some() || s.underline.is_some()))
         .collect();
     let has_color_spans = spans.iter().any(|s| s.start < s.end && s.color.is_some());
-    let mut run_atoms = atoms::RunAtoms::new();
+    let mut slice_clusters: Vec<crate::text::ClusterView<'_>> = Vec::new();
     for li in vis_lines {
         let Some(line) = layout.get(li) else { continue };
         let metrics = line.metrics();
@@ -197,23 +185,21 @@ pub(super) fn emit_layout_runs(
         if line_bot < clip[1] || line_top > clip[3] {
             continue;
         }
-        run_atoms.reset_line();
         for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-            let run = *gr.run();
+            let crate::text::PositionedItem::GlyphRun(gr) = item else { continue };
+            let run = gr.run();
             if crate::text::is_hidden_size(run.font_size()) {
                 continue;
             }
-            let ink_idx = (gr.style().brush.0 & INK_INDEX_MASK) as usize;
-            let gr_style_index = gr.style_index();
+            let ink_idx = gr.span_id() as usize;
             let baseline_y = (origin_px[1] + gr.baseline() * tk) * inv_s;
             let run_x_px = origin_px[0] + gr.offset() * tk;
             let run_adv_px = gr.advance() * tk;
-            let gr_glyph_count = gr.glyphs().count();
-            let (atom_slice, all_clusters) = run_atoms.slice_for(run, gr_style_index, gr_glyph_count);
             if run_x_px + run_adv_px < clip[0] || run_x_px > clip[2] {
                 continue;
             }
+            slice_clusters.clear();
+            slice_clusters.extend(gr.visual_clusters());
             let span = ink_idx.checked_sub(1).and_then(|idx| layout_spans.get(idx).copied());
             let style = run_style_for_span(base_style, span, run.font_size() * inv_s);
             let resolved_family = if span.is_some_and(|sp| sp.mono) {
@@ -281,13 +267,24 @@ pub(super) fn emit_layout_runs(
                 *cur_end = 0;
             };
 
-            for atom in atom_slice {
-                let atom_clusters = atom.clusters(all_clusters);
-                if atom_clusters.iter().all(parley::Cluster::is_hard_line_break) {
+            let mut ci = 0usize;
+            while ci < slice_clusters.len() {
+                let atom_start = ci;
+                let atom_byte = if rtl {
+                    while ci < slice_clusters.len() && slice_clusters[ci].is_ligature_continuation() { ci += 1; }
+                    let head = ci.min(slice_clusters.len() - 1);
+                    if ci < slice_clusters.len() { ci += 1; }
+                    slice_clusters[head].text_range().start
+                } else {
+                    ci += 1;
+                    while ci < slice_clusters.len() && slice_clusters[ci].is_ligature_continuation() { ci += 1; }
+                    slice_clusters[atom_start].text_range().start
+                };
+                let atom_clusters = &slice_clusters[atom_start..ci];
+                if atom_clusters.iter().all(|cl| cl.is_hard_line_break()) {
                     pen_px += atom_clusters.iter().map(|cl| cl.advance() * tk).sum::<f32>();
                     continue;
                 }
-                let atom_byte = atom.first_byte();
                 let cbyte = piece.map_or(atom_byte, |p| p.content(atom_byte));
                 let span_c = if has_color_spans {
                     let b = atom_byte as u32;

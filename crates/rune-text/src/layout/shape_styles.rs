@@ -19,7 +19,7 @@ mod spans;
 mod variations;
 
 pub(crate) use letter_spacing::SpanLetterSpacings;
-pub(crate) use line_height::{push_default_line_height, push_span_line_height_modes, resized_span_ranges};
+pub(crate) use line_height::resized_span_ranges;
 pub(crate) use spans::ResolvedSpanStyles;
 pub(super) use variations::resolve_variations;
 
@@ -337,7 +337,7 @@ pub(super) struct PlainAsciiPlanKey {
 pub(super) enum PlainAsciiLigated { None, DefaultOn, Custom(Box<[parley::FontFeature]>) }
 
 pub(super) struct PlainAsciiReadyPlan {
-    pub(super) hint: Option<(parley_engine::FontInstance, u128)>,
+    pub(super) hint: Option<crate::engine::shaper::AsciiFontHint>,
     pub(super) sans: Rc<[FontFamilyName<'static>]>,
     pub(super) features: Box<[parley::FontFeature]>,
     pub(super) ligated: PlainAsciiLigated,
@@ -851,10 +851,10 @@ impl TextSystem {
     }
 }
 
-pub(super) fn layout_has_notdef(layout: &parley::Layout<crate::Ink>) -> bool {
+pub(super) fn layout_has_notdef(layout: &crate::BrokenParagraph) -> bool {
     for line in layout.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+            if let crate::PositionedItem::GlyphRun(gr) = item {
                 if crate::is_hidden_size(gr.run().font_size()) {
                     continue;
                 }

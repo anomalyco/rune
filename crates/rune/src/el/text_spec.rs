@@ -502,15 +502,15 @@ impl TextSpec {
     }
 
     /// The paragraph direction `content` lays out in as one layout.
-    pub(crate) fn base_for(&self, content: &str) -> parley::BaseDirection {
+    pub(crate) fn base_for(&self, content: &str) -> crate::text::BaseDirection {
         match self.dir() {
             TextDir::Fixed(flow) => flow.base(),
-            TextDir::ByteOrder => parley::BaseDirection::Ltr,
-            TextDir::Auto => parley::BaseDirection::Auto,
+            TextDir::ByteOrder => crate::text::BaseDirection::Ltr,
+            TextDir::Auto => crate::text::BaseDirection::Auto,
             // A paragraph with no strong character reads the way the element does.
             TextDir::Plaintext(flow) => match crate::Direction::of(content) {
-                Some(crate::Direction::Rtl) => parley::BaseDirection::Rtl,
-                Some(_) => parley::BaseDirection::Ltr,
+                Some(crate::Direction::Rtl) => crate::text::BaseDirection::Rtl,
+                Some(_) => crate::text::BaseDirection::Ltr,
                 None => flow.unwrap_or_default().base(),
             },
         }

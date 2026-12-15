@@ -50,8 +50,8 @@ fn caret_on_empty_indented_block_matches_filled_block_start() {
 ", &blocks, style, TextDir::Fixed(Flow::Ltr)), true, scale, Some(max_w), Alignment::Start, None);
         let filled = ts.layout_text(&input("one
 x", &blocks, style, TextDir::Fixed(Flow::Ltr)), true, scale, Some(max_w), Alignment::Start, None);
-        let empty_x = empty.view().caret(4, Affinity::Downstream, caret_w).x0 as f32;
-        let filled_x = filled.view().caret(4, Affinity::Downstream, caret_w).x0 as f32;
+        let empty_x = empty.view().caret(4, Affinity::Downstream, caret_w).x0;
+        let filled_x = filled.view().caret(4, Affinity::Downstream, caret_w).x0;
         let indent = (blk.indent_pt(style.size) * scale).round();
         assert_eq!(empty_x, filled_x, "LTR {blk:?}: empty caret x should match filled start");
         assert_eq!(empty_x, indent, "LTR {blk:?}: empty caret x should equal block indent");
@@ -66,7 +66,7 @@ x", &blocks, style, TextDir::Fixed(Flow::Ltr)), true, scale, Some(max_w), Alignm
 ", &blocks, style, TextDir::Fixed(Flow::Rtl)), true, scale, Some(max_w), Alignment::Start, None);
         let at = "א
 ".len();
-        let rtl_x = rtl_empty.view().caret(at, Affinity::Downstream, caret_w).x0 as f32;
+        let rtl_x = rtl_empty.view().caret(at, Affinity::Downstream, caret_w).x0;
         let right_pad = if blk == Block::Code { indent } else { 0.0 };
         assert_eq!(rtl_x, (max_w - right_pad - caret_w).max(indent), "RTL {blk:?}");
     }
@@ -76,8 +76,8 @@ x", &blocks, style, TextDir::Fixed(Flow::Ltr)), true, scale, Some(max_w), Alignm
 ", &[Block::Paragraph, Block::Numbered(0)], style, TextDir::Fixed(Flow::Ltr)), true, scale, Some(max_w), Alignment::Start, None);
     let to_para = ts.layout_text(&input("one
 ", &[Block::Numbered(0), Block::Paragraph], style, TextDir::Fixed(Flow::Ltr)), true, scale, Some(max_w), Alignment::Start, None);
-    assert_eq!(to_list.view().caret(4, Affinity::Downstream, caret_w).x0 as f32, (Block::Numbered(0).indent_pt(style.size) * scale).round());
-    assert_eq!(to_para.view().caret(4, Affinity::Downstream, caret_w).x0 as f32, 0.0);
+    assert_eq!(to_list.view().caret(4, Affinity::Downstream, caret_w).x0, (Block::Numbered(0).indent_pt(style.size) * scale).round());
+    assert_eq!(to_para.view().caret(4, Affinity::Downstream, caret_w).x0, 0.0);
 }
 
 #[test]
@@ -106,7 +106,7 @@ b";
     let list_laid = ts.layout_text(&input(multi, &[num, num, num], style, TextDir::Fixed(Flow::Ltr)), true, scale, Some(max_w), Alignment::Start, None);
     let boxes = list_laid.view().range_boxes(0, multi.len(), false);
     assert_eq!(boxes.len(), 3, "one box per paragraph");
-    assert_eq!(boxes[1].0.x0 as f32, num_indent, "empty list item selection starts after indent");
+    assert_eq!(boxes[1].0.x0, num_indent, "empty list item selection starts after indent");
 
     // Highlight decorations across a blank list item also start after the indent.
     let mut decos = Vec::new();

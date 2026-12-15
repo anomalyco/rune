@@ -1,9 +1,9 @@
 //! Unit tests for unified pointer-keyed `LAYOUTS_GAUGE` tracking across caches, amortized
-//! detached-`Rc` pruning, and O(lines + runs) structural `parley::Layout<Ink>` byte estimation.
+//! detached-`Rc` pruning, and O(lines + runs) structural `crate::BrokenParagraph` byte estimation.
 
 use std::rc::Rc;
 
-use parley::Alignment;
+use crate::Alignment;
 
 use super::super::{CachedElision, LAYOUTS_GAUGE};
 use super::layout_heap_bytes;
@@ -14,7 +14,7 @@ fn evicted_pinned_layout_keeps_layouts_gauge_live_until_caller_drops_rc() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
-    // Commit 0: shape a layout and keep a caller-held `Rc<Layout<Ink>>` (`strong_count == 2`).
+    // Commit 0: shape a layout and keep a caller-held `Rc<BrokenParagraph>` (`strong_count == 2`).
     let sample = "Pinned layout held across supersede eviction ".repeat(12);
     let shape = shape_key(&sample, &[], style, 1.0, false, &[]);
     let held = text.layout_rich(&sample, &[], style, 1.0, Some(360.0));
@@ -47,7 +47,7 @@ fn evicted_pinned_layout_keeps_layouts_gauge_live_until_caller_drops_rc() {
     if procwatch::gauges_enabled() {
         assert!(
             LAYOUTS_GAUGE.get() >= cost as i64,
-            "LAYOUTS_GAUGE must keep counting evicted-but-pinned Rc<Layout<Ink>>",
+            "LAYOUTS_GAUGE must keep counting evicted-but-pinned Rc<BrokenParagraph>",
         );
     }
 
@@ -85,7 +85,7 @@ fn shared_layout_across_layouts_and_elisions_charges_once_and_detaches_once() {
     assert_eq!(text.layouts.tracked_active_bytes(), cost);
     assert_eq!(text.layouts.detached_gauge_bytes(), 0);
 
-    // Cache the exact same `Rc<Layout<Ink>>` in `elisions` (as normal elision fitting does):
+    // Cache the exact same `Rc<BrokenParagraph>` in `elisions` (as normal elision fitting does):
     // unified pointer tracking increments active_refs from 1 -> 2 with 0 B extra gauge charge.
     text.insert_elision(
         0xCAFE,
@@ -100,7 +100,7 @@ fn shared_layout_across_layouts_and_elisions_charges_once_and_detaches_once() {
     assert_eq!(
         text.layouts.tracked_active_bytes(),
         cost,
-        "sharing the same Rc<Layout<Ink>> in layouts + elisions must add 0 B extra",
+        "sharing the same Rc<BrokenParagraph> in layouts + elisions must add 0 B extra",
     );
     assert_eq!(text.layouts.detached_count(), 0);
     text.end_commit();
@@ -177,7 +177,7 @@ fn evicted_pinned_paragraph_layout_and_shared_lines_account_once_until_dropped()
     assert!(active_before > 0);
     text.end_commit();
 
-    // Edit 1 line so revision 2 shares 11 unchanged inner `Rc<Layout<Ink>>` lines with revision 1:
+    // Edit 1 line so revision 2 shares 11 unchanged inner `Rc<BrokenParagraph>` lines with revision 1:
     // shared lines must NOT be double-counted in `tracked_active_bytes`.
     let doc2 = doc.replacen("line 00", "line XX", 1);
     let mut spec2 = TextInput::plain(&doc2, &[], style);
@@ -196,7 +196,7 @@ fn evicted_pinned_paragraph_layout_and_shared_lines_account_once_until_dropped()
     };
     assert!(
         Rc::ptr_eq(&held_para.paragraphs[1].layout, &para2.paragraphs[1].layout),
-        "unchanged line 1 must share exact Rc<Layout<Ink>> across revisions",
+        "unchanged line 1 must share exact Rc<BrokenParagraph> across revisions",
     );
     let active_both = text.paragraphs.tracked_active_bytes();
     assert!(
@@ -275,8 +275,8 @@ fn layout_heap_bytes_reflects_multi_span_runs_styles_and_wrapped_lines() {
     let styled_cost = layout_heap_bytes(&styled);
     assert_eq!(styled.text_len(), plain.text_len());
     assert!(
-        styled.styles().len() > plain.styles().len(),
-        "multi-span layout must carry additional Parley styles",
+        styled.shaped.span_metrics.len() > plain.shaped.span_metrics.len(),
+        "multi-span layout must carry additional styled span metrics",
     );
     assert!(
         styled_cost > plain_cost + 4096,
@@ -344,7 +344,7 @@ fn shared_blank_paragraphs_charge_layouts_gauge_once_and_leave_zero_detached_on_
     assert_eq!(
         many_layouts,
         one_layouts,
-        "101 shared blank paragraphs must charge their shared Layout<Ink> only once",
+        "101 shared blank paragraphs must charge their shared BrokenParagraph only once",
     );
     assert!(
         text.paragraphs.total_bytes() < slru_one + 32 * 1024,
@@ -421,26 +421,26 @@ fn recycled_rc_address_reuse_forgets_glyph_cache_with_zero_aba_hits() {
     ts.end_commit();
 
     // Commit 1: supersede A so `end_commit` forgets A's `GlyphCache` entry into `spare_ring`
-    // BEFORE pooling A's `Rc<Layout<Ink>>` box into `LayoutPool`.
+    // BEFORE pooling A's `Rc<BrokenParagraph>` box into `LayoutPool`.
     ts.supersede(shape_a);
     ts.end_commit();
     assert_eq!(ts.glyph_cache.len(), 0, "evicted layout must forget its GlyphCache entry immediately");
     assert_eq!(ts.glyph_cache.spare_ring_len(), 1, "forgotten GlyphCache entry must enter spare_ring");
-    assert_eq!(ts.layouts.recycled_count(), 1, "evicted Rc<Layout<Ink>> must enter LayoutPool");
+    assert_eq!(ts.layouts.recycled_count(), 1, "evicted Rc<BrokenParagraph> must enter LayoutPool");
 
     // Frame 2: commit-retired spare survives `begin_frame()` for this frame's paint.
     ts.begin_frame();
     assert_eq!(ts.glyph_cache.spare_ring_len(), 1, "commit-retired spare must survive begin_frame");
 
-    // Shape distinct string B into the exact same pooled `Rc<Layout<Ink>>` address.
+    // Shape distinct string B into the exact same pooled `Rc<BrokenParagraph>` address.
     let text_b = "Row omega 9999 - replacement text!";
     let layout_b = ts.layout_rich(text_b, &[], style, 1.0, None);
     assert_eq!(
         Rc::as_ptr(&layout_b).addr(),
         ptr_a,
-        "pooled Rc<Layout<Ink>> must reuse exact RcBox allocation",
+        "pooled Rc<BrokenParagraph> must reuse exact RcBox allocation",
     );
-    assert_eq!(ts.layouts.recycled_count(), 0, "pooled Rc<Layout<Ink>> must be consumed");
+    assert_eq!(ts.layouts.recycled_count(), 0, "pooled Rc<BrokenParagraph> must be consumed");
 
     // Paint B via `glyphs_in_band_cached`: must NEVER replay stale A glyphs (zero ABA) and must
     // match direct `glyphs_in_band` bit-for-bit while consuming the recycled `spare_ring` entry.
@@ -479,9 +479,35 @@ fn recycle_pool_slot_cap_retains_above_64_small_layouts_within_byte_ceiling() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     assert!(
         ts.layouts.recycled_count() > 64,
-        "desktop LayoutPool must retain > 64 small Rc<Layout<Ink>> slots (got {})",
+        "desktop LayoutPool must retain > 64 small Rc<BrokenParagraph> slots (got {})",
         ts.layouts.recycled_count(),
     );
     assert!(ts.layouts.recycled_count() <= RECYCLE_POOL_MAX_SLOTS);
     assert!(ts.layouts.recycled_gauge_bytes() <= RECYCLE_POOL_MAX_BYTES);
+}
+
+#[test]
+fn evicting_stage1_owner_transfers_bytes_to_surviving_sibling_width() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "Stage one ownership transfer across widths ".repeat(12);
+
+    // Commit 0: width A owns Stage-1 bytes; pin width B (`strong_count > 1`) sharing Stage-1.
+    let w_a = text.layout_rich(&sample, &[], style, 1.0, Some(320.0));
+    let w_b = text.layout_rich(&sample, &[], style, 1.0, Some(200.0));
+    assert!(std::sync::Arc::ptr_eq(&w_a.shaped, &w_b.shaped));
+    drop(w_a);
+    text.end_commit();
+
+    // Idle rest evicts unpinned width A (commit 0 is age 1 after another commit) while pinned width B survives.
+    let _ = text.layout_rich("other commit label", &[], style, 1.0, None);
+    text.end_commit();
+    text.rest();
+
+    assert_eq!(
+        text.layouts.total_bytes() as usize,
+        text.layouts.tracked_active_bytes(),
+        "surviving sibling width must inherit Stage-1 bytes so Cache::bytes matches LAYOUTS_GAUGE",
+    );
+    drop(w_b);
 }
