@@ -76,6 +76,21 @@ impl RuntimeCore {
         })
     }
 
+    /// Internal horizontal scroll offset (in logical points) for a single-line `text_input` node,
+    /// matching [`Self::highlight_caret_box`]. Range queries via [`Self::span_boxes_indexed`] do
+    /// not subtract this offset themselves.
+    #[inline]
+    fn single_line_field_scroll(&self, n: &Node, spec: &TextSpec) -> f32 {
+        if spec.positioned().is_none()
+            && let Some(inp) = n.input.as_deref()
+            && inp.single_line
+        {
+            self.edit.single_line_scroll(&n.path)
+        } else {
+            0.0
+        }
+    }
+
     fn highlight_anchor_in(
         &self,
         index: Option<&super::key_index::KeyIndex>,
@@ -140,10 +155,11 @@ impl RuntimeCore {
             let node_win = self.placed(nodes, i, true);
             let dx = node_win[0] - n.target[0];
             let dy = node_win[1] - n.target[1];
-            let mut absorb = |r: [f32; 4]| {
-                let wx0 = r[0] + dx;
+            let field_scroll_x = self.single_line_field_scroll(n, spec);
+            let mut absorb = |r: [f32; 4], extra_dx: f32| {
+                let wx0 = r[0] + dx + extra_dx;
                 let wy0 = r[1] + dy;
-                let wx1 = r[2] + dx;
+                let wx1 = r[2] + dx + extra_dx;
                 let wy1 = r[3] + dy;
                 win_union = Some(win_union.map_or([wx0, wy0, wx1, wy1], |u| {
                     [u[0].min(wx0), u[1].min(wy0), u[2].max(wx1), u[3].max(wy1)]
@@ -151,12 +167,12 @@ impl RuntimeCore {
             };
             if !ranges.is_empty() {
                 for (_, r) in self.span_boxes_indexed(n, n.target, 1.0, ranges) {
-                    absorb(r);
+                    absorb(r, -field_scroll_x);
                 }
             }
             for h in carets {
                 if let Some(r) = self.highlight_caret_box(n, spec, n.target, 1.0, h) {
-                    absorb(r);
+                    absorb(r, 0.0);
                 }
             }
         };
@@ -329,6 +345,7 @@ impl RuntimeCore {
             let node_win = self.placed(nodes, i, true);
             let dx = node_win[0] - n.target[0];
             let dy = node_win[1] - n.target[1];
+            let field_scroll_x = self.single_line_field_scroll(n, spec);
             let mut boxes = self.span_boxes_indexed(
                 n,
                 n.target,
@@ -337,6 +354,12 @@ impl RuntimeCore {
                     (!hit.highlight.is_caret()).then_some((slot, hit.highlight.start, hit.highlight.end))
                 }),
             );
+            if field_scroll_x != 0.0 {
+                for (_, r) in &mut boxes {
+                    r[0] -= field_scroll_x;
+                    r[2] -= field_scroll_x;
+                }
+            }
             for (slot, hit) in hits.iter().enumerate() {
                 if hit.highlight.is_caret()
                     && let Some(r) = self.highlight_caret_box(n, spec, n.target, 1.0, hit.highlight)
