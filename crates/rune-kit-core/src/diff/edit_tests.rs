@@ -250,9 +250,14 @@ fn wrap_mode_syncs_field_single_line_and_place_byte_clamps() {
     let mut e = Editing::new(0, &diff, 1, DiffOptions::new(), true).unwrap();
     assert!(!e.field.is_single_line());
 
+    // In wrap mode, Down lands at the start of the next row and Up lands at the end of the
+    // preceding row so lower wrapped visual lines are never skipped.
+    e.field.set_caret("one".len());
     assert_eq!(e.key(&key(Key::Down)), Keyed::Moved);
-    assert_eq!(e.line, 2);
+    assert_eq!((e.line, e.field.focus), (2, 0));
     assert!(!e.field.is_single_line(), "moving lines keeps wrap mode");
+    assert_eq!(e.key(&key(Key::Up)), Keyed::Moved);
+    assert_eq!((e.line, e.field.focus), (1, "one".len()));
 
     e.set_wrap(false);
     assert!(e.field.is_single_line());

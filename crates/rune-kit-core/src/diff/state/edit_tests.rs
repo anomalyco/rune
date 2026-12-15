@@ -672,16 +672,18 @@ fn headless_wrapped_up_down_steps_visual_lines_before_crossing_diff_rows() {
     rt.frame(0.0);
     assert_eq!(rt.state.diff.edit_line(), Some(LineRef::new(Side::New, 3)));
 
-    // Return to line 2, jump to its end (last visual line), and verify Up walks visual lines
-    // upward before crossing to diff line 1.
+    // Pressing Up from column 0 of line 3 lands on the last visual line of wrapped line 2
+    // without skipping its lower visual lines, then walks upward before crossing to line 1.
+    assert_eq!(rt.state.diff.edit_field_ref().unwrap().focus, 0);
     rt.key(key(Key::Up));
     rt.frame(0.0);
     assert_eq!(rt.state.diff.edit_line(), Some(LineRef::new(Side::New, 2)));
-    let end_byte = rt.state.diff.edit_field_ref().unwrap().text.len();
-    rt.update(|s, _| s.diff.edit_field_opt().unwrap().set_caret(end_byte));
-    settle(&mut rt);
-    let (bottom_vis, total_vis) = rt.input_visual_line("field").expect("field visual line at end");
-    assert_eq!(bottom_vis + 1, total_vis);
+    let (bottom_vis, total_vis) = rt.input_visual_line("field").expect("field visual line after Up");
+    assert_eq!(
+        bottom_vis + 1,
+        total_vis,
+        "Up into wrapped preceding row must land on its last visual line (got {bottom_vis}/{total_vis})",
+    );
 
     for expected_vis in (0..bottom_vis).rev() {
         let prev_focus = rt.state.diff.edit_field_ref().unwrap().focus;
@@ -715,7 +717,12 @@ fn headless_click_to_place_hits_wrapped_second_visual_line_and_proportional_font
     let avail_w = (code_el.rect[2] - 36.0).max(0.0);
     let k = Kit::neutral(true);
     let mono_font = TextStyle { size: k.text_size(13.0), line_height: k.text_size(LINE_H), ..k.ty.mono };
-    let metrics = rune::text::measure_line_metrics(long, mono_font, Some(avail_w));
+    let metrics = rune::text::measure_line_metrics_with(
+        long,
+        mono_font,
+        Some(avail_w),
+        rune::text::RichLayoutOptions::new().direction(rune::Direction::Ltr),
+    );
     assert!(metrics.len() >= 2, "expected line 2 to wrap onto >= 2 visual lines");
     let vis2 = &metrics[1];
     let vis2_text = &long[vis2.range.clone()];
@@ -758,14 +765,14 @@ fn headless_click_to_place_hits_wrapped_second_visual_line_and_proportional_font
     });
     prop_rt.frame(0.0);
 
-    let opts = rune::text::RichLayoutOptions::default();
+    let ltr_opts = rune::text::RichLayoutOptions::new().direction(rune::Direction::Ltr);
     for want_byte in [12usize, 18usize] {
         prop_rt.update(|s, _| {
             assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
         });
         prop_rt.frame(0.0);
         let code_el = find_el(&prop_rt, "df0.c2/code").expect("proportional line 2 code cell");
-        let x_off = rune::text::measure_byte_x_with(line2, want_byte, prop_font, opts);
+        let x_off = rune::text::measure_byte_x_with(line2, want_byte, prop_font, ltr_opts);
         let click_x = code_el.rect[0] + 12.0 + x_off;
         let click_y = code_el.rect[1] + 12.0;
         prop_rt.pointer_down(click_x, click_y);
@@ -775,4 +782,69 @@ fn headless_click_to_place_hits_wrapped_second_visual_line_and_proportional_font
         let got = prop_rt.state.diff.edit_field_ref().unwrap().focus;
         assert_eq!(got, want_byte, "proportional click at x={x_off} must land at byte {want_byte}");
     }
+
+    // Part C: RTL/bidi line under DiffView's forced LTR direction hits the visually closest
+    // char boundary without assuming the left edge (lx <= 0) is byte 0.
+    let bidi_line = "שלום";
+    let bidi_text = format!("top\n{bidi_line}\n");
+    let bidi_diff = DiffState::new(vec![FileDiff::from_texts("bidi.txt", &bidi_text, &bidi_text)]);
+    let mut bidi_rt = mount(App::new(bidi_diff), (640.0, 300.0));
+    bidi_rt.update(|s, _| {
+        assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
+    });
+    bidi_rt.frame(0.0);
+    let bidi_code = find_el(&bidi_rt, "df0.c2/code").expect("bidi line 2 code cell");
+    // Click at the left edge of the text (lx = 0.0).
+    bidi_rt.pointer_down(bidi_code.rect[0] + 12.0, bidi_code.rect[1] + 10.0);
+    bidi_rt.pointer_up(bidi_code.rect[0] + 12.0, bidi_code.rect[1] + 10.0);
+    bidi_rt.frame(0.0);
+    assert_eq!(bidi_rt.state.diff.edit_line(), Some(LineRef::new(Side::New, 2)));
+    let got_left = bidi_rt.state.diff.edit_field_ref().unwrap().focus;
+    let x_got = rune::text::measure_byte_x_with(bidi_line, got_left, mono_font, ltr_opts);
+    let mut bounds: Vec<usize> = bidi_line.char_indices().map(|(i, _)| i).collect();
+    bounds.push(bidi_line.len());
+    let min_x = bounds
+        .iter()
+        .map(|&b| rune::text::measure_byte_x_with(bidi_line, b, mono_font, ltr_opts))
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        (x_got - min_x).abs() <= 0.5,
+        "left-edge click on RTL line must pick leftmost char boundary (got byte {got_left} at x={x_got}, min_x={min_x})",
+    );
+    if rune::text::measure_byte_x_with(bidi_line, 0, mono_font, ltr_opts) > min_x + 1.0 {
+        assert_ne!(got_left, 0, "left edge of RTL run must not blindly map to byte 0");
+    }
+}
+
+#[test]
+fn headless_wrapped_edit_breaks_long_unbroken_token_without_horizontal_overflow() {
+    let token = "super_long_unbroken_identifier_without_any_spaces_or_punctuation_0123456789abcdef";
+    let text = format!("{token}\nafter\n");
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("long.rs", &text, &text)]);
+    diff.set_wrap(true);
+    let mut rt = mount(App::new(diff), (300.0, 320.0));
+
+    rt.update(|s, _| {
+        assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
+    });
+    rt.frame(0.0);
+    assert_no_exiting(&rt, "long token start_edit");
+
+    let code_el = find_el(&rt, "df0.edit/code").expect("long token code container");
+    let field_el = find_el(&rt, "df0.edit/code/field").expect("long token edit field");
+    let edit_row = find_el(&rt, "df0.edit").expect("long token edit row");
+    let next_row = find_el(&rt, "df0.c2").expect("row below long token");
+    assert!(
+        field_el.rect[3] >= 2.0 * LINE_H - 0.5,
+        "unbroken identifier must wrap across multiple lines, got height {}",
+        field_el.rect[3],
+    );
+    assert!(
+        field_el.rect[2] <= code_el.rect[2] - 36.0 + 1.0
+            && field_el.rect[0] + field_el.rect[2] <= code_el.rect[0] + code_el.rect[2] + 1.0,
+        "wrapped edit field must not overflow horizontally: field={:?} code={:?}",
+        field_el.rect,
+        code_el.rect,
+    );
+    assert!(next_row.rect[1] >= edit_row.rect[1] + edit_row.rect[3] - 0.5);
 }

@@ -325,6 +325,8 @@ impl Editing {
             Key::Down if m.cmd => self.vertical(last, false),
             Key::Home if m.ctrl && !m.shift && !m.alt && !m.cmd => self.vertical(1, true),
             Key::End if m.ctrl && !m.shift && !m.alt && !m.cmd => self.vertical(last, false),
+            Key::Up if self.wrap => self.vertical_wrapped(true),
+            Key::Down if self.wrap => self.vertical_wrapped(false),
             Key::Up => self.vertical(self.line.saturating_sub(1).max(1), true),
             Key::Down => self.vertical((self.line + 1).min(last), false),
             Key::Left if at_start && !m.shift && !m.cmd && !m.ctrl && !m.alt && self.line > 1 => {
@@ -382,6 +384,23 @@ impl Editing {
         let byte = byte_of_char(&self.lines[to as usize - 1], col);
         self.go(to, byte);
         self.goal = Some(col);
+        Keyed::Moved
+    }
+
+    /// Up or Down across diff lines while wrapping is on: entering a preceding row from below
+    /// lands at the end of its last visual line (so no wrapped visual lines are skipped), and
+    /// entering a following row from above lands at the start of its first visual line.
+    fn vertical_wrapped(&mut self, up: bool) -> Keyed {
+        let last = self.line_count();
+        let to = if up { self.line.saturating_sub(1).max(1) } else { (self.line + 1).min(last) };
+        if to == self.line {
+            self.field.set_caret(if up { 0 } else { self.current().len() });
+            return Keyed::Kept;
+        }
+        self.typing = None;
+        self.goal = None;
+        let byte = if up { self.lines[to as usize - 1].len() } else { 0 };
+        self.go(to, byte);
         Keyed::Moved
     }
 

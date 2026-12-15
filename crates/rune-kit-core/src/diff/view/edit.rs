@@ -118,7 +118,9 @@ impl View {
         let (line_ink, spans) = layer(edit.text.len(), &syntax, word.map_or(&[][..], |_| changes), surface);
         let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
         let mut field = text_input(edit, l.font);
-        if !st.wraps() {
+        if st.wraps() {
+            field = field.wrap_anywhere();
+        } else {
             field = field.single_line();
         }
         field = field
@@ -253,12 +255,15 @@ fn has_bidi(s: &str) -> bool {
                     | '\u{2066}'..='\u{2069}'
                     | '\u{FB1D}'..='\u{FDFF}'
                     | '\u{FE70}'..='\u{FEFF}'
+                    | '\u{10800}'..='\u{10FFF}'
+                    | '\u{1E800}'..='\u{1EFFF}'
             )
         })
 }
 
 /// Hit-tests local text coordinates `(lx, ly)` against the shaped layout of raw line `raw`
-/// (wrapped at `avail_w` when `wrap`), returning the nearest raw UTF-8 character boundary.
+/// (laid out with the same forced `Direction::Ltr` as diff display rows, wrapped at `avail_w`
+/// when `wrap`), returning the nearest raw UTF-8 character boundary.
 fn hit_test_line_byte(raw: &str, font: TextStyle, wrap: bool, avail_w: f32, lx: f32, ly: f32) -> usize {
     if raw.is_empty() || !lx.is_finite() || !ly.is_finite() {
         return 0;
@@ -271,8 +276,9 @@ fn hit_test_line_byte(raw: &str, font: TextStyle, wrap: bool, avail_w: f32, lx: 
     if shown.is_empty() {
         return 0;
     }
+    let opts = rune::text::RichLayoutOptions::new().direction(rune::Direction::Ltr);
     let max_w = (wrap && avail_w.is_finite() && avail_w > 0.0).then_some(avail_w);
-    let metrics = rune::text::measure_line_metrics(&shown, font, max_w);
+    let metrics = rune::text::measure_line_metrics_with(&shown, font, max_w, opts);
     let Some(first) = metrics.first() else { return 0 };
     let line = if ly <= first.block_min {
         first
@@ -282,33 +288,40 @@ fn hit_test_line_byte(raw: &str, font: TextStyle, wrap: bool, avail_w: f32, lx: 
     let start = line.range.start.min(shown.len());
     let end = line.range.end.clamp(start, shown.len());
     let vis_text = &shown[start..end];
-    let rel_byte = if lx <= 0.0 || vis_text.is_empty() {
+    let rel_byte = if vis_text.is_empty() {
         0
     } else {
-        nearest_byte_in_visual_line(vis_text, font, lx)
+        nearest_byte_in_visual_line(vis_text, font, opts, lx)
     };
     raw_byte_from_tabbed(display_raw, start + rel_byte, wrap)
 }
 
-fn nearest_byte_in_visual_line(vis_text: &str, font: TextStyle, lx: f32) -> usize {
-    let opts = rune::text::RichLayoutOptions::default();
+fn nearest_byte_in_visual_line(
+    vis_text: &str,
+    font: TextStyle,
+    opts: rune::text::RichLayoutOptions,
+    lx: f32,
+) -> usize {
     let mut bounds: Vec<usize> = vis_text.char_indices().map(|(i, _)| i).collect();
     bounds.push(vis_text.len());
     if bounds.len() <= 1 {
         return 0;
     }
     if has_bidi(vis_text) {
-        let mut best_byte = 0usize;
+        let mut best_byte = bounds[0];
         let mut best_dist = f32::INFINITY;
         for &b in &bounds {
             let x = rune::text::measure_byte_x_with(vis_text, b, font, opts);
-            let d = (lx - x).abs();
+            let d = (x - lx).abs();
             if d < best_dist {
                 best_dist = d;
                 best_byte = b;
             }
         }
         return best_byte;
+    }
+    if lx <= 0.0 {
+        return 0;
     }
     let last = bounds.len() - 1;
     let mut x_lo = 0.0f32;
