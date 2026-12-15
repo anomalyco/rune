@@ -539,7 +539,7 @@ impl RuntimeCore {
             } else {
                 rt.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
                     let (press_drags, drag_axis) = (rt.press_drags(), rt.press_drag_axis());
-                    let across = horizontal_bias.then(|| rt.scroll_at_axis(origin.0, origin.1, true)).flatten();
+                    let across = horizontal_bias.then(|| rt.touch_scroll_at_axis(origin.0, origin.1, true)).flatten();
                     let same_axis_scroll = if horizontal_bias { across } else { scroll };
                     let claim = match caught_axis {
                         Some(caught_h) => (horizontal_bias != caught_h)
