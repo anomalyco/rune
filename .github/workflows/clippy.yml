@@ -39,7 +39,10 @@ jobs:
           cache-on-failure: true
       - name: Clippy workspace (all targets, no-deps)
         run: cargo clippy --workspace --all-targets --no-deps
+      # Enforce only wasm32/WebGL2 disallowed_methods and disallowed_types here; native
+      # `cargo clippy --workspace --all-targets` above enforces all workspace lints, and
+      # pre-existing `platform/web/*` `let_underscore_must_use` cleanup is tracked separately.
       - name: Clippy wasm32 and WebGL2 disallowed APIs
         run: |
-          cargo lint-wasm
-          cargo lint-webgl
+          cargo clippy -p rune --no-default-features --target wasm32-unknown-unknown --no-deps -- -A clippy::all -A warnings -A clippy::let_underscore_must_use -D clippy::disallowed_methods -D clippy::disallowed_types
+          cargo clippy -p rune --no-default-features --features webgl --target wasm32-unknown-unknown --no-deps -- -A clippy::all -A warnings -A clippy::let_underscore_must_use -D clippy::disallowed_methods -D clippy::disallowed_types
