@@ -8,6 +8,7 @@ use super::machine::{
 use super::picker_state::{DatePickerState, DatePopoverPhase};
 use super::slots::DateSlots;
 use super::value::{DateFieldFormat, DateValue};
+use super::wiring::PasteSlot;
 
 /// State for an editable [`DateField`](super::DateField): holds the validated [`DateValue`]
 /// (`None` when empty or incomplete), partial segment drafts, the active segment / digit-entry
@@ -19,6 +20,7 @@ pub struct DateFieldState {
     slots: DateSlots,
     pub(crate) phase: SegmentEditPhase<DateSegment>,
     pub(crate) popover: DatePopoverPhase,
+    pub(crate) paste: PasteSlot,
     out_of_range: bool,
 }
 
@@ -37,6 +39,7 @@ impl DateFieldState {
             slots: DateSlots::default(),
             phase: SegmentEditPhase::Idle,
             popover: DatePopoverPhase::Closed,
+            paste: PasteSlot::default(),
             out_of_range: false,
         };
         s.set_value(value);

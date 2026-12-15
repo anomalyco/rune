@@ -368,3 +368,70 @@ fn async_paste_uses_latest_tightened_bounds_and_disabled_predicate() {
     deliver_paste(&mut rt, "09.03.2026");
     assert_eq!(rt.state.date.value(), replacement);
 }
+
+#[test]
+fn async_paste_drops_on_unmount_and_isolates_identical_prefixes_across_runtimes() {
+    struct App {
+        date: DateFieldState,
+        mounted: bool,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let content = if s.mounted {
+            DateField::new(&s.date)
+                .key("shared-df")
+                .locale("de-DE")
+                .render_segment(|seg| row().size(28.0, 20.0).child(text(seg.display.to_owned())))
+                .on_edit(|s: &mut App| &mut s.date)
+                .build(&mut layer)
+        } else {
+            row().key("empty")
+        };
+        root(col().padding(8.0).child(content), layer)
+    }
+
+    // 1. Unmounting a focused field mid-async paste drops the paste cleanly (even if remounted).
+    let initial = DateValue::new(2026, 2, 10);
+    let mut rt_unmount = Runtime::new(
+        App { date: DateFieldState::new(initial), mounted: true },
+        view,
+        (360.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt_unmount.frame(0.0);
+    click_key(&mut rt_unmount, "shared-df-day");
+    send_key(&mut rt_unmount, Key::Command('v'), Mods::default());
+    rt_unmount.update(|s, _| s.mounted = false);
+    rt_unmount.frame(1.0 / 60.0);
+    deliver_paste(&mut rt_unmount, "09.03.2026");
+    assert_eq!(rt_unmount.state.date.value(), initial);
+
+    // 2. Two independent Runtimes sharing the exact same key prefix ("shared-df") do not evict or
+    //    interfere with each other's in-flight async clipboard pastes.
+    let mut rt_a = Runtime::new(
+        App { date: DateFieldState::new(initial), mounted: true },
+        view,
+        (360.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_b = Runtime::new(
+        App { date: DateFieldState::new(initial), mounted: true },
+        view,
+        (360.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+
+    click_key(&mut rt_a, "shared-df-day");
+    send_key(&mut rt_a, Key::Command('v'), Mods::default());
+
+    // Mounting/updating rt_b with identical prefix "shared-df" must NOT invalidate rt_a's paste!
+    click_key(&mut rt_b, "shared-df-day");
+    send_key(&mut rt_b, Key::Command('v'), Mods::default());
+
+    deliver_paste(&mut rt_a, "09.03.2026");
+    deliver_paste(&mut rt_b, "15.04.2026");
+    assert_eq!(rt_a.state.date.value(), DateValue::new(2026, 3, 9));
+    assert_eq!(rt_b.state.date.value(), DateValue::new(2026, 4, 15));
+}

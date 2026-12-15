@@ -9,6 +9,7 @@ use super::picker_state::{DatePickerState, DatePopoverPhase};
 use super::slots::DateSlots;
 use super::time_state::TimeFieldState;
 use super::value::{DateTimeValue, DateValue, TimeValue};
+use super::wiring::PasteSlot;
 
 /// State for an editable [`DateTimeField`](super::DateTimeField): holds the validated
 /// [`DateTimeValue`] (`None` when empty or incomplete), date segment drafts, an embedded
@@ -21,6 +22,7 @@ pub struct DateTimeFieldState {
     pub(crate) time: TimeFieldState,
     pub(crate) phase: SegmentEditPhase<DateTimeSegment>,
     pub(crate) popover: DatePopoverPhase,
+    pub(crate) paste: PasteSlot,
     out_of_range: bool,
 }
 
@@ -40,6 +42,7 @@ impl DateTimeFieldState {
             time: TimeFieldState::empty(),
             phase: SegmentEditPhase::Idle,
             popover: DatePopoverPhase::Closed,
+            paste: PasteSlot::default(),
             out_of_range: false,
         };
         s.set_value(value);
