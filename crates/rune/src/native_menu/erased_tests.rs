@@ -294,11 +294,14 @@ fn erased_menu_item_new_and_with_action_run_without_downcast_panic_and_borrowed_
         count: usize,
     }
     let mut local = Local { count: 0 };
-    let borrowed_item = MenuItem::<&mut Local>::new("Bump", |s: &mut &mut Local, _| s.count += 1);
-    let borrowed_action = borrowed_item.action().unwrap();
-    let mut state_ref: &mut Local = &mut local;
-    let mut local_tx = Tx::default();
-    assert!(borrowed_item.invoke(&mut state_ref, &mut local_tx));
-    borrowed_action.call(&mut state_ref, &mut local_tx);
+    {
+        let borrowed_item =
+            MenuItem::<&mut Local>::new("Bump", |s: &mut &mut Local, _| s.count += 1);
+        let borrowed_action = borrowed_item.action().unwrap();
+        let mut state_ref: &mut Local = &mut local;
+        let mut local_tx = Tx::default();
+        assert!(borrowed_item.invoke(&mut state_ref, &mut local_tx));
+        borrowed_action.call(&mut state_ref, &mut local_tx);
+    }
     assert_eq!(local.count, 2);
 }
