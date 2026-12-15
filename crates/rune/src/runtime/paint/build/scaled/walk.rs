@@ -247,7 +247,44 @@ impl RuntimeCore {
             pinh.grow_rigid(row_dy);
 
             if !is_sub_root && let Some(a) = self.tree.nodes[i].above.as_ref() {
-                if let Some(j) = anchor_index_live_in(
+                if a.rect.is_some() {
+                    if let Some(raw_target) = a.explicit_target() {
+                        let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
+                        let resolved_scale = if let Some(ratio) = mode.ratio() {
+                            self.anchored_inh_rect_scaled(i, a, raw_target, &p, ratio, &mut pinh, &mut pc)
+                        } else {
+                            let saved = self.anchored_inh_rect(i, a, raw_target, &p, &mut pinh, &mut pc);
+                            self.paint.last_anchor_targets.insert(node_id, saved);
+                            Some(saved.1)
+                        };
+                        if let Some(new_scale) = resolved_scale {
+                            self.paint.update_inh_mod(&mut pinh, |m| m.scale = new_scale);
+                            pcold_buf = Some(pc);
+                        } else {
+                            pinh.set_anchor_hidden(true);
+                            pinh.opacity = 0.0;
+                            self.paint.update_inh_mod(&mut pinh, |m| { m.paint_opacity = 0.0; m.hit_opacity = 0.0; });
+                            self.paint.inh_scratch[i] = pinh;
+                            continue;
+                        }
+                    } else if self.subtree_exiting(i)
+                        && let Some((mut target, mut k, mut bounds)) = self.paint.last_anchor_targets.get(&node_id).copied()
+                    {
+                        if let Some(r) = mode.ratio() {
+                            (target, k, bounds) = (target.map(|v| v * r), k * r, bounds.map(|v| v * r));
+                        }
+                        let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
+                        self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, &p, &mut pinh, &mut pc);
+                        self.paint.update_inh_mod(&mut pinh, |m| m.scale = k);
+                        pcold_buf = Some(pc);
+                    } else {
+                        pinh.set_anchor_hidden(true);
+                        pinh.opacity = 0.0;
+                        self.paint.update_inh_mod(&mut pinh, |m| { m.paint_opacity = 0.0; m.hit_opacity = 0.0; });
+                        self.paint.inh_scratch[i] = pinh;
+                        continue;
+                    }
+                } else if let Some(j) = anchor_index_live_in(
                     &self.tree.nodes,
                     self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()),
                     i,

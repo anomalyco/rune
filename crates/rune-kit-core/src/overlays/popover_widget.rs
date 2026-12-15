@@ -29,6 +29,8 @@ enum PopoverAnchor {
     Key(String),
     /// Virtual `0x0` window-space point mounted as `{key}-point` inside `layer`.
     Point(f32, f32),
+    /// Explicit window-point rect `[x, y, w, h]` anchored via [`El::anchored_rect_fit`].
+    Rect([f32; 4]),
 }
 
 /// `Popover::new("share").trigger(button).title("Share").open(s.open).build(&kit, &mut layer)`.
@@ -121,6 +123,14 @@ impl Popover {
         let fx = if x.is_finite() { x } else { 0.0 };
         let fy = if y.is_finite() { y } else { 0.0 };
         self.anchor = PopoverAnchor::Point(fx, fy);
+        self
+    }
+    /// Anchors the floating surface to an explicit window-point rect `[x, y, w, h]` via
+    /// [`El::anchored_rect_fit`](rune::El::anchored_rect_fit), honoring [`Self::placement`],
+    /// [`Self::gutter`], [`Self::boundary`], and [`Self::arrow`]. Replaces any prior
+    /// [`Self::anchor_key`] or [`Self::at`] (last call wins).
+    pub fn anchor_rect(mut self, rect: [f32; 4]) -> Self {
+        self.anchor = PopoverAnchor::Rect(rect);
         self
     }
     /// The body's inset on every side, 12 by default; 0 lets a body draw edge to edge, such as a
@@ -324,14 +334,19 @@ impl Popover {
         }
         let default_trigger = trigger_key(&self.key);
         let panel_key = content_key(&self.key);
-        let (anchor_key, focus_return_key) = match self.anchor {
-            PopoverAnchor::Trigger => (default_trigger.clone(), default_trigger),
-            PopoverAnchor::Key(custom) => (custom.clone(), custom),
+        enum ResolvedAnchor {
+            Key(String),
+            Rect([f32; 4]),
+        }
+        let (resolved_anchor, focus_return_key) = match self.anchor {
+            PopoverAnchor::Trigger => (ResolvedAnchor::Key(default_trigger.clone()), default_trigger),
+            PopoverAnchor::Key(custom) => (ResolvedAnchor::Key(custom.clone()), custom),
             PopoverAnchor::Point(x, y) => {
                 let point = format!("{}-point", self.key);
                 layer.push(el().key(point.clone()).absolute(x, y).size(0.0, 0.0).unmirrored().a11y_hidden());
-                (point, default_trigger)
+                (ResolvedAnchor::Key(point), default_trigger)
             }
+            PopoverAnchor::Rect(rect) => (ResolvedAnchor::Rect(rect), default_trigger),
         };
 
         let active_arrow = (self.arrow && self.arrow_size > 0.0).then_some(self.arrow_size);
@@ -392,8 +407,16 @@ impl Popover {
         if let Some(size) = active_arrow {
             let fill = resolve_popup_fill(k, k.c.surface_raised, self.surface.surface_fill);
             let (border_width, border) = resolve_popup_border(k);
+            let horizontal = matches!(resolved_side, Side::Top | Side::Bottom);
+            let anchor_span = match &resolved_anchor {
+                ResolvedAnchor::Key(key) => read_cross_span(key, horizontal),
+                ResolvedAnchor::Rect([x, y, w, h]) => {
+                    let (pos, len) = if horizontal { (*x, w.max(0.0)) } else { (*y, h.max(0.0)) };
+                    (pos.is_finite() && len.is_finite()).then_some([pos, len])
+                }
+            };
             if let Some(arrow_el) = build_arrow_el(
-                &anchor_key,
+                anchor_span,
                 &panel_key,
                 resolved_side,
                 resolved_align,
@@ -430,7 +453,10 @@ impl Popover {
             if self.modal_wheel_outside {
                 d = d.modal_wheel_outside(true);
             }
-            surface = d.mount_anchored(surface, &anchor_key, layer);
+            surface = match &resolved_anchor {
+                ResolvedAnchor::Key(key) => d.mount_anchored(surface, key, layer),
+                ResolvedAnchor::Rect(_) => d.mount(surface, layer),
+            };
         }
 
         let effective_gap = self.gutter + active_arrow.unwrap_or(0.0);
@@ -438,7 +464,11 @@ impl Popover {
         if let Some(boundary) = self.boundary {
             floating = floating.boundary(boundary);
         }
-        layer.push(floating.apply(surface, &anchor_key));
+        let positioned = match resolved_anchor {
+            ResolvedAnchor::Key(key) => floating.apply(surface, &key),
+            ResolvedAnchor::Rect(rect) => floating.apply_rect(surface, rect),
+        };
+        layer.push(positioned);
     }
 
     pub fn build(mut self, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -659,7 +689,7 @@ fn arrow_shape(side: Side, hb: f32, pad_in: f32, offset: f32, fill: Color, bw: f
 
 #[allow(clippy::too_many_arguments)]
 fn build_arrow_el(
-    anchor_key: &str,
+    anchor_span: Option<[f32; 2]>,
     panel_key: &str,
     side: Side,
     align: Align,
@@ -674,7 +704,6 @@ fn build_arrow_el(
         return None;
     }
     let horizontal = matches!(side, Side::Top | Side::Bottom);
-    let anchor_span = read_cross_span(anchor_key, horizontal);
     let panel_span = read_cross_span(panel_key, horizontal);
     let pad_in = if fill.a >= 1.0 - f32::EPSILON && has_border { border_width } else { 0.0 };
 
