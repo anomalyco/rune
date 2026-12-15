@@ -314,9 +314,49 @@ fn fade_beside_sticky_scaled_paint_and_progressive_blur_parity() {
     let b = bytemuck::cast_slice::<Instance, u8>(&rt_2x.core().instances);
     assert_eq!(a, b, "paint_at_scale(2.0) must match native 2.0x live paint bit-for-bit");
 
-    // 2. Progressive blur (`ScrollFade::blur`) combined with `below_sticky` keeps horizontal edges
-    //    alpha-only so `fade_beside_sticky` still insets fades & clips beside frozen columns.
+    // 2. Progressive blur (`ScrollFade::blur`) with `below_sticky` preserves horizontal blur on
+    //    edges without frozen columns while relocating side fades beside frozen groups.
     let blur_fade = ScrollFade::strength(24.0).blur(4.0).below_sticky();
+
+    // 2a. Zero frozen columns: both horizontal edges keep progressive blur.
+    let mut nrt = Runtime::new(
+        blur_fade,
+        |&f, _| horizontal_frozen_view(0, 0, f, None),
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    nrt.frame(0.0);
+    nrt.update(|_, tx| tx.scroll_to_instant("scroll", 90.0, 0.0));
+    nrt.frame(0.0);
+    assert_eq!(nrt.core().layer_scroll_fade_blurs().len(), 1, "unfrozen below_sticky viewport allocates horizontal blur");
+    let unfrozen_draw = &nrt.core().layer_scroll_fade_blurs()[0];
+    assert!(
+        unfrozen_draw.edges[0].sigma_edge_px > 0.0 && unfrozen_draw.edges[2].sigma_edge_px > 0.0,
+        "unfrozen below_sticky viewport preserves both horizontal blur edges: {:?}",
+        unfrozen_draw.edges,
+    );
+
+    // 2b. Leading frozen column only: left defers blur for the sticky band, right keeps blur.
+    let mut lrt = Runtime::new(
+        blur_fade,
+        |&f, _| horizontal_frozen_view(1, 0, f, None),
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    lrt.frame(0.0);
+    lrt.update(|_, tx| tx.scroll_to_instant("scroll", 120.0, 0.0));
+    lrt.frame(0.0);
+    assert_eq!(lrt.core().layer_scroll_fade_blurs().len(), 1, "unfrozen trailing edge keeps blur strip");
+    let lead_only_draw = &lrt.core().layer_scroll_fade_blurs()[0];
+    assert_eq!(lead_only_draw.edges[0].sigma_edge_px, 0.0, "frozen left edge defers blur");
+    assert!(lead_only_draw.edges[2].sigma_edge_px > 0.0, "unfrozen right edge keeps blur");
+    for m in lrt.core().instances.iter().filter(|i| is_rgb(i, false, true, false)) {
+        let f = crate::render::unpack_fade(m.fade).0;
+        assert!((m.clip[0] - 60.0).abs() <= 0.5, "lead-only blur left clip insets to 60: {:?}", m.clip);
+        assert!(f[0] > 0.0, "lead-only blur relocates left alpha fade beside l0: {f:?}");
+    }
+
+    // 2c. Both leading & trailing frozen columns: both side fades relocate beside frozen groups.
     let mut brt = Runtime::new(
         blur_fade,
         |&f, _| horizontal_frozen_view(1, 1, f, None),
@@ -326,7 +366,7 @@ fn fade_beside_sticky_scaled_paint_and_progressive_blur_parity() {
     brt.frame(0.0);
     brt.update(|_, tx| tx.scroll_to_instant("scroll", 150.0, 0.0));
     brt.frame(0.0);
-
+    assert!(brt.core().layer_scroll_fade_blurs().is_empty(), "both frozen horizontal edges defer blur");
     let bmids: Vec<&Instance> = brt.core().instances.iter().filter(|i| is_rgb(i, false, true, false)).collect();
     assert!(!bmids.is_empty(), "blur+below_sticky emits visible middle cells");
     for m in &bmids {

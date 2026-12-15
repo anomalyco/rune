@@ -72,6 +72,7 @@ impl requests::ScrollTables {
         k: f32,
         stuck: Option<f64>,
         allow_blur: bool,
+        sticky_x_mask: u8,
     ) -> ([f32; 4], [f32; 4], Option<([crate::render::ScrollFadeBlurEdge; 4], [f32; 4], [f32; 4])>) {
         if !allow_blur || !n.scroll_edges.fade_style.has_blur() {
             let (own, origin) = self.edge_fade(n, f, r, k, stuck);
@@ -98,9 +99,10 @@ impl requests::ScrollTables {
             let (es, ew) = style.edge(width, out > 0.0);
             let (w, o) = edge_ramp(es, ew * k, hidden, k);
             let eff_origin = r[edge] + out * o * paint::soft_edges::fade_extent(w);
-            // `below_sticky` top and horizontal blur strips are deferred; keep alpha-only on edges
-            // that inset to stuck headers / frozen column groups.
-            let blur_allowed = !(es.below_sticky && edge != 3);
+            // `below_sticky` defers progressive blur on the top edge and on horizontal edges that
+            // have a frozen `sticky_left`/`sticky_right` column in this viewport; edges without
+            // frozen columns keep their normal horizontal progressive blur.
+            let blur_allowed = !(es.below_sticky && (edge == 1 || (sticky_x_mask & (1 << edge)) != 0));
             if blur_allowed && es.blur > 0.0 && w != 0.0 {
                 let (strength, cur_w_pt) = edge_strength(es, ew, hidden);
                 let sigma_px = (es.blur * k * strength).clamp(0.0, crate::render::layer_blur::MAX_SIGMA);
@@ -180,7 +182,57 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let stuck = if n.scroll_edges.fade > 0.0 && n.scroll.is_some() { self.stuck_offset(i, bottom) } else { None };
         let allow_blur = !self.host.system_reduced_transparency;
-        self.scroll.edge_fade_with_blur(n, f, r, k, stuck, allow_blur)
+        let sticky_x_mask = if allow_blur
+            && n.scroll_edges.fade_style.has_blur()
+            && n.scroll_edges.fade_style.below_sticky
+            && n.scroll_axes.x()
+        {
+            self.viewport_sticky_x_mask(i)
+        } else {
+            0
+        };
+        self.scroll.edge_fade_with_blur(n, f, r, k, stuck, allow_blur, sticky_x_mask)
+    }
+
+    /// Bitmask (`1 << 0` = physical Left, `1 << 2` = physical Right) of horizontal sticky edges
+    /// owned by horizontal scroll viewport `vp` (excluding descendants inside nested horizontal
+    /// scroll viewports).
+    fn viewport_sticky_x_mask(&self, vp: usize) -> u8 {
+        if !self.tree.has_sticky || !self.scroll.sticky_frame.is_ancestor(vp) {
+            return 0;
+        }
+        let nodes = &self.tree.nodes;
+        let mut mask = 0u8;
+        let mut j = vp + 1;
+        while j < nodes.len() {
+            let Some(p) = nodes[j].parent() else { break };
+            if p < vp {
+                break;
+            }
+            if nodes[j].scroll.is_some() && nodes[j].scroll_axes.x() {
+                let nested = j;
+                j += 1;
+                while j < nodes.len() && nodes[j].parent().is_some_and(|pr| pr >= nested) {
+                    j += 1;
+                }
+                continue;
+            }
+            if !nodes[j].hidden()
+                && nodes[j].above.is_none()
+                && let Some((edge, _)) = self.scroll.sticky_x_of(nodes, j)
+            {
+                match edge {
+                    crate::el::StickyEdge::Left => mask |= 1 << 0,
+                    crate::el::StickyEdge::Right => mask |= 1 << 2,
+                    _ => {}
+                }
+                if mask == ((1 << 0) | (1 << 2)) {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        mask
     }
 
     /// Under [`crate::ScrollFade::below_sticky`], the fade under the header heading `section`
