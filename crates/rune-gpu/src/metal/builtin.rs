@@ -1,7 +1,9 @@
-//! Core precompiled native Metal pipelines (`builtin_native*.metallib`) plus extensible
-//! crate-local `.metallib` registration for companion crates (`rune-fx`, `rune-light`,
-//! `rune-media`), so first use skips naga and Metal's front end (MSL to AIR) while binaries that
-//! never link or construct optional subsystems dead-strip their `.metallib` bitcode under Thin LTO.
+//! Core flat-frame precompiled native Metal pipelines (`builtin_native*.metallib`) plus
+//! lazy registration for offscreen layer-effects, backdrop-blur, and mipmap pipelines
+//! (`effects_native*.metallib` via [`register_effects_metallib`]) and companion crates
+//! (`rune-fx`, `rune-light`, `rune-media`), so first use skips naga and Metal's front end
+//! (MSL to AIR) while binaries that never construct optional subsystems dead-strip their
+//! `.metallib` bitcode completely under Thin LTO.
 //!
 //! On macOS, `builtin_native.metallib` excludes `uber (classic)` and `uber (windfoil)` because
 //! `rune-render` already loads `uber_native.metallib` and `uber_windfoil_native.metallib`
@@ -89,6 +91,32 @@ pub fn register_builtin_library(
     EXTRA_COUNT.store(libs.len(), Ordering::Release);
 }
 
+/// Lazily registers Rune's precompiled offscreen layer-effects, backdrop-blur, and mipmap native
+/// Metal library (`effects_native*.metallib`) alongside the core flat-frame library.
+///
+/// Kept behind a dedicated `OnceLock` so flat-frame binaries that never touch offscreen layers,
+/// backdrop blur, or mipmaps never reference `effects_native*.metallib` or `effects_table` and
+/// Thin LTO dead-strips both completely from `__TEXT,__const`. Idempotent.
+pub fn register_effects_metallib() {
+    #[cfg(target_os = "macos")]
+    const EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native.metallib");
+    #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+    const EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native_ios.metallib");
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    const EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native_ios_sim.metallib");
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    const EFFECTS_LIBRARY: &[u8] = &[];
+
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        register_builtin_library(
+            EFFECTS_LIBRARY,
+            super::effects_table::SOURCES,
+            super::effects_table::FUNCTIONS,
+        );
+    });
+}
+
 fn capture_dir() -> Option<&'static std::path::Path> {
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| std::env::var_os("RUNE_METAL_CAPTURE").map(Into::into))
@@ -152,8 +180,52 @@ pub(super) fn ios_functions() -> &'static [BuiltinMetalFunction] {
 }
 
 #[cfg(test)]
+pub(super) fn effects_source_hashes() -> &'static [&'static str] {
+    super::effects_table::SOURCES
+}
+
+#[cfg(test)]
+pub(super) fn effects_functions() -> &'static [BuiltinMetalFunction] {
+    super::effects_table::FUNCTIONS
+}
+
+#[cfg(test)]
 pub(super) fn library_bytes() -> &'static [u8] {
     LIBRARY
+}
+
+#[cfg(test)]
+pub(super) fn effects_library_bytes() -> &'static [u8] {
+    #[cfg(target_os = "macos")]
+    {
+        include_bytes!("../shaders/effects_native.metallib")
+    }
+    #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+    {
+        include_bytes!("../shaders/effects_native_ios.metallib")
+    }
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    {
+        include_bytes!("../shaders/effects_native_ios_sim.metallib")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        &[]
+    }
+}
+
+#[cfg(test)]
+pub(super) fn core_contains_source(hash: &rune_core::blake3::Hash) -> bool {
+    let hex = hash.to_hex();
+    SOURCES.binary_search(&&hex[..32]).is_ok()
+}
+
+#[cfg(test)]
+pub(super) fn core_lookup_key(key: &str) -> Option<(usize, &'static [u8], BuiltinMetalFunction)> {
+    FUNCTIONS
+        .binary_search_by(|f| f.0.cmp(key))
+        .ok()
+        .map(|at| (0, LIBRARY, FUNCTIONS[at]))
 }
 
 #[cfg(test)]

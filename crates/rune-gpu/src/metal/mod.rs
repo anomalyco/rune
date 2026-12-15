@@ -84,6 +84,7 @@ mod depth_msaa_tests;
 #[cfg(all(test, feature = "metal-wgsl-compiler"))]
 mod derive_tests;
 mod device;
+mod effects_table;
 mod encode;
 #[cfg(test)]
 mod encode_tests;
@@ -263,7 +264,7 @@ pub fn render_msl(wgsl: &str, entries: &[wgpu::BindGroupLayoutEntry], lang: (u8,
     })
 }
 
-pub use builtin::register_builtin_library;
+pub use builtin::{register_builtin_library, register_effects_metallib};
 
 /// How many pipelines compiled at runtime because the precompiled library lacked them.
 #[doc(hidden)]
