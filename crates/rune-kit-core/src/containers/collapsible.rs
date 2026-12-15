@@ -276,7 +276,10 @@ impl Collapsible {
                 if let Some(leading) = leading {
                     inner = inner.child(leading);
                 }
-                inner = inner.w_full().min_w(0.0).child(title).child(spacer()).child(arrow);
+                inner = inner.w_full().child(title).child(spacer()).child(arrow);
+                if self.grow_header {
+                    inner = inner.min_w(0.0);
+                }
             }
         }
         if self.grow_header && self.arrow_place != ArrowPlace::End {
