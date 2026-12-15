@@ -46,6 +46,7 @@ pub(super) const GST_MESSAGE_ASYNC_DONE: c_int = 1 << 21;
 pub(super) const GST_STREAM_TYPE_AUDIO: c_uint = 1 << 1;
 
 // `GstIteratorResult` (`<gst/gstiterator.h>`).
+pub(super) const GST_ITERATOR_DONE: c_int = 0;
 pub(super) const GST_ITERATOR_OK: c_int = 1;
 pub(super) const GST_ITERATOR_RESYNC: c_int = 2;
 

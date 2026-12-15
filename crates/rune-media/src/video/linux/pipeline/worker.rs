@@ -28,9 +28,19 @@ fn wake_owner(weak: &Weak<Shared>, kind: Kind) {
     }
 }
 
+fn notify_failure(weak: &Weak<Shared>, kind: Kind, err: String) {
+    let Some(shared) = weak.upgrade() else { return };
+    lock(&shared.ctl).fail(err);
+    if kind == Kind::Audio && lock(&shared.native).worker.is_some() {
+        super::super::drive(&shared);
+    } else {
+        shared.settle(true);
+    }
+}
+
 fn fail_worker(ch: &WorkerChannel, weak: &Weak<Shared>, kind: Kind, err: String) {
-    lock(&ch.state).error = Some(err);
-    wake_owner(weak, kind);
+    lock(&ch.state).error = Some(err.clone());
+    notify_failure(weak, kind, err);
 }
 
 struct WorkerRun {
@@ -134,12 +144,12 @@ impl WorkerRun {
             BusEvent::Error(msg) => {
                 {
                     let mut s = lock(&ch.state);
-                    s.error = Some(msg);
+                    s.error = Some(msg.clone());
                     s.seeking = false;
                 }
                 self.awaiting_cpu_replacement = false;
                 self.fatal = true;
-                wake_owner(weak, self.kind);
+                notify_failure(weak, self.kind, msg);
             }
             BusEvent::Eos => {
                 {

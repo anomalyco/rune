@@ -11,7 +11,7 @@ use super::abi::{GstApi, GstState, GstStateChange};
 use super::caps::build_appsink_caps;
 use super::ffi::{BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
 use super::gpu::prefers_custom_decoder_order;
-use super::lifecycle::DmabufLifecycle;
+use super::lifecycle::{DmabufLifecycle, MediaStreamSlot};
 use super::state::{DecodedFrame, FirstFrameLatch, ResolvedSource, playbin_flags, sanitize_time};
 use crate::lock::lock;
 use crate::native_surface::linux as ns_linux;
@@ -37,12 +37,19 @@ fn try_reserve_reaper_slot() -> bool {
         .is_ok()
 }
 
-/// Ensures a moved `playbin` still transitions to `GST_STATE_NULL` even if thread spawn fails.
-struct DetachedPlaybin(GstElementRef);
+/// Ensures a moved `playbin` still transitions to `GST_STATE_NULL` (and releases any deferred
+/// dmabuf quarantine strictly after `set_null()` returns) even if thread spawn fails.
+struct DetachedPlaybin {
+    playbin: GstElementRef,
+    dmabuf_lifecycle: Option<Arc<DmabufLifecycle<GstSampleRef>>>,
+}
 
 impl Drop for DetachedPlaybin {
     fn drop(&mut self) {
-        self.0.set_null();
+        self.playbin.set_null();
+        if let Some(lc) = &self.dmabuf_lifecycle {
+            lc.mark_pipeline_stopped();
+        }
     }
 }
 
@@ -52,6 +59,7 @@ pub(super) struct GstPipeline {
     pub(super) appsink: Option<GstElementRef>,
     bus: Option<GstBusRef>,
     playbin: Option<GstElementRef>,
+    stream_slot: Option<MediaStreamSlot>,
     /// Explicit `(fourcc, modifier)` pairs advertised for zero-copy dmabuf import on this
     /// pipeline (empty for headless, audio-only, software renderer, downgraded playback, or
     /// missing `libgstallocators`).
@@ -94,17 +102,23 @@ impl GstPipeline {
             appsink.set_null();
             drop(appsink);
         }
-        if let Some(playbin) = &self.playbin {
-            playbin.stop_non_playsink_children();
+        let all_non_playsink_stopped =
+            self.playbin.as_ref().is_some_and(GstElementRef::stop_non_playsink_children);
+        if let Some(slot) = self.stream_slot.take() {
+            slot.clear();
         }
-        self.dmabuf_lifecycle.mark_pipeline_stopped();
+        if all_non_playsink_stopped {
+            self.dmabuf_lifecycle.mark_pipeline_stopped();
+        }
         drop(self.bus.take());
         if let Some(playbin) = self.playbin.take() {
+            let deferred_dmabuf =
+                (!all_non_playsink_stopped).then(|| Arc::clone(&self.dmabuf_lifecycle));
             if detach_if_async
                 && playbin.is_state_async(ASYNC_TEARDOWN_CHECK_NS)
                 && try_reserve_reaper_slot()
             {
-                let detached = DetachedPlaybin(playbin);
+                let detached = DetachedPlaybin { playbin, dmabuf_lifecycle: deferred_dmabuf };
                 let spawned = std::thread::Builder::new()
                     .name("rune-gst-reap".into())
                     .spawn(move || {
@@ -123,6 +137,9 @@ impl GstPipeline {
             } else {
                 playbin.send_flush_start();
                 playbin.set_null();
+                if let Some(lc) = deferred_dmabuf {
+                    lc.mark_pipeline_stopped();
+                }
                 drop(playbin);
             }
         }
@@ -191,7 +208,7 @@ impl GstPipeline {
             playbin.connect_gpu_decoder_sort(gpu);
         }
 
-        match source {
+        let stream_slot = match source {
             ResolvedSource::Uri(uri) => {
                 let c_uri = CString::new(uri.as_str())
                     .map_err(|_| "media URI contains a NUL byte".to_owned())?;
@@ -199,12 +216,15 @@ impl GstPipeline {
                 if !headers.is_empty() {
                     playbin.connect_source_setup_headers(headers.to_vec());
                 }
+                None
             }
             ResolvedSource::AppSrc(stream) => {
                 playbin.set_string_prop(c"uri", c"appsrc://");
-                playbin.connect_source_setup_stream(stream.clone());
+                let slot = MediaStreamSlot::new(stream.clone());
+                playbin.connect_source_setup_stream(slot.clone());
+                Some(slot)
             }
-        }
+        };
 
         let mut import_formats = Vec::new();
         let mut dmabuf_disabled = !allow_dmabuf_hint;
@@ -254,6 +274,7 @@ impl GstPipeline {
             appsink,
             bus: Some(bus),
             playbin: Some(playbin),
+            stream_slot,
             import_formats,
             dmabuf_disabled,
             dmabuf_lifecycle: Arc::new(DmabufLifecycle::new()),

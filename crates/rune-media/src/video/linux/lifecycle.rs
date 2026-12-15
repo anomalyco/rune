@@ -3,8 +3,9 @@
 //!
 //! Kept free of `unsafe` and Linux-only FFI so every unit test runs on every host OS.
 
-use std::sync::Mutex;
+use super::super::MediaStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Maximum consecutive preroll pull/downgrade retries before waiting for the next bus
 /// `AsyncDone` renegotiation event.
@@ -217,4 +218,53 @@ pub(super) const fn replacement_pull_queue(applied_playing: bool) -> Replacement
 #[inline]
 pub(super) const fn should_await_replacement_on_live_downgrade(seeking: bool) -> bool {
     seeking
+}
+
+/// Shared handle to a [`MediaStream`] captured by GStreamer signal closures (`source-setup`,
+/// `need-data`, `seek-data`) and owned by `GstPipeline`.
+///
+/// Clearing the slot during teardown drops the backing stream deterministically even if `playbin`
+/// stays alive while an audio sink blocks inside `set_state(Null)`.
+#[derive(Clone)]
+pub(super) struct MediaStreamSlot(Arc<Mutex<Option<MediaStream>>>);
+
+impl MediaStreamSlot {
+    pub(super) fn new(stream: MediaStream) -> Self {
+        Self(Arc::new(Mutex::new(Some(stream))))
+    }
+
+    pub(super) fn get(&self) -> Option<MediaStream> {
+        crate::lock::lock(&self.0).clone()
+    }
+
+    /// Clears the slot and drops any previously held [`MediaStream`] outside the mutex lock.
+    pub(super) fn clear(&self) {
+        let prev = crate::lock::lock(&self.0).take();
+        drop(prev);
+    }
+}
+
+#[cfg(test)]
+mod stream_slot_tests {
+    use super::MediaStreamSlot;
+    use crate::video::MediaStream;
+    use std::sync::Arc;
+
+    #[test]
+    fn clear_drops_backing_stream_while_signal_closure_clones_stay_alive() {
+        let bytes: Arc<[u8]> = Arc::from(&b"ftypmp42"[..]);
+        let stream = MediaStream::from_bytes(Arc::clone(&bytes), "video/mp4", "mp4");
+        assert_eq!(Arc::strong_count(&bytes), 2);
+
+        let pipeline_slot = MediaStreamSlot::new(stream);
+        let source_setup_slot = pipeline_slot.clone();
+        let appsrc_feed_slot = source_setup_slot.clone();
+        assert_eq!(Arc::strong_count(&bytes), 2);
+        assert!(source_setup_slot.get().is_some());
+
+        pipeline_slot.clear();
+        assert_eq!(Arc::strong_count(&bytes), 1, "clear must drop MediaStream immediately");
+        assert!(source_setup_slot.get().is_none());
+        assert!(appsrc_feed_slot.get().is_none());
+    }
 }

@@ -956,11 +956,17 @@ fn worker_handle_missing_file_fails_asynchronously_via_waker() {
     let player = crate::video::Player::video_only(std::path::PathBuf::from(
         "/nonexistent/rune_missing_worker_async_test.mp4",
     ));
-    let woken = Arc::new((Mutex::new(false), Condvar::new()));
-    let woken_cb = Arc::clone(&woken);
+    let woken = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let waker_cb = Arc::clone(&woken);
+    player.set_waker(Arc::new(move || {
+        let (lock, cv) = &*waker_cb;
+        lock.lock().unwrap().0 = true;
+        cv.notify_all();
+    }));
+    let window_cb = Arc::clone(&woken);
     let wake = rune_core::live::Wake::new(Arc::new(move || {
-        let (lock, cv) = &*woken_cb;
-        *lock.lock().unwrap() = true;
+        let (lock, cv) = &*window_cb;
+        lock.lock().unwrap().1 = true;
         cv.notify_all();
     }));
     crate::lock::lock(&player.shared.wakes).push(Arc::downgrade(&wake));
@@ -977,9 +983,15 @@ fn worker_handle_missing_file_fails_asynchronously_via_waker() {
     let (lock, cv) = &*woken;
     let guard = lock.lock().unwrap();
     let (guard, _) = cv
-        .wait_timeout_while(guard, Duration::from_secs(5), |done| !*done)
+        .wait_timeout_while(guard, Duration::from_secs(5), |&(waker, win)| !(waker && win))
         .unwrap();
-    assert!(*guard, "worker must wake owner on async missing-file failure");
+    assert!(guard.0, "worker must wake Player::set_waker on async missing-file failure");
+    assert!(guard.1, "worker must also wake registered windows");
+    assert!(
+        matches!(player.state(), PlayerState::Failed(msg) if msg.contains("no such file")),
+        "expected Failed player state, got {:?}",
+        player.state()
+    );
     assert!(
         matches!(handle.item(), Item::Failed(msg) if msg.contains("no such file")),
         "expected missing-file failure, got {:?}",

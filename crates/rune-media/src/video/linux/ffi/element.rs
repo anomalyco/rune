@@ -5,13 +5,13 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::video::MediaStream;
 use crate::video::linux::abi::{
-    GST_APP_STREAM_TYPE_RANDOM_ACCESS, GST_FORMAT_TIME, GST_ITERATOR_OK, GST_ITERATOR_RESYNC,
-    GST_SEEK_FLAG_ACCURATE, GST_SEEK_FLAG_FLUSH, GST_SEEK_FLAG_KEY_UNIT, GST_SEEK_TYPE_NONE,
-    GST_SEEK_TYPE_SET, G_TYPE_BOOLEAN, G_TYPE_DOUBLE, G_TYPE_INT, G_TYPE_STRING, GValue, GstApi,
-    GstState, GstStateChange, has_property,
+    GST_APP_STREAM_TYPE_RANDOM_ACCESS, GST_FORMAT_TIME, GST_ITERATOR_DONE, GST_ITERATOR_OK,
+    GST_ITERATOR_RESYNC, GST_SEEK_FLAG_ACCURATE, GST_SEEK_FLAG_FLUSH, GST_SEEK_FLAG_KEY_UNIT,
+    GST_SEEK_TYPE_NONE, GST_SEEK_TYPE_SET, G_TYPE_BOOLEAN, G_TYPE_DOUBLE, G_TYPE_INT,
+    G_TYPE_STRING, GValue, GstApi, GstState, GstStateChange, has_property,
 };
+use crate::video::linux::lifecycle::MediaStreamSlot;
 use crate::video::linux::state::{format_missing_element_error, is_playsink_element_name};
 
 use super::{GstBusRef, GstCapsRef, GstSampleRef};
@@ -99,9 +99,11 @@ impl GstElementRef {
     /// frees the `GstIterator` first (respecting its lock cookie), and then flushes, stops to
     /// `GST_STATE_NULL`, and unrefs each collected child.
     ///
+    /// Returns `true` only when iteration reached `GST_ITERATOR_DONE` cleanly AND every
+    /// non-`playsink` child confirmed `GST_STATE_NULL` (`Success` or `NoPreroll`).
     /// Leaving `playsink` untouched avoids deadlocking on `GstAudioBaseSink`'s ringbuffer lock
     /// if `snd_pcm_pipewire_prepare` is blocked while still stopping decoders and `appsrc`.
-    pub(in crate::video::linux) fn stop_non_playsink_children(&self) {
+    pub(in crate::video::linux) fn stop_non_playsink_children(&self) -> bool {
         let (
             Some(iterate_elements),
             Some(iter_next),
@@ -120,7 +122,7 @@ impl GstElementRef {
             self.api.g_value_get_object,
         )
         else {
-            return;
+            return false;
         };
 
         struct IterGuard {
@@ -140,12 +142,14 @@ impl GstElementRef {
         // SAFETY: `self.ptr` is a `playbin`/`playbin3` (`GstBin` subclass).
         let it = unsafe { iterate_elements(self.ptr) };
         if it.is_null() {
-            return;
+            return false;
         }
         let guard = IterGuard { free: iter_free, ptr: it };
 
         let mut children: Vec<GstElementRef> = Vec::new();
         let mut resyncs = 0usize;
+        let mut iter_complete = false;
+        let mut all_collected = true;
         loop {
             let mut gval = GValue::zeroed();
             // SAFETY: `guard.ptr` is a live `GstIterator*` and `gval` is zero-initialized.
@@ -172,8 +176,12 @@ impl GstElementRef {
                                 let reffed = obj_ref(elem);
                                 if !reffed.is_null() {
                                     children.push(GstElementRef { api: self.api, ptr: reffed });
+                                } else {
+                                    all_collected = false;
                                 }
                             }
+                        } else {
+                            all_collected = false;
                         }
                         (self.api.g_value_unset)(&mut gval);
                     }
@@ -184,12 +192,21 @@ impl GstElementRef {
                         unsafe { (self.api.g_value_unset)(&mut gval) };
                     }
                     children.clear();
+                    all_collected = true;
                     resyncs += 1;
                     if resyncs > 8 {
                         break;
                     }
                     // SAFETY: `guard.ptr` is a live `GstIterator*`.
                     unsafe { iter_resync(guard.ptr) };
+                }
+                GST_ITERATOR_DONE => {
+                    if gval.g_type != 0 {
+                        // SAFETY: `gval` was initialized by `gst_iterator_next`.
+                        unsafe { (self.api.g_value_unset)(&mut gval) };
+                    }
+                    iter_complete = true;
+                    break;
                 }
                 _ => {
                     if gval.g_type != 0 {
@@ -203,10 +220,17 @@ impl GstElementRef {
         // Free `GstIterator` BEFORE flushing, stopping, or unreffing any collected child.
         drop(guard);
 
+        let mut all_stopped = iter_complete && all_collected;
         for child in children {
             child.send_flush_start();
-            child.set_null();
+            if !matches!(
+                child.set_state(GstState::Null),
+                GstStateChange::Success | GstStateChange::NoPreroll
+            ) {
+                all_stopped = false;
+            }
         }
+        all_stopped
     }
 
     pub(in crate::video::linux) fn set_bool_prop(&self, name: &CStr, value: bool) {
@@ -376,9 +400,9 @@ impl GstElementRef {
         }
     }
 
-    /// Connects `playbin3`/`playbin`'s `source-setup` signal to feed an in-memory [`MediaStream`]
-    /// through GStreamer's `appsrc` (`appsrc://`).
-    pub(in crate::video::linux) fn connect_source_setup_stream(&self, stream: MediaStream) {
+    /// Connects `playbin3`/`playbin`'s `source-setup` signal to feed an in-memory
+    /// [`MediaStreamSlot`] through GStreamer's `appsrc` (`appsrc://`).
+    pub(in crate::video::linux) fn connect_source_setup_stream(&self, stream: MediaStreamSlot) {
         let ctx = Box::into_raw(Box::new(StreamSetupCtx { api: self.api, stream }));
         let handler: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
             on_source_setup_stream;
@@ -408,12 +432,12 @@ struct HeadersSetupCtx {
 
 struct StreamSetupCtx {
     api: GstApi,
-    stream: MediaStream,
+    stream: MediaStreamSlot,
 }
 
 struct AppSrcFeedCtx {
     api: GstApi,
-    stream: MediaStream,
+    stream: MediaStreamSlot,
     offset: AtomicU64,
 }
 
@@ -479,7 +503,11 @@ unsafe extern "C" fn on_source_setup_stream(
         }
         // SAFETY: `user_data` points to a live `StreamSetupCtx` owned by the signal closure.
         let ctx = unsafe { &*user_data.cast::<StreamSetupCtx>() };
-        let len = i64::try_from(ctx.stream.len()).unwrap_or(-1);
+        let Some(stream) = ctx.stream.get() else {
+            return;
+        };
+        let len = i64::try_from(stream.len()).unwrap_or(-1);
+        drop(stream);
         // SAFETY: `source` is the `appsrc` element created by `playbin` for `appsrc://`.
         unsafe {
             (ctx.api.gst_app_src_set_size)(source, len);
@@ -544,7 +572,12 @@ unsafe extern "C" fn on_appsrc_need_data(
         }
         // SAFETY: `user_data` points to a live `Arc<AppSrcFeedCtx>` owned by the signal closure.
         let ctx = unsafe { &*user_data.cast::<Arc<AppSrcFeedCtx>>() };
-        let total = ctx.stream.len();
+        let Some(stream) = ctx.stream.get() else {
+            // SAFETY: `appsrc` is a live `GstAppSrc*`.
+            let _flow = unsafe { (ctx.api.gst_app_src_end_of_stream)(appsrc) };
+            return;
+        };
+        let total = stream.len();
         let pos = ctx.offset.load(Ordering::Acquire);
         if pos >= total {
             // SAFETY: `appsrc` is a live `GstAppSrc*`.
@@ -558,7 +591,7 @@ unsafe extern "C" fn on_appsrc_need_data(
         };
         let remaining = usize::try_from(total - pos).unwrap_or(APPSRC_MAX_CHUNK);
         let mut buf = vec![0u8; want.min(remaining)];
-        let read = match ctx.stream.read_at(pos, &mut buf) {
+        let read = match stream.read_at(pos, &mut buf) {
             Ok(n) if n > 0 => n.min(buf.len()),
             _ => {
                 // SAFETY: `appsrc` is a live `GstAppSrc*`.
@@ -594,7 +627,10 @@ unsafe extern "C" fn on_appsrc_seek_data(
         }
         // SAFETY: `user_data` points to a live `Arc<AppSrcFeedCtx>` owned by the signal closure.
         let ctx = unsafe { &*user_data.cast::<Arc<AppSrcFeedCtx>>() };
-        if offset <= ctx.stream.len() {
+        let Some(stream) = ctx.stream.get() else {
+            return 0;
+        };
+        if offset <= stream.len() {
             ctx.offset.store(offset, Ordering::Release);
             1
         } else {
