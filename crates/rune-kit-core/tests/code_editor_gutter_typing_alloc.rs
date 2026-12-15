@@ -86,6 +86,21 @@ fn focus_editor_at(rt: &mut Runtime<AppState>, caret_byte: usize) {
     settle(rt);
 }
 
+fn uniform_gutter_bytes(lines: usize) -> usize {
+    let mut total = 0usize;
+    let mut cur = 1usize;
+    let mut digits = 1usize;
+    let mut tier_end = 10usize;
+    while cur <= lines {
+        let end = lines.min(tier_end - 1);
+        total += (end - cur + 1) * (digits + 1);
+        cur = end + 1;
+        digits += 1;
+        tier_end = tier_end.saturating_mul(10);
+    }
+    total.saturating_sub(1)
+}
+
 fn make_doc(lines: usize) -> String {
     let mut s = String::with_capacity(lines * 56 + 256);
     for i in 0..lines {
@@ -191,10 +206,15 @@ fn run_typing_enter_backspace_cycle(label: &str, lines: usize, caret_at: usize, 
 fn code_editor_gutter_typing_reuses_scratch_respects_budgets_and_zeroes_on_rest() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
 
-    // 1. Tier 2 large document (40,000 lines > 21,845 Tier 2 cutoff; uniform gutter text > 256 KiB).
-    run_typing_enter_backspace_cycle("tier2_40k_start_251", 40_000, 251, false);
-    run_typing_enter_backspace_cycle("tier2_40k_middle", 40_000, 40_000 * 28, false);
+    // 1. Tier 2 large document (50,000 lines > 21,845 Tier 2 cutoff; uniform gutter text = 288,893 B > 256 KiB).
+    assert!(
+        uniform_gutter_bytes(50_000) > PLAN_CACHE_BUDGET as usize,
+        "50,000-line uniform gutter must exceed 256 KiB plan cache cap",
+    );
+    run_typing_enter_backspace_cycle("tier2_50k_start_251", 50_000, 251, false);
+    run_typing_enter_backspace_cycle("tier2_50k_middle", 50_000, 50_000 * 28, false);
 
     // 2. Tier 1 cacheable GutterPlanCache document (2,000 lines; plan <= 256 KiB).
+    assert!(uniform_gutter_bytes(2_000) < PLAN_CACHE_BUDGET as usize);
     run_typing_enter_backspace_cycle("tier1_2k_plan_cache", 2_000, 128, true);
 }

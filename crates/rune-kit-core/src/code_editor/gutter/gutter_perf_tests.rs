@@ -3,20 +3,19 @@ use std::rc::Rc;
 
 use rune::{Cx, El, Env, Runtime, el};
 
-use super::compact::{
-    DocFingerprints, SUPERBLOCK_GROUPS, SuperblockDigest, VisualRowCounts, choose_block_lines,
-};
+use super::compact::{DocFingerprints, SUPERBLOCK_GROUPS, SuperblockDigest, choose_block_lines};
 use super::super::plan::{
-    DecimalCursor, TEST_MAX_PLAN_CACHE_BYTES, format_uniform_gutter_numbers, plan_cache_bytes,
+    DecimalCursor, GutterPlanCache, TEST_MAX_PLAN_CACHE_BYTES, format_uniform_gutter_numbers, plan_cache_slot,
     uniform_gutter_num_range,
 };
 use super::scan::{
-    SuperblockCandidate, scan_grouped_into, scan_grouped_with_superblocks, take_shifted_superblock_hits,
-    take_superblock_hits, take_superblock_probes,
+    SuperblockCandidate, match_grouped_shifted_suffix, scan_grouped_into, scan_grouped_with_superblocks,
+    superblock_digest_bytes, take_shifted_superblock_hits, take_superblock_hits, take_superblock_probes,
 };
 use super::{
-    CachedLineMetrics, WRAP_ROWS_BUDGET, line_metrics_per_logical_line, line_metrics_per_logical_line_uncached,
-    take_measured_logical_lines, wrap_rows_scratch_slot,
+    CachedLineMetrics, WRAP_ROWS_BUDGET, cached_entry_has_superblocks, line_metrics_per_logical_line,
+    line_metrics_per_logical_line_in_budget, line_metrics_per_logical_line_uncached, take_measured_logical_lines,
+    wrap_rows_scratch_slot,
 };
 use crate::Kit;
 use crate::code_editor::fold::{FoldMap, FoldRange};
@@ -199,6 +198,49 @@ fn superblock_scan_bit_for_bit_parity_across_endings_replacements_and_boundaries
     let multi_hits = take_superblock_hits();
     // 5 consecutive misses skip at most 1 clean sb before hitting sb 8 and resetting stride to 1.
     assert!(multi_hits >= sbs0.len() - dirty_sbs.len() - 2, "multi_hits={multi_hits} too low");
+
+    // 5b. Nonlinear digest regression: moving a single '\n' across a 13-byte token within one
+    // 512-line superblock must never collide in forward scan or shifted-suffix matching.
+    let p = "x\n".repeat(31);
+    let t = format!("F{}V", "t".repeat(11));
+    let s = format!("xxx\n{}", "x\n".repeat(479));
+    let old_sb = format!("{p}\n{t}{s}");
+    let new_sb = format!("{p}{t}\n{s}");
+    assert_eq!(old_sb.len(), new_sb.len());
+    assert_ne!(
+        superblock_digest_bytes(old_sb.as_bytes()),
+        superblock_digest_bytes(new_sb.as_bytes()),
+        "moving a single newline must produce distinct 96-bit superblock digests",
+    );
+
+    let (old_h, old_l, old_starts, old_sbs) =
+        assert_superblock_scan_matches_cold(&old_sb, 512, bs, None, "collision regression old_sb");
+    assert_eq!(old_starts[1], 63);
+    assert!(old_sbs[0].is_valid());
+    let cand_col = SuperblockCandidate { block_hashes: &old_h, block_lens: &old_l, superblocks: &old_sbs };
+    take_superblock_hits();
+    let (new_h, new_l, new_starts, _) =
+        assert_superblock_scan_matches_cold(&new_sb, 512, bs, Some(cand_col), "collision regression new_sb");
+    assert_eq!(take_superblock_hits(), 0, "moved newline must NOT trigger a stale superblock hit");
+    assert_eq!(new_starts[1], 76);
+    assert_ne!((old_h[0], old_l[0]), (new_h[0], new_l[0]));
+    assert_ne!((old_h[1], old_l[1]), (new_h[1], new_l[1]));
+
+    // Shifted-suffix matcher must also reject the false match on old_sb -> new_sb.
+    let head_512 = "h\n".repeat(512);
+    let tail_40 = "tail_row\n".repeat(40);
+    let shift_old = format!("{head_512}{old_sb}{tail_40}");
+    let shift_new = format!("inserted\n{head_512}{new_sb}{tail_40}");
+    let (so_h, so_l, _, so_sbs) =
+        assert_superblock_scan_matches_cold(&shift_old, 1_064, bs, None, "shift collision old");
+    let (_, _, sn_starts, _) =
+        assert_superblock_scan_matches_cold(&shift_new, 1_065, bs, None, "shift collision new");
+    take_shifted_superblock_hits();
+    let matched_suffix = match_grouped_shifted_suffix(
+        1_064, &so_h, &so_l, &so_sbs, 1_065, bs, shift_new.as_bytes(), &sn_starts, 0,
+    );
+    assert_eq!(take_shifted_superblock_hits(), 0, "shifted-suffix must reject moved-newline superblock");
+    assert_eq!(matched_suffix, 40 + 14 * 32, "only tail + 14 unchanged trailing blocks in sb 1 may match");
 
     // 6. Unrelated 170,300-line doc probes <= 12 superblocks via exponential backoff (1,1,1,2,4,8...).
     let big_n = 170_300usize;
@@ -404,9 +446,48 @@ fn block_size_crossing_262144_262145_and_borderline_budget_drop_superblocks() {
             "estimated_bytes must include exact superblocks byte weight",
         );
 
-        // Borderline VisualRowCounts + fingerprints stays <= WRAP_ROWS_BUDGET; scratch zeroes on rest.
-        let _packed_check = VisualRowCounts::from_rows_fn(100, |i| if i % 2 == 0 { 2 } else { 1 });
         assert!(gutter_caches_slot().borrow().wrap_rows_bytes() <= WRAP_ROWS_BUDGET);
+    })
+    .join()
+    .unwrap();
+
+    // Real borderline budget check: base entry fits within budget, but adding superblocks would
+    // push it over budget -> entry is still cached with superblocks omitted (None).
+    let border_doc = make_lines(33_000, "\n", false);
+    let num_blocks = 33_000usize.div_ceil(32); // 1,032
+    let base_doc_bytes = num_blocks * (size_of::<u64>() + size_of::<u32>()) + 96; // 12,480
+    let sb_bytes = ((33_000 / 32) / SUPERBLOCK_GROUPS) * size_of::<SuperblockDigest>(); // 1,024
+    let borderline_budget = base_doc_bytes + sb_bytes / 2;
+    assert!(borderline_budget >= base_doc_bytes && borderline_budget < base_doc_bytes + sb_bytes);
+
+    let border_doc_omit = border_doc.clone();
+    std::thread::spawn(move || {
+        let k = Kit::neutral(true);
+        let _ = line_metrics_per_logical_line_in_budget(
+            &border_doc_omit, 33_000, k.ty.mono, None, false, None, borderline_budget,
+        );
+        assert_eq!(gutter_caches_slot().borrow().wrap_rows_bytes(), base_doc_bytes);
+        assert_eq!(
+            cached_entry_has_superblocks(k.ty.mono, None, false),
+            Some(false),
+            "borderline entry must drop superblocks = None before allocation to stay within budget",
+        );
+    })
+    .join()
+    .unwrap();
+
+    std::thread::spawn(move || {
+        let k = Kit::neutral(true);
+        let exact_budget = base_doc_bytes + sb_bytes;
+        let _ = line_metrics_per_logical_line_in_budget(
+            &border_doc, 33_000, k.ty.mono, None, false, None, exact_budget,
+        );
+        assert_eq!(gutter_caches_slot().borrow().wrap_rows_bytes(), exact_budget);
+        assert_eq!(
+            cached_entry_has_superblocks(k.ty.mono, None, false),
+            Some(true),
+            "entry fitting base + superblocks within budget must retain superblocks = Some(_)",
+        );
     })
     .join()
     .unwrap();
@@ -528,12 +609,14 @@ fn gutter_numbers_tile_builder_and_decimal_cursor_match_oracle_everywhere() {
         assert!(plan.gutter_text.contains("\n13\n96\n"), "folded jump must jump from line 13 to 96");
         assert!(plan.gutter_text.contains("9\n\n"), "wrapped line 9 must emit continuation newline");
 
-        // Verify scratch superblocks capacity zeroes on rt.rest() and GutterPlanCache stays <= 256 KiB.
+        // Verify the runtime's actual GutterPlanCache (nonzero < 256 KiB, 0 > 256 KiB, 0 on rest)
+        // and pooled WrapRowsScratch superblocks capacity zeroing on rt.rest().
         struct App {
             show: bool,
             doc: String,
             slot: Rc<RefCell<Option<Rc<RefCell<GutterCaches>>>>>,
             scratch: Rc<RefCell<Option<Rc<RefCell<super::WrapRowsScratch>>>>>,
+            plan_cache: Rc<RefCell<Option<Rc<RefCell<GutterPlanCache>>>>>,
         }
         fn view(s: &App, _: &mut Cx<App>) -> El {
             let out = if s.show {
@@ -543,13 +626,23 @@ fn gutter_numbers_tile_builder_and_decimal_cursor_match_oracle_everywhere() {
             };
             *s.slot.borrow_mut() = Some(gutter_caches_slot());
             *s.scratch.borrow_mut() = Some(wrap_rows_scratch_slot());
+            *s.plan_cache.borrow_mut() = Some(plan_cache_slot());
             out
         }
         let cap = Rc::new(RefCell::new(None));
         let scratch_cap = Rc::new(RefCell::new(None));
-        let doc = make_lines(33_000, "\n", false);
+        let plan_cap = Rc::new(RefCell::new(None));
+        // 1. Small doc (< 256 KiB uniform gutter text) populates the runtime's GutterPlanCache.
+        let small_doc = make_lines(1_500, "\n", false);
+        assert!(uniform_gutter_num_range(1, 1_499).end < TEST_MAX_PLAN_CACHE_BYTES);
         let mut rt = Runtime::new(
-            App { show: true, doc, slot: Rc::clone(&cap), scratch: Rc::clone(&scratch_cap) },
+            App {
+                show: true,
+                doc: small_doc,
+                slot: Rc::clone(&cap),
+                scratch: Rc::clone(&scratch_cap),
+                plan_cache: Rc::clone(&plan_cap),
+            },
             view,
             (240.0, 160.0),
             Env::new(true, 1.0),
@@ -557,17 +650,38 @@ fn gutter_numbers_tile_builder_and_decimal_cursor_match_oracle_everywhere() {
         rt.frame(0.0);
         let slot = cap.borrow().clone().unwrap();
         let scratch_slot = scratch_cap.borrow().clone().unwrap();
-        assert!(slot.borrow().wrap_rows_bytes() <= WRAP_ROWS_BUDGET);
-        assert!(plan_cache_bytes() <= TEST_MAX_PLAN_CACHE_BYTES);
+        let plan_slot = plan_cap.borrow().clone().unwrap();
+        let small_plan_bytes = plan_slot.borrow().bytes();
+        assert!(
+            small_plan_bytes > 0 && small_plan_bytes <= TEST_MAX_PLAN_CACHE_BYTES,
+            "small doc must populate runtime GutterPlanCache within 256 KiB (got {small_plan_bytes})",
+        );
+        rt.update(|s, _| s.show = false);
+        rt.frame(1.0 / 60.0);
+        rt.rest();
+        assert_eq!(plan_slot.borrow().bytes(), 0, "rt.rest() must clear runtime GutterPlanCache");
+
+        // 2. Oversized doc (50,000 lines => 288,893 B > 256 KiB) bypasses GutterPlanCache while
+        //    populating Tier 2 wrap_rows + superblocks scratch within WRAP_ROWS_BUDGET.
+        assert!(uniform_gutter_num_range(1, 49_999).end > TEST_MAX_PLAN_CACHE_BYTES);
+        let big_doc = make_lines(50_000, "\n", false);
+        rt.update(|s, _| {
+            s.doc = big_doc;
+            s.show = true;
+        });
+        rt.frame(2.0 / 60.0);
+        assert_eq!(plan_slot.borrow().bytes(), 0, "oversized >256 KiB plan must bypass GutterPlanCache");
+        assert!(slot.borrow().wrap_rows_bytes() > 0 && slot.borrow().wrap_rows_bytes() <= WRAP_ROWS_BUDGET);
+        assert!(scratch_slot.borrow().superblocks.capacity() > 0, "Tier 2 scan must pool superblocks scratch");
         if procwatch::gauges_enabled() {
             assert!(SYNTAX_GAUGE.get() >= slot.borrow().wrap_rows.gauge_bytes() as i64);
         }
         rt.update(|s, _| s.show = false);
-        rt.frame(1.0 / 60.0);
+        rt.frame(3.0 / 60.0);
         rt.rest();
         assert_eq!(slot.borrow().wrap_rows_bytes(), 0);
         assert_eq!(scratch_slot.borrow().superblocks.capacity(), 0, "rt.rest() must zero superblocks scratch");
-        assert_eq!(plan_cache_bytes(), 0, "rt.rest() must clear GutterPlanCache");
+        assert_eq!(plan_slot.borrow().bytes(), 0, "rt.rest() must keep runtime GutterPlanCache at 0");
     })
     .join()
     .unwrap();

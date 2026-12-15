@@ -321,6 +321,21 @@ fn select_superblock_candidate<'a>(
     best_cand
 }
 
+#[cfg(test)]
+fn cached_entry_has_superblocks(style: TextStyle, wrap_width: Option<f32>, wrap_anywhere: bool) -> Option<bool> {
+    let width_bits = wrap_width.map(|w| if w == 0.0 { 0u32 } else { w.to_bits() });
+    let wrap_anywhere = wrap_width.is_some() && wrap_anywhere;
+    let font_epoch = rune::text::font_epoch();
+    let config_key = hash_of((style, width_bits, wrap_anywhere, font_epoch));
+    let caches = gutter_caches_slot();
+    let mut guard = caches.borrow_mut();
+    let bucket = guard.wrap_rows.get(&config_key)?;
+    match &bucket.entries.last()?.fingerprints {
+        DocFingerprints::Grouped { superblocks, .. } => Some(superblocks.is_some()),
+        DocFingerprints::PerLine { .. } => None,
+    }
+}
+
 /// Incrementally measures compact per-logical-line visual row counts and sparse exact unrounded
 /// heights at optional `wrap_width` points, reusing unchanged lines or blocks from cache.
 pub(in crate::code_editor) fn line_metrics_per_logical_line(
@@ -330,6 +345,20 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
     wrap_width: Option<f32>,
     wrap_anywhere: bool,
     line_starts: Option<&[usize]>,
+) -> CachedLineMetrics {
+    line_metrics_per_logical_line_in_budget(
+        display_text, line_count, style, wrap_width, wrap_anywhere, line_starts, WRAP_ROWS_BUDGET,
+    )
+}
+
+fn line_metrics_per_logical_line_in_budget(
+    display_text: &str,
+    line_count: usize,
+    style: TextStyle,
+    wrap_width: Option<f32>,
+    wrap_anywhere: bool,
+    line_starts: Option<&[usize]>,
+    budget: usize,
 ) -> CachedLineMetrics {
     let line_starts = line_starts.filter(|s| !s.is_empty());
     let line_count = line_starts.map_or(line_count, <[usize]>::len).max(1);
@@ -448,7 +477,7 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
         Some(block_lines) => {
             let sb_bytes = scratch.superblocks.len().saturating_mul(size_of::<SuperblockDigest>());
             let keep_sbs = scratch.superblocks.iter().any(|d| d.is_valid())
-                && base_doc_bytes.saturating_add(sb_bytes) <= WRAP_ROWS_BUDGET;
+                && base_doc_bytes.saturating_add(sb_bytes) <= budget;
             DocFingerprints::Grouped {
                 block_lines,
                 hashes: Rc::from(scratch.hashes.as_slice()),
@@ -468,7 +497,7 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
         fingerprints,
         cached: cached.clone(),
     };
-    if doc.estimated_bytes() <= WRAP_ROWS_BUDGET {
+    if doc.estimated_bytes() <= budget {
         let mut guard = caches.borrow_mut();
         let mut entries = guard
             .wrap_rows
@@ -489,11 +518,11 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
             entries.remove(0);
         }
         let mut total_bytes: usize = entries.iter().map(WrapRowsDoc::estimated_bytes).sum();
-        while total_bytes > WRAP_ROWS_BUDGET && entries.len() > 1 {
+        while total_bytes > budget && entries.len() > 1 {
             total_bytes = total_bytes.saturating_sub(entries.remove(0).estimated_bytes());
         }
         guard.wrap_rows.insert(config_key, WrapRowsBucket { config, entries }, total_bytes);
-        guard.wrap_rows.evict_lru_to(WRAP_ROWS_BUDGET, &config_key);
+        guard.wrap_rows.evict_lru_to(budget, &config_key);
     }
     cached
 }

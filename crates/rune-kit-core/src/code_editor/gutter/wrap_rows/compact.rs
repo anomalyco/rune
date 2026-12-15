@@ -5,9 +5,9 @@ use std::rc::Rc;
 use super::WRAP_ROWS_BUDGET;
 pub(super) use super::scan::extract_line_ranges_into;
 
-pub(super) const K1: u64 = 0x9E37_79B9_7F4A_7C15;
-pub(super) const K2: u64 = 0xBF58_476D_1CE4_E5B9;
-pub(super) const K3: u64 = 0x94D0_49BB_1331_11EB;
+const K1: u64 = 0x9E37_79B9_7F4A_7C15;
+const K2: u64 = 0xBF58_476D_1CE4_E5B9;
+const K3: u64 = 0x94D0_49BB_1331_11EB;
 const BLOCK_HASH_SEED: u64 = 0x517C_C1B7_2722_0A95;
 
 pub(super) const OVERFLOW_SENTINEL: u8 = u8::MAX;
@@ -355,7 +355,7 @@ pub(super) fn choose_block_lines(line_count: usize) -> Option<u32> {
 }
 
 #[inline]
-pub(super) fn mix64(mut x: u64) -> u64 {
+fn mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(K2);
     x = (x ^ (x >> 27)).wrapping_mul(K3);
     x ^ (x >> 31)

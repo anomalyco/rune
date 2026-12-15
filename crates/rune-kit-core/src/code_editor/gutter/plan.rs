@@ -53,11 +53,6 @@ fn effective_row_h(default_h: f32, line_px: f32) -> f32 {
 #[cfg(test)]
 pub(super) const TEST_MAX_PLAN_CACHE_BYTES: usize = MAX_PLAN_CACHE_BYTES;
 
-#[cfg(test)]
-pub(super) fn plan_cache_bytes() -> usize {
-    plan_cache_slot().borrow().bytes
-}
-
 #[derive(Clone)]
 struct CachedGutterPlan {
     first_line: usize,
@@ -86,12 +81,17 @@ impl CachedGutterPlan {
 }
 
 #[derive(Default)]
-struct GutterPlanCache {
+pub(super) struct GutterPlanCache {
     entries: Vec<CachedGutterPlan>,
     bytes: usize,
 }
 
 impl GutterPlanCache {
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     fn clear(&mut self, _commit_gen: u64) {
         self.entries.clear();
         self.entries.shrink_to_fit();
@@ -135,7 +135,7 @@ impl GutterPlanCache {
     }
 }
 
-fn plan_cache_slot() -> Rc<RefCell<GutterPlanCache>> {
+pub(super) fn plan_cache_slot() -> Rc<RefCell<GutterPlanCache>> {
     rune::runtime_slot_with_trim(
         GutterPlanCache::default,
         Some(GutterPlanCache::clear),
