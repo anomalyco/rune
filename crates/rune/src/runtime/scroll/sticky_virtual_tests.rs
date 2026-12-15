@@ -509,4 +509,70 @@ fn nested_virtual_sticky_push_out_clips_paint_and_hits_below_ancestor_inset() {
         assert_eq!(rt.state, 1, "scale={scale}: click at y=20 in [0, 32) must miss pushed H1");
         assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep strict mismatches");
     }
+    // Odd 61 pt ancestor bottom (ins0=32 + h0=29) at 1.5x rounds to 92 px in both live and scaled passes.
+    fn inset_61pt_view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w(320.0)
+                .h(240.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("rows")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .virtual_rows(
+                            80,
+                            24.0,
+                            |_: &(), i| Cow::Owned(format!("r{i}")),
+                            |_: &(), i| match i {
+                                0 => row().w_full().h(29.0).fill(oklch(0.30, 0.0, 0.0)).sticky_top(32.0).child(text("H0")),
+                                1 => row().w_full().h(48.0).fill(oklch(0.62, 0.25, 29.0)).sticky_top(0.0).child(text("H1")),
+                                20 => row().w_full().h(28.0).fill(oklch(0.25, 0.0, 0.0)).sticky_top(0.0).child(text("H2")),
+                                _ => row().w_full().h(24.0).fill(oklch(0.16, 0.0, 0.0)).child(text(format!("Row {i}"))),
+                            },
+                        )
+                        .virtual_sticky_header_levels([(0, 0u8), (1, 1), (20, 1)])
+                        .virtual_overscan(0.5, 0.25),
+                ),
+        )
+    }
+
+    for live_scale in [1.0f32, 1.5f32] {
+        let mut rt = Runtime::new((), inset_61pt_view, (320.0, 240.0), Env::new(true, live_scale));
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        while rt.frame(1.0 / 120.0) {}
+        rt.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 432.0));
+        rt.frame(1.0 / 120.0);
+        while rt.frame(1.0 / 120.0) {}
+
+        let scaled = rt.paint_at_scale(1.5).expect("paint_at_scale(1.5) for 61 pt ancestor");
+        let clips: Vec<f32> = scaled
+            .instances
+            .iter()
+            .filter(|inst| is_h1_fill(inst.fill))
+            .map(|inst| inst.clip[1])
+            .collect();
+        assert!(!clips.is_empty(), "live_scale={live_scale}: H1 must emit paint instance at 1.5x");
+        assert!(
+            clips.iter().all(|&top| (top - 92.0).abs() < 1e-3),
+            "live_scale={live_scale}: 61 pt ancestor at 1.5x must clip H1 at 92 px (not 91.5 px), got {clips:?}",
+        );
+        if (live_scale - 1.5).abs() < 1e-3 {
+            let live_clips: Vec<f32> = rt
+                .instances()
+                .iter()
+                .filter(|inst| is_h1_fill(inst.fill))
+                .map(|inst| inst.clip[1])
+                .collect();
+            assert!(!live_clips.is_empty());
+            assert!(
+                live_clips.iter().all(|&top| (top - 92.0).abs() < 1e-3),
+                "live 1.5x 61 pt ancestor must clip H1 at 92 px, got {live_clips:?}",
+            );
+        }
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+    }
 }

@@ -342,6 +342,7 @@ impl RuntimeCore {
         pcold_buf: &mut Option<InhCold>,
         layers: &[(usize, usize, usize)],
         s: f32,
+        scale_ratio: Option<f32>,
     ) -> f32 {
         let sticky_y = self.sticky_y_of(i);
         let sticky_x = self.sticky_x_of(i);
@@ -350,6 +351,7 @@ impl RuntimeCore {
         }
         self.apply_sticky_inh_active_at_scale(
             i, node_parent, p, sticky_y, sticky_x, pinh, pinh_clips, pcold_buf, layers, s,
+            scale_ratio,
         )
     }
 
@@ -369,7 +371,7 @@ impl RuntimeCore {
     ) -> f32 {
         self.apply_sticky_inh_active_at_scale(
             i, node_parent, p, sticky_y, sticky_x, pinh, pinh_clips, pcold_buf, layers,
-            self.env.scale,
+            self.env.scale, None,
         )
     }
 
@@ -387,6 +389,7 @@ impl RuntimeCore {
         pcold_buf: &mut Option<InhCold>,
         layers: &[(usize, usize, usize)],
         s: f32,
+        scale_ratio: Option<f32>,
     ) -> f32 {
         // `El::stuck_fade`: how much of a stuck header's title shows.
         let mut kids_fade = 1.0f32;
@@ -414,7 +417,7 @@ impl RuntimeCore {
         if let Some((edge, inset, tail)) = sticky_y {
             if let Some(parent) = node_parent
                 && let Some(anc_bottom_px) =
-                    self.virtual_sticky_ancestor_clip_top_px(i, parent, edge, s)
+                    self.virtual_sticky_ancestor_clip_top_px(i, parent, edge, s, scale_ratio)
             {
                 pinh_clips.0[1] = pinh_clips.0[1].max(anc_bottom_px);
                 pinh_clips.1[1] = pinh_clips.1[1].max(anc_bottom_px);

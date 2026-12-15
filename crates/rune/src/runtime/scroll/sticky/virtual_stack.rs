@@ -89,6 +89,7 @@ impl RuntimeCore {
         parent: usize,
         edge: StickyEdge,
         s: f32,
+        scale_ratio: Option<f32>,
     ) -> Option<f32> {
         let (v, row_idx, depth, _, _) =
             virtual_sticky_section(&self.tree.nodes, &self.commit.virtuals, i, parent, edge)?;
@@ -154,14 +155,20 @@ impl RuntimeCore {
                 }
                 let raw_top = cold.anchor_to[1] + (top + dy - cold.anchor[1]) * im.scale;
                 let raw_bottom = cold.anchor_to[1] + (top + dy + h - cold.anchor[1]) * im.scale;
-                let can_snap = !inh.snap_off()
+                let can_base_snap = !inh.snap_off()
                     && !n.vis_flags.no_pixel_snap()
                     && im.turn == 0
                     && p.transform.rotate == 0.0
                     && !has_presented_3d(&self.scene, n)
-                    && !n.vis.has_layer_affine()
-                    && (im.scale - 1.0).abs() <= 1e-5;
-                let bottom_px = if can_snap {
+                    && !n.vis.has_layer_affine();
+                let unscaled = (im.scale - 1.0).abs() <= 1e-5;
+                let own_sc = p.transform.scale.x * n.static_scale * n.vis.uniform_scale_xy();
+                let ratio_aligned = scale_ratio.is_some_and(|rt| {
+                    (own_sc - 1.0).abs() <= 1e-5
+                        && (im.scale - rt).abs() <= 1e-5
+                        && cold.anchor == cold.anchor_to
+                });
+                let bottom_px = if can_base_snap && unscaled {
                     let mut rigid = inh.rigid;
                     if pinned_to_edge && let Some(vp) = viewport {
                         rigid[1] = self.sticky_pinned_base_y(vp).0;
@@ -171,6 +178,8 @@ impl RuntimeCore {
                     let exact = [0.0, grid(raw_top, s) * s, 0.0, grid(raw_bottom, s) * s];
                     paint::pixel_snap::snap(exact, [0.0; 4], rigid.map(|v| v * s), None, |_, c| c)
                         .0[3]
+                } else if can_base_snap && ratio_aligned {
+                    (grid(raw_bottom, s) * s).round()
                 } else {
                     raw_bottom * s
                 };

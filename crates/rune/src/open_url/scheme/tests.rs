@@ -822,7 +822,15 @@ fn linux_dangling_and_multi_fallback_defaults_claim_and_restore() {
     std::fs::remove_file(xdg.user_applications_dir().join("first.desktop")).unwrap();
     assert_eq!(status_in_xdg(Some(&xdg), Some(&identity), "multi", false).handler.as_ref().and_then(|h| h.id.as_deref()), Some("second.desktop"));
 
-    // 3. Dangling-only entry captures None and unregisters cleanly instead of restoring a dead ID.
+    // 3. Deleted/hidden saved fallback before restore filters it out or removes default cleanly.
+    let tok_del = claim_in_xdg(&xdg, &identity, "multi", SetDefaultStrategy::MimeappsOnly).unwrap();
+    std::fs::remove_file(xdg.user_applications_dir().join("second.desktop")).unwrap();
+    assert_eq!(restore_in_xdg(&xdg, &identity, "multi", Some(&tok_del), SetDefaultStrategy::MimeappsOnly), Ok(UrlSchemeRestore::Restored));
+    let mime_after_del = std::fs::read_to_string(xdg.config_home.join("mimeapps.list")).unwrap();
+    assert!(!mime_after_del.contains("x-scheme-handler/multi="), "deleted saved fallback must not leave a dangling default: {mime_after_del}");
+    assert!(status_in_xdg(Some(&xdg), Some(&identity), "multi", false).handler.is_none());
+
+    // 4. Dangling-only entry captures None and unregisters cleanly instead of restoring a dead ID.
     let tok_ghost = claim_in_xdg(&xdg, &identity, "ghost", SetDefaultStrategy::MimeappsOnly).unwrap();
     assert_eq!(restore_in_xdg(&xdg, &identity, "ghost", Some(&tok_ghost), SetDefaultStrategy::MimeappsOnly), Ok(UrlSchemeRestore::Restored));
     assert!(status_in_xdg(Some(&xdg), Some(&identity), "ghost", false).handler.is_none());

@@ -228,7 +228,12 @@ impl RuntimeCore {
                 st.spring = None;
                 st.moved();
                 if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-                if self.virtual_window_changed() {
+                let needs_window = if self.has_unhydrated_virtual_prefix() {
+                    self.virtual_viewport_uncovered()
+                } else {
+                    self.virtual_window_changed()
+                };
+                if needs_window {
                     self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
                 }
             }
@@ -681,7 +686,11 @@ impl RuntimeCore {
                 return (false, was);
             }
         }
-        let window = if first || g.estimated { self.virtual_window_changed() } else { self.virtual_viewport_uncovered() };
+        let window = if g.estimated || (first && !self.has_unhydrated_virtual_prefix()) {
+            self.virtual_window_changed()
+        } else {
+            self.virtual_viewport_uncovered()
+        };
         if window {
             let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
             if full_window { vtx.cold_mut().full_virtual_window = true; }

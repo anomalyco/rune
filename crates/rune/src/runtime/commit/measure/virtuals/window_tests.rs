@@ -589,17 +589,29 @@ fn frame0_prefix_bootstrap_scroll_into_view_and_center_hydrate_beyond_prefix_onl
         r500_c.rect,
     );
 
-    // 3. In-prefix `scroll_into_view("r-0")` on Frame-0 `on_mount` keeps prefix unhydrated.
-    let mut rt_prefix = Runtime::new(
-        MountReveal::IntoView("r-0"),
-        mount_view,
-        (320.0, VIEW_H),
-        Env::new(true, 1.0),
-    );
-    rt_prefix.frame(0.0);
-    let v_p = &rt_prefix.core().commit.virtuals[path];
-    assert!(v_p.has_unhydrated_prefix(), "in-prefix reveal must keep Frame-0 prefix unhydrated");
-    assert!(v_p.keys.len() < 64, "prefix key count must stay small, got {}", v_p.keys.len());
+    // 3. In-prefix reveals (both stationary "r-0" and scrolling "r-10" starting below the 300 pt
+    //    viewport yet mounted inside the Frame-0 prefix guard) keep the prefix unhydrated.
+    for (target, want_offset) in [("r-0", 0.0_f64), ("r-10", 30.0_f64)] {
+        let mut rt_prefix = Runtime::new(
+            MountReveal::IntoView(target),
+            mount_view,
+            (320.0, VIEW_H),
+            Env::new(true, 1.0),
+        );
+        rt_prefix.frame(0.0);
+        let v_p = &rt_prefix.core().commit.virtuals[path];
+        assert!(v_p.has_unhydrated_prefix(), "in-prefix reveal {target} must keep Frame-0 prefix unhydrated");
+        assert!(v_p.keys.len() < 64, "prefix key count for {target} must stay small, got {}", v_p.keys.len());
+        let vp_id = rt_prefix.core().tree.path_ids["vp"];
+        let off = rt_prefix.core().scroll.scrolls[&vp_id].offset;
+        assert!((off - want_offset).abs() < 0.5, "in-prefix reveal {target} expected offset {want_offset}, got {off}");
+        let elem = rt_prefix
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(target))
+            .expect("in-prefix target mounted");
+        assert!(elem.rect[1] >= -0.5 && elem.rect[3] <= VIEW_H + 0.5, "{target} visible: {:?}", elem.rect);
+    }
 
     // 4. `.virtual_rows_version(1)` + pre-route `update_if(..., false)` hydrates on both reveal and keyed offset.
     fn versioned_view(_: &(), _: &mut Cx<()>) -> El {
