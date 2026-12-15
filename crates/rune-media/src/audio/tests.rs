@@ -186,6 +186,7 @@ fn open_returns_unsupported_and_validates_spec_ranges() {
     #[cfg(not(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "ios",
         all(target_os = "windows", feature = "windows-media")
     )))]
     assert_eq!(

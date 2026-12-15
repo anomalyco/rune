@@ -7,11 +7,17 @@
 //!
 //! Callers normally reach these types through `rune`, which re-exports them.
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple;
 mod buffer;
 pub(crate) mod clip;
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) mod coreaudio;
+#[cfg(target_os = "macos")]
+mod coreaudio_hal;
 pub(crate) mod input;
+#[cfg(target_os = "ios")]
+mod ios;
 #[cfg(target_os = "linux")]
 mod linux;
 mod machine;
@@ -26,6 +32,7 @@ mod types;
 #[cfg(not(any(
     target_os = "linux",
     target_os = "macos",
+    target_os = "ios",
     all(target_os = "windows", feature = "windows-media")
 )))]
 mod unsupported;
@@ -72,6 +79,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use worker::{Inner, Shared, apply_event};
 
+#[cfg(target_os = "ios")]
+use ios as backend;
 #[cfg(target_os = "linux")]
 use linux as backend;
 #[cfg(target_os = "macos")]
@@ -79,6 +88,7 @@ use macos as backend;
 #[cfg(not(any(
     target_os = "linux",
     target_os = "macos",
+    target_os = "ios",
     all(target_os = "windows", feature = "windows-media")
 )))]
 use unsupported as backend;
