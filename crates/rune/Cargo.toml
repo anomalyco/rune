@@ -161,10 +161,11 @@ web-browser = ["rune-image/web-browser", "rune-text/web-browser"]
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
 # backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
 web-video = ["media", "rune-media?/web-video"]
-# PNG, APNG, and ICNS PNG decoding/encoding (`png`), plus PNG-backed desktop helpers
-# (`TrayIcon::from_png`, `Cursor::Image`, `set_app_icon`, `rune-text` bitmap strikes,
-# and desktop `arboard/image-data` / `ClipboardImage::to_rgba`). Off (for example with
-# `default-features = false`), `ClipboardImage::from_rgba`, `DragImage::from_rgba`, and 8-bit
+# PNG, APNG, and ICNS PNG decoding and straight-alpha RGBA8 PNG encoding (`encode_png_rgba8`,
+# `png`), plus PNG-backed desktop helpers (`TrayIcon::from_png`, `Cursor::Image`, `set_app_icon`,
+# `rune-text` bitmap strikes, and desktop `arboard/image-data` / `ClipboardImage::to_rgba`).
+# Off (for example with `default-features = false`), `encode_png_rgba8` returns an `ImageError`
+# naming `png` on any target, `ClipboardImage::from_rgba`, `DragImage::from_rgba`, and 8-bit
 # `write_png` keep working via the dependency-free stored-block PNG writer, browser `wasm32`
 # decodes PNG/ICNS through `createImageBitmap`, and native PNG decode paths return unsupported.
 png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"]
