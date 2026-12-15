@@ -3,7 +3,7 @@
 //! announcements while reusing scratch `Vec` buffers and maintaining bit-exact parity with a fresh
 //! full-tree [`super::walk::walk`].
 
-use accesskit::NodeId as AkId;
+use rune_a11y::NodeId as AkId;
 use rune_motion::NodeId;
 
 use super::super::key_index::NodeIx;
@@ -79,6 +79,10 @@ pub(crate) struct A11yWalkStats {
 
 pub(super) struct A11yWalkOutcome {
     pub(super) relations_dirty: bool,
+    pub(super) same_commits: bool,
+    pub(super) tree_changed: bool,
+    pub(super) caret_dirty: bool,
+    pub(super) modal_changed: bool,
     #[cfg(test)]
     pub(super) stats: A11yWalkStats,
 }
@@ -178,6 +182,47 @@ impl WalkCache {
     #[inline]
     pub(super) fn prev_walk_slots(&self) -> &[super::Slot] {
         &self.next.slots
+    }
+
+    /// Whether element `i` is semantically unchanged since the previous walk (so any fingerprint
+    /// delta during active non-streaming motion is strictly geometry/bounds/transform churn).
+    pub(super) fn is_bounds_only_element(
+        &self,
+        view: SemanticView<'_>,
+        i: usize,
+        outcome: &A11yWalkOutcome,
+    ) -> bool {
+        let Some(&o) = self.old.get(i).filter(|&&o| o != NONE) else {
+            return false;
+        };
+        if outcome.modal_changed
+            || !self.own_clean.get(i).copied().unwrap_or(false)
+            || !self.content_clean.get(i).copied().unwrap_or(false)
+        {
+            return false;
+        }
+        let Some(cur_r) = self.prev.nodes.get(i) else {
+            return false;
+        };
+        let Some(prev_r) = self.next.nodes.get(o as usize) else {
+            return false;
+        };
+        let combined = cur_r.flags | prev_r.flags;
+        if cur_r.own_content != prev_r.own_content
+            || cur_r.sub_content != prev_r.sub_content
+            || (cur_r.flags & F_SUBTREE_GONE) != (prev_r.flags & F_SUBTREE_GONE)
+            || (combined & F_DYNAMIC) != 0
+            || (outcome.relations_dirty && (combined & F_HAS_RELATION) != 0)
+            || (outcome.caret_dirty && (combined & F_CARET_BROWSE) != 0)
+            || (outcome.tree_changed && (combined & (F_VIRTUAL_LIST | F_VIRTUAL_ROW)) != 0)
+            || cur_r.child_s1 != prev_r.child_s1
+        {
+            return false;
+        }
+        if !outcome.same_commits && cur_r.inh_hash != prev_r.inh_hash {
+            return false;
+        }
+        view.nodes().get(i).is_some_and(|n| n.vis.grid.is_none())
     }
 
     /// Reuses `CachedNode::own_content` from the last walk for non-input nodes inside a

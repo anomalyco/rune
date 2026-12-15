@@ -262,6 +262,9 @@ pub(crate) struct HandlersRare {
     pub on_intersection: Option<Box<IntersectionObserver>>,
     /// `El::on_mount`: runs once when this element mounts, in the same frame before drawing.
     pub on_mount: Option<PressFn>,
+    /// `El::on_unmount`: runs once when this element logically unmounts from the live tree
+    /// (removed or entering an exit transition), in the same frame before drawing.
+    pub on_unmount: Option<PressFn>,
     /// `El::drawn_rect_into`: where each frame draws the element.
     pub drawn_rect: Option<crate::Live<[f32; 4]>>,
     /// `El::reveal_caret_into`: trailing caret rect of the last visible revealed grapheme.
@@ -658,6 +661,7 @@ impl Empty for HandlersRare {
         on_visible: None,
         on_intersection: None,
         on_mount: None,
+        on_unmount: None,
         drawn_rect: None,
         reveal_caret: None,
         on_scroll_offset: None,

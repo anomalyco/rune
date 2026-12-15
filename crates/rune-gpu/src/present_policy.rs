@@ -80,16 +80,16 @@ pub const fn is_intel_haswell_device_id(device_id: u32) -> bool {
 
 /// Whether `info` describes a Windows DX12 WARP software rasterizer adapter (`DeviceType::Cpu` or
 /// Microsoft's `0x1414:0x008C` Basic Render Driver PCI ID).
-pub fn is_dx12_warp(info: &wgpu::AdapterInfo) -> bool {
-    info.backend == wgpu::Backend::Dx12
-        && (info.device_type == wgpu::DeviceType::Cpu
+pub fn is_dx12_warp(info: &crate::AdapterInfo) -> bool {
+    info.backend == crate::Backend::Dx12
+        && (info.device_type == crate::DeviceType::Cpu
             || (info.vendor == WARP_VENDOR_ID && info.device == WARP_DEVICE_ID))
 }
 
 /// Whether `info` describes a legacy Intel Windows DX12 adapter (Haswell Gen7.5 PCI device ID or
 /// Intel DX12 driver version `< 21.*`).
-pub fn is_legacy_intel_dx12(info: &wgpu::AdapterInfo) -> bool {
-    info.backend == wgpu::Backend::Dx12
+pub fn is_legacy_intel_dx12(info: &crate::AdapterInfo) -> bool {
+    info.backend == crate::Backend::Dx12
         && info.vendor == INTEL_VENDOR_ID
         && (is_intel_haswell_device_id(info.device) || is_legacy_intel_dx12_driver(&info.driver))
 }
@@ -97,7 +97,7 @@ pub fn is_legacy_intel_dx12(info: &wgpu::AdapterInfo) -> bool {
 /// Returns the static diagnostic reason when `info` requires whole-frame redraws and whole-frame
 /// presents (disabling partial damage and DX12 `Present1` `pDirtyRects`), or `None` when partial
 /// presentation is safe.
-pub fn whole_frames_reason(info: &wgpu::AdapterInfo) -> Option<&'static str> {
+pub fn whole_frames_reason(info: &crate::AdapterInfo) -> Option<&'static str> {
     if is_dx12_warp(info) {
         Some("dx12 warp")
     } else if is_legacy_intel_dx12(info) {
@@ -108,7 +108,7 @@ pub fn whole_frames_reason(info: &wgpu::AdapterInfo) -> Option<&'static str> {
 }
 
 /// Whether `info` forces whole-frame redraws and whole-frame presents.
-pub fn forces_whole_frames(info: &wgpu::AdapterInfo) -> bool {
+pub fn forces_whole_frames(info: &crate::AdapterInfo) -> bool {
     whole_frames_reason(info).is_some()
 }
 
@@ -119,8 +119,8 @@ pub fn forces_whole_frames(info: &wgpu::AdapterInfo) -> bool {
 /// Honors an explicit `WGPU_DX12_PRESENTATION_SYSTEM=visual` opt-in; when unset (or `hwnd`),
 /// WARP uses a plain HWND swap chain to avoid DirectComposition corruption on legacy WDDM 1.x
 /// display drivers.
-pub const fn warp_handover_prefers_hwnd(env_override: Option<wgpu::Dx12SwapchainKind>) -> bool {
-    !matches!(env_override, Some(wgpu::Dx12SwapchainKind::DxgiFromVisual))
+pub const fn warp_handover_prefers_hwnd(env_override: Option<crate::Dx12SwapchainKind>) -> bool {
+    !matches!(env_override, Some(crate::Dx12SwapchainKind::DxgiFromVisual))
 }
 
 /// Selects the DX12 swap-chain presentation system for an opaque Windows `Cpu -> Gpu` handover
@@ -130,16 +130,16 @@ pub const fn warp_handover_prefers_hwnd(env_override: Option<wgpu::Dx12Swapchain
 /// Hardware GPUs remain on DirectComposition (`DxgiFromVisual`); DX12 WARP defaults to a plain
 /// HWND swap chain (`DxgiFromHwnd`) unless the caller explicitly forces `visual`.
 pub fn dx12_handover_swapchain_kind(
-    info: &wgpu::AdapterInfo,
-    env_override: Option<wgpu::Dx12SwapchainKind>,
-) -> wgpu::Dx12SwapchainKind {
+    info: &crate::AdapterInfo,
+    env_override: Option<crate::Dx12SwapchainKind>,
+) -> crate::Dx12SwapchainKind {
     if let Some(explicit) = env_override {
         return explicit;
     }
     if is_dx12_warp(info) {
-        wgpu::Dx12SwapchainKind::DxgiFromHwnd
+        crate::Dx12SwapchainKind::DxgiFromHwnd
     } else {
-        wgpu::Dx12SwapchainKind::DxgiFromVisual
+        crate::Dx12SwapchainKind::DxgiFromVisual
     }
 }
 
@@ -195,8 +195,8 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
 ///
 /// High-tier Intel integrated GPUs (`Arc`, `Xe2`, `Xe3`), all discrete Intel GPUs (including
 /// discrete Arc), Apple Silicon, NVIDIA, and AMD adapters return `false`.
-pub fn is_low_fill_rate_intel_igpu(info: &wgpu::AdapterInfo) -> bool {
-    if info.vendor != INTEL_VENDOR_ID || info.device_type != wgpu::DeviceType::IntegratedGpu {
+pub fn is_low_fill_rate_intel_igpu(info: &crate::AdapterInfo) -> bool {
+    if info.vendor != INTEL_VENDOR_ID || info.device_type != crate::DeviceType::IntegratedGpu {
         return false;
     }
     !(has_ascii_word_ignore_case(&info.name, "arc")
@@ -226,7 +226,7 @@ fn has_software_rasterizer_name(text: &str) -> bool {
             || has_ascii_word_ignore_case(text, "warp"))
 }
 
-fn is_software_rasterizer(info: &wgpu::AdapterInfo) -> bool {
+fn is_software_rasterizer(info: &crate::AdapterInfo) -> bool {
     let named =
         has_software_rasterizer_name(&info.name) || has_software_rasterizer_name(&info.driver);
     #[cfg(not(target_arch = "wasm32"))]
@@ -235,7 +235,7 @@ fn is_software_rasterizer(info: &wgpu::AdapterInfo) -> bool {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        named || info.device_type == wgpu::DeviceType::Cpu || is_dx12_warp(info)
+        named || info.device_type == crate::DeviceType::Cpu || is_dx12_warp(info)
     }
 }
 
@@ -271,7 +271,7 @@ pub const IMAGINATION_VENDOR_ID: u32 = 0x1010;
 /// Whether `info` describes a mobile tile-based GPU (Qualcomm Adreno, ARM Mali / Immortalis,
 /// Imagination PowerVR, or Samsung Xclipse) where per-pixel Windfoil outline evaluation during
 /// fixed-scale glides saturates fragment throughput and memory bandwidth.
-pub fn is_mobile_gpu(info: &wgpu::AdapterInfo) -> bool {
+pub fn is_mobile_gpu(info: &crate::AdapterInfo) -> bool {
     matches!(
         info.vendor,
         QUALCOMM_VENDOR_ID | ARM_VENDOR_ID | IMAGINATION_VENDOR_ID
@@ -293,7 +293,7 @@ pub fn is_mobile_gpu(info: &wgpu::AdapterInfo) -> bool {
 /// and non-Arc Intel Graphics), and software/CPU rasterizers so fixed-scale glides stay on cached
 /// atlas quads (`Emit::Atlas` / `TextQuads`) while actual scale motion still evaluates outlines.
 pub fn outline_gliding_for_adapter_with(
-    info: &wgpu::AdapterInfo,
+    info: &crate::AdapterInfo,
     env_override: Option<bool>,
 ) -> bool {
     if let Some(explicit) = env_override {
@@ -309,7 +309,7 @@ pub fn outline_gliding_for_adapter_with(
 
 /// Resolves [`outline_gliding_for_adapter_with`] using the process's [`OUTLINE_GLIDE_ENV`]
 /// (`RUNE_OUTLINE_GLIDE=0|1`) environment override, if set.
-pub fn outline_gliding_for_adapter(info: &wgpu::AdapterInfo) -> bool {
+pub fn outline_gliding_for_adapter(info: &crate::AdapterInfo) -> bool {
     let env_val = rune_core::env::var(OUTLINE_GLIDE_ENV);
     outline_gliding_for_adapter_with(info, parse_outline_glide_override(env_val.as_deref()))
 }

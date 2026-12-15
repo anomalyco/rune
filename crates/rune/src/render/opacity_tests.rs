@@ -106,7 +106,7 @@ fn faded_wrapped_and_tiled_images_keep_exact_placement_in_end_layer_and_cpu_boot
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut cpu_px, w, h), 1).expect("cpu_boot paints");
 
-    let bgra = wgpu::TextureFormat::Bgra8Unorm;
+    let bgra = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut r_bgra = Renderer::new(&gpu.device, bgra);
     r_bgra.upload_images(&gpu.device, &gpu.queue, &mut rt_half.images);
     r_bgra.prepare(&gpu.device, &gpu.queue, &mut rt_half.text.atlas, &rt_half.instances, (w, h));
@@ -247,7 +247,7 @@ fn rgba16float_linear_pipeline_preserves_display_p3_channels_unclamped() {
     rt.set_srgb_blend(false);
     rt.frame(0.0);
 
-    let format = wgpu::TextureFormat::Rgba16Float;
+    let format = rune_gpu::TextureFormat::Rgba16Float;
     let mut renderer = Renderer::new(&gpu.device, format);
     assert!(!renderer.srgb_blend(), "Rgba16Float defaults to linear blending");
     let target = Offscreen::with_format(&gpu.device, w, h, format);

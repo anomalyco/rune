@@ -704,3 +704,215 @@ fn pending_unseen_rest_hook_fires_once_when_dom_hide_precedes_occlusion() {
     assert!(take_pending_unseen_rest(&mut raf, rest_state));
     assert!(!take_pending_unseen_rest(&mut raf, rest_state));
 }
+
+struct QueuedWakeState {
+    rx: std::sync::mpsc::Receiver<u32>,
+    received: Vec<u32>,
+    polls: u32,
+    waker: Option<crate::Waker>,
+}
+
+fn queued_wake_view(s: &QueuedWakeState, _: &mut crate::Cx<QueuedWakeState>) -> crate::El {
+    crate::el()
+        .size(40.0 + s.received.len() as f32 * 8.0, 20.0)
+        .fill(crate::Color::WHITE)
+}
+
+fn queued_wake_setup(s: &mut QueuedWakeState, waker: crate::Waker) {
+    s.waker = Some(waker);
+}
+
+fn queued_wake_poll(s: &mut QueuedWakeState, _: f64, _: &mut crate::Tx) -> bool {
+    s.polls += 1;
+    let mut changed = false;
+    while let Ok(item) = s.rx.try_recv() {
+        s.received.push(item);
+        changed = true;
+    }
+    changed
+}
+
+fn start_queued_wake_app(
+    connect_host: bool,
+) -> (
+    crate::Runtime<QueuedWakeState>,
+    std::sync::Arc<crate::app::Shared<QueuedWakeState>>,
+    crate::AppHandle<QueuedWakeState>,
+    std::sync::mpsc::Sender<u32>,
+    crate::Waker,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut spec = crate::AppSpec::without_init("web-wake-queue", (200.0, 80.0), queued_wake_view);
+    spec.setup = Some(queued_wake_setup);
+    spec.poll = Some(queued_wake_poll);
+    let app = spec.with_state(QueuedWakeState {
+        rx,
+        received: Vec::new(),
+        polls: 0,
+        waker: None,
+    });
+    let handle = app.handle();
+    let fallback_wakes = Arc::new(AtomicUsize::new(0));
+    let fallback_count = Arc::clone(&fallback_wakes);
+    let host_wakes = Arc::new(AtomicUsize::new(0));
+    let host_count = Arc::clone(&host_wakes);
+    let (mut rt, shared, _, _, _) = super::super::start_web_runtime(
+        app,
+        (200.0, 80.0),
+        crate::Env::default(),
+        Arc::new(move || {
+            fallback_count.fetch_add(1, Ordering::AcqRel);
+        }),
+        Arc::new(|| {}),
+    );
+    if connect_host {
+        shared.core.connect(Arc::new(move || {
+            host_count.fetch_add(1, Ordering::AcqRel);
+        }));
+        let _ = shared.core.take_window();
+        host_wakes.store(0, Ordering::Release);
+    }
+    rt.wall_start = Some(crate::time::now());
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.frame(0.0);
+    let setup_waker = rt.state.waker.clone().expect("setup must receive waker");
+    (rt, shared, handle, tx, setup_waker, host_wakes, fallback_wakes)
+}
+
+fn drive_web_app_wake<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    shared: &crate::app::Shared<S>,
+    covered: bool,
+) -> WebAppWakeOutcome {
+    let requests = shared.core.take_window();
+    let stale_before = rt.stale();
+    let (had_updates, any_updated) = super::super::drain_runtime_updates_checked(rt, shared);
+    let updates_changed = any_updated
+        || stale_before
+        || rt.stale()
+        || rt.needs_commit()
+        || rt.patch_pending()
+        || rt.has_pending_input();
+    rt.with_scoped_driver(|core, app| {
+        apply_web_app_wake(
+            core,
+            app,
+            WebAppWakeInput {
+                is_app_wake: true,
+                covered,
+                host_changed: false,
+                had_updates,
+                updates_changed,
+                explicit_wake: requests.woken,
+                compositor_animating: false,
+            },
+        )
+    })
+}
+
+#[test]
+fn second_setup_wake_after_quiet_poll_cancels_timer_frame_before_raf() {
+    let (mut rt, shared, _handle, tx, setup_waker, _host_wakes, _fallback_wakes) =
+        start_queued_wake_app(true);
+    let polls_after_boot = rt.state.polls;
+
+    // Wake 1 on a resting visible canvas takes TryQuietAppPoll -> Some(true), arming
+    // TimerWake::Asked and requesting one rAF redraw.
+    tx.send(1).unwrap();
+    setup_waker();
+    let first = drive_web_app_wake(&mut rt, &shared, false);
+    assert_eq!(first.plan, WebAppWakePlan::TryQuietAppPoll);
+    assert_eq!(first.app_wake, Some(Some(true)));
+    assert!(first.needs_redraw);
+    assert!(first.mark_frame_full);
+    assert!(!first.urgent_frame);
+    assert_eq!(rt.state.received, vec![1]);
+    assert!(rt.stale());
+
+    // Wake 2 arrives before rAF runs: stale_before is already true so it takes
+    // Redraw { invalidate: false } and MUST cancel TimerWake::Asked.
+    tx.send(2).unwrap();
+    setup_waker();
+    let second = drive_web_app_wake(&mut rt, &shared, false);
+    assert_eq!(second.plan, WebAppWakePlan::Redraw { invalidate: false });
+    assert_eq!(second.app_wake, None);
+    assert!(second.needs_redraw);
+    assert!(second.mark_frame_full);
+    assert!(!second.urgent_frame);
+
+    // The single pending rAF frame polls item 2 immediately instead of skipping poll() on
+    // Wake 1's stale TimerWake::Asked credit.
+    rt.frame(0.0);
+    assert_eq!(rt.state.received, vec![1, 2]);
+    assert_eq!(rt.state.polls, polls_after_boot + 2);
+    assert!(!rt.stale());
+}
+
+#[test]
+fn covered_second_wake_after_visible_quiet_poll_polls_immediately() {
+    let (mut rt, shared, _handle, tx, setup_waker, _host_wakes, _fallback_wakes) =
+        start_queued_wake_app(true);
+
+    // Visible Wake 1 runs TryQuietAppPoll -> Some(true), arming TimerWake::Asked.
+    tx.send(1).unwrap();
+    setup_waker();
+    let first = drive_web_app_wake(&mut rt, &shared, false);
+    assert_eq!(first.plan, WebAppWakePlan::TryQuietAppPoll);
+    assert_eq!(first.app_wake, Some(Some(true)));
+    assert_eq!(rt.state.received, vec![1]);
+
+    // Before rAF fires, the canvas becomes occluded/covered and Wake 2 arrives.
+    // Canceling TimerWake::Asked before covered_wake() ensures poll_alone runs immediately.
+    tx.send(2).unwrap();
+    setup_waker();
+    let second = drive_web_app_wake(&mut rt, &shared, true);
+    assert_eq!(second.plan, WebAppWakePlan::Redraw { invalidate: false });
+    assert!(!second.needs_redraw);
+    assert!(second.covered_dirty);
+    assert_eq!(rt.state.received, vec![1, 2]);
+}
+
+#[test]
+fn web_setup_waker_marks_shared_woken_for_coalesced_updates_and_islands() {
+    use std::sync::atomic::Ordering;
+
+    // 1. Connected host (primary canvas or independent island): setup waker sets
+    // `requests.woken = true`, invokes the connected host waker once without double-firing
+    // the fallback closure, and prevents QuietNoOp suppression when coalesced with update_if(false).
+    let (mut rt, shared, handle, tx, setup_waker, host_wakes, fallback_wakes) =
+        start_queued_wake_app(true);
+    handle.update_if(|_, _| false);
+    tx.send(42).unwrap();
+    let wakes_before = host_wakes.load(Ordering::Acquire);
+    setup_waker();
+    assert_eq!(host_wakes.load(Ordering::Acquire), wakes_before + 1);
+    assert_eq!(fallback_wakes.load(Ordering::Acquire), 0);
+
+    let coalesced = drive_web_app_wake(&mut rt, &shared, false);
+    assert_eq!(coalesced.plan, WebAppWakePlan::TryQuietAppPoll);
+    assert_eq!(coalesced.app_wake, Some(Some(true)));
+    assert!(coalesced.needs_redraw);
+    assert_eq!(rt.state.received, vec![42]);
+
+    // Bare setup wake sets `requests.woken = true` so independent islands'
+    // `had_updates || requests.woken || urgent_redraw` gate admits the wake.
+    setup_waker();
+    assert!(shared.core.take_window().woken);
+
+    // 2. Standalone unconnected runtime (tests without `shared.core.connect(...)`):
+    // still records `requests.woken = true` and invokes the fallback waker, stopping after close.
+    let (_rt2, shared2, _handle2, _tx2, setup_waker2, _host_wakes2, fallback_wakes2) =
+        start_queued_wake_app(false);
+    setup_waker2();
+    assert!(shared2.core.take_window().woken);
+    assert_eq!(fallback_wakes2.load(Ordering::Acquire), 1);
+
+    shared2.core.close_host();
+    setup_waker2();
+    assert_eq!(fallback_wakes2.load(Ordering::Acquire), 1);
+}

@@ -7,7 +7,7 @@ impl TextEdit {
     /// text moves visually (`CaretMotion`): across the line as it's drawn, and at the line's
     /// edge on the way its paragraph runs, so Left leaves a right-to-left line forward. `None`
     /// when it moves by the logical order.
-    pub(super) fn visual_step_on(&self, layout: Option<TextFlow<'_>>, right: bool, word: bool, platform: KeyPlatform) -> Option<(usize, parley::Affinity)> {
+    pub(super) fn visual_step_on(&self, layout: Option<TextFlow<'_>>, right: bool, word: bool, platform: KeyPlatform) -> Option<(usize, Affinity)> {
         use crate::caret_motion::{Arrow, Landing, visual_in};
         let arrow = match (right, word) {
             (false, false) => Arrow::Left,
@@ -41,7 +41,7 @@ impl TextEdit {
                     (false, false) => self.prev_visible_char(self.focus),
                     (false, true) => self.prev_word(self.focus),
                 };
-                (i, parley::Affinity::Downstream)
+                (i, Affinity::Downstream)
             }
         })
     }
@@ -55,9 +55,9 @@ impl TextEdit {
         end: bool,
         m: Mods,
         macos: bool,
-    ) -> (usize, parley::Affinity) {
+    ) -> (usize, Affinity) {
         if crate::caret_motion::home_end_is_doc(m, macos, self.line_home_end) {
-            (if end { self.text.len() } else { 0 }, parley::Affinity::Downstream)
+            (if end { self.text.len() } else { 0 }, Affinity::Downstream)
         } else {
             self.line_edge_with_affinity(layout, end)
         }
@@ -76,12 +76,16 @@ impl TextEdit {
         &self,
         layout: Option<TextFlow<'_>>,
         end: bool,
-    ) -> (usize, parley::Affinity) {
+    ) -> (usize, Affinity) {
         if self.is_masked() {
-            return (if end { self.text.len() } else { 0 }, parley::Affinity::Downstream);
+            return (if end { self.text.len() } else { 0 }, Affinity::Downstream);
         }
         if let Some(l) = layout {
-            let (d, side) = l.line_edge_with_affinity(self.display_index(self.focus), self.affinity, end);
+            let (d, side) = l.line_edge_with_affinity(
+                self.display_index(self.focus),
+                self.affinity,
+                end,
+            );
             return (self.model_index(d), side);
         }
         let byte = if self.has_display_transforms() {
@@ -91,6 +95,6 @@ impl TextEdit {
         } else {
             str_line_edge(&self.text, self.focus, end)
         };
-        (byte, parley::Affinity::Downstream)
+        (byte, Affinity::Downstream)
     }
 }

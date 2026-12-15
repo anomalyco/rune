@@ -1,7 +1,7 @@
 //! Words in Thai, Lao, Khmer, Burmese, Chinese and Japanese from the browser's `Intl.Segmenter`
 //! (segmenter.js): the web build links none of ICU4X's dictionaries (about 3 MB), and Parley takes
 //! these boundaries for those runs' words and, in Thai, Lao, Khmer and Burmese, their line breaks
-//! (`parley_engine::dictionary`). A double-click takes its words from here too.
+//! (`engine::analyze`). A double-click takes its words from here too.
 
 use wasm_bindgen::prelude::*;
 
@@ -13,11 +13,10 @@ extern "C" {
 
 /// Gives Parley the browser's word boundaries, once per page.
 pub(crate) fn install() {
-    parley_engine::dictionary::set_dictionary_segmenter(dictionary_words);
 }
 
 /// The boundaries strictly inside `text` (byte offsets, ascending) for one dictionary language.
-fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
+pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
     out.extend(bytes(text, &word_bounds(text, language)));
 }
 

@@ -11,7 +11,8 @@ use std::collections::hash_map::Entry;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, mpsc};
 
-use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+#[cfg(test)]
+use raw_window_handle::RawDisplayHandle;
 use rune_core::fx::FxHashMap;
 use wayland_backend::client::Backend;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
@@ -567,19 +568,29 @@ impl Drop for Controller {
 
 /// Lazily binds `zwp_primary_selection_device_manager_v1` for `window`'s `wl_display` after frame 1.
 pub(crate) fn ensure_for_window(window: &winit::window::Window) {
-    if let Ok(handle) = window.display_handle() { ensure_for_display(handle.as_raw()); }
+    use winit::platform::wayland::WindowExtWayland;
+    if let Some(ptr) = window.wayland_display_ptr() {
+        ensure_for_display_ptr(ptr.as_ptr() as usize);
+    }
 }
 
 /// Lazily binds `zwp_primary_selection_device_manager_v1` for `event_loop`'s `wl_display`
 /// (for overlay-only apps after their first frame).
 pub(crate) fn ensure_for_event_loop(event_loop: &winit::event_loop::ActiveEventLoop) {
-    if let Ok(handle) = event_loop.display_handle() { ensure_for_display(handle.as_raw()); }
+    use winit::platform::wayland::ActiveEventLoopExtWayland;
+    if let Some(ptr) = event_loop.wayland_display_ptr() {
+        ensure_for_display_ptr(ptr.as_ptr() as usize);
+    }
 }
 
 /// Lazily binds `zwp_primary_selection_device_manager_v1` for a raw Wayland display handle.
+#[cfg(test)]
 pub(crate) fn ensure_for_display(display: RawDisplayHandle) {
     let RawDisplayHandle::Wayland(display) = display else { return };
-    let display_ptr = display.display.as_ptr() as usize;
+    ensure_for_display_ptr(display.display.as_ptr() as usize);
+}
+
+fn ensure_for_display_ptr(display_ptr: usize) {
     CONTROLLERS.with(|map| {
         let mut map = map.borrow_mut();
         if let Entry::Vacant(entry) = map.entry(display_ptr)

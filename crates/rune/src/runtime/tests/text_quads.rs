@@ -1,6 +1,6 @@
 use super::*;
-use parley::Layout;
-use crate::text::{Ink, TextSystem};
+use crate::text::BrokenParagraph;
+use crate::text::TextSystem;
 
 fn label(s: &u32, _: &mut Cx<u32>) -> El {
     col().w_full().child(crate::el::text("a label that stays put").key("label")).child(crate::el::text(format!("token {s}")).key("body"))
@@ -19,7 +19,7 @@ fn instance_bytes<S>(rt: &Runtime<S>) -> Vec<u8> {
     bytemuck::cast_slice(&rt.instances).to_vec()
 }
 
-fn layout_of<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a Rc<Layout<Ink>> {
+fn layout_of<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a Rc<BrokenParagraph> {
     rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|n| n.text_layout()?.single()).unwrap()
 }
 

@@ -33,8 +33,9 @@ use std::rc::Rc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
-use windows_sys::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SUBCLASSPROC, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use winit::platform::windows::{Win32ChromeHook, Win32Next, WindowExtWindows};
 
 use crate::runtime::{DragHit, DragHitKind, drag_hit_at};
 use crate::titlebar::{Caption, CaptionButton, CaptionState};
@@ -43,10 +44,7 @@ mod menu;
 mod procedure;
 
 pub(crate) use menu::{has_window_menu, window_menu};
-use procedure::subclass;
-
-const SUBCLASS: usize = 0x5255_4e46;
-const DRAG_SUBCLASS: usize = 0x5255_4e44;
+use procedure::handle_message;
 
 /// A window's custom frame: installed for its life, removed as the window is destroyed.
 pub(crate) struct CustomFrame {
@@ -117,8 +115,9 @@ impl CustomFrame {
             drag_hits: RefCell::new(Vec::new()),
             caption_dblclk: CaptionDoubleClickGuard::new(),
         });
-        // SAFETY: `hwnd` is a live window this thread owns, and `subclass` reclaims its data as an `Rc<State>` at `WM_NCDESTROY`.
-        unsafe { SubclassRef::<State>::install(hwnd, Some(subclass), SUBCLASS, &state) }?;
+        if !window.set_win32_chrome_hook(Some(Rc::new(CustomFrameHook(Rc::clone(&state))))) {
+            return None;
+        }
         FRAMED.with(|f| f.borrow_mut().push(hwnd as usize));
         let before = client_size(hwnd);
         // SAFETY: Win32 calls on a live window this thread owns.
@@ -197,15 +196,15 @@ pub(crate) struct DragRegions {
 }
 
 impl DragRegions {
-    /// Installs the hit-test subclass on `window` with `hits`.
+    /// Installs the hit-test `RuneWndProc` chrome hook on `window` with `hits`.
     pub(crate) fn install(window: &winit::window::Window, hits: Vec<DragHit>) -> Option<Self> {
-        let hwnd = super::hwnd(window)?;
         let state = Rc::new(DragRegionsState {
             hits: RefCell::new(hits),
             caption_dblclk: CaptionDoubleClickGuard::new(),
         });
-        // SAFETY: `hwnd` is a live window this thread owns, and `drag_subclass` reclaims its data as an `Rc<DragRegionsState>` at `WM_NCDESTROY`.
-        unsafe { SubclassRef::<DragRegionsState>::install(hwnd, Some(drag_subclass), DRAG_SUBCLASS, &state) }?;
+        if !window.set_win32_chrome_hook(Some(Rc::new(DragRegionsHook(Rc::clone(&state))))) {
+            return None;
+        }
         Some(Self { state })
     }
 
@@ -216,95 +215,81 @@ impl DragRegions {
     }
 }
 
-/// A subclass's `data`: the `Rc<T>` Windows keeps alive until the subclass is removed at `WM_NCDESTROY`.
-struct SubclassRef<T>(*const T);
+struct CustomFrameHook(Rc<State>);
 
-impl<T> SubclassRef<T> {
-    /// Installs `procedure` over `hwnd` with a new strong reference to `value`, or `None` when Windows refuses it.
-    ///
-    /// # Safety
-    /// `hwnd` is a live window this thread owns, and `procedure` reclaims its `dwrefdata` as a `SubclassRef::<T>` at `WM_NCDESTROY`.
-    unsafe fn install(hwnd: HWND, procedure: SUBCLASSPROC, id: usize, value: &Rc<T>) -> Option<Self> {
-        let ptr = Rc::into_raw(value.clone());
-        // SAFETY: Windows keeps `ptr` as this subclass's data until `remove` reclaims it.
-        if unsafe { SetWindowSubclass(hwnd, procedure, id, ptr as usize) } != 0 {
-            return Some(Self(ptr));
-        }
-        // SAFETY: never handed to Windows.
-        unsafe { drop(Rc::from_raw(ptr)) };
-        None
+impl Win32ChromeHook for CustomFrameHook {
+    fn around_message(
+        &self,
+        hwnd: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        next: &mut Win32Next<'_>,
+    ) -> isize {
+        // SAFETY: `hwnd` is a live window owned by this thread inside `RuneWndProc`.
+        unsafe { handle_message(&self.0, hwnd as HWND, message, wparam, lparam, next) }
     }
 
-    /// # Safety
-    /// `data` is the `dwrefdata` of a subclass installed by [`Self::install`].
-    unsafe fn from_data(data: usize) -> Self {
-        Self(data as *const T)
-    }
-
-    /// A strong reference for this callback, so a re-entrant `WM_NCDESTROY` cannot free it mid-frame.
-    fn value(self) -> Rc<T> {
-        // SAFETY: the subclass owns a live `Rc<T>` at its data until `WM_NCDESTROY`.
-        unsafe { Rc::increment_strong_count(self.0); Rc::from_raw(self.0) }
-    }
-
-    /// # Safety
-    /// `self` is that subclass's data and `hwnd` is its window.
-    unsafe fn remove(self, hwnd: HWND, procedure: SUBCLASSPROC, id: usize) {
-        // SAFETY: removes this subclass from the window it was set on.
-        if unsafe { RemoveWindowSubclass(hwnd, procedure, id) } != 0 {
-            // SAFETY: the subclass is gone, so this reclaims the strong reference `install` gave it.
-            unsafe { drop(Rc::from_raw(self.0)) };
-        }
+    fn on_ncdestroy(&self, hwnd: isize) {
+        FRAMED.with(|f| f.borrow_mut().retain(|&h| h != hwnd as usize));
     }
 }
 
 /// The non-client hit for `WM_NCHITTEST`: the default procedure's answer unless it is the client, else `client`'s for the point in client pixels.
-///
-/// # Safety
-/// `hwnd` is a live window this thread owns and `lparam` is that message's point.
-unsafe fn hit_code(hwnd: HWND, wparam: WPARAM, lparam: LPARAM, client: impl FnOnce(POINT) -> u32) -> LRESULT {
-    // SAFETY: forwards the message to the next window procedure as documented.
-    let hit = unsafe { DefSubclassProc(hwnd, WM_NCHITTEST, wparam, lparam) };
+fn hit_code(
+    hwnd: HWND,
+    lparam: LPARAM,
+    next: &mut Win32Next<'_>,
+    client: impl FnOnce(POINT) -> u32,
+) -> LRESULT {
+    let hit = next.call();
     if hit != HTCLIENT as LRESULT { return hit; }
     client(screen_to_client(hwnd, lparam)) as LRESULT
 }
 
-unsafe extern "system" fn drag_subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, data: usize) -> LRESULT {
-    // SAFETY: `data` is this subclass's data, installed by `install`.
-    let subclass_ref = unsafe { SubclassRef::<DragRegionsState>::from_data(data) };
-    if message == WM_NCDESTROY {
-        // SAFETY: removes this subclass; if it was still installed, reclaims the ref `install` gave it.
+struct DragRegionsHook(Rc<DragRegionsState>);
+
+impl Win32ChromeHook for DragRegionsHook {
+    fn around_message(
+        &self,
+        raw_hwnd: isize,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        next: &mut Win32Next<'_>,
+    ) -> LRESULT {
+        let hwnd = raw_hwnd as HWND;
+        let state = &self.0;
+        // SAFETY: reads the message's documented parameters on a live window this thread owns.
         unsafe {
-            subclass_ref.remove(hwnd, Some(drag_subclass), DRAG_SUBCLASS);
-            return DefSubclassProc(hwnd, message, wparam, lparam);
+            match message {
+                WM_NCHITTEST => {
+                    return hit_code(hwnd, lparam, next, |point| {
+                        drag_hit_code(GetDpiForWindow(hwnd), point, &state.hits.borrow())
+                    });
+                }
+                WM_NCLBUTTONDOWN => {
+                    state.caption_dblclk.note_nc_down(wparam, GetDpiForWindow(hwnd), screen_to_client(hwnd, lparam), &state.hits.borrow());
+                }
+                WM_NCLBUTTONDBLCLK
+                    if state.caption_dblclk.should_suppress_dblclk(
+                        wparam,
+                        GetDpiForWindow(hwnd),
+                        screen_to_client(hwnd, lparam),
+                        &state.hits.borrow(),
+                    ) =>
+                {
+                    return 0;
+                }
+                WM_LBUTTONDOWN => {
+                    state.caption_dblclk.note_client_down();
+                }
+                // Borderless windows do not open a blocking system menu from `DefWindowProc`.
+                WM_NCRBUTTONUP if wparam == HTCAPTION as WPARAM => return 0,
+                _ => {}
+            }
         }
-    }
-    let state = subclass_ref.value();
-    // SAFETY: reads the message's documented parameters on a live window this thread owns.
-    unsafe {
-        match message {
-            WM_NCHITTEST => return hit_code(hwnd, wparam, lparam, |point| drag_hit_code(GetDpiForWindow(hwnd), point, &state.hits.borrow())),
-            WM_NCLBUTTONDOWN => {
-                state.caption_dblclk.note_nc_down(wparam, GetDpiForWindow(hwnd), screen_to_client(hwnd, lparam), &state.hits.borrow());
-            }
-            WM_NCLBUTTONDBLCLK
-                if state.caption_dblclk.should_suppress_dblclk(
-                    wparam,
-                    GetDpiForWindow(hwnd),
-                    screen_to_client(hwnd, lparam),
-                    &state.hits.borrow(),
-                ) =>
-            {
-                return 0;
-            }
-            WM_LBUTTONDOWN => {
-                state.caption_dblclk.note_client_down();
-            }
-            // Borderless windows do not open a blocking system menu from `DefWindowProc`.
-            WM_NCRBUTTONUP if wparam == HTCAPTION as WPARAM => return 0,
-            _ => {}
-        }
-        DefSubclassProc(hwnd, message, wparam, lparam)
+        next.call()
     }
 }
 

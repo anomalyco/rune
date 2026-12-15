@@ -54,7 +54,7 @@ fn other_windows_reconfigure_on_every_size_change() {
 
 #[test]
 fn webgl_picks_non_srgb_surface_format_directly_for_srgb_blend() {
-    use wgpu::{Backend, TextureFormat};
+    use rune_gpu::{Backend, TextureFormat};
     // wgpu-core sorts sRGB formats first, so WebGL2's default config prefers Rgba8UnormSrgb
     // while advertising both Rgba8UnormSrgb and Rgba8Unorm.
     let caps = [TextureFormat::Rgba8UnormSrgb, TextureFormat::Rgba8Unorm];
@@ -78,7 +78,7 @@ fn webgl_picks_non_srgb_surface_format_directly_for_srgb_blend() {
 
 #[test]
 fn webgpu_uses_view_format_for_linear_blend_and_direct_for_srgb_blend() {
-    use wgpu::{Backend, TextureFormat};
+    use rune_gpu::{Backend, TextureFormat};
     let caps = [TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm];
     let srgb_on = select_surface_formats(TextureFormat::Bgra8Unorm, &caps, Backend::BrowserWebGpu, true);
     assert_eq!(srgb_on, SurfaceFormats {
@@ -99,7 +99,7 @@ fn webgpu_uses_view_format_for_linear_blend_and_direct_for_srgb_blend() {
 
 #[test]
 fn webgl_without_srgb_twin_keeps_supported_format_without_view_formats() {
-    use wgpu::{Backend, TextureFormat};
+    use rune_gpu::{Backend, TextureFormat};
     let caps = [TextureFormat::Rgba8Unorm];
     let linear_asked = select_surface_formats(TextureFormat::Rgba8Unorm, &caps, Backend::Gl, false);
     assert_eq!(linear_asked, SurfaceFormats {
@@ -112,7 +112,7 @@ fn webgl_without_srgb_twin_keeps_supported_format_without_view_formats() {
 
 #[test]
 fn webgl_surface_usage_never_adds_unsupported_copy_flags() {
-    use wgpu::{Backend, TextureUsages};
+    use rune_gpu::{Backend, TextureUsages};
     let render_only = TextureUsages::RENDER_ATTACHMENT;
     assert_eq!(surface_usage(render_only, Backend::Gl), TextureUsages::RENDER_ATTACHMENT);
     assert_eq!(
@@ -123,7 +123,7 @@ fn webgl_surface_usage_never_adds_unsupported_copy_flags() {
 
 #[test]
 fn webgpu_surface_usage_always_includes_copy_src_for_backdrop_blur() {
-    use wgpu::{Backend, TextureUsages};
+    use rune_gpu::{Backend, TextureUsages};
     let render_only = TextureUsages::RENDER_ATTACHMENT;
     assert_eq!(
         surface_usage(render_only, Backend::BrowserWebGpu),
@@ -133,7 +133,7 @@ fn webgpu_surface_usage_always_includes_copy_src_for_backdrop_blur() {
 
 #[test]
 fn only_non_webgpu_backends_need_device_polling() {
-    use wgpu::Backend;
+    use rune_gpu::Backend;
     assert!(!needs_device_poll(Backend::BrowserWebGpu));
     assert!(needs_device_poll(Backend::Gl));
 }
@@ -449,7 +449,7 @@ fn surface_health_drain_retry_and_async_present_ordering() {
 
 #[test]
 fn web_surface_alpha_mode_follows_transparent_option_and_backend() {
-    use wgpu::{Backend, CompositeAlphaMode};
+    use rune_gpu::{Backend, CompositeAlphaMode};
 
     // Opaque default must stay Opaque on both WebGPU and WebGL2 even when PreMultiplied is offered.
     assert_eq!(
@@ -649,7 +649,7 @@ fn drain_web_startup_updates_applies_pre_start_state_and_latches_wake_after_befo
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
     };
     let mut primary = islands::SharedIslandRuntime::from_primary(
@@ -847,7 +847,7 @@ fn web_turn_scope_vault_swap_stays_symmetric_across_drivers_updates_islands_and_
             srgb_blend: false,
             test_id_attribute: None,
             web_automation: false,
-            keep_awake: false,
+            keep_awake: false, inhibit_shortcuts: false,
             cpu_first: crate::CpuFirst::Auto,
         };
         let mut primary = islands::SharedIslandRuntime::from_primary(
@@ -984,7 +984,7 @@ fn web_turn_scope_vault_swap_stays_symmetric_across_drivers_updates_islands_and_
 
 #[test]
 fn webgpu_canvas_profile_overrides_format_and_usage_on_webgpu_only() {
-    use wgpu::{Backend, TextureFormat, TextureUsages};
+    use rune_gpu::{Backend, TextureFormat, TextureUsages};
     let caps = [TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm];
     let default_p = WebGpuCanvasProfile::default();
     let alt_no_copy = WebGpuCanvasProfile { format_override: Some(TextureFormat::Rgba8Unorm), allow_copy_usage: false };

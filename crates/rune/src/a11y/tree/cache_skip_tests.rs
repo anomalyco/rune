@@ -117,10 +117,19 @@ fn part_a_direct_unmount_prunes_all_sub_node_kinds_and_keeps_kept_boxes() {
     rt.frame(0.0);
     let (mut link, mut mirror) = activate_mirror(&mut rt);
 
-    // Confirm all 5 panel sub-node kinds and the kept long_field lines_box exist in `tree.sent`.
+    // Confirm all 5 panel sub-node kinds and the kept long_field lines_box exist in `tree.shared`.
+    let has_sub_nodes = |shared: &rune_a11y::A11yTree, id: rune_a11y::NodeId| {
+        shared.entry(id).is_some_and(|e| {
+            e.node
+                .children()
+                .iter()
+                .any(|&c| super::super::split_id(c).1 != 0)
+        })
+    };
     let (panel_ids, kept_lbox_id) = {
         let view = rt.core().semantic_view();
         let tree = view.a11y().expect("active tree");
+        let shared = tree.shared.read();
         let find_nid = |k: &str| {
             view.nodes()
                 .iter()
@@ -140,26 +149,26 @@ fn part_a_direct_unmount_prunes_all_sub_node_kinds_and_keeps_kept_boxes() {
         let panel_lbox = super::super::lines_box_id(panel_long_nid);
         let kept_lbox = super::super::lines_box_id(kept_long_nid);
 
-        assert!(tree.sent[&plain_el.0].has_sub_nodes(), "plain selectable row owns TextRun");
-        assert!(tree.sent[&heading_el.0].has_sub_nodes(), "rich heading owns block_id -> line_id");
+        assert!(has_sub_nodes(&shared, plain_el), "plain selectable row owns TextRun");
+        assert!(has_sub_nodes(&shared, heading_el), "rich heading owns block_id -> line_id");
         assert!(
-            tree.sent.contains_key(&super::super::block_id(heading_nid, 0).0),
+            shared.contains_node(super::super::block_id(heading_nid, 0)),
             "expected block_id(0) for rich heading"
         );
         assert!(
-            tree.sent.contains_key(&super::super::link_id(link_nid, 0).0),
+            shared.contains_node(super::super::link_id(link_nid, 0)),
             "expected link_id(0)"
         );
         assert!(
-            tree.sent.contains_key(&super::super::icon_id(icon_nid, 0).0),
+            shared.contains_node(super::super::icon_id(icon_nid, 0)),
             "expected icon_id(0)"
         );
         assert!(
-            tree.sent.contains_key(&panel_lbox.0) && tree.sent[&panel_lbox.0].has_sub_nodes(),
+            shared.contains_node(panel_lbox) && has_sub_nodes(&shared, panel_lbox),
             "expected panel lines_box_id -> drawn_line_id"
         );
         assert!(
-            tree.sent.contains_key(&kept_lbox.0) && tree.sent[&kept_lbox.0].has_sub_nodes(),
+            shared.contains_node(kept_lbox) && has_sub_nodes(&shared, kept_lbox),
             "expected kept lines_box_id -> drawn_line_id"
         );
         (
@@ -185,15 +194,15 @@ fn part_a_direct_unmount_prunes_all_sub_node_kinds_and_keeps_kept_boxes() {
     {
         let view = rt.core().semantic_view();
         let tree = view.a11y().expect("active tree");
+        let shared = tree.shared.read();
         for id in &panel_ids {
             assert!(
-                !tree.sent.contains_key(&id.0),
-                "unmounted panel node/sub-node {id:?} leaked in tree.sent"
+                !shared.contains_node(*id),
+                "unmounted panel node/sub-node {id:?} leaked in tree.shared"
             );
         }
         assert!(
-            tree.sent.contains_key(&kept_lbox_id.0)
-                && tree.sent[&kept_lbox_id.0].has_sub_nodes(),
+            shared.contains_node(kept_lbox_id) && has_sub_nodes(&shared, kept_lbox_id),
             "kept_long lines_box_id and drawn lines must stay intact after sibling unmount"
         );
     }
@@ -568,5 +577,271 @@ fn part_b2_flex_resize_invalidates_box_clean_and_rehashes_memo_paragraphs() {
     assert!(
         stats.geom_hashed >= 60,
         "flex resize 1200 -> 600 must invalidate box_clean and re-hash all 60 paragraphs: {stats:?}"
+    );
+}
+
+#[test]
+fn transform_container_roles_establish_local_frames_and_skip_descendants_across_translation() {
+    struct S {
+        lead_w: f32,
+    }
+
+    const ROLES: &[(&str, &str)] = &[
+        ("tablist", "tab"),
+        ("menu", "menuitem"),
+        ("menubar", "menuitem"),
+        ("radiogroup", "radio"),
+        ("table", "row"),
+        ("grid", "row"),
+        ("treegrid", "row"),
+    ];
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut containers = col().key("containers").size(500.0, 500.0);
+        for &(container_role, child_role) in ROLES {
+            let mut c = col()
+                .key(format!("c-{container_role}"))
+                .role(container_role)
+                .label(container_role)
+                .size(400.0, 60.0);
+            for i in 0..8 {
+                c = c.child(
+                    el().key(format!("{container_role}-item-{i}"))
+                        .role(child_role)
+                        .label(format!("{container_role} {i}"))
+                        .size(120.0, 16.0),
+                );
+            }
+            containers = containers.child(c);
+        }
+        row()
+            .key("root")
+            .size(900.0, 600.0)
+            .child(el().key("lead").size(s.lead_w, 600.0))
+            .child(containers)
+    }
+
+    let mut rt = Runtime::new(S { lead_w: 20.0 }, view, (900.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    for &(container_role, _) in ROLES {
+        let key = format!("c-{container_role}");
+        let (_, node) = mirror.by_key(&key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            node.transform().is_some(),
+            "role {container_role} must establish a local AccessKit transform frame"
+        );
+    }
+
+    // Translate all 7 containers rigidly by +80pt: their 56 children must keep local bounds and skip.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.lead_w = 100.0;
+    });
+    let update = step_and_assert(&mut rt, &mut link, &mut mirror, "rigid translate container roles");
+    for &(container_role, _) in ROLES {
+        for i in 0..8 {
+            let item_key = format!("{container_role}-item-{i}");
+            let (id, _) = mirror.by_key(&item_key).unwrap();
+            assert!(
+                !update.nodes.iter().any(|(nid, _)| *nid == id),
+                "descendant {item_key} must stay local and not re-emit on rigid {container_role} translation"
+            );
+        }
+    }
+}
+
+#[test]
+fn mid_motion_suppresses_bounds_only_churn_and_flushes_settled_bounds_on_rest() {
+    use crate::Spring;
+
+    struct S {
+        sidebar_w: f32,
+        clicks: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut items = col().key("items").size(400.0, 400.0);
+        for i in 0..24 {
+            items = items.child(
+                el().key(format!("btn-{i}"))
+                    .role("button")
+                    .label(format!("Item {i}"))
+                    .size(160.0, 16.0),
+            );
+        }
+        row()
+            .key("root")
+            .size(800.0, 500.0)
+            .child(el().key("sidebar").size(s.sidebar_w, 500.0))
+            .child(
+                col()
+                    .key("main")
+                    .size(500.0, 500.0)
+                    .child(
+                        el().key("action")
+                            .role("button")
+                            .label(format!("Clicks {}", s.clicks))
+                            .size(120.0, 24.0),
+                    )
+                    .child(items),
+            )
+    }
+
+    let mut rt = Runtime::new(S { sidebar_w: 80.0, clicks: 0 }, view, (800.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+    let initial_x0 = mirror.by_key("btn-0").unwrap().1.bounds().unwrap().x0;
+
+    // Kick off a spring layout animation (non_streaming_motion_active() == true) and trigger an
+    // urgent semantic label update mid-flight.
+    rt.update(|s, tx| {
+        s.sidebar_w = 240.0;
+        tx.motion(Spring::new(0.35, 0.0));
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().a11y_non_streaming_motion_active());
+
+    rt.update(|s, _| s.clicks = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().a11y_non_streaming_motion_active());
+
+    let mid = link.service(&mut rt, "Window").expect("urgent label change emits mid-motion");
+    let action_id = mirror.by_key("action").unwrap().0;
+    assert!(
+        mid.nodes.iter().any(|(id, n)| *id == action_id && n.label() == Some("Clicks 1")),
+        "semantic label change must flush immediately mid-motion"
+    );
+    let btn0_id = mirror.by_key("btn-0").unwrap().0;
+    assert!(
+        !mid.nodes.iter().any(|(id, _)| *id == btn0_id),
+        "bounds-only sibling btn-0 must be suppressed mid-motion: emitted {} nodes",
+        mid.nodes.len()
+    );
+    mirror.apply(mid);
+    assert_eq!(
+        mirror.by_key("btn-0").unwrap().1.bounds().unwrap().x0,
+        initial_x0,
+        "suppressed sibling keeps prior bounds mid-motion"
+    );
+
+    // Once the spring settles, the next update flushes all final settled bounds with full parity.
+    for _ in 0..180 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    assert!(!rt.core().a11y_non_streaming_motion_active());
+    let settled = step_and_assert(&mut rt, &mut link, &mut mirror, "post-motion settle flush");
+    assert!(
+        settled.nodes.iter().any(|(id, _)| *id == btn0_id),
+        "settle flush must emit final bounds for previously suppressed btn-0"
+    );
+    let final_x0 = mirror.by_key("btn-0").unwrap().1.bounds().unwrap().x0;
+    assert!(
+        (final_x0 - (initial_x0 + 160.0)).abs() < 0.5,
+        "settled btn-0 bounds should reflect full +160pt shift: initial={initial_x0}, final={final_x0}"
+    );
+}
+
+#[test]
+fn deadline_flush_emits_updated_bounds_during_perpetual_motion() {
+    use std::time::Duration;
+
+    use crate::Spring;
+    use crate::a11y::throttle::{MOTION_MAX_DEFER, State as ThrottleState};
+
+    struct S {
+        sidebar_w: f32,
+        clicks: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        row()
+            .key("root")
+            .size(800.0, 200.0)
+            .child(el().key("sidebar").size(s.sidebar_w, 200.0))
+            .child(
+                col()
+                    .key("main")
+                    .size(500.0, 200.0)
+                    .child(
+                        el().key("action")
+                            .role("button")
+                            .label(format!("Clicks {}", s.clicks))
+                            .size(120.0, 24.0)
+                            .focusable(true)
+                            .on_press(|s: &mut S| s.clicks += 1),
+                    )
+                    .child(
+                        el().key("moved-btn")
+                            .role("button")
+                            .label("Moved")
+                            .size(160.0, 24.0),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(S { sidebar_w: 80.0, clicks: 0 }, view, (800.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    let mut throttle = ThrottleState::default();
+    let mut mirror = TreeMirror::default();
+    let t0 = crate::time::now();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "Deadline");
+    let init = link.update_paced(rt.core_mut(), &mut throttle, t0).expect("initial tree");
+    mirror.apply(init);
+    let (action_id, _) = mirror.by_key("action").expect("action");
+    let (moved_id, moved_init) = mirror.by_key("moved-btn").expect("moved-btn");
+    let x0_init = moved_init.bounds().expect("initial bounds").x0;
+
+    // Start a layout spring and fire a genuine CommitWhy::INPUT click mid-motion so the paced
+    // urgent update flushes the clicked label while suppressing the bounds-only sibling.
+    rt.update(|s, tx| {
+        s.sidebar_w = 240.0;
+        tx.motion(Spring::new(0.45, 0.0));
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let (ax, ay) = rt.find("action").expect("action center");
+    rt.pointer_move(ax, ay);
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 1);
+    assert!(rt.core().a11y_non_streaming_motion_active());
+
+    let t_urg = t0 + Duration::from_millis(50);
+    let mid = link.update_paced(rt.core_mut(), &mut throttle, t_urg).expect("urgent mid-motion sync");
+    assert!(
+        mid.nodes.iter().any(|(id, n)| *id == action_id && n.label() == Some("Clicks 1")),
+        "urgent CommitWhy::INPUT label edit must flush immediately mid-motion"
+    );
+    assert!(
+        !mid.nodes.iter().any(|(id, _)| *id == moved_id),
+        "urgent mid-motion sync must suppress bounds-only sibling"
+    );
+    mirror.apply(mid);
+    assert_eq!(mirror.by_key("moved-btn").unwrap().1.bounds().unwrap().x0, x0_init);
+
+    // Advance while motion stays perpetually active until the 1,000 ms safety deadline expires.
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().a11y_non_streaming_motion_active());
+    let t_cap = t_urg + MOTION_MAX_DEFER;
+    let deadline_upd = link
+        .update_paced(rt.core_mut(), &mut throttle, t_cap)
+        .expect("1000 ms safety deadline must force a bounds flush during active motion");
+    assert!(
+        deadline_upd.nodes.iter().any(|(id, _)| *id == moved_id),
+        "deadline flush must emit updated bounds for moved-btn even while motion stays active"
+    );
+    mirror.apply(deadline_upd);
+    let x0_after = mirror.by_key("moved-btn").unwrap().1.bounds().unwrap().x0;
+    assert!(
+        x0_after > x0_init + 1.0,
+        "deadline flush must advance moved-btn bounds: init={x0_init}, after={x0_after}"
     );
 }

@@ -27,7 +27,7 @@ const FALLBACK_POISON_MASK: u64 = 0x9e37_79b9_7f4a_7c15;
 pub(super) struct PrimaryFace {
     pub(super) blob_id: u64,
     pub(super) face_index: u32,
-    pub(super) synthesis: parley::fontique::Synthesis,
+    pub(super) synthesis: crate::fonts::locale::Synthesis,
     pub(super) covers_printable_ascii: bool,
 }
 
@@ -91,8 +91,8 @@ pub(super) fn resolve_stable_primary_face(
         match cand {
             FontFamilyName::Generic(_) => return None,
             FontFamilyName::Named(name) => {
-                if let Some(id) = ts.family_aliases.resolve_id(&mut ts.font_cx.collection, &name)
-                    && ts.font_cx.collection.family(id).is_some_and(|fam| !fam.fonts().is_empty())
+                if let Some(id) = ts.family_aliases.resolve_id(&ts.fonts, &name)
+                    && ts.fonts.family(id).is_some_and(|fam| !fam.fonts().is_empty())
                 {
                     first_id = Some(id);
                     break;
@@ -101,22 +101,22 @@ pub(super) fn resolve_stable_primary_face(
         }
     }
     let id = first_id?;
-    let font_style = if italic { FontStyle::Italic } else { FontStyle::Normal };
     let mut query_weight = weight;
     if cfg!(target_os = "windows")
         && ts.font_files.family_ids().contains(&id)
-        && let Some(fam) = ts.font_cx.collection.family(id)
+        && let Some(fam) = ts.fonts.family(id)
         && !fam.fonts().iter().any(|f| f.has_weight_axis())
     {
+        use crate::fonts::locale::{FontStyle as RuneStyle, FontWidth as RuneWidth};
         let has_italic = italic
-            && fam.fonts().iter().any(|f| f.width() == parley::fontique::FontWidth::NORMAL && f.style() != FontStyle::Normal);
+            && fam.fonts().iter().any(|f| f.width() == RuneWidth::NORMAL && f.style() != RuneStyle::Normal);
         let lean = |w: f32| (w - 400.0) * (weight - 400.0);
         if let Some(near) = fam
             .fonts()
             .iter()
             .filter(|f| {
-                f.width() == parley::fontique::FontWidth::NORMAL
-                    && if has_italic { f.style() != FontStyle::Normal } else { f.style() == FontStyle::Normal }
+                f.width() == RuneWidth::NORMAL
+                    && if has_italic { f.style() != RuneStyle::Normal } else { f.style() == RuneStyle::Normal }
             })
             .map(|f| f.weight().value())
             .min_by(|a, b| (a - weight).abs().total_cmp(&(b - weight).abs()).then_with(|| lean(*b).total_cmp(&lean(*a))))
@@ -127,37 +127,37 @@ pub(super) fn resolve_stable_primary_face(
             query_weight = near;
         }
     }
-    let mut query = ts.font_cx.collection.query(&mut ts.font_cx.source_cache);
-    query.set_families([parley::fontique::QueryFamily::Id(id)]);
-    query.set_attributes(parley::fontique::Attributes::new(
-        parley::fontique::FontWidth::NORMAL,
-        font_style,
-        FontWeight::new(query_weight),
-    ));
-    let mut resolved = None;
-    query.matches_with(|font| {
-        let Some(charmap) = font.charmap() else {
-            return parley::fontique::QueryStatus::Continue;
+    use crate::fonts::locale::{Attributes as RuneAttrs, FontStyle as RuneStyle, FontWeight as RuneWeight, FontWidth as RuneWidth};
+    let attrs = RuneAttrs::new(
+        RuneWidth::NORMAL,
+        if italic { RuneStyle::Italic } else { RuneStyle::Normal },
+        RuneWeight::new(query_weight),
+    );
+    match ts.fonts.for_each_matching_face(id, attrs, |face| {
+        let Some(charmap) = face.charmap_index().charmap(face.blob().as_ref()) else {
+            return std::ops::ControlFlow::Continue(());
         };
-        let (blob_id, face_index) = (font.blob.id(), font.index);
-        let covers_printable_ascii = crate::layout::shape::printable_ascii_fully_covered(blob_id, face_index, &charmap);
-        resolved = Some(PrimaryFace { blob_id, face_index, synthesis: font.synthesis, covers_printable_ascii });
-        parley::fontique::QueryStatus::Stop
-    });
-    resolved
+        let (blob_id, face_index) = (face.blob().id(), face.index());
+        let covers_printable_ascii = crate::layout::shape::printable_ascii_fully_covered_rune(blob_id, face_index, &charmap);
+        let synthesis = crate::fonts::collection::matching::compute_synthesis(face, attrs);
+        std::ops::ControlFlow::Break(PrimaryFace { blob_id, face_index, synthesis, covers_printable_ascii })
+    }) {
+        std::ops::ControlFlow::Break(primary) => Some(primary),
+        std::ops::ControlFlow::Continue(()) => None,
+    }
 }
 
 /// Whether `layout` for paragraph text `words` is proven immune to additive system fallback
 /// registrations while `primary` remains the selected primary face.
-pub(super) fn is_paragraph_base_clean(layout: &Layout<Ink>, words: &str, primary: PrimaryFace, no_overrides: bool) -> bool {
+pub(super) fn is_paragraph_base_clean(layout: &BrokenParagraph, words: &str, primary: PrimaryFace, no_overrides: bool) -> bool {
     if !no_overrides {
         return false;
     }
     if words.is_empty() {
         return !layout.lines().any(|line| {
             line.items().any(|item| match item {
-                parley::PositionedLayoutItem::GlyphRun(gr) => !crate::is_hidden_size(gr.run().font_size()),
-                parley::PositionedLayoutItem::InlineBox(_) => true,
+                PositionedItem::GlyphRun(gr) => !crate::is_hidden_size(gr.run().font_size()),
+                PositionedItem::InlineBox(_) => true,
             })
         });
     }
@@ -173,24 +173,27 @@ pub(super) fn is_paragraph_base_clean(layout: &Layout<Ink>, words: &str, primary
         }
     }
     let mut saw_run = false;
-    let mut non_ascii_font: Option<(parley::fontique::Blob<u8>, u32)> = None;
+    let mut non_ascii_font: Option<(crate::fonts::blob::FontBlob, u32)> = None;
     for line in layout.lines() {
         for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(gr) = item else { return false };
+            let PositionedItem::GlyphRun(gr) = item else { return false };
             let run = gr.run();
             if crate::is_hidden_size(run.font_size()) {
                 continue;
             }
             saw_run = true;
             let font = run.font();
-            if font.data.id() != primary.blob_id || font.index != primary.face_index || run.synthesis() != primary.synthesis {
+            if font.blob.id() != primary.blob_id
+                || font.index != primary.face_index
+                || !synthesis_matches_fontique(font.synthesis, primary.synthesis)
+            {
                 return false;
             }
             if gr.glyphs().any(|g| g.id == 0) {
                 return false;
             }
             if !ascii_fast && non_ascii_font.is_none() {
-                non_ascii_font = Some((font.data.clone(), font.index));
+                non_ascii_font = Some((font.blob.clone(), font.index));
             }
         }
     }
@@ -204,6 +207,30 @@ pub(super) fn is_paragraph_base_clean(layout: &Layout<Ink>, words: &str, primary
     let Ok(face) = skrifa::FontRef::from_index(blob.as_ref(), index) else { return false };
     let charmap = face.charmap();
     words.chars().all(|ch| charmap.map(ch).is_some_and(|gid| gid.to_u32() != 0))
+}
+
+/// Compares a run's `Synthesis` (which may originate from `parley`/`fontique 0.12`, where `slnt`
+/// carries the inverted CSS sign) against `matching::compute_synthesis`'s `primary` synthesis.
+pub(super) fn synthesis_matches_fontique(
+    from_fontique: crate::fonts::locale::Synthesis,
+    primary: crate::fonts::locale::Synthesis,
+) -> bool {
+    if from_fontique == primary {
+        return true;
+    }
+    if from_fontique.embolden != primary.embolden
+        || from_fontique.skew != primary.skew
+        || from_fontique.len != primary.len
+    {
+        return false;
+    }
+    from_fontique
+        .variation_settings()
+        .iter()
+        .zip(primary.variation_settings())
+        .all(|(&(ftag, fval), &(ptag, pval))| {
+            ftag == ptag && (fval == pval || (ftag == *b"slnt" && fval == -pval))
+        })
 }
 
 fn ascii_line_eq(a: &AsciiLine, b: &AsciiLine) -> bool {
@@ -404,9 +431,7 @@ impl TextSystem {
                         if proof_changed {
                             let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
                             (pl.id, pl.disjoint_spans, pl.span_proof) = (new_id, want_disjoint, want_proof);
-                            if let Some(lz) = pl.lazy.as_mut() && lz.cost_stats.0 == old_id {
-                                Rc::make_mut(lz).cost_stats.0 = new_id;
-                            }
+                            Lazy::roll_owner_id(&mut pl.lazy, old_id, new_id);
                         }
                         entry.value.clone()
                     };
@@ -434,9 +459,7 @@ impl TextSystem {
                 if let Some(pl) = Rc::get_mut(&mut pl_rc) {
                     let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
                     (pl.id, pl.disjoint_spans, pl.span_proof) = (new_id, want_disjoint, want_proof);
-                    if let Some(lz) = pl.lazy.as_mut() && lz.cost_stats.0 == old_id {
-                        Rc::make_mut(lz).cost_stats.0 = new_id;
-                    }
+                    Lazy::roll_owner_id(&mut pl.lazy, old_id, new_id);
                 } else {
                     pl_rc = Rc::new(pl_rc.with_span_proof(want_disjoint, want_proof));
                 }
@@ -515,7 +538,6 @@ impl TextSystem {
                 let clean = is_paragraph_base_clean(&new_layout, words, primary, spans_vec.is_empty());
                 let paras = Rc::make_mut(&mut pl.paragraphs);
                 let old_layout = std::mem::replace(&mut paras[i].layout, new_layout);
-                if a < b { self.glyph_cache.retire_superseded(&old_layout); }
                 self.layouts.recycle_owned_layout(old_layout, &mut self.layout_ids);
                 let p = &mut paras[i];
                 (p.height, p.widths, p.y_frac) = (new_h, new_w, 0.0);
@@ -560,9 +582,9 @@ impl TextSystem {
             let want_frac = if shaped && p.layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
             if shaped && (want_frac - p.y_frac).abs() > 1e-5 {
                 let words = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { &spec.content[p.start_byte()..p.end_byte()] } else { "" };
-                line_break::rebreak_at_y(
-                    Rc::make_mut(&mut p.layout), words, &[], crate::CodeBlockLayout::DEFAULT, 0.0,
-                    spec.hanging_indent, &[], spec.style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac),
+                line_break::rebreak_rc_at_y_with_gaps(
+                    &mut self.engine_scratch, &mut self.layouts, &mut p.layout, words, &[], crate::CodeBlockLayout::DEFAULT, 0.0,
+                    spec.hanging_indent, &[], spec.style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &[],
                 );
                 self.layout_ids.build(&p.layout);
                 (p.height, p.widths) = (if p.start == p.end { p.layout.height().max(line) } else { p.layout.height() }, [p.layout.width(), p.layout.full_width()]);
@@ -584,13 +606,18 @@ impl TextSystem {
         if let Some(k) = pl.keyed.as_mut() {
             k.set_metrics(width_top2, full_width_top2, exact_int_y);
             k.set_fallback_summary(Some(primary), next_unclean);
+            k.cost_units.set(0);
+            k.cost_shaped.set(None);
         }
-        if let Some(lz) = pl.lazy.as_mut() && lz.cost_stats.0 == old_id {
-            Rc::make_mut(lz).cost_stats.0 = new_id;
+        if let Some(lz) = pl.lazy.as_mut() && lz.waiting_stats.0 == old_id {
+            Rc::make_mut(lz).waiting_stats.0 = new_id;
         }
-
-        let cost = pl_rc.cache_cost_fast();
-        if let Some(k) = pl_rc.keyed.as_ref() { k.cost_units.set(cost.min(u32::MAX as usize) as u32); }
+        let (cost, sb, sc, extra_bytes) = pl.cache_cost_parts();
+        if extra_bytes == 0 {
+            if let Some(lz) = pl.lazy.as_mut() { Rc::make_mut(lz).cost_stats = (new_id, sb, sc); }
+            if let Some(k) = pl.keyed.as_ref() { k.cost_shaped.set(Some((sb, sc))); }
+        }
+        if let Some(k) = pl.keyed.as_ref() { k.cost_units.set(cost.min(u32::MAX as usize) as u32); }
         let pl_whole = pl_rc.whole;
         self.paragraphs.insert(key, Entry::new(pl_rc.clone(), g, cost, pl_whole).with_promoted(was_promoted));
         if in_last { self.last_paragraphs = Some(pl_rc.clone()); }
@@ -647,7 +674,7 @@ impl TextSystem {
     }
 
     /// Matches clean interior paragraphs between a poisoned unclean paragraph and an edit on an
-    /// edit+arrival frame, retiring only genuinely superseded layouts from `glyph_cache`.
+    /// edit+arrival frame, retaining surviving paragraphs cleanly.
     pub(super) fn match_poisoned_mid_and_retire(
         &mut self,
         found: &[Found],
@@ -677,7 +704,6 @@ impl TextSystem {
         }
         for (rel, superseded) in old[before..old_mid_end].iter().enumerate() {
             if !used_old[rel] && superseded.start < superseded.end {
-                self.glyph_cache.retire_superseded(&superseded.layout);
             }
         }
         mid_kept

@@ -127,11 +127,6 @@ fn grid_200x50_ascii_rotating_rows_reuses_layouts_with_zero_reshapes() {
     rt.invalidate();
     rt.frame(41.0 / 60.0);
     assert_eq!(rt.stats.shaped, 0, "unchanged ASCII grid frame must reshape 0 layouts");
-    assert!(
-        rt.text.glyph_cache.len() <= 128,
-        "expected <= 128 glyph_cache entries, got {}",
-        rt.text.glyph_cache.len(),
-    );
     assert_eq!(rt.text.cached_layout_count(), 0);
 
     let fresh_rows: Vec<_> = (0..ROWS).map(|r| ascii_row((40 + r) % POOL)).collect();
@@ -174,11 +169,6 @@ fn grid_200x50_hebrew_pinned_cells_reuses_layouts_with_zero_reshapes() {
     rt.invalidate();
     rt.frame(41.0 / 60.0);
     assert_eq!(rt.stats.shaped, 0, "unchanged Hebrew grid frame must reshape 0 layouts");
-    assert!(
-        rt.text.glyph_cache.len() <= 128,
-        "expected <= 128 glyph_cache entries (down from 8,550), got {}",
-        rt.text.glyph_cache.len(),
-    );
     assert_eq!(rt.text.cached_layout_count(), 0);
 
     let fresh_rows: Vec<_> = (0..ROWS).map(|r| hebrew_pinned_row(40 + r)).collect();

@@ -6,26 +6,25 @@
 //! read/write/delete runs under `#[cfg(x11)]` on the shared `X11Connection`.
 
 /// X11 window property holding the `com.canonical.dbusmenu` D-Bus service name.
-#[cfg_attr(not(x11), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PROP_SERVICE_NAME: &[u8] = b"_KDE_NET_WM_APPMENU_SERVICE_NAME";
 /// X11 window property holding the `com.canonical.dbusmenu` D-Bus object path.
-#[cfg_attr(not(x11), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PROP_OBJECT_PATH: &[u8] = b"_KDE_NET_WM_APPMENU_OBJECT_PATH";
 /// X11 `UTF8_STRING` property type atom name.
-#[cfg_attr(not(x11), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const ATOM_UTF8_STRING: &[u8] = b"UTF8_STRING";
 
-/// Interned X11 atoms for KDE/Canonical AppMenu window properties, cached once per
-/// `X11Connection` and dropped automatically on reconnect.
+/// Interned X11 atoms for KDE/Canonical AppMenu window properties.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct AppMenuAtoms {
     pub(crate) service_name: u32,
     pub(crate) object_path: u32,
     pub(crate) utf8_string: u32,
 }
 
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 impl AppMenuAtoms {
     /// True when all three required atoms interned to non-zero X11 atom IDs.
     #[inline]
@@ -105,99 +104,25 @@ impl X11AppMenuState {
 
 #[cfg(x11)]
 mod native {
-    use x11rb::connection::Connection as _;
-    use x11rb::errors::ReplyError;
-    use x11rb::protocol::xproto::{ConnectionExt as _, PropMode};
-    use x11rb::rust_connection::RustConnection;
-    use x11rb::wrapper::ConnectionExt as _;
+    use winit::platform::x11::{WindowExtX11, X11ConnectionHandle};
 
-    use super::{
-        ATOM_UTF8_STRING, AppMenuAtoms, PROP_OBJECT_PATH, PROP_SERVICE_NAME, X11AppMenuState,
-    };
-    use crate::platform::x11::query::{X11Connection, classify_reply, with_connection};
-    use crate::platform::x11::window_ids;
+    use super::X11AppMenuState;
 
-    fn intern_atoms(conn: &RustConnection) -> Result<AppMenuAtoms, ReplyError> {
-        let c_service = conn.intern_atom(false, PROP_SERVICE_NAME)?;
-        let c_path = conn.intern_atom(false, PROP_OBJECT_PATH)?;
-        let c_utf8 = conn.intern_atom(false, ATOM_UTF8_STRING)?;
-        Ok(AppMenuAtoms {
-            service_name: c_service.reply()?.atom,
-            object_path: c_path.reply()?.atom,
-            utf8_string: c_utf8.reply()?.atom,
-        })
-    }
-
-    fn get_atoms(q: &X11Connection) -> Result<Option<AppMenuAtoms>, ReplyError> {
-        if let Some(&atoms) = q.appmenu_atoms.get() {
-            return Ok(atoms.is_valid().then_some(atoms));
-        }
-        let atoms = intern_atoms(&q.connection)?;
-        if atoms.is_valid() {
-            q.appmenu_atoms.set(atoms).ok();
-            Ok(Some(atoms))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn write_properties(xwindow: u32, service_name: &str, object_path: &str) -> bool {
-        with_connection(|q| {
-            classify_reply((|| -> Result<Option<()>, ReplyError> {
-                let Some(atoms) = get_atoms(q)? else {
-                    return Ok(None);
-                };
-                let conn = &q.connection;
-                conn.change_property8(
-                    PropMode::REPLACE,
-                    xwindow,
-                    atoms.service_name,
-                    atoms.utf8_string,
-                    service_name.as_bytes(),
-                )?
-                .check()?;
-                conn.change_property8(
-                    PropMode::REPLACE,
-                    xwindow,
-                    atoms.object_path,
-                    atoms.utf8_string,
-                    object_path.as_bytes(),
-                )?
-                .check()?;
-                conn.flush()?;
-                Ok(Some(()))
-            })())
-        })
-        .is_some()
-    }
-
-    fn delete_properties(xwindow: u32) {
-        with_connection(|q| {
-            classify_reply((|| -> Result<Option<()>, ReplyError> {
-                let Some(atoms) = get_atoms(q)? else {
-                    return Ok(None);
-                };
-                let conn = &q.connection;
-                conn.delete_property(xwindow, atoms.service_name)?.ignore_error();
-                conn.delete_property(xwindow, atoms.object_path)?.ignore_error();
-                conn.flush()?;
-                Ok(Some(()))
-            })())
-        });
-    }
-
-    /// Per-window X11 `_KDE_NET_WM_APPMENU_*` property controller.
+    /// Per-window X11 `_KDE_NET_WM_APPMENU_*` property controller bound to the originating
+    /// `XConnection`.
     #[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
     pub(crate) struct X11AppMenu {
+        conn: X11ConnectionHandle,
         state: X11AppMenuState,
     }
 
     #[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
     impl X11AppMenu {
-        /// Attaches to an X11 winit `Window`. Returns `None` off X11 or if the window ID is 0.
+        /// Attaches to an X11 `Window`. Returns `None` off X11 or if the window ID is 0.
         pub(crate) fn for_window(window: &winit::window::Window) -> Option<Self> {
-            let (xwindow, _) = window_ids(window)?;
-            Some(Self { state: X11AppMenuState::new(xwindow)? })
+            let xwindow = window.x11_window_id()?;
+            let conn = window.x11_connection_handle()?;
+            Some(Self { conn, state: X11AppMenuState::new(xwindow)? })
         }
 
         /// The X11 window ID for `com.canonical.AppMenu.Registrar.RegisterWindow`.
@@ -209,12 +134,18 @@ mod native {
         /// Sets `_KDE_NET_WM_APPMENU_SERVICE_NAME` and `_KDE_NET_WM_APPMENU_OBJECT_PATH` on the
         /// X11 window (deduplicating identical consecutive writes).
         pub(crate) fn set_address(&mut self, service_name: &str, object_path: &str) -> bool {
-            self.state.set_address_with(service_name, object_path, write_properties)
+            let conn = &self.conn;
+            self.state.set_address_with(service_name, object_path, |xwindow, svc, path| {
+                conn.set_appmenu(xwindow, Some((svc, path)))
+            })
         }
 
         /// Deletes `_KDE_NET_WM_APPMENU_*` properties from the X11 window if previously written.
         pub(crate) fn clear_address(&mut self) {
-            self.state.clear_with(delete_properties);
+            let conn = &self.conn;
+            self.state.clear_with(|xwindow| {
+                let _ = conn.set_appmenu(xwindow, None);
+            });
         }
 
         /// Marks the X11 window already destroyed so `clear_address` / `Drop` skip `DeleteProperty`.

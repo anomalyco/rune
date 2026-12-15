@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::platform::web::WindowExtWebSys;
-use winit::window::{Window, WindowId};
+use rune_window::event::WindowEvent;
+use rune_window::event_loop::{ActiveEventLoop, EventLoopProxy};
+use rune_window::platform::web::WindowExtWebSys;
+use rune_window::window::{Window, WindowId};
 
 use crate::app::{IslandControl, SharedCore, WebWindowEventTarget, classify_web_window_event};
 use crate::time::Instant;
@@ -31,15 +31,15 @@ pub(super) use pending::pending_from_shared;
 /// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue
 /// with the target-sized `profile` negotiated by `health::probe_webgpu_canvas`.
 fn share_webgpu_canvas(
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    instance: rune_gpu::Instance,
+    adapter: rune_gpu::Adapter,
+    device: rune_gpu::Device,
+    queue: rune_gpu::Queue,
     profile: web_math::WebGpuCanvasProfile,
     canvas: &web_sys::HtmlCanvasElement,
 ) -> Result<gpu::ReadyGpu, String> {
     let surface = instance
-        .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
+        .create_surface(rune_gpu::SurfaceTarget::Canvas(canvas.clone()))
         .map_err(|e| e.to_string())?;
     let gpu = crate::render::Gpu::from_device(instance, adapter, device, queue);
     gpu.set_web_canvas_profile(profile);
@@ -49,7 +49,7 @@ fn share_webgpu_canvas(
 /// Clones the WebGPU handles from `gpu` when its backend is `BrowserWebGpu` so sibling islands
 /// can create surfaces on the same device without requesting a second adapter or device.
 pub(super) fn clone_shared_webgpu(gpu: &crate::render::Gpu) -> Option<super::SharedWebGpu> {
-    if gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
+    if gpu.adapter.get_info().backend != rune_gpu::Backend::BrowserWebGpu {
         return None;
     }
     let cloned = crate::render::Gpu::from_device(
@@ -88,7 +88,7 @@ struct IslandSlot {
 impl IslandSlot {
     fn fail_gpu_init(&mut self, message: &str, mut on_gpu_fallback: Option<crate::app::OnGpuFallback>) {
         self.control.fail(message);
-        let canvas = self.window.canvas();
+        let canvas = self.window.html_canvas();
         self.borrowed.give_back_styles();
         let canvas_hidden_before = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
         if self.independent_shared {
@@ -127,7 +127,7 @@ impl IslandSlot {
         let pending = self.pending_gpu.borrow_mut().take();
         if let Some(Ok(ready)) = pending {
             let own_device = !self.adopted_gpu
-                && ready.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu;
+                && ready.gpu.adapter.get_info().backend != rune_gpu::Backend::BrowserWebGpu;
             drop(ready.renderer);
             if own_device {
                 ready.gpu.device.destroy();
@@ -353,7 +353,7 @@ impl IslandManager {
             WindowEvent::ThemeChanged(theme) => {
                 r.frame_touch.mark_full();
                 r.frame_cap.arm_urgent();
-                r.app.rt_mut().set_system_dark(theme == winit::window::Theme::Dark);
+                r.app.rt_mut().set_system_dark(theme == rune_window::window::Theme::Dark);
                 r.request_redraw_uncapped(&slot.window);
             }
             _ => {}
@@ -381,7 +381,7 @@ impl IslandManager {
             }
         };
         if let Some(msg) = fatal {
-            error(&msg, slot.window.canvas().as_ref(), true, false);
+            error(&msg, slot.window.html_canvas().as_ref(), true, false);
             let id = slot.id;
             self.unmount_island(id);
         } else if should_unmount {
@@ -442,7 +442,7 @@ impl IslandManager {
         }
         for (id, msg) in failed {
             if let Some(slot) = self.slots.iter().find(|s| s.id == id) {
-                error(&msg, slot.window.canvas().as_ref(), true, false);
+                error(&msg, slot.window.html_canvas().as_ref(), true, false);
             }
             self.unmount_island(id);
         }

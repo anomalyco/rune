@@ -3,7 +3,7 @@
 //! pinning, `Cmd/Ctrl+C` copy and `truncated()`, rapid repeat keys, stale/deleted rows,
 //! AccessKit / web mirror updates, `PaintKeep` consistency, and zero idle wakeups.
 
-use accesskit::{Action as Ak, Role};
+use rune_a11y::{Action as Ak, Role};
 use serde_json::Value;
 
 use crate::runtime::ElementInfo;

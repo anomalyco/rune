@@ -32,8 +32,10 @@ mod native {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::platform::macos::WindowExtMacOS;
 
     use super::super::{Actions, Activation, Shared};
     use super::{app, state};
@@ -43,15 +45,15 @@ mod native {
         direct_view_active: Arc<AtomicBool>,
     }
 
-    impl accesskit::ActivationHandler for MacActivation {
-        fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+    impl rune_a11y::ActivationHandler for MacActivation {
+        fn request_initial_tree(&mut self) -> Option<rune_a11y::TreeUpdate> {
             app::note_direct_view_activation(&self.direct_view_active);
             self.inner.request_initial_tree()
         }
     }
 
     pub(in super::super) struct Adapter {
-        adapter: accesskit_macos::SubclassingAdapter,
+        adapter: rune_a11y::macos::SubclassingAdapter,
         shared: Arc<Shared>,
         direct_view_active: Arc<AtomicBool>,
         workspace_options_dirty: Arc<AtomicBool>,
@@ -66,10 +68,9 @@ mod native {
             activation: Activation,
             actions: Actions,
         ) -> Option<Self> {
-            let RawWindowHandle::AppKit(h) = window.window_handle().ok()?.as_raw() else {
-                return None;
-            };
-            let view = h.ns_view.as_ptr();
+            let mtm = MainThreadMarker::new()?;
+            let ns_view = window.ns_view(mtm)?;
+            let view = Retained::as_ptr(&ns_view).cast_mut().cast();
             // AccessKit can't subclass a view key-value observing already subclassed (it would
             // panic): such a view keeps no tree, and says so.
             // SAFETY: `view` is winit's live NSView; `class` takes no arguments.
@@ -99,7 +100,7 @@ mod native {
             // SAFETY: `view` is a valid NSView that outlives the adapter (the window owns it, and
             // hosts drop the adapter before the window).
             let adapter =
-                unsafe { accesskit_macos::SubclassingAdapter::new(view, mac_activation, actions) };
+                unsafe { rune_a11y::macos::SubclassingAdapter::new(view, mac_activation, actions) };
             Some(Adapter {
                 adapter,
                 shared,
@@ -111,15 +112,39 @@ mod native {
             })
         }
 
-        pub(in super::super) fn update(&mut self, update: accesskit::TreeUpdate) {
-            if let Some(events) = self.adapter.update_if_active(|| update) {
-                accesskit_macos::SubclassingAdapter::raise_events(events);
+    }
+
+    impl super::super::tree::TreeCommitTarget for Adapter {
+        fn commit_full(
+            &mut self,
+            shared: &mut rune_a11y::SharedA11yTree,
+            apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+            apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+        ) {
+            if let Some(events) = self
+                .adapter
+                .commit_shared_full(shared, apply_reset, apply_diff)
+            {
+                rune_a11y::macos::SubclassingAdapter::raise_events(events);
             }
         }
 
+        fn commit_delta(
+            &mut self,
+            shared: &mut rune_a11y::SharedA11yTree,
+            apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+        ) {
+            if let Some(events) = self.adapter.commit_shared_delta(shared, apply) {
+                rune_a11y::macos::SubclassingAdapter::raise_events(events);
+            }
+        }
+    }
+
+    impl Adapter {
+
         pub(in super::super) fn focus(&mut self, focused: bool) {
             if let Some(events) = self.adapter.update_view_focus_state(focused) {
-                accesskit_macos::SubclassingAdapter::raise_events(events);
+                rune_a11y::macos::SubclassingAdapter::raise_events(events);
             }
         }
 

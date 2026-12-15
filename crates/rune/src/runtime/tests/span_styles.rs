@@ -6,7 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
-use parley::PositionedLayoutItem;
+use crate::text::PositionedItem;
 use skrifa::{FontRef, MetadataProvider, string::StringId};
 
 use super::*;
@@ -20,8 +20,8 @@ use crate::{
 const INTER: &[u8] = include_bytes!("../../../assets/web/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
 
-fn font_name_of(font: &parley::FontData) -> String {
-    FontRef::from_index(font.data.as_ref(), font.index)
+fn font_name_of(font: &crate::text::engine::ShapedFace) -> String {
+    FontRef::from_index(font.blob.as_ref(), font.index)
         .ok()
         .and_then(|f| {
             f.localized_strings(StringId::TYPOGRAPHIC_FAMILY_NAME)
@@ -32,16 +32,16 @@ fn font_name_of(font: &parley::FontData) -> String {
         .unwrap_or_default()
 }
 
-fn single_layout<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a parley::Layout<crate::text::Ink> {
+fn single_layout<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::text::BrokenParagraph {
     let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("node by key");
     n.text_layout().expect("text layout").single().expect("single layout")
 }
 
-fn families_in(layout: &parley::Layout<crate::text::Ink>, range: Range<usize>) -> Vec<String> {
+fn families_in(layout: &crate::text::BrokenParagraph, range: Range<usize>) -> Vec<String> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let r = gr.run().text_range();
             if r.start < range.end && range.start < r.end {
                 let fam = font_name_of(gr.run().font());
@@ -54,11 +54,11 @@ fn families_in(layout: &parley::Layout<crate::text::Ink>, range: Range<usize>) -
     out
 }
 
-fn glyph_ids_in(layout: &parley::Layout<crate::text::Ink>, range: Range<usize>) -> Vec<u32> {
+fn glyph_ids_in(layout: &crate::text::BrokenParagraph, range: Range<usize>) -> Vec<u32> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             for cluster in gr.run().visual_clusters() {
                 let cr = cluster.text_range();
                 if cr.start >= range.start && cr.end <= range.end {
@@ -256,11 +256,11 @@ fn span_styles_export_to_html_css() {
     assert!(html.contains("font-feature-settings:&#39;zero&#39; 1"), "html missing span feature: {html}");
 }
 
-fn glyph_baselines(layout: &parley::Layout<crate::text::Ink>) -> Vec<(f32, f32, f32)> {
+fn glyph_baselines(layout: &crate::text::BrokenParagraph) -> Vec<(f32, f32, f32)> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 out.push((gr.offset(), gr.advance(), gr.baseline()));
             }
         }
@@ -616,10 +616,10 @@ fn text_input_span_family_shapes_single_and_multiline_with_caret_hit_selection_w
     // 4. Caret X/Y reflects wider monospace advance without vertical line-box drift.
     let plain_flow = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain")).unwrap().text_layout().unwrap().view();
     let single_flow = single_node.text_layout().unwrap().view();
-    let plain_c5 = plain_flow.caret(single_code_start, parley::Affinity::Downstream, 1.0);
-    let plain_c11 = plain_flow.caret(single_code_end, parley::Affinity::Downstream, 1.0);
-    let single_c5 = single_flow.caret(single_code_start, parley::Affinity::Downstream, 1.0);
-    let single_c11 = single_flow.caret(single_code_end, parley::Affinity::Downstream, 1.0);
+    let plain_c5 = plain_flow.caret(single_code_start, crate::text::Affinity::Downstream, 1.0);
+    let plain_c11 = plain_flow.caret(single_code_end, crate::text::Affinity::Downstream, 1.0);
+    let single_c5 = single_flow.caret(single_code_start, crate::text::Affinity::Downstream, 1.0);
+    let single_c11 = single_flow.caret(single_code_end, crate::text::Affinity::Downstream, 1.0);
     assert!((single_c5.x0 - plain_c5.x0).abs() < 0.5, "prefix advance must match Inter");
     assert!(
         single_c11.x0 > plain_c11.x0 + 4.0,
@@ -632,8 +632,8 @@ fn text_input_span_family_shapes_single_and_multiline_with_caret_hit_selection_w
 
     // Multi-line paragraph 1 caret sits below soft-wrapped paragraph 0.
     let multi_flow = multi_node.text_layout().unwrap().view();
-    let multi_c_p0 = multi_flow.caret(multi_p0_code_start, parley::Affinity::Downstream, 1.0);
-    let multi_c_p1 = multi_flow.caret(multi_p1_code_start, parley::Affinity::Downstream, 1.0);
+    let multi_c_p0 = multi_flow.caret(multi_p0_code_start, crate::text::Affinity::Downstream, 1.0);
+    let multi_c_p1 = multi_flow.caret(multi_p1_code_start, crate::text::Affinity::Downstream, 1.0);
     assert!(multi_c_p1.y0 > multi_c_p0.y0 + 20.0, "paragraph 1 caret must sit below wrapped paragraph 0");
 
     // 5. Pointer hit-testing lands accurately inside and right after the monospace span.

@@ -1,0 +1,1 @@
+- Coalesce queued Wayland `WindowEvent::Resized` events per window between scale-factor and close/destroy barriers so interactive window drags reconfigure the swapchain once per batch instead of stalling behind stale configure sizes.

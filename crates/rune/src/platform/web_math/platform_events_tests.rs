@@ -442,15 +442,14 @@ fn fullscreen_event_updates_cx_and_short_circuits_unchanged_values() {
 #[test]
 fn web_html_templates_and_handler_allow_pinch_zoom_and_expose_wcag_landmarks() {
     let web_build = include_str!("../../../../../scripts/web-build.sh");
-    let start = web_build
-        .find("cat > \"$out/index.html\" <<HTML")
+    let end = web_build
+        .find("} > \"$out/index.html\"")
         .expect("scripts/web-build.sh must emit index.html");
-    let rest = &web_build[start..];
-    let end = rest
-        .find("\nHTML\n")
-        .or_else(|| rest.find("\r\nHTML\r\n"))
-        .expect("end of index.html heredoc");
-    let index_html = &rest[..end];
+    let start = web_build[..end]
+        .rfind("{\n        cat <<HTML")
+        .or_else(|| web_build[..end].rfind("{\r\n        cat <<HTML"))
+        .expect("start of index.html heredoc block");
+    let index_html = &web_build[start..end];
 
     assert!(index_html.contains("<html lang=\"en\">"));
     assert!(index_html.contains("content=\"width=device-width,initial-scale=1,viewport-fit=cover\""));

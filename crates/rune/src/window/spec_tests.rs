@@ -949,7 +949,7 @@ fn app_and_window_spec_wide_color_defaults_false_and_retains_opt_in() {
 
 #[test]
 fn app_and_window_spec_vsync_defaults_true_and_retains_opt_out() {
-    use wgpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
     let spec = || AppSpec::new("low-latency", (960.0, 640.0), || (), |_, _| crate::el());
     let def = App::new(spec()); assert_eq!((def.vsync, def.present_mode), (true, None));
     assert!(!App::new(spec()).vsync(false).vsync && App::new(spec()).vsync(false).vsync(true).vsync);

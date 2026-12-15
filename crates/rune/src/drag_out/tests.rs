@@ -67,8 +67,8 @@ fn snapshot_unpremultiplies_correctly_on_srgb_and_unorm_targets() {
     let expected_rgb = [0.25_f32, 0.5, 0.125].map(|v| (srgb_encode(v) * 255.0).round() as u8);
     let expected_a = (0.5_f32 * 255.0).round() as u8;
     for (format, srgb_blend) in [
-        (wgpu::TextureFormat::Bgra8UnormSrgb, false),
-        (wgpu::TextureFormat::Bgra8Unorm, true),
+        (rune_gpu::TextureFormat::Bgra8UnormSrgb, false),
+        (rune_gpu::TextureFormat::Bgra8Unorm, true),
     ] {
         let mut renderer = Renderer::new(&gpu.device, format);
         renderer.set_srgb_blend(srgb_blend);
@@ -128,7 +128,7 @@ fn prepare_image_delivers_snapshot_or_custom_image_to_on_image_cross_platform() 
     // With a headless GPU, capture_and_notify renders the element snapshot and delivers it to on_image.
     use crate::render::{Gpu, Instance, KIND_RECT, NO_CLIP, Renderer};
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb);
+    let mut renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8UnormSrgb);
     let inst = Instance {
         rect: [0.0, 0.0, 8.0, 8.0],
         radii: [0.0; 4],

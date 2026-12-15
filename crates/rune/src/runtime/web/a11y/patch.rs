@@ -121,6 +121,7 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
     if let Some([min, max, val]) = it.range { obj.insert("rg".into(), json!([min, max, val])); }
     if !it.value_text.is_empty() { obj.insert("vt".into(), json!(it.value_text)); }
     if it.disabled { obj.insert("dis".into(), json!(true)); }
+    if it.disabled_pressable { obj.insert("dp".into(), json!(true)); }
     if it.busy { obj.insert("b".into(), json!(true)); }
     if let Some(g) = it.tag { obj.insert("g".into(), json!(g)); }
     if let Some(o) = it.role { obj.insert("o".into(), json!(o)); }

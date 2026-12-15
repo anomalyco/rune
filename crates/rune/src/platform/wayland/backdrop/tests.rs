@@ -126,7 +126,7 @@ fn wayland_ext_inputs(requested: WindowBackdrop) -> WaylandBackdropInputs {
         requested,
         is_wayland: true,
         transparent: true,
-        alpha_mode: Some(wgpu::CompositeAlphaMode::PreMultiplied),
+        alpha_mode: Some(rune_gpu::CompositeAlphaMode::PreMultiplied),
         cpu_painter: false,
         protocol: CompositorProtocol::ExtBackgroundEffect { blur_capable: true },
     }
@@ -168,15 +168,15 @@ fn eligibility_matrix_covers_wayland_x11_alpha_cpu_variants_and_protocols() {
 
     // All translucent alpha modes qualify; Opaque and None do not.
     for mode in [
-        wgpu::CompositeAlphaMode::PreMultiplied,
-        wgpu::CompositeAlphaMode::PostMultiplied,
-        wgpu::CompositeAlphaMode::Inherit,
+        rune_gpu::CompositeAlphaMode::PreMultiplied,
+        rune_gpu::CompositeAlphaMode::PostMultiplied,
+        rune_gpu::CompositeAlphaMode::Inherit,
     ] {
         let i = WaylandBackdropInputs { alpha_mode: Some(mode), ..base };
         assert_eq!(eligible_backdrop(i), Some(WindowBackdrop::Blur), "{mode:?}");
         assert!(surface_supports_blur(i), "{mode:?}");
     }
-    for mode in [None, Some(wgpu::CompositeAlphaMode::Opaque)] {
+    for mode in [None, Some(rune_gpu::CompositeAlphaMode::Opaque)] {
         let i = WaylandBackdropInputs { alpha_mode: mode, ..base };
         assert_eq!(eligible_backdrop(i), None, "{mode:?}");
         assert!(!surface_supports_blur(i), "{mode:?}");
@@ -253,7 +253,7 @@ fn default_none_and_opaque_make_zero_wayland_blur_calls() {
     // compositor blur capability so settings UIs can offer Blur before switching transparency.
     let opaque = WaylandBackdropInputs {
         transparent: false,
-        alpha_mode: Some(wgpu::CompositeAlphaMode::Opaque),
+        alpha_mode: Some(rune_gpu::CompositeAlphaMode::Opaque),
         ..wayland_ext_inputs(WindowBackdrop::Blur)
     };
     let out = tracker.sync(opaque, spec, false, false, &mut seam);

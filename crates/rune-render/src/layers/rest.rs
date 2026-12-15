@@ -161,7 +161,7 @@ impl Renderer {
 
     /// Drops pooled layer targets, blur pyramids, and format-dependent effect pipelines after a
     /// surface-format or `srgb_blend` switch changed `self.layer_format()` from `old_layer_fmt`.
-    pub fn invalidate_layer_format(&mut self, old_layer_fmt: wgpu::TextureFormat) {
+    pub fn invalidate_layer_format(&mut self, old_layer_fmt: rune_gpu::TextureFormat) {
         self.disarm_pose();
         if let Some(h) = super::hooks::get() {
             (h.invalidate_layer_format_layers)(self);
@@ -297,7 +297,7 @@ impl Renderer {
     /// it via `add_format` / `set_format` — not merely because an isolated layer ran earlier and
     /// left it in `self.extra`. Unused copies age out via [`pass::BackdropRetention`], unbinding
     /// their `BackdropBlur` source bind groups so `wgpu` releases the GPU textures.
-    pub fn prepare_backdrops(&mut self, device: &wgpu::Device, viewport: (u32, u32), cull_root_blurs: bool) {
+    pub fn prepare_backdrops(&mut self, device: &rune_gpu::Device, viewport: (u32, u32), cull_root_blurs: bool) {
         if self.effects.is_empty() && self.backdrops.is_empty() {
             self.backdrop_used = false;
             return;
@@ -502,11 +502,11 @@ impl Renderer {
     /// Already-compiled `ID3D12PipelineState` objects remain valid.
     #[cfg(target_os = "windows")]
     #[allow(unsafe_code)]
-    pub fn clear_dx12_shader_cache(device: &wgpu::Device) -> usize {
+    pub fn clear_dx12_shader_cache(device: &rune_gpu::Device) -> usize {
         // SAFETY: borrows the live DX12 HAL device for the duration of this call only;
         // `clear_shader_cache` swaps out its mutex-guarded map and drops COM blobs outside the lock
         // without invalidating `wgpu`'s device state, pipelines, or ownership invariants.
-        unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }.map_or(0, |hal| hal.clear_shader_cache())
+        unsafe { device.as_hal::<rune_gpu::hal::api::Dx12>() }.map_or(0, |hal| hal.clear_shader_cache())
     }
 
     /// Drops retained `wgpu::ShaderModule` handles on this renderer, its lazy layer effect

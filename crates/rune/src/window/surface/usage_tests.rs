@@ -37,65 +37,65 @@ fn effect_instance(reads_backdrop: bool) -> Instance {
     }
 }
 
-fn metal_config() -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8Unorm,
+fn metal_config() -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8Unorm,
         width: 128,
         height: 64,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: Vec::new(),
-        color_space: wgpu::SurfaceColorSpace::Auto,
+        color_space: rune_gpu::SurfaceColorSpace::Auto,
     }
 }
 
 #[test]
 fn metal_initial_usage_omits_copy_dst_and_copy_src() {
-    let all = wgpu::TextureUsages::RENDER_ATTACHMENT
-        | wgpu::TextureUsages::COPY_SRC
-        | wgpu::TextureUsages::COPY_DST
-        | wgpu::TextureUsages::TEXTURE_BINDING;
-    let usage = initial_surface_usage(all, wgpu::Backend::Metal);
-    assert_eq!(usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
-    assert!(!usage.contains(wgpu::TextureUsages::COPY_DST));
-    assert!(!usage.contains(wgpu::TextureUsages::COPY_SRC));
+    let all = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+        | rune_gpu::TextureUsages::COPY_SRC
+        | rune_gpu::TextureUsages::COPY_DST
+        | rune_gpu::TextureUsages::TEXTURE_BINDING;
+    let usage = initial_surface_usage(all, rune_gpu::Backend::Metal);
+    assert_eq!(usage, rune_gpu::TextureUsages::RENDER_ATTACHMENT);
+    assert!(!usage.contains(rune_gpu::TextureUsages::COPY_DST));
+    assert!(!usage.contains(rune_gpu::TextureUsages::COPY_SRC));
 
     assert_eq!(
-        initial_surface_usage(wgpu::TextureUsages::RENDER_ATTACHMENT, wgpu::Backend::Metal),
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        initial_surface_usage(rune_gpu::TextureUsages::RENDER_ATTACHMENT, rune_gpu::Backend::Metal),
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     );
 }
 
 #[test]
 fn non_metal_initial_usage_preserves_advertised_copy_bits() {
-    let all = wgpu::TextureUsages::RENDER_ATTACHMENT
-        | wgpu::TextureUsages::COPY_SRC
-        | wgpu::TextureUsages::COPY_DST
-        | wgpu::TextureUsages::TEXTURE_BINDING;
+    let all = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+        | rune_gpu::TextureUsages::COPY_SRC
+        | rune_gpu::TextureUsages::COPY_DST
+        | rune_gpu::TextureUsages::TEXTURE_BINDING;
     for backend in [
-        wgpu::Backend::Dx12,
-        wgpu::Backend::Vulkan,
-        wgpu::Backend::Gl,
-        wgpu::Backend::BrowserWebGpu,
-        wgpu::Backend::Noop,
+        rune_gpu::Backend::Dx12,
+        rune_gpu::Backend::Vulkan,
+        rune_gpu::Backend::Gl,
+        rune_gpu::Backend::BrowserWebGpu,
+        rune_gpu::Backend::Noop,
     ] {
         assert_eq!(
             initial_surface_usage(all, backend),
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_SRC
+                | rune_gpu::TextureUsages::COPY_DST,
             "{backend:?} retains advertised COPY_SRC | COPY_DST",
         );
         assert_eq!(
-            initial_surface_usage(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, backend),
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            initial_surface_usage(rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC, backend),
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
             "{backend:?} does not synthesize unadvertised COPY_DST",
         );
         assert_eq!(
-            initial_surface_usage(wgpu::TextureUsages::RENDER_ATTACHMENT, backend),
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            initial_surface_usage(rune_gpu::TextureUsages::RENDER_ATTACHMENT, backend),
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT,
             "{backend:?} stays RENDER_ATTACHMENT when caps advertise neither copy bit",
         );
     }
@@ -138,7 +138,7 @@ fn frame_needs_copy_src_handles_captures_and_alpha_pass() {
 fn steady_state_remains_framebuffer_only_with_zero_reconfigures() {
     let mut state = MetalCopySrc::default();
     assert_eq!(state, MetalCopySrc::FramebufferOnly);
-    assert_eq!(state.usage(), wgpu::TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!(state.usage(), rune_gpu::TextureUsages::RENDER_ATTACHMENT);
     assert!(!state.has_copy_src());
     assert!(!state.tracks_presented());
     assert!(state.needs_pre_acquire_check());
@@ -165,9 +165,9 @@ fn pre_acquire_capture_upgrades_and_reverts_after_cooldown() {
     assert!(state.has_copy_src());
     assert_eq!(
         state.usage(),
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
     );
-    assert!(!state.usage().contains(wgpu::TextureUsages::COPY_DST));
+    assert!(!state.usage().contains(rune_gpu::TextureUsages::COPY_DST));
     assert!(!state.needs_pre_acquire_check());
     assert!(!state.needs_post_step_check());
     assert!(state.tracks_presented());
@@ -197,7 +197,7 @@ fn pre_acquire_capture_upgrades_and_reverts_after_cooldown() {
         Effects::one(MetalCopySrcEffect::DisableCopySrc),
     );
     assert_eq!(state, MetalCopySrc::FramebufferOnly);
-    assert_eq!(state.usage(), wgpu::TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!(state.usage(), rune_gpu::TextureUsages::RENDER_ATTACHMENT);
 
     // Later capture/blur upgrades again cleanly.
     assert_eq!(
@@ -235,7 +235,7 @@ fn cooldown_reset_and_pending_downgrade_cancel_avoid_thrashing() {
 
 #[test]
 fn apply_rolls_back_on_configure_failure_and_stops_when_unsupported() {
-    let copy_src_caps = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+    let copy_src_caps = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
     let mut cfg = metal_config();
     let mut state = MetalCopySrc::default();
 
@@ -247,7 +247,7 @@ fn apply_rolls_back_on_configure_failure_and_stops_when_unsupported() {
         &mut cfg,
         &mut state,
         effect,
-        || wgpu::TextureUsages::RENDER_ATTACHMENT,
+        || rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         |_| {
             calls += 1;
             Ok(())
@@ -256,7 +256,7 @@ fn apply_rolls_back_on_configure_failure_and_stops_when_unsupported() {
     assert_eq!(res, Ok(false));
     assert_eq!(calls, 0);
     assert_eq!(state, MetalCopySrc::Unsupported);
-    assert_eq!(cfg.usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!(cfg.usage, rune_gpu::TextureUsages::RENDER_ATTACHMENT);
     // Subsequent demand does not loop or emit effects.
     assert_eq!(state.step(MetalCopySrcEvent::PreAcquire { needed: true }), Effects::none());
     assert_eq!(state.step(MetalCopySrcEvent::PostStep { needed: true }), Effects::none());
@@ -274,7 +274,7 @@ fn apply_rolls_back_on_configure_failure_and_stops_when_unsupported() {
         Err("refused".into())
     });
     assert!(err.is_err());
-    assert_eq!(cfg.usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!(cfg.usage, rune_gpu::TextureUsages::RENDER_ATTACHMENT);
     assert_eq!(state, MetalCopySrc::FramebufferOnly);
 
     // Successful upgrade followed by failed downgrade keeps COPY_SRC consistent.
@@ -293,7 +293,7 @@ fn apply_rolls_back_on_configure_failure_and_stops_when_unsupported() {
         panic!("expected DisableCopySrc");
     };
     let err = apply_metal_copy_src_with(&mut cfg, &mut state, down, || copy_src_caps, |next| {
-        assert_eq!(next.usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        assert_eq!(next.usage, rune_gpu::TextureUsages::RENDER_ATTACHMENT);
         Err("lost".into())
     });
     assert!(err.is_err());
@@ -303,17 +303,17 @@ fn apply_rolls_back_on_configure_failure_and_stops_when_unsupported() {
 
 #[test]
 fn apply_includes_texture_binding_only_when_advertised_and_clears_on_disable() {
-    let native_metal_caps = wgpu::TextureUsages::RENDER_ATTACHMENT
-        | wgpu::TextureUsages::COPY_SRC
-        | wgpu::TextureUsages::COPY_DST
-        | wgpu::TextureUsages::TEXTURE_BINDING;
-    let upgraded_with_binding = wgpu::TextureUsages::RENDER_ATTACHMENT
-        | wgpu::TextureUsages::COPY_SRC
-        | wgpu::TextureUsages::TEXTURE_BINDING;
-    let wgpu_hal_caps = wgpu::TextureUsages::RENDER_ATTACHMENT
-        | wgpu::TextureUsages::COPY_SRC
-        | wgpu::TextureUsages::COPY_DST;
-    let upgraded_copy_only = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+    let native_metal_caps = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+        | rune_gpu::TextureUsages::COPY_SRC
+        | rune_gpu::TextureUsages::COPY_DST
+        | rune_gpu::TextureUsages::TEXTURE_BINDING;
+    let upgraded_with_binding = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+        | rune_gpu::TextureUsages::COPY_SRC
+        | rune_gpu::TextureUsages::TEXTURE_BINDING;
+    let wgpu_hal_caps = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+        | rune_gpu::TextureUsages::COPY_SRC
+        | rune_gpu::TextureUsages::COPY_DST;
+    let upgraded_copy_only = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
 
     let mut cfg = metal_config();
     let mut state = MetalCopySrc::default();
@@ -327,7 +327,7 @@ fn apply_includes_texture_binding_only_when_advertised_and_clears_on_disable() {
         Ok(true),
     );
     assert_eq!(cfg.usage, upgraded_with_binding);
-    assert!(!cfg.usage.contains(wgpu::TextureUsages::COPY_DST));
+    assert!(!cfg.usage.contains(rune_gpu::TextureUsages::COPY_DST));
 
     // Failed downgrade preserves both COPY_SRC and TEXTURE_BINDING and keeps state Active.
     for _ in 0..COPY_SRC_IDLE_FRAMES {
@@ -342,7 +342,7 @@ fn apply_includes_texture_binding_only_when_advertised_and_clears_on_disable() {
         down,
         || panic!("DisableCopySrc must not query capabilities"),
         |next| {
-            assert_eq!(next.usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+            assert_eq!(next.usage, rune_gpu::TextureUsages::RENDER_ATTACHMENT);
             Err("lost".into())
         },
     );
@@ -367,7 +367,7 @@ fn apply_includes_texture_binding_only_when_advertised_and_clears_on_disable() {
         ),
         Ok(true),
     );
-    assert_eq!(cfg.usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!(cfg.usage, rune_gpu::TextureUsages::RENDER_ATTACHMENT);
     assert_eq!(state, MetalCopySrc::FramebufferOnly);
 
     // Backends without TEXTURE_BINDING (such as wgpu-hal Metal) keep COPY_SRC only.
@@ -381,7 +381,7 @@ fn apply_includes_texture_binding_only_when_advertised_and_clears_on_disable() {
     assert_eq!(cfg.usage, upgraded_copy_only);
 
     // TEXTURE_BINDING without COPY_SRC is still treated as unsupported.
-    cfg.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    cfg.usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT;
     state.reset();
     let Effects::One(up) = state.step(MetalCopySrcEvent::PreAcquire { needed: true }) else {
         panic!("expected EnableCopySrc");
@@ -392,7 +392,7 @@ fn apply_includes_texture_binding_only_when_advertised_and_clears_on_disable() {
             &mut cfg,
             &mut state,
             up,
-            || wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            || rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
             |_| {
                 called = true;
                 Ok(())
@@ -401,6 +401,6 @@ fn apply_includes_texture_binding_only_when_advertised_and_clears_on_disable() {
         Ok(false),
     );
     assert!(!called);
-    assert_eq!(cfg.usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!(cfg.usage, rune_gpu::TextureUsages::RENDER_ATTACHMENT);
     assert_eq!(state, MetalCopySrc::Unsupported);
 }

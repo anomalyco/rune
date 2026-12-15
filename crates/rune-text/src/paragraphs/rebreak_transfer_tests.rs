@@ -1,6 +1,6 @@
 //! Unit tests for Change 1 (`Transfer`): cross-width / alignment single-owner `ParagraphLayout`
-//! and unique-row `Rc<Layout<Ink>>` transfer, `#7515` shared-row preservation, snapshot
-//! immutability, `GlyphCache` invalidation on line-count growth, small-doc reversal cache hits,
+//! and unique-row `Rc<BrokenParagraph>` transfer, `#7515` shared-row preservation, snapshot
+//! immutability, inline glyph-mask invalidation on line-count growth, small-doc reversal cache hits,
 //! and isolated `LAYOUTS_GAUGE` zeroing on teardown.
 
 use std::time::Duration;
@@ -35,11 +35,11 @@ fn build_doc(lines: &[String]) -> String {
     lines.join("\n")
 }
 
-fn glyph_bits(l: &Layout<Ink>) -> Vec<u32> {
+fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
     let mut out = Vec::new();
     for line in l.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(run) = item {
+            if let PositionedItem::GlyphRun(run) = item {
                 out.extend(run.positioned_glyphs().flat_map(|g| [g.id, g.x.to_bits(), g.y.to_bits()]));
             }
         }
@@ -118,7 +118,7 @@ fn owned_rebreak_transfers_unique_rows_in_place_and_preserves_shared_templates()
         "#7515 fill must share repeated rows 4..24"
     );
 
-    let unique_ptrs0: Vec<*const Layout<Ink>> = (0..4)
+    let unique_ptrs0: Vec<*const BrokenParagraph> = (0..4)
         .map(|i| {
             assert_eq!(Rc::strong_count(&pl0.paragraphs[i].layout), 1);
             Rc::as_ptr(&pl0.paragraphs[i].layout)
@@ -141,13 +141,13 @@ fn owned_rebreak_transfers_unique_rows_in_place_and_preserves_shared_templates()
         assert_eq!(
             Rc::as_ptr(&pl1.paragraphs[i].layout),
             ptr0,
-            "unique shaped row {i} must transfer its Rc<Layout<Ink>> in place"
+            "unique shaped row {i} must transfer its Rc<BrokenParagraph> in place"
         );
         assert!(pl1.paragraphs[i].layout.len() > 1, "row {i} must wrap at 320px");
     }
     assert!(
         Rc::ptr_eq(&pl1.paragraphs[4].layout, &pl1.paragraphs[23].layout),
-        "#7515 shared rows 4..24 must still share one rebroken Rc<Layout<Ink>>"
+        "#7515 shared rows 4..24 must still share one rebroken Rc<BrokenParagraph>"
     );
     assert_ne!(
         Rc::as_ptr(&pl1.paragraphs[4].layout),
@@ -172,7 +172,7 @@ fn owned_rebreak_leaves_external_row_span_proof_and_layout_snapshots_untouched()
     let doc = build_doc(&lines);
     let spec = editor_input(&doc, &[], style);
 
-    // 1. Externally held row Rc<Layout<Ink>> stays immutable while unheld sibling row 1 transfers.
+    // 1. Externally held row Rc<BrokenParagraph> stays immutable while unheld sibling row 1 transfers.
     let mut ts_row = local_text_system();
     let pl_row0 = expect_paragraphs(ts_row.layout_text_owned(&spec, true, 1.0, Some(760.0), Alignment::Start, None));
     assert!(pl_row0.waiting());
@@ -237,7 +237,7 @@ fn owned_rebreak_leaves_external_row_span_proof_and_layout_snapshots_untouched()
 }
 
 #[test]
-fn owned_rebreak_invalidates_glyph_cache_when_narrow_wrap_grows_line_count() {
+fn owned_rebreak_invalidates_inline_masks_when_narrow_wrap_grows_line_count() {
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let mut lines: Vec<String> = (0..120).map(|i| format!("body row {i:03}")).collect();
     lines[0] = "Amber lantern orchard quiet harbor copper meadow signal drift pebble willow ember tide under a juniper kestrel nimbus opal prism.".to_owned();
@@ -255,10 +255,8 @@ fn owned_rebreak_invalidates_glyph_cache_when_narrow_wrap_grows_line_count() {
     let mut quads_wide = Vec::new();
     ts.glyphs_in_band_cached(&pl0.paragraphs[0].layout, [0.0, 0.0], 1.0, false, all.clone(), &mut quads_wide);
     assert!(!quads_wide.is_empty());
-    assert!(
-        Rc::weak_count(&pl0.paragraphs[0].layout) > 0,
-        "GlyphCache must hold a Weak handle before in-place transfer"
-    );
+    assert!(pl0.paragraphs[0].layout.has_inline_mask_stamp());
+    assert_eq!(Rc::weak_count(&pl0.paragraphs[0].layout), 0, "inline masks require zero Weak handles");
 
     let row0_ptr = Rc::as_ptr(&pl0.paragraphs[0].layout);
     let pl1 = expect_paragraphs(ts.layout_text_owned(
@@ -272,7 +270,7 @@ fn owned_rebreak_invalidates_glyph_cache_when_narrow_wrap_grows_line_count() {
     assert_eq!(
         Rc::as_ptr(&pl1.paragraphs[0].layout),
         row0_ptr,
-        "GlyphCache::forget must clear Weak so Rc::make_mut transfers in place"
+        "inline masks have zero Weak refs so Rc::make_mut transfers in place"
     );
     assert!(pl1.paragraphs[0].layout.len() >= 3, "row 0 must wrap to >= 3 lines at 180px");
 

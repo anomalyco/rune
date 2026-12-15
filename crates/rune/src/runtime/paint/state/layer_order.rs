@@ -56,15 +56,16 @@ impl PaintState {
         let rank = |i: usize| {
             let nd = &tree.nodes[i];
             let paint_order = if tree.has_paint_order { i32::from(nd.vis.paint_order) } else { 0 };
-            let place = if !tree.has_sticky {
+            let place: u16 = if !tree.has_sticky {
                 0
             } else if (tree.has_above && nd.above.is_some())
                 || nd.handlers.get().is_some_and(|h| h.modal.is_some())
                 || (tree.has_portal && nd.portal_meta().is_some())
             {
-                2
+                257
             } else if sticky_of(i) {
-                1
+                let depth = nd.sticky.as_deref().map_or(0, crate::el::Sticky::depth);
+                256 - u16::from(depth)
             } else {
                 0
             };
@@ -201,12 +202,15 @@ impl PaintState {
                 for &i_u32 in &self.order_above {
                     let i = i_u32 as usize;
                     let anchor_dep = tree.nodes[i].above.as_ref().and_then(|a| {
-                        crate::runtime::anchor_index_live_in(&tree.nodes, key_index, i, a, &exiting)
+                        crate::runtime::anchor::scope_index_live_in(&tree.nodes, key_index, i, a, &exiting)
+                    });
+                    let boundary_dep = tree.nodes[i].above.as_ref().filter(|a| a.rect.is_some()).and_then(|_| {
+                        crate::runtime::anchor::boundary_index_live(&tree.nodes, key_index, i, &exiting)
                     });
                     let owner_dep = tree.nodes[i].portal_owner_path().and_then(|owner| {
                         tree.index_of_path(owner).filter(|&j| j != i && !exiting(j) && !tree.is_descendant(j, i))
                     });
-                    for j in anchor_dep.into_iter().chain(owner_dep) {
+                    for j in anchor_dep.into_iter().chain(boundary_dep).chain(owner_dep) {
                         if (pass_of(j, &self.order_lifted_pos), self.order_base_rank[j]) > (pass_of(i, &self.order_lifted_pos), self.order_base_rank[i]) {
                             if self.order_lifted_pos[i] == 0 {
                                 self.lifted_anchors.push(i_u32);
@@ -324,7 +328,7 @@ fn place_exit_slots(
     next: &mut [u32],
     tree: &types::TreeState,
     n: usize,
-    rank: &impl Fn(usize) -> (i32, u8),
+    rank: &impl Fn(usize) -> (i32, u16),
 ) {
     let mut placed: Vec<(u32, u32)> = Vec::with_capacity(tree.exit_slots.len());
     for (&exit_id, &before_id) in &tree.exit_slots {

@@ -10,7 +10,7 @@ use objc2::runtime::ProtocolObject;
 use wgpu::custom::*;
 
 use crate::lazy_init::{Effect, Event};
-use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, copy_range, is_full_mip, place, replace_texture, zero_shared_subresource};
+use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, copy_range, is_full_mip, replace_texture, zero_shared_subresource};
 use super::resource::{BufferRaw, MetalBuffer, MetalTexture};
 use super::submit::{Callback, FrameEntry, Held, Keep, Pending};
 use super::surface::MetalOutput;
@@ -20,10 +20,9 @@ use super::Shared;
 pub(crate) struct MetalQueue(pub(super) Arc<Shared>);
 super::shader::debug_stub!(MetalQueue);
 
-impl QueueInterface for MetalQueue {
+impl MetalQueue {
     #[allow(unsafe_code)]
-    fn write_buffer(&self, buffer: &DispatchBuffer, offset: wgpu::BufferAddress, data: &[u8]) {
-        let metal = buffer.as_custom::<MetalBuffer>().expect("a Metal buffer");
+    pub(super) fn write_buffer_direct(&self, metal: &MetalBuffer, offset: wgpu::BufferAddress, data: &[u8]) {
         let store = &metal.store;
         if !store.is_valid() { return }
         if let Err(err) = check_write_buffer(BufferSide { size: store.size(), usage: metal.usage }, offset, data.len() as u64) {
@@ -34,11 +33,6 @@ impl QueueInterface for MetalQueue {
             return;
         }
         if data.is_empty() { return }
-        // Written now if nothing recorded uses the storage (even for a pinned buffer), or into a
-        // spare if only submitted work does: an encoder recorded earlier and submitted later must
-        // read these bytes too. Staged, it pins the storage, since a later swap would copy the
-        // rest without this write. An encoder counts in `recording` before it reads any storage,
-        // which it does under the store's lock, the one `may_swap` is asked under.
         if store.pinned() {
             if store.write_idle(&self.0, offset, data) { return }
         } else {
@@ -59,15 +53,26 @@ impl QueueInterface for MetalQueue {
             unsafe { blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&staging.raw, 0, &target.raw, offset as usize, data.len()) }
         }, [staging.clone() as _, target.clone() as _], None);
     }
-    fn create_staging_buffer(&self, _: wgpu::BufferSize) -> Option<DispatchQueueWriteBuffer> { None }
-    fn validate_write_buffer(&self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: wgpu::BufferSize) -> Option<()> { Some(()) }
-    fn write_staging_buffer(&self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: &DispatchQueueWriteBuffer) {
-        super::unsupported!("Queue::write_buffer_with")
-    }
-    fn write_texture(&self, dst: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) {
-        let texture = dst.texture.as_custom::<MetalTexture>().expect("a Metal texture").raw.clone();
+
+    pub(super) fn write_texture_direct(
+        &self,
+        texture: Arc<super::resource::TextureRaw>,
+        aspect: wgpu::TextureAspect,
+        mip_level: u32,
+        origin: wgpu::Origin3d,
+        data: &[u8],
+        layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+    ) {
         if !texture.is_valid() { return }
-        let span = match check_write(place(&dst, &texture), size, layout, data.len()) {
+        let p = super::write_check::Place {
+            target: super::write_check::Target::of(&texture),
+            usage: texture.usage,
+            mip: mip_level,
+            origin,
+            aspect,
+        };
+        let span = match check_write(p, size, layout, data.len()) {
             Ok(Some(span)) => span,
             Ok(None) => return,
             Err(err) => {
@@ -78,16 +83,10 @@ impl QueueInterface for MetalQueue {
                 return;
             }
         };
-        // `texture.wait_idle` already tracks every open encoder, finished command buffer,
-        // queued upload, and in-flight GPU submission referencing `texture`, so an off-UI-thread
-        // write to a brand-new Shared texture (`uses == 0`) lands directly via `replaceRegion`
-        // even while another thread records an unrelated frame encoder (#6107).
-        if dst.aspect == wgpu::TextureAspect::All
-            && texture.wait_idle(&self.0)
-        {
+        if aspect == wgpu::TextureAspect::All && texture.wait_idle(&self.0) {
             if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
-                let range = copy_range(&texture, dst.mip_level, dst.origin, size);
-                let event = if is_full_mip(&texture, dst.mip_level, dst.origin, size) {
+                let range = copy_range(&texture, mip_level, origin, size);
+                let event = if is_full_mip(&texture, mip_level, origin, size) {
                     Event::WriteFull(range)
                 } else {
                     Event::WritePartial(range)
@@ -98,10 +97,10 @@ impl QueueInterface for MetalQueue {
                             zero_shared_subresource(&self.0, &texture, sub);
                         }
                     }
-                    replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
+                    replace_texture(&texture, mip_level, origin, data, span, size);
                 });
             } else {
-                replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
+                replace_texture(&texture, mip_level, origin, data, span, size);
             }
             return;
         }
@@ -135,8 +134,8 @@ impl QueueInterface for MetalQueue {
             return;
         };
         if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
-            let range = copy_range(&texture, dst.mip_level, dst.origin, size);
-            if is_full_mip(&texture, dst.mip_level, dst.origin, size) {
+            let range = copy_range(&texture, mip_level, origin, size);
+            if is_full_mip(&texture, mip_level, origin, size) {
                 let effects = lazy.step(Event::WriteFull(range));
                 debug_assert!(effects.is_empty());
             } else {
@@ -150,10 +149,96 @@ impl QueueInterface for MetalQueue {
         let uses = texture.uses.clone();
         self.0.upload(
             "write_texture",
-            |blit| buffer_to_texture(blit, &staging.raw, span, TextureCopy { texture: &texture, aspect: dst.aspect, mip: dst.mip_level, origin: dst.origin }, size),
+            |blit| buffer_to_texture(blit, &staging.raw, span, TextureCopy { texture: &texture, aspect, mip: mip_level, origin }, size),
             [staging.clone() as _, texture.clone() as _],
             uses.as_ref(),
         );
+    }
+
+    pub(super) fn present_direct(&self, output: &MetalOutput) {
+        let Some(drawable) = &output.drawable else { return };
+        let mtl_drawable = ProtocolObject::<dyn MTLDrawable>::from_ref(&**drawable);
+        let wait_cb = {
+            let mut st = self.0.lock();
+            let Held { cb, value, keep, has_external_wait } = match st.held.take() {
+                Some(held) => held,
+                None => {
+                    let Some(cb) = self.0.command_buffer() else {
+                        let lost = self.0.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
+                        drop(st);
+                        if lost { self.0.dispatch(); }
+                        return;
+                    };
+                    #[cfg(debug_assertions)]
+                    cb.setLabel(Some(&NSString::from_str("rune metal present")));
+                    st.last += 1;
+                    Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false }
+                }
+            };
+            if !output.transaction {
+                cb.presentDrawable(mtl_drawable);
+            }
+            let wait_cb = output.transaction.then(|| cb.clone());
+            self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: Some(drawable.clone()), has_external_wait });
+            st.frames.push_back(FrameEntry {
+                surface_id: output.surface_id,
+                value,
+                transaction: output.transaction,
+            });
+            wait_cb
+        };
+        if let Some(cb) = wait_cb {
+            cb.waitUntilScheduled();
+            mtl_drawable.present();
+        }
+    }
+
+    pub(super) fn submit_direct(&self, cb: MetalCommandBuffer) -> u64 {
+        let last = {
+            let mut st = self.0.lock();
+            self.0.flush_held(&mut st);
+            self.0.commit_clears(&mut st);
+            self.0.commit_uploads(&mut st);
+            if let Some(mut recorded) = cb.take() {
+                self.0.flush_held(&mut st);
+                let drawable = recorded.drawable;
+                let has_external_wait = recorded.has_external_wait;
+                if recorded.has_pending_cpu_zeroes() {
+                    self.0.prepare_pending_cpu_zeroes(&mut st, recorded.drain_pending_cpu_zeroes());
+                }
+                recorded.commit_pending_inits();
+                recorded.commit_pending_discards();
+                let (raw_cb, mut keep) = recorded.close();
+                st.last += 1;
+                let value = st.last;
+                keep.stamp_submit_with_pool(value, Some(&self.0.pool));
+                if drawable {
+                    st.held = Some(Held { cb: raw_cb, value, keep, has_external_wait });
+                } else {
+                    self.0.commit_pending(&mut st, Pending { value, cb: raw_cb, keep, drawable: None, has_external_wait });
+                }
+            }
+            st.last
+        };
+        self.0.retire();
+        self.0.trim_spares(false);
+        last
+    }
+}
+
+impl QueueInterface for MetalQueue {
+    fn write_buffer(&self, buffer: &DispatchBuffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        let metal = buffer.as_custom::<MetalBuffer>().expect("a Metal buffer");
+        self.write_buffer_direct(metal, offset, data);
+    }
+    fn create_staging_buffer(&self, _: wgpu::BufferSize) -> Option<DispatchQueueWriteBuffer> { None }
+    fn validate_write_buffer(&self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: wgpu::BufferSize) -> Option<()> { Some(()) }
+    fn write_staging_buffer(&self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: &DispatchQueueWriteBuffer) {
+        super::unsupported!("Queue::write_buffer_with")
+    }
+    fn write_texture(&self, dst: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) {
+        let texture = dst.texture.as_custom::<MetalTexture>().expect("a Metal texture").raw.clone();
+        self.write_texture_direct(texture, dst.aspect, dst.mip_level, dst.origin, data, layout, size);
     }
     fn submit(&self, command_buffers: &mut dyn Iterator<Item = DispatchCommandBuffer>) -> u64 {
         let last = {
@@ -206,40 +291,6 @@ impl QueueInterface for MetalQueue {
     }
     fn present(&self, detail: &DispatchSurfaceOutputDetail) {
         let Some(output) = detail.as_custom::<MetalOutput>() else { return };
-        let Some(drawable) = &output.drawable else { return };
-        let mtl_drawable = ProtocolObject::<dyn MTLDrawable>::from_ref(&**drawable);
-        let wait_cb = {
-            let mut st = self.0.lock();
-            let Held { cb, value, keep, has_external_wait } = match st.held.take() {
-                Some(held) => held,
-                None => {
-                    let Some(cb) = self.0.command_buffer() else {
-                        let lost = self.0.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
-                        drop(st);
-                        if lost { self.0.dispatch(); }
-                        return;
-                    };
-                    #[cfg(debug_assertions)]
-                    cb.setLabel(Some(&NSString::from_str("rune metal present")));
-                    st.last += 1;
-                    Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false }
-                }
-            };
-            if !output.transaction {
-                cb.presentDrawable(mtl_drawable);
-            }
-            let wait_cb = output.transaction.then(|| cb.clone());
-            self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: Some(drawable.clone()), has_external_wait });
-            st.frames.push_back(FrameEntry {
-                surface_id: output.surface_id,
-                value,
-                transaction: output.transaction,
-            });
-            wait_cb
-        };
-        if let Some(cb) = wait_cb {
-            cb.waitUntilScheduled();
-            mtl_drawable.present();
-        }
+        self.present_direct(output);
     }
 }

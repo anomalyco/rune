@@ -37,7 +37,7 @@ impl TextEdit {
             edited_tag: EditedTag::default(),
             content_rev: EditRevision::default(),
             column: Column::Free,
-            affinity: parley::Affinity::Downstream,
+            affinity: Affinity::Downstream,
             dir: FieldDir::Natural,
             concealed: Vec::new(),
             replacements: Vec::new(),

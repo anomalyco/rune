@@ -582,3 +582,119 @@ fn children_pool_40mib_active_cap_trims_and_drains_with_exact_gauge() {
     assert_eq!(pool::pool_bytes(), 0);
     assert_eq!(pool::pool_gauge_bytes(), 0);
 }
+
+#[test]
+fn batched_recycle_scratch_reuses_with_zero_allocs_and_drains_on_trim_and_rest() {
+    pool::clear_pool();
+    assert_eq!(pool::scratch_heap_bytes(), 0);
+
+    let title_a = "Batched recycle scratch zero-alloc payload";
+    let title_b = "Updated recycle scratch zero-alloc payload";
+    assert_eq!(title_a.len(), title_b.len());
+    assert!(title_a.len() > 22 && title_a.len() <= MAX_EXACT_STR_BUF_LEN);
+    let build = |lbl: &str| {
+        col()
+            .child(row().child(text(lbl)).child(text("short-a")))
+            .child(row().child(text(lbl)).child(text("short-b")))
+    };
+
+    // Warm EL_POOL and all four TLS recycle scratch buffers (work, bufs, specs, strs).
+    drop(build(title_a));
+    assert!(pool::scratch_heap_bytes() > 0, "batched drop must warm TLS scratch");
+
+    // Steady-state multi-child nested drop must allocate 0 heap blocks.
+    pool::reset_pool_stats();
+    let before = allocs();
+    let steady = build(title_b);
+    drop(steady);
+    let delta = allocs() - before;
+    let stats = pool::pool_stats();
+    assert_eq!(delta, 0, "steady-state batched multi-child El::drop must perform 0 heap allocs");
+    assert_eq!(stats.children_hits, 3);
+    assert_eq!(stats.children_misses, 0);
+    assert_eq!(stats.text_spec_hits, 4);
+    assert_eq!(stats.text_spec_misses, 0);
+    assert_eq!(stats.exact_str_hits, 2);
+    assert_eq!(stats.exact_str_misses, 0);
+
+    // Re-entrant batched drop inside a child closure falls back cleanly without panicking.
+    pool::clear_pool();
+    let captured = row()
+        .on_press(TxHandler::any(|_| {}))
+        .child(text("inner-a"))
+        .child(text("inner-b"));
+    let outer = col()
+        .child(
+            row()
+                .on_press(TxHandler::any(move |_| {
+                    let _keep = &captured;
+                }))
+                .child(text("outer-a")),
+        )
+        .child(text("outer-b"));
+    drop(outer);
+    assert_eq!(pool::children_pool_len(), 3);
+    assert_eq!(pool::text_spec_pool_len(), 4);
+    assert_eq!(pool::handlers_pool_len(), 2);
+    assert!(pool::scratch_heap_bytes() > 0);
+
+    // Warmed rejection path (> 2 large_children slots): repeated drops exceeding the 2-slot cap
+    // reuse TLS rejection scratch with 0 heap allocations.
+    pool::clear_pool();
+    let park_a = col().children((0..512).map(|_| row()));
+    let park_b = col().children((0..512).map(|_| row()));
+    let extra_warm = col().children((0..512).map(|_| row()));
+    let extra_steady = col().children((0..512).map(|_| row()));
+    drop(park_a);
+    drop(park_b);
+    assert_eq!(pool::large_children_pool_len(), 2);
+    drop(extra_warm);
+    assert_eq!(pool::large_children_pool_len(), 2);
+    let before_rej = allocs();
+    drop(extra_steady);
+    let rej_allocs = allocs() - before_rej;
+    assert_eq!(rej_allocs, 0, "warmed rejection path on batched El::drop must perform 0 heap allocs");
+    assert_eq!(pool::large_children_pool_len(), 2);
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+
+    // Transient huge drop shrinks oversized TLS scratch to the bounded ceiling and keeps
+    // rune.el.pool gauge accounting exact.
+    pool::clear_pool();
+    let huge = col().children((0..2_048).map(|_| row().child(text("x"))));
+    drop(huge);
+    let scratch_after_huge = pool::scratch_heap_bytes();
+    assert!(scratch_after_huge > 0);
+    assert!(
+        scratch_after_huge <= pool::max_retained_scratch_bytes(),
+        "retained TLS scratch ({scratch_after_huge} B) must stay capped at <= {} B",
+        pool::max_retained_scratch_bytes(),
+    );
+    assert!(pool::pool_bytes() >= scratch_after_huge);
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+
+    // trim_pool() shrinks TLS recycle scratch back to 0 capacity and keeps gauge exact.
+    pool::trim_pool();
+    assert_eq!(pool::scratch_heap_bytes(), 0, "trim_pool() must shrink TLS scratch to 0");
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+
+    // Runtime::rest() runs clear_pool() and drains TLS recycle scratch to 0 capacity.
+    let mut rt = Runtime::new(
+        0u32,
+        |_: &u32, _: &mut Cx<u32>| col().key("root").size(200.0, 100.0).child(text("a")).child(text("b")),
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    drop(build(title_a));
+    assert!(pool::scratch_heap_bytes() > 0);
+    rt.rest();
+    assert_eq!(pool::scratch_heap_bytes(), 0, "rest() must shrink TLS scratch to 0");
+    assert_eq!(pool::pool_bytes(), 0);
+    assert_eq!(pool::pool_gauge_bytes(), 0);
+}

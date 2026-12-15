@@ -202,10 +202,6 @@ impl OverlayCore {
                 {
                     return;
                 }
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                if crate::platform::wayland::serial::wire::has_listeners() {
-                    crate::platform::wayland::serial::wire::drain_all();
-                }
                 let pressed = event.state == winit::event::ElementState::Pressed;
                 let live_window = pressed.then(|| core.live_window().cloned()).flatten();
                 let key_commands = live_window
@@ -255,10 +251,6 @@ impl OverlayCore {
                 }
             }
             WindowEvent::MouseInput { state, button: winit::event::MouseButton::Left, .. } => {
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                if crate::platform::wayland::serial::wire::has_listeners() {
-                    crate::platform::wayland::serial::wire::drain_all();
-                }
                 let pressed = state.is_pressed();
                 let _activation = pressed
                     .then(|| core.live_window().map(|w| crate::input::press_activation::for_window(w)))

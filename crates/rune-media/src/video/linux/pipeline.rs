@@ -12,7 +12,7 @@ use super::caps::build_appsink_caps;
 use super::ffi::{GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
 use super::gpu::prefers_custom_decoder_order;
 use super::lifecycle::DmabufLifecycle;
-use super::state::{DecodedFrame, ResolvedSource, is_start_seek, sanitize_time};
+use super::state::{DecodedFrame, FirstFrameLatch, ResolvedSource, sanitize_time};
 use crate::lock::lock;
 use crate::native_surface::linux as ns_linux;
 use rune_core::time::Instant;
@@ -220,11 +220,7 @@ struct WorkerState {
     parked: bool,
     undrawn_paused: bool,
     undrawn_suppressed: bool,
-    hold_first_frame: bool,
-    first_frame_held_since: Option<Instant>,
-    /// `frame_id` of the pushed `pts == 0` frame awaiting its first GPU submit in
-    /// `SurfaceRenderer::submit` so async pipeline compilation cannot overwrite frame 0.
-    held_frame_id: Option<u64>,
+    first_frame_hold: FirstFrameLatch,
     position: f64,
     position_at: Option<Instant>,
     latest_frame: Option<(DecodedFrame, f64)>,
@@ -255,9 +251,7 @@ impl WorkerChannel {
                 parked: false,
                 undrawn_paused: false,
                 undrawn_suppressed: false,
-                hold_first_frame: kind == Kind::Video,
-                first_frame_held_since: None,
-                held_frame_id: None,
+                first_frame_hold: FirstFrameLatch::new(kind),
                 position: 0.0,
                 position_at: None,
                 latest_frame: None,
@@ -362,9 +356,7 @@ impl WorkerHandle {
             s.position_at = None;
             s.latest_frame = None;
             s.last_pulled_at = now;
-            s.hold_first_frame = is_start_seek(clean_at, false);
-            s.first_frame_held_since = None;
-            s.held_frame_id = None;
+            s.first_frame_hold.on_seek(clean_at, false);
         });
     }
 
@@ -381,9 +373,7 @@ impl WorkerHandle {
             s.position_at = None;
             s.latest_frame = None;
             s.last_pulled_at = now;
-            s.hold_first_frame = true;
-            s.first_frame_held_since = None;
-            s.held_frame_id = None;
+            s.first_frame_hold.on_seek(0.0, true);
         });
     }
 
@@ -394,7 +384,7 @@ impl WorkerHandle {
             && !s.eos
             && !s.undrawn_paused
             && !s.parked
-            && !(s.hold_first_frame && s.first_frame_held_since.is_some())
+            && !s.first_frame_hold.is_holding()
             && let Some(at) = s.position_at
         {
             let delta = rune_core::time::now()
@@ -436,10 +426,7 @@ impl WorkerHandle {
     pub(super) fn note_frame_submitted(&self, frame_id: u64) {
         let wake = {
             let mut s = lock(&self.channel.state);
-            if s.hold_first_frame && s.held_frame_id.is_some_and(|id| frame_id >= id) {
-                s.hold_first_frame = false;
-                s.held_frame_id = None;
-                s.first_frame_held_since = None;
+            if s.first_frame_hold.on_frame_submitted(frame_id) {
                 s.cmd_gen = s.cmd_gen.wrapping_add(1);
                 true
             } else {
@@ -464,10 +451,7 @@ impl WorkerHandle {
             s.last_pulled_at = now;
             let frame = s.latest_frame.take().map(|(decoded, pts)| {
                 let id = alloc_id();
-                if s.hold_first_frame && s.first_frame_held_since.is_some() {
-                    s.held_frame_id = Some(id);
-                    s.first_frame_held_since = Some(now);
-                }
+                s.first_frame_hold.on_frame_taken(id, now);
                 (decoded, pts, id)
             });
             let mut wake = false;

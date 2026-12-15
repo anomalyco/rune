@@ -11,12 +11,12 @@
 mod wire {
     use std::sync::Arc;
 
+    #[cfg(test)]
     use wayland_backend::client::ObjectId;
     use wayland_client::Proxy;
     use wayland_client::protocol::wl_surface::WlSurface;
     use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
-    #[cfg(all(target_os = "linux", feature = "dbus"))]
-    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+    #[cfg(test)]
     use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
     use crate::platform::layer_shell::SharedGlobals;
@@ -40,13 +40,26 @@ mod wire {
         /// without `org_kde_kwin_appmenu_manager` (such as GNOME or Sway), or on display error.
         #[cfg(all(target_os = "linux", feature = "dbus"))]
         pub(crate) fn for_window(window: &winit::window::Window) -> Option<Self> {
-            let display = window.display_handle().ok()?.as_raw();
-            let handle = window.window_handle().ok()?.as_raw();
-            Self::from_raw_handles(display, handle)
+            use winit::platform::wayland::WindowExtWayland;
+            use winit::raw_window_handle::WaylandDisplayHandle;
+            let display_ptr = window.wayland_display_ptr()?;
+            let wl_surface = window.wayland_surface()?;
+            let globals = SharedGlobals::acquire_display(WaylandDisplayHandle::new(display_ptr))?;
+            if globals.is_dead() || !globals.has_kde_appmenu_manager() {
+                return None;
+            }
+            let surface = WlSurface::from_id(globals.conn(), wl_surface.id()).ok()?;
+            Some(Self {
+                globals,
+                surface: Some(surface),
+                appmenu: None,
+                last_address: None,
+            })
         }
 
         /// Attaches to raw Wayland `(wl_display, wl_surface)` handles when the display advertises
         /// `org_kde_kwin_appmenu_manager`.
+        #[cfg(test)]
         #[allow(unsafe_code)]
         pub(crate) fn from_raw_handles(
             display: RawDisplayHandle,

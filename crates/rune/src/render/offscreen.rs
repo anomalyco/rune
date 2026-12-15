@@ -6,8 +6,8 @@ impl super::Renderer {
     #[inline(always)]
     pub fn render_runtime_to_offscreen<S: 'static>(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         target: &Offscreen,
         rt: &mut crate::Runtime<S>,
     ) {
@@ -19,8 +19,8 @@ impl super::Renderer {
     #[doc(hidden)]
     pub fn arm_retained_pose_to_offscreen<S: 'static>(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         target: &Offscreen,
         rt: &mut crate::Runtime<S>,
     ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
@@ -79,8 +79,8 @@ impl super::Renderer {
     #[doc(hidden)]
     pub fn step_retained_pose_to_offscreen<S: 'static>(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         target: &Offscreen,
         rt: &mut crate::Runtime<S>,
     ) -> Result<
@@ -122,23 +122,23 @@ impl super::Renderer {
     #[inline(always)]
     pub fn render_runtime_to_offscreen_with<S: 'static>(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         target: &Offscreen,
         rt: &mut crate::Runtime<S>,
-        before_submit: impl FnOnce(&mut wgpu::CommandEncoder),
-    ) -> wgpu::SubmissionIndex {
+        before_submit: impl FnOnce(&mut rune_gpu::CommandEncoder),
+    ) -> rune_gpu::SubmissionIndex {
         self.render_runtime_core_to_offscreen(device, queue, target, rt.core_mut(), before_submit)
     }
 
     fn render_runtime_core_to_offscreen(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         target: &Offscreen,
         rt: &mut crate::runtime::RuntimeCore,
-        before_submit: impl FnOnce(&mut wgpu::CommandEncoder),
-    ) -> wgpu::SubmissionIndex {
+        before_submit: impl FnOnce(&mut rune_gpu::CommandEncoder),
+    ) -> rune_gpu::SubmissionIndex {
         let size = (target.width, target.height);
         self.upload_images(device, queue, &mut rt.images);
         #[cfg(feature = "media")]
@@ -151,6 +151,7 @@ impl super::Renderer {
         self.set_layer_drop_shadows(rt.layer_drop_shadows());
         self.set_backdrop_filters(rt.backdrop_filters());
         self.set_presence_blur_cohort(rt.presence_blur_cohort());
+        self.set_effect_backdrops(rt.effect_backdrops());
         self.core.prepare_offscreen_instances(
             device,
             queue,
@@ -165,7 +166,7 @@ impl super::Renderer {
         let can_copy = target
             .texture()
             .usage()
-            .contains(wgpu::TextureUsages::COPY_SRC);
+            .contains(rune_gpu::TextureUsages::COPY_SRC);
         let capture_batch = crate::frame::capture::encode_gpu_captures(
             device,
             &mut encoder,

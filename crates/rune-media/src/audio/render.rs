@@ -102,6 +102,10 @@ pub(crate) struct RenderState {
     frame_index: u64,
     last_accepted_frames: usize,
     discontinuity: bool,
+    /// Exact accepted-frame boundary recorded when a pull-mode stream enters `Draining` so a
+    /// rollback across rebind or pause re-renders only the unheard tail up to `drain_end` before
+    /// re-entering `Draining` — even for continuous callbacks that never signal EOF on their own.
+    drain_end: Option<u64>,
 }
 
 impl RenderState {
@@ -142,11 +146,30 @@ impl RenderState {
         self.discontinuity = true;
     }
 
+    /// Records the stream-frame endpoint of a pull-mode drain if not already set.
+    pub(crate) fn set_drain_end(&mut self, end: u64) {
+        if self.drain_end.is_none() {
+            self.drain_end = Some(end);
+        }
+    }
+
+    /// Current pull-mode drain endpoint, if armed.
+    pub(crate) fn drain_end(&self) -> Option<u64> {
+        self.drain_end
+    }
+
+    /// Remaining frames allowed before a pull-mode drain endpoint is reached (`None` when no
+    /// drain has been requested).
+    pub(crate) fn remaining_before_drain(&self) -> Option<u64> {
+        self.drain_end.map(|end| end.saturating_sub(self.frame_index))
+    }
+
     /// Resets the cursor back to frame `0` after an explicit [`AudioOutput::flush`](super::AudioOutput::flush).
     pub(crate) fn reset(&mut self) {
         self.frame_index = 0;
         self.last_accepted_frames = 0;
         self.discontinuity = false;
+        self.drain_end = None;
     }
 }
 

@@ -671,10 +671,7 @@ unsafe extern "system" fn native_reattach(
             let Some(bound) = incoming.take() else {
                 return false;
             };
-            host.surface_translucent = false;
-            host.exclude_from_capture = false;
-            host.pointer_icon = crate::platform::android::touch::POINTER_ICON_ARROW;
-            host.back_gesture_intercept = false;
+            host.reset_view_state_for_reattach();
             {
                 let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
                 stale_bridge = guard.replace(bound);

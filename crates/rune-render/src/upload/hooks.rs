@@ -20,15 +20,15 @@ use crate::Renderer;
 #[allow(clippy::type_complexity)]
 pub(crate) struct ImageUploadHooks {
     pub(crate) upload_images_inner:
-        fn(&mut Renderer, &wgpu::Device, &wgpu::Queue, &mut ImageAtlas, bool),
+        fn(&mut Renderer, &rune_gpu::Device, &rune_gpu::Queue, &mut ImageAtlas, bool),
     pub(crate) prune_images_pages: fn(&mut Renderer, &ImageAtlas, bool) -> bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 type UploadBlockPageFn = fn(
     &mut Renderer,
-    &wgpu::Device,
-    &wgpu::Queue,
+    &rune_gpu::Device,
+    &rune_gpu::Queue,
     &mut ImageAtlas,
     usize,
     BlockPageMeta,
@@ -40,8 +40,8 @@ type UploadBlockPageFn = fn(
 #[cfg(target_arch = "wasm32")]
 type UploadBlockPageFn = fn(
     &mut Renderer,
-    &wgpu::Device,
-    &wgpu::Queue,
+    &rune_gpu::Device,
+    &rune_gpu::Queue,
     &mut ImageAtlas,
     usize,
     BlockPageMeta,
@@ -55,8 +55,8 @@ pub(crate) struct BlockImageHooks {
     pub(crate) upload_block_page: UploadBlockPageFn,
     pub(crate) upload_block_tail_page: fn(
         &mut Renderer,
-        &wgpu::Device,
-        &wgpu::Queue,
+        &rune_gpu::Device,
+        &rune_gpu::Queue,
         &mut ImageAtlas,
         usize,
         BlockFormat,
@@ -140,8 +140,8 @@ pub fn block_image_registered() -> bool {
 /// for color emoji / gradient text / color icons in apps without image-bearing elements).
 pub(super) fn upload_images_dispatch(
     renderer: &mut Renderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     images: &mut ImageAtlas,
     retain_cpu: bool,
 ) {
@@ -198,8 +198,8 @@ pub(super) fn prune_images_dispatch(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn upload_block_page_dispatch(
     renderer: &mut Renderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     images: &mut ImageAtlas,
     index: usize,
     meta: BlockPageMeta,
@@ -237,8 +237,8 @@ pub(super) fn upload_block_page_dispatch(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn upload_block_tail_page_dispatch(
     renderer: &mut Renderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     images: &mut ImageAtlas,
     index: usize,
     format: BlockFormat,
@@ -302,8 +302,8 @@ pub(super) fn sync_image_page_vectors(renderer: &mut Renderer, new_len: usize) {
 #[cfg_attr(any(test, feature = "test-hooks"), allow(dead_code))]
 fn upload_images_minimal(
     renderer: &mut Renderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     images: &mut ImageAtlas,
     retain_cpu: bool,
 ) {
@@ -428,7 +428,7 @@ fn upload_images_minimal(
         let recreated = renderer.images[index].as_ref().is_none_or(|(t, _)| {
             t.width() != width
                 || t.height() != height
-                || t.format() != wgpu::TextureFormat::Rgba8UnormSrgb
+                || t.format() != rune_gpu::TextureFormat::Rgba8UnormSrgb
         });
         let mut force_full = recreated || images.pages[index].needs_upload_retry();
         if recreated {
@@ -437,7 +437,7 @@ fn upload_images_minimal(
             let is_append_only_grow = prev.as_ref().is_some_and(|(old, _)| {
                 old.width() == width
                     && height > old.height()
-                    && old.format() == wgpu::TextureFormat::Rgba8UnormSrgb
+                    && old.format() == rune_gpu::TextureFormat::Rgba8UnormSrgb
             }) && images.can_copy_rows_on_grow(index);
             let texture = Renderer::image_texture(device, width, height);
             if shared_textures {
@@ -494,14 +494,14 @@ fn upload_images_minimal(
                     && rune_gpu::write_shared_texture_disjoint(
                         texture,
                         0,
-                        wgpu::Origin3d { x, y, z: 0 },
+                        rune_gpu::Origin3d { x, y, z: 0 },
                         bytes,
-                        wgpu::TexelCopyBufferLayout {
+                        rune_gpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(w * 4),
                             rows_per_image: Some(h),
                         },
-                        wgpu::Extent3d {
+                        rune_gpu::Extent3d {
                             width: w,
                             height: h,
                             depth_or_array_layers: 1,
@@ -619,28 +619,28 @@ mod tests {
         use super::super::{prune_images_minimal, register_image_upload, upload_images_minimal};
         use crate::{ImageAtlas, OFFSCREEN_FORMAT, Renderer};
 
-        fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
+        fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
             let instance =
-                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+                rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
             if let Ok(adapter) = rune_core::task::block_on(
-                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+                instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
             ) && let Ok(pair) = rune_core::task::block_on(
-                adapter.request_device(&wgpu::DeviceDescriptor::default()),
+                adapter.request_device(&rune_gpu::DeviceDescriptor::default()),
             ) {
                 return Some(pair);
             }
             #[cfg(feature = "test-gpu-noop")]
             {
-                let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-                descriptor.backends = wgpu::Backends::NOOP;
+                let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+                descriptor.backends = rune_gpu::Backends::NOOP;
                 descriptor.backend_options.noop.enable = true;
-                let instance = wgpu::Instance::new(descriptor);
+                let instance = rune_gpu::Instance::new(descriptor);
                 let adapter = rune_core::task::block_on(
-                    instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+                    instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
                 )
                 .ok()?;
                 rune_core::task::block_on(
-                    adapter.request_device(&wgpu::DeviceDescriptor::default()),
+                    adapter.request_device(&rune_gpu::DeviceDescriptor::default()),
                 )
                 .ok()
             }

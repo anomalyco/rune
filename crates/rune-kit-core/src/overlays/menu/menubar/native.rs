@@ -322,22 +322,58 @@ impl Menubar {
         state: &MenubarState,
         access: impl for<'a> Fn(&'a mut S) -> &'a mut MenubarState + 'static,
     ) -> Menubar {
+        Self::from_menu_items_with_app_title(key, items, None, state, access)
+    }
+
+    /// Like [`Self::from_menu_items`], with an optional leftmost app-menu title (slot 0, ahead of
+    /// `File` and `Edit`) for [`MenuLocation::App`] items.
+    ///
+    /// When `app_title` is `Some` (non-empty after trimming), all [`MenuLocation::App`] entries
+    /// (including [`rune::MenuItem::about`]) are collected into slot 0 under that title, matching
+    /// Rune's Win32 and Linux (`com.canonical.dbusmenu`) menu planners. Passing `None` or an
+    /// empty/whitespace-only string omits [`MenuLocation::App`] entries identically to
+    /// [`Self::from_menu_items`]. [`MenuLocation::Dock`] entries are always omitted.
+    pub fn from_menu_items_with_app_title<S: 'static>(
+        key: impl Into<String>,
+        items: &[rune::MenuItem<S>],
+        app_title: Option<&str>,
+        state: &MenubarState,
+        access: impl for<'a> Fn(&'a mut S) -> &'a mut MenubarState + 'static,
+    ) -> Menubar {
         let bar_key = key.into();
         let access: StateAccess<S> = Rc::new(access);
+        let app_title = app_title.map(str::trim).filter(|s| !s.is_empty());
+        let mut app_items: Vec<&rune::MenuItem<S>> = Vec::new();
         let mut groups: Vec<(&str, Vec<&rune::MenuItem<S>>)> = Vec::new();
         for item in items {
-            let MenuLocation::Named(name) = item.location() else {
-                continue;
-            };
-            if let Some((_, list)) = groups.iter_mut().find(|(n, _)| *n == name.as_str()) {
-                list.push(item);
-            } else {
-                let pos = groups
-                    .iter()
-                    .position(|(n, _)| top_rank(n) > top_rank(name))
-                    .unwrap_or(groups.len());
-                groups.insert(pos, (name.as_str(), vec![item]));
+            match item.location() {
+                MenuLocation::App => {
+                    if app_title.is_some() {
+                        app_items.push(item);
+                    }
+                }
+                MenuLocation::Named(name) => {
+                    if let Some((_, list)) = groups.iter_mut().find(|(n, _)| *n == name.as_str()) {
+                        list.push(item);
+                    } else {
+                        let pos = groups
+                            .iter()
+                            .position(|(n, _)| top_rank(n) > top_rank(name))
+                            .unwrap_or(groups.len());
+                        groups.insert(pos, (name.as_str(), vec![item]));
+                    }
+                }
+                _ => {}
             }
+        }
+        if let Some(title) = app_title
+            && !app_items.is_empty()
+        {
+            if let Some(idx) = groups.iter().position(|(n, _)| *n == title) {
+                let (_, mut named_items) = groups.remove(idx);
+                app_items.append(&mut named_items);
+            }
+            groups.insert(0, (title, app_items));
         }
 
         let ctx = BuildCtx { bar_key: &bar_key, access: &access };
@@ -392,8 +428,11 @@ impl Menubar {
 }
 
 /// Renders an in-window [`Menubar`] fallback from `items` when `!cx.has_native_menubar()` (Linux
-/// desktop, web, and Windows custom-titlebar or borderless windows), returning `None` when the OS
-/// already displays a native menu bar (macOS and standard OS-decorated Windows windows).
+/// desktop, web, and Windows custom-titlebar or borderless windows), forwarding
+/// [`rune::Cx::app_menu_title`] into [`Menubar::from_menu_items_with_app_title`] so slot-0 app
+/// menus match native Windows and Linux bars identically (omitted on iOS where UIKit already
+/// installs [`MenuLocation::App`] items in `UIMenuSystem.mainSystem`), and returning `None` when
+/// the OS already displays a native menu bar (macOS and standard OS-decorated Windows windows).
 pub fn native_menu_bar<S: 'static>(
     key: impl Into<String>,
     items: &[rune::MenuItem<S>],
@@ -406,7 +445,13 @@ pub fn native_menu_bar<S: 'static>(
     if cx.has_native_menubar() {
         return None;
     }
-    Some(Menubar::from_menu_items(key, items, state, access).build(kit, layer))
+    // iOS/iPadOS reports `has_native_menubar() == false`, yet UIKit already installs
+    // `MenuLocation::App` items into `UIMenuSystem.mainSystem`: omit slot 0 to avoid duplication.
+    let app_title = if cfg!(target_os = "ios") { None } else { cx.app_menu_title() };
+    Some(
+        Menubar::from_menu_items_with_app_title(key, items, app_title, state, access)
+            .build(kit, layer),
+    )
 }
 
 #[cfg(test)]

@@ -22,7 +22,9 @@
 
 mod index;
 
-use accesskit::{ActionRequest, Node, NodeId, Role, TreeUpdate};
+use rune_a11y::{ActionRequest, Node, NodeId, Role, SharedA11yTree};
+#[cfg(test)]
+use rune_a11y::{A11yTree, NoopChangeHandler, TreeUpdate};
 
 use super::semantics::{
     ActivePane, AndroidNodeSemantics, CustomActionIdMap, FOCUS_ACCESSIBILITY, FOCUS_INPUT,
@@ -84,7 +86,7 @@ const fn resets_grouping_scope(role: Role) -> bool {
     matches!(role, Role::Window | Role::Dialog | Role::AlertDialog | Role::ScrollView)
 }
 
-/// Whether `accesskit_android` maps `class_name` from a role that can ever carry Android focus
+/// Whether `rune_a11y::android` maps `class_name` from a role that can ever carry Android focus
 /// or heading overrides (`Label`, `Image`, or a grouping role mapped to `android.view.View`).
 #[cfg_attr(not(test), allow(dead_code))]
 #[inline]
@@ -95,7 +97,7 @@ pub(crate) fn needs_flag_lookup(class_name: &str) -> bool {
     )
 }
 
-/// Android class name matching `accesskit_android::node::NodeWrapper::class_name`.
+/// Android class name matching `rune_a11y::android::node::NodeWrapper::class_name`.
 pub(crate) fn android_class_name(node: &Node) -> &'static str {
     match node.role() {
         Role::TextInput
@@ -142,7 +144,7 @@ pub(crate) fn android_class_name(node: &Node) -> &'static str {
     }
 }
 
-/// Lookup key extracted from an `AccessibilityNodeInfo` produced by `accesskit_android`.
+/// Lookup key extracted from an `AccessibilityNodeInfo` produced by `rune_a11y::android`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NodeQuery<'a> {
     pub(crate) class_name: &'a str,
@@ -170,12 +172,10 @@ struct IndexedNode {
 
 /// Live mirror of the active AccessKit tree used to compute per-role `screenReaderFocusable` /
 /// `isHeading` flags, custom actions, collection metadata, and pane titles without patching
-/// `accesskit_android`.
+/// `rune_a11y::android`.
 #[derive(Default)]
 pub(crate) struct AndroidTreeIndex {
-    root: Option<NodeId>,
-    focus: Option<NodeId>,
-    nodes: HashMap<u64, Node>,
+    shared: Option<SharedA11yTree>,
     dirty: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     props_by_id: HashMap<u64, AndroidNodeProps>,
@@ -191,45 +191,98 @@ pub(crate) struct AndroidTreeIndex {
 }
 
 impl AndroidTreeIndex {
-    /// Applies an incremental or full [`TreeUpdate`] to the mirrored tree.
+    /// Binds `shared`, refreshes the semantic index directly from the canonical tree, and returns
+    /// any pane transition events since the previous synced tree (zero mirror map, zero clones).
+    #[cfg_attr(not(all(feature = "accessibility", target_os = "android")), allow(dead_code))]
+    pub(crate) fn sync_shared_and_pane_events(&mut self, shared: SharedA11yTree) -> Vec<PaneEvent> {
+        self.shared = Some(shared);
+        self.dirty = true;
+        self.refresh_pane_events()
+    }
+
+    /// Applies an incremental or full [`TreeUpdate`] onto a test-owned canonical tree.
+    #[cfg(test)]
     pub(crate) fn apply_update(&mut self, update: &TreeUpdate) {
-        if let Some(tree) = &update.tree {
-            self.nodes.clear();
-            self.root = Some(tree.root);
-        }
-        self.focus = Some(update.focus);
-        for (id, node) in &update.nodes {
-            self.nodes.insert(id.0, node.clone());
+        if update.tree.is_some() {
+            self.shared = Some(SharedA11yTree::new(A11yTree::new(update.clone(), true)));
+        } else if let Some(shared) = &self.shared {
+            shared
+                .write()
+                .apply_update(update.clone(), &mut NoopChangeHandler);
         }
         self.dirty = true;
     }
 
-    /// Applies `update`, refreshes the semantic index, and returns any pane transition events
-    /// (`CONTENT_CHANGE_TYPE_PANE_APPEARED` / `PANE_TITLE` / `PANE_DISAPPEARED`) since the
-    /// previous synced tree.
+    /// Applies `update` in tests, refreshes the semantic index, and returns any pane transition
+    /// events since the previous synced tree.
+    #[cfg(test)]
     pub(crate) fn apply_update_and_pane_events(&mut self, update: &TreeUpdate) -> Vec<PaneEvent> {
         self.apply_update(update);
+        self.refresh_pane_events()
+    }
+
+    fn refresh_pane_events(&mut self) -> Vec<PaneEvent> {
         self.ensure_indexed();
         let next = std::mem::take(&mut self.pending_panes);
-        if !self.has_initial_panes {
+        let events = if !self.has_initial_panes {
             self.active_panes = next;
             self.has_initial_panes = true;
-            return Vec::new();
-        }
-        let events = diff_pane_events(&self.active_panes, &next, |id| {
-            self.node_to_vvid.get(&id.0).copied()
-        });
-        self.active_panes = next;
+            Vec::new()
+        } else {
+            let events = diff_pane_events(&self.active_panes, &next, |id| {
+                self.node_to_vvid.get(&id.0).copied()
+            });
+            self.active_panes = next;
+            events
+        };
+        // Prune removed nodes AFTER deriving pane-disappearance events so disappearing panes
+        // keep their bound virtual view ID for `CONTENT_CHANGE_TYPE_PANE_DISAPPEARED`.
+        self.prune_removed_mappings();
         events
     }
 
-    /// True before the first tree update or while keyboard focus sits on the root `Window` node.
+    fn prune_removed_mappings(&mut self) {
+        let live = &self.semantics_by_id;
+        let a11y_focus = self.accessibility_focus;
+        let mut pruned_focus = false;
+        self.vvid_to_node.retain(|&vvid, node_id| {
+            let keep = live.contains_key(&node_id.0);
+            if !keep && a11y_focus == Some(vvid) {
+                pruned_focus = true;
+            }
+            keep
+        });
+        self.node_to_vvid
+            .retain(|node_raw, _| live.contains_key(node_raw));
+        if pruned_focus {
+            self.accessibility_focus = None;
+        }
+    }
+
+    fn resolved_focus(&self) -> Option<NodeId> {
+        let tree = self.shared.as_ref()?.read();
+        if tree.is_empty() {
+            return None;
+        }
+        Some(tree.focus_in_tree().id())
+    }
+
+    fn root_id(&self) -> Option<NodeId> {
+        let tree = self.shared.as_ref()?.read();
+        (!tree.is_empty()).then(|| tree.root_id())
+    }
+
+    /// True before the first tree update or while resolved keyboard focus sits on the root `Window`.
     #[inline]
     pub(crate) fn focus_is_root(&self) -> bool {
-        match (self.root, self.focus) {
-            (Some(root), Some(focus)) => root == focus,
-            _ => true,
+        let Some(shared) = &self.shared else {
+            return true;
+        };
+        let tree = shared.read();
+        if tree.is_empty() {
+            return true;
         }
+        tree.root_id() == tree.focus_in_tree().id()
     }
 
     /// Records the Android virtual view ID currently holding TalkBack accessibility focus.
@@ -288,7 +341,7 @@ impl AndroidTreeIndex {
     }
 
     /// Resolves the full [`AndroidNodeSemantics`] for an `AccessibilityNodeInfo` produced by
-    /// `accesskit_android` and caches `virtual_view_id -> NodeId` for custom-action dispatch.
+    /// `rune_a11y::android` and caches `virtual_view_id -> NodeId` for custom-action dispatch.
     pub(crate) fn semantics_for_query(
         &mut self,
         virtual_view_id: Option<i32>,
@@ -315,12 +368,14 @@ impl AndroidTreeIndex {
         if !self.semantics_by_id.contains_key(&node_id.0) {
             return None;
         }
-        let node = self.nodes.get(&node_id.0)?;
+        let shared = self.shared.as_ref()?.clone();
+        let tree = shared.read();
+        let node = &tree.entry(node_id)?.node;
         resolve_custom_action_request(node_id, node, android_action_id, &self.custom_action_ids)
     }
 
     /// Resolves a TalkBack `performAction(virtual_view_id, action)` custom action ID into an
-    /// AccessKit `Action::CustomAction` request for the exact mapped live node.
+    /// `Action::CustomAction` request for the exact mapped live node.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resolve_custom_action(
         &mut self,
@@ -329,7 +384,7 @@ impl AndroidTreeIndex {
     ) -> Option<ActionRequest> {
         self.ensure_indexed();
         let node_id = if virtual_view_id == HOST_VIEW_ID {
-            self.root?
+            self.root_id()?
         } else {
             *self.vvid_to_node.get(&virtual_view_id)?
         };
@@ -343,10 +398,11 @@ impl AndroidTreeIndex {
         query: &NodeQuery<'_>,
     ) -> Option<NodeId> {
         self.ensure_indexed();
+        let root = self.root_id();
         if focus_type == FOCUS_INPUT {
             return self
-                .focus
-                .filter(|&id| Some(id) != self.root && self.semantics_by_id.contains_key(&id.0));
+                .resolved_focus()
+                .filter(|&id| Some(id) != root && self.semantics_by_id.contains_key(&id.0));
         }
         let effective_vvid = if focus_type == FOCUS_ACCESSIBILITY {
             self.accessibility_focus
@@ -355,7 +411,7 @@ impl AndroidTreeIndex {
         };
         if let Some(vvid) = effective_vvid {
             if vvid == HOST_VIEW_ID {
-                return self.root;
+                return root;
             }
             if let Some(&cached) = self.vvid_to_node.get(&vvid)
                 && self.semantics_by_id.contains_key(&cached.0)

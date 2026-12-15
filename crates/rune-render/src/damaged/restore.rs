@@ -9,8 +9,8 @@
 /// frame inside the render pass encoder while matching direct copies byte-for-byte.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
-pub const fn restore_via_copy(usage: wgpu::TextureUsages, backend: wgpu::Backend) -> bool {
-    usage.contains(wgpu::TextureUsages::COPY_DST) && !matches!(backend, wgpu::Backend::Metal)
+pub const fn restore_via_copy(usage: rune_gpu::TextureUsages, backend: rune_gpu::Backend) -> bool {
+    usage.contains(rune_gpu::TextureUsages::COPY_DST) && !matches!(backend, rune_gpu::Backend::Metal)
 }
 
 /// Whether GPU `ScrollBlit` is supported for a target with `usage` and `view_format` on
@@ -21,10 +21,10 @@ pub const fn restore_via_copy(usage: wgpu::TextureUsages, backend: wgpu::Backend
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub fn supports_scroll_blit(
-    usage: wgpu::TextureUsages,
-    backend: wgpu::Backend,
+    usage: rune_gpu::TextureUsages,
+    backend: rune_gpu::Backend,
     supports_first_instance: bool,
-    view_format: wgpu::TextureFormat,
+    view_format: rune_gpu::TextureFormat,
 ) -> bool {
     restore_via_copy(usage, backend)
         || (supports_first_instance && crate::pass::blit::supports_render_pass_blit(view_format))

@@ -350,16 +350,16 @@ const _: () = {
 /// shutter motion-blurred layers.
 pub struct MotionBlurPipelines {
     uber_key: Option<crate::pipelines::cache::UberKey>,
-    layout: wgpu::PipelineLayout,
-    mb_layout: wgpu::BindGroupLayout,
+    layout: rune_gpu::PipelineLayout,
+    mb_layout: rune_gpu::BindGroupLayout,
     shader: Option<crate::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     shaders_precompiled: bool,
     #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
     last_built_precompiled: bool,
-    entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
+    entries: Vec<(rune_gpu::TextureFormat, BlendMode, rune_gpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
     uniforms: rune_staging::OwnedBuffer,
-    pub bind_group: wgpu::BindGroup,
+    pub bind_group: rune_gpu::BindGroup,
 }

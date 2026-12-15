@@ -6,27 +6,60 @@ use crate::{Globals, Renderer, dxbc, metallib};
 
 impl Renderer {
     pub fn pipeline_with(
-        device: &wgpu::Device,
-        layout: &wgpu::PipelineLayout,
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
         shader: &dxbc::Shaders,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         vertex_entry: &str,
         label: &str,
-        blend: wgpu::BlendState,
-    ) -> wgpu::RenderPipeline {
+        blend: rune_gpu::BlendState,
+    ) -> rune_gpu::RenderPipeline {
         Self::pipeline_with_blend(device, layout, shader, format, vertex_entry, label, Some(blend))
     }
 
     pub fn pipeline_with_blend(
-        device: &wgpu::Device,
-        layout: &wgpu::PipelineLayout,
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
         shader: &dxbc::Shaders,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         vertex_entry: &str,
         label: &str,
-        blend: Option<wgpu::BlendState>,
-    ) -> wgpu::RenderPipeline {
-        let pipeline_cache = cache::borrow_pipeline_cache(device);
+        blend: Option<rune_gpu::BlendState>,
+    ) -> rune_gpu::RenderPipeline {
+        Self::pipeline_with_blend_tier(device, layout, shader, format, vertex_entry, label, blend, true)
+    }
+
+    /// Like [`Self::pipeline_with_blend`], routing to the auxiliary Vulkan disk cache (`vk-*.bin`)
+    /// so background pinned-kind shaders never bloat or desynchronize the uber cache (`vku-*.bin`).
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub(crate) fn pipeline_with_aux_blend(
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
+        shader: &dxbc::Shaders,
+        format: rune_gpu::TextureFormat,
+        vertex_entry: &str,
+        label: &str,
+        blend: Option<rune_gpu::BlendState>,
+    ) -> rune_gpu::RenderPipeline {
+        Self::pipeline_with_blend_tier(device, layout, shader, format, vertex_entry, label, blend, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pipeline_with_blend_tier(
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
+        shader: &dxbc::Shaders,
+        format: rune_gpu::TextureFormat,
+        vertex_entry: &str,
+        label: &str,
+        blend: Option<rune_gpu::BlendState>,
+        use_uber_cache: bool,
+    ) -> rune_gpu::RenderPipeline {
+        let pipeline_cache = if use_uber_cache {
+            cache::borrow_uber_pipeline_cache(device)
+        } else {
+            cache::borrow_pipeline_cache(device)
+        };
         let pipeline = shader.create_render_pipeline(
             device,
             &dxbc::RenderPipelineSpec {
@@ -37,21 +70,25 @@ impl Renderer {
                 primitive: metallib::uber_primitive(),
                 fragment_entry: Some("fs"),
                 fragment_constants: &[],
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(rune_gpu::ColorTargetState {
                     format,
                     blend,
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: rune_gpu::ColorWrites::ALL,
                 })],
                 cache: pipeline_cache.as_deref(),
             },
         );
         if pipeline_cache.is_some() {
-            cache::note_pipeline_compiled(device);
+            if use_uber_cache {
+                cache::note_uber_pipeline_compiled(device);
+            } else {
+                cache::note_pipeline_compiled(device);
+            }
         }
         pipeline
     }
 
-    pub fn image_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    pub fn image_texture(device: &rune_gpu::Device, width: u32, height: u32) -> rune_gpu::Texture {
         #[cfg(any(test, feature = "test-hooks"))]
         crate::upload::worker::note_texture_created();
         // On physical Apple Silicon native Metal, omit `COPY_SRC` so shelf pages stay in
@@ -59,11 +96,11 @@ impl Renderer {
         // `MTLBlitCommandEncoder` (#3806, #6107). Elsewhere (DX12, Vulkan, WebGPU, GL, Intel/PV
         // Metal, and wgpu-Metal), include `COPY_SRC` so shelf growth copies GPU-to-GPU.
         let usage = if device_uses_shared_textures(device) {
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+            rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST
         } else {
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC
+            rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC
         };
-        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let format = rune_gpu::TextureFormat::Rgba8UnormSrgb;
         let tex = Self::texture_with_usage(
             device,
             "image atlas",
@@ -80,76 +117,76 @@ impl Renderer {
     /// Dedicated per-image multi-mip RGBA8 texture (`MTLStorageMode::Shared` on Apple Silicon,
     /// zero `COPY_SRC`) created and uploaded off the UI thread (#6107).
     pub(crate) fn standalone_image_texture(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
         width: u32,
         height: u32,
         mip_level_count: u32,
-    ) -> wgpu::Texture {
+    ) -> rune_gpu::Texture {
         #[cfg(any(test, feature = "test-hooks"))]
         crate::upload::worker::note_texture_created();
-        device.create_texture(&wgpu::TextureDescriptor {
+        device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("image standalone texture"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: mip_level_count.max(1),
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
             view_formats: plain_view_formats(device, format),
         })
     }
 
     /// Dedicated block-compressed image texture (`ASTC` or `BC7`) holding loaded mip levels.
     pub fn block_image_texture(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
         width: u32,
         height: u32,
         mip_level_count: u32,
-    ) -> wgpu::Texture {
+    ) -> rune_gpu::Texture {
         #[cfg(any(test, feature = "test-hooks"))]
         crate::upload::worker::note_texture_created();
-        device.create_texture(&wgpu::TextureDescriptor {
+        device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("image block texture"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: mip_level_count.max(1),
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
             view_formats: plain_view_formats(device, format),
         })
     }
 
     /// A sampled texture the CPU fills with `write_rows`.
-    pub fn texture(device: &wgpu::Device, label: &str, format: wgpu::TextureFormat, width: u32, height: u32) -> wgpu::Texture {
+    pub fn texture(device: &rune_gpu::Device, label: &str, format: rune_gpu::TextureFormat, width: u32, height: u32) -> rune_gpu::Texture {
         Self::texture_with_usage(
             device,
             label,
             format,
             width,
             height,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
             &[],
         )
     }
 
     fn texture_with_usage(
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         label: &str,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         width: u32,
         height: u32,
-        usage: wgpu::TextureUsages,
-        view_formats: &[wgpu::TextureFormat],
-    ) -> wgpu::Texture {
-        device.create_texture(&wgpu::TextureDescriptor {
+        usage: rune_gpu::TextureUsages,
+        view_formats: &[rune_gpu::TextureFormat],
+    ) -> rune_gpu::Texture {
+        device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some(label),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format,
             usage,
             view_formats,
@@ -158,15 +195,15 @@ impl Renderer {
 
     #[allow(clippy::too_many_arguments)]
     pub fn bind_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        globals: &wgpu::Buffer,
-        outlines: Option<&wgpu::Texture>,
-        atlas: &wgpu::Texture,
-        images: &wgpu::Texture,
-        image_sampler: &wgpu::Sampler,
-        target: Option<&wgpu::Buffer>,
-    ) -> wgpu::BindGroup {
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::BindGroupLayout,
+        globals: &rune_gpu::Buffer,
+        outlines: Option<&rune_gpu::Texture>,
+        atlas: &rune_gpu::Texture,
+        images: &rune_gpu::Texture,
+        image_sampler: &rune_gpu::Sampler,
+        target: Option<&rune_gpu::Buffer>,
+    ) -> rune_gpu::BindGroup {
         Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, false, 0)
     }
 
@@ -176,15 +213,15 @@ impl Renderer {
     /// `plain_view_formats`), never a layer target.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn image_bind_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        globals: &wgpu::Buffer,
-        outlines: Option<&wgpu::Texture>,
-        atlas: &wgpu::Texture,
-        images: &wgpu::Texture,
-        image_sampler: &wgpu::Sampler,
-        target: Option<&wgpu::Buffer>,
-    ) -> wgpu::BindGroup {
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::BindGroupLayout,
+        globals: &rune_gpu::Buffer,
+        outlines: Option<&rune_gpu::Texture>,
+        atlas: &rune_gpu::Texture,
+        images: &rune_gpu::Texture,
+        image_sampler: &rune_gpu::Sampler,
+        target: Option<&rune_gpu::Buffer>,
+    ) -> rune_gpu::BindGroup {
         Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true, 0)
     }
 
@@ -192,32 +229,32 @@ impl Renderer {
     /// multi-mip block-compressed image textures so the shader samples `mip` via mip-0 loads).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn image_bind_group_mip(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        globals: &wgpu::Buffer,
-        outlines: Option<&wgpu::Texture>,
-        atlas: &wgpu::Texture,
-        images: &wgpu::Texture,
-        image_sampler: &wgpu::Sampler,
-        target: Option<&wgpu::Buffer>,
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::BindGroupLayout,
+        globals: &rune_gpu::Buffer,
+        outlines: Option<&rune_gpu::Texture>,
+        atlas: &rune_gpu::Texture,
+        images: &rune_gpu::Texture,
+        image_sampler: &rune_gpu::Sampler,
+        target: Option<&rune_gpu::Buffer>,
         mip: u32,
-    ) -> wgpu::BindGroup {
+    ) -> rune_gpu::BindGroup {
         Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true, mip)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn bind_group_inner(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        globals: &wgpu::Buffer,
-        outlines: Option<&wgpu::Texture>,
-        atlas: &wgpu::Texture,
-        images: &wgpu::Texture,
-        image_sampler: &wgpu::Sampler,
-        target: Option<&wgpu::Buffer>,
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::BindGroupLayout,
+        globals: &rune_gpu::Buffer,
+        outlines: Option<&rune_gpu::Texture>,
+        atlas: &rune_gpu::Texture,
+        images: &rune_gpu::Texture,
+        image_sampler: &rune_gpu::Sampler,
+        target: Option<&rune_gpu::Buffer>,
         alias_plain: bool,
         mip: u32,
-    ) -> wgpu::BindGroup {
+    ) -> rune_gpu::BindGroup {
         let atlas_view = atlas.create_view(&Default::default());
         let image_view = sampled_image_view_mip(images, mip);
         let image_plain = plain_image_view_mip(device, images, alias_plain, mip);
@@ -227,24 +264,24 @@ impl Renderer {
         debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + 16);
         let fallback_offset = globals.size() - 16;
         let entries = [
-            wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&image_view) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            rune_gpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+            rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::TextureView(&atlas_view) },
+            rune_gpu::BindGroupEntry { binding: 2, resource: rune_gpu::BindingResource::TextureView(&image_view) },
+            rune_gpu::BindGroupEntry { binding: 3, resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
                 buffer: target.unwrap_or(globals),
                 offset: if target.is_some() { 0 } else { fallback_offset },
                 size: std::num::NonZeroU64::new(16),
             }) },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(image_sampler) },
-            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&image_plain) },
+            rune_gpu::BindGroupEntry { binding: 4, resource: rune_gpu::BindingResource::Sampler(image_sampler) },
+            rune_gpu::BindGroupEntry { binding: 6, resource: rune_gpu::BindingResource::TextureView(&image_plain) },
             // The Windfoil shader's outline store (render/variant.rs); Classic has no binding 5.
-            wgpu::BindGroupEntry {
+            rune_gpu::BindGroupEntry {
                 binding: 5,
-                resource: wgpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
+                resource: rune_gpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
             },
         ];
         let count = if outline_view.is_some() { 7 } else { 6 };
-        device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
+        device.create_bind_group(&rune_gpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
     }
 }
 
@@ -252,7 +289,7 @@ impl Renderer {
 /// sampled textures (physical Apple Silicon).
 #[inline]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
-pub(crate) fn device_uses_shared_textures(device: &wgpu::Device) -> bool {
+pub(crate) fn device_uses_shared_textures(device: &rune_gpu::Device) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
         rune_gpu::metal::uses_shared_textures(device)
@@ -267,8 +304,8 @@ pub(crate) fn device_uses_shared_textures(device: &wgpu::Device) -> bool {
 /// `Rgba8Unorm` view. `wgpu::Backend::Gl` (WebGL2 and Android/Linux GLES) lacks
 /// `DownlevelFlags::VIEW_FORMATS` and ignores view-format reinterpretation.
 #[inline]
-pub(crate) fn supports_plain_image_view(device: &wgpu::Device) -> bool {
-    device.adapter_info().backend != wgpu::Backend::Gl
+pub(crate) fn supports_plain_image_view(device: &rune_gpu::Device) -> bool {
+    device.adapter_info().backend != rune_gpu::Backend::Gl
 }
 
 /// Extra view formats for a sampled image-atlas texture: `Rgba8Unorm` beside `Rgba8UnormSrgb`
@@ -276,10 +313,10 @@ pub(crate) fn supports_plain_image_view(device: &wgpu::Device) -> bool {
 /// without hardware sRGB decode + `srgb_encode`.
 #[inline]
 pub(crate) fn plain_view_formats(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-) -> &'static [wgpu::TextureFormat] {
-    use wgpu::{AstcBlock as B, AstcChannel as C, TextureFormat as F};
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
+) -> &'static [rune_gpu::TextureFormat] {
+    use rune_gpu::{AstcBlock as B, AstcChannel as C, TextureFormat as F};
     if !supports_plain_image_view(device) {
         return &[];
     }
@@ -309,10 +346,10 @@ pub(crate) fn plain_view_formats(
 /// Creates the `@binding(2)` (`images`) texture view, restricting to a single mip level when
 /// `images` carries multiple mips or `mip > 0`.
 #[inline]
-pub(crate) fn sampled_image_view_mip(images: &wgpu::Texture, mip: u32) -> wgpu::TextureView {
+pub(crate) fn sampled_image_view_mip(images: &rune_gpu::Texture, mip: u32) -> rune_gpu::TextureView {
     if images.mip_level_count() > 1 || mip > 0 {
         let base = mip.min(images.mip_level_count().saturating_sub(1));
-        images.create_view(&wgpu::TextureViewDescriptor {
+        images.create_view(&rune_gpu::TextureViewDescriptor {
             base_mip_level: base,
             mip_level_count: Some(1),
             ..Default::default()
@@ -327,11 +364,11 @@ pub(crate) fn sampled_image_view_mip(images: &wgpu::Texture, mip: u32) -> wgpu::
 /// otherwise (linear `*_Unorm` textures bypass `images_plain` in `shader.wgsl` via `IMAGE_FLAG_LINEAR`).
 #[inline]
 pub(crate) fn plain_image_view_mip(
-    device: &wgpu::Device,
-    images: &wgpu::Texture,
+    device: &rune_gpu::Device,
+    images: &rune_gpu::Texture,
     alias_plain: bool,
     mip: u32,
-) -> wgpu::TextureView {
+) -> rune_gpu::TextureView {
     let format = if alias_plain {
         plain_view_formats(device, images.format()).first().copied()
     } else {
@@ -342,7 +379,7 @@ pub(crate) fn plain_image_view_mip(
     } else {
         (0, None)
     };
-    images.create_view(&wgpu::TextureViewDescriptor {
+    images.create_view(&rune_gpu::TextureViewDescriptor {
         format,
         base_mip_level,
         mip_level_count,

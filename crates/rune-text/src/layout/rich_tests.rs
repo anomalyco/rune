@@ -3,7 +3,7 @@ use super::*;
 const TOKEN: &str = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 const WORDS: &str = "a plain sentence that wraps at spaces across a few short lines";
 
-fn lines(l: &Layout<Ink>) -> Vec<std::ops::Range<usize>> {
+fn lines(l: &BrokenParagraph) -> Vec<std::ops::Range<usize>> {
     l.lines().map(|line| line.text_range()).collect()
 }
 
@@ -68,7 +68,7 @@ fn reference_mono_tab_widening(
         }
         let probe = TextStyle { family: default_family, size: sz, weight: wt, italic: it, ..style };
         let l = ts.layout_rich(" ", &[], probe, scale, None);
-        let col_pt = parley::Cluster::from_byte_index(&l, 0).map_or(0.0, |c| c.advance() / scale);
+        let col_pt = BrokenParagraph::cluster_at_byte(&l, 0).map_or(0.0, |c| c.advance() / scale);
         if col_pt <= 0.0 {
             continue;
         }
@@ -172,7 +172,7 @@ fn layout_rich_scans_spans_linearly_for_routed_and_spacing() {
     let l_flat = ts.layout_rich(mixed, &flat_spans, style, scale, None);
     assert!((l_raw.full_width() - l_flat.full_width()).abs() < 1e-3);
     assert!((l_raw.height() - l_flat.height()).abs() < 1e-3);
-    let line_metrics = |l: &Layout<Ink>| -> Vec<(usize, f32, f32)> {
+    let line_metrics = |l: &BrokenParagraph| -> Vec<(usize, f32, f32)> {
         l.lines()
             .flat_map(|line| line.runs().map(|r| (r.text_range().start, r.font_size(), r.advance())).collect::<Vec<_>>())
             .collect()
@@ -245,7 +245,7 @@ fn letter_spacing_skips_bidi_and_zero_width_format_controls() {
                     unwrapped.full_width(),
                 );
                 let control_byte = "alpha beta".len();
-                let cl = parley::Cluster::from_byte_index(&unwrapped, control_byte).expect("control cluster");
+                let cl = BrokenParagraph::cluster_at_byte(&unwrapped, control_byte).expect("control cluster");
                 assert_eq!(
                     cl.advance(),
                     0.0,
@@ -265,7 +265,7 @@ fn letter_spacing_skips_bidi_and_zero_width_format_controls() {
                 "spanned line with consecutive controls must stay on one line (tracking={tracking}, scale={scale})",
             );
             for offset in [0, 3, 16, 19] {
-                let cl = parley::Cluster::from_byte_index(&sp_single, offset).expect("control cluster");
+                let cl = BrokenParagraph::cluster_at_byte(&sp_single, offset).expect("control cluster");
                 assert_eq!(cl.advance(), 0.0, "spanned control at byte {offset} must have 0 advance");
             }
         }
@@ -354,7 +354,7 @@ fn layout_cut_rich_preserves_pills_inline_images_and_padded_span_boxes() {
             .lines()
             .flat_map(|l| l.items())
             .filter_map(|it| match it {
-                PositionedLayoutItem::InlineBox(b) if b.id & SPAN_BOX != 0 => Some(b.width),
+                PositionedItem::InlineBox(b) if b.id & SPAN_BOX != 0 => Some(b.width),
                 _ => None,
             })
             .sum();
@@ -406,11 +406,11 @@ fn byte_order_ltr_ignores_bidi_override_and_reorders_nothing() {
     }
 
     // Collect visual cluster byte starts left-to-right for both layouts.
-    let visual_bytes = |l: &parley::Layout<Ink>| -> Vec<usize> {
+    let visual_bytes = |l: &crate::BrokenParagraph| -> Vec<usize> {
         let mut out = Vec::new();
         for line in l.lines() {
             for item in line.items() {
-                if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                if let crate::PositionedItem::GlyphRun(gr) = item {
                     for c in gr.run().visual_clusters() {
                         let r = c.text_range();
                         if !r.is_empty() {
@@ -445,8 +445,8 @@ fn byte_order_ltr_ignores_bidi_override_and_reorders_nothing() {
     // Caret x positions are monotonically non-decreasing across every char boundary.
     let mut prev_x = -1.0f32;
     for (i, _) in spoof.char_indices().chain(std::iter::once((spoof.len(), '\0'))) {
-        let c = parley::Cursor::from_byte_index(&byte_ord, i, parley::Affinity::Downstream);
-        let x = crate::cursor_geometry(&c, &byte_ord, 1.0).x0 as f32;
+        let c = crate::Cursor::from_byte_index(&byte_ord, i, crate::Affinity::Downstream);
+        let x = crate::cursor_geometry(&c, &byte_ord, 1.0).x0;
         assert!(x >= prev_x - 1e-3, "caret x regressed at byte {i}: {x} < {prev_x}");
         prev_x = x;
     }
@@ -454,8 +454,8 @@ fn byte_order_ltr_ignores_bidi_override_and_reorders_nothing() {
     // Hit-testing midpoints of 'a', 'd', 'e', 'f' returns exact logical bytes in order.
     for ch in ['a', 'b', 'c', 'd', 'e', 'f'] {
         let b = spoof.find(ch).unwrap();
-        let x0 = crate::cursor_geometry(&parley::Cursor::from_byte_index(&byte_ord, b, parley::Affinity::Downstream), &byte_ord, 1.0).x0 as f32;
-        let x1 = crate::cursor_geometry(&parley::Cursor::from_byte_index(&byte_ord, b + 1, parley::Affinity::Downstream), &byte_ord, 1.0).x0 as f32;
+        let x0 = crate::cursor_geometry(&crate::Cursor::from_byte_index(&byte_ord, b, crate::Affinity::Downstream), &byte_ord, 1.0).x0;
+        let x1 = crate::cursor_geometry(&crate::Cursor::from_byte_index(&byte_ord, b + 1, crate::Affinity::Downstream), &byte_ord, 1.0).x0;
         assert!(x1 > x0, "char '{ch}' must have positive LTR advance: {x0}..{x1}");
         let hit = crate::cursor_from_point(&byte_ord, x0 + (x1 - x0) * 0.25, 4.0);
         assert_eq!(hit.index(), b, "clicking left quarter of '{ch}' must hit byte {b}");
@@ -498,7 +498,7 @@ fn byte_order_ltr_keeps_mixed_latin_hebrew_and_arabic_in_logical_order() {
         let mut starts = Vec::new();
         for line in byte_ord.lines() {
             for item in line.items() {
-                if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                if let crate::PositionedItem::GlyphRun(gr) = item {
                     for c in gr.run().visual_clusters() {
                         if !c.text_range().is_empty() {
                             starts.push(c.text_range().start);
@@ -532,7 +532,7 @@ fn byte_order_ltr_multi_paragraph_layout_preserves_logical_order() {
     let line2_end = content.find("\nمرحبا").unwrap();
     for (rel, _) in content[line2_start..line2_end].char_indices() {
         let byte = line2_start + rel;
-        let x = flow.caret(byte, parley::Affinity::Downstream, 1.0).x0 as f32;
+        let x = flow.caret(byte, crate::Affinity::Downstream, 1.0).x0;
         assert!(x >= prev_x - 1e-3, "line 2 caret x must not regress at byte {byte}: {x} < {prev_x}");
         prev_x = x;
     }
@@ -568,7 +568,7 @@ fn rich_layout_options_mono_tab_columns_shapes_measures_hit_tests_and_keys_apart
     let scale = 2.0;
 
     let space_layout = ts.layout_rich(" ", &[], style, scale, None);
-    let space_adv = parley::Cluster::from_byte_index(&space_layout, 0)
+    let space_adv = BrokenParagraph::cluster_at_byte(&space_layout, 0)
         .expect("space cluster")
         .advance();
     assert!(space_adv > 0.0, "space advance must be positive");
@@ -600,7 +600,7 @@ fn rich_layout_options_mono_tab_columns_shapes_measures_hit_tests_and_keys_apart
         if cols != 4 {
             assert!(!std::rc::Rc::ptr_eq(&laid, &l_default), "cols={cols} must not collide with default 4");
         }
-        let tab_cluster = parley::Cluster::from_byte_index(&laid, 0).expect("tab cluster");
+        let tab_cluster = BrokenParagraph::cluster_at_byte(&laid, 0).expect("tab cluster");
         assert_eq!(tab_cluster.text_range(), 0..1, "tab must remain a single authored byte cluster");
         let want_tab_adv = space_adv * f32::from(cols);
         assert!(
@@ -608,7 +608,7 @@ fn rich_layout_options_mono_tab_columns_shapes_measures_hit_tests_and_keys_apart
             "cols={cols}: tab advance {} != expected {want_tab_adv}",
             tab_cluster.advance()
         );
-        let x_cluster = parley::Cluster::from_byte_index(&laid, 1).expect("x cluster");
+        let x_cluster = BrokenParagraph::cluster_at_byte(&laid, 1).expect("x cluster");
         assert_eq!(x_cluster.text_range(), 1..2, "'x' must remain at byte 1..2");
 
         let spaces = format!("{}x", " ".repeat(usize::from(cols)));
@@ -668,13 +668,13 @@ fn multi_paragraph_layout_honors_and_invalidates_mono_tab_columns() {
     let laid2 = ts.layout_text(&spec2, true, 1.0, Some(600.0), Alignment::Start, None);
     let laid8 = ts.layout_text(&spec8, true, 1.0, Some(600.0), Alignment::Start, Some(&laid2));
 
-    let x2 = laid2.view().caret(1, parley::Affinity::Downstream, 1.0).x0 as f32;
-    let x8 = laid8.view().caret(1, parley::Affinity::Downstream, 1.0).x0 as f32;
+    let x2 = laid2.view().caret(1, crate::Affinity::Downstream, 1.0).x0;
+    let x8 = laid8.view().caret(1, crate::Affinity::Downstream, 1.0).x0;
     assert!(x8 > x2 * 3.5, "tab=8 caret x ({x8}) must be ~4x tab=2 caret x ({x2}) even when reusing prev layout");
 
     let line2_byte = content.find("second").unwrap();
-    let x2_b = laid2.view().caret(line2_byte, parley::Affinity::Downstream, 1.0).x0 as f32;
-    let x8_b = laid8.view().caret(line2_byte, parley::Affinity::Downstream, 1.0).x0 as f32;
+    let x2_b = laid2.view().caret(line2_byte, crate::Affinity::Downstream, 1.0).x0;
+    let x8_b = laid8.view().caret(line2_byte, crate::Affinity::Downstream, 1.0).x0;
     assert!((x2 - x2_b).abs() < 0.25 && (x8 - x8_b).abs() < 0.25);
 }
 
@@ -689,14 +689,14 @@ struct LineSnap {
     runs: Vec<(std::ops::Range<usize>, u32, u32, u32, u32, Vec<(u32, u32, u32, u32)>)>,
 }
 
-fn snapshot_layout(l: &Layout<Ink>) -> Vec<LineSnap> {
+fn snapshot_layout(l: &BrokenParagraph) -> Vec<LineSnap> {
     l.lines()
         .map(|line| {
             let m = line.metrics();
             let runs = line
                 .items()
                 .filter_map(|item| match item {
-                    parley::PositionedLayoutItem::GlyphRun(gr) => {
+                    crate::PositionedItem::GlyphRun(gr) => {
                         let glyphs = gr
                             .glyphs()
                             .map(|g| (g.id, g.x.to_bits(), g.y.to_bits(), g.advance.to_bits()))
@@ -710,7 +710,7 @@ fn snapshot_layout(l: &Layout<Ink>) -> Vec<LineSnap> {
                             glyphs,
                         ))
                     }
-                    parley::PositionedLayoutItem::InlineBox(_) => None,
+                    crate::PositionedItem::InlineBox(_) => None,
                 })
                 .collect();
             LineSnap {
@@ -821,7 +821,7 @@ fn layout_grid_spec_clears_stale_layout_id_on_reused_address() {
             let input = TextInput::plain(&text, &[], style);
             let l = ts.layout_for_spec(&input, 1.0, None, Alignment::Start);
             assert!(ts.layout_id(&l).is_some());
-            freed_addrs.insert((&*l as *const Layout<Ink>) as usize);
+            freed_addrs.insert((&*l as *const BrokenParagraph) as usize);
         }
         ts.drop_shaped();
     }
@@ -831,7 +831,7 @@ fn layout_grid_spec_clears_stale_layout_id_on_reused_address() {
         let input = TextInput::plain(&text, &[], style);
         let l = ts.layout_live_spec(&input, 1.0, None, Alignment::Start);
         assert!(ts.layout_id(&l).is_some());
-        freed_addrs.insert((&*l as *const Layout<Ink>) as usize);
+        freed_addrs.insert((&*l as *const BrokenParagraph) as usize);
     }
 
     let stamps_before = ts.layout_ids.len();
@@ -842,7 +842,7 @@ fn layout_grid_spec_clears_stale_layout_id_on_reused_address() {
         let text = format!("grid row {i}");
         let input = TextInput::plain(&text, &[], style);
         let actual = ts.layout_grid_spec(&input, 1.0, None, Alignment::Start);
-        let addr = (&*actual as *const Layout<Ink>) as usize;
+        let addr = (&*actual as *const BrokenParagraph) as usize;
         assert!(
             ts.layout_id(&actual).is_none(),
             "layout_grid_spec must not inherit a stale layout_id on reused address {addr:#x}",
@@ -852,7 +852,7 @@ fn layout_grid_spec_clears_stale_layout_id_on_reused_address() {
         }
         kept.push(actual);
     }
-    assert!(reused > 0, "expected allocator to reuse at least one freed Layout<Ink> slot");
+    assert!(reused > 0, "expected allocator to reuse at least one freed BrokenParagraph slot");
     assert_eq!(
         ts.layout_ids.len(),
         stamps_before - reused,

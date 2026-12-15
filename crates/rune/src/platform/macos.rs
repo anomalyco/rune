@@ -26,8 +26,6 @@ pub(crate) mod help;
 pub(crate) mod launch;
 pub(crate) mod launch_policy;
 pub(crate) mod lookup;
-#[doc(hidden)]
-pub mod panel_bridge;
 mod pointer;
 pub(crate) mod popup;
 pub(crate) mod presence;
@@ -51,6 +49,15 @@ use geometry::{overlay_rect_on, overlay_rect_on_sized, screen_id};
 use presence::Presence;
 use surface::{apply_window_color_space, occlusion_hidden};
 
+static PANEL_REATTACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many times an adopted panel has had to take its view back after something outside Rune
+/// detached it. Integration tests assert restyling never detaches the view.
+#[doc(hidden)]
+pub fn panel_reattach_count() -> usize {
+    PANEL_REATTACHED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[allow(unsafe_code)]
 mod overlay_panel {
     use super::*;
@@ -59,6 +66,9 @@ mod overlay_panel {
         pub(super) keys: bool,
         pub(super) presence: Rc<Cell<Presence>>,
         pub(super) constrain: bool,
+        pub(super) view: RefCell<Option<objc2::rc::Weak<NSView>>>,
+        pub(super) source: RefCell<Option<objc2::rc::Weak<NSWindow>>>,
+        pub(super) reattached: Cell<bool>,
     }
 
     // Initialized nonactivating panel. No application activation call.
@@ -96,12 +106,72 @@ mod overlay_panel {
             #[unsafe(method(sendEvent:))]
             fn send_event(&self, event: &NSEvent) {
                 // Without its view the panel would swallow this click and every later one.
-                if crate::platform::macos::panel_bridge::reattach(self.as_super()) { eprintln!("rune: panel lost its view; reattached on input"); }
+                if self.reattach_view() { eprintln!("rune: panel lost its view; reattached on input"); }
                 // SAFETY: `OverlayPanel` inherits from `NSPanel` (`MainThreadOnly`); `event` is the live `NSEvent` passed by AppKit.
                 unsafe { let _: () = msg_send![super(self), sendEvent: event]; }
             }
         }
     );
+
+    impl OverlayPanel {
+        pub(super) fn set_adopted_view(&self, source: &NSWindow, view: &NSView) {
+            *self.ivars().source.borrow_mut() = Some(objc2::rc::Weak::new(source));
+            *self.ivars().view.borrow_mut() = Some(objc2::rc::Weak::new(view));
+        }
+
+        pub(super) fn clear_adopted_view(&self) {
+            self.ivars().source.borrow_mut().take();
+            self.ivars().view.borrow_mut().take();
+            self.ivars().reattached.set(false);
+        }
+
+        pub(super) fn reattach_view(&self) -> bool {
+            let view = {
+                let slot = self.ivars().view.borrow();
+                slot.as_ref().and_then(objc2::rc::Weak::load)
+            };
+            let Some(view) = view else {
+                return false;
+            };
+            let panel: &NSPanel = self.as_super();
+            let panel_win: &NSWindow = panel;
+            let content_ok = panel_win
+                .contentView()
+                .is_some_and(|c| std::ptr::eq(Retained::as_ptr(&c), Retained::as_ptr(&view)));
+            let window_ok = view
+                .window()
+                .is_some_and(|w| std::ptr::eq(Retained::as_ptr(&w), std::ptr::from_ref(panel_win)));
+            if content_ok && window_ok {
+                return false;
+            }
+            let source = {
+                let slot = self.ivars().source.borrow();
+                slot.as_ref().and_then(objc2::rc::Weak::load)
+            };
+            if let Some(source) = source
+                && source
+                    .contentView()
+                    .is_some_and(|c| std::ptr::eq(Retained::as_ptr(&c), Retained::as_ptr(&view)))
+            {
+                source.setContentView(None);
+            }
+            view.removeFromSuperview();
+            if content_ok {
+                panel_win.setContentView(None);
+            }
+            panel_win.setContentView(Some(&view));
+            if panel_win.isKeyWindow() {
+                let _ = panel_win.makeFirstResponder(Some(&view));
+            }
+            PANEL_REATTACHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.ivars().reattached.set(true);
+            true
+        }
+
+        pub(super) fn take_reattached(&self) -> bool {
+            self.ivars().reattached.replace(false)
+        }
+    }
 }
 use overlay_panel::{OverlayPanel, PanelFlags};
 
@@ -155,17 +225,15 @@ pub(crate) fn run_later(what: &'static str, f: impl FnOnce() + 'static) {
     }
 }
 
-/// winit's content view. Once a [`Panel`] adopts it, its window is the panel.
-#[allow(unsafe_code)]
+/// Rune's content view (`RuneView`). Once a [`Panel`] adopts it, its hosting window is the panel.
 pub(crate) fn content_view(window: &winit::window::Window) -> Option<Retained<objc2_app_kit::NSView>> {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else { return None };
-    // SAFETY: winit's content view is alive as long as its window, which the caller holds.
-    unsafe { Retained::retain(handle.ns_view.as_ptr().cast()) }
+    use winit::platform::macos::WindowExtMacOS;
+    window.ns_view(MainThreadMarker::new()?)
 }
 
 pub(crate) fn ns_window(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
-    content_view(window)?.window()
+    use winit::platform::macos::WindowExtMacOS;
+    window.ns_window(MainThreadMarker::new()?)
 }
 
 /// Positive AppKit `NSWindow.windowNumber` for `window` (or its adopting `NSPanel`).
@@ -326,7 +394,6 @@ pub(crate) fn has_subclass(object: &objc2::runtime::AnyObject, prefix: &[u8]) ->
 }
 
 pub(crate) fn configure_window(window: &winit::window::Window, options: &crate::MacWindowOptions, wide_color: bool) {
-    crate::platform::macos::appearance::install();
     if let Some(window) = ns_window(window) { configure_native(&window, options, wide_color); }
 }
 
@@ -450,7 +517,6 @@ pub(crate) fn raise_without_focus(window: &winit::window::Window) -> bool {
 /// into) moves into it, so clicks reach Rune through winit while the app never activates and
 /// the panel only becomes key on request. winit's own window stays hidden and gets its view back on drop.
 pub(crate) struct Panel {
-    bridge: Option<crate::platform::macos::panel_bridge::Bridge>,
     monitors: RefCell<Option<MouseMonitors>>,
     pointer: Rc<PointerState>,
     options: OverlayOptions,
@@ -497,23 +563,30 @@ impl Panel {
     #[allow(clippy::too_many_arguments)]
     fn adopt_kind(window: &winit::window::Window, at: crate::overlay::Placement, interactive: bool, options: &OverlayOptions, pointer_edge: crate::PointerEdgePolicy, color_space: crate::MacColorSpace, wide_color: bool, wake: Option<crate::Waker>, ordinary: bool, collection_behavior: usize) -> Option<Panel> {
         use objc2_app_kit::{NSBackingStoreType, NSColor, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask};
+        use winit::platform::macos::WindowExtMacOS;
         let mtm = MainThreadMarker::new()?;
-        crate::platform::macos::appearance::install();
-        let view = content_view(window)?;
-        let ns_window = view.window()?;
+        let view = window.ns_view(mtm)?;
+        let ns_window = window.source_ns_window(mtm)?;
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(at.size.0 as f64, at.size.1 as f64));
         let presence = Rc::new(Cell::new(Presence::new(options.exclude_from_capture)));
         let style = if ordinary { ns_window.styleMask() } else { NSWindowStyleMask::Borderless };
         // SAFETY: `mtm` proves main-thread execution; `OverlayPanel` inherits from `NSPanel`, so
         // `initWithContentRect:styleMask:backing:defer:` and the upcast to `NSPanel` are valid.
-        let panel = unsafe {
-            let panel: Retained<OverlayPanel> = msg_send![super(mtm.alloc().set_ivars(PanelFlags { keys: options.keys.takes_keys(), presence: presence.clone(), constrain: ordinary })),
+        let panel_typed: Retained<OverlayPanel> = unsafe {
+            msg_send![super(mtm.alloc().set_ivars(PanelFlags {
+                keys: options.keys.takes_keys(),
+                presence: presence.clone(),
+                constrain: ordinary,
+                view: RefCell::new(None),
+                source: RefCell::new(None),
+                reattached: Cell::new(false),
+            })),
                 initWithContentRect: rect,
                 styleMask: style | NSWindowStyleMask::NonactivatingPanel,
                 backing: NSBackingStoreType::Buffered,
-                defer: false];
-            panel.into_super()
+                defer: false]
         };
+        let panel: Retained<NSPanel> = panel_typed.into_super();
         // SAFETY: `panel` is a live retained `NSPanel` configured on the AppKit main thread (`mtm` checked above).
         unsafe {
             panel.setReleasedWhenClosed(false);
@@ -555,15 +628,22 @@ impl Panel {
         let follow_mode = crate::input::pointer_observer::FollowMode::from_options(options);
         let follow_track = FollowTrack::from_options(options, pointer_edge, true);
         let pointer = Rc::new(PointerState::with_follow(options.input.resolved(interactive), follow_mode, follow_track));
-        let bridge = if ordinary { crate::platform::macos::panel_bridge::Bridge::new_window(&ns_window, &panel, &view) }
-            else { crate::platform::macos::panel_bridge::Bridge::new(&ns_window, &panel, &view, Some(pointer.clone())) };
-        if bridge.is_none() {
+        let hit_test: Option<Rc<dyn Fn(f32, f32) -> bool>> = if ordinary {
+            None
+        } else {
+            let p = pointer.clone();
+            Some(Rc::new(move |x, y| p.hit(x, y)))
+        };
+        if !window.adopt_into_panel(&panel, ordinary, hit_test) {
             panel.setContentView(None);
             ns_window.setContentView(Some(&view));
             return None;
         }
+        if let Some(overlay) = panel.downcast_ref::<OverlayPanel>() {
+            overlay.set_adopted_view(&ns_window, &view);
+        }
         panel.setDelegate(ns_window.delegate().as_deref());
-        Some(Panel { bridge, monitors: RefCell::new(None), pointer, options: options.clone(), follow_mode: Cell::new(follow_mode), presence, wake, ordinary, panel, window: ns_window, view })
+        Some(Panel { monitors: RefCell::new(None), pointer, options: options.clone(), follow_mode: Cell::new(follow_mode), presence, wake, ordinary, panel, window: ns_window, view })
     }
 
     pub fn place_sized(&self, at: crate::overlay::Placement, options: &OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
@@ -618,15 +698,15 @@ impl Panel {
     /// Reattaches winit's view if something outside Rune took it from the panel, here or in
     /// `sendEvent:`. Clicks recorded while it was gone were never delivered, so native capture
     /// starts over, and a press the runtime still holds is released where the pointer was.
-    #[allow(unsafe_code)]
     fn keep_view(&self) {
-        // SAFETY: plain readbacks on the main thread; nothing is retained.
-        let (content, window): (*const NSView, *const NSWindow) = unsafe {
-            (msg_send![&*self.panel, contentView], msg_send![&*self.view, window])
-        };
-        let attached = std::ptr::eq(content, &*self.view) && std::ptr::eq(window.cast::<NSPanel>(), &*self.panel);
-        if !attached && crate::platform::macos::panel_bridge::reattach(&self.panel) { eprintln!("rune: panel lost its view; reattached"); }
-        if crate::platform::macos::panel_bridge::take_reattached(&self.panel) { self.pointer.view_lost(); }
+        if let Some(overlay) = self.panel.downcast_ref::<OverlayPanel>() {
+            if overlay.reattach_view() {
+                eprintln!("rune: panel lost its view; reattached");
+            }
+            if overlay.take_reattached() {
+                self.pointer.view_lost();
+            }
+        }
     }
 
     /// Whether none of the panel is on screen: covered, or its displays asleep. Reads as
@@ -687,8 +767,11 @@ impl Panel {
 impl Drop for Panel {
     fn drop(&mut self) {
         self.monitors.get_mut().take();
+        if let Some(overlay) = self.panel.downcast_ref::<OverlayPanel>() {
+            overlay.clear_adopted_view();
+        }
         self.panel.setDelegate(None);
-        self.bridge.take();
+        winit::platform::macos::detach_panel(&self.window);
         self.panel.orderOut(None);
         self.panel.setContentView(None);
         self.window.setContentView(Some(&self.view));

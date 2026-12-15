@@ -1,7 +1,15 @@
 //! Line-number gutter layout, soft-wrap row alignment, and active-line band geometry.
 
+mod caches;
+mod fills;
+#[cfg(test)]
+mod fills_tests;
 mod plan;
 mod wrap_rows;
+#[cfg(test)]
+mod wrap_open_tests;
+#[cfg(test)]
+mod wrap_site_tests;
 #[cfg(test)]
 mod wrap_rows_tests;
 #[cfg(test)]
@@ -10,24 +18,28 @@ mod wrap_rows_rest_tests;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use rune::{
-    Align, Color, Cursor, Direction, Drag, DragHandler, EditLens, El, Mods, MotionIntent, Phase, Span, Spring,
-    StateAccess, TextEdit, TextStyle, Tx, TxHandler, col, el, text,
+    Align, Color, Cursor, Direction, Drag, DragHandler, EditLens, El, Mods, MotionIntent, Phase, Spring, StateAccess,
+    TextEdit, TextStyle, Tx, TxHandler, col, el, text,
 };
 
+pub(crate) use self::caches::{GutterCaches, gutter_caches_slot};
+use self::fills::{
+    build_aligned_gutter_lines, build_gutter_fills, build_gutter_number_spans, resolve_gutter_number_colors,
+};
+pub use self::fills::GutterLineFill;
+pub(super) use self::fills::{
+    ProjectedRowFill, build_code_pane_row_fills, project_display_line_fills, project_line_fills,
+};
 pub(super) use self::plan::{GutterOptions, GutterPlan};
 #[cfg(test)]
 pub(super) use self::wrap_rows::visual_rows_per_logical_line;
-use self::wrap_rows::{WRAP_ROWS_BUDGET, WrapRowsBucket};
 use super::fold::{
     FOLD_LANE_WIDTH, FoldLabel, FoldLabelsFn, FoldMap, FoldRange, FoldToggleFn, build_fold_controls, erase_fold_toggle,
 };
 use crate::Kit;
-use crate::budget::Budget;
 
 /// Phase of a primary pointer gesture on a code gutter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,7 +120,7 @@ pub(super) struct EditorGutterSelect {
     pub(super) on_selection: Option<TxHandler>,
 }
 
-struct ActiveGutterDrag {
+pub(super) struct ActiveGutterDrag {
     down_line: usize,
     last_line: usize,
     select_anchor_line: usize,
@@ -120,77 +132,6 @@ struct ActiveGutterDrag {
 
 /// Horizontal padding inside the line-number gutter (left and right of the digits).
 pub(super) const GUTTER_PAD_X: f32 = crate::GUTTER_PAD_X;
-
-/// Maximum cached wrap-width entries per runtime.
-const MAX_WRAP_WIDTHS: usize = 64;
-
-pub(crate) struct GutterCaches {
-    wrap_widths: HashMap<u64, f32, BuildHasherDefault<rune_motion::Fx>>,
-    wrap_rows: Budget<u64, WrapRowsBucket>,
-    active_drag: Option<ActiveGutterDrag>,
-}
-
-impl GutterCaches {
-    fn new() -> Self {
-        Self {
-            wrap_widths: HashMap::default(),
-            wrap_rows: Budget::per_runtime_with_gauge(WRAP_ROWS_BUDGET, &crate::syntax::SYNTAX_GAUGE),
-            active_drag: None,
-        }
-    }
-
-    fn rest(&mut self, commit_gen: u64) {
-        self.wrap_widths.clear();
-        self.wrap_widths.shrink_to_fit();
-        self.wrap_rows.rest_at(commit_gen);
-    }
-
-    fn trim_unused(&mut self, commit_gen: u64) {
-        self.wrap_rows.trim_unused_at(commit_gen);
-    }
-
-    pub(crate) fn wrap_width(&self, site: u64) -> Option<f32> {
-        self.wrap_widths.get(&site).copied()
-    }
-
-    pub(crate) fn update_wrap_width(&mut self, site: u64, width: f32) -> bool {
-        if !width.is_finite() || width <= 0.0 {
-            return false;
-        }
-        let at_cap = self.wrap_widths.len() >= MAX_WRAP_WIDTHS;
-        match self.wrap_widths.entry(site) {
-            std::collections::hash_map::Entry::Occupied(mut occ) => {
-                if occ.get().to_bits() == width.to_bits() {
-                    return false;
-                }
-                *occ.get_mut() = width;
-                return true;
-            }
-            std::collections::hash_map::Entry::Vacant(vac) => {
-                if !at_cap {
-                    vac.insert(width);
-                    return true;
-                }
-            }
-        }
-        self.wrap_widths.clear();
-        self.wrap_widths.insert(site, width);
-        true
-    }
-
-    #[cfg(test)]
-    pub(crate) fn wrap_rows_bytes(&self) -> usize {
-        self.wrap_rows.bytes()
-    }
-}
-
-pub(crate) fn gutter_caches_slot() -> Rc<RefCell<GutterCaches>> {
-    rune::runtime_slot_with_trim(
-        GutterCaches::new,
-        Some(GutterCaches::rest),
-        Some(GutterCaches::trim_unused),
-    )
-}
 
 /// Computes the outer gutter width in points for a `digits`-wide digit lane in `style`
 /// (clamped to at least 1 digit) without formatting or allocating line-number text.
@@ -464,6 +405,8 @@ pub(super) fn build_gutter(
     pad_y: f32,
     min_inner_h: f32,
     active_bg: Option<Color>,
+    row_fills: &[ProjectedRowFill],
+    gutter_fills: &[GutterLineFill],
     on_fold_toggle: Option<&FoldToggleFn>,
     fold_labels: Option<&FoldLabelsFn>,
     on_gutter_press: Option<&GutterPressFn>,
@@ -471,6 +414,9 @@ pub(super) fn build_gutter(
     disabled: bool,
 ) -> El {
     let has_aligned = !plan.aligned_lines.is_empty();
+    let active_vis = active_bg.is_some().then_some(plan.active_vis).flatten();
+    let number_colors = resolve_gutter_number_colors(&plan, active_vis, k.c.text_base, gutter_fills);
+    let number_spans = if has_aligned { Vec::new() } else { build_gutter_number_spans(&plan, &number_colors) };
     let gutter_text = std::mem::take(&mut plan.gutter_text);
     let mut numbers = text(gutter_text)
         .key("gutter-numbers")
@@ -487,9 +433,8 @@ pub(super) fn build_gutter(
     } else if plan.total_height > 0.0 {
         numbers = numbers.min_h(plan.total_height);
     }
-    if !has_aligned && active_bg.is_some() && plan.active_num_range.start < plan.active_num_range.end {
-        numbers =
-            numbers.spans(vec![Span::new(plan.active_num_range.start, plan.active_num_range.end).color(k.c.text_base)]);
+    if !number_spans.is_empty() {
+        numbers = numbers.spans(number_spans);
     }
 
     let mut gutter = col()
@@ -536,10 +481,13 @@ pub(super) fn build_gutter(
         gutter = gutter.child(band);
     }
 
+    for fill_el in build_gutter_fills(&plan, row_fills, gutter_fills, pad_l, pad_y) {
+        gutter = gutter.child(fill_el);
+    }
+
     gutter = gutter.child(numbers);
     if has_aligned {
-        let active_vis = active_bg.is_some().then_some(plan.active_vis).flatten();
-        for line_el in plan::build_aligned_gutter_lines(k, &plan.aligned_lines, style, pad_l, pad_r, pad_y, active_vis) {
+        for line_el in build_aligned_gutter_lines(k, &plan.aligned_lines, style, pad_l, pad_r, pad_y, &number_colors) {
             gutter = gutter.child(line_el);
         }
     }
@@ -595,6 +543,7 @@ pub struct LineNumberGutter<'a> {
     pad_y: f32,
     min_inner_height: f32,
     folds: Vec<FoldRange>,
+    gutter_line_fills: Vec<GutterLineFill>,
     on_fold_toggle: Option<FoldToggleFn>,
     fold_labels: Option<FoldLabelsFn>,
     on_gutter_press: Option<GutterPressFn>,
@@ -616,6 +565,7 @@ impl<'a> LineNumberGutter<'a> {
             pad_y: 0.0,
             min_inner_height: 0.0,
             folds: Vec::new(),
+            gutter_line_fills: Vec::new(),
             on_fold_toggle: None,
             fold_labels: None,
             on_gutter_press: None,
@@ -699,6 +649,18 @@ impl<'a> LineNumberGutter<'a> {
         self
     }
 
+    /// Adds a gutter-only [`GutterLineFill`] decoration over an inclusive 0-based logical line range.
+    pub fn gutter_line_fill(mut self, fill: GutterLineFill) -> Self {
+        self.gutter_line_fills.push(fill);
+        self
+    }
+
+    /// Adds multiple gutter-only [`GutterLineFill`]s.
+    pub fn gutter_line_fills(mut self, fills: impl IntoIterator<Item = GutterLineFill>) -> Self {
+        self.gutter_line_fills.extend(fills);
+        self
+    }
+
     /// Invoked with the 0-based `start_line` when a gutter fold disclosure button is pressed.
     pub fn on_fold_toggle<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
         self.on_fold_toggle = Some(erase_fold_toggle(f));
@@ -753,6 +715,7 @@ impl<'a> LineNumberGutter<'a> {
                 explicit_width: self.width,
                 active_line: self.active_line,
                 wrap_width: self.wrap_width,
+                wrap_pending: false,
                 wrap_anywhere: self.wrap_anywhere,
                 line_starts,
                 format_numbers: true,
@@ -768,6 +731,8 @@ impl<'a> LineNumberGutter<'a> {
             self.pad_y,
             self.min_inner_height,
             active_bg,
+            &[],
+            &self.gutter_line_fills,
             self.on_fold_toggle.as_ref(),
             self.fold_labels.as_ref(),
             self.on_gutter_press.as_ref(),

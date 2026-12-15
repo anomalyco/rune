@@ -1,6 +1,7 @@
 //! On-demand fallback loading for characters missing from the active fonts.
 
-use parley::fontique::{Attributes, FamilyId};
+use crate::fonts::collection::{FamilyId, FontCollection};
+use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth};
 
 use crate::{TextSystem, fonts::fallback};
 
@@ -20,7 +21,7 @@ use super::non_emoji;
 /// without cloning or temporarily moving them out of `self`.
 #[allow(clippy::too_many_arguments)]
 fn drain_uncovered(
-    font_cx: &mut parley::FontContext,
+    fonts: &FontCollection,
     family_aliases: &crate::fonts::aliases::FamilyAliases,
     fallbacks: &super::super::Fallbacks,
     math_unloaded: bool,
@@ -36,10 +37,10 @@ fn drain_uncovered(
     let mut cov = if families.is_empty() {
         None
     } else {
-        Some(FamilyCoverage::from_names(&mut font_cx.collection, family_aliases, families.iter().copied(), attributes))
+        Some(FamilyCoverage::from_names(fonts, family_aliases, families.iter().copied(), attributes))
     };
     for ch in pending.drain(..) {
-        if cov.as_mut().is_some_and(|c| c.covers(font_cx, ch)) {
+        if cov.as_mut().is_some_and(|c| c.covers(fonts, ch)) {
             continue;
         }
         if !fallbacks.asked.contains(&ch) && !missing.contains(&ch) {
@@ -73,17 +74,17 @@ impl TextSystem {
         mono_spans: &crate::layout::span_map::SpanMap<()>,
         span_styles: &[crate::SpanStyle],
         routes: &[(std::ops::Range<usize>, fallback::Route)],
-        language: Option<parley::fontique::Language>,
+        language: Option<crate::fonts::locale::Language>,
     ) {
         if text.is_ascii() || !self.allows_system_fonts() {
             return;
         }
         let mut locale: Option<Option<String>> = None;
-        let font_style = if style.italic { parley::FontStyle::Italic } else { parley::FontStyle::Normal };
+        let font_style = if style.italic { FontStyle::Italic } else { FontStyle::Normal };
         let attributes = Attributes::new(
-            parley::fontique::FontWidth::NORMAL,
+            FontWidth::NORMAL,
             font_style,
-            parley::FontWeight::new(style.weight),
+            FontWeight::new(style.weight),
         );
         let has_mono_cov = !mono_spans.is_empty() && style.family != rune_core::tok::Family::Mono;
         let mut primary_cov: Option<FamilyCoverage> = None;
@@ -143,7 +144,7 @@ impl TextSystem {
             if !matches!(route, Some(fallback::Route::Emoji | fallback::Route::Keyboard)) {
                 if let Some((_, cov)) = span_covs.iter_mut().find(|(r, _)| r.start <= idx && idx < r.end) {
                     has_span_family = true;
-                    if cov.covers(&mut self.font_cx, ch) {
+                    if cov.covers(&self.fonts, ch) {
                         continue;
                     }
                 }
@@ -151,13 +152,13 @@ impl TextSystem {
                     let cov = script_covs.entry(tag).or_insert_with(|| {
                         let names = self.script_fallbacks.get(&tag).map_or(&[][..], Vec::as_slice);
                         FamilyCoverage::from_names(
-                            &mut self.font_cx.collection,
+                            &self.fonts,
                             &self.family_aliases,
                             names.iter().map(String::as_str),
                             attributes,
                         )
                     });
-                    if cov.covers(&mut self.font_cx, ch) {
+                    if cov.covers(&self.fonts, ch) {
                         continue;
                     }
                 }
@@ -182,7 +183,7 @@ impl TextSystem {
                             FamilyCoverage::from_ids(self.active_family_ids(style.family, false), attributes)
                         })
                     };
-                    if run_cov.covers(&mut self.font_cx, ch) {
+                    if run_cov.covers(&self.fonts, ch) {
                         continue;
                     }
                 }
@@ -198,7 +199,7 @@ impl TextSystem {
                         .collect();
                     FamilyCoverage::from_ids(ids, attributes)
                 });
-                if app_cov.covers(&mut self.font_cx, ch) {
+                if app_cov.covers(&self.fonts, ch) {
                     continue;
                 }
                 let is_cjk_done = *cjk_done.get_or_insert_with(|| {
@@ -218,7 +219,7 @@ impl TextSystem {
                     // One they have is drawn in them, without asking: each lookup costs the UI
                     // thread a platform call, and a page of new kanji made dozens in one frame.
                     let loaded = cjk_loaded_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.fallbacks.system_cjk.clone(), attributes));
-                    if !loaded.covers(&mut self.font_cx, ch) {
+                    if !loaded.covers(&self.fonts, ch) {
                         cjk_more.push(ch);
                         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
                         if let Some(lookup) = span_lookup.as_mut() {
@@ -248,7 +249,7 @@ impl TextSystem {
                             let loaded = cjk_loaded_cov.get_or_insert_with(|| {
                                 FamilyCoverage::from_ids(self.fallbacks.system_cjk.clone(), attributes)
                             });
-                            if loaded.covers(&mut self.font_cx, ch) {
+                            if loaded.covers(&self.fonts, ch) {
                                 msyh_upgrade.insert(w);
                             }
                         }
@@ -264,7 +265,7 @@ impl TextSystem {
                     let pref_cov = preferred_emoji_cov.get_or_insert_with(|| {
                         FamilyCoverage::from_ids(self.preferred_emoji_family_ids(), attributes)
                     });
-                    if pref_cov.covers(&mut self.font_cx, ch) {
+                    if pref_cov.covers(&self.fonts, ch) {
                         continue;
                     }
                 }
@@ -272,7 +273,7 @@ impl TextSystem {
                     let ids = self.selected_color_family_ids(style.family, in_mono);
                     FamilyCoverage::from_ids(ids, attributes)
                 });
-                if color_cov.covers(&mut self.font_cx, ch) {
+                if color_cov.covers(&self.fonts, ch) {
                     continue;
                 }
                 emoji |= self.emoji.is_none() && !self.fallbacks.asked.contains(&'\u{FE0F}');
@@ -302,7 +303,7 @@ impl TextSystem {
                 let cov = keyboard_covs[usize::from(apple_ui)].get_or_insert_with(|| {
                     FamilyCoverage::from_ids(self.keyboard_coverage_ids(apple_ui), attributes)
                 });
-                cov.covers(&mut self.font_cx, ch)
+                cov.covers(&self.fonts, ch)
             } else if !has_span_family {
                 let run_cov = if in_mono && has_mono_cov {
                     mono_cov.get_or_insert_with(|| {
@@ -313,7 +314,7 @@ impl TextSystem {
                         FamilyCoverage::from_ids(self.active_family_ids(style.family, false), attributes)
                     })
                 };
-                run_cov.covers(&mut self.font_cx, ch)
+                run_cov.covers(&self.fonts, ch)
             } else {
                 false
             };
@@ -336,7 +337,7 @@ impl TextSystem {
                                 let ids = self.active_family_ids_inner(style.family, mono, false);
                                 FamilyCoverage::from_ids(ids, attributes)
                             });
-                            cov.covers(&mut self.font_cx, ch)
+                            cov.covers(&self.fonts, ch)
                         };
                         if !primary_only {
                             segoe_upgrade.insert(segoe);
@@ -364,7 +365,7 @@ impl TextSystem {
         // Check already-loaded emoji/math fonts before deciding whether any fallback work is needed.
         if !emoji && !emoji_chars.is_empty() {
             drain_uncovered(
-                &mut self.font_cx,
+                &self.fonts,
                 &self.family_aliases,
                 &self.fallbacks,
                 self.math.is_none(),
@@ -377,7 +378,7 @@ impl TextSystem {
         }
         if !math && !math_chars.is_empty() {
             drain_uncovered(
-                &mut self.font_cx,
+                &self.fonts,
                 &self.family_aliases,
                 &self.fallbacks,
                 false,
@@ -440,7 +441,7 @@ impl TextSystem {
         }
         if emoji && self.load_emoji_maybe_async() && !emoji_chars.is_empty() {
             drain_uncovered(
-                &mut self.font_cx,
+                &self.fonts,
                 &self.family_aliases,
                 &self.fallbacks,
                 self.math.is_none(),
@@ -453,7 +454,7 @@ impl TextSystem {
         }
         if math && self.load_math_maybe_async() && !math_chars.is_empty() {
             drain_uncovered(
-                &mut self.font_cx,
+                &self.fonts,
                 &self.family_aliases,
                 &self.fallbacks,
                 false,
@@ -482,11 +483,11 @@ impl TextSystem {
                 }
                 if symbols_ready {
                     let non_emoji = non_emoji(SYMBOL_FAMILIES, self.emoji);
-                    let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, non_emoji, attributes);
+                    let mut sym_cov = FamilyCoverage::from_names(&self.fonts, &self.family_aliases, non_emoji, attributes);
                     let kc = kb_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(false), attributes));
                     missing.retain(|&ch| {
-                        let by_kb = fallback::is_keyboard_symbol(ch) && kc.covers(&mut self.font_cx, ch);
-                        let by_sym = !by_kb && sym_cov.covers(&mut self.font_cx, ch);
+                        let by_kb = fallback::is_keyboard_symbol(ch) && kc.covers(&self.fonts, ch);
+                        let by_sym = !by_kb && sym_cov.covers(&self.fonts, ch);
                         if by_sym && fallback::is_keyboard_symbol(ch) {
                             self.fallbacks.asked.insert(ch);
                         }
@@ -506,11 +507,11 @@ impl TextSystem {
             }
             if symbols_ready && self.math.is_none() && !symbol_math_chars.is_empty() {
                 let non_emoji = non_emoji(&self.symbol_families, self.emoji);
-                let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, non_emoji, attributes);
+                let mut sym_cov = FamilyCoverage::from_names(&self.fonts, &self.family_aliases, non_emoji, attributes);
                 let any_uncovered = symbol_math_chars.iter().any(|&ch| {
-                    !sym_cov.covers(&mut self.font_cx, ch)
+                    !sym_cov.covers(&self.fonts, ch)
                         && !(fallback::is_keyboard_symbol(ch)
-                            && kb_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(false), attributes)).covers(&mut self.font_cx, ch))
+                            && kb_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(false), attributes)).covers(&self.fonts, ch))
                 });
                 if any_uncovered {
                     let _ = self.load_math_maybe_async();
@@ -526,7 +527,7 @@ impl TextSystem {
         &mut self,
         text: &str,
         style: rune_core::tok::TextStyle,
-        overrides: &[(std::ops::Range<usize>, Option<parley::fontique::Language>)],
+        overrides: &[(std::ops::Range<usize>, Option<crate::fonts::locale::Language>)],
     ) {
         if overrides.is_empty() || !self.allows_system_fonts() {
             return;

@@ -10,7 +10,7 @@ use super::machine::{
 use super::time_state::TimeFieldState;
 use super::value::{HourCycle, TimeValue};
 use super::wiring::{
-    FieldBackend, FieldCommon, SegmentFieldWiring, impl_common_backend_ops,
+    FieldBackend, FieldCommon, Outcome, SegmentFieldWiring, impl_common_backend_ops,
     impl_segmented_field_builders, segments_row,
 };
 use crate::Lens;
@@ -18,7 +18,8 @@ use crate::Lens;
 pub(super) type RenderTimeSepFn = Box<dyn Fn(TimeSeparator) -> El>;
 
 pub(super) struct TimeFieldConfig {
-    pub(super) cycle: HourCycle,
+    pub(super) explicit_cycle: Option<HourCycle>,
+    pub(super) locale_cycle: Option<HourCycle>,
     pub(super) show_seconds: bool,
     pub(super) minute_step: u8,
     pub(super) second_step: u8,
@@ -27,7 +28,8 @@ pub(super) struct TimeFieldConfig {
 impl Default for TimeFieldConfig {
     fn default() -> Self {
         Self {
-            cycle: HourCycle::H24,
+            explicit_cycle: None,
+            locale_cycle: None,
             show_seconds: false,
             minute_step: 1,
             second_step: 1,
@@ -35,21 +37,42 @@ impl Default for TimeFieldConfig {
     }
 }
 
+impl TimeFieldConfig {
+    pub(super) fn apply_locale(&mut self, locale: &str) {
+        self.locale_cycle = rune::hour_cycle::from_locale_tag(locale);
+    }
+
+    pub(super) fn resolved_cycle(&self) -> HourCycle {
+        self.explicit_cycle
+            .or(self.locale_cycle)
+            .unwrap_or(HourCycle::H24)
+    }
+
+    pub(super) fn has_cycle_override(&self) -> bool {
+        self.explicit_cycle.is_some() || self.locale_cycle.is_some()
+    }
+}
+
 macro_rules! impl_time_config_builders {
     ($field:ident) => {
-        /// Sets the 12-hour or 24-hour display and entry cycle (default [`super::HourCycle::H24`]).
+        /// Sets the 12-hour or 24-hour display and entry cycle (overrides any [`Self::locale`]).
         pub fn hour_cycle(mut self, cycle: $crate::date_time::HourCycle) -> Self {
-            self.$field.cycle = cycle;
+            self.$field.explicit_cycle = Some(cycle);
             self
         }
         /// Shorthand for selecting 12-hour (`true`) vs 24-hour (`false`) mode.
         pub fn hour_12(mut self, use_12_hour: bool) -> Self {
-            self.$field.cycle = if use_12_hour {
+            self.$field.explicit_cycle = Some(if use_12_hour {
                 $crate::date_time::HourCycle::H12
             } else {
                 $crate::date_time::HourCycle::H24
-            };
+            });
             self
+        }
+        /// Whether an explicit `hour_cycle` / `hour_12` or a recognized `locale` set the clock
+        /// cycle (used by styled wrappers to decide whether to apply `Kit::hour_cycle()`).
+        pub fn has_hour_cycle_override(&self) -> bool {
+            self.$field.has_cycle_override()
         }
         /// Shows or hides the seconds segment (`HH:MM:SS`). Default `false`.
         pub fn show_seconds(mut self, show: bool) -> Self {
@@ -131,6 +154,14 @@ impl TimeField {
     impl_segmented_field_builders!(TimeFieldState, TimeValue, TimeSegment);
     impl_time_config_builders!(time_cfg);
 
+    /// Derives the 12-hour vs. 24-hour clock cycle from a BCP 47 or POSIX locale tag (honoring
+    /// `-u-hc-*`). Explicit [`Self::hour_cycle`] / [`Self::hour_12`] calls take precedence
+    /// regardless of call order.
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.time_cfg.apply_locale(locale);
+        self
+    }
+
     /// Binds this field to its [`TimeFieldState`] in the application state.
     pub fn on_edit<S: 'static>(
         self,
@@ -160,7 +191,7 @@ impl TimeField {
     /// Builds the headless time field [`El`] with `role="group"` and `role="spinbutton"` parts.
     pub fn build(mut self) -> El {
         let spec = TimeSpec::normalized(
-            self.time_cfg.cycle,
+            self.time_cfg.resolved_cycle(),
             self.time_cfg.show_seconds,
             self.time_cfg.minute_step,
             self.time_cfg.second_step,
@@ -273,5 +304,17 @@ impl FieldBackend for TimeBackend {
             st.pm = Some(clamped.is_pm());
         }
         Some(st.sync_after_edit(&self.spec))
+    }
+    fn apply_paste(&self, state: &mut TimeFieldState, text: &str) -> Outcome<TimeValue> {
+        let parsed = TimeValue::parse_flexible(text)?;
+        let normalized = if self.spec.show_seconds {
+            parsed
+        } else {
+            TimeValue::new(parsed.hour(), parsed.minute(), 0).unwrap_or(parsed)
+        };
+        let clamped = self.spec.clamp(normalized);
+        let previous = state.value();
+        state.set_value(Some(clamped));
+        Some((Change::between(previous, Some(clamped)), Some(clamped)))
     }
 }

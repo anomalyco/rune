@@ -463,7 +463,7 @@ impl DynamicIconCache {
             self.slots.shrink_to(slot_target);
         }
         let map_target = self.by_content.len().saturating_mul(2).max(min_cap);
-        if self.by_content.capacity() > map_target {
+        if self.by_content.capacity() > crate::hash_usable_cap(map_target) {
             self.by_content.shrink_to(map_target);
         }
         self.sync_gauge();

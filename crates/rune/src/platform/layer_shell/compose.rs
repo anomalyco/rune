@@ -2,6 +2,8 @@
 //! layer-shell overlays. Compiles each locale's Compose file once off the UI thread and
 //! hands each surface its own lightweight `xkb::compose::State` referencing the cached table.
 
+#![forbid(unsafe_code)]
+
 use std::cell::RefCell;
 use std::ffi::OsStr;
 #[cfg(test)]
@@ -13,16 +15,6 @@ use crate::platform::layer_shell_machine::compose_cache::{
     Compiled, ComposePool, Lookup, MAX_LOCALES, compile_for_locale,
 };
 use crate::platform::layer_shell_machine::keyboard;
-
-/// Uniquely owned compiled XKB compose table moved once from a worker to the UI thread.
-struct SendTable(compose::Table);
-
-// SAFETY: libxkbcommon's reference counts are not atomic, so a table may move between threads
-// only while one handle owns it. The worker makes its own context, compiles the table and drops
-// its context handle, leaving the table the only owner of both; no clone or `compose::State`
-// exists until the UI thread unwraps it into its thread-local cache.
-#[allow(unsafe_code)]
-unsafe impl Send for SendTable {}
 
 #[cfg(test)]
 #[derive(Clone)]
@@ -46,7 +38,7 @@ impl CompileCounter {
 }
 
 struct ThreadPool {
-    pool: ComposePool<compose::Table, SendTable>,
+    pool: ComposePool<compose::Table, compose::OwnedSendTable>,
     compiles: CompileCounter,
 }
 
@@ -66,11 +58,18 @@ fn compile_table(locale: &str, counter: &CompileCounter) -> Option<compose::Tabl
     compose::Table::new_from_locale(&context, OsStr::new(locale))
 }
 
-fn worker_for(counter: CompileCounter) -> impl FnOnce(&str, bool) -> Compiled<SendTable> + Send + 'static {
-    move |locale, try_c| compile_for_locale(locale, try_c, |loc| compile_table(loc, &counter).map(SendTable))
+fn worker_for(
+    counter: CompileCounter,
+) -> impl FnOnce(&str, bool) -> Compiled<compose::OwnedSendTable> + Send + 'static {
+    move |locale, try_c| {
+        compile_for_locale(locale, try_c, |loc| {
+            counter.record();
+            compose::OwnedSendTable::new_from_locale(OsStr::new(loc))
+        })
+    }
 }
 
-fn into_table(sent: SendTable) -> compose::Table { sent.0 }
+fn into_table(sent: compose::OwnedSendTable) -> compose::Table { sent.into_table() }
 fn state_from(table: Option<compose::Table>) -> Option<compose::State> {
     table.and_then(|t| compose::State::new(&t))
 }

@@ -3,12 +3,11 @@
 
 use std::ops::Range;
 
-use parley::{Cluster, Glyph, GlyphRun, Layout, PositionedLayoutItem, Run};
+use crate::engine::{BrokenParagraph, ClusterView, Glyph, GlyphRunView, PositionedItem, RunView};
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlineGlyphCollection, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
-use crate::Ink;
 use crate::fonts::fallback;
 
 /// Minimum visual ink clearance between adjacent guarded symbols, as a fraction of font size.
@@ -45,16 +44,16 @@ enum RunCoords {
 }
 
 impl RunCoords {
-    fn from_run(run: &Run<'_, Ink>) -> Self {
+    fn from_run(run: &RunView<'_>) -> Self {
         let raw = run.normalized_coords();
         if raw.len() <= 8 {
             let mut buf = [NormalizedCoord::ZERO; 8];
             for (dst, src) in buf.iter_mut().zip(raw) {
-                *dst = NormalizedCoord::from_bits(src.to_bits());
+                *dst = NormalizedCoord::from_bits(*src);
             }
             Self::Inline { buf, len: raw.len() }
         } else {
-            Self::Heap(raw.iter().map(|c| NormalizedCoord::from_bits(c.to_bits())).collect())
+            Self::Heap(raw.iter().map(|&c| NormalizedCoord::from_bits(c)).collect())
         }
     }
 
@@ -217,7 +216,7 @@ enum ClusterInk {
 }
 
 struct RawCluster<'a> {
-    cl: Cluster<'a, Ink>,
+    cl: ClusterView<'a>,
     run_idx: usize,
     pen_x: f32,
     font_size: f32,
@@ -228,7 +227,7 @@ struct RawCluster<'a> {
 
 fn resolve_cluster_ink<'r>(
     raw: &mut RawCluster<'_>,
-    runs: &'r [Run<'_, Ink>],
+    runs: &'r [RunView<'_>],
     run_fonts: &mut [LazyRunXFont<'r>],
 ) -> Option<(f32, f32)> {
     match raw.ink {
@@ -240,7 +239,7 @@ fn resolve_cluster_ink<'r>(
     if matches!(font_entry, LazyRunXFont::Unloaded) {
         let run = &runs[raw.run_idx];
         let font = run.font();
-        *font_entry = match FontRef::from_index(font.data.as_ref(), font.index) {
+        *font_entry = match FontRef::from_index(font.blob.as_ref(), font.index) {
             Ok(font_ref) => {
                 let outlines = font_ref.outline_glyphs();
                 let coords = RunCoords::from_run(run);
@@ -331,7 +330,7 @@ fn check_pair_overlap(
 /// tighter than `max(0.08 em, 1.0 px)` (for example `≤≥→⇒`, `∑∫√∞`, `✂✈✉`, `⌫⏎⇥⎋`, or
 /// cross-fallback transitions), and appends coalesced `LetterSpacing` adjustments into `exact`.
 pub(crate) fn merge_symbol_spacing(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     text: &str,
     scale: f32,
     exact: &mut Vec<(Range<usize>, f32)>,
@@ -343,7 +342,7 @@ pub(crate) fn merge_symbol_spacing(
     let Some(span) = guarded_symbol_span(text) else {
         return;
     };
-    let mut runs: Vec<Run<'_, Ink>> = Vec::new();
+    let mut runs: Vec<RunView<'_>> = Vec::new();
     let mut raw: Vec<RawCluster<'_>> = Vec::new();
     let mut extras: Vec<(Range<usize>, f32)> = Vec::new();
     for line in layout.lines() {
@@ -356,8 +355,8 @@ pub(crate) fn merge_symbol_spacing(
         let mut any_guarded = false;
         let mut line_has_rtl = false;
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
-            let run = *glyph_run.run();
+            let PositionedItem::GlyphRun(glyph_run) = item else { continue };
+            let run = glyph_run.run();
             let font_size = run.font_size();
             if crate::is_hidden_size(font_size) || font_size <= 0.0 {
                 continue;
@@ -366,7 +365,7 @@ pub(crate) fn merge_symbol_spacing(
             let run_idx = runs.len();
             runs.push(run);
             let mut pen_x = glyph_run.offset();
-            for cl in run.visual_clusters() {
+            for cl in glyph_run.visual_clusters() {
                 let range = cl.text_range();
                 let adv = cl.advance();
                 let slice = text.get(range.clone()).unwrap_or_default();
@@ -460,7 +459,7 @@ pub(crate) fn merge_symbol_spacing(
 /// Whether an RTL run's clusters emit zero-advance combining marks ahead of their base glyph
 /// (`[mark2, mark1, base]`, as native RTL scripts like Arabic and Hebrew do) rather than after
 /// their base (`[base, mark1, mark2]`, as HarfRust emits for LTR scripts forced RTL via `U+202E`).
-fn marks_precede_base(run: &Run<'_, Ink>) -> bool {
+fn marks_precede_base(run: &RunView<'_>) -> bool {
     for cluster in run.visual_clusters() {
         let mut saw_zero = false;
         for g in cluster.glyphs() {
@@ -569,7 +568,7 @@ impl<'a> RunMarkY<'a> {
     }
 
     #[inline]
-    pub(crate) fn new(glyph_run: &'a GlyphRun<'_, Ink>) -> Self {
+    pub(crate) fn new(glyph_run: &'a GlyphRunView<'_>) -> Self {
         let run = glyph_run.run();
         let font_size = run.font_size();
         if crate::is_hidden_size(font_size) || font_size <= 0.0 {
@@ -591,7 +590,7 @@ impl<'a> RunMarkY<'a> {
     }
 
     #[cold]
-    fn new_rtl(glyph_run: &GlyphRun<'_, Ink>) -> Self {
+    fn new_rtl(glyph_run: &GlyphRunView<'_>) -> Self {
         match run_mark_y_offsets(glyph_run) {
             Some(ys) => Self { rtl: Some((ys, 0)), ..Self::disabled() },
             None => Self::disabled(),
@@ -599,7 +598,7 @@ impl<'a> RunMarkY<'a> {
     }
 
     #[inline]
-    pub(crate) fn next_y(&mut self, glyph_run: &'a GlyphRun<'_, Ink>, g: Glyph) -> f32 {
+    pub(crate) fn next_y(&mut self, glyph_run: &'a GlyphRunView<'_>, g: Glyph) -> f32 {
         if !self.active {
             return match &mut self.rtl {
                 Some((ys, idx)) => {
@@ -618,8 +617,27 @@ impl<'a> RunMarkY<'a> {
         self.next_y_slow(glyph_run, g)
     }
 
+    /// Advances mark-stacking state across a horizontally culled offscreen glyph: skips non-zero
+    /// advance bases in O(1) while preserving exact mark-stacking envelope updates on zero-advance
+    /// marks so a skipped mark preceding a visible mark on the same base stays 0-ULP identical.
+    #[inline]
+    pub(crate) fn skip(&mut self, glyph_run: &'a crate::GlyphRunView<'_>, g: Glyph) {
+        if !self.active {
+            if let Some((_, idx)) = &mut self.rtl {
+                *idx += 1;
+            }
+            return;
+        }
+        if g.advance != 0.0 {
+            self.last_base = Some((g.id, g.y));
+            self.env_ready = false;
+            return;
+        }
+        let _ = self.next_y_slow(glyph_run, g);
+    }
+
     #[cold]
-    fn next_y_slow(&mut self, glyph_run: &'a GlyphRun<'_, Ink>, g: Glyph) -> f32 {
+    fn next_y_slow(&mut self, glyph_run: &'a GlyphRunView<'_>, g: Glyph) -> f32 {
         let Some(base) = self.last_base else {
             return g.y;
         };
@@ -629,10 +647,10 @@ impl<'a> RunMarkY<'a> {
         if matches!(self.font, MarkYFont::Unloaded) {
             let run = glyph_run.run();
             let font = run.font();
-            self.font = match FontRef::from_index(font.data.as_ref(), font.index) {
+            self.font = match FontRef::from_index(font.blob.as_ref(), font.index) {
                 Ok(font_ref) => MarkYFont::Ready {
                     outlines: font_ref.outline_glyphs(),
-                    coords: RunCoords::from_run(run),
+                    coords: RunCoords::from_run(&run),
                 },
                 Err(_) => MarkYFont::Unavailable,
             };
@@ -667,7 +685,7 @@ impl<'a> RunMarkY<'a> {
 /// Returns `None` on runs without zero-advance marks or runs whose marks are already cleanly
 /// separated by GPOS, paying zero outline-inspection cost on ordinary text.
 #[cold]
-pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRun<'_, Ink>) -> Option<Vec<f32>> {
+pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRunView<'_>) -> Option<Vec<f32>> {
     let run = glyph_run.run();
     let font_size = run.font_size();
     if crate::is_hidden_size(font_size) || font_size <= 0.0 {
@@ -685,7 +703,7 @@ pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRun<'_, Ink>) -> Option<Vec<f3
         return None;
     }
     let glyphs: Vec<Glyph> = glyph_run.glyphs().collect();
-    let reverse = run.is_rtl() && marks_precede_base(run);
+    let reverse = run.is_rtl() && marks_precede_base(&run);
     let mut font = MarkYFont::Unloaded;
     let mut last_base: Option<(u32, f32)> = None;
     let mut env: Option<(f32, f32)> = None;
@@ -708,10 +726,10 @@ pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRun<'_, Ink>) -> Option<Vec<f3
         }
         if matches!(font, MarkYFont::Unloaded) {
             let run_font = run.font();
-            font = match FontRef::from_index(run_font.data.as_ref(), run_font.index) {
+            font = match FontRef::from_index(run_font.blob.as_ref(), run_font.index) {
                 Ok(font_ref) => MarkYFont::Ready {
                     outlines: font_ref.outline_glyphs(),
-                    coords: RunCoords::from_run(run),
+                    coords: RunCoords::from_run(&run),
                 },
                 Err(_) => MarkYFont::Unavailable,
             };

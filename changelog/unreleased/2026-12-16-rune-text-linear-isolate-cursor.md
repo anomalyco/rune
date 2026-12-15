@@ -1,0 +1,1 @@
+- `rune-text`: tracked UAX #9 bidi isolate depth with a monotonic stack-local `IsolateCursor` during Stage-2 line breaking, eliminating `O(L * E)` prefix rescans on wrapped paragraphs containing isolates (#7821).

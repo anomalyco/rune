@@ -467,8 +467,8 @@ pub(in crate::window) fn has_window_menu(window: &Window) -> bool {
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 fn is_wayland_window(window: &Window) -> bool {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
+    use winit::platform::wayland::WindowExtWayland;
+    window.is_wayland()
 }
 
 /// Sizes the window's content to `size` points. Returns the applied physical size when the

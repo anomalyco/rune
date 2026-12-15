@@ -19,10 +19,10 @@ impl Renderer {
     /// capture cache across every configuration.
     pub fn encode_blur_atlas_depth(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         depth: u16,
         first: &mut bool,
-        timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>,
+        timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>,
         recorded_targets: &mut Vec<(Arc<TargetEncodeSync>, u64)>,
     ) {
         if !self.layers.blur_atlas.has_active() {
@@ -71,22 +71,22 @@ impl Renderer {
                         .fetch_add(1, Ordering::Relaxed);
                 }
                 let load = match page.capture_mode {
-                    PageCaptureMode::Incremental => wgpu::LoadOp::Load,
+                    PageCaptureMode::Incremental => rune_gpu::LoadOp::Load,
                     PageCaptureMode::Full | PageCaptureMode::Skip => {
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                        rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT)
                     }
                 };
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                     label: Some("blur atlas capture"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &page.view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                        ops: rune_gpu::Operations { load, store: rune_gpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: if *first {
-                        timestamps.map(|t| wgpu::RenderPassTimestampWrites {
+                        timestamps.map(|t| rune_gpu::RenderPassTimestampWrites {
                             query_set: t.query_set,
                             beginning_of_pass_write_index: t.beginning_of_pass_write_index,
                             end_of_pass_write_index: None,
@@ -256,7 +256,7 @@ impl Renderer {
                             encoder,
                             "blur atlas reduced prefilter",
                             red_out,
-                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
                             [rw, rh],
                             blur_pipeline,
                             &page.atlas_binds[1],
@@ -269,7 +269,7 @@ impl Renderer {
                             encoder,
                             "blur atlas reduced H",
                             primary_view,
-                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
                             [rw, rh],
                             blur_pipeline,
                             red_h_bind,
@@ -282,7 +282,7 @@ impl Renderer {
                             encoder,
                             "blur atlas reduced V",
                             red_out,
-                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
                             [rw, rh],
                             blur_pipeline,
                             primary_v_bind,
@@ -308,7 +308,7 @@ impl Renderer {
                             encoder,
                             "blur atlas direct H",
                             direct_out,
-                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
                             [dw, dh],
                             blur_pipeline,
                             &page.atlas_binds[0],
@@ -330,30 +330,30 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn encode_blur_atlas_pass(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         label: &'static str,
-        view: &wgpu::TextureView,
-        load: wgpu::LoadOp<wgpu::Color>,
+        view: &rune_gpu::TextureView,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
         viewport: [f32; 2],
-        pipeline: &wgpu::RenderPipeline,
-        bind: &wgpu::BindGroup,
-        quads: wgpu::BufferSlice<'_>,
+        pipeline: &rune_gpu::RenderPipeline,
+        bind: &rune_gpu::BindGroup,
+        quads: rune_gpu::BufferSlice<'_>,
         count: u32,
         first: &mut bool,
-        timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>,
+        timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>,
     ) {
         self.frame_draw_counters.add_pass();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some(label),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: if *first {
-                timestamps.map(|t| wgpu::RenderPassTimestampWrites {
+                timestamps.map(|t| rune_gpu::RenderPassTimestampWrites {
                     query_set: t.query_set,
                     beginning_of_pass_write_index: t.beginning_of_pass_write_index,
                     end_of_pass_write_index: None,
@@ -383,7 +383,7 @@ impl Renderer {
     pub fn draw_blur_atlas_run(
         &self,
         pass: &mut ActivePass<'_, '_>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         page_idx: usize,
         slot_range: Range<u32>,
         source: BlurCompositeSource,
@@ -428,8 +428,8 @@ impl Renderer {
     /// `BlurAtlas` Pass 0 capture using the hosting tile's `TileCaptureSlot` projection.
     pub(crate) fn draw_child_target_into_atlas(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         child_index: usize,
         tile_blend: Blend,
     ) {

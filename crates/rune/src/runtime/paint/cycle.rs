@@ -143,7 +143,7 @@ pub(super) struct OpenCycle {
     icon_start: usize,
     surface_start: usize,
     material_start: usize,
-    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, backdrop_filter_start: usize,
+    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, backdrop_filter_start: usize, effect_backdrop_start: usize,
     rect: [f32; 4],
     disqualified: Option<&'static str>,
 }
@@ -240,7 +240,7 @@ fn node_takes_input(m: &Node) -> bool {
     m.handlers.get().is_some() || m.focus.get().is_some() || m.vis_flags.hit()
         || m.input.is_some() || m.help.is_some() || m.sticky.is_some() || m.scroll.is_some()
         || m.vis.tracks_hover_paint() || m.vis.tracks_hover_scale() || m.vis.tracks_press()
-        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty())
+        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty() || t.cold.on_hover_offset.is_some())
 }
 
 #[inline]

@@ -740,7 +740,7 @@ fn wrapped_abcdef_custom_layout() -> rune_text::CustomTextLayout {
 
 #[test]
 fn home_end_preserves_soft_wrap_affinity_on_custom_layout() {
-    use parley::Affinity::{Downstream, Upstream};
+    use crate::Affinity::{Downstream, Upstream};
 
     let custom = wrapped_abcdef_custom_layout();
     let flow = TextFlow::Custom(&custom);
@@ -841,8 +841,8 @@ fn home_end_preserves_soft_wrap_affinity_on_custom_layout() {
 }
 
 #[test]
-fn home_end_preserves_soft_wrap_affinity_on_parley_layout() {
-    use parley::Affinity::{Downstream, Upstream};
+fn home_end_preserves_soft_wrap_affinity_on_engine_layout() {
+    use crate::Affinity::{Downstream, Upstream};
 
     let mut ts = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);

@@ -99,6 +99,8 @@ impl PageEntry {
         #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         let inspect_deny_input = options.is_inspect_input_denied();
         let exclude_from_capture = app.exclude_from_capture.unwrap_or(false);
+        let inhibit_shortcuts = app.inhibit_shortcuts;
+        handle.seed_inhibit_shortcuts(inhibit_shortcuts);
         let keep_running = app.keep_running || secondary;
         let color_scheme = app.color_scheme;
         let prewarm_effects = app.prewarm_effects;
@@ -156,6 +158,7 @@ impl PageEntry {
             #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
             inspect_deny_input,
             exclude_from_capture,
+            inhibit_shortcuts,
             color_scheme,
             prewarm_effects,
             prewarm_effects_explicit,
@@ -222,6 +225,8 @@ impl PageEntry {
         #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         let inspect_deny_input = spec.options.is_inspect_input_denied();
         let color_scheme = spec.color_scheme;
+        let inhibit_shortcuts = spec.inhibit_shortcuts;
+        handle.seed_inhibit_shortcuts(inhibit_shortcuts);
         let on_close_request = spec.on_close_request;
         let on_close = spec.on_close;
         let compositor = spec.take_compositor();
@@ -286,6 +291,7 @@ impl PageEntry {
             #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
             inspect_deny_input,
             exclude_from_capture: false,
+            inhibit_shortcuts,
             color_scheme,
             prewarm_effects,
             prewarm_effects_explicit,
@@ -371,10 +377,11 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) start_visible: bool,
     pub(super) transparent: bool,
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-    pub(super) present_mode: Option<wgpu::PresentMode>,
+    pub(super) present_mode: Option<rune_gpu::PresentMode>,
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     pub(super) inspect_deny_input: bool,
     pub(super) exclude_from_capture: bool,
+    pub(super) inhibit_shortcuts: bool,
     color_scheme: ColorScheme,
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub(super) prewarm_effects: crate::PrewarmEffects,
@@ -436,6 +443,29 @@ impl<S: 'static> TypedPage<S> {
     pub(super) fn note_input_dispatch_now(&mut self) {
         if self.frame_reports.wants_input_clock() {
             self.frame_reports.note_input_dispatch(crate::time::now());
+        }
+    }
+
+    pub(super) fn set_inhibit_shortcuts_inner(&mut self, inhibit: bool) -> bool {
+        self.inhibit_shortcuts = inhibit;
+        self.handle.set_inhibit_shortcuts_state(inhibit);
+        let status = if inhibit {
+            crate::ShortcutsInhibitStatus::Unsupported
+        } else {
+            crate::ShortcutsInhibitStatus::Inactive
+        };
+        if let Some(rt) = &mut self.rt {
+            let core = rt.core_mut();
+            let _ = core.set_inhibit_shortcuts(inhibit);
+            let _ = core.host.window_inhibit_shortcuts.take();
+            return core.sync_shortcuts_inhibit_status(status);
+        }
+        false
+    }
+
+    pub(super) fn sync_tx_inhibit_shortcuts_inner(&mut self) {
+        if let Some(inhibit) = self.rt.as_mut().and_then(|rt| rt.core_mut().host.window_inhibit_shortcuts.take()) {
+            let _ = self.set_inhibit_shortcuts_inner(inhibit);
         }
     }
 }

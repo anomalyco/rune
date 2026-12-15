@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod space;
 mod step_in;
 mod tab;
 pub(in crate::runtime) use tab::FocusKeyOutcome;
@@ -146,7 +147,7 @@ impl RuntimeCore {
     /// Presses the default button, if one is in reach (and inside `layer_scope`, when set); a
     /// held Return presses it once.
     pub(in crate::runtime) fn press_default_button_in(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let ok = |i: usize| self.reachable(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l));
+        let ok = |i: usize| self.reachable(i) && !self.node_press_disabled(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l));
         let found = match self.tree.fresh_input_indices() {
             Some(indices) => indices.default_buttons.iter().rev().copied().find(|&i| ok(i)),
             None => (0..self.tree.nodes.len()).rev().find(|&i| {
@@ -413,7 +414,9 @@ impl RuntimeCore {
             if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() {
                 if tx.key_repeat { tx.local_only = true; return Local; }
                 self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
-                if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+                if !self.node_press_disabled(i)
+                    && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
+                {
                     f(app.states(), tx);
                     if self.is_node_local_only(i) { tx.local_only = true; }
                     return Handled;
@@ -507,11 +510,9 @@ impl RuntimeCore {
             if let Some(handled) = self.virtual_focus_group_key(app, ev, shown, i, g, &items, tx) {
                 if handled { return Handled; }
             } else if !items.is_empty() {
-                let vertical = VERTICAL_ROLES.contains(&self.tree.nodes[g].role());
-                // A right-to-left row's first item is at its right: Left goes on to the next.
-                let (back, ahead) = if self.tree.nodes[g].flow() == crate::el::Flow::Rtl { (Key::Right, Key::Left) } else { (Key::Left, Key::Right) };
-                let backward = matches!(ev.key, Key::Up) || (!vertical && ev.key == back);
-                let forward = matches!(ev.key, Key::Down) || (!vertical && ev.key == ahead);
+                let (backward, forward) = focus_group_arrow_dir(&self.tree.nodes[g], &ev.key);
+                let clamped = focus_group_clamped(&self.tree.nodes[g]);
+                let wrap_disabled = self.tree.nodes[g].focus.group_wrap == Some(false);
                 let pos = items.iter().position(|&j| j == i);
                 let page = matches!(ev.key, Key::PageUp | Key::PageDown) && PAGED_ROLES.contains(&self.tree.nodes[g].role());
                 let next = if backward || forward || page || matches!(ev.key, Key::Home | Key::End) {
@@ -525,10 +526,11 @@ impl RuntimeCore {
                         (None, _) => items.len() - 1,
                         (Some(pos), Key::PageUp | Key::PageDown) => self.page_item(&items, pos, ev.key == Key::PageDown),
                         // A highlight the user cannot see yet appears where it is (a popup's checked
-                        // item, else the first) before arrows move it; Up from nothing is the last.
+                        // item, else the first) before arrows move it; Up from nothing is the last
+                        // unless wrapping is explicitly disabled.
                         (Some(pos), _) if self.tree.nodes[i].focus.highlight.is_some() && !shown =>
-                            if backward && !self.tree.nodes[i].focus.selected { items.len() - 1 } else { pos },
-                        (Some(pos), _) if CLAMPED_ROLES.contains(&self.tree.nodes[g].role()) =>
+                            if backward && !self.tree.nodes[i].focus.selected && !wrap_disabled { items.len() - 1 } else { pos },
+                        (Some(pos), _) if clamped =>
                             if backward { pos.saturating_sub(1) } else { (pos + 1).min(items.len() - 1) },
                         (Some(pos), _) if backward => (pos + items.len() - 1) % items.len(),
                         (Some(pos), _) => (pos + 1) % items.len(),
@@ -539,24 +541,27 @@ impl RuntimeCore {
                 } else { None };
                 if let Some(next) = next {
                     let target = items[next];
-                    let action = self
-                        .roving_follows(g, target)
-                        .then(|| self.tree.nodes[target].handlers.on_press.clone())
-                        .flatten();
+                    let moved = target != i;
+                    let move_info = (moved && self.tree.nodes[g].focus.on_group_move.is_some()).then(|| {
+                        self.virtual_focus_group_move_in_group(g, &items, target)
+                            .unwrap_or_else(|| crate::FocusGroupMove {
+                                index: next,
+                                key: self.tree.nodes[target].key.as_deref().map(str::to_owned),
+                            })
+                    });
                     self.focus_and_reveal(app, target, tx);
-                    if let Some(f) = action {
-                        f(app.states(), tx);
-                        if self.is_node_local_only(target) { tx.local_only = true; }
+                    if self.run_focus_group_callbacks(app, g, target, moved, move_info, tx) {
                         return Handled;
                     }
-                    tx.local_only = true;
                     return Local;
                 }
             }
         } else if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
             // A popup button opens on its arrows as well as Space (NSPopUpButton).
             if repeat { tx.local_only = true; return Local; }
-            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+            if !self.node_press_disabled(i)
+                && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
+            {
                 f(app.states(), tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
@@ -579,11 +584,16 @@ impl RuntimeCore {
             // A row the user cannot see highlighted (the pointer left it) chooses nothing.
             if self.tree.nodes[i].focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); tx.local_only = true; return Local; }
             if repeat { tx.local_only = true; return Local; }
+            if space && self.space_activates_on_release(i) {
+                return self.arm_space(app, i, tx);
+            }
             if self.link_key(app, i, tx) {
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
             }
-            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+            if !self.node_press_disabled(i)
+                && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
+            {
                 f(app.states(), tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
@@ -610,6 +620,88 @@ impl RuntimeCore {
             None if down => (pos + 1).min(items.len() - 1),
             None => pos.saturating_sub(1),
         }
+    }
+
+    /// Runs `focus_follows` (`on_press` on `target`, when not press-disabled) and
+    /// `El::on_focus_group_move` on group `g` after roving focus lands on `target`. Returns
+    /// `true` when at least one callback ran (honoring `tx.live_only()` and `tx.local_only()`),
+    /// or `false` for a pure-local focus update.
+    pub(super) fn run_focus_group_callbacks(
+        &mut self,
+        app: &mut dyn AppDriver,
+        g: usize,
+        target: usize,
+        moved: bool,
+        move_info: Option<crate::FocusGroupMove>,
+        tx: &mut Tx,
+    ) -> bool {
+        let action = (self.roving_follows(g, target) && !self.node_press_disabled(target))
+            .then(|| self.tree.nodes[target].handlers.on_press.clone())
+            .flatten();
+        let on_move = if moved {
+            self.tree.nodes[g].focus.on_group_move.clone()
+        } else {
+            None
+        };
+        let mut ran_any = false;
+        if let Some(f) = action {
+            f(app.states(), tx);
+            if self.is_node_local_only(target) {
+                tx.local_only = true;
+            }
+            ran_any = true;
+        }
+        if let Some(f) = on_move
+            && let Some(mv) = move_info
+        {
+            if ran_any {
+                let flags = crate::el::take_chain_flags(tx);
+                f(app.states(), mv, tx);
+                if self.is_node_local_only(g) {
+                    tx.local_only = true;
+                }
+                crate::el::merge_chain_flags(tx, flags);
+            } else {
+                f(app.states(), mv, tx);
+                if self.is_node_local_only(g) {
+                    tx.local_only = true;
+                }
+            }
+            ran_any = true;
+        }
+        if !ran_any {
+            tx.local_only = true;
+        }
+        ran_any
+    }
+}
+
+/// Resolves arrow-key direction `(backward, forward)` for roving focus group `group`, honoring
+/// `FocusGroupAxis` (preserving `VERTICAL_ROLES` for `Auto`) and `Flow::Rtl` horizontal mirroring.
+pub(super) fn focus_group_arrow_dir(group: &Node, key: &Key) -> (bool, bool) {
+    // A right-to-left row's first item is at its right: Left goes on to the next.
+    let (back, ahead) = if group.flow() == crate::el::Flow::Rtl {
+        (Key::Right, Key::Left)
+    } else {
+        (Key::Left, Key::Right)
+    };
+    let (use_vertical, use_horizontal) = match group.focus.group_axis {
+        crate::FocusGroupAxis::Auto => (true, !VERTICAL_ROLES.contains(&group.role())),
+        crate::FocusGroupAxis::Horizontal => (false, true),
+        crate::FocusGroupAxis::Vertical => (true, false),
+        crate::FocusGroupAxis::Both => (true, true),
+    };
+    let backward = (use_vertical && *key == Key::Up) || (use_horizontal && *key == back);
+    let forward = (use_vertical && *key == Key::Down) || (use_horizontal && *key == ahead);
+    (backward, forward)
+}
+
+/// Whether roving focus group `group` clamps at its ends instead of wrapping around.
+#[inline]
+pub(super) fn focus_group_clamped(group: &Node) -> bool {
+    match group.focus.group_wrap {
+        Some(wrap) => !wrap,
+        None => CLAMPED_ROLES.contains(&group.role()),
     }
 }
 

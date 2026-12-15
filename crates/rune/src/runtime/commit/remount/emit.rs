@@ -10,8 +10,8 @@ pub(super) struct ListPlan {
     pub(super) old_list_idx: usize,
     pub(super) list_subtree_end: usize,
     pub(super) range: Range<usize>,
-    pub(super) pinned_header: Option<usize>,
-    pub(super) pinned_top: f32,
+    pub(super) pinned_headers: crate::el::virtual_list::PinnedHeaders,
+    pub(super) pinned_tops: crate::el::virtual_list::PinnedSlot<f32>,
     pub(super) pad_start: f32,
     pub(super) pad_end: f32,
     pub(super) horizontal: bool,
@@ -51,7 +51,7 @@ pub(super) fn can_reuse_item(
 
 impl ListPlan {
     pub(super) fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
-        self.pinned_header.into_iter().chain(self.range.clone())
+        self.pinned_headers.into_iter_owned().chain(self.range.clone())
     }
 
     pub(super) fn can_reuse_row(&self, nodes: &[Node], taffy: &LayoutEngine, key: &str, row_i: usize) -> bool {
@@ -59,10 +59,11 @@ impl ListPlan {
         if !subtree_taffy_live(nodes, taffy, rs..re) {
             return false;
         }
-        if self.pinned_header == Some(row_i) {
+        if let Some(ppos) = self.pinned_headers.position(row_i) {
+            let pinned_top = self.pinned_tops.as_slice()[ppos];
             !nodes[rs].in_flow()
                 && taffy.style(nodes[rs].taffy).inset().top
-                    == taffy::style::LengthPercentageAuto::length(self.pinned_top)
+                    == taffy::style::LengthPercentageAuto::length(pinned_top)
         } else {
             nodes[rs].in_flow()
         }
@@ -175,7 +176,7 @@ pub(super) fn move_slice(
             copy.clear_run_layout();
             copy
         } else {
-            let mut n = if slot.has_table_overflow() {
+            let mut n = if slot.has_table_overflow() || slot.glide_layout().is_some() {
                 has_input = true;
                 Node::clone_moved(slot)
             } else {
@@ -402,7 +403,7 @@ impl EmitCtx<'_> {
                         }
                         let parent_row = matches!(list_style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
 
-                        let mut row_slots = Vec::with_capacity(plan.range.len() + usize::from(plan.pinned_header.is_some()));
+                        let mut row_slots = Vec::with_capacity(plan.range.len() + plan.pinned_headers.len());
                         let mut any_row_dirty = false;
                         let no_built_rows = plan.built_rows.is_empty();
                         let mounted_iter = plan.mounted_indices();

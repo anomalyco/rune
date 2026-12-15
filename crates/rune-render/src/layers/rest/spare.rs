@@ -190,6 +190,7 @@ impl Layers {
             .saturating_add(vec_cap_bytes(&self.pending_scroll_fade_blurs))
             .saturating_add(vec_cap_bytes(&self.pending_drop_shadows))
             .saturating_add(vec_cap_bytes(&self.pending_backdrop_filters))
+            .saturating_add(self.effect_backdrops.heap_bytes())
             .saturating_add(vec_cap_bytes(&self.explicit_formats))
             .saturating_add(vec_cap_bytes(&self.top_scopes))
             .saturating_add(vec_cap_bytes(&self.hazards.entries))
@@ -238,7 +239,7 @@ impl Renderer {
     /// integrated-GPU spares exceeding `WARM_SPARE_TARGETS` once they pass
     /// `excess_trim_grace_frames`, compacts any surviving high-slot spares, and clears empty
     /// `LayerSlabs`. Returns `true` when at least one spare was evicted.
-    pub(crate) fn maybe_expire_aged_spares(&mut self, device: &wgpu::Device) -> bool {
+    pub(crate) fn maybe_expire_aged_spares(&mut self, device: &rune_gpu::Device) -> bool {
         let stamp = self.layers.frame_stamp;
         if self.layers.spare.is_empty() {
             return false;
@@ -268,7 +269,7 @@ impl Renderer {
 
     /// Advances retained/spare age on kept-layer and pose-only frames, running the same
     /// `(stamp & 15) == 0` spare-expiry sweep and resyncing CPU leases when spares evict.
-    pub(crate) fn tick_retained_age_and_expire_spares(&mut self, device: &wgpu::Device) {
+    pub(crate) fn tick_retained_age_and_expire_spares(&mut self, device: &rune_gpu::Device) {
         self.layers.tick_retained_age();
         if self.maybe_expire_aged_spares(device) {
             self.sync_layers_and_staging_gauges();

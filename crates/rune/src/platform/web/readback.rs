@@ -3,7 +3,7 @@
 
 use std::{cell::{Cell, RefCell}, rc::Rc, time::Duration};
 use wasm_bindgen::JsCast;
-use winit::event_loop::EventLoopProxy;
+use rune_window::event_loop::EventLoopProxy;
 use crate::time::Instant;
 use super::{Wake, gpu::GpuSide};
 
@@ -15,7 +15,7 @@ pub(super) struct Readback {
     /// The canvas's format is RGBA (the CPU paints BGRA).
     pub(super) rgba: bool,
     /// Present only on backends whose `map_async` needs explicit `Device::poll` (WebGL2).
-    pub(super) poll_device: Option<wgpu::Device>,
+    pub(super) poll_device: Option<rune_gpu::Device>,
 }
 
 impl Readback {
@@ -26,7 +26,7 @@ impl Readback {
         let buffer = Rc::new(buffer.into_inner());
         let done = Rc::new(Cell::new(false));
         let state = PageOnly((buffer.clone(), done.clone()));
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+        buffer.slice(..).map_async(rune_gpu::MapMode::Read, move |result| {
             let PageOnly((mapped, mark_done)) = &state;
             mark_done.set(true);
             if result.is_err() {
@@ -110,11 +110,11 @@ pub(super) fn when_done(side: &GpuSide, proxy: &EventLoopProxy<Wake>, event: Wak
 /// objects only transition to `SIGNALED` across browser turns, and polling on rAF stays
 /// phase-locked to display vsync instead of drifting on a fixed timer). Stops as soon as `flag`
 /// flips, is dropped, the device reports an error, or `deadline` passes.
-pub(super) fn poll_until_done(device: wgpu::Device, flag: &Rc<Cell<bool>>, deadline: Instant) {
+pub(super) fn poll_until_done(device: rune_gpu::Device, flag: &Rc<Cell<bool>>, deadline: Instant) {
     use super::web_math::handover_machine::{GlSyncPoll, GlSyncPollEffect, GlSyncPollEvent};
 
     struct PollLoop {
-        device: wgpu::Device,
+        device: rune_gpu::Device,
         weak: std::rc::Weak<Cell<bool>>,
         seq: RefCell<crate::machine::Seq>,
         state: RefCell<GlSyncPoll>,
@@ -156,7 +156,7 @@ pub(super) fn poll_until_done(device: wgpu::Device, flag: &Rc<Cell<bool>>, deadl
                     }
                 }
                 GlSyncPollEffect::PollDevice { attempt } => {
-                    let device_error = lp.device.poll(wgpu::PollType::Poll).is_err();
+                    let device_error = lp.device.poll(rune_gpu::PollType::Poll).is_err();
                     let completed = lp.weak.upgrade().is_none_or(|flag| flag.get());
                     let eff = lp.state.borrow_mut().step(
                         &mut lp.seq.borrow_mut(),

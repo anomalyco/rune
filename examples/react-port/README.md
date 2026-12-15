@@ -34,7 +34,7 @@ cargo run -p react-port -- --scene loaded  --snap target/react-port-loaded.png
 cargo run -p react-port -- --scene error   --snap target/react-port-error.png
 cargo run -p react-port -- --scene modal   --snap target/react-port-modal.png
 
-# Inspect the element & AccessKit tree headlessly
+# Inspect the element & accessibility tree headlessly
 cargo run -p react-port -- --scene modal --tree target/react-port-modal.json
 
 # Run the headless Testing Library-style integration suite

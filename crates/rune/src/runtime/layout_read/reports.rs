@@ -387,7 +387,9 @@ impl RuntimeCore {
             if let Some(&drawn) = self.paint.drawn.get(i)
                 && !self.subtree_exiting(i)
             {
-                wrote |= live.set(drawn);
+                // A read-only measurement has no follower to repaint. An
+                // unrelated pending live value must not keep a settled frame awake.
+                wrote |= live.set(drawn) && live.source.has_active_subscribers();
             }
         }
         self.sync_captured_drawn_rects_latest();
@@ -400,7 +402,7 @@ impl RuntimeCore {
                 .get()
                 .and_then(|h| h.reveal_caret.as_ref())
             {
-                wrote |= live.set(rect);
+                wrote |= live.set(rect) && live.source.has_active_subscribers();
             }
         }
         wrote && self.live_pending()

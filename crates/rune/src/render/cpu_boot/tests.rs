@@ -22,7 +22,7 @@ fn rect(bounds: [f32; 4], fill: [f32; 4], clip: [f32; 4]) -> Instance {
 }
 
 fn render_gpu_bgra(gpu: &Gpu, instances: &[Instance], size: (u32, u32), clear: [f32; 4]) -> Vec<u8> {
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(true);
     let mut atlas = Atlas::new();

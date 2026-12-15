@@ -21,6 +21,9 @@ pub(super) fn same_focus(
         tab_always,
         order,
         group,
+        group_axis,
+        group_wrap,
+        on_group_move,
         directional,
         selected,
         reveal_selected,
@@ -37,6 +40,7 @@ pub(super) fn same_focus(
         ring_except,
         default,
         press_on_return,
+        press_on_space_release,
         highlight,
         fill,
         border,
@@ -65,6 +69,9 @@ pub(super) fn same_focus(
         && a.tab_always == *tab_always
         && a.order == *order
         && a.group == *group
+        && a.group_axis == *group_axis
+        && a.group_wrap == *group_wrap
+        && a.on_group_move.is_some() == on_group_move.is_some()
         && a.directional == *directional
         && a.selected == *selected
         && a.reveal_selected == *reveal_selected
@@ -81,6 +88,7 @@ pub(super) fn same_focus(
         && a.ring_except == *ring_except
         && a.default == *default
         && a.press_on_return == *press_on_return
+        && a.press_on_space_release == *press_on_space_release
         && a.highlight == *highlight
         && a.fill == *fill
         && a.border == *border
@@ -330,6 +338,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_visible,
         on_intersection,
         on_mount,
+        on_unmount,
         drawn_rect,
         reveal_caret,
         on_scroll_offset,
@@ -446,6 +455,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             _ => false,
         }
         && a.on_mount.is_some() == on_mount.is_some()
+        && a.on_unmount.is_some() == on_unmount.is_some()
         && match (&a.drawn_rect, drawn_rect) {
             (None, None) => true,
             (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),

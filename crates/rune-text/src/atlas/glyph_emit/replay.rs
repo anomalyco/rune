@@ -1,0 +1,314 @@
+//! Inline `BrokenParagraph` glyph-mask replay (`SIMP-3`), replacing the out-of-band `GlyphCache`.
+//!
+//! Each `BrokenParagraph` with `<= 32,768` visible glyphs carries its `16 B` [`BrokenGlyph`] pen
+//! geometry, `8 B` `Cell<PackedMask>` atlas-mask slots, and `104 B` `Cell<MaskEpochStamp>` inline.
+//! Warm frames replay directly out of `BrokenParagraph` with zero `HashMap` lookups, zero `Weak`
+//! handles, and 0-ULP parity with [`TextSystem::glyphs_in_lines`].
+
+use std::cell::Cell;
+use std::ops::Range;
+
+use super::{Face, Placed, atlas_quad, first_line_in_band, place};
+use crate::engine::breaker::{
+    MASK_COLOR, MASK_EMPTY, MASK_PLACED, MaskEpochStamp, PackedMask,
+};
+use crate::*;
+
+#[inline]
+fn copy_page_gens(atlas: &Atlas) -> [u64; 8] {
+    let mut out = [0u64; 8];
+    let cur = atlas.page_gens();
+    out[..cur.len()].copy_from_slice(&cur);
+    out
+}
+
+impl TextSystem {
+    /// [`Self::glyphs_in_band`] using inline [`BrokenParagraph`] glyph-mask slots so unchanged
+    /// paragraphs replay bit-for-bit without re-walking clusters or hashing `Atlas::map`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn glyphs_in_band_cached(
+        &mut self,
+        layout: &Rc<BrokenParagraph>,
+        origin: [f32; 2],
+        k: f32,
+        bytes: bool,
+        band: Range<f32>,
+        out: &mut Vec<GlyphQuad>,
+    ) {
+        let lo = first_line_in_band(layout, band.start);
+        let mut hi = lo;
+        while layout
+            .get(hi)
+            .is_some_and(|l| l.metrics().block_min_coord <= band.end)
+        {
+            hi += 1;
+        }
+        self.glyphs_in_lines_cached(layout, lo..hi, origin, k, bytes, out);
+    }
+
+    /// Like [`Self::glyphs_in_band_cached`], emitting only the visual lines in `line_range`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn glyphs_in_lines_cached(
+        &mut self,
+        layout: &Rc<BrokenParagraph>,
+        line_range: Range<usize>,
+        origin: [f32; 2],
+        k: f32,
+        bytes: bool,
+        out: &mut Vec<GlyphQuad>,
+    ) {
+        let end = line_range.end.min(layout.len());
+        let start = line_range.start.min(end);
+        if start >= end {
+            return;
+        }
+        if !layout.has_inline_glyphs()
+            || self.glyph_effect.is_some()
+            || self.emit == outline::Emit::Outline
+        {
+            return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
+        }
+
+        let skia = self.direct_write();
+        let apple = self.glyph_key_tag(skia);
+        let owner_id = self.atlas.owner_id;
+        let k_bits = k.to_bits();
+        let frame = self.frame_counter;
+
+        let mut stamp = layout.mask_stamp.get();
+        // A raster factor in motion changes every frame: stream directly until zoom rests,
+        // preserving existing resting masks without churn.
+        if stamp.owner_id == owner_id
+            && stamp.k_bits != 0
+            && stamp.k_bits != k_bits
+            && stamp.apple == apple
+            && frame.wrapping_sub(stamp.last_k_frame) <= 1
+        {
+            return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
+        }
+
+        let masks = layout.glyph_masks.as_slice();
+        if stamp.owner_id != owner_id || stamp.k_bits != k_bits || stamp.apple != apple {
+            if stamp.owner_id != 0 {
+                for slot in masks {
+                    slot.set(PackedMask::UNKNOWN);
+                }
+            }
+            stamp = MaskEpochStamp {
+                page_gens: copy_page_gens(&self.atlas),
+                owner_id,
+                atlas_clock: self.atlas.clock,
+                global_clock: self.atlas.global_clock(),
+                color_epoch: self.color_epoch,
+                k_bits,
+                last_k_frame: frame,
+                apple,
+                page_mask: 0,
+            };
+        } else {
+            stamp.last_k_frame = frame;
+            if stamp.color_epoch != self.color_epoch {
+                stamp.color_epoch = self.color_epoch;
+                for slot in masks {
+                    if slot.get().state() == MASK_COLOR {
+                        slot.set(PackedMask::UNKNOWN);
+                    }
+                }
+            }
+            if stamp.atlas_clock != self.atlas.clock {
+                invalidate_stale_pages(&mut stamp, masks, &self.atlas);
+            }
+        }
+
+        let quarters = self.quarter_pens();
+        let glyphs = layout.broken_glyphs.as_slice();
+        let runs = layout.broken_runs.as_slice();
+        let shaped = &layout.shaped;
+        let mut cursor = 0usize;
+
+        for li in start..end {
+            let (g_start, g_end) = layout.line_glyph_ranges[li];
+            let g_start_u = g_start as usize;
+            let g_end_u = g_end as usize;
+            if g_start_u >= g_end_u {
+                continue;
+            }
+            #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+            if self.glyph_effect.is_none() {
+                let mut gi = g_start_u;
+                while gi < g_end_u {
+                    let rm_idx = glyphs[gi].run_meta;
+                    let meta = runs[rm_idx as usize];
+                    let srun = &shaped.runs[meta.run_index as usize];
+                    let sf = &shaped.faces[srun.face_id as usize];
+                    if crate::fonts::platform_face::is_blob(sf.blob.id()) {
+                        let face = Face {
+                            font: crate::fonts::blob::FontData::new(sf.blob.clone(), sf.index),
+                            size: srun.font_size,
+                            coords_key: meta.coords_key,
+                            skew: if sf.synthesis.skew().is_some() { SYNTHETIC_OBLIQUE } else { 0 },
+                            bold: srun.synth_bold,
+                            baseline: meta.baseline,
+                        };
+                        let mut reqs: Vec<(u32, f32)> = Vec::new();
+                        while gi < g_end_u && glyphs[gi].run_meta == rm_idx {
+                            let g = glyphs[gi];
+                            let x = if k == 1.0 { origin[0] + g.pen_x } else { origin[0] + g.pen_x * k };
+                            reqs.push((layout.inline_glyph_id(gi), x));
+                            gi += 1;
+                        }
+                        self.prewarm_platform_glyphs(&face, k, &reqs);
+                    } else {
+                        gi += 1;
+                    }
+                }
+            }
+
+            let mut cur_run: Option<u16> = None;
+            let mut baseline = 0.0_f32;
+            let mut size = 0.0_f32;
+            let mut cur_face: Option<Face> = None;
+
+            for gi in g_start_u..g_end_u {
+                if stamp.atlas_clock != self.atlas.clock {
+                    invalidate_stale_pages(&mut stamp, masks, &self.atlas);
+                }
+                let g = glyphs[gi];
+                if cur_run != Some(g.run_meta) {
+                    let meta = runs[g.run_meta as usize];
+                    let srun = &shaped.runs[meta.run_index as usize];
+                    cur_run = Some(g.run_meta);
+                    baseline = (origin[1] + meta.baseline * k).round();
+                    size = srun.font_size * k;
+                    cur_face = None;
+                }
+                let at = if k == 1.0 {
+                    [origin[0] + g.pen_x, baseline + g.y]
+                } else {
+                    [origin[0] + g.pen_x * k, baseline + g.y * k]
+                };
+                let ink = if self.ink_spans.is_empty() {
+                    0
+                } else {
+                    self.ink_at(g.byte, &mut cursor)
+                };
+                let out_byte = if bytes { g.byte } else { 0 };
+                let pm = masks[gi].get();
+                let state = pm.state();
+                if state == MASK_COLOR {
+                    let c = pm.unpack_color();
+                    self.touch_color_glyph(c.index);
+                    #[cfg(test)]
+                    {
+                        self.color_replays += 1;
+                    }
+                    out.push(c.quad(at[0], at[1], self.glide, ink, out_byte));
+                    continue;
+                }
+                let ([fx, fy], sub) = place(at, size, self.glide, quarters);
+                let inks = if skia { self.windows.inks() } else { self.apple.inks() };
+                let bucket = inks.get(ink as usize).or(inks.first()).copied().unwrap_or(0);
+                if let Some(bs_key) = PackedMask::bucket_sub_key(bucket, sub)
+                    && pm.matches_bucket_sub(bs_key)
+                {
+                    if state == MASK_PLACED {
+                        let mask = pm.unpack_atlas();
+                        self.atlas.touch_mask(mask);
+                        out.push(atlas_quad(mask, fx, fy, ink, out_byte));
+                        continue;
+                    }
+                    if state == MASK_EMPTY {
+                        continue;
+                    }
+                }
+                let meta = runs[g.run_meta as usize];
+                let face = cur_face.get_or_insert_with(|| {
+                    let srun = &shaped.runs[meta.run_index as usize];
+                    let sf = &shaped.faces[srun.face_id as usize];
+                    Face {
+                        font: crate::fonts::blob::FontData::new(sf.blob.clone(), sf.index),
+                        size: srun.font_size,
+                        coords_key: meta.coords_key,
+                        skew: if sf.synthesis.skew().is_some() { SYNTHETIC_OBLIQUE } else { 0 },
+                        bold: srun.synth_bold,
+                        baseline: meta.baseline,
+                    }
+                });
+                let coords = shaped.run_coords(meta.run_index as usize);
+                let gid = layout.inline_glyph_id(gi);
+                let placed = self.push_glyph(face, coords, gid, at, k, ink, out_byte, out);
+                if stamp.atlas_clock != self.atlas.clock {
+                    invalidate_stale_pages(&mut stamp, masks, &self.atlas);
+                }
+                match placed {
+                    Placed::Atlas(mask, sub) => match PackedMask::pack_atlas(mask, sub, bucket) {
+                        Some(packed) => {
+                            masks[gi].set(packed);
+                            let p = usize::from(mask.page);
+                            if p < MAX_OVERFLOW_PAGES {
+                                stamp.page_gens[p] = self.atlas.page_gen(u16::from(mask.page));
+                                stamp.page_mask |= 1u8 << p;
+                            }
+                        }
+                        None => masks[gi].set(PackedMask::UNKNOWN),
+                    },
+                    Placed::Empty(sub) => match PackedMask::pack_empty(sub, bucket) {
+                        Some(packed) => masks[gi].set(packed),
+                        None => masks[gi].set(PackedMask::UNKNOWN),
+                    },
+                    Placed::Color(c) => match PackedMask::pack_color(c) {
+                        Some(packed) => masks[gi].set(packed),
+                        None => masks[gi].set(PackedMask::UNKNOWN),
+                    },
+                    Placed::Other => masks[gi].set(PackedMask::UNKNOWN),
+                }
+            }
+        }
+        layout.mask_stamp.set(stamp);
+    }
+}
+
+/// Invalidates only cached inline masks on evicted atlas pages (preserving 100% of placements on
+/// surviving pages, empty glyphs, and color glyphs), falling back to full monochrome invalidation
+/// only when `Atlas::global_clock()` advances.
+#[cold]
+#[inline(never)]
+fn invalidate_stale_pages(stamp: &mut MaskEpochStamp, masks: &[Cell<PackedMask>], atlas: &Atlas) {
+    stamp.atlas_clock = atlas.clock;
+    let global = atlas.global_clock();
+    if stamp.global_clock != global {
+        stamp.global_clock = global;
+        stamp.page_gens = copy_page_gens(atlas);
+        stamp.page_mask = 0;
+        for slot in masks {
+            if slot.get().state() != MASK_COLOR {
+                slot.set(PackedMask::UNKNOWN);
+            }
+        }
+        return;
+    }
+    let current = copy_page_gens(atlas);
+    let mut evicted_mask = 0u8;
+    for (p, &cur_gen) in current.iter().enumerate().take(MAX_OVERFLOW_PAGES) {
+        let bit = 1u8 << p;
+        if (stamp.page_mask & bit) != 0 && stamp.page_gens[p] != cur_gen {
+            evicted_mask |= bit;
+        }
+    }
+    stamp.page_gens = current;
+    if evicted_mask == 0 {
+        return;
+    }
+    for slot in masks {
+        let pm = slot.get();
+        if pm.state() == MASK_PLACED {
+            let p = pm.page();
+            if usize::from(p) < MAX_OVERFLOW_PAGES && (evicted_mask & (1u8 << p)) != 0 {
+                slot.set(PackedMask::UNKNOWN);
+            }
+        }
+    }
+    stamp.page_mask &= !evicted_mask;
+}

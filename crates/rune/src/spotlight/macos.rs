@@ -9,16 +9,14 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::Cell;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use block2::RcBlock;
 use objc2::rc::{Allocated, Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{MainThreadMarker, class, msg_send, sel};
-use objc2_app_kit::NSApplication;
 use objc2_foundation::{NSArray, NSData, NSError, NSString, NSURL};
 
 use super::queue::{Completion, Op, SerialQueue, Step};
@@ -46,31 +44,6 @@ unsafe impl Sync for CoreSpotlight {}
 
 static CORESPOTLIGHT: OnceLock<Option<CoreSpotlight>> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-
-thread_local! {
-    /// The delegate class Rune added `application:continueUserActivity:restorationHandler:` to.
-    static HOOKED: Cell<*const AnyClass> = const { Cell::new(std::ptr::null()) };
-}
-
-unsafe extern "C" {
-    fn class_addMethod(
-        class: *const AnyClass,
-        selector: Sel,
-        implementation: *const c_void,
-        types: *const c_char,
-    ) -> Bool;
-}
-
-/// Objective-C runtime type encoding for
-/// `- (BOOL)application:(NSApplication *)app continueUserActivity:(NSUserActivity *)activity restorationHandler:(void (^)(NSArray *))handler`.
-/// `BOOL` is `bool` (`B`) on Apple Silicon and `signed char` (`c`) on Intel.
-pub(super) const fn continue_user_activity_type_encoding() -> &'static CStr {
-    if cfg!(target_arch = "aarch64") {
-        c"B@:@@@?"
-    } else {
-        c"c@:@@@?"
-    }
-}
 
 unsafe fn read_nsstring_symbol(handle: *mut c_void, name: &CStr) -> Option<String> {
     // SAFETY: `handle` came from a successful `dlopen`; `name` is a NUL-terminated C string.
@@ -476,19 +449,11 @@ pub(super) fn extract_spotlight_id_from_user_activity(activity: &AnyObject) -> O
     })
 }
 
-extern "C" fn continue_user_activity(
-    _self: *mut AnyObject,
-    _cmd: Sel,
-    _application: *mut AnyObject,
-    user_activity: *mut AnyObject,
-    _restoration_handler: *mut AnyObject,
-) -> Bool {
+fn handle_continue_user_activity(activity: &AnyObject) -> bool {
     if !ACTIVE.load(Ordering::Acquire) {
-        return Bool::NO;
+        return false;
     }
-    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: AppKit passes a live `NSUserActivity` or nil on the main thread.
-        let activity = unsafe { user_activity.as_ref() }?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let id = extract_spotlight_id_from_user_activity(activity)?;
         Some(crate::open_url::incoming::receive_spotlight_open(id))
     }))
@@ -496,63 +461,25 @@ extern "C" fn continue_user_activity(
         eprintln!("rune: spotlight continueUserActivity handler panicked");
         Some(false)
     })
-    .unwrap_or(false);
-    Bool::new(handled)
+    .unwrap_or(false)
 }
 
 /// Whether the current `NSApplication` delegate already implements
 /// `application:continueUserActivity:restorationHandler:` from outside Rune.
 pub(crate) fn delegate_handled_elsewhere() -> bool {
-    let Some(mtm) = MainThreadMarker::new() else { return false };
-    let app = NSApplication::sharedApplication(mtm);
-    let selector = sel!(application:continueUserActivity:restorationHandler:);
-    // SAFETY: main-thread AppKit delegate query.
-    unsafe {
-        let delegate: *mut AnyObject = msg_send![&app, delegate];
-        let Some(delegate) = delegate.as_ref() else { return false };
-        let class = delegate.class();
-        if HOOKED.with(|hooked| std::ptr::eq(hooked.get(), class)) {
-            return false;
-        }
-        let responds: Bool = msg_send![delegate, respondsToSelector: selector];
-        responds.as_bool()
-    }
+    winit::platform::macos::has_foreign_continue_user_activity_delegate()
 }
 
-/// Adds `application:continueUserActivity:restorationHandler:` to winit's application delegate
-/// class once (when not already implemented) and marks Spotlight routing active. Main thread only.
+/// Registers Spotlight routing directly on `RuneApplicationDelegate` (when no foreign delegate
+/// owns `application:continueUserActivity:restorationHandler:`). Main thread only.
 pub(crate) fn install_delegate() -> bool {
-    let Some(mtm) = MainThreadMarker::new() else { return false };
-    let app = NSApplication::sharedApplication(mtm);
-    let selector = sel!(application:continueUserActivity:restorationHandler:);
-    // SAFETY: AppKit calls and ObjC runtime class mutation on the main thread. The added IMP
-    // matches AppKit's `application:continueUserActivity:restorationHandler:` ABI.
-    unsafe {
-        let delegate: *mut AnyObject = msg_send![&app, delegate];
-        let Some(delegate) = delegate.as_ref() else { return false };
-        let class = delegate.class();
-        if !HOOKED.with(|hooked| std::ptr::eq(hooked.get(), class)) {
-            let answers: Bool = msg_send![delegate, respondsToSelector: selector];
-            if answers.as_bool() {
-                return false;
-            }
-            let types = continue_user_activity_type_encoding();
-            let imp = continue_user_activity
-                as extern "C" fn(
-                    *mut AnyObject,
-                    Sel,
-                    *mut AnyObject,
-                    *mut AnyObject,
-                    *mut AnyObject,
-                ) -> Bool;
-            if !class_addMethod(class, selector, imp as *const c_void, types.as_ptr()).as_bool() {
-                eprintln!("rune: could not add continueUserActivity handler to the app delegate");
-                return false;
-            }
-            HOOKED.with(|hooked| hooked.set(class));
-            // AppKit caches which optional methods its delegate answers when it is set.
-            let _: () = msg_send![&app, setDelegate: delegate];
-        }
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    if !winit::platform::macos::set_continue_user_activity_handler(Some(
+        handle_continue_user_activity,
+    )) {
+        return false;
     }
     ACTIVE.store(true, Ordering::Release);
     true
@@ -561,6 +488,7 @@ pub(crate) fn install_delegate() -> bool {
 /// Deactivates Rune's `continueUserActivity` routing when no window listens for Spotlight opens.
 pub(crate) fn remove_delegate() {
     ACTIVE.store(false, Ordering::Release);
+    let _ = winit::platform::macos::set_continue_user_activity_handler(None);
 }
 
 #[cfg(test)]

@@ -593,7 +593,7 @@ impl<S: 'static> crate::App<S> {
     /// calling [`Self::vsync`] later clears this override. On desktop, `RUNE_PRESENT_MODE` and
     /// `RUNE_VSYNC` override builder settings (`RUNE_PRESENT_MODE` > `RUNE_VSYNC` > builder).
     #[inline]
-    pub fn present_mode(mut self, mode: wgpu::PresentMode) -> Self {
+    pub fn present_mode(mut self, mode: rune_gpu::PresentMode) -> Self {
         set_present_mode_fields(&mut self.present_mode, &mut self.vsync, mode);
         self
     }
@@ -781,14 +781,14 @@ fn apply_runtime_core_config(
 
 #[inline(never)]
 fn set_present_mode_fields(
-    present_mode: &mut Option<wgpu::PresentMode>,
+    present_mode: &mut Option<rune_gpu::PresentMode>,
     vsync: &mut bool,
-    mode: wgpu::PresentMode,
+    mode: rune_gpu::PresentMode,
 ) {
     *present_mode = Some(mode);
     *vsync = !matches!(
         mode,
-        wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+        rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate
     );
 }
 

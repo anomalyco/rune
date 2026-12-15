@@ -42,7 +42,7 @@ pub(super) struct InitStepperGpu {
     pub(super) alpha: Option<AlphaSurface>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) gpu_timer: Option<GpuTimer>,
-    pub(super) target_format: wgpu::TextureFormat,
+    pub(super) target_format: rune_gpu::TextureFormat,
     pub(super) prev_layer_allocations: u64,
 }
 
@@ -66,15 +66,15 @@ pub(super) fn validate_existing_gpu(config: &HeadlessStepperConfig, gpu: &Gpu) -
 pub(super) fn create_headless_gpu_and_renderer(
     gpu_sink: Option<&GpuSinkDriver>,
     config: &HeadlessStepperConfig,
-    comp_features: wgpu::Features,
+    comp_features: rune_gpu::Features,
     has_comp: bool,
 ) -> Result<(Arc<Gpu>, Renderer), String> {
     let plan = resolve_stepper_capture_plan(gpu_sink, config.pixel_format, None);
     #[cfg(not(target_arch = "wasm32"))]
     let features = if config.gpu_timestamps && has_comp {
         comp_features
-            | wgpu::Features::TIMESTAMP_QUERY
-            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+            | rune_gpu::Features::TIMESTAMP_QUERY
+            | rune_gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
     } else {
         comp_features
     };
@@ -204,7 +204,7 @@ pub(super) fn drop_sinks_core(
     gpu_sink: &mut Option<GpuSinkDriver>,
     frame_sink: &mut Option<Box<dyn FrameSink>>,
     frame_sink_used: bool,
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
 ) {
     if !sink_failed {
         if let Some(driver) = gpu_sink.take() {
@@ -224,7 +224,7 @@ pub(super) fn finish_sinks_core(
     gpu_sink: Option<GpuSinkDriver>,
     frame_sink: Option<Box<dyn FrameSink>>,
     frame_sink_used: bool,
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
 ) -> Result<(), String> {
     if failed {
         return Ok(());
@@ -243,7 +243,7 @@ pub(super) fn finish_sinks_core(
 #[inline(never)]
 pub(super) fn decode_rgba_frame_core(
     raw: &[u8],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     premultiplied: bool,
     width: u32,
     height: u32,
@@ -255,7 +255,7 @@ pub(super) fn decode_rgba_frame_core(
 #[inline(never)]
 pub(super) fn decode_linear_rgba_frame_core(
     raw: &[u8],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     width: u32,
     height: u32,
 ) -> LinearRgbaFrame {
@@ -275,7 +275,7 @@ pub(super) fn resize_stepper_core(
     hp: &mut u32,
     target: &mut Offscreen,
     alpha: &mut Option<AlphaSurface>,
-    target_format: wgpu::TextureFormat,
+    target_format: rune_gpu::TextureFormat,
     gpu_sink: &mut Option<GpuSinkDriver>,
     has_frame_sink: bool,
     sink_failed: &mut bool,
@@ -347,8 +347,8 @@ pub(super) fn export_timings_json_core(
 
 #[inline(never)]
 pub(super) fn make_target_core(
-    device: &wgpu::Device,
-    target_format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    target_format: rune_gpu::TextureFormat,
     gpu_sink: Option<&GpuSinkDriver>,
     has_frame_sink: bool,
     shutter_active: bool,

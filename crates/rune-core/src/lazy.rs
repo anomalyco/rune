@@ -185,6 +185,7 @@ impl<T, E> fmt::Debug for LazyCompleter<T, E> {
 /// deadline / backoff timer phase, and optional [`Waker`] + off-thread completion mailbox.
 pub struct LazySlot<T, E = String> {
     options: LazyOptions,
+    retry_if: Option<fn(&E) -> bool>,
     next_gen: u64,
     state: LazyState<T, LazyError<E>>,
     phase: Phase,
@@ -211,6 +212,7 @@ impl<T, E> LazySlot<T, E> {
     fn create(options: LazyOptions, waker: Option<Waker>) -> Self {
         Self {
             options,
+            retry_if: None,
             next_gen: 0,
             state: LazyState::Idle,
             phase: Phase::Settled,
@@ -219,6 +221,27 @@ impl<T, E> LazySlot<T, E> {
                 inner: Mutex::new(Mailbox { pending: None, waker }),
             }),
         }
+    }
+
+    /// Configures a predicate determining whether a [`LazyError::Load`] failure is eligible for
+    /// automatic retry backoff.
+    ///
+    /// When `predicate(&err)` returns `false`, the slot skips automatic retry backoff and settles
+    /// immediately to [`LazyState::Failed(LazyError::Load(err))`] even when
+    /// `options.max_retries > 0`. Deadline timeouts ([`LazyError::TimedOut`]) always remain
+    /// eligible for automatic retries while retries remain.
+    pub const fn with_retry_if(mut self, predicate: fn(&E) -> bool) -> Self {
+        self.retry_if = Some(predicate);
+        self
+    }
+
+    /// Replaces or clears the predicate determining whether [`LazyError::Load`] failures are
+    /// eligible for automatic retry backoff.
+    ///
+    /// Passing `None` restores the default behavior where every load error follows
+    /// `options.max_retries`.
+    pub fn set_retry_if(&mut self, predicate: Option<fn(&E) -> bool>) {
+        self.retry_if = predicate;
     }
 
     /// Attaches or replaces the [`Waker`] invoked once when the slot transitions out of
@@ -458,7 +481,7 @@ impl<T, E> LazySlot<T, E> {
         }
         match self.phase {
             Phase::InFlight { deadline: Some(_), retries_used, .. } if timed_out => {
-                self.settle_failure(LazyError::TimedOut, now, retries_used, true, false)
+                self.settle_failure(LazyError::TimedOut, now, retries_used, true, false, true)
             }
             Phase::Backoff { retry_at, retries_used } if now >= retry_at => {
                 self.start_attempt(now, retries_used)
@@ -543,13 +566,17 @@ impl<T, E> LazySlot<T, E> {
                 };
                 LazyStep { changed: true, effects }
             }
-            Err(err) => self.settle_failure(
-                LazyError::Load(err),
-                now,
-                retries_used,
-                had_timer,
-                already_woken,
-            ),
+            Err(err) => {
+                let allow_retry = self.retry_if.is_none_or(|pred| pred(&err));
+                self.settle_failure(
+                    LazyError::Load(err),
+                    now,
+                    retries_used,
+                    had_timer,
+                    already_woken,
+                    allow_retry,
+                )
+            }
         }
     }
 
@@ -560,8 +587,9 @@ impl<T, E> LazySlot<T, E> {
         retries_used: u32,
         had_timer: bool,
         already_woken: bool,
+        allow_retry: bool,
     ) -> LazyStep {
-        if retries_used < self.options.max_retries {
+        if allow_retry && retries_used < self.options.max_retries {
             let next_retry = retries_used + 1;
             let backoff = self.options.backoff_for(next_retry);
             drop(err);

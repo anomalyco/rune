@@ -469,6 +469,17 @@ pub(super) fn compile(
     compile_with_hooks(shared, stage, layout, stage_index, points, wgsl_compiler_hooks())
 }
 
+pub(super) fn compile_direct(
+    shared: &Shared,
+    shader: &ShaderModule,
+    point: Point<'_>,
+    layout: &LayoutRaw,
+    stage_index: usize,
+    points: bool,
+) -> Result<Compiled, CompileError> {
+    compile_shader_with_hooks(shared, shader, point, layout, stage_index, points, wgsl_compiler_hooks())
+}
+
 pub(super) fn compile_with_hooks(
     shared: &Shared,
     stage: &Stage<'_>,
@@ -477,13 +488,25 @@ pub(super) fn compile_with_hooks(
     points: bool,
     hooks: Option<&WgslCompilerHooks>,
 ) -> Result<Compiled, CompileError> {
-    let resources = &layout.stages[stage_index];
     let Some(shader) = stage.module.as_custom::<ShaderModule>() else {
         return Err(CompileError::validation("shader module does not belong to Rune's Metal backend"));
     };
+    let point = Point { kind: stage.kind, entry: stage.entry, constants: stage.constants };
+    compile_shader_with_hooks(shared, shader, point, layout, stage_index, points, hooks)
+}
+
+fn compile_shader_with_hooks(
+    shared: &Shared,
+    shader: &ShaderModule,
+    point: Point<'_>,
+    layout: &LayoutRaw,
+    stage_index: usize,
+    points: bool,
+    hooks: Option<&WgslCompilerHooks>,
+) -> Result<Compiled, CompileError> {
+    let resources = &layout.stages[stage_index];
     match shader {
         ShaderModule::Naga(ir) => {
-            let point = Point { kind: stage.kind, entry: stage.entry, constants: stage.constants };
             if !layout.has_binding_arrays() {
                 let key = builtin::key(ir, &point, resources, points);
                 if let Some(compiled) = builtin::find(shared, &key) {
@@ -502,11 +525,11 @@ pub(super) fn compile_with_hooks(
             if resources.sizes_buffer.is_some() {
                 return Err(CompileError::internal("a precompiled library can't read storage buffers' sizes"));
             }
-            let (name, workgroup) = match stage.entry {
+            let (name, workgroup) = match point.entry {
                 Some(name) => entries.iter().find(|(n, _)| n == name).ok_or_else(|| CompileError::internal(format!("no entry point {name}")))?,
                 None => match entries.as_slice() {
                     [entry] => entry,
-                    _ => return Err(CompileError::internal(format!("no single {:?} entry point", stage.kind))),
+                    _ => return Err(CompileError::internal(format!("no single {:?} entry point", point.kind))),
                 },
             };
             let function = function(library, name).map_err(CompileError::internal)?;

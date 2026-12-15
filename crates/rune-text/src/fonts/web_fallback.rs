@@ -6,7 +6,8 @@
 
 use std::ops::Range;
 
-use parley::{FontFamilyName, GenericFamily};
+use crate::fonts::css::FontFamilyName;
+use crate::fonts::locale::GenericFamily;
 
 /// Internal synthetic family appended to every web stack so runs no loaded SFNT face covers
 /// delegate cleanly to the browser's font stack (`platform_face`).
@@ -249,20 +250,18 @@ impl PlatformFamilyScope {
 /// Builds `layout` from Parley's `RangedBuilder`, scoping the resolved browser CSS family stacks
 /// on `wasm32` so runs delegated to `platform_face` inherit the exact requested sans, mono, or
 /// named browser/system font families.
+/// Runs `f` with the resolved browser CSS family scope installed on `wasm32` (`web-browser`).
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")), allow(unused_variables))]
-pub(crate) fn build_layout_into(
-    builder: parley::RangedBuilder<'_, crate::Ink>,
-    layout: &mut parley::Layout<crate::Ink>,
+pub(crate) fn with_platform_family_scope<R>(
     text: &str,
-    byte_order: bool,
-    no_wrap_analysis: bool,
     sans: &[FontFamilyName<'_>],
     mono: &[FontFamilyName<'_>],
     mono_style: bool,
     spans: &[crate::Span],
     span_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
-) {
+    f: impl FnOnce() -> R,
+) -> R {
     #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     {
         let default_css = format_css_family_stack(sans, mono_style);
@@ -291,21 +290,11 @@ pub(crate) fn build_layout_into(
             overrides.push((range.clone(), format_css_family_stack(stack, is_mono)));
         }
         let scope = PlatformFamilyScope::new(text, default_css, overrides);
-        crate::fonts::platform_face::with_family_scope(scope, || {
-            parley_engine::with_byte_order_ltr(byte_order, || {
-                parley_engine::with_no_wrap_analysis(no_wrap_analysis, || {
-                    builder.build_into(layout, text);
-                });
-            });
-        });
+        crate::fonts::platform_face::with_family_scope(scope, f)
     }
     #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
     {
-        parley_engine::with_byte_order_ltr(byte_order, || {
-            parley_engine::with_no_wrap_analysis(no_wrap_analysis, || {
-                builder.build_into(layout, text);
-            });
-        });
+        f()
     }
 }
 

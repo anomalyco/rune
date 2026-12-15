@@ -1,4 +1,4 @@
-use parley::layout::Affinity;
+use crate::Affinity;
 use rune_core::color::Color;
 
 use super::*;

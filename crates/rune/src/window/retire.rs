@@ -143,12 +143,12 @@ impl Retire<Weak<Gpu>> {
             self.clear();
             return;
         }
-        match rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll) {
-            Ok(wgpu::PollStatus::Poll) => {
+        match rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll) {
+            Ok(rune_gpu::PollStatus::Poll) => {
                 let done = Arc::new(AtomicBool::new(false));
                 let flag = done.clone();
                 gpu.queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
-                if matches!(rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll), Ok(wgpu::PollStatus::QueueEmpty) | Err(_))
+                if matches!(rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll), Ok(rune_gpu::PollStatus::QueueEmpty) | Err(_))
                     || done.load(Ordering::Acquire)
                 {
                     self.clear();
@@ -156,7 +156,7 @@ impl Retire<Weak<Gpu>> {
                     self.step(RetireEvent::Busy { gpu: Arc::downgrade(gpu), done, now });
                 }
             }
-            Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded) | Err(_) => {
+            Ok(rune_gpu::PollStatus::QueueEmpty | rune_gpu::PollStatus::WaitSucceeded) | Err(_) => {
                 self.clear();
             }
         }
@@ -183,8 +183,8 @@ impl Retire<Weak<Gpu>> {
                         return true;
                     };
                     let still_busy = matches!(
-                        rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll),
-                        Ok(wgpu::PollStatus::Poll)
+                        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll),
+                        Ok(rune_gpu::PollStatus::Poll)
                     ) && !done.load(Ordering::Acquire);
                     drop(gpu);
                     if still_busy && self.is_active() {
@@ -219,7 +219,7 @@ impl Retire<Weak<Gpu>> {
         // when recyclable oversized chunks are in flight; ordinary Windows/Linux surfaces skip
         // pre-trim polling to avoid the 4-9 ms Iris Xe post-poll penalty.
         if !all && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight()) {
-            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
         }
         renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
         renderer.core.sync_atlas_used_rows(&rt.text.atlas);
@@ -268,7 +268,7 @@ impl Retire<Weak<Gpu>> {
         if !gpu.is_lost()
             && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight())
         {
-            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
         }
         renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
         renderer.core.sync_atlas_used_rows(&rt.text.atlas);
@@ -284,7 +284,7 @@ impl Retire<Weak<Gpu>> {
                 dropped_resources,
             )
         {
-            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
         }
         republish_residency(renderer, rt, detail, Some(after))
     }
@@ -319,7 +319,7 @@ impl Retire<Weak<Gpu>> {
                 dropped_resources,
             )
         {
-            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
         }
         republish_residency(renderer, rt, detail, Some(after))
     }

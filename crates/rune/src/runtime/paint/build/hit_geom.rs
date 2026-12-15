@@ -38,7 +38,7 @@ impl RuntimeCore {
                 if !self.node_hit_geom_same(prev, i, any_turned) {
                     return true;
                 }
-            } else if node.text_spec().is_some_and(|t| !t.cold.links.is_empty())
+            } else if node.text_spec().is_some_and(|t| !t.cold.links.is_empty() || t.cold.on_hover_offset.is_some())
                 && (!same_f32_4(self.paint.drawn[i], prev.drawn[i])
                     || self.paint.drawn_scale_at(i).to_bits() != prev.drawn_scale_at(i).to_bits())
             {

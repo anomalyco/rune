@@ -6,20 +6,20 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use parley::fontique::Blob;
+use crate::fonts::blob::FontBlob as Blob;
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 
 #[repr(C)]
 struct Owner {
     vtable: *const IUnknown_Vtbl,
     refs: AtomicU32,
-    _blob: Blob<u8>,
+    _blob: Blob,
 }
 
 static VTABLE: IUnknown_Vtbl = IUnknown_Vtbl { QueryInterface: query_interface, AddRef: add_ref, Release: release };
 
 /// An `IUnknown` holding `blob` until DirectWrite and Rune both let it go.
-pub(super) fn new(blob: Blob<u8>) -> IUnknown {
+pub(super) fn new(blob: Blob) -> IUnknown {
     let owner = Box::new(Owner { vtable: &VTABLE, refs: AtomicU32::new(1), _blob: blob });
     // SAFETY: `Owner` starts with an IUnknown vtable and its one reference moves to the result.
     unsafe { IUnknown::from_raw(Box::into_raw(owner).cast()) }

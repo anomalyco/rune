@@ -121,23 +121,32 @@ impl requests::ScrollTables {
 }
 
 impl RuntimeCore {
-    /// Whether node `i`'s soft-clip fade ramps apply on this frame: always unless
-    /// `VisualCold::clip_fade_while_moving` gates them on a descendant in `i`'s subtree animating
-    /// `prop::OFFSET` or `prop::PRESENCE`.
-    pub(in crate::runtime) fn clip_fade_active(&self, i: usize) -> bool {
-        if !self.tree.nodes[i].vis.cold.get().is_some_and(|vc| vc.clip_fade_while_moving) {
-            return true;
+    /// Fade the clipped part of a growth card as its enclosing row folds.
+    /// Other motion-gated masks follow descendant translation and presence.
+    pub(super) fn motion_fade(&self, i: usize, f: [f32; 4], r: [f32; 4], k: f32) -> [f32; 4] {
+        let n = &self.tree.nodes[i];
+        if !n.vis.cold.get().is_some_and(|vc| vc.clip_fade_while_moving) {
+            return f;
+        }
+        if let Some([inset, _]) = n.vis.growth_card {
+            let hidden = n.local.h * k - (r[3] - r[1]);
+            // Independently rounded resting edges can lose a pixel. Keep
+            // that last pixel of fade only at the enclosing fold's edge.
+            let at_edge = || n.parent()
+                .and_then(|p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]).growth_bottom)
+                .is_some_and(|bottom| (bottom - inset * k - r[3]).abs() < 0.5);
+            let depth = if k > 0.0 && hidden > 0.0 && (hidden > 1.0 || at_edge()) { hidden / k } else { 0.0 };
+            // Side fades still protect wide content at rest.
+            return [f[0], f[1], f[2], f[3].clamp(-depth, depth)];
         }
         let store = self.scene.store();
-        if store.active_len() == 0 {
-            return false;
-        }
-        (i + 1..self.tree.nodes.len())
+        if store.active_len() > 0 && (i + 1..self.tree.nodes.len())
             .take_while(|&j| self.tree.nodes[j].parent().is_some_and(|p| p >= i))
             .any(|j| {
                 let id = self.tree.nodes[j].id;
                 store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::PRESENCE)
             })
+        { f } else { [0.0; 4] }
     }
 
     /// Node `i`'s own soft-clip widths `f` (points) as a device-pixel fade and the rect its ramps
@@ -145,7 +154,7 @@ impl RuntimeCore {
     /// the ramp starts outside `r` so the edge itself only partly fades. `bottom` is the
     /// presented bottom edge (see `stuck_offset`).
     pub(in crate::runtime) fn scroll_edge_fade(&self, i: usize, f: [f32; 4], r: [f32; 4], k: f32, bottom: f32) -> ([f32; 4], [f32; 4]) {
-        let f = if self.clip_fade_active(i) { f } else { [0.0; 4] };
+        let f = self.motion_fade(i, f, r, k);
         let n = &self.tree.nodes[i];
         let stuck = if n.scroll_edges.fade > 0.0 && n.scroll.is_some() { self.stuck_offset(i, bottom) } else { None };
         self.scroll.edge_fade(n, f, r, k, stuck)
@@ -161,7 +170,7 @@ impl RuntimeCore {
         k: f32,
         bottom: f32,
     ) -> ([f32; 4], [f32; 4], Option<([crate::render::ScrollFadeBlurEdge; 4], [f32; 4], [f32; 4])>) {
-        let f = if self.clip_fade_active(i) { f } else { [0.0; 4] };
+        let f = self.motion_fade(i, f, r, k);
         let n = &self.tree.nodes[i];
         let stuck = if n.scroll_edges.fade > 0.0 && n.scroll.is_some() { self.stuck_offset(i, bottom) } else { None };
         let allow_blur = !self.host.system_reduced_transparency;

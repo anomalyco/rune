@@ -450,3 +450,12 @@ fn metal_log_tracks_scanout_cadence_and_gated_completed_present_times() {
     assert_eq!(sc.missed_over_1p5x, 1);
     assert_eq!(sc.metal_skipped_drawables, 1);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_wake_main_signals_shared_source_from_any_thread() {
+    super::metal::wake_main();
+    std::thread::spawn(super::metal::wake_main)
+        .join()
+        .expect("wake_main from worker thread must not panic");
+}

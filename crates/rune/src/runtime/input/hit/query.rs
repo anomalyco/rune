@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use super::grid::conservative_turned_bbox;
 use super::packed::{
     HIT_CHECK_CURSOR, HIT_EXPLICIT_CURSOR, HIT_HAS_SLANT, HIT_HAS_TURN, HIT_HOVER_BELOW,
-    HIT_LIVE_ALLOWED, HIT_MAY_BE_SELECTABLE, HIT_PRIMARY_TARGET, HitEntry,
+    HIT_LINK_ONLY_PRIMARY, HIT_LIVE_ALLOWED, HIT_MAY_BE_SELECTABLE, HIT_PRIMARY_TARGET, HitEntry,
 };
 use super::*;
 
@@ -404,40 +404,42 @@ impl RuntimeCore {
             || (n.text().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i))
     }
 
-    /// Whether node `i` is a live, allowed primary input target (selectable text included).
+    /// Whether node `i` is a live, allowed primary input target at `(x, y)`.
     #[inline]
-    fn is_primary_target(&self, i: usize) -> bool {
-        !self.subtree_exiting(i)
-            && self.allowed(i)
-            && (self.is_primary_target_without_selectable(i) || self.is_selectable(i))
+    fn is_primary_target_at(&self, i: usize, x: f32, y: f32) -> bool {
+        if self.subtree_exiting(i) || !self.allowed(i) { return false; }
+        if self.is_link_only_primary_text(i) {
+            return !self.node_disabled(i) && self.link_at(i, x, y).is_some();
+        }
+        self.is_primary_target_without_selectable(i) || self.is_selectable(i)
     }
 
-    /// Fast packed primary-target query: skips `is_selectable` completely on non-selectable nodes
-    /// and rechecks dynamic `is_selectable(i)` live whenever only [`HIT_MAY_BE_SELECTABLE`] is set.
+    /// Fast packed primary-target query: skips `is_selectable` and `link_at` on regular primary
+    /// nodes and rechecks them live only for `HIT_MAY_BE_SELECTABLE` / `HIT_LINK_ONLY_PRIMARY`.
     #[inline]
     fn find_packed_primary_hit_at(&self, x: f32, y: f32, reject_hover_below: bool) -> Option<usize> {
         let check_exit = !self.scene.exiting().is_empty();
         let check_modal = self.kbd.modal_scope.is_some();
         let forbid = if reject_hover_below { HIT_HOVER_BELOW } else { 0 };
-        const PRIMARY_OR_SEL: u16 = HIT_PRIMARY_TARGET | HIT_MAY_BE_SELECTABLE;
+        const PRIMARY_MASK: u16 = HIT_PRIMARY_TARGET | HIT_MAY_BE_SELECTABLE | HIT_LINK_ONLY_PRIMARY;
         self.find_packed_hit_at(x, y, |e| {
             if (e.flags & HIT_LIVE_ALLOWED) == 0
                 || (e.flags & forbid) != 0
-                || (e.flags & PRIMARY_OR_SEL) == 0
+                || (e.flags & PRIMARY_MASK) == 0
                 || e.node_idx == u32::MAX
                 || !self.hit_entry_contains(e, x, y)
             {
                 return None;
             }
             let i = e.node_idx as usize;
-            if check_exit && self.subtree_exiting(i) {
-                return None;
-            }
-            if check_modal && !self.kbd.modal_member(i) {
-                return None;
-            }
-            if (e.flags & HIT_PRIMARY_TARGET) == 0 && !self.is_selectable(i) {
-                return None;
+            if check_exit && self.subtree_exiting(i) { return None; }
+            if check_modal && !self.kbd.modal_member(i) { return None; }
+            if (e.flags & HIT_PRIMARY_TARGET) == 0 {
+                if (e.flags & HIT_LINK_ONLY_PRIMARY) != 0 {
+                    if self.link_at(i, x, y).is_none() { return None; }
+                } else if !self.is_selectable(i) {
+                    return None;
+                }
             }
             Some(i)
         })
@@ -451,7 +453,7 @@ impl RuntimeCore {
         self.find_hit_at(x, y, |id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
-            self.is_primary_target(i).then_some(i)
+            self.is_primary_target_at(i, x, y).then_some(i)
         })
     }
 
@@ -731,7 +733,7 @@ impl RuntimeCore {
     /// `top` is the `top_hover_hit` at `(x, y)`.
     pub(in crate::runtime) fn hover_target(&self, top: Option<usize>, x: f32, y: f32) -> Option<usize> {
         let top = top?;
-        let i = if !self.tree.nodes[top].focus.hover_below && self.is_primary_target(top) {
+        let i = if !self.tree.nodes[top].focus.hover_below && self.is_primary_target_at(top, x, y) {
             top
         } else if !self.paint.has_active_retained_layers() {
             self.find_packed_primary_hit_at(x, y, true)?
@@ -739,7 +741,7 @@ impl RuntimeCore {
             self.find_hit_at(x, y, |id, r| {
                 if !self.hit_contains(id, r, x, y) { return None; }
                 let i = *self.tree.node_index.get(&id)?;
-                (!self.tree.nodes[i].focus.hover_below && self.is_primary_target(i)).then_some(i)
+                (!self.tree.nodes[i].focus.hover_below && self.is_primary_target_at(i, x, y)).then_some(i)
             })?
         };
         let h = self.resolve_selectable_target(i, x, y);

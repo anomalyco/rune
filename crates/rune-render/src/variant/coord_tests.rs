@@ -12,7 +12,7 @@ use super::{PinnedCoordinator, PinnedKey, PinnedWork, PublishOutcome, SubmitOutc
 fn concurrent_renderers_same_key_compile_once_on_one_worker_and_share_result() {
     let coord = Arc::new(PinnedCoordinator::<Vec<Option<usize>>>::new());
     let cache = Arc::new(Mutex::new(Vec::<(PinnedKey, Vec<Option<usize>>)>::new()));
-    let key = PinnedKey { format: wgpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
 
     let compile_calls = Arc::new(AtomicUsize::new(0));
     let flush_calls = Arc::new(AtomicUsize::new(0));
@@ -131,7 +131,7 @@ fn concurrent_submit_barrier_race_compiles_once_without_deadlock() {
     const RENDERERS: usize = 8;
     let coord = Arc::new(PinnedCoordinator::<Vec<Option<usize>>>::new());
     let cache = Arc::new(Mutex::new(Option::<Vec<Option<usize>>>::None));
-    let key = PinnedKey { format: wgpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
     let compile_calls = Arc::new(AtomicUsize::new(0));
     let worker_ids = Arc::new(Mutex::new(Vec::<ThreadId>::new()));
     let barrier = Arc::new(Barrier::new(RENDERERS));
@@ -193,7 +193,7 @@ fn concurrent_submit_barrier_race_compiles_once_without_deadlock() {
 #[test]
 fn dropping_first_waiter_keeps_shared_build_running_for_second_waiter() {
     let coord = Arc::new(PinnedCoordinator::<Vec<Option<usize>>>::new());
-    let key = PinnedKey { format: wgpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let cancelled_during_build = Arc::new(AtomicBool::new(false));
@@ -252,7 +252,7 @@ fn dropping_all_waiters_cancels_shared_build_and_joins_worker() {
     }
 
     let coord = Arc::new(PinnedCoordinator::<Vec<Option<usize>>>::new());
-    let key = PinnedKey { format: wgpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
     let (started_tx, started_rx) = mpsc::channel();
     let built_slots = Arc::new(AtomicUsize::new(0));
     let flush_called = Arc::new(AtomicBool::new(false));
@@ -312,8 +312,8 @@ fn dropping_all_waiters_cancels_shared_build_and_joins_worker() {
 #[test]
 fn distinct_formats_serialize_onto_single_worker_thread() {
     let coord = Arc::new(PinnedCoordinator::<Vec<Option<usize>>>::new());
-    let key_a = PinnedKey { format: wgpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
-    let key_b = PinnedKey { format: wgpu::TextureFormat::Rgba16Float, precompiled: false };
+    let key_a = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let key_b = PinnedKey { format: rune_gpu::TextureFormat::Rgba16Float, precompiled: false };
 
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -391,8 +391,8 @@ fn cancelling_queued_job_drops_work_without_running_on_worker() {
     }
 
     let coord = Arc::new(PinnedCoordinator::<Vec<Option<usize>>>::new());
-    let key_a = PinnedKey { format: wgpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
-    let key_b = PinnedKey { format: wgpu::TextureFormat::Rgba16Float, precompiled: false };
+    let key_a = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let key_b = PinnedKey { format: rune_gpu::TextureFormat::Rgba16Float, precompiled: false };
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
 
@@ -453,8 +453,8 @@ fn cancelling_queued_job_drops_work_without_running_on_worker() {
 #[test]
 fn shared_worker_panic_aborts_active_and_queued_waiters_without_hanging() {
     let coord = Arc::new(PinnedCoordinator::<Vec<Option<usize>>>::new());
-    let key_a = PinnedKey { format: wgpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
-    let key_b = PinnedKey { format: wgpu::TextureFormat::Rgba16Float, precompiled: false };
+    let key_a = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let key_b = PinnedKey { format: rune_gpu::TextureFormat::Rgba16Float, precompiled: false };
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
 
@@ -513,8 +513,8 @@ fn shutdown_cancels_active_and_queued_jobs_and_rejects_new_submissions() {
     }
 
     let coord = Arc::new(PinnedCoordinator::<Vec<Option<usize>>>::new());
-    let key_a = PinnedKey { format: wgpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
-    let key_b = PinnedKey { format: wgpu::TextureFormat::Rgba16Float, precompiled: false };
+    let key_a = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let key_b = PinnedKey { format: rune_gpu::TextureFormat::Rgba16Float, precompiled: false };
     let (started_tx, started_rx) = mpsc::channel();
     let exited = Arc::new(AtomicBool::new(false));
     let ran_b = Arc::new(AtomicBool::new(false));
@@ -593,7 +593,7 @@ fn eviction_during_publish_rejects_write_aborts_waiters_and_drops_handles_outsid
     }
 
     let coord = Arc::new(PinnedCoordinator::<TrackedHandle>::new());
-    let key = PinnedKey { format: wgpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
 
     let evicted = Arc::new(AtomicBool::new(false));
     let dropped_under_lock = Arc::new(AtomicBool::new(false));

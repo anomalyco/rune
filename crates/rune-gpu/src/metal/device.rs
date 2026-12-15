@@ -52,6 +52,9 @@ pub(super) mod fault {
 /// The device, its one queue, the event every command buffer signals on completion, and the
 /// submission state behind it.
 pub(crate) struct Shared {
+    pub(crate) key: crate::types::DeviceKey,
+    pub(crate) error_gen: AtomicU64,
+    pub(crate) error_hub: Arc<crate::error_hub::ErrorHub>,
     pub(super) device: Obj<dyn MTLDevice>,
     pub(super) queue: Obj<dyn MTLCommandQueue>,
     pub(super) event: Obj<dyn MTLSharedEvent>,
@@ -95,7 +98,7 @@ pub(crate) struct Shared {
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
     /// Bind groups, textures, and render pipelines alive, likewise.
-    bind_groups: Arc<AtomicIsize>,
+    pub(super) bind_groups: Arc<AtomicIsize>,
     pub(super) textures: Arc<AtomicIsize>,
     pub(super) render_pipelines: Arc<AtomicIsize>,
     /// Encoders that made a command buffer not yet submitted or dropped. While none has, every
@@ -220,7 +223,22 @@ impl Shared {
     /// else to `Device::on_uncaptured_error`'s handler, else as a panic, as wgpu's default
     /// handler does.
     pub(super) fn report(&self, filter: wgpu::ErrorFilter, message: String) {
+        self.error_gen.fetch_add(1, Ordering::AcqRel);
         if self.capture_error(filter, message.clone()) { return }
+        let hub_err = match filter {
+            wgpu::ErrorFilter::Validation => crate::types::Error::Validation {
+                source: Box::new(std::io::Error::other(message.clone())),
+                description: message.clone(),
+            },
+            wgpu::ErrorFilter::OutOfMemory => crate::types::Error::OutOfMemory {
+                source: Box::new(std::io::Error::other(message.clone())),
+            },
+            wgpu::ErrorFilter::Internal => crate::types::Error::Internal {
+                source: Box::new(std::io::Error::other(message.clone())),
+                description: message.clone(),
+            },
+        };
+        if self.error_hub.try_capture_or_dispatch(hub_err) { return }
         let handler = self.uncaptured.lock().clone();
         match handler {
             Some(Uncaptured(handler)) => handler(error(filter, message)),
@@ -233,8 +251,20 @@ impl Shared {
     pub(super) fn record_lost(&self, st: &mut State, reason: wgpu::DeviceLostReason, message: String) -> bool {
         let mut lost = self.lost.lock();
         if lost.message.is_some() { return false }
+        self.error_gen.fetch_add(1, Ordering::AcqRel);
         lost.reason = reason;
         lost.message = Some(message.clone());
+        let hub_reason = match reason {
+            wgpu::DeviceLostReason::Destroyed => crate::types::DeviceLostReason::Destroyed,
+            wgpu::DeviceLostReason::Unknown => crate::types::DeviceLostReason::Unknown,
+        };
+        let hub = Arc::clone(&self.error_hub);
+        let hub_msg = message.clone();
+        // P1-6: enqueue ErrorHub device-lost delivery at priority 0 so hardware loss during
+        // command-buffer retirement (`pop_completed`) fires `ErrorHub` strictly outside locks.
+        st.callbacks.push_front((0, Callback::Done(Box::new(move || {
+            hub.mark_lost_now(hub_reason, hub_msg);
+        }))));
         if let Some(f) = lost.callback.take() {
             st.callbacks.push_front((0, Callback::Lost(f, reason, message)));
         }
@@ -385,7 +415,7 @@ impl Shared {
     /// O(1) driver-reported total bytes currently allocated by this `MTLDevice`
     /// (`-[MTLDevice currentAllocatedSize]`), or `None` on OS versions without the selector.
     pub(crate) fn current_allocated_size(&self) -> Option<u64> {
-        let raw: &ProtocolObject<dyn MTLDevice> = &*self.device;
+        let raw: &ProtocolObject<dyn MTLDevice> = &self.device;
         (objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
             && device_class_responds_to(raw, objc2::sel!(currentAllocatedSize)))
         .then(|| raw.currentAllocatedSize() as u64)
@@ -457,8 +487,8 @@ impl Shared {
 
 pub(crate) struct MetalDevice {
     pub(crate) shared: Arc<Shared>,
-    features: wgpu::Features,
-    limits: wgpu::Limits,
+    pub(super) features: wgpu::Features,
+    pub(super) limits: wgpu::Limits,
 }
 super::shader::debug_stub!(Shared, MetalDevice);
 

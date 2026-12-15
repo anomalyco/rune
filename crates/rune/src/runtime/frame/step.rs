@@ -358,7 +358,7 @@ impl RuntimeCore {
                 for queued in std::mem::take(&mut self.frame.queue) {
                     if !matches!(
                         queued.action,
-                        Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..)
+                        Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..) | Action::TextHoverOffset(..)
                     ) {
                         self.frame.queue.push_queued(queued);
                         continue;
@@ -686,7 +686,7 @@ impl RuntimeCore {
             && !self.needs_commit()
             && !self.commit.relayout
             && !self.text.async_fallbacks_ready();
-        let mut animating = self.step_motion(app, dt, instant_scroll);
+        let mut animating = self.step_motion(app, dt, instant_scroll, commits0 == 0 || instant_scroll);
         let mut extra_anim =
             live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();
         if self.paint.has_presenter() {
@@ -699,7 +699,7 @@ impl RuntimeCore {
         self.paint.fast.frame_pixels_candidate = false;
         self.paint.fast.frame_active_shape_candidate = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
-            animating |= self.step_motion(app, 0.0, true);
+            animating |= self.step_motion(app, 0.0, true, true);
         }
         self.motion.or_non_text_fill_animating(prev_non_text_fill);
         if tx.cold().is_some_and(|cold| !cold.highlight_reads.is_empty()) {

@@ -37,6 +37,11 @@ mod document;
 pub(crate) mod editor;
 #[cfg(test)]
 mod editor_tests;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "android/host/first_frame.rs"]
+mod host_first_frame;
+#[cfg(test)]
+mod first_frame_tests;
 #[cfg(test)]
 mod frame_hooks_tests;
 pub(crate) mod haptics;

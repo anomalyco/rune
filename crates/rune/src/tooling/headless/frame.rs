@@ -182,7 +182,7 @@ pub(super) struct FrameShot {
 /// needs GPU rendering mid-run. Left `None` for `--tree`-only structure runs.
 pub(super) struct HeadlessGpu {
     pub(super) gpu: Arc<Gpu>,
-    pub(super) target_format: wgpu::TextureFormat,
+    pub(super) target_format: rune_gpu::TextureFormat,
     pub(super) renderer: Renderer,
     pub(super) target: Offscreen,
     pub(super) readback: Option<crate::tooling::record::Readback<FrameShot>>,
@@ -197,7 +197,7 @@ impl HeadlessGpu {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_new_with_policy(
         initial_gpu: Option<Arc<Gpu>>,
-        features: wgpu::Features,
+        features: rune_gpu::Features,
         gpu_sink: Option<super::gpu_sink::GpuSinkDriver>,
         rt_srgb_blend: bool,
         size: (f32, f32),
@@ -230,7 +230,7 @@ impl HeadlessGpu {
                             return None;
                         }
                         if !allow_software_gl
-                            && gpu.backend() == wgpu::Backend::Gl
+                            && gpu.backend() == rune_gpu::Backend::Gl
                             && crate::gpu::pick::is_software_info(&gpu.adapter.get_info())
                         {
                             return None;
@@ -294,7 +294,7 @@ impl HeadlessGpu {
 }
 
 pub(super) struct PreparedGpuFrame {
-    encoder: wgpu::CommandEncoder,
+    encoder: rune_gpu::CommandEncoder,
     shot: FrameShot,
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
     gpu_frame: Option<super::gpu_sink::AcquiredGpuFrame>,
@@ -414,9 +414,10 @@ impl HeadlessLoop<'_> {
         if self.gpu.is_some() || self.cpu.is_some() {
             return Ok(());
         }
+        let has_gpu_only_comp = self.has_comp && !app.compositor_supports_cpu();
         let cpu_eligible = cfg!(feature = "cpu-boot")
             && headless_cpu_eligible(
-                self.has_comp,
+                has_gpu_only_comp,
                 false,
                 false,
                 self.args.cpu_boot.is_some(),
@@ -495,7 +496,7 @@ impl HeadlessLoop<'_> {
                     .map_err(|err| format!("CPU renderer cannot draw {} and GPU promotion failed: {err}", hard.name()))?;
             }
             if let Some(c) = self.cpu.as_deref_mut() {
-                c.paint_runtime(win.app.rt_mut())
+                c.paint_app(win.app.as_mut(), 0.0, 0.0)
                     .map_err(|why| format!("headless CPU renderer could not paint final snapshot ({})", why.name()))?;
                 #[cfg(test)]
                 super::run_pool::note_headless_raster_frame();
@@ -548,6 +549,7 @@ impl HeadlessLoop<'_> {
                     ui.set_layer_motion_blurs(ort.layer_motion_blurs());
                     ui.set_layer_drop_shadows(ort.layer_drop_shadows());
                     ui.set_backdrop_filters(ort.backdrop_filters());
+                    ui.set_effect_backdrops(ort.effect_backdrops());
                     ui.prepare_ui(&g.gpu.device, &g.gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
                     ui.draw_over(&mut encoder, view);
                 }

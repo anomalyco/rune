@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use rune::accesskit::{Live, Role};
+use rune::a11y::{Live, Role};
 use rune::{Cx, El, Env, Key, KeyEvent, Runtime, el, text};
 
 use super::*;

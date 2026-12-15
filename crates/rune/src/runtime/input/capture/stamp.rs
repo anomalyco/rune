@@ -19,6 +19,7 @@ const FLAG_HAS_HOVER_CAPTURED: u32 = 1 << 13;
 const FLAG_HAS_TINT: u32 = 1 << 14;
 const FLAG_HAS_FOCUS: u32 = 1 << 15;
 const FLAG_PRESS_VISUAL: u32 = 1 << 16;
+const FLAG_ARMED_SPACE: u32 = 1 << 17;
 /// Always set so `flags: NonZeroU32` provides a zero niche for `Option<InteractionStamp>`.
 const FLAG_PRESENT: u32 = 1 << 31;
 
@@ -98,6 +99,15 @@ impl crate::runtime::RuntimeCore {
         } else {
             false.hash(&mut hh);
         }
+        if let Some(t) = self.pointer.text_hover.active.as_deref() {
+            true.hash(&mut hh);
+            t.path.hash(&mut hh);
+            t.node_id.0.hash(&mut hh);
+            t.offset.hash(&mut hh);
+        } else {
+            false.hash(&mut hh);
+        }
+        self.kbd.armed_space.node().map(|id| id.0).hash(&mut hh);
         let focus_keyboard = self.kbd.focus.keyboard();
         let pos_opt = self.pointer.pos.map(|(x, y)| (x.to_bits(), y.to_bits()));
         let captured_opt = hash_opt(self.pointer.captured_path());
@@ -159,6 +169,9 @@ impl crate::runtime::RuntimeCore {
         if focus_opt.is_some() {
             bits |= FLAG_HAS_FOCUS;
         }
+        if self.kbd.armed_space.is_held() {
+            bits |= FLAG_ARMED_SPACE;
+        }
 
         InteractionStamp {
             hit_geom_gen: self.tree.hit_geom_gen,
@@ -192,6 +205,7 @@ impl crate::runtime::RuntimeCore {
         }
         if !now.flag(FLAG_HAS_POS)
             && !now.flag(FLAG_FOCUS_KEYBOARD)
+            && !now.flag(FLAG_ARMED_SPACE)
             && !self.pointer.captured()
             && self.pointer.active_tracks_empty()
         {

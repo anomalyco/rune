@@ -14,6 +14,7 @@ use super::*;
 mod overlay;
 mod reads;
 mod solve;
+mod text_spans;
 mod validation;
 pub(super) use solve::dirty_boundary_ancestors_to_root;
 use validation::{fixed_box_edges_ok, is_auto_or_fixed_lpa, is_fixed_lpa};
@@ -385,7 +386,7 @@ impl Measurement<'_> {
                     path,
                     old_list_idx,
                     list_subtree_end,
-                    pinned_header,
+                    pinned_headers,
                     horizontal,
                     focused,
                     pinned,
@@ -406,7 +407,7 @@ impl Measurement<'_> {
                     if *horizontal || v.horizontal {
                         return Err(Some(RemountBoundaryBlocker::Scrollport));
                     }
-                    if pinned_header.is_some() || v.sticky_headers.is_some() {
+                    if !pinned_headers.is_empty() || v.sticky_headers.is_some() {
                         return Err(Some(RemountBoundaryBlocker::InteriorHazard));
                     }
                     if focused.is_some()
@@ -741,7 +742,8 @@ impl Measurement<'_> {
             {
                 return Err(RemountBoundaryBlocker::CrossBoundary(subreason));
             }
-            if (j.is_none() || j.is_some_and(|j| j >= old_scroll_end))
+            if !a.key.is_empty()
+                && (j.is_none() || j.is_some_and(|j| j >= old_scroll_end))
                 && !deferred_keys.iter().any(|k| k == &a.key)
             {
                 deferred_keys.push(a.key.clone());

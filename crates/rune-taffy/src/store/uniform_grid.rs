@@ -427,14 +427,14 @@ pub(crate) fn uniform_track_sum(count: usize, track_sz: f32, gap: f32) -> f32 {
 }
 
 #[inline]
-pub(crate) fn align_uniform_item_axis(
+pub(crate) fn align_uniform_item_axis_pair(
     area: Line<f32>,
     align: AlignSelf,
     resolved_size: f32,
     position: Position,
     inset: Line<Option<f32>>,
     margin: Line<f32>,
-) -> f32 {
+) -> (f32, f32) {
     let area_size = (area.end - area.start).max(0.0);
     let overflows = resolved_size + margin.sum() > area_size;
     let kw = resolve_self_alignment_safety(align, overflows);
@@ -451,11 +451,13 @@ pub(crate) fn align_uniform_item_axis(
             unreachable!()
         }
     };
-    let mut start = area.start + offset;
-    if position == Position::Relative {
-        start += inset.start.or(inset.end.map(|p| -p)).unwrap_or(0.0);
-    }
-    start
+    let without_rel = area.start + offset;
+    let with_rel = if position == Position::Relative {
+        without_rel + inset.start.or(inset.end.map(|p| -p)).unwrap_or(0.0)
+    } else {
+        without_rel
+    };
+    (with_rel, without_rel)
 }
 
 #[inline(always)]

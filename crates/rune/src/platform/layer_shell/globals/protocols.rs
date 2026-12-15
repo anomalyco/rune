@@ -280,9 +280,12 @@ impl SharedGlobals {
 
     /// Returns the shared `zwp_keyboard_shortcuts_inhibit_manager_v1`, binding it at most once
     /// while advertised.
-    pub(in crate::platform::layer_shell) fn shortcuts_inhibit_manager(
+    pub(crate) fn shortcuts_inhibit_manager(
         &self,
     ) -> Option<ZwpKeyboardShortcutsInhibitManagerV1> {
+        if self.is_dead() {
+            return None;
+        }
         self.bind_singleton("zwp_keyboard_shortcuts_inhibit_manager_v1", 1, |s| {
             &mut s.shortcuts_inhibit_manager
         })
@@ -460,6 +463,17 @@ impl SharedGlobals {
 
     /// Binds a per-surface `wl_seat` on the caller's `EventQueue` (released on surface drop).
     pub(in crate::platform::layer_shell) fn bind_seat(&self, qh: &QueueHandle<State>) -> Option<WlSeat> {
+        self.bind_seat_on(qh)
+    }
+
+    /// Binds a `wl_seat` on any caller-owned `EventQueue` (released when the caller drops it).
+    pub(crate) fn bind_seat_on<D>(&self, qh: &QueueHandle<D>) -> Option<WlSeat>
+    where
+        D: wayland_client::Dispatch<WlSeat, ()> + 'static,
+    {
+        if self.is_dead() {
+            return None;
+        }
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.drain_globals_queue(&mut inner);
         let globals = inner.globals.as_ref()?;

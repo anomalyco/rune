@@ -6,9 +6,10 @@
 use std::rc::Rc;
 
 use crate::el::{
-    El, FieldMenuBuildFn, FieldMenuPickFn, InputCopyFn, InputPasteFn, InputPress, InputPressFn,
-    LinkFn, LinkFocusFn, LinkFocusHandlerFn, LinkHandlerFn, LinkHoverFn, LinkHoverHandlerFn, LinkSecondaryFn,
-    LinkSecondaryHandlerFn, PasteFn, PillPressFn, PointerPress, Tx,
+    El, FieldMenuBuildFn, FieldMenuPickFn, HoverOffsetFn, HoverOffsetHandlerFn, InputCopyFn,
+    InputPasteFn, InputPress, InputPressFn, LinkFn, LinkFocusFn, LinkFocusHandlerFn, LinkHandlerFn,
+    LinkHoverFn, LinkHoverHandlerFn, LinkSecondaryFn, LinkSecondaryHandlerFn, PasteFn, PillPressFn,
+    PointerPress, Tx,
 };
 use crate::states::{StateAccess, downcast};
 use crate::{ClipboardContent, FieldMenuContext, PopupMenu};
@@ -45,6 +46,12 @@ define_erased_handler! {
     ///
     /// Fits [`El::on_link_focus_handler`].
     "a" LinkFocusHandler(LinkFocusHandlerFn): fn(id: Option<&str>, rect: Option<[f32; 4]>, tx: &mut Tx);
+
+    /// Opaque, cheaply cloneable single-`Rc` handler with signature
+    /// `(&mut S, Option<usize>, &mut Tx)`.
+    ///
+    /// Fits [`El::on_hover_offset_handler`].
+    "a" HoverOffsetHandler(HoverOffsetHandlerFn): fn(offset: Option<usize>, tx: &mut Tx);
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
     /// `(&mut S, &ClipboardContent, &mut Tx) -> bool`.
@@ -207,6 +214,10 @@ impl El {
         /// [`El::on_link_focus`] accepting a pre-erased [`LinkFocusHandler`] without an extra `Rc`
         /// allocation. No-op when this element has no text content.
         [text_cold(LinkFocusFn)] on_link_focus_handler(handler: LinkFocusHandler) => on_link_focus;
+
+        /// [`El::on_hover_offset`] accepting a pre-erased [`HoverOffsetHandler`] without an extra
+        /// `Rc` allocation. No-op when this element has no text content.
+        [text_cold(HoverOffsetFn)] on_hover_offset_handler(handler: HoverOffsetHandler) => on_hover_offset;
 
         /// [`El::on_input_paste`] accepting a pre-erased [`InputPasteHandler`] without an extra `Rc`
         /// allocation. No-op when this element is not a [`text_input`](crate::text_input).

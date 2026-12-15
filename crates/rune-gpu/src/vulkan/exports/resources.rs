@@ -1,0 +1,497 @@
+//! Concrete zero-vtable resource handles for `vulkan::exports`.
+
+use core::fmt;
+use core::ops::{Bound, Deref, DerefMut, Range, RangeBounds};
+use std::sync::Arc;
+
+use ash::vk;
+
+use crate::error_hub::ErrorHub;
+use crate::types::{
+    BufferAddress, BufferAsyncError, BufferSize, BufferUsages, CompilationInfo, Extent3d, Label,
+    MapMode, MapRangeError, Origin3d, QueryType, TexelCopyTextureInfo, TextureAspect,
+    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+};
+
+use super::super::VulkanError;
+use super::super::descriptors::{
+    VulkanBindGroup, VulkanBindGroupLayout, VulkanPipelineLayout, VulkanSampler, VulkanTextureView,
+};
+use super::super::device::VulkanTexture;
+use super::super::pipeline::{
+    VulkanComputePipeline, VulkanPipelineCache, VulkanRenderPipeline, VulkanShaderModule,
+};
+use super::super::query::{VulkanExternalTexture, VulkanQuerySet};
+use super::super::readback::{MappedLease, MappedLeaseMut, VulkanBuffer};
+use super::command::{BindingResource, BufferBinding};
+
+pub(super) fn report_vk_error(hub: &ErrorHub, err: &VulkanError) {
+    match err {
+        VulkanError::OutOfMemory => hub.report_oom(err.to_string()),
+        VulkanError::InvalidArgument(_) | VulkanError::Unsupported(_) | VulkanError::BufferMapped => {
+            hub.report_validation(err.to_string())
+        }
+        VulkanError::DeviceLost => {
+            hub.mark_lost_now(crate::types::DeviceLostReason::Unknown, err.to_string());
+        }
+        VulkanError::Loader(_) | VulkanError::Vulkan { .. } | VulkanError::Shader(_) | VulkanError::Surface(_) => {
+            hub.report_internal(err.to_string())
+        }
+    }
+}
+
+pub(super) fn resolve_bounds<S: RangeBounds<BufferAddress>>(bounds: S, total: u64) -> Range<u64> {
+    let start = match bounds.start_bound() {
+        Bound::Included(&s) => s.min(total),
+        Bound::Excluded(&s) => s.saturating_add(1).min(total),
+        Bound::Unbounded => 0,
+    };
+    let end = match bounds.end_bound() {
+        Bound::Included(&e) => e.saturating_add(1).min(total),
+        Bound::Excluded(&e) => e.min(total),
+        Bound::Unbounded => total,
+    };
+    start..end.max(start)
+}
+
+/// Concrete infallible Vulkan buffer handle (inert when creation failed into an error scope).
+#[derive(Clone)]
+pub struct Buffer {
+    pub(crate) raw: Option<VulkanBuffer>,
+    pub(crate) hub: Arc<ErrorHub>,
+    size: u64,
+    usage: BufferUsages,
+}
+
+impl fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportBuffer")
+            .field("valid", &self.raw.is_some())
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl Buffer {
+    pub(super) fn valid(raw: VulkanBuffer, hub: Arc<ErrorHub>) -> Self {
+        let size = raw.size();
+        let usage = raw.usage();
+        Self { raw: Some(raw), hub, size, usage }
+    }
+
+    pub(super) fn invalid(hub: Arc<ErrorHub>, size: u64, usage: BufferUsages) -> Self {
+        Self { raw: None, hub, size, usage }
+    }
+
+    #[inline] #[must_use] pub fn size(&self) -> BufferAddress { self.size }
+    #[inline] #[must_use] pub fn usage(&self) -> BufferUsages { self.usage }
+    #[inline] #[must_use] pub fn raw_vulkan(&self) -> Option<&VulkanBuffer> { self.raw.as_ref() }
+
+    #[must_use]
+    pub fn slice<S: RangeBounds<BufferAddress>>(&self, bounds: S) -> BufferSlice<'_> {
+        let range = resolve_bounds(bounds, self.size);
+        BufferSlice {
+            buffer: self,
+            offset: range.start,
+            size: range.end.saturating_sub(range.start),
+        }
+    }
+
+    #[must_use]
+    pub fn as_entire_binding(&self) -> BindingResource<'_> {
+        BindingResource::Buffer(self.as_entire_buffer_binding())
+    }
+
+    #[must_use]
+    pub fn as_entire_buffer_binding(&self) -> BufferBinding<'_> {
+        BufferBinding {
+            buffer: self,
+            offset: 0,
+            size: BufferSize::new(self.size),
+        }
+    }
+
+    pub fn map_async<S: RangeBounds<BufferAddress>>(
+        &self,
+        mode: MapMode,
+        bounds: S,
+        callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + Sync + 'static,
+    ) {
+        self.slice(bounds).map_async(mode, callback);
+    }
+
+    pub fn get_mapped_range<S: RangeBounds<BufferAddress>>(
+        &self,
+        bounds: S,
+    ) -> Result<BufferView, MapRangeError> {
+        self.slice(bounds).get_mapped_range()
+    }
+
+    pub fn get_mapped_range_mut<S: RangeBounds<BufferAddress>>(
+        &self,
+        bounds: S,
+    ) -> Result<BufferViewMut, MapRangeError> {
+        self.slice(bounds).get_mapped_range_mut()
+    }
+
+    pub fn unmap(&self) {
+        if let Some(raw) = &self.raw {
+            if let Err(err) = raw.unmap() {
+                report_vk_error(&self.hub, &err);
+            }
+        }
+    }
+
+    pub fn destroy(&self) {
+        if let Some(raw) = &self.raw {
+            raw.destroy();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BufferSlice<'a> {
+    pub(crate) buffer: &'a Buffer,
+    pub(crate) offset: BufferAddress,
+    pub(crate) size: BufferAddress,
+}
+
+impl<'a> BufferSlice<'a> {
+    #[inline] #[must_use] pub fn buffer(&self) -> &'a Buffer { self.buffer }
+    #[inline] #[must_use] pub fn offset(&self) -> BufferAddress { self.offset }
+    #[inline] #[must_use] pub fn size(&self) -> BufferAddress { self.size }
+
+    pub fn map_async(
+        &self,
+        mode: MapMode,
+        callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + Sync + 'static,
+    ) {
+        let Some(raw) = &self.buffer.raw else {
+            callback(Err(BufferAsyncError));
+            return;
+        };
+        let end = self.offset.saturating_add(self.size);
+        raw.map_async_range(mode, self.offset..end, Box::new(callback));
+    }
+
+    pub fn get_mapped_range(&self) -> Result<BufferView, MapRangeError> {
+        let raw = self
+            .buffer
+            .raw
+            .as_ref()
+            .ok_or_else(|| MapRangeError("invalid Vulkan buffer".into()))?;
+        let end = self
+            .offset
+            .checked_add(self.size)
+            .ok_or_else(|| MapRangeError("buffer range overflow".into()))?;
+        let lease = raw
+            .get_mapped_range(self.offset..end)
+            .map_err(|e| MapRangeError(e.to_string()))?;
+        Ok(BufferView { lease })
+    }
+
+    pub fn get_mapped_range_mut(&self) -> Result<BufferViewMut, MapRangeError> {
+        let raw = self
+            .buffer
+            .raw
+            .as_ref()
+            .ok_or_else(|| MapRangeError("invalid Vulkan buffer".into()))?;
+        let end = self
+            .offset
+            .checked_add(self.size)
+            .ok_or_else(|| MapRangeError("buffer range overflow".into()))?;
+        let lease = raw
+            .get_mapped_range_mut(self.offset..end)
+            .map_err(|e| MapRangeError(e.to_string()))?;
+        Ok(BufferViewMut { lease })
+    }
+}
+
+pub struct BufferView {
+    lease: MappedLease,
+}
+
+impl fmt::Debug for BufferView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanBufferView").field("len", &self.lease.len()).finish()
+    }
+}
+
+impl Deref for BufferView {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.lease
+    }
+}
+
+pub struct BufferViewMut {
+    lease: MappedLeaseMut,
+}
+
+impl fmt::Debug for BufferViewMut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanBufferViewMut").field("len", &self.lease.len()).finish()
+    }
+}
+
+impl Deref for BufferViewMut {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.lease
+    }
+}
+
+impl DerefMut for BufferViewMut {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.lease
+    }
+}
+
+/// Staging write view returned by `Queue::write_buffer_with`, committing on drop.
+pub struct QueueWriteBufferView<'a> {
+    queue: &'a super::Queue,
+    buffer: &'a Buffer,
+    offset: BufferAddress,
+    bytes: Vec<u8>,
+}
+
+impl<'a> QueueWriteBufferView<'a> {
+    pub(super) fn new(queue: &'a super::Queue, buffer: &'a Buffer, offset: BufferAddress, len: usize) -> Self {
+        Self { queue, buffer, offset, bytes: vec![0u8; len] }
+    }
+}
+
+impl Deref for QueueWriteBufferView<'_> {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] { &self.bytes }
+}
+
+impl DerefMut for QueueWriteBufferView<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] { &mut self.bytes }
+}
+
+impl Drop for QueueWriteBufferView<'_> {
+    fn drop(&mut self) {
+        self.queue.write_buffer(self.buffer, self.offset, &self.bytes);
+    }
+}
+
+#[derive(Clone)]
+pub struct Texture {
+    pub(crate) raw: Option<VulkanTexture>,
+    pub(crate) hub: Arc<ErrorHub>,
+    size: Extent3d,
+    mip_level_count: u32,
+    sample_count: u32,
+    dimension: TextureDimension,
+    format: TextureFormat,
+    usage: TextureUsages,
+}
+
+impl fmt::Debug for Texture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportTexture")
+            .field("valid", &self.raw.is_some())
+            .field("size", &self.size)
+            .field("format", &self.format)
+            .finish()
+    }
+}
+
+impl Texture {
+    pub(super) fn valid(raw: VulkanTexture, hub: Arc<ErrorHub>) -> Self {
+        let size = raw.size();
+        let mip_level_count = raw.mip_level_count();
+        let sample_count = raw.sample_count();
+        let dimension = raw.dimension();
+        let format = raw.format();
+        let usage = raw.usage();
+        Self { raw: Some(raw), hub, size, mip_level_count, sample_count, dimension, format, usage }
+    }
+
+    pub(super) fn invalid(
+        hub: Arc<ErrorHub>,
+        desc: &crate::types::TextureDescriptor<Label<'_>, &[TextureFormat]>,
+    ) -> Self {
+        Self {
+            raw: None,
+            hub,
+            size: desc.size,
+            mip_level_count: desc.mip_level_count.max(1),
+            sample_count: desc.sample_count.max(1),
+            dimension: desc.dimension,
+            format: desc.format,
+            usage: desc.usage,
+        }
+    }
+
+    #[inline] #[must_use] pub fn raw_vulkan(&self) -> Option<&VulkanTexture> { self.raw.as_ref() }
+    #[inline] #[must_use] pub fn raw_vk_image(&self) -> Option<vk::Image> { self.raw.as_ref().map(VulkanTexture::raw) }
+    #[inline] #[must_use] pub fn size(&self) -> Extent3d { self.size }
+    #[inline] #[must_use] pub fn width(&self) -> u32 { self.size.width }
+    #[inline] #[must_use] pub fn height(&self) -> u32 { self.size.height }
+    #[inline] #[must_use] pub fn depth_or_array_layers(&self) -> u32 { self.size.depth_or_array_layers }
+    #[inline] #[must_use] pub fn mip_level_count(&self) -> u32 { self.mip_level_count }
+    #[inline] #[must_use] pub fn sample_count(&self) -> u32 { self.sample_count }
+    #[inline] #[must_use] pub fn dimension(&self) -> TextureDimension { self.dimension }
+    #[inline] #[must_use] pub fn format(&self) -> TextureFormat { self.format }
+    #[inline] #[must_use] pub fn usage(&self) -> TextureUsages { self.usage }
+
+    #[must_use]
+    pub fn as_image_copy(&self) -> TexelCopyTextureInfo<&Self> {
+        TexelCopyTextureInfo { texture: self, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All }
+    }
+
+    #[must_use]
+    pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> TextureView {
+        let Some(raw) = &self.raw else {
+            return TextureView { raw: None };
+        };
+        match raw.create_view(desc) {
+            Ok(v) => TextureView { raw: Some(v) },
+            Err(err) => {
+                report_vk_error(&self.hub, &err);
+                TextureView { raw: None }
+            }
+        }
+    }
+
+    pub fn destroy(&self) {
+        if let Some(raw) = &self.raw {
+            raw.destroy();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TextureView {
+    pub(crate) raw: Option<VulkanTextureView>,
+}
+impl fmt::Debug for TextureView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportTextureView").field("valid", &self.raw.is_some()).finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct Sampler {
+    pub(crate) raw: Option<VulkanSampler>,
+}
+impl fmt::Debug for Sampler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportSampler").field("valid", &self.raw.is_some()).finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct BindGroupLayout {
+    pub(crate) raw: Option<Arc<VulkanBindGroupLayout>>,
+}
+impl fmt::Debug for BindGroupLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportBindGroupLayout").field("valid", &self.raw.is_some()).finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct BindGroup {
+    pub(crate) raw: Option<VulkanBindGroup>,
+}
+impl fmt::Debug for BindGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportBindGroup").field("valid", &self.raw.is_some()).finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct PipelineLayout {
+    pub(crate) raw: Option<Arc<VulkanPipelineLayout>>,
+}
+impl fmt::Debug for PipelineLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportPipelineLayout").field("valid", &self.raw.is_some()).finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct ShaderModule {
+    pub(crate) raw: Option<Arc<VulkanShaderModule>>,
+    pub(crate) wgsl_source: Option<Arc<str>>,
+}
+impl fmt::Debug for ShaderModule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportShaderModule").field("valid", &self.raw.is_some()).finish()
+    }
+}
+impl ShaderModule {
+    pub fn get_compilation_info(&self) -> core::future::Ready<CompilationInfo> {
+        core::future::ready(CompilationInfo { messages: Vec::new() })
+    }
+}
+
+#[derive(Clone)]
+pub struct PipelineCache {
+    pub(crate) raw: Option<Arc<VulkanPipelineCache>>,
+}
+impl fmt::Debug for PipelineCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportPipelineCache").field("valid", &self.raw.is_some()).finish()
+    }
+}
+impl PipelineCache {
+    #[must_use]
+    pub fn get_data(&self) -> Option<Vec<u8>> {
+        self.raw.as_ref().and_then(|c| c.get_data().ok())
+    }
+}
+
+#[derive(Clone)]
+pub struct RenderPipeline {
+    pub(crate) raw: Option<VulkanRenderPipeline>,
+}
+impl fmt::Debug for RenderPipeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportRenderPipeline").field("valid", &self.raw.is_some()).finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct ComputePipeline {
+    pub(crate) raw: Option<VulkanComputePipeline>,
+}
+impl fmt::Debug for ComputePipeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportComputePipeline").field("valid", &self.raw.is_some()).finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct QuerySet {
+    pub(crate) raw: Option<VulkanQuerySet>,
+    pub(crate) ty: QueryType,
+    pub(crate) count: u32,
+}
+impl fmt::Debug for QuerySet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportQuerySet")
+            .field("valid", &self.raw.is_some())
+            .field("ty", &self.ty)
+            .field("count", &self.count)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct ExternalTexture {
+    pub(crate) raw: Option<VulkanExternalTexture>,
+}
+impl fmt::Debug for ExternalTexture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportExternalTexture").field("valid", &self.raw.is_some()).finish()
+    }
+}

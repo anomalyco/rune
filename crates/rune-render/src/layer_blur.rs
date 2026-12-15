@@ -26,10 +26,10 @@ const _: () = {
 
 #[derive(Clone)]
 pub struct Pipeline {
-    pub format: wgpu::TextureFormat,
-    pub pipelines: [wgpu::RenderPipeline; 5],
-    pub layout: wgpu::BindGroupLayout,
-    pub sampler: wgpu::Sampler,
+    pub format: rune_gpu::TextureFormat,
+    pub pipelines: [rune_gpu::RenderPipeline; 5],
+    pub layout: rune_gpu::BindGroupLayout,
+    pub sampler: rune_gpu::Sampler,
 }
 
 /// Bucket granularity for layer-blur intermediate textures (matches `layers::plan::BUCKET`).
@@ -91,9 +91,9 @@ fn bump_gen(generation: &mut u64) {
 /// frame uses `Mode::Reduced`) is live regardless of how many layers blur concurrently.
 #[derive(Default)]
 pub struct ScratchPool {
-    primary: Option<(rune_staging::OwnedTexture, wgpu::TextureView)>,
+    primary: Option<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
     primary_gen: u64,
-    work: Option<(rune_staging::OwnedTexture, wgpu::TextureView)>,
+    work: Option<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
     work_gen: u64,
 }
 
@@ -128,12 +128,12 @@ impl ScratchPool {
     }
 
     #[inline]
-    pub fn primary_texture(&self) -> Option<&wgpu::Texture> {
+    pub fn primary_texture(&self) -> Option<&rune_gpu::Texture> {
         self.primary.as_ref().map(|(t, _)| t.as_ref())
     }
 
     #[inline]
-    pub fn primary_view(&self) -> Option<&wgpu::TextureView> {
+    pub fn primary_view(&self) -> Option<&rune_gpu::TextureView> {
         self.primary.as_ref().map(|(_, v)| v)
     }
 
@@ -158,12 +158,12 @@ impl ScratchPool {
     }
 
     #[inline]
-    pub fn work_texture(&self) -> Option<&wgpu::Texture> {
+    pub fn work_texture(&self) -> Option<&rune_gpu::Texture> {
         self.work.as_ref().map(|(t, _)| t.as_ref())
     }
 
     #[inline]
-    pub fn work_view(&self) -> Option<&wgpu::TextureView> {
+    pub fn work_view(&self) -> Option<&rune_gpu::TextureView> {
         self.work.as_ref().map(|(_, v)| v)
     }
 
@@ -183,7 +183,7 @@ impl ScratchPool {
     /// where `invalidated` is `true` whenever `primary` or `work` was replaced or dropped.
     pub fn prepare(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         pipeline: &Pipeline,
         primary_need: [f32; 2],
         primary_cap: [u32; 2],
@@ -244,14 +244,14 @@ impl ScratchPool {
 pub struct Scratch {
     pub uniforms: [rune_staging::OwnedBuffer; 4],
     /// Pass-0 input bind group reading the owning layer `source`.
-    source_bind: wgpu::BindGroup,
+    source_bind: rune_gpu::BindGroup,
     /// Pass-1 and pass-3 input bind groups reading `ScratchPool::primary`. Cleared when the
     /// target parks or `ScratchPool` releases so dropped scratch textures are never pinned in VRAM.
-    primary_binds: Option<[wgpu::BindGroup; 2]>,
+    primary_binds: Option<[rune_gpu::BindGroup; 2]>,
     /// Generation of `ScratchPool::primary` that `primary_binds` were built against.
     primary_gen: u64,
     /// Pass-2 input bind group reading `ScratchPool::work` in `Mode::Reduced`.
-    work_bind: Option<wgpu::BindGroup>,
+    work_bind: Option<rune_gpu::BindGroup>,
     /// Generation of `ScratchPool::work` that `work_bind` was built against.
     work_gen: u64,
     pub additive: bool,
@@ -301,10 +301,10 @@ pub const MODES: [(f64, f64); 5] = [
 impl Pipeline {
     /// The pipelines for layers of `format` (`Renderer::layer_format`), reusing the per-device cache
     /// when available.
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
         super::layers::register_layer_effects();
         let precompiled = super::pipelines::cache::pass_precompiled();
-        let cache = (format != wgpu::TextureFormat::Rgba8Snorm)
+        let cache = (format != rune_gpu::TextureFormat::Rgba8Snorm)
             .then(|| super::pipelines::cache::for_device(device))
             .flatten();
         if let Some(cached) = cache.as_ref().and_then(|c| c.get_layer_blur(format, precompiled)) {
@@ -318,31 +318,31 @@ impl Pipeline {
     }
 
     /// Builds fresh layer-blur pipelines for `format` without consulting or updating the cache.
-    pub fn new_uncached(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new_uncached(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
         super::layers::register_layer_effects();
         Self::new_uncached_inner(device, format)
     }
 
     /// Internal non-registering builder wired behind `LAYER_EFFECTS_HOOK` so `breaker.rs` never
     /// statically references `register_layer_effects()` in binaries without layer effects.
-    pub(crate) fn new_uncached_inner(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    pub(crate) fn new_uncached_inner(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
+        let layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("gaussian inputs"), entries: &[
-                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                rune_gpu::BindGroupLayoutEntry { binding: 0, visibility: rune_gpu::ShaderStages::FRAGMENT,
+                    ty: rune_gpu::BindingType::Texture { sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: rune_gpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                rune_gpu::BindGroupLayoutEntry { binding: 1, visibility: rune_gpu::ShaderStages::FRAGMENT,
+                    ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering), count: None },
+                rune_gpu::BindGroupLayoutEntry { binding: 2, visibility: rune_gpu::ShaderStages::FRAGMENT,
+                    ty: rune_gpu::BindingType::Buffer { ty: rune_gpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("gaussian"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
         });
         // One pipeline per `MODES` entry: from WGSL, its `MODE` and `ADDITIVE` overrides set here; from
         // DX12 bytecode (`fragments[i]`), compiled in by regen_dxbc.
-        let make = |vertex: &wgpu::ShaderModule, fragments: &[&wgpu::ShaderModule; 5], overrides: bool| std::array::from_fn(|i| {
+        let make = |vertex: &rune_gpu::ShaderModule, fragments: &[&rune_gpu::ShaderModule; 5], overrides: bool| std::array::from_fn(|i| {
             let (mode, additive) = MODES[i];
             let constants = [(shader_consts::LAYER_BLUR_OVERRIDE_MODE, mode), (shader_consts::LAYER_BLUR_OVERRIDE_ADDITIVE, additive)];
             super::pipelines::fullscreen::fullscreen_pipeline(
@@ -359,50 +359,50 @@ impl Pipeline {
         #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
         let pipelines = precompiled.unwrap_or_else(|| {
             crate::dxbc::release_vulkan_ir_after(|| {
-                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("layer gaussian"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
+                let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("layer gaussian"), source: rune_gpu::ShaderSource::Wgsl(WGSL.into()) });
                 make(&shader, &[&shader; 5], true)
             })
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("gaussian linear taps"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
+        let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
+            label: Some("gaussian linear taps"), mag_filter: rune_gpu::FilterMode::Linear, min_filter: rune_gpu::FilterMode::Linear,
             ..Default::default()
         });
         Self { format, pipelines, layout, sampler }
     }
 
-    fn make_texture(&self, device: &wgpu::Device, label: &'static str, size: [u32; 2]) -> (rune_staging::OwnedTexture, wgpu::TextureView) {
-        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+    fn make_texture(&self, device: &rune_gpu::Device, label: &'static str, size: [u32; 2]) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some(label),
-            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: self.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         }));
         let view = texture.create_view(&Default::default());
         (texture, view)
     }
 
-    fn bind_input(&self, device: &wgpu::Device, label: &'static str, view: &wgpu::TextureView, uniform: &wgpu::Buffer) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+    fn bind_input(&self, device: &rune_gpu::Device, label: &'static str, view: &rune_gpu::TextureView, uniform: &rune_gpu::Buffer) -> rune_gpu::BindGroup {
+        device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some(label),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
+                rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(view) },
+                rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&self.sampler) },
+                rune_gpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
             ],
         })
     }
 
-    pub fn scratch(&self, device: &wgpu::Device, source: &wgpu::Texture, pool: &ScratchPool) -> Scratch {
+    pub fn scratch(&self, device: &rune_gpu::Device, source: &rune_gpu::Texture, pool: &ScratchPool) -> Scratch {
         let primary_view = pool.primary_view().expect("blur scratch pool prepared before Scratch::new");
         let input = source.create_view(&Default::default());
-        let uniforms = std::array::from_fn(|_| rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+        let uniforms = std::array::from_fn(|_| rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("gaussian taps"), size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         })));
         let source_bind = self.bind_input(device, "gaussian input", &input, &uniforms[0]);
         let primary_binds = Some([
@@ -426,10 +426,10 @@ impl Pipeline {
 
     pub fn encode(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         scratch: &Scratch,
         pool: &ScratchPool,
-        destination: &wgpu::TextureView,
+        destination: &rune_gpu::TextureView,
     ) {
         let (size, reduced) = match scratch.mode {
             Mode::Unprepared => return,
@@ -461,10 +461,10 @@ impl Pipeline {
                     size,
                 ),
             };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("layer gaussian axis"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None,
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store } })],
                 ..Default::default()
             });
             pass.set_viewport(0.0, 0.0, at[0], at[1], 0.0, 1.0);
@@ -524,7 +524,7 @@ impl Scratch {
     #[inline]
     pub fn prepare(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         pipeline: &Pipeline,
         staging: &rune_staging::Staging,
         pool: &ScratchPool,
@@ -540,7 +540,7 @@ impl Scratch {
     }
 
     #[inline]
-    fn sync_pool_bindings(&mut self, device: &wgpu::Device, pipeline: &Pipeline, pool: &ScratchPool) {
+    fn sync_pool_bindings(&mut self, device: &rune_gpu::Device, pipeline: &Pipeline, pool: &ScratchPool) {
         let want_work = matches!(self.mode, Mode::Reduced { .. });
         if self.primary_binds.is_some()
             && self.primary_gen == pool.primary_gen
@@ -556,7 +556,7 @@ impl Scratch {
     #[inline(never)]
     fn sync_pool_bindings_cold(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         pipeline: &Pipeline,
         pool: &ScratchPool,
         want_work: bool,

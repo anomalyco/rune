@@ -63,7 +63,7 @@ pub(super) struct NodeLayers<'a> {
     pub(super) p: &'a rune_motion::Presented,
     pub(super) pinh: &'a Inh,
     pub(super) pinh_clips: ([f32; 4], [f32; 4]),
-    pub(super) pcold: &'a InhCold,
+    pub(super) pcold_buf: Option<&'a InhCold>,
     pub(super) r: [f32; 4],
     pub(super) r_exact: [f32; 4],
     pub(super) radii: [f32; 4],
@@ -215,14 +215,14 @@ impl RuntimeCore {
     pub(super) fn open_node_layers(&mut self, node: NodeLayers<'_>) -> LayerScope {
         if self.paint.is_snapshot() { return self.snapshot_open_node_layers(node); }
         let NodeLayers {
-            i, s, now, p, pinh, pinh_clips, pcold, r, r_exact, radii, w, h, sc, scale_target, m,
+            i, s, now, p, pinh, pinh_clips, pcold_buf, r, r_exact, radii, w, h, sc, scale_target, m,
             base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
             additive_parent, is_flight, allow_cache, own_turn, gpu_presence_k, turned_layer_idx, node_turn, next, scale_motion, vp,
             paint_state_hash, glyph_count, clip, fade, fade_origin, rounded, isolate,
             mixed_mask_fade, layers, active_cache,
         } = node;
         let n = &self.tree.nodes[i];
-        let screen_units = n.vis.resolve_screen_units(pcold.screen_units);
+        let screen_units = n.vis.resolve_screen_units(pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).screen_units);
         let is_screen_box = n.vis.screen_box();
         let has_screen_units = screen_units.any() || is_screen_box;
         if let Some(ac) = active_cache.as_mut() {
@@ -333,7 +333,7 @@ impl RuntimeCore {
         let own_round_raw = own_round;
         let mut hit_clip = intersect(pinh_clips.0, *clip);
         if let Some((rect, _)) = own_round { hit_clip = intersect(hit_clip, rect); }
-        let (mut hit_fade, mut hit_origin) = (pcold.fade, pcold.fade_origin);
+        let (mut hit_fade, mut hit_origin) = { let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)); (pc.fade, pc.fade_origin) };
         inherit_fade(&mut hit_fade, &mut hit_origin, hit_clip, *fade_origin, *fade);
         // Strip or trim rounded masks whose corners are cleared by the rectangular clip.
         trim_round_mask(clip, rounded, true);
@@ -397,7 +397,7 @@ impl RuntimeCore {
             self.instances.push(marker);
             *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP;
         }
-        let drop_shadow_layer_idx = self.maybe_open_drop_shadow_layer(i, pcold, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
+        let drop_shadow_layer_idx = self.maybe_open_drop_shadow_layer(i, pinh, pcold_buf, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
         let n = &self.tree.nodes[i];
         let had_outer_round = rounded.is_some();
         if let Some(mask) = own_round { *rounded = Some(mask); }
@@ -533,6 +533,7 @@ impl RuntimeCore {
             if !skip_paint && visible && clip_non_empty && effective_opacity > 0.001 && slot_o > 0.001 {
                 let hole = paint_slots::push_backdrop_effect(
                     &mut self.instances,
+                    &mut self.paint.effect_backdrops,
                     (effect, mark),
                     ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
                     (*clip, *fade, *fade_origin),
@@ -627,6 +628,7 @@ impl RuntimeCore {
                     let mut h = rune_motion::Fx::default();
                     h.write_u64(paint_state_hash);
                     h.write_u64(self.paint.cache_paint_scratch[i]);
+                    let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
                     h.write_u32(pmod.group.to_bits());
                     h.write_u32(pcold.brightness.to_bits());
                     match pcold.color_matrix {

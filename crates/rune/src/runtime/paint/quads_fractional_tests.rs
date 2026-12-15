@@ -441,7 +441,7 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
         .unwrap()
         .items()
         .find_map(|it| match it {
-            parley::PositionedLayoutItem::GlyphRun(gr) => Some(gr.baseline()),
+            crate::text::PositionedItem::GlyphRun(gr) => Some(gr.baseline()),
             _ => None,
         })
         .unwrap();

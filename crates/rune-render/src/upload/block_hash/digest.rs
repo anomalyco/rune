@@ -172,7 +172,7 @@ fn diff_with_hashes_dyn(
 /// Diffs `instances` purely via per-[`BLOCK`] `hashes` (zero `Vec<Instance>` shadow), writing only
 /// changed blocks (merging contiguous changed blocks) and returning a conservative [`DiffOutcome`].
 pub fn diff_with_hashes(
-    buffer: &wgpu::Buffer,
+    buffer: &rune_gpu::Buffer,
     hashes: &mut Vec<BlockDigest>,
     scratch: &mut Vec<Instance>,
     staging: &Staging,

@@ -1,74 +1,11 @@
 //! Text field placeholders, selections, composition underlines, spellcheck markers, read-only
 //! selectable marks/selections, and carets for [`Runtime::frame_snapshot`].
 
+use super::carets::{SnapshotCaret, SnapshotCarets, flow_snapshot_caret, geometry_snapshot_caret};
 use super::custom::emit_custom_runs;
 use super::{RunDeco, emit_layout_runs};
 use super::super::*;
 use super::super::super::*;
-
-/// Snapshot-local caret geometry plus logical text-cell anchor metadata.
-#[derive(Clone, Copy)]
-pub(super) struct SnapshotCaret {
-    pub(super) rect: [f32; 4],
-    pub(super) line_index: Option<usize>,
-    pub(super) byte_offset: Option<usize>,
-    pub(super) anchor_x: Option<f32>,
-}
-
-/// Snapshot-local primary/browse and secondary carets collected for one text node (zero growth on
-/// live GPU `PaintState::extra_carets_scratch`).
-#[derive(Default)]
-pub(super) struct SnapshotCarets {
-    pub(super) primary: Option<SnapshotCaret>,
-    pub(super) secondary: Vec<SnapshotCaret>,
-}
-
-#[inline]
-fn flow_snapshot_caret(
-    flow: crate::text::TextFlow<'_>,
-    rect: [f32; 4],
-    drawn_byte: usize,
-    affinity: parley::Affinity,
-    origin_x: f32,
-    tk: f32,
-    inv_s: f32,
-) -> SnapshotCaret {
-    SnapshotCaret {
-        rect,
-        line_index: Some(flow.visual_line(drawn_byte, affinity).0),
-        byte_offset: Some(drawn_byte),
-        anchor_x: Some((origin_x + flow.caret(drawn_byte, affinity, 0.0).x0 as f32 * tk) * inv_s),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn geometry_snapshot_caret(
-    g: &[crate::el::TextGeometryLine],
-    content: &str,
-    drawn_byte: usize,
-    affinity: parley::Affinity,
-    fallback_rect: Option<[f32; 4]>,
-    style: Option<crate::CaretStyle>,
-    r: [f32; 4],
-    tk: f32,
-    s: f32,
-    inv_s: f32,
-) -> Option<SnapshotCaret> {
-    let resolved = crate::el::TextGeometryLine::caret_with_affinity(g, content, drawn_byte, affinity);
-    let rect = match resolved {
-        Some((_, c)) => crate::runtime::paint::helpers::geometry_caret_pixel_rect(r, c, tk, s, style),
-        None => fallback_rect?,
-    };
-    Some(SnapshotCaret {
-        rect,
-        line_index: resolved
-            .map(|(li, _)| li)
-            .or_else(|| crate::el::TextGeometryLine::visual_line(g, content, drawn_byte, affinity).map(|(li, _)| li)),
-        byte_offset: Some(drawn_byte),
-        anchor_x: resolved.map(|(_, c)| (r[0] + c[0] * tk * s) * inv_s),
-    })
-}
 
 /// Trims `rect_pt`'s vertical extent against recent same-scope `PaintCommand::Fill` selection or
 /// highlight rects with matching `role` and `color` on a different visual line (mirroring
@@ -137,6 +74,106 @@ fn clamp_snapshot_selection_overlap(
     }
 }
 
+/// Resolves the drawn-display UTF-8 byte range covered by visual box `boxes[box_idx]` for `a..b`,
+/// separating disjoint BiDi fragments on the same line and preserving CRLF paragraph separators.
+fn flow_box_text_bytes(
+    flow: crate::text::TextFlow<'_>,
+    boxes: &[(crate::text::BoundingBox, f32, usize)],
+    box_idx: usize,
+    a: usize,
+    b: usize,
+) -> std::ops::Range<usize> {
+    let b = b.max(a);
+    let (bb, _, line_idx) = boxes[box_idx];
+    let multi_frag = boxes.iter().enumerate().any(|(j, &(_, _, li))| j != box_idx && li == line_idx);
+    match flow {
+        crate::text::TextFlow::Single(l) => {
+            let (a, b) = crate::text::snap_range_to_clusters(l, a, b);
+            let Some(line) = l.get(line_idx) else { return a..b };
+            if multi_frag
+                && let Some(r) = crate::text::line_fragment_byte_range(l, &line, a, b, bb.x0 as f32, bb.x1 as f32)
+            {
+                return r;
+            }
+            let lr = line.text_range();
+            let s = lr.start.max(a).min(b);
+            s..lr.end.min(b).max(s)
+        }
+        crate::text::TextFlow::Columns(cl) => {
+            let (a, b) = crate::text::snap_range_to_clusters(&cl.layout, a, b);
+            let Some(line) = cl.layout.get(line_idx) else { return a..b };
+            if multi_frag {
+                let col_x = cl.column_for_line(line_idx).map_or(0.0, |c| c.x);
+                if let Some(r) = crate::text::line_fragment_byte_range(
+                    &cl.layout, &line, a, b, bb.x0 as f32 - col_x, bb.x1 as f32 - col_x,
+                ) {
+                    return r;
+                }
+            }
+            let lr = line.text_range();
+            let s = lr.start.max(a).min(b);
+            s..lr.end.min(b).max(s)
+        }
+        crate::text::TextFlow::Custom(c) => {
+            let (a, b) = crate::text::snap_custom_range(c, a, b);
+            crate::text::custom_fragment_byte_range(c, line_idx, a, b, bb.x0 as f32, bb.x1 as f32)
+        }
+        crate::text::TextFlow::Paragraphs(pl) => {
+            let n = pl.paragraphs.len();
+            let (mut lo, mut hi) = (0usize, n);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if pl.paragraph_line_offset(mid) <= line_idx { lo = mid + 1; } else { hi = mid; }
+            }
+            let Some(pi) = lo.checked_sub(1) else { return a..b };
+            let local_li = line_idx.saturating_sub(pl.paragraph_line_offset(pi));
+            let p = &pl.paragraphs[pi];
+            let piece = flow.piece_at(p.start_byte());
+            let next_start = pl.paragraphs.get(pi + 1).map(|q| q.start_byte());
+            let includes_nl = next_start.is_some() && a <= p.end_byte() && p.end_byte() < b;
+            let nl_end = next_start.map_or(p.end_byte(), |ns| ns.min(b));
+            if piece.is_blank() {
+                return p.start_byte()..if includes_nl { nl_end } else { p.end_byte() };
+            }
+            let Some(line) = p.layout.get(local_li) else { return a..b };
+            let (sa, sb) = piece
+                .clip(a, b)
+                .map(|(sa, sb)| crate::text::snap_range_to_clusters(&p.layout, sa, sb))
+                .unwrap_or_else(|| { let end = piece.shaped(p.end_byte()); (end, end) });
+            let is_nl_box = includes_nl && local_li == p.layout.len().saturating_sub(1) && (!multi_frag || {
+                let iter = boxes.iter().enumerate().filter(|&(_, &(_, _, li))| li == line_idx);
+                let extreme = if piece.flow == crate::el::Flow::Rtl {
+                    iter.min_by(|(_, x), (_, y)| x.0.x0.total_cmp(&y.0.x0)).map(|(k, _)| k)
+                } else {
+                    iter.max_by(|(_, x), (_, y)| x.0.x1.total_cmp(&y.0.x1)).map(|(k, _)| k)
+                };
+                extreme == Some(box_idx)
+            });
+            if multi_frag {
+                return match crate::text::line_fragment_byte_range(
+                    &p.layout, &line, sa, sb, bb.x0 as f32 - piece.x, bb.x1 as f32 - piece.x,
+                ) {
+                    Some(r) => {
+                        let cs = piece.content(r.start);
+                        let mut ce = piece.content(r.end).max(cs);
+                        if is_nl_box { ce = ce.max(nl_end); }
+                        cs..ce
+                    }
+                    None => if is_nl_box { p.end_byte()..nl_end } else { p.end_byte()..p.end_byte() },
+                };
+            }
+            let lr = line.text_range();
+            let cs = piece.content(lr.start.max(sa).min(sb));
+            let mut ce = piece.content(lr.end.min(sb)).max(cs);
+            if is_nl_box {
+                if sa >= sb { return p.end_byte()..nl_end; }
+                ce = ce.max(nl_end);
+            }
+            cs..ce
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_snapshot_selection_box(
     rec: &mut SnapshotRecorder,
@@ -149,6 +186,7 @@ fn push_snapshot_selection_box(
     role: &'static str,
     color: Color,
     line_idx: usize,
+    text_bytes: std::ops::Range<usize>,
 ) {
     if !selection::visibility::rect_in_clip(rect, clip) {
         return;
@@ -167,7 +205,9 @@ fn push_snapshot_selection_box(
         shape,
         color,
         text_line_index: Some(line_idx),
+        text_bytes: Some(text_bytes),
         decoration_style: None,
+        composition_target: false,
     });
 }
 
@@ -176,10 +216,13 @@ fn emit_snapshot_selection_boxes(
     rec: &mut SnapshotRecorder, flow: crate::text::TextFlow<'_>, a: usize, b: usize,
     origin: [f32; 2], tk: f32, s: f32, inv_s: f32, clip: [f32; 4],
     element_index: Option<usize>, key: &Option<Arc<str>>, hl_color: Color,
+    override_bytes: Option<std::ops::Range<usize>>,
 ) {
-    for (bb, _, line_idx) in flow.range_boxes_with_lines(a, b, true) {
+    let boxes = flow.range_boxes_with_lines(a, b, true);
+    for (bi, &(bb, _, line_idx)) in boxes.iter().enumerate() {
         let rect = selection::text_marks::pixel_rect(origin, bb, tk);
-        push_snapshot_selection_box(rec, rect, [2.0 * s * tk; 4], inv_s, clip, element_index, key, "selection", hl_color, line_idx);
+        let text_bytes = override_bytes.clone().unwrap_or_else(|| flow_box_text_bytes(flow, &boxes, bi, a, b));
+        push_snapshot_selection_box(rec, rect, [2.0 * s * tk; 4], inv_s, clip, element_index, key, "selection", hl_color, line_idx, text_bytes);
     }
 }
 
@@ -228,7 +271,7 @@ impl RuntimeCore {
         if empty_for_pl && !is_secure && !departing && pl_alpha > 0.001 {
             enum PlaceholderLayout {
                 Custom(std::rc::Rc<crate::text::CustomTextLayout>),
-                Parley(std::rc::Rc<parley::Layout<Ink>>),
+                Parley(std::rc::Rc<crate::text::BrokenParagraph>),
             }
             let (
                 pl_text,
@@ -287,7 +330,7 @@ impl RuntimeCore {
                     } else {
                         crate::text::PlainWrap::NoWrap
                     };
-                    let align = if pl_wraps { line_alignment(spec) } else { parley::Alignment::Start };
+                    let align = if pl_wraps { line_alignment(spec) } else { crate::text::Alignment::Start };
                     match self.text.try_layout_custom(&pl_input, tw, pw, align, spec_exact, s) {
                         Some(TextLayout::Custom(c)) => Some(c),
                         _ => None,
@@ -413,6 +456,8 @@ impl RuntimeCore {
             caret
         };
 
+        let show_selection = !self.tree.nodes[i].input.as_ref().is_some_and(|inp| inp.edit.focused)
+            && self.input_shows_selection(i);
         let n = &self.tree.nodes[i];
         let (Some(spec), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), &n.input) else { return };
         let e = &inp.edit;
@@ -422,29 +467,29 @@ impl RuntimeCore {
         // layout, never on the revealed plaintext layout (which would leak character widths or
         // secret length via caret/selection coordinates).
         if let Some(m) = masked {
-            if e.focused && !departing {
+            if (e.focused || show_selection) && !departing {
                 let flow = crate::text::TextFlow::Single(&m.layout);
                 let mask_len = m.text.len();
                 let (a, b) = e.range();
                 let (highlight, _) = inp
                     .selection_style
-                    .map_or((inp.selection, None), |st| st.pick(window_focused));
+                    .map_or((inp.selection, None), |st| st.pick(window_focused && e.focused));
                 let hl_color = scale_color_alpha(highlight, o);
                 if a != b && e.preedit().is_none() {
                     let (da, db) = super::redacted::masked_selection_range(a, b, mask_len);
                     if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                        emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                        emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color, Some(da..db));
                     }
                 }
                 let masked_caret = || SnapshotCaret {
                     rect: Self::caret_rect_for_flow(
-                        flow, spec, mask_len, parley::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
+                        flow, spec, mask_len, crate::text::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
                     ),
                     line_index: Some(0),
                     byte_offset: Some(mask_len),
-                    anchor_x: Some((origin[0] + flow.caret(mask_len, parley::Affinity::Downstream, 0.0).x0 as f32 * tk) * inv_s),
+                    anchor_x: Some((origin[0] + flow.caret(mask_len, crate::text::Affinity::Downstream, 0.0).x0 as f32 * tk) * inv_s),
                 };
-                if (a == b || e.is_composing()) && input_caret.is_some() {
+                if e.focused && (a == b || e.is_composing()) && input_caret.is_some() {
                     carets.primary = Some(masked_caret());
                 }
                 if e.has_extra_carets() && e.preedit().is_none() {
@@ -452,9 +497,9 @@ impl RuntimeCore {
                         if sa != sf {
                             let (da, db) = super::redacted::masked_selection_range(sa, sf, mask_len);
                             if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                                emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                                emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color, Some(da..db));
                             }
-                        } else if input_caret.is_some() {
+                        } else if e.focused && input_caret.is_some() {
                             carets.secondary.push(masked_caret());
                         }
                     }
@@ -466,31 +511,36 @@ impl RuntimeCore {
         let flow = laid.view();
         let shown_bytes = Self::field_shown_bytes(flow, shown, origin[1], tk);
 
-        if e.focused && !departing {
+        if (e.focused || show_selection) && !departing {
             let content = spec.display_str(Some(inp));
             let (a, b) = e.range();
             let (highlight, ink) = inp
                 .selection_style
-                .map_or((inp.selection, None), |st| st.pick(window_focused));
+                .map_or((inp.selection, None), |st| st.pick(window_focused && e.focused));
             let hl_color = scale_color_alpha(highlight, o);
+            let secure_sel_bytes = is_secure.then(|| {
+                let mask_len = if content.is_empty() { 0 } else { crate::edit::MULTILINE_SECURE_MASK.len() };
+                0..mask_len
+            });
             if a != b && e.preedit().is_none() {
                 let (da, db) = e.display_selection_range(a, b);
                 if let Some((shown_a, shown_b)) = shown_bytes {
                     let (sa, sb) = (da.max(shown_a), db.min(shown_b));
                     if sa < sb && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                        emit_snapshot_selection_boxes(rec, flow, sa, sb, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                        emit_snapshot_selection_boxes(rec, flow, sa, sb, origin, tk, s, inv_s, clip, Some(i), key, hl_color, secure_sel_bytes.clone());
                     }
                 }
                 if let Some(c) = ink {
                     *selected_ink = Some((da, db, c));
                 }
             }
-            if (a == b || e.is_composing()) && let Some(rect) = input_caret {
+            if e.focused && (a == b || e.is_composing()) && let Some(rect) = input_caret {
                 let drawn_byte = crate::runtime::caret_index(e, content).min(content.len());
+                let primary_aff = e.affinity;
                 let primary = if let Some(g) = inp.geometry.as_deref() {
-                    geometry_snapshot_caret(g, content, drawn_byte, e.affinity, Some(rect), inp.caret_style, r, tk, s, inv_s)
+                    geometry_snapshot_caret(g, content, drawn_byte, primary_aff, Some(rect), inp.caret_style, r, tk, s, inv_s)
                 } else {
-                    Some(flow_snapshot_caret(flow, rect, drawn_byte, e.affinity, origin[0], tk, inv_s))
+                    Some(flow_snapshot_caret(flow, rect, drawn_byte, primary_aff, origin[0], tk, inv_s))
                 };
                 carets.primary = primary.map(apply_hidden_secure);
             }
@@ -501,11 +551,15 @@ impl RuntimeCore {
                             let (da, db) = e.display_selection_range(sa.min(sf), sa.max(sf));
                             let (ca, cb) = (da.max(shown_a), db.min(shown_b));
                             if ca < cb && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                                emit_snapshot_selection_boxes(rec, flow, ca, cb, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                                emit_snapshot_selection_boxes(rec, flow, ca, cb, origin, tk, s, inv_s, clip, Some(i), key, hl_color, secure_sel_bytes.clone());
                             }
                         }
-                    } else if input_caret.is_some() {
+                        if selected_ink.is_none() && let Some(c) = ink {
+                            *selected_ink = Some((0, 0, c));
+                        }
+                    } else if e.focused && input_caret.is_some() {
                         let drawn_byte = e.display_index(sf).min(content.len());
+                        let aff = aff;
                         let secondary = if let Some(g) = inp.geometry.as_deref() {
                             geometry_snapshot_caret(g, content, drawn_byte, aff, None, inp.caret_style, r, tk, s, inv_s)
                         } else {
@@ -520,15 +574,18 @@ impl RuntimeCore {
                     }
                 }
             }
-            if !is_secure && e.preedit().is_some()
+            if e.focused && !is_secure && e.preedit().is_some()
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
             {
                 let comp_c = scale_color_alpha(color, o);
                 let pa = e.display_preedit_start();
                 let is_custom = matches!(flow, crate::text::TextFlow::Custom(_));
                 for clause in e.preedit_clauses() {
-                    let thick = if clause.is_target() { 2.0 } else { 1.0 };
-                    for (bb, _, line_idx) in flow.range_boxes_with_lines(pa + clause.range().start, pa + clause.range().end, false) {
+                    let is_target = clause.is_target();
+                    let thick = if is_target { 2.0 } else { 1.0 };
+                    let (ca, cb) = (pa + clause.range().start, pa + clause.range().end);
+                    let boxes = flow.range_boxes_with_lines(ca, cb, false);
+                    for (bi, &(bb, _, line_idx)) in boxes.iter().enumerate() {
                         let (lx0, lx1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
                         let inset = if !is_custom && lx1 - lx0 > 4.0 * s { s } else { 0.0 };
                         let h = thick * s;
@@ -541,7 +598,9 @@ impl RuntimeCore {
                                 shape: rounded_box_pt(rect, [0.0; 4], inv_s),
                                 color: comp_c,
                                 text_line_index: Some(line_idx),
+                                text_bytes: Some(flow_box_text_bytes(flow, &boxes, bi, ca, cb)),
                                 decoration_style: Some(crate::DecorationStyle::Solid),
+                                composition_target: is_target,
                             });
                         }
                     }
@@ -581,7 +640,8 @@ impl RuntimeCore {
                     let parts = n.elided.map_or([Some((da, db)), None], |el| el.visible_parts(da, db));
                     for (pa, pb) in parts.into_iter().flatten() {
                         if pa >= pb || pb < shown_a || pa > shown_b { continue; }
-                        for (bb, baseline, line_idx) in flow.range_boxes_with_lines(pa, pb, false) {
+                        let boxes = flow.range_boxes_with_lines(pa, pb, false);
+                        for (bi, &(bb, baseline, line_idx)) in boxes.iter().enumerate() {
                             let top = origin[1] + (baseline + s) * tk;
                             let (lx0, lx1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
                             let rect = [lx0, top, (lx1 - lx0).max(0.0), (s * tk).max(1.0)];
@@ -593,11 +653,13 @@ impl RuntimeCore {
                                     shape: rounded_box_pt(rect, [0.0; 4], inv_s),
                                     color: sp_c,
                                     text_line_index: Some(line_idx),
+                                    text_bytes: Some(flow_box_text_bytes(flow, &boxes, bi, pa, pb)),
                                     decoration_style: Some(if cfg!(target_os = "macos") {
                                         crate::DecorationStyle::Dotted
                                     } else {
                                         crate::DecorationStyle::Wavy
                                     }),
+                                    composition_target: false,
                                 });
                             }
                         }
@@ -644,9 +706,11 @@ impl RuntimeCore {
                 for line in marked.split_inclusive('\n') {
                     let trimmed = at + line.trim_end_matches(['\n', '\r']).len();
                     let (from, to) = n.elided.map_or((at, trimmed), |e| e.range(at, trimmed));
-                    for (bb, _, line_idx) in flow.range_boxes_with_lines(from, to, true) {
+                    let boxes = flow.range_boxes_with_lines(from, to, true);
+                    for (bi, &(bb, _, line_idx)) in boxes.iter().enumerate() {
                         let rect = selection::text_marks::pixel_rect(base_origin, bb, tk);
-                        push_snapshot_selection_box(rec, rect, [0.0; 4], inv_s, clip, Some(i), key, "highlight", mark_hl, line_idx);
+                        let text_bytes = flow_box_text_bytes(flow, &boxes, bi, from, to);
+                        push_snapshot_selection_box(rec, rect, [0.0; 4], inv_s, clip, Some(i), key, "highlight", mark_hl, line_idx, text_bytes);
                     }
                     at += line.len();
                 }
@@ -660,7 +724,7 @@ impl RuntimeCore {
                 .map_or((spec.cold.selection, None), |st| st.pick(window_focused));
             let hl_color = scale_color_alpha(highlight, o);
             if hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                emit_snapshot_selection_boxes(rec, flow, a, b, base_origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                emit_snapshot_selection_boxes(rec, flow, a, b, base_origin, tk, s, inv_s, clip, Some(i), key, hl_color, None);
             }
             if let Some(c) = ink {
                 *selected_ink = Some((a, b, c));
@@ -674,118 +738,4 @@ impl RuntimeCore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn snapshot_highlight_carets(
-        &mut self,
-        i: usize,
-        key: &Option<Arc<str>>,
-        r: [f32; 4],
-        s: f32,
-        inv_s: f32,
-        o: f32,
-        tk: f32,
-        gliding: bool,
-        origin: [f32; 2],
-        clip: [f32; 4],
-    ) {
-        if o <= 0.0 {
-            return;
-        }
-        let n = &self.tree.nodes[i];
-        let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else {
-            return;
-        };
-        if !spec.cold.highlights.iter().any(crate::text::TextHighlight::is_caret) {
-            return;
-        }
-        let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else {
-            return;
-        };
-        let flow = laid.view();
-        let content = spec.display_str(n.input.as_deref());
-        let content_len = content.len();
-        for h in &spec.cold.highlights {
-            if !h.is_caret() || h.bg.a <= 0.0 {
-                continue;
-            }
-            let clamped = content.floor_char_boundary((h.start as usize).min(content_len));
-            let Some(drawn_byte) = n.elided.map_or(Some(clamped), |e| e.caret_byte(clamped, content_len)) else {
-                continue;
-            };
-            let style = crate::runtime::paint::helpers::highlight_caret_style(h);
-            let rect = Self::caret_rect_for_flow(
-                flow,
-                spec,
-                drawn_byte,
-                h.caret_affinity(),
-                Some(style),
-                origin,
-                r[0],
-                tk,
-                s,
-                gliding,
-            );
-            let fc = scale_color_alpha(h.bg, o);
-            if fc.a > 0.0005 && Self::caret_rect_in_clip(rect, clip) {
-                let radius = crate::runtime::paint::helpers::caret_radius_px(rect, tk, s, Some(style));
-                rec.push(PaintCommand::Fill {
-                    element_index: Some(i),
-                    key: key.clone(),
-                    role: "highlight",
-                    shape: rounded_box_pt(rect, [radius; 4], inv_s),
-                    color: fc,
-                    text_line_index: None,
-                    decoration_style: None,
-                });
-            }
-        }
-    }
-
-    pub(super) fn snapshot_text_carets(
-        &mut self,
-        i: usize,
-        inv_s: f32,
-        o: f32,
-        color: Color,
-        clip: [f32; 4],
-        carets: SnapshotCarets,
-    ) {
-        let any_in_clip = carets.primary.is_some_and(|c| Self::caret_rect_in_clip(c.rect, clip))
-            || carets.secondary.iter().any(|c| Self::caret_rect_in_clip(c.rect, clip));
-        if !any_in_clip {
-            return;
-        }
-        let Some((c, blink_alpha, style)) = self.resolve_caret_paint_in_clip(i, color) else {
-            return;
-        };
-        let resolved_style = style.unwrap_or(crate::CaretStyle::DEFAULT);
-        let primary_kind = if self.tree.nodes[i].input.is_some() {
-            CaretKind::Primary
-        } else {
-            CaretKind::Browse
-        };
-        let cc = scale_color_alpha(c, o * blink_alpha);
-        if cc.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-            let mut emit = |caret: SnapshotCaret, kind: CaretKind| {
-                if Self::caret_rect_in_clip(caret.rect, clip) {
-                    rec.push(PaintCommand::Caret {
-                        element_index: Some(i),
-                        rect: xywh_pt(caret.rect, inv_s),
-                        color: cc,
-                        style: resolved_style,
-                        kind,
-                        line_index: caret.line_index,
-                        byte_offset: caret.byte_offset,
-                        anchor_x: caret.anchor_x,
-                    });
-                }
-            };
-            if let Some(primary) = carets.primary {
-                emit(primary, primary_kind);
-            }
-            for secondary in carets.secondary {
-                emit(secondary, CaretKind::Secondary);
-            }
-        }
-    }
 }

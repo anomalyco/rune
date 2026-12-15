@@ -7,10 +7,10 @@ use crate::gpu::fallback::{Failure, Policy};
 use super::{InstanceFallback, SurfaceSetupError};
 use crate::render::Gpu;
 
-fn empty_instance() -> wgpu::Instance {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::empty();
-    wgpu::Instance::new(desc)
+fn empty_instance() -> rune_gpu::Instance {
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = rune_gpu::Backends::empty();
+    rune_gpu::Instance::new(desc)
 }
 
 /// Switching backends (as Apple native Metal does when a driver lacks `MTLSharedEvent`) clears
@@ -28,7 +28,7 @@ fn switch_backend_recovers_same_adapter_after_device_create_failure() {
         Gpu::instance(),
         (),
         Some(Policy::Automatic),
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         false,
         |_| {
             surfaces += 1;
@@ -76,7 +76,7 @@ fn switch_backend_recovers_when_pinned_and_never_switches_on_transient_errors() 
         Gpu::instance(),
         (),
         Some(Policy::Pinned),
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         false,
         |_| {
             surfaces += 1;
@@ -129,7 +129,7 @@ fn switch_backend_recovers_from_missing_adapter_even_when_pinned() {
         empty_instance(),
         (),
         Some(Policy::Pinned),
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         false,
         |_| {
             surfaces += 1;
@@ -162,7 +162,7 @@ fn try_picked_switches_backend_once_when_initial_instance_fails() {
     let gpu = Gpu::try_picked_with_fallback(
         empty_instance(),
         None,
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         false,
         true,
         true,
@@ -180,7 +180,7 @@ fn try_picked_switches_backend_once_when_initial_instance_fails() {
     let err = Gpu::try_picked_with_fallback(
         empty_instance(),
         None,
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         false,
         true,
         false,
@@ -224,13 +224,13 @@ fn device_and_surface_setup_fallbacks_emit_structured_diagnostics() {
     drop(Gpu::widen_to_unlimited_instance("surface unsupported"));
 
     // Site 9: surface_setup::report_surface_adapter_fallback.
-    let first = wgpu::AdapterInfo {
+    let first = rune_gpu::AdapterInfo {
         name: "Discrete GPU".into(),
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Dx12)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::DiscreteGpu, rune_gpu::Backend::Dx12)
     };
-    let chosen = wgpu::AdapterInfo {
+    let chosen = rune_gpu::AdapterInfo {
         name: "Microsoft Basic Render Driver".into(),
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Dx12)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::Cpu, rune_gpu::Backend::Dx12)
     };
     super::report_surface_adapter_fallback(&first, "this surface", "configure refused", &chosen);
 

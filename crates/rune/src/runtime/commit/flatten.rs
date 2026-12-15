@@ -41,39 +41,87 @@ pub(in crate::runtime) fn flatten_with_buf(
 // Keep both monomorphizations in this module's codegen unit alongside its private helpers
 // (`push_segment`, `prepare_text`, `take_foreground`, `inherit_hover_within`, `pack_cold_*`)
 // so LLVM retains intra-CGU attributes and layout under `codegen-units = 16, lto = false`.
-#[inline(never)]
+#[inline(always)]
 fn flatten_owned(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+    flatten_owned_inner(el, at, t, true)
+}
+
+#[inline(always)]
+fn flatten_owned_after_plain_miss(
+    el: El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+) -> (SlotId, bool) {
+    flatten_owned_inner(el, at, t, false)
+}
+
+#[inline(never)]
+fn flatten_owned_inner(
+    el: El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+    try_plain: bool,
+) -> (SlotId, bool) {
     rune_taffy::maybe_grow(|| {
-        if at.parent.is_some()
+        if try_plain
+            && at.parent.is_some()
             && at.parent_sx.is_none()
             && t.memo_ctx.committing
-            && el.text.is_none()
-            && el.children.len() > plain_reuse::MAX_PLAIN_REUSE_CHILDREN
             && el.cold.is_empty()
             && !el.cold.has_memo()
         {
-            match try_flatten_plain_container_owned(el, at, t) {
-                Ok(reused) => return reused,
-                Err(el) => return flatten_node(el, at, t),
+            if el.text.is_none() && el.children.len() > plain_reuse::MAX_PLAIN_REUSE_CHILDREN {
+                match try_flatten_plain_container_owned(el, at, t) {
+                    Ok(reused) => return reused,
+                    Err(el) => return flatten_node(el, at, t),
+                }
+            }
+            if let Some(reused) = try_reuse_plain_same_slot(&el, at, t) {
+                return reused;
             }
         }
         flatten_node(el, at, t)
     })
 }
 
-#[inline(never)]
+#[inline(always)]
 fn flatten_ref(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+    flatten_ref_inner(el, at, t, true)
+}
+
+#[inline(always)]
+fn flatten_ref_after_plain_miss(
+    el: &El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+) -> (SlotId, bool) {
+    flatten_ref_inner(el, at, t, false)
+}
+
+#[inline(never)]
+fn flatten_ref_inner(
+    el: &El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+    try_plain: bool,
+) -> (SlotId, bool) {
     rune_taffy::maybe_grow(|| {
-        if at.parent.is_some()
+        if try_plain
+            && at.parent.is_some()
             && at.parent_sx.is_none()
             && t.memo_ctx.committing
-            && el.text.is_none()
-            && el.children.len() > plain_reuse::MAX_PLAIN_REUSE_CHILDREN
             && el.cold.is_empty()
             && !el.cold.has_memo()
-            && let Some(reused) = try_flatten_plain_container_ref(el, at, t)
         {
-            return reused;
+            if el.text.is_none()
+                && el.children.len() > plain_reuse::MAX_PLAIN_REUSE_CHILDREN
+                && let Some(reused) = try_flatten_plain_container_ref(el, at, t)
+            {
+                return reused;
+            }
+            if let Some(reused) = try_reuse_plain_same_slot(el, at, t) {
+                return reused;
+            }
         }
         flatten_node(el, at, t)
     })
@@ -95,15 +143,6 @@ fn flatten_node<E: FlattenEl>(
     } = at;
     let scale = t.scale;
     let el_ref = el.as_el();
-    if parent.is_some()
-        && parent_sx.is_none()
-        && t.memo_ctx.committing
-        && el_ref.cold.is_empty()
-        && !el_ref.cold.has_memo()
-        && let Some(reused) = try_reuse_plain_same_slot(el_ref, at, t)
-    {
-        return reused;
-    }
     let sx_eligible = el_ref.cold.list_disc.is_none()
         && el_ref.vis.pixels.is_none()
         && el_ref.cold.live.is_empty();

@@ -21,7 +21,7 @@ enum Step {
 pub(in crate::runtime) struct Hit {
     pub(in crate::runtime) caret: usize,
     /// The side of `caret` the press was on, where two runs of different direction meet.
-    pub(in crate::runtime) side: parley::Affinity,
+    pub(in crate::runtime) side: crate::text::Affinity,
     cluster: usize,
     pub(super) display_cluster: usize,
 }
@@ -119,7 +119,7 @@ impl InputClick {
 }
 
 impl Hit {
-    pub(super) fn from_display(e: &crate::edit::TextEdit, index: usize, side: parley::Affinity, before: Option<usize>) -> Self {
+    pub(super) fn from_display(e: &crate::edit::TextEdit, index: usize, side: crate::text::Affinity, before: Option<usize>) -> Self {
         let display_cluster = before.unwrap_or(index);
         let (caret, cluster) = if e.is_secure() {
             let caret = e.model_index_nearest(index);

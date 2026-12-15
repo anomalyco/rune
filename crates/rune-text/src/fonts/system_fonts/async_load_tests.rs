@@ -110,7 +110,7 @@ fn async_fallback_arrival_registers_preloaded_blobs_bumps_epoch_and_clears_ready
     assert_ne!(ts.shaped_epoch, epoch_before, "follow must invalidate shaped layouts");
     assert_ne!(ts.emit_key(), emit_before, "follow must advance emit_key so PaintKeep and grid caches invalidate");
     assert!(!ts.async_fallbacks_ready());
-    assert!(ts.font_cx.collection.family_id("IBM Plex Mono").is_some());
+    assert!(ts.fonts.family_id("IBM Plex Mono").is_some());
     assert!(ts.font_files.contains_key(&mono_path));
 
     // Second follow with no new arrivals must be a no-op (no redraw loop).
@@ -185,7 +185,7 @@ fn async_fallback_worker_resolves_cjk_off_thread_and_wakes_caller() {
                 ts.fallbacks
                     .system_cjk
                     .iter()
-                    .any(|&id| ts.font_cx.collection.family_name(id) == Some("Microsoft YaHei")),
+                    .any(|&id| ts.fonts.family_name(id).as_deref() == Some("Microsoft YaHei")),
                 "cached fast path must register Microsoft YaHei in system_cjk"
             );
             assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
@@ -416,12 +416,12 @@ fn fallback_worker_exits_after_idle_and_respawns_for_next_request() {
     );
 }
 
-fn count_notdef_glyphs(layout: &parley::Layout<crate::Ink>) -> (usize, usize) {
+fn count_notdef_glyphs(layout: &crate::BrokenParagraph) -> (usize, usize) {
     let mut total = 0usize;
     let mut notdef = 0usize;
     for line in layout.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+            if let crate::PositionedItem::GlyphRun(gr) = item {
                 for g in gr.glyphs() {
                     total += 1;
                     if g.id == 0 {
@@ -569,11 +569,11 @@ fn apply_cached_cjk_entries_invalidates_notdef_layout_and_is_idempotent() {
     let early = ts.layout_rich("字体修复issue", &[], style, 1.0, None);
     assert_eq!(count_notdef_glyphs(&early), (9, 4));
 
-    let mock_cjk = parley::fontique::Blob::new(Arc::new(super::super::tests::make_test_font(
+    let mock_cjk = crate::fonts::blob::FontBlob::from_vec(super::super::tests::make_test_font(
         "Sync Mock CJK 3399",
         &['字', '体', '修', '复', '中', '文'],
         false,
-    )));
+    ));
     let entries = vec![(PathBuf::from("sync-mock-cjk-3399.ttf"), mock_cjk)];
     assert!(preloaded_covers_chars(&entries, "字体修复中文"));
     assert!(!preloaded_covers_chars(&entries, "测试"));

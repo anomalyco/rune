@@ -14,6 +14,7 @@ impl El {
     /// Make this column a growth stack (see [`GrowthSpec`]). Required alongside
     /// [`El::virtualize`] on the same element.
     pub fn growth(mut self, spec: GrowthSpec) -> Self {
+        rune_render::layers::register_layer_effects();
         self.cold_mut().growth = Some(Box::new(spec));
         self
     }
@@ -41,6 +42,15 @@ impl El {
     /// feathered edge.
     pub fn streaming(mut self, on: bool) -> Self {
         self.flags.set(ElFlags::STREAMING, on);
+        self
+    }
+    /// Follow the cadence of wrapped text on a [streaming](Self::streaming) growth row.
+    /// Slow lines get a shallower feather. Closely spaced lines share one continuous
+    /// climb. `clearance` is empty space the caller reserves below the row, in points:
+    /// only the feather can extend into it, never layout or hit targets. Use zero
+    /// when the next row has no gap. Keep this on the row while the last line lands.
+    pub fn adaptive_stream(mut self, clearance: f32) -> Self {
+        self.vis.cold_mut().adaptive_stream = Some(clearance.max(0.0));
         self
     }
     /// A growth-stack row whose content arrives complete, like a sent message: its height

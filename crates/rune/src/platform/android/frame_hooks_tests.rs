@@ -273,10 +273,10 @@ fn android_gpu_telemetry_correlates_gpu_times_and_deduplicates_gpu_meta() {
     assert!(should_arm_gpu_timing(false, true));
     assert!(should_arm_gpu_timing(true, true));
 
-    assert_eq!(backend_str(wgpu::Backend::Vulkan), "vulkan");
-    assert_eq!(backend_str(wgpu::Backend::Gl), "gl");
-    assert_eq!(present_mode_str(wgpu::PresentMode::Fifo), "Fifo");
-    assert_eq!(present_mode_str(wgpu::PresentMode::Mailbox), "Mailbox");
+    assert_eq!(backend_str(rune_gpu::Backend::Vulkan), "vulkan");
+    assert_eq!(backend_str(rune_gpu::Backend::Gl), "gl");
+    assert_eq!(present_mode_str(rune_gpu::PresentMode::Fifo), "Fifo");
+    assert_eq!(present_mode_str(rune_gpu::PresentMode::Mailbox), "Mailbox");
 
     let t0 = crate::time::now();
     let enc = t0 + Duration::from_millis(10);
@@ -331,7 +331,7 @@ fn android_gpu_telemetry_correlates_gpu_times_and_deduplicates_gpu_meta() {
     let mut reports = FrameReports::with_observability(None, obs.wants_stages(), slot, Some("main"));
     let mut telemetry = AndroidGpuTelemetry::new();
 
-    let key_a = (1u64, wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::PresentMode::Fifo, 2u32, false);
+    let key_a = (1u64, rune_gpu::TextureFormat::Rgba8UnormSrgb, rune_gpu::PresentMode::Fifo, 2u32, false);
     let mk_meta = |name: &str| GpuMeta {
         adapter_name: Arc::from(name),
         backend: "vulkan",

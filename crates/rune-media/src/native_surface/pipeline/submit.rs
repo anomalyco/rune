@@ -8,9 +8,9 @@ impl SurfaceRenderer {
     #[cfg(target_arch = "wasm32")]
     pub fn submit(
         &self,
-        queue: &wgpu::Queue,
-        encoder: wgpu::CommandEncoder,
-    ) -> wgpu::SubmissionIndex {
+        queue: &rune_gpu::Queue,
+        encoder: rune_gpu::CommandEncoder,
+    ) -> rune_gpu::SubmissionIndex {
         if let Some(extras) = self.staging.as_deref() {
             extras.damage.mark_committed();
         }
@@ -51,9 +51,9 @@ impl SurfaceRenderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn submit(
         &self,
-        queue: &wgpu::Queue,
-        encoder: wgpu::CommandEncoder,
-    ) -> wgpu::SubmissionIndex {
+        queue: &rune_gpu::Queue,
+        encoder: rune_gpu::CommandEncoder,
+    ) -> rune_gpu::SubmissionIndex {
         if let Some(extras) = self.staging.as_deref() {
             extras.damage.mark_committed();
         }
@@ -168,7 +168,7 @@ impl SurfaceRenderer {
                 let readback = buffers.readback.clone();
                 timestamps.map_buffer_on_submit(
                     &readback,
-                    wgpu::MapMode::Read,
+                    rune_gpu::MapMode::Read,
                     ..,
                     move |status| {
                         // Nothing in a wgpu callback may panic: a map aborted while a thread unwinds
@@ -241,7 +241,7 @@ impl SurfaceRenderer {
 
     /// Decoded video pictures this submission drew may be written again once it's done.
     #[cfg(not(target_arch = "wasm32"))]
-    fn release_decoded(&self, queue: &wgpu::Queue) {
+    fn release_decoded(&self, queue: &rune_gpu::Queue) {
         #[cfg(target_os = "windows")]
         for p in self
             .draws

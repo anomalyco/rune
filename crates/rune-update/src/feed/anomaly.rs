@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use crate::model::{
@@ -14,6 +16,7 @@ use crate::model::{
 use super::static_json::{is_up_to_date_for, parse_target_payload_with, req_str};
 use super::{
     CheckCtx, Feed, FeedCandidate, FeedOutcome, RequestHook, StaticJsonFeed, VersionPolicy,
+    is_valid_channel_segment,
 };
 
 /// Default base URL for Anomaly Release manifests.
@@ -40,6 +43,7 @@ pub struct AnomalyFeed {
     artifact: String,
     channel: String,
     protocol: AnomalyProtocol,
+    version_policy: VersionPolicy,
     preferred_targets: Vec<String>,
     request_hook: Option<RequestHook>,
     release_v1: StaticJsonFeed,
@@ -85,6 +89,7 @@ impl AnomalyFeed {
             artifact,
             channel,
             protocol: AnomalyProtocol::Auto,
+            version_policy: VersionPolicy::Different,
             preferred_targets: Vec::new(),
             request_hook: None,
             release_v1,
@@ -93,6 +98,12 @@ impl AnomalyFeed {
 
     pub fn with_protocol(mut self, protocol: AnomalyProtocol) -> Self {
         self.protocol = protocol;
+        self
+    }
+
+    pub fn with_version_policy(mut self, policy: VersionPolicy) -> Self {
+        self.version_policy = policy;
+        self.release_v1 = self.release_v1.with_version_policy(policy);
         self
     }
 
@@ -318,7 +329,7 @@ impl AnomalyFeed {
         };
 
         if is_up_to_date_for(
-            VersionPolicy::Different,
+            self.version_policy,
             &version,
             &payload.checksum,
             &alternate_sha256s,
@@ -404,6 +415,22 @@ impl Feed for AnomalyFeed {
                 Some(append_current_query(base, ctx.current_version))
             }
         }
+    }
+
+    fn with_channel(&self, channel: &str, version_policy: VersionPolicy) -> Option<Arc<dyn Feed>> {
+        if !is_valid_channel_segment(channel) {
+            return None;
+        }
+        let mut next = Self::new(&self.service_base, &self.app, &self.artifact, channel.trim())
+            .with_protocol(self.protocol)
+            .with_version_policy(version_policy);
+        if !self.preferred_targets.is_empty() {
+            next = next.with_preferred_targets(self.preferred_targets.clone());
+        }
+        if let Some(ref hook) = self.request_hook {
+            next = next.with_request_hook_arc(hook.clone());
+        }
+        Some(Arc::new(next))
     }
 }
 

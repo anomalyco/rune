@@ -622,7 +622,8 @@ impl El {
 
     /// Applies this element's soft clip fade ramps ([`Self::clip_fade`], [`Self::clip_fade_linear`])
     /// only while a descendant in its subtree is animating `prop::OFFSET` or `prop::PRESENCE`,
-    /// falling back to a hard rectangular clip at rest.
+    /// falling back to a hard rectangular clip at rest. On a growth card, use the hidden
+    /// height instead, tapering the bottom fade to zero as the edge lands.
     #[doc(hidden)]
     pub fn clip_fade_while_moving(mut self) -> Self {
         if self.vis.clip_to_content

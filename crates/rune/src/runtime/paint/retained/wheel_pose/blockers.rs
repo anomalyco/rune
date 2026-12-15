@@ -334,6 +334,7 @@ impl RuntimeCore {
             || !self.paint.layer_scroll_fade_blurs.is_empty()
             || !self.pose_chrome_effect_rects_clear(target_viewport)
             || !self.paint.backdrop_filters.is_empty()
+            || !self.paint.effect_backdrops.is_empty()
             || !self.paint.materials.is_empty()
             || self.has_post_composite_overlays()
     }
@@ -579,6 +580,7 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,
         completions_queued: bool,
+        observer_snaps: bool,
         sources: &mut u16,
         waits: &mut Option<f64>,
         animating: &mut bool,
@@ -615,8 +617,10 @@ impl RuntimeCore {
                 let mut follow_tx = crate::Tx {
                     commit: if self.settled {
                         crate::el::Commit::SettleKeepScroll
-                    } else {
+                    } else if observer_snaps {
                         crate::el::Commit::Instant
+                    } else {
+                        crate::el::Commit::Animate
                     },
                     preserve_scroll_slack: true,
                     ..crate::Tx::default()
@@ -627,6 +631,8 @@ impl RuntimeCore {
                 self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::LAYOUT);
                 self.apply_keeps(app);
                 self.scene.present();
+                self.paint
+                    .record_moved(self.scene.paint_changed().iter().copied());
                 self.commit.sync_scene_gauge(&self.scene);
                 let running = self.scene.store().running();
                 *waits = running.then(|| self.scene.store().waiting_until()).flatten();
@@ -644,6 +650,8 @@ impl RuntimeCore {
         }
         if self.live_pending() {
             self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
+            self.paint
+                .record_moved(self.scene.paint_changed().iter().copied());
         }
         needs_followup
     }

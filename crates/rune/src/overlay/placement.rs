@@ -346,17 +346,15 @@ pub(super) fn monitor_logical_area(
         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
     ))]
     if crate::window::is_wayland(event_loop) {
-        use winit::platform::wayland::MonitorHandleExtWayland;
-        use winit::raw_window_handle::HasDisplayHandle;
+        use winit::platform::wayland::{ActiveEventLoopExtWayland, MonitorHandleExtWayland};
         let fallback = (
             (monitor.position().x, monitor.position().y),
             (monitor.size().width, monitor.size().height),
             monitor.scale_factor(),
         );
         let raw = event_loop
-            .display_handle()
-            .ok()
-            .map(|display| crate::platform::wayland::output::query(display.as_raw()))
+            .wayland_display_ptr()
+            .map(|p| crate::platform::wayland::output::query(p.as_ptr() as usize))
             .and_then(|outputs| outputs.get(&monitor.native_id()).copied());
         let (_, size, scale) = crate::window::displays::resolve_monitor_geometry(
             Some(crate::NativeDisplayId::Wayland(monitor.native_id())),

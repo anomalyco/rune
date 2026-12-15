@@ -60,9 +60,9 @@ impl Renderer {
     /// what is currently resident in `self.instances`, ahead of opening the `PoseOnly` render pass.
     pub(super) fn apply_pose_chrome_writes(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
         plan: &PosePlan,
     ) -> u32 {
         let mut written = 0u32;

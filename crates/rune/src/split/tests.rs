@@ -541,3 +541,100 @@ fn expanded_split_macro_routes_through_hook_dispatch() {
     // After the guard drops, direct execution resumes cleanly.
     assert_eq!(block_ready(sample_split_fn(3, (4, 5))), Ok(12));
 }
+
+#[test]
+fn loader_prefetch_coalesces_foreground_requests_and_skips_empty_or_active_chunks() {
+    let mut loader = SplitLoader::new(MAIN_BUILD).with_deadline(Duration::from_secs(10));
+
+    // Empty chunk name is a strict O(1) no-op.
+    assert!(collect_effects(loader.prefetch("", 1.0)).is_empty());
+    assert_eq!(loader.in_flight_count(), 0);
+
+    // First prefetch starts one fenced fetch with zero waiters.
+    let fx1 = collect_effects(loader.prefetch("inspector", 1.0));
+    let attempt = start_attempt(&fx1);
+    assert_eq!(
+        fx1,
+        vec![
+            SplitEffect::StartFetch {
+                chunk: Box::from("inspector"),
+                attempt,
+                deadline_at: 11.0,
+            },
+            SplitEffect::WakeAt {
+                chunk: Box::from("inspector"),
+                attempt,
+                deadline_at: 11.0,
+            },
+        ]
+    );
+    assert_eq!(
+        loader.state("inspector"),
+        ChunkState::Loading {
+            attempt,
+            waiters: 0
+        }
+    );
+
+    // Duplicate prefetch while loading is a strict O(1) no-op.
+    assert!(collect_effects(loader.prefetch("inspector", 2.0)).is_empty());
+    assert_eq!(loader.in_flight_count(), 1);
+
+    // Foreground request coalesces cleanly onto the in-flight prefetch without starting a fetch.
+    let c1 = loader.next_caller();
+    assert!(collect_effects(loader.request(c1, "inspector", 2.5)).is_empty());
+    assert_eq!(
+        loader.state("inspector"),
+        ChunkState::Loading {
+            attempt,
+            waiters: 1
+        }
+    );
+
+    // Completing the prefetched attempt resolves the coalesced foreground caller and caches Loaded.
+    let done = collect_effects(loader.complete("inspector", attempt, MAIN_BUILD));
+    assert_eq!(
+        done,
+        vec![SplitEffect::Resolve {
+            caller: c1,
+            chunk: Box::from("inspector"),
+            result: Ok(()),
+        }]
+    );
+    assert!(loader.is_loaded("inspector"));
+
+    // Prefetching an already-loaded chunk is a strict O(1) no-op.
+    assert!(collect_effects(loader.prefetch("inspector", 3.0)).is_empty());
+}
+
+#[test]
+fn loader_prefetch_without_waiters_caches_on_success_and_resets_cleanly_on_failure_or_timeout() {
+    let mut loader = SplitLoader::new(MAIN_BUILD).with_deadline(Duration::from_secs(5));
+
+    // Background prefetch completes before any foreground caller asks -> immediate cache hit later.
+    let fx_ok = collect_effects(loader.prefetch("charts", 0.0));
+    let a_ok = start_attempt(&fx_ok);
+    assert!(collect_effects(loader.complete("charts", a_ok, MAIN_BUILD)).is_empty());
+    assert!(loader.is_loaded("charts"));
+    let c1 = loader.next_caller();
+    assert_eq!(
+        collect_effects(loader.request(c1, "charts", 1.0)),
+        vec![SplitEffect::Resolve {
+            caller: c1,
+            chunk: Box::from("charts"),
+            result: Ok(()),
+        }]
+    );
+
+    // Failed prefetch emits no Resolve effects and resets to Unloaded so a later request retries.
+    let fx_fail = collect_effects(loader.prefetch("settings", 2.0));
+    let a_fail = start_attempt(&fx_fail);
+    assert!(collect_effects(loader.fail("settings", a_fail, SplitError::Fetch(503))).is_empty());
+    assert_eq!(loader.state("settings"), ChunkState::Unloaded);
+
+    // Timed-out prefetch also emits no Resolve effects and resets to Unloaded.
+    let fx_timeout = collect_effects(loader.prefetch("settings", 3.0));
+    let _a_timeout = start_attempt(&fx_timeout);
+    assert!(collect_effects(loader.tick(8.0)).is_empty());
+    assert_eq!(loader.state("settings"), ChunkState::Unloaded);
+}

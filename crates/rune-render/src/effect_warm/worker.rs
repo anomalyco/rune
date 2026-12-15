@@ -16,7 +16,7 @@ pub(super) const fn should_fallback_clear_dx12_shader_cache(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn checked_build<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Result<T, String> {
+fn checked_build<T>(device: &rune_gpu::Device, build: impl FnOnce() -> T) -> Result<T, String> {
     let (value, errors) = rune_gpu::health::with_error_scopes(device, build);
     match errors.internal.or(errors.memory).or(errors.validation) {
         None => Ok(value),
@@ -27,12 +27,12 @@ fn checked_build<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Result<
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 fn build_isolation(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
     shader: &mut Option<dxbc::Shaders>,
     uber_key: crate::pipelines::cache::UberKey,
-    format: wgpu::TextureFormat,
-    layer_format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
+    layer_format: rune_gpu::TextureFormat,
     vertex_entry: &'static str,
     #[cfg(any(test, feature = "test-hooks"))] refuse: Option<breaker::Feature>,
 ) -> Result<WarmedIsolation, String> {
@@ -41,7 +41,7 @@ fn build_isolation(
     let refused = refuse == Some(breaker::Feature::Isolation);
     #[cfg(not(any(test, feature = "test-hooks")))]
     let refused = false;
-    let target_format = if refused { wgpu::TextureFormat::Rgba8Snorm } else { layer_format };
+    let target_format = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_format };
     let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
     let target_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry, blend: Blend::SourceOver };
     let mut local_shader = shader.clone();
@@ -100,7 +100,7 @@ fn build_isolation(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn build_affine_impl(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout, uber_key: crate::pipelines::cache::UberKey, format: wgpu::TextureFormat, layer_format: wgpu::TextureFormat, cancelled: &dyn Fn() -> bool) -> Option<layers::affine::AffinePipelines> {
+pub(crate) fn build_affine_impl(device: &rune_gpu::Device, bind_layout: &rune_gpu::BindGroupLayout, uber_key: crate::pipelines::cache::UberKey, format: rune_gpu::TextureFormat, layer_format: rune_gpu::TextureFormat, cancelled: &dyn Fn() -> bool) -> Option<layers::affine::AffinePipelines> {
     let affine = checked_build(device, || {
         let mut a = layers::affine::AffinePipelines::new(device, bind_layout, uber_key);
         a.ensure(device, format, BlendMode::Normal);
@@ -113,7 +113,7 @@ pub(crate) fn build_affine_impl(device: &wgpu::Device, bind_layout: &wgpu::BindG
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn build_mask_impl(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout, uber_key: crate::pipelines::cache::UberKey, format: wgpu::TextureFormat, layer_format: wgpu::TextureFormat, cancelled: &dyn Fn() -> bool) -> Option<layers::mask::MaskPipelines> {
+pub(crate) fn build_mask_impl(device: &rune_gpu::Device, bind_layout: &rune_gpu::BindGroupLayout, uber_key: crate::pipelines::cache::UberKey, format: rune_gpu::TextureFormat, layer_format: rune_gpu::TextureFormat, cancelled: &dyn Fn() -> bool) -> Option<layers::mask::MaskPipelines> {
     let mask = checked_build(device, || {
         let mut m = layers::mask::MaskPipelines::new(device, bind_layout, uber_key);
         m.ensure(device, format, BlendMode::Normal);
@@ -127,20 +127,20 @@ pub(crate) fn build_mask_impl(device: &wgpu::Device, bind_layout: &wgpu::BindGro
 
 #[cfg(not(target_arch = "wasm32"))]
 fn build_plus_lighter(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
     shader: &mut Option<dxbc::Shaders>,
     uber_key: crate::pipelines::cache::UberKey,
-    layer_format: wgpu::TextureFormat,
+    layer_format: rune_gpu::TextureFormat,
     vertex_entry: &'static str,
     #[cfg(any(test, feature = "test-hooks"))] refuse: Option<breaker::Feature>,
-) -> Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), String> {
+) -> Result<(rune_gpu::RenderPipeline, rune_gpu::RenderPipeline), String> {
     use crate::pipelines::cache;
     #[cfg(any(test, feature = "test-hooks"))]
     let refused = refuse == Some(breaker::Feature::PlusLighter);
     #[cfg(not(any(test, feature = "test-hooks")))]
     let refused = false;
-    let target_format = if refused { wgpu::TextureFormat::Rgba8Snorm } else { layer_format };
+    let target_format = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_format };
     let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
     let primary_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry, blend: Blend::PlusLighter };
     let comp_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry: "vs", blend: Blend::PlusLighter };
@@ -185,8 +185,8 @@ fn build_plus_lighter(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn build_layer_blur_impl(
-    device: &wgpu::Device,
-    layer_format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    layer_format: rune_gpu::TextureFormat,
     #[cfg(any(test, feature = "test-hooks"))] refuse: Option<breaker::Feature>,
 ) -> Result<layer_blur::Pipeline, String> {
     use crate::pipelines::cache;
@@ -194,7 +194,7 @@ pub(crate) fn build_layer_blur_impl(
     let refused = refuse == Some(breaker::Feature::LayerBlur);
     #[cfg(not(any(test, feature = "test-hooks")))]
     let refused = false;
-    let target_format = if refused { wgpu::TextureFormat::Rgba8Snorm } else { layer_format };
+    let target_format = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_format };
     let precompiled = cache::pass_precompiled();
     let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
     if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_layer_blur(target_format, precompiled)) {
@@ -209,11 +209,11 @@ pub(crate) fn build_layer_blur_impl(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn build_scroll_fade_blur_impl(
-    device: &wgpu::Device,
-    bind_layout: &wgpu::BindGroupLayout,
+    device: &rune_gpu::Device,
+    bind_layout: &rune_gpu::BindGroupLayout,
     uber_key: crate::pipelines::cache::UberKey,
-    format: wgpu::TextureFormat,
-    layer_format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
+    layer_format: rune_gpu::TextureFormat,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines> {
     let sfb = checked_build(device, || {
@@ -239,10 +239,10 @@ pub(crate) fn build_scroll_fade_blur_impl(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn build_blur_atlas_impl(
-    device: &wgpu::Device,
-    bind_layout: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
-    layer_format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    bind_layout: &rune_gpu::BindGroupLayout,
+    format: rune_gpu::TextureFormat,
+    layer_format: rune_gpu::TextureFormat,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<layers::blur_atlas::BlurAtlasPipelines> {
     let ba = checked_build(device, || {
@@ -260,11 +260,11 @@ pub(crate) fn build_blur_atlas_impl(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn build_backdrop_blur_impl(
-    device: &wgpu::Device,
-    bind_layout: &wgpu::BindGroupLayout,
+    device: &rune_gpu::Device,
+    bind_layout: &rune_gpu::BindGroupLayout,
     uber_key: crate::pipelines::cache::UberKey,
-    format: wgpu::TextureFormat,
-    layer_format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
+    layer_format: rune_gpu::TextureFormat,
     prefer_backdrop_blit: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<backdrop_blur::WarmedBackdropBlur> {
@@ -290,7 +290,7 @@ pub(crate) fn build_backdrop_blur_impl(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
+pub(crate) fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
     let WarmJob {
         device,
         layout,
@@ -431,7 +431,7 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn warm_effects_spawn_impl(&mut self, device: &wgpu::Device) {
+    pub(crate) fn warm_effects_spawn_impl(&mut self, device: &rune_gpu::Device) {
         let wanted = self.effect_warm.wanted;
         let plan = wanted.without(self.built_effects());
         let effects = step(&mut self.effect_warm.state, Event::FirstFrameFinished { has_work: !plan.is_empty() });
@@ -490,11 +490,11 @@ impl Renderer {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn warm_effects(&mut self, _device: &wgpu::Device) {}
+    pub fn warm_effects(&mut self, _device: &rune_gpu::Device) {}
 
     /// The effects whose pipelines this renderer has built (or tried to), by any path.
     #[cfg(not(target_arch = "wasm32"))]
-    fn built_effects(&self) -> PrewarmEffects {
+    pub(crate) fn built_effects(&self) -> PrewarmEffects {
         let mut built = PrewarmEffects::NONE;
         for feature in [breaker::Feature::Isolation, breaker::Feature::PlusLighter, breaker::Feature::LayerBlur] {
             if !matches!(self.breakers.health(feature), breaker::Health::Untried) { built = built.with(effect_of(feature)); }
@@ -533,7 +533,7 @@ impl Renderer {
     /// Never fires while `effect_warm` is `Idle` or `Warming` so startup warming does not
     /// recompile the uber shader from WGSL.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn maybe_drop_startup_shader_modules(&mut self, device: &wgpu::Device) {
+    pub(crate) fn maybe_drop_startup_shader_modules(&mut self, device: &rune_gpu::Device) {
         if self.pinned.is_none()
             || self.pinned_building.is_building()
             || !matches!(self.effect_warm.state, State::Ready(_) | State::Consumed)
@@ -562,7 +562,7 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn harvest_warmed_feature_impl(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         feature: breaker::Feature,
     ) -> Option<breaker::Verdict> {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -646,7 +646,7 @@ impl Renderer {
     #[cfg(target_arch = "wasm32")]
     pub fn harvest_warmed_feature(
         &mut self,
-        _device: &wgpu::Device,
+        _device: &rune_gpu::Device,
         _feature: breaker::Feature,
     ) -> Option<breaker::Verdict> {
         None
@@ -682,7 +682,7 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn try_harvest_warmed_blur_atlas_impl(&mut self, device: &wgpu::Device) -> bool {
+    pub(crate) fn try_harvest_warmed_blur_atlas_impl(&mut self, device: &rune_gpu::Device) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
         if self.breakers.refuse_blur_atlas {
             if let Some(w) = self.effect_warm.peek_warmed() { w.blur_atlas = None; }

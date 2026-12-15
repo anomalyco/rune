@@ -320,6 +320,38 @@ pub(super) fn snap_moving_node(
             rest_key,
             growth_row,
         ))
+    } else if !a.exact_snap
+        && a.unscaled
+        && !a.is_flight
+        && n.above.is_none()
+        && let Some(rest_key) = a.rest
+    {
+        let rf = pose::rest_size_frac(scene, n, a.size_frac);
+        let exact_rest = scene.exact_rest(n.id).unwrap_or(rest_key);
+        let rsz = [
+            exact_rest.w * rf[0].unwrap_or(1.0),
+            exact_rest.h * rf[1].unwrap_or(1.0),
+        ];
+        let rx = pose::apply_size_frac(rest_key.edges(), n.vis.origin, rf);
+        let mut rest_pt = [
+            rx[0] + a.pinh.dx,
+            rx[1] + a.pinh.dy,
+            rx[2] + a.pinh.dx,
+            rx[3] + a.pinh.dy,
+        ];
+        for (axis, target) in rsz.into_iter().enumerate() {
+            let t = grid(target, a.s);
+            if ((rest_pt[axis + 2] - rest_pt[axis]) - t).abs() * a.s < 1.0 / 32.0 {
+                rest_pt[axis + 2] = rest_pt[axis] + t;
+            }
+        }
+        frac_applied = true;
+        Some(pixel_snap::motion_from_px(
+            a.r_paint_exact,
+            rest_pt.map(snap_px),
+            rest_key,
+            growth_row,
+        ))
     } else {
         pixel_snap::motion(p, a.rest, a.s, n.above.is_some(), growth_row)
     };
@@ -337,6 +369,7 @@ pub(super) fn snap_moving_node(
     let snap_ctx = pixel_snap::RigidSnap {
         rigid: a.rigid,
         shift: a.eff_shift,
+        rigid_gliding: a.pcold.rigid_gliding,
         self_origin: a.self_origin_px,
         self_delta: a.self_delta_px,
         off_d_rest: a.off_d_rest,
@@ -377,7 +410,6 @@ pub(super) fn apply_hairline_and_growth_card_cold(
     } else {
         1.0
     };
-    let mut growth_card_clamped = false;
     if let Some([inset_b, min_h]) = cold.growth_card
         && !n.instant_changes()
         && let Some(gb) = growth_bottom
@@ -386,10 +418,10 @@ pub(super) fn apply_hairline_and_growth_card_cold(
         if r[3] > target_b + 0.5 && target_b >= r[1] {
             r[3] = target_b;
             r_exact[3] = target_b;
-            growth_card_clamped = true;
         }
+        return (hairline_alpha, gb >= r[1]);
     }
-    (hairline_alpha, growth_card_clamped)
+    (hairline_alpha, false)
 }
 
 #[cold]

@@ -2,15 +2,15 @@
 
 use std::rc::Rc;
 
-use parley::layout::Affinity;
-use parley::{Alignment, Layout};
+use crate::Affinity;
+use crate::{Alignment, BrokenParagraph};
 use rune_core::color::Color;
 use rune_core::tok::TextStyle;
 
 use super::*;
 use crate::paragraphs::keying;
 use crate::paragraphs::types::{ParagraphLayout, TextLayout};
-use crate::{Flow, Ink, TextDir, TextFlow, TextInput, TextSystem};
+use crate::{Flow, TextDir, TextFlow, TextInput, TextSystem};
 
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 const INTER_SEMI: &[u8] = include_bytes!("../../../../rune/assets/Inter-SemiBold.ttf");
@@ -28,7 +28,7 @@ fn plain_para_input<'a>(content: &'a str, style: TextStyle) -> TextInput<'a> {
     }
 }
 
-fn dummy_paragraph(empty: &Rc<Layout<Ink>>) -> Paragraph {
+fn dummy_paragraph(empty: &Rc<BrokenParagraph>) -> Paragraph {
     Paragraph {
         key: 0,
         layout: Rc::clone(empty),
@@ -111,7 +111,7 @@ fn assert_layouts_bit_exact(inc: &ParagraphLayout, cold: &ParagraphLayout, label
 
 #[test]
 fn reserve_paragraph_growth_below_at_and_above_pool_cap() {
-    let empty = Rc::new(Layout::<Ink>::default());
+    let empty = Rc::new(BrokenParagraph::default());
 
     // Below `PARAGRAPH_POOL_MAX_CAP`: uses standard geometric doubling (`Vec::reserve`).
     let mut small = Vec::with_capacity(128);
@@ -236,7 +236,7 @@ fn owned_splice_caps_large_settled_doc_growth_with_cold_parity() {
     let style = TextStyle::new(14.0, 400.0);
     let scale = 1.0;
     let max_w = Some(600.0);
-    let model = 7505_01u64;
+    let model = 750_501_u64;
 
     // Build a 5,000-line unique ASCII doc and settle it completely.
     let mut doc = String::with_capacity(5_001 * 11 + 650);
@@ -615,7 +615,7 @@ fn trim_idle_paragraph_layout_preserves_identities_blocks_external_readers_and_m
     let scale = 2.0;
     let max_w = Some(600.0);
     let mut ts = local_text_system();
-    let (doc, mut pl) = build_oversized_shrunk_layout(&mut ts, style, scale, max_w, 7528_01);
+    let (doc, mut pl) = build_oversized_shrunk_layout(&mut ts, style, scale, max_w, 752_801);
     ts.end_commit();
 
     let cap_before = pl.paragraphs.capacity();
@@ -708,7 +708,7 @@ fn trim_idle_paragraph_layout_handles_detached_mounted_and_unpinned_rest() {
 
     // 1. Detached mounted entry: evicted from cache while still held by a node.
     let mut ts = local_text_system();
-    let (_doc, mut pl) = build_oversized_shrunk_layout(&mut ts, style, scale, max_w, 7528_02);
+    let (_doc, mut pl) = build_oversized_shrunk_layout(&mut ts, style, scale, max_w, 752_802);
     ts.end_commit();
     ts.paragraphs.clear();
 
@@ -747,7 +747,7 @@ fn trim_idle_paragraph_layout_handles_detached_mounted_and_unpinned_rest() {
 
     // 2. Unpinned cache-only entry surviving `TextSystem::rest()` (`TrimMode::IdleRest`).
     let mut ts_unpinned = local_text_system();
-    let (doc2, pl2) = build_oversized_shrunk_layout(&mut ts_unpinned, style, scale, max_w, 7528_03);
+    let (doc2, pl2) = build_oversized_shrunk_layout(&mut ts_unpinned, style, scale, max_w, 752_803);
     ts_unpinned.end_commit();
     let ptr2 = Rc::as_ptr(&pl2);
     let cap2_before = pl2.paragraphs.capacity();

@@ -148,6 +148,7 @@ impl RuntimeCore {
             h.write_u32(c.to_bits());
         }
         self.kbd.focus.path().hash(&mut h);
+        self.kbd.armed_space.node().map(|id| id.0).hash(&mut h);
         (
             self.kbd.focus.keyboard(),
             self.kbd.focus.shown(),
@@ -182,11 +183,11 @@ impl RuntimeCore {
             h.write_u8(1);
             dc.path.hash(&mut h);
             dc.byte.hash(&mut h);
-            matches!(dc.side, parley::Affinity::Upstream).hash(&mut h);
+            matches!(dc.side, crate::text::Affinity::Upstream).hash(&mut h);
         } else {
             h.write_u8(0);
         }
-        matches!(self.edit.selectable.affinity, parley::Affinity::Upstream).hash(&mut h);
+        matches!(self.edit.selectable.affinity, crate::text::Affinity::Upstream).hash(&mut h);
         if let Some(sel) = self.edit.selectable.phase.selection() {
             h.write_u8(1);
             sel.path.hash(&mut h);

@@ -278,7 +278,7 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
         "feature `svg-text` must remain opt-in and off by default: {default_line}"
     );
     assert!(
-        manifest.lines().any(|l| l.trim_start().starts_with(r#"svg-text = ["svg", "resvg/text"]"#)),
+        manifest.lines().any(|l| l.trim_start().starts_with(r#"svg-text = ["svg", "rune-svg/text"]"#)),
         "feature `svg-text` must be declared in crates/rune-image/Cargo.toml"
     );
     assert!(
@@ -296,6 +296,28 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
     assert!(
         !jpeg_line.contains("jpeg-encode"),
         "feature `jpeg` decode must not imply `jpeg-encode`: {jpeg_line}"
+    );
+}
+
+#[cfg(feature = "png")]
+#[test]
+fn encode_png_rgba8_roundtrips_straight_alpha_when_png_enabled() {
+    let rgba = [255u8, 0, 128, 255, 200, 150, 50, 0];
+    let png = crate::encode_png_rgba8(2, 1, &rgba).expect("encode PNG RGBA8");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let decoded = crate::png_rgba8(&png).expect("decode PNG RGBA8");
+    assert_eq!(decoded.dimensions(), (2, 1));
+    assert_eq!(decoded.into_raw(), rgba);
+}
+
+#[cfg(not(feature = "png"))]
+#[test]
+fn disabled_png_encode_reports_feature_name() {
+    let err = crate::encode_png_rgba8(1, 1, &[0, 0, 0, 255])
+        .expect_err("encode_png_rgba8 must fail when `png` is disabled");
+    assert!(
+        err.0.contains("`png`"),
+        "expected `png` in error: {err}"
     );
 }
 

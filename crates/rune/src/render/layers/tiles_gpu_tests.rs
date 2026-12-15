@@ -29,7 +29,7 @@ fn gpu_tiled_el_cache_matches_uncached_across_seam_and_reuses_on_scroll() {
     }
 
     let Some(gpu) = Gpu::test_headless() else { return };
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let out_cached = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let out_ref = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let mut renderer = Renderer::new(&gpu.device, fmt);
@@ -134,7 +134,7 @@ fn gpu_tiled_el_cache_evicts_lru_and_recycles_within_tight_budget() {
     }
 
     let Some(gpu) = Gpu::test_headless() else { return };
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let out = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let mut renderer = Renderer::new(&gpu.device, fmt);
     let budget = 3 * 512 * 512 * 4; // 3 full SDR tiles max (3 MiB)
@@ -179,7 +179,7 @@ fn gpu_tiled_el_cache_falls_back_when_visible_tiles_exceed_budget() {
     }
 
     let Some(gpu) = Gpu::test_headless() else { return };
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let out = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let mut renderer = Renderer::new(&gpu.device, fmt);
     renderer.set_cache_budget(512 * 512 * 4); // 1 MiB < 2 MiB needed for visible tiles
@@ -270,7 +270,7 @@ fn gpu_over_budget_2048_to_4096_panes_route_to_tiled_within_default_sdr_budget()
     }
 
     let Some(gpu) = Gpu::test_headless() else { return };
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let out_cached = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let out_ref = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let mut renderer = Renderer::new(&gpu.device, fmt);
@@ -365,7 +365,7 @@ fn gpu_over_budget_2048_to_4096_panes_route_to_tiled_within_default_sdr_budget()
 #[test]
 fn gpu_monolithic_tiled_transitions_and_budget_contention_stay_within_cap() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = rune_gpu::TextureFormat::Bgra8Unorm;
 
     // Part 1: Monolithic -> Tiled -> Monolithic transition cleanup under default 16 MiB SDR.
     const W1: u32 = 1600;

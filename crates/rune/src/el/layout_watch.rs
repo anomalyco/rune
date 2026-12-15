@@ -333,6 +333,12 @@ impl El {
     }
 
     #[inline(never)]
+    fn set_on_unmount_inner(mut self, f: crate::el::PressFn) -> Self {
+        self.handlers.on_unmount = Some(f);
+        self
+    }
+
+    #[inline(never)]
     fn set_on_scroll_offset_inner(mut self, f: crate::el::ScrollOffsetFn) -> Self {
         self.handlers.on_scroll_offset = Some(f);
         self
@@ -626,6 +632,35 @@ impl El {
     /// ```
     pub fn on_mount<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.set_on_mount_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+    }
+    /// Called once when this element logically unmounts from the live tree—either removed or
+    /// entering an exit transition—in the same frame before drawing, so state changes it makes
+    /// commit and render without a one-frame lag (symmetric with [`El::on_mount`]).
+    ///
+    /// Rebuilding the view, resizing, moving, or memo-reusing the element does not call it;
+    /// leaving the live tree does, and if the element mounts again later (even mid-exit), the
+    /// next unmount calls it again so mounts and unmounts stay strictly 1:1. When the element's
+    /// closure is rebuilt across commits, the latest `on_unmount` closure installed while it was
+    /// live runs on unmount. Unmounts fire in reverse tree order ahead of newly mounted
+    /// [`El::on_mount`] handlers within the same frame's mount rounds. Call [`Tx::live_only`]
+    /// when the handler only updates [`Live`](crate::Live) values or cleans up external resources
+    /// without changing what the view renders.
+    ///
+    /// ```
+    /// use rune::{El, Tx, col, text};
+    ///
+    /// struct State { show_tip: bool, active: usize }
+    ///
+    /// fn view(s: &State) -> El {
+    ///     col().children(s.show_tip.then(|| {
+    ///         text("Tip")
+    ///             .on_mount(|s: &mut State, _tx: &mut Tx| s.active += 1)
+    ///             .on_unmount(|s: &mut State, _tx: &mut Tx| s.active = s.active.saturating_sub(1))
+    ///     }))
+    /// }
+    /// ```
+    pub fn on_unmount<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.set_on_unmount_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
     }
     /// Writes where each frame draws this element into `rect`: `[x, y, w, h]` in window points,
     /// the rect [`El::on_drawn_layout`] reports, on every frame it moves, through a scroll, a

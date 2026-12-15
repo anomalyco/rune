@@ -144,6 +144,7 @@ pub struct Button {
     controls: Option<String>,
     has_popup: Option<HasPopup>,
     aria_disabled: bool,
+    aria_disabled_pressable: bool,
 }
 
 impl_control_setters!(Button, "button", press_on_return);
@@ -159,6 +160,7 @@ impl Button {
             controls: None,
             has_popup: None,
             aria_disabled: false,
+            aria_disabled_pressable: false,
         }
     }
 
@@ -193,9 +195,17 @@ impl Button {
     }
 
     /// Marks the button `aria-disabled` while keeping it focusable (WAI-ARIA focusable disabled
-    /// pattern), still dropping press handlers.
+    /// pattern), dropping press handlers unless [`Self::aria_disabled_pressable`] opts them in.
     pub fn aria_disabled(mut self, disabled: bool) -> Self {
         self.aria_disabled = disabled;
+        self
+    }
+
+    /// Opts an [`Self::aria_disabled`] button into delivering [`Self::on_press`] events while
+    /// preserving `aria-disabled="true"` semantics. Has no effect when hard-disabled via
+    /// [`Self::disabled`].
+    pub fn aria_disabled_pressable(mut self, pressable: bool) -> Self {
+        self.aria_disabled_pressable = pressable;
         self
     }
 
@@ -214,7 +224,7 @@ impl Button {
     /// Returns the caller's [`El`] decorated with headless button behaviour and ARIA attributes.
     pub fn build(self) -> El {
         let core = self.core;
-        let interactive = !core.disabled && !self.aria_disabled;
+        let interactive = !core.disabled && (!self.aria_disabled || self.aria_disabled_pressable);
         let mut e = core.content.role("button");
         if let Some(sc) = self
             .shortcut
@@ -240,6 +250,12 @@ impl Button {
             e = e.focusable(false).disabled(true);
         } else if self.aria_disabled {
             e = e.focusable(true).aria_disabled(true);
+            if self.aria_disabled_pressable {
+                e = e.aria_disabled_pressable(true);
+                if core.return_activates {
+                    e = e.press_on_return();
+                }
+            }
         } else {
             e = e.focusable(true).disabled(false);
             if core.return_activates {

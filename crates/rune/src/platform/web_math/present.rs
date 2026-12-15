@@ -344,7 +344,7 @@ pub(crate) struct WebUnchangedInput {
 pub(crate) fn web_frame_unchanged(
     presented: Option<&crate::window::Presented>,
     rt: &crate::runtime::RuntimeCore,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     input: WebUnchangedInput,
 ) -> bool {
     let Some(presented) = presented else {

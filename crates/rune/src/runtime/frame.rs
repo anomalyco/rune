@@ -173,6 +173,7 @@ impl RuntimeCore {
     pub(crate) fn stale(&self) -> bool {
         self.needs_commit()
             || self.commit.relayout
+            || self.mounts_pending()
             || !self.frame.queue.is_empty()
             || self.paint.fast.image_resume_pending
     }
@@ -251,6 +252,9 @@ impl RuntimeCore {
     }
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.paint.backdrop_filters()
+    }
+    pub(crate) fn effect_backdrops(&self) -> &[crate::render::EffectBackdropDraw] {
+        self.paint.effect_backdrops()
     }
     #[inline]
     pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] {
@@ -335,6 +339,23 @@ impl RuntimeCore {
     /// frame or a sleeping host's gap belongs to old tracks, never to targets first observed
     /// on this frame.
     pub(crate) fn frame_split(&mut self, app: &mut dyn AppDriver, catch_up: f64, dt: f64) -> bool {
+        struct Guard<'a> {
+            core: &'a mut RuntimeCore,
+            owned: bool,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if self.owned {
+                    self.core.frame.end_outer_frame();
+                }
+            }
+        }
+        let owned = self.frame.begin_outer_frame();
+        let mut guard = Guard { core: self, owned };
+        guard.core.frame_split_inner(app, catch_up, dt)
+    }
+
+    fn frame_split_inner(&mut self, app: &mut dyn AppDriver, catch_up: f64, dt: f64) -> bool {
         // Like a native shell: the logical clock follows host time (timers, poll), while
         // animations step by the frame's own dt, so idle time never lands on a fresh commit.
         let elapsed = catch_up + dt;
@@ -364,6 +385,7 @@ impl RuntimeCore {
                     Action::HoverChange(..)
                         | Action::PressingChange(..)
                         | Action::LinkHover(..)
+                        | Action::TextHoverOffset(..)
                         | Action::HoverFocus(..)
                         | Action::Layout(..)
                         | Action::ScreenLayout(..)

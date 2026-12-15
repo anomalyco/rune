@@ -101,6 +101,22 @@ fn tap(rt: &mut Runtime<Real>, key: &str) {
     rt.frame(1.0 / 60.0);
 }
 
+#[test]
+fn playground_reduce_motion_wins_over_a_page_that_enables_animation() {
+    fn page(_: &Real, cx: &mut Cx<Real>) -> El {
+        cx.reduced_motion(false);
+        text("moving").key("moving")
+    }
+    let mut rt = runtime(playground().page("Live/Motion", page));
+    rt.open_playground("Live/Motion", None);
+    assert!(shown(&rt, "moving"));
+    assert!(!rt.reduced_motion());
+    tap(&mut rt, "playground-reduce-motion");
+    assert!(rt.reduced_motion());
+    tap(&mut rt, "playground-reduce-motion");
+    assert!(!rt.reduced_motion());
+}
+
 fn reopen(rt: &mut Runtime<Real>) {
     rt.update(|_, tx| tx.close_playground());
     rt.frame(1.0 / 60.0);

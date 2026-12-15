@@ -2,14 +2,17 @@
 
 use std::ops::Range;
 
-use parley::fontique::{Attributes, FontWidth, QueryFamily, QueryStatus};
-use parley::{FontContext, FontFamilyName, Layout, PositionedLayoutItem};
+use crate::fonts::css::FontFamilyName;
+use crate::{BrokenParagraph, PositionedItem};
+
+use crate::fonts::collection::FontCollection;
+use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth};
 use rune_core::tok::TextStyle;
 
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::fallback::Route;
 use crate::fonts::system_fonts::emoji_family_list;
-use crate::{Ink, Span};
+use crate::{Span};
 
 use super::{FetchStatus, OnDemandState};
 
@@ -37,38 +40,30 @@ fn stack_mentions_family(stack: &[FontFamilyName<'_>], target: &str) -> bool {
 
 fn family_covers_char(
     aliases: &FamilyAliases,
-    font_cx: &mut FontContext,
+    fonts: &FontCollection,
     family: &str,
     ch: char,
     weight: f32,
     italic: bool,
 ) -> bool {
-    let Some(id) = aliases.resolve_id(&mut font_cx.collection, family) else {
+    let Some(id) = aliases.resolve_id(fonts, family) else {
         return false;
     };
-    let font_style = if italic {
-        parley::FontStyle::Italic
-    } else {
-        parley::FontStyle::Normal
-    };
-    let attributes = Attributes::new(FontWidth::NORMAL, font_style, parley::FontWeight::new(weight));
-    let mut covered = false;
-    let mut query = font_cx.collection.query(&mut font_cx.source_cache);
-    query.set_families([QueryFamily::Id(id)]);
-    query.set_attributes(attributes);
-    query.matches_with(|font| {
-        if font
-            .charmap_index
-            .charmap(font.blob.as_ref())
-            .is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0))
-        {
-            covered = true;
-            QueryStatus::Stop
-        } else {
-            QueryStatus::Continue
-        }
-    });
-    covered
+    let font_style = if italic { FontStyle::Italic } else { FontStyle::Normal };
+    let attributes = Attributes::new(FontWidth::NORMAL, font_style, FontWeight::new(weight));
+    fonts
+        .for_each_matching_face(id, attributes, |face| {
+            if face
+                .charmap_index()
+                .charmap(face.blob().as_ref())
+                .is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0))
+            {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        })
+        .is_break()
 }
 
 fn match_uncovered(
@@ -97,8 +92,8 @@ fn match_uncovered(
 pub(super) fn collect_matching_urls(
     state: &mut OnDemandState,
     aliases: &FamilyAliases,
-    font_cx: &mut FontContext,
-    layout: &Layout<Ink>,
+    fonts: &FontCollection,
+    layout: &BrokenParagraph,
     text: &str,
     style: TextStyle,
     spans: &[Span],
@@ -220,7 +215,7 @@ pub(super) fn collect_matching_urls(
                 } else {
                     seg.chars().any(|ch| {
                         state.rules[i].matches_char(ch)
-                            && !family_covers_char(aliases, font_cx, target, ch, weight, italic)
+                            && !family_covers_char(aliases, fonts, target, ch, weight, italic)
                     })
                 };
                 if matched && let Some(url) = state.mark_loading(url_idx) {
@@ -233,7 +228,7 @@ pub(super) fn collect_matching_urls(
     if state.has_idle_fallback_rules() {
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else {
+                let PositionedItem::GlyphRun(gr) = item else {
                     continue;
                 };
                 let run = gr.run();
@@ -241,7 +236,7 @@ pub(super) fn collect_matching_urls(
                     continue;
                 }
                 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-                let is_platform = crate::fonts::platform_face::is(run.font());
+                let is_platform = crate::fonts::platform_face::is_blob(run.font().blob.id());
                 #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
                 let is_platform = false;
 

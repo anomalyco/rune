@@ -1,13 +1,12 @@
 use super::*;
-use parley::Layout;
-use crate::text::Ink;
+use crate::text::BrokenParagraph;
 
 fn resize_view(s: &bool, _: &mut Cx<bool>) -> El {
     let para = "Paragraph text long enough to wrap over several lines as the window narrows.";
     col().w_full().children((0..3).filter(|&i| *s || i != 2).map(|i| crate::el::text(format!("{i}. {para}")).w_full().wrap().key(format!("t{i}"))))
 }
 
-fn layout_of<'a>(rt: &'a Runtime<bool>, key: &str) -> &'a Rc<Layout<Ink>> {
+fn layout_of<'a>(rt: &'a Runtime<bool>, key: &str) -> &'a Rc<BrokenParagraph> {
     rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|n| n.text_layout()?.single()).unwrap()
 }
 
@@ -220,7 +219,7 @@ fn by_line_rich_log_with_underline_defers_offscreen_plain_lines() {
 
     // Accessibility tree builds cleanly over mixed shaped + waiting paragraphs.
     let tree = underlined.accessibility_tree();
-    let text_runs = tree.nodes.iter().filter(|(_, n)| n.role() == accesskit::Role::TextRun).count();
+    let text_runs = tree.nodes.iter().filter(|(_, n)| n.role() == rune_a11y::Role::TextRun).count();
     assert!(text_runs >= 1000, "a11y tree exposes runs across shaped and waiting paragraphs (got {text_runs})");
 
     // Once the visible margin fills, the idle window asks for no frames and shapes nothing.

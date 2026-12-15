@@ -80,7 +80,7 @@ pub(crate) struct WaylandBackdropInputs {
     /// Whether the window was created transparent (always `true` for overlays).
     pub transparent: bool,
     /// Active wgpu surface composite alpha mode, or `None` when no GPU surface is configured.
-    pub alpha_mode: Option<wgpu::CompositeAlphaMode>,
+    pub alpha_mode: Option<rune_gpu::CompositeAlphaMode>,
     /// `true` while drawing through the CPU painter (`SurfaceMode::Cpu` / `CpuFirst::Only`).
     pub cpu_painter: bool,
     /// Bound Wayland blur protocol and its latest capability state.
@@ -103,9 +103,9 @@ pub(crate) const fn host_supports_blur(inputs: WaylandBackdropInputs) -> bool {
         matches!(
             inputs.alpha_mode,
             Some(
-                wgpu::CompositeAlphaMode::PreMultiplied
-                    | wgpu::CompositeAlphaMode::PostMultiplied
-                    | wgpu::CompositeAlphaMode::Inherit
+                rune_gpu::CompositeAlphaMode::PreMultiplied
+                    | rune_gpu::CompositeAlphaMode::PostMultiplied
+                    | rune_gpu::CompositeAlphaMode::Inherit
             )
         )
     } else {
