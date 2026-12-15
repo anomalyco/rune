@@ -5,6 +5,7 @@ use accesskit::Action as Ak;
 use serde_json::{Value, json};
 
 use crate::el::{Cursor, Drag, El, col, el, row, text, text_input};
+use crate::runtime::motion::props::P_HOVER;
 use crate::runtime::web_a11y::A11yMirror;
 use crate::runtime::{Env, Node, Runtime};
 use crate::{Color, Cx, Key, KeyEvent, Mods, PointerButton, ScrollSpec, TextEdit, TextStyle, TouchPhase};
@@ -211,17 +212,22 @@ fn raw_el_aria_disabled_suppresses_keyboard_activation_by_default_and_allows_opt
     assert_eq!(focused_key(&rt).as_deref(), Some("tab-opted"));
     assert_eq!(rt.state.roving_opted, 1, "roving_follows must fire opted-in aria_disabled tab");
 
-    // 4. Non-input combobox Up/Down suppresses plain aria_disabled while firing opted-in.
+    // 4. Non-input combobox Up/Down and Alt+Down suppress plain aria_disabled while firing opted-in.
+    let alt_down = KeyEvent { key: Key::Down, mods: Mods { alt: true, ..Mods::default() } };
     rt.update(|_, tx| tx.focus("combo-blocked", true));
     rt.frame(0.0);
     send_key(&mut rt, Key::Down);
     send_key(&mut rt, Key::Up);
-    assert_eq!(rt.state.combo_blocked, 0, "combobox Up/Down must suppress plain aria_disabled");
+    rt.key(alt_down.clone());
+    rt.frame(DT);
+    assert_eq!(rt.state.combo_blocked, 0, "combobox Up/Down/Alt+Down must suppress plain aria_disabled");
 
     rt.update(|_, tx| tx.focus("combo-opted", true));
     rt.frame(0.0);
     send_key(&mut rt, Key::Down);
-    assert_eq!(rt.state.combo_opted, 1, "combobox Down must fire opted-in aria_disabled");
+    rt.key(alt_down);
+    rt.frame(DT);
+    assert_eq!(rt.state.combo_opted, 2, "combobox Down and Alt+Down must fire opted-in aria_disabled");
 
     // 5. Default button suppresses plain aria_disabled on Enter while firing opted-in.
     rt.update(|_, tx| tx.blur());
@@ -251,21 +257,22 @@ fn pointer_single_and_multi_frame_press_commit_sync_and_mid_press_cancel() {
     }
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut ab = row()
+            .key("ab")
+            .role("button")
+            .size(160.0, 32.0)
+            .focusable(true)
+            .aria_disabled(true)
+            .aria_disabled_pressable(s.pressable)
+            .on_press(|s: &mut App| s.presses_ab += 1)
+            .child(text(format!("AB {}", s.tick)));
+        if s.hard_disabled {
+            ab = ab.disabled(true);
+        }
         col()
             .size(280.0, 200.0)
             .gap(8.0)
-            .child(
-                row()
-                    .key("ab")
-                    .role("button")
-                    .size(160.0, 32.0)
-                    .focusable(true)
-                    .aria_disabled(true)
-                    .aria_disabled_pressable(s.pressable)
-                    .disabled(s.hard_disabled)
-                    .on_press(|s: &mut App| s.presses_ab += 1)
-                    .child(text(format!("AB {}", s.tick))),
-            )
+            .child(ab)
             .child(
                 // Reversed builder order: aria_disabled_pressable before aria_disabled.
                 row()
@@ -299,6 +306,10 @@ fn pointer_single_and_multi_frame_press_commit_sync_and_mid_press_cancel() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
+    assert!(
+        ak_node(&rt.accessibility_tree(), "ab").is_disabled(),
+        "ab must remain aria_disabled when hard_disabled is false"
+    );
 
     // Single-frame click on both builder orders.
     let (ax, ay) = rt.find("ab").unwrap();
@@ -415,37 +426,61 @@ fn preserved_disabled_presentation_blocks_drag_secondary_double_middle_and_hover
         middle: u32,
     }
 
-    fn view(_: &App, _: &mut Cx<App>) -> El {
-        col().size(280.0, 120.0).child(
-            row()
-                .key("btn")
-                .role("button")
-                .size(180.0, 40.0)
-                .fill(Color::BLACK)
-                .cursor(Cursor::Pointer)
-                .hover_scale(1.15)
-                .focusable(true)
-                .aria_disabled(true)
-                .aria_disabled_pressable(true)
-                .on_press(|s: &mut App| s.presses += 1)
-                .on_drag(|s: &mut App, _: &mut Drag, _| s.drags += 1)
-                .on_secondary_press(|s: &mut App, _, _| s.secondary += 1)
-                .on_double_press(|s: &mut App| s.double_presses += 1)
-                .on_middle_press(|s: &mut App| s.middle += 1)
-                .child(text("Upgrade")),
-        )
+    fn view(_: &App, cx: &mut Cx<App>) -> El {
+        cx.press_cursor(Cursor::Pointer);
+        col()
+            .size(280.0, 120.0)
+            .gap(8.0)
+            .child(
+                row()
+                    .key("btn")
+                    .role("button")
+                    .size(180.0, 40.0)
+                    .fill(Color::BLACK)
+                    .hover(Color::WHITE.alpha(0.2))
+                    .hover_scale(1.15)
+                    .focusable(true)
+                    .aria_disabled(true)
+                    .aria_disabled_pressable(true)
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .on_drag(|s: &mut App, _: &mut Drag, _| s.drags += 1)
+                    .on_secondary_press(|s: &mut App, _, _| s.secondary += 1)
+                    .on_double_press(|s: &mut App| s.double_presses += 1)
+                    .on_middle_press(|s: &mut App| s.middle += 1)
+                    .child(text("Upgrade")),
+            )
+            .child(
+                row()
+                    .key("enabled-btn")
+                    .role("button")
+                    .size(180.0, 40.0)
+                    .focusable(true)
+                    .on_press(|_: &mut App| {})
+                    .child(text("Enabled")),
+            )
     }
 
     let mut rt = Runtime::new(App::default(), view, (280.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let (x, y) = rt.find("btn").unwrap();
+    let (ex, ey) = rt.find("enabled-btn").unwrap();
+    rt.pointer_move(ex, ey);
+    rt.frame(DT);
+    assert_eq!(rt.cursor(), Cursor::Pointer, "enabled pressable button uses press_cursor");
 
-    // Hover keeps Cursor::Default and suppresses hover_scale.
+    let (x, y) = rt.find("btn").unwrap();
+    let btn_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
+
+    // Hover keeps Cursor::Default and suppresses both P_HOVER paint and hover_scale.
     rt.pointer_move(x, y);
     for _ in 0..30 {
         rt.frame(DT);
     }
     assert_eq!(rt.cursor(), Cursor::Default, "aria_disabled_pressable must keep Cursor::Default");
+    assert_eq!(
+        rt.core().scene.store().target(btn_id, P_HOVER).unwrap_or(0.0),
+        0.0,
+        "P_HOVER paint must stay suppressed on aria_disabled_pressable"
+    );
     let info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("btn")).unwrap();
     assert!((info.scale - 1.0).abs() < 1e-4, "hover_scale must stay suppressed: {}", info.scale);
 

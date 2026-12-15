@@ -379,9 +379,8 @@ impl RuntimeCore {
         target: usize,
         tx: &mut Tx,
     ) {
-        let action = self
-            .live(group_path)
-            .is_some_and(|g| self.roving_follows(g, target))
+        let action = (!self.node_press_disabled(target)
+            && self.live(group_path).is_some_and(|g| self.roving_follows(g, target)))
             .then(|| self.tree.nodes[target].handlers.on_press.clone())
             .flatten();
         self.focus_and_reveal(app, target, tx);
@@ -415,9 +414,8 @@ impl RuntimeCore {
                     .scroll_to
                     .push(crate::runtime::ScrollReveal::into_view(None, target_path));
             }
-            if let Some(f) = self
-                .live(group_path)
-                .is_some_and(|g| self.roving_follows(g, target))
+            if let Some(f) = (!self.node_press_disabled(target)
+                && self.live(group_path).is_some_and(|g| self.roving_follows(g, target)))
                 .then(|| self.tree.nodes[target].handlers.on_press.clone())
                 .flatten()
             {

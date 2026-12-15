@@ -413,7 +413,9 @@ impl RuntimeCore {
             if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() {
                 if tx.key_repeat { tx.local_only = true; return Local; }
                 self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
-                if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+                if !self.node_press_disabled(i)
+                    && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
+                {
                     f(app.states(), tx);
                     if self.is_node_local_only(i) { tx.local_only = true; }
                     return Handled;
