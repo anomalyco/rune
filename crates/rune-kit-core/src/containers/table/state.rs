@@ -4,9 +4,12 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use rune::{Drag, KeyEvent, Phase, Tx};
-use rune_headless::table::{self as htable, ColumnResizeDrag, SortDir};
+use rune::{KeyEvent, Tx};
+use rune_headless::table::{self as htable, SortDir};
 
+#[cfg(test)]
+pub(super) use super::resize::clamp_pair_resize;
+use super::resize::ResizeDrag;
 use super::{TableColumn, Width, order, window};
 use crate::grip::Grip;
 use crate::list_nav::{NavAction, NavPolicy, page_size};
@@ -19,125 +22,6 @@ pub(super) enum KeyOutcome {
     Handled,
     Moved,
     Open(usize),
-}
-
-/// Active header-divider resize drag payload held inside a [`Grip`].
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct ResizeDrag {
-    left: ColumnResizeDrag,
-    right: Option<ColumnResizeDrag>,
-    moved: bool,
-}
-
-fn pair_resize_delta(
-    left_from: f32,
-    left_min: f32,
-    left_max: f32,
-    right_from: f32,
-    right_min: f32,
-    right_max: f32,
-    dx: f32,
-) -> f32 {
-    let left_from = if left_from.is_finite() { left_from } else { left_min };
-    let right_from = if right_from.is_finite() { right_from } else { right_min };
-    let l_max = left_max.max(left_min);
-    let r_max = right_max.max(right_min);
-    let min_delta = (left_min - left_from).max(right_from - r_max);
-    let max_delta = (l_max - left_from).min(right_from - right_min);
-    let dx = if dx.is_finite() { dx } else { 0.0 };
-    if min_delta <= max_delta { dx.clamp(min_delta, max_delta) } else { 0.0 }
-}
-
-/// Computes the paired `(left, right)` widths for a divider dragged `dx` points horizontally,
-/// clamping the shared delta simultaneously to both columns' `[min, max]` bounds so their combined
-/// width stays invariant whenever feasible.
-pub(super) fn clamp_pair_resize(
-    left_from: f32,
-    left_min: f32,
-    left_max: f32,
-    right_from: f32,
-    right_min: f32,
-    right_max: f32,
-    dx: f32,
-) -> (f32, f32) {
-    let left_from = if left_from.is_finite() { left_from } else { left_min };
-    let right_from = if right_from.is_finite() { right_from } else { right_min };
-    let l_max = left_max.max(left_min);
-    let r_max = right_max.max(right_min);
-    let delta = pair_resize_delta(left_from, left_min, left_max, right_from, right_min, right_max, dx);
-    (
-        htable::clamp_column_width(left_from + delta, left_min, l_max),
-        htable::clamp_column_width(right_from - delta, right_min, r_max),
-    )
-}
-
-fn set_width_in_place(widths: &mut HashMap<String, f32>, id: &str, w: f32) {
-    if let Some(slot) = widths.get_mut(id) {
-        *slot = w;
-    } else {
-        widths.insert(id.to_owned(), w);
-    }
-}
-
-fn restore_width_in_place(widths: &mut HashMap<String, f32>, id: &str, restore: Option<f32>) {
-    match restore {
-        Some(w) => set_width_in_place(widths, id, w),
-        None => {
-            widths.remove(id);
-        }
-    }
-}
-
-fn apply_resize_step(
-    widths: &mut HashMap<String, f32>,
-    drag: &ResizeDrag,
-    left: &TableColumn,
-    right: Option<&TableColumn>,
-    dx: f32,
-) {
-    match (&drag.right, right) {
-        (Some(r_drag), Some(r_col)) => {
-            let delta = pair_resize_delta(
-                drag.left.from,
-                left.min,
-                left.max,
-                r_drag.from,
-                r_col.min,
-                r_col.max,
-                dx,
-            );
-            if delta == 0.0 {
-                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
-                restore_width_in_place(widths, &r_drag.id, r_drag.restore);
-                return;
-            }
-            let (lw, rw) = clamp_pair_resize(
-                drag.left.from,
-                left.min,
-                left.max,
-                r_drag.from,
-                r_col.min,
-                r_col.max,
-                delta,
-            );
-            if lw == drag.left.from && rw == r_drag.from {
-                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
-                restore_width_in_place(widths, &r_drag.id, r_drag.restore);
-                return;
-            }
-            set_width_in_place(widths, &drag.left.id, lw);
-            set_width_in_place(widths, &r_drag.id, rw);
-        }
-        _ => {
-            let dx = if dx.is_finite() { dx } else { 0.0 };
-            let lw = htable::clamp_column_width(drag.left.from + dx, left.min, left.max);
-            if lw == drag.left.from {
-                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
-            } else {
-                set_width_in_place(widths, &drag.left.id, lw);
-            }
-        }
-    }
 }
 
 /// Computes a uniform scale factor for un-overridden `Width::Flex` columns when one or more
@@ -401,6 +285,9 @@ pub struct TableState {
     pub(super) anchor: Option<String>,
     /// Where the anchor's row was last seen, to extend selections without a scan.
     pub(super) anchor_hint: std::cell::Cell<usize>,
+    /// Most recently built virtual row index, used as a radial search seed when resolving live
+    /// scroll anchors during O(window) column fit without attaching scroll listeners.
+    pub(super) built_row_hint: std::cell::Cell<usize>,
     pub(super) viewport: f32,
     pub(super) row_height: f32,
     pub(super) columns: window::ColumnWindow,
@@ -430,6 +317,7 @@ impl TableState {
             cursor_hint: std::cell::Cell::new(0),
             anchor: None,
             anchor_hint: std::cell::Cell::new(0),
+            built_row_hint: std::cell::Cell::new(usize::MAX),
             viewport: 0.0,
             row_height: 28.0,
             columns: window::ColumnWindow::default(),
@@ -708,68 +596,5 @@ impl TableState {
 
     pub(super) fn set_focused_column(&mut self, id: &str, within: bool, in_base_window: bool, tx: &mut Tx) {
         self.columns.set_focused_column(id, within, in_base_window, tx);
-    }
-
-    pub(super) fn resizing_columns(&self) -> [Option<&str>; 2] {
-        match self.resize.get() {
-            Some(d) => [Some(d.left.id.as_str()), d.right.as_ref().map(|r| r.id.as_str())],
-            None => [None, None],
-        }
-    }
-
-    fn resize_start_width(&self, c: &TableColumn) -> f32 {
-        self.column_width(&c.id)
-            .map(|w| c.clamp(w))
-            .or_else(|| self.laid_out.get(&c.id).copied())
-            .or_else(|| c.fixed_width().map(|w| c.clamp(w)))
-            .unwrap_or(c.min)
-    }
-
-    fn restore_column_width(&mut self, id: &str, restore: Option<f32>) {
-        restore_width_in_place(&mut self.widths, id, restore);
-    }
-
-    pub(super) fn reset_divider_widths(&mut self, left: &str, right: Option<&str>) {
-        self.reset_column_width(left);
-        if let Some(right) = right {
-            self.reset_column_width(right);
-        }
-    }
-
-    pub(super) fn resize_drag(&mut self, left: &TableColumn, right: Option<&TableColumn>, d: &Drag) {
-        match d.phase {
-            Phase::Down => {
-                let left_drag = ColumnResizeDrag {
-                    id: left.id.clone(),
-                    restore: self.column_width(&left.id),
-                    from: self.resize_start_width(left),
-                };
-                let right_drag = right.map(|r| ColumnResizeDrag {
-                    id: r.id.clone(),
-                    restore: self.column_width(&r.id),
-                    from: self.resize_start_width(r),
-                });
-                self.resize.press(
-                    ResizeDrag { left: left_drag, right: right_drag, moved: false },
-                    Some(d.window_point()),
-                );
-            }
-            Phase::Move => {
-                let Some(drag) = self.resize.moved(d.window_point()) else { return };
-                drag.moved = true;
-                apply_resize_step(&mut self.widths, drag, left, right, d.dx);
-            }
-            Phase::Up => {
-                let Some(drag) = self.resize.release() else { return };
-                if d.cancelled() {
-                    self.restore_column_width(&drag.left.id, drag.left.restore);
-                    if let Some(r) = &drag.right {
-                        self.restore_column_width(&r.id, r.restore);
-                    }
-                } else if drag.moved || (d.dx.is_finite() && d.dx != 0.0) {
-                    apply_resize_step(&mut self.widths, &drag, left, right, d.dx);
-                }
-            }
-        }
     }
 }

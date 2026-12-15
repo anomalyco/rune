@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use rune::{Anim, Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, ScrollSpec, Tx, col};
 
+use super::fit::{FitDoubleClick, FitTarget, FitWithFn, ResizeEndFn};
 use super::render::{HeaderCellFn, RowHeightFn, build_row_el, header_row, resolve_row_height};
 use super::state::KeyOutcome;
 use super::tree::{self, NestingFn, RowTreeBind, ToggleFn, TreeKeyCtx, TreeVisuals};
@@ -13,7 +14,7 @@ use super::window::{self, BandParams, ColumnPlan};
 use super::{Cell, SortDir, TableColumn, TableState, TableStyle, ViewportScrollBar, Width};
 use crate::Kit;
 
-type CellFn<S> = Rc<dyn Fn(&S, usize, &str) -> Cell>;
+pub(super) type CellFn<S> = Rc<dyn Fn(&S, usize, &str) -> Cell>;
 type RowFn<S> = Rc<dyn Fn(&S, usize, El) -> El>;
 pub(super) type GetFn<S> = Rc<dyn Fn(&S) -> &TableState>;
 pub(super) type GetMutFn<S> = Rc<dyn Fn(&mut S) -> &mut TableState>;
@@ -46,7 +47,8 @@ pub(super) trait TableBind {
     fn bind_header_sort(&self, cell: El, id: String) -> El;
     fn bind_header_secondary_press(&self, cell: El, id: String) -> El;
     fn bind_header_reorder(&self, cell: El, index: usize, columns: Rc<[TableColumn]>, held: bool) -> El;
-    fn bind_resize(&self, handle: El, left: TableColumn, right: Option<TableColumn>) -> El;
+    fn needs_fit_measure(&self) -> bool;
+    fn bind_resize(&self, handle: El, left: TableColumn, right: Option<TableColumn>, fit: FitTarget) -> El;
     fn bind_virtual_rows(&self, rows: El, count: usize, spec: RowSpec) -> El;
     fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El;
     fn bind_content_layout(&self, content: El, band: BandParams) -> El;
@@ -54,11 +56,11 @@ pub(super) trait TableBind {
 }
 
 pub(super) struct TableHandlers<S> {
-    get: GetFn<S>,
-    get_mut: GetMutFn<S>,
-    len: LenFn<S>,
-    row_id: RowIdFn<S>,
-    cell: Option<CellFn<S>>,
+    pub(super) get: GetFn<S>,
+    pub(super) get_mut: GetMutFn<S>,
+    pub(super) len: LenFn<S>,
+    pub(super) row_id: RowIdFn<S>,
+    pub(super) cell: Option<CellFn<S>>,
     pub(super) header_cell: Option<HeaderCellFn<S>>,
     row: Option<RowFn<S>>,
     pub(super) row_heights: Option<RowHeightFn<S>>,
@@ -69,7 +71,10 @@ pub(super) struct TableHandlers<S> {
     on_open: Option<RowActFn<S>>,
     pub(super) on_toggle: Option<ToggleFn<S>>,
     on_header_secondary_press: Option<HeaderMenuFn<S>>,
-    on_column_fit: Option<RowActFn<S>>,
+    pub(super) on_column_fit: Option<RowActFn<S>>,
+    pub(super) on_column_fit_with: Option<FitWithFn<S>>,
+    pub(super) on_column_resize_end: Option<ResizeEndFn<S>>,
+    pub(super) fit_on_double_click: bool,
     on_reorder: Option<ReorderFn<S>>,
 }
 
@@ -123,23 +128,53 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         })
     }
 
-    fn bind_resize(&self, handle: El, left: TableColumn, right: Option<TableColumn>) -> El {
+    fn needs_fit_measure(&self) -> bool {
+        self.fit_on_double_click || self.on_column_fit_with.is_some()
+    }
+
+    fn bind_resize(&self, handle: El, left: TableColumn, right: Option<TableColumn>, fit: FitTarget) -> El {
         let get_mut = self.get_mut.clone();
-        let left_id = left.id.clone();
-        let right_id = right.as_ref().map(|c| c.id.clone());
-        let on_fit = self.on_column_fit.clone();
-        handle
-            .on_drag({
-                let get_mut = get_mut.clone();
-                move |s: &mut S, d, _tx| get_mut(s).resize_drag(&left, right.as_ref(), d)
+        let on_resize_end = self.on_column_resize_end.clone();
+        let left_drag = left.clone();
+        let right_drag = right.clone();
+        let handle = handle.on_drag({
+            let get_mut = get_mut.clone();
+            move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+                let end = get_mut(s).resize_drag(&left_drag, right_drag.as_ref(), d);
+                if let Some(f) = &on_resize_end {
+                    let mut buf: [(&str, f32); 2] = [("", 0.0); 2];
+                    let mut n = 0;
+                    if let Some(w) = end.left {
+                        buf[n] = (left_drag.id.as_str(), w);
+                        n += 1;
+                    }
+                    if let (Some(r), Some(w)) = (right_drag.as_ref(), end.right) {
+                        buf[n] = (r.id.as_str(), w);
+                        n += 1;
+                    }
+                    if n > 0 {
+                        f(s, &buf[..n], tx);
+                    }
+                }
+            }
+        });
+        if self.needs_fit_measure() {
+            let fit_dc = FitDoubleClick::from_handlers(self);
+            handle.on_double_press(move |s: &mut S, tx: &mut Tx| {
+                fit_dc.clone().run(s, left.clone(), fit.clone(), tx);
             })
-            .on_double_press(move |s: &mut S, tx: &mut Tx| {
+        } else {
+            let left_id = left.id;
+            let right_id = right.map(|c| c.id);
+            let on_fit = self.on_column_fit.clone();
+            handle.on_double_press(move |s: &mut S, tx: &mut Tx| {
                 if let Some(f) = &on_fit {
                     f(s, &left_id, tx);
                 } else {
                     get_mut(s).reset_divider_widths(&left_id, right_id.as_deref());
                 }
             })
+        }
     }
 
     fn bind_virtual_rows(&self, rows: El, count: usize, spec: RowSpec) -> El {
@@ -152,6 +187,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         let auto_row_height = spec.auto_row_height;
         let build_row = move |s: &S, i: usize| -> El {
             let st = get(s);
+            st.built_row_hint.set(i);
             let id = row_id(s, i);
             let resolved_h = resolve_row_height(row_heights_build.as_ref().map(|f| f(s, i)), auto_row_height, row_height);
             let focus_gm = get_mut.clone();
@@ -314,11 +350,29 @@ impl Layout {
 }
 
 impl TableCore {
-    fn header(self, state: &TableState, k: &Kit, bind: &dyn TableBind, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
+    pub(super) fn columns(&self) -> &[TableColumn] {
+        &self.columns
+    }
+
+    pub(super) fn resolved_style(&self, k: &Kit) -> TableStyle {
+        self.style.unwrap_or_else(|| TableStyle::from_kit(k))
+    }
+
+    fn header(
+        self,
+        state: &TableState,
+        k: &Kit,
+        bind: &dyn TableBind,
+        has_nesting: bool,
+        custom_header: &mut dyn FnMut(&str) -> Option<El>,
+    ) -> El {
         let style = self.style.unwrap_or_else(|| TableStyle::from_kit(k));
         let layout = Layout::new(self.columns, state);
         let plan = ColumnPlan::all(&layout.columns);
-        header_row(k, state, &layout, &plan, &style, bind, custom_header)
+        let tree = has_nesting.then(|| {
+            tree::resolve_tree_visuals(k, &layout.columns, self.tree_column.as_deref(), self.tree_indent)
+        });
+        header_row(k, state, &layout, &plan, &style, bind, tree.as_ref(), None, custom_header)
     }
 
     fn build(self, state: &TableState, count: usize, k: &Kit, bind: &dyn TableBind, has_nesting: bool, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
@@ -352,9 +406,19 @@ impl TableCore {
             &pinned,
         ));
         let col_count = layout.columns.len();
-        let header = header_row(k, state, &layout, &plan, &style, bind, custom_header);
+        let tree = has_nesting.then(|| {
+            tree::resolve_tree_visuals(k, &layout.columns, tree_column.as_deref(), tree_indent)
+        });
+        let rows_path: Option<Rc<str>> = bind.needs_fit_measure().then(|| {
+            let p = if scroll_wide {
+                format!("{viewport_path}/content/rows")
+            } else {
+                format!("{viewport_path}/rows")
+            };
+            Rc::from(p)
+        });
+        let header = header_row(k, state, &layout, &plan, &style, bind, tree.as_ref(), rows_path.as_ref(), custom_header);
         let Layout { columns, sizes, .. } = layout;
-        let tree = has_nesting.then(|| tree::resolve_tree_visuals(k, &columns, tree_column.as_deref(), tree_indent));
         let rows_base = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(selectable_cells);
         let mut rows = bind.bind_virtual_rows(
             rows_base,

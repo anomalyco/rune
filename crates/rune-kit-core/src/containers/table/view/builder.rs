@@ -35,7 +35,8 @@ impl<S: 'static> Table<S> {
                 get: Rc::new(get), get_mut: Rc::new(get_mut), len: Rc::new(len), row_id: Rc::new(row_id),
                 cell: None, header_cell: None, row: None, row_heights: None, row_heights_version: None, row_nesting: None,
                 on_sort: None, on_select: None, on_open: None, on_toggle: None,
-                on_header_secondary_press: None, on_column_fit: None, on_reorder: None,
+                on_header_secondary_press: None, on_column_fit: None, on_column_fit_with: None,
+                on_column_resize_end: None, fit_on_double_click: false, on_reorder: None,
             },
         }
     }
@@ -366,7 +367,7 @@ impl<S: 'static> Table<S> {
         let state = (self.handlers.get)(s);
         let mut header_els = std::mem::take(&mut self.core.header_els);
         let mut custom = resolve_header_fn(&mut header_els, self.handlers.header_cell.as_ref(), s, k);
-        self.core.header(state, k, &self.handlers, &mut custom)
+        self.core.header(state, k, &self.handlers, self.handlers.row_nesting.is_some(), &mut custom)
     }
 
     /// The table, filling the height its parent gives it.

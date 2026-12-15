@@ -42,8 +42,10 @@ use rune_headless::table as htable;
 use crate::overlays::combobox::builder_setters;
 use crate::{Kit, ScrollBarStyle};
 
+mod fit;
 mod order;
 mod render;
+mod resize;
 mod state;
 mod tree;
 mod view;
@@ -51,8 +53,11 @@ mod window;
 #[cfg(test)]
 mod custom_tests;
 #[cfg(test)]
+mod fit_tests;
+#[cfg(test)]
 mod resize_tests;
 
+pub use fit::ColumnFit;
 pub use rune_headless::table::SortDir;
 pub use state::TableState;
 pub use tree::TableRowNesting;
@@ -121,6 +126,7 @@ pub struct TableColumn {
     layout_flex: Option<f32>,
     min: f32,
     max: f32,
+    header_fit_width: Option<f32>,
     align: Align,
     sortable: bool,
     resizable: bool,
@@ -133,7 +139,7 @@ impl TableColumn {
         TableColumn {
             id: id.into(), title: title.into(), label: None, width: Width::Flex(1.0),
             layout_flex: None,
-            min: 48.0, max: f32::INFINITY, align: Align::Start, sortable: false, resizable: true,
+            min: 48.0, max: f32::INFINITY, header_fit_width: None, align: Align::Start, sortable: false, resizable: true,
         }
     }
     /// Accessible name for this column's header and resize handle, defaulting to [`Self::title`].
@@ -157,6 +163,15 @@ impl TableColumn {
         [flag] sortable() => sortable;
         /// Whether dragging the header's edge resizes the column (on by default).
         [set] resizable(on: bool) => resizable;
+    }
+    /// Explicit inner width in points for custom column headers measured by
+    /// [`Table::measure_column_fit`] and [`Table::fit_on_double_click`] (excluding horizontal cell
+    /// padding and the sort chevron). Non-finite values are ignored; negative values clamp to `0.0`.
+    pub fn header_fit_width(mut self, w: f32) -> Self {
+        if w.is_finite() {
+            self.header_fit_width = Some(w.max(0.0));
+        }
+        self
     }
     /// The column's id (what [`Table::cell`], [`Table::on_sort`], and [`TableState`] use).
     pub fn id(&self) -> &str { &self.id }
@@ -236,6 +251,8 @@ impl TableColumn {
     /// assert!(!TableColumn::new("kind", "Kind").resizable(false).is_resizable());
     /// ```
     pub fn is_resizable(&self) -> bool { self.resizable }
+    /// Explicit inner header width override in points set via [`Self::header_fit_width`], if any.
+    pub fn header_fit_width_override(&self) -> Option<f32> { self.header_fit_width }
     /// `w` within the column's min and max.
     pub fn clamp(&self, w: f32) -> f32 { htable::clamp_column_width(w, self.min, self.max) }
     /// Sizes `el` (a header or body cell) to this column's declared width or flex weight and
@@ -281,6 +298,7 @@ pub struct Cell {
     pub(crate) color: Option<Color>,
     pub(crate) mono: bool,
     pub(crate) muted: bool,
+    pub(crate) fit_width: Option<f32>,
 }
 
 pub(crate) enum CellContent {
@@ -290,10 +308,10 @@ pub(crate) enum CellContent {
 
 impl Cell {
     pub fn text(t: impl Into<String>) -> Cell {
-        Cell { content: CellContent::Text(t.into()), color: None, mono: false, muted: false }
+        Cell { content: CellContent::Text(t.into()), color: None, mono: false, muted: false, fit_width: None }
     }
     pub fn el(e: El) -> Cell {
-        Cell { content: CellContent::El(e), color: None, mono: false, muted: false }
+        Cell { content: CellContent::El(e), color: None, mono: false, muted: false, fit_width: None }
     }
     builder_setters! {
         /// The monospaced face with tabular digits, for ids, hashes and sizes.
@@ -301,6 +319,16 @@ impl Cell {
         /// The theme's secondary text colour.
         [flag] muted() => muted;
         [some] color(c: Color) => color;
+    }
+    /// Explicit inner width in points used by [`Table::measure_column_fit`] and
+    /// [`Table::fit_on_double_click`] (excluding horizontal cell padding and tree disclosure
+    /// chrome). Useful for [`Cell::el`] cells whose element width cannot be inferred from text.
+    /// Non-finite values are ignored; negative values clamp to `0.0`.
+    pub fn fit_width(mut self, w: f32) -> Self {
+        if w.is_finite() {
+            self.fit_width = Some(w.max(0.0));
+        }
+        self
     }
 }
 

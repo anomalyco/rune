@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use rune::{Align, Color, Cursor, El, el, icon, row, text};
 
+use super::fit::FitTarget;
 use super::tree::{self, RowTreeBind, TreeVisuals};
 use super::view::{Layout, RowSpec, Table, TableBind};
 use super::window::{self, ColumnItem, ColumnPlan};
@@ -207,6 +208,8 @@ pub(super) fn header_row(
     plan: &ColumnPlan,
     style: &TableStyle,
     bind: &dyn TableBind,
+    tree: Option<&TreeVisuals>,
+    rows_path: Option<&Rc<str>>,
     custom_header: &mut dyn FnMut(&str) -> Option<El>,
 ) -> El {
     let (columns, sizes) = (&layout.columns, &layout.sizes);
@@ -283,7 +286,14 @@ pub(super) fn header_row(
         }
         if c.resizable {
             let next = columns.get(j + 1).filter(|n| n.resizable).cloned();
-            cell = cell.child(resize_handle(c.clone(), next, style.rule, j == last, bind));
+            let fit_target = FitTarget {
+                style: *style,
+                sort_chevron_w: k.text_size(14.0).ceil(),
+                has_custom_header: is_custom,
+                tree_indent: tree.filter(|tv| tv.column_index == j).map(|tv| tv.indent),
+                rows_path: rows_path.cloned(),
+            };
+            cell = cell.child(resize_handle(c.clone(), next, fit_target, style.rule, j == last, bind));
         } else if j != last {
             cell = cell.child(el().key("rule").pin(None, Some(8.0), Some(0.0), Some(8.0)).w(1.0).fill(style.rule).a11y_hidden());
         }
@@ -295,14 +305,21 @@ pub(super) fn header_row(
 /// The drag target on a header cell's right edge: a hairline that trades width between this
 /// column and its resizable right neighbour (or resizes this column alone when trailing or beside
 /// a non-resizable column), clamped to each column's bounds. A double click puts them back.
-fn resize_handle(c: TableColumn, next: Option<TableColumn>, rule: Color, last: bool, bind: &dyn TableBind) -> El {
+fn resize_handle(
+    c: TableColumn,
+    next: Option<TableColumn>,
+    fit_target: FitTarget,
+    rule: Color,
+    last: bool,
+    bind: &dyn TableBind,
+) -> El {
     let line = el().key("line").w(1.0).h_full().fill(if last { Color::TRANSPARENT } else { rule }).a11y_hidden();
     let handle = rune_headless::table::aria_resize_handle(row().key("resize"), c.accessible_label())
         .pin(None, Some(6.0), Some(-4.0), Some(6.0))
         .w(9.0)
         .justify_center()
         .cursor(Cursor::ResizeColumn);
-    bind.bind_resize(handle, c, next).child(line)
+    bind.bind_resize(handle, c, next, fit_target).child(line)
 }
 
 impl<S: 'static> Table<S> {

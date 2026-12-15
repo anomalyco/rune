@@ -1,0 +1,403 @@
+//! Built-in column fit-to-content measurement and commit callbacks for [`Table`].
+
+use std::borrow::Cow;
+use std::ops::Range;
+use std::rc::Rc;
+
+use rune::{TextStyle, Tx};
+
+use super::tree::{NestingFn, TREE_CHROME_BASE, resolve_tree_column_index};
+use super::view::{CellFn, GetFn, GetMutFn, LenFn, RowActFn, RowIdFn, Table, TableHandlers};
+use super::{CellContent, TableColumn, TableStyle};
+use crate::Kit;
+
+/// Callback invoked once when a header-divider resize drag (or built-in double-click fit) commits
+/// one or two changed column widths.
+pub(super) type ResizeEndFn<S> = Rc<dyn Fn(&mut S, &[(&str, f32)], &mut Tx)>;
+/// Callback invoked on header-divider double-click with the measured [`ColumnFit`].
+pub(super) type FitWithFn<S> = Rc<dyn Fn(&mut S, &str, ColumnFit, &mut Tx)>;
+
+/// Maximum UTF-8 bytes shaped per cell or header string during fit measurement.
+const MAX_MEASURE_BYTES: usize = 8192;
+/// Tables with at most this many rows measure every row; larger tables sample an O(window) slice.
+const FULL_SCAN_LIMIT: usize = 128;
+/// Radial index search radius around [`TableState::built_row_hint`](super::TableState) when
+/// resolving a live virtual-list anchor key back to its row index.
+const ANCHOR_RADIAL_RADIUS: usize = 256;
+/// Extra rows sampled above and below the estimated viewport window on large tables.
+const WINDOW_MARGIN: usize = 16;
+
+/// Measured fit-to-content widths for one [`TableColumn`], computed by
+/// [`Table::measure_column_fit`] and delivered to [`Table::on_column_fit_with`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ColumnFit {
+    /// Width in points needed to show the column's header without truncation (including horizontal
+    /// cell padding and the sort chevron when displayed).
+    pub header: f32,
+    /// Width in points needed to show the widest sampled body cell without truncation (including
+    /// horizontal cell padding and tree disclosure chrome when applicable).
+    pub content: f32,
+    /// Unclamped natural width in points (`header.max(content)`).
+    pub natural: f32,
+    /// Suggested width in points after clamping [`Self::natural`] to the column's `[min, max]`
+    /// bounds.
+    pub suggested: f32,
+    /// Number of non-spanned body rows sampled to compute [`Self::content`].
+    pub sampled_rows: usize,
+}
+
+impl ColumnFit {
+    /// The recommended column width in points (`self.suggested`).
+    pub const fn width(&self) -> f32 {
+        self.suggested
+    }
+}
+
+/// Per-column measurement metadata captured during header construction for double-click fitting.
+#[derive(Clone)]
+pub(super) struct FitTarget {
+    pub(super) style: TableStyle,
+    pub(super) sort_chevron_w: f32,
+    pub(super) has_custom_header: bool,
+    pub(super) tree_indent: Option<f32>,
+    pub(super) rows_path: Option<Rc<str>>,
+}
+
+/// Handler bundle captured by `on_double_press` when [`Table::fit_on_double_click`] or
+/// [`Table::on_column_fit_with`] is active.
+pub(super) struct FitDoubleClick<S> {
+    get: GetFn<S>,
+    get_mut: GetMutFn<S>,
+    len: LenFn<S>,
+    row_id: RowIdFn<S>,
+    cell: Option<CellFn<S>>,
+    row_nesting: Option<NestingFn<S>>,
+    on_column_fit: Option<RowActFn<S>>,
+    on_column_fit_with: Option<FitWithFn<S>>,
+    on_column_resize_end: Option<ResizeEndFn<S>>,
+    fit_on_double_click: bool,
+}
+
+impl<S> Clone for FitDoubleClick<S> {
+    fn clone(&self) -> Self {
+        Self {
+            get: self.get.clone(),
+            get_mut: self.get_mut.clone(),
+            len: self.len.clone(),
+            row_id: self.row_id.clone(),
+            cell: self.cell.clone(),
+            row_nesting: self.row_nesting.clone(),
+            on_column_fit: self.on_column_fit.clone(),
+            on_column_fit_with: self.on_column_fit_with.clone(),
+            on_column_resize_end: self.on_column_resize_end.clone(),
+            fit_on_double_click: self.fit_on_double_click,
+        }
+    }
+}
+
+impl<S: 'static> FitDoubleClick<S> {
+    pub(super) fn from_handlers(h: &TableHandlers<S>) -> Self {
+        Self {
+            get: h.get.clone(),
+            get_mut: h.get_mut.clone(),
+            len: h.len.clone(),
+            row_id: h.row_id.clone(),
+            cell: h.cell.clone(),
+            row_nesting: h.row_nesting.clone(),
+            on_column_fit: h.on_column_fit.clone(),
+            on_column_fit_with: h.on_column_fit_with.clone(),
+            on_column_resize_end: h.on_column_resize_end.clone(),
+            fit_on_double_click: h.fit_on_double_click,
+        }
+    }
+
+    pub(super) fn run(self, s: &mut S, left: TableColumn, target: FitTarget, tx: &mut Tx) {
+        let count = (self.len)(s);
+        if count > FULL_SCAN_LIMIT
+            && let Some(rows_path) = target.rows_path.clone()
+        {
+            tx.live_only();
+            tx.read_anchor(rows_path.as_ref(), move |s: &mut S, anchor, tx: &mut Tx| {
+                self.apply(s, &left, &target, anchor.as_ref().map(|(id, _)| id.as_str()), tx);
+            });
+        } else {
+            self.apply(s, &left, &target, None, tx);
+        }
+    }
+
+    fn apply(
+        &self,
+        s: &mut S,
+        left: &TableColumn,
+        target: &FitTarget,
+        anchor_id: Option<&str>,
+        tx: &mut Tx,
+    ) {
+        let count = (self.len)(s);
+        let (is_sorted, built_hint, viewport, row_h) = {
+            let st = (self.get)(s);
+            let rh = if st.row_height > 0.0 { st.row_height } else { target.style.row_height };
+            (
+                st.sort().is_some_and(|(id, _)| id == left.id),
+                st.built_row_hint.get(),
+                st.viewport,
+                rh,
+            )
+        };
+        let s_ref: &S = &*s;
+        let anchor_idx = anchor_id
+            .and_then(|id| resolve_anchor_index(id, built_hint, count, &|i| (self.row_id)(s_ref, i)));
+        let range = sample_row_range(count, anchor_idx, built_hint, viewport, row_h);
+        let fit = measure_column_with_range(
+            s,
+            left,
+            target,
+            is_sorted,
+            range,
+            self.cell.as_ref(),
+            self.row_nesting.as_ref(),
+        );
+        if self.fit_on_double_click {
+            let prev = (self.get)(s).column_width(&left.id);
+            if prev != Some(fit.suggested) {
+                (self.get_mut)(s).set_column_width(left.id.clone(), fit.suggested);
+            }
+            if let Some(f) = &self.on_column_fit {
+                f(s, &left.id, tx);
+            }
+            if let Some(f) = &self.on_column_fit_with {
+                f(s, &left.id, fit, tx);
+            }
+            let final_w = (self.get)(s).column_width(&left.id);
+            if final_w != prev {
+                if let (Some(f), Some(w)) = (&self.on_column_resize_end, final_w) {
+                    f(s, &[(left.id.as_str(), w)], tx);
+                }
+            } else if self.on_column_fit.is_none() && self.on_column_fit_with.is_none() {
+                tx.live_only();
+            }
+        } else {
+            if let Some(f) = &self.on_column_fit {
+                f(s, &left.id, tx);
+            }
+            if let Some(f) = &self.on_column_fit_with {
+                f(s, &left.id, fit, tx);
+            }
+        }
+    }
+}
+
+fn measure_unwrapped(s: &str, font: TextStyle) -> f32 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let end = s.floor_char_boundary(s.len().min(MAX_MEASURE_BYTES));
+    let slice = &s[..end];
+    let w = rune::text::measure(slice, &[], font, None).0;
+    if w.is_finite() { w.max(0.0).ceil() } else { 0.0 }
+}
+
+fn resolve_anchor_index<'a>(
+    anchor_id: &str,
+    hint: usize,
+    count: usize,
+    row_id: &impl Fn(usize) -> Cow<'a, str>,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    if hint < count {
+        if row_id(hint).as_ref() == anchor_id {
+            return Some(hint);
+        }
+        for d in 1..=ANCHOR_RADIAL_RADIUS {
+            if let Some(lo) = hint.checked_sub(d)
+                && row_id(lo).as_ref() == anchor_id
+            {
+                return Some(lo);
+            }
+            if let Some(hi) = hint.checked_add(d)
+                && hi < count
+                && row_id(hi).as_ref() == anchor_id
+            {
+                return Some(hi);
+            }
+        }
+    }
+    (0..count).find(|&i| row_id(i).as_ref() == anchor_id)
+}
+
+fn sample_row_range(
+    count: usize,
+    anchor_idx: Option<usize>,
+    built_hint: usize,
+    viewport_h: f32,
+    row_h: f32,
+) -> Range<usize> {
+    if count <= FULL_SCAN_LIMIT {
+        return 0..count;
+    }
+    let row_h = if row_h.is_finite() && row_h > 0.0 { row_h } else { 28.0 };
+    let visible = if viewport_h.is_finite() && viewport_h > 0.0 {
+        (viewport_h / row_h).ceil().max(1.0) as usize
+    } else {
+        32
+    };
+    let span = (visible + 2 * WINDOW_MARGIN).min(FULL_SCAN_LIMIT);
+    let start = if let Some(anchor) = anchor_idx {
+        let before = WINDOW_MARGIN.min(span.saturating_sub(visible));
+        anchor.saturating_sub(before).min(count.saturating_sub(span))
+    } else if built_hint < count {
+        built_hint.saturating_sub(span / 2).min(count.saturating_sub(span))
+    } else {
+        0
+    };
+    let end = (start + span).min(count);
+    start..end
+}
+
+fn measure_column_with_range<S>(
+    s: &S,
+    col: &TableColumn,
+    target: &FitTarget,
+    is_sorted: bool,
+    range: Range<usize>,
+    cell: Option<&CellFn<S>>,
+    row_nesting: Option<&NestingFn<S>>,
+) -> ColumnFit {
+    let style = &target.style;
+    let pad = 2.0 * style.cell_pad.max(0.0);
+    let header_inner = col
+        .header_fit_width
+        .unwrap_or_else(|| measure_unwrapped(&col.title, style.header_font));
+    let sort_extra = if is_sorted && (!target.has_custom_header || col.sortable) {
+        2.0 + target.sort_chevron_w
+    } else {
+        0.0
+    };
+    let header = pad + header_inner + sort_extra;
+
+    let mut content = 0.0f32;
+    let mut sampled_rows = 0usize;
+    if let Some(cell_fn) = cell {
+        for i in range {
+            let mut tree_extra = 0.0f32;
+            if let Some(nf) = row_nesting {
+                let nest = nf(s, i);
+                if nest.is_spanned() {
+                    continue;
+                }
+                if let Some(ind) = target.tree_indent {
+                    tree_extra = nest.depth() as f32 * ind + TREE_CHROME_BASE;
+                }
+            }
+            sampled_rows += 1;
+            let c = cell_fn(s, i, &col.id);
+            let inner = match c.fit_width {
+                Some(w) => Some(w),
+                None => match &c.content {
+                    CellContent::Text(t) => {
+                        Some(measure_unwrapped(t, if c.mono { style.mono } else { style.font }))
+                    }
+                    CellContent::El(_) => None,
+                },
+            };
+            if let Some(inner_w) = inner {
+                content = content.max(pad + tree_extra + inner_w);
+            }
+        }
+    }
+    let natural = header.max(content);
+    let suggested = col.clamp(natural);
+    ColumnFit { header, content, natural, suggested, sampled_rows }
+}
+
+impl<S: 'static> Table<S> {
+    /// Fires once when a header-divider resize drag commits (or when [`Self::fit_on_double_click`]
+    /// changes a column's width), with the slice of `(column_id, width)` pairs whose explicit width
+    /// override changed.
+    ///
+    /// Never fires during `Phase::Move`, on Escape cancellation, on stationary clicks, on drags
+    /// clamped at `min`/`max` with zero movement, or on drags returned to their starting width.
+    pub fn on_column_resize_end(
+        mut self,
+        f: impl Fn(&mut S, &[(&str, f32)], &mut Tx) + 'static,
+    ) -> Self {
+        self.handlers.on_column_resize_end = Some(Rc::new(f));
+        self
+    }
+
+    /// Fits a resizable column to its measured header and sampled body content when its right-edge
+    /// divider is double-clicked (default `false`).
+    ///
+    /// When `true`, double-clicking measures the column, updates
+    /// [`TableState::set_column_width`](super::TableState::set_column_width) to
+    /// [`ColumnFit::suggested`], invokes [`Self::on_column_fit`] and
+    /// [`Self::on_column_fit_with`] if attached, and fires [`Self::on_column_resize_end`] if the
+    /// column's final override width changed (or calls [`Tx::live_only`] when unchanged with no
+    /// fit callbacks attached).
+    pub fn fit_on_double_click(mut self, on: bool) -> Self {
+        self.handlers.fit_on_double_click = on;
+        self
+    }
+
+    /// A resizable column header's right edge was double-clicked: delivers the column id alongside
+    /// its measured [`ColumnFit`] so the app can apply, clamp, or persist the fitted width.
+    ///
+    /// Composes with [`Self::fit_on_double_click`]`(true)` (which applies `fit.suggested` first)
+    /// and keeps [`Self::on_column_fit`] intact for callers that only need the column id.
+    pub fn on_column_fit_with(
+        mut self,
+        f: impl Fn(&mut S, &str, ColumnFit, &mut Tx) + 'static,
+    ) -> Self {
+        self.handlers.on_column_fit_with = Some(Rc::new(f));
+        self
+    }
+
+    /// Measures the fit-to-content widths of declared `column` (by column id) using the table's
+    /// configured style, sort indicator, tree nesting, and an O(window) row sample.
+    ///
+    /// Returns `None` if `column` is not among the table's declared columns.
+    pub fn measure_column_fit(&self, s: &S, k: &Kit, column: &str) -> Option<ColumnFit> {
+        let state = (self.handlers.get)(s);
+        let declared = self.core.columns();
+        let visible = state.visible_columns(declared);
+        let vis_pos = visible.iter().position(|c| c.id == column);
+        let col = vis_pos
+            .map(|i| &visible[i])
+            .or_else(|| declared.iter().find(|c| c.id == column))?;
+        let style = self.core.resolved_style(k);
+        let is_sorted = state.sort().is_some_and(|(id, _)| id == col.id);
+        let has_custom_header = if !is_sorted || col.sortable {
+            false
+        } else {
+            self.core.header_els.contains_key(&col.id)
+                || self.handlers.header_cell.as_ref().is_some_and(|f| f(s, &col.id, k).is_some())
+        };
+        let tree_indent = self.handlers.row_nesting.as_ref().and_then(|_| {
+            let idx = vis_pos?;
+            (resolve_tree_column_index(&visible, self.core.tree_column.as_deref()) == idx)
+                .then_some(self.core.tree_indent)
+        });
+        let target = FitTarget {
+            style,
+            sort_chevron_w: k.text_size(14.0).ceil(),
+            has_custom_header,
+            tree_indent,
+            rows_path: None,
+        };
+        let count = (self.handlers.len)(s);
+        let row_h = if state.row_height > 0.0 { state.row_height } else { style.row_height };
+        let range = sample_row_range(count, None, state.built_row_hint.get(), state.viewport, row_h);
+        Some(measure_column_with_range(
+            s,
+            col,
+            &target,
+            is_sorted,
+            range,
+            self.handlers.cell.as_ref(),
+            self.handlers.row_nesting.as_ref(),
+        ))
+    }
+}
