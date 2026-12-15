@@ -297,6 +297,10 @@ impl RuntimeCore {
             inherit_fade(fade, fade_origin, *clip, mask_rect, fea);
         }
         if row_mask >= 0.0 {
+            let row = &self.tree.nodes[i];
+            let track = self.motion.grows.get(&row.id);
+            let mut r = r;
+            if let Some(g) = track { r[3] += g.text_lead() * k; }
             let mut next_clip = *clip;
             next_clip[3] = next_clip[3].min(r[3]);
             // A fold's lifted contents (`GrowTrack::hide_above`) never draw above its held header.
@@ -336,8 +340,7 @@ impl RuntimeCore {
             }
             *clip = next_clip;
             inherit_fade(fade, fade_origin, *clip, r, fea);
-            let id = self.tree.nodes[i].id;
-            if self.motion.grows.get(&id).is_some_and(|g| g.streaming || g.paced() || g.glide().is_some()) {
+            if track.is_some_and(|g| g.streaming || g.paced() || g.glide().is_some()) {
                 *growth_bottom = Some(growth_bottom.map_or(r[3], |outer| outer.min(r[3])));
             }
         }

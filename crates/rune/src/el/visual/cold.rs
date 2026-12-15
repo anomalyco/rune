@@ -211,6 +211,7 @@ pub struct VisualRare {
     /// `El::hold_landing_width`: an animated width change lands its contents and slides them.
     pub(crate) hold_landing: bool,
     pub(crate) row_face: Option<&'static str>,
+    pub(crate) adaptive_stream: Option<f32>,
     /// `El::press_color`: its text and icons' colour while a press on it is held.
     pub(crate) press_color: Option<Color>,
     /// `El::hover_border`: replacement border colour while hovered.
@@ -469,6 +470,7 @@ impl Empty for VisualRare {
         launch_fill: None,
         hold_landing: false,
         row_face: None,
+        adaptive_stream: None,
         press_color: None,
         hover_border: None,
         press_border: None,
