@@ -1,11 +1,14 @@
 //! Eager (flat and grouped) view assembly for [`SortableList`](super::SortableList).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{El, LayoutHandler, Live, Spring, col, el};
+use rune::{El, LayoutHandler, Live, Spring, Tx, col, el};
 
 use super::confinement::{
-    CanMoveFn, allowed_groups_for, collect_selected_ids_for_group, group_locked_flags, static_allowed_groups,
+    ActionMask, CanMoveFn, allowed_groups_for, collect_selected_ids_for_group, compute_can_move_actions,
+    group_locked_flags, static_allowed_groups,
 };
 use super::ghost::{GhostPayload, finalize_eager_ghost};
 use super::handlers::{
@@ -19,7 +22,7 @@ use super::items::{
     flat_static_layout, group_key, grouped_static_layout, item_key, style_item_inner,
 };
 use super::labels::LabelsFn;
-use super::layout::SortableLayout;
+use super::layout::{KeyboardStep, SortableLayout, can_step_from};
 use super::machine::{SortableKeyboardMode, SortablePhase, SortableState};
 use super::measure::{MeasuredGroup, MeasuredItem, SortableMeasure};
 use super::roles::{
@@ -66,6 +69,7 @@ struct BuildCtx<'a, S> {
     static_layout: &'a SortableLayout,
     group_locked: &'a [bool],
     view_state: Option<&'a S>,
+    built_actions: Option<&'a RefCell<ActionMask>>,
     list_spring: Spring,
     k: &'a Kit,
 }
@@ -98,12 +102,21 @@ pub(crate) fn build_eager_list<S: 'static>(mut args: EagerBuildArgs<S>, view_sta
         }
     };
 
+    let needs_probe_sync = view_state.is_none()
+        && args.can_move.is_some()
+        && args.access.is_some()
+        && args.keyboard_mode != SortableKeyboardMode::Disabled;
+    if !needs_probe_sync {
+        args.measure.clear_can_move_actions();
+    }
+    let built_actions_cell = needs_probe_sync.then(|| RefCell::new(HashMap::new()));
     let ctx = BuildCtx {
         measure: &args.measure,
         scroll_key: &args.active_scroll_key,
         static_layout: &static_layout,
         group_locked: &group_locked,
         view_state,
+        built_actions: built_actions_cell.as_ref(),
         list_spring: args.list_spring,
         k,
     };
@@ -156,6 +169,36 @@ pub(crate) fn build_eager_list<S: 'static>(mut args: EagerBuildArgs<S>, view_sta
         args.label.as_deref(),
     )
     .children(body_children);
+
+    if let Some(built_cell) = built_actions_cell {
+        args.measure.record_built_can_move_actions(built_cell.into_inner());
+        if !args.measure.take_can_move_rebuilt_from_sync()
+            && let Some(probe_can_move) = args.can_move.clone()
+        {
+            let probe_gen = args.measure.next_can_move_probe_gen();
+            let probe_measure = args.measure.clone();
+            let probe = el()
+                .key(format!("{}-cm-sync-{probe_gen}", args.list_key))
+                .role("none")
+                .a11y_hidden()
+                .focusable(false)
+                .hover_passes_below()
+                .wheel_passes_below()
+                .opacity(0.0)
+                .absolute(0.0, 0.0)
+                .size(1.0, 1.0)
+                .on_layout_tx(move |s: &mut S, _, tx: &mut Tx| {
+                    let changed = probe_measure.with_confinement_snapshot(|layout, _, cross_group, group_locked| {
+                        let next = compute_can_move_actions(s, layout, cross_group, group_locked, &probe_can_move);
+                        probe_measure.apply_synced_can_move_actions(next)
+                    });
+                    if !changed {
+                        tx.live_only();
+                    }
+                });
+            list = list.child(probe);
+        }
+    }
 
     if let Some(on_layout) = args.on_layout.take() {
         list = list.chain_on_layout_handler(on_layout);
@@ -272,7 +315,7 @@ fn build_items_column<S: 'static>(
     ctx: &BuildCtx<'_, S>,
     ghost_payload: &mut Option<GhostPayload>,
 ) -> (El, Vec<MeasuredItem>) {
-    let BuildCtx { measure, scroll_key, static_layout, group_locked, view_state, list_spring, k } = *ctx;
+    let BuildCtx { measure, scroll_key, static_layout, group_locked, view_state, built_actions, list_spring, k } = *ctx;
     let count = items.len();
     let mut measured_items = Vec::with_capacity(count);
     let mut children = Vec::with_capacity(count);
@@ -332,6 +375,15 @@ fn build_items_column<S: 'static>(
             Some(mask) => mask.as_deref(),
             None => static_allowed.as_deref(),
         };
+        let mut can_move_up = can_step_from(static_layout, group_id, index, KeyboardStep::Up, effective_allowed);
+        let mut can_move_down = can_step_from(static_layout, group_id, index, KeyboardStep::Down, effective_allowed);
+        if let Some(built) = built_actions {
+            if let Some((dyn_up, dyn_down)) = measure.cached_can_move_action(group_id, &item.id) {
+                can_move_up &= dyn_up;
+                can_move_down &= dyn_down;
+            }
+            built.borrow_mut().insert((group_id.map(str::to_owned), item.id.clone()), (can_move_up, can_move_down));
+        }
 
         let handle = if has_handle {
             if let Some(ref access) = args.access {
@@ -359,8 +411,8 @@ fn build_items_column<S: 'static>(
                         labels: &args.labels,
                         measure,
                         scroll_key,
-                        static_layout,
-                        static_allowed: effective_allowed,
+                        can_move_up,
+                        can_move_down,
                     },
                     k.c.border_focus,
                 )
@@ -426,8 +478,8 @@ fn build_items_column<S: 'static>(
                         labels: &args.labels,
                         measure,
                         scroll_key,
-                        static_layout,
-                        static_allowed: effective_allowed,
+                        can_move_up,
+                        can_move_down,
                     },
                 );
             }
@@ -530,8 +582,8 @@ fn build_items_column<S: 'static>(
                             labels: &args.labels,
                             measure,
                             scroll_key,
-                            static_layout,
-                            static_allowed: effective_allowed,
+                            can_move_up,
+                            can_move_down,
                         },
                     );
                 }

@@ -10,7 +10,7 @@ use super::auto_scroll::{can_auto_scroll, can_auto_scroll_axis, compute_auto_scr
 use super::confinement::{CanMoveFn, allowed_groups_for};
 use super::items::{SortableHandle, apply_slot_focus_ring_color, item_handle_key};
 use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
-use super::layout::{KeyboardStep, SortableLayout, can_step_from, find_item_rect};
+use super::layout::{KeyboardStep, SortableLayout, find_item_rect};
 use super::list::{SortableDragPresentation, group_key, item_key};
 use super::machine::{
     DragSource, LayoutDragSource, PointerCommit, SLOP, SortableDropOnto, SortableEffect, SortableEvent,
@@ -48,8 +48,8 @@ pub(crate) struct ItemBindCtx<'a, S: 'static> {
     pub labels: &'a Option<LabelsFn>,
     pub measure: &'a Rc<SortableMeasure>,
     pub scroll_key: &'a Option<String>,
-    pub static_layout: &'a SortableLayout,
-    pub static_allowed: Option<&'a [bool]>,
+    pub can_move_up: bool,
+    pub can_move_down: bool,
 }
 
 /// Handles shared by every handler on one item slot or virtual list build.
@@ -676,15 +676,7 @@ pub(crate) fn wire_handle_slot_guard<S: 'static>(
 /// AccessKit custom actions strictly onto the bound handle element.
 pub(crate) fn build_item_handle<S: 'static>(bind: ItemBindCtx<'_, S>, border_focus: Color) -> SortableHandle {
     let ctx = build_drag_handlers(&bind);
-    let can_move_up =
-        can_step_from(bind.static_layout, bind.group_id.as_deref(), bind.index, KeyboardStep::Up, bind.static_allowed);
-    let can_move_down = can_step_from(
-        bind.static_layout,
-        bind.group_id.as_deref(),
-        bind.index,
-        KeyboardStep::Down,
-        bind.static_allowed,
-    );
+    let (can_move_up, can_move_down) = (bind.can_move_up, bind.can_move_down);
     let draggable = bind.draggable;
     let is_kbd_lifted = bind.is_kbd_lifted;
     let keyboard_mode = bind.keyboard_mode;
@@ -725,14 +717,12 @@ pub(crate) fn build_item_handle<S: 'static>(bind: ItemBindCtx<'_, S>, border_foc
 
 fn wire_reorder_target<S: 'static>(mut target: El, bind: ItemBindCtx<'_, S>, host_content: bool) -> El {
     let ctx = build_drag_handlers(&bind);
-    let (group_id, index, static_allowed) = (bind.group_id.as_deref(), bind.index, bind.static_allowed);
-    let can_move_up = can_step_from(bind.static_layout, group_id, index, KeyboardStep::Up, static_allowed);
-    let can_move_down = can_step_from(bind.static_layout, group_id, index, KeyboardStep::Down, static_allowed);
+    let (can_move_up, can_move_down) = (bind.can_move_up, bind.can_move_down);
     let (draggable, held, is_kbd_lifted, keyboard_mode) =
         (bind.draggable, bind.held, bind.is_kbd_lifted, bind.keyboard_mode);
     let item = Rc::new(ItemRef {
         group_id: bind.group_id,
-        index,
+        index: bind.index,
         item_id: bind.item_id,
         item_label: bind.item_label,
         drag_ids: bind.drag_ids,

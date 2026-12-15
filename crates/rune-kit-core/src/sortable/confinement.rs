@@ -6,14 +6,17 @@
 //! `Option<Vec<bool>>` mask (`None` meaning every group is allowed) and filters multi-item
 //! selections so locked-out peer groups are never pulled into a drag.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::items::SortableGroup;
-use super::layout::SortableLayout;
+use super::layout::{KeyboardStep, SortableLayout, can_step_from};
 
 /// Live predicate deciding whether `dragged_ids` may land in `to_group` (`None` in flat lists).
 pub(crate) type CanMoveFn<S> = Rc<dyn Fn(&S, &[String], Option<&str>) -> bool>;
+
+/// Per-item `(can_move_up, can_move_down)` AccessKit action flags keyed by `(group_id, item_id)`.
+pub(crate) type ActionMask = HashMap<(Option<String>, String), (bool, bool)>;
 
 /// Returns whether an item originating in `src_idx` may statically move into `dst_idx` under
 /// `cross_group` and per-group `group_locked` flags.
@@ -93,6 +96,36 @@ pub(crate) fn allowed_groups_for<S>(
         })
         .collect();
     if mask.iter().all(|&allowed| allowed) { None } else { Some(mask) }
+}
+
+/// Evaluates `can_move` alongside static confinement for every item in `layout` to compute
+/// per-item `(can_move_up, can_move_down)` AccessKit action flags.
+pub(crate) fn compute_can_move_actions<S>(
+    s: &S,
+    layout: &SortableLayout,
+    cross_group: bool,
+    group_locked: &[bool],
+    can_move: &CanMoveFn<S>,
+) -> ActionMask {
+    let mut map = HashMap::new();
+    for g in &layout.groups {
+        let gid = g.id.as_deref();
+        for (idx, it) in g.items.iter().enumerate() {
+            let allowed = allowed_groups_for(
+                s,
+                layout,
+                gid,
+                std::slice::from_ref(&it.id),
+                cross_group,
+                group_locked,
+                Some(can_move),
+            );
+            let up = can_step_from(layout, gid, idx, KeyboardStep::Up, allowed.as_deref());
+            let down = can_step_from(layout, gid, idx, KeyboardStep::Down, allowed.as_deref());
+            map.insert((g.id.clone(), it.id.clone()), (up, down));
+        }
+    }
+    map
 }
 
 /// Extracts per-group `locked` flags aligned with `groups`.

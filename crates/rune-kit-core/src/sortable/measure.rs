@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use rune::{El, LayoutHandler, Live, ScrollPos};
 
+use super::confinement::ActionMask;
 use super::ghost::{GhostOptions, PendingGhost, clamp_ghost_window_pos};
 use super::layout::{SortableGroupLayout, SortableItemLayout, SortableLayout};
 use super::virtual_rows::VirtualMeasure;
@@ -77,6 +78,10 @@ pub(crate) struct SortableMeasure {
     host_uses_list_rect: Cell<bool>,
     host_is_scrolled: Cell<bool>,
     cross_group: Cell<bool>,
+    can_move_actions: RefCell<Option<ActionMask>>,
+    can_move_built: RefCell<ActionMask>,
+    can_move_rebuilt_from_sync: Cell<bool>,
+    can_move_probe_gen: Cell<u64>,
     groups: RefCell<Vec<MeasuredGroup>>,
     /// Plain-data mirror of `groups` and per-item drop-onto flags kept between pointer events.
     /// Its `id`/`label` strings and `Vec` capacities are built once per view build, then only the
@@ -149,6 +154,10 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
         host_uses_list_rect: Cell::new(false),
         host_is_scrolled: Cell::new(false),
         cross_group: Cell::new(true),
+        can_move_actions: RefCell::new(None),
+        can_move_built: RefCell::new(HashMap::new()),
+        can_move_rebuilt_from_sync: Cell::new(false),
+        can_move_probe_gen: Cell::new(0),
         groups: RefCell::new(Vec::new()),
         cache: RefCell::new(SnapshotCache::default()),
         virtual_state: VirtualMeasure::new(),
@@ -229,6 +238,41 @@ impl SortableMeasure {
     /// Configures whether items may move across groups in this list.
     pub(crate) fn set_cross_group(&self, allow: bool) {
         self.cross_group.set(allow);
+    }
+
+    pub(crate) fn clear_can_move_actions(&self) {
+        self.can_move_actions.borrow_mut().take();
+        self.can_move_built.borrow_mut().clear();
+        self.can_move_rebuilt_from_sync.set(false);
+    }
+
+    pub(crate) fn cached_can_move_action(&self, group_id: Option<&str>, item_id: &str) -> Option<(bool, bool)> {
+        let guard = self.can_move_actions.borrow();
+        let map = guard.as_ref()?;
+        map.iter().find_map(|((g, id), &flags)| (g.as_deref() == group_id && id == item_id).then_some(flags))
+    }
+
+    pub(crate) fn record_built_can_move_actions(&self, built: ActionMask) {
+        *self.can_move_built.borrow_mut() = built;
+    }
+
+    pub(crate) fn apply_synced_can_move_actions(&self, next: ActionMask) -> bool {
+        let changed = *self.can_move_built.borrow() != next;
+        *self.can_move_actions.borrow_mut() = Some(next);
+        if changed {
+            self.can_move_rebuilt_from_sync.set(true);
+        }
+        changed
+    }
+
+    pub(crate) fn take_can_move_rebuilt_from_sync(&self) -> bool {
+        self.can_move_rebuilt_from_sync.replace(false)
+    }
+
+    pub(crate) fn next_can_move_probe_gen(&self) -> u64 {
+        let next = self.can_move_probe_gen.get().wrapping_add(1);
+        self.can_move_probe_gen.set(next);
+        next
     }
 
     /// Configures ghost positioning options (horizontal axis lock and viewport clamping).

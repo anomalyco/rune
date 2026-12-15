@@ -266,10 +266,10 @@ impl<S: 'static> SortableList<S> {
         /// landing in `to_group` (`None` in flat lists). Intersects with [`Self::cross_group`] and
         /// [`SortableGroup::locked`].
         ///
-        /// For eager lists, pair with [`Self::build_for`] (or [`Self::build_with_ghost_for`] /
-        /// [`Self::build_layered_for`]) passing `&S` so dynamically forbidden boundary AccessKit
-        /// `"Move up"` / `"Move down"` actions are omitted at build time (in [`Self::virtual_rows`]
-        /// mode, `can_move` is evaluated automatically during row building).
+        /// Automatically updates AccessKit `"Move up"` / `"Move down"` actions on both
+        /// [`Self::virtual_rows`] and eager [`Self::build`] lists; pass `&S` via [`Self::build_for`]
+        /// (or [`Self::build_with_ghost_for`] / [`Self::build_layered_for`]) to evaluate `can_move`
+        /// synchronously on the first eager frame without a post-layout sync pass.
         [rc] can_move(f: impl Fn(&S, &[String], Option<&str>) -> bool + 'static) => can_move;
         /// Overrides the spring used for sibling displacement and drop settling in
         /// [`SortableDragPresentation::Lift`] (defaults to `kit.motion.control`).

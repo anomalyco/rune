@@ -409,7 +409,6 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                     item.label.clone(),
                     is_selected,
                     is_draggable,
-                    is_kbd_lifted,
                     can_move_row,
                     kit.c.border_focus,
                 )
@@ -466,7 +465,6 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                     item.label,
                     is_selected,
                     is_draggable,
-                    is_kbd_lifted,
                     can_move_row,
                 );
             }
@@ -565,7 +563,6 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                     is_draggable,
                     held,
                     is_pointer_dragging,
-                    is_kbd_lifted,
                     can_move_row,
                 );
             }

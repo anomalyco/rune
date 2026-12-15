@@ -52,6 +52,8 @@ mod press_and_hooks_tests;
 #[cfg(test)]
 mod roles_and_confinement_tests;
 #[cfg(test)]
+mod roles_virtual_tests;
+#[cfg(test)]
 mod scroll_resync_tests;
 #[cfg(test)]
 mod tree_dnd_tests;
