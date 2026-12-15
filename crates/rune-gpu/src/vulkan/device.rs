@@ -549,15 +549,27 @@ impl VulkanDevice {
         VulkanShaderModule::from_spv_bytes(&self.shared, bytes)
     }
 
-    /// Creates a shader module from WGSL source or `"b3:<64-hex>"` sentinel via offline
-    /// precompiled `builtin_spv` archives.
+    /// Creates a shader module from WGSL via `builtin_spv` or the registered `rune_gpu::wgsl` hook.
     pub fn create_shader_wgsl(&self, wgsl: &str) -> Result<VulkanShaderModule, VulkanError> {
-        let Some(words) = crate::builtin_spv::lookup_builtin_spv(wgsl) else {
-            return Err(VulkanError::Unsupported(
+        self.create_shader_wgsl_with_constants(wgsl, &[])
+    }
+
+    /// Same as [`Self::create_shader_wgsl`] with optional pipeline override `constants`.
+    pub fn create_shader_wgsl_with_constants(
+        &self,
+        wgsl: &str,
+        constants: &[(&str, f64)],
+    ) -> Result<VulkanShaderModule, VulkanError> {
+        if let Some(words) = crate::builtin_spv::lookup_builtin_spv_with_constants(wgsl, constants) {
+            return Ok(VulkanShaderModule::from_spv(&self.shared, words)?);
+        }
+        match crate::wgsl::compile_wgsl_to_spirv(wgsl, constants) {
+            Some(Ok(words)) => Ok(VulkanShaderModule::from_spv(&self.shared, &words)?),
+            Some(Err(err)) => Err(VulkanError::InvalidArgument(err)),
+            None => Err(VulkanError::Unsupported(
                 "WGSL source not found in precompiled builtin_spv archive",
-            ));
-        };
-        Ok(VulkanShaderModule::from_spv(&self.shared, words)?)
+            )),
+        }
     }
 
     pub fn create_query_set(

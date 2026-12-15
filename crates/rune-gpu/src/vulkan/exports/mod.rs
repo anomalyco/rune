@@ -494,16 +494,11 @@ impl Device {
     ) -> Option<Arc<super::pipeline::VulkanShaderModule>> {
         if !constants.is_empty() {
             if let Some(wgsl) = module.wgsl_source.as_deref() {
-                if let Some(words) = crate::builtin_spv::lookup_builtin_spv_with_constants(wgsl, constants) {
-                    match self.0.create_shader_spv(words) {
-                        Ok(specialized) => return Some(Arc::new(specialized)),
-                        Err(err) => {
-                            resources::report_vk_error(
-                                &self.0.shared.error_hub,
-                                &VulkanError::Shader(err),
-                            );
-                            return None;
-                        }
+                match self.0.create_shader_wgsl_with_constants(wgsl, constants) {
+                    Ok(specialized) => return Some(Arc::new(specialized)),
+                    Err(err) => {
+                        resources::report_vk_error(&self.0.shared.error_hub, &err);
+                        return None;
                     }
                 }
             }

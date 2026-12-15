@@ -343,12 +343,11 @@ fn scaled_subtree_capture_translates_mask_box_and_hash() {
 #[test]
 fn mask_layer_wgsl_validates_in_naga() {
     let src = source();
-    let module = naga::front::wgsl::parse_str(&src).expect("parse mask_layer WGSL");
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    );
-    validator.validate(&module).expect("validate mask_layer WGSL");
+    rune_gpu::wgsl::parse_and_validate_with_caps(
+        &src,
+        rune_gpu::wgsl::WgslCapabilities::empty(),
+    )
+    .expect("validate mask_layer WGSL");
 }
 
 #[test]

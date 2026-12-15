@@ -85,6 +85,7 @@ pub struct Dx12WgslCompilerHooks {
         entry_point: &str,
         stage: ShaderStageKind,
         bindings: &RootSignatureBindings,
+        constants: &[(&str, f64)],
     ) -> Result<Vec<u8>, String>,
 }
 
@@ -165,20 +166,27 @@ impl Dx12ShaderModule {
         }
     }
 
-    /// Resolves this shader module into raw DXBC/DXIL bytes for a specific entry point and layout.
+    /// Resolves this shader module into raw DXBC/DXIL bytes for a specific entry point,
+    /// pipeline layout, and optional pipeline override `constants`.
     pub(crate) fn resolve_bytecode<'a>(
         &'a self,
         entry_point: &str,
         stage: ShaderStageKind,
         bindings: &RootSignatureBindings,
+        constants: &[(&str, f64)],
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match &self.binary {
             Dx12ShaderBinary::Dxbc(bytes) | Dx12ShaderBinary::Dxil(bytes) => {
                 Ok(std::borrow::Cow::Borrowed(bytes.as_slice()))
             }
             Dx12ShaderBinary::Wgsl(src) => {
+                if let Some(precompiled) =
+                    crate::builtin_dxbc::lookup_builtin_dxbc_with_constants(src, entry_point, constants)
+                {
+                    return Ok(std::borrow::Cow::Borrowed(precompiled));
+                }
                 let hook = wgsl_compiler().ok_or(ShaderError::NoWgslCompiler)?;
-                let compiled = (hook.compile)(src, entry_point, stage, bindings)
+                let compiled = (hook.compile)(src, entry_point, stage, bindings, constants)
                     .map_err(ShaderError::CompileFailed)?;
                 validate_dxbc_container(&compiled)?;
                 Ok(std::borrow::Cow::Owned(compiled))
