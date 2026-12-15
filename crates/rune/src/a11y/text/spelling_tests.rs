@@ -753,23 +753,23 @@ fn vendored_adapters_map_is_spelling_error_and_preserve_size_budgets() {
     const WIN_TEXT: &str = include_str!("../../../../../vendor/accesskit_windows/src/text.rs");
     const WIN_UTIL: &str = include_str!("../../../../../vendor/accesskit_windows/src/util.rs");
     const WIN_PATCH: &str = include_str!("../../../../../vendor/accesskit_windows.patch");
-    const ATSPI_ATTRS: &str =
-        include_str!("../../../../../vendor/accesskit_atspi_common/src/text_attributes.rs");
-    const ATSPI_NODE: &str =
-        include_str!("../../../../../vendor/accesskit_atspi_common/src/node.rs");
-    const ATSPI_PATCH: &str =
-        include_str!("../../../../../vendor/accesskit_atspi_common.patch");
+    const LINUX_NODE_TEXT: &str =
+        include_str!("../../../../rune-a11y/src/linux/node_text.rs");
 
     for (src, patch, needle) in [
-
         (WIN_TEXT, WIN_PATCH, "UIA_AnnotationTypesAttributeId"),
         (WIN_TEXT, WIN_PATCH, "AnnotationType_SpellingError"),
         (WIN_UTIL, WIN_PATCH, "pub(crate) struct AnnotationTypes"),
-        (ATSPI_ATTRS, ATSPI_PATCH, "\"invalid\" => invalid"),
-        (ATSPI_NODE, ATSPI_PATCH, "want_spelling"),
     ] {
         assert!(src.contains(needle), "vendored adapter missing `{needle}`");
         assert!(patch.contains(needle), "vendored patch missing `{needle}`");
+    }
+
+    for needle in [
+        "\"invalid\" => node.data().is_spelling_error().then(|| \"spelling\".into())",
+        "want_spelling",
+    ] {
+        assert!(LINUX_NODE_TEXT.contains(needle), "crates/rune-a11y/src/linux/node_text.rs missing `{needle}`");
     }
 
     for needle in [

@@ -75,7 +75,14 @@ fn focus_only_and_incremental_updates_preserve_exact_old_and_new_views() {
         },
         &mut log,
     );
-    assert!(log.added.is_empty() && log.updated.is_empty() && log.removed.is_empty());
+    assert!(log.added.is_empty() && log.removed.is_empty());
+    assert_eq!(
+        log.updated,
+        vec![
+            (NodeId(1), ChangeFlags::SELECTION_OR_STATE),
+            (NodeId(2), ChangeFlags::SELECTION_OR_STATE),
+        ]
+    );
     assert_eq!(log.focus_moves, vec![(Some(NodeId(1)), Some(NodeId(2)))]);
     assert_eq!(tree.focus().map(|n| n.id()), Some(NodeId(2)));
 
@@ -266,6 +273,10 @@ fn reparenting_existing_child_into_new_container_keeps_child_and_updates_parent(
     );
 
     assert!(log.removed.is_empty(), "reparented child must not be pruned");
+    assert!(
+        log.updated.iter().any(|&(id, f)| id == NodeId(1) && f.contains(ChangeFlags::RELATIONS_OR_META)),
+        "reparented child must emit node_updated with RELATIONS_OR_META"
+    );
     let kept = tree.node_by_id(NodeId(1)).expect("reparented child survives");
     assert_eq!(kept.label().as_deref(), Some("Keep me"));
     assert_eq!(kept.parent_id(), Some(NodeId(2)));

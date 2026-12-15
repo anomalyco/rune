@@ -1,5 +1,5 @@
 //! Rune's owned accessibility tree, semantic data model, text and long-text navigation,
-//! and native macOS `NSAccessibility` bridge.
+//! and native macOS `NSAccessibility` and Linux AT-SPI2 bridges.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -7,6 +7,14 @@
 pub mod ak_compat;
 mod filter;
 mod geometry;
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android"),
+    feature = "linux"
+))]
+pub mod linux;
 pub mod long_text;
 #[cfg(all(target_os = "macos", feature = "macos"))]
 pub mod macos;
