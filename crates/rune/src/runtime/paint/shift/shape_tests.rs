@@ -848,6 +848,20 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
         copy.frame(1.0 / 120.0);
         fresh.paint.keep.off_once = true;
         fresh.frame(1.0 / 120.0);
+        let vp_idx = strict
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("scroll"))
+            .unwrap();
+        assert!(
+            strict.paint.keep.has_recorded_unboxed_shape(vp_idx, strict.tree.nodes_gen()),
+            "step={step}: scroll viewport must retain HAS_UNBOXED_SHAPE in PaintKeep shift flags"
+        );
+        assert!(
+            !strict.tree.has_retained_layer,
+            "step={step}: virtual viewport with HAS_UNBOXED_SHAPE must not arm auto-pose"
+        );
         assert_eq!(strict.paint_keep_mismatches(), 0, "step={step}: strict mismatch");
         assert_matches_fresh(&mut copy, &mut fresh, &format!("unboxed-siblings step={step}"));
         if copy.paint.keep.last_kept > 0 {

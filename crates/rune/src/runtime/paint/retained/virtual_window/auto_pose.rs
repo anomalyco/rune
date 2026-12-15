@@ -139,6 +139,7 @@ impl RuntimeCore {
             || self.scroll_chrome_blocks_open(vp_idx)
             || self.scroll_threshold_blocks_open(vp_idx)
             || self.close_ineligible_memo_for_auto(vp_idx).is_some()
+            || self.paint.keep.has_recorded_unboxed_shape(vp_idx, self.tree.nodes_gen())
         {
             return false;
         }

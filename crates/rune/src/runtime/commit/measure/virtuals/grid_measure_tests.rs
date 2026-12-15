@@ -343,3 +343,71 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
     assert!(resized_rows.len() > 10, "resized viewport must mount > 10 rows");
     assert_eq!(resized_rows, fresh_rows, "single-list resize must match freshly mounted rows & rects");
 }
+#[test]
+fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
+    use std::borrow::Cow;
+    use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, row, text};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("vlist")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                300,
+                28.0,
+                |_: &(), i| Cow::Owned(format!("vr-{i}")),
+                |_: &(), i| row().w_full().h(28.0).child(text(format!("Row {i}"))),
+            );
+        col().w_full().h_full().child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 60.0) {}
+
+    // Simulate an unscrolled viewport without a `scrolls` entry resizing far past its mounted rows.
+    rt.core_mut().scroll.scrolls.clear();
+    let before_count = rt
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
+        .count();
+    rt.set_viewport((400.0, 720.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    while rt.frame(1.0 / 60.0) {}
+
+    let mut fresh = Runtime::new((), view, (400.0, 720.0), Env::new(true, 1.0));
+    fresh.frame(0.0);
+    while fresh.frame(1.0 / 60.0) {}
+
+    let resized_rows: Vec<_> = rt
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .collect();
+    let fresh_rows: Vec<_> = fresh
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .collect();
+    assert!(
+        resized_rows.len() > before_count,
+        "resizing unscrolled virtual viewport must expand mounted rows ({before_count} -> {})",
+        resized_rows.len()
+    );
+    assert_eq!(resized_rows, fresh_rows);
+}

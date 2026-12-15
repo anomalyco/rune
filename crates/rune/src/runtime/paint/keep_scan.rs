@@ -345,6 +345,31 @@ impl PaintKeep {
     #[inline]
     pub(in crate::runtime) fn clear_same_id_topo(&mut self) { self.same_topo.valid = false; self.same_topo.clean_spans.clear(); }
 
+    #[inline]
+    pub(in crate::runtime) fn on_identity_nodes_gen(&mut self, before_gen: u64, after_gen: u64) {
+        if before_gen == after_gen { return; }
+        if self.cur_nodes_gen == Some(before_gen) { self.cur_nodes_gen = Some(after_gen); }
+        if self.end_nodes_gen == Some(before_gen) { self.end_nodes_gen = Some(after_gen); }
+        if let Some((g, _, _)) = &mut self.fits_stamp && *g == before_gen { *g = after_gen; }
+        if self.same_topo.valid {
+            if self.same_topo.base_gen == before_gen { self.same_topo.base_gen = after_gen; }
+            if self.same_topo.to_gen == before_gen { self.same_topo.to_gen = after_gen; }
+            if self.same_topo.clean_from_gen == before_gen { self.same_topo.clean_from_gen = after_gen; }
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn has_recorded_unboxed_shape(&self, idx: usize, nodes_gen: u64) -> bool {
+        let rec = if self.cur_nodes_gen == Some(nodes_gen) {
+            self.shift.get(idx)
+        } else if self.prev_nodes_gen == Some(nodes_gen) {
+            self.prev_shift.get(idx)
+        } else {
+            None
+        };
+        rec.is_some_and(|sr| (sr.flags & shift::HAS_UNBOXED_SHAPE) != 0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn note_same_id_topo(
         &mut self, prev_gen: u64, cur_gen: u64, len: usize, clean_epochs_proven: bool,

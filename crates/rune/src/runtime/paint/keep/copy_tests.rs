@@ -551,3 +551,66 @@ fn keep_swap_no_zerofill_matches_fresh_across_bulk_hidden_shrink_grow_and_lifted
         }
     }
 }
+#[test]
+fn on_identity_nodes_gen_chains_paint_keep_and_prev_summary_across_measure_bumps() {
+    #[derive(Clone, Default)]
+    struct S {
+        tick: u32,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let style = TextStyle::new(13.0, 400.0);
+        col()
+            .key("root")
+            .size(280.0, 160.0)
+            .child(el().key("hdr").size(260.0, 24.0).child(text(format!("t={}", s.tick)).font(style)))
+            .child(crate::memo("stable", 0u32, move || {
+                col()
+                    .key("stable-box")
+                    .size(260.0, 80.0)
+                    .child(el().key("row-0").size(240.0, 24.0).child(text("Row 0").font(style)))
+                    .child(el().key("row-1").size(240.0, 24.0).child(text("Row 1").font(style)))
+            }))
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (280.0, 160.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    // Frame 1: warm `fits_stamp`, `end_nodes_gen`, and `same_topo`.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 1;
+    });
+    rt.frame(1.0 / 60.0);
+    let g0 = rt.core().tree.nodes_gen();
+    assert!(rt.core().paint.keep.matches_cur_nodes_gen(g0));
+    assert_eq!(rt.core().paint.keep.end_nodes_gen, Some(g0));
+    assert!(rt.core().paint.keep.fits_stamp.is_some_and(|(g, ..)| g == g0));
+
+    // Identity generation bump (measurement / retry restore) must keep PaintKeep & prev_summary chained.
+    rt.core_mut().advance_measure_nodes_gen();
+    let g1 = rt.core().tree.nodes_gen();
+    assert!(g1 > g0);
+    assert!(rt.core().paint.keep.matches_cur_nodes_gen(g1));
+    assert_eq!(rt.core().paint.keep.end_nodes_gen, Some(g1));
+    assert!(rt.core().paint.keep.fits_stamp.is_some_and(|(g, ..)| g == g1));
+    assert!(rt.core().commit.apply_scratch.prev_summary.matches(
+        g1,
+        rt.core().commit.memo.present_len,
+        rt.core().tree.nodes.len(),
+        rt.core().tree.nodes.as_ptr() as usize,
+    ));
+
+    // Next same-topology commit still hits `same_topo_known` fast path with zero mismatches.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 2;
+    });
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(
+        rt.core().paint.keep.last_same_topo_fast,
+        "same_topo_known fast path must stay active after identity nodes_gen bump"
+    );
+}

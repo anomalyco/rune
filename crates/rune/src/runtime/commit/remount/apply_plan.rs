@@ -649,6 +649,7 @@ impl Measurement<'_> {
         } = emit;
 
         on_spine.clear();
+        types::reserve_quarter_octave(&mut on_spine, nodes.len());
         self.memo.remount_spine = on_spine;
         path_buf.clear();
         self.memo.path_scratch = path_buf;
@@ -704,6 +705,7 @@ impl Measurement<'_> {
             self.solve(text, taffy, root_id, nodes, &reused)
         };
         old_to_new.clear();
+        types::reserve_quarter_octave(&mut old_to_new, nodes.len());
         self.memo.remount_old_to_new = old_to_new;
         if self.measure_virtuals(&nodes, false, None) {
             if !allow_retry_preserve

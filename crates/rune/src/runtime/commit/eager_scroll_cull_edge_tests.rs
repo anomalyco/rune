@@ -643,3 +643,104 @@ fn eager_auto_height_nowrap_grid_rows_activate_scroll_cull_and_match_unculled_pa
         );
     }
 }
+#[test]
+fn stale_focused_descendant_in_offscreen_row_unpins_when_removed_or_disabled() {
+    const N: usize = 400;
+
+    struct State {
+        has_child_btn: bool,
+        disable_child_btn: bool,
+        read_layout: bool,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        let style = TextStyle::new(13.0, 400.0);
+        if s.read_layout {
+            let _ = cx.layout("title-10");
+        }
+        let rows = (0..N).map(|i| {
+            let mut r = row()
+                .key(format!("row-{i}"))
+                .w_full()
+                .h(ROW_H)
+                .fill(if i % 2 == 0 { ROW_A } else { ROW_B })
+                .child(
+                    text(format!("Item {i:03}"))
+                        .key(format!("title-{i}"))
+                        .font(style)
+                        .color(Color::WHITE),
+                );
+            if i == 280 && s.has_child_btn {
+                r = r.child(
+                    row()
+                        .key("row-btn")
+                        .size(48.0, 24.0)
+                        .focusable(true)
+                        .disabled(s.disable_child_btn),
+                );
+            }
+            r
+        });
+        col().w_full().h_full().fill(BG).child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(col().key("rows").w_full().children(rows)),
+        )
+    }
+
+    for read_layout in [false, true] {
+        let mut rt = Runtime::new(
+            State {
+                has_child_btn: true,
+                disable_child_btn: false,
+                read_layout,
+            },
+            view,
+            (960.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("row-btn", true));
+        rt.frame(DT);
+        assert!(
+            rt.core().commit.eager_scroll_cull.viewports()[0]
+                .pinned_children
+                .contains(&280),
+            "read_layout={read_layout}: focused offscreen child must pin row 280"
+        );
+
+        // Disabling the focused child must unpin row 280 on the very same commit.
+        rt.update(|s, _| s.disable_child_btn = true);
+        rt.frame(2.0 * DT);
+        assert!(
+            !rt.core().commit.eager_scroll_cull.viewports()[0]
+                .pinned_children
+                .contains(&280),
+            "read_layout={read_layout}: disabling focused descendant must unpin row 280"
+        );
+
+        // Re-enable and re-focus, then remove the child entirely: row 280 must unpin cleanly.
+        rt.update(|s, tx| {
+            s.disable_child_btn = false;
+            tx.focus("row-btn", true);
+        });
+        rt.frame(3.0 * DT);
+        assert!(
+            rt.core().commit.eager_scroll_cull.viewports()[0]
+                .pinned_children
+                .contains(&280),
+        );
+        rt.update(|s, _| s.has_child_btn = false);
+        rt.frame(4.0 * DT);
+        assert!(
+            !rt.core().commit.eager_scroll_cull.viewports()[0]
+                .pinned_children
+                .contains(&280),
+            "read_layout={read_layout}: removing focused descendant must unpin row 280"
+        );
+    }
+}
