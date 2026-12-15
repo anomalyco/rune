@@ -44,6 +44,9 @@ pub const MAX_SETUP_ZIP_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum total uncompressed ZIP payload size accepted by `rune-update` (2 GiB).
 pub const MAX_SETUP_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Maximum serialized overlay payload archive size accepted by `rune-update` (2 GiB).
+pub const MAX_OVERLAY_PAYLOAD_BYTES: u64 = MAX_SETUP_ZIP_TOTAL_BYTES;
+
 /// 16-byte marker embedded in Windows binaries compiled with `rune-update`'s `win-install` CLI.
 pub const WIN_INSTALL_MARKER: [u8; 16] = *b"RNWININSTALL_V1\0";
 
@@ -355,9 +358,7 @@ pub fn append_setup_overlay(
     payload: &[u8],
     meta_json: &[u8],
 ) -> Result<OverlayFooter, CliError> {
-    if payload.is_empty() {
-        return Err(CliError::new("setup overlay payload must not be empty"));
-    }
+    validate_overlay_payload_len(payload.len() as u64)?;
     if meta_json.is_empty() || meta_json.len() as u64 > MAX_SETUP_META_BYTES {
         return Err(error_fmt(format_args!(
             "SetupMeta JSON length {} out of bounds (1..={MAX_SETUP_META_BYTES})",
@@ -554,8 +555,22 @@ fn collect_file_sizes_recursive(
     Ok(())
 }
 
+/// Validates that a serialized overlay payload archive stays within `rune-update`'s
+/// [`MAX_OVERLAY_PAYLOAD_BYTES`] (2 GiB) ceiling.
+pub fn validate_overlay_payload_len(len: u64) -> Result<(), CliError> {
+    if len == 0 {
+        return Err(CliError::new("setup overlay payload must not be empty"));
+    }
+    if len > MAX_OVERLAY_PAYLOAD_BYTES {
+        return Err(error_fmt(format_args!(
+            "serialized win-setup payload ({len} bytes) exceeds maximum overlay archive size ({MAX_OVERLAY_PAYLOAD_BYTES} bytes) supported by the Windows overlay installer"
+        )));
+    }
+    Ok(())
+}
+
 /// Packs `win_dir` into deterministic flat-root ZIP bytes for an `RNWINSETUP_V1` overlay,
-/// enforcing `rune-update`'s extractor entry and byte caps before reading or writing.
+/// enforcing `rune-update`'s extractor entry, uncompressed, and serialized byte caps.
 pub fn build_win_setup_archive(
     cfg: &ResolvedBundleConfig,
     win_dir: &Path,
@@ -565,7 +580,9 @@ pub fn build_win_setup_archive(
     exec_paths.insert(windows_exe_name(&cfg.bin));
     let entries = collect_dir_entries(win_dir, "", &exec_paths)?;
     validate_setup_archive_limits(entries.iter().map(|e| (e.path.as_str(), e.data.len() as u64)))?;
-    write_bundle_zip(&entries)
+    let zip_bytes = write_bundle_zip(&entries)?;
+    validate_overlay_payload_len(zip_bytes.len() as u64)?;
+    Ok(zip_bytes)
 }
 
 /// Builds `<out_dir>/<stem>-windows-<arch>-setup.exe` by packing `win_dir` into a deterministic

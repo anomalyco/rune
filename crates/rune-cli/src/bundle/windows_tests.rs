@@ -13,14 +13,18 @@ use crate::args::{Command, help_text, parse};
 use crate::bundle::archive::sha256;
 use crate::bundle::config::{BundleEnv, resolve_bundle_config_with_env};
 use crate::bundle::pipeline::{execute_bundle_for_host, receipt_path};
+use rune_update::packaging::bundle_receipt::load_bundle_receipt;
+use rune_update::win_install::overlay::read_overlay_from_bytes;
+
 use crate::bundle::windows::{
-    MAX_SETUP_ZIP_ENTRIES, MAX_SETUP_ZIP_ENTRY_BYTES, MAX_SETUP_ZIP_TOTAL_BYTES,
-    OVERLAY_FOOTER_SIZE, OVERLAY_MAGIC, WIN_INSTALL_MARKER, WindowsSignMethod, WindowsSignTool,
-    append_setup_overlay, build_custom_sign_command, build_jsign_command,
-    build_osslsigncode_command, build_signtool_command, collect_win_dir_sign_targets,
-    has_win_install_marker, parse_command_template, parse_pe_layout_reader, read_setup_overlay,
-    resolve_windows_sign_method, resolve_windows_sign_tool, sign_windows_file,
-    staged_unsigned_path, strip_pe_cert_table, validate_setup_archive_limits,
+    MAX_OVERLAY_PAYLOAD_BYTES, MAX_SETUP_ZIP_ENTRIES, MAX_SETUP_ZIP_ENTRY_BYTES,
+    MAX_SETUP_ZIP_TOTAL_BYTES, OVERLAY_FOOTER_SIZE, OVERLAY_MAGIC, WIN_INSTALL_MARKER,
+    WindowsSignMethod, WindowsSignTool, append_setup_overlay, build_custom_sign_command,
+    build_jsign_command, build_osslsigncode_command, build_signtool_command,
+    collect_win_dir_sign_targets, has_win_install_marker, parse_command_template,
+    parse_pe_layout_reader, read_setup_overlay, resolve_windows_sign_method,
+    resolve_windows_sign_tool, sign_windows_file, staged_unsigned_path, strip_pe_cert_table,
+    validate_overlay_payload_len, validate_setup_archive_limits,
 };
 use crate::bundle::{BundleArch, BundleArgs, BundleFormat, BundleTargetOs};
 
@@ -293,25 +297,28 @@ shortcut_basename = "Orbit From Cargo"
         assert_eq!(art.target_key.as_deref(), Some(expected_target_key));
         assert!(art.sha256.is_some());
 
-        // Producer-to-consumer check: verify `<stem>.bundle.json` matches
-        // `crates/rune-update/src/packaging/bundle_receipt.rs` (`BundleReceiptDoc` +
-        // `BundleReceiptArtifact`, including exact `target_key` field name).
-        let receipt_json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(receipt_path(&cfg)).unwrap()).unwrap();
-        assert_eq!(receipt_json["schema"].as_u64(), Some(1));
-        assert_eq!(receipt_json["app_id"].as_str(), Some("com.acme.orbit"));
-        assert_eq!(receipt_json["name"].as_str(), Some("Orbit Studio"));
-        assert_eq!(receipt_json["executable"].as_str(), Some("orbit"));
-        assert_eq!(receipt_json["version"].as_str(), Some("2.4.0"));
-        assert_eq!(receipt_json["target"].as_str(), Some(target_triple));
-        let art_obj = receipt_json["artifacts"][0].as_object().expect("artifact object");
-        assert_eq!(art_obj.get("format").and_then(|v| v.as_str()), Some("win-setup"));
+        // Producer-to-consumer check: ingest the emitted `<stem>.bundle.json` directly through
+        // `rune-update`'s real `load_bundle_receipt` consumer and assert exact `TargetArtifactInput`.
+        let rpath = receipt_path(&cfg);
+        let ingested = load_bundle_receipt(&rpath, Some("https://releases.acme.test/stable"))
+            .expect("rune-update must ingest emitted bundle.json");
+        assert_eq!(ingested.receipt.schema, 1);
+        assert_eq!(ingested.receipt.app_id, "com.acme.orbit");
+        assert_eq!(ingested.receipt.version, "2.4.0");
+        assert_eq!(ingested.targets.len(), 1);
+        assert_eq!(ingested.targets[0].target_key, expected_target_key);
         assert_eq!(
-            art_obj.get("target_key").and_then(|v| v.as_str()),
-            Some(expected_target_key)
+            ingested.targets[0].url,
+            format!("https://releases.acme.test/stable/{expected_file}")
         );
-        assert!(art_obj.get("bytes").and_then(|v| v.as_u64()).is_some_and(|b| b > 0));
-        assert!(art_obj.get("sha256").and_then(|v| v.as_str()).is_some_and(|s| s.len() == 64));
+        assert_eq!(ingested.targets[0].size, art.bytes);
+        assert_eq!(
+            ingested.targets[0].checksum.to_hex(),
+            art.sha256.as_deref().unwrap()
+        );
+        let receipt_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&rpath).unwrap()).unwrap();
+        let art_obj = receipt_json["artifacts"][0].as_object().expect("artifact object");
         assert!(!art_obj.contains_key("update_target"));
 
         // Verify unsigned overlay layout, 8-byte alignment, footer magic, SetupMeta, and ZIP contents.
@@ -365,6 +372,18 @@ shortcut_basename = "Orbit From Cargo"
             b"hello from win-setup payload\n"
         );
 
+        // Cross-crate binary parity: verify `rune-update`'s real `read_overlay_from_bytes`
+        // parses our unsigned setup executable and decodes `SetupMeta` identically.
+        let upd_unsigned = read_overlay_from_bytes(&setup_bytes)
+            .expect("rune-update parse unsigned overlay")
+            .expect("rune-update overlay present");
+        assert_eq!(upd_unsigned.meta.app_id, "com.acme.orbit");
+        assert_eq!(upd_unsigned.meta.shortcut_basename.as_deref(), Some("Orbit Studio"));
+        assert_eq!(upd_unsigned.meta.scheme, "orbit");
+        assert_eq!(upd_unsigned.meta.extra_schemes, vec!["orbit-beta".to_string()]);
+        assert_eq!(upd_unsigned.meta.file_types.len(), 1);
+        assert_eq!(upd_unsigned.meta.file_types[0].prog_id, "com.acme.orbit.doc");
+
         // Simulate post-overlay Authenticode signing (both 0-byte and 4-byte padded certs).
         for pre_pad in [0usize, 4usize] {
             let mut signed = setup_bytes.clone();
@@ -375,6 +394,11 @@ shortcut_basename = "Orbit From Cargo"
             assert_eq!(signed_parsed.overlay_end, cert_offset);
             assert_eq!(signed_parsed.footer, parsed.footer);
             assert_eq!(signed_parsed.meta, parsed.meta);
+            let upd_signed = read_overlay_from_bytes(&signed)
+                .expect("rune-update parse signed overlay")
+                .expect("rune-update signed overlay present");
+            assert_eq!(upd_signed.overlay_end, cert_offset);
+            assert_eq!(upd_signed.footer.payload_sha256, parsed.footer.payload_sha256);
 
             // Stripping the simulated post-overlay WIN_CERTIFICATE restores the exact length.
             let mut stripped = signed.clone();
@@ -739,6 +763,17 @@ fn win_setup_enforces_updater_zip_entry_and_byte_limits() {
     .unwrap_err();
     assert!(
         err.message.contains("total uncompressed size"),
+        "unexpected error: {}",
+        err.message
+    );
+
+    // Serialized ZIP archive ceiling (2 GiB) rejects empty and oversized payloads.
+    assert!(validate_overlay_payload_len(1).is_ok());
+    assert!(validate_overlay_payload_len(MAX_OVERLAY_PAYLOAD_BYTES).is_ok());
+    assert!(validate_overlay_payload_len(0).is_err());
+    let err = validate_overlay_payload_len(MAX_OVERLAY_PAYLOAD_BYTES + 1).unwrap_err();
+    assert!(
+        err.message.contains("maximum overlay archive size"),
         "unexpected error: {}",
         err.message
     );

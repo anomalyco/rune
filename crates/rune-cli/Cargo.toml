@@ -24,5 +24,8 @@ wasmparser = { version = "0.239", default-features = false, features = ["std", "
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
+[dev-dependencies]
+rune-update = { workspace = true, features = ["manifest-sign", "win-install"] }
+
 [lints]
 workspace = true

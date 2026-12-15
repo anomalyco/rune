@@ -23,11 +23,12 @@ pub use msix::{
     semver_to_msix_version, stage_msix_dir,
 };
 pub use setup::{
-    MAX_SETUP_META_BYTES, MAX_SETUP_ZIP_ENTRIES, MAX_SETUP_ZIP_ENTRY_BYTES,
-    MAX_SETUP_ZIP_TOTAL_BYTES, OVERLAY_FOOTER_SIZE, OVERLAY_MAGIC, OverlayFooter,
-    ParsedSetupOverlay, PeLayout, WIN_INSTALL_MARKER, append_setup_overlay, build_setup_meta_json,
-    build_win_setup, build_win_setup_archive, has_win_install_marker, parse_pe_layout_reader,
-    read_setup_overlay, strip_pe_cert_table, validate_setup_archive_limits,
+    MAX_OVERLAY_PAYLOAD_BYTES, MAX_SETUP_META_BYTES, MAX_SETUP_ZIP_ENTRIES,
+    MAX_SETUP_ZIP_ENTRY_BYTES, MAX_SETUP_ZIP_TOTAL_BYTES, OVERLAY_FOOTER_SIZE, OVERLAY_MAGIC,
+    OverlayFooter, ParsedSetupOverlay, PeLayout, WIN_INSTALL_MARKER, append_setup_overlay,
+    build_setup_meta_json, build_win_setup, build_win_setup_archive, has_win_install_marker,
+    parse_pe_layout_reader, read_setup_overlay, strip_pe_cert_table,
+    validate_overlay_payload_len, validate_setup_archive_limits,
 };
 pub use sign::{
     WindowsSignMethod, WindowsSignTool, build_custom_sign_command, build_jsign_command,
