@@ -199,7 +199,7 @@ icc = ["rune-image/icc"]
 # `PdfPreviewError::Unsupported`.
 pdf-preview = ["rune-image/pdf-preview"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
-# scalable Linux app icons, rasterized by resvg. Off, those images resolve to `Image::error`.
+# scalable Linux app icons, rasterized by pure-Rust `rune-svg`. Off, those images resolve to `Image::error`.
 svg = ["rune-image/svg", "rune-text/svg"]
 # Include embedded bitmap images when rasterizing SVGs. Plain `svg` stays vector-only.
 svg-raster = ["svg", "rune-image/svg-raster"]

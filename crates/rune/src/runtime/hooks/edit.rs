@@ -155,6 +155,7 @@ pub(crate) struct EditHooks {
         &str,
         &crate::text::TextLayout,
         bool,
+        bool,
         f32,
         f32,
     ) -> f32,
@@ -408,6 +409,7 @@ pub(in crate::runtime) fn single_line_scroll(
     content: &str,
     laid: &crate::text::TextLayout,
     redacted: bool,
+    keep_unfocused: bool,
     s: f32,
     visible: f32,
 ) -> f32 {
@@ -418,7 +420,7 @@ pub(in crate::runtime) fn single_line_scroll(
         );
         return 0.0;
     };
-    (h.single_line_scroll)(edit_state, text, path, inp, content, laid, redacted, s, visible)
+    (h.single_line_scroll)(edit_state, text, path, inp, content, laid, redacted, keep_unfocused, s, visible)
 }
 
 #[inline]

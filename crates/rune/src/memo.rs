@@ -128,7 +128,7 @@ pub(crate) fn is_verifying() -> bool {
 pub(crate) use region::{Verification, print_el};
 
 #[doc(hidden)]
-pub use cached::{PairHasher, build_scope, build_scope_pass, cached, digest};
+pub use cached::{PairHasher, build_scope, build_scope_pass, cached, current_memo_site_id, digest};
 pub use key::IntoMemoKey;
 pub use reads::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
@@ -397,7 +397,7 @@ struct Scope {
     env: u64,
     provided: Option<Rc<provided::IdNode>>,
     scale: f32,
-    virtual_row: u64,
+    prev_virtual_row: cached::VirtualRowScope,
     retained_region: u64,
     /// The frames of the memos whose closures are running, innermost last.
     path: Vec<ScopeFrame>,
@@ -445,6 +445,7 @@ pub(crate) fn enter(
         chrome,
         crate::platform::scroll_bars::scoped(),
     );
+    let mut vrow_reset = cached::VirtualRowResetGuard::enter();
     let scope = Scope {
         verifying: false,
         cache,
@@ -452,7 +453,7 @@ pub(crate) fn enter(
         env,
         provided: None,
         scale,
-        virtual_row: 0,
+        prev_virtual_row: vrow_reset.prev(),
         retained_region: 0,
         path: Vec::new(),
         nested: Vec::new(),
@@ -461,6 +462,7 @@ pub(crate) fn enter(
         replayed: Replayed::default(),
     };
     SCOPES.with_borrow_mut(|s| s.push(scope));
+    vrow_reset.disarm();
     Guard(true)
 }
 
@@ -543,8 +545,10 @@ pub(crate) fn in_retained_region<R>(region_id: u64, f: impl FnOnce() -> R) -> R 
 
 pub(crate) fn virtual_row_tag(list_path: &str, row_key: &str) -> u64 { hash_of(&(list_path, row_key)).max(1) }
 
+pub(crate) use cached::{in_virtual_row_lazy, virtual_list_seed};
+
 #[inline]
-pub(crate) fn in_virtual_row<R>(tag: u64, f: impl FnOnce() -> R) -> R { with_scope_field(tag, |s| &mut s.virtual_row, f) }
+pub(crate) fn in_virtual_row<R>(tag: u64, f: impl FnOnce() -> R) -> R { cached::in_virtual_row_eager(tag, f) }
 
 fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bool) {
     let mut nested = std::mem::take(&mut cache.nested_scratch);
@@ -624,15 +628,16 @@ impl Guard {
     #[track_caller]
     pub(crate) fn finish(mut self) -> (MemoCache, Replayed) {
         self.0 = false;
-        let Scope { cache, replayed, .. } = SCOPES.with_borrow_mut(|s| s.pop()).expect("memo scope");
+        let Scope { cache, replayed, prev_virtual_row, .. } = SCOPES.with_borrow_mut(|s| s.pop()).expect("memo scope");
+        cached::restore_active_virtual_row(prev_virtual_row);
         (cache, replayed)
     }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if self.0 {
-            SCOPES.with_borrow_mut(|s| s.pop());
+        if self.0 && let Some(scope) = SCOPES.with_borrow_mut(|s| s.pop()) {
+            cached::restore_active_virtual_row(scope.prev_virtual_row);
         }
     }
 }

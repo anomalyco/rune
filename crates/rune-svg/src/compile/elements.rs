@@ -262,12 +262,30 @@ impl CompileEngine {
                 }
             }
             "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
+                if tag.as_ref() == "path" && style.marker_mid.is_some() {
+                    if let Some(d_str) = self.docs[doc_idx].doc.attr(node, "d") {
+                        // Charge worst-case arc-to-cubic vertex amplification (4 cubics per arc)
+                        // so packed-arc `marker-mid` floods cannot bypass MAX_SVG_RESOURCE_REFS.
+                        let arc_cmds = d_str.bytes().filter(|&b| b == b'a' || b == b'A').count();
+                        if arc_cmds > 0 {
+                            budget.charge_resource_ref(arc_cmds.saturating_mul(3))?;
+                        }
+                    }
+                }
                 if let Some(path) =
                     build_shape(&self.docs[doc_idx].doc, node, &tag, vp, style.font_size)
                 {
-                    self.emit_shape_nonrecursive(
-                        doc_idx, path, ctm, vp, &style, &local, sub_depth, budget,
-                    )?;
+                    if tag.as_ref() == "line" {
+                        let mut line_style = style.clone();
+                        line_style.fill = crate::css::color::PaintValue::None;
+                        self.emit_shape_nonrecursive(
+                            doc_idx, path, ctm, vp, &line_style, &local, sub_depth, budget,
+                        )?;
+                    } else {
+                        self.emit_shape_nonrecursive(
+                            doc_idx, path, ctm, vp, &style, &local, sub_depth, budget,
+                        )?;
+                    }
                 }
             }
             "image" => {
@@ -375,6 +393,7 @@ impl CompileEngine {
                     &self.docs[doc_idx].doc,
                     &self.docs[doc_idx].defs,
                     node,
+                    sub_depth,
                     budget,
                 )?;
                 #[cfg(feature = "text")]

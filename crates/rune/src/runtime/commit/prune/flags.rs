@@ -69,6 +69,11 @@ impl FlagSummary {
         (self.flag_bits & F_STICKY) != 0
     }
 
+    #[inline]
+    pub(in crate::runtime::commit) fn has_non_preorder(&self) -> bool {
+        (self.flag_bits & F_NON_PREORDER) != 0
+    }
+
     pub(in crate::runtime::commit) fn clear(&mut self) {
         self.flag_nodes.clear();
         self.flag_bits = 0;

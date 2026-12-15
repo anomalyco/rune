@@ -3,8 +3,8 @@
 //! `HelpKey::icon` / modifier icons, `HelpLook::keycap_icon`).
 //!
 //! When an application never constructs an icon, Thin LTO folds `ICON_HOOK.get()` to `None` and
-//! dead-strips `TextSystem` icon rasterization (`tiny-skia-path` icon stroking, animated SVG icon
-//! sampling, and `color_icon*` -> `rune_image::svg_rgba` / `resvg` / `usvg` / `tiny-skia` /
+//! dead-strips `TextSystem` icon rasterization (`rune-svg` icon stroking, animated SVG icon
+//! sampling, and `color_icon*` -> `rune-svg` /
 //! `roxmltree`) automatically with zero feature-flag friction.
 
 use super::HookSlot;

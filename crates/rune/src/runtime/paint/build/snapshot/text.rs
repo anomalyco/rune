@@ -20,56 +20,7 @@ use super::super::*;
 /// `rune-text` for monospace cell-centering shift (bits 21..=30) and synthetic bold (bit 31).
 const INK_INDEX_MASK: u32 = 0x001F_FFFF;
 
-/// Resolved line-decoration styles covering one cluster or text sub-run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct RunDeco {
-    pub(super) underline: Option<crate::DecorationStyle>,
-    pub(super) strikethrough: Option<crate::DecorationStyle>,
-    pub(super) overline: Option<crate::DecorationStyle>,
-}
-
-fn resolve_byte_deco(
-    spec: &TextSpec,
-    elided: Option<Elision>,
-    link_fx: &selection::links::LinkFx,
-    has_range_decos: bool,
-    cbyte: usize,
-    span_underline: bool,
-) -> RunDeco {
-    let mut out = RunDeco::default();
-    if span_underline || (!link_fx.is_empty() && link_fx.has_underline(cbyte as u32)) {
-        out.underline = Some(crate::DecorationStyle::Solid);
-    }
-    if !has_range_decos {
-        return out;
-    }
-    let contains = |start: u32, end: u32| {
-        let (a, b) = elided.map_or((start as usize, end as usize), |e| e.mark(start as usize, end as usize, false));
-        (a..b).contains(&cbyte)
-    };
-    if spec.cold.double_underlines.iter().any(|&(a, b, _)| contains(a, b)) {
-        out.underline = Some(crate::DecorationStyle::Double);
-    }
-    if spec.cold.strikes.iter().any(|&(a, b, _)| contains(a, b)) {
-        out.strikethrough = Some(crate::DecorationStyle::Solid);
-    }
-    if spec.cold.double_strikes.iter().any(|&(a, b, _)| contains(a, b)) {
-        out.strikethrough = Some(crate::DecorationStyle::Double);
-    }
-    if spec.cold.overlines.iter().any(|&(a, b, _)| contains(a, b)) {
-        out.overline = Some(crate::DecorationStyle::Solid);
-    }
-    for td in &spec.cold.text_decorations {
-        if td.decoration_color().is_none_or(|c| c.a > 0.0) && contains(td.start, td.end) {
-            match td.decoration_line() {
-                crate::text::DecorationLine::Underline => out.underline = Some(td.decoration_style()),
-                crate::text::DecorationLine::Strikethrough => out.strikethrough = Some(td.decoration_style()),
-                crate::text::DecorationLine::Overline => out.overline = Some(td.decoration_style()),
-            }
-        }
-    }
-    out
-}
+use atoms::{RunDeco, resolve_byte_deco};
 
 pub(super) struct SnapshotTextArgs {
     pub(super) i: usize,
@@ -473,13 +424,18 @@ impl RuntimeCore {
         let single_scroll = if let Some(m) = masked.as_ref() {
             self.masked_single_scroll(i, m, x0, x1, s, tk)
         } else {
+            let keep_unfocused = self.tree.nodes[i]
+                .input
+                .as_ref()
+                .is_some_and(|inp| inp.single_line && !inp.edit.focused)
+                && self.input_shows_selection(i);
             let n = &self.tree.nodes[i];
             if let (Some(spec), Some(laid), Some(inp)) =
                 (&n.text(), &n.text_layout(), n.input.as_ref().filter(|inp| inp.single_line))
                 && (laid.single().is_some() || laid.custom().is_some())
             {
                 let flow = laid.view();
-                let raw_scroll = single_line_scroll(&mut self.edit, &self.text, &n.path, inp, spec.display_str(Some(inp)), laid, redacted || spec.redacted, s, (x1 - x0) / tk.max(1e-4));
+                let raw_scroll = single_line_scroll(&mut self.edit, &self.text, &n.path, inp, spec.display_str(Some(inp)), laid, redacted || spec.redacted, keep_unfocused, s, (x1 - x0) / tk.max(1e-4));
                 Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
             } else {
                 None
@@ -534,7 +490,7 @@ impl RuntimeCore {
         }
 
         // Field placeholder, selection, composition underlines, spellcheck, extra carets.
-        let mut carets = field::SnapshotCarets::default();
+        let mut carets = carets::SnapshotCarets::default();
         let mut selected_ink: Option<(usize, usize, Color)> = None;
         let read_only = self.is_node_read_only(i);
         let window_focused = self.caret_window_focused();
@@ -645,7 +601,7 @@ impl RuntimeCore {
                             c = sc;
                         }
                     }
-                    if let Some((a, b, sel_c)) = selected_ink && (a..b).contains(&cbyte) {
+                    if let Some((a, b, sel_c)) = selected_ink && Self::byte_in_selected_ink(n, (a, b), cbyte) {
                         c = sel_c;
                     }
                     if has_hl_fg

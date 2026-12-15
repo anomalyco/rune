@@ -481,16 +481,18 @@ fn code_editor_explicit_wrap_width_aligns_gutter_and_snapshot_on_first_frame() {
         (280.0, 260.0),
         Env::new(true, 1.0),
     );
-    // Single frame only: explicit wrap_width settles gutter & snapshot on Frame 1.
+    // Single frame only: explicit wrap_width aligns gutter & snapshot on Frame 0; the follow-up
+    // frame delivers the positive layout callback (live-only) to confirm is_wrap_settled().
     rt.frame(0.0);
 
     let gutter = find_text(&rt, "gutter-numbers");
     assert!(gutter.starts_with("10001\n\n"), "first frame must already align: {gutter:?}");
     assert!(gutter.ends_with("\n10002"));
-    assert!(layout.is_wrap_settled(), "explicit wrap_width settles CodeLayoutHandle on Frame 1");
     let snap = layout.snapshot().unwrap();
     assert_eq!(snap.wrap_width(), Some(text_w));
     assert!(snap.visible_line(0).unwrap().visual_row_count >= 3);
+    rt.frame(1.0 / 60.0);
+    assert!(layout.is_wrap_settled(), "explicit wrap_width settles CodeLayoutHandle once layout confirms width");
 }
 
 #[test]

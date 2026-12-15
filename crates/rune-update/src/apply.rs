@@ -403,32 +403,41 @@ pub fn run_if_asked_with<D: FnOnce() -> Option<PathBuf>>(cfg: ApplyHostConfig<D>
     #[cfg(windows)]
     {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-        if args.first().and_then(|s| s.to_str()) != Some("--apply-update") {
+        if args.first().and_then(|s| s.to_str()) == Some("--apply-update") {
+            if let Some(make_win) = cfg.windows {
+                let Some(parsed) = parse_windows_apply_argv(&args) else {
+                    std::process::exit(2);
+                };
+                let mut win_cfg = make_win();
+                if let Some(dll) = std::env::var_os(crate::windows::supervisor::COMPANION_DLL_ENV)
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|s| !s.is_empty())
+                {
+                    win_cfg.companion_dll = Some(dll);
+                }
+                #[cfg(all(feature = "win-install", any(test, feature = "test-hooks")))]
+                if let Some(base) =
+                    std::env::var_os(crate::windows::supervisor::TEST_UNINSTALL_KEY_ENV)
+                        .and_then(|v| v.into_string().ok())
+                        .filter(|s| !s.is_empty())
+                {
+                    win_cfg.registry_base = Some(base);
+                }
+                std::process::exit(crate::windows::supervisor::run_apply_args(
+                    &parsed, &win_cfg,
+                ));
+            } else {
+                crate::windows::run_if_asked(cfg.data_dir);
+            }
             return;
         }
-        if let Some(make_win) = cfg.windows {
-            let Some(parsed) = parse_windows_apply_argv(&args) else {
-                std::process::exit(2);
-            };
-            let mut win_cfg = make_win();
-            if let Some(dll) = std::env::var_os(crate::windows::supervisor::COMPANION_DLL_ENV)
-                .and_then(|v| v.into_string().ok())
-                .filter(|s| !s.is_empty())
-            {
-                win_cfg.companion_dll = Some(dll);
-            }
-            #[cfg(all(feature = "win-install", any(test, feature = "test-hooks")))]
-            if let Some(base) = std::env::var_os(crate::windows::supervisor::TEST_UNINSTALL_KEY_ENV)
-                .and_then(|v| v.into_string().ok())
-                .filter(|s| !s.is_empty())
-            {
-                win_cfg.registry_base = Some(base);
-            }
-            std::process::exit(crate::windows::supervisor::run_apply_args(
-                &parsed, &win_cfg,
-            ));
-        } else {
-            crate::windows::run_if_asked(cfg.data_dir);
+        #[cfg(feature = "win-install")]
+        {
+            let make_win = cfg.windows;
+            crate::win_install::run_if_asked_with_product(
+                move || make_win.and_then(|make| make().product),
+                cfg.data_dir,
+            );
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

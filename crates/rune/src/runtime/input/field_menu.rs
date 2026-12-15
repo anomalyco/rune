@@ -541,3 +541,7 @@ mod disable_tests;
 #[cfg(test)]
 #[path = "field_menu_spell_tests.rs"]
 mod spell_tests;
+
+#[cfg(test)]
+#[path = "field_menu_selection_tests.rs"]
+mod selection_tests;

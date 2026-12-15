@@ -48,8 +48,8 @@ pub(crate) const FIT_SLACK: f32 = 1.0 / 256.0;
 /// How far a single-line field's text shifts left (device px) so its caret stays inside
 /// `visible` device px. Unfocused fields rest at their start, like a native text field.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) fn single_line_scroll(edit: &mut selection::caret::TextInputState, text: &TextSystem, path: &str, inp: &crate::el::InputSpec, content: &str, laid: &TextLayout, redacted: bool, s: f32, visible: f32) -> f32 {
-    if !inp.edit.focused {
+pub(in crate::runtime) fn single_line_scroll(edit: &mut selection::caret::TextInputState, text: &TextSystem, path: &str, inp: &crate::el::InputSpec, content: &str, laid: &TextLayout, redacted: bool, keep_unfocused: bool, s: f32, visible: f32) -> f32 {
+    if !inp.edit.focused && !keep_unfocused {
         edit.input_scroll.remove(path);
         return 0.0;
     }
