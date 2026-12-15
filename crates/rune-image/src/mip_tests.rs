@@ -929,3 +929,15 @@ fn fixed_point_high_ratio_and_dyadic_linear_u16_avoid_periodic_and_srgb_rounding
         "16x16 popcount(x) -> 1x1 drifted: got {got_pop_rgba:?}, ref {ref_pop:?}",
     );
 }
+
+#[test]
+fn mip_chain_bytes_public_edge_cases() {
+    assert_eq!(crate::mip_chain_bytes(0, 64), 0);
+    assert_eq!(crate::mip_chain_bytes(64, 0), 0);
+    assert_eq!(crate::mip_chain_bytes(0, 0), 0);
+    assert_eq!(crate::mip_chain_bytes(1, 1), 4);
+    assert_eq!(crate::mip_chain_bytes(4, 2), (4 * 2 + 2 + 1) * 4);
+    assert_eq!(crate::mip_chain_bytes(5, 3), (5 * 3 + 2 + 1) * 4);
+    assert_eq!(crate::mip_chain_bytes(128, 128), mips::mip_chain_bytes(128, 128));
+    assert_eq!(crate::mip_chain_bytes(u32::MAX, u32::MAX), usize::MAX);
+}

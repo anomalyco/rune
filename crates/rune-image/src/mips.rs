@@ -236,7 +236,10 @@ pub(crate) fn select_mip_level_for_size(mut w: u32, mut h: u32, drawn: [f32; 2])
 }
 
 /// Exact CPU byte length of an RGBA8 mip chain from `w × h` down to `1 × 1`.
-pub(crate) fn mip_chain_bytes(mut w: u32, mut h: u32) -> usize {
+///
+/// Returns `0` when either dimension is `0`, halving each side down to `1` per level with
+/// saturating arithmetic (`4` bytes per pixel).
+pub fn mip_chain_bytes(mut w: u32, mut h: u32) -> usize {
     if w == 0 || h == 0 {
         return 0;
     }

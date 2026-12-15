@@ -42,7 +42,6 @@ mod positioned;
 #[doc(hidden)]
 pub mod profile;
 mod raster;
-#[doc(hidden)]
 pub mod segmenter;
 mod system;
 mod whitespace;
@@ -476,6 +475,7 @@ pub use rune_motion::AnimPlayback;
 pub use rune_motion::AnimRate;
 pub use rune_motion::PlaybackClock;
 pub use rune_motion::PlaybackSample;
+pub use segmenter::word_ends;
 pub use system::FontConfig;
 pub use whitespace::collapse_whitespace;
 pub use whitespace::collapse_whitespace_owned;
