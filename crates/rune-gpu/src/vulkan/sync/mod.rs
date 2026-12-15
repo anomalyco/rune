@@ -444,14 +444,10 @@ impl VulkanSync {
     }
 
     pub(crate) fn shutdown(&self, shared: &VulkanDeviceShared) {
-        if !shared.is_hardware_lost() {
+        let idle_or_lost = super::surface::wait_graphics_queue_idle(shared);
+        if idle_or_lost && !shared.is_hardware_lost() {
             let target = self.last_submitted.load(Ordering::Acquire);
-            if target > 0 {
-                self.wait_for_serial(shared, target, Some(Duration::from_secs(5))).ok();
-            }
-            let _guard = lock_unpoison(&shared.queue_lock);
-            // SAFETY: serialized via `queue_lock`; waits for queue idle before teardown.
-            unsafe { shared.raw.queue_wait_idle(shared.graphics_queue) }.ok();
+            if target > 0 { self.wait_for_serial(shared, target, Some(Duration::from_secs(5))).ok(); }
         }
         let (drained, sem_to_destroy, fences_to_destroy) = {
             let mut state = lock_unpoison(&self.state);
@@ -471,7 +467,16 @@ impl VulkanSync {
             }
             (drained, sem, fences)
         };
-        release_retained(shared, drained);
+        let to_release = if idle_or_lost {
+            drained
+        } else {
+            // Non-device-loss idle wait failure: forget `SwapchainGen` entries (with their
+            // `Arc<VulkanSurfaceHandle>`) so swapchains/surfaces do not destroy while present runs.
+            drained.into_iter().filter_map(|item| {
+                if matches!(item, RetainedObject::SwapchainGen(_)) { core::mem::forget(item); None } else { Some(item) }
+            }).collect()
+        };
+        release_retained(shared, to_release);
         if let Some(sem) = sem_to_destroy {
             // SAFETY: queue is idle or device lost.
             unsafe { shared.raw.destroy_semaphore(sem, None) };
