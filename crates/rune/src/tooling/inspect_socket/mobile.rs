@@ -35,10 +35,10 @@ use crate::time::Instant;
 use crate::tooling::tree_json_core;
 
 use super::protocol::{
-    ERR_GUARD_REQUIRED, ERR_OVERLOADED, ERR_RECORDING, ERR_SHUTDOWN, ERR_TIMEOUT, ERR_WINDOW,
-    FindMethod, Method, TreeDiffMethod, WaitCondition, hello_result_for_transport,
+    A11yAuditMethod, ERR_GUARD_REQUIRED, ERR_OVERLOADED, ERR_RECORDING, ERR_SHUTDOWN, ERR_TIMEOUT,
+    ERR_WINDOW, FindMethod, Method, TreeDiffMethod, WaitCondition, hello_result_for_transport,
 };
-use super::query::{AppearancePatch, eval_find};
+use super::query::{AppearancePatch, eval_a11y_audit, eval_find};
 use super::transport::loopback::LoopbackEndpoint;
 use super::transport::{IncomingRequest, InspectServer, ReplyHandle};
 use super::{HostInspectState, MAX_PENDING_WAITS};
@@ -445,6 +445,29 @@ impl MobileInspectBridge {
                 let result = host.with_rt(&key, |rt| {
                     state.semantic.diff_json(rt, &key, frame, idle, since_revision, &policy)
                 });
+                match result {
+                    Some(payload) => reply.send_ok(payload),
+                    None => reply.send_err(
+                        ERR_WINDOW,
+                        format!("window {key:?} runtime is not initialized yet"),
+                        Some(json!({ "window": key, "frame": frame })),
+                    ),
+                }
+            }
+            Method::A11yAudit(m) => {
+                let A11yAuditMethod { window, options } = *m;
+                let key = match self.resolve_window(host, window.as_deref()) {
+                    Ok(k) => k,
+                    Err(avail) => {
+                        Self::send_window_not_found(
+                            reply, avail, window.as_deref().or(self.default_window.as_deref()),
+                        );
+                        return;
+                    }
+                };
+                let frame = host.presented_frame(&key);
+                let idle = host.is_idle(&key);
+                let result = host.with_rt(&key, |rt| eval_a11y_audit(rt, &options, &key, frame, idle));
                 match result {
                     Some(payload) => reply.send_ok(payload),
                     None => reply.send_err(

@@ -119,7 +119,10 @@ pub(crate) use runtime::{
 pub(crate) use tooling::virtual_desktop as desktop;
 pub(crate) use window::titlebar;
 
-/// Accessibility link and semantic tree types, for [`El::on_a11y_action`], [`Runtime::accessibility_tree`] and [`Runtime::accessibility_action`].
+/// Accessibility audit, link, and semantic tree types, for [`El::on_a11y_action`], [`Runtime::accessibility_tree`], [`Runtime::accessibility_action`], and [`Runtime::a11y_audit`].
+pub use a11y::A11yAuditOptions;
+pub use a11y::A11yAuditRule;
+pub use a11y::A11yIssue;
 pub use a11y::AccessibilityLink;
 pub use app::{
     App, AppHandle, CloseResponse, FocusExit, GpuFallback, GpuFallbackStage, IslandHandle,

@@ -173,10 +173,10 @@ pub struct ReplayArgs {
 }
 
 pub use crate::inspect::{
-    InspectActionArgs, InspectActionTarget, InspectCallArgs, InspectCaptureSaveArgs,
-    InspectClockArgs, InspectCommand, InspectHelloArgs, InspectInputArgs, InspectJsonSource,
-    InspectMcpArgs, InspectSnapArgs, InspectTreeArgs, InspectTreeDiffArgs, InspectWaitArgs,
-    InspectWindowsArgs,
+    InspectA11yAuditArgs, InspectActionArgs, InspectActionTarget, InspectCallArgs,
+    InspectCaptureSaveArgs, InspectClockArgs, InspectCommand, InspectHelloArgs, InspectInputArgs,
+    InspectJsonSource, InspectMcpArgs, InspectSnapArgs, InspectTreeArgs, InspectTreeDiffArgs,
+    InspectWaitArgs, InspectWindowsArgs,
 };
 
 #[derive(Debug, Clone, PartialEq)]

@@ -16,7 +16,7 @@ use crate::tooling::inspect_socket::MAX_PENDING_WAITS;
 use crate::tooling::inspect_socket::protocol::{
     ActionMethod, CaptureSaveMethod, ClockMethod, ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK,
     ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED, ERR_SHUTDOWN, ERR_STALE_REVISION, ERR_TIMEOUT,
-    ERR_WINDOW, FindMethod, InputMethod, Method, RecordStartMethod, SnapMethod, TreeDiffMethod,
+    ERR_WINDOW, FindMethod, InputMethod, Method, RecordStartMethod, SnapMethod,
     WaitCondition, WaitMethod, WindowAppearanceMethod, WindowResizeMethod, hello_result_with_meta,
 };
 use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
@@ -315,29 +315,8 @@ impl InspectBridge {
                 let tree = tree_json_core(host.app.rt(), host.app.rt().clock);
                 reply.send_ok(json!({ "frame": frame, "revision": revision, "window": key, "idle": idle, "tree": tree }));
             }
-            Method::TreeDiff(m) => {
-                let TreeDiffMethod { window, since_revision, allow_keys } = *m;
-                let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
-                    send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
-                    return;
-                };
-                let frame = host.presented_frame();
-                let idle = host.is_inspect_idle();
-                let policy = if allow_keys.is_empty() {
-                    PrivacyPolicy::Strict
-                } else {
-                    PrivacyPolicy::Allowlist { keys: allow_keys }
-                };
-                let payload = host.inspect.semantic.diff_json(
-                    host.app.rt(),
-                    &key,
-                    frame,
-                    idle,
-                    since_revision,
-                    &policy,
-                );
-                reply.send_ok(payload);
-            }
+            Method::TreeDiff(m) => self.dispatch_tree_diff(hosts, *m, reply),
+            Method::A11yAudit(m) => self.dispatch_a11y_audit(hosts, *m, reply),
             Method::Find(m) => {
                 let FindMethod { window, query } = *m;
                 self.dispatch_find(hosts, window, query, reply);

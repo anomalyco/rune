@@ -94,6 +94,18 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn accessibility_tree(&self) -> rune_a11y::TreeUpdate { self.core().accessibility_tree() }
 
+    /// Audits the current frame's accessibility tree using the default WCAG 2.2 AA structural rules.
+    #[inline(always)]
+    pub fn a11y_audit(&self) -> Vec<crate::A11yIssue> {
+        self.core().a11y_audit()
+    }
+
+    /// Audits the current frame's accessibility tree with explicit [`A11yAuditOptions`](crate::A11yAuditOptions).
+    #[inline(always)]
+    pub fn a11y_audit_with(&self, options: &crate::A11yAuditOptions) -> Vec<crate::A11yIssue> {
+        self.core().a11y_audit_with(options)
+    }
+
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline(always)]
     pub fn accessibility_json(&self) -> serde_json::Value { self.core().accessibility_json() }

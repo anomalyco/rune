@@ -208,6 +208,21 @@ pub fn mcp_tool_catalog() -> Value {
                 "name": "rune_clock",
                 "description": "Switch or advance a window's virtual frame clock.",
                 "inputSchema": { "type": "object" }
+            },
+            {
+                "name": "rune_a11y_audit",
+                "description": "Audit a window's accessibility tree for WCAG 2.2 AA structural issues and optional text contrast.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "window": { "type": "string" },
+                        "contrast": { "type": "boolean" },
+                        "minTargetSize": { "type": "number" },
+                        "disable": { "type": "array", "items": { "type": "string" } },
+                        "enable": { "type": "array", "items": { "type": "string" } },
+                        "allowKeys": { "type": "array", "items": { "type": "string" } }
+                    }
+                }
             }
         ]
     })
@@ -219,6 +234,7 @@ pub fn map_mcp_tool_to_method(tool: &str) -> Option<&'static str> {
         "rune_windows" => Some("windows"),
         "rune_tree" => Some("tree"),
         "rune_tree_diff" => Some("tree.diff"),
+        "rune_a11y_audit" => Some("a11y.audit"),
         "rune_action" => Some("action"),
         "rune_input" => Some("input"),
         "rune_capture_save" => Some("capture.save"),

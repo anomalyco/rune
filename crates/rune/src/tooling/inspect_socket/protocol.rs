@@ -7,12 +7,12 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 pub(crate) use super::query::{
-    ClockMethod, FindMethod, RecordStartMethod, WaitMethod, WindowAppearanceMethod,
+    A11yAuditMethod, ClockMethod, FindMethod, RecordStartMethod, WaitMethod, WindowAppearanceMethod,
     WindowResizeMethod,
 };
 use super::query::{
-    parse_clock, parse_find, parse_quit, parse_record_start, parse_record_stop, parse_wait,
-    parse_window_appearance, parse_window_foreground, parse_window_resize,
+    parse_a11y_audit, parse_clock, parse_find, parse_quit, parse_record_start, parse_record_stop,
+    parse_wait, parse_window_appearance, parse_window_foreground, parse_window_resize,
 };
 use super::recording::validate_output_path;
 use super::{
@@ -65,6 +65,7 @@ pub(crate) const SUPPORTED_METHODS: &[&str] = &[
     "windows",
     "tree",
     "tree.diff",
+    "a11y.audit",
     "find",
     "action",
     "capture.save",
@@ -265,6 +266,7 @@ pub(crate) enum Method {
     Windows,
     Tree { window: Option<String> },
     TreeDiff(Box<TreeDiffMethod>),
+    A11yAudit(Box<A11yAuditMethod>),
     Action(Box<ActionMethod>),
     CaptureSave(Box<CaptureSaveMethod>),
     Snap(Box<SnapMethod>),
@@ -389,6 +391,7 @@ pub(crate) fn parse_value(raw: Value) -> ParseOutcome {
         "windows" => Ok(Method::Windows),
         "tree" => parse_tree(params),
         "tree.diff" => parse_tree_diff(params),
+        "a11y.audit" => parse_a11y_audit(params),
         "find" => parse_find(params),
         "action" => parse_action(params),
         "capture.save" => parse_capture_save(params),
@@ -452,7 +455,7 @@ fn parse_tree(mut params: Map<String, Value>) -> Result<Method, String> {
     Ok(Method::Tree { window })
 }
 
-fn parse_optional_allow_keys(params: &Map<String, Value>) -> Result<Vec<String>, String> {
+pub(super) fn parse_optional_allow_keys(params: &Map<String, Value>) -> Result<Vec<String>, String> {
     let Some(val) = params.get("allowKeys") else {
         return Ok(Vec::new());
     };

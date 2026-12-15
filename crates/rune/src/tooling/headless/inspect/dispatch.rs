@@ -14,11 +14,13 @@ use crate::rewind::capture::{
 use crate::time::Instant;
 use crate::tooling::inspect_socket::MAX_PENDING_WAITS;
 use crate::tooling::inspect_socket::protocol::{
-    ActionMethod, CaptureSaveMethod, ClockMethod, ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK,
-    ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED, ERR_SHUTDOWN, ERR_STALE_REVISION, ERR_TIMEOUT,
-    ERR_WINDOW, FindMethod, InputMethod, Method, RecordStartMethod, SnapMethod, TreeDiffMethod,
-    WaitCondition, WaitMethod, WindowAppearanceMethod, WindowResizeMethod, hello_result_with_meta,
+    A11yAuditMethod, ActionMethod, CaptureSaveMethod, ClockMethod, ClockMode, ERR_ACTION_REJECTED,
+    ERR_CLOCK, ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED, ERR_SHUTDOWN, ERR_STALE_REVISION,
+    ERR_TIMEOUT, ERR_WINDOW, FindMethod, InputMethod, Method, RecordStartMethod, SnapMethod,
+    TreeDiffMethod, WaitCondition, WaitMethod, WindowAppearanceMethod, WindowResizeMethod,
+    hello_result_with_meta,
 };
+use crate::tooling::inspect_socket::query::eval_a11y_audit;
 use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
 use crate::tooling::inspect_socket::transport::{
     CaptureWriteJob, IncomingRequest, InspectServer, ReplyHandle, SnapWriter,
@@ -267,6 +269,14 @@ impl HeadlessInspectBridge {
                     win.app.rt(), &key, frame, idle, since_revision, &policy,
                 );
                 reply.send_ok(payload);
+            }
+            Method::A11yAudit(m) => {
+                let A11yAuditMethod { window, options } = *m;
+                let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
+                let win = &pool.windows[idx];
+                let frame = win.inspect.presented_frame;
+                let idle = win.is_inspect_idle();
+                reply.send_ok(eval_a11y_audit(win.app.rt(), &options, &key, frame, idle));
             }
             Method::Find(m) => {
                 let FindMethod { window, query } = *m;

@@ -709,3 +709,90 @@ fn unix_long_socket_path_bind_connect_stale_replace_and_cleanup() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn parse_and_eval_a11y_audit_roundtrip_and_strict_redaction() {
+    use crate::a11y::A11yAuditRule;
+    use super::query::eval_a11y_audit;
+
+    let ParseOutcome::Request(req) = parse_line(
+        r#"{"jsonrpc":"2.0","id":42,"method":"a11y.audit","params":{"window":"main","contrast":true,"minTargetSize":20.0,"disable":["duplicate-sibling-name"],"allowKeys":["legacy-icon"]}}"#,
+    ) else {
+        panic!("expected a11y.audit");
+    };
+    let options = match req.method {
+        Method::A11yAudit(m) => {
+            assert_eq!(m.window.as_deref(), Some("main"));
+            assert!(m.options.is_enabled(A11yAuditRule::LowTextContrast));
+            assert!(!m.options.is_enabled(A11yAuditRule::DuplicateSiblingName));
+            m.options
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Unknown rule slug is rejected with ERR_INVALID_PARAMS.
+    let ParseOutcome::Error(Some(err)) = parse_line(
+        r#"{"jsonrpc":"2.0","id":43,"method":"a11y.audit","params":{"disable":["not-a-rule"]}}"#,
+    ) else {
+        panic!("expected invalid params error");
+    };
+    assert_eq!(err["error"]["code"], ERR_INVALID_PARAMS);
+
+    // Evaluate against a headless runtime with an unnamed icon button, a 16x16 hit box, and a
+    // secure unnamed text input.
+    #[derive(Default)]
+    struct AuditState {
+        secret: crate::TextEdit,
+    }
+    fn view(s: &AuditState, _: &mut Cx<AuditState>) -> El {
+        crate::col().w_full().gap(8.0)
+            .child(
+                crate::el()
+                    .key("legacy-icon")
+                    .role("button")
+                    .size(32.0, 32.0)
+                    .on_press(|_: &mut AuditState| {}),
+            )
+            .child(
+                crate::el()
+                    .key("tiny-hit")
+                    .size(16.0, 16.0)
+                    .on_press(|_: &mut AuditState| {}),
+            )
+            .child(
+                crate::text_input(&s.secret, crate::tok::type_::BODY)
+                    .key("secret-box")
+                    .single_line()
+                    .secure()
+                    .size(120.0, 32.0)
+                    .on_edit(|s: &mut AuditState| &mut s.secret),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        AuditState { secret: crate::TextEdit::new("TOP_SECRET_VALUE").secure() },
+        view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+
+    let payload = eval_a11y_audit(rt.core(), &options, "main", 5, true);
+    assert_eq!(payload["window"], "main");
+    assert_eq!(payload["frame"], 5);
+    assert_eq!(payload["idle"], true);
+    // legacy-icon is allowed by allowKeys; tiny-hit (< 20pt) and secret-box (unnamed) remain.
+    let issues = payload["issues"].as_array().expect("issues array");
+    assert_eq!(payload["count"], 2);
+    assert_eq!(issues.len(), 2);
+    assert!(issues.iter().any(|i| i["key"] == "tiny-hit" && i["rule"] == "small-target"));
+    let secret_issue = issues
+        .iter()
+        .find(|i| i["key"] == "secret-box" && i["rule"] == "unnamed-control")
+        .expect("secret-box issue");
+    assert!(
+        secret_issue["detail"].as_str().unwrap_or("").contains("redacted"),
+        "expected redacted detail on secure node, got: {secret_issue}"
+    );
+    assert!(!payload.to_string().contains("TOP_SECRET_VALUE"));
+}
