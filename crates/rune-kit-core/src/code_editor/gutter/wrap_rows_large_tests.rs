@@ -56,17 +56,17 @@ fn make_wrapped_lines(n: usize) -> Vec<String> {
 
 #[test]
 fn large_docs_stay_within_budget_and_remeasure_at_most_one_block() {
-    std::thread::spawn(|| {
-        let k = Kit::neutral(true);
-        let style = k.ty.mono;
-
-        for &n in &[32_762usize, 32_763, 50_000, 170_300] {
+    // Isolate each document size on a fresh thread so cold loads never reuse an earlier size's cache.
+    for &n in &[32_762usize, 32_763, 50_000, 170_300] {
+        std::thread::spawn(move || {
+            let k = Kit::neutral(true);
+            let style = k.ty.mono;
             let mut lines = make_short_lines(n);
             let doc0 = lines.join("\n");
             take_measured_logical_lines();
             let got0 = line_metrics_per_logical_line(&doc0, lines.len(), style, None, false, None);
             let cold = take_measured_logical_lines();
-            assert_eq!(cold, n, "n={n}: cold load measures all lines");
+            assert_eq!(cold, n, "n={n}: cold load must measure all lines");
             let oracle0 = line_metrics_per_logical_line_uncached(&doc0, lines.len(), style, None, false, None);
             take_measured_logical_lines();
             assert_metrics_eq(&got0, &oracle0, &format!("cold n={n}"));
@@ -96,12 +96,59 @@ fn large_docs_stay_within_budget_and_remeasure_at_most_one_block() {
                 used_after <= WRAP_ROWS_BUDGET,
                 "n={n}: post-edit cache bytes {used_after} exceeded {WRAP_ROWS_BUDGET}",
             );
-        }
+        })
+        .join()
+        .unwrap();
+    }
 
-        // Adaptive block sizing stays <= 96 KiB even past 1,000,000 lines.
-        let bs_1m = choose_block_lines(1_000_000).expect("1M lines uses Tier 2");
-        assert!(bs_1m >= 128 && bs_1m.is_power_of_two());
-        assert!(1_000_000usize.div_ceil(bs_1m as usize) * 12 <= 96 * 1024);
+    // Adaptive block fingerprint table stays <= 96 KiB even past 1,000,000 lines.
+    let bs_1m = choose_block_lines(1_000_000).expect("1M lines uses Tier 2");
+    assert!(bs_1m >= 128 && bs_1m.is_power_of_two());
+    assert!(1_000_000usize.div_ceil(bs_1m as usize) * 12 <= 96 * 1024);
+}
+
+#[test]
+fn large_grouped_block_size_crossing_32_to_64_and_64_to_32_stays_incremental() {
+    std::thread::spawn(|| {
+        assert_eq!(choose_block_lines(262_144), Some(32));
+        assert_eq!(choose_block_lines(262_145), Some(64));
+        let k = Kit::neutral(true);
+        let style = k.ty.mono;
+
+        let mut lines: Vec<String> = vec!["a".to_string(); 262_144];
+        let doc_32 = lines.join("\n");
+        take_measured_logical_lines();
+        let got0 = line_metrics_per_logical_line(&doc_32, lines.len(), style, None, false, None);
+        assert_eq!(take_measured_logical_lines(), 262_144);
+        assert!(got0.is_uniform_one());
+
+        // Cross 32 -> 64 (Enter) and 64 -> 32 (Backspace + edit) near start, mid, and end.
+        for &pos in &[5usize, 131_072, 262_140] {
+            lines.insert(pos + 1, "b".to_string());
+            let doc_64 = lines.join("\n");
+            let got_up = line_metrics_per_logical_line(&doc_64, lines.len(), style, None, false, None);
+            let m_up = take_measured_logical_lines();
+            assert!(
+                (1..=128).contains(&m_up),
+                "262,144 -> 262,145 (32 -> 64) at {pos} measured {m_up} lines (expected 1..=128)",
+            );
+            assert_eq!(got_up.line_count(), 262_145);
+            assert!(got_up.is_uniform_one());
+            assert!(gutter_caches_slot().borrow().wrap_rows_bytes() <= WRAP_ROWS_BUDGET);
+
+            lines.remove(pos + 1);
+            lines[pos].push('c');
+            let doc_back = lines.join("\n");
+            let got_dn = line_metrics_per_logical_line(&doc_back, lines.len(), style, None, false, None);
+            let m_dn = take_measured_logical_lines();
+            assert!(
+                (1..=128).contains(&m_dn),
+                "262,145 -> 262,144 (64 -> 32) at {pos} measured {m_dn} lines (expected 1..=128)",
+            );
+            assert_eq!(got_dn.line_count(), 262_144);
+            assert!(got_dn.is_uniform_one());
+            assert!(gutter_caches_slot().borrow().wrap_rows_bytes() <= WRAP_ROWS_BUDGET);
+        }
     })
     .join()
     .unwrap();
@@ -278,7 +325,7 @@ fn tier_crossing_multicaret_concurrent_editors_secure_and_rest_trim() {
         let k = Kit::neutral(true);
         let style = k.ty.mono;
 
-        // 1. PerLine <-> Grouped tier crossing (~21,845 lines = 256 KiB).
+        // 1a. PerLine -> Grouped tier crossing (~21,845 lines = 256 KiB).
         let mut tier_lines = make_short_lines(21_800);
         let d_t1 = tier_lines.join("\n");
         let _ = line_metrics_per_logical_line(&d_t1, tier_lines.len(), style, None, false, None);
@@ -289,19 +336,36 @@ fn tier_crossing_multicaret_concurrent_editors_secure_and_rest_trim() {
         let d_t2 = tier_lines.join("\n");
         let got_t2 = line_metrics_per_logical_line(&d_t2, tier_lines.len(), style, None, false, None);
         let m_up = take_measured_logical_lines();
-        assert!(m_up <= 200, "PerLine -> Grouped crossing measured {m_up} > 200 lines");
+        assert!((1..=200).contains(&m_up), "PerLine -> Grouped crossing measured {m_up} (expected 1..=200)");
         let oracle_t2 = line_metrics_per_logical_line_uncached(&d_t2, tier_lines.len(), style, None, false, None);
         take_measured_logical_lines();
         assert_metrics_eq(&got_t2, &oracle_t2, "PerLine -> Grouped");
 
-        tier_lines.drain(10_000..10_120);
-        let d_back = tier_lines.join("\n");
-        let got_back = line_metrics_per_logical_line(&d_back, tier_lines.len(), style, None, false, None);
-        let m_dn = take_measured_logical_lines();
-        assert!(m_dn <= 64, "Grouped -> PerLine crossing measured {m_dn} > 64 lines");
-        let oracle_back = line_metrics_per_logical_line_uncached(&d_back, tier_lines.len(), style, None, false, None);
-        take_measured_logical_lines();
-        assert_metrics_eq(&got_back, &oracle_back, "Grouped -> PerLine");
+        // 1b. Real Grouped -> PerLine reverse crossing on a fresh thread (no retained PerLine entry
+        // and with an edit so exact-identity cache hit is impossible).
+        std::thread::spawn(|| {
+            let k = Kit::neutral(true);
+            let style = k.ty.mono;
+            let mut rev_lines = make_short_lines(21_920);
+            let d_gr = rev_lines.join("\n");
+            let _ = line_metrics_per_logical_line(&d_gr, rev_lines.len(), style, None, false, None);
+            assert_eq!(take_measured_logical_lines(), 21_920);
+
+            rev_lines.drain(10_000..10_120);
+            rev_lines[10_000].push_str("_mutated");
+            let d_pl = rev_lines.join("\n");
+            let got_pl = line_metrics_per_logical_line(&d_pl, rev_lines.len(), style, None, false, None);
+            let m_dn = take_measured_logical_lines();
+            assert!(
+                (1..=64).contains(&m_dn),
+                "Grouped -> PerLine reverse crossing measured {m_dn} (expected 1..=64)",
+            );
+            let oracle_pl = line_metrics_per_logical_line_uncached(&d_pl, rev_lines.len(), style, None, false, None);
+            take_measured_logical_lines();
+            assert_metrics_eq(&got_pl, &oracle_pl, "Grouped -> PerLine");
+        })
+        .join()
+        .unwrap();
 
         // 2. Multi-caret simultaneous edits at opposite ends of a 50,000-line file.
         let mut mc_lines = make_short_lines(50_000);

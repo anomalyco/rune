@@ -3,9 +3,10 @@
 //!
 //! Stores compact [`compact::VisualRowCounts`] (`UniformOne` at 0 heap bytes, `Sparse`, or
 //! `Packed`) paired with two-tier [`compact::DocFingerprints`] (Tier 1 per-line at 12 B/line up to
-//! 256 KiB; Tier 2 adaptive power-of-two blocks at 12 B/block above 256 KiB) so documents of
-//! 50k–1M+ lines stay comfortably inside the 512 KiB cache budget and re-measure only dirty lines
-//! or blocks per keystroke.
+//! 256 KiB; Tier 2 adaptive power-of-two blocks at 12 B/block above 256 KiB, keeping fingerprint
+//! tables `<= 96 KiB` even at 1M+ lines). Complete entries (including densely wrapped `Packed` row
+//! arrays or dense `height_overrides`) remain capped by `WRAP_ROWS_BUDGET` (512 KiB) and safely
+//! bypass cache admission if an individual entry exceeds 512 KiB.
 
 mod compact;
 mod measure;
@@ -21,7 +22,8 @@ use rune::TextStyle;
 
 use self::compact::{
     DocFingerprints, MAX_BLOCKS_BEFORE_DOUBLE, VisualRowCounts, choose_block_lines, doc_identity_hash,
-    fold_per_line_range, hash_line_span_direct, hash_line_starts, scan_grouped_into, scan_per_line_into, text_edges,
+    fold_block_tree, fold_per_line_range, hash_line_span_direct, hash_line_starts, scan_grouped_into,
+    scan_per_line_into, text_edges,
 };
 use self::measure::{
     LineRowMetrics, build_same_len_blocks, build_spliced, full_measure_rows, layout_options,
@@ -455,9 +457,9 @@ fn select_best_candidate(
                     (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
                 }
             }
-            (DocFingerprints::Grouped { block_lines: obs, hashes: oh, byte_lens: ol }, Some(nbs)) if *obs == nbs => {
-                let bs = nbs as usize;
-                if cand.line_count == line_count {
+            (DocFingerprints::Grouped { block_lines: obs, hashes: oh, byte_lens: ol }, Some(nbs)) => {
+                if *obs == nbs && cand.line_count == line_count {
+                    let bs = nbs as usize;
                     let mut matched_lines = 0usize;
                     for b in 0..oh.len().min(nh.len()) {
                         if oh[b] == nh[b] && ol[b] == nl[b] {
@@ -465,9 +467,15 @@ fn select_best_candidate(
                         }
                     }
                     (matched_lines > 0).then_some(DiffPlan::SameLenBlocks { cand_idx, matched_lines })
-                } else {
+                } else if *obs == nbs {
                     let (prefix, suffix) = match_grouped_shifted(
                         cand.line_count, oh, ol, line_count, nh, nl, nbs, bytes, line_starts, &scratch.block_byte_starts,
+                    );
+                    (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
+                } else {
+                    let (prefix, suffix) = match_grouped_cross_size(
+                        cand.line_count, *obs, oh, ol, line_count, nbs, nh, nl, bytes, line_starts,
+                        &scratch.block_byte_starts,
                     );
                     (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
                 }
@@ -480,7 +488,6 @@ fn select_best_candidate(
                 let (prefix, suffix) = match_cross_tier(line_count, nh, nl, cand.line_count, oh, ol, *obs);
                 (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
             }
-            _ => None,
         };
         if let Some(p) = plan
             && best.as_ref().is_none_or(|b| p.matched_lines() > b.matched_lines())
@@ -553,6 +560,59 @@ fn match_grouped_shifted(
         if oh[b] != sh || ol[b] != sl {
             break;
         }
+        suffix += e - s;
+    }
+    (prefix, suffix)
+}
+
+/// Cross-block-size matching between two `Grouped` tiers (e.g. `32 <-> 64` at 262,144 lines).
+fn match_grouped_cross_size(
+    old_n: usize,
+    obs: u32,
+    oh: &[u64],
+    ol: &[u32],
+    new_n: usize,
+    nbs: u32,
+    nh: &[u64],
+    nl: &[u32],
+    bytes: &[u8],
+    line_starts: Option<&[usize]>,
+    block_byte_starts: &[usize],
+) -> (usize, usize) {
+    let (obs_u, nbs_u) = (obs as usize, nbs as usize);
+    let diff_bs = obs_u.max(nbs_u);
+    let min_n = old_n.min(new_n);
+    let mut prefix_blocks = 0usize;
+    if obs_u < nbs_u {
+        let ratio = nbs_u / obs_u;
+        while (prefix_blocks + 1) * nbs_u <= min_n {
+            let (fh, fl) = fold_block_tree(oh, ol, prefix_blocks * ratio, (prefix_blocks + 1) * ratio);
+            if fh != nh[prefix_blocks] || fl != nl[prefix_blocks] { break; }
+            prefix_blocks += 1;
+        }
+    } else {
+        let ratio = obs_u / nbs_u;
+        while (prefix_blocks + 1) * obs_u <= min_n {
+            let (fh, fl) = fold_block_tree(nh, nl, prefix_blocks * ratio, (prefix_blocks + 1) * ratio);
+            if fh != oh[prefix_blocks] || fl != ol[prefix_blocks] { break; }
+            prefix_blocks += 1;
+        }
+    }
+    let prefix = prefix_blocks * diff_bs;
+    let delta = new_n as isize - old_n as isize;
+    let mut suffix = 0usize;
+    for ob in (0..oh.len()).rev() {
+        let (s, e) = (ob * obs_u, ((ob + 1) * obs_u).min(old_n));
+        if s < prefix { break; }
+        let s_new_i = s as isize + delta;
+        if s_new_i < prefix as isize { break; }
+        let (s_new, e_new) = (s_new_i as usize, (e as isize + delta) as usize);
+        let (sh, sl) = if obs_u > nbs_u && s_new % nbs_u == 0 && (e_new == new_n || e_new % nbs_u == 0) {
+            fold_block_tree(nh, nl, s_new / nbs_u, e_new.div_ceil(nbs_u).min(nh.len()))
+        } else {
+            hash_line_span_direct(bytes, new_n, line_starts, block_byte_starts, nbs, s_new, e_new)
+        };
+        if oh[ob] != sh || ol[ob] != sl { break; }
         suffix += e - s;
     }
     (prefix, suffix)

@@ -641,6 +641,7 @@ impl GutterPlan {
         let mut collapsed_fold_ends = Vec::new();
         let est_cache_bytes = vis_count
             .saturating_mul(digits + 1)
+            .saturating_add(total_rows.saturating_sub(vis_count))
             .saturating_add(total_rows.saturating_mul(size_of::<usize>() + size_of::<f32>()))
             .saturating_add(if has_inflated { vis_count.saturating_mul(size_of::<AlignedGutterLine>()) } else { 0 })
             .saturating_add(vis_count.saturating_mul(size_of::<(u32, u32)>() + size_of::<(f32, f32)>()))
