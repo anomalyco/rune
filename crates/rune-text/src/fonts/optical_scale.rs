@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(windows, test))]
 use std::sync::{OnceLock, RwLock};
 
-use parley::Layout;
+use crate::BrokenParagraph;
 #[cfg(any(windows, test))]
 use super::blob::BlobBytes;
 #[cfg(any(windows, test))]
@@ -24,7 +24,6 @@ use skrifa::MetadataProvider;
 #[cfg(any(windows, test))]
 use skrifa::string::StringId;
 
-use crate::Ink;
 
 /// Lower and upper bounds applied to platform fallback scale factors.
 #[cfg(any(windows, test))]
@@ -158,7 +157,7 @@ impl crate::TextSystem {
     #[cfg(not(any(windows, test)))]
     pub(crate) fn optical_scale_corrections(
         &mut self,
-        _layout: &Layout<Ink>,
+        _layout: &BrokenParagraph,
         _text: &str,
         _layout_scale: f32,
         _base_family: rune_core::tok::Family,
@@ -182,7 +181,7 @@ impl crate::TextSystem {
     #[cfg(any(windows, test))]
     pub(crate) fn optical_scale_corrections(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         text: &str,
         layout_scale: f32,
         base_family: rune_core::tok::Family,
@@ -205,11 +204,11 @@ impl crate::TextSystem {
                     continue;
                 }
                 let font = run.font();
-                let face = (font.data.id(), font.index);
+                let face = (font.blob.id(), font.index);
                 if last_unscaled_face == Some(face) {
                     continue;
                 }
-                let Some((factor, family_key)) = font_scale_and_family(&font.data, font.index) else {
+                let Some((factor, family_key)) = font_scale_and_family(&font.blob, font.index) else {
                     last_unscaled_face = Some(face);
                     continue;
                 };

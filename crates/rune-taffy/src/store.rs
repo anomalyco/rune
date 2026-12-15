@@ -23,7 +23,7 @@ pub(crate) use slot::RetainedSlot;
 pub use slot::{BoxLayout, SlotChildIter, SlotId};
 pub(crate) use uniform_grid::{
     ChildPlacementStyle, MAX_UNIFORM_GRID_DIRTY, OverflowEdges, UniformDirtyEvent,
-    UniformDirtyState, UniformGridCache, UniformGridSig, align_uniform_item_axis,
+    UniformDirtyState, UniformGridCache, UniformGridSig, align_uniform_item_axis_pair,
     compute_uniform_track_offsets, fixed_track_length, inspect_uniform_explicit_axis,
     invalidate_uniform_grid_ancestor, non_neg_length, rect_bits, uniform_track_sum,
     validate_uniform_child,

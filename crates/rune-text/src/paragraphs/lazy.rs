@@ -100,7 +100,7 @@ pub struct AsciiLine {
     pub height: f32,
     /// True when every printable ASCII character has the same advance (a fixed-pitch face).
     pub fixed_pitch: bool,
-    pub(super) empty: Rc<Layout<Ink>>,
+    pub(super) empty: Rc<BrokenParagraph>,
 }
 
 /// Whether every byte of `s` is printable ASCII (`0x20..0x7f`), eight at a time.
@@ -225,7 +225,7 @@ struct FillReuseSlot {
     height: f32,
     widths: [f32; 2],
     base_clean: bool,
-    layout: Rc<Layout<Ink>>,
+    layout: Rc<BrokenParagraph>,
 }
 
 fn resolve_fill_cost(pl: &ParagraphLayout, new_id: types::ParagraphLayoutId, out: &FillOutcome, lazy: &mut Rc<Lazy>) -> usize {
@@ -705,7 +705,7 @@ impl TextSystem {
                     let para_indent = if k == 0 { meta.text_indent } else { 0.0 };
                     let words = lazy.content.slice(p.start_byte()..p.end_byte());
                     let para_ll = meta.line_layouts.get(k).map_or(&[][..], std::slice::from_ref);
-                    line_break::rebreak_at_y(Rc::make_mut(&mut p.layout), &words, &[], crate::CodeBlockLayout::DEFAULT, para_indent, meta.hanging_indent, para_ll, lazy.style.size, lazy.scale, meta.max_width, lazy.wrap_anywhere, meta.align, f64::from(want_frac));
+                    line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, &words, &[], crate::CodeBlockLayout::DEFAULT, para_indent, meta.hanging_indent, para_ll, lazy.style.size, lazy.scale, meta.max_width, lazy.wrap_anywhere, meta.align, f64::from(want_frac), &[]);
                     self.layout_ids.build(&p.layout);
                     (p.height, p.widths) = (p.layout.height(), [p.layout.width(), p.layout.full_width()]);
                 }

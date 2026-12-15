@@ -129,7 +129,7 @@ impl ParkedVirtualMeta {
 }
 
 /// Warm Taffy layout snapshot captured alongside a [`ParkedFlatCore`].
-/// Holds zero `Rc<Layout<Ink>>` references and zero Taffy overflow slab handles so
+/// Holds zero `Rc<BrokenParagraph>` references and zero Taffy overflow slab handles so
 /// `TextSystem::trim_unused` and `LayoutStore::finish_flatten` are never pinned.
 pub(super) struct ParkedLayoutSnap {
     pub(super) slots: Box<[rune_taffy::ParkedSlotLayout]>,

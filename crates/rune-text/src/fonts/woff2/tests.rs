@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
@@ -299,7 +299,7 @@ fn woff2_fonts_register_and_shape_in_text_system_and_font_config() {
     assert!(layout.full_width() > 50.0);
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(run) = item {
+            if let PositionedItem::GlyphRun(run) = item {
                 assert!(run.glyphs().all(|g| g.id != 0), "expected zero .notdef glyphs from Geist WOFF2");
             }
         }

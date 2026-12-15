@@ -540,6 +540,9 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn class_name(&self) -> Option<&'a str> { self.node.class_name() }
 
+    #[inline] pub fn column_index_text(&self) -> Option<&'a str> { self.node.column_index_text() }
+
+    #[inline] pub fn row_index_text(&self) -> Option<&'a str> { self.node.row_index_text() }
     #[inline] pub fn role_description(&self) -> Option<&'a str> { self.node.role_description() }
 
     #[inline] pub fn author_id(&self) -> Option<&'a str> { self.node.author_id() }

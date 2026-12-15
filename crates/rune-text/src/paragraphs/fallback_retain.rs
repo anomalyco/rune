@@ -147,15 +147,15 @@ pub(super) fn resolve_stable_primary_face(
 
 /// Whether `layout` for paragraph text `words` is proven immune to additive system fallback
 /// registrations while `primary` remains the selected primary face.
-pub(super) fn is_paragraph_base_clean(layout: &Layout<Ink>, words: &str, primary: PrimaryFace, no_overrides: bool) -> bool {
+pub(super) fn is_paragraph_base_clean(layout: &BrokenParagraph, words: &str, primary: PrimaryFace, no_overrides: bool) -> bool {
     if !no_overrides {
         return false;
     }
     if words.is_empty() {
         return !layout.lines().any(|line| {
             line.items().any(|item| match item {
-                parley::PositionedLayoutItem::GlyphRun(gr) => !crate::is_hidden_size(gr.run().font_size()),
-                parley::PositionedLayoutItem::InlineBox(_) => true,
+                PositionedItem::GlyphRun(gr) => !crate::is_hidden_size(gr.run().font_size()),
+                PositionedItem::InlineBox(_) => true,
             })
         });
     }
@@ -171,24 +171,27 @@ pub(super) fn is_paragraph_base_clean(layout: &Layout<Ink>, words: &str, primary
         }
     }
     let mut saw_run = false;
-    let mut non_ascii_font: Option<(parley::fontique::Blob<u8>, u32)> = None;
+    let mut non_ascii_font: Option<(crate::fonts::blob::FontBlob, u32)> = None;
     for line in layout.lines() {
         for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(gr) = item else { return false };
+            let PositionedItem::GlyphRun(gr) = item else { return false };
             let run = gr.run();
             if crate::is_hidden_size(run.font_size()) {
                 continue;
             }
             saw_run = true;
             let font = run.font();
-            if font.data.id() != primary.blob_id || font.index != primary.face_index || crate::fonts::locale::Synthesis::from_fontique(run.synthesis()) != primary.synthesis {
+            if font.blob.id() != primary.blob_id
+                || font.index != primary.face_index
+                || !synthesis_matches_fontique(font.synthesis, primary.synthesis)
+            {
                 return false;
             }
             if gr.glyphs().any(|g| g.id == 0) {
                 return false;
             }
             if !ascii_fast && non_ascii_font.is_none() {
-                non_ascii_font = Some((font.data.clone(), font.index));
+                non_ascii_font = Some((font.blob.clone(), font.index));
             }
         }
     }
@@ -202,6 +205,30 @@ pub(super) fn is_paragraph_base_clean(layout: &Layout<Ink>, words: &str, primary
     let Ok(face) = skrifa::FontRef::from_index(blob.as_ref(), index) else { return false };
     let charmap = face.charmap();
     words.chars().all(|ch| charmap.map(ch).is_some_and(|gid| gid.to_u32() != 0))
+}
+
+/// Compares a run's `Synthesis` (which may originate from `parley`/`fontique 0.12`, where `slnt`
+/// carries the inverted CSS sign) against `matching::compute_synthesis`'s `primary` synthesis.
+pub(super) fn synthesis_matches_fontique(
+    from_fontique: crate::fonts::locale::Synthesis,
+    primary: crate::fonts::locale::Synthesis,
+) -> bool {
+    if from_fontique == primary {
+        return true;
+    }
+    if from_fontique.embolden != primary.embolden
+        || from_fontique.skew != primary.skew
+        || from_fontique.len != primary.len
+    {
+        return false;
+    }
+    from_fontique
+        .variation_settings()
+        .iter()
+        .zip(primary.variation_settings())
+        .all(|(&(ftag, fval), &(ptag, pval))| {
+            ftag == ptag && (fval == pval || (ftag == *b"slnt" && fval == -pval))
+        })
 }
 
 fn ascii_line_eq(a: &AsciiLine, b: &AsciiLine) -> bool {
@@ -554,9 +581,9 @@ impl TextSystem {
             let want_frac = if shaped && p.layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
             if shaped && (want_frac - p.y_frac).abs() > 1e-5 {
                 let words = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { &spec.content[p.start_byte()..p.end_byte()] } else { "" };
-                line_break::rebreak_at_y(
-                    Rc::make_mut(&mut p.layout), words, &[], crate::CodeBlockLayout::DEFAULT, 0.0,
-                    spec.hanging_indent, &[], spec.style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac),
+                line_break::rebreak_rc_at_y_with_gaps(
+                    &mut self.engine_scratch, &mut self.layouts, &mut p.layout, words, &[], crate::CodeBlockLayout::DEFAULT, 0.0,
+                    spec.hanging_indent, &[], spec.style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &[],
                 );
                 self.layout_ids.build(&p.layout);
                 (p.height, p.widths) = (if p.start == p.end { p.layout.height().max(line) } else { p.layout.height() }, [p.layout.width(), p.layout.full_width()]);

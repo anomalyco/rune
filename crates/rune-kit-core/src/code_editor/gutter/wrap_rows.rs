@@ -116,7 +116,7 @@ impl CachedLineMetrics {
         Self { rows, default_row_height, height_overrides }
     }
 
-    fn empty_uniform(line_count: usize, line_px: f32) -> Self {
+    pub(in crate::code_editor) fn empty_uniform(line_count: usize, line_px: f32) -> Self {
         Self {
             rows: VisualRowCounts::uniform_one(line_count),
             default_row_height: line_px,

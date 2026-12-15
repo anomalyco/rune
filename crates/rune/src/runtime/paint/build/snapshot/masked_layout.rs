@@ -36,7 +36,7 @@ pub(super) fn is_unmasked_secure_text(nodes: &[Node], i: usize) -> bool {
 /// unmasked `.secure()` leaf or a focused / drop-caret hidden single-line secure input whose
 /// auto-sized bounds (e.g. inside `items_center()` or `items_end()`) would otherwise shift `x0`.
 #[inline]
-fn is_masked_snapshot_node(nodes: &[Node], i: usize, drop_path: Option<&str>) -> bool {
+fn is_masked_snapshot_node(nodes: &[Node], i: usize, drop_path: Option<&str>, menu_held: Option<usize>) -> bool {
     if is_unmasked_secure_text(nodes, i) {
         return true;
     }
@@ -44,7 +44,7 @@ fn is_masked_snapshot_node(nodes: &[Node], i: usize, drop_path: Option<&str>) ->
     let Some(inp) = n.input.as_ref() else { return false };
     inp.single_line
         && (types::TreeState::node_is_secure_in(nodes, i) || inp.edit.is_secure())
-        && (inp.edit.focused || drop_path == Some(n.path.as_str()))
+        && (inp.edit.focused || menu_held == Some(i) || drop_path == Some(n.path.as_str()))
         && n.text()
             .is_some_and(|t| t.positioned().is_none() && !t.display_str(Some(inp)).is_empty())
 }
@@ -196,7 +196,8 @@ impl RuntimeCore {
     pub(super) fn has_unmasked_secure_text(&self) -> bool {
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let drop_path = self.edit.text_drag.drop_caret().map(|c| c.path.as_str());
-        (0..present_len).any(|i| is_masked_snapshot_node(&self.tree.nodes, i, drop_path))
+        let menu_held = self.menu_held_input();
+        (0..present_len).any(|i| is_masked_snapshot_node(&self.tree.nodes, i, drop_path, menu_held))
     }
 
     /// Recomputes layout on a cloned Taffy engine with every non-empty unmasked `.secure()` leaf
@@ -240,9 +241,10 @@ impl RuntimeCore {
             }
         }
         let drop_path = self.edit.text_drag.drop_caret().map(|c| c.path.clone());
+        let menu_held = self.menu_held_input();
         let mut any_marked = false;
         for i in 0..present_len {
-            if is_masked_snapshot_node(&self.tree.nodes, i, drop_path.as_deref())
+            if is_masked_snapshot_node(&self.tree.nodes, i, drop_path.as_deref(), menu_held)
                 && taffy.mounted_node_index(self.tree.nodes[i].id.0) == Some(i)
             {
                 let n = &self.tree.nodes[i];
@@ -463,7 +465,7 @@ impl RuntimeCore {
         // shifted under the masked layout (e.g. a flex-grow sibling next to an auto-sized
         // revealed `.secure()` field), and re-place inline children.
         for i in 0..present_len {
-            if is_masked_snapshot_node(&guard.core.tree.nodes, i, drop_path.as_deref()) {
+            if is_masked_snapshot_node(&guard.core.tree.nodes, i, drop_path.as_deref(), menu_held) {
                 continue;
             }
             let Some((width_sensitive, has_inline)) = guard.core.tree.nodes[i]

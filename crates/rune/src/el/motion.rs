@@ -422,6 +422,18 @@ impl El {
         /// [`Self::instant_changes`]. An app whose rule is that nothing fades in sets it once on its
         /// root and on each overlay.
         [cold(instant_entrances)] instant_entrances() => true;
+        /// Mount this element and its entire subtree whole on the commit that mounts (or revives
+        /// from an exit) this element, while keeping later entrances inside the subtree animated.
+        ///
+        /// On that mounting commit, this element, its descendants, and any relocated
+        /// [`El::portal`]s owned by this subtree land immediately — suppressing default fades,
+        /// explicit child [`Transition`](Self::transition)s, [`Self::enter_delay`], and initial
+        /// [`Self::reveal`] / [`Self::reveal_graphemes`] streaming — while exits, layout springs,
+        /// matched flights, and colour transitions keep their normal motion. Once mounted,
+        /// elements added inside it on later commits (and portals opened later) play their own
+        /// entrances as usual, unlike [`Self::instant_entrances`]. Ideal for route, tab, or view
+        /// roots whose initial page should appear whole without silencing in-page entrances later.
+        [cold(mount_whole)] mount_whole() => true;
         /// How this element enters and exits when mounted or removed after the first frame
         /// (default: [`Transition::opacity()`] — `SETTLE`: a 0.3 s enter and 0.24 s exit fade). Because
         /// every element has this default fade, removing an element in an animated commit

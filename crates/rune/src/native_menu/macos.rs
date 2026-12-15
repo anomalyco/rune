@@ -1,12 +1,11 @@
-//! Main-thread AppKit adapter. Adds one optional selector to winit's existing delegate;
-//! never replaces the delegate or any existing method. The hook returns nil after teardown.
+//! Main-thread AppKit adapter. Registers its Dock menu provider directly on
+//! `RuneApplicationDelegate::applicationDockMenu:` without runtime `class_addMethod`.
 
 #![allow(unsafe_code)]
 
 use super::{Description, EntryKind, Location, MenuError};
-use std::{cell::{Cell, RefCell}, ffi::{c_char, c_void}, sync::Arc};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel, rc::Retained,
-    runtime::{AnyClass, AnyObject, Bool, Sel}};
+use std::{cell::{Cell, RefCell}, sync::Arc};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel, rc::Retained};
 use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
 use objc2_foundation::{NSObject, NSString};
 
@@ -40,30 +39,20 @@ thread_local! {
     /// The jump list's Dock menu (`set_jump_list`), shown when the app's menus put nothing there.
     #[allow(clippy::type_complexity)]
     static JUMP: RefCell<Option<(Retained<NSMenu>, Vec<Retained<MenuTarget>>)>> = const { RefCell::new(None) };
-    static HOOKED: Cell<*const AnyClass> = const { Cell::new(std::ptr::null()) };
 }
-unsafe extern "C" {
-    fn class_addMethod(class: *const AnyClass, selector: Sel, implementation: *const c_void, types: *const c_char) -> Bool;
-}
-/// `-applicationDockMenu:`. The menu goes back autoreleased, so replacing `DOCK` or `JUMP` while
-/// AppKit still reads it can't free it; a panic or a thread already tearing down answers nil.
-extern "C" fn dock_menu(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> *mut AnyObject {
-    std::panic::catch_unwind(|| {
-        let dock = DOCK.try_with(|slot| slot.try_borrow().ok().and_then(|s| s.clone())).ok().flatten();
-        let menu = dock.or_else(|| {
-            JUMP.try_with(|slot| slot.try_borrow().ok().and_then(|s| s.as_ref().map(|(m, _)| m.clone()))).ok().flatten()
-        });
-        menu.map_or(std::ptr::null_mut(), |m| Retained::autorelease_return(m).cast::<AnyObject>())
+
+fn current_dock_menu() -> Option<Retained<NSMenu>> {
+    let dock = DOCK.try_with(|slot| slot.try_borrow().ok().and_then(|s| s.clone())).ok().flatten();
+    dock.or_else(|| {
+        JUMP.try_with(|slot| slot.try_borrow().ok().and_then(|s| s.as_ref().map(|(m, _)| m.clone()))).ok().flatten()
     })
-    .unwrap_or(std::ptr::null_mut())
 }
 
 /// The jump list as the Dock menu: its tasks, then each category under a disabled title. A pick
 /// arrives as a link the app opens (`App::on_open_url`), as a Windows jump list entry does.
 pub(crate) fn set_jump_menu(list: &crate::jump_list::JumpList) {
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let app = NSApplication::sharedApplication(mtm);
-    if install_dock_hook(&app).is_err() { return; }
+    if install_dock_hook().is_err() { return; }
     install_jump_menu(mtm, list);
 }
 
@@ -105,34 +94,15 @@ pub(super) fn install_jump_menu(mtm: MainThreadMarker, list: &crate::jump_list::
         }
     }
 }
-/// What `-applicationDockMenu:` answers now, retained past the pool it was autoreleased into.
+/// What `-applicationDockMenu:` answers now.
 #[cfg(test)]
 pub(super) fn answered_dock_menu() -> Option<Retained<NSMenu>> {
-    objc2::rc::autoreleasepool(|_| {
-        let raw = dock_menu(std::ptr::null_mut(), sel!(applicationDockMenu:), std::ptr::null_mut());
-        // SAFETY: `dock_menu` returns nil or an autoreleased `NSMenu`, live in this pool.
-        unsafe { Retained::retain(raw.cast::<NSMenu>()) }
-    })
+    current_dock_menu()
 }
-fn install_dock_hook(app: &NSApplication) -> Result<(), MenuError> {
-    // SAFETY: AppKit calls and Objective-C runtime mutation occur only on the main thread.
-    // The added selector has the exact NSObject*, SEL, NSApplication* -> NSMenu* ABI.
-    unsafe {
-        let delegate: *mut AnyObject = msg_send![app, delegate];
-        let delegate = delegate.as_ref().ok_or_else(|| MenuError::Backend("missing application delegate".into()))?;
-        let class = delegate.class();
-        if HOOKED.with(|slot| std::ptr::eq(slot.get(), class)) { return Ok(()); }
-        let selector = sel!(applicationDockMenu:);
-        let exists: bool = msg_send![delegate, respondsToSelector: selector];
-        if exists { return Err(MenuError::Backend("application delegate already supplies a Dock menu".into())); }
-        if !class_addMethod(class, selector, dock_menu as *const c_void, c"@@:@".as_ptr()).as_bool() {
-            return Err(MenuError::Backend("could not install Dock menu hook".into()));
-        }
-        HOOKED.with(|slot| slot.set(class));
-        // Refresh AppKit's optional-selector cache, retaining the exact winit delegate.
-        let _: () = msg_send![app, setDelegate: delegate];
-    }
-    Ok(())
+
+fn install_dock_hook() -> Result<(), MenuError> {
+    winit::platform::macos::set_dock_menu_provider(Some(Box::new(|_mtm| current_dock_menu())))
+        .map_err(|msg| MenuError::Backend(msg.into()))
 }
 
 pub(super) struct Native {
@@ -168,7 +138,7 @@ impl Native {
         // retained from AppKit, indices are bounded, and targets outlive their items.
         unsafe {
         let app = NSApplication::sharedApplication(self.mtm);
-        if descriptions.iter().any(|d| d.meta.location == Location::Dock) { install_dock_hook(&app)?; }
+        if descriptions.iter().any(|d| d.meta.location == Location::Dock) { install_dock_hook()?; }
         // Construct all items, nested submenus, and targets before removing the previous snapshot.
         let mut new_targets = Vec::new();
         let prepared: Vec<_> = descriptions.iter().map(|d| {

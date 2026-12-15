@@ -6,6 +6,7 @@ use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::sync::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
@@ -27,6 +28,7 @@ pub(crate) struct XConnection {
     timestamp: AtomicU32,
     database: RwLock<resource_manager::Database>,
     randr_version: (u32, u32),
+    shape_supported: bool,
     sync_supported: bool,
     xi2_opcode: Option<u8>,
     xkb_supported: bool,
@@ -61,6 +63,18 @@ impl XConnection {
         } else {
             (0, 0)
         };
+
+        // Probe SHAPE >= 1.1 for input-region masks.
+        let shape_supported = xcb
+            .extension_information(shape::X11_EXTENSION_NAME)
+            .ok()
+            .flatten()
+            .is_some()
+            && xcb
+                .shape_query_version()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|v| (v.major_version, v.minor_version) >= (1, 1));
 
         // Probe XSync >= 3.0 gracefully for EWMH `_NET_WM_SYNC_REQUEST`.
         let sync_supported = xcb
@@ -105,6 +119,7 @@ impl XConnection {
             timestamp: AtomicU32::new(0),
             database: RwLock::new(database),
             randr_version,
+            shape_supported,
             sync_supported,
             xi2_opcode,
             xkb_supported,
@@ -155,8 +170,19 @@ impl XConnection {
     }
 
     #[inline]
+    pub(crate) fn screen_info(&self, screen: Option<usize>) -> Option<&xproto::Screen> {
+        let roots = &self.xcb.setup().roots;
+        screen.and_then(|s| roots.get(s)).or_else(|| roots.get(self.default_screen))
+    }
+
+    #[inline]
     pub(crate) fn randr_version(&self) -> (u32, u32) {
         self.randr_version
+    }
+
+    #[inline]
+    pub(crate) fn shape_supported(&self) -> bool {
+        self.shape_supported
     }
 
     #[inline]

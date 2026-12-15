@@ -358,7 +358,7 @@ impl RuntimeCore {
                 for queued in std::mem::take(&mut self.frame.queue) {
                     if !matches!(
                         queued.action,
-                        Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..)
+                        Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..) | Action::TextHoverOffset(..)
                     ) {
                         self.frame.queue.push_queued(queued);
                         continue;

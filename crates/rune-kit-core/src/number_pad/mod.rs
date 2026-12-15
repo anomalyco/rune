@@ -343,6 +343,13 @@ impl NumberPad {
         decimal_separator(sep) => decimal_separator;
     );
 
+    /// Sets the decimal key glyph from a BCP 47 or POSIX locale tag via
+    /// [`rune::DecimalSymbols::from_locale`].
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.decimal_separator = rune::DecimalSymbols::from_locale(locale).decimal.to_string();
+        self
+    }
+
     pad_setters!(@nonblank_opt
         /// Sets the accessible group label (default `"Number pad"`).
         label => label;

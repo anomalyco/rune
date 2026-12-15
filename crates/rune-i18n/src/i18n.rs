@@ -4,7 +4,7 @@ use core::fmt::Display;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rune_core::{Tracked, TrackedToken};
+use rune_core::{DateFieldFormat, DecimalSymbols, HourCycle, Tracked, TrackedToken, Weekday};
 
 use crate::Decimal;
 use crate::catalog::{Catalog, Key, LocaleInfo, PluralKey};
@@ -228,6 +228,26 @@ impl I18n {
     /// `items` as the current locale's long disjunction list (`a, b, or c`, `a, b oder c`).
     pub fn list_or<S: AsRef<str>>(&self, items: &[S]) -> String {
         self.formats().list_or(items.iter().map(AsRef::as_ref))
+    }
+
+    /// Decimal and thousands-grouping separators for the current locale.
+    pub fn decimal_symbols(&self) -> DecimalSymbols {
+        self.formats().decimal_symbols()
+    }
+
+    /// Short numeric date segment order, separators, and padding rules for the current locale.
+    pub fn date_field_format(&self) -> DateFieldFormat {
+        self.formats().date_field_format()
+    }
+
+    /// Default 12-hour vs. 24-hour clock cycle for the current locale (honoring `-u-hc-*`).
+    pub fn hour_cycle(&self) -> HourCycle {
+        self.formats().hour_cycle()
+    }
+
+    /// First day of the week for the current locale (honoring `-u-fw-*` and CLDR `weekData`).
+    pub fn first_day_of_week(&self) -> Weekday {
+        self.formats().first_day_of_week()
     }
 
     #[inline]

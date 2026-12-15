@@ -4,6 +4,11 @@
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::Arc;
 use std::sync::Mutex;
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-sans"),
+))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::blob::FontBlob;
 use super::collection::{FaceInfo, FamilyId, FontCollection, FontInfoOverride, scan};
@@ -19,12 +24,32 @@ pub struct FaceWeights {
 }
 
 static DECLARED: Mutex<&'static [FaceWeights]> = Mutex::new(&[]);
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-sans"),
+))]
+static HAS_DECLARED: AtomicBool = AtomicBool::new(false);
 
 /// Declares the weights the app's faces answer, as its `@font-face` rules would. Call it before
 /// the first [`crate::TextSystem`] is made: faces are registered then.
 pub fn set_face_weights(faces: &'static [FaceWeights]) {
     let Ok(mut d) = DECLARED.lock() else { return };
     *d = faces;
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    HAS_DECLARED.store(!faces.is_empty(), Ordering::Release);
+}
+
+/// Lock-free check for whether any process-wide [`FaceWeights`] overrides are declared.
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-sans"),
+))]
+#[inline]
+pub(crate) fn has_declared() -> bool {
+    HAS_DECLARED.load(Ordering::Acquire)
 }
 
 /// The range declared for the face of `family` with its own `weight` (a browser's page fonts
@@ -211,13 +236,17 @@ pub(crate) fn register_canonical_blob_with(
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn warm_default_fonts_store(_shared: &crate::system::shared_fonts::SharedDefaultFonts) {
+    // Keep `Medium500` and `SemiBold600` lazily inflated per requested weight in
+    // `TextSystem::ensure_bundled_inter_for_weight` rather than decompressing unused weights on
+    // cold launch.
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn warm_default_fonts() {
     let shared = crate::system::shared_fonts::SharedDefaultFonts::global();
-    #[cfg(any(test, feature = "embedded-sans"))]
-    shared.warm_remaining_bundled_inter();
-    #[cfg(not(any(test, feature = "embedded-sans")))]
-    let _ = shared;
+    warm_default_fonts_store(shared);
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

@@ -10,7 +10,7 @@ mod date;
 use std::fmt;
 use std::str::FromStr;
 
-pub use date::{DateOrder, DateValue, Weekday};
+pub use date::{DateFieldFormat, DateOrder, DateSep, DateValue, Weekday};
 pub(crate) use date::{MAX_YEAR, MIN_YEAR, clamp_year};
 
 /// Total seconds in a civil day (24 * 60 * 60).
@@ -189,6 +189,34 @@ impl TimeValue {
         }
         Self::new(h, m, sec)
     }
+
+    /// Parses 24-hour (`"14:30"`, `"9:05:12"`) or 12-hour AM/PM (`"2:30 PM"`, `"12:00 a.m."`)
+    /// clipboard text, bounded to `<= 64` bytes and stripping Unicode BiDi marks.
+    pub(crate) fn parse_flexible(raw: &str) -> Option<TimeValue> {
+        let mut buf = [0u8; 64];
+        let s = strip_bidi_bounded(raw, &mut buf)?;
+        if let Some(t) = Self::parse(s) {
+            return Some(t);
+        }
+        let (time_part, pm) = strip_meridiem_suffix(s)?;
+        let mut parts = time_part.trim_end().split(':');
+        let h12 = parse_u8_fixed(parts.next()?, 1..=2)?;
+        let m = parse_u8_fixed(parts.next()?, 2..=2)?;
+        let sec = match parts.next() {
+            Some(raw) => parse_u8_fixed(raw, 2..=2)?,
+            None => 0,
+        };
+        if parts.next().is_some() || !(1..=12).contains(&h12) {
+            return None;
+        }
+        let h24 = match (h12, pm) {
+            (12, false) => 0,
+            (12, true) => 12,
+            (h, false) => h,
+            (h, true) => h + 12,
+        };
+        Self::new(h24, m, sec)
+    }
 }
 
 impl fmt::Display for TimeValue {
@@ -257,11 +285,50 @@ impl DateTimeValue {
         format!("{} {}", self.date.format(order), self.time.format(cycle, show_seconds))
     }
 
+    /// Formats using `format`, `cycle`, and `show_seconds`.
+    pub fn format_with(
+        self,
+        format: &DateFieldFormat,
+        cycle: HourCycle,
+        show_seconds: bool,
+    ) -> String {
+        format!("{} {}", self.date.format_with(format), self.time.format(cycle, show_seconds))
+    }
+
     /// Parses `"YYYY-MM-DDTHH:MM"`, `"YYYY-MM-DDTHH:MM:SS"`, or space-separated variants.
     pub fn parse(s: &str) -> Option<DateTimeValue> {
         let s = s.trim();
         let (date_str, time_str) = s.split_once('T').or_else(|| s.split_once(' '))?;
         Some(DateTimeValue::new(DateValue::parse(date_str)?, TimeValue::parse(time_str)?))
+    }
+
+    /// Parses a combined date-time string using `format` (or ISO fallback) for the date and
+    /// 24-hour or 12-hour AM/PM notation for the time, bounded to `<= 64` bytes.
+    pub fn parse_with(raw: &str, format: &DateFieldFormat) -> Option<DateTimeValue> {
+        let mut buf = [0u8; 64];
+        let s = strip_bidi_bounded(raw, &mut buf)?;
+        if let Some((d, t)) = s.split_once(['T', 't'])
+            && let (Some(date), Some(time)) =
+                (DateValue::parse_with(d, format), TimeValue::parse_flexible(t))
+        {
+            return Some(DateTimeValue::new(date, time));
+        }
+        for (idx, ch) in s.char_indices() {
+            if !ch.is_whitespace() && ch != ',' {
+                continue;
+            }
+            let date_part = s[..idx].trim_end_matches(',').trim();
+            let time_part = s[idx + ch.len_utf8()..].trim();
+            if date_part.is_empty() || time_part.is_empty() {
+                continue;
+            }
+            if let (Some(date), Some(time)) =
+                (DateValue::parse_with(date_part, format), TimeValue::parse_flexible(time_part))
+            {
+                return Some(DateTimeValue::new(date, time));
+            }
+        }
+        None
     }
 }
 
@@ -284,4 +351,45 @@ fn parse_u8_fixed(raw: &str, len_range: std::ops::RangeInclusive<usize>) -> Opti
         return None;
     }
     raw.parse::<u8>().ok()
+}
+
+fn strip_bidi_bounded<'a>(raw: &str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    if raw.len() > buf.len() {
+        return None;
+    }
+    let mut len = 0usize;
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        ) {
+            continue;
+        }
+        let mut enc = [0u8; 4];
+        let s = ch.encode_utf8(&mut enc);
+        if len + s.len() > buf.len() {
+            return None;
+        }
+        buf[len..len + s.len()].copy_from_slice(s.as_bytes());
+        len += s.len();
+    }
+    let cleaned = core::str::from_utf8(&buf[..len]).ok()?.trim();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn strip_meridiem_suffix(s: &str) -> Option<(&str, bool)> {
+    for (suffix, pm) in [("a.m.", false), ("p.m.", true), ("am", false), ("pm", true)] {
+        if s.len() >= suffix.len() {
+            let split = s.len() - suffix.len();
+            if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix) {
+                return Some((&s[..split], pm));
+            }
+        }
+    }
+    None
 }

@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use rune::{Drag, Tx};
+use rune::{Direction, Drag, Tx};
 
 use super::super::auto_scroll;
 use super::super::drag::{Lane, Release, TabDragState, cross_axis_contains};
@@ -18,7 +18,9 @@ pub(in super::super) struct DragTarget {
 }
 
 pub(in super::super) fn drag_down(drag: &mut TabDragState, t: &DragTarget, d: &Drag, has_select: bool, tx: &mut Tx) -> bool {
-    drag.press(&t.lane, [d.x, d.y], auto_scroll::offset(&t.auto, t.vertical));
+    let rtl_x = !t.vertical && d.direction() == Direction::Rtl;
+    let grab_along = (if t.vertical { d.y } else if rtl_x { d.w - d.x } else { d.x }) - t.lane.lead_pad;
+    drag.press(&t.lane, [d.x, d.y], grab_along, auto_scroll::offset(&t.auto, t.vertical), rtl_x);
     // The button going down switches to the tab, in this frame (`tab-nav.tsx`'s
     // `onMouseDown`); a press on the selected tab changes nothing that shows.
     if has_select && t.select_early {
@@ -51,11 +53,17 @@ pub(in super::super) fn drag_move(
     let auto_scrolling = drag.reordering() && auto_scroll::step(&t.auto, &t.scroll, t.vertical, d, tx);
     let scrolled = drag.scrolled_since(auto_scroll::offset(&t.auto, t.vertical));
     let (dx, dy) = (d.dx, d.dy);
-    let (along, across) = if t.vertical { (dy + scrolled, dx) } else { (dx + scrolled, dy) };
+    let (along, across) = if t.vertical {
+        (dy + scrolled, dx)
+    } else if drag.is_rtl_x() {
+        (-dx + scrolled, dy)
+    } else {
+        (dx + scrolled, dy)
+    };
     let in_cross_bounds = cross_axis_contains(auto_scroll::rect(&t.auto), d.window_point(), t.vertical);
     let was_torn = drag.torn_out();
     let step = auto_scroll::with_drop_onto_snapshot(&t.auto, |snap| {
-        drag.follow(&t.lane, id, along, across, [dx, dy], t.vertical, in_cross_bounds, tx.clock(), snap)
+        drag.follow(&t.lane, id, along, across, [dx, dy], in_cross_bounds, tx.clock(), snap)
     });
     if let Some(wait) = step.dwell_wait
         && (!auto_scrolling || wait < auto_scroll::FRAME)

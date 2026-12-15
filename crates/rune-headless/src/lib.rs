@@ -239,6 +239,7 @@ pub use number_field::CodecScrubContext;
 pub use number_field::CodecScrubEffect;
 pub use number_field::CodecScrubState;
 pub use number_field::CommitOutcome;
+pub use number_field::DecimalSymbols;
 pub use number_field::Draft;
 pub use number_field::DraftEffect;
 pub use number_field::DraftEvent;

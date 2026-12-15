@@ -42,9 +42,14 @@ impl Paint {
 
     fn pipeline(&mut self, format: rune_gpu::TextureFormat) -> &rune_gpu::RenderPipeline {
         if !self.pipelines.iter().any(|(f, _)| *f == format) {
+            let layout = self.device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+                label: Some("slot paint"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            });
             let pipeline = self.device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
                 label: Some("slot paint"),
-                layout: None,
+                layout: Some(&layout),
                 vertex: rune_gpu::VertexState { module: &self.module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
                 primitive: Default::default(),
                 depth_stencil: None,

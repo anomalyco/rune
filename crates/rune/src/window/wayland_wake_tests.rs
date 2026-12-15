@@ -309,10 +309,9 @@ fn dispatch_pending_queues_drains_serial_every_turn_without_enabling_wake_on_rea
             false
         },
         || order.borrow_mut().push("clipboard"),
-        || order.borrow_mut().push("serial"),
     );
 
-    assert_eq!(*order.borrow(), vec!["display_queue", "primary_selection", "clipboard", "serial"]);
+    assert_eq!(*order.borrow(), vec!["display_queue", "primary_selection", "clipboard"]);
 
     // An attached unwatched serial listener must never toggle wake_on_wayland_read or send wakes
     // on its own when no layer surface or watched display queue is active.

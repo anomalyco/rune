@@ -1,4 +1,4 @@
-use rune::{Cx, El, Env, GesturePhase, MagnifyEvent, Mods, Runtime, WheelEvent, el, row};
+use rune::{Cx, El, Env, GesturePhase, MagnifyEvent, MagnifyHandler, Mods, Runtime, WheelEvent, col, el, row};
 
 #[test]
 fn wheel_event_momentum_builder_sets_and_clears_flag_alongside_other_builders() {
@@ -115,6 +115,7 @@ fn wheel_event_momentum_builder_reaches_on_wheel_handlers() {
 fn magnify_event_wheel_builder_sets_flag_and_hit_tests_fresh_per_event() {
     let base = MagnifyEvent::new(0.2);
     assert!(!base.wheel);
+    assert_eq!(base.ticks, None);
     let built = base.at(15.0, 25.0).phase(GesturePhase::Began).wheel(true);
     assert_eq!(built.delta, 0.2);
     assert_eq!((built.x, built.y), (15.0, 25.0));
@@ -234,4 +235,77 @@ fn wheel_event_metadata_reaches_on_wheel_and_on_wheel_any_unchanged() {
             (None, None, None, false),
         ],
     );
+}
+
+#[test]
+fn magnify_event_ticks_builder_and_delivery_to_all_magnify_handlers() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let base = MagnifyEvent::new(0.2);
+    assert_eq!(base.ticks, None);
+    for ticks in [Some(1.0), Some(-2.0), Some(0.125), None] {
+        assert_eq!(base.wheel(true).ticks(ticks).ticks, ticks);
+    }
+
+    type Seen = Vec<(f32, f32, bool, Option<f32>)>;
+    struct S {
+        on_magnify: Seen,
+        handler: Seen,
+        chained: Seen,
+        any_seen: Rc<RefCell<Seen>>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let any_seen = s.any_seen.clone();
+        col().size(200.0, 200.0)
+            .on_magnify(|st: &mut S, ev: MagnifyEvent, _| {
+                st.on_magnify.push((ev.x, ev.y, ev.wheel, ev.ticks));
+                true
+            })
+            .child(
+                col().size(140.0, 140.0).ml(20.0).mt(30.0)
+                    .on_magnify_handler(MagnifyHandler::new(|st: &mut S, ev: MagnifyEvent, _| {
+                        st.handler.push((ev.x, ev.y, ev.wheel, ev.ticks));
+                        false
+                    }))
+                    .chain_on_magnify_handler(MagnifyHandler::new(|st: &mut S, ev: MagnifyEvent, _| {
+                        st.chained.push((ev.x, ev.y, ev.wheel, ev.ticks));
+                        false
+                    }))
+                    .child(el().size(80.0, 80.0).ml(10.0).mt(15.0).on_magnify_any(move |ev: MagnifyEvent, _| {
+                        any_seen.borrow_mut().push((ev.x, ev.y, ev.wheel, ev.ticks));
+                        false
+                    })),
+            )
+    }
+
+    let any_seen = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(
+        S { on_magnify: Vec::new(), handler: Vec::new(), chained: Vec::new(), any_seen: any_seen.clone() },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let cases = [
+        (true, Some(1.0)),
+        (true, Some(-2.0)),
+        (true, Some(0.125)),
+        (true, None),
+        (false, None),
+    ];
+    for (wheel, ticks) in cases {
+        rt.magnify_event(MagnifyEvent::new(0.2).at(70.0, 80.0).wheel(wheel).ticks(ticks));
+    }
+    rt.frame(1.0 / 60.0);
+
+    let expect = |lx: f32, ly: f32| -> Seen {
+        cases.into_iter().map(|(w, t)| (lx, ly, w, t)).collect()
+    };
+    assert_eq!(*any_seen.borrow(), expect(40.0, 35.0));
+    assert_eq!(rt.state.handler, expect(50.0, 50.0));
+    assert_eq!(rt.state.chained, expect(50.0, 50.0));
+    assert_eq!(rt.state.on_magnify, expect(70.0, 80.0));
 }

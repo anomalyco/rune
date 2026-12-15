@@ -1,12 +1,14 @@
-//! Content-ownership exclusivity (`exclusive-ink`) and prerequisite reveal ordering
-//! (`premature-reveal`).
+//! Content ownership (`exclusive-ink`), continuity across owners (`ink-gap`, `handoff-jump`)
+//! and prerequisite reveal ordering (`premature-reveal`).
 
+use super::painted::meet;
 use super::recording::seen_eff;
 use super::witness::{
     ExclusiveInkSpec, RevealGateSpec, RevealPredicate, in_frame_range, matches_selector,
 };
 use super::{
-    Finding, FindingSpan, GROWING, Recording, Snap, area, on_window, short, user_input_between,
+    EXITING, Finding, FindingSpan, GROWING, Recording, Snap, area, on_window, rule, short,
+    user_input_between,
 };
 
 fn is_ancestor(rec: &Recording, anc: usize, mut child: usize) -> bool {
@@ -24,6 +26,102 @@ fn is_ancestor(rec: &Recording, anc: usize, mut child: usize) -> bool {
     false
 }
 
+fn legible(spec: &ExclusiveInkSpec, s: &Snap, size: (f32, f32)) -> bool {
+    let mut visible = on_window(&s.vis, size);
+    if spec.continuous {
+        // A sliver of padding can survive after the last of the text was clipped.
+        visible = meet(&visible, &s.unclipped_ink());
+        if !s.clip[0].is_nan() {
+            visible = meet(&visible, &s.clip);
+        }
+    }
+    s.effective_op() > spec.legible_alpha && area(&visible) >= 1.0
+}
+
+fn check_handoff(
+    rec: &Recording,
+    spec: &ExclusiveInkSpec,
+    (last, from): (usize, usize),
+    (k, to): (usize, usize),
+    out: &mut Vec<Finding>,
+) {
+    // A single owner scrolling out of view and back isn't a handoff.
+    if from == to {
+        return;
+    }
+    let (src, dst) = (&rec.tracks[from], &rec.tracks[to]);
+    let first_missing = spec.frames.map_or(last + 1, |(first, _)| first.max(last + 1));
+    if first_missing < k {
+        out.push(Finding {
+            kind: "ink-gap",
+            element: short(&src.path),
+            frame: first_missing,
+            detail: format!(
+                "token {:?} had no visible owner for {} frame(s) between {} @{last} and {} @{k}",
+                spec.token, k - last - 1, src.path, dst.path,
+            ),
+        });
+    }
+    let (Some(a), Some(b)) = (src.at(last), dst.at(k)) else { return };
+    let tol = rule("handoff-jump");
+    // Use the original ink origin, never the moving edge of a partial clip.
+    let origin = |s: &Snap| s.raw_ink.unwrap_or(s.rect);
+    let (start, end) = (origin(a), origin(b));
+    // A compensated keep can change content coordinates without moving the anchor on screen.
+    if (end[0] - start[0]).abs().max((end[1] - start[1]).abs()) <= tol {
+        return;
+    }
+
+    // Compare screen positions in the nearest shared frame. The new owner's
+    // scroll offset can be unrelated to the old one's and is not evidence of motion.
+    let mut parent = src.parent;
+    while let Some(i) = parent {
+        let t = &rec.tracks[i];
+        if is_ancestor(rec, i, to) && t.at(last).is_some() && t.at(k).is_some() {
+            break;
+        }
+        parent = t.parent;
+    }
+    let local = |frame, s: &Snap| {
+        let p = parent.and_then(|i| rec.tracks[i].at(frame));
+        let ink = origin(s);
+        [0, 1].map(|axis| ink[axis] - p.map_or(0.0, |p| p.rect[axis]))
+    };
+    let [x, y] = local(last, a);
+    let [nx, ny] = local(k, b);
+    let (dx, dy) = (nx - x, ny - y);
+    if dx.abs().max(dy.abs()) <= tol {
+        return;
+    }
+    // A user scroll can move content in one tick. A scroll reset on a commit cannot.
+    if k == last + 1 && user_input_between(rec, last, k)
+        && (0..2).all(|axis| (end[axis] - start[axis] + b.scrolled[axis] - a.scrolled[axis]).abs() <= tol)
+    {
+        return;
+    }
+    // A moving anchor can coast through a brief gap, not a prolonged blackout.
+    if k - last <= 4 && last > rec.start
+        && let Some(before) = src.at(last - 1).filter(|s| legible(spec, s, rec.size))
+        && parent.is_none_or(|i| rec.tracks[i].at(last - 1).is_some())
+    {
+        let [px, py] = local(last - 1, before);
+        let elapsed: f64 = (last + 1..=k).map(|f| rec.dt_at(f)).sum();
+        let dt = (elapsed / rec.dt_at(last)) as f32;
+        if (dx - (x - px) * dt).abs().max((dy - (y - py) * dt).abs()) <= tol {
+            return;
+        }
+    }
+    out.push(Finding {
+        kind: "handoff-jump",
+        element: short(&dst.path),
+        frame: k,
+        detail: format!(
+            "token {:?}: {} ({:.2},{:.2}) → {} ({:.2},{:.2}), relative step ({dx:+.2},{dy:+.2}) pt",
+            spec.token, src.path, start[0], start[1], dst.path, end[0], end[1],
+        ),
+    });
+}
+
 fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<Finding>) {
     let size = rec.size;
     let candidates: Vec<usize> = rec
@@ -39,17 +137,32 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
         .collect();
 
     let mut span = FindingSpan::default();
+    let mut previous = None;
+    let first = spec.frames.map_or(rec.start, |(start, _)| start);
+    let promise = spec.promised_destination.as_ref().filter(|(pf, _)| *pf < rec.frames);
+    // A suffix can match both ends. Identify the actual landing tracks once.
+    let mut destinations = Vec::new();
+    if let Some((pf, selector)) = promise {
+        for (ti, t) in rec.tracks.iter().enumerate() {
+            if matches_selector(&t.path, &t.semantic_id, selector)
+                && t.at(*pf).is_some_and(|s| legible(spec, s, size))
+            {
+                destinations.push(ti);
+            }
+        }
+    }
+    let mut source = None;
 
     for k in rec.start..rec.frames {
-        if !in_frame_range(k, spec.frames) {
-            continue;
-        }
+        let watching = in_frame_range(k, spec.frames);
+        // Carry the last visible owner into the window, even across clipped frames.
+        if !watching && !spec.continuous { continue; }
+        if spec.frames.is_some_and(|(_, last)| k > last) && promise.is_none_or(|(pf, _)| k > *pf) { break; }
         let raw_active: Vec<(usize, Snap)> = candidates
             .iter()
             .filter_map(|&ti| {
                 let s = rec.tracks[ti].at(k)?;
-                (s.effective_op() > spec.legible_alpha && area(&on_window(&s.vis, size)) >= 1.0)
-                    .then_some((ti, *s))
+                legible(spec, s, size).then_some((ti, *s))
             })
             .collect();
 
@@ -63,6 +176,32 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
                     .any(|&(oj, _)| oj != ti && is_ancestor(rec, oj, ti))
             })
             .collect();
+
+        if spec.continuous {
+            // Hand off on first ink, not track allocation order. A lingering
+            // exit can keep its own token but cannot take it back.
+            let current = previous.map(|(_, i)| i);
+            let owner = active.iter()
+                .filter(|(i, s)| s.flags & EXITING == 0 || current.is_none_or(|p| p == *i))
+                .max_by_key(|(i, s)| {
+                    let arriving = k > rec.start && Some(*i) != current
+                        && !rec.tracks[*i].at(k - 1).is_some_and(|s| legible(spec, s, size));
+                    (s.flags & EXITING == 0, arriving, Some(*i) == current)
+                });
+            if let Some(&(ti, _)) = owner {
+                // Follow the last visible source even across gaps. A destination
+                // already on screen can be the reference, but not at arrival.
+                if let Some((pf, _)) = promise && k <= *pf
+                    && (k < first || !destinations.contains(&ti) || (source.is_none() && k < *pf))
+                {
+                    source = Some((k, ti));
+                }
+                if let Some(prev) = previous.replace((k, ti)) && watching {
+                    check_handoff(rec, spec, prev, (k, ti), out);
+                }
+            }
+        }
+        if !watching { continue; }
 
         let violation = if active.len() >= 2 {
             let coincident = active.windows(2).all(|w| {
@@ -81,9 +220,10 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
                 let owners_desc: Vec<String> = active
                     .iter()
                     .map(|(ti, s)| {
+                        let path = &rec.tracks[*ti].path;
                         format!(
                             "{}@({:.1},{:.1} α={:.3})",
-                            short(&rec.tracks[*ti].path),
+                            if spec.continuous { path.clone() } else { short(path) },
                             s.rect[0],
                             s.rect[1],
                             s.effective_op(),
@@ -107,25 +247,25 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
     span.flush("exclusive-ink", out);
 
     // Promised landing destination check.
-    if let Some((pf, dest_sel)) = &spec.promised_destination
-        && *pf < rec.frames
-    {
-        let source_words = candidates
-            .iter()
-            .find_map(|&ti| rec.tracks[ti].words_at(*pf));
-        let dest_matches: Vec<(usize, Snap)> = rec
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| matches_selector(&t.path, &t.semantic_id, dest_sel))
-            .filter_map(|(ti, t)| {
-                let s = t.at(*pf)?;
-                (s.effective_op() > spec.legible_alpha && area(&on_window(&s.vis, size)) >= 1.0)
-                    .then_some((ti, *s))
-            })
-            .collect();
-
-        if dest_matches.is_empty() {
+    if let Some((pf, dest_sel)) = promise {
+        // A separate destination can have taken over before the watched window.
+        if spec.continuous && source.is_none_or(|(k, _)| k < first) {
+            for &ti in &destinations {
+                let frames = &rec.tracks[ti].frames;
+                let end = frames.partition_point(|(k, _)| *k < first.min(*pf));
+                if let Some(&(k, _)) = frames[..end].iter().rev().find(|(_, s)| legible(spec, s, size))
+                    && source.is_none_or(|(old, _)| k > old)
+                {
+                    source = Some((k, ti));
+                }
+            }
+        }
+        let source_words = if spec.continuous {
+            source.and_then(|(k, ti)| rec.tracks[ti].words_at(k))
+        } else {
+            candidates.iter().find_map(|&ti| rec.tracks[ti].words_at(*pf))
+        };
+        if destinations.is_empty() {
             out.push(Finding {
                 kind: "exclusive-ink",
                 element: short(dest_sel),
@@ -136,7 +276,7 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
                 ),
             });
         } else if let Some(sw) = source_words {
-            let any_token_ok = dest_matches.iter().any(|&(ti, _)| {
+            let any_token_ok = destinations.iter().any(|&ti| {
                 match rec.tracks[ti].words_at(*pf) {
                     None => true,
                     Some(dw) => dw == sw || dw.contains(sw) || sw.contains(dw) || dw.contains(&spec.token),
@@ -145,7 +285,7 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
             if !any_token_ok {
                 out.push(Finding {
                     kind: "exclusive-ink",
-                    element: short(&rec.tracks[dest_matches[0].0].path),
+                    element: short(&rec.tracks[destinations[0]].path),
                     frame: *pf,
                     detail: format!(
                         "token {:?} promised destination {:?} mounted with mismatched text at frame {pf} (expected {:?})",

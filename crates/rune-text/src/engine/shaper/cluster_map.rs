@@ -17,7 +17,7 @@ use crate::fonts::locale::{
 
 use super::super::analyze::CharInfo;
 use super::super::ascii_table::{ASCII_START, AsciiShapeTable};
-use super::super::shaped::{Glyph, RUN_FLAG_HAS_MULTI_SPAN, RUN_FLAG_IS_EMOJI, ShapedCluster, ShapedFace, ShapedParagraphBuilder, ShapedRun};
+use super::super::shaped::{Glyph, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, RUN_FLAG_HAS_MULTI_SPAN, RUN_FLAG_IS_EMOJI, ShapedCluster, ShapedFace, ShapedParagraphBuilder, ShapedRun};
 use super::super::spans::SpanInput;
 use super::super::unicode::{
     EmojiDFA, EmojiPresentationStyle, UnicodeData, Whitespace, contributes_to_shaping,
@@ -53,18 +53,26 @@ impl SelectedFace {
 }
 
 /// Fraction `covered / total` of shaping-relevant characters in a cluster covered by a font.
+/// Direct/NFC matches (`direct = true`) rank strictly above NFD-decomposed matches so an explicit
+/// fallback family with a direct cmap glyph beats an earlier font that only covers decomposed pieces.
 #[derive(Clone, Copy, Debug, Eq)]
 pub struct Coverage {
     pub covered: u8,
     pub total: u8,
+    pub direct: bool,
 }
 
 impl Coverage {
-    pub const NONE: Self = Self { covered: 0, total: u8::MAX };
-    pub const COMPLETE: Self = Self { covered: u8::MAX, total: u8::MAX };
+    pub const NONE: Self = Self { covered: 0, total: u8::MAX, direct: false };
+    pub const COMPLETE: Self = Self { covered: u8::MAX, total: u8::MAX, direct: true };
 
     #[inline]
     pub const fn is_complete(self) -> bool {
+        self.direct && self.covered >= self.total
+    }
+
+    #[inline]
+    pub const fn covers_all(self) -> bool {
         self.covered >= self.total
     }
 }
@@ -87,8 +95,13 @@ impl Ord for Coverage {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
             (false, true) => Ordering::Less,
-            (false, false) => (u16::from(self.covered) * u16::from(other.total))
-                .cmp(&(u16::from(other.covered) * u16::from(self.total))),
+            (false, false) => match (self.covers_all(), other.covers_all()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => (u16::from(self.covered) * u16::from(other.total))
+                    .cmp(&(u16::from(other.covered) * u16::from(self.total))),
+            },
         }
     }
 }
@@ -142,19 +155,19 @@ impl GraphemeCluster {
             orig_tot = orig_tot.saturating_add(1);
             if map(ch) { orig_cov = orig_cov.saturating_add(1); }
         }
-        let mut best = Coverage { covered: orig_cov, total: orig_tot };
+        let mut best = Coverage { covered: orig_cov, total: orig_tot, direct: true };
         if best.is_complete() {
             return best;
         }
         // Try pairwise NFC composition (2 -> 1)
         if !self.force_normalize && self.chars.len() == 2 {
             if let Some(comp) = CanonicalCompositionBorrowed::new().compose(self.chars[0].0, self.chars[1].0) {
-                let c = Coverage { covered: u8::from(map(comp)), total: 1 };
+                let c = Coverage { covered: u8::from(map(comp)), total: 1, direct: true };
                 if c > best { best = c; }
                 if best.is_complete() { return best; }
             }
         }
-        // Try pairwise NFD decomposition (1 -> 2)
+        // Try pairwise NFD decomposition (1 -> 2) as lower-priority fallback than direct cmap hits.
         if self.chars.len() == 1 {
             if let Decomposed::Expansion(a, b) = CanonicalDecompositionBorrowed::new().decompose(self.chars[0].0) {
                 let data = UnicodeData::new();
@@ -166,7 +179,7 @@ impl GraphemeCluster {
                         if map(ch) { dc += 1; }
                     }
                 }
-                let c = Coverage { covered: dc, total: dt };
+                let c = Coverage { covered: dc, total: dt, direct: false };
                 if c > best { best = c; }
             }
         }
@@ -234,6 +247,10 @@ pub fn select_face_for_cluster(
             if try_families(&gids, &mut best) { break; }
             if best.is_some() { break; }
         }
+    }
+    if best.is_none() {
+        let all = collection.family_ids();
+        let _ = try_families(&all, &mut best);
     }
     best.map(|(f, _)| f)
 }
@@ -424,9 +441,7 @@ pub fn emit_harfrust_run(
                 builder.has_multi_span_cluster = true;
             }
             let c_ch = text[b_start as usize..].chars().next().unwrap_or('\0');
-            if is_l1_non_ws_control(c_ch) {
-                builder.l1_resettable_clusters.push(cluster_idx);
-            }
+            record_cluster_l1(builder, cluster_idx, info, c_ch);
             let (glyph_data, glyph_len, is_inline) = if gi == 0 && !is_newline {
                 if let Some(ig) = inline_glyph {
                     (ig.id, 1, true)
@@ -482,9 +497,27 @@ pub fn emit_harfrust_run(
     });
 }
 
+/// Records UAX #9 Rule L1 classification and isolate depth events for one emitted cluster
+/// outside the `Whitespace` fast path (shared by HarfRust and browser platform-font emitters).
 #[inline]
-const fn is_l1_non_ws_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+pub(super) fn record_cluster_l1(
+    builder: &mut ShapedParagraphBuilder,
+    cluster_idx: u32,
+    info: CharInfo,
+    first_ch: char,
+) {
+    if matches!(info.whitespace, Whitespace::OtherSpaceSeparator | Whitespace::None) {
+        if info.is_l1_resettable() {
+            builder.l1_resettable_clusters.push(cluster_idx & L1_ENTRY_INDEX_MASK);
+        } else if info.is_l1_x9_transparent() {
+            builder.l1_resettable_clusters.push((cluster_idx & L1_ENTRY_INDEX_MASK) | L1_ENTRY_X9_BIT);
+        }
+    }
+    match first_ch {
+        '\u{2066}' | '\u{2067}' | '\u{2068}' => builder.isolate_events.push((cluster_idx, 1)),
+        '\u{2069}' => builder.isolate_events.push((cluster_idx, -1)),
+        _ => {}
+    }
 }
 
 /// Fast single-pass emitter for HarfRust-verified plain-ASCII LTR runs via [`AsciiShapeTable`].

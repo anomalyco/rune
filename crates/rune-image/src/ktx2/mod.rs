@@ -3,7 +3,7 @@
 
 mod astc;
 mod bc7;
-#[cfg(test)]
+#[cfg(all(test, feature = "png"))]
 mod codec_tests;
 #[cfg(all(test, feature = "png"))]
 mod tests;

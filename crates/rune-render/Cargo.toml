@@ -69,9 +69,6 @@ libc = { workspace = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
-[dev-dependencies]
-# WebGL2 GLSL ES 3.00 shader translation check (`webgl_shader_tests.rs`).
-naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # `metallib::uber_msl` test helper even under `--no-default-features --tests`.

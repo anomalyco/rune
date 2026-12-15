@@ -80,9 +80,34 @@ pub(crate) fn register(collection: &mut Collection) {
     collection.register_fonts(blob, None);
 }
 
+/// Whether `blob_id` is the platform's face.
+#[inline]
+pub(crate) fn is_blob(blob_id: u64) -> bool {
+    BLOB.get().is_some_and(|b| b.id() == blob_id)
+}
+
 /// Whether `font` is the platform's face.
 pub(crate) fn is(font: &parley::FontData) -> bool {
-    BLOB.get().is_some_and(|b| b.id() == font.data.id())
+    is_blob(font.data.id())
+}
+
+/// Shapes one engine run through the browser Canvas 2D platform face without `parley_engine`.
+pub(crate) fn shape_engine_run(
+    run_text: &str,
+    size: f32,
+    weight: f32,
+    italic: bool,
+    rtl: bool,
+    language: Option<&str>,
+    units: &[u32],
+    graphemes: &[u32],
+) -> Vec<(u32, f32, f32)> {
+    let mut out = Vec::with_capacity(graphemes.len());
+    shape(
+        &PlatformText { text: run_text, size, weight, italic, rtl, language, units, graphemes },
+        &mut out,
+    );
+    out.into_iter().map(|g| (g.id, g.advance, g.x_offset)).collect()
 }
 
 /// What a glyph id draws: a unit of text in a style and browser CSS family stack.

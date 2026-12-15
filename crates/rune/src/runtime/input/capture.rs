@@ -149,6 +149,7 @@ pub(in crate::runtime) struct PointerState {
     pub(in crate::runtime) link_hover: Option<Box<HoveredLink>>,
     /// `on_link_hover` handlers of elements whose leave was queued when they left or switched.
     link_hover_gone: Vec<(String, crate::el::LinkHoverFn)>,
+    pub(in crate::runtime) text_hover: crate::runtime::hover::TextHoverState,
     /// Monotonic identifier pairing each `PressingChange(_, true, id)` with its `false` transition.
     next_pressing_id: u64,
     /// Active `El::on_pressing_change` observer for the current held press.
@@ -207,6 +208,7 @@ impl PointerState {
         shrink_vec(&mut self.hover_within, 16);
         shrink_vec(&mut self.hover_gone, 8);
         shrink_vec(&mut self.link_hover_gone, 8);
+        self.text_hover.rest();
         shrink_vec(&mut self.pressing_gone, 8);
         shrink_vec(&mut self.other_buttons_down, 8);
         self.hover_hold.rest();
@@ -234,6 +236,7 @@ impl PointerState {
             hover_gone: Vec::new(),
             link_hover: None,
             link_hover_gone: Vec::new(),
+            text_hover: Default::default(),
             next_pressing_id: 0,
             pressing_observer: None,
             pressing_gone: Vec::new(),
@@ -734,6 +737,7 @@ impl PointerState {
         self.clear_buttons_down();
         self.hovered = None;
         self.hover_gone.clear();
+        self.text_hover.clear();
         self.drag_gone.clear();
         self.hover_within.clear();
         self.hover_delays.clear();

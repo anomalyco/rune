@@ -94,6 +94,7 @@ struct ActionCommon {
     size: Size,
     state: State,
     aria_disabled: bool,
+    aria_disabled_pressable: bool,
     press_on_return: bool,
     expanded: Option<bool>,
     pressed: Option<bool>,
@@ -109,6 +110,7 @@ impl Default for ActionCommon {
             size: Size::Control(ControlSize::Regular),
             state: State::Rest,
             aria_disabled: false,
+            aria_disabled_pressable: false,
             press_on_return: false,
             expanded: None,
             pressed: None,
@@ -137,7 +139,7 @@ impl ActionCommon {
         disabled_alpha: f32,
         formatted_shortcut: Option<String>,
     ) -> El {
-        let Self { state, aria_disabled, press_on_return, expanded, pressed, help, shortcut, acts, .. } = self;
+        let Self { state, aria_disabled, aria_disabled_pressable, press_on_return, expanded, pressed, help, shortcut, acts, .. } = self;
         if let Some(t) = compose_help_with_shortcut(help.as_deref(), label.as_deref(), formatted_shortcut) {
             e = e.help(t);
         }
@@ -164,6 +166,7 @@ impl ActionCommon {
             .description(description.unwrap_or_default())
             .disabled(!enabled)
             .aria_disabled(aria_disabled)
+            .aria_disabled_pressable(aria_disabled_pressable)
             .press_on_return(press_on_return)
             .with_acts(acts);
         if let Some(label) = a11y_label { btn = btn.label(label); }
@@ -186,8 +189,15 @@ macro_rules! action_button_setters {
         pub fn disabled(mut self, d: bool) -> Self { if d { self.common.state = State::Disabled; } self }
         /// Marks the button `aria-disabled` while keeping it keyboard-focusable and preserving
         /// tooltip discovery (WAI-ARIA focusable disabled pattern). Applies disabled visual
-        /// styling and drops press handlers.
+        /// styling and drops press handlers unless [`Self::aria_disabled_pressable`] opts them in.
         pub fn aria_disabled(mut self, d: bool) -> Self { self.common.aria_disabled = d; self }
+        /// Opts an [`Self::aria_disabled`] button into delivering [`Self::on_press`] events while
+        /// keeping disabled dimming, `aria-disabled="true"` semantics, and suppressed hover/press
+        /// paint tracks. Has no effect when hard-disabled via [`Self::disabled`].
+        pub fn aria_disabled_pressable(mut self, pressable: bool) -> Self {
+            self.common.aria_disabled_pressable = pressable;
+            self
+        }
         /// Whether `Enter` activates this button while focused in addition to `Space` (default
         /// `false`, so `Return` stays routed to `El::default_button` unless the window opts into
         /// `Cx::press_on_return` or this is set to `true`).

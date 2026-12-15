@@ -132,7 +132,7 @@ impl<S: 'static> App<S> {
         rest_after(after: std::time::Duration) => rest_after;
     }
 
-    app_setters! { @opt
+    app_setters! { @opt_hook
         /// A window-wide keymap: hears every key going down before anything that has focus does (a
         /// field, a control's `El::on_key`, focus navigation, a modal's Escape), as a web page's
         /// capture-phase `keydown` on `window` or AppKit's key equivalents. Return true to take
@@ -157,7 +157,10 @@ impl<S: 'static> App<S> {
         /// })
         /// # ;
         /// ```
-        on_key_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_capture;
+        on_key_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_capture; rune_render::layers::register_layer_effects;
+    }
+
+    app_setters! { @opt
         /// Render on an app-owned [`Gpu`](crate::Gpu) (built via [`Gpu::try_from_wgpu`](crate::Gpu::try_from_wgpu))
         /// instead of opening a new wgpu device, so textures rendered by the app can be drawn live in
         /// a [`Compositor`](crate::Compositor) without CPU copies.

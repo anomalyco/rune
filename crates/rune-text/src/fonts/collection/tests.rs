@@ -430,3 +430,124 @@ fn fontconfig_ffi_masks_fc_index_low_16_bits_and_has_all_161_sorted_script_sampl
     assert!(script_sample(Script::from_bytes(*b"Brah")).is_some());
     assert!(script_sample(Script::from_bytes(*b"Zanb")).is_some());
 }
+
+/// Builds a synthetic SFNT with configurable `OS/2.fsSelection`, `post.italicAngle`, and optional
+/// `fvar` `slnt` axis `(min, default, max)`.
+fn build_slant_sfnt(
+    family: &str,
+    fs_selection: u16,
+    post_italic_angle: Option<f32>,
+    slnt_axis: Option<(f32, f32, f32)>,
+) -> Vec<u8> {
+    let mut os2 = vec![0u8; 78];
+    os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+    os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+    os2[62..64].copy_from_slice(&fs_selection.to_be_bytes());
+
+    let mut string_buf = Vec::new();
+    let mut rec_buf = Vec::new();
+    for (name_id, text) in [(1u16, family), (2, "Regular"), (4, family), (256, "Slant")] {
+        let offset = string_buf.len() as u16;
+        for u in text.encode_utf16() {
+            string_buf.extend_from_slice(&u.to_be_bytes());
+        }
+        let len = (string_buf.len() as u16) - offset;
+        for v in [3u16, 1, 0x0409, name_id, len, offset] {
+            rec_buf.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    let mut name = Vec::new();
+    for v in [0u16, 4, 6 + rec_buf.len() as u16] {
+        name.extend_from_slice(&v.to_be_bytes());
+    }
+    name.extend_from_slice(&rec_buf);
+    name.extend_from_slice(&string_buf);
+
+    let mut cmap = Vec::new();
+    for v in [0u16, 1, 3, 10] { cmap.extend_from_slice(&v.to_be_bytes()); }
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    for v in [12u16, 0] { cmap.extend_from_slice(&v.to_be_bytes()); }
+    for v in [28u32, 0, 1, 0x20, 0x7E, 1] { cmap.extend_from_slice(&v.to_be_bytes()); }
+
+    let mut tables = vec![(*b"OS/2", os2), (*b"cmap", cmap), (*b"name", name)];
+    if let Some(deg) = post_italic_angle {
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        let fixed = (deg * 65536.0).round() as i32;
+        post[4..8].copy_from_slice(&fixed.to_be_bytes());
+        tables.push((*b"post", post));
+    }
+    if let Some((min, def, max)) = slnt_axis {
+        let mut fvar = Vec::with_capacity(36);
+        for v in [1u16, 0, 16, 2, 1, 20, 0, 8] { fvar.extend_from_slice(&v.to_be_bytes()); }
+        fvar.extend_from_slice(b"slnt");
+        for val in [min, def, max] {
+            fvar.extend_from_slice(&((val * 65536.0).round() as i32).to_be_bytes());
+        }
+        for v in [0u16, 256] { fvar.extend_from_slice(&v.to_be_bytes()); }
+        tables.push((*b"fvar", fvar));
+    }
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let mut sfnt = vec![0u8, 1, 0, 0];
+    for v in [tables.len() as u16, 0, 0, 0] { sfnt.extend_from_slice(&v.to_be_bytes()); }
+    let mut offset = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        sfnt.extend_from_slice(tag);
+        for v in [0u32, offset as u32, data.len() as u32] { sfnt.extend_from_slice(&v.to_be_bytes()); }
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in tables {
+        sfnt.extend_from_slice(&data);
+        while sfnt.len() % 4 != 0 { sfnt.push(0); }
+    }
+    sfnt
+}
+
+#[test]
+fn post_italic_angle_and_slnt_axis_follow_opentype_sign_convention() {
+    // 1. OS/2 OBLIQUE (0x0200) + post.italicAngle = -12.0 deg (OpenType CCW) -> CSS +12.0 deg clockwise.
+    let oblique_blob = FontBlob::from_vec(build_slant_sfnt("ObliqueTwelve", 0x0200, Some(-12.0), None));
+    let scanned = scan::scan_blob(&oblique_blob, SourceId::new(20), None);
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].face.style(), FontStyle::Oblique(Some(12.0)));
+
+    // post.italicAngle = 0.0 must normalize to +0.0 (never -0.0).
+    let zero_blob = FontBlob::from_vec(build_slant_sfnt("ObliqueZero", 0x0200, Some(0.0), None));
+    let scanned_zero = scan::scan_blob(&zero_blob, SourceId::new(21), None);
+    assert_eq!(scanned_zero.len(), 1);
+    let FontStyle::Oblique(Some(z_deg)) = scanned_zero[0].face.style() else { panic!("expected Oblique(Some(0.0))") };
+    assert_eq!(z_deg.to_bits(), 0.0_f32.to_bits());
+
+    // 2. Variable `slnt` axis [-10.0, 0.0] emits negative OpenType `slnt` for Italic / positive Oblique.
+    let mut col = FontCollection::new();
+    col.register_fonts(
+        FontBlob::from_vec(build_slant_sfnt("VarSlant", 0x0040, None, Some((-10.0, 0.0, 0.0)))),
+        None,
+    );
+    let fid = col.family_id("VarSlant").expect("VarSlant registered");
+
+    let m_ital = col
+        .first_matching_face(&[fid], Attributes::new(FontWidth::NORMAL, FontStyle::Italic, FontWeight::NORMAL))
+        .unwrap();
+    assert_eq!(m_ital.synthesis.variation_settings(), &[(*b"slnt", -14.0)]);
+    assert_eq!(m_ital.synthesis.skew(), None);
+
+    let m_obl = col
+        .first_matching_face(&[fid], Attributes::new(FontWidth::NORMAL, FontStyle::Oblique(Some(8.0)), FontWeight::NORMAL))
+        .unwrap();
+    assert_eq!(m_obl.synthesis.variation_settings(), &[(*b"slnt", -8.0)]);
+    assert_eq!(m_obl.synthesis.skew(), None);
+
+    let m_zero = col
+        .first_matching_face(&[fid], Attributes::new(FontWidth::NORMAL, FontStyle::Oblique(Some(0.0)), FontWeight::NORMAL))
+        .unwrap();
+    assert_eq!(m_zero.synthesis.variation_settings().len(), 1);
+    assert_eq!(m_zero.synthesis.variation_settings()[0].0, *b"slnt");
+    assert_eq!(m_zero.synthesis.variation_settings()[0].1.to_bits(), 0.0_f32.to_bits());
+
+    let m_back = col
+        .first_matching_face(&[fid], Attributes::new(FontWidth::NORMAL, FontStyle::Oblique(Some(-6.0)), FontWeight::NORMAL))
+        .unwrap();
+    assert_eq!(m_back.synthesis.variation_settings(), &[(*b"slnt", 6.0)]);
+}

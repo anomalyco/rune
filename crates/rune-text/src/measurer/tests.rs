@@ -476,10 +476,10 @@ fn custom_range_boxes_hard_break_newline_selection_has_positive_width() {
         assert_eq!(nl_only.len(), 1, "scale={scale}: expected 1 box for newline-only selection");
         let (bb, _, line_idx) = nl_only[0];
         assert_eq!(line_idx, 0);
-        assert_eq!(bb.x0, f64::from(10.0 * scale));
+        assert_eq!(bb.x0, (10.0 * scale));
         assert!(bb.x1 > bb.x0, "scale={scale}: expected positive width, got {bb:?}");
         assert_eq!(bb.y0, 0.0);
-        assert_eq!(bb.y1, f64::from(20.0 * scale));
+        assert_eq!(bb.y1, (20.0 * scale));
 
         // push_highlight_boxes must not drop the newline-only selection as w <= 0.0.
         let mut decos = Vec::new();
@@ -505,14 +505,14 @@ fn custom_range_boxes_hard_break_newline_selection_has_positive_width() {
         assert_eq!(across.len(), 2);
         assert_eq!(across[0].2, 0);
         assert_eq!(across[0].0.x0, 0.0);
-        assert!(across[0].0.x1 > f64::from(10.0 * scale));
+        assert!(across[0].0.x1 > (10.0 * scale));
         assert_eq!(across[1].2, 1);
-        assert_eq!((across[1].0.x0, across[1].0.x1), (0.0, f64::from(10.0 * scale)));
+        assert_eq!((across[1].0.x0, across[1].0.x1), (0.0, (10.0 * scale)));
 
         // Non-crossing selection (0..1) does not include newline advance.
         let before = layout.range_boxes_with_lines(0, 1);
         assert_eq!(before.len(), 1);
-        assert_eq!((before[0].0.x0, before[0].0.x1), (0.0, f64::from(10.0 * scale)));
+        assert_eq!((before[0].0.x0, before[0].0.x1), (0.0, (10.0 * scale)));
     }
 
     // Blank leading HardBreak line "\nb" selecting 0..1 emits a positive-width box at x = 0.
@@ -559,17 +559,17 @@ fn custom_range_boxes_mixed_bidi_keeps_disjoint_visual_runs_separate() {
             2,
             "scale={scale}: disjoint bidi selection must emit 2 boxes, got {boxes:?}"
         );
-        assert_eq!((boxes[0].0.x0, boxes[0].0.x1, boxes[0].2), (0.0, f64::from(20.0 * scale), 0));
+        assert_eq!((boxes[0].0.x0, boxes[0].0.x1, boxes[0].2), (0.0, (20.0 * scale), 0));
         assert_eq!(
             (boxes[1].0.x0, boxes[1].0.x1, boxes[1].2),
-            (f64::from(40.0 * scale), f64::from(60.0 * scale), 0)
+            ((40.0 * scale), (60.0 * scale), 0)
         );
 
         let mid = layout.range_boxes_with_lines(4, 6);
         assert_eq!(mid.len(), 1);
         assert_eq!(
             (mid[0].0.x0, mid[0].0.x1, mid[0].2),
-            (f64::from(20.0 * scale), f64::from(40.0 * scale), 0)
+            ((20.0 * scale), (40.0 * scale), 0)
         );
     }
 }
@@ -620,7 +620,7 @@ fn custom_range_boxes_rtl_hard_break_places_newline_at_logical_end_left_edge() {
         );
 
         let end_caret = layout.caret(4, Affinity::Downstream, 1.0);
-        assert_eq!(end_caret.x0, f64::from(80.0 * scale));
+        assert_eq!(end_caret.x0, (80.0 * scale));
 
         // Newline-only selection 4..5 extends leftward from the RTL logical end caret at x=80.
         let nl_only = layout.range_boxes_with_lines(4, 5);
@@ -628,14 +628,14 @@ fn custom_range_boxes_rtl_hard_break_places_newline_at_logical_end_left_edge() {
         let (bb, _, line_idx) = nl_only[0];
         assert_eq!(line_idx, 0);
         assert_eq!(bb.x1, end_caret.x0);
-        assert_eq!(bb.x0, f64::from(75.0 * scale));
+        assert_eq!(bb.x0, (75.0 * scale));
 
         // Selecting the full RTL line + HardBreak (0..5) extends left past x=80, not right past x=100.
         let full_line = layout.range_boxes_with_lines(0, 5);
         assert_eq!(full_line.len(), 1);
         assert_eq!(
             (full_line[0].0.x0, full_line[0].0.x1, full_line[0].2),
-            (f64::from(75.0 * scale), f64::from(100.0 * scale), 0)
+            ((75.0 * scale), (100.0 * scale), 0)
         );
 
         // Single-cluster RTL line with caret-directed progression also places HardBreak on the left.
@@ -662,7 +662,7 @@ fn custom_range_boxes_rtl_hard_break_places_newline_at_logical_end_left_edge() {
         assert_eq!(single_nl.len(), 1);
         assert_eq!(
             (single_nl[0].0.x0, single_nl[0].0.x1, single_nl[0].2),
-            (f64::from(85.0 * scale), f64::from(90.0 * scale), 0)
+            ((85.0 * scale), (90.0 * scale), 0)
         );
     }
 }
@@ -682,14 +682,14 @@ fn try_layout_custom_and_measure_with_decline_fixed_rtl_direction() {
     let mut input = crate::TextInput::plain("123", &[], style);
     input.dir = crate::TextDir::Fixed(crate::Flow::Rtl);
     assert!(
-        ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, parley::Alignment::Start, true, 1.0)
+        ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, crate::Alignment::Start, true, 1.0)
             .is_none(),
         "fixed Direction::Rtl must fall back to Parley"
     );
 
     input.dir = crate::TextDir::Plaintext(Some(crate::Flow::Rtl));
     assert!(
-        ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, parley::Alignment::Start, true, 1.0)
+        ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, crate::Alignment::Start, true, 1.0)
             .is_none(),
         "plaintext with RTL fallback and neutral text must fall back to Parley"
     );
@@ -698,7 +698,7 @@ fn try_layout_custom_and_measure_with_decline_fixed_rtl_direction() {
         input.dir = dir;
         assert!(
             matches!(
-                ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, parley::Alignment::Start, true, 1.0),
+                ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, crate::Alignment::Start, true, 1.0),
                 Some(TextLayout::Custom(_))
             ),
             "{dir:?} must remain eligible for TextMeasurer"
@@ -766,7 +766,7 @@ fn try_layout_custom_rejects_unmasked_redacted_plaintext_and_allows_bullet_masks
             &input,
             TextWidth::MaxContent,
             PlainWrap::NoWrap,
-            parley::Alignment::Start,
+            crate::Alignment::Start,
             true,
             1.0,
         );
@@ -787,7 +787,7 @@ fn try_layout_custom_rejects_unmasked_redacted_plaintext_and_allows_bullet_masks
             &input,
             TextWidth::MaxContent,
             PlainWrap::NoWrap,
-            parley::Alignment::Start,
+            crate::Alignment::Start,
             true,
             1.0,
         );

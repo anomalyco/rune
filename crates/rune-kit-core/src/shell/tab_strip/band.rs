@@ -49,6 +49,20 @@ fn inferred_rtl_from_layout(list_key: &str, scroll_key: &str) -> Option<bool> {
     (left_err != right_err).then_some(right_err < left_err)
 }
 
+/// Resolves whether a horizontal strip lays out right-to-left, preferring unambiguous unscrolled
+/// Taffy geometry before the viewport's reported `ScrollPos::direction`.
+pub(super) fn resolve_rtl_x(
+    list_key: &str,
+    scroll_key: &str,
+    vertical: bool,
+    auto: &auto_scroll::View,
+) -> bool {
+    !vertical
+        && inferred_rtl_from_layout(list_key, scroll_key)
+            .or_else(|| auto_scroll::reported_rtl(auto))
+            .unwrap_or(false)
+}
+
 /// The stretch of the strip whose tabs are built, in points along it from its first tab: the
 /// intersection of `scroll_key`'s window-space span with `[0.0, win_axis]` relative to
 /// `list_key`'s window-space origin (or physical right edge under horizontal RTL), quantized to
@@ -59,12 +73,12 @@ pub(super) fn band(
     list_key: &str,
     scroll_key: &str,
     vertical: bool,
-    reported_rtl: Option<bool>,
+    auto: &auto_scroll::View,
     step: f32,
     fallback: f32,
 ) -> (f32, f32) {
     let a = usize::from(vertical);
-    let rtl_x = !vertical && inferred_rtl_from_layout(list_key, scroll_key).or(reported_rtl).unwrap_or(false);
+    let rtl_x = resolve_rtl_x(list_key, scroll_key, vertical, auto);
     let win_axis = if vertical { rune::memo::window_height() } else { rune::memo::window_width() }
         .filter(|&v| v > 0.0);
     let scroll_span = rune::memo::window_layout_with(scroll_key, move |w| {
@@ -104,9 +118,9 @@ pub(super) fn landing_slot(
     point: [f32; 2],
     auto: &auto_scroll::View,
     vertical: bool,
+    rtl_x: bool,
 ) -> usize {
-    let a = usize::from(vertical);
-    let along = point[a] - auto_scroll::rect(auto)[a] + auto_scroll::offset(auto, vertical);
+    let along = auto_scroll::along_at_point(auto, point, vertical, rtl_x);
     rune_headless::tab_strip::landing_slot_along(pitches, room, pinned, along)
 }
 

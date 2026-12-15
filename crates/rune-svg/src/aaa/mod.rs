@@ -28,16 +28,23 @@ pub enum Rule {
 
 /// Covers `out` (`w` × `h`, row-major, cleared first) with `path` in device pixels.
 pub fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
-    out.iter_mut().for_each(|b| *b = 0);
+    out.fill(0);
+    let _ = fill_bounded(path, rule, w, h, out);
+}
+
+/// Covers only the clipped bounding rectangle `[x0, y0, x1, y1]` of `path` inside `out`
+/// (`w` × `h`, row-major) without clearing or touching pixels outside that rectangle.
+/// Returns `Some([x0, y0, x1, y1])` when at least one clipped pixel region was written.
+pub fn fill_bounded(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) -> Option<[u32; 4]> {
     let b = path.bounds();
     let ir = [b.left().floor() as i32, b.top().floor() as i32, b.right().ceil() as i32, b.bottom().ceil() as i32];
     let clip = [ir[0].max(0), ir[1].max(0), ir[2].min(w as i32), ir[3].min(h as i32)];
     if clip[2] <= clip[0] || clip[3] <= clip[1] {
-        return;
+        return None;
     }
     let mut edges = build_edges(path);
     if edges.len() <= 2 {
-        return;
+        return None;
     }
     // Skia's mask blitter takes a region up to 32 wide and 1024 in all; its run blitter the rest.
     let (cw, ch) = (clip[2] - clip[0], clip[3] - clip[1]);
@@ -48,7 +55,7 @@ pub fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
     // row's first.
     let (iw, ih) = (ir[2].saturating_sub(ir[0]), ir[3].saturating_sub(ir[1]));
     if iw <= 0 || ih <= 0 || iw > 4096 || ih > 4096 || (iw as u64) * (ih as u64) > 4096 * 4096 {
-        return;
+        return None;
     }
     let mut mask = Mask { w: iw as usize, left: ir[0], top: ir[1], data: vec![0u8; (iw as usize * ih as usize) + 2] };
     sort_and_link(&mut edges);
@@ -60,6 +67,7 @@ pub fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
             out[y as usize * w + x as usize] = if masked { a } else { snap_alpha(a) };
         }
     }
+    Some([clip[0] as u32, clip[1] as u32, clip[2] as u32, clip[3] as u32])
 }
 
 /// `RunBasedAdditiveBlitter::snapAlpha`.

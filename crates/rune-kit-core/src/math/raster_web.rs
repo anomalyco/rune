@@ -1,5 +1,5 @@
 //! Browser `wasm32` KaTeX display-list rasteriser backed by Canvas 2D (`OffscreenCanvas` with
-//! `HTMLCanvasElement` fallback) and `Path2D`, keeping `tiny-skia` out of `app_bg.wasm`.
+//! `HTMLCanvasElement` fallback) and `Path2D`, keeping native math rasterization out of `app_bg.wasm`.
 
 use std::fmt::Write as _;
 

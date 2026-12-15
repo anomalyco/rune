@@ -121,9 +121,39 @@ impl BusyGpu {
                 "#.into(),
             ),
         });
+        let bgl = gpu.device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+            label: Some("busy workload"),
+            entries: &[
+                rune_gpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: rune_gpu::ShaderStages::COMPUTE,
+                    ty: rune_gpu::BindingType::Buffer {
+                        ty: rune_gpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                rune_gpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: rune_gpu::ShaderStages::COMPUTE,
+                    ty: rune_gpu::BindingType::Buffer {
+                        ty: rune_gpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = gpu.device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+            label: Some("busy workload"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
         let compute = gpu.device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
             label: Some("busy workload"),
-            layout: None,
+            layout: Some(&layout),
             module: &shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),

@@ -111,7 +111,7 @@ fn container_logs_hanging_indent_points_and_chars_paint_and_select_across_lines(
     assert!(layout.len() > api_line_ix + 1, "paragraph 1 must also wrap");
 
     let line_band = |li: usize| {
-        let m = *layout.get(li).unwrap().metrics();
+        let m = layout.get(li).unwrap().metrics();
         ((by + m.block_min_coord) as u32, (by + m.block_max_coord) as u32)
     };
 
@@ -146,7 +146,7 @@ fn container_logs_hanging_indent_points_and_chars_paint_and_select_across_lines(
     let layout_c = node_c.text_layout().unwrap().single().unwrap();
     let l1_x = layout_c.get(1).unwrap().metrics().offset + layout_c.get(1).unwrap().metrics().inline_min_coord;
     assert!(l1_x > 40.0, "9-char mono hanging indent must exceed 40px, got {l1_x}");
-    let m1_c = *layout_c.get(1).unwrap().metrics();
+    let m1_c = layout_c.get(1).unwrap().metrics();
     assert_eq!(
         ink_in_rect(&px_chars, 320, [bx as u32, (by + m1_c.block_min_coord) as u32, (bx + l1_x - 2.0) as u32, (by + m1_c.block_max_coord) as u32]),
         0,
@@ -161,7 +161,7 @@ fn container_logs_hanging_indent_points_and_chars_paint_and_select_across_lines(
     assert!(node_m.elided.is_some(), "expected 4+ line log to elide under max_lines(2)");
     let l_m = node_m.text_layout().unwrap().single().unwrap();
     assert_eq!(l_m.len(), 2);
-    let m1_m = *l_m.get(1).unwrap().metrics();
+    let m1_m = l_m.get(1).unwrap().metrics();
     assert!(m1_m.offset + m1_m.inline_min_coord > 40.0, "elided continuation line must preserve hanging indent");
 }
 
@@ -234,7 +234,7 @@ fn by_line_memo_invalidation_and_dynamic_hanging_indent_update_and_settle_idle()
     let cont_x = |rt: &Runtime<S>, key: &str, piece_ix: usize| {
         let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
         let piece = n.text_layout().unwrap().view().pieces().nth(piece_ix).unwrap();
-        let m = *piece.layout.get(1).unwrap().metrics();
+        let m = piece.layout.get(1).unwrap().metrics();
         m.inline_min_coord + m.offset
     };
 

@@ -1,13 +1,27 @@
+use std::cell::RefCell;
 use std::panic::Location;
+use std::rc::Rc;
 
-use rune::{Color, LineFill, SelectionStyle, Span, TextHighlight, TextStyle};
+use rune::{Color, HoverOffsetHandler, LineFill, SelectionStyle, Span, TextDecoration, TextHighlight, TextStyle};
 
 use super::fold::{FoldLabelsFn, FoldToggleFn};
-use super::gutter::{GutterPressFn, resolve_gutter_width_with_folds};
+use super::gutter::{GutterCaches, GutterPressFn, resolve_gutter_width_with_folds};
 use super::highlight::{HighlightSource, resolve_editor_shared_spans, resolve_shared_spans};
 use super::{CodeLayoutHandle, FoldRange, PAD_X, PAD_Y};
 use crate::syntax::{SyntaxTheme, hash_of};
 use crate::{Kit, ScrollBarStyle};
+
+/// Wrap-width resolution result shared by [`CodeEditor`](super::CodeEditor) and [`CodeView`](super::CodeView).
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedWrapWidth {
+    pub(crate) wrap_width: Option<f32>,
+    /// True only when `wrap_width` is already settled (unwrapped, explicit `.wrap_width(...)`, or
+    /// backed by a prior layout observation); false for unconfirmed fixed-width estimates and
+    /// pending flex opens.
+    pub(crate) confirmed: bool,
+    pub(crate) expected_gutter_w: f32,
+    pub(crate) pad_x2: f32,
+}
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy)]
@@ -20,6 +34,8 @@ pub(crate) enum EditorScrollBar {
 /// Shared presentation, gutter, fold, and scroll configuration for [`CodeEditor`](super::CodeEditor) and [`CodeView`](super::CodeView).
 pub(crate) struct CodeSurfaceOpts {
     pub(crate) site: &'static Location<'static>,
+    pub(crate) key: Option<String>,
+    pub(crate) cache_key: Option<u64>,
     pub(crate) label: Option<String>,
     pub(crate) description: Option<String>,
     pub(crate) syntax_theme: Option<SyntaxTheme>,
@@ -40,12 +56,14 @@ pub(crate) struct CodeSurfaceOpts {
     pub(crate) extra_spans: Vec<Span>,
     pub(crate) line_fills: Vec<LineFill>,
     pub(crate) text_highlights: Vec<TextHighlight>,
+    pub(crate) text_decorations: Vec<TextDecoration>,
     pub(crate) selection_color: Option<Color>,
     pub(crate) selection_style: Option<SelectionStyle>,
     pub(crate) folds: Vec<FoldRange>,
     pub(crate) on_fold_toggle: Option<FoldToggleFn>,
     pub(crate) fold_labels: Option<FoldLabelsFn>,
     pub(crate) on_gutter_press: Option<GutterPressFn>,
+    pub(crate) on_hover_offset: Option<HoverOffsetHandler>,
     pub(crate) layout_handle: Option<CodeLayoutHandle>,
 }
 
@@ -53,6 +71,8 @@ impl CodeSurfaceOpts {
     pub(crate) fn new(site: &'static Location<'static>, rows: Option<usize>) -> Self {
         Self {
             site,
+            key: None,
+            cache_key: None,
             label: None,
             description: None,
             syntax_theme: None,
@@ -73,21 +93,28 @@ impl CodeSurfaceOpts {
             extra_spans: Vec::new(),
             line_fills: Vec::new(),
             text_highlights: Vec::new(),
+            text_decorations: Vec::new(),
             selection_color: None,
             selection_style: None,
             folds: Vec::new(),
             on_fold_toggle: None,
             fold_labels: None,
             on_gutter_press: None,
+            on_hover_offset: None,
             layout_handle: None,
         }
     }
 
-    pub(crate) fn site_key(&self, language: Option<&str>) -> u64 {
+    pub(crate) fn site_key(&self, language: Option<&str>, highlight_key: Option<u64>, model_id: Option<u64>) -> u64 {
         hash_of((
             self.site.file(),
             self.site.line(),
             self.site.column(),
+            rune::memo::current_memo_site_id(),
+            self.key.as_deref(),
+            self.cache_key,
+            highlight_key,
+            model_id,
             self.label.as_deref(),
             language,
             self.width.map(f32::to_bits),
@@ -104,15 +131,24 @@ impl CodeSurfaceOpts {
         }
     }
 
-    pub(crate) fn estimate_wrap_width(
+    fn estimate_wrap_width(&self, expected_gutter_w: f32, pad_x2: f32) -> Option<f32> {
+        self.width
+            .filter(|&w| w.is_finite() && w > 0.0)
+            .map(|w| (w - expected_gutter_w - pad_x2).max(1.0))
+    }
+
+    pub(crate) fn resolve_wrap_width(
         &self,
+        wrap: bool,
+        gutter_slot: Option<&Rc<RefCell<GutterCaches>>>,
+        site_key: u64,
+        call_site_key: u64,
         line_count: usize,
         style: TextStyle,
         gutter_width: Option<f32>,
         has_folds: bool,
-        pad_x: f32,
-    ) -> Option<f32> {
-        let estimated_gutter = if self.line_numbers {
+    ) -> ResolvedWrapWidth {
+        let expected_gutter_w = if self.line_numbers {
             resolve_gutter_width_with_folds(
                 self.first_line,
                 line_count,
@@ -124,7 +160,20 @@ impl CodeSurfaceOpts {
         } else {
             0.0
         };
-        self.width.map(|w| (w - estimated_gutter - 2.0 * pad_x).max(1.0))
+        let pad_x2 = 2.0 * self.pad_x;
+        if !wrap {
+            return ResolvedWrapWidth { wrap_width: None, confirmed: true, expected_gutter_w, pad_x2 };
+        }
+        if let Some(w) = self.wrap_width {
+            return ResolvedWrapWidth { wrap_width: Some(w), confirmed: false, expected_gutter_w, pad_x2 };
+        }
+        if let Some(w) = gutter_slot.and_then(|slot| {
+            slot.borrow().wrap_width_for_chrome_with_fallback(site_key, call_site_key, expected_gutter_w, pad_x2)
+        }) {
+            return ResolvedWrapWidth { wrap_width: Some(w), confirmed: true, expected_gutter_w, pad_x2 };
+        }
+        let estimated = self.estimate_wrap_width(expected_gutter_w, pad_x2);
+        ResolvedWrapWidth { wrap_width: estimated, confirmed: false, expected_gutter_w, pad_x2 }
     }
 
     pub(crate) fn resolve_bar_style(&self, k: &Kit) -> Option<ScrollBarStyle> {
@@ -298,6 +347,26 @@ macro_rules! impl_code_surface_builders {
             self
         }
 
+        /// Sets the element key on the built root [`El`](rune::El) and disambiguates per-instance
+        /// wrap-width caching when multiple instances share a call site.
+        pub fn key(mut self, key: impl Into<String>) -> Self {
+            let key = key.into();
+            self.surface.key = (!key.is_empty()).then_some(key);
+            self
+        }
+
+        /// Disambiguates per-instance wrap-width caching without changing the root element key
+        /// when multiple wrapped instances share a helper call site (for example inside
+        /// `rune::memo` splits).
+        pub fn cache_key(mut self, key: impl std::hash::Hash) -> Self {
+            let k = crate::syntax::hash_of(key);
+            self.surface.cache_key = Some(match self.surface.cache_key {
+                Some(prev) => crate::syntax::hash_of((prev, k)),
+                None => k,
+            });
+            self
+        }
+
         /// Accessible name for the code region (accessibility-only; wrap in [`crate::Field`] for a
         /// visible label).
         pub fn label(mut self, l: impl Into<String>) -> Self {
@@ -396,6 +465,22 @@ macro_rules! impl_code_surface_builders {
             self
         }
 
+        /// Adds a paint-only [`TextDecoration`](rune::TextDecoration) over a byte range (for
+        /// example wavy diagnostic underlines).
+        pub fn text_decoration(mut self, decoration: rune::TextDecoration) -> Self {
+            self.surface.text_decorations.push(decoration);
+            self
+        }
+
+        /// Adds multiple paint-only [`TextDecoration`](rune::TextDecoration)s.
+        pub fn text_decorations(
+            mut self,
+            decorations: impl IntoIterator<Item = rune::TextDecoration>,
+        ) -> Self {
+            self.surface.text_decorations.extend(decorations);
+            self
+        }
+
         /// Attaches kit scroll bars to the internal scroll viewport(s) (`false` by default).
         pub fn scroll_bar(mut self, on: bool) -> Self {
             self.surface.scroll_bar =
@@ -484,6 +569,17 @@ macro_rules! impl_code_surface_builders {
             f: impl Fn(&mut S, crate::code_editor::GutterEvent, &mut rune::Tx) -> bool + 'static,
         ) -> Self {
             self.surface.on_gutter_press = Some(crate::code_editor::gutter::erase_gutter_press(f));
+            self
+        }
+
+        /// Called when the pointer moves onto a different authored UTF-8 source byte offset in the
+        /// code text (`Some(byte)`), or with `None` when over blank space, the gutter, fold
+        /// buttons, padding, or outside the text.
+        pub fn on_hover_offset<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, Option<usize>, &mut rune::Tx) + 'static,
+        ) -> Self {
+            self.surface.on_hover_offset = Some(rune::HoverOffsetHandler::new(f));
             self
         }
 

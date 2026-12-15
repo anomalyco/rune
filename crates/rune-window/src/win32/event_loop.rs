@@ -1,7 +1,6 @@
 //! Win32 event loop, cloaked thread-event-target helper HWND, high-res waitable timer, and runner.
 
-use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem;
@@ -14,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, WindowsDisplayHandle};
-use rune_core::time::{Instant, now};
+use rune_core::time::now;
 use windows::Win32::Foundation::{GetLastError, HANDLE, HWND, LPARAM, WAIT_FAILED, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::System::Threading::{
@@ -35,28 +34,53 @@ use crate::backend::{
     PlatformWindow,
 };
 use crate::cursor::{CustomCursor, CustomCursorSource};
-use crate::dpi::PhysicalSize;
-use crate::event::{DeviceEvent, DeviceId, InnerSizeWriter, StartCause, WindowEvent};
+use crate::event::{InnerSizeWriter, WindowEvent};
 use crate::event_loop::{
     ActiveEventLoop, ApplicationHandler, ControlFlow, DeviceEvents, EventLoop, EventLoopBuilder,
     EventLoopClosed, EventLoopError, EventLoopProxy, NotSupportedError, OsError,
     OwnedDisplayHandle,
 };
 use crate::monitor::MonitorHandle;
-use crate::window::{Theme, WindowAttributes, WindowId};
+use crate::window::{Theme, WindowAttributes};
 
 use super::dark_mode::should_use_dark_mode;
 use super::dpi::become_dpi_aware;
 use super::monitor::{available_monitors, primary_monitor};
 use super::raw_input;
-use super::state::WindowState;
+pub(crate) use super::runner::{EventLoopRunner, InternalEvent};
 use super::window::Win32Window;
 use super::wndproc::{ThreadMsgTargetData, thread_event_target_callback};
 use super::{SendHwnd, encode_wide, get_instance_handle, ignore, set_window_long};
 
-pub(crate) type PanicError = Box<dyn Any + Send + 'static>;
 pub(crate) type EventLoopRunnerShared = Rc<EventLoopRunner>;
-pub(crate) type ThreadExecFn = Box<Box<dyn FnMut()>>;
+pub(crate) type ThreadExecTask = Box<dyn FnOnce() + Send>;
+pub(crate) type ThreadExecQueue = Arc<Mutex<Option<VecDeque<(u64, ThreadExecTask)>>>>;
+
+static NEXT_EXEC_TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn new_exec_queue() -> ThreadExecQueue { Arc::new(Mutex::new(Some(VecDeque::new()))) }
+
+#[cfg(test)]
+pub(crate) fn closed_exec_queue() -> ThreadExecQueue { Arc::new(Mutex::new(None)) }
+
+/// Closes the UI-thread execution queue and drops pending closures outside the lock.
+pub(crate) fn close_exec_queue(tasks: &ThreadExecQueue) {
+    let cancelled = tasks.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(cancelled);
+}
+
+/// Drains and executes queued UI-thread closures one at a time without holding the queue lock
+/// so nested Win32 message pumps preserve strict FIFO order and never strand queued tasks.
+pub(crate) fn drain_exec_queue(tasks: &ThreadExecQueue) {
+    loop {
+        let next = {
+            let mut guard = tasks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_mut().and_then(VecDeque::pop_front)
+        };
+        let Some((_, task)) = next else { break };
+        task();
+    }
+}
 
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
 static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
@@ -99,247 +123,17 @@ pub(crate) static SET_RETAIN_STATE_ON_SIZE_MSG_ID: LazyMessageId =
     LazyMessageId::new(b"Rune::SetRetainStateOnSize\0");
 pub(crate) static TASKBAR_CREATED_MSG_ID: LazyMessageId = LazyMessageId::new(b"TaskbarCreated\0");
 
-/// Internal event dispatched through [`EventLoopRunner`] to [`ApplicationHandler`].
-pub(crate) enum InternalEvent {
-    NewEvents(StartCause),
-    Resumed,
-    WindowEvent { window_id: WindowId, event: WindowEvent },
-    ScaleFactorChanged {
-        window_id: WindowId,
-        scale_factor: f64,
-        new_inner_size: Arc<Mutex<PhysicalSize<u32>>>,
-        window_state: Arc<Mutex<WindowState>>,
-        destroyed: Arc<AtomicBool>,
-    },
-    DeviceEvent { device_id: DeviceId, event: DeviceEvent },
-    UserEvent,
-    AboutToWait,
-    LoopExiting,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RunnerState {
-    Uninitialized,
-    Idle,
-    HandlingMainEvents,
-    Destroyed,
-}
-
-enum BufferedEvent {
-    Immediate(InternalEvent),
-    ScaleFactorChanged {
-        window_id: WindowId,
-        scale_factor: f64,
-        initial_size: PhysicalSize<u32>,
-        cell: Arc<Mutex<PhysicalSize<u32>>>,
-        window_state: Arc<Mutex<WindowState>>,
-        destroyed: Arc<AtomicBool>,
-    },
-}
-
-type HandlerBox = Box<dyn FnMut(InternalEvent)>;
-
-/// Single-threaded event dispatcher with re-entrant buffering and panic capture.
-pub(crate) struct EventLoopRunner {
-    control_flow: Cell<ControlFlow>,
-    exit: Cell<Option<i32>>,
-    runner_state: Cell<RunnerState>,
-    last_events_cleared: Cell<Instant>,
-    event_handler: Cell<Option<HandlerBox>>,
-    event_buffer: RefCell<VecDeque<BufferedEvent>>,
-    panic_error: Cell<Option<PanicError>>,
-}
-
-impl EventLoopRunner {
-    pub(crate) fn new() -> Self {
-        Self {
-            control_flow: Cell::new(ControlFlow::default()),
-            exit: Cell::new(None),
-            runner_state: Cell::new(RunnerState::Uninitialized),
-            last_events_cleared: Cell::new(now()),
-            event_handler: Cell::new(None),
-            event_buffer: RefCell::new(VecDeque::new()),
-            panic_error: Cell::new(None),
-        }
-    }
-
-    /// Installs the active event handler; caller MUST clear it before the borrowed handler drops.
-    pub(crate) unsafe fn set_event_handler<'a, F: FnMut(InternalEvent) + 'a>(&self, f: F) {
-        let boxed: Box<dyn FnMut(InternalEvent) + 'a> = Box::new(f);
-        // SAFETY: caller guarantees `clear_event_handler` runs before `'a` ends via `HandlerGuard`.
-        let erased: HandlerBox = unsafe { mem::transmute(boxed) };
-        assert!(self.event_handler.replace(Some(erased)).is_none(), "Win32 handler installed twice");
-    }
-
-    pub(crate) fn clear_event_handler(&self) { self.event_handler.set(None); }
-
-    pub(crate) fn reset_runner(&self) {
-        self.runner_state.set(RunnerState::Uninitialized);
-        self.panic_error.set(None);
-        self.exit.set(None);
-        self.event_handler.set(None);
-    }
-
-    pub(crate) fn take_panic_error(&self) -> Result<(), PanicError> { self.panic_error.take().map_or(Ok(()), Err) }
-    pub(crate) fn set_control_flow(&self, cf: ControlFlow) { self.control_flow.set(cf); }
-    pub(crate) fn control_flow(&self) -> ControlFlow { self.control_flow.get() }
-    pub(crate) fn set_exit_code(&self, code: i32) { self.exit.set(Some(code)); }
-    pub(crate) fn exit_code(&self) -> Option<i32> { self.exit.get() }
-
-    pub(crate) fn should_buffer(&self) -> bool {
-        let handler = self.event_handler.take();
-        let none = handler.is_none();
-        self.event_handler.set(handler);
-        none
-    }
-
-    pub(crate) fn catch_unwind<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
-        if let Some(prior) = self.panic_error.take() {
-            self.panic_error.set(Some(prior));
-            return None;
-        }
-        let res = panic::catch_unwind(panic::AssertUnwindSafe(f));
-        match self.panic_error.take() {
-            None => res.map_err(|err| self.panic_error.set(Some(err))).ok(),
-            Some(inner) => { self.panic_error.set(Some(inner)); None }
-        }
-    }
-
-    pub(crate) fn prepare_wait(&self) { self.move_state_to(RunnerState::Idle); }
-    pub(crate) fn wakeup(&self) { self.move_state_to(RunnerState::HandlingMainEvents); }
-    pub(crate) fn loop_destroyed(&self) { self.move_state_to(RunnerState::Destroyed); }
-
-    pub(crate) fn send_event(&self, event: InternalEvent) {
-        if matches!(event, InternalEvent::WindowEvent { event: WindowEvent::RedrawRequested, .. }) {
-            self.call_event_handler(event);
-        } else if self.should_buffer() {
-            let buffered = match event {
-                InternalEvent::ScaleFactorChanged {
-                    window_id, scale_factor, new_inner_size, window_state, destroyed,
-                } => {
-                    let initial_size = *new_inner_size.lock().unwrap_or_else(|e| e.into_inner());
-                    BufferedEvent::ScaleFactorChanged {
-                        window_id, scale_factor, initial_size, cell: new_inner_size, window_state, destroyed,
-                    }
-                }
-                other => BufferedEvent::Immediate(other),
-            };
-            self.event_buffer.borrow_mut().push_back(buffered);
-        } else {
-            self.call_event_handler(event);
-            self.dispatch_buffered_events();
-        }
-    }
-
-    fn call_event_handler(&self, event: InternalEvent) {
-        self.catch_unwind(|| {
-            let mut handler = self
-                .event_handler
-                .take()
-                .expect("Win32 event handler missing or re-entered without buffering");
-            handler(event);
-            assert!(self.event_handler.replace(Some(handler)).is_none());
-        });
-    }
-
-    fn dispatch_buffered_events(&self) {
-        loop {
-            // Release the `RefMut` borrow BEFORE invoking the application handler so nested
-            // events pushed during dispatch never trigger a `RefCell` double-borrow panic.
-            let next = self.event_buffer.borrow_mut().pop_front();
-            let Some(buffered) = next else { break };
-            match buffered {
-                BufferedEvent::Immediate(ev) => self.call_event_handler(ev),
-                BufferedEvent::ScaleFactorChanged {
-                    window_id, scale_factor, initial_size, cell, window_state, destroyed,
-                } => {
-                    self.call_event_handler(InternalEvent::ScaleFactorChanged {
-                        window_id,
-                        scale_factor,
-                        new_inner_size: Arc::clone(&cell),
-                        window_state: Arc::clone(&window_state),
-                        destroyed: Arc::clone(&destroyed),
-                    });
-                    let chosen = *cell.lock().unwrap_or_else(|e| e.into_inner());
-                    if chosen != initial_size && !destroyed.load(Ordering::Acquire) {
-                        let flags = window_state.lock().unwrap_or_else(|e| e.into_inner()).window_flags;
-                        if !destroyed.load(Ordering::Acquire) {
-                            let hwnd = HWND(std::ptr::with_exposed_provenance_mut::<c_void>(window_id.0 as usize));
-                            flags.set_size(hwnd, chosen);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn move_state_to(&self, next: RunnerState) {
-        use RunnerState::{Destroyed, HandlingMainEvents, Idle, Uninitialized};
-        match (self.runner_state.replace(next), next) {
-            (Uninitialized, Uninitialized)
-            | (Idle, Idle)
-            | (HandlingMainEvents, HandlingMainEvents)
-            | (Destroyed, Destroyed) => {}
-            (Uninitialized, HandlingMainEvents) => self.call_new_events(true),
-            (Uninitialized, Idle) => {
-                self.call_new_events(true);
-                self.finish_main_events();
-            }
-            (Uninitialized, Destroyed) => {
-                self.call_new_events(true);
-                self.finish_main_events();
-                self.call_event_handler(InternalEvent::LoopExiting);
-            }
-            (Idle, HandlingMainEvents) => self.call_new_events(false),
-            (Idle, Destroyed) => self.call_event_handler(InternalEvent::LoopExiting),
-            (HandlingMainEvents, Idle) => self.finish_main_events(),
-            (HandlingMainEvents, Destroyed) => {
-                self.finish_main_events();
-                self.call_event_handler(InternalEvent::LoopExiting);
-            }
-            (_, Uninitialized) => panic!("cannot move Win32 runner back to Uninitialized"),
-            (Destroyed, _) => panic!("cannot move Win32 runner out of Destroyed"),
-        }
-    }
-
-    fn finish_main_events(&self) {
-        self.call_event_handler(InternalEvent::AboutToWait);
-        self.last_events_cleared.set(now());
-    }
-
-    fn call_new_events(&self, init: bool) {
-        let cause = match (init, self.control_flow(), self.exit.get()) {
-            (true, ..) => StartCause::Init,
-            (false, ControlFlow::Poll, None) => StartCause::Poll,
-            (false, _, Some(_)) | (false, ControlFlow::Wait, None) => StartCause::WaitCancelled {
-                requested_resume: None,
-                start: self.last_events_cleared.get(),
-            },
-            (false, ControlFlow::WaitUntil(requested_resume), None) => {
-                let start = self.last_events_cleared.get();
-                if now() < requested_resume {
-                    StartCause::WaitCancelled { requested_resume: Some(requested_resume), start }
-                } else {
-                    StartCause::ResumeTimeReached { requested_resume, start }
-                }
-            }
-        };
-        self.call_event_handler(InternalEvent::NewEvents(cause));
-        if init { self.call_event_handler(InternalEvent::Resumed); }
-        self.dispatch_buffered_events();
-    }
-}
-
 /// Thread-safe closure dispatcher executing work on the Win32 UI thread.
 #[derive(Clone)]
 pub(crate) struct EventLoopThreadExecutor {
     thread_id: u32,
     target_window: SendHwnd,
+    tasks: ThreadExecQueue,
 }
 
 impl EventLoopThreadExecutor {
-    pub(crate) fn new(thread_id: u32, target_window: HWND) -> Self {
-        Self { thread_id, target_window: SendHwnd(target_window) }
+    pub(crate) fn new(thread_id: u32, target_window: HWND, tasks: ThreadExecQueue) -> Self {
+        Self { thread_id, target_window: SendHwnd(target_window), tasks }
     }
 
     #[inline]
@@ -348,26 +142,44 @@ impl EventLoopThreadExecutor {
         self.thread_id == unsafe { GetCurrentThreadId() }
     }
 
-    pub(crate) fn execute_in_thread<F>(&self, mut function: F)
-    where
-        F: FnMut() + Send + 'static,
-    {
+    /// Runs `function` inline on the UI thread or queues it while the loop is open.
+    /// Returns `false` if rejected after loop close or `PostMessageW` failure, dropping `function`
+    /// outside the queue lock so channel senders never hang callers or leak.
+    pub(crate) fn execute_in_thread_checked<F: FnOnce() + Send + 'static>(&self, function: F) -> bool {
         if self.in_event_loop_thread() {
             function();
-        } else {
-            let boxed: ThreadExecFn = Box::new(Box::new(function));
-            let raw_ptr = Box::into_raw(boxed);
-            let raw = raw_ptr.expose_provenance();
-            // SAFETY: `thread_event_target_callback` reclaims `raw_ptr` on success; on failure we
-            // reclaim and drop `raw_ptr` immediately to avoid leaks and unblock channel waiters.
-            let posted = unsafe {
-                PostMessageW(Some(self.target_window.raw()), EXEC_MSG_ID.get(), WPARAM(raw), LPARAM(0))
-            };
-            if posted.is_err() {
-                // SAFETY: `PostMessageW` failed, so we retain unique ownership of `raw_ptr`.
-                drop(unsafe { Box::from_raw(raw_ptr) });
-            }
+            return true;
         }
+        let task_id = NEXT_EXEC_TASK_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(queue) = guard.as_mut() else { return false };
+            queue.push_back((task_id, Box::new(function)));
+        }
+        // SAFETY: posts a payload-free wake signal (`WPARAM(0)`) to the helper HWND.
+        let posted = unsafe {
+            PostMessageW(Some(self.target_window.raw()), EXEC_MSG_ID.get(), WPARAM(0), LPARAM(0))
+        };
+        if posted.is_err() {
+            let mut cancelled: Option<ThreadExecTask> = None;
+            let rejected = {
+                let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.as_mut() {
+                    Some(q) => q.iter().rposition(|(id, _)| *id == task_id).is_some_and(|pos| {
+                        cancelled = q.remove(pos).map(|(_, task)| task);
+                        true
+                    }),
+                    None => true,
+                }
+            };
+            drop(cancelled);
+            if rejected { return false; }
+        }
+        true
+    }
+
+    pub(crate) fn execute_in_thread<F: FnOnce() + Send + 'static>(&self, function: F) {
+        ignore(self.execute_in_thread_checked(function));
     }
 }
 
@@ -427,11 +239,12 @@ pub(crate) struct Win32ActiveLoop {
     pub(crate) thread_id: u32,
     pub(crate) thread_msg_target: HWND,
     pub(crate) runner_shared: EventLoopRunnerShared,
+    pub(crate) exec_tasks: ThreadExecQueue,
 }
 
 impl Win32ActiveLoop {
     pub(crate) fn create_thread_executor(&self) -> EventLoopThreadExecutor {
-        EventLoopThreadExecutor::new(self.thread_id, self.thread_msg_target)
+        EventLoopThreadExecutor::new(self.thread_id, self.thread_msg_target, Arc::clone(&self.exec_tasks))
     }
 }
 
@@ -497,14 +310,15 @@ pub(crate) fn build_event_loop<T: Send + 'static>(
     if builder.windows.dpi_aware { become_dpi_aware(); }
     let thread_msg_target = create_event_target_window();
     let runner_shared = Rc::new(EventLoopRunner::new());
-    insert_event_target_window_data(thread_msg_target, Rc::clone(&runner_shared));
+    let exec_tasks = new_exec_queue();
+    insert_event_target_window_data(thread_msg_target, Rc::clone(&runner_shared), Arc::clone(&exec_tasks));
     let _ = raw_input::register_all_mice_and_keyboards(thread_msg_target, DeviceEvents::default());
 
     Ok(EventLoop::from_platform(Box::new(Win32EventLoop {
         user_events: Arc::new(Mutex::new(VecDeque::new())),
         next_event_id: Arc::new(AtomicU64::new(1)),
         closed: Arc::new(AtomicBool::new(false)),
-        active: Win32ActiveLoop { thread_id, thread_msg_target, runner_shared },
+        active: Win32ActiveLoop { thread_id, thread_msg_target, runner_shared, exec_tasks },
         high_resolution_timer: None,
     })))
 }
@@ -583,6 +397,8 @@ impl<T: Send + 'static> PlatformEventLoop<T> for Win32EventLoop<T> {
         };
 
         self.closed.store(true, Ordering::Release);
+        // Close and cancel pending cross-thread tasks BEFORE `loop_destroyed()` exit callbacks.
+        close_exec_queue(&self.active.exec_tasks);
         runner.loop_destroyed();
         self.drain_pending_user_events();
         let exit_panic = runner.take_panic_error();
@@ -595,6 +411,7 @@ impl<T: Send + 'static> PlatformEventLoop<T> for Win32EventLoop<T> {
 impl<T: Send + 'static> Drop for Win32EventLoop<T> {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
+        close_exec_queue(&self.active.exec_tasks);
         self.drain_pending_user_events();
         // SAFETY: destroys the event-loop's private helper HWND on loop teardown.
         ignore(unsafe { DestroyWindow(self.active.thread_msg_target) });
@@ -619,7 +436,7 @@ fn dispatch_peeked_messages(runner: &EventLoopRunner) {
 }
 
 /// Creates the hidden, DWM-cloaked thread-event-target helper window (`DWMWA_CLOAK = TRUE`).
-fn create_event_target_window() -> HWND {
+pub(super) fn create_event_target_window() -> HWND {
     let class_name = encode_wide("Rune Thread Event Target");
     let hinstance = get_instance_handle();
     let wc = WNDCLASSEXW {
@@ -651,11 +468,9 @@ fn create_event_target_window() -> HWND {
     hwnd
 }
 
-fn insert_event_target_window_data(hwnd: HWND, runner: EventLoopRunnerShared) {
+pub(super) fn insert_event_target_window_data(hwnd: HWND, runner: EventLoopRunnerShared, exec_tasks: ThreadExecQueue) {
     let data = Box::into_raw(Box::new(ThreadMsgTargetData {
-        event_loop_runner: runner,
-        userdata_removed: Cell::new(false),
-        recurse_depth: Cell::new(0),
+        event_loop_runner: runner, exec_tasks, userdata_removed: Cell::new(false), recurse_depth: Cell::new(0),
     }));
     // SAFETY: stores owned `ThreadMsgTargetData` pointer reclaimed once after `WM_NCDESTROY`.
     unsafe { set_window_long(hwnd, GWL_USERDATA, data.expose_provenance() as isize) };

@@ -7,13 +7,11 @@
 
 use std::sync::Arc;
 
-use wayland_backend::client::ObjectId;
 use wayland_client::Proxy;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
-use winit::raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
-};
+use winit::platform::wayland::WindowExtWayland;
+use winit::raw_window_handle::WaylandDisplayHandle;
 
 use crate::platform::layer_shell::SharedGlobals;
 
@@ -26,30 +24,16 @@ pub(crate) struct WaylandGuard {
 }
 
 impl WaylandGuard {
-    #[allow(unsafe_code)]
     pub(crate) fn acquire(window: &winit::window::Window) -> Result<Self, &'static str> {
-        let display = window
-            .display_handle()
-            .map_err(|_| "Wayland display handle unavailable")?
-            .as_raw();
-        let handle = window
-            .window_handle()
-            .map_err(|_| "Wayland window handle unavailable")?
-            .as_raw();
-        let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) =
-            (display, handle)
-        else {
+        let Some(display_ptr) = window.wayland_display_ptr() else {
             return Err("not a Wayland window");
         };
-        let globals = SharedGlobals::acquire_display(display)
+        let Some(wl_surface) = window.wayland_surface() else {
+            return Err("invalid Wayland wl_surface handle");
+        };
+        let globals = SharedGlobals::acquire_display(WaylandDisplayHandle::new(display_ptr))
             .ok_or("could not acquire shared Wayland globals")?;
-        // SAFETY: `handle.surface` is a live `wl_surface` owned by `window`, and `Host`
-        // releases/drops `IdleInhibit` strictly before `self.win` (and `window`) drops.
-        let id = unsafe {
-            ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast())
-        }
-        .map_err(|_| "invalid Wayland wl_surface handle")?;
-        let surface = WlSurface::from_id(globals.conn(), id)
+        let surface = WlSurface::from_id(globals.conn(), wl_surface.id())
             .map_err(|_| "could not borrow Wayland wl_surface")?;
         let inhibitor = globals
             .create_idle_inhibitor(&surface)

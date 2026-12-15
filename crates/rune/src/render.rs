@@ -161,6 +161,9 @@ pub use rune_render::DXBC_PINNED_KINDS;
 #[doc(hidden)]
 pub use rune_render::variant::{DXBC_PINNED, pinned_spec_wgsl_blake3};
 pub use rune_render::ELEMENT_SHADER_PRELUDE_WGSL;
+pub use cpu_boot::{
+    CpuBackdrop, CpuEffectHook, CpuEffectSite, CpuEffectTarget, CpuPixelFormat,
+};
 pub use rune_render::EffectBackdropHook;
 pub use rune_render::EffectHook;
 pub use rune_render::EffectPhase;

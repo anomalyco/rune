@@ -260,36 +260,11 @@ fn monitor_eq_ord_hash_consistency_and_unix_backend_last_call_wins() {
 
 #[test]
 fn platform_hooks_macos_windows_web_and_startup_notify() {
-    // macOS hooks
-    macos::set_ime_text(Some(("hello".into(), 1..4)));
-    assert_eq!(macos::hooks::read_ime_text(), Some(("hello".into(), 1..4)));
-    macos::set_ime_text(None);
-    assert_eq!(macos::hooks::read_ime_text(), None);
-
-    macos::hooks::set_ime_clauses("pre".into(), vec![(0..3, true)]);
-    assert_eq!(macos::take_ime_clauses("pre"), vec![(0..3, true)]);
-    assert!(macos::take_ime_clauses("pre").is_empty());
-
-    macos::hooks::set_ime_replacement(Some(2..5));
-    assert_eq!(macos::take_ime_replacement(), Some(2..5));
-    assert_eq!(macos::take_ime_replacement(), None);
-
-    macos::hooks::set_key_commands(WindowId(9), vec!["moveLeft:".into()]);
-    assert!(macos::take_key_commands(WindowId(1)).is_empty());
-    assert_eq!(macos::take_key_commands(WindowId(9)), vec!["moveLeft:".to_owned()]);
+    // macOS direct view queries return empty / false when no live window matches.
     assert!(macos::take_key_commands(WindowId(9)).is_empty());
-
-    macos::hooks::set_quick_look(WindowId(9), (12.0, 34.0));
-    assert_eq!(macos::take_quick_look(WindowId(9)), Some((12.0, 34.0)));
     assert_eq!(macos::take_quick_look(WindowId(9)), None);
-
-    static MENU_CALLED: AtomicBool = AtomicBool::new(false);
-    macos::hooks::register_default_menu_installer(|| MENU_CALLED.store(true, Ordering::Release));
-    macos::install_default_menu();
-    assert!(MENU_CALLED.load(Ordering::Acquire));
-
-    macos::hooks::register_first_mouse_query(|| true);
-    assert!(macos::current_event_is_first_mouse());
+    assert!(macos::take_fn_key_transitions(WindowId(9)).is_empty());
+    assert!(!macos::current_event_is_first_mouse());
 
     // Windows warm_keyboard_layout hook
     static WARMED_TID: AtomicU32 = AtomicU32::new(0);

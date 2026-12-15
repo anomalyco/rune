@@ -1,5 +1,5 @@
 use super::Painter;
-use super::super::bin::{EMPTY, Solid, TOP, clip_row_span, clip_span, intersect, opaque_box};
+use super::super::bin::{EMPTY, Solid, TOP, clip_row_span, clip_span, intersect, opaque_box_for};
 use super::super::shade::Clip;
 
 #[derive(Clone, Copy)]
@@ -201,7 +201,7 @@ impl Painter<'_, '_> {
             let r = [(b[0] as u32).max(tile[0]), (b[1] as u32).max(tile[1]), (b[2] as u32).min(tile[2]), (b[3] as u32).min(tile[3])];
             if r[2] <= r[0] || r[3] <= r[1] || (r[2] - r[0]) * (r[3] - r[1]) < MIN_OCCLUDER_PX { continue; }
             let i = &self.scene.instances[n as usize];
-            let Some(solid) = opaque_box(i) else { continue };
+            let Some(solid) = opaque_box_for(i, self.scene.cpu_effects) else { continue };
             let (ca, cb) = centres((solid.edges[0] + solid.inset, solid.edges[2] - solid.inset), r[0], r[2]);
             let (ya, yb) = centres((solid.edges[1] + solid.inset, solid.edges[3] - solid.inset), r[1], r[3]);
             if cb <= ca || yb <= ya || (cb - ca) * (yb - ya) < MIN_OCCLUDER_PX { continue; }

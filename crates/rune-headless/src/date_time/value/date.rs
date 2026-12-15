@@ -1,6 +1,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+pub use rune::{DateFieldFormat, DateOrder, DateSep, Weekday};
+
 use super::{ParseDateTimeError, parse_u8_fixed};
 use crate::date_time::DateLabels;
 
@@ -8,151 +10,6 @@ use crate::date_time::DateLabels;
 pub(crate) const MIN_YEAR: i32 = 1;
 /// Maximum supported civil year for [`DateValue`].
 pub(crate) const MAX_YEAR: i32 = 9999;
-
-/// Day of the week for civil calendar grids ([`DatePicker`](crate::date_time::DatePicker)) and [`DateValue::weekday`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Weekday {
-    #[default]
-    Sunday,
-    Monday,
-    Tuesday,
-    Wednesday,
-    Thursday,
-    Friday,
-    Saturday,
-}
-
-impl Weekday {
-    /// Zero-based index from Sunday (`Sunday = 0` .. `Saturday = 6`).
-    pub const fn num_days_from_sunday(self) -> u8 {
-        match self {
-            Weekday::Sunday => 0,
-            Weekday::Monday => 1,
-            Weekday::Tuesday => 2,
-            Weekday::Wednesday => 3,
-            Weekday::Thursday => 4,
-            Weekday::Friday => 5,
-            Weekday::Saturday => 6,
-        }
-    }
-
-    /// Zero-based index from Monday (`Monday = 0` .. `Sunday = 6`).
-    pub const fn num_days_from_monday(self) -> u8 {
-        (self.num_days_from_sunday() + 6) % 7
-    }
-
-    /// Resolves a Sunday-based day index modulo 7 (`0 = Sunday`, `1 = Monday`, ...).
-    pub const fn from_sunday_index(index: u8) -> Weekday {
-        match index % 7 {
-            0 => Weekday::Sunday,
-            1 => Weekday::Monday,
-            2 => Weekday::Tuesday,
-            3 => Weekday::Wednesday,
-            4 => Weekday::Thursday,
-            5 => Weekday::Friday,
-            _ => Weekday::Saturday,
-        }
-    }
-
-    /// The following day of the week.
-    pub const fn next(self) -> Weekday {
-        Self::from_sunday_index(self.num_days_from_sunday() + 1)
-    }
-
-    /// The preceding day of the week.
-    pub const fn prev(self) -> Weekday {
-        Self::from_sunday_index(self.num_days_from_sunday() + 6)
-    }
-
-    /// Two-letter English abbreviation for compact calendar column headers (`"Su"` .. `"Sa"`).
-    pub const fn short_name(self) -> &'static str {
-        match self {
-            Weekday::Sunday => "Su",
-            Weekday::Monday => "Mo",
-            Weekday::Tuesday => "Tu",
-            Weekday::Wednesday => "We",
-            Weekday::Thursday => "Th",
-            Weekday::Friday => "Fr",
-            Weekday::Saturday => "Sa",
-        }
-    }
-
-    /// Full English weekday name for screen-reader labels (`"Sunday"` .. `"Saturday"`).
-    pub const fn full_name(self) -> &'static str {
-        match self {
-            Weekday::Sunday => "Sunday",
-            Weekday::Monday => "Monday",
-            Weekday::Tuesday => "Tuesday",
-            Weekday::Wednesday => "Wednesday",
-            Weekday::Thursday => "Thursday",
-            Weekday::Friday => "Friday",
-            Weekday::Saturday => "Saturday",
-        }
-    }
-}
-
-/// Segment order for [`DateField`](crate::date_time::DateField) and the date portion of [`DateTimeField`](crate::date_time::DateTimeField).
-///
-/// Defaults to [`DateOrder::Ymd`] (`YYYY-MM-DD`) to avoid `MM/DD` vs `DD/MM` ambiguity; call
-/// [`DateOrder::from_locale`] to pick a locale-appropriate order from a BCP 47 tag.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum DateOrder {
-    /// ISO order: `YYYY-MM-DD`.
-    #[default]
-    Ymd,
-    /// Month-day-year order: `MM/DD/YYYY`.
-    Mdy,
-    /// Day-month-year order: `DD/MM/YYYY`.
-    Dmy,
-}
-
-impl DateOrder {
-    /// Chooses a conventional date segment order from a BCP 47 locale tag (such as `"en-US"`,
-    /// `"en-GB"`, `"de-DE"`, or `"ja-JP"`). Unrecognized or empty tags fall back to
-    /// [`DateOrder::Ymd`].
-    pub fn from_locale(locale: &str) -> DateOrder {
-        let trimmed = locale.trim();
-        if trimmed.is_empty() {
-            return DateOrder::Ymd;
-        }
-        let mut parts = trimmed.split(['-', '_']).filter(|p| !p.is_empty());
-        let lang = parts.next().unwrap_or("");
-        let region = parts.find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()));
-
-        if let Some(reg) = region {
-            let b = reg.as_bytes();
-            return match &[b[0].to_ascii_uppercase(), b[1].to_ascii_uppercase()] {
-                b"US" | b"PH" | b"FM" | b"MH" | b"PW" => DateOrder::Mdy,
-                b"CN" | b"JP" | b"KR" | b"TW" | b"HK" | b"SE" | b"HU" | b"LT" | b"CA" => {
-                    DateOrder::Ymd
-                }
-                _ => DateOrder::Dmy,
-            };
-        }
-
-        let b = lang.as_bytes();
-        if b.len() == 2 {
-            match &[b[0].to_ascii_lowercase(), b[1].to_ascii_lowercase()] {
-                b"en" => DateOrder::Mdy,
-                b"ja" | b"zh" | b"ko" | b"hu" | b"lt" | b"eu" | b"mn" | b"sv" => DateOrder::Ymd,
-                b"fr" | b"de" | b"es" | b"it" | b"pt" | b"nl" | b"pl" | b"ru" | b"uk" | b"da"
-                | b"nb" | b"no" | b"fi" | b"tr" | b"cs" | b"sk" | b"ro" | b"el" | b"he" | b"ar"
-                | b"id" | b"vi" | b"th" => DateOrder::Dmy,
-                _ => DateOrder::Ymd,
-            }
-        } else {
-            DateOrder::Ymd
-        }
-    }
-
-    /// The visual separator placed between date segments for this order.
-    pub const fn separator(self) -> &'static str {
-        match self {
-            DateOrder::Ymd => "-",
-            DateOrder::Mdy | DateOrder::Dmy => "/",
-        }
-    }
-}
 
 /// A validated proleptic Gregorian civil calendar date (`year` `1..=9999`, `month` `1..=12`,
 /// `day` `1..=days_in_month(year, month)`).
@@ -374,6 +231,19 @@ impl DateValue {
             DateOrder::Mdy => format!("{:02}/{:02}/{:04}", self.month, self.day, self.year),
             DateOrder::Dmy => format!("{:02}/{:02}/{:04}", self.day, self.month, self.year),
         }
+    }
+
+    /// Formats according to `format` (segment order, gap separators, trailing literal, and
+    /// month/day padding).
+    pub fn format_with(self, format: &DateFieldFormat) -> String {
+        format.format_ymd(self.year, self.month, self.day)
+    }
+
+    /// Parses a civil date using `format` (or ISO `YYYY-MM-DD` fallback), bounded to `<= 64`
+    /// bytes and stripping Unicode BiDi marks.
+    pub fn parse_with(s: &str, format: &DateFieldFormat) -> Option<DateValue> {
+        let (y, m, d) = format.parse_ymd(s)?;
+        Self::new(y, m, d)
     }
 
     /// Parses ISO 8601 `"YYYY-MM-DD"`.

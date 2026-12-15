@@ -483,12 +483,11 @@ fn web_image_emits_affine_css_matrix_and_skips_singular() {
 #[test]
 fn affine_layer_wgsl_validates_in_naga() {
     let src = crate::render::layers::affine::source();
-    let module = naga::front::wgsl::parse_str(&src).expect("parse affine_layer WGSL");
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    );
-    validator.validate(&module).expect("validate affine_layer WGSL");
+    rune_gpu::wgsl::parse_and_validate_with_caps(
+        &src,
+        rune_gpu::wgsl::WgslCapabilities::empty(),
+    )
+    .expect("validate affine_layer WGSL");
 }
 
 #[test]

@@ -310,16 +310,66 @@ impl TableState {
         self.row_anchor = Some(id);
     }
 
-    /// Clears all selected rows, cursor, and anchor.
+    /// Clears all selected rows, [`Self::row_cursor`], and [`Self::row_anchor`] (and
+    /// [`Self::focused_row`] when no active 2D grid cell is set).
+    ///
+    /// Preserves column widths, order, visibility, sort, active resize drag, and 2D cell
+    /// selection. Use [`Self::reset_selection`] to clear both row and 2D cell selection together.
     pub fn clear_row_selection(&mut self) {
         self.selected_rows.clear();
-        self.row_cursor = None;
-        self.row_anchor = None;
+        self.clear_row_cursor();
     }
 
     /// Current row cursor ID, if set.
     pub fn row_cursor(&self) -> Option<&str> {
         self.row_cursor.as_deref()
+    }
+
+    /// Current multi-select row range anchor ID, if set.
+    pub fn row_anchor(&self) -> Option<&str> {
+        self.row_anchor.as_deref()
+    }
+
+    /// Clears [`Self::row_anchor`] without changing selected rows, [`Self::row_cursor`],
+    /// [`Self::focused_row`], or 2D cell selection.
+    pub fn clear_row_anchor(&mut self) {
+        self.row_anchor = None;
+    }
+
+    /// Clears [`Self::row_cursor`] and [`Self::row_anchor`] without changing selected rows or 2D
+    /// cell selection.
+    ///
+    /// Also clears [`Self::focused_row`] when no active 2D grid cell is set.
+    pub fn clear_row_cursor(&mut self) {
+        self.row_cursor = None;
+        self.row_anchor = None;
+        if self.cells.active.is_none() {
+            self.focused_row = None;
+        }
+    }
+
+    /// Clears the 2D [`CellSelection`] and ends any active cell drag without changing row
+    /// selection or column/sort state.
+    ///
+    /// Also clears [`Self::focused_row`] when no [`Self::row_cursor`] is set.
+    pub fn clear_cell_selection(&mut self) {
+        self.cells.clear();
+        self.cell_dragging = false;
+        if self.row_cursor.is_none() {
+            self.focused_row = None;
+        }
+    }
+
+    /// Clears all row and 2D cell selection, cursors, range anchors, [`Self::focused_row`], and
+    /// active cell-drag state while preserving column widths, order, visibility, sort, and any
+    /// active column resize grip.
+    pub fn reset_selection(&mut self) {
+        self.selected_rows.clear();
+        self.row_cursor = None;
+        self.row_anchor = None;
+        self.cells.clear();
+        self.cell_dragging = false;
+        self.focused_row = None;
     }
 
     /// Currently focused 0-based row index, if tracked.
@@ -345,10 +395,28 @@ impl TableState {
         if index >= row_count {
             return None;
         }
-        let anchor_index = self
-            .row_anchor
-            .as_deref()
-            .and_then(|a| (0..row_count).find(|&i| id_at(i) == a));
+        let anchor_index = (multi && mods.shift)
+            .then(|| {
+                self.row_anchor
+                    .as_deref()
+                    .and_then(|a| (0..row_count).find(|&i| id_at(i) == a))
+            })
+            .flatten();
+        self.click_row_with_anchor(row_count, index, anchor_index, multi, mods, id_at)
+    }
+
+    pub(super) fn click_row_with_anchor(
+        &mut self,
+        row_count: usize,
+        index: usize,
+        anchor_index: Option<usize>,
+        multi: bool,
+        mods: Mods,
+        id_at: impl Fn(usize) -> String,
+    ) -> Option<(usize, usize)> {
+        if index >= row_count {
+            return None;
+        }
         let res = apply_row_click(
             &mut self.selected_rows,
             &mut self.row_cursor,
