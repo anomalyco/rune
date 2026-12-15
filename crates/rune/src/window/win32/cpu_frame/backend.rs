@@ -35,7 +35,7 @@ impl CpuFrameBackend for Win32CpuFrame {
             } else if done.is_some() {
                 match copy_last(cpu, &w.window, owed) {
                     PresentOutcome::Blitted => {
-                        note_copy_last_rest(
+                        note_copy_last_rest_with_delay(
                             &mut host.rest,
                             host.life,
                             minimized,
@@ -44,6 +44,7 @@ impl CpuFrameBackend for Win32CpuFrame {
                             true,
                             crate::time::now(),
                             rest::low_memory(),
+                            host.rest_after,
                         );
                         return Gate::Skip;
                     }

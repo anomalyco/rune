@@ -614,3 +614,33 @@ fn shared_window_present_mode_inherits_primary_app_and_respects_vsync_last_call_
     let c7 = take_shared_frame_config(&mut s7, &defaults_mailbox, "s7");
     assert_eq!((c7.vsync, c7.present_mode), (false, None));
 }
+
+#[test]
+fn shared_window_rest_after_inherits_primary_and_allows_override() {
+    use std::time::Duration;
+    use crate::WindowOptions;
+    use crate::window::rest::REST_AFTER;
+
+    let ten_s = Duration::from_secs(10);
+    let five_s = Duration::from_secs(5);
+    let default_app = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view));
+    let long_app = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view)).rest_after(ten_s);
+
+    let defaults_default = SharedWindowDefaults::from_app(&default_app);
+    let defaults_long = SharedWindowDefaults::from_app(&long_app);
+    assert_eq!(defaults_default.rest_after, REST_AFTER);
+    assert_eq!(defaults_long.rest_after, ten_s);
+
+    let mut plain = SharedWindowSpec::new("s1", "S1", (100.0, 80.0), unit_view);
+    assert_eq!(take_shared_frame_config(&mut plain, &defaults_default, "s1").rest_after, REST_AFTER);
+
+    let mut inherited = SharedWindowSpec::new("s2", "S2", (100.0, 80.0), unit_view);
+    assert_eq!(take_shared_frame_config(&mut inherited, &defaults_long, "s2").rest_after, ten_s);
+
+    let mut overridden = SharedWindowSpec::new("s3", "S3", (100.0, 80.0), unit_view).rest_after(five_s);
+    assert_eq!(take_shared_frame_config(&mut overridden, &defaults_long, "s3").rest_after, five_s);
+
+    let mut via_opts = SharedWindowSpec::new("s4", "S4", (100.0, 80.0), unit_view)
+        .options(WindowOptions::default().rest_after(ten_s));
+    assert_eq!(take_shared_frame_config(&mut via_opts, &defaults_default, "s4").rest_after, ten_s);
+}

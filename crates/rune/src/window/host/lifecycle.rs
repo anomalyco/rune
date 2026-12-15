@@ -731,7 +731,7 @@ impl Host {
 
     pub(in crate::window) fn rest_step(&mut self, event: RestEvent) {
         #[cfg(target_os = "macos")] if matches!(event, RestEvent::Unseen) { crate::platform::macos::launch::on_window_rest(self.slot as u64); }
-        for effect in rest::step(&mut self.rest, event) {
+        for effect in rest::step_with_delay(&mut self.rest, event, self.rest_after) {
             match effect {
                 RestEffect::TrimUnused => self.trim_unused(),
                 RestEffect::GiveBackUnused => self.give_back(false),
