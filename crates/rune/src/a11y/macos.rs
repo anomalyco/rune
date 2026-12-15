@@ -32,8 +32,10 @@ mod native {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::platform::macos::WindowExtMacOS;
 
     use super::super::{Actions, Activation, Shared};
     use super::{app, state};
@@ -66,10 +68,9 @@ mod native {
             activation: Activation,
             actions: Actions,
         ) -> Option<Self> {
-            let RawWindowHandle::AppKit(h) = window.window_handle().ok()?.as_raw() else {
-                return None;
-            };
-            let view = h.ns_view.as_ptr();
+            let mtm = MainThreadMarker::new()?;
+            let ns_view = window.ns_view(mtm)?;
+            let view = Retained::as_ptr(&ns_view).cast_mut().cast();
             // AccessKit can't subclass a view key-value observing already subclassed (it would
             // panic): such a view keeps no tree, and says so.
             // SAFETY: `view` is winit's live NSView; `class` takes no arguments.

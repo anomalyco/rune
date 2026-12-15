@@ -9,7 +9,7 @@ use skrifa::{FontRef, MetadataProvider, Tag};
 /// default, in SF Mono the Light instance's thin horizontal strokes. Instances at another value
 /// of a visible axis (a width or optical size) only count when no instance is at the defaults;
 /// of several at one weight (SF's grades), the one nearest the hidden defaults counts.
-pub(crate) fn hidden_axes(font: &FontRef<'_>, weight: f32) -> Vec<parley::FontVariation> {
+pub(crate) fn hidden_axes(font: &FontRef<'_>, weight: f32) -> Vec<crate::engine::Variation> {
     let axes: Vec<_> = font.axes().iter().map(|a| (a.tag(), a.default_value(), a.is_hidden())).collect();
     let Some(wght) = axes.iter().position(|a| a.0 == Tag::new(b"wght")) else { return Vec::new() };
     let hidden: Vec<usize> = (0..axes.len()).filter(|&i| i != wght && axes[i].2).collect();
@@ -41,6 +41,6 @@ pub(crate) fn hidden_axes(font: &FontRef<'_>, weight: f32) -> Vec<parley::FontVa
         .iter()
         .zip(values)
         .filter(|&(&i, v)| (v - axes[i].1).abs() >= 1e-3)
-        .map(|(&i, v)| parley::FontVariation::new(parley::setting::Tag::new(&axes[i].0.to_be_bytes()), v))
+        .map(|(&i, v)| crate::engine::Variation::new(axes[i].0.to_be_bytes(), v))
         .collect()
 }

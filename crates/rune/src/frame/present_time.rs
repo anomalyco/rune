@@ -394,18 +394,88 @@ pub(crate) mod metal {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, ProtocolObject, Sel};
     use objc2::{Message, msg_send, sel};
-    use std::ffi::CString;
+    use std::ffi::{CString, c_void};
     use std::ptr::NonNull;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Instant;
 
     #[link(name = "QuartzCore", kind = "framework")]
     unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
 
+    #[repr(C)]
+    struct CfRunLoopSourceContext {
+        version: isize,
+        info: *mut c_void,
+        retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<unsafe extern "C" fn(*const c_void)>,
+        copy_description: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        equal: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> u8>,
+        hash: Option<unsafe extern "C" fn(*const c_void) -> usize>,
+        schedule: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+        cancel: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+        perform: Option<unsafe extern "C" fn(*mut c_void)>,
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        fn CFRunLoopGetMain() -> *mut std::ffi::c_void;
-        fn CFRunLoopWakeUp(run_loop: *mut std::ffi::c_void);
+        static kCFRunLoopCommonModes: *const c_void;
+        fn CFRunLoopGetMain() -> *mut c_void;
+        fn CFRunLoopSourceCreate(
+            allocator: *const c_void,
+            order: isize,
+            context: *mut CfRunLoopSourceContext,
+        ) -> *mut c_void;
+        fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopSourceSignal(source: *mut c_void);
+        fn CFRunLoopWakeUp(run_loop: *mut c_void);
+    }
+
+    unsafe extern "C" fn wake_source_perform(_info: *mut c_void) {}
+
+    /// Process-wide `CFRunLoopSource0` registered on the main run loop in
+    /// `kCFRunLoopCommonModes`, so signaling it ahead of `CFRunLoopWakeUp` wakes
+    /// `-[NSApplication run]` deterministically without waiting for an unrelated OS event.
+    struct MainWakeSource(NonNull<c_void>);
+
+    // SAFETY: `CFRunLoopSourceSignal` is documented thread-safe by Apple and the source lives
+    // for the process lifetime.
+    unsafe impl Send for MainWakeSource {}
+    // SAFETY: Shared references only pass the process-lifetime `CFRunLoopSourceRef` to
+    // thread-safe `CFRunLoopSourceSignal`.
+    unsafe impl Sync for MainWakeSource {}
+
+    impl MainWakeSource {
+        fn global() -> Option<*mut c_void> {
+            static SOURCE: OnceLock<Option<MainWakeSource>> = OnceLock::new();
+            SOURCE
+                .get_or_init(|| {
+                    let mut ctx = CfRunLoopSourceContext {
+                        version: 0,
+                        info: std::ptr::null_mut(),
+                        retain: None,
+                        release: None,
+                        copy_description: None,
+                        equal: None,
+                        hash: None,
+                        schedule: None,
+                        cancel: None,
+                        perform: Some(wake_source_perform),
+                    };
+                    // SAFETY: `ctx` is a valid version-0 `CFRunLoopSourceContext` with a
+                    // no-op perform callback; `CFRunLoopSourceCreate` copies it and
+                    // `CFRunLoopAddSource` is thread-safe for the process-lifetime main run loop.
+                    let source = unsafe {
+                        let source = CFRunLoopSourceCreate(std::ptr::null(), 0, &raw mut ctx);
+                        if !source.is_null() {
+                            CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+                        }
+                        source
+                    };
+                    NonNull::new(source).map(MainWakeSource)
+                })
+                .as_ref()
+                .map(|s| s.0.as_ptr())
+        }
     }
 
     fn media_clock() -> (Instant, f64) {
@@ -413,10 +483,17 @@ pub(crate) mod metal {
         (crate::time::now(), unsafe { CACurrentMediaTime() })
     }
 
-    /// Wakes the main run loop for another turn. Callable from any thread.
+    /// Signals the main run loop's shared `CFRunLoopSource0` and wakes it immediately for
+    /// another turn. Callable from any thread (including Metal's `addPresentedHandler` queue).
     pub(crate) fn wake_main() {
-        // SAFETY: CFRunLoopWakeUp is thread-safe; the main run loop lives as long as the process.
-        unsafe { CFRunLoopWakeUp(CFRunLoopGetMain()) }
+        // SAFETY: `CFRunLoopSourceSignal` and `CFRunLoopWakeUp` are thread-safe; both the
+        // leaked process-wide source and the main run loop live for the process lifetime.
+        unsafe {
+            if let Some(source) = MainWakeSource::global() {
+                CFRunLoopSourceSignal(source);
+            }
+            CFRunLoopWakeUp(CFRunLoopGetMain());
+        }
     }
 
     impl Log {
@@ -529,6 +606,9 @@ pub(crate) mod metal {
     impl LayerHook {
         /// `None` when the surface isn't a plain CAMetalLayer on Metal.
         pub(crate) fn attach(surface: &rune_gpu::Surface<'_>, log: Arc<Log>) -> Option<Self> {
+            // Install the shared main-thread CFRunLoopSource0 ahead of the first drawable so
+            // Metal's background presented handler only signals and wakes.
+            let _ = MainWakeSource::global();
             // SAFETY: the layer is only retained and has its class swapped for a subclass of its
             // class without state; wgpu keeps using it as a CAMetalLayer.
             // Under wgpu's lock until the class is swapped, so wgpu doesn't use the layer in between.

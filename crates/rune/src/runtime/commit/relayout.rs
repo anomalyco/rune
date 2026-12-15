@@ -352,7 +352,7 @@ impl RuntimeCore {
 
     fn reused_measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, view_reads: bool) -> (Measurement<'a>, &'a mut TextSystem) {
         let (reads, caret_read) = (self.commit.layout_seen.reads.clone(), self.edit.caret_watch);
-        let (window_size_read, window_focused_read, edr_headroom_read, network_status_read, clock_generation_read) = (self.commit.reuse.window_size_read, self.host.window_focused_read, self.host.edr_headroom_read, self.host.network_status_read, self.host.clock_generation_read);
+        let (window_size_read, window_focused_read, edr_headroom_read, network_status_read, shortcuts_inhibit_status_read, clock_generation_read) = (self.commit.reuse.window_size_read, self.host.window_focused_read, self.host.edr_headroom_read, self.host.network_status_read, self.host.shortcuts_inhibit_status_read, self.host.clock_generation_read);
         let shader_status_reads = if view_reads { self.host.shader_status_reads.clone() } else { Vec::new() };
         let view_wall_wake = self.host.base_view_wall_wake;
         let (mut m, text) = self.measurement(app, true);
@@ -362,7 +362,7 @@ impl RuntimeCore {
             m.window_size_read = window_size_read; m.window_focused_read = window_focused_read;
             m.edr_headroom_read = edr_headroom_read;
             m.shader_status_reads = shader_status_reads;
-            m.network_status_read = network_status_read;
+            m.network_status_read = network_status_read; m.shortcuts_inhibit_status_read = shortcuts_inhibit_status_read;
             m.clock_generation_read = clock_generation_read;
             m.view_wall_wake = view_wall_wake;
         }
@@ -712,7 +712,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
             &spec.as_text_input(scale, false),
             scale,
             None,
-            parley::Alignment::Start,
+            crate::text::Alignment::Start,
         );
         return finish_text_layout(n, Some(TextLayout::Single(layout)), None, text.text_epoch());
     }

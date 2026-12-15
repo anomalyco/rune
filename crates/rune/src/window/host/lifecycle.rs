@@ -572,7 +572,7 @@ impl Host {
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
-        self.apply_tx_keep_awake(); self.apply_tx_system_chrome(); self.apply_tx_window_opacity();
+        self.apply_tx_keep_awake(); self.apply_tx_inhibit_shortcuts(); self.apply_tx_system_chrome(); self.apply_tx_window_opacity();
         if !self.gpu_loss_failed() {
             self.apply_tx_window_appearance(event_loop);
             if self.life.shown() && let Some(w) = &mut self.win {
@@ -731,7 +731,7 @@ impl Host {
 
     pub(in crate::window) fn rest_step(&mut self, event: RestEvent) {
         #[cfg(target_os = "macos")] if matches!(event, RestEvent::Unseen) { crate::platform::macos::launch::on_window_rest(self.slot as u64); }
-        for effect in rest::step(&mut self.rest, event) {
+        for effect in rest::step_with_delay(&mut self.rest, event, self.rest_after) {
             match effect {
                 RestEffect::TrimUnused => self.trim_unused(),
                 RestEffect::GiveBackUnused => self.give_back(false),

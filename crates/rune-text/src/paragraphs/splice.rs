@@ -6,7 +6,7 @@ use super::*;
 mod classify;
 #[cfg(test)]
 pub(super) use classify::{CLASSIFIED_SPLICE_MAX_BYTES, CLASSIFIED_SPLICE_MAX_NEWLINES};
-pub(super) use classify::{clear_dirty_scratch, eager_edit_newline_cap};
+pub(super) use classify::eager_edit_newline_cap;
 use classify::{
     SplicedLazyCtx, can_classify_eager_splice, can_splice_waiting_old_mid, finish_spliced_lazy,
     has_waiting_outside, return_dirty_found, return_dirty_paragraphs, take_dirty_found,
@@ -362,7 +362,7 @@ impl TextSystem {
                 && (layout_spans.is_empty() || spans_in(layout_spans, byte_at, byte_at, &[], layout_disjoint).next().is_none()))
                 .then(|| (p.layout.clone(), p.height, p.widths))
         };
-        let mut shared_blank: Option<(Rc<Layout<Ink>>, f32, [f32; 2])> = head_len
+        let mut shared_blank: Option<(Rc<BrokenParagraph>, f32, [f32; 2])> = head_len
             .checked_sub(1)
             .and_then(|i| seed_blank(&ps[i], ps[i].start_byte()))
             .or_else(|| ps.get(tail_start).and_then(|p| p.start_byte().checked_add_signed(delta).and_then(|at| seed_blank(p, at))));
@@ -408,7 +408,7 @@ impl TextSystem {
                     } else {
                         let mut l = o.layout.clone();
                         let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { words } else { "" };
-                        line_break::rebreak(Rc::make_mut(&mut l), text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align);
+                        line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut l, text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align, 0.0, &[]);
                         self.layout_ids.build(&l);
                         let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
                         if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
@@ -432,7 +432,7 @@ impl TextSystem {
             let want_frac = if layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
             if (want_frac - kept.map_or(0.0, |o| o.y_frac)).abs() > 1e-5 {
                 let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { words } else { "" };
-                line_break::rebreak_at_y(Rc::make_mut(&mut layout), text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac));
+                line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut layout, text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &[]);
                 self.layout_ids.build(&layout);
                 (height, widths) = (if a == b { layout.height().max(line) } else { layout.height() }, [layout.width(), layout.full_width()]);
             }
@@ -499,9 +499,6 @@ impl TextSystem {
                 for (idx, new_p) in new_mid.drain(..).enumerate() {
                     let old_p = std::mem::replace(&mut vec[head_len + idx], new_p);
                     if idx >= before_mid && idx < sup_end && old_p.is_shaped() {
-                        if old_p.start < old_p.end && Rc::strong_count(&old_p.layout) == 1 {
-                            self.glyph_cache.retire_superseded(&old_p.layout);
-                        }
                         self.layouts.recycle_owned_layout(old_p.layout, &mut self.layout_ids);
                     }
                 }
@@ -509,9 +506,6 @@ impl TextSystem {
                 types::reserve_paragraph_growth(&mut vec, dirty_len.saturating_sub(old_mid_len));
                 for (idx, old_p) in vec.splice(head_len..tail_start, new_mid.drain(..)).enumerate() {
                     if idx >= before_mid && idx < sup_end && old_p.is_shaped() {
-                        if old_p.start < old_p.end && Rc::strong_count(&old_p.layout) == 1 {
-                            self.glyph_cache.retire_superseded(&old_p.layout);
-                        }
                         self.layouts.recycle_owned_layout(old_p.layout, &mut self.layout_ids);
                     }
                 }
@@ -523,7 +517,6 @@ impl TextSystem {
             let old_mid = &ps[head_len..tail_start];
             for superseded in &old_mid[before_mid..old_mid_len.saturating_sub(after_mid)] {
                 if superseded.is_shaped() && superseded.start < superseded.end && Rc::strong_count(&superseded.layout) == 1 {
-                    self.glyph_cache.retire_superseded(&superseded.layout);
                 }
             }
             let tail_count = ps.len() - tail_start;
@@ -554,7 +547,7 @@ impl TextSystem {
                 let want_frac = if shaped && p.layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
                 if shaped && (want_frac - p.y_frac).abs() > 1e-5 {
                     let words = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { &content[p.start_byte()..p.end_byte()] } else { "" };
-                    line_break::rebreak_at_y(Rc::make_mut(&mut p.layout), words, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac));
+                    line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, words, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &[]);
                     self.layout_ids.build(&p.layout);
                     (p.height, p.widths) = (if p.start == p.end { p.layout.height().max(line) } else { p.layout.height() }, [p.layout.width(), p.layout.full_width()]);
                     exact_int_y &= p.height.fract() == 0.0;

@@ -58,7 +58,7 @@ fn same_node_rare(
     let crate::runtime::types::NodeRare {
         custom_role, input, trace_name, trace_namespace, ride_bottom, live, retired_size_frac, run_layout,
         tabular_layout, live_text_seen, live_placeholder, looping, loop_times, frame_motion,
-        opacity_motion, lead, transition_motion, transition_opacity_motion, enter_in_instant,
+        opacity_motion, lead, transition_motion, transition_opacity_motion, enter_in_instant, mount_whole,
         matched, matched_motion, above, above_boundary, portal, span_y_of, resolved_anchor,
         scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky, growth, glide,
         pixel_aspect, aspect_fit, material, native_view, help_icons, help_cut_target,
@@ -91,6 +91,7 @@ fn same_node_rare(
         && opt_box_eq(&a.transition_motion, transition_motion)
         && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant
+        && a.mount_whole == *mount_whole
         && a.matched == *matched
         && opt_box_eq(&a.matched_motion, matched_motion)
         && a.above == *above

@@ -262,12 +262,30 @@ impl CompileEngine {
                 }
             }
             "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
+                if tag.as_ref() == "path" && style.marker_mid.is_some() {
+                    if let Some(d_str) = self.docs[doc_idx].doc.attr(node, "d") {
+                        // Charge worst-case arc-to-cubic vertex amplification (4 cubics per arc)
+                        // so packed-arc `marker-mid` floods cannot bypass MAX_SVG_RESOURCE_REFS.
+                        let arc_cmds = d_str.bytes().filter(|&b| b == b'a' || b == b'A').count();
+                        if arc_cmds > 0 {
+                            budget.charge_resource_ref(arc_cmds.saturating_mul(3))?;
+                        }
+                    }
+                }
                 if let Some(path) =
                     build_shape(&self.docs[doc_idx].doc, node, &tag, vp, style.font_size)
                 {
-                    self.emit_shape_nonrecursive(
-                        doc_idx, path, ctm, vp, &style, &local, sub_depth, budget,
-                    )?;
+                    if tag.as_ref() == "line" {
+                        let mut line_style = style.clone();
+                        line_style.fill = crate::css::color::PaintValue::None;
+                        self.emit_shape_nonrecursive(
+                            doc_idx, path, ctm, vp, &line_style, &local, sub_depth, budget,
+                        )?;
+                    } else {
+                        self.emit_shape_nonrecursive(
+                            doc_idx, path, ctm, vp, &style, &local, sub_depth, budget,
+                        )?;
+                    }
                 }
             }
             "image" => {
@@ -375,6 +393,7 @@ impl CompileEngine {
                     &self.docs[doc_idx].doc,
                     &self.docs[doc_idx].defs,
                     node,
+                    sub_depth,
                     budget,
                 )?;
                 #[cfg(feature = "text")]
@@ -488,7 +507,7 @@ impl CompileEngine {
                     continue;
                 }
                 budget.charge_resource_ref(1)?;
-                if let Some((mtf, clip)) = marker_transform(
+                if let Some((mtf, clip, marker_vp)) = marker_transform(
                     &self.docs[doc_idx].doc,
                     mnode,
                     pl,
@@ -496,16 +515,17 @@ impl CompileEngine {
                     vp,
                     style.font_size,
                 ) {
-                    scheduled.push((mnode, concat_tf(ctm, mtf), clip));
+                    let clip = clip.map(|(rect, vp_tf)| (rect, concat_tf(ctm, vp_tf)));
+                    scheduled.push((mnode, concat_tf(ctm, mtf), clip, marker_vp));
                 }
             }
-            for (mnode, full_tf, clip) in scheduled.into_iter().rev() {
+            for (mnode, full_tf, clip, marker_vp) in scheduled.into_iter().rev() {
                 self.tasks.push(WalkTask::StartMarker {
                     doc_idx,
                     marker_node: mnode,
                     ctm: full_tf,
                     clip,
-                    vp,
+                    vp: marker_vp,
                     color: style.color,
                     sub_depth,
                 });

@@ -209,8 +209,8 @@ pub(in crate::window) fn finish_wayland_teardown(event_loop: &ActiveEventLoop, h
             // Any external `Arc<SharedGlobals>` handle that outlives `finish_orderly_exiting`
             // will drop after winit disconnects `wl_display`; mark it dead now so its `Drop`
             // skips `libwayland-client` calls. Normal exits already dropped the last handle above.
-            if let winit::raw_window_handle::RawDisplayHandle::Wayland(wl) = display.as_raw() {
-                crate::platform::layer_shell::SharedGlobals::mark_display_dead(wl.display.as_ptr().addr());
+            if let Some(wl) = winit::platform::wayland::ActiveEventLoopExtWayland::wayland_display_ptr(event_loop) {
+                crate::platform::layer_shell::SharedGlobals::mark_display_dead(wl.as_ptr().addr());
             }
         }
     }

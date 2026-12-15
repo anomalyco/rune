@@ -1,0 +1,1 @@
+- Added `wgpu` to the downstream `[patch.crates-io]` docs, crates.io README template, `ARCHITECTURE.md`, and `rune-cli` fallback list, and taught `scripts/check_rune_pins.py` and `rune pins check` to flag patched crates that leak from crates.io (including unused patches with a `--precise <version>` hint).

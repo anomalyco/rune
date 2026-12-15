@@ -1,31 +1,30 @@
-//! Pass-local reuse of shared `Rc<Layout<Ink>>` paragraphs across width and alignment rebreaks,
+//! Pass-local reuse of shared `Rc<BrokenParagraph>` paragraphs across width and alignment rebreaks,
 //! plus plain-row eligibility and per-paragraph line-widget placement helpers for `layout.rs`.
 
 use std::rc::Rc;
 
-use parley::{Alignment, Layout};
+use crate::{Alignment, BrokenParagraph};
 
 use super::super::types::{
     Paragraph, ParagraphLayout, no_wrap_ranges_in, recycle_paragraph_vec, shaped, span_boxes_in,
     span_styles_in, spans_in,
 };
-use crate::atlas::glyph_cache::GlyphCache;
 use crate::layout::cache::Cache;
 use crate::layout::id::LayoutIds;
-use crate::{Block, Family, Flow, Ink, LineLayout, LineWidgetRun, PlacedLineWidget, Span, TextInput};
+use crate::{Block, Family, Flow, LineLayout, LineWidgetRun, PlacedLineWidget, Span, TextInput};
 
 struct RebreakReuseSlot {
     key: u64,
     flow: Flow,
-    src: Rc<Layout<Ink>>,
-    dst: Rc<Layout<Ink>>,
+    src: Rc<BrokenParagraph>,
+    dst: Rc<BrokenParagraph>,
     height: f32,
     widths: [f32; 2],
     base_clean: bool,
 }
 
-/// Four-slot direct-mapped pass-local cache mapping a shared source `Rc<Layout<Ink>>` to its
-/// newly re-broken `Rc<Layout<Ink>>` at the current pass's width and alignment.
+/// Four-slot direct-mapped pass-local cache mapping a shared source `Rc<BrokenParagraph>` to its
+/// newly re-broken `Rc<BrokenParagraph>` at the current pass's width and alignment.
 ///
 /// Both `lookup` and `insert` require `Rc::strong_count(src) > 1` so unique rows never pay probe
 /// work or evict shared templates.
@@ -37,8 +36,8 @@ impl RebreakReuseCache {
         &self,
         key: u64,
         flow: Flow,
-        src: &Rc<Layout<Ink>>,
-    ) -> Option<(Rc<Layout<Ink>>, f32, [f32; 2], bool)> {
+        src: &Rc<BrokenParagraph>,
+    ) -> Option<(Rc<BrokenParagraph>, f32, [f32; 2], bool)> {
         if Rc::strong_count(src) <= 1 {
             return None;
         }
@@ -52,8 +51,8 @@ impl RebreakReuseCache {
         &mut self,
         key: u64,
         flow: Flow,
-        src: &Rc<Layout<Ink>>,
-        dst: &Rc<Layout<Ink>>,
+        src: &Rc<BrokenParagraph>,
+        dst: &Rc<BrokenParagraph>,
         height: f32,
         widths: [f32; 2],
         base_clean: bool,
@@ -74,7 +73,7 @@ impl RebreakReuseCache {
 }
 
 /// Whether paragraph byte range `a..b` has no per-row block, indent, `LineLayout`, pill/isolate,
-/// line-widget, span, box, or no-wrap overrides and may share a pass-local `Rc<Layout<Ink>>`.
+/// line-widget, span, box, or no-wrap overrides and may share a pass-local `Rc<BrokenParagraph>`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn is_plain_shareable_row(
     can_share_blank: bool,
@@ -111,7 +110,7 @@ pub(super) struct ResolvedParaWidgets {
 impl ResolvedParaWidgets {
     pub(super) fn place_interior(
         &self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         py: f32,
         scale: f32,
         placed_widgets: &mut Vec<PlacedLineWidget>,
@@ -156,7 +155,7 @@ impl ResolvedParaWidgets {
 /// Maps a paragraph's [`LineWidgetRun`]s onto visual line indices and aggregates interior line
 /// gaps so wrapped paragraphs can reserve widget height before final placement.
 pub(super) fn resolve_para_widgets(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     para_widgets: &[LineWidgetRun],
     isolates: &[(u32, u32)],
     a: usize,
@@ -201,7 +200,7 @@ pub(super) fn resolve_para_widgets(
 }
 
 /// Source of prior paragraphs for a `lay_out_paragraphs` pass: either a borrowed reference or a
-/// uniquely owned `ParagraphLayout` whose unshared row `Rc<Layout<Ink>>` buffers can be transferred
+/// uniquely owned `ParagraphLayout` whose unshared row `Rc<BrokenParagraph>` buffers can be transferred
 /// and re-broken in place across width or alignment changes.
 pub(super) enum RebreakSource<'a> {
     Borrowed {
@@ -210,7 +209,7 @@ pub(super) enum RebreakSource<'a> {
     Owned {
         header: Box<ParagraphLayout>,
         old_vec: Vec<Paragraph>,
-        empty: Option<Rc<Layout<Ink>>>,
+        empty: Option<Rc<BrokenParagraph>>,
     },
 }
 
@@ -241,8 +240,8 @@ impl<'a> RebreakSource<'a> {
         }
     }
 
-    /// Takes a uniquely owned shaped row `Rc<Layout<Ink>>` out of `old_vec[oi]` for in-place
-    /// re-breaking, swapping in a lazily allocated empty sentinel and dropping `GlyphCache` weak
+    /// Takes a uniquely owned shaped row `Rc<BrokenParagraph>` out of `old_vec[oi]` for in-place
+    /// re-breaking, swapping in a lazily allocated empty sentinel and dropping stale
     /// handles so `Rc::make_mut` mutates in place without stale-glyph replay.
     ///
     /// Returns `None` when borrowed or when `Rc::strong_count > 1`, leaving shared templates and
@@ -251,8 +250,7 @@ impl<'a> RebreakSource<'a> {
     pub(super) fn take_unique_layout(
         &mut self,
         oi: usize,
-        glyph_cache: &mut GlyphCache,
-    ) -> Option<Rc<Layout<Ink>>> {
+    ) -> Option<Rc<BrokenParagraph>> {
         let Self::Owned { old_vec, empty, .. } = self else {
             return None;
         };
@@ -260,10 +258,9 @@ impl<'a> RebreakSource<'a> {
         if !p.is_shaped() || Rc::strong_count(&p.layout) != 1 {
             return None;
         }
-        let sentinel = Rc::clone(empty.get_or_insert_with(|| Rc::new(Layout::default())));
+        let sentinel = Rc::clone(empty.get_or_insert_with(|| Rc::new(BrokenParagraph::default())));
         let taken = std::mem::replace(&mut p.layout, sentinel);
         p.set_shaped(false);
-        glyph_cache.forget(&taken);
         Some(taken)
     }
 
@@ -271,16 +268,12 @@ impl<'a> RebreakSource<'a> {
     /// `header`, and returns `old_vec` to the paragraph-vec pool.
     pub(super) fn finish(
         self,
-        layouts: &mut Cache<Rc<Layout<Ink>>>,
+        layouts: &mut Cache<Rc<BrokenParagraph>>,
         layout_ids: &mut LayoutIds,
-        glyph_cache: &mut GlyphCache,
     ) {
         if let Self::Owned { header, mut old_vec, empty } = self {
             for p in old_vec.drain(..) {
                 if p.is_shaped() && Rc::strong_count(&p.layout) == 1 {
-                    if p.start < p.end {
-                        glyph_cache.retire_superseded(&p.layout);
-                    }
                     layouts.recycle_owned_layout(p.layout, layout_ids);
                 }
             }

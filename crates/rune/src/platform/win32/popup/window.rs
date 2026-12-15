@@ -4,7 +4,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, POINT};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -18,7 +17,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
-use windows_sys::Win32::UI::Shell::{RemoveWindowSubclass, SetWindowSubclass};
+use winit::platform::windows::{add_hwnd_popup_parent_hook, remove_hwnd_popup_parent_hook};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_DROPSHADOW, CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
     GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOP, IDC_ARROW, IsIconic, IsWindow,
@@ -30,19 +29,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::platform::win32::backdrop::DWMNCRP_DISABLED;
 
 use super::geometry::{MonitorWorkArea, PhysicalRect};
-use super::input::{
-    ParentSubclassState, PopupWindowData, Win32EventInbox, parent_subclass_proc, popup_wnd_proc,
-};
+use super::input::{ParentHook, ParentSubclassState, PopupWindowData, Win32EventInbox, popup_wnd_proc};
 use super::machine::{PopupDwmChrome, PopupWindowChrome};
 
 /// `DWMWA_WINDOW_CORNER_PREFERENCE` (`dwmapi.h`, Windows 11 Build 22000+).
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 /// `DWMWCP_ROUNDSMALL` (`dwmapi.h`, small 4px corner radius for popups/menus).
 const DWMWCP_ROUNDSMALL: i32 = 3;
-
-/// Monotonic per-guard subclass ID allocator so multiple `PopupHost` instances on the same parent
-/// `HWND` never collide on `SetWindowSubclass` / `RemoveWindowSubclass`.
-static NEXT_SUBCLASS_ID: AtomicUsize = AtomicUsize::new(0x524E_5050);
 
 /// Read-only Win32 thread ownership check for a candidate parent `HWND`.
 #[allow(unsafe_code)]
@@ -319,54 +312,28 @@ pub(super) fn destroy_popup_hwnd(hwnd: HWND) {
     }
 }
 
-/// RAII subclass installed on the bound parent `HWND` to observe input serials, outside clicks,
-/// parent move/minimize/deactivate/close, and keyboard navigation for grabbed popups.
-///
-/// Each install allocates a unique `subclass_id` and tracks `state.installed` (cleared on
-/// `WM_NCDESTROY`) so multiple `PopupHost` instances on one `HWND` never collide and `Drop` can
-/// never detach a recycled `HWND`'s subclass or double-free the subclass `Rc`.
+/// RAII `RuneWndProc` popup parent hook guard installed on the bound parent `HWND` to observe
+/// input serials, outside clicks, parent move/minimize/deactivate/close, and grabbed-popup keys.
 pub(super) struct ParentSubclassGuard {
     hwnd: HWND,
-    subclass_id: usize,
+    token: u64,
     state: Rc<ParentSubclassState>,
-    raw_ptr: *const ParentSubclassState,
 }
 
 impl ParentSubclassGuard {
-    #[allow(unsafe_code)]
     pub(super) fn install(parent_hwnd: HWND, inbox: Rc<Win32EventInbox>) -> Option<Self> {
         if parent_hwnd.is_null() || !is_hwnd_on_current_thread(parent_hwnd) {
             return None;
         }
-        let subclass_id = NEXT_SUBCLASS_ID.fetch_add(1, Ordering::Relaxed);
         let state = Rc::new(ParentSubclassState {
-            installed: Cell::new(false),
+            installed: Cell::new(true),
             inbox,
         });
-        let raw_ptr = Rc::into_raw(Rc::clone(&state));
-        // SAFETY: `raw_ptr` is reclaimed exactly once, either by `Drop` or by `WM_NCDESTROY`,
-        // gated on `state.installed` so a destroyed/recycled `HWND` is never detached twice.
-        let ok = unsafe {
-            SetWindowSubclass(
-                parent_hwnd,
-                Some(parent_subclass_proc),
-                subclass_id,
-                raw_ptr as usize,
-            )
-        };
-        if ok == 0 {
-            // SAFETY: subclass installation failed, so reclaim the `Rc` created above.
-            unsafe {
-                drop(Rc::from_raw(raw_ptr));
-            }
-            return None;
-        }
-        state.installed.set(true);
+        let token = add_hwnd_popup_parent_hook(parent_hwnd as isize, Rc::new(ParentHook(Rc::clone(&state))))?;
         Some(Self {
             hwnd: parent_hwnd,
-            subclass_id,
+            token,
             state,
-            raw_ptr,
         })
     }
 
@@ -376,7 +343,7 @@ impl ParentSubclassGuard {
 
     #[cfg(test)]
     pub(super) fn subclass_id(&self) -> usize {
-        self.subclass_id
+        self.token as usize
     }
 
     #[cfg(test)]
@@ -386,21 +353,9 @@ impl ParentSubclassGuard {
 }
 
 impl Drop for ParentSubclassGuard {
-    #[allow(unsafe_code)]
     fn drop(&mut self) {
-        if !self.state.installed.replace(false) {
-            return;
-        }
-        // SAFETY: `state.installed` was still `true`, proving `WM_NCDESTROY` has not run for this
-        // `HWND` (ruling out a recycled handle). Removing the subclass reclaims the exact `Rc`
-        // handed to `SetWindowSubclass`.
-        unsafe {
-            if IsWindow(self.hwnd) != 0
-                && RemoveWindowSubclass(self.hwnd, Some(parent_subclass_proc), self.subclass_id)
-                    != 0
-            {
-                drop(Rc::from_raw(self.raw_ptr));
-            }
+        if self.state.installed.replace(false) {
+            let _ = remove_hwnd_popup_parent_hook(self.hwnd as isize, self.token);
         }
     }
 }

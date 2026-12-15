@@ -34,8 +34,12 @@ impl Dispatch<WlTouch, TouchData> for WaylandState {
         _qh: &QueueHandle<Self>,
     ) {
         let seat_id = data.seat.id();
+        let seat_global = state.seats.get(&seat_id).map(|s| s.global_name);
         match event {
             wl_touch::Event::Down { serial, surface, id, x, y, .. } => {
+                if let Some(seat_name) = seat_global {
+                    state.serial_tracker.lock().unwrap().on_touch_down(seat_name, surface.id().protocol_id(), serial);
+                }
                 let window_id = make_window_id(&surface);
                 let Some(win) = state.windows.get(&window_id) else {
                     return;

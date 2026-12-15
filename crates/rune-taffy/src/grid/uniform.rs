@@ -15,6 +15,8 @@
 
 #![forbid(unsafe_code)]
 
+mod incremental;
+
 use taffy::CacheTree;
 use taffy::geometry::{Line, Point, Rect, Size};
 use taffy::style::{
@@ -29,15 +31,16 @@ use taffy::util::MaybeMath;
 
 use crate::scratch::compute_scrollable_overflow_contribution;
 use crate::store::{
-    ChildPlacementStyle, MAX_UNIFORM_GRID_DIRTY, OverflowEdges, UniformDirtyEvent,
-    UniformDirtyState, UniformGridCache, UniformGridSig, align_uniform_item_axis,
-    compute_uniform_track_offsets, fixed_track_length, inspect_uniform_explicit_axis,
-    non_neg_length, rect_bits, uniform_track_sum, validate_uniform_child,
+    ChildPlacementStyle, OverflowEdges, UniformDirtyState, UniformGridCache, UniformGridSig,
+    align_uniform_item_axis_pair, compute_uniform_track_offsets, fixed_track_length,
+    inspect_uniform_explicit_axis, non_neg_length, rect_bits, uniform_track_sum,
+    validate_uniform_child,
 };
 use crate::style::CompactStyle;
 use crate::view::LayoutStoreView;
 
-use super::MAX_FAST_GRID_TRACKS;
+use super::{MAX_FAST_GRID_TRACKS, grid_child_baseline_offset};
+use incremental::{IncrementalOutcome, try_incremental_uniform_grid};
 
 #[cfg(test)]
 thread_local! {
@@ -226,7 +229,7 @@ where
         view.compute_child_layout(child, child_input)
     };
 
-    let x = align_uniform_item_axis(
+    let (x, _) = align_uniform_item_axis_pair(
         Line {
             start: col_left,
             end: col_right,
@@ -237,7 +240,7 @@ where
         ps.inset_h,
         ps.margin.horizontal_components(),
     );
-    let y = align_uniform_item_axis(
+    let (y, y_without_rel) = align_uniform_item_axis_pair(
         Line {
             start: row_top,
             end: row_bottom,
@@ -295,7 +298,8 @@ where
         ps.contain,
         ctx.is_scroll_container,
     );
-    (y, ps.item_h, contrib, item_cands)
+    let baseline = grid_child_baseline_offset(layout_output.baselines.first, ps.item_h, ps.overflow.y);
+    (y_without_rel, baseline, contrib, item_cands)
 }
 
 #[inline]
@@ -417,162 +421,6 @@ fn compute_uniform_size_output(
         ));
     }
     Some((initial_col_sum, initial_row_sum, container_border_box, None))
-}
-
-enum IncrementalOutcome {
-    Done(LayoutOutput),
-    NonUniform,
-    FallbackFull,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_incremental_uniform_grid<F>(
-    view: &mut LayoutStoreView<'_, F>,
-    node: NodeId,
-    ctx: &UniformGridCtx,
-    cols: usize,
-    rows: usize,
-    child_count: usize,
-    col_w: f32,
-    col_gap: f32,
-    row_gap: f32,
-    row_spec: UniformRowSpec,
-) -> IncrementalOutcome
-where
-    F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
-{
-    let node_key = u64::from(node);
-    let Some(cached_ref) = view.store.uniform_grids.get(&node_key) else {
-        return IncrementalOutcome::FallbackFull;
-    };
-    let (expected_auto, expected_row_h) = match row_spec {
-        UniformRowSpec::Fixed { row_h, .. } => (false, row_h.to_bits()),
-        UniformRowSpec::AutoFromItems => (true, cached_ref.sig.row_h),
-    };
-    if cached_ref.sig.cols != cols
-        || cached_ref.sig.rows != rows
-        || cached_ref.sig.child_count != child_count
-        || cached_ref.sig.col_w != col_w.to_bits()
-        || cached_ref.sig.col_gap != col_gap.to_bits()
-        || cached_ref.sig.row_gap != row_gap.to_bits()
-        || cached_ref.sig.rows_are_auto != expected_auto
-        || cached_ref.sig.row_h != expected_row_h
-        || cached_ref.sig.align_items != ctx.align_items
-    {
-        return IncrementalOutcome::FallbackFull;
-    }
-    let Some(dirty_slice) = cached_ref.dirty.dirty_slice() else {
-        return IncrementalOutcome::FallbackFull;
-    };
-    let dirty_len = dirty_slice.len();
-    let mut dirty_indices = [0u32; MAX_UNIFORM_GRID_DIRTY];
-    dirty_indices[..dirty_len].copy_from_slice(dirty_slice);
-    let row_h = f32::from_bits(cached_ref.sig.row_h);
-    let rows_are_auto = cached_ref.sig.rows_are_auto;
-    if ctx.inputs.run_mode == RunMode::PerformLayout
-        && cached_ref.sig
-            != build_uniform_sig(
-                ctx,
-                cols,
-                rows,
-                child_count,
-                col_w,
-                row_h,
-                col_gap,
-                row_gap,
-                rows_are_auto,
-            )
-    {
-        return IncrementalOutcome::FallbackFull;
-    }
-
-    for &ord in &dirty_indices[..dirty_len] {
-        let order = ord as usize;
-        if order >= child_count {
-            return IncrementalOutcome::FallbackFull;
-        }
-        let child = view.get_child_id(node, order);
-        let cs = view.get_grid_child_style(child);
-        let Some(eff_h) = validate_child_counted(&cs, ctx.align_items) else {
-            return IncrementalOutcome::NonUniform;
-        };
-        if rows_are_auto && eff_h.to_bits() != row_h.to_bits() {
-            return if child_count == 1 {
-                IncrementalOutcome::FallbackFull
-            } else {
-                IncrementalOutcome::NonUniform
-            };
-        }
-    }
-
-    if ctx.inputs.run_mode == RunMode::ComputeSize {
-        let Some((_, _, _, Some(out))) = compute_uniform_size_output(
-            ctx,
-            cols,
-            rows,
-            col_w,
-            row_h,
-            col_gap,
-            row_gap,
-            rows_are_auto,
-        ) else {
-            return IncrementalOutcome::NonUniform;
-        };
-        #[cfg(test)]
-        UNIFORM_GRID_INCREMENTAL_HITS.with(|c| c.set(c.get().wrapping_add(1)));
-        return IncrementalOutcome::Done(out);
-    }
-
-    debug_assert!(!view.in_whole_rows_col);
-    let Some(mut cached) = view.store.uniform_grids.remove(&node_key) else {
-        return IncrementalOutcome::FallbackFull;
-    };
-    let mut dirty_contribs = [(0u32, Rect::ZERO); MAX_UNIFORM_GRID_DIRTY];
-    for (slot_idx, &ord) in dirty_indices[..dirty_len].iter().enumerate() {
-        let order = ord as usize;
-        let col_left = cached.col_offsets[order % cols];
-        let row_top = cached.row_offsets[order / cols];
-        let child = view.get_child_id(node, order);
-        let (y, item_h, contrib, item_cands) = place_uniform_child(
-            view,
-            ctx,
-            order,
-            child,
-            col_left,
-            col_left + col_w,
-            row_top,
-            row_top + row_h,
-        );
-        if !item_cands.is_empty() {
-            return IncrementalOutcome::NonUniform;
-        }
-        if order == 0 {
-            cached.first_y = y;
-            cached.first_h = item_h;
-        }
-        dirty_contribs[slot_idx] = (ord, contrib);
-    }
-    if !cached
-        .overflow
-        .apply_incremental(&dirty_contribs[..dirty_len])
-    {
-        return IncrementalOutcome::FallbackFull;
-    }
-    cached.dirty.step(UniformDirtyEvent::Solved);
-    let out = finish_uniform_output(
-        view,
-        node,
-        ctx,
-        cached.container_border_box,
-        cached.overflow.rect,
-        cached.first_y,
-        cached.first_h,
-        OofCandidates::new(),
-    );
-    view.store.uniform_grids.insert(node_key, cached);
-    #[cfg(test)]
-    UNIFORM_GRID_INCREMENTAL_HITS.with(|c| c.set(c.get().wrapping_add(1)));
-    IncrementalOutcome::Done(out)
 }
 
 pub(super) fn try_compute_uniform_grid<F>(
@@ -832,3 +680,7 @@ mod uniform_tests;
 #[cfg(test)]
 #[path = "uniform_odirty_tests.rs"]
 mod uniform_odirty_tests;
+
+#[cfg(test)]
+#[path = "baseline_tests.rs"]
+mod baseline_tests;

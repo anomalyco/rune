@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
-use parley::{FontFamilyName, PositionedLayoutItem};
+use crate::fonts::css::FontFamilyName;
+use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 
 use super::{
@@ -45,9 +46,9 @@ fn layout_glyph_runs(
     let mut runs = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 let ids: Vec<u32> = gr.glyphs().map(|g| g.id).collect();
-                let ptr = gr.run().font().data.as_ref().as_ptr();
+                let ptr = gr.run().font().blob.as_ref().as_ptr();
                 runs.push((ids, ptr));
             }
         }

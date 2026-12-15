@@ -102,7 +102,6 @@ fn stationary_88k_hex_arrow_hits_and_96k_typing_stay_under_256_quads() {
     cached.frame(0.0);
     uncached.frame(0.0);
 
-    assert_eq!(cached.text.glyph_cache.len(), 0);
     assert!(cached.paint.glyph_scratch.len() > 0 && cached.paint.glyph_scratch.len() < 256);
     assert_eq!(cached.paint.quad_inst_scratch.len(), 0);
     assert_eq!(cached.paint.text_quads.len(), 1);
@@ -239,8 +238,8 @@ fn windowed_entry_unit_matrix_rejects_unsafe_and_preserves_unwindowed_donor() {
     if let Some(line) = mono_layout.get(0) {
         let mut shifted_pen: Option<(f32, f32)> = None;
         for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-            let shift_x = crate::text::mono_center_shift_px(gr.style().brush.0, gr.run().font_size());
+            let crate::text::PositionedItem::GlyphRun(gr) = item else { continue };
+            let shift_x = gr.mono_shift_px();
             if shift_x != 0.0 {
                 if let Some(g) = gr.glyphs().next() {
                     shifted_pen = Some((gr.offset() + g.x + shift_x, shift_x));

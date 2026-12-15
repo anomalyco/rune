@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::io;
 use std::mem;
 use std::num::NonZeroIsize;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
@@ -61,6 +62,7 @@ use super::event_loop::{DESTROY_MSG_ID, EventLoopThreadExecutor, Win32ActiveLoop
 use super::fullscreen::{
     apply_fullscreen_transition, restore_exclusive_display_mode, set_skip_taskbar,
 };
+use super::hooks::{WindowHooks, register_live_window};
 use super::icon::{IconType, SelectedCursor, WinIcon, create_custom_cursor, unset_for_window};
 use super::ime::ImeContext;
 use super::keyboard::KeyEventBuilder;
@@ -159,9 +161,12 @@ impl Win32Window {
     pub(crate) fn hwnd(&self) -> HWND { self.window.raw() }
 
     #[inline]
-    fn window_state_lock(&self) -> MutexGuard<'_, WindowState> { self.window_state.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub(crate) fn is_destroyed(&self) -> bool { self.destroyed.load(Ordering::Acquire) }
+    #[inline] pub(crate) fn in_event_loop_thread(&self) -> bool { self.thread_executor.in_event_loop_thread() }
+    #[inline] pub(crate) fn set_aspect_ratio_state(&self, ratio: Option<(f32, f32)>) { self.window_state_lock().content_aspect_ratio = ratio; }
+    #[inline] pub(crate) fn window_state_lock(&self) -> MutexGuard<'_, WindowState> { self.window_state.lock().unwrap_or_else(|e| e.into_inner()) }
 
-    fn update_flags(&self, mut f: impl FnMut(&mut WindowFlags) + Send + 'static) {
+    pub(crate) fn update_flags(&self, mut f: impl FnMut(&mut WindowFlags) + Send + 'static) {
         let window = self.window;
         let state = Arc::clone(&self.window_state);
         self.thread_executor.execute_in_thread(move || {
@@ -532,8 +537,7 @@ impl PlatformWindow for Win32Window {
             return Err(ExternalError::Os(OsError::new(io::Error::last_os_error().to_string())));
         }
         // SAFETY: sets cursor position in virtual desktop coordinates.
-        unsafe { SetCursorPos(pt.x, pt.y) }
-            .map_err(|err| ExternalError::Os(OsError::new(err.to_string())))
+        unsafe { SetCursorPos(pt.x, pt.y) }.map_err(|e| ExternalError::Os(OsError::new(e.to_string())))
     }
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), ExternalError> {
         if self.destroyed.load(Ordering::Acquire) { return Err(ExternalError::Ignored); }
@@ -627,22 +631,12 @@ impl PlatformWindow for Win32Window {
             unsafe { set_skip_taskbar(window.raw(), skip) };
         });
     }
-    fn windows_set_undecorated_shadow(&self, shadow: bool) {
-        self.update_flags(move |f| f.set(WindowFlags::MARKER_UNDECORATED_SHADOW, shadow));
-    }
-    fn windows_set_system_backdrop(&self, backdrop_type: BackdropType) {
-        self.set_dwm_attr(DWMWA_SYSTEMBACKDROP_TYPE, &DWM_SYSTEMBACKDROP_TYPE(backdrop_type as i32));
-    }
-    fn windows_set_border_color(&self, color: Option<WinColor>) {
-        self.set_dwm_attr(DWMWA_BORDER_COLOR, &color.unwrap_or(WinColor::NONE).0);
-    }
-    fn windows_set_title_background_color(&self, color: Option<WinColor>) {
-        self.set_dwm_attr(DWMWA_CAPTION_COLOR, &color.unwrap_or(WinColor::NONE).0);
-    }
+    fn windows_set_undecorated_shadow(&self, shadow: bool) { self.update_flags(move |f| f.set(WindowFlags::MARKER_UNDECORATED_SHADOW, shadow)); }
+    fn windows_set_system_backdrop(&self, backdrop_type: BackdropType) { self.set_dwm_attr(DWMWA_SYSTEMBACKDROP_TYPE, &DWM_SYSTEMBACKDROP_TYPE(backdrop_type as i32)); }
+    fn windows_set_border_color(&self, color: Option<WinColor>) { self.set_dwm_attr(DWMWA_BORDER_COLOR, &color.unwrap_or(WinColor::NONE).0); }
+    fn windows_set_title_background_color(&self, color: Option<WinColor>) { self.set_dwm_attr(DWMWA_CAPTION_COLOR, &color.unwrap_or(WinColor::NONE).0); }
     fn windows_set_title_text_color(&self, color: WinColor) { self.set_dwm_attr(DWMWA_TEXT_COLOR, &color.0); }
-    fn windows_set_corner_preference(&self, preference: CornerPreference) {
-        self.set_dwm_attr(DWMWA_WINDOW_CORNER_PREFERENCE, &DWM_WINDOW_CORNER_PREFERENCE(preference as i32));
-    }
+    fn windows_set_corner_preference(&self, preference: CornerPreference) { self.set_dwm_attr(DWMWA_WINDOW_CORNER_PREFERENCE, &DWM_WINDOW_CORNER_PREFERENCE(preference as i32)); }
 }
 
 /// Stack-allocated creation context threaded through `CreateWindowExW` into `WM_NCCREATE`/`WM_CREATE`.
@@ -692,6 +686,7 @@ impl InitData<'_> {
                 destroyed,
                 event_loop_runner: self.event_loop.runner_shared.clone(),
                 key_event_builder: KeyEventBuilder::default(),
+                hooks: WindowHooks::default(),
                 userdata_removed: Cell::new(false),
                 recurse_depth: Cell::new(0),
             };
@@ -699,7 +694,11 @@ impl InitData<'_> {
         });
         res.map(|(win, userdata)| {
             self.window = Some(win);
-            Box::into_raw(Box::new(userdata)).expose_provenance() as isize
+            let raw = Box::into_raw(Box::new(userdata));
+            if let Some(nn) = NonNull::new(raw) {
+                register_live_window(window, nn);
+            }
+            raw.expose_provenance() as isize
         })
     }
 
@@ -740,7 +739,7 @@ impl InitData<'_> {
     }
 }
 
-unsafe fn register_window_class(class_name: &[u16]) {
+pub(crate) unsafe fn register_window_class(class_name: &[u16]) {
     let wc = WNDCLASSEXW {
         cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
@@ -755,33 +754,24 @@ unsafe fn register_window_class(class_name: &[u16]) {
 
 /// Brings `handle` to foreground via `AllowSetForegroundWindow` + `SetForegroundWindow`.
 pub(crate) unsafe fn force_window_active(handle: HWND) {
-    // SAFETY: permits the current process to move foreground focus without synthetic Alt keys.
-    if unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) }.is_ok() {
-        // SAFETY: brings `handle` to the foreground.
-        crate::win32::ignore(unsafe { SetForegroundWindow(handle) });
-    }
+    // SAFETY: permits current process to move foreground focus without synthetic Alt keys.
+    if unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) }.is_ok() { crate::win32::ignore(unsafe { SetForegroundWindow(handle) }); }
 }
 
 fn client_inner_size(hwnd: HWND) -> PhysicalSize<u32> {
-    let mut rect = RECT::default();
+    let mut r = RECT::default();
     // SAFETY: queries client dimensions of `hwnd`.
-    if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
-        PhysicalSize::new((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32)
-    } else {
-        PhysicalSize::new(0, 0)
-    }
+    if unsafe { GetClientRect(hwnd, &mut r) }.is_ok() {
+        PhysicalSize::new((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
+    } else { PhysicalSize::new(0, 0) }
 }
-
 fn apply_cursor_grab(state: &Mutex<WindowState>, hwnd: HWND, mode: CursorGrabMode) -> Result<(), ExternalError> {
     MouseProperties::set_cursor_flags_unlocked(state, hwnd, |f| {
         f.set(CursorFlags::GRABBED, mode != CursorGrabMode::None);
         f.set(CursorFlags::LOCKED, mode == CursorGrabMode::Locked);
-    })
-    .map_err(|err| ExternalError::Os(OsError::new(err.to_string())))
+    }).map_err(|err| ExternalError::Os(OsError::new(err.to_string())))
 }
-
 /// Packs signed 16-bit screen `(x, y)` coordinates by value into a Win32 `LPARAM`.
-#[inline]
-pub(crate) fn pack_points(points: POINTS) -> LPARAM {
+#[inline] pub(crate) fn pack_points(points: POINTS) -> LPARAM {
     LPARAM((u32::from(points.x as u16) | (u32::from(points.y as u16) << 16)) as isize)
 }

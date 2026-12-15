@@ -1,0 +1,1 @@
+- Add `rune_image::encode_png_rgba8` (re-exported as `rune::encode_png_rgba8`) to encode in-memory straight-alpha sRGB RGBA8 pixels directly as PNG with an `sRGB` (Perceptual) chunk and checked allocation bounds without requiring an `ImageCache` (#7800).

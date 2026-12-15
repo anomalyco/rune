@@ -57,17 +57,13 @@ impl<'a, T> WriteOnly<'a, [T]> {
     }
 }
 
-static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Allocates a process-unique monotonic non-zero device identity (`Device::identity()` / `key()`).
+/// Allocates a process-unique monotonic non-zero device identity (`Device::identity()` / `key()`),
+/// sharing the global `DeviceKey::next()` counter so WebGPU and Noop devices never collide.
 #[inline]
 pub fn next_device_identity() -> NonZeroU64 {
-    loop {
-        if let Some(nz) = NonZeroU64::new(NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed)) {
-            return nz;
-        }
-    }
+    crate::types::DeviceKey::next().0
 }
 
 /// Allocates a process-unique monotonic non-zero encoder ID for `CommandEncoder: Hash`.

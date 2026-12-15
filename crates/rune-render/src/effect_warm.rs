@@ -85,7 +85,7 @@ impl WarmedEffects {
     }
 
     /// Takes in what the worker handed over for one more effect or secondary pass.
-    fn merge(&mut self, part: WarmedEffects) {
+    pub(crate) fn merge(&mut self, part: WarmedEffects) {
         self.reported |= part.reported;
         if part.isolation.is_some() { self.isolation = part.isolation; }
         if part.plus_lighter.is_some() { self.plus_lighter = part.plus_lighter; }
@@ -100,7 +100,7 @@ impl WarmedEffects {
     }
 
     /// Drops what the renderer built itself meanwhile.
-    fn prune(&mut self, built: PrewarmEffects, blur_atlas: bool) {
+    pub(crate) fn prune(&mut self, built: PrewarmEffects, blur_atlas: bool) {
         if built.contains(PrewarmEffects::ISOLATION) { self.isolation = None; }
         if built.contains(PrewarmEffects::PLUS_LIGHTER) { self.plus_lighter = None; }
         if built.contains(PrewarmEffects::LAYER_BLUR) { self.layer_blur = None; }

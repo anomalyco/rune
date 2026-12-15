@@ -16,6 +16,7 @@ pub(super) struct SharedFrameConfig<S: 'static> {
     pub(super) present_mode: Option<rune_gpu::PresentMode>,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
+    pub(super) rest_after: std::time::Duration,
     pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) on_frame_presented: Option<crate::frame::presented::OnFramePresented>,
@@ -40,6 +41,11 @@ pub(super) fn take_shared_frame_config<S: 'static>(
     };
     let ambient_period = spec.ambient_period.unwrap_or(defaults.ambient_period);
     let unfocused_period = spec.unfocused_period.unwrap_or(defaults.unfocused_period);
+    let rest_after = spec
+        .options
+        .rest_after_override()
+        .or(spec.rest_after)
+        .unwrap_or(defaults.rest_after);
     let on_frame_drawn = spec
         .on_frame_drawn
         .take()
@@ -77,6 +83,7 @@ pub(super) fn take_shared_frame_config<S: 'static>(
         present_mode,
         ambient_period,
         unfocused_period,
+        rest_after,
         on_frame_drawn,
         on_frame_encoded,
         on_frame_presented,
@@ -116,6 +123,7 @@ impl Host {
             present_mode,
             ambient_period,
             unfocused_period,
+            rest_after,
             on_frame_drawn,
             on_frame_encoded,
             on_frame_presented,
@@ -161,6 +169,7 @@ impl Host {
             chrome,
             titlebar,
             color_scheme,
+            inhibit_shortcuts,
             window_backdrop,
             resize_anchor,
             aspect_ratio,
@@ -261,12 +270,14 @@ impl Host {
                 linux_window,
                 exclude_from_capture: None,
                 keep_awake: false,
+                inhibit_shortcuts,
                 system_chrome: crate::SystemChrome::default(),
                 color_scheme,
                 window_backdrop,
                 resize_anchor,
                 aspect_ratio,
                 frame_latency: None,
+                rest_after,
                 wide_color: false,
                 wide_color_blend: crate::WideColorBlend::Linear,
                 wide_color_depth: crate::WideColorDepth::Float16,

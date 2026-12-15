@@ -308,7 +308,7 @@ impl Clone for TextStr {
         match self {
             Self::Static(s) => Self::Static(s),
             Self::Shared(rc) => Self::Shared(Rc::clone(rc)),
-            Self::Owned(b) => Self::Owned(b.clone()),
+            Self::Owned(b) => Self::Owned(crate::el::pool::alloc_exact_boxed_str(b)),
             Self::Inline(inline) => Self::Inline(inline.clone()),
         }
     }

@@ -46,6 +46,10 @@ pub enum Dx12BindingResource<'a> {
     TextureViewArray(&'a [&'a Dx12TextureView]),
     Sampler(&'a Dx12Sampler),
     SamplerArray(&'a [&'a Dx12Sampler]),
+    ExternalTexture {
+        planes: [&'a Dx12TextureView; 3],
+        params: &'a Dx12Buffer,
+    },
 }
 
 /// One binding entry for [`Dx12BindGroupDescriptor`].
@@ -294,6 +298,39 @@ impl Dx12BindGroup {
                             &mut buffers_to_bind, &mut keep_buffers, *ty, *has_dynamic_offset, bb,
                         )?;
                     }
+                }
+                (
+                    types::BindingType::ExternalTexture,
+                    Dx12BindingResource::ExternalTexture { planes, params },
+                ) if expected_count == 1 => {
+                    for tv in planes {
+                        let srv = tv.srv().ok_or_else(|| {
+                            Dx12Error::InvalidArgument("external texture plane lacks SRV".into())
+                        })?;
+                        cpu_handles.push(srv);
+                        views_to_bind.push((
+                            (*tv).clone(),
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        ));
+                        keep_views.push((*tv).clone());
+                    }
+                    let params_binding = Dx12BufferBinding {
+                        buffer: params,
+                        offset: 0,
+                        size: Some(params.size()),
+                    };
+                    push_buffer_descriptor(
+                        device,
+                        &mut temp,
+                        &mut cpu_handles,
+                        &mut dynamic_buffers,
+                        &mut buffers_to_bind,
+                        &mut keep_buffers,
+                        types::BufferBindingType::Uniform,
+                        false,
+                        &params_binding,
+                    )?;
                 }
                 (types::BindingType::Texture { .. }, Dx12BindingResource::TextureView(tv))
                     if expected_count == 1 =>

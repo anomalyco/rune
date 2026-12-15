@@ -1,8 +1,71 @@
 //! Collapsed highlight caret fills and editing/browse caret emission for [`Runtime::frame_snapshot`].
 
-use super::field::{SnapshotCaret, SnapshotCarets};
 use super::super::*;
 use super::super::super::*;
+
+/// Snapshot-local caret geometry plus logical text-cell anchor metadata.
+#[derive(Clone, Copy)]
+pub(super) struct SnapshotCaret {
+    pub(super) rect: [f32; 4],
+    pub(super) line_index: Option<usize>,
+    pub(super) byte_offset: Option<usize>,
+    pub(super) anchor_x: Option<f32>,
+}
+
+/// Snapshot-local primary/browse and secondary carets collected for one text node (zero growth on
+/// live GPU `PaintState::extra_carets_scratch`).
+#[derive(Default)]
+pub(super) struct SnapshotCarets {
+    pub(super) primary: Option<SnapshotCaret>,
+    pub(super) secondary: Vec<SnapshotCaret>,
+}
+
+#[inline]
+pub(super) fn flow_snapshot_caret(
+    flow: crate::text::TextFlow<'_>,
+    rect: [f32; 4],
+    drawn_byte: usize,
+    affinity: crate::text::Affinity,
+    origin_x: f32,
+    tk: f32,
+    inv_s: f32,
+) -> SnapshotCaret {
+    SnapshotCaret {
+        rect,
+        line_index: Some(flow.visual_line(drawn_byte, affinity).0),
+        byte_offset: Some(drawn_byte),
+        anchor_x: Some((origin_x + flow.caret(drawn_byte, affinity, 0.0).x0 * tk) * inv_s),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn geometry_snapshot_caret(
+    g: &[crate::el::TextGeometryLine],
+    content: &str,
+    drawn_byte: usize,
+    affinity: crate::text::Affinity,
+    fallback_rect: Option<[f32; 4]>,
+    style: Option<crate::CaretStyle>,
+    r: [f32; 4],
+    tk: f32,
+    s: f32,
+    inv_s: f32,
+) -> Option<SnapshotCaret> {
+    let resolved = crate::el::TextGeometryLine::caret_with_affinity(g, content, drawn_byte, affinity);
+    let rect = match resolved {
+        Some((_, c)) => crate::runtime::paint::helpers::geometry_caret_pixel_rect(r, c, tk, s, style),
+        None => fallback_rect?,
+    };
+    Some(SnapshotCaret {
+        rect,
+        line_index: resolved
+            .map(|(li, _)| li)
+            .or_else(|| crate::el::TextGeometryLine::visual_line(g, content, drawn_byte, affinity).map(|(li, _)| li)),
+        byte_offset: Some(drawn_byte),
+        anchor_x: resolved.map(|(_, c)| (r[0] + c[0] * tk * s) * inv_s),
+    })
+}
 
 impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]

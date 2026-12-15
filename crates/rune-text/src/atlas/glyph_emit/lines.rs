@@ -5,7 +5,7 @@ use std::ops::Range;
 use super::{Face, line_glyph_bytes};
 use crate::*;
 
-pub(in crate::atlas) fn first_line_in_band(layout: &Layout<Ink>, band_start: f32) -> usize {
+pub(in crate::atlas) fn first_line_in_band(layout: &BrokenParagraph, band_start: f32) -> usize {
     let mut lo = 0;
     if band_start > 0.0 {
         let mut hi = layout.len();
@@ -24,14 +24,14 @@ pub(in crate::atlas) fn first_line_in_band(layout: &Layout<Ink>, band_start: f32
 /// Returns `true` as soon as the non-hidden glyph count across `lines` exceeds `limit`, using
 /// `GlyphRun::glyphs().size_hint()` as an O(1) fast path per run.
 #[doc(hidden)]
-pub fn band_glyphs_exceed(layout: &Layout<Ink>, lines: Range<usize>, limit: usize) -> bool {
+pub fn band_glyphs_exceed(layout: &BrokenParagraph, lines: Range<usize>, limit: usize) -> bool {
     let end = lines.end.min(layout.len());
     let start = lines.start.min(end);
     let mut total = 0usize;
     for i in start..end {
         let Some(line) = layout.get(i) else { continue };
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             if crate::is_hidden_size(gr.run().font_size()) {
                 continue;
             }
@@ -65,7 +65,7 @@ pub fn band_glyphs_exceed(layout: &Layout<Ink>, lines: Range<usize>, limit: usiz
 /// bounds so the caller falls back cleanly to unculled emission.
 #[doc(hidden)]
 pub fn certified_run_x_limits(
-    glyph_run: &parley::GlyphRun<'_, Ink>,
+    glyph_run: &GlyphRunView<'_>,
     k: f32,
     extra_pad: f32,
     x_band: &Range<f32>,
@@ -75,11 +75,11 @@ pub fn certified_run_x_limits(
         return None;
     }
     let run = glyph_run.run();
-    if run.normalized_coords().iter().any(|c| c.to_bits() != 0) {
+    if run.normalized_coords().iter().any(|&c| c != 0) {
         return None;
     }
     let font = run.font();
-    let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+    let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
     if font_ref.colr().is_ok()
         || font_ref.svg().is_ok()
         || font_ref.cbdt().is_ok()
@@ -106,7 +106,7 @@ pub fn certified_run_x_limits(
     } else {
         0.0
     };
-    let bold_pad = if glyph_run.style().brush.0 & crate::raster::synthetic_bold::SYNTHETIC_BOLD != 0 {
+    let bold_pad = if glyph_run.synth_bold() {
         0.08 * ppem + 2.0
     } else {
         0.0
@@ -120,19 +120,13 @@ pub fn certified_run_x_limits(
 }
 
 impl TextSystem {
-    /// Drops any cached [`GlyphCache`](super::super::glyph_cache::GlyphCache) entry for `layout`
-    /// so partially culled horizontal emission never leaves stale or half-flattened lines behind.
-    #[doc(hidden)]
-    pub fn forget_glyph_cache(&mut self, layout: &Rc<Layout<Ink>>) {
-        self.glyph_cache.forget(layout);
-    }
 
     /// Glyph quads for a cached [`Layout`] with its top-left at `origin` (device px). When
     /// `bytes` is set, each quad carries the byte offset of its cluster. The layout already
     /// holds its scale, so `_scale` is unused; it stays for source compatibility.
     pub fn glyphs_for_layout(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         _scale: f32,
         origin: [f32; 2],
         bytes: bool,
@@ -146,7 +140,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn glyphs_for_layout_scaled(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         origin: [f32; 2],
         k: f32,
         bytes: bool,
@@ -162,7 +156,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn glyphs_in_band(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         origin: [f32; 2],
         k: f32,
         bytes: bool,
@@ -182,7 +176,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn glyphs_in_lines(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         line_range: Range<usize>,
         origin: [f32; 2],
         k: f32,
@@ -199,7 +193,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn glyphs_in_lines_in_x(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         line_range: Range<usize>,
         origin: [f32; 2],
         k: f32,
@@ -217,13 +211,13 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn glyphs_in_lines_with_offsets(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         line_range: Range<usize>,
         origin: [f32; 2],
         k: f32,
         bytes: bool,
         out: &mut Vec<GlyphQuad>,
-        offset: Option<&dyn Fn(&parley::Line<'_, Ink>, u32) -> [f32; 2]>,
+        offset: Option<&dyn Fn(&LineView<'_>, u32) -> [f32; 2]>,
     ) {
         self.emit_lines_inner(layout, line_range, origin, k, bytes, None, out, offset);
     }
@@ -231,14 +225,14 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     fn emit_lines_inner(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         line_range: Range<usize>,
         origin: [f32; 2],
         k: f32,
         bytes: bool,
         x_band: Option<Range<f32>>,
         out: &mut Vec<GlyphQuad>,
-        offset: Option<&dyn Fn(&parley::Line<'_, Ink>, u32) -> [f32; 2]>,
+        offset: Option<&dyn Fn(&LineView<'_>, u32) -> [f32; 2]>,
     ) {
         let glide = self.glide;
         let end = line_range.end.min(layout.len());
@@ -258,13 +252,13 @@ impl TextSystem {
             }
             let mut gi = 0usize;
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+                let PositionedItem::GlyphRun(glyph_run) = item else { continue };
                 if crate::is_hidden_size(glyph_run.run().font_size()) {
                     gi += if need_bytes { glyph_run.glyphs().count() } else { 0 };
                     continue;
                 }
                 let face = Face::of(&glyph_run, &mut coords);
-                let shift_x = crate::layout::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
+                let shift_x = glyph_run.mono_shift_px();
                 let baseline = (origin[1] + face.baseline * k).round();
                 let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
                 let x_limits = x_band.as_ref().and_then(|xb| {
@@ -280,7 +274,7 @@ impl TextSystem {
                 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
                 let platform = crate::fonts::platform_face::is(&face.font);
                 let pen_x = |rel: f32, x: f32| {
-                    if k == 1.0 { origin[0] + rel + (x + shift_x) } else { origin[0] + (rel + (x + shift_x)) * k }
+                    if k == 1.0 { origin[0] + (rel + (x + shift_x)) } else { origin[0] + (rel + (x + shift_x)) * k }
                 };
                 let position = |at: [f32; 2], byte| {
                     let Some(offset) = offset else { return (at, glide) };
@@ -295,25 +289,26 @@ impl TextSystem {
                 };
                 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
                 if self.glyph_effect.is_none() && platform {
-                    let mut pre_rel = glyph_run.offset();
+                    let mut pre_glyphs = glyph_run.positioned_glyphs();
                     let mut pre_reqs: Vec<(u32, f32)> = Vec::new();
-                    for (index, g) in glyph_run.glyphs().enumerate() {
+                    let mut index = 0usize;
+                    while let Some((pre_rel, g)) = pre_glyphs.next_with_pen() {
                         let px = pen_x(pre_rel, g.x);
                         if let Some((xb_lo, xb_hi)) = x_limits
                             && (px < xb_lo || px > xb_hi)
                         {
-                            pre_rel += g.advance;
+                            index += 1;
                             continue;
                         }
                         let byte = table.get(gi + index).copied().unwrap_or(0);
                         let (pen, _) = position([px, baseline], byte);
                         pre_reqs.push((g.id, pen[0]));
-                        pre_rel += g.advance;
+                        index += 1;
                     }
                     self.prewarm_platform_glyphs(&face, k, &pre_reqs);
                 }
-                let mut rel = glyph_run.offset();
-                for g in glyph_run.glyphs() {
+                let mut glyphs = glyph_run.positioned_glyphs();
+                while let Some((rel, g)) = glyphs.next_with_pen() {
                     let px = pen_x(rel, g.x);
                     if let Some((xb_lo, xb_hi)) = x_limits
                         && (px < xb_lo || px > xb_hi)
@@ -322,7 +317,6 @@ impl TextSystem {
                             gi += 1;
                         }
                         mark_y.skip(&glyph_run, g);
-                        rel += g.advance;
                         continue;
                     }
                     let cluster_byte = if need_bytes {
@@ -340,7 +334,6 @@ impl TextSystem {
                         self.glide = motion;
                     }
                     self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
-                    rel += g.advance;
                 }
             }
             debug_assert!(!need_bytes || gi == table.len());

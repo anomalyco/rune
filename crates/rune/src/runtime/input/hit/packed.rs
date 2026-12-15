@@ -23,6 +23,9 @@ pub(super) const HIT_WINDOW_DRAG: u16 = 1 << 6;
 pub(super) const HIT_MAY_BE_SELECTABLE: u16 = 1 << 7;
 /// Node carries `TextFlags::SELECTABLE_CURSOR`; recheck `explicit_cursor` live in `cursor_target`.
 pub(super) const HIT_CHECK_CURSOR: u16 = 1 << 8;
+/// Full-box hit registered for `El::on_hover_offset` on non-selectable linked static text without
+/// its own primary press/drag handler: primary press/hover targeting applies only on `link_at`.
+pub(super) const HIT_LINK_ONLY_PRIMARY: u16 = 1 << 9;
 
 /// Packed `24 B` hit-test entry carrying screen-space rect, resolved node index, baked flags,
 /// and 1-based turn index so upright unslanted point hit queries execute with zero `NodeIndex`
@@ -243,6 +246,25 @@ impl PickGrid {
 impl RuntimeCore {
     /// Bakes `(node_idx, flags, turn_plus_one)` for node `i` while `self.tree.nodes[i]` is hot.
     #[inline]
+    /// Non-selectable static text whose full box was registered for `El::on_hover_offset` while
+    /// carrying inline `Link` spans and no primary press/drag handler of its own: its full box
+    /// receives hover (`top_hover_hit` -> `on_hover_offset`), while primary press/hover targeting
+    /// applies only over its actual links (`link_at`).
+    #[inline]
+    pub(super) fn is_link_only_primary_text(&self, i: usize) -> bool {
+        let n = &self.tree.nodes[i];
+        n.input.is_none()
+            && n.role() != "textbox"
+            && !n.has_primary_handler()
+            && !(n.role() == "button" && n.vis_flags.hit())
+            && n.window_drag() == crate::el::WindowDrag::None
+            && n.handlers.modal.is_none()
+            && !self.is_line_widget_child(i)
+            && n.text().is_some_and(|t| {
+                !t.selectable && !t.cold.links.is_empty() && t.cold.on_hover_offset.is_some()
+            })
+    }
+
     pub(super) fn bake_hit_entry_meta(&self, i: usize) -> (u32, u16, u16) {
         let Some(n) = self.tree.nodes.get(i) else {
             return (u32::MAX, 0, 0);
@@ -262,7 +284,11 @@ impl RuntimeCore {
         if !n.inert() {
             flags |= HIT_LIVE_ALLOWED;
         }
-        if self.is_primary_target_without_selectable(i) {
+        if self.is_link_only_primary_text(i) {
+            if !self.node_disabled(i) {
+                flags |= HIT_LINK_ONLY_PRIMARY;
+            }
+        } else if self.is_primary_target_without_selectable(i) {
             flags |= HIT_PRIMARY_TARGET;
         } else if n.input.is_none() && n.text().is_some_and(|t| t.selectable && !t.redacted) {
             flags |= HIT_MAY_BE_SELECTABLE;

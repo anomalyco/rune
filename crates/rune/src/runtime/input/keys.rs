@@ -612,7 +612,7 @@ impl RuntimeCore {
         let line_h = layout
             .and_then(|l| {
                 let flow = l.view();
-                let (_, total) = flow.visual_line(0, crate::text::parley::Affinity::Downstream);
+                let (_, total) = flow.visual_line(0, crate::text::Affinity::Downstream);
                 let h = flow.height() / self.env.scale.max(1.0);
                 (total > 0 && h.is_finite() && h > 0.0).then_some(h / total as f32)
             })

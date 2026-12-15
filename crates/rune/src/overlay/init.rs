@@ -103,6 +103,7 @@ impl OverlayCore {
             gpu: None,
             gpu_pool: Rc::default(),
             rest: Default::default(),
+            rest_after: crate::window::rest::REST_AFTER,
             retire: Default::default(),
             dark: true,
             dirty: true,

@@ -1,11 +1,11 @@
-//! Compare built-in glyphs with resvg at component sizes: coverage for outlines, ink placement
+//! Compare built-in glyphs with `rune-svg` at component sizes: coverage for outlines, ink placement
 //! for Chromium-style hairlines. Set `RUNE_GLYPH_PROOF=<dir>` to also write enlarged contact sheets:
-//! Rune's mask, resvg's, and their difference, per glyph and size.
+//! Rune's mask, `rune-svg`'s, and their difference, per glyph and size.
 
-use resvg::{tiny_skia, usvg};
 use rune::Icon;
 use rune::text::icon_coverage;
 use rune_kit::glyphs;
+use rune_svg::{CompileOptions, RenderOptions, SvgDocument};
 
 const ALL: [&Icon; 35] = [
     &glyphs::CHECK,
@@ -48,7 +48,7 @@ const ALL: [&Icon; 35] = [
 /// Glyph sizes in points (a password manager's 16–20 pt plus a large one) at 1× and 2×.
 const POINTS: [u32; 3] = [16, 20, 32];
 
-fn reference_tree(icon: &Icon) -> usvg::Tree {
+fn reference_doc(icon: &Icon) -> SvgDocument {
     // Rune strokes without filling when an element names only a stroke, like icon sets that put
     // `fill="none"` on the root `<svg>`.
     let v = icon.view;
@@ -56,35 +56,29 @@ fn reference_tree(icon: &Icon) -> usvg::Tree {
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {v} {v}" fill="none" color="black">{}</svg>"#,
         icon.body
     );
-    usvg::Tree::from_str(&svg, &usvg::Options::default()).expect("glyph parses as SVG")
+    SvgDocument::parse(svg.as_bytes(), &CompileOptions::default()).expect("glyph parses as SVG")
 }
 
-fn has_hairline(group: &usvg::Group, scale: f32) -> bool {
-    group.children().iter().any(|node| match node {
-        usvg::Node::Group(g) => has_hairline(g, scale),
-        usvg::Node::Path(p) => p.stroke().is_some_and(|stroke| {
-            // text/icon.rs sends strokes this wide in device pixels to text/hairline.rs.
-            let t = p.abs_transform();
-            let device = stroke.width().get() * scale * (t.sx * t.sy - t.kx * t.ky).abs().sqrt();
-            device <= 1.0 + 1.0 / 256.0
-        }),
-        _ => false,
-    })
-}
-
-fn reference(tree: &usvg::Tree, px: u32, scale: f32) -> Vec<u8> {
-    // tiny-skia quantises anti-aliased coverage to quarters vertically, so render 4× and
-    // average each 4×4 block for exact area coverage.
+fn reference(doc: &SvgDocument, px: u32) -> Vec<u8> {
+    // Render 4× supersampled and average each 4×4 block for exact area coverage.
     const SS: u32 = 4;
     let big = px * SS;
-    let mut pixmap = tiny_skia::Pixmap::new(big, big).unwrap();
-    let s = scale * SS as f32;
-    resvg::render(tree, tiny_skia::Transform::from_scale(s, s), &mut pixmap.as_mut());
-    let alpha = pixmap.pixels();
+    let pm = doc
+        .render(&RenderOptions {
+            target_px: [big, big],
+            ..RenderOptions::default()
+        })
+        .expect("glyph renders");
+    let data = pm.data();
     (0..px * px)
         .map(|i| {
             let (x, y) = (i % px * SS, i / px * SS);
-            let sum: u32 = (0..SS * SS).map(|j| alpha[((y + j / SS) * big + x + j % SS) as usize].alpha() as u32).sum();
+            let sum: u32 = (0..SS * SS)
+                .map(|j| {
+                    let idx = (((y + j / SS) * big + x + j % SS) as usize) * 4;
+                    u32::from(data[idx + 3])
+                })
+                .sum();
             ((sum + SS * SS / 2) / (SS * SS)) as u8
         })
         .collect()
@@ -103,21 +97,21 @@ fn built_in_glyphs_match_a_reference_rasteriser() {
     let mut failures = Vec::new();
     let mut sheets = [Vec::new(), Vec::new()];
     for icon in ALL {
-        let tree = reference_tree(icon);
+        let doc = reference_doc(icon);
         let mut rows = [Vec::new(), Vec::new()];
         for pt in POINTS {
             for scale in [1, 2] {
                 let px = pt * scale;
                 let view_scale = px as f32 / icon.view;
-                let (ours, theirs) = (icon_coverage(icon, px), reference(&tree, px, view_scale));
-                if has_hairline(tree.root(), view_scale) {
+                let (ours, theirs) = (icon_coverage(icon, px), reference(&doc, px));
+                if doc.has_hairline(view_scale) {
                     if !hairline_ink_in_place(&ours, &theirs, px) {
                         failures.push(format!("{} at {pt}pt @{scale}x: missing or misplaced hairline ink", icon.name));
                     }
                 } else {
                     let m = mismatch(&ours, &theirs);
                     println!("{:18} {pt:2}pt @{scale}x  mismatch {m:.3}", icon.name);
-                    // At 20px these two Ganesh masks differ from resvg's area coverage.
+                    // At 20px these two Ganesh masks differ from supersampled area coverage.
                     // Pin every alpha byte rather than increasing the tolerance.
                     let golden = match (icon.name, px) {
                         ("kit-search", 20) => Some(0xc209_122e_34e9_7651),
@@ -148,12 +142,12 @@ fn built_in_glyphs_match_a_reference_rasteriser() {
             write_sheet(&dir.join(format!("lock-eye-{scale}x.png")), &rows);
         }
     }
-    assert!(failures.is_empty(), "glyphs differ from resvg:\n{}", failures.join("\n"));
+    assert!(failures.is_empty(), "glyphs differ from rune-svg:\n{}", failures.join("\n"));
 }
 
 type Row = (&'static str, Vec<(u32, Vec<u8>, Vec<u8>)>);
 
-/// Every covered pixel must be within one pixel of resvg ink, but needn't have the same alpha.
+/// Every covered pixel must be within one pixel of reference ink, but needn't have the same alpha.
 fn hairline_ink_in_place(ours: &[u8], theirs: &[u8], px: u32) -> bool {
     ours.iter().any(|&a| a != 0)
         && (0..px * px).filter(|&i| ours[i as usize] != 0).all(|i| {
@@ -164,7 +158,7 @@ fn hairline_ink_in_place(ours: &[u8], theirs: &[u8], px: u32) -> bool {
         })
 }
 
-/// One row per glyph; per size: Rune, resvg, then red where Rune has extra ink and blue where
+/// One row per glyph; per size: Rune, `rune-svg`, then red where Rune has extra ink and blue where
 /// it lacks ink. Cells are enlarged 4× (nearest) on a white page.
 fn write_sheet(path: &std::path::Path, rows: &[Row]) {
     const ZOOM: u32 = 4;
@@ -172,10 +166,8 @@ fn write_sheet(path: &std::path::Path, rows: &[Row]) {
     let cell = rows[0].1.iter().map(|(px, ..)| px).max().unwrap() * ZOOM;
     let cols = POINTS.len() as u32 * 3;
     let (w, h) = (cols * (cell + GAP) + GAP, rows.len() as u32 * (cell + GAP) + GAP);
-    let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
-    pm.fill(tiny_skia::Color::WHITE);
+    let mut data = vec![255u8; (w as usize) * (h as usize) * 4];
     let stride = w as usize;
-    let data = pm.pixels_mut();
     for (r, (_, sizes)) in rows.iter().enumerate() {
         for (s, (px, ours, theirs)) in sizes.iter().enumerate() {
             for k in 0..3 {
@@ -193,14 +185,19 @@ fn write_sheet(path: &std::path::Path, rows: &[Row]) {
                             }
                         };
                         let rgb = rgb.map(|c| c.clamp(0, 255) as u8);
-                        data[(y0 + y) as usize * stride + (x0 + x) as usize] =
-                            tiny_skia::ColorU8::from_rgba(rgb[0], rgb[1], rgb[2], 255).premultiply();
+                        let dst = ((y0 + y) as usize * stride + (x0 + x) as usize) * 4;
+                        data[dst..dst + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                     }
                 }
             }
         }
     }
-    pm.save_png(path).unwrap();
+    let file = std::fs::File::create(path).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().unwrap();
+    writer.write_image_data(&data).unwrap();
 }
 
 #[test]

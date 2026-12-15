@@ -261,6 +261,7 @@ pub(crate) fn build_detached_ghost<S: 'static>(
 pub(crate) struct ScrollWrapOptions {
     pub inline_ghost: bool,
     pub no_scroll_anchor: bool,
+    pub transparent_wrappers: bool,
     pub on_viewport_layout: Option<LayoutHandler>,
     pub decorate_viewport: Option<Box<dyn FnOnce(El) -> El>>,
 }
@@ -277,6 +278,9 @@ pub(crate) fn wrap_with_scroll(
     if let Some(spec) = scroll {
         let sk = scroll_viewport_key(list_key);
         let mut viewport = col().key(sk).w_full().h_full().min_h(0.0).scroll(spec).child(list);
+        if opts.transparent_wrappers {
+            viewport = viewport.role("none");
+        }
         if opts.no_scroll_anchor {
             viewport = viewport.no_scroll_anchor();
         }
@@ -288,6 +292,9 @@ pub(crate) fn wrap_with_scroll(
         }
         let viewport = watch_scroll_inner(viewport, measure);
         let mut host = el().key(format!("{list_key}-host")).w_full().h_full().min_h(0.0).child(viewport);
+        if opts.transparent_wrappers {
+            host = host.role("none");
+        }
         if opts.inline_ghost {
             host = host.drawn_rect_into(measure.host_rect()).children(ghost_el);
         }

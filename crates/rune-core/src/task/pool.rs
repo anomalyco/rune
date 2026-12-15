@@ -7,8 +7,8 @@
 //! worker after [`LINGER`]; `> 0` keeps up to `keep` workers alive indefinitely). Every retiring
 //! worker runs [`super::on_idle`] on its way out when it ran work since its last tidy. Delayed
 //! tasks ([`super::spawn_after`]) share a single lazy timer thread (`rune-timer`) that forwards
-//! due jobs to the pool and exits [`LINGER`] after its last dispatch instead of parking an
-//! `8 MiB`-stack worker thread inside `std::thread::sleep`.
+//! due jobs to the pool and exits [`LINGER`] after its last dispatch instead of parking a
+//! pool worker thread inside `std::thread::sleep`.
 
 use std::collections::{BinaryHeap, VecDeque};
 use std::ops::Deref;
@@ -28,10 +28,10 @@ const LINGER: Duration = Duration::from_secs(10);
 /// How long default-policy kept workers wait with zero tasks before hibernating back to zero
 /// threads, returning committed stack pages and thread-local scratch to the OS.
 const KEEP_IDLE_EXIT: Duration = Duration::from_secs(60);
-/// Each thread's stack reservation: image decoding runs here, and an SVG at `rune-image`'s
-/// 512-level nesting bound needs ~2.3 MiB in `usvg` + `resvg` on an LTO build. Address space
-/// only; pages are committed as a thread touches them.
-const STACK: usize = 8 * 1024 * 1024;
+/// Each thread's stack reservation: pure-Rust `rune-svg` is strictly iterative across SVG
+/// nesting (512+ levels), so 2 MiB cuts per-worker stack address space 4× from 8 MiB while
+/// keeping comfortable headroom for bounded curve-subdivision stroking and image/font decoding.
+const STACK: usize = 2 * 1024 * 1024;
 
 type Job = (String, Box<dyn FnOnce() + Send>);
 

@@ -11,10 +11,6 @@ mod rebreak_reuse;
 /// paragraphs via the pooled `Vec<Paragraph>` copy-on-write splice path.
 pub(super) const INPLACE_SPLICE_MIN_PARAS: usize = 256;
 
-pub(crate) fn clear_paragraph_scratch() {
-    keying::clear_edit_hints();
-    splice::clear_dirty_scratch();
-}
 
 #[cfg(test)]
 thread_local! {
@@ -430,9 +426,6 @@ impl TextSystem {
         let mid_kept = if prev_poisoned && before < n.saturating_sub(after) && before < old_mid_end {
             self.match_poisoned_mid_and_retire(&mid, source.old_slice(), before, after)
         } else {
-            for superseded in &source.old_slice()[before..old_mid_end] {
-                if superseded.start < superseded.end { self.glyph_cache.retire_superseded(&superseded.layout); }
-            }
             Vec::new()
         };
         let line = style.line_px() * scale;
@@ -483,7 +476,7 @@ impl TextSystem {
         {
             let mut w_cursor = 0usize;
             let mut line_offset = 0u32;
-            let mut shared_blank: Option<(Rc<Layout<Ink>>, f32, [f32; 2])> = None;
+            let mut shared_blank: Option<(Rc<BrokenParagraph>, f32, [f32; 2])> = None;
             let mut rebreak_reuse = rebreak_reuse::RebreakReuseCache::default();
             let mut again: Vec<Found> = Vec::new();
             let mut last_placed_flow = start_flow;
@@ -578,14 +571,14 @@ impl TextSystem {
                     } else {
                         let mut l = if kept_is_again && a < b && !rebreak_shareable {
                             let oi = kept_idx.expect("checked Some");
-                            source.take_unique_layout(oi, &mut ts.glyph_cache).unwrap_or_else(|| source.old_slice()[oi].layout.clone())
+                            source.take_unique_layout(oi).unwrap_or_else(|| source.old_slice()[oi].layout.clone())
                         } else if kept_is_again {
                             source.old_slice()[kept_idx.expect("checked Some")].layout.clone()
                         } else {
                             twin.expect("checked Some").layout.clone()
                         };
                         let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
-                        line_break::rebreak(Rc::make_mut(&mut l), &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align);
+                        line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut l, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align, 0.0, &[]);
                         // Re-broken, in place or as a copy: the lines it draws now are new.
                         ts.layout_ids.build(&l);
                         let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
@@ -631,7 +624,7 @@ impl TextSystem {
                 let want_frac = if layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
                 if (want_frac - have_frac).abs() > 1e-5 || (!reused_exact && !resolved_widgets.interior_gaps.is_empty()) {
                     let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
-                    line_break::rebreak_at_y_with_gaps(Rc::make_mut(&mut layout), &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &resolved_widgets.interior_gaps);
+                    line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut layout, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &resolved_widgets.interior_gaps);
                     ts.layout_ids.build(&layout);
                     let base_h = if a == b { layout.height().max(line) } else { layout.height() };
                     (height, widths) = (base_h + resolved_widgets.total_interior_gap as f32, [layout.width(), layout.full_width()]);
@@ -762,7 +755,7 @@ impl TextSystem {
                 waiting_stats: (id, waiting),
             })
         });
-        source.finish(&mut self.layouts, &mut self.layout_ids, &mut self.glyph_cache);
+        source.finish(&mut self.layouts, &mut self.layout_ids);
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
         let stored_ll: Box<[LineLayout]> = if trimmed_ll.is_empty() { Box::default() } else { trimmed_ll.iter().map(|ll| ll.normalized()).collect() };
         (ParagraphLayout { id, paragraphs: Rc::new(paragraphs), line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: std::cell::Cell::new(stamped_epoch), newline, blank_box, disjoint_spans, span_proof, keyed, lazy }, was_promoted)

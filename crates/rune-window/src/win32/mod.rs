@@ -7,19 +7,26 @@ pub(crate) mod dll;
 pub(crate) mod dpi;
 pub(crate) mod event_loop;
 pub(crate) mod fullscreen;
+pub(crate) mod hooks;
 pub(crate) mod icon;
 pub(crate) mod ime;
 pub(crate) mod keyboard;
 pub(crate) mod monitor;
 pub(crate) mod pointer;
 pub(crate) mod raw_input;
+pub(crate) mod runner;
 pub(crate) mod show_plan;
+pub(crate) mod standalone;
 pub(crate) mod state;
 pub(crate) mod window;
 pub(crate) mod wndproc;
 
 #[cfg(test)]
+mod hooks_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wndproc_tests;
 
 use std::ffi::{OsStr, OsString};
 use std::io;

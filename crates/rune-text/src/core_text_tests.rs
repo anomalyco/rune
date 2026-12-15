@@ -264,7 +264,7 @@ fn carets_follow_corrected_glyph_positions() {
     let mut pens = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+            let PositionedItem::GlyphRun(run) = item else { continue };
             let mut x = run.offset();
             for g in run.glyphs() {
                 pens.push(x + g.x);
@@ -274,7 +274,7 @@ fn carets_follow_corrected_glyph_positions() {
     }
     assert_eq!(pens.len(), text.len());
     for (i, pen) in pens.iter().enumerate() {
-        let caret = parley::editing::Cursor::from_byte_index(&layout, i, parley::layout::Affinity::Downstream).geometry(&layout, 1.0);
+        let caret = crate::Cursor::from_byte_index(&layout, i, crate::Affinity::Downstream).geometry(&layout, 1.0);
         assert!((caret.x0 as f32 - pen).abs() < 1e-3, "byte {i}: caret {} vs pen {pen}", caret.x0);
     }
 }

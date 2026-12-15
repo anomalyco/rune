@@ -252,7 +252,7 @@ impl RuntimeCore {
                 let ltr_unindented = spec.cold.text_indent >= 0.0
                     && !spec.cold.has_negative_line_layout()
                     && !layout.is_rtl()
-                    && crate::runtime::commit::text_layout::line_alignment(spec) == parley::Alignment::Start;
+                    && crate::runtime::commit::text_layout::line_alignment(spec) == crate::text::Alignment::Start;
                 quads = Some(((n.id, piece.index, glide_key), layout_id, (key, band_key, margin, ltr_unindented, em, emit_key, page_gens_before, missed_before), instances.len()));
                 pages_scratch.clear();
             }
@@ -390,9 +390,6 @@ impl RuntimeCore {
                             [x + opening.as_ref().map_or(0.0, |o| o.shift(line, layout.is_rtl())), y]
                         }));
                 } else if let Some(xb) = x_cull_band.clone() {
-                    if let Some(l) = shared {
-                        self.text.forget_glyph_cache(l);
-                    }
                     self.text.glyphs_in_lines_in_x(layout, emit_lines.clone(), r_origin, raster, bytes, xb, &mut self.paint.glyph_scratch);
                 } else {
                     match shared.filter(|_| !direct && !secret) {
@@ -581,7 +578,7 @@ impl RuntimeCore {
                 }
                 let reveal_a = if bytes {
                     let cbyte = piece.content(q.byte as usize);
-                    if let Some((a, b, c)) = selected_ink && (a..b).contains(&cbyte) {
+                    if let Some((a, b, c)) = selected_ink && Self::byte_in_selected_ink(n, (a, b), cbyte) {
                         override_color = Some(c);
                     }
                     if has_hl_fg

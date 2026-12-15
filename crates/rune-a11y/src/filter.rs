@@ -46,6 +46,28 @@ fn is_first_sibling_in_parent_bbox<'a>(
     })
 }
 
+pub(crate) fn is_clipped_by_scroll_parent(
+    node: &NodeRef<'_>,
+    base_filter: &impl Fn(&NodeRef<'_>) -> FilterResult,
+) -> bool {
+    if let Some(parent) = node.filtered_parent(base_filter)
+        && parent.clips_children()
+        && let Some(bbox) = node.bounding_box()
+        && let Some(parent_bbox) = parent.bounding_box()
+        && bbox.intersect(parent_bbox).is_empty()
+        && !(is_first_sibling_in_parent_bbox(
+            node.following_filtered_siblings(base_filter),
+            parent_bbox,
+        ) || is_first_sibling_in_parent_bbox(
+            node.preceding_filtered_siblings(base_filter),
+            parent_bbox,
+        ))
+    {
+        return true;
+    }
+    false
+}
+
 /// Standard filter excluding hidden subtrees, `GenericContainer` / `TextRun` wrappers,
 /// and off-screen clipped items beyond the one-item scroll buffer.
 pub fn common_filter(node: &NodeRef<'_>) -> FilterResult {
@@ -53,25 +75,13 @@ pub fn common_filter(node: &NodeRef<'_>) -> FilterResult {
         return result;
     }
 
-    if let Some(parent) = node.parent()
+    if let Some(parent) = node.filtered_parent(&common_filter_without_parent_checks)
         && common_filter(&parent) == FilterResult::ExcludeSubtree
     {
         return FilterResult::ExcludeSubtree;
     }
 
-    if let Some(parent) = node.filtered_parent(&common_filter_without_parent_checks)
-        && parent.clips_children()
-        && let Some(bbox) = node.bounding_box()
-        && let Some(parent_bbox) = parent.bounding_box()
-        && bbox.intersect(parent_bbox).is_empty()
-        && !(is_first_sibling_in_parent_bbox(
-            node.following_filtered_siblings(&common_filter_without_parent_checks),
-            parent_bbox,
-        ) || is_first_sibling_in_parent_bbox(
-            node.preceding_filtered_siblings(&common_filter_without_parent_checks),
-            parent_bbox,
-        ))
-    {
+    if is_clipped_by_scroll_parent(node, &common_filter_without_parent_checks) {
         return FilterResult::ExcludeSubtree;
     }
 

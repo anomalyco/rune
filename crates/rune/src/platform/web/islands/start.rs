@@ -374,9 +374,11 @@ impl IslandManager {
             let dev_state_key = pending.dev_state_key.take();
             let fit_height = pending.fit_height;
             let keep_awake = pending.keep_awake;
+            let inhibit_shortcuts = pending.inhibit_shortcuts;
             let confirm_leave = pending.confirm_leave;
             let ambient_period = pending.ambient_period;
             let unfocused_period = pending.unfocused_period;
+            let rest_after = pending.rest_after;
             let (transparent, click_through_empty, preserve_host_focus) = (pending.transparent, pending.click_through_empty, pending.preserve_host_focus);
             let gpu_loss_policy = pending.gpu_loss_policy;
             let spec_size = pending.size;
@@ -547,6 +549,9 @@ impl IslandManager {
             if keep_awake {
                 input::sync_keep_awake(&input.handle, true);
             }
+            if inhibit_shortcuts {
+                input::sync_inhibit_shortcuts(&input.handle, true);
+            }
             _ = app.set_network_status(super::super::network::current_status());
             let lifecycle = super::super::lifecycle::Guard::install(confirm_leave, Rc::downgrade(&slot.running));
             let net_window = slot.window.clone();
@@ -580,6 +585,7 @@ impl IslandManager {
                 clock: crate::frame::clock::FrameClock::new(now),
                 frame_cap: rune_present::pacing::frame_cap::FrameCap::new(ambient_period, unfocused_period, doc_focused),
                 rest: crate::window::Rest::default(),
+                rest_after,
                 suspended: initial_suspended, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(slot.occluded, !doc_visible), embedded: true, document: false,
                 presented: false, cpu_blocked_on_gpu: false, last_presented: None,
                 window_key, window_handle, owns_gpu_device, shares_gpu_device, gpu_device_lost: false, on_ready, frame_reports, observability,

@@ -51,6 +51,7 @@ pub(crate) type AdjustWindowRectExForDpiFn =
     unsafe extern "system" fn(*mut RECT, WINDOW_STYLE, BOOL, WINDOW_EX_STYLE, u32) -> BOOL;
 pub(crate) type GetSystemMetricsForDpiFn =
     unsafe extern "system" fn(SYSTEM_METRICS_INDEX, u32) -> i32;
+pub(crate) type GetPointerInfoFn = unsafe extern "system" fn(u32, *mut POINTER_INFO) -> BOOL;
 pub(crate) type GetPointerFrameInfoHistoryFn =
     unsafe extern "system" fn(u32, *mut u32, *mut u32, *mut POINTER_INFO) -> BOOL;
 pub(crate) type SkipPointerFrameMessagesFn = unsafe extern "system" fn(u32) -> BOOL;
@@ -161,6 +162,7 @@ cached_proc!(
     b"GetSystemMetricsForDpi\0",
     GetSystemMetricsForDpiFn
 );
+cached_proc!(get_pointer_info, user32, b"GetPointerInfo\0", GetPointerInfoFn);
 cached_proc!(
     get_pointer_frame_info_history,
     user32,

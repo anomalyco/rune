@@ -123,19 +123,121 @@ def check(app, rune, lock=None, wasm_bindgen_cli=None, members=None):
     for name in sorted(patched - wanted):
         problems.append(f"patch.crates-io.{name}: Rune no longer patches it at this rev; remove it")
     if lock is not None:
-        problems += check_lock(lock, {u for u, _ in pins}, {r for _, r in pins if r}, wasm_bindgen_cli)
+        problems += check_lock(
+            lock,
+            {u for u, _ in pins},
+            {r for _, r in pins if r},
+            wasm_bindgen_cli,
+            wanted=wanted,
+        )
     return problems
 
 
-def check_lock(lock, urls, revs, wasm_bindgen_cli):
+CRATES_IO_SOURCES = (
+    "registry+https://github.com/rust-lang/crates.io-index",
+    "sparse+https://index.crates.io",
+)
+
+
+def is_crates_io_source(source):
+    return source.rstrip("/") in CRATES_IO_SOURCES
+
+
+def git_source_base_url(source):
+    if not source.startswith("git+"):
+        return None
+    url, _, _ = source[4:].partition("#")
+    return norm_url(url.split("?", 1)[0])
+
+
+def is_rune_patch_source(source, urls):
+    if not source:
+        return True
+    git_url = git_source_base_url(source)
+    return git_url is not None and git_url in urls
+
+
+U64_MAX = (1 << 64) - 1
+
+
+def semver_compat_key(version):
+    core = version.split("-", 1)[0].split("+", 1)[0]
+    parts = core.split(".")
+    if len(parts) != 3 or not all(
+        part and part.isascii() and part.isdigit() and not (len(part) > 1 and part.startswith("0"))
+        for part in parts
+    ):
+        return None
+    major, minor, patch = (int(part) for part in parts)
+    if major > U64_MAX or minor > U64_MAX or patch > U64_MAX:
+        return None
+    if major > 0:
+        return (major, 0, 0)
+    if minor > 0:
+        return (0, minor, 0)
+    return (0, 0, patch)
+
+
+def semver_compatible(a, b):
+    ka = semver_compat_key(a)
+    kb = semver_compat_key(b)
+    if ka is None or kb is None:
+        return True
+    return ka == kb
+
+
+def check_lock(lock, urls, revs, wasm_bindgen_cli, wanted=()):
     problems = []
+    wanted_set = set(wanted)
+    rune_urls = {norm_url(u) for u in urls}
     git_packages = []
+    registry_versions = {}
+    patched_versions = {}
     for package in lock.get("package", []):
+        name = package.get("name", "")
         source = package.get("source", "")
+        if name in wanted_set:
+            version = package.get("version", "")
+            if is_crates_io_source(source):
+                registry_versions.setdefault(name, []).append(version)
+            elif is_rune_patch_source(source, rune_urls):
+                patched_versions.setdefault(name, []).append(version)
         if not source.startswith("git+"):
             continue
         url, _, commit = source[4:].partition("#")
-        git_packages.append((package["name"], norm_url(url.split("?", 1)[0]), commit))
+        git_packages.append((name, norm_url(url.split("?", 1)[0]), commit))
+
+    unused_patch_versions = {}
+    patch_table = lock.get("patch", {})
+    if isinstance(patch_table, dict):
+        for entry in patch_table.get("unused", []):
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name", "")
+            source = entry.get("source", "")
+            if name in wanted_set and is_rune_patch_source(source, rune_urls):
+                unused_patch_versions.setdefault(name, []).append(entry.get("version", ""))
+
+    for name in sorted(registry_versions):
+        known = patched_versions.get(name, []) + unused_patch_versions.get(name, [])
+        leaked = [
+            v for v in registry_versions[name]
+            if not known or any(semver_compatible(v, p) for p in known)
+        ]
+        if leaked:
+            unused = sorted({v for v in unused_patch_versions.get(name, []) if v})
+            if len(unused) == 1:
+                hint = (
+                    f"run `cargo update -p {name} --precise {unused[0]}` "
+                    "(Cargo skipped the patch because crates.io has a newer compatible release)"
+                )
+            else:
+                hint = "check that entry's git URL and rev, then run `cargo update -p rune`"
+            problems.append(
+                f"Cargo.lock: {name} {', '.join(leaked)} resolves from crates.io, "
+                f"not its [patch.crates-io] entry; {hint}"
+            )
+
     rune_lock_urls = set(urls) | {url for name, url, _ in git_packages if is_rune_crate(name)}
     sources = {}
     for name, url, commit in git_packages:

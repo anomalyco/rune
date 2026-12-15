@@ -20,12 +20,33 @@ use crate::dx12::command::{
     RetainedResources, SubmissionStats,
 };
 use crate::dx12::device::Dx12Device;
+use crate::dx12::readback::BufferMapState;
 use crate::dx12::upload::{Dx12Buffer, Dx12Texture, UploadRing, UploadSlice};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
 const TEMP_LISTS_RETAIN_CAPACITY: usize = 64;
 const ALLOCATOR_POOL_CAP: usize = 8;
+
+pub(crate) fn ensure_buffer_submittable(
+    buf: &Dx12Buffer,
+    upcoming_serial: u64,
+) -> Result<(), Dx12Error> {
+    match *buf.map_state.lock().unwrap_or_else(|e| e.into_inner()) {
+        BufferMapState::Mapped { .. } => Err(Dx12Error::InvalidArgument(
+            "cannot submit command buffer referencing a mapped buffer".into(),
+        )),
+        BufferMapState::PendingMap { submission, .. } if submission < upcoming_serial => {
+            Err(Dx12Error::InvalidArgument(
+                "cannot submit command buffer referencing a buffer with an in-flight map_async"
+                    .into(),
+            ))
+        }
+        BufferMapState::PendingMap { .. }
+        | BufferMapState::Unmapped
+        | BufferMapState::Destroyed => Ok(()),
+    }
+}
 
 pub(crate) struct PendingWorkCallback {
     pub submission: u64,
@@ -51,7 +72,7 @@ pub struct Dx12SyncState {
     pub drain: DrainTracker,
     pub upload_ring: Arc<UploadRing>,
     pub removed: Arc<AtomicBool>,
-    submit_lock: Mutex<()>,
+    pub(crate) submit_lock: Mutex<()>,
     allocator_pool: Mutex<Vec<(ID3D12CommandAllocator, AllocatorTrimState)>>,
     temp_lists: Mutex<Vec<Option<ID3D12CommandList>>>,
     in_flight: Mutex<VecDeque<InFlightSubmission>>,
@@ -311,6 +332,8 @@ impl Dx12SyncState {
             initial_tex_states: Vec::new(),
             initial_buf_states: Vec::new(),
             retained,
+            pending_maps: Vec::new(),
+            pending_work_done: Vec::new(),
         }))
     }
 }
@@ -357,6 +380,24 @@ impl Dx12Queue {
         // SAFETY: `self.sync.queue` and `fence` are live COM objects on compatible devices.
         unsafe { self.sync.queue.Wait(fence, value) }
             .map_err(|e| Dx12Error::from_win("ID3D12CommandQueue::Wait", &e))
+    }
+
+    pub fn wait_d3d12_fence(&self, fence: &ID3D12Fence, value: u64) -> Result<(), Dx12Error> {
+        self.queue_wait_fence(fence, value)
+    }
+
+    pub fn signal_d3d12_fence(&self, fence: &ID3D12Fence, value: u64) -> Result<(), Dx12Error> {
+        self.queue_signal_fence(fence, value)
+    }
+
+    /// Returns nanoseconds per GPU timestamp tick via `ID3D12CommandQueue::GetTimestampFrequency`.
+    #[must_use]
+    pub fn get_timestamp_period(&self) -> f32 {
+        // SAFETY: `GetTimestampFrequency` is a read-only query on a live direct command queue.
+        match unsafe { self.sync.queue.GetTimestampFrequency() } {
+            Ok(freq) if freq > 0 => (1_000_000_000.0_f64 / freq as f64) as f32,
+            _ => 1.0,
+        }
     }
 
     pub fn queue_signal_fence(&self, fence: &ID3D12Fence, value: u64) -> Result<(), Dx12Error> {
@@ -427,10 +468,25 @@ impl Dx12Queue {
     ) -> Result<types::SubmissionIndex, Dx12Error> {
         let user_buffers: Vec<Dx12CommandBuffer> = command_buffers.into_iter().collect();
         let mut dropped_list_refs: Vec<Option<ID3D12CommandList>> = Vec::new();
+        let mut immediate_callbacks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         let result = {
             let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             if self.sync.removal_fence.is_removed(&self.sync.device) {
                 return Err(Dx12Error::DeviceLost("submit on removed device".into()));
+            }
+            let upcoming_serial = self.sync.fence.last_submitted().saturating_add(1);
+            for cb in &user_buffers {
+                for buf in &cb.retained.buffers {
+                    ensure_buffer_submittable(buf, upcoming_serial)?;
+                }
+                for bg in &cb.retained.bind_groups {
+                    for (buf, _) in bg.buffers_to_bind.iter() {
+                        ensure_buffer_submittable(buf, upcoming_serial)?;
+                    }
+                }
+            }
+            for buf in self.sync.upload_ring.staged_buffer_destinations() {
+                ensure_buffer_submittable(&buf, upcoming_serial)?;
             }
             let mut submitted_buffers = Vec::with_capacity(user_buffers.len() + 2);
             if let Some(up) = self
@@ -483,7 +539,19 @@ impl Dx12Queue {
             }
 
             let serial = self.sync.fence.next_serial();
-            self.sync.upload_ring.seal_active_serial(serial);
+            for cb in &submitted_buffers {
+                for buf in &cb.retained.buffers {
+                    buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+                }
+                for bg in &cb.retained.bind_groups {
+                    for (buf, _) in bg.buffers_to_bind.iter() {
+                        buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+                    }
+                }
+            }
+            self.sync
+                .upload_ring
+                .seal_submitted_and_active(&mut submitted_buffers, serial);
             // SAFETY: signals `self.sync.fence` after all executed command lists complete on the GPU.
             if let Err(err) = unsafe { self.sync.queue.Signal(&self.sync.fence.raw, serial) } {
                 let e = Dx12Error::from_win("ID3D12CommandQueue::Signal", &err);
@@ -500,6 +568,19 @@ impl Dx12Queue {
                 }
                 Err(e)
             } else {
+                // P1-8: bind encoder-staged map & work-done callbacks to this exact submission serial.
+                let mut staged_maps = Vec::new();
+                let mut staged_work = Vec::new();
+                for cb in &mut submitted_buffers {
+                    staged_maps.append(&mut cb.pending_maps);
+                    staged_work.append(&mut cb.pending_work_done);
+                }
+                if !staged_work.is_empty() {
+                    let mut wq = self.sync.work_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                    for cb in staged_work {
+                        wq.push(PendingWorkCallback { submission: serial, callback: cb });
+                    }
+                }
                 if !submitted_buffers.is_empty() {
                     self.sync
                         .in_flight
@@ -507,10 +588,19 @@ impl Dx12Queue {
                         .unwrap_or_else(|e| e.into_inner())
                         .push_back(InFlightSubmission { serial, buffers: submitted_buffers });
                 }
+                for m in staged_maps {
+                    if let Some(cb) = m.buffer.schedule_map_deferred(m.mode, m.range, serial, m.callback) {
+                        immediate_callbacks.push(cb);
+                    }
+                }
                 Ok(types::SubmissionIndex::new(serial))
             }
         };
         drop(dropped_list_refs);
+        // P1-3: invoke any immediately-ready map callbacks strictly OUTSIDE submit_lock!
+        for cb in immediate_callbacks {
+            cb();
+        }
         result
     }
 }

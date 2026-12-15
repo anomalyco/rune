@@ -34,6 +34,11 @@ pub use limits::{
 };
 
 #[cfg(feature = "svg")]
+pub use compile::canvas::{
+    CanvasClipOp, CanvasDrawOp, CanvasFill, CanvasGradientStop, CanvasIconPlan,
+    CanvasLinearGradient, CanvasPaint, CanvasRadialGradient, CanvasStroke,
+};
+#[cfg(feature = "svg")]
 pub use compile::{
     CompileOptions, CompiledSvg, IconPlan, RenderOptions, SvgDocument, compile_icon_plan,
     compile_svg, render_icon_rgba,

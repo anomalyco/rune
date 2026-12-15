@@ -2,7 +2,7 @@
 //! one-shot acquire timeouts, Android `VK_SUBOPTIMAL_KHR` pass-through, frame-bound semaphore
 //! pairing, discard semaphore consumption, and device-lost-safe RAII teardown (P0-6, P0-7, P1-3, P1-10).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
@@ -10,6 +10,7 @@ use ash::vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
 use super::device::VulkanDeviceShared;
+use super::surface::VulkanSurfaceHandle;
 use super::sync::{RetainedObject, VulkanQueue};
 use crate::types::{
     CompositeAlphaMode, Extent3d, PresentMode, SurfaceColorSpace, SurfaceConfiguration,
@@ -93,26 +94,38 @@ pub(crate) struct AcquireSemSlot {
 }
 
 /// Cycle-free raw handles detached when a `SwapchainGeneration` retires (P0-6, P1-4).
+///
+/// `surface_handle` is held last and explicitly dropped only after `vkDestroySwapchainKHR` so
+/// `vkDestroySurfaceKHR` can never outrace concurrent swapchain destruction.
 pub struct SwapchainRetired {
     pub(crate) raw: vk::SwapchainKHR,
     pub(crate) views: Vec<vk::ImageView>,
     pub(crate) semaphores: Vec<vk::Semaphore>,
+    pub(crate) surface_handle: Arc<VulkanSurfaceHandle>,
 }
 
 impl SwapchainRetired {
+    #[inline]
+    pub(crate) fn surface_raw(&self) -> vk::SurfaceKHR {
+        self.surface_handle.raw
+    }
+
     pub(crate) fn destroy(self, shared: &VulkanDeviceShared) {
-        for view in self.views {
+        let Self { raw, views, semaphores, surface_handle } = self;
+        for view in views {
             // SAFETY: all submissions referencing this swapchain generation have completed.
             unsafe { shared.raw.destroy_image_view(view, None) };
         }
-        for sem in self.semaphores {
+        for sem in semaphores {
             // SAFETY: all submissions referencing this swapchain generation have completed.
             unsafe { shared.raw.destroy_semaphore(sem, None) };
         }
-        if self.raw != vk::SwapchainKHR::null() {
-            // SAFETY: all acquired textures and submissions referencing `self.raw` have finished.
-            unsafe { shared.swapchain_loader.destroy_swapchain(self.raw, None) };
+        if raw != vk::SwapchainKHR::null() {
+            // SAFETY: all acquired textures and submissions referencing `raw` have finished, and
+            // `surface_handle` keeps the parent `VkSurfaceKHR` alive across this call.
+            unsafe { shared.swapchain_loader.destroy_swapchain(raw, None) };
         }
+        drop(surface_handle);
     }
 }
 
@@ -128,6 +141,8 @@ pub(crate) struct SwapchainGeneration {
     pub(crate) present_semaphores: Vec<vk::Semaphore>,
     pub(crate) image_layouts: Mutex<Vec<vk::ImageLayout>>,
     pub(crate) last_used_serial: AtomicU64,
+    pub(crate) defer_retire: AtomicBool,
+    pub(crate) surface_handle: Arc<VulkanSurfaceHandle>,
 }
 
 impl SwapchainGeneration {
@@ -161,9 +176,14 @@ impl Drop for SwapchainGeneration {
             raw: core::mem::replace(&mut self.raw, vk::SwapchainKHR::null()),
             views: core::mem::take(&mut self.views),
             semaphores: sems,
+            surface_handle: Arc::clone(&self.surface_handle),
         };
-        let used = self.last_used_serial.load(Ordering::Acquire);
-        self.device.sync.retire_at(&self.device, used, RetainedObject::SwapchainGen(retired));
+        if self.defer_retire.load(Ordering::Acquire) {
+            self.device.sync.defer_retire(&self.device, RetainedObject::SwapchainGen(retired));
+        } else {
+            let used = self.last_used_serial.load(Ordering::Acquire);
+            self.device.sync.retire_at(&self.device, used, RetainedObject::SwapchainGen(retired));
+        }
     }
 }
 
@@ -335,10 +355,11 @@ pub struct VulkanSwapchain {
 impl VulkanSwapchain {
     pub(crate) fn create(
         device: &Arc<VulkanDeviceShared>,
-        surface: vk::SurfaceKHR,
+        surface_handle: &Arc<VulkanSurfaceHandle>,
         config: &SurfaceConfiguration,
         old: Option<VulkanSwapchain>,
     ) -> Result<Self, VulkanError> {
+        let surface = surface_handle.raw;
         let surface_loader = device
             .instance
             .surface_loader
@@ -449,6 +470,8 @@ impl VulkanSwapchain {
                 present_semaphores,
                 image_layouts,
                 last_used_serial: AtomicU64::new(0),
+                defer_retire: AtomicBool::new(false),
+                surface_handle: Arc::clone(surface_handle),
             }),
             next_acquire_index: 0,
             next_acquire_timeout: None,
@@ -456,6 +479,8 @@ impl VulkanSwapchain {
         })
     }
 
+    pub(crate) fn device(&self) -> &Arc<VulkanDeviceShared> { &self.generation.device }
+    pub(crate) fn defer_retirement(&self) { self.generation.defer_retire.store(true, Ordering::Release); }
     pub fn set_present_rects(&mut self, rects: &[[i32; 4]]) { self.present_rects.set(rects); }
     #[must_use] pub const fn presents_rects(&self) -> bool { self.present_rects.supported() }
     pub fn set_next_acquire_timeout(&mut self, timeout: Option<Duration>) { self.next_acquire_timeout = timeout; }

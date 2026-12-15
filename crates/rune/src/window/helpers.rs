@@ -162,6 +162,7 @@ pub(crate) fn touch_core_at(rt: &mut RuntimeCore, app: &mut dyn AppDriver, touch
         ),
         None => crate::platform::win32::touch_input::current_touch_telemetry(
             touch.id,
+            phase,
             fallback_pressure,
             rt.input_scale(),
         ),

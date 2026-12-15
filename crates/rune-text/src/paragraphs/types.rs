@@ -5,6 +5,7 @@ use super::*;
 mod piece;
 mod pool;
 pub(super) use piece::{inside, move_line_columns, no_wrap_ranges_in, pills_in, shaped, span_boxes_in, span_styles_in, spans_in};
+#[cfg(test)]
 pub(crate) use pool::clear_paragraph_vec_pool;
 pub(super) use pool::{recycle_paragraph_vec, reserve_paragraph_growth, take_paragraph_vec};
 
@@ -12,7 +13,7 @@ pub(super) use pool::{recycle_paragraph_vec, reserve_paragraph_growth, take_para
 /// by-paragraph field's stack of them.
 #[derive(Clone)]
 pub enum TextLayout {
-    Single(Rc<Layout<Ink>>),
+    Single(Rc<BrokenParagraph>),
     Columns(Rc<crate::ColumnLayout>),
     Paragraphs(Rc<ParagraphLayout>),
     Custom(Rc<crate::CustomTextLayout>),
@@ -20,7 +21,7 @@ pub enum TextLayout {
 
 impl TextLayout {
     /// The one layout, when it is a single-column layout.
-    pub fn single(&self) -> Option<&Rc<Layout<Ink>>> {
+    pub fn single(&self) -> Option<&Rc<BrokenParagraph>> {
         match self {
             TextLayout::Single(l) => Some(l),
             TextLayout::Columns(_) | TextLayout::Paragraphs(_) | TextLayout::Custom(_) => None,
@@ -573,7 +574,7 @@ pub struct Paragraph {
     /// What its layout depends on but the width: its words, their shaping spans, its pills,
     /// block and direction, in the field's style.
     pub(super) key: u64,
-    pub layout: Rc<Layout<Ink>>,
+    pub layout: Rc<BrokenParagraph>,
     /// Isolated pill byte ranges and non-zero block padding (`None` on plain paragraphs).
     pub(super) extra: Option<Box<ParagraphExtra>>,
     pub start: u32,
@@ -633,7 +634,7 @@ impl Paragraph {
     #[inline]
     pub(super) fn waiting_record(
         start: usize, end: usize, y: f64, height: f32, width: f32, key: u64,
-        extra: Option<Box<ParagraphExtra>>, layout: Rc<Layout<Ink>>, lines: u32, line_offset: u32, flow: Flow, run: bool,
+        extra: Option<Box<ParagraphExtra>>, layout: Rc<BrokenParagraph>, lines: u32, line_offset: u32, flow: Flow, run: bool,
     ) -> Self {
         Self {
             start: Self::sat_u32(start), end: Self::sat_u32(end), y: y.round() as f32, y_frac: 0.0, height,
@@ -715,9 +716,9 @@ impl Paragraph {
 /// multi-column layout, or one paragraph of a field's.
 #[derive(Clone, Copy)]
 pub struct Piece<'a> {
-    pub layout: &'a Layout<Ink>,
+    pub layout: &'a BrokenParagraph,
     /// A paragraph's or column flow's shared layout, which glyph caching keys on.
-    pub shared: Option<&'a Rc<Layout<Ink>>>,
+    pub shared: Option<&'a Rc<BrokenParagraph>>,
     /// Its content bytes; a whole layout's run past the end.
     pub start: usize,
     pub end: usize,
@@ -752,7 +753,7 @@ pub struct Pieces<'a> {
 /// paragraphs. Bytes are the text's content bytes; positions are device px from the text's top-left.
 #[derive(Clone, Copy)]
 pub enum TextFlow<'a> {
-    Single(&'a Layout<Ink>),
+    Single(&'a BrokenParagraph),
     Columns(&'a crate::ColumnLayout),
     Paragraphs(&'a ParagraphLayout),
     Custom(&'a crate::CustomTextLayout),
@@ -762,7 +763,7 @@ pub enum TextFlow<'a> {
 pub struct Hit {
     pub index: usize,
     /// Which side of `index` the press was on, where two runs meet.
-    pub side: parley::layout::Affinity,
+    pub side: crate::Affinity,
     /// The cluster before a caret that ends a line's text, when it's not the line break.
     pub before: Option<usize>,
 }

@@ -6,8 +6,8 @@ use super::*;
 
 const WRAPPED_PROSE: &str = "Selected text highlighting must tile cleanly between wrapped lines without leaving a bright double-blended horizontal seam when fractional display scales interact with quantized line heights across five or more consecutive lines of ordinary prose.";
 
-fn assert_no_line_overlap(boxes: &[(parley::BoundingBox, usize)], label: &str) {
-    let mut prev: Option<(usize, f64, f64)> = None;
+fn assert_no_line_overlap(boxes: &[(crate::BoundingBox, usize)], label: &str) {
+    let mut prev: Option<(usize, f32, f32)> = None;
     for &(bb, li) in boxes {
         assert!(bb.y1 > bb.y0, "{label}: degenerate box on line {li}: {bb:?}");
         match prev {
@@ -60,10 +60,10 @@ fn fractional_dpi_line_heights_tile_with_zero_overlap_and_zero_gap() {
         // Single-line selection stays identical to the line's own vertical bounds.
         let r0 = layout.get(0).unwrap().text_range();
         let single = range_boxes(&layout, r0.start, r0.end, true);
-        let (raw_y0, raw_y1) = line_vertical_bounds(layout.get(0).unwrap().metrics());
+        let (raw_y0, raw_y1) = line_vertical_bounds(&layout.get(0).unwrap().metrics());
         assert_eq!(single.len(), 1);
-        assert_eq!(single[0].0.y0, raw_y0);
-        assert_eq!(single[0].0.y1, raw_y1);
+        assert_eq!(single[0].0.y0, raw_y0 as f32);
+        assert_eq!(single[0].0.y1, raw_y1 as f32);
     }
 }
 
@@ -79,10 +79,10 @@ fn negative_half_leading_clamps_interior_seams_while_preserving_outer_extents() 
         assert_no_line_overlap(&boxes, &format!("neg_lh scale={scale}"));
 
         // First line keeps full top ascender coverage and last line keeps full bottom descender coverage.
-        let (first_y0, _) = line_vertical_bounds(layout.get(0).unwrap().metrics());
-        let (_, last_y1) = line_vertical_bounds(layout.get(layout.len() - 1).unwrap().metrics());
-        assert_eq!(boxes.first().unwrap().0.y0, first_y0, "scale={scale}: first line top preserved");
-        assert_eq!(boxes.last().unwrap().0.y1, last_y1, "scale={scale}: last line bottom preserved");
+        let (first_y0, _) = line_vertical_bounds(&layout.get(0).unwrap().metrics());
+        let (_, last_y1) = line_vertical_bounds(&layout.get(layout.len() - 1).unwrap().metrics());
+        assert_eq!(boxes.first().unwrap().0.y0, first_y0 as f32, "scale={scale}: first line top preserved");
+        assert_eq!(boxes.last().unwrap().0.y1, last_y1 as f32, "scale={scale}: last line bottom preserved");
     }
 }
 
@@ -98,7 +98,7 @@ fn paragraph_layout_consecutive_lines_never_overlap_across_newlines() {
             ..TextInput::plain(multi, &[], style)
         };
         let laid = ts.layout_text(&spec, true, scale, Some(180.0 * scale), Alignment::Start, None);
-        let boxes: Vec<(parley::BoundingBox, usize)> = laid
+        let boxes: Vec<(crate::BoundingBox, usize)> = laid
             .view()
             .range_boxes_with_lines(0, multi.len(), true)
             .into_iter()
@@ -132,7 +132,7 @@ fn multi_column_clamps_within_each_column_without_clipping_column_break() {
     let flow = TextFlow::Columns(&cl);
     let boxes = flow.range_boxes_with_lines(0, WRAPPED_PROSE.len(), true);
     for col in &cl.columns {
-        let col_boxes: Vec<(parley::BoundingBox, usize)> = boxes
+        let col_boxes: Vec<(crate::BoundingBox, usize)> = boxes
             .iter()
             .filter(|(_, _, li)| col.lines.contains(li))
             .map(|&(bb, _, li)| (bb, li))
@@ -143,8 +143,8 @@ fn multi_column_clamps_within_each_column_without_clipping_column_break() {
     // Last line of column 0 must NOT be clipped against column 1's first line.
     let c0_last_li = c0_end - 1;
     let c0_last_box = boxes.iter().find(|&&(_, _, li)| li == c0_last_li).unwrap().0;
-    let (_, raw_last_y1) = line_vertical_bounds(cl.layout.get(c0_last_li).unwrap().metrics());
-    let expected_y1 = raw_last_y1 + f64::from(cl.columns[0].y_offset);
+    let (_, raw_last_y1) = line_vertical_bounds(&cl.layout.get(c0_last_li).unwrap().metrics());
+    let expected_y1 = raw_last_y1 as f32 + cl.columns[0].y_offset;
     assert!(
         (c0_last_box.y1 - expected_y1).abs() <= 1e-6,
         "column 0 bottom line was clipped against column 1: got {} expected {}",

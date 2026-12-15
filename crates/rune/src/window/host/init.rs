@@ -87,12 +87,14 @@ pub(super) struct HostInit {
     pub(super) linux_window: crate::LinuxWindowOptions,
     pub(super) exclude_from_capture: Option<bool>,
     pub(super) keep_awake: bool,
+    pub(super) inhibit_shortcuts: bool,
     pub(super) system_chrome: crate::SystemChrome,
     pub(super) color_scheme: crate::ColorScheme,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) resize_anchor: crate::ResizeAnchor,
     pub(super) aspect_ratio: Option<(f32, f32)>,
     pub(super) frame_latency: Option<u32>,
+    pub(super) rest_after: std::time::Duration,
     pub(super) wide_color: bool,
     pub(super) wide_color_blend: crate::WideColorBlend,
     pub(super) wide_color_depth: crate::WideColorDepth,
@@ -152,13 +154,15 @@ impl Host {
         incoming: crate::open_url::incoming::Listeners,
     ) -> Self {
         let WindowSpec { mut app, mut options, key, on_created } = window_spec;
-        options.apply_pending_extra(
+        if let Some(after) = options.apply_pending_extra(
             &mut app.macos_window,
             &mut app.windows_window,
             &mut app.linux_window,
             &mut app.resize_edges,
             &mut app.transient,
-        );
+        ) {
+            app.rest_after = after;
+        }
         let mut args = app.resolve_args(args);
         if let Some(hook) = app.on_display_close.take() {
             cx.on_display_close.push(hook);
@@ -201,12 +205,14 @@ impl Host {
         let linux_window = std::mem::take(&mut app.linux_window);
         let exclude_from_capture = app.exclude_from_capture;
         let keep_awake = app.keep_awake;
+        let inhibit_shortcuts = app.inhibit_shortcuts;
         let system_chrome = app.system_chrome;
         let color_scheme = app.color_scheme;
         let window_backdrop = app.window_backdrop;
         let resize_anchor = app.resize_anchor;
         let aspect_ratio = app.aspect_ratio;
         let frame_latency = app.frame_latency;
+        let rest_after = app.rest_after;
         let wide_color = app.wide_color;
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
@@ -357,12 +363,14 @@ impl Host {
             linux_window,
             exclude_from_capture,
             keep_awake,
+            inhibit_shortcuts,
             system_chrome,
             color_scheme,
             window_backdrop,
             resize_anchor,
             aspect_ratio,
             frame_latency,
+            rest_after,
             wide_color,
             wide_color_blend,
             wide_color_depth,
@@ -434,12 +442,14 @@ impl Host {
             linux_window,
             exclude_from_capture,
             keep_awake,
+            inhibit_shortcuts,
             system_chrome,
             color_scheme,
             window_backdrop,
             resize_anchor,
             aspect_ratio,
             frame_latency,
+            rest_after,
             wide_color,
             wide_color_blend,
             wide_color_depth,
@@ -511,6 +521,8 @@ impl Host {
         app.rt_mut().host.set_resize_anchor(resize_anchor);
         app.rt_mut().host.keep_awake = keep_awake;
         native_handle.seed_keep_awake(keep_awake);
+        app.rt_mut().host.inhibit_shortcuts = inhibit_shortcuts;
+        native_handle.seed_inhibit_shortcuts(inhibit_shortcuts);
         app.rt_mut().seed_system_chrome(system_chrome);
         native_handle.seed_system_chrome(system_chrome);
         if fit_height {
@@ -545,6 +557,7 @@ impl Host {
             if replays { println!("rune-script-window {}", native_handle.key()); }
             script
         };
+        let shortcuts_proxy = live_proxy.clone();
         {
             let rt = app.rt_mut();
             crate::input::host_events::refresh_accessibility_preferences(rt);
@@ -708,6 +721,7 @@ impl Host {
             in_sync_resize_draw: false,
             frame_hold: Default::default(),
             rest: Rest::default(),
+            rest_after,
             retire: Default::default(),
             gpu_dropped: false,
             mods: ModifiersState::empty(),
@@ -742,6 +756,7 @@ impl Host {
             },
             meter,
             idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),
+            shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit::new(inhibit_shortcuts, Arc::new(move || { shortcuts_proxy.send_event(WakeEvent::App(slot)).ok(); })),
             #[cfg(target_os = "macos")]
             present_log,
             #[cfg(any(target_os = "macos", target_os = "windows"))]

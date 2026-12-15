@@ -9,6 +9,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(direct_dx12)");
     println!("cargo::rustc-check-cfg=cfg(direct_vulkan)");
     println!("cargo::rustc-check-cfg=cfg(direct_webgpu)");
+    println!("cargo::rustc-check-cfg=cfg(direct_noop)");
     println!("cargo::rustc-check-cfg=cfg(wgpu_backend)");
     println!("cargo::rustc-check-cfg=cfg(apple_stub)");
     println!("cargo::rerun-if-changed=build.rs");

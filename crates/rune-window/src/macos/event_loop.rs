@@ -27,9 +27,8 @@ use objc2_foundation::NSObjectProtocol;
 use raw_window_handle::{AppKitDisplayHandle, DisplayHandle, HandleError, RawDisplayHandle};
 use rune_core::time::{self, Instant};
 
-use super::app::{RuneApplicationDelegate, install_default_menu_hook, override_send_event};
+use super::app::{RuneApplicationDelegate, override_send_event};
 use super::fullscreen::appearance_to_theme;
-use super::gestures::current_event_is_first_mouse;
 use super::keyboard::dummy_event;
 use super::monitor;
 use super::window::MacOsWindow;
@@ -44,7 +43,7 @@ use crate::event_loop::{
     EventLoopProxy, OsError, OwnedDisplayHandle,
 };
 use crate::monitor::MonitorHandle;
-use crate::platform::macos::{ActivationPolicy, MacOSEventLoopConfig, hooks};
+use crate::platform::macos::{ActivationPolicy, MacOSEventLoopConfig};
 use crate::window::{Theme, WindowAttributes};
 
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
@@ -616,9 +615,6 @@ impl<T: Send + 'static> MacOsEventLoop<T> {
             EventLoopError::Os(OsError::new("on macOS, EventLoop must be created on the main thread"))
         })?;
         try_claim_event_loop(&EVENT_LOOP_CREATED)?;
-
-        hooks::register_default_menu_installer(install_default_menu_hook);
-        hooks::register_first_mouse_query(current_event_is_first_mouse);
 
         let app = NSApplication::sharedApplication(mtm);
         let policy = if config.activation_policy_explicit {

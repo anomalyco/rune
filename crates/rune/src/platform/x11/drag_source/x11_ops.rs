@@ -8,10 +8,9 @@ mod grab;
 
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::time::Duration;
 
-use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use winit::platform::x11::WindowExtX11;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::xproto::{
@@ -138,58 +137,10 @@ pub(super) fn mods_from_mask(mask: KeyButMask) -> Mods {
     }
 }
 
-/// Releases winit's implicit ButtonPress pointer grab synchronously on the UI thread so our
-/// private X11 connection can call `GrabPointer` without `AlreadyGrabbed`.
+/// Releases `rune-window`'s implicit ButtonPress pointer grab synchronously on the primary
+/// X11 connection so our drag connection can call `GrabPointer` without `AlreadyGrabbed`.
 pub(super) fn ungrab_winit_pointer(window: &winit::window::Window) {
-    let Ok(display) = window.display_handle() else { return };
-    match display.as_raw() {
-        RawDisplayHandle::Xlib(handle) => {
-            let Some(dpy) = handle.display else { return };
-            type XUngrabPointerFn = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_ulong) -> std::ffi::c_int;
-            type XSyncFn = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int;
-            static XLIB: OnceLock<Option<(XUngrabPointerFn, XSyncFn)>> = OnceLock::new();
-            let fns = XLIB.get_or_init(|| {
-                // SAFETY: looks up standard Xlib symbols already loaded by winit (or loads libX11.so.6).
-                unsafe {
-                    let mut ungrab = libc::dlsym(libc::RTLD_DEFAULT, c"XUngrabPointer".as_ptr());
-                    let mut sync = libc::dlsym(libc::RTLD_DEFAULT, c"XSync".as_ptr());
-                    if ungrab.is_null() || sync.is_null() {
-                        let lib = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-                        if !lib.is_null() {
-                            ungrab = libc::dlsym(lib, c"XUngrabPointer".as_ptr());
-                            sync = libc::dlsym(lib, c"XSync".as_ptr());
-                        }
-                    }
-                    if ungrab.is_null() || sync.is_null() {
-                        return None;
-                    }
-                    Some((
-                        std::mem::transmute::<*mut std::ffi::c_void, XUngrabPointerFn>(ungrab),
-                        std::mem::transmute::<*mut std::ffi::c_void, XSyncFn>(sync),
-                    ))
-                }
-            });
-            if let Some((ungrab, sync)) = *fns {
-                // SAFETY: called on the UI thread with winit's live Xlib Display pointer.
-                unsafe {
-                    ungrab(dpy.as_ptr(), 0);
-                    sync(dpy.as_ptr(), 0);
-                }
-            }
-        }
-        RawDisplayHandle::Xcb(handle) => {
-            let Some(conn_ptr) = handle.connection else { return };
-            // SAFETY: non-owning borrow of winit's live xcb_connection_t on the UI thread;
-            // `should_drop == false` ensures libxcb does not disconnect it.
-            if let Ok(xcb) = unsafe {
-                x11rb::xcb_ffi::XCBConnection::from_raw_xcb_connection(conn_ptr.as_ptr(), false)
-            } {
-                xcb.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-                xcb.sync().ok();
-            }
-        }
-        _ => {}
-    }
+    window.x11_ungrab_pointer();
 }
 
 /// Walks the X11 window tree from `root` at `(root_x, root_y)` to find the first XDND-aware

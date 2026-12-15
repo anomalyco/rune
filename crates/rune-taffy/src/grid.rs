@@ -33,6 +33,19 @@ use track::{align_tracks, min_content_contribution, run_track_sizing};
 
 const MAX_FAST_GRID_TRACKS: usize = 10_000;
 
+#[inline]
+pub(super) fn grid_child_baseline_offset(
+    first_baseline: Option<f32>,
+    height: f32,
+    overflow_y: Overflow,
+) -> f32 {
+    match first_baseline {
+        Some(b) if overflow_y.is_scroll_container() => b.min(height).max(0.0),
+        Some(b) => b,
+        None => height,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SimplePlace {
     Auto,

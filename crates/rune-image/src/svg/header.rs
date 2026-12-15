@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust SVG and SVGZ header probe and root-tag normalization for browser-native SVG
-//! rasterization on `wasm32` when `rune-image`'s `svg` (`resvg`) feature is disabled.
+//! rasterization on `wasm32` when `rune-image`'s `svg` (`rune-svg`) feature is disabled.
 //!
 //! Enforces the same 32 MiB byte ceiling, bounded SVGZ decompression, 4096 px raster cap,
-//! intrinsic dimension resolution, and `ImageLimits` pixel budget checks as `svg::imp`, without
-//! pulling `resvg`, `usvg`, `tiny-skia`, `roxmltree`, or `svgtypes` into the WebAssembly bundle.
+//! intrinsic dimension resolution, and `ImageLimits` pixel budget checks as `rune-svg`, without
+//! pulling `rune-svg` into the WebAssembly bundle.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;

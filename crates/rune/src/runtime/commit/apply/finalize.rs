@@ -225,6 +225,7 @@ impl RuntimeCore {
                 &self.pointer.hover_within,
                 &self.pointer.hover_delays,
                 self.pointer.link_hover.as_deref().map(|h| h.node_id),
+                self.pointer.text_hover.active_node_id(),
                 &mut pruned,
                 tracing.then_some(&mut self.motion.landed),
             );
@@ -282,6 +283,9 @@ impl RuntimeCore {
             self.tree.nodes.as_ptr() as usize,
         );
         scratch.next_summary = std::mem::take(&mut scratch.prev_summary);
+        if !next_summary.mount_whole.is_empty() {
+            scratch.next_summary.warm_mount_whole(next_summary.mount_whole.len());
+        }
         scratch.prev_summary = next_summary;
         scratch.last_apply_scene_gen = Some(self.scene.mutation_gen());
         self.commit.apply_scratch = scratch;

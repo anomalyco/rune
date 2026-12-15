@@ -170,36 +170,42 @@ pub fn flatten_spans<'a>(
     scratch.boundaries.clear();
     scratch.boundaries.push(0);
     scratch.boundaries.push(text_len);
-    for ov in override_spans {
+    let mut events: Vec<(usize, usize, u32)> = Vec::with_capacity(override_spans.len());
+    for (idx, ov) in override_spans.iter().enumerate() {
         let s = snap_char_boundary(text, ov.range.start.min(text_len));
         let e = snap_char_boundary(text, ov.range.end.min(text_len));
         if s < e {
             scratch.boundaries.push(s);
             scratch.boundaries.push(e);
+            events.push((s, e, (idx + 1) as u32));
         }
         styles.push(ov.clone());
     }
     scratch.boundaries.sort_unstable();
     scratch.boundaries.dedup();
+    events.sort_unstable_by_key(|&(s, _, id)| (s, id));
 
     scratch.style_runs.clear();
     scratch.char_style_indices.clear();
     scratch.char_style_indices.reserve(char_count);
 
+    let mut active: Vec<(u32, usize)> = Vec::new();
+    let mut ev_cursor = 0_usize;
     let mut char_cursor = 0_usize;
     for win in scratch.boundaries.windows(2) {
         let (seg_s, seg_e) = (win[0], win[1]);
         if seg_s >= seg_e {
             continue;
         }
-        let mut chosen = 0_u32;
-        for (idx, ov) in override_spans.iter().enumerate() {
-            let s = ov.range.start.min(text_len);
-            let e = ov.range.end.min(text_len);
-            if s <= seg_s && seg_e <= e {
-                chosen = (idx + 1) as u32;
+        active.retain(|&(_, e)| e > seg_s);
+        while ev_cursor < events.len() && events[ev_cursor].0 <= seg_s {
+            let (_, e, id) = events[ev_cursor];
+            ev_cursor += 1;
+            if e > seg_s {
+                active.push((id, e));
             }
         }
+        let chosen = active.iter().map(|&(id, _)| id).max().unwrap_or(0);
         let seg_chars = text[seg_s..seg_e].chars().count();
         let next_char = char_cursor + seg_chars;
         scratch.char_style_indices.resize(next_char, chosen);

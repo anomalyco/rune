@@ -152,3 +152,64 @@ fn keyboard_dismiss_mode_defaults_to_none_and_updates_in_cold_storage() {
         assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
     }
 }
+
+#[test]
+fn always_bounce_bitmask_builders_equality_and_size_lock() {
+    use super::ScrollEdges;
+
+    // Default false does not allocate ElCold on a plain element.
+    let plain = crate::el()
+        .always_bounce(false)
+        .always_bounce_x(false)
+        .always_bounce_y(false);
+    assert!(plain.cold.is_empty());
+    assert_eq!(plain.cold.scroll_edges.always_bounce, 0);
+    assert!(!plain.cold.scroll_edges.always_bounce(true));
+    assert!(!plain.cold.scroll_edges.always_bounce(false));
+
+    let mut vp = col().scroll(ScrollSpec::default()).always_bounce_y(true);
+    assert_eq!(vp.cold.scroll_edges.always_bounce, ScrollEdges::ALWAYS_BOUNCE_Y);
+    assert!(!vp.cold.scroll_edges.always_bounce(true));
+    assert!(vp.cold.scroll_edges.always_bounce(false));
+
+    vp.set_always_bounce_x(true);
+    assert_eq!(vp.cold.scroll_edges.always_bounce, ScrollEdges::ALWAYS_BOUNCE_BOTH);
+    assert!(vp.cold.scroll_edges.always_bounce(true));
+    assert!(vp.cold.scroll_edges.always_bounce(false));
+
+    vp.set_always_bounce_y(false);
+    assert_eq!(vp.cold.scroll_edges.always_bounce, ScrollEdges::ALWAYS_BOUNCE_X);
+    assert!(vp.cold.scroll_edges.always_bounce(true));
+    assert!(!vp.cold.scroll_edges.always_bounce(false));
+
+    vp.set_always_bounce(false);
+    assert_eq!(vp.cold.scroll_edges.always_bounce, 0);
+    assert!(!vp.cold.scroll_edges.always_bounce(true));
+    assert!(!vp.cold.scroll_edges.always_bounce(false));
+
+    vp.set_always_bounce(true);
+    assert_eq!(vp.cold.scroll_edges.always_bounce, ScrollEdges::ALWAYS_BOUNCE_BOTH);
+
+    let x_only = col().scroll_x().always_bounce_x(true);
+    assert_eq!(x_only.cold.scroll_edges.always_bounce, ScrollEdges::ALWAYS_BOUNCE_X);
+
+    let both = col().scroll_xy().always_bounce(true);
+    assert_eq!(both.cold.scroll_edges.always_bounce, ScrollEdges::ALWAYS_BOUNCE_BOTH);
+
+    // ScrollEdges equality reflects always_bounce bit changes (used by memo diffing).
+    let mut a = ScrollEdges::default();
+    let b = ScrollEdges::default();
+    assert_eq!(a, b);
+    a.always_bounce = ScrollEdges::ALWAYS_BOUNCE_Y;
+    assert_ne!(a, b);
+    a.always_bounce = ScrollEdges::ALWAYS_BOUNCE_X;
+    assert_ne!(a, b);
+
+    // 0-byte size lock on ScrollEdges, El, Node, and ElCold (NodeCold is locked in runtime::size_tests).
+    assert_eq!(std::mem::size_of::<ScrollEdges>(), 120);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+    assert!(std::mem::size_of::<crate::el::ElCold>() <= 160);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}

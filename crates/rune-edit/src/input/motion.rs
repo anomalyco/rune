@@ -83,10 +83,10 @@ impl TextEdit {
         if let Some(l) = layout {
             let (d, side) = l.line_edge_with_affinity(
                 self.display_index(self.focus),
-                rune_text::affinity_to_parley(self.affinity),
+                self.affinity,
                 end,
             );
-            return (self.model_index(d), rune_text::affinity_from_parley(side));
+            return (self.model_index(d), side);
         }
         let byte = if self.has_display_transforms() {
             let disp = self.display_plain();

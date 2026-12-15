@@ -1,12 +1,18 @@
 //! Shared `libxkbcommon` keyboard translation, modifier resolution, and dead-key compose.
+//!
+//! Dynamically loads `libxkbcommon.so.0` (falling back to `libxkbcommon.so`) via `xkbcommon-dl`
+//! plus `libc::dlopen`/`dlsym` for the few symbols `xkbcommon-dl` omits (`xkb_keymap_led_get_index`,
+//! `xkb_state_led_index_is_active`, `xkb_compose_table_ref`, `xkb_compose_table_new_from_buffer`).
 
 #![allow(unsafe_code)]
 
-pub(crate) mod compose;
+pub mod compose;
 pub(crate) mod keymap;
 pub(crate) mod state;
+#[cfg(test)]
+mod tests;
 
-use std::ffi::c_char;
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ops::Deref;
 #[cfg(feature = "wayland")]
 use std::os::fd::OwnedFd;
@@ -14,8 +20,13 @@ use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use xkbcommon_dl::keysyms;
+pub use xkbcommon_dl::{
+    XKB_LED_INVALID as LED_INVALID, XKB_MOD_INVALID as MOD_INVALID, xkb_state_component,
+};
 use xkbcommon_dl::{
-    self as xkb, XkbCommon, XkbCommonCompose, xkb_compose_status, xkb_context, xkb_context_flags,
+    self as xkb, XkbCommon, XkbCommonCompose, xkb_compose_compile_flags, xkb_compose_format,
+    xkb_compose_status, xkb_compose_table, xkb_context, xkb_context_flags, xkb_keymap, xkb_state,
     xkbcommon_compose_handle, xkbcommon_handle,
 };
 
@@ -23,8 +34,114 @@ use crate::event::ElementState;
 use crate::keyboard::{Key, KeyEvent, KeyLocation, SmolStr, scancode};
 
 use self::compose::{ComposeStatus, XkbComposeState, XkbComposeTable};
-pub(crate) use self::keymap::XkbKeymap;
-pub(crate) use self::state::XkbState;
+pub use self::keymap::XkbKeymap;
+pub use self::keymap::XkbKeymap as Keymap;
+pub use self::state::XkbState;
+pub use self::state::XkbState as State;
+
+pub const STATE_MODS_EFFECTIVE: xkb_state_component =
+    xkb_state_component::XKB_STATE_MODS_EFFECTIVE;
+
+pub const MOD_NAME_SHIFT: &CStr = c"Shift";
+pub const MOD_NAME_CAPS: &CStr = c"Lock";
+pub const MOD_NAME_CTRL: &CStr = c"Control";
+pub const MOD_NAME_NUM: &CStr = c"Mod2";
+pub const LED_NAME_SCROLL: &CStr = c"Scroll Lock";
+
+const SONAMES: &[&CStr] = &[c"libxkbcommon.so.0", c"libxkbcommon.so"];
+
+pub(crate) type KeymapLedGetIndexFn = unsafe extern "C" fn(*mut xkb_keymap, *const c_char) -> u32;
+pub(crate) type StateLedIndexIsActiveFn = unsafe extern "C" fn(*mut xkb_state, u32) -> c_int;
+pub(crate) type ComposeTableRefFn =
+    unsafe extern "C" fn(*mut xkb_compose_table) -> *mut xkb_compose_table;
+pub(crate) type ComposeTableNewFromBufferFn = unsafe extern "C" fn(
+    *mut xkb_context,
+    *const c_char,
+    usize,
+    *const c_char,
+    xkb_compose_format,
+    xkb_compose_compile_flags,
+) -> *mut xkb_compose_table;
+
+pub(crate) struct ExtraSymbols {
+    pub(crate) keymap_led_get_index: Option<KeymapLedGetIndexFn>,
+    pub(crate) state_led_index_is_active: Option<StateLedIndexIsActiveFn>,
+    pub(crate) compose_table_ref: Option<ComposeTableRefFn>,
+    pub(crate) compose_table_new_from_buffer: Option<ComposeTableNewFromBufferFn>,
+}
+
+/// # Safety
+/// `handle` must be a live handle returned by `libc::dlopen`, and `T` must match the C symbol's
+/// exact ABI signature.
+unsafe fn dlsym_opt<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
+    // SAFETY: Caller guarantees `handle` is live and `name` is NUL-terminated.
+    let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
+    if sym.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `T` is a function pointer matching `name`.
+    Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&sym) })
+}
+
+pub(crate) fn extra_symbols() -> Option<&'static ExtraSymbols> {
+    static EXTRA: OnceLock<Option<ExtraSymbols>> = OnceLock::new();
+    EXTRA
+        .get_or_init(|| {
+            let handle = SONAMES.iter().find_map(|soname| {
+                // SAFETY: `soname` is a static NUL-terminated shared-library name; handle stays
+                // mapped for the process lifetime so resolved function pointers stay valid.
+                let ptr = unsafe { libc::dlopen(soname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+                (!ptr.is_null()).then_some(ptr)
+            })?;
+            // SAFETY: `handle` stays loaded for `'static`; signatures match `xkbcommon.h` and
+            // `xkbcommon-compose.h`.
+            unsafe {
+                Some(ExtraSymbols {
+                    keymap_led_get_index: dlsym_opt(handle, c"xkb_keymap_led_get_index"),
+                    state_led_index_is_active: dlsym_opt(handle, c"xkb_state_led_index_is_active"),
+                    compose_table_ref: dlsym_opt(handle, c"xkb_compose_table_ref"),
+                    compose_table_new_from_buffer: dlsym_opt(
+                        handle,
+                        c"xkb_compose_table_new_from_buffer",
+                    ),
+                })
+            }
+        })
+        .as_ref()
+}
+
+/// XKB keycode (Wayland evdev scancode + 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keycode(u32);
+
+impl Keycode {
+    #[inline]
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// XKB keysym (`xkb_keysym_t`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Keysym(u32);
+
+impl Keysym {
+    #[inline]
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
 
 static RESET_DEAD_KEYS: AtomicBool = AtomicBool::new(false);
 static XKBH_CELL: OnceLock<&'static XkbCommon> = OnceLock::new();
@@ -49,6 +166,54 @@ pub(crate) fn xkbxh() -> &'static xkb::x11::XkbCommonX11 {
 #[inline]
 pub(crate) fn reset_dead_keys() {
     RESET_DEAD_KEYS.store(true, Ordering::SeqCst);
+}
+
+/// Converts an XKB [`Keysym`] to its UTF-8 representation (empty string when unmapped).
+pub fn keysym_to_utf8(sym: Keysym) -> String {
+    let Some(lib) = xkb::xkbcommon_option() else {
+        return String::new();
+    };
+    let mut buf = [0u8; 16];
+    // SAFETY: `buf` is valid for writing `buf.len()` bytes; `xkb_keysym_to_utf8` writes a
+    // NUL-terminated UTF-8 sequence and returns 0 when unmapped, -1 if too small, or length + NUL.
+    let len = unsafe { (lib.xkb_keysym_to_utf8)(sym.raw(), buf.as_mut_ptr().cast(), buf.len()) };
+    if len <= 1 {
+        return String::new();
+    }
+    let text_len = (len as usize - 1).min(buf.len());
+    std::str::from_utf8(&buf[..text_len]).map(str::to_owned).unwrap_or_default()
+}
+
+/// Converts an XKB [`Keysym`] to its UCS-4/UTF-32 scalar value (`0` when unmapped).
+pub fn keysym_to_utf32(sym: Keysym) -> u32 {
+    let Some(lib) = xkb::xkbcommon_option() else {
+        return 0;
+    };
+    // SAFETY: `xkb_keysym_to_utf32` is a pure function over a `u32` keysym.
+    unsafe { (lib.xkb_keysym_to_utf32)(sym.raw()) }
+}
+
+/// Reads a NUL-terminated UTF-8 string from an `snprintf`-style libxkbcommon query (returns the
+/// required byte length excluding the trailing NUL, or `<= 0` when empty / errored). Uses a
+/// 64-byte stack buffer on the fast path and retries once on the heap for longer outputs.
+pub(crate) fn read_utf8_snprintf(mut fill: impl FnMut(*mut c_char, usize) -> c_int) -> Option<String> {
+    let mut stack = [0u8; 64];
+    let n = fill(stack.as_mut_ptr().cast(), stack.len());
+    if n <= 0 {
+        return None;
+    }
+    let len = n as usize;
+    if len < stack.len() {
+        return std::str::from_utf8(&stack[..len]).ok().map(str::to_owned);
+    }
+    let cap = len.checked_add(1)?;
+    let mut heap = vec![0u8; cap];
+    let written = fill(heap.as_mut_ptr().cast(), heap.len());
+    if written <= 0 {
+        return None;
+    }
+    heap.truncate((written as usize).min(len));
+    String::from_utf8(heap).ok()
 }
 
 /// Error returned when initializing `libxkbcommon` or `libxkbcommon-x11`.
@@ -77,7 +242,7 @@ impl XkbError {
 
 /// Per-seat (Wayland) or per-connection (X11) XKB context, keymap, state, and dead-key compose.
 #[derive(Debug)]
-pub(crate) struct Context {
+pub(crate) struct KeyboardContext {
     #[cfg(feature = "x11")]
     pub(crate) core_keyboard_id: i32,
     state: Option<XkbState>,
@@ -89,12 +254,9 @@ pub(crate) struct Context {
     scratch_buffer: Vec<u8>,
 }
 
-impl Context {
+impl KeyboardContext {
     pub(crate) fn new() -> Result<Self, XkbError> {
-        if xkb::xkbcommon_option().is_none() {
-            return Err(XkbError::XkbNotFound);
-        }
-        let context = XkbContext::new()?;
+        let context = XkbContext::try_new()?;
         let mut compose_table = XkbComposeTable::new(&context);
         let mut compose_state1 = compose_table.as_ref().and_then(XkbComposeTable::new_state);
         let mut compose_state2 = compose_table.as_ref().and_then(XkbComposeTable::new_state);
@@ -111,6 +273,32 @@ impl Context {
             compose_state1,
             compose_state2,
             _compose_table: compose_table,
+            context,
+            scratch_buffer: Vec::with_capacity(16),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_in_memory(
+        keymap_str: &str,
+        compose_str: &str,
+        locale: &str,
+    ) -> Option<Self> {
+        let context = XkbContext::new()?;
+        let keymap = XkbKeymap::new_from_str(&context, keymap_str)?;
+        let state = XkbState::new(&keymap)?;
+        let compose_table =
+            XkbComposeTable::new_from_buffer(&context, compose_str.as_bytes(), locale)?;
+        let compose_state1 = compose_table.new_state()?;
+        let compose_state2 = compose_table.new_state()?;
+        Some(Self {
+            #[cfg(feature = "x11")]
+            core_keyboard_id: 0,
+            state: Some(state),
+            keymap: Some(keymap),
+            compose_state1: Some(compose_state1),
+            compose_state2: Some(compose_state2),
+            _compose_table: Some(compose_table),
             context,
             scratch_buffer: Vec::with_capacity(16),
         })
@@ -269,7 +457,7 @@ impl<'a, 'b> KeyEventResults<'a, 'b> {
                     s2.reset();
                 }
             }
-            state.feed(keysym)
+            state.feed_raw(keysym)
         } else {
             ComposeStatus::None
         };
@@ -284,8 +472,8 @@ impl<'a, 'b> KeyEventResults<'a, 'b> {
         if let ComposeStatus::Accepted(xkb_compose_status::XKB_COMPOSE_COMPOSING) = self.compose {
             if let Some(compose_state) = self.context.compose_state2.as_mut() {
                 compose_state.reset();
-                compose_state.feed(self.keysym);
-                if matches!(compose_state.feed(self.keysym), ComposeStatus::Accepted(_)) {
+                compose_state.feed_raw(self.keysym);
+                if matches!(compose_state.feed_raw(self.keysym), ComposeStatus::Accepted(_)) {
                     let text = compose_state.get_string(self.context.scratch_buffer);
                     return (Key::Dead(text.and_then(|s| s.chars().next())), location);
                 }
@@ -341,26 +529,35 @@ impl<'a, 'b> KeyEventResults<'a, 'b> {
                     let state = self.context.compose_state1.as_mut().ok_or(())?;
                     Ok(state.get_string(self.context.scratch_buffer))
                 }
-                xkb_compose_status::XKB_COMPOSE_COMPOSING
-                | xkb_compose_status::XKB_COMPOSE_CANCELLED => Ok(None),
-                xkb_compose_status::XKB_COMPOSE_NOTHING => Err(()),
+                xkb_compose_status::XKB_COMPOSE_COMPOSING => Ok(None),
+                xkb_compose_status::XKB_COMPOSE_CANCELLED
+                | xkb_compose_status::XKB_COMPOSE_NOTHING => Err(()),
             },
             _ => Err(()),
         }
     }
 }
 
+/// Owned `xkb_context` handle (`!Send + !Sync`: libxkbcommon refcounts are non-atomic).
 #[derive(Debug)]
-pub(crate) struct XkbContext {
+pub struct XkbContext {
     context: NonNull<xkb_context>,
 }
 
+/// Type alias matching external XKB wrapper conventions.
+pub type Context = XkbContext;
+
 impl XkbContext {
-    pub(crate) fn new() -> Result<Self, XkbError> {
-        // SAFETY: `xkb_context_new` is called with valid flags after checking `xkbcommon_option`.
-        let context = unsafe { (xkbh().xkb_context_new)(xkb_context_flags::XKB_CONTEXT_NO_FLAGS) };
-        let context = NonNull::new(context).ok_or(XkbError::XkbNotFound)?;
-        Ok(Self { context })
+    /// Creates a new `xkb_context`, returning `None` if `libxkbcommon.so` cannot be loaded.
+    pub fn new() -> Option<Self> {
+        let lib = xkb::xkbcommon_option()?;
+        // SAFETY: `xkb_context_new` takes only flags and returns a new reference or null.
+        let context = unsafe { (lib.xkb_context_new)(xkb_context_flags::XKB_CONTEXT_NO_FLAGS) };
+        Some(Self { context: NonNull::new(context)? })
+    }
+
+    pub(crate) fn try_new() -> Result<Self, XkbError> {
+        Self::new().ok_or(XkbError::XkbNotFound)
     }
 }
 

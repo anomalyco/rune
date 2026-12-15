@@ -131,7 +131,7 @@ default-members = [
     "crates/rune-window",
     "themes/opencode",
 ]
-exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/shader-precompile", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal"]
+exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/shader-precompile", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/naga", "vendor/wgpu", "vendor/wgpu-hal"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (validated via `EnumAdapterByLuid`, a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), pre-`CreateSwapChainFor*` `EnumAdapterByLuid` guard in `dx12::Surface::configure` (preventing Windows 11 `dxgi!InternalGetAdapterDesc` null-deref), FXC loaded on
@@ -166,13 +166,6 @@ wgpu-hal = { path = "vendor/wgpu-hal" }
 # (`ExpressionAlreadyInScope`) nor inverts it (`NotInScope`; gfx-rs/wgpu#7793). Re-made by
 # `scripts/vendor-naga.sh <version>` when wgpu/naga is bumped; apps that build Rune patch it too.
 naga = { path = "vendor/naga" }
-# parley_engine as published plus `vendor/parley_engine.patch`: UAX #9 rule L1 for a paragraph's
-# trailing whitespace and isolates (BidiTest.txt 770,241 of 770,241; 644,283 without it), and
-# shaping that stops redoing work from the same inputs: an analyzer keeps the ICU segmenters it
-# made, and a run's or a style's font metrics are made once per font instance and size (14% off
-# a text's shaping, layouts identical). Re-made by `scripts/vendor-parley-engine.sh <version>` when parley is bumped; apps that build
-# Rune patch it too.
-parley_engine = { path = "vendor/parley_engine" }
 
 [workspace.package]
 edition = "2024"
@@ -241,17 +234,13 @@ objc2-core-graphics = { version = "0.3", default-features = false }
 objc2-core-video = { version = "0.3", default-features = false }
 objc2-foundation = { version = "0.3", default-features = false }
 objc2-metal = { version = "0.3", default-features = false }
-parley = { version = "0.12", default-features = false }
-parley_engine = { version = "0.12", default-features = false }
 png = "0.18"
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "4afd35dcbc47fad83a18cbe259e9de957f16a6f7", default-features = false }
 raw-window-handle = "0.6"
-resvg = { package = "rune-resvg", path = "vendor/resvg", default-features = false }
 serde = "1"
 serde_json = "1"
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 taffy = { version = "0.15", default-features = false }
-tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 unicode-segmentation = "1.13"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

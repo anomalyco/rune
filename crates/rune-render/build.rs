@@ -17,6 +17,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+#[path = "src/dxbc_freshness.rs"]
+mod dxbc_freshness;
 #[path = "src/precompiled_check.rs"]
 mod precompiled_check;
 #[path = "src/wgsl_const.rs"]
@@ -58,6 +60,92 @@ fn parse_spv_const_str<'a>(table_src: &'a str, const_name: &str) -> Option<&'a s
     let (_, after) = table_src.split_once(&needle)?;
     let (val, _) = after.split_once('"')?;
     Some(val)
+}
+
+fn extract_escaped_const(rs_src: &str, marker: &str) -> String {
+    let Some((_, rest)) = rs_src.split_once(marker) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return out,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('\n') => {
+                    while let Some(&next) = chars.peek() {
+                        if matches!(next, ' ' | '\t' | '\n' | '\r') {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn check_dxbc_keys(
+    label: &str,
+    table_keys: &BTreeSet<String>,
+    expected: &[(&str, String)],
+    report: &mut precompiled_check::StaleReport,
+) {
+    let stale: Vec<&str> = expected
+        .iter()
+        .filter_map(|(name, key)| (!table_keys.contains(key)).then_some(*name))
+        .collect();
+    if !stale.is_empty() {
+        report.messages.push(format!(
+            "The precompiled DX12 {label} DXBC table is stale for {stale:?}: run `scripts/precompile-dxbc-shaders.ps1`"
+        ));
+    }
+}
+
+fn verify_dxbc_archive(
+    root: &Path,
+    archive_rel: &str,
+    table_src: &str,
+    hash_const: &str,
+    report: &mut precompiled_check::StaleReport,
+    on_path: &mut dyn FnMut(&str),
+) {
+    on_path(archive_rel);
+    let bytes = match std::fs::read(root.join(archive_rel)) {
+        Ok(b) => b,
+        Err(_) => {
+            report.messages.push(format!(
+                "Missing precompiled DX12 DXBC archive {archive_rel}: run `scripts/precompile-dxbc-shaders.ps1`"
+            ));
+            return;
+        }
+    };
+    if bytes.len() < 32 || &bytes[..4] != b"DXBC" {
+        report.messages.push(format!(
+            "Precompiled DX12 DXBC archive {archive_rel} has invalid header: run `scripts/precompile-dxbc-shaders.ps1`"
+        ));
+        return;
+    }
+    let needle = format!("const {hash_const}: &str = \"");
+    let expected = table_src
+        .split_once(&needle)
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(h, _)| h);
+    let actual = precompiled_check::blake3_hex(&bytes);
+    if expected != Some(actual.as_str()) {
+        report.messages.push(format!(
+            "Precompiled DX12 DXBC archive {archive_rel} BLAKE3 mismatch: run `scripts/precompile-dxbc-shaders.ps1`"
+        ));
+    }
 }
 
 fn verify_spv_archive(
@@ -214,7 +302,7 @@ fn check_spv(
         let sfb_gauss = precompiled_check::extract_const(&sfb_rs, "PROGRESSIVE_GAUSSIAN_WGSL");
         let lb_short = short(&wgsl.layer_blur);
 
-        let expected_effects = [
+        let mut expected_effects = vec![
             ("backdrop_blur", short(&wgsl.backdrop_blur)),
             ("backdrop_composite", short(&format!("{}\n{}", wgsl.clip, wgsl.backdrop_composite))),
             ("backdrop_blur_filter", short(&format!("{}\n{}", wgsl.clip, precompiled_check::extract_const(&filter_rs, "FILTER_COMPOSITE_WGSL")))),
@@ -236,6 +324,12 @@ fn check_spv(
             ("motion_blur", short(&format!("{}\n{}", wgsl.clip, precompiled_check::extract_const(&mb_rs, "WGSL")))),
             ("rune-gpu/mipmap", short(precompiled_check::extract_const(&mipmap_rs, "DOWNSAMPLE_WGSL"))),
         ];
+        if root.join("../rune/src/tooling/headless/hdr_encode.rs").is_file() {
+            let hdr_rs = read_lf_rel(root, "../rune/src/tooling/headless/hdr_encode.rs", on_path);
+            let vd_rs = read_lf_rel(root, "../rune/src/tooling/virtual_desktop/composite.rs", on_path);
+            expected_effects.push(("rune/hdr_encode", short(precompiled_check::extract_const(&hdr_rs, "WGSL"))));
+            expected_effects.push(("rune/virtual_desktop_composite", short(precompiled_check::extract_const(&vd_rs, "SHADER"))));
+        }
         check_spv_keys("effects", &effects_keys, &expected_effects, report);
     }
 
@@ -283,7 +377,27 @@ fn check_spv(
         verify_spv_archive(root, "../rune-media/shaders/vulkan/video_vulkan.spv", &media_table, "ARCHIVE_BLAKE3", report, on_path);
         let media_keys = parse_spv_table_keys(&media_table, "const ENTRIES:");
         let video = read_lf_rel(root, "../rune-media/src/native_surface/video.wgsl", on_path);
-        check_spv_keys("rune-media", &media_keys, &[("video.wgsl", short(&video))], report);
+        let dmabuf_rs = read_lf_rel(root, "../rune-media/src/native_surface/dmabuf_format.rs", on_path);
+        let dmabuf_alpha = extract_escaped_const(&dmabuf_rs, "pub(crate) const ALPHA_FILL_WGSL: &str = \"");
+        let dmabuf_swap = extract_escaped_const(&dmabuf_rs, "pub(crate) const SWAP_RB_WGSL: &str = \"");
+        let pass_single = read_lf_rel(root, "../rune-media/src/grade/pass_single.wgsl", on_path);
+        let pass_lut = read_lf_rel(root, "../rune-media/src/grade/pass_lut.wgsl", on_path);
+        let pass_dual = read_lf_rel(root, "../rune-media/src/grade/pass_dual.wgsl", on_path);
+        let pass_ext = read_lf_rel(root, "../rune-media/src/grade/pass_external.wgsl", on_path);
+        check_spv_keys(
+            "rune-media",
+            &media_keys,
+            &[
+                ("video.wgsl", short(&video)),
+                ("dmabuf_alpha_fill", short(&dmabuf_alpha)),
+                ("dmabuf_swap_rb", short(&dmabuf_swap)),
+                ("grade/pass_single.wgsl", short(&pass_single)),
+                ("grade/pass_lut.wgsl", short(&pass_lut)),
+                ("grade/pass_dual.wgsl", short(&pass_dual)),
+                ("grade/pass_external.wgsl", short(&pass_ext)),
+            ],
+            report,
+        );
     }
 }
 
@@ -339,6 +453,19 @@ fn main() {
 
     let mut report = precompiled_check::StaleReport::default();
     let dxbc_decls = if precompiled_check::target_checks_dxbc(&target_os) {
+        for (dir, archive, table, hash_const) in [
+            ("../rune-gpu", "../rune-gpu/src/shaders/builtin_dx12.dxbc", "../rune-gpu/src/builtin_dxbc/table.rs", "CORE_ARCHIVE_BLAKE3"),
+            ("../rune-gpu", "../rune-gpu/src/shaders/effects_dx12.dxbc", "../rune-gpu/src/builtin_dxbc/table.rs", "EFFECTS_ARCHIVE_BLAKE3"),
+            ("../rune-fx", "../rune-fx/src/shaders/fx_dx12.dxbc", "../rune-fx/src/dxbc_table.rs", "ARCHIVE_BLAKE3"),
+            ("../rune-light", "../rune-light/src/shaders/light_dx12.dxbc", "../rune-light/src/dxbc_table.rs", "ARCHIVE_BLAKE3"),
+            ("../rune-media", "../rune-media/shaders/dxbc/media_dx12.dxbc", "../rune-media/src/dxbc_table.rs", "ARCHIVE_BLAKE3"),
+        ] {
+            if root.join(dir).is_dir() {
+                let table_src = read_lf_rel(root, table, &mut rerun);
+                verify_dxbc_archive(root, archive, &table_src, hash_const, &mut report, &mut rerun);
+            }
+        }
+        dxbc_freshness::check_all_dxbc_keys(root, &wgsl, &uber, &dual_wgsl, &pinned_off, &mut report, &mut rerun);
         precompiled_check::check_dxbc(root, &wgsl, &uber, &pinned_off, &[], &mut report, &mut rerun)
     } else {
         String::new()

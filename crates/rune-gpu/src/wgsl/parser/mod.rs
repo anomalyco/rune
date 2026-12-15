@@ -1,0 +1,596 @@
+//! Recursive-descent WGSL parser (zero external dependencies, `#![forbid(unsafe_code)]`).
+
+#![forbid(unsafe_code)]
+
+use super::WgslError;
+use super::ast::*;
+mod expr;
+use super::lexer::{Span, Token, TokenKind, tokenize};
+
+/// Parses WGSL `source` into an AST [`Module`].
+/// Maximum syntactic nesting depth accepted by the recursive-descent parser.
+pub const MAX_PARSE_DEPTH: u32 = 128;
+
+pub fn parse_module(source: &str) -> Result<Module, WgslError> {
+    let tokens = tokenize(source)?;
+    let mut p = Parser { tokens, pos: 0, pending_gt: 0, depth: 0 };
+    p.parse_file()
+}
+
+pub(super) struct Parser<'a> {
+    pub(super) tokens: Vec<Token<'a>>,
+    pub(super) pos: usize,
+    /// Tracks split `>>` when closing nested template parameter lists (`array<vec2<f32>>`).
+    pub(super) pending_gt: u8,
+    /// Current recursion depth for expressions, types, and nested blocks.
+    pub(super) depth: u32,
+}
+
+impl<'a> Parser<'a> {
+    pub(super) fn enter_depth(&mut self) -> Result<(), WgslError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(WgslError::at(
+                self.cur().span,
+                format!("maximum WGSL nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    pub(super) fn exit_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+}
+
+impl<'a> Parser<'a> {
+    pub(super) fn cur(&self) -> Token<'a> {
+        self.tokens[self.pos]
+    }
+
+    pub(super) fn peek(&self, offset: usize) -> Token<'a> {
+        self.tokens[(self.pos + offset).min(self.tokens.len() - 1)]
+    }
+
+    pub(super) fn bump(&mut self) -> Token<'a> {
+        let tok = self.tokens[self.pos];
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    pub(super) fn at(&self, kind: TokenKind) -> bool {
+        self.pending_gt == 0 && self.cur().kind == kind
+    }
+
+    pub(super) fn at_kw(&self, kw: &str) -> bool {
+        self.pending_gt == 0 && self.cur().kind == TokenKind::Ident && self.cur().text == kw
+    }
+
+    pub(super) fn eat(&mut self, kind: TokenKind) -> bool {
+        if self.at(kind) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.at_kw(kw) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn expect(&mut self, kind: TokenKind, what: &str) -> Result<Token<'a>, WgslError> {
+        if self.at(kind) {
+            Ok(self.bump())
+        } else {
+            Err(WgslError::at(self.cur().span, format!("expected {what}, found {:?}", self.cur().text)))
+        }
+    }
+
+    pub(super) fn expect_ident(&mut self) -> Result<(String, Span), WgslError> {
+        if self.at(TokenKind::Ident) {
+            let t = self.bump();
+            Ok((t.text.to_owned(), t.span))
+        } else {
+            Err(WgslError::at(self.cur().span, format!("expected identifier, found {:?}", self.cur().text)))
+        }
+    }
+
+    pub(super) fn expect_gt(&mut self) -> Result<(), WgslError> {
+        if self.pending_gt > 0 {
+            self.pending_gt -= 1;
+            return Ok(());
+        }
+        match self.cur().kind {
+            TokenKind::Gt => {
+                self.bump();
+                Ok(())
+            }
+            TokenKind::Shr => {
+                self.bump();
+                self.pending_gt += 1;
+                Ok(())
+            }
+            _ => Err(WgslError::at(self.cur().span, format!("expected '>', found {:?}", self.cur().text))),
+        }
+    }
+
+    pub(super) fn at_gt(&self) -> bool {
+        self.pending_gt > 0 || matches!(self.cur().kind, TokenKind::Gt | TokenKind::Shr)
+    }
+
+    fn parse_file(&mut self) -> Result<Module, WgslError> {
+        let mut module = Module::default();
+        while !self.at(TokenKind::Eof) {
+            if self.eat(TokenKind::Semi) {
+                continue;
+            }
+            if self.eat_kw("enable") {
+                loop {
+                    let (ext, _) = self.expect_ident()?;
+                    module.enables.push(ext);
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::Semi, "';'")?;
+                continue;
+            }
+            if self.eat_kw("requires") || self.eat_kw("diagnostic") || self.eat_kw("const_assert") {
+                while !self.at(TokenKind::Semi) && !self.at(TokenKind::Eof) {
+                    self.bump();
+                }
+                self.eat(TokenKind::Semi);
+                continue;
+            }
+            let attrs = self.parse_attrs()?;
+            if self.eat_kw("struct") {
+                module.structs.push(self.parse_struct()?);
+            } else if self.eat_kw("alias") {
+                let (name, span) = self.expect_ident()?;
+                self.expect(TokenKind::Eq, "'='")?;
+                let ty = self.parse_type()?;
+                self.expect(TokenKind::Semi, "';'")?;
+                module.aliases.push(AliasDecl { name, ty, span });
+            } else if self.eat_kw("const") {
+                let (name, span) = self.expect_ident()?;
+                let ty = if self.eat(TokenKind::Colon) { Some(self.parse_type()?) } else { None };
+                self.expect(TokenKind::Eq, "'='")?;
+                let init = self.parse_expr()?;
+                self.expect(TokenKind::Semi, "';'")?;
+                module.consts.push(ConstDecl { name, ty, init, span });
+            } else if self.eat_kw("override") {
+                let (name, span) = self.expect_ident()?;
+                let ty = if self.eat(TokenKind::Colon) { Some(self.parse_type()?) } else { None };
+                let init = if self.eat(TokenKind::Eq) { Some(self.parse_expr()?) } else { None };
+                self.expect(TokenKind::Semi, "';'")?;
+                module.overrides.push(OverrideDecl { attrs, name, ty, init, span });
+            } else if self.eat_kw("var") {
+                module.globals.push(self.parse_global_var(attrs)?);
+            } else if self.eat_kw("fn") {
+                module.functions.push(self.parse_fn(attrs)?);
+            } else {
+                return Err(WgslError::at(self.cur().span, format!("unexpected top-level token {:?}", self.cur().text)));
+            }
+        }
+        Ok(module)
+    }
+
+    fn parse_attrs(&mut self) -> Result<Vec<Attribute>, WgslError> {
+        let mut attrs = Vec::new();
+        while self.eat(TokenKind::At) {
+            let (name, span) = self.expect_ident()?;
+            let mut args = Vec::new();
+            if self.eat(TokenKind::LParen) {
+                while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                    // Builtin/interpolate arguments can be plain idents or expressions.
+                    if matches!(name.as_str(), "builtin" | "interpolate")
+                        && self.at(TokenKind::Ident)
+                    {
+                        let (id, _) = self.expect_ident()?;
+                        args.push(AttrArg::Ident(id));
+                    } else {
+                        args.push(AttrArg::Expr(self.parse_expr()?));
+                    }
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RParen, "')'")?;
+            }
+            attrs.push(Attribute { name, args, span });
+        }
+        Ok(attrs)
+    }
+
+    fn parse_struct(&mut self) -> Result<StructDecl, WgslError> {
+        let (name, span) = self.expect_ident()?;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut fields = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            let attrs = self.parse_attrs()?;
+            let (fname, fspan) = self.expect_ident()?;
+            self.expect(TokenKind::Colon, "':'")?;
+            let ty = self.parse_type()?;
+            fields.push(StructField { attrs, name: fname, ty, span: fspan });
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace, "'}'")?;
+        self.eat(TokenKind::Semi);
+        Ok(StructDecl { name, fields, span })
+    }
+
+    fn parse_global_var(&mut self, attrs: Vec<Attribute>) -> Result<GlobalVarDecl, WgslError> {
+        let mut space = AddressSpace::Handle;
+        let mut access = None;
+        if self.eat(TokenKind::Lt) {
+            let (sp, sp_span) = self.expect_ident()?;
+            space = match sp.as_str() {
+                "uniform" => AddressSpace::Uniform,
+                "storage" => AddressSpace::Storage,
+                "private" => AddressSpace::Private,
+                "workgroup" => AddressSpace::Workgroup,
+                "immediate" | "push_constant" => AddressSpace::Immediate,
+                "function" => AddressSpace::Function,
+                _ => return Err(WgslError::at(sp_span, format!("unknown address space '{sp}'"))),
+            };
+            if self.eat(TokenKind::Comma) {
+                let (ac, ac_span) = self.expect_ident()?;
+                access = Some(match ac.as_str() {
+                    "read" => AccessMode::Read,
+                    "write" => AccessMode::Write,
+                    "read_write" => AccessMode::ReadWrite,
+                    _ => return Err(WgslError::at(ac_span, format!("unknown access mode '{ac}'"))),
+                });
+            }
+            self.expect_gt()?;
+        }
+        let (name, span) = self.expect_ident()?;
+        let ty = if self.eat(TokenKind::Colon) { Some(self.parse_type()?) } else { None };
+        let init = if self.eat(TokenKind::Eq) { Some(self.parse_expr()?) } else { None };
+        self.expect(TokenKind::Semi, "';'")?;
+        Ok(GlobalVarDecl { attrs, space, access, name, ty, init, span })
+    }
+
+    fn parse_fn(&mut self, attrs: Vec<Attribute>) -> Result<FnDecl, WgslError> {
+        let (name, span) = self.expect_ident()?;
+        self.expect(TokenKind::LParen, "'('")?;
+        let mut params = Vec::new();
+        while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+            let pattrs = self.parse_attrs()?;
+            let (pname, pspan) = self.expect_ident()?;
+            self.expect(TokenKind::Colon, "':'")?;
+            let ty = self.parse_type()?;
+            params.push(FnParam { attrs: pattrs, name: pname, ty, span: pspan });
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, "')'")?;
+        let mut return_attrs = Vec::new();
+        let mut return_ty = None;
+        if self.eat(TokenKind::Arrow) {
+            return_attrs = self.parse_attrs()?;
+            return_ty = Some(self.parse_type()?);
+        }
+        let body = self.parse_block()?;
+        Ok(FnDecl { attrs, name, params, return_attrs, return_ty, body, span })
+    }
+
+    fn parse_type(&mut self) -> Result<TypeExpr, WgslError> {
+        self.enter_depth()?;
+        let res = (|| {
+            let (name, _) = self.expect_ident()?;
+            if self.eat(TokenKind::Lt) {
+                let args = self.parse_template_args(&name)?;
+                self.expect_gt()?;
+                Ok(TypeExpr::Template { name, args })
+            } else {
+                Ok(TypeExpr::Named(name))
+            }
+        })();
+        self.exit_depth();
+        res
+    }
+
+    pub(super) fn parse_template_args(&mut self, name: &str) -> Result<Vec<TemplateArg>, WgslError> {
+        let mut args = Vec::new();
+        let mut idx = 0usize;
+        while !self.at_gt() && !self.at(TokenKind::Eof) {
+            let is_expr_arg = (name == "array" && idx == 1)
+                || matches!(self.cur().kind, TokenKind::IntLit | TokenKind::FloatLit);
+            if is_expr_arg {
+                args.push(TemplateArg::Expr(self.parse_template_expr()?));
+            } else {
+                args.push(TemplateArg::Type(self.parse_type()?));
+            }
+            idx += 1;
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(args)
+    }
+
+    fn parse_template_expr(&mut self) -> Result<Expr, WgslError> {
+        // Parse an expression stopping before `>` / `>>` / `,`
+        self.parse_additive()
+    }
+
+    fn parse_block(&mut self) -> Result<Vec<Stmt>, WgslError> {
+        self.enter_depth()?;
+        let res = (|| {
+            self.expect(TokenKind::LBrace, "'{'")?;
+            let mut stmts = Vec::new();
+            while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+                if self.eat(TokenKind::Semi) {
+                    continue;
+                }
+                stmts.push(self.parse_stmt()?);
+            }
+            self.expect(TokenKind::RBrace, "'}'")?;
+            Ok(stmts)
+        })();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, WgslError> {
+        self.enter_depth()?;
+        let res = self.parse_stmt_inner();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, WgslError> {
+        if self.at(TokenKind::LBrace) {
+            return Ok(Stmt::Block(self.parse_block()?));
+        }
+        if self.at_kw("return") {
+            let span = self.bump().span;
+            let value = if self.at(TokenKind::Semi) { None } else { Some(self.parse_expr()?) };
+            self.expect(TokenKind::Semi, "';'")?;
+            return Ok(Stmt::Return { value, span });
+        }
+        if self.at_kw("if") {
+            return self.parse_if();
+        }
+        if self.at_kw("for") {
+            return self.parse_for();
+        }
+        if self.at_kw("while") {
+            let span = self.bump().span;
+            let cond = self.parse_expr()?;
+            let body = self.parse_block()?;
+            return Ok(Stmt::While { cond, body, span });
+        }
+        if self.at_kw("loop") {
+            return self.parse_loop();
+        }
+        if self.at_kw("switch") {
+            return self.parse_switch();
+        }
+        if self.at_kw("break") {
+            let span = self.bump().span;
+            if self.eat_kw("if") {
+                let cond = self.parse_expr()?;
+                self.expect(TokenKind::Semi, "';'")?;
+                return Ok(Stmt::If { cond, then_body: vec![Stmt::Break(span)], else_body: None, span });
+            }
+            self.expect(TokenKind::Semi, "';'")?;
+            return Ok(Stmt::Break(span));
+        }
+        if self.at_kw("continue") {
+            let span = self.bump().span;
+            self.expect(TokenKind::Semi, "';'")?;
+            return Ok(Stmt::Continue(span));
+        }
+        if self.at_kw("discard") {
+            let span = self.bump().span;
+            self.expect(TokenKind::Semi, "';'")?;
+            return Ok(Stmt::Discard(span));
+        }
+        if self.at_kw("const_assert") {
+            while !self.at(TokenKind::Semi) && !self.at(TokenKind::Eof) {
+                self.bump();
+            }
+            self.eat(TokenKind::Semi);
+            return Ok(Stmt::Block(Vec::new()));
+        }
+        let stmt = self.parse_simple_stmt()?;
+        self.expect(TokenKind::Semi, "';'")?;
+        Ok(stmt)
+    }
+
+    fn parse_if(&mut self) -> Result<Stmt, WgslError> {
+        self.enter_depth()?;
+        let res = (|| {
+            let span = self.bump().span;
+            let cond = self.parse_expr()?;
+            let then_body = self.parse_block()?;
+            let else_body = if self.eat_kw("else") {
+                if self.at_kw("if") {
+                    Some(vec![self.parse_if()?])
+                } else {
+                    Some(self.parse_block()?)
+                }
+            } else {
+                None
+            };
+            Ok(Stmt::If { cond, then_body, else_body, span })
+        })();
+        self.exit_depth();
+        res
+    }
+
+    #[allow(dead_code)]
+    fn _unused_parse_if_marker(&mut self) -> Result<Stmt, WgslError> {
+        let span = self.bump().span;
+        let cond = self.parse_expr()?;
+        let then_body = self.parse_block()?;
+        let else_body = if self.eat_kw("else") {
+            if self.at_kw("if") {
+                Some(vec![self.parse_if()?])
+            } else {
+                Some(self.parse_block()?)
+            }
+        } else {
+            None
+        };
+        Ok(Stmt::If { cond, then_body, else_body, span })
+    }
+
+    fn parse_for(&mut self) -> Result<Stmt, WgslError> {
+        let span = self.bump().span;
+        let has_paren = self.eat(TokenKind::LParen);
+        let init = if self.at(TokenKind::Semi) {
+            None
+        } else {
+            Some(Box::new(self.parse_simple_stmt()?))
+        };
+        self.expect(TokenKind::Semi, "';'")?;
+        let cond = if self.at(TokenKind::Semi) { None } else { Some(self.parse_expr()?) };
+        self.expect(TokenKind::Semi, "';'")?;
+        let update = if (has_paren && self.at(TokenKind::RParen))
+            || (!has_paren && self.at(TokenKind::LBrace))
+        {
+            None
+        } else {
+            Some(Box::new(self.parse_simple_stmt()?))
+        };
+        if has_paren {
+            self.expect(TokenKind::RParen, "')'")?;
+        }
+        let body = self.parse_block()?;
+        Ok(Stmt::For { init, cond, update, body, span })
+    }
+
+    fn parse_loop(&mut self) -> Result<Stmt, WgslError> {
+        let span = self.bump().span;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut body = Vec::new();
+        let mut continuing = None;
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            if self.eat_kw("continuing") {
+                continuing = Some(self.parse_block()?);
+                break;
+            }
+            if self.eat(TokenKind::Semi) {
+                continue;
+            }
+            body.push(self.parse_stmt()?);
+        }
+        self.expect(TokenKind::RBrace, "'}'")?;
+        Ok(Stmt::Loop { body, continuing, span })
+    }
+
+    fn parse_switch(&mut self) -> Result<Stmt, WgslError> {
+        let span = self.bump().span;
+        let selector = self.parse_expr()?;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut cases = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            let mut selectors = Vec::new();
+            let mut is_default = false;
+            if self.eat_kw("case") {
+                loop {
+                    if self.eat_kw("default") {
+                        is_default = true;
+                    } else {
+                        selectors.push(self.parse_expr()?);
+                    }
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
+                    if self.at(TokenKind::Colon) || self.at(TokenKind::LBrace) {
+                        break;
+                    }
+                }
+                self.eat(TokenKind::Colon);
+            } else if self.eat_kw("default") {
+                is_default = true;
+                self.eat(TokenKind::Colon);
+            } else {
+                return Err(WgslError::at(self.cur().span, format!("expected 'case' or 'default', found {:?}", self.cur().text)));
+            }
+            let body = self.parse_block()?;
+            cases.push(SwitchCase { selectors, is_default, body });
+        }
+        self.expect(TokenKind::RBrace, "'}'")?;
+        Ok(Stmt::Switch { selector, cases, span })
+    }
+
+    fn parse_simple_stmt(&mut self) -> Result<Stmt, WgslError> {
+        if self.eat_kw("let") {
+            let (name, span) = self.expect_ident()?;
+            let ty = if self.eat(TokenKind::Colon) { Some(self.parse_type()?) } else { None };
+            self.expect(TokenKind::Eq, "'='")?;
+            let init = self.parse_expr()?;
+            return Ok(Stmt::Let { name, ty, init, span });
+        }
+        if self.eat_kw("const") {
+            let (name, span) = self.expect_ident()?;
+            let ty = if self.eat(TokenKind::Colon) { Some(self.parse_type()?) } else { None };
+            self.expect(TokenKind::Eq, "'='")?;
+            let init = self.parse_expr()?;
+            return Ok(Stmt::Const { name, ty, init, span });
+        }
+        if self.eat_kw("var") {
+            if self.eat(TokenKind::Lt) {
+                while !self.at_gt() && !self.at(TokenKind::Eof) {
+                    self.bump();
+                }
+                self.expect_gt()?;
+            }
+            let (name, span) = self.expect_ident()?;
+            let ty = if self.eat(TokenKind::Colon) { Some(self.parse_type()?) } else { None };
+            let init = if self.eat(TokenKind::Eq) { Some(self.parse_expr()?) } else { None };
+            return Ok(Stmt::Var { name, ty, init, span });
+        }
+        if self.at_kw("_") && self.peek(1).kind == TokenKind::Eq {
+            let span = self.bump().span;
+            self.bump();
+            let rhs = self.parse_expr()?;
+            return Ok(Stmt::PhonyAssign { rhs, span });
+        }
+
+        let span = self.cur().span;
+        let lhs = self.parse_expr()?;
+        if self.eat(TokenKind::PlusPlus) {
+            return Ok(Stmt::IncrDecr { lhs, incr: true, span });
+        }
+        if self.eat(TokenKind::MinusMinus) {
+            return Ok(Stmt::IncrDecr { lhs, incr: false, span });
+        }
+        let op = match self.cur().kind {
+            TokenKind::Eq => Some(AssignOp::Assign),
+            TokenKind::PlusEq => Some(AssignOp::Add),
+            TokenKind::MinusEq => Some(AssignOp::Sub),
+            TokenKind::StarEq => Some(AssignOp::Mul),
+            TokenKind::SlashEq => Some(AssignOp::Div),
+            TokenKind::PercentEq => Some(AssignOp::Mod),
+            TokenKind::AmpEq => Some(AssignOp::BitAnd),
+            TokenKind::PipeEq => Some(AssignOp::BitOr),
+            TokenKind::CaretEq => Some(AssignOp::BitXor),
+            TokenKind::ShlEq => Some(AssignOp::Shl),
+            TokenKind::ShrEq => Some(AssignOp::Shr),
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.bump();
+            let rhs = self.parse_expr()?;
+            return Ok(Stmt::Assign { lhs, op, rhs, span });
+        }
+        Ok(Stmt::Expr(lhs))
+    }
+
+}

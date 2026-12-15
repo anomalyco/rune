@@ -129,7 +129,7 @@ impl Renderer {
         let mut pre_pages = Self::snapshot_atlas_page_states(atlas);
         let mut existing_atlas_changed = atlas_changed;
         let rows = atlas.page_rows(0);
-        let filled = self.uber.outlines().is_some();
+        let filled = crate::variant::windfoil_warm::atlas_needs_render_attachment(self.uber.outlines().is_some());
         if rows > self.atlas.height() {
             self.submit_fills();
             let height = rows.next_power_of_two().clamp(ATLAS_PAGE0_START_ROWS, ATLAS_SIZE);

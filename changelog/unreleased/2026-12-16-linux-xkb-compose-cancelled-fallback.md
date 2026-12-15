@@ -1,0 +1,1 @@
+- Fixed Linux dead-key cancellation on Wayland, X11, and Wayland layer-shell overlays so pressing a dead key followed by a non-composing key (such as `~` then `/` or `´` then `x`) emits the follow-up key instead of dropping both keys, while preserving `Escape` cancellation and mid-sequence `Multi_key` suppression. Closes #7841.

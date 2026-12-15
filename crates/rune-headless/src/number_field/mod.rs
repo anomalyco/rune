@@ -6,6 +6,7 @@ mod codec;
 mod controlled;
 mod decimal;
 mod draft;
+mod grouping;
 mod handles;
 mod integers;
 mod scrub;
@@ -22,6 +23,7 @@ pub use self::codec::{
     commit_codec, restore_codec_scrub, set_codec_numeric, step_codec_by,
 };
 pub use self::decimal::FixedDecimalCodec;
+pub use rune::DecimalSymbols;
 pub use self::draft::{DraftEffect, DraftEvent, DraftState, step as step_draft};
 pub use self::handles::{
     NumberFieldLens, NumberFieldScrubHandler, NumberFieldScrubTextHandler, NumberFieldTextHandler,
@@ -160,6 +162,15 @@ impl NumberFieldState {
     /// outside configured bounds before commit.
     pub fn is_invalid(&self) -> bool {
         self.draft.is_invalid()
+    }
+
+    /// Whether `self.value` is authoritative and `self.edit.text` has not been edited since
+    /// construction or the last settled value (so locale switches never misparse stale ASCII
+    /// `"1.5"` under a dot-grouped locale like `de-DE`).
+    pub(super) fn is_pristine(&self) -> bool {
+        matches!(self.draft, DraftState::Synced)
+            && self.value.is_some()
+            && self.committed_text.as_deref() == Some(self.edit.text.as_str())
     }
 
     /// Programmatically sets the value and updates the editor text to match, clearing any draft
@@ -306,6 +317,7 @@ pub struct NumberField {
     allow_empty: bool,
     decimal_separator: char,
     alternate_decimal_separator: Option<char>,
+    grouping_separator: Option<char>,
     controlled: Option<self::controlled::Controlled>,
     select_all_on_focus: Option<bool>,
     label: Option<String>,
@@ -347,6 +359,7 @@ impl NumberField {
             allow_empty: true,
             decimal_separator: '.',
             alternate_decimal_separator: None,
+            grouping_separator: None,
             controlled: None,
             select_all_on_focus: None,
             label: None,
@@ -426,6 +439,26 @@ impl NumberField {
     pub fn alternate_decimal_separator(mut self, sep: char) -> Self {
         self.alternate_decimal_separator = self::spec::sanitize_alternate_decimal_separator(sep);
         self
+    }
+
+    /// Sets the optional thousands-grouping separator formatted on commit/step/scrub/idle sync
+    /// and accepted during input (default `None`).
+    pub fn grouping_separator(mut self, sep: Option<char>) -> Self {
+        self.grouping_separator = self::grouping::sanitize_grouping_separator(sep);
+        self
+    }
+
+    /// Applies both decimal and grouping separators from `symbols`.
+    pub fn decimal_symbols(mut self, symbols: DecimalSymbols) -> Self {
+        self.decimal_separator = self::spec::sanitize_decimal_separator(symbols.decimal);
+        self.grouping_separator = self::grouping::sanitize_grouping_separator(symbols.grouping);
+        self
+    }
+
+    /// Derives decimal and grouping separators from a BCP 47 or POSIX locale tag via
+    /// [`DecimalSymbols::from_locale`].
+    pub fn locale(self, locale: &str) -> Self {
+        self.decimal_symbols(DecimalSymbols::from_locale(locale))
     }
 
     /// Binds a canonical external numeric value while leaving app-owned [`NumberFieldState`]
@@ -572,9 +605,12 @@ impl NumberField {
     /// layouts.
     pub fn wiring(self) -> NumberFieldWiring {
         let spec = self.spec();
+        let grouping = self.grouping_separator;
         let mut state = self.state;
         if let Some(ctrl) = &self.controlled {
-            self::controlled::sync_if_idle(&mut state, ctrl, spec, self.codec.as_deref());
+            self::controlled::sync_if_idle(&mut state, ctrl, spec, grouping, self.codec.as_deref());
+        } else if self.codec.is_none() && !state.is_focused() && !state.is_scrubbing() {
+            spec.sync_pristine_with_grouping(&mut state, grouping);
         }
         let (value, at_min, at_max, a11y_bounds, a11y_step) = match &self.codec {
             Some(codec) => {
@@ -596,8 +632,8 @@ impl NumberField {
             }
             None => (
                 state.value,
-                spec.at_min(&state),
-                spec.at_max(&state),
+                spec.at_min_with_grouping(&state, grouping),
+                spec.at_max_with_grouping(&state, grouping),
                 spec.finite_bounds(),
                 Some(spec.step),
             ),
@@ -605,6 +641,7 @@ impl NumberField {
         let invalid = (self.invalid || state.is_invalid()) && !self.disabled;
         NumberFieldWiring {
             spec,
+            grouping_separator: grouping,
             codec: self.codec,
             display_edit: state.edit,
             controlled: self.controlled,
@@ -685,3 +722,7 @@ mod controlled_tests;
 #[cfg(test)]
 #[path = "opt_tests.rs"]
 mod opt_tests;
+
+#[cfg(test)]
+#[path = "locale_tests.rs"]
+mod locale_tests;

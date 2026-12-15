@@ -29,7 +29,7 @@ fn assert_quads_draw_bits_eq(actual: &[GlyphQuad], expected: &[GlyphQuad], check
 
 #[allow(clippy::too_many_arguments)]
 fn assert_horizontal_cull_parity(
-    layout: &Rc<Layout<Ink>>,
+    layout: &Rc<BrokenParagraph>,
     spans: &[Span],
     origin: [f32; 2],
     k: f32,
@@ -61,7 +61,6 @@ fn assert_horizontal_cull_parity(
         x_band.clone(),
         &mut culled_cold,
     );
-    assert_eq!(ts_culled.glyph_cache.len(), 0, "{ctx}: horizontal cull must never populate GlyphCache");
     if let Some(cap) = max_culled_quads {
         assert!(
             culled_cold.len() < cap,
@@ -82,7 +81,7 @@ fn assert_horizontal_cull_parity(
 }
 
 #[test]
-fn band_glyphs_exceed_and_forget_glyph_cache_work_at_boundaries() {
+fn band_glyphs_exceed_and_clear_inline_masks_work_at_boundaries() {
     let mut ts = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0).mono();
     let text = "0123456789abcdef".repeat(32); // 512 ASCII glyphs
@@ -93,13 +92,13 @@ fn band_glyphs_exceed_and_forget_glyph_cache_work_at_boundaries() {
     assert!(!band_glyphs_exceed(&layout, 0..layout.len(), 512));
     assert!(band_glyphs_exceed(&layout, 0..layout.len(), 511));
 
-    // Populate GlyphCache then verify `forget_glyph_cache` removes the layout cleanly.
+    // Populate inline masks then verify `clear_inline_masks` resets them cleanly.
     let mut out = Vec::new();
     ts.set_glyph_inks(Color::WHITE, &[]);
     ts.glyphs_in_lines_cached(&layout, 0..layout.len(), [0.0, 0.0], 1.0, false, &mut out);
-    assert_eq!(ts.glyph_cache.len(), 1);
-    ts.forget_glyph_cache(&layout);
-    assert_eq!(ts.glyph_cache.len(), 0);
+    assert!(layout.has_inline_mask_stamp());
+    layout.clear_inline_masks();
+    assert!(!layout.has_inline_mask_stamp());
 }
 
 #[test]
@@ -270,7 +269,6 @@ fn rtl_arabic_hebrew_stacked_marks_and_inline_box_match_zero_ulp() {
         "skipped offscreen marks must not trigger extra outline inspections (culled={culled_calls}, full={full_calls})"
     );
     assert!(culled_marks.len() < 256, "expected < 256 mark quads, got {}", culled_marks.len());
-    assert_eq!(ts_culled.glyph_cache.len(), 0);
     let x_band = 0.0..240.0;
     let exp_marks = filter_in_x(&full_marks, &x_band);
     let act_marks = filter_in_x(&culled_marks, &x_band);
@@ -319,7 +317,7 @@ fn clipped_base_with_stacked_marks_crossing_band_edge_and_certified_bounds() {
     let gr = line0
         .items()
         .find_map(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => Some(gr),
+            PositionedItem::GlyphRun(gr) => Some(gr),
             _ => None,
         })
         .expect("glyph run");

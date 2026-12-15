@@ -1,7 +1,7 @@
 //! Piece geometry and mapping between content bytes and shaped spans.
 
 use super::{
-    Color, Cow, Flow, Hash, Hasher, ISOLATE, Ink, Layout, Paragraph, Piece, Pieces, PillChip,
+    BrokenParagraph, Color, Cow, Cursor, Flow, Hash, Hasher, ISOLATE, Paragraph, Piece, Pieces, PillChip,
     Span, SpanBoxRun, SpanProof, SpanStyle, TextDecoration, TextFlow, cursor, cursor_geometry,
 };
 
@@ -16,7 +16,7 @@ impl<'a> Piece<'a> {
         Piece { layout: &cl.layout, shared: Some(&cl.layout), start: col.byte_range.start, end: col.byte_range.end, x: col.x, y: col.y_offset, height: col.height, flow: Flow::of_layout(&cl.layout), index: k, shaped: true, pad: [0.0, 0.0], isolates: &[], disjoint_spans: false, whole: true, line_start: col.lines.start, line_end: col.lines.end }
     }
 
-    pub(in crate::paragraphs) fn whole(layout: &'a Layout<Ink>) -> Piece<'a> {
+    pub(in crate::paragraphs) fn whole(layout: &'a BrokenParagraph) -> Piece<'a> {
         Piece { layout, shared: None, start: 0, end: usize::MAX, x: 0.0, y: 0.0, height: layout.height(), flow: Flow::of_layout(layout), index: 0, shaped: true, pad: [0.0, 0.0], isolates: &[], disjoint_spans: false, whole: true, line_start: 0, line_end: layout.len() }
     }
 
@@ -303,11 +303,11 @@ impl<'a> Iterator for Pieces<'a> {
 pub(in crate::paragraphs) fn move_line_columns(
     cl: &crate::ColumnLayout,
     at: usize,
-    side: parley::layout::Affinity,
+    side: crate::Affinity,
     down: bool,
     goal: Option<f32>,
     strict: bool,
-) -> Option<(usize, parley::layout::Affinity, f32)> {
+) -> Option<(usize, crate::Affinity, f32)> {
     let total = cl.columns.last().map_or(0, |c| c.lines.end);
     if total == 0 {
         return None;
@@ -315,21 +315,21 @@ pub(in crate::paragraphs) fn move_line_columns(
     let (idx, _) = cursor::line_for_cursor(&cl.layout, at, side)?;
     let idx = idx.min(total - 1);
     let src_col = cl.column_for_line(idx)?;
-    let cur = parley::editing::Cursor::from_byte_index(&cl.layout, at, side);
+    let cur = Cursor::from_byte_index(&cl.layout, at, side);
     let bb = cursor_geometry(&cur, &cl.layout, 0.0);
-    let local_x = goal.map_or(bb.x0 as f32, |gx| gx - src_col.x);
+    let local_x = goal.map_or(bb.x0, |gx| gx - src_col.x);
     let next_idx = if down {
         if idx + 1 >= total {
             return None;
         }
         idx + 1
     } else if idx == 0 {
-        return (!strict).then_some((0, parley::layout::Affinity::Downstream, src_col.x + local_x));
+        return (!strict).then_some((0, crate::Affinity::Downstream, src_col.x + local_x));
     } else {
         idx - 1
     };
     let dst_col = cl.column_for_line(next_idx)?;
-    let m = *cl.layout.get(next_idx)?.metrics();
+    let m = cl.layout.get(next_idx)?.metrics();
     let hit = cursor::cursor_from_point_in_lines(
         &cl.layout,
         dst_col.lines.clone(),
@@ -349,7 +349,7 @@ impl TextFlow<'_> {
     }
 
     /// First visual line's alphabetic baseline offset from the layout's top edge in device px
-    /// (`parley::LineMetrics::baseline`), or `None` when the flow has no finite line metrics.
+    /// (`LineMetrics::baseline`), or `None` when the flow has no finite line metrics.
     #[doc(hidden)]
     pub fn first_baseline(self) -> Option<f32> {
         let b = match self {

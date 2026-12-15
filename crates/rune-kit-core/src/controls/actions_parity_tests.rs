@@ -607,3 +607,136 @@ fn press_on_return_builder_activates_button_icon_button_and_toggle_on_enter() {
     }
     assert_eq!((rt.state.btn_default, rt.state.btn_return_off, rt.state.icon_default), (1, 1, 1));
 }
+
+#[test]
+fn aria_disabled_pressable_button_and_icon_button_deliver_press_while_keeping_disabled_chrome() {
+    #[derive(Default)]
+    struct App {
+        btn: usize,
+        icon: usize,
+        toggle: usize,
+        headless: usize,
+        hard_blocked: usize,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .size(360.0, 420.0)
+            .gap(6.0)
+            .child(
+                Button::new("Upgrade")
+                    .aria_disabled(true)
+                    .aria_disabled_pressable(true)
+                    .press_on_return(true)
+                    .help("Requires Pro")
+                    .on_press(|s: &mut App| s.btn += 1)
+                    .build(&k)
+                    .key("btn-pressable"),
+            )
+            .child(
+                IconButton::new(k.glyph.copy)
+                    .label("Copy locked")
+                    .aria_disabled(true)
+                    .aria_disabled_pressable(true)
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.icon += 1)
+                    .build(&k)
+                    .key("icon-pressable"),
+            )
+            .child(
+                Button::new("Toggle locked")
+                    .pressed(true)
+                    .aria_disabled(true)
+                    .aria_disabled_pressable(true)
+                    .on_press(|s: &mut App| s.toggle += 1)
+                    .build(&k)
+                    .key("toggle-pressable"),
+            )
+            .child(
+                headless::Button::new(el().size(120.0, 28.0))
+                    .label("Upgrade")
+                    .description("Requires Pro")
+                    .aria_disabled(true)
+                    .aria_disabled_pressable(true)
+                    .on_press(|s: &mut App| s.headless += 1)
+                    .build()
+                    .key("headless-pressable"),
+            )
+            .child(
+                Button::new("Hard disabled")
+                    .disabled(true)
+                    .aria_disabled(true)
+                    .aria_disabled_pressable(true)
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.hard_blocked += 1)
+                    .build(&k)
+                    .key("hard-disabled-pressable"),
+            )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (360.0, 420.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let tree = rt.accessibility_json();
+    assert_same_a11y(&tree, "btn-pressable", "headless-pressable");
+    let els = rt.elements();
+    let el_by_key = |key: &str| {
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+    };
+
+    for key in ["btn-pressable", "icon-pressable", "toggle-pressable"] {
+        let node = find_a11y(&tree, key).unwrap();
+        assert!(states_of(node).contains(&"disabled"), "{key} keeps disabled state");
+        assert_eq!(actions_of(node), vec!["click", "focus"], "{key} advertises click + focus");
+        let info = el_by_key(key);
+        assert!(info.focusable && info.disabled, "{key} stays focusable and disabled");
+        assert!(
+            (info.layer_opacity - 0.5).abs() < 1e-4,
+            "{key} preserves disabled dimming: {}",
+            info.layer_opacity
+        );
+    }
+
+    // Hard disabled overrides aria_disabled_pressable(true).
+    let hard_node = find_a11y(&tree, "hard-disabled-pressable").unwrap();
+    assert_eq!(states_of(hard_node), vec!["disabled"]);
+    assert!(actions_of(hard_node).is_empty(), "hard disabled advertises no actions");
+
+    // Pointer clicks, Space, Enter (when opted in), and AccessKit Click all work.
+    let send = |rt: &mut Runtime<App>, key: Key| {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    };
+
+    for key in ["btn-pressable", "icon-pressable", "toggle-pressable", "headless-pressable", "hard-disabled-pressable"] {
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.btn, 1);
+    assert_eq!(rt.state.icon, 1);
+    assert_eq!(rt.state.toggle, 1);
+    assert_eq!(rt.state.headless, 1);
+    assert_eq!(rt.state.hard_blocked, 0);
+
+    rt.update(|_, tx| tx.focus("btn-pressable", true));
+    rt.frame(0.0);
+    send(&mut rt, Key::Text(" ".into()));
+    send(&mut rt, Key::Enter);
+    assert_eq!(rt.state.btn, 3, "Button::aria_disabled_pressable fires Space and Enter");
+
+    rt.update(|_, tx| tx.focus("icon-pressable", true));
+    rt.frame(0.0);
+    send(&mut rt, Key::Enter);
+    assert!(rt.accessibility_action("icon-pressable", Action::Click, None));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.icon, 3, "IconButton::aria_disabled_pressable fires Enter and Action::Click");
+    assert!(!rt.accessibility_action("hard-disabled-pressable", Action::Click, None));
+    assert_eq!(rt.state.hard_blocked, 0);
+}

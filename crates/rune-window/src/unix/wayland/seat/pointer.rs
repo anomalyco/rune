@@ -23,6 +23,7 @@ use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_m
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{
     self, ZwpRelativePointerV1,
 };
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use crate::dpi::LogicalPosition;
 use crate::event::{DeviceEvent, DeviceEvents, ElementState, MouseButton, TouchPhase, WindowEvent};
@@ -46,6 +47,7 @@ pub(crate) struct PointerState {
     pub(crate) pointer: WlPointer,
     pub(crate) shape_device: Option<WpCursorShapeDeviceV1>,
     pub(crate) cursor_surface: Option<WlSurface>,
+    pub(crate) cursor_viewport: Option<WpViewport>,
     pub(crate) cursor_buffer: Option<ShmBuffer>,
     pub(crate) relative_pointer: Option<ZwpRelativePointerV1>,
     pub(crate) surface: Option<WindowId>,
@@ -62,12 +64,14 @@ impl PointerState {
         pointer: WlPointer,
         shape_device: Option<WpCursorShapeDeviceV1>,
         cursor_surface: Option<WlSurface>,
+        cursor_viewport: Option<WpViewport>,
         relative_pointer: Option<ZwpRelativePointerV1>,
     ) -> Self {
         Self {
             pointer,
             shape_device,
             cursor_surface,
+            cursor_viewport,
             cursor_buffer: None,
             relative_pointer,
             surface: None,
@@ -86,6 +90,9 @@ impl PointerState {
         }
         if let Some(shape) = self.shape_device.take() {
             shape.destroy();
+        }
+        if let Some(vp) = self.cursor_viewport.take() {
+            vp.destroy();
         }
         self.cursor_buffer = None;
         if let Some(surf) = self.cursor_surface.take() {
@@ -147,10 +154,14 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
         qh: &QueueHandle<Self>,
     ) {
         let seat_id = data.seat.id();
+        let seat_global = state.seats.get(&seat_id).map(|s| s.global_name);
         let framed = proxy.version() >= 5;
 
         match event {
             wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
+                if let Some(seat_name) = seat_global {
+                    state.serial_tracker.lock().unwrap().on_pointer_enter(seat_name, surface.id().protocol_id());
+                }
                 let window_id = make_window_id(&surface);
                 let Some(win) = state.windows.get(&window_id).cloned() else {
                     if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut())
@@ -186,13 +197,14 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                         &ptr.pointer,
                         ptr.shape_device.as_ref(),
                         ptr.cursor_surface.as_ref(),
+                        ptr.cursor_viewport.as_ref(),
                         &mut ptr.cursor_buffer,
                         state.shm.as_ref(),
                         qh,
                         serial,
                         &cursor,
                         visible,
-                        scale.ceil() as i32,
+                        scale,
                     );
                 }
                 state.events_sink.push_window_event(
@@ -208,6 +220,9 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                 );
             }
             wl_pointer::Event::Leave { surface, .. } => {
+                if let Some(seat_name) = seat_global {
+                    state.serial_tracker.lock().unwrap().on_pointer_leave(seat_name, surface.id().protocol_id());
+                }
                 let window_id = make_window_id(&surface);
                 if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
                     ptr.surface = None;
@@ -249,6 +264,10 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                 );
             }
             wl_pointer::Event::Button { serial, button, state: WEnum::Value(btn_state), .. } => {
+                if let Some(seat_name) = seat_global {
+                    let pressed = matches!(btn_state, ButtonState::Pressed);
+                    state.serial_tracker.lock().unwrap().on_pointer_button(seat_name, serial, pressed);
+                }
                 let window_id = state
                     .seats
                     .get_mut(&seat_id)

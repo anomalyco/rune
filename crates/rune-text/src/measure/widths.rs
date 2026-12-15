@@ -43,7 +43,7 @@ fn strip_trailing_line_break(mut range: Range<usize>, bytes: &[u8]) -> Range<usi
 }
 
 fn collect_layout_line_metrics(
-    layout: &parley::Layout<crate::Ink>,
+    layout: &crate::BrokenParagraph,
     bytes: &[u8],
 ) -> Vec<MeasuredLineMetrics> {
     layout
@@ -116,8 +116,8 @@ pub fn measure_line_metrics_with(
 }
 
 /// Maximum byte length of a single streaming measurement chunk (matches
-/// `LAYOUT_CX_RESET_TEXT_BYTES` so `layout_cx_scratch` stays `Normal` and `Shaper` stays warm).
-const MAX_STREAM_CHUNK_BYTES: usize = crate::layout::cache::LAYOUT_CX_RESET_TEXT_BYTES;
+/// `OVERSIZED_SCRATCH_TEXT_BYTES` so `engine_scratch` stays warm).
+const MAX_STREAM_CHUNK_BYTES: usize = crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES;
 /// Maximum logical lines per streaming measurement chunk so `Layout<Ink>` scratch stays bounded
 /// even on newline-dense documents (`"\n".repeat(N)`).
 const MAX_STREAM_CHUNK_LINES: usize = 512;
@@ -176,9 +176,9 @@ fn shape_stream_chunk(
     options: RichLayoutOptions,
     keep: crate::layout::cache::Keep,
     ephemeral_primed: &mut bool,
-) -> std::rc::Rc<crate::Layout<crate::Ink>> {
+) -> std::rc::Rc<crate::BrokenParagraph> {
     if keep == crate::layout::cache::Keep::Owned && !*ephemeral_primed {
-        t.layouts.put_ephemeral(std::rc::Rc::new(crate::Layout::default()));
+        t.layouts.put_ephemeral(std::rc::Rc::new(crate::BrokenParagraph::default()));
         *ephemeral_primed = true;
     }
     let input = make_stream_input(chunk, style, options);
@@ -186,7 +186,7 @@ fn shape_stream_chunk(
 }
 
 fn emit_layout_heights(
-    layout: &parley::Layout<crate::Ink>,
+    layout: &crate::BrokenParagraph,
     chunk_bytes: &[u8],
     base_offset: usize,
     on_line: &mut impl FnMut(Range<usize>, f32),
@@ -228,7 +228,7 @@ fn stream_empty_line_height(
 
 /// Streams each visual line's UTF-8 byte range (without trailing `\r` or `\n`) and exact unrounded
 /// typographic line height in logical points without populating `TextSystem`'s layout cache or
-/// growing `parley::LayoutContext` scratch past `LAYOUT_CX_RESET_TEXT_BYTES`.
+/// growing `EngineScratch` past `OVERSIZED_SCRATCH_TEXT_BYTES`.
 ///
 /// Produces bit-identical `(range, line_height)` pairs to [`measure_line_metrics_with`] while
 /// reusing a single scoped ephemeral `Layout<Ink>` across bounded `<= 16 KiB` / `<= 512`-line
@@ -522,7 +522,7 @@ fn measure_byte_x_custom(
     if options.text_dir_value() == crate::TextDir::Fixed(crate::Flow::Rtl) {
         return None;
     }
-    let align = crate::PlainAlign::from_parley(options.alignment())?;
+    let align = crate::PlainAlign::from_alignment(options.alignment())?;
     let req = crate::TextMeasureRequest {
         display: line_text,
         style,
@@ -536,8 +536,8 @@ fn measure_byte_x_custom(
     };
     let m = measurer.layout(&req)?;
     let layout = crate::CustomTextLayout::new(m, 1.0);
-    let bb = layout.caret(at, parley::layout::Affinity::Downstream, 0.0);
-    let x = bb.x0 as f32;
+    let bb = layout.caret(at, crate::Affinity::Downstream, 0.0);
+    let x = bb.x0;
     Some(if x.is_finite() { x.max(0.0) } else { 0.0 })
 }
 
@@ -565,9 +565,9 @@ pub fn measure_byte_x_with(
             return x;
         }
         let l = t.layout_rich_with(line_text, &[], style, 1.0, None, options);
-        let cursor = parley::editing::Cursor::from_byte_index(&l, at, parley::layout::Affinity::Downstream);
+        let cursor = crate::layout::cursor::Cursor::from_byte_index(&l, at, crate::Affinity::Downstream);
         let bb = crate::layout::cursor::cursor_geometry(&cursor, &l, 0.0);
-        let x = bb.x0 as f32;
+        let x = bb.x0;
         if x.is_finite() { x.max(0.0) } else { 0.0 }
     })
 }
@@ -597,9 +597,9 @@ pub fn measure_byte_x_with_measurer(
     }
     with_text(|t| {
         let l = t.layout_rich_with(line_text, &[], style, 1.0, None, options);
-        let cursor = parley::editing::Cursor::from_byte_index(&l, at, parley::layout::Affinity::Downstream);
+        let cursor = crate::layout::cursor::Cursor::from_byte_index(&l, at, crate::Affinity::Downstream);
         let bb = crate::layout::cursor::cursor_geometry(&cursor, &l, 0.0);
-        let x = bb.x0 as f32;
+        let x = bb.x0;
         if x.is_finite() { x.max(0.0) } else { 0.0 }
     })
 }
@@ -641,25 +641,26 @@ pub fn measure_styled(
     max_width: Option<f32>,
     options: RichLayoutOptions,
 ) -> (f32, f32) {
+    let lh_mode = options.line_height_mode_value();
     with_text(|t| {
-        if t.has_measurer()
-            && spans.is_empty()
-            && span_styles.is_empty()
-            && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl)
-        {
-            let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
-            if let Some(m) = t.try_measure_custom(
-                text, style, width, wrap, options.alignment(),
-                options.line_height_mode_value(), true, options.mono_tab_columns_value(), 1.0,
-            ) {
-                let w = if max_width.is_some() { m.width() } else { m.full_width() };
-                return (crate::text_width(w), m.spec_height_px(style, 1.0, true, options.line_height_mode_value()));
-            }
+        if spans.is_empty() && span_styles.is_empty() {
+            return super::cache::get_or_measure(t, super::cache::MeasureKind::Measure, text, style, max_width, options, |t| {
+                if t.has_measurer() && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl) {
+                    let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
+                    if let Some(m) = t.try_measure_custom(text, style, width, wrap, options.alignment(), lh_mode, true, options.mono_tab_columns_value(), 1.0) {
+                        let w = if max_width.is_some() { m.width() } else { m.full_width() };
+                        return (crate::text_width(w), m.spec_height_px(style, 1.0, true, lh_mode));
+                    }
+                }
+                let l = if options == RichLayoutOptions::default() { t.layout_rich(text, &[], style, 1.0, max_width) } else { t.layout_rich_styled(text, &[], &[], style, 1.0, max_width, options) };
+                let w = if max_width.is_some() { l.width() } else { l.full_width() };
+                (crate::text_width(w), crate::line_metrics::spec_height_with_mode(&l, style, 1.0, true, lh_mode))
+            });
         }
         let l = t.layout_rich_styled(text, spans, span_styles, style, 1.0, max_width, options);
         // Spaces hanging past a wrapped line's end take no room, as the runtime measures them.
         let w = if max_width.is_some() { l.width() } else { l.full_width() };
-        (crate::text_width(w), crate::line_metrics::spec_height_with_mode(&l, style, 1.0, true, options.line_height_mode_value()))
+        (crate::text_width(w), crate::line_metrics::spec_height_with_mode(&l, style, 1.0, true, lh_mode))
     })
 }
 
@@ -734,38 +735,35 @@ pub fn measure_inline_with(
 /// unrounded, as a browser's automatic table layout reads a cell: its widest unbreakable run,
 /// and its width on one line, neither counting the spaces that end a line.
 pub fn content_widths(text: &str, spans: &[Span], style: TextStyle) -> (f32, f32) {
-    with_text(|t| t.content_widths(text, spans, style))
+    content_widths_with(text, spans, style, RichLayoutOptions::default())
 }
 
 /// Like [`content_widths`], laid out with [`RichLayoutOptions`] (for example `wrap_anywhere`,
 /// `direction`, or `mono_tab_columns`).
 pub fn content_widths_with(text: &str, spans: &[Span], style: TextStyle, options: RichLayoutOptions) -> (f32, f32) {
-    with_text(|t| t.content_widths_with(text, spans, style, options))
+    content_widths_styled(text, spans, &[], style, options)
 }
 
 /// Like [`content_widths_with`], applying per-range [`SpanStyle`] overrides.
-pub fn content_widths_styled(
-    text: &str,
-    spans: &[Span],
-    span_styles: &[SpanStyle],
-    style: TextStyle,
-    options: RichLayoutOptions,
-) -> (f32, f32) {
-    with_text(|t| t.content_widths_styled(text, spans, span_styles, style, options))
+pub fn content_widths_styled(text: &str, spans: &[Span], span_styles: &[SpanStyle], style: TextStyle, options: RichLayoutOptions) -> (f32, f32) {
+    with_text(|t| {
+        if spans.is_empty() && span_styles.is_empty() {
+            return super::cache::get_or_measure(t, super::cache::MeasureKind::ContentWidths, text, style, None, options, |t| t.content_widths_styled(text, &[], &[], style, options));
+        }
+        t.content_widths_styled(text, spans, span_styles, style, options)
+    })
 }
 
 /// The advance in points of `text` set on one line in `style`, unrounded: how much wider a row
 /// of `El::advance_in` cells gets for it, to within a device pixel.
 pub fn advance(text: &str, style: TextStyle) -> f32 {
     with_text(|t| {
-        if let Some(m) = t.try_measure_custom(
-            text, style, crate::TextWidth::MaxContent, crate::PlainWrap::NoWrap,
-            parley::Alignment::Start, crate::LineHeightMode::Relative, true,
-            crate::DEFAULT_MONO_TAB_COLUMNS, 1.0,
-        ) {
-            return m.full_width();
-        }
-        t.layout_rich(text, &[], style, 1.0, None).full_width()
+        super::cache::get_or_measure(t, super::cache::MeasureKind::Advance, text, style, None, RichLayoutOptions::default(), |t| {
+            if let Some(m) = t.try_measure_custom(text, style, crate::TextWidth::MaxContent, crate::PlainWrap::NoWrap, crate::Alignment::Start, crate::LineHeightMode::Relative, true, crate::DEFAULT_MONO_TAB_COLUMNS, 1.0) {
+                return (m.full_width(), 0.0);
+            }
+            (t.layout_rich(text, &[], style, 1.0, None).full_width(), 0.0)
+        }).0
     })
 }
 

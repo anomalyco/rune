@@ -40,6 +40,7 @@ pub(super) struct DragFrameConsumers<'a> {
     pub frame_reports: &'a mut FrameReports,
     pub observability: Option<&'a HostObservability>,
     pub rest: &'a mut Rest,
+    pub rest_after: std::time::Duration,
     pub damage: &'a mut Damage,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace: &'a mut Option<Trace>,
@@ -382,12 +383,13 @@ fn run_drag_frame_inner<S: DragSeam>(
     let trace_finished = false;
 
     consumers.damage.reset();
-    let _ = rest::step(
+    let _ = rest::step_with_delay(
         consumers.rest,
         RestEvent::Drew {
             now,
             low: rest::low_memory(),
         },
+        consumers.rest_after,
     );
     *consumers.idle = !animating && !consumers.frame_moving;
     consumers.meter.set_pacing(if *consumers.idle {
@@ -460,6 +462,7 @@ impl Host {
                 frame_reports: &mut self.frame_reports,
                 observability: Some(&self.observability),
                 rest: &mut self.rest,
+                rest_after: self.rest_after,
                 damage: &mut damage,
                 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace: &mut self.trace,
@@ -512,7 +515,7 @@ impl Host {
 
         let outcome = result?;
         if outcome.trace_finished {
-            self.idle_inhibit.release();
+            self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             self.finish_host();
             return Ok(outcome);
         }

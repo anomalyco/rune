@@ -183,6 +183,7 @@ impl A11yMoreFlags {
     pub(crate) const INVALID: u8 = 1 << 0;
     pub(crate) const MULTISELECTABLE: u8 = 1 << 1;
     pub(crate) const REQUIRED: u8 = 1 << 2;
+    pub(crate) const DISABLED_PRESSABLE: u8 = 1 << 3;
 
     #[inline]
     pub(crate) const fn has(self, bit: u8) -> bool {
@@ -212,7 +213,7 @@ pub(crate) struct A11yMore {
     pub shortcut: Option<String>,
     /// `El::active_descendant`'s key.
     pub active: Option<String>,
-    /// Packed boolean flags (`invalid`, `multiselectable`, `required`).
+    /// Packed boolean flags (`invalid`, `multiselectable`, `required`, `disabled_pressable`).
     pub flags: A11yMoreFlags,
     pub read_only: bool,
     /// `El::sorted`: ascending or descending.
@@ -287,6 +288,16 @@ impl A11yMore {
     pub(crate) fn set_required(&mut self, on: bool) {
         self.flags.set(A11yMoreFlags::REQUIRED, on);
     }
+
+    #[inline]
+    pub(crate) const fn disabled_pressable(&self) -> bool {
+        self.flags.has(A11yMoreFlags::DISABLED_PRESSABLE)
+    }
+
+    #[inline]
+    pub(crate) fn set_disabled_pressable(&mut self, on: bool) {
+        self.flags.set(A11yMoreFlags::DISABLED_PRESSABLE, on);
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -327,5 +338,10 @@ impl A11y {
 
     pub(in crate::el) fn more(&mut self) -> &mut A11yMore {
         self.more.get_or_insert_with(Default::default)
+    }
+
+    #[inline]
+    pub(crate) fn disabled_pressable(&self) -> bool {
+        self.more.as_deref().is_some_and(A11yMore::disabled_pressable)
     }
 }

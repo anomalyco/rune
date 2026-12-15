@@ -121,8 +121,22 @@ fn make(device: &rune_gpu::Device, queue: &rune_gpu::Queue, format: rune_gpu::Te
     let view = texture.create_view(&Default::default());
     let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor { mag_filter: rune_gpu::FilterMode::Linear, min_filter: rune_gpu::FilterMode::Linear, ..Default::default() });
     let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("page"), source: rune_gpu::ShaderSource::Wgsl(SHADER.into()) });
+    let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+        label: Some("page"),
+        entries: &[
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 0, visibility: rune_gpu::ShaderStages::FRAGMENT, count: None,
+                ty: rune_gpu::BindingType::Texture { sample_type: rune_gpu::TextureSampleType::Float { filterable: true }, view_dimension: rune_gpu::TextureViewDimension::D2, multisampled: false },
+            },
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 1, visibility: rune_gpu::ShaderStages::FRAGMENT, count: None,
+                ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: Some("page"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
     let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
-        label: Some("page"), layout: None,
+        label: Some("page"), layout: Some(&layout),
         vertex: rune_gpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
         primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
         fragment: Some(rune_gpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(),
@@ -130,7 +144,7 @@ fn make(device: &rune_gpu::Device, queue: &rune_gpu::Queue, format: rune_gpu::Te
         multiview_mask: None, cache: None,
     });
     let group = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
-        label: Some("page"), layout: &pipeline.get_bind_group_layout(0),
+        label: Some("page"), layout: &bgl,
         entries: &[rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(&view) },
                    rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&sampler) }],
     });

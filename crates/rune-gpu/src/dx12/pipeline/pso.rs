@@ -32,6 +32,7 @@ pub struct Dx12VertexState<'a> {
     pub module: &'a Dx12ShaderModule,
     pub entry_point: &'a str,
     pub buffers: &'a [Option<types::VertexBufferLayout<'a>>],
+    pub constants: &'a [(&'a str, f64)],
 }
 
 /// Fragment stage descriptor for [`Dx12RenderPipelineDescriptor`].
@@ -39,6 +40,7 @@ pub struct Dx12FragmentState<'a> {
     pub module: &'a Dx12ShaderModule,
     pub entry_point: &'a str,
     pub targets: &'a [Option<types::ColorTargetState>],
+    pub constants: &'a [(&'a str, f64)],
 }
 
 /// Descriptor for creating a [`Dx12RenderPipeline`].
@@ -75,6 +77,7 @@ impl Dx12RenderPipeline {
                 desc.vertex.entry_point,
                 ShaderStageKind::Vertex,
                 &desc.layout.bindings,
+                desc.vertex.constants,
             )
             .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?;
         let fs_bytes = match &desc.fragment {
@@ -84,6 +87,7 @@ impl Dx12RenderPipeline {
                         frag.entry_point,
                         ShaderStageKind::Fragment,
                         &desc.layout.bindings,
+                        frag.constants,
                     )
                     .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?,
             ),
@@ -274,6 +278,7 @@ pub struct Dx12ComputePipelineDescriptor<'a> {
     pub layout: &'a Dx12PipelineLayout,
     pub module: &'a Dx12ShaderModule,
     pub entry_point: &'a str,
+    pub constants: &'a [(&'a str, f64)],
 }
 
 /// Concrete zero-vtable DX12 compute pipeline state (zero retained shader IR).
@@ -294,6 +299,7 @@ impl Dx12ComputePipeline {
                 desc.entry_point,
                 ShaderStageKind::Compute,
                 &desc.layout.bindings,
+                desc.constants,
             )
             .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?;
         let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {

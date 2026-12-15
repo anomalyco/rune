@@ -2,7 +2,7 @@
 
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::platform::windows::WindowExtWindows;
 
 mod aspect_ratio;
 pub(crate) mod backdrop;
@@ -107,10 +107,7 @@ pub(crate) fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMO
 }
 
 pub(crate) fn hwnd(window: &winit::window::Window) -> Option<HWND> {
-    let RawWindowHandle::Win32(h) = window.window_handle().ok()?.as_raw() else {
-        return None;
-    };
-    Some(h.hwnd.get() as HWND)
+    window.win32_hwnd().map(|h| h as HWND)
 }
 
 /// Whether `hwnd` currently identifies an existing Win32 window (`IsWindow != 0`).
@@ -409,8 +406,8 @@ fn for_each_own_thread(mut f: impl FnMut(windows_sys::Win32::Foundation::HANDLE)
                 &mut thread,
             )
         };
-        // SAFETY: `prev` is a non-null thread handle returned by the prior `NtGetNextThread` call and is closed once here.
         if !prev.is_null() {
+            // SAFETY: `prev` is a non-null thread handle returned by the prior `NtGetNextThread` call and is closed once here.
             unsafe { CloseHandle(prev) };
         }
         if status < 0 || thread.is_null() {

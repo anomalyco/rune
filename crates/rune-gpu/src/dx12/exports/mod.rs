@@ -1,0 +1,650 @@
+//! Zero-vtable concrete `exports` facade for Rune's direct DX12 backend, matching `webgpu::exports`,
+//! `vulkan::exports`, and `noop::exports` 1:1.
+
+pub mod command;
+pub mod descriptors;
+pub mod resources;
+pub mod surface;
+
+pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
+
+use core::fmt;
+use core::future::{Ready, ready};
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use raw_window_handle::RawWindowHandle;
+use windows::Win32::Foundation::{HWND, LUID};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::IDXGIFactory4;
+
+pub use raw_window_handle as rwh;
+
+pub use crate::error_hub::{DeviceLostCallback, ErrorScopeGuard, UncapturedErrorHandler};
+use crate::types::{
+    AdapterInfo, AllocatorReport, Backends, BufferDescriptor, BufferSize, BufferUsages,
+    CommandEncoderDescriptor, CreateSurfaceError, DeviceDescriptor, DeviceKey,
+    DownlevelCapabilities, ErrorFilter, ExternalTextureDescriptor, ExternalTextureParams, Features,
+    InstanceDescriptor, InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError,
+    PollStatus, PollType, PresentationTimestamp, QuerySetDescriptor, RequestAdapterError,
+    RequestAdapterOptions, RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor,
+    ShaderSource, SurfaceTarget, SurfaceTargetUnsafe, TextureFormat, TextureFormatFeatures,
+    WgslLanguageFeatures,
+};
+
+use super::device::{Dx12Adapter, Dx12Device, Dx12Instance, Dx12Live};
+use super::pipeline::{
+    Dx12BindGroupDescriptor, Dx12BindGroupEntry, Dx12BindingResource, Dx12BufferBinding,
+    Dx12ComputePipelineDescriptor, Dx12FragmentState, Dx12PipelineLayoutDescriptor,
+    Dx12RenderPipelineDescriptor, Dx12VertexState,
+};
+use super::swapchain::Dx12Surface;
+
+pub use command::{
+    BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindingResource, BufferBinding,
+    CommandBuffer, CommandEncoder, ComputePass, ComputePassDescriptor, ComputePassTimestampWrites,
+    ComputePipelineDescriptor, FragmentState, PipelineLayoutDescriptor, RenderPass,
+    RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
+    RenderPassTimestampWrites, RenderPipelineDescriptor, VertexState,
+};
+pub use resources::{
+    BindGroup, BindGroupLayout, Buffer, BufferSlice, BufferView, BufferViewMut, ComputePipeline,
+    ExternalTexture, PipelineCache, PipelineLayout, QuerySet, QueueWriteBufferView,
+    RenderPipeline, Sampler, ShaderModule, Texture, TextureView,
+};
+
+/// Single-lifetime `TextureDescriptor<'a>` alias matching `wgpu::TextureDescriptor<'a>`.
+pub type TextureDescriptor<'a> =
+    crate::types::TextureDescriptor<crate::types::Label<'a>, &'a [crate::types::TextureFormat]>;
+
+static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Infallible concrete DX12 instance (stores `None` when `d3d12.dll`/`dxgi.dll` cannot load so
+/// `enumerate_adapters` returns `[]` and `request_adapter` returns `NotFound`).
+#[derive(Clone)]
+pub struct Instance {
+    raw: Option<Dx12Instance>,
+}
+
+impl fmt::Debug for Instance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dx12ExportInstance").field("loaded", &self.raw.is_some()).finish()
+    }
+}
+
+impl Default for Instance {
+    fn default() -> Self {
+        Self::new(InstanceDescriptor::new_without_display_handle())
+    }
+}
+
+impl Instance {
+    #[must_use]
+    pub fn new(desc: InstanceDescriptor) -> Self {
+        let raw = if desc.backends.contains(Backends::DX12) {
+            Dx12Instance::new(desc.flags).ok()
+        } else {
+            None
+        };
+        Self { raw }
+    }
+
+    #[must_use]
+    pub const fn enabled_backend_features() -> Backends {
+        Backends::DX12
+    }
+
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.raw.as_ref().is_some_and(Dx12Instance::is_current)
+    }
+
+    #[must_use]
+    pub fn raw_factory(&self) -> Option<&IDXGIFactory4> {
+        self.raw.as_ref().map(Dx12Instance::raw_factory)
+    }
+
+    pub fn enumerate_adapters(&self, backends: Backends) -> Ready<Vec<Adapter>> {
+        if !backends.contains(Backends::DX12) {
+            return ready(Vec::new());
+        }
+        let list = self
+            .raw
+            .as_ref()
+            .map(Dx12Instance::enumerate_adapters)
+            .unwrap_or_default()
+            .into_iter()
+            .map(Adapter)
+            .collect();
+        ready(list)
+    }
+
+    pub fn request_adapter(
+        &self,
+        options: &RequestAdapterOptions<&Surface<'_>>,
+    ) -> Ready<Result<Adapter, RequestAdapterError>> {
+        let Some(inst) = &self.raw else {
+            return ready(Err(not_found_error(Backends::empty(), Backends::empty())));
+        };
+        let opts = RequestAdapterOptions {
+            power_preference: options.power_preference,
+            force_fallback_adapter: options.force_fallback_adapter,
+            compatible_surface: options.compatible_surface.map(|s| &s.raw),
+            apply_limit_buckets: options.apply_limit_buckets,
+        };
+        match inst.request_adapter(&opts) {
+            Ok(adapter) => ready(Ok(Adapter(adapter))),
+            Err(_) => ready(Err(not_found_error(Backends::DX12, Backends::DX12))),
+        }
+    }
+
+    pub fn create_surface<'window>(
+        &self,
+        target: impl Into<SurfaceTarget<'window>>,
+    ) -> Result<Surface<'window>, CreateSurfaceError> {
+        let owned_target = target.into();
+        let win_handle = match &owned_target {
+            SurfaceTarget::DisplayAndWindow(w) => w
+                .window_handle()
+                .map_err(|e| CreateSurfaceError::from_message(e.to_string()))?
+                .as_raw(),
+            SurfaceTarget::Window(w) => w
+                .window_handle()
+                .map_err(|e| CreateSurfaceError::from_message(e.to_string()))?
+                .as_raw(),
+        };
+        // SAFETY: `win_handle` was borrowed from `owned_target`, which is retained inside
+        // `Surface<'window>` and dropped strictly AFTER `Dx12Surface`.
+        let raw = unsafe { self.create_raw_hwnd_surface(win_handle) }?;
+        Ok(Surface::new(raw, Some(owned_target)))
+    }
+
+    /// # Safety
+    /// Raw handles inside `target` must be valid live Win32 `HWND` handles outliving the surface.
+    pub unsafe fn create_surface_unsafe(
+        &self,
+        target: SurfaceTargetUnsafe,
+    ) -> Result<Surface<'static>, CreateSurfaceError> {
+        let SurfaceTargetUnsafe::RawHandle { raw_window_handle, .. } = target;
+        // SAFETY: caller upholds handle validity and lifetime.
+        let raw = unsafe { self.create_raw_hwnd_surface(raw_window_handle) }?;
+        Ok(Surface::new(raw, None))
+    }
+
+    unsafe fn create_raw_hwnd_surface(
+        &self,
+        window: RawWindowHandle,
+    ) -> Result<Dx12Surface, CreateSurfaceError> {
+        let Some(inst) = &self.raw else {
+            return Err(CreateSurfaceError::from_message("DX12 loader unavailable"));
+        };
+        let RawWindowHandle::Win32(h) = window else {
+            return Err(CreateSurfaceError::from_message(
+                "DX12 surface requires a Win32 HWND window handle",
+            ));
+        };
+        let hwnd = HWND(h.hwnd.get() as *mut core::ffi::c_void);
+        // SAFETY: caller upholds `hwnd` validity and lifetime.
+        Ok(unsafe { inst.create_surface_for_hwnd(hwnd) })
+    }
+
+    #[must_use]
+    pub fn wgsl_language_features(&self) -> WgslLanguageFeatures {
+        WgslLanguageFeatures::empty()
+    }
+
+    #[must_use]
+    pub fn poll_all(&self, _force_wait: bool) -> bool {
+        true
+    }
+}
+
+fn not_found_error(active: Backends, no_adapter: Backends) -> RequestAdapterError {
+    RequestAdapterError::NotFound {
+        active_backends: active,
+        requested_backends: Backends::DX12,
+        supported_backends: Backends::DX12,
+        no_fallback_backends: Backends::empty(),
+        no_adapter_backends: no_adapter,
+        incompatible_surface_backends: Backends::empty(),
+    }
+}
+
+#[derive(Clone)]
+pub struct Adapter(pub(crate) Dx12Adapter);
+
+impl fmt::Debug for Adapter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dx12ExportAdapter").field("info", self.0.info()).finish()
+    }
+}
+
+impl Adapter {
+    #[must_use] pub fn get_info(&self) -> AdapterInfo { self.0.get_info() }
+    #[must_use] pub fn features(&self) -> Features { self.0.features() }
+    #[must_use] pub fn limits(&self) -> Limits { self.0.limits() }
+    #[must_use] pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
+    #[must_use] pub fn is_surface_supported(&self, surface: &Surface<'_>) -> bool {
+        self.0.is_surface_supported(&surface.raw)
+    }
+    #[must_use] pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
+        self.0.get_texture_format_features(format)
+    }
+    #[must_use] pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
+        self.0.get_presentation_timestamp()
+    }
+
+    pub fn request_device(
+        &self,
+        desc: &DeviceDescriptor<Label<'_>>,
+    ) -> Ready<Result<(Device, Queue), RequestDeviceError>> {
+        match self.0.request_device(desc) {
+            Ok((dev, queue)) => ready(Ok((Device(dev), Queue(queue)))),
+            Err(err) => ready(Err(RequestDeviceError::from_message(err.to_string()))),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Device(pub(crate) Dx12Device);
+
+impl fmt::Debug for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dx12ExportDevice")
+            .field("key", &self.key())
+            .field("lost", &self.is_lost())
+            .finish()
+    }
+}
+impl PartialEq for Device {
+    fn eq(&self, other: &Self) -> bool { self.key() == other.key() }
+}
+impl Eq for Device {}
+impl core::hash::Hash for Device {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) { self.key().hash(state); }
+}
+
+impl Device {
+    #[inline] #[must_use] pub fn key(&self) -> DeviceKey { self.0.key() }
+    #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.0.is_lost() }
+    #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.0.error_gen() }
+    #[must_use] pub fn features(&self) -> Features { self.0.features() }
+    #[must_use] pub fn limits(&self) -> Limits { self.0.limits().clone() }
+    #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.0.adapter_info().clone() }
+    #[must_use] pub fn raw_d3d12_device(&self) -> &ID3D12Device { self.0.raw_d3d12_device() }
+    #[must_use] pub fn adapter_luid(&self) -> LUID { self.0.adapter_luid() }
+    #[must_use] pub fn push_error_scope(&self, filter: ErrorFilter) -> ErrorScopeGuard {
+        self.0.push_error_scope_guard(filter)
+    }
+    pub fn on_uncaptured_error(&self, handler: Arc<dyn UncapturedErrorHandler>) { self.0.on_uncaptured_error(handler); }
+    pub fn set_device_lost_callback(&self, cb: DeviceLostCallback) { self.0.set_device_lost_callback(cb); }
+    pub fn destroy(&self) { self.0.destroy(); }
+    #[must_use] pub fn get_internal_counters(&self) -> InternalCounters { self.0.get_internal_counters() }
+    #[must_use] pub fn generate_allocator_report(&self) -> Option<AllocatorReport> { None }
+
+    #[must_use]
+    pub fn texture_from_d3d12(
+        &self,
+        resource: ID3D12Resource,
+        desc: &TextureDescriptor<'_>,
+        initial_state: D3D12_RESOURCE_STATES,
+    ) -> Texture {
+        let raw = self.0.texture_from_raw(resource, desc, initial_state);
+        Texture::valid(raw, Arc::clone(&self.0.error_hub), Arc::clone(&self.0.counters), true)
+    }
+
+    pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
+        self.0.poll(poll_type)
+    }
+
+    #[must_use]
+    pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Buffer {
+        let hub = Arc::clone(&self.0.error_hub);
+        match self.0.create_buffer(desc) {
+            Ok(b) => Buffer::valid(b, hub, &self.0.counters),
+            Err(err) => {
+                resources::report_dx12_error(&hub, &err);
+                Buffer::invalid(hub, desc.size, desc.usage)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
+        let hub = Arc::clone(&self.0.error_hub);
+        let counters = Arc::clone(&self.0.counters);
+        match self.0.create_texture(desc) {
+            Ok(t) => Texture::valid(t, hub, counters, true),
+            Err(err) => {
+                resources::report_dx12_error(&hub, &err);
+                Texture::invalid(hub, counters, desc)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn create_sampler(&self, desc: &SamplerDescriptor<Label<'_>>) -> Sampler {
+        match self.0.create_sampler(desc) {
+            Ok(s) => Sampler { raw: Some(s) },
+            Err(err) => {
+                resources::report_dx12_error(&self.0.error_hub, &err);
+                Sampler { raw: None }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn create_bind_group_layout(&self, desc: &BindGroupLayoutDescriptor<'_>) -> BindGroupLayout {
+        BindGroupLayout {
+            raw: self.0.create_bind_group_layout(desc.label, desc.entries),
+        }
+    }
+
+    #[must_use]
+    pub fn create_bind_group(&self, desc: &BindGroupDescriptor<'_>) -> BindGroup {
+        let mut buf_arrays: Vec<Vec<Dx12BufferBinding<'_>>> = Vec::new();
+        let mut view_arrays: Vec<Vec<&super::upload::Dx12TextureView>> = Vec::new();
+        let mut smp_arrays: Vec<Vec<&super::upload::Dx12Sampler>> = Vec::new();
+        for entry in desc.entries {
+            match entry.resource {
+                BindingResource::BufferArray(arr) => {
+                    let mut v = Vec::with_capacity(arr.len());
+                    for b in arr {
+                        let Some(rb) = &b.buffer.raw else { return BindGroup { raw: None, _live: None }; };
+                        v.push(Dx12BufferBinding { buffer: rb, offset: b.offset, size: b.size.map(BufferSize::get) });
+                    }
+                    buf_arrays.push(v);
+                }
+                BindingResource::TextureViewArray(arr) => {
+                    let mut v = Vec::with_capacity(arr.len());
+                    for tv in arr {
+                        let Some(rtv) = &tv.raw else { return BindGroup { raw: None, _live: None }; };
+                        v.push(rtv);
+                    }
+                    view_arrays.push(v);
+                }
+                BindingResource::SamplerArray(arr) => {
+                    let mut v = Vec::with_capacity(arr.len());
+                    for s in arr {
+                        let Some(rs) = &s.raw else { return BindGroup { raw: None, _live: None }; };
+                        v.push(rs);
+                    }
+                    smp_arrays.push(v);
+                }
+                _ => {}
+            }
+        }
+        let (mut bi, mut vi, mut si) = (0usize, 0usize, 0usize);
+        let mut raw_entries = Vec::with_capacity(desc.entries.len());
+        for entry in desc.entries {
+            let resource = match &entry.resource {
+                BindingResource::Buffer(b) => match &b.buffer.raw {
+                    Some(rb) => Dx12BindingResource::Buffer(Dx12BufferBinding {
+                        buffer: rb,
+                        offset: b.offset,
+                        size: b.size.map(BufferSize::get),
+                    }),
+                    None => return BindGroup { raw: None, _live: None },
+                },
+                BindingResource::BufferArray(_) => {
+                    let s = buf_arrays[bi].as_slice();
+                    bi += 1;
+                    Dx12BindingResource::BufferArray(s)
+                }
+                BindingResource::TextureView(v) => match &v.raw {
+                    Some(rv) => Dx12BindingResource::TextureView(rv),
+                    None => return BindGroup { raw: None, _live: None },
+                },
+                BindingResource::TextureViewArray(_) => {
+                    let s = view_arrays[vi].as_slice();
+                    vi += 1;
+                    Dx12BindingResource::TextureViewArray(s)
+                }
+                BindingResource::Sampler(s) => match &s.raw {
+                    Some(rs) => Dx12BindingResource::Sampler(rs),
+                    None => return BindGroup { raw: None, _live: None },
+                },
+                BindingResource::SamplerArray(_) => {
+                    let s = smp_arrays[si].as_slice();
+                    si += 1;
+                    Dx12BindingResource::SamplerArray(s)
+                }
+                BindingResource::ExternalTexture(ext) => match (&ext.planes, &ext.params_buffer) {
+                    (Some(planes), Some(params)) => Dx12BindingResource::ExternalTexture {
+                        planes: [&planes[0], &planes[1], &planes[2]],
+                        params,
+                    },
+                    _ => return BindGroup { raw: None, _live: None },
+                },
+            };
+            raw_entries.push(Dx12BindGroupEntry { binding: entry.binding, resource });
+        }
+        let raw_desc = Dx12BindGroupDescriptor {
+            label: desc.label,
+            layout: &desc.layout.raw,
+            entries: &raw_entries,
+        };
+        match self.0.create_bind_group(&raw_desc) {
+            Ok(bg) => BindGroup {
+                raw: Some(bg),
+                _live: Some(Arc::new(Dx12Live::new(&self.0.counters.bind_groups))),
+            },
+            Err(err) => {
+                resources::report_dx12_error(&self.0.error_hub, &err);
+                BindGroup { raw: None, _live: None }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn create_pipeline_layout(&self, desc: &PipelineLayoutDescriptor<'_>) -> PipelineLayout {
+        let layouts: Vec<Option<&super::pipeline::Dx12BindGroupLayout>> = desc
+            .bind_group_layouts
+            .iter()
+            .map(|slot| slot.map(|l| &l.raw))
+            .collect();
+        let raw_desc = Dx12PipelineLayoutDescriptor {
+            label: desc.label,
+            bind_group_layouts: &layouts,
+            immediate_size: desc.immediate_size,
+        };
+        match self.0.create_pipeline_layout(&raw_desc) {
+            Ok(pl) => PipelineLayout { raw: Some(pl) },
+            Err(err) => {
+                resources::report_dx12_error(&self.0.error_hub, &err);
+                PipelineLayout { raw: None }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn create_shader_module(&self, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
+        match desc.source {
+            ShaderSource::Wgsl(src) => ShaderModule {
+                raw: Some(self.0.create_shader_wgsl(desc.label, &src)),
+            },
+            _ => {
+                self.0
+                    .error_hub
+                    .report_validation("unsupported ShaderSource variant on DX12");
+                ShaderModule { raw: None }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn create_shader_dxbc(&self, label: Label<'_>, bytecode: &[u8]) -> ShaderModule {
+        match self.0.create_shader_dxbc(label, bytecode) {
+            Ok(m) => ShaderModule { raw: Some(m) },
+            Err(err) => {
+                self.0.error_hub.report_validation(err.to_string());
+                ShaderModule { raw: None }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
+        let (Some(layout), Some(vs)) = (
+            desc.layout.and_then(|l| l.raw.as_ref()),
+            desc.vertex.module.raw.as_ref(),
+        ) else {
+            self.0
+                .error_hub
+                .report_validation("RenderPipeline requires explicit layout and valid vertex module");
+            return RenderPipeline { raw: None, _live: None };
+        };
+        let vbs: Vec<Option<crate::types::VertexBufferLayout<'_>>> =
+            desc.vertex.buffers.iter().cloned().map(Some).collect();
+        let frag = match &desc.fragment {
+            Some(f) => match f.module.raw.as_ref() {
+                Some(m) => Some(Dx12FragmentState {
+                    module: m,
+                    entry_point: f.entry_point.unwrap_or("fs_main"),
+                    targets: f.targets,
+                    constants: f.compilation_options.constants,
+                }),
+                None => return RenderPipeline { raw: None, _live: None },
+            },
+            None => None,
+        };
+        let raw_desc = Dx12RenderPipelineDescriptor {
+            label: desc.label,
+            layout,
+            vertex: Dx12VertexState {
+                module: vs,
+                entry_point: desc.vertex.entry_point.unwrap_or("vs_main"),
+                buffers: &vbs,
+                constants: desc.vertex.compilation_options.constants,
+            },
+            primitive: desc.primitive,
+            depth_stencil: desc.depth_stencil.clone(),
+            multisample: desc.multisample,
+            fragment: frag,
+        };
+        match self.0.create_render_pipeline(&raw_desc) {
+            Ok(p) => RenderPipeline {
+                raw: Some(p),
+                _live: Some(Arc::new(Dx12Live::new(&self.0.counters.render_pipelines))),
+            },
+            Err(err) => {
+                resources::report_dx12_error(&self.0.error_hub, &err);
+                RenderPipeline { raw: None, _live: None }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
+        let (Some(layout), Some(module)) = (
+            desc.layout.and_then(|l| l.raw.as_ref()),
+            desc.module.raw.as_ref(),
+        ) else {
+            self.0
+                .error_hub
+                .report_validation("ComputePipeline requires explicit layout and valid compute module");
+            return ComputePipeline { raw: None };
+        };
+        let raw_desc = Dx12ComputePipelineDescriptor {
+            label: desc.label,
+            layout,
+            module,
+            entry_point: desc.entry_point.unwrap_or("main"),
+            constants: desc.compilation_options.constants,
+        };
+        match self.0.create_compute_pipeline(&raw_desc) {
+            Ok(p) => ComputePipeline { raw: Some(p) },
+            Err(err) => {
+                resources::report_dx12_error(&self.0.error_hub, &err);
+                ComputePipeline { raw: None }
+            }
+        }
+    }
+
+    /// # Safety
+    /// DX12 does not advertise `Features::PIPELINE_CACHE`; returns an inert stub.
+    #[must_use]
+    pub unsafe fn create_pipeline_cache(&self, _desc: &PipelineCacheDescriptor<'_>) -> PipelineCache {
+        PipelineCache
+    }
+
+    #[must_use]
+    pub fn create_query_set(&self, desc: &QuerySetDescriptor<Label<'_>>) -> QuerySet {
+        match self.0.create_query_set(desc) {
+            Ok(q) => QuerySet { raw: Some(q), ty: desc.ty, count: desc.count },
+            Err(err) => {
+                resources::report_dx12_error(&self.0.error_hub, &err);
+                QuerySet { raw: None, ty: desc.ty, count: desc.count }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn create_external_texture(
+        &self,
+        desc: &ExternalTextureDescriptor<Label<'_>>,
+        planes: &[&TextureView],
+    ) -> ExternalTexture {
+        let params = ExternalTextureParams::from_desc(desc);
+        let expected = desc.num_planes();
+        if planes.len() != expected {
+            self.0
+                .error_hub
+                .report_validation("external texture plane count does not match format");
+            return ExternalTexture { planes: None, params_buffer: None, params };
+        }
+        let Some(p0) = planes[0].raw.clone() else {
+            return ExternalTexture { planes: None, params_buffer: None, params };
+        };
+        let p1 = planes.get(1).and_then(|v| v.raw.clone()).unwrap_or_else(|| p0.clone());
+        let p2 = planes.get(2).and_then(|v| v.raw.clone()).unwrap_or_else(|| p0.clone());
+        let buf = self.0.create_buffer(&BufferDescriptor {
+            label: desc.label,
+            size: params.as_bytes().len() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        let params_buffer = match buf {
+            Ok(b) => {
+                if let Ok(mut mapped) = b.get_mapped_range_mut(0..params.as_bytes().len() as u64) {
+                    mapped.copy_from_slice(params.as_bytes());
+                }
+                b.unmap().ok();
+                Some(b)
+            }
+            Err(err) => {
+                resources::report_dx12_error(&self.0.error_hub, &err);
+                return ExternalTexture { planes: None, params_buffer: None, params };
+            }
+        };
+        ExternalTexture {
+            planes: Some([p0, p1, p2]),
+            params_buffer,
+            params,
+        }
+    }
+
+    #[must_use]
+    pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<Label<'_>>) -> CommandEncoder {
+        let hub = Arc::clone(&self.0.error_hub);
+        let id = NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed);
+        match self.0.create_command_encoder(desc) {
+            Ok(enc) => CommandEncoder::new(id, Some(enc), hub),
+            Err(err) => {
+                resources::report_dx12_error(&hub, &err);
+                CommandEncoder::new(id, None, hub)
+            }
+        }
+    }
+
+    /// # Safety
+    /// No-op capture hook for API parity.
+    pub unsafe fn start_graphics_debugger_capture(&self) {}
+    /// # Safety
+    /// No-op capture hook for API parity.
+    pub unsafe fn stop_graphics_debugger_capture(&self) {}
+}
+
+
+#[cfg(test)]
+mod tests;

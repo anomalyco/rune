@@ -487,198 +487,32 @@ fn windows_cancel_checks_get_focus_before_imm_get_context() {
     assert!(focus_pos < guard_pos && guard_pos < imm_pos);
 }
 
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-mod macos_live {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+#[test]
+fn rune_window_macos_ime_uses_per_view_ivars_and_forbids_unsafe_in_bridge() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let view = std::fs::read_to_string(root.join("crates/rune-window/src/macos/view.rs"))
+        .expect("read rune-window macOS view.rs")
+        .replace("\r\n", "\n");
+    let view_ime = std::fs::read_to_string(root.join("crates/rune-window/src/macos/view_ime.rs"))
+        .expect("read rune-window macOS view_ime.rs")
+        .replace("\r\n", "\n");
+    let ime_macos = std::fs::read_to_string(root.join("crates/rune/src/platform/ime/macos.rs"))
+        .expect("read crates/rune/src/platform/ime/macos.rs")
+        .replace("\r\n", "\n");
 
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, Bool, NSObject};
-    use objc2::{ClassType, msg_send};
-
-    use super::super::MacosImeSlot;
-    use super::super::macos::{
-        current_slot, discard_marked_text, release_view, reset_slot, sync_for_view,
-        take_clauses_for_view, take_select_for_view, view_is_key,
-    };
-    use super::sample_text;
-
-    static UNMARKED_CONTEXT_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static MARKED_DISCARD_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-    objc2::define_class!(
-        /// Stub view with `hasMarkedText == NO` asserting `inputContext` is never awakened lazily.
-        #[unsafe(super(NSObject))]
-        #[name = "RuneTestImeUnmarkedView"]
-        struct UnmarkedView;
-
-        impl UnmarkedView {
-            #[unsafe(method(hasMarkedText))]
-            fn has_marked_text(&self) -> Bool { Bool::NO }
-
-            #[unsafe(method(inputContext))]
-            fn input_context(&self) -> *const AnyObject {
-                UNMARKED_CONTEXT_CALLS.fetch_add(1, Ordering::Relaxed);
-                std::ptr::null()
-            }
-        }
+    assert!(
+        ime_macos.contains("#![forbid(unsafe_code)]"),
+        "crates/rune/src/platform/ime/macos.rs must remain #![forbid(unsafe_code)] with zero swizzles",
     );
-
-    objc2::define_class!(
-        /// Stub view with `hasMarkedText == YES` acting as its own `NSTextInputContext` stub.
-        #[unsafe(super(NSObject))]
-        #[name = "RuneTestImeMarkedView"]
-        struct MarkedView;
-
-        impl MarkedView {
-            #[unsafe(method(hasMarkedText))]
-            fn has_marked_text(&self) -> Bool { Bool::YES }
-
-            #[unsafe(method(inputContext))]
-            fn input_context(&self) -> *const Self { self }
-
-            #[unsafe(method(discardMarkedText))]
-            fn discard_marked_text_msg(&self) {
-                MARKED_DISCARD_CALLS.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    assert!(
+        view.contains("pub(crate) ime_document: RefCell<Option<MacosImeDocument>>")
+            && view.contains("pub(crate) ime_clauses:")
+            && view.contains("pub(crate) ime_replacement:"),
+        "RuneView must own per-view IME state so unfocused windows cannot clobber the key view",
     );
-
-    objc2::define_class!(
-        /// Stub view with `hasMarkedText == YES` whose `inputContext` returns `nil`.
-        #[unsafe(super(NSObject))]
-        #[name = "RuneTestImeMarkedNilContextView"]
-        struct MarkedNilContextView;
-
-        impl MarkedNilContextView {
-            #[unsafe(method(hasMarkedText))]
-            fn has_marked_text(&self) -> Bool { Bool::YES }
-
-            #[unsafe(method(inputContext))]
-            fn input_context(&self) -> *const AnyObject { std::ptr::null() }
-        }
+    assert!(
+        view_ime.contains("pub(crate) fn discard_marked_text(&self) -> bool")
+            && view_ime.contains("if !self.ime_has_marked_text()"),
+        "RuneView::discard_marked_text must guard lazy inputContext with ime_has_marked_text()",
     );
-
-    objc2::define_class!(
-        /// Stub view whose hosting window reports `isKeyWindow == YES`.
-        #[unsafe(super(NSObject))]
-        #[name = "RuneTestImeKeyView"]
-        struct KeyView;
-
-        impl KeyView {
-            #[unsafe(method(window))]
-            fn window(&self) -> *const Self { self }
-
-            #[unsafe(method(isKeyWindow))]
-            fn is_key_window(&self) -> Bool { Bool::YES }
-        }
-    );
-
-    objc2::define_class!(
-        /// Stub view whose hosting window reports `isKeyWindow == NO`.
-        #[unsafe(super(NSObject))]
-        #[name = "RuneTestImeUnfocusedView"]
-        struct UnfocusedView;
-
-        impl UnfocusedView {
-            #[unsafe(method(window))]
-            fn window(&self) -> *const Self { self }
-
-            #[unsafe(method(isKeyWindow))]
-            fn is_key_window(&self) -> Bool { Bool::NO }
-        }
-    );
-
-    objc2::define_class!(
-        /// Stub view detached from any hosting window (`window` returns `nil`).
-        #[unsafe(super(NSObject))]
-        #[name = "RuneTestImeDetachedView"]
-        struct DetachedView;
-
-        impl DetachedView {
-            #[unsafe(method(window))]
-            fn window(&self) -> *const Self { std::ptr::null() }
-        }
-    );
-
-    #[test]
-    fn view_is_key_reads_hosting_window_key_state_and_handles_null_or_detached() {
-        assert!(!view_is_key(std::ptr::null_mut()));
-        // SAFETY: stub Objective-C instances stay alive for the full scope on this thread.
-        let (key_view, unfocused_view, detached_view): (
-            Retained<KeyView>,
-            Retained<UnfocusedView>,
-            Retained<DetachedView>,
-        ) = unsafe {
-            (
-                msg_send![KeyView::class(), new],
-                msg_send![UnfocusedView::class(), new],
-                msg_send![DetachedView::class(), new],
-            )
-        };
-        assert!(view_is_key(Retained::as_ptr(&key_view) as *mut AnyObject));
-        assert!(!view_is_key(Retained::as_ptr(&unfocused_view) as *mut AnyObject));
-        assert!(!view_is_key(Retained::as_ptr(&detached_view) as *mut AnyObject));
-    }
-
-    #[test]
-    fn macos_slot_thread_local_isolates_key_view_from_unfocused_repaints_and_blur() {
-        reset_slot();
-        // SAFETY: stub Objective-C instances stay alive for the full scope on this thread.
-        let (key_view, unfocused_view): (Retained<KeyView>, Retained<UnfocusedView>) = unsafe {
-            (
-                msg_send![KeyView::class(), new],
-                msg_send![UnfocusedView::class(), new],
-            )
-        };
-        let key_ptr = Retained::as_ptr(&key_view) as *mut AnyObject;
-        let bg_ptr = Retained::as_ptr(&unfocused_view) as *mut AnyObject;
-        let key_id = key_ptr as usize;
-        let bg_id = bg_ptr as usize;
-
-        sync_for_view(key_id, view_is_key(key_ptr), Some(sample_text("東京", 30, 0..6)));
-        assert_eq!(current_slot(), MacosImeSlot::Published { view: key_id, start: 30 });
-
-        // Unfocused repaint and late release from the background view leave the key slot intact.
-        sync_for_view(bg_id, view_is_key(bg_ptr), None);
-        release_view(bg_id);
-        assert_eq!(current_slot(), MacosImeSlot::Published { view: key_id, start: 30 });
-        assert_eq!(take_select_for_view(bg_id), None);
-        assert!(take_clauses_for_view(bg_id, view_is_key(bg_ptr), "東京").is_empty());
-
-        // Releasing the owning key view returns the slot to Idle.
-        release_view(key_id);
-        assert_eq!(current_slot(), MacosImeSlot::Idle);
-        reset_slot();
-    }
-
-    #[test]
-    fn discard_marked_text_guards_lazy_input_context_and_discards_when_marked() {
-        assert!(!discard_marked_text(std::ptr::null_mut()));
-        // SAFETY: stub Objective-C instances stay alive for the full scope on this thread.
-        let (unmarked, marked, nil_ctx): (
-            Retained<UnmarkedView>,
-            Retained<MarkedView>,
-            Retained<MarkedNilContextView>,
-        ) = unsafe {
-            (
-                msg_send![UnmarkedView::class(), new],
-                msg_send![MarkedView::class(), new],
-                msg_send![MarkedNilContextView::class(), new],
-            )
-        };
-        let before_ctx = UNMARKED_CONTEXT_CALLS.load(Ordering::Relaxed);
-        assert!(!discard_marked_text(Retained::as_ptr(&unmarked) as *mut AnyObject));
-        assert_eq!(
-            UNMARKED_CONTEXT_CALLS.load(Ordering::Relaxed),
-            before_ctx,
-            "discard_marked_text must not wake lazy inputContext when hasMarkedText is NO",
-        );
-
-        let before_discard = MARKED_DISCARD_CALLS.load(Ordering::Relaxed);
-        assert!(discard_marked_text(Retained::as_ptr(&marked) as *mut AnyObject));
-        assert_eq!(MARKED_DISCARD_CALLS.load(Ordering::Relaxed), before_discard + 1);
-
-        assert!(!discard_marked_text(Retained::as_ptr(&nil_ctx) as *mut AnyObject));
-    }
 }

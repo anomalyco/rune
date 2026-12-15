@@ -232,6 +232,7 @@ impl FxRenderer {
         pipeline_cache: Option<&rune_gpu::PipelineCache>,
     ) -> FxRenderer {
         crate::metal::register_builtin_library();
+        crate::dxbc::register_builtin_library();
         crate::spv::register_builtin_library();
         let pipeline_cache = pipeline_cache.cloned();
         let allowed = device.limits().max_storage_buffers_per_shader_stage;

@@ -186,7 +186,7 @@ impl Host {
                     self.sync_recover_wake();
                     self.app.set_live_visible(live);
                     self.placement_watch.mark_dirty();
-                    self.sync_keep_awake();
+                    self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
                     self.sync_window_opacity_on_show();
                 }
                 RevealEffect::KeepSystemCover => {
@@ -199,7 +199,7 @@ impl Host {
                     self.sync_recover_wake();
                     self.app.set_live_visible(false);
                     self.placement_watch.mark_dirty();
-                    self.sync_keep_awake();
+                    self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
                     self.sync_window_opacity_on_show();
                 }
                 RevealEffect::CancelTimerFrame => self.app.rt_mut().cancel_timer_frame(),

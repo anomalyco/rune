@@ -7,7 +7,8 @@ use super::machine::{
 };
 use super::picker_state::{DatePickerState, DatePopoverPhase};
 use super::slots::DateSlots;
-use super::value::DateValue;
+use super::value::{DateFieldFormat, DateValue};
+use super::wiring::PasteSlot;
 
 /// State for an editable [`DateField`](super::DateField): holds the validated [`DateValue`]
 /// (`None` when empty or incomplete), partial segment drafts, the active segment / digit-entry
@@ -19,6 +20,7 @@ pub struct DateFieldState {
     slots: DateSlots,
     pub(crate) phase: SegmentEditPhase<DateSegment>,
     pub(crate) popover: DatePopoverPhase,
+    pub(crate) paste: PasteSlot,
     out_of_range: bool,
 }
 
@@ -37,6 +39,7 @@ impl DateFieldState {
             slots: DateSlots::default(),
             phase: SegmentEditPhase::Idle,
             popover: DatePopoverPhase::Closed,
+            paste: PasteSlot::default(),
             out_of_range: false,
         };
         s.set_value(value);
@@ -262,11 +265,27 @@ impl DateFieldState {
         Some((changed, self.value))
     }
 
+    pub(crate) fn apply_paste(
+        &mut self,
+        parsed: DateValue,
+        spec: &DateSpec,
+    ) -> Option<(Change<DateValue>, Option<DateValue>)> {
+        let clamped = spec.constraints.clamp(parsed);
+        if spec.constraints.is_disabled(clamped) {
+            return None;
+        }
+        let previous = self.value;
+        self.set_value(Some(clamped));
+        Some((Change::between(previous, Some(clamped)), Some(clamped)))
+    }
+
     pub(crate) fn format_segment(
         &self,
         seg: DateSegment,
+        format: &DateFieldFormat,
         labels: Option<&DateLabels>,
     ) -> FormattedSegment {
-        self.slots.format_segment(seg, self.phase.typing_for(seg), labels)
+        self.slots
+            .format_segment(seg, self.phase.typing_for(seg), format, labels)
     }
 }

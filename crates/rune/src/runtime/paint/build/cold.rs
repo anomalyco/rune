@@ -330,6 +330,31 @@ impl RuntimeCore {
         (rigid_y, rigid_err, snap_contain_y, outer_scroll)
     }
 
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_sticky_inh_at_scale(
+        &mut self,
+        i: usize,
+        node_parent: Option<usize>,
+        p: &rune_motion::Presented,
+        pinh: &mut Inh,
+        pinh_clips: &mut ([f32; 4], [f32; 4]),
+        pcold_buf: &mut Option<InhCold>,
+        layers: &[(usize, usize, usize)],
+        s: f32,
+        scale_ratio: Option<f32>,
+    ) -> f32 {
+        let sticky_y = self.sticky_y_of(i);
+        let sticky_x = self.sticky_x_of(i);
+        if sticky_y.is_none() && sticky_x.is_none() {
+            return 1.0;
+        }
+        self.apply_sticky_inh_active_at_scale(
+            i, node_parent, p, sticky_y, sticky_x, pinh, pinh_clips, pcold_buf, layers, s,
+            scale_ratio,
+        )
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_sticky_inh_active(
@@ -343,6 +368,28 @@ impl RuntimeCore {
         pinh_clips: &mut ([f32; 4], [f32; 4]),
         pcold_buf: &mut Option<InhCold>,
         layers: &[(usize, usize, usize)],
+    ) -> f32 {
+        self.apply_sticky_inh_active_at_scale(
+            i, node_parent, p, sticky_y, sticky_x, pinh, pinh_clips, pcold_buf, layers,
+            self.env.scale, None,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_sticky_inh_active_at_scale(
+        &mut self,
+        i: usize,
+        node_parent: Option<usize>,
+        p: &rune_motion::Presented,
+        sticky_y: Option<(crate::el::StickyEdge, f32, bool)>,
+        sticky_x: Option<(crate::el::StickyEdge, f32)>,
+        pinh: &mut Inh,
+        pinh_clips: &mut ([f32; 4], [f32; 4]),
+        pcold_buf: &mut Option<InhCold>,
+        layers: &[(usize, usize, usize)],
+        s: f32,
+        scale_ratio: Option<f32>,
     ) -> f32 {
         // `El::stuck_fade`: how much of a stuck header's title shows.
         let mut kids_fade = 1.0f32;
@@ -368,6 +415,13 @@ impl RuntimeCore {
             pinh_clips.1[1] = band_top;
         }
         if let Some((edge, inset, tail)) = sticky_y {
+            if let Some(parent) = node_parent
+                && let Some(anc_bottom_px) =
+                    self.virtual_sticky_ancestor_clip_top_px(i, parent, edge, s, scale_ratio)
+            {
+                pinh_clips.0[1] = pinh_clips.0[1].max(anc_bottom_px);
+                pinh_clips.1[1] = pinh_clips.1[1].max(anc_bottom_px);
+            }
             let (frame, viewport) = self.sticky_frame_of(i, edge);
             let eff_inset = if tail { inset - h } else { inset };
             let dy = sticky::shift(edge, eff_inset, rect, frame);

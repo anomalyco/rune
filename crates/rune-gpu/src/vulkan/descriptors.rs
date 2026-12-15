@@ -27,6 +27,9 @@ pub struct VulkanBindGroupLayout {
     pub(crate) raw: vk::DescriptorSetLayout,
     pub(crate) entries: Vec<BindGroupLayoutEntry>,
     pub(crate) dynamic_offset_count: u32,
+    /// Maps each `BindingType::ExternalTexture` declared binding index to its companion
+    /// 208-byte `ExternalTextureParams` `UNIFORM_BUFFER` binding index.
+    pub(crate) external_params_bindings: Vec<(u32, u32)>,
 }
 
 impl VulkanBindGroupLayout {
@@ -36,10 +39,42 @@ impl VulkanBindGroupLayout {
     ) -> Result<Self, VulkanError> {
         let mut vk_bindings = Vec::with_capacity(entries.len());
         let mut binding_flags = Vec::with_capacity(entries.len());
+        let mut external_params_bindings = Vec::new();
         let mut needs_indexing_flags = false;
         let mut dynamic_offset_count = 0u32;
+        let mut next_synthetic_binding = entries
+            .iter()
+            .map(|e| e.binding)
+            .max()
+            .map_or(0, |m| m.saturating_add(1));
 
         for entry in entries {
+            let stages = super::shader_stages_to_vk(entry.visibility);
+            if matches!(entry.ty, BindingType::ExternalTexture) {
+                // Multi-plane external texture: 3 SAMPLED_IMAGE descriptors at entry.binding +
+                // companion 208-byte ExternalTextureParams UNIFORM_BUFFER at a non-colliding slot.
+                vk_bindings.push(
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(entry.binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .descriptor_count(3)
+                        .stage_flags(stages),
+                );
+                binding_flags.push(vk::DescriptorBindingFlags::empty());
+
+                let params_binding = next_synthetic_binding;
+                next_synthetic_binding = next_synthetic_binding.saturating_add(1);
+                external_params_bindings.push((entry.binding, params_binding));
+                vk_bindings.push(
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(params_binding)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(stages),
+                );
+                binding_flags.push(vk::DescriptorBindingFlags::empty());
+                continue;
+            }
             let (desc_type, is_dynamic) = binding_type_to_vk(&entry.ty);
             if is_dynamic { dynamic_offset_count += 1; }
             let count = entry.count.map_or(1, |c| c.get());
@@ -48,7 +83,7 @@ impl VulkanBindGroupLayout {
                     .binding(entry.binding)
                     .descriptor_type(desc_type)
                     .descriptor_count(count)
-                    .stage_flags(super::shader_stages_to_vk(entry.visibility)),
+                    .stage_flags(stages),
             );
             // P1-9: gate `PARTIALLY_BOUND` strictly on `descriptor_binding_partially_bound`.
             let flag = if entry.count.is_some() && shared.has_descriptor_binding_partially_bound {
@@ -76,6 +111,7 @@ impl VulkanBindGroupLayout {
             raw,
             entries: entries.to_vec(),
             dynamic_offset_count,
+            external_params_bindings,
         })
     }
 
@@ -96,6 +132,7 @@ pub enum VulkanBindResource<'a> {
     Sampler(&'a VulkanSampler),
     TextureView(&'a VulkanTextureView),
     TextureViewArray(&'a [&'a VulkanTextureView]),
+    ExternalTexture(&'a super::query::VulkanExternalTexture),
 }
 
 /// Entry describing one binding in a `VulkanBindGroup`.
@@ -253,6 +290,7 @@ pub(crate) struct VulkanBindGroupInner {
     pub(crate) bound_views: Vec<VulkanTextureView>,
     pub(crate) bound_samplers: Vec<VulkanSampler>,
     pub(crate) last_used_serial: AtomicU64,
+    _live: super::query::VkLive,
 }
 
 impl VulkanBindGroupInner {
@@ -403,6 +441,34 @@ impl VulkanBindGroup {
                     }
                     write_specs.push((entry.binding, desc_type, start, views.len(), false));
                 }
+                (BindingType::ExternalTexture, VulkanBindResource::ExternalTexture(ext)) => {
+                    check_same_device(shared, &ext.shared)?;
+                    let img_start = img_infos.len();
+                    for plane in ext.planes() {
+                        img_infos.push(vk::DescriptorImageInfo {
+                            sampler: vk::Sampler::null(),
+                            image_view: plane.raw(),
+                            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        });
+                        bound_views.push(plane.clone());
+                    }
+                    write_specs.push((entry.binding, vk::DescriptorType::SAMPLED_IMAGE, img_start, 3, false));
+                    if let Some(&(_, params_binding)) = layout
+                        .external_params_bindings
+                        .iter()
+                        .find(|&&(b, _)| b == entry.binding)
+                    {
+                        let buf_start = buf_infos.len();
+                        let pb = ext.params_buffer();
+                        buf_infos.push(vk::DescriptorBufferInfo {
+                            buffer: pb.raw(),
+                            offset: 0,
+                            range: pb.size(),
+                        });
+                        write_specs.push((params_binding, vk::DescriptorType::UNIFORM_BUFFER, buf_start, 1, true));
+                        bound_buffers.push(pb.clone());
+                    }
+                }
                 _ => {
                     return Err(VulkanError::InvalidArgument("bind group resource variant does not match layout"));
                 }
@@ -444,6 +510,7 @@ impl VulkanBindGroup {
                 bound_views,
                 bound_samplers,
                 last_used_serial: AtomicU64::new(0),
+                _live: super::query::VkLive::new(&shared.counters.bind_groups),
             }),
         })
     }
@@ -455,6 +522,8 @@ impl VulkanBindGroup {
 pub struct VulkanPipelineLayout {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     pub(crate) raw: vk::PipelineLayout,
+    push_constant_stages: vk::ShaderStageFlags,
+    push_constant_size: u32,
     _layouts: Vec<Arc<VulkanBindGroupLayout>>,
 }
 
@@ -467,6 +536,23 @@ impl VulkanPipelineLayout {
         for l in bind_group_layouts {
             check_same_device(shared, &l.shared)?;
         }
+        for r in push_constant_ranges {
+            if !r.offset.is_multiple_of(crate::types::IMMEDIATE_DATA_ALIGNMENT)
+                || !r.size.is_multiple_of(crate::types::IMMEDIATE_DATA_ALIGNMENT)
+            {
+                return Err(VulkanError::InvalidArgument(
+                    "push constant range offset and size must be 4-byte aligned",
+                ));
+            }
+            let Some(end) = r.offset.checked_add(r.size) else {
+                return Err(VulkanError::InvalidArgument("push constant range overflow"));
+            };
+            if end > shared.limits.max_immediate_size {
+                return Err(VulkanError::InvalidArgument(
+                    "push constant range exceeds device max_immediate_size",
+                ));
+            }
+        }
         let set_layouts: Vec<vk::DescriptorSetLayout> = bind_group_layouts.iter().map(|l| l.raw).collect();
         let create_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&set_layouts)
@@ -474,14 +560,26 @@ impl VulkanPipelineLayout {
         // SAFETY: all `set_layouts` were verified to belong to `shared.raw`.
         let raw = unsafe { shared.raw.create_pipeline_layout(&create_info, None) }
             .map_err(|e| VulkanError::from_vk("vkCreatePipelineLayout", e))?;
+        let push_constant_stages = push_constant_ranges
+            .iter()
+            .fold(vk::ShaderStageFlags::empty(), |acc, r| acc | r.stage_flags);
+        let push_constant_size = push_constant_ranges
+            .iter()
+            .map(|r| r.offset.saturating_add(r.size))
+            .max()
+            .unwrap_or(0);
         Ok(Self {
             shared: Arc::clone(shared),
             raw,
+            push_constant_stages,
+            push_constant_size,
             _layouts: bind_group_layouts.iter().map(|l| Arc::clone(l)).collect(),
         })
     }
 
     #[must_use] pub const fn raw(&self) -> vk::PipelineLayout { self.raw }
+    #[must_use] pub const fn push_constant_stages(&self) -> vk::ShaderStageFlags { self.push_constant_stages }
+    #[must_use] pub const fn push_constant_size(&self) -> u32 { self.push_constant_size }
 }
 
 impl Drop for VulkanPipelineLayout {
@@ -585,6 +683,7 @@ pub(crate) struct VulkanTextureViewInner {
     pub(crate) base_array_layer: u32,
     pub(crate) array_layer_count: u32,
     pub(crate) last_used_serial: AtomicU64,
+    pub(crate) _live: super::query::VkLive,
 }
 
 impl VulkanTextureViewInner {

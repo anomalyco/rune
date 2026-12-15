@@ -210,7 +210,7 @@ impl Host {
         install_cpu_win(self, window, a11y, native, init);
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);
-        self.sync_keep_awake();
+        self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
         self.apply_placement(event_loop);
         if !self.announce_created(false) { return Ok(()); }
         sync_cpu_win_after_create(self, visible);
@@ -264,16 +264,14 @@ impl CpuFrameBackend for LinuxCpuFrame {
     }
 
     fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<PreparedFrame> {
-        let has_comp = host.app.has_compositor();
         let mode = host.effective_cpu_first();
         let policy = crate::gpu::pick::env_policy();
         let radius = host.win.as_ref().map_or(0., |l| host.corner_radius(l));
         let Some(l) = host.win.as_mut() else { return RenderPrep::Abort };
         let size = (l.config.width, l.config.height);
-        let rt = host.app.rt_mut();
         // What the window draws now, for the GPU thread's warm frame (`handover::Latest`).
         if let SurfaceMode::Cpu { job: GpuJob::Building { latest, .. }, .. } = &l.native.mode {
-            *latest.lock().unwrap_or_else(|e| e.into_inner()) = Latest { instances: warm_instances(&rt.instances), size };
+            *latest.lock().unwrap_or_else(|e| e.into_inner()) = Latest { instances: warm_instances(&host.app.rt().instances), size };
         }
         let first_frame_ready = l.first_frame.ready();
         let gpu_state = match &l.native.mode {
@@ -292,9 +290,9 @@ impl CpuFrameBackend for LinuxCpuFrame {
             cpu.frames.forget();
         }
         let Cpu { frames, painter, needs_gpu_log, .. } = &mut *cpu;
-        let opts = CpuPaintOpts { size, has_comp, sync_resident_caches: true, report_degraded_blocker: true };
+        let opts = CpuPaintOpts { size, dt: state.dt, update_ms: state.update_ms, sync_resident_caches: true, report_degraded_blocker: true };
         match paint_cpu_frames(
-            frames, painter, rt, &host.frame_capture, opts,
+            frames, painter, &mut *host.app, &host.frame_capture, opts,
             |why| mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).paint == NeedsGpuPaint::PaintDegraded,
             |bytes, stride, rects| clear_corners(bytes, stride, size, radius, rects),
         ) {
@@ -307,7 +305,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
                         NeedsGpuEscalation::StayOnCpu => {}
                         NeedsGpuEscalation::GpuUnavailable => {
                             if needs_gpu_log.take(escalation) {
-                                log_needs_gpu(rt, why, cause_idx, !first_frame_ready, false);
+                                log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, false);
                             }
                         }
                         NeedsGpuEscalation::ProbeHardwareOnly => {
@@ -315,7 +313,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
                         }
                         NeedsGpuEscalation::EscalateAllowSoftware => {
                             if needs_gpu_log.take(escalation) {
-                                log_needs_gpu(rt, why, cause_idx, !first_frame_ready, !gpu_failed);
+                                log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, !gpu_failed);
                             }
                             host.start_gpu_for_needs_gpu();
                         }
@@ -333,7 +331,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
             Err(Some((why, cause_idx))) => {
                 let escalation = mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation;
                 if needs_gpu_log.take(escalation) {
-                    log_needs_gpu(rt, why, cause_idx, !first_frame_ready, !gpu_failed);
+                    log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, !gpu_failed);
                 }
                 if gpu_failed && !first_frame_ready {
                     host.give_up_surface("the window needs a GPU to draw, and none could be made".into());

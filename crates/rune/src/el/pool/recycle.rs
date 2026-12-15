@@ -8,8 +8,7 @@ use std::rc::Rc;
 use crate::el::{El, TextSpec};
 
 use super::{
-    EL_POOL, children_cap_poolable, ensure_rest_hooks_registered, harvest_text_spec,
-    sync_pool_gauge,
+    EL_POOL, children_cap_poolable, harvest_text_spec, register_rest_hooks_cold, sync_pool_gauge,
 };
 
 /// Upper capacity retained per TLS recycle scratch vector after a drop finishes so a transient
@@ -138,6 +137,54 @@ impl Drop for ScratchClear<'_> {
 thread_local! {
     static RECYCLE_SCRATCH: RefCell<RecycleScratch> = const { RefCell::new(RecycleScratch::new()) };
     static RECYCLE_SCRATCH_BYTES: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    static POOL_PARK_BORROWS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn bump_park_borrows() {
+    POOL_PARK_BORROWS.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
+}
+
+#[inline]
+pub(super) fn park_leaf_batch(
+    mut vec: Option<Vec<El>>,
+    specs: &mut [Option<Rc<TextSpec>>],
+    strs: &mut [Option<(usize, Vec<u8>)>],
+) {
+    if vec.is_none() && specs.is_empty() && strs.is_empty() {
+        return;
+    }
+    let mut need_hooks = false;
+    EL_POOL
+        .try_with(|cell| {
+            let Ok(mut pool) = cell.try_borrow_mut() else {
+                return;
+            };
+            #[cfg(test)]
+            bump_park_borrows();
+            need_hooks = pool.take_needs_hook_registration();
+            if let Some(v) = vec.take() {
+                vec = pool.park_any_children_no_sync(v);
+            }
+            for slot in specs.iter_mut() {
+                if let Some(r) = slot.take() {
+                    *slot = pool.park_text_spec_no_sync(r);
+                }
+            }
+            for slot in strs.iter_mut() {
+                if let Some((len, b)) = slot.take() {
+                    *slot = pool.park_exact_str_buf_no_sync(len, b).map(|b| (len, b));
+                }
+            }
+            pool.sync_gauge();
+        })
+        .ok();
+    drop(vec);
+    if need_hooks {
+        register_rest_hooks_cold();
+    }
 }
 
 #[inline]
@@ -157,7 +204,7 @@ pub(super) fn scratch_bytes() -> usize {
 fn recycle_with_scratch(root: Vec<El>, scratch: &mut RecycleScratch, is_tls: bool) -> bool {
     let mut synced_bytes = if is_tls { scratch_bytes() } else { 0 };
     {
-        let mut guard = ScratchClear { scratch, is_tls };
+        let guard = ScratchClear { scratch, is_tls };
         guard.scratch.work.push(root);
         while let Some(mut cur) = guard.scratch.work.pop() {
             for mut el in cur.drain(..) {
@@ -184,16 +231,19 @@ fn recycle_with_scratch(root: Vec<El>, scratch: &mut RecycleScratch, is_tls: boo
                 guard.scratch.bufs.push(cur);
             }
         }
+        let mut need_hooks = false;
         if !guard.scratch.bufs.is_empty()
             || !guard.scratch.specs.is_empty()
             || !guard.scratch.strs.is_empty()
         {
-            ensure_rest_hooks_registered();
             EL_POOL
                 .try_with(|cell| {
                     let Ok(mut pool) = cell.try_borrow_mut() else {
                         return;
                     };
+                    #[cfg(test)]
+                    bump_park_borrows();
+                    need_hooks = pool.take_needs_hook_registration();
                     let s = &mut *guard.scratch;
                     for v in s.bufs.drain(..) {
                         if let Some(r) = pool.park_any_children_no_sync(v) {
@@ -219,12 +269,55 @@ fn recycle_with_scratch(root: Vec<El>, scratch: &mut RecycleScratch, is_tls: boo
                 })
                 .ok();
         }
+        drop(guard);
+        if need_hooks {
+            register_rest_hooks_cold();
+        }
     }
     is_tls && scratch_bytes() != synced_bytes
 }
 
+/// Clears `children` strictly outside any TLS borrow, recursively harvesting uniquely-owned
+/// `Rc<TextSpec>`, exact-length `TextStr` buffers, and nested `Vec<El>` buffers before parking the
+/// batch under a single `EL_POOL` `try_borrow_mut` + `sync_gauge()`.
+#[inline]
+pub(crate) fn recycle_children(mut children: Vec<El>) {
+    if children.is_empty() {
+        if children_cap_poolable(children.capacity()) {
+            park_leaf_batch(Some(children), &mut [], &mut []);
+        }
+        return;
+    }
+    // Stack-inline zero-alloc single-borrow fast path for 1..=4 childless leaves (e.g. reused
+    // list rows and grid cells).
+    if children.len() <= 4 && children.iter().all(|c| c.children.capacity() == 0) {
+        let mut specs: [Option<Rc<TextSpec>>; 4] = [const { None }; 4];
+        let mut strs: [Option<(usize, Vec<u8>)>; 4] = [const { None }; 4];
+        let mut spec_len = 0usize;
+        let mut str_len = 0usize;
+        for mut el in children.drain(..) {
+            if let Some(t) = el.text.take() {
+                let (rc, str_buf) = harvest_text_spec(t.into_rc());
+                if let Some(r) = rc {
+                    specs[spec_len] = Some(r);
+                    spec_len += 1;
+                }
+                if let Some(s) = str_buf {
+                    strs[str_len] = Some(s);
+                    str_len += 1;
+                }
+            }
+            drop(el);
+        }
+        let vec = children_cap_poolable(children.capacity()).then_some(children);
+        park_leaf_batch(vec, &mut specs[..spec_len], &mut strs[..str_len]);
+        return;
+    }
+    recycle_children_batched(children);
+}
+
 #[inline(never)]
-pub(super) fn recycle_children_batched(root: Vec<El>) {
+fn recycle_children_batched(root: Vec<El>) {
     let mut pending = Some(root);
     let mut sync_after = false;
     RECYCLE_SCRATCH
@@ -232,7 +325,6 @@ pub(super) fn recycle_children_batched(root: Vec<El>) {
             if let Ok(mut scratch) = cell.try_borrow_mut()
                 && let Some(r) = pending.take()
             {
-                ensure_rest_hooks_registered();
                 sync_after = recycle_with_scratch(r, &mut scratch, true);
             }
         })
@@ -273,3 +365,17 @@ pub(crate) fn scratch_heap_bytes() -> usize {
         .try_with(|cell| cell.try_borrow().map_or(0, |s| s.heap_bytes()))
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+pub(crate) fn pool_park_borrows() -> u64 {
+    POOL_PARK_BORROWS.try_with(Cell::get).unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_pool_park_borrows() {
+    POOL_PARK_BORROWS.try_with(|c| c.set(0)).ok();
+}
+
+#[cfg(test)]
+#[path = "recycle_tests.rs"]
+mod recycle_tests;

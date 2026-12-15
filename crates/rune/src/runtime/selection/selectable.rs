@@ -390,7 +390,7 @@ impl RuntimeCore {
         // Only the held press's own drag keeps the list scrolling at its edge.
         if !matches!(event, phase::Event::Drag { .. }) { self.edit.stop_edge_scroll(); }
         self.edit.selectable.goal_x = None;
-        self.edit.selectable.affinity = parley::Affinity::Downstream;
+        self.edit.selectable.affinity = crate::text::Affinity::Downstream;
         self.cancel_pending_caret();
         let before = self.edit.selectable.phase.selection().map(|s| {
             (s.path.clone(), s.anchor, s.focus, s.far.as_ref().map(|f| f.path.clone()))

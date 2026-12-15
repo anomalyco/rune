@@ -23,200 +23,9 @@ mod app;
 #[path = "tooling/devtools.rs"]
 mod devtools;
 #[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
+#[path = "tooling/devtools_json_stubs.rs"]
 #[allow(dead_code)]
-mod devtools_json_stubs {
-    #[doc(hidden)]
-    pub mod motion_gate {
-        /// Vertical thumb geometry attached via `El::data` for observer-driven scrollbars.
-        #[doc(hidden)]
-        pub struct VerticalThumbMetrics {
-            pub min_thumb: f32,
-            pub device_pixels: f32,
-            pub clear_border: f32,
-        }
-
-        pub(crate) mod check {
-            pub(crate) mod paint {
-                use std::sync::Arc;
-                use crate::color::Color;
-
-                #[derive(Clone, Debug, PartialEq)]
-                pub(crate) struct GlyphProbe {
-                    pub bounds: [f32; 4],
-                    pub origins: Arc<[[f32; 2]]>,
-                }
-
-                pub(crate) const COLORS: usize = 6;
-                pub(crate) const C_FILL: usize = 0;
-                pub(crate) const C_BORDER: usize = 1;
-                pub(crate) const C_TEXT: usize = 2;
-                pub(crate) const C_SHADOW: usize = 3;
-                pub(crate) const C_GRADIENT: usize = 4;
-                pub(crate) const C_OUTLINE: usize = 5;
-
-                pub(crate) const SIZES: usize = 5;
-                pub(crate) const S_RADIUS: usize = 0;
-                pub(crate) const S_BORDER: usize = 1;
-                pub(crate) const S_BLUR: usize = 2;
-                pub(crate) const S_BACKDROP: usize = 3;
-                pub(crate) const S_SHADOW: usize = 4;
-
-                #[derive(Clone, Debug, PartialEq)]
-                pub(crate) struct Paint {
-                    pub colors: [Color; COLORS],
-                    pub sizes: [f32; SIZES],
-                    pub corners: [f32; 4],
-                    pub gradient_end: Color,
-                    pub effect: Option<[f32; 4]>,
-                    pub image: Option<(u64, u64)>,
-                    pub rank: u32,
-                    pub intent: u16,
-                    pub own_intent: u16,
-                    pub instant: bool,
-                    pub at_once: u16,
-                    pub pointer: [f32; 2],
-                    pub exact_px: Option<[f32; 4]>,
-                    pub box_px: Option<[f32; 4]>,
-                    pub glyph_px: Option<GlyphProbe>,
-                }
-
-                pub(crate) fn at_once(_motion: bool, _blur: Option<bool>) -> u16 { 0 }
-            }
-
-            #[derive(Clone, Debug, PartialEq)]
-            pub(crate) struct FrameMeta {
-                pub timestamp_s: f64,
-                pub scale: f32,
-                pub script_step: Option<String>,
-                pub wake_sources: u16,
-                pub wake_reason: Option<String>,
-                pub wake_deadline_s: Option<f64>,
-                pub has_pending_wakes: bool,
-                pub animating: bool,
-                pub commit_why: u16,
-            }
-
-            #[derive(Clone, Copy, Debug)]
-            pub(crate) struct NodeMotionProbe {
-                pub ancestor_clip: [f32; 4],
-                pub eff_opacity: f32,
-                pub velocity: [f32; 4],
-                pub target_op: f32,
-                pub vel_op: f32,
-                pub spring_id: u32,
-            }
-
-            #[derive(Clone, Debug, PartialEq)]
-            pub(crate) struct ScrollSample {
-                pub path: String,
-                pub offset_y: f32,
-                pub max_y: f32,
-                pub pinned: bool,
-                pub raw_offset_y: f32,
-                pub slack_y: f32,
-                pub viewport_h: f32,
-                pub viewport_rect: [f32; 4],
-                pub input_delta_y: f32,
-                pub committed_keep_y: f32,
-                pub user_scrolling: bool,
-                pub painted_thumb: Option<[f32; 4]>,
-                pub painted_track: Option<[f32; 4]>,
-                pub thumb_spec: Option<(f32, f32, f32)>,
-            }
-        }
-    }
-
-    pub(crate) mod playground {
-        use std::convert::Infallible;
-        use std::marker::PhantomData;
-
-        pub(crate) const FILTER: &str = "playground-filter";
-
-        #[doc(hidden)]
-        pub struct Playground<S>(Infallible, PhantomData<fn(S)>);
-
-        impl<S> Playground<S> {
-            #[inline(always)]
-            pub(crate) fn is_enabled(&self) -> bool { match self.0 {} }
-            #[inline(always)]
-            pub(crate) fn into_never<T>(self) -> T { match self.0 {} }
-        }
-
-        pub(crate) struct Live<S> {
-            never: Infallible,
-            pub(crate) played: u64,
-            _s: PhantomData<fn(S)>,
-        }
-
-        impl<S: 'static> Live<S> {
-            #[inline(always)]
-            pub(crate) fn states_ref<'a>(&'a self, _: &'a S) -> crate::states::StatesRef<'a> { match self.never {} }
-            #[inline(always)]
-            pub(crate) fn view(&self, _: &S, _: fn(&S, &mut crate::Cx<S>) -> crate::El, _: &mut crate::Cx<S>, _: (f32, f32)) -> crate::El { match self.never {} }
-            #[inline(always)]
-            pub(crate) fn states<'a>(&'a mut self, _: &'a mut S) -> crate::states::States<'a> { match self.never {} }
-            #[inline(always)]
-            pub(crate) fn key_state<'a>(&'a mut self, _: &'a mut S) -> Option<&'a mut S> { match self.never {} }
-            #[inline(always)]
-            pub(crate) fn stage_hears(&self, _: &S) -> bool { match self.never {} }
-            #[inline(always)]
-            pub(crate) fn driver(&self) -> &dyn crate::runtime::driver::PlaygroundDriver { match self.never {} }
-            #[inline(always)]
-            pub(crate) fn driver_mut(&mut self) -> &mut dyn crate::runtime::driver::PlaygroundDriver { match self.never {} }
-            #[inline(always)]
-            pub(crate) fn apply(&mut self, _: f64, _: &mut S) -> bool { match self.never {} }
-            #[inline(always)]
-            pub(crate) fn typing(&self, _: &S) -> bool { match self.never {} }
-        }
-
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(crate) enum Region { List, Stage, Side }
-
-        #[derive(Clone, Debug)]
-        pub(crate) enum Request { Trigger(char), Replay, Select(usize) }
-
-        pub(crate) enum Nav {
-            Pass,
-            Stay,
-            Request(Request),
-            IntoSide,
-            IntoStage,
-            Filter,
-            OutOfSide,
-            SideStep(isize),
-        }
-
-        pub(crate) enum Moved {
-            Give { region: Region, seen: Option<String> },
-            Focus { focus: Option<String>, region: Option<Region> },
-            Hold(Region),
-            Resume { region: Region, back: Option<String> },
-            Slot(bool),
-        }
-
-        pub(crate) type Attach<S> = fn(&mut crate::Runtime<S>, Option<Playground<S>>, &crate::AppSpec<S>, Option<Option<String>>, Option<String>, bool) -> Result<(), String>;
-
-        #[inline(always)]
-        pub(crate) fn call<X: 'static>(view: fn(&X, &mut crate::Cx<X>) -> crate::El, state: &X, cx: &mut crate::Cx<X>) -> crate::El { view(state, cx) }
-        #[inline(always)]
-        pub(crate) fn is_stage(_key: &str) -> bool { false }
-        #[inline(always)]
-        pub(crate) fn window_size_for_stage<S: 'static>(_: &crate::Runtime<S>, _: (f32, f32)) -> Option<(f32, f32)> { None }
-        #[inline(always)]
-        pub(crate) fn stage_element(_: &[crate::ElementInfo], _: &str) -> Option<usize> { None }
-        #[cfg(not(target_arch = "wasm32"))]
-        pub(crate) fn arg(argv: &[String], i: &mut usize) -> Option<String> {
-            let name = argv.get(*i + 1).filter(|v| !v.starts_with("--")).cloned();
-            if name.is_some() { *i += 1; }
-            name
-        }
-
-        impl crate::Tx {
-            pub(crate) fn close_playground(&mut self) {}
-            pub(crate) fn toggle_playground(&mut self) {}
-        }
-    }
-}
+mod devtools_json_stubs;
 mod flight;
 mod frame;
 mod haptics;
@@ -331,8 +140,9 @@ pub use clipboard::{
 pub use clock::ClockChangeKind;
 pub use color::{Color, hex, oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapped, oklcha_wide};
 pub use compose::{
-    Compositor, EffectCompositor, EffectPainter, EffectRegistry, EffectSlot, Frame, GpuHandle,
-    OffscreenUpdate, PaintBuffers, PaintFrame, ScaledPaint, StatelessCompositor,
+    Compositor, CpuFrame, CpuPaintFrame, EffectCompositor, EffectPainter, EffectRegistry,
+    EffectSlot, Frame, GpuHandle, OffscreenUpdate, PaintBuffers, PaintFrame, ScaledPaint,
+    StatelessCompositor,
 };
 pub use desktop_pointer::{
     DesktopPointerError, DesktopPointerEvent, DesktopPointerKind, DesktopPointerSubscription,
@@ -358,8 +168,9 @@ pub use el::{
     DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
     DragPreviewHandler, DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler,
     DropFilesHandler, DropInfo, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint,
-    EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler, FileDragId, GestureArenaHandler,
-    GridAutoFlow, GridRow, GridSection, GridSectionItem, GridTrack, GrowthSpec, HasPopup, HelpKey,
+    EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler, FileDragId, FocusGroupAxis,
+    FocusGroupMove, GestureArenaHandler, GridAutoFlow, GridRow, GridSection, GridSectionItem,
+    GridTrack, GrowthSpec, HasPopup, HelpKey, HoverOffsetHandler,
     ImePurpose, InlineIcon, InlineImage, InlineTextStr, InputCopyHandler, InputMode,
     InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, IntoTextStr, JustifyItems,
     JustifySelf, KeyHandler, KeyboardDismissMode, LargeContentSpec, LayoutHandler, LineFill,
@@ -377,8 +188,7 @@ pub use el::{
     SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
     SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
     TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualFill, VirtualItems,
-    VisibleRows,
-    VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
+    VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
     anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
     canvas_with_live, col, col_reverse, edit_access, edit_access_opt, effect, el, grid, hairline,
     icon, lottie, lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, row_reverse,
@@ -473,7 +283,7 @@ pub use image::SvgLimits;
 pub use image::SvgRasterOptions;
 pub use image::admit_icon_svg;
 pub use image::downsample_rgba;
-pub use image::{encode_jpeg_rgb8, encode_webp_lossless};
+pub use image::{encode_jpeg_rgb8, encode_png_rgba8, encode_webp_lossless};
 pub use image::heif_available;
 pub use image::heif_release;
 pub use image::probe_raster;
@@ -559,18 +369,13 @@ pub use platform::desktop_settings::{DesktopSetting, DesktopSettingWatch, deskto
 pub use platform::embed;
 pub use platform::foreground::{ForegroundRequest, allow_foreground, bring_window_to_front};
 pub use platform::hour_cycle::system_hour_cycle;
-pub use platform::idle_inhibit::{
-    KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported,
-};
+pub use platform::idle_inhibit::{KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported};
 /// Pure, clock-injected display-link pacing and post-foreground watchdog state machines
 /// (compiled on every target so embedded hosts can drive and unit-test pacing off-device).
 pub use rune_present::pacing::ios as pacing;
 #[cfg(target_os = "ios")]
 pub use platform::ios;
 pub use platform::languages::system_languages;
-#[cfg(target_os = "macos")]
-#[doc(hidden)]
-pub use platform::macos::{appearance as macos_appearance, panel_bridge as macos_panel_bridge};
 pub use platform::preferences::{
     Appearance, SystemContrast, last_appearance, leave_preferences_to_app,
 };
@@ -580,6 +385,7 @@ pub use platform::scroll_bars::current_runtime_id;
 pub use platform::scroll_bars::{
     ScrollBars, system_scroll_bars, system_scroller_jumps, system_scroller_overlay,
 };
+pub use platform::shortcuts_inhibit::ShortcutsInhibitStatus;
 #[cfg(target_arch = "wasm32")]
 pub use platform::web;
 /// Windows: raises this process's threads whose name passes the filter to a priority floor, walking
@@ -638,18 +444,19 @@ pub use render::{
     shutdown_gpu, warm_gpu, warm_gpu_cache, warm_gpu_with,
 };
 pub use rune_core::{
-    Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, Diagnostic, DiagnosticCode,
-    DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, DotLottieAnimationInfo,
-    DotLottieArchive, DotLottieLimits, DotLottieManifest, DotLottieVersion, HourCycle,
-    LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits, LottieMarker,
-    LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, MAX_DIAGNOSTIC_MESSAGE_BYTES,
-    MorphPath, NetworkKind, NetworkStatus, ResolvedPaint, Selector, SelectorInvalidator, ShapeSink,
-    Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorClip, VectorFill, VectorFit,
-    VectorGeometry, VectorGroup, VectorLerp, VectorMatte, VectorMatteMode, VectorNode, VectorPaint,
-    VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke, back_gesture,
-    blend_mode, clear_diagnostic_hook, color, color_matrix, diagnostic, dirs, env, gradient,
-    growth, is_dotlottie_bytes, latest, live, machine, marks, network, on_diagnostic, prefs,
-    selector, shape, sync, tap_diagnostics, task, theme, time, tok, tracked, vector,
+    Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder,
+    DateSep, DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
+    DiagnosticSubsystem, DotLottieAnimationInfo, DotLottieArchive, DotLottieLimits,
+    DotLottieManifest, DotLottieVersion, HourCycle, LottieAnimation, LottieControl, LottieError,
+    LottieImageAsset, LottieLimits, LottieMarker, LottiePlayer, LottieStep, LottieWarning,
+    LottieWarningKind, MAX_DIAGNOSTIC_MESSAGE_BYTES, MorphPath, NetworkKind, NetworkStatus,
+    ResolvedPaint, Selector, SelectorInvalidator, ShapeSink, Track, TrackActivity, TrackEasing,
+    TrackKey, Transform2D, VectorClip, VectorFill, VectorFit, VectorGeometry, VectorGroup,
+    VectorLerp, VectorMatte, VectorMatteMode, VectorNode, VectorPaint, VectorPlayer, VectorScene,
+    VectorShape, VectorSink, VectorStep, VectorStroke, Weekday, back_gesture, blend_mode,
+    clear_diagnostic_hook, color, color_matrix, diagnostic, dirs, env, gradient, growth,
+    hour_cycle, is_dotlottie_bytes, latest, live, locale, machine, marks, network, on_diagnostic,
+    prefs, selector, shape, sync, tap_diagnostics, task, theme, time, tok, tracked, vector,
 };
 pub use rune_edit as edit;
 pub use rune_image as image;

@@ -1,5 +1,6 @@
 //! Glyph emission: walking a laid-out paragraph's glyphs into atlas quads.
 mod lines;
+mod replay;
 
 use super::fill::Residency;
 use crate::raster::synthetic_bold;
@@ -528,7 +529,7 @@ pub(crate) const DIRECT_WRITE_KEY: u8 = 0x80;
 /// The glyph key tag of a Windfoil mask (`windfoil.rs`), with the mode's number in its low bits
 /// (`FontSmoothing::outline_key`).
 pub(crate) const WINDFOIL_KEY: u8 = 0x40;
-/// Bit ORed into `GlyphKey::apple` (and `GlyphCache` keys) for BGR LCD masks so RGB and BGR
+/// Bit ORed into `GlyphKey::apple` (and `MaskEpochStamp::apple`) for BGR LCD masks so RGB and BGR
 /// subpixel masks stay cached separately in the atlas, glyph run cache, and on-disk mask cache.
 pub(crate) const SUBPIXEL_BGR_KEY: u8 = 0x20;
 
@@ -603,7 +604,7 @@ pub(crate) fn set_ink_spans(out: &mut Vec<(u32, u32, u32)>, spans: &[Span]) {
 
 /// For each glyph that `line.items()`'s `GlyphRun`s yield on `line`, in visual order, the
 /// start byte of the cluster it was shaped in (the first byte of a ligature).
-pub(super) fn line_glyph_bytes<B: parley::Brush>(line: &parley::Line<'_, B>, out: &mut Vec<u32>) {
+pub(super) fn line_glyph_bytes(line: &LineView<'_>, out: &mut Vec<u32>) {
     out.clear();
     for run in line.runs() {
         for cl in run.visual_clusters() {
@@ -617,10 +618,10 @@ pub(super) fn line_glyph_bytes<B: parley::Brush>(line: &parley::Line<'_, B>, out
 
 /// One glyph run's face, as the rasterizer needs it.
 pub(crate) struct Face {
-    pub(crate) font: parley::FontData,
+    pub(crate) font: crate::fonts::blob::FontData,
     pub(crate) size: f32,
     pub(crate) coords_key: u64,
-    /// A face without italics leans by a fixed angle instead of fontique's 14°.
+    /// A face without italics leans by a fixed angle instead of 14°.
     pub(crate) skew: u8,
     /// Drawn in synthetic bold ([`synthetic_bold`]).
     pub(crate) bold: bool,
@@ -629,18 +630,13 @@ pub(crate) struct Face {
 
 impl Face {
     /// The face of `glyph_run`; its normalized coordinates go to `coords`.
-    pub(crate) fn of(glyph_run: &parley::GlyphRun<'_, Ink>, coords: &mut Vec<i16>) -> Face {
+    pub(crate) fn of(glyph_run: &GlyphRunView<'_>, coords: &mut Vec<i16>) -> Face {
         let run = glyph_run.run();
         coords.clear();
-        coords.extend(run.normalized_coords().iter().map(|c| c.to_bits()));
-        Face {
-            font: run.font().clone(),
-            size: run.font_size(),
-            coords_key: coords.iter().fold(0u64, |h, &c| h.wrapping_mul(31).wrapping_add(c as u16 as u64)),
-            skew: if run.synthesis().skew().is_some() { SYNTHETIC_OBLIQUE } else { 0 },
-            bold: glyph_run.style().brush.0 & synthetic_bold::SYNTHETIC_BOLD != 0,
-            baseline: glyph_run.baseline(),
-        }
+        coords.extend_from_slice(run.normalized_coords());
+        let sf = run.face();
+        let coords_key = coords.iter().fold(0u64, |h, &c| h.wrapping_mul(31).wrapping_add(c as u16 as u64));
+        Face { font: crate::fonts::blob::FontData::new(sf.blob.clone(), sf.index), size: run.font_size(), coords_key, skew: if sf.synthesis.skew().is_some() { SYNTHETIC_OBLIQUE } else { 0 }, bold: glyph_run.synth_bold(), baseline: glyph_run.baseline() }
     }
 }
 

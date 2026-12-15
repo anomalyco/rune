@@ -695,7 +695,7 @@ fn make_pinned_vulkan(
 ) -> Option<Vec<Option<rune_gpu::RenderPipeline>>> {
     let slot = |wgsl: &str, label: &str| {
         compile(device, wgsl, |s| {
-            Renderer::pipeline_with(device, layout, s, format, "vs", label, super::super::blend_state(Blend::SourceOver))
+            Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", label, Some(super::super::blend_state(Blend::SourceOver)))
         })
         .ok()
         .map(|(_, p)| p)
@@ -709,7 +709,7 @@ fn make_pinned_vulkan(
         PINNED_SLOT_GLYPH_ATLAS => pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
         PINNED_SLOT_LAYER => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
         PINNED_SLOT_RECT_OPAQUE => compile(device, rect_opaque_wgsl(), |s| {
-            Renderer::pipeline_with_blend(device, layout, s, format, "vs", "uber pinned rect opaque", None)
+            Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", "uber pinned rect opaque", None)
         })
         .ok()
         .map(|(_, p)| p),

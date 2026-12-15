@@ -27,7 +27,7 @@ use super::store::Store;
 use super::submit::Keep;
 use super::{Obj, Shared, send_sync};
 
-mod begin;
+pub(super) mod begin;
 mod indirect;
 mod interface;
 
@@ -153,7 +153,7 @@ impl PassBindState {
 pub(crate) struct MetalPass {
     rec: Arc<Mutex<Rec>>,
     /// `None` when any attachment/query set was invalid or Metal returned `nil` for the encoder.
-    raw: Option<Obj<dyn MTLRenderCommandEncoder>>,
+    pub(super) raw: Option<Obj<dyn MTLRenderCommandEncoder>>,
     context: PassContext,
     compact_xr: CompactColorTargets,
     keep: Keep,
@@ -581,6 +581,14 @@ impl MetalPass {
                 instances.len(), base_vertex as isize, instances.start as usize,
             )
         }
+    }
+
+    pub(super) fn begin_occlusion_query_raw(&mut self, query_index: u32) {
+        super::query::begin_occlusion(&self.rec, self.raw.as_deref(), self.occlusion.as_deref_mut(), query_index);
+    }
+
+    pub(super) fn end_occlusion_query_raw(&mut self) {
+        super::query::end_occlusion(&self.rec, self.raw.as_deref(), self.occlusion.as_deref_mut());
     }
 
     fn report_foreign(&self, call: &str, what: &str) {

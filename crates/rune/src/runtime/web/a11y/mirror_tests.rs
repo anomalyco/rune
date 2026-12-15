@@ -701,7 +701,7 @@ fn root_lang_tracks_active_text_system_language_and_clears_cleanly() {
     assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
 
     // Setting language on the text system triggers a compact root-only lang patch.
-    let ar = parley::fontique::Language::parse("ar-EG").ok();
+    let ar = crate::text::Language::parse("ar-EG").ok();
     rt.core_mut().text.set_language(ar);
     let set_ar: Value = serde_json::from_str(
         rt.core().web_a11y_patch(&mut mirror).expect("lang set patch"),
@@ -712,7 +712,7 @@ fn root_lang_tracks_active_text_system_language_and_clears_cleanly() {
     assert!(rt.core().web_a11y_patch(&mut mirror).is_none(), "repeated read emits nothing");
 
     // Changing language emits only the new BCP 47 tag.
-    let he = parley::fontique::Language::parse("he-IL").ok();
+    let he = crate::text::Language::parse("he-IL").ok();
     rt.core_mut().text.set_language(he);
     let set_he: Value = serde_json::from_str(
         rt.core().web_a11y_patch(&mut mirror).expect("lang change patch"),

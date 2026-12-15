@@ -142,6 +142,10 @@ pub(crate) struct HostState {
     pub(crate) keep_awake: bool,
     /// Per-window keep-awake update requested via `Tx::set_keep_awake`, taken by the host.
     pub(crate) window_keep_awake: Option<bool>,
+    /// Active system shortcut inhibition request for this window (default `false`).
+    pub(crate) inhibit_shortcuts: bool,
+    /// Per-window shortcut inhibition toggle requested via `Tx::set_inhibit_shortcuts`, taken by the host.
+    pub(crate) window_inhibit_shortcuts: Option<bool>,
     /// Whether an `on_frame_landed` hook is installed (gates zero-cost queueing).
     pub(crate) has_on_frame_landed: bool,
 
@@ -228,6 +232,10 @@ pub(crate) struct HostState {
     pub(crate) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::network_status`.
     pub(crate) network_status_read: bool,
+    /// Live platform status of per-window system shortcut inhibition (`Cx::shortcuts_inhibit_status`).
+    pub(crate) shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>,
+    /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::shortcuts_inhibit_status`.
+    pub(crate) shortcuts_inhibit_status_read: bool,
     /// Whether an `App::on_network_change` hook is installed (gates lazy desktop watcher).
     pub(crate) has_on_network_change: bool,
     /// Reactive generation incremented on every system clock / time-zone change (`Cx::clock_generation`).
@@ -424,6 +432,8 @@ impl HostState {
             window_aspect_ratio: None,
             keep_awake: false,
             window_keep_awake: None,
+            inhibit_shortcuts: false,
+            window_inhibit_shortcuts: None,
             has_on_frame_landed: false,
 
             represented_file: Default::default(),
@@ -464,6 +474,8 @@ impl HostState {
             shader_status_reads: Vec::new(),
             network_status: Rc::new(std::cell::Cell::new(crate::NetworkStatus::UNKNOWN)),
             network_status_read: false,
+            shortcuts_inhibit_status: Rc::new(std::cell::Cell::new(crate::ShortcutsInhibitStatus::Inactive)),
+            shortcuts_inhibit_status_read: false,
             has_on_network_change: false,
             clock_generation: Rc::new(std::cell::Cell::new(0)),
             clock_generation_read: false,
