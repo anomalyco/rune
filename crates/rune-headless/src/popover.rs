@@ -322,6 +322,16 @@ impl Popover {
             if self.modal_wheel_outside {
                 d = d.modal_wheel_outside(true);
             }
+            if let Some(t) = self.transition {
+                fn scrim_transition_for(t: Transition) -> Transition {
+                    if t.springs == rune::SpringPair::NONE {
+                        Transition::none()
+                    } else {
+                        Transition::opacity().springs(t.springs)
+                    }
+                }
+                d = d.transition_if_unset(scrim_transition_for(t));
+            }
             surface = d.mount_anchored(surface, &anchor_key, layer);
         }
 
