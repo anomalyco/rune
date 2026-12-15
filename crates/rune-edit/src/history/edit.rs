@@ -5,6 +5,9 @@ use super::*;
 use crate::display_map::{TransformShift, normalize_transform_shifts, push_transform_shift};
 
 impl TextEdit {
+    /// Maximum number of undo steps retained in the edit history.
+    pub const MAX_HISTORY_STEPS: usize = HISTORY_STEPS;
+
     /// Drop the undo and redo stacks, keeping text, marks, blocks, soft breaks and the selection
     /// (after loading a sent message back into a composer to edit it, say).
     pub fn clear_history(&mut self) {
@@ -306,9 +309,18 @@ impl TextEdit {
         Arc::make_mut(&mut self.history).undo.push_back(change);
     }
 
+    /// Maximum number of undo steps this edit's history retains.
+    pub const fn history_capacity(&self) -> usize {
+        Self::MAX_HISTORY_STEPS
+    }
+
     /// How many steps undo and redo hold. A change says the history moved, for an app that
     /// stores it ([`TextEdit::history_json`]) only when it has.
     pub fn history_len(&self) -> (usize, usize) {
         (self.history.undo.len(), self.history.redo.len())
     }
 }
+
+#[cfg(test)]
+#[path = "edit_tests.rs"]
+mod edit_tests;

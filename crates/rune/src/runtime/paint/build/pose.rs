@@ -596,7 +596,7 @@ impl crate::runtime::tracks::MotionState {
 /// `El::group_scale`). Returns `1.0` with zero store lookups when none are set.
 #[inline]
 pub(in crate::runtime) fn interaction_scale(scene: &Scene, n: &Node) -> f32 {
-    let has_press = n.handlers.get().is_some_and(|h| h.press_scale.is_some());
+    let has_press = has_uniform_press_scale(scene, n);
     let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
         (c.hover_scale.is_some(), c.group_scale.is_some())
     });
@@ -613,7 +613,7 @@ pub(in crate::runtime) fn interaction_scale(scene: &Scene, n: &Node) -> f32 {
 /// (`press_scale` × `hover_scale` × `group_scale`), skipping all store lookups when none are set.
 #[inline]
 pub(super) fn interaction_scales(scene: &Scene, n: &Node) -> (f32, f32, bool) {
-    let has_press = n.handlers.get().is_some_and(|h| h.press_scale.is_some());
+    let has_press = has_uniform_press_scale(scene, n);
     let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
         (c.hover_scale.is_some(), c.group_scale.is_some())
     });

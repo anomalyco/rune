@@ -9,7 +9,7 @@ use zeroize::Zeroize as _;
 
 use super::super::ascii_table::segment::{INLINE_DIRTY_SPANS, MAX_DIRTY_SPANS};
 use super::super::ascii_table::{ASCII_START, AsciiShapeTable, SegmentPlan, reserve_ascii_edit_headroom};
-use super::PlanKey;
+use super::cache::{LookupKey as _, PlanKey, PlanKeyRef};
 
 /// Retained-capacity ceiling for segmented ASCII dirty-glyph scratch once oversized work subsides.
 pub(super) const SEG_SCRATCH_SHRINK_CAP: usize = 4_096;
@@ -477,7 +477,7 @@ impl SegmentedAsciiScratch {
     pub(super) fn try_shape(
         &mut self,
         ctx_in: &SegmentedShapeCtx<'_, '_>,
-        plan_key: &PlanKey,
+        plan_key: PlanKeyRef<'_>,
         plan: &SegmentPlan,
         buffer: harfrust::UnicodeBuffer,
         peak_buffer_chars: &mut usize,
@@ -498,7 +498,7 @@ impl SegmentedAsciiScratch {
         let has_consistent = self.reuse_enabled && self.is_retained_consistent();
         let run_key_matches = has_consistent
             && self.retained.as_ref().is_some_and(|ret| {
-                &ret.plan_key == plan_key
+                plan_key.matches(&ret.plan_key)
                     && font_size_bits == ret.font_size_bits
                     && guard_u8 == ret.segment_guard
             });
@@ -562,7 +562,7 @@ impl SegmentedAsciiScratch {
         }
         if retain_after {
             self.retained = Some(RetainedSegmentedRun {
-                plan_key: plan_key.clone(),
+                plan_key: plan_key.to_owned_key(),
                 font_size_bits,
                 segment_guard: guard_u8,
             });

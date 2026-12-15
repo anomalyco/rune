@@ -238,7 +238,7 @@ fn shared_text_spec_and_handlers_are_never_mutated_or_recycled_while_shared() {
     assert_eq!(cloned.text.as_ref().unwrap().strong_count(), 1);
     assert!(cloned.handlers.on_press.is_some());
     assert_eq!(cloned.handlers.cursor, Some(Cursor::Pointer));
-    assert_eq!(cloned.handlers.press_scale, Some(0.95));
+    assert_eq!(cloned.handlers.press_scale, [0.95, 0.95]);
     assert_eq!(cloned.handlers.strong_count(), 1);
 
     let trunc_spec = truncated_clone.text.as_deref().unwrap();
@@ -268,7 +268,7 @@ fn shared_text_spec_and_handlers_are_never_mutated_or_recycled_while_shared() {
     }
     assert!(fresh.handlers.on_press.is_none());
     assert!(fresh.handlers.cursor.is_none());
-    assert!(fresh.handlers.press_scale.is_none());
+    assert!(!fresh.handlers.has_press_scale());
     assert!(fresh.handlers.on_hover.is_some());
     drop((fresh, fresh2));
 

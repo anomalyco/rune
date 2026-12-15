@@ -1,0 +1,1 @@
+- Re-export `rune_media` as `rune::media` and expose timeline waveform, multi-track audio mixer (`AudioTrackId`), JKL shuttle transport, rational frame clock, decoded frame ring cache, thumbnail-strip cache/pool, and voice helpers directly from `rune` under the default `media` feature.

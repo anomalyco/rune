@@ -797,3 +797,56 @@ fn unpinned_first_settles_small_exact_height_and_grid_lists_on_frame0() {
     dense.select_with(0.0, false, SelectBudget::UnpinnedFirst(&empty), true);
     assert_eq!(dense.overscan_fill(), OverscanFill::Deferred { pinned: false });
 }
+
+#[test]
+fn lazy_overscan_promotion_on_stationary_commit_keeps_mounted_bounded_without_idle_fill() {
+    let empty = HashSet::default();
+    assert!(matches!(
+        SelectBudget::for_window(
+            true, true, false, false, false, false, false, true, true, false, false, false,
+            VirtualFill::Lazy, &empty
+        ),
+        SelectBudget::LazyStationary(_)
+    ));
+    // Fresh/replacement commits (fresh_window = true) still return UnpinnedFirst (preserving guard).
+    assert!(matches!(
+        SelectBudget::for_window(
+            true, true, false, false, false, false, false, true, true, false, true, false,
+            VirtualFill::Lazy, &empty
+        ),
+        SelectBudget::UnpinnedFirst(_)
+    ));
+    assert!(matches!(
+        SelectBudget::for_window(
+            true, true, false, false, false, false, false, true, true, false, false, true,
+            VirtualFill::Lazy, &empty
+        ),
+        SelectBudget::Scroll(_)
+    ));
+
+    // Stationary Lazy promotion with already-visible rows keeps budget at 0 px (no extra offscreen mount).
+    let mut lazy = VirtualList { viewport: 720.0, indexed: true, fill_mode: VirtualFill::Lazy, ..Default::default() };
+    lazy.set_estimate(248.0);
+    lazy.set_overscan(Some((2.0, 0.5)));
+    lazy.set_keys((0..80).map(|i| format!("lz-{i}")).collect(), 0, None);
+    lazy.set_known_heights(false, |_| Some(248.0));
+    let mut shown: HashSet<RowKey> = HashSet::default();
+    for i in 0..3 { shown.insert(RowKey::from(format!("lz-{i}"))); }
+    lazy.select_with(0.0, false, SelectBudget::LazyStationary(&shown), true);
+    assert_eq!(lazy.range, 0..3, "stationary Lazy promotion must not mount offscreen guard rows");
+    lazy.select_with(0.0, false, SelectBudget::UnpinnedFirst(&shown), true);
+    assert!(lazy.range.end >= 4, "fresh/replacement Lazy UnpinnedFirst must keep guard row");
+
+    // Rebase omissions decouple giant trailing spacers from leading layout_origin.
+    let mut tall = VirtualList {
+        sole_scroll_child: true,
+        before_f64: 0.0,
+        after_f64: 200_000.0,
+        ..Default::default()
+    };
+    tall.set_estimate(480.0);
+    tall.set_keys((0..500).map(|i| format!("t-{i}")).collect(), 0, None);
+    assert_eq!(tall.rebase_omissions(), (0.0, 200_000.0));
+    tall.before_f64 = 150_000.0;
+    assert_eq!(tall.rebase_omissions(), (150_000.0, 200_000.0));
+}

@@ -1,7 +1,7 @@
 //! Where `El::anchored` overlays go, how long an `El::anchored_fit` one may be, and the zoom
 //! one inherits from its anchor.
 
-mod fit;
+pub(in crate::runtime) mod fit;
 mod layout;
 
 pub(crate) use layout::anchor_position;
@@ -15,7 +15,7 @@ use super::key_index::KeyIndex;
 pub(crate) const MAX_ANCHOR_CHAIN: usize = 32;
 
 /// Whether `candidate` is `root` or inside `root`'s subtree.
-fn in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
+pub(in crate::runtime) fn in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
     loop {
         if candidate == root { return true; }
         let Some(p) = nodes[candidate].parent() else { return false };
@@ -278,7 +278,7 @@ mod rect_tests;
 mod zoom_motion_tests;
 
 /// The smallest zoom an anchored overlay is placed at, so placing it never divides by zero.
-const MIN_ZOOM: f32 = 1e-3;
+pub(in crate::runtime) const MIN_ZOOM: f32 = 1e-3;
 
 /// The zoom anchored overlay `i` draws at: its anchor's, the product of the `El::scale`s on the
 /// anchor's ancestors (through any anchored overlay the anchor is in). It is 1 when the overlay
@@ -311,7 +311,7 @@ fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own:
 /// `t`, node `j`'s layout rect, where its ancestors' `El::scale`s draw it at rest. An anchored
 /// ancestor zooms about its own top-left corner.
 #[allow(clippy::too_many_arguments)]
-fn zoomed_rect(
+pub(in crate::runtime) fn zoomed_rect(
     nodes: &[Node],
     tables: &types::NodeTables,
     scrolls: &HashMap<NodeId, ScrollState>,
@@ -365,7 +365,7 @@ fn zoomed_rect_depth(
 
 /// `a` with its gap at zoom `k`; the window margin stays in window points. Placing reads no
 /// key, so it has none.
-fn zoomed_gap(a: &Anchor, k: f32) -> Anchor {
+pub(in crate::runtime) fn zoomed_gap(a: &Anchor, k: f32) -> Anchor {
     Anchor { key: String::new(), gap: a.gap * k, ..*a }
 }
 

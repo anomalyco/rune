@@ -1,15 +1,21 @@
+use std::sync::{OnceLock, mpsc};
+
 use super::{
-    OpenPathError, PathAction, PathRequest, WINDOWS_OPEN_VERB, resolve_path,
-    windows_shell_wide_from_units,
+    OpenPathError, OpenWithRequest, PathAction, PathRequest, WINDOWS_OPEN_VERB, resolve_path,
+    spawn_application, windows_shell_wide_from_units,
 };
 
+enum WindowsJob {
+    Path(PathRequest),
+    OpenWith(OpenWithRequest),
+}
+
 #[allow(unsafe_code)]
-pub(super) fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
-    use std::sync::{OnceLock, mpsc};
-    static WORKER: OnceLock<Result<mpsc::Sender<PathRequest>, String>> = OnceLock::new();
-    let tx = WORKER
+fn worker() -> Result<&'static mpsc::Sender<WindowsJob>, OpenPathError> {
+    static WORKER: OnceLock<Result<mpsc::Sender<WindowsJob>, String>> = OnceLock::new();
+    WORKER
         .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<PathRequest>();
+            let (tx, rx) = mpsc::channel::<WindowsJob>();
             std::thread::Builder::new()
                 .name("rune-open-path".into())
                 .spawn(move || {
@@ -17,11 +23,21 @@ pub(super) fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError>
                     // SAFETY: STA COM initialization for this dedicated worker thread; Shell APIs
                     // (`SHOpenFolderAndSelectItems`, `ShellExecuteExW`) expect an STA apartment.
                     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().ok();
-                    while let Ok(req) = rx.recv() {
-                        let verb = req.action.verb();
-                        let display = req.path.display().to_string();
-                        if let Err(e) = run_windows(&req) {
-                            eprintln!("rune: {verb}({display}): {e}");
+                    while let Ok(job) = rx.recv() {
+                        match job {
+                            WindowsJob::Path(req) => {
+                                let verb = req.action.verb();
+                                let display = req.path.display().to_string();
+                                if let Err(e) = run_windows(&req) {
+                                    eprintln!("rune: {verb}({display}): {e}");
+                                }
+                            }
+                            WindowsJob::OpenWith(req) => {
+                                let app = req.application.display().to_string();
+                                if let Err(e) = spawn_application(&req) {
+                                    eprintln!("rune: open_paths_with({app}): {e}");
+                                }
+                            }
                         }
                     }
                 })
@@ -29,8 +45,19 @@ pub(super) fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError>
             Ok(tx)
         })
         .as_ref()
-        .map_err(|e| OpenPathError::Failed(e.clone()))?;
-    tx.send(request).map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
+        .map_err(|e| OpenPathError::Failed(e.clone()))
+}
+
+pub(super) fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
+    worker()?
+        .send(WindowsJob::Path(request))
+        .map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
+}
+
+pub(super) fn dispatch_open_with_native(request: OpenWithRequest) -> Result<(), OpenPathError> {
+    worker()?
+        .send(WindowsJob::OpenWith(request))
+        .map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
 }
 
 pub(super) fn build_shell_execute_info(wide_target: &[u16]) -> windows::Win32::UI::Shell::SHELLEXECUTEINFOW {

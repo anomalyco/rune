@@ -1,0 +1,1 @@
+- Added `Tx::open_paths_with`, standalone `open_paths_with`, `OpenWithRequest`, and `Runtime::take_open_with_requests` to open one or more local paths in a chosen application (macOS `.app` bundles via `NSWorkspace`, and desktop executables off-thread without `open -a` or UI-thread filesystem I/O).

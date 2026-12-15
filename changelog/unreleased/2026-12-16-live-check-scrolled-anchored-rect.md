@@ -1,0 +1,1 @@
+- Fixed debug builds' `Tx::live_only` stale-view check falsely warning about an anchored element's layout rect after scrolling its anchor without a commit (#7871).

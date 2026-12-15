@@ -471,7 +471,7 @@ fn recompute_shifted_hit_y(
         if for_hit
             && (has_scale_hover
                 || n.text().is_some_and(|t| !t.cold.links.is_empty())
-                || n.handlers.get().is_some_and(|hd| hd.press_scale.is_some() || hd.press_offset.is_some()))
+                || n.handlers.get().is_some_and(|hd| hd.has_press_scale() || hd.press_offset.is_some()))
         {
             return None;
         }

@@ -9,7 +9,68 @@
 //! `GiveBackAll`) once GPU work has drained (`0` frames in flight), with zero touch to
 //! `drawableSize` or `layer.contents`.
 
+use std::time::Duration;
+
 use crate::machine::Effects;
+use crate::time::Instant;
+
+/// Maximum window after an idle `Three -> Two` `CAMetalLayer.setMaximumDrawableCount(2)`
+/// demotion during which CoreAnimation's single self-triggered unsolicited `RedrawRequested`
+/// may be skipped without risking swallowing a later genuine OS expose.
+pub(crate) const DEMOTE_EXPOSE_WINDOW: Duration = Duration::from_millis(100);
+
+/// Explicit 1-shot, time-bounded state machine for the single unsolicited macOS `RedrawRequested`
+/// emitted by CoreAnimation immediately after `CAMetalLayer.setMaximumDrawableCount(2)` at rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DemoteExpose {
+    #[default]
+    Idle,
+    Expecting { until: Instant },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DemoteExposeEvent {
+    Armed { now: Instant },
+    UnsolicitedPaint { now: Instant },
+    Invalidate,
+}
+
+impl DemoteExpose {
+    /// Pure transition returning `true` only when `event` consumes a live, unexpired 1-shot
+    /// post-demotion expose window.
+    pub(crate) fn step(&mut self, event: DemoteExposeEvent) -> bool {
+        match (*self, event) {
+            (_, DemoteExposeEvent::Armed { now }) => {
+                *self = Self::Expecting { until: now + DEMOTE_EXPOSE_WINDOW };
+                false
+            }
+            (Self::Expecting { until }, DemoteExposeEvent::UnsolicitedPaint { now }) => {
+                *self = Self::Idle;
+                now <= until
+            }
+            (Self::Idle, DemoteExposeEvent::UnsolicitedPaint { .. })
+            | (_, DemoteExposeEvent::Invalidate) => {
+                *self = Self::Idle;
+                false
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn arm(&mut self, now: Instant) {
+        let _ = self.step(DemoteExposeEvent::Armed { now });
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        let _ = self.step(DemoteExposeEvent::Invalidate);
+    }
+
+    #[inline]
+    pub(crate) fn consume_if_within(&mut self, now: Instant) -> bool {
+        self.step(DemoteExposeEvent::UnsolicitedPaint { now })
+    }
+}
 
 /// Explicit state machine governing a macOS window surface's active `CAMetalLayer` drawable count.
 ///

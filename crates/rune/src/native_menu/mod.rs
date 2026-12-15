@@ -27,6 +27,9 @@ mod about_panel;
 #[cfg(any(test, target_os = "macos"))]
 mod bar_wait;
 mod edit_actions;
+mod erased;
+#[cfg(test)]
+mod erased_tests;
 mod guard;
 pub(crate) mod hooks;
 mod hub;
@@ -59,6 +62,7 @@ pub(crate) mod win32;
 
 pub use about_panel::AboutPanel;
 pub use edit_actions::StandardEditAction;
+pub use erased::{ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler};
 
 const NATIVE_SUPPORTED: bool = cfg!(any(
     target_os = "macos",
@@ -163,6 +167,7 @@ enum MenuAction<S> {
     Fn(fn(&mut S, &mut Tx)),
     #[allow(clippy::type_complexity)]
     Shared(Arc<dyn Fn(&mut S, &mut Tx) + Send + Sync>),
+    Erased(MenuActionHandler, fn(&MenuActionHandler, &mut S, &mut Tx)),
 }
 
 impl<S> Clone for MenuAction<S> {
@@ -170,6 +175,7 @@ impl<S> Clone for MenuAction<S> {
         match self {
             Self::Fn(f) => Self::Fn(*f),
             Self::Shared(f) => Self::Shared(Arc::clone(f)),
+            Self::Erased(h, call) => Self::Erased(h.clone(), *call),
         }
     }
 }
@@ -179,22 +185,31 @@ impl<S> MenuAction<S> {
         match self {
             Self::Fn(f) => f(state, tx),
             Self::Shared(f) => f(state, tx),
+            Self::Erased(h, call) => call(h, state, tx),
         }
     }
 }
 
 /// Cheaply cloneable action handle extracted from a [`MenuItem`] via [`MenuItem::action`].
 ///
-/// Allows in-window menu bars (such as `rune_kit::Menubar::from_menu_items`) to invoke the exact
-/// same callback as a native menu pick without duplicating handlers.
+/// Allows in-window menu bars (such as `rune_kit::Menubar::from_menu_items` and
+/// `rune_kit::Menubar::from_erased_menu_items`) to invoke the exact same callback as a native menu
+/// pick without duplicating handlers.
 pub struct MenuItemAction<S>(MenuAction<S>);
 
 impl<S> Clone for MenuItemAction<S> {
     fn clone(&self) -> Self { Self(self.0.clone()) }
 }
 
+impl<S> std::fmt::Debug for MenuItemAction<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MenuItemAction").finish_non_exhaustive()
+    }
+}
+
 impl<S> MenuItemAction<S> {
     /// Runs the menu item's action callback on `state` and `tx`.
+    #[inline]
     pub fn call(&self, state: &mut S, tx: &mut Tx) { self.0.call(state, tx); }
 }
 
@@ -392,7 +407,7 @@ impl<S> MenuItem<S> {
     pub fn checked_state(&self) -> Option<bool> { self.meta.checkable.then_some(self.meta.checked) }
     /// Whether [`Self::alternate`] was set on this item.
     pub fn is_alternate(&self) -> bool { self.meta.alternate }
-    /// Whether this item was constructed with [`Self::about`].
+    /// Whether this item was constructed with [`Self::about`] or [`Self::about_with_handler`].
     pub fn is_about(&self) -> bool { self.meta.replaces_about }
     /// Whether this entry is a separator line ([`Self::separator`]).
     pub fn is_separator(&self) -> bool { matches!(self.kind, ItemKind::Separator) }
@@ -489,6 +504,13 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Like [`Self::menu_item`], accepting a non-generic [`ErasedMenuItem`] (including nested
+    /// submenus) and moving its [`MenuActionHandler`] leaves into the app's menu table.
+    #[inline]
+    pub fn menu_item_erased(self, item: ErasedMenuItem) -> Self {
+        self.menu_item(item.into_typed())
+    }
+
     /// Opt in to showing app-menu items ([`MenuLocation::App`], including [`MenuItem::about`])
     /// as a leftmost top-level menu (slot 0, ahead of `File` and `Edit`) titled `title` on
     /// Windows, Linux (`com.canonical.dbusmenu`), and in-window fallback bars
@@ -524,6 +546,16 @@ impl<S: 'static> AppHandle<S> {
         self.shared.menus.set(&self.shared, descriptions, actions)?;
         self.shared.core.wake();
         Ok(())
+    }
+
+    /// Like [`Self::set_menu`], replacing all custom items from an iterator of non-generic
+    /// [`ErasedMenuItem`]s.
+    #[inline]
+    pub fn set_menu_erased(
+        &self,
+        items: impl IntoIterator<Item = ErasedMenuItem>,
+    ) -> Result<(), MenuError> {
+        self.set_menu(items.into_iter().map(ErasedMenuItem::into_typed))
     }
 
     /// Updates the opt-in leftmost app-menu title for [`MenuLocation::App`] items on Windows,

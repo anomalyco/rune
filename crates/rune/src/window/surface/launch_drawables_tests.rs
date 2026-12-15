@@ -383,3 +383,29 @@ fn explicit_frame_latency_one_and_display_targets_behave_consistently() {
     assert_eq!(steady.sync_target(9, 1), None);
     assert_eq!(steady, DrawableCountPolicy::Two);
 }
+
+#[test]
+fn demote_expose_consumes_once_within_window_expires_and_clears_on_events() {
+    use std::time::Duration;
+    use super::{DEMOTE_EXPOSE_WINDOW, DemoteExpose};
+
+    let t0 = crate::time::now();
+    let mut state = DemoteExpose::default();
+    assert!(!state.consume_if_within(t0));
+
+    // Armed at t0: consumes once within DEMOTE_EXPOSE_WINDOW, then returns false on repeat.
+    state.arm(t0);
+    assert!(state.consume_if_within(t0 + Duration::from_millis(16)));
+    assert_eq!(state, DemoteExpose::Idle);
+    assert!(!state.consume_if_within(t0 + Duration::from_millis(20)));
+
+    // Expired after DEMOTE_EXPOSE_WINDOW: genuine later OS expose is preserved.
+    state.arm(t0);
+    assert!(!state.consume_if_within(t0 + DEMOTE_EXPOSE_WINDOW + Duration::from_millis(1)));
+    assert_eq!(state, DemoteExpose::Idle);
+
+    // Cleared on any window/input event so subsequent OS exposes are never swallowed.
+    state.arm(t0);
+    state.clear();
+    assert!(!state.consume_if_within(t0 + Duration::from_millis(5)));
+}

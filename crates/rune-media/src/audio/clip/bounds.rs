@@ -1,7 +1,7 @@
 //! Sample-accurate frame bounds ([`AudioLoopBounds`]) and zero-allocation gapless looping render
 //! cursor ([`PlaybackCursor`]).
 
-use super::gain::GainEnvelope;
+use super::gain::{GainEnvelope, GainTransition};
 use super::rate::{RationalPhase, compute_step_rational, gcd_u128};
 use super::{AudioClip, AudioClipError};
 use crate::audio::AudioRenderInfo;
@@ -317,14 +317,24 @@ impl PlaybackCursor {
         self.gain.muted()
     }
 
+    pub(crate) fn envelope_gain(&self, heard: u64) -> f32 {
+        let stream_frame = if self.awaiting_flush { 0 } else { heard };
+        self.gain.envelope_gain_at(stream_frame)
+    }
+
+    pub(crate) fn effective_gain(&self, heard: u64) -> f32 {
+        let stream_frame = if self.awaiting_flush { 0 } else { heard };
+        self.gain.effective_gain_at(stream_frame)
+    }
+
     pub(crate) fn queue_volume(
         &mut self,
         volume: f32,
-        duration: Duration,
+        transition: GainTransition,
         immediate: bool,
         heard: u64,
     ) {
-        self.gain.queue_volume(volume, duration, immediate, heard);
+        self.gain.queue_volume(volume, transition, immediate, heard);
     }
 
     pub(crate) fn queue_muted(
