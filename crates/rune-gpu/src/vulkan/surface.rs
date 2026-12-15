@@ -464,11 +464,40 @@ impl VulkanSurface {
     }
 }
 
-fn wait_graphics_queue_idle(shared: &VulkanDeviceShared) {
-    if !shared.is_hardware_lost() {
+/// Waits for `shared.graphics_queue` to go idle, falling back to `vkDeviceWaitIdle` on
+/// non-device-loss errors. Returns `true` when the queue/device is confirmed idle or
+/// hardware-lost (safe to destroy swapchains and semaphores), or `false` when waiting failed
+/// with a non-device-loss error so callers must defer destruction.
+pub(crate) fn wait_graphics_queue_idle(shared: &VulkanDeviceShared) -> bool {
+    if shared.is_hardware_lost() {
+        return true;
+    }
+    let queue_res = {
         let _guard = lock_unpoison(&shared.queue_lock);
         // SAFETY: serialized via `queue_lock`; waits for queued `vkQueuePresentKHR` and submits.
-        unsafe { shared.raw.queue_wait_idle(shared.graphics_queue) }.ok();
+        unsafe { shared.raw.queue_wait_idle(shared.graphics_queue) }
+    };
+    match queue_res {
+        Ok(()) => true,
+        Err(vk::Result::ERROR_DEVICE_LOST) => {
+            shared.mark_lost();
+            true
+        }
+        Err(_) => {
+            let dev_res = {
+                let _guard = lock_unpoison(&shared.queue_lock);
+                // SAFETY: serialized via `queue_lock`; fallback wait after non-loss queue error.
+                unsafe { shared.raw.device_wait_idle() }
+            };
+            match dev_res {
+                Ok(()) => true,
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    shared.mark_lost();
+                    true
+                }
+                Err(_) => false,
+            }
+        }
     }
 }
 
@@ -494,18 +523,33 @@ impl Drop for VulkanSurface {
 
         // Wait for graphics queue idle BEFORE dropping the active swapchain so
         // `SwapchainGeneration::drop` -> `retire_at()` can never destroy the swapchain or its
-        // presentation semaphores while a queued `vkQueuePresentKHR` is still pending.
-        for dev in &live_devices {
-            wait_graphics_queue_idle(dev);
+        // presentation semaphores while a queued `vkQueuePresentKHR` is still pending. If waiting
+        // fails with a non-device-loss error, defer retirement so neither the swapchain nor
+        // `Arc<VulkanSurfaceHandle>` is eagerly destroyed while presentation may still be active.
+        let mut idle_devices = Vec::with_capacity(live_devices.len());
+        let mut active_idle_ok = true;
+        for dev in live_devices {
+            let ok = wait_graphics_queue_idle(&dev);
+            if old.as_ref().is_some_and(|sc| Arc::ptr_eq(sc.device(), &dev)) && !ok {
+                active_idle_ok = false;
+            }
+            if ok {
+                idle_devices.push(dev);
+            }
+        }
+        if !active_idle_ok {
+            if let Some(sc) = old.as_ref() {
+                sc.defer_retirement();
+            }
         }
         drop(old);
 
         // Drain and destroy every retired swapchain generation associated with this surface on
-        // every live configured device. When no live `VulkanSurfaceTexture` or concurrent
-        // `release_retained` thread still retains an `Arc<VulkanSurfaceHandle>`, dropping
-        // `self.surface_handle` immediately afterward synchronously invokes `vkDestroySurfaceKHR`.
+        // every confirmed-idle configured device. When no live `VulkanSurfaceTexture`, deferred
+        // swapchain, or concurrent `release_retained` thread retains `Arc<VulkanSurfaceHandle>`,
+        // dropping `self.surface_handle` afterward synchronously invokes `vkDestroySurfaceKHR`.
         let raw = self.surface_handle.raw;
-        for dev in live_devices {
+        for dev in idle_devices {
             dev.sync.drain_surface_swapchains(&dev, raw);
         }
     }

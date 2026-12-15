@@ -43,12 +43,15 @@ pub enum RetainedObject {
 #[derive(Default)]
 pub struct RetainedResources {
     entries: VecDeque<(u64, Vec<RetainedObject>)>,
+    deferred: Vec<RetainedObject>,
 }
 
 impl RetainedResources {
     pub fn push(&mut self, serial: u64, resources: Vec<RetainedObject>) {
         if !resources.is_empty() { self.entries.push_back((serial, resources)); }
     }
+
+    pub(crate) fn push_deferred(&mut self, obj: RetainedObject) { self.deferred.push(obj); }
 
     pub fn take_completed(&mut self, completed_serial: u64) -> Vec<RetainedObject> {
         let mut out = Vec::new();
@@ -65,28 +68,26 @@ impl RetainedResources {
     pub fn drain_all(&mut self) -> Vec<RetainedObject> {
         let mut out = Vec::new();
         while let Some((_, mut batch)) = self.entries.pop_front() { out.append(&mut batch); }
+        out.append(&mut self.deferred);
         out
     }
 
-    /// Extracts every queued `RetainedObject` matching `pred` across all pending serials,
-    /// preserving FIFO order and pruning batches that become empty.
-    pub(crate) fn take_matching(
-        &mut self,
-        mut pred: impl FnMut(&RetainedObject) -> bool,
-    ) -> Vec<RetainedObject> {
+    /// Extracts every queued or deferred `RetainedObject` matching `pred`, preserving FIFO order.
+    pub(crate) fn take_matching(&mut self, mut pred: impl FnMut(&RetainedObject) -> bool) -> Vec<RetainedObject> {
         let mut extracted = Vec::new();
         self.entries.retain_mut(|(_, batch)| {
             let mut keep = Vec::with_capacity(batch.len());
             for item in batch.drain(..) {
-                if pred(&item) {
-                    extracted.push(item);
-                } else {
-                    keep.push(item);
-                }
+                if pred(&item) { extracted.push(item); } else { keep.push(item); }
             }
             *batch = keep;
             !batch.is_empty()
         });
+        let mut keep_deferred = Vec::with_capacity(self.deferred.len());
+        for item in self.deferred.drain(..) {
+            if pred(&item) { extracted.push(item); } else { keep_deferred.push(item); }
+        }
+        self.deferred = keep_deferred;
         extracted
     }
 
@@ -411,13 +412,17 @@ impl VulkanSync {
         }
     }
 
+    /// Keeps `obj` queued without immediate destruction until a confirmed idle drain or device teardown.
+    pub(crate) fn defer_retire(&self, shared: &VulkanDeviceShared, obj: RetainedObject) {
+        if shared.is_hardware_lost() { release_retained(shared, vec![obj]); return; }
+        lock_unpoison(&self.state).retained.push_deferred(obj);
+    }
+
     /// Waits for pending GPU work (including queued `vkQueuePresentKHR`) and destroys every
-    /// retired `VkSwapchainKHR` associated with `surface` so `vkDestroySurfaceKHR` is always valid.
-    pub(crate) fn drain_surface_swapchains(
-        &self,
-        shared: &VulkanDeviceShared,
-        surface: vk::SurfaceKHR,
-    ) {
+    /// retired `VkSwapchainKHR` associated with `surface`. If waiting fails with a non-device-loss
+    /// error, leaves swapchains safely queued rather than destroying them while present may run.
+    pub(crate) fn drain_surface_swapchains(&self, shared: &VulkanDeviceShared, surface: vk::SurfaceKHR) {
+        if !super::surface::wait_graphics_queue_idle(shared) { return; }
         let max_serial = {
             let state = lock_unpoison(&self.state);
             state.retained.max_serial_matching(|obj| {
@@ -425,17 +430,8 @@ impl VulkanSync {
             })
         };
         if !shared.is_hardware_lost() {
-            // Drain the graphics queue FIRST so any queued `vkQueuePresentKHR` completes before
-            // `wait_for_serial` -> `poll_completed` can retire/destroy swapchains or present semaphores.
-            {
-                let _guard = lock_unpoison(&shared.queue_lock);
-                // SAFETY: serialized via `queue_lock`; waits for queued presents on `surface`.
-                unsafe { shared.raw.queue_wait_idle(shared.graphics_queue) }.ok();
-            }
-            if let Some(serial) = max_serial {
-                if serial > 0 {
-                    self.wait_for_serial(shared, serial, Some(Duration::from_secs(5))).ok();
-                }
+            if let Some(serial) = max_serial.filter(|&s| s > 0) {
+                self.wait_for_serial(shared, serial, Some(Duration::from_secs(5))).ok();
             }
         }
         let matching = {

@@ -2,7 +2,7 @@
 //! one-shot acquire timeouts, Android `VK_SUBOPTIMAL_KHR` pass-through, frame-bound semaphore
 //! pairing, discard semaphore consumption, and device-lost-safe RAII teardown (P0-6, P0-7, P1-3, P1-10).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
@@ -141,6 +141,7 @@ pub(crate) struct SwapchainGeneration {
     pub(crate) present_semaphores: Vec<vk::Semaphore>,
     pub(crate) image_layouts: Mutex<Vec<vk::ImageLayout>>,
     pub(crate) last_used_serial: AtomicU64,
+    pub(crate) defer_retire: AtomicBool,
     pub(crate) surface_handle: Arc<VulkanSurfaceHandle>,
 }
 
@@ -177,8 +178,12 @@ impl Drop for SwapchainGeneration {
             semaphores: sems,
             surface_handle: Arc::clone(&self.surface_handle),
         };
-        let used = self.last_used_serial.load(Ordering::Acquire);
-        self.device.sync.retire_at(&self.device, used, RetainedObject::SwapchainGen(retired));
+        if self.defer_retire.load(Ordering::Acquire) {
+            self.device.sync.defer_retire(&self.device, RetainedObject::SwapchainGen(retired));
+        } else {
+            let used = self.last_used_serial.load(Ordering::Acquire);
+            self.device.sync.retire_at(&self.device, used, RetainedObject::SwapchainGen(retired));
+        }
     }
 }
 
@@ -465,6 +470,7 @@ impl VulkanSwapchain {
                 present_semaphores,
                 image_layouts,
                 last_used_serial: AtomicU64::new(0),
+                defer_retire: AtomicBool::new(false),
                 surface_handle: Arc::clone(surface_handle),
             }),
             next_acquire_index: 0,
@@ -474,6 +480,7 @@ impl VulkanSwapchain {
     }
 
     pub(crate) fn device(&self) -> &Arc<VulkanDeviceShared> { &self.generation.device }
+    pub(crate) fn defer_retirement(&self) { self.generation.defer_retire.store(true, Ordering::Release); }
     pub fn set_present_rects(&mut self, rects: &[[i32; 4]]) { self.present_rects.set(rects); }
     #[must_use] pub const fn presents_rects(&self) -> bool { self.present_rects.supported() }
     pub fn set_next_acquire_timeout(&mut self, timeout: Option<Duration>) { self.next_acquire_timeout = timeout; }

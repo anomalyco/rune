@@ -301,6 +301,42 @@ fn surface_handle_destroys_only_after_retired_and_live_swapchain_refs_drop() {
 }
 
 #[test]
+fn retained_resources_deferred_items_do_not_block_completed_serials_and_keep_surface_alive() {
+    let surf_raw = vk::SurfaceKHR::from_raw(0xD00D);
+    let destroyed = Arc::new(AtomicBool::new(false));
+    let destroyed_hook = Arc::clone(&destroyed);
+    let handle = Arc::new(VulkanSurfaceHandle::new_for_test(surf_raw, move |_| {
+        destroyed_hook.store(true, Ordering::SeqCst);
+    }));
+
+    let cb_ran = Arc::new(AtomicBool::new(false));
+    let cb_flag = Arc::clone(&cb_ran);
+
+    let mut queue = RetainedResources::default();
+    queue.push_deferred(RetainedObject::SwapchainGen(SwapchainRetired {
+        raw: vk::SwapchainKHR::from_raw(0xF00D),
+        views: Vec::new(),
+        semaphores: Vec::new(),
+        surface_handle: Arc::clone(&handle),
+    }));
+    queue.push(1, vec![RetainedObject::Callback(Box::new(move || cb_flag.store(true, Ordering::SeqCst)))]);
+    drop(handle);
+
+    // Normal serial completion reaps serial 1 without head-of-line blocking and without destroying deferred swapchain.
+    for item in queue.take_completed(10) {
+        if let RetainedObject::Callback(cb) = item { cb(); }
+    }
+    assert!(cb_ran.load(Ordering::SeqCst));
+    assert!(!destroyed.load(Ordering::SeqCst), "deferred swapchain must keep VkSurfaceKHR alive");
+
+    // Device teardown (`drain_all`) or a later confirmed-idle `take_matching` finally reaps it.
+    let drained = queue.drain_all();
+    assert_eq!(drained.len(), 1);
+    drop(drained);
+    assert!(destroyed.load(Ordering::SeqCst));
+}
+
+#[test]
 fn fence_ring_concurrent_waiters_pin_slots_safely() {
     let Ok(inst) = VulkanInstance::new(InstanceFlags::empty()) else { return };
     let Ok(Some(adapter)) = inst.request_adapter(PowerPreference::None, None) else { return };
