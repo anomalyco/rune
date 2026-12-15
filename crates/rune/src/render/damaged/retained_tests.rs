@@ -853,15 +853,16 @@ fn apple_tbdr_large_viewport_gates_on_8_small_area_frames_and_resets_on_large_or
     assert!(!air.is_small_area(over_20_pct));
     assert!(!air.is_small_area(0));
 
-    // AppleTbdr skips > 24 MiB 4K targets immediately even on tiny areas, while 2940×1847
-    // (20.70 MiB <= 24 MiB) gates > 1 px small areas via `TbdrDamageGate`.
+    // AppleTbdr bypasses retained allocation on > 8 MiB targets (`APPLE_TBDR_RETAINED_MAX_BYTES`),
+    // so both 4K (31.64 MiB) and 2940×1847 (20.70 MiB) stay Cold even on tiny areas.
     let uhd_4k = spec((3840, 2160), wgpu::TextureFormat::Bgra8Unorm, true);
     let mut apple_st = RetainedState::Cold;
     for _ in 0..=APPLE_TBDR_SMALL_AREA_FRAMES {
         assert_eq!(apple_st.step_with_apple_tbdr(arm_px(uhd_4k, 128), true).0, RetainedEffect::None);
         assert!(matches!(apple_st, RetainedState::Cold));
     }
-    assert_eq!(apple_st.step_with_apple_tbdr(arm_px(air, 128), true).0, RetainedEffect::PrimeDirect);
+    assert_eq!(apple_st.step_with_apple_tbdr(arm_px(air, 128), true).0, RetainedEffect::None);
+    assert!(matches!(apple_st, RetainedState::Cold));
 
     // MobileTbdr (> 8 MiB, <= 32 MiB): > 20% dirty / scroll frames stay Cold with zero allocation.
     let mobile = RetainedDamagePolicy::MobileTbdr;

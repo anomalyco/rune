@@ -1,0 +1,1 @@
+- Support iOS video and audio playback, media probing, thumbnail extraction, and zero-copy `CVPixelBuffer`/`IOSurface` Metal surfaces in `rune-media` via `AVFoundation` behind the default `ios-media` feature.

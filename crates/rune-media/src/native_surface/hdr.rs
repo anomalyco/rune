@@ -178,7 +178,7 @@ pub(crate) fn decode_rgb_linear(rgb: [f32; 3], transfer: Transfer, gamut: ColorG
 
 /// Parses `MaxCLL` (in `cd/m²`) from a 4-byte big-endian ITU-T H.265 §D.2.35 / CTA-861.3 `clli`
 /// payload (`kCVImageBufferContentLightLevelInfoKey`). Returns `None` when absent, malformed, or `0`.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
 #[inline]
 pub(crate) fn parse_content_light_level_info(bytes: &[u8]) -> Option<f32> {
     if bytes.len() != 4 {
@@ -191,7 +191,7 @@ pub(crate) fn parse_content_light_level_info(bytes: &[u8]) -> Option<f32> {
 /// Parses `max_display_mastering_luminance` (in `cd/m²`) from a 24-byte big-endian SMPTE ST 2086 /
 /// ISO 14496-12 `mdcv` payload (`kCVImageBufferMasteringDisplayColorVolumeKey`; bytes `16..20` in
 /// `0.0001 cd/m²` units). Returns `None` when malformed or `0`.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
 #[inline]
 pub(crate) fn parse_mastering_display_max_nits(bytes: &[u8]) -> Option<f32> {
     if bytes.len() != 24 {

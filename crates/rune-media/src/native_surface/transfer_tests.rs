@@ -23,7 +23,7 @@ fn srgb_u8(x: f32) -> u8 {
 }
 
 fn publish(s: &NativeSurface, b: ByteFrame, id: u64, native: bool) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     if native {
         s.push(macos::PixelBuffer::from_bytes(&b).unwrap(), id).unwrap();
         return;
@@ -257,9 +257,9 @@ fn video_transfers_match_reference_in_linear_and_srgb_blend_on(gpu: Gpu) {
         [41, 240, 110],
     ];
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let natives: &[bool] = &[false, true];
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let natives: &[bool] = &[false];
 
     for &native in natives {
@@ -398,7 +398,7 @@ fn byte_frames_do_not_retain_stale_binds_on(gpu: Gpu) {
     let mut renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb);
     let surface = NativeSurface::new();
     for id in 1..=12u64 {
-        publish(&surface, synthetic(16, 16, id), id, cfg!(target_os = "macos"));
+        publish(&surface, synthetic(16, 16, id), id, cfg!(any(target_os = "macos", target_os = "ios")));
         let _ = render_into(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16), wgpu::TextureFormat::Rgba8UnormSrgb);
     }
     assert_eq!(renderer.kept_bind_counts(), vec![0], "one-shot textures must not be retained in Prepared::binds");
@@ -419,9 +419,9 @@ fn display_p3_renders_unclamped_on_rgba16float_and_clamps_on_srgb_blend_on(gpu: 
 
     let surface = NativeSurface::new();
     let mut id = 0u64;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let natives: &[bool] = &[false, true];
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let natives: &[bool] = &[false];
 
     let bgra_cases: &[([u8; 4], Transfer)] = &[

@@ -485,7 +485,8 @@ impl Host {
             w.damage.reset();
             w.native.slot.reset();
             let hz = w.cached_display_hz();
-            w.native.compositor_pace.on_surface_reconfigured(hz);
+            let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(&w.window);
+            w.native.compositor_pace.on_surface_reconfigured(hz, monitor);
             w.native.mode.rebind();
             Ok(true)
         })();

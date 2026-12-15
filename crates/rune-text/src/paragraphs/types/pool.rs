@@ -5,6 +5,9 @@ use super::Paragraph;
 const PARAGRAPH_POOL_SLOTS: usize = 4;
 const PARAGRAPH_POOL_MIN_CAP: usize = 8;
 pub(in crate::paragraphs) const PARAGRAPH_POOL_MAX_CAP: usize = 4096;
+const PARAGRAPH_IDLE_TRIM_FLOOR: usize = PARAGRAPH_POOL_MAX_CAP;
+const PARAGRAPH_IDLE_TRIM_TRIGGER_MULT: usize = 4;
+const PARAGRAPH_IDLE_TRIM_TARGET_MULT: usize = 2;
 
 #[derive(Default)]
 struct ParagraphVecPool {
@@ -152,6 +155,22 @@ pub(in crate::paragraphs) fn recycle_paragraph_vec(mut v: Vec<Paragraph>) {
             }
         })
         .ok();
+}
+
+/// Target `Vec<Paragraph>` capacity when idle-trimming an oversized paragraph table, or `None`
+/// when `cap` is already within the `4x` hysteresis band above `len.max(4_096)`.
+#[inline]
+pub(in crate::paragraphs) fn idle_paragraph_trim_target(len: usize, cap: usize) -> Option<usize> {
+    let trigger = len
+        .max(PARAGRAPH_IDLE_TRIM_FLOOR)
+        .saturating_mul(PARAGRAPH_IDLE_TRIM_TRIGGER_MULT);
+    if cap <= trigger {
+        return None;
+    }
+    let target = len
+        .saturating_mul(PARAGRAPH_IDLE_TRIM_TARGET_MULT)
+        .max(PARAGRAPH_IDLE_TRIM_FLOOR);
+    (target < cap).then_some(target)
 }
 
 #[cfg(test)]
