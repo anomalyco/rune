@@ -459,11 +459,11 @@ impl RuntimeCore {
             }
 
             let kids_fade = if !is_sub_root && self.tree.has_sticky {
-                let kf = self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &pass.layers);
+                let kf = self.apply_sticky_inh_at_scale(i, node_parent, &p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &pass.layers, s, mode.ratio());
                 if let Some(ratio) = mode.ratio().filter(|&r| r != 1.0)
                     && let Some(&(_, top)) = self.scroll.sticky_bands.iter().find(|b| Some(b.0) == node_parent)
                 {
-                    pinh_clips.1[1] = top * ratio;
+                    pinh_clips.1[1] = (top * ratio).max(pinh_clips.0[1]);
                 }
                 kf
             } else {
