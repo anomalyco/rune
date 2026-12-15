@@ -373,7 +373,11 @@ fn rest_while_document_is_shown_keeps_current_layouts_warm() {
     assert!(layouts_before >= 3);
 
     rt.rest();
-    assert_eq!(rt.text.cached_layout_count(), layouts_before, "rest keeps current document layouts");
+    assert_eq!(
+        rt.text.cached_layout_count(),
+        2,
+        "rest_held_only keeps live mounted document layouts while evicting unheld probes (before={layouts_before})",
+    );
     let shaped_before = rt.text.shaped;
     rt.invalidate();
     rt.frame(1.0 / 60.0);

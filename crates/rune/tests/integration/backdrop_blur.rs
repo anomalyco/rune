@@ -453,7 +453,7 @@ fn pixels_with<S: 'static>(
     gpu: &Gpu,
     rt: &mut Runtime<S>,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     clear: [f32; 4],
 ) -> Vec<u8> {
     let mut renderer = Renderer::new(&gpu.device, format);

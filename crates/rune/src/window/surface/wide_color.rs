@@ -54,18 +54,18 @@ pub enum WideColorDepth {
 /// Applies `depth` to a native Metal surface ahead of `Surface::configure`. No-op returning
 /// `false` on non-Metal backends and `GpuBackend::Wgpu`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn apply_wide_color_depth(surface: &wgpu::Surface<'_>, depth: WideColorDepth) -> bool {
+pub(crate) fn apply_wide_color_depth(surface: &rune_gpu::Surface<'_>, depth: WideColorDepth) -> bool {
     crate::gpu::set_surface_compact_wide_color(surface, depth == WideColorDepth::Compact)
 }
 
 /// Whether `config` is an active wide-color extended-range sRGB surface
 /// (`Rgba16Float` with `ExtendedSrgbLinear` or `ExtendedSrgb`).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const fn is_wide_color_config(config: &wgpu::SurfaceConfiguration) -> bool {
-    matches!(config.format, wgpu::TextureFormat::Rgba16Float)
+pub(crate) const fn is_wide_color_config(config: &rune_gpu::SurfaceConfiguration) -> bool {
+    matches!(config.format, rune_gpu::TextureFormat::Rgba16Float)
         && matches!(
             config.color_space,
-            wgpu::SurfaceColorSpace::ExtendedSrgbLinear | wgpu::SurfaceColorSpace::ExtendedSrgb
+            rune_gpu::SurfaceColorSpace::ExtendedSrgbLinear | rune_gpu::SurfaceColorSpace::ExtendedSrgb
         )
 }
 
@@ -73,8 +73,8 @@ pub(crate) const fn is_wide_color_config(config: &wgpu::SurfaceConfiguration) ->
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 pub(crate) const fn wide_color_space_of(
-    config: &wgpu::SurfaceConfiguration,
-) -> Option<wgpu::SurfaceColorSpace> {
+    config: &rune_gpu::SurfaceConfiguration,
+) -> Option<rune_gpu::SurfaceColorSpace> {
     if is_wide_color_config(config) {
         Some(config.color_space)
     } else {
@@ -87,13 +87,13 @@ pub(crate) const fn wide_color_space_of(
 /// surfaces follow `requested_srgb_blend`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn effective_srgb_blend_for_config(
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     requested_srgb_blend: bool,
 ) -> bool {
-    if matches!(config.format, wgpu::TextureFormat::Rgba16Float) {
+    if matches!(config.format, rune_gpu::TextureFormat::Rgba16Float) {
         match config.color_space {
-            wgpu::SurfaceColorSpace::ExtendedSrgbLinear => return false,
-            wgpu::SurfaceColorSpace::ExtendedSrgb => return true,
+            rune_gpu::SurfaceColorSpace::ExtendedSrgbLinear => return false,
+            rune_gpu::SurfaceColorSpace::ExtendedSrgb => return true,
             _ => {}
         }
     }
@@ -102,27 +102,27 @@ pub(crate) const fn effective_srgb_blend_for_config(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn supports_rgba16f_color_space(
-    caps: &wgpu::SurfaceCapabilities,
-    space: wgpu::SurfaceColorSpaces,
+    caps: &rune_gpu::SurfaceCapabilities,
+    space: rune_gpu::SurfaceColorSpaces,
 ) -> bool {
-    caps.formats.contains(&wgpu::TextureFormat::Rgba16Float)
+    caps.formats.contains(&rune_gpu::TextureFormat::Rgba16Float)
         && caps.format_capabilities.iter().any(|fc| {
-            fc.format == wgpu::TextureFormat::Rgba16Float && fc.color_spaces.contains(space)
+            fc.format == rune_gpu::TextureFormat::Rgba16Float && fc.color_spaces.contains(space)
         })
 }
 
 /// Whether `caps` advertises an opt-in wide-color extended-range linear sRGB surface
 /// (`Rgba16Float` listed in `caps.formats` with `SurfaceColorSpaces::EXTENDED_SRGB_LINEAR`).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn supports_wide_color(caps: &wgpu::SurfaceCapabilities) -> bool {
-    supports_rgba16f_color_space(caps, wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
+pub(crate) fn supports_wide_color(caps: &rune_gpu::SurfaceCapabilities) -> bool {
+    supports_rgba16f_color_space(caps, rune_gpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
 }
 
 /// Whether `caps` advertises an opt-in wide-color extended-range gamma-encoded sRGB surface
 /// (`Rgba16Float` listed in `caps.formats` with `SurfaceColorSpaces::EXTENDED_SRGB`).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn supports_wide_color_srgb(caps: &wgpu::SurfaceCapabilities) -> bool {
-    supports_rgba16f_color_space(caps, wgpu::SurfaceColorSpaces::EXTENDED_SRGB)
+pub(crate) fn supports_wide_color_srgb(caps: &rune_gpu::SurfaceCapabilities) -> bool {
+    supports_rgba16f_color_space(caps, rune_gpu::SurfaceColorSpaces::EXTENDED_SRGB)
 }
 
 /// Resolves a live `Tx::set_srgb_blend(desired_srgb)` request on an already-configured wide-color
@@ -132,18 +132,18 @@ pub(crate) fn supports_wide_color_srgb(caps: &wgpu::SurfaceCapabilities) -> bool
 /// `current` and clamps `effective_srgb_blend` to match so callers never loop re-acquiring.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn resolve_wide_color_reblend(
-    caps: &wgpu::SurfaceCapabilities,
-    current: wgpu::SurfaceColorSpace,
+    caps: &rune_gpu::SurfaceCapabilities,
+    current: rune_gpu::SurfaceColorSpace,
     desired_srgb: bool,
-) -> (wgpu::SurfaceColorSpace, bool) {
+) -> (rune_gpu::SurfaceColorSpace, bool) {
     if desired_srgb {
         if supports_wide_color_srgb(caps) {
-            return (wgpu::SurfaceColorSpace::ExtendedSrgb, true);
+            return (rune_gpu::SurfaceColorSpace::ExtendedSrgb, true);
         }
     } else if supports_wide_color(caps) {
-        return (wgpu::SurfaceColorSpace::ExtendedSrgbLinear, false);
+        return (rune_gpu::SurfaceColorSpace::ExtendedSrgbLinear, false);
     }
-    (current, matches!(current, wgpu::SurfaceColorSpace::ExtendedSrgb))
+    (current, matches!(current, rune_gpu::SurfaceColorSpace::ExtendedSrgb))
 }
 
 /// Selects the surface `(format, view_formats, color_space)` from `caps` for `srgb_blend` and
@@ -151,10 +151,10 @@ pub(crate) fn resolve_wide_color_reblend(
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn select_surface_format(
-    caps: &wgpu::SurfaceCapabilities,
+    caps: &rune_gpu::SurfaceCapabilities,
     srgb_blend: bool,
     wide_color: bool,
-) -> Option<(wgpu::TextureFormat, Vec<wgpu::TextureFormat>, wgpu::SurfaceColorSpace)> {
+) -> Option<(rune_gpu::TextureFormat, Vec<rune_gpu::TextureFormat>, rune_gpu::SurfaceColorSpace)> {
     select_surface_format_with(caps, srgb_blend, wide_color, WideColorBlend::Linear)
 }
 
@@ -170,25 +170,25 @@ pub(crate) fn select_surface_format(
 ///   sRGB / non-sRGB (`SurfaceColorSpace::Auto`).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn select_surface_format_with(
-    caps: &wgpu::SurfaceCapabilities,
+    caps: &rune_gpu::SurfaceCapabilities,
     srgb_blend: bool,
     wide_color: bool,
     wide_color_blend: WideColorBlend,
-) -> Option<(wgpu::TextureFormat, Vec<wgpu::TextureFormat>, wgpu::SurfaceColorSpace)> {
+) -> Option<(rune_gpu::TextureFormat, Vec<rune_gpu::TextureFormat>, rune_gpu::SurfaceColorSpace)> {
     let first = *caps.formats.first()?;
     if wide_color {
         if wide_color_blend == WideColorBlend::Srgb && srgb_blend && supports_wide_color_srgb(caps) {
             return Some((
-                wgpu::TextureFormat::Rgba16Float,
+                rune_gpu::TextureFormat::Rgba16Float,
                 Vec::new(),
-                wgpu::SurfaceColorSpace::ExtendedSrgb,
+                rune_gpu::SurfaceColorSpace::ExtendedSrgb,
             ));
         }
         if supports_wide_color(caps) {
             return Some((
-                wgpu::TextureFormat::Rgba16Float,
+                rune_gpu::TextureFormat::Rgba16Float,
                 Vec::new(),
-                wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+                rune_gpu::SurfaceColorSpace::ExtendedSrgbLinear,
             ));
         }
     }
@@ -196,12 +196,12 @@ pub(crate) fn select_surface_format_with(
     if srgb_blend {
         let non_srgb = srgb.remove_srgb_suffix();
         if caps.formats.contains(&non_srgb) {
-            Some((non_srgb, Vec::new(), wgpu::SurfaceColorSpace::Auto))
+            Some((non_srgb, Vec::new(), rune_gpu::SurfaceColorSpace::Auto))
         } else {
-            Some((srgb, vec![non_srgb], wgpu::SurfaceColorSpace::Auto))
+            Some((srgb, vec![non_srgb], rune_gpu::SurfaceColorSpace::Auto))
         }
     } else {
-        Some((srgb, Vec::new(), wgpu::SurfaceColorSpace::Auto))
+        Some((srgb, Vec::new(), rune_gpu::SurfaceColorSpace::Auto))
     }
 }
 
@@ -210,9 +210,9 @@ pub(crate) fn select_surface_format_with(
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reblend_wide_color(
-    surface: &wgpu::Surface,
+    surface: &rune_gpu::Surface,
     gpu: &crate::render::Gpu,
-    config: &mut wgpu::SurfaceConfiguration,
+    config: &mut rune_gpu::SurfaceConfiguration,
     renderer: &mut crate::render::Renderer,
     rt: &mut crate::runtime::RuntimeCore,
     wide_color_depth: &mut WideColorDepth,

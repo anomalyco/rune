@@ -96,15 +96,15 @@ fn seek_runtime_clock(rt: &mut Runtime<NoteState>, start: Instant, at: Instant) 
     }
 }
 
-fn surface_config(width: u32, height: u32) -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8Unorm,
+fn surface_config(width: u32, height: u32) -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8Unorm,
         width,
         height,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: Vec::new(),
         color_space: Default::default(),
     }
@@ -141,7 +141,7 @@ fn assert_instances_bit_exact(actual: &RuntimeCore, expected: &RuntimeCore, labe
 struct MockWebTextFillHost {
     rt: Runtime<NoteState>,
     clock: FrameClock,
-    config: wgpu::SurfaceConfiguration,
+    config: rune_gpu::SurfaceConfiguration,
     last_presented: Option<Presented>,
     frame_touch: WebFrameTouch,
     touch: WebFrameTouch,

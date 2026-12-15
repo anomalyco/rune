@@ -24,8 +24,8 @@ enum GpuStage {
 
 enum RendererStage<G, R> {
     Idle,
-    Building { format: wgpu::TextureFormat, gpu: G },
-    Ready { format: wgpu::TextureFormat, gpu: G, renderer: R },
+    Building { format: rune_gpu::TextureFormat, gpu: G },
+    Ready { format: rune_gpu::TextureFormat, gpu: G, renderer: R },
     Done,
 }
 
@@ -86,7 +86,7 @@ impl<G, R> PrewarmSlot<G, R> {
     pub(crate) fn run_worker(
         &self,
         build_gpu: impl FnOnce() -> Option<G>,
-        build_renderer: impl FnOnce(&G, wgpu::TextureFormat) -> Option<R>,
+        build_renderer: impl FnOnce(&G, rune_gpu::TextureFormat) -> Option<R>,
     ) where
         G: Clone,
     {
@@ -193,7 +193,7 @@ impl<G, R> PrewarmSlot<G, R> {
     pub(crate) fn take_renderer(
         &self,
         same_gpu: impl Fn(&G) -> bool,
-        target_format: wgpu::TextureFormat,
+        target_format: rune_gpu::TextureFormat,
         gpu_lost: bool,
     ) -> Option<R> {
         if gpu_lost {

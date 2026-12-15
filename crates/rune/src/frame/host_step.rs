@@ -396,14 +396,14 @@ pub(crate) enum EncoderPoll {
 /// buildup. Metal, GL, WebGPU, Noop, and lost devices skip polling.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) const fn encoder_poll_order(backend: wgpu::Backend, vendor: u32, lost: bool) -> EncoderPoll {
+pub(crate) const fn encoder_poll_order(backend: rune_gpu::Backend, vendor: u32, lost: bool) -> EncoderPoll {
     if lost { return EncoderPoll::Skip; }
     match backend {
-        wgpu::Backend::Vulkan => EncoderPoll::AfterCreate,
-        wgpu::Backend::Dx12 if vendor == INTEL_VENDOR_ID => {
+        rune_gpu::Backend::Vulkan => EncoderPoll::AfterCreate,
+        rune_gpu::Backend::Dx12 if vendor == INTEL_VENDOR_ID => {
             EncoderPoll::Periodic(INTEL_DX12_POLL_INTERVAL)
         }
-        wgpu::Backend::Dx12 => EncoderPoll::BeforeCreate,
+        rune_gpu::Backend::Dx12 => EncoderPoll::BeforeCreate,
         _ => EncoderPoll::Skip,
     }
 }
@@ -411,12 +411,12 @@ pub(crate) const fn encoder_poll_order(backend: wgpu::Backend, vendor: u32, lost
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn create_frame_encoder_with<E>(
-    backend: wgpu::Backend,
+    backend: rune_gpu::Backend,
     vendor: u32,
     lost: bool,
     counter: &std::sync::atomic::AtomicU32,
     create: impl FnOnce() -> E,
-    poll: impl FnOnce() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
+    poll: impl FnOnce() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>,
     mark_lost: impl FnOnce(),
 ) -> E {
     match encoder_poll_order(backend, vendor, lost) {
@@ -451,7 +451,7 @@ fn create_frame_encoder_with<E>(
 /// bound deferred destruction retirement.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn create_frame_encoder(gpu: &Gpu) -> wgpu::CommandEncoder {
+pub(crate) fn create_frame_encoder(gpu: &Gpu) -> rune_gpu::CommandEncoder {
     let (backend, lost) = (gpu.backend(), gpu.is_lost());
     let vendor = gpu.vendor();
     create_frame_encoder_with(
@@ -460,7 +460,7 @@ pub(crate) fn create_frame_encoder(gpu: &Gpu) -> wgpu::CommandEncoder {
         lost,
         gpu.encoder_poll_counter(),
         || gpu.device.create_command_encoder(&Default::default()),
-        || rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll),
+        || rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll),
         || gpu.mark_lost(),
     )
 }
@@ -471,8 +471,8 @@ pub(crate) fn create_frame_encoder(gpu: &Gpu) -> wgpu::CommandEncoder {
 pub(crate) fn draw_ui(
     renderer: &mut Renderer,
     gpu: &Gpu,
-    encoder: &mut wgpu::CommandEncoder,
-    target: &wgpu::TextureView,
+    encoder: &mut rune_gpu::CommandEncoder,
+    target: &rune_gpu::TextureView,
     rt: &mut RuntimeCore,
     size: (u32, u32),
     clear: [f32; 4],

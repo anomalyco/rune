@@ -1,10 +1,14 @@
 //! Rune's owned accessibility tree, semantic data model, text and long-text navigation,
-//! and native macOS `NSAccessibility` and Linux AT-SPI2 bridges.
+//! and native macOS `NSAccessibility`, Linux AT-SPI2, and Android `AccessibilityNodeProvider` bridges.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(feature = "accesskit-compat")]
 pub mod ak_compat;
+#[cfg(all(target_os = "android", feature = "android"))]
+pub mod android;
+#[cfg(all(test, not(all(target_os = "android", feature = "android"))))]
+mod android;
 mod filter;
 mod geometry;
 #[cfg(all(

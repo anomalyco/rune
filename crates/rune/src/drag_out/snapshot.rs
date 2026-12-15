@@ -9,30 +9,30 @@ use super::DragImage;
 pub(crate) fn snapshot(gpu: &crate::render::Gpu, renderer: &crate::render::Renderer, size: (u32, u32), scale: f32, clear: [f32; 4], rect: [f32; 4]) -> Option<DragImage> {
     let format = renderer.format();
     let bgra = match format {
-        wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm => true,
-        wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Rgba8Unorm => false,
+        rune_gpu::TextureFormat::Bgra8UnormSrgb | rune_gpu::TextureFormat::Bgra8Unorm => true,
+        rune_gpu::TextureFormat::Rgba8UnormSrgb | rune_gpu::TextureFormat::Rgba8Unorm => false,
         _ => return None,
     };
     let px = crop(rect, scale, size)?;
     let [x, y, w, h] = px;
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("drag image"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
     let readback = rune_staging::Readback::new(&gpu.device, "drag image readback", w, h, 4);
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, clear);
-    readback.copy_from_origin(&mut enc, &texture, wgpu::Origin3d { x, y, z: 0 });
+    readback.copy_from_origin(&mut enc, &texture, rune_gpu::Origin3d { x, y, z: 0 });
     gpu.queue.submit([enc.finish()]);
-    readback.buffer().slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok()?;
+    readback.buffer().slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok()?;
     let mut rgba = readback.try_take_mapped()?;
     to_straight_rgba(&mut rgba, bgra, format.is_srgb());
     // The crop rounds out to whole pixels, so the image sits exactly over what was drawn.

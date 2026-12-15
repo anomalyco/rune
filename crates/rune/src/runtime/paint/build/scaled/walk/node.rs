@@ -417,6 +417,9 @@ impl RuntimeCore {
         }
         let mask = self.paint.row_mask.get(i).copied().unwrap_or(-1.0);
         if mask >= 0.0 {
+            hit_clip[3] = hit_clip[3].min(r[3]);
+            let mut r = r;
+            if let Some(g) = self.motion.grows.get(&self.tree.nodes[i].id) { r[3] += g.text_lead() * sc * s; }
             let mut next_clip = clip;
             next_clip[3] = next_clip[3].min(r[3]);
             let lift_top = self.paint.row_lifts.iter().any(|&(ri, _)| ri == i)

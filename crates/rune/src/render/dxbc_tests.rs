@@ -103,7 +103,7 @@ fn uber_dxbc_is_fresh() {
     capture();
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
     let start = logged_here().len();
-    let mut renderer = super::with_dxbc_enabled(false, || crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm));
+    let mut renderer = super::with_dxbc_enabled(false, || crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm));
     let uber_end = logged_here().len();
     renderer.compile_subpixel_now(&gpu.device).expect("the subpixel pipeline compiles");
     let dual_end = logged_here().len();
@@ -157,7 +157,7 @@ fn pass_dxbc_is_fresh() {
 
     assert_eq!(wgsl_hash(crate::render::surface_alpha::WGSL), super::ALPHA_DXBC_WGSL_BLAKE3, "surface_alpha: {STALE}");
     let start = logged_here().len();
-    super::with_dxbc_enabled(false, || crate::render::make_straight_alpha(&gpu.device, wgpu::TextureFormat::Bgra8Unorm));
+    super::with_dxbc_enabled(false, || crate::render::make_straight_alpha(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm));
     let logged = logged_here();
     let (alpha_vs, alpha_fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
     assert!(alpha_vs == super::ALPHA_VERTEX && alpha_fs == super::ALPHA_FRAGMENT, "alpha.dxbc: {STALE}");
@@ -176,7 +176,7 @@ fn pass_dxbc_is_fresh() {
 
     assert_eq!(wgsl_hash(crate::render::backdrop_blur::BLUR_WGSL), super::BACKDROP_BLUR_DXBC_WGSL_BLAKE3, "backdrop_blur: {STALE}");
     assert_eq!(wgsl_hash(&crate::render::backdrop_blur::composite_wgsl()), super::BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3, "backdrop_composite: {STALE}");
-    let renderer = crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let renderer = crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let start = logged_here().len();
     super::with_dxbc_enabled(false, || renderer.make_backdrop_blur(&gpu.device));
     let logged = logged_here();
@@ -307,7 +307,7 @@ fn pass_dxbc_is_fresh() {
         assert!(bac_fs == super::BLUR_ATLAS_COMPOSITE[1], "blur_atlas_composite.fs.dxbc: {STALE}");
     }
 
-    if gpu.device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+    if gpu.device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) {
         let start = logged_here().len();
         super::with_dxbc_enabled(false, || renderer.make_compact_glyph_lcd(&gpu.device));
         let logged = logged_here();
@@ -393,7 +393,7 @@ pub(super) fn verify_paired_dxbc(spec: PairedDxbcExpect<'_>, make: impl FnOnce()
 fn fast_pass_dxbc_is_fresh() {
     capture();
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    let renderer = crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let renderer = crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let compact_abi = crate::render::glyph_compact_abi_hash();
     let windfoil_abi = crate::render::variant::windfoil_abi_hash();
 
@@ -462,7 +462,7 @@ fn fast_pass_dxbc_is_fresh() {
         },
         || renderer.make_backdrop_filter_composite(&gpu.device),
     );
-    if gpu.device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+    if gpu.device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) {
         verify_paired_dxbc(
             PairedDxbcExpect {
                 name: "glyph_compact_lcd_unfaded",
@@ -494,7 +494,7 @@ fn video_dxbc_is_fresh() {
     let recorded = std::fs::read_to_string(format!("{media}/src/native_surface/dxbc_hash.rs")).unwrap();
     assert!(recorded.contains(&format!("\"{}\"", wgsl_hash(&wgsl))), "video.wgsl: {STALE}");
     let start = logged_here().len();
-    crate::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    crate::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let logged = logged_here();
     let (vs, fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
     assert!(vs == std::fs::read(format!("{media}/shaders/dxbc/video.vs.dxbc")).unwrap(), "video.vs.dxbc: {STALE}");
@@ -637,14 +637,14 @@ fn renderers_load_the_precompiled_uber_shader() {
     assert!(super::with_dxbc_enabled(false, || super::glyph_compact_lcd_gray(&gpu.device, crate::render::uber_wgsl::glyph_compact(), |_| ())).is_none());
     assert!(super::with_dxbc_enabled(false, || super::image_fast(&gpu.device, crate::render::variant::image_fast_wgsl(), |_| ())).is_none());
     assert!(super::with_dxbc_enabled(false, || super::backdrop_filter_composite(&gpu.device, &crate::render::filter_composite_wgsl())).is_none());
-    drop(crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm));
+    drop(crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm));
 }
 
 #[test]
 fn layer_effect_dxbc_is_fresh() {
     capture();
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    let renderer = crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let renderer = crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     verify_paired_dxbc(
         PairedDxbcExpect {
             name: "affine",
@@ -714,7 +714,7 @@ fn layer_effect_dxbc_is_fresh() {
 #[test]
 fn layer_effect_dxbc_loads_and_respects_disable_toggle() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    let cases: [(&str, bool, fn(&wgpu::Device, &str) -> Option<super::Shaders>, String); 4] = [
+    let cases: [(&str, bool, fn(&rune_gpu::Device, &str) -> Option<super::Shaders>, String); 4] = [
         ("affine", super::AFFINE_FRESH, super::affine, crate::render::affine_layer_wgsl()),
         ("layer_mask", super::LAYER_MASK_FRESH, super::layer_mask, crate::render::layer_mask_wgsl()),
         ("scroll_fade_blur_pass1", super::SCROLL_FADE_BLUR_PASS1_FRESH, super::scroll_fade_blur_pass1, crate::render::scroll_fade_blur_pass1_wgsl()),
@@ -851,8 +851,8 @@ fn glyph_compact_fresh_for_verifies_stage_blobs_wgsl_and_compact_abi() {
     // Mutating group 1 dynamic-offset binding or 24 B vertex stride must change the compact ABI hash.
     let g0 = crate::render::variant::windfoil_bind_entries();
     let mut g1_changed = crate::render::draw::compact_glyph::compact_glyph_style_bind_entries();
-    g1_changed[0].ty = wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Uniform,
+    g1_changed[0].ty = rune_gpu::BindingType::Buffer {
+        ty: rune_gpu::BufferBindingType::Uniform,
         has_dynamic_offset: false,
         min_binding_size: std::num::NonZeroU64::new(crate::render::COMPACT_STYLE_BLOCK_BYTES),
     };
@@ -873,7 +873,7 @@ fn glyph_compact_fresh_for_verifies_stage_blobs_wgsl_and_compact_abi() {
 #[test]
 fn compact_glyph_second_format_retries_wgsl_when_precompiled_fails() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    let uber_bgl = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let uber_bgl = gpu.device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("windfoil test bgl"),
         entries: &crate::render::variant::windfoil_bind_entries(),
     });
@@ -894,7 +894,7 @@ fn compact_glyph_second_format_retries_wgsl_when_precompiled_fails() {
             &gpu.device,
             key,
             &mut precompiled_base,
-            wgpu::TextureFormat::Bgra8UnormSrgb,
+            rune_gpu::TextureFormat::Bgra8UnormSrgb,
         );
         assert!(retried.is_some(), "second format must fall back and retry live WGSL when cached DXBC fails");
         assert!(!precompiled_base.shaders_precompiled, "fallback must switch cached shaders to live WGSL");
@@ -909,7 +909,7 @@ fn compact_glyph_second_format_retries_wgsl_when_precompiled_fails() {
             &gpu.device,
             key,
             &mut wgsl_base,
-            wgpu::TextureFormat::Bgra8UnormSrgb,
+            rune_gpu::TextureFormat::Bgra8UnormSrgb,
         );
         assert!(rejected.is_none(), "non-precompiled WGSL failure must still return None");
     });

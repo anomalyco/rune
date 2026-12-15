@@ -465,8 +465,8 @@ fn windows_window_options_composition_topmost_defaults_false_and_forwards() {
 #[test]
 fn dcomp_handover_plan_selects_topmost_only_for_transparent_dxgi_from_visual() {
     use crate::window::host::create::{DcompHandoverPlan, dcomp_handover_plan};
-    let visual = wgpu::Dx12SwapchainKind::DxgiFromVisual;
-    let hwnd = wgpu::Dx12SwapchainKind::DxgiFromHwnd;
+    let visual = rune_gpu::Dx12SwapchainKind::DxgiFromVisual;
+    let hwnd = rune_gpu::Dx12SwapchainKind::DxgiFromHwnd;
 
     // Transparent + composition_topmost claims topmost = true even without windows-system-material.
     assert_eq!(

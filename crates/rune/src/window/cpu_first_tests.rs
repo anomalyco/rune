@@ -78,7 +78,7 @@ fn painter_threads_is_bounded_between_one_and_twelve() {
 #[test]
 fn desktop_opens_on_cpu_with_pool_ignores_software_pool_under_auto_automatic() {
     use crate::gpu::fallback::Policy;
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
+    use rune_gpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
 
     // Opaque second window with a software GPU in gpu_pool stays on CPU under Auto/Gpu + Automatic.
     assert!(CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));

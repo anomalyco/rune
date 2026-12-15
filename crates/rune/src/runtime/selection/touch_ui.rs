@@ -144,7 +144,7 @@ impl RuntimeCore {
         let can_select_all = !inp.edit.text.is_empty();
         if a == b {
             let byte = caret_index(&inp.edit, spec.display_str(Some(inp)));
-            let start = anchor_at(byte, inp.edit.affinity);
+            let start = anchor_at(byte, crate::text::affinity_to_parley(inp.edit.affinity));
             let content_rect = if start.visible {
                 [start.x, start.top, start.x, start.bottom]
             } else {

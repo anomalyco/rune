@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use taffy::DetailedGridInfo;
@@ -45,6 +45,7 @@ impl Hasher for FxU64 {
 }
 
 pub(crate) type KeyMap<V> = HashMap<u64, V, BuildHasherDefault<FxU64>>;
+pub(super) type PtrSet = HashSet<usize, BuildHasherDefault<FxU64>>;
 
 #[inline]
 pub(super) fn preserve_inline_inset(
@@ -142,22 +143,57 @@ pub(super) fn detailed_grid_info_bytes(info: &DetailedGridInfo) -> usize {
 }
 
 #[inline]
+pub(super) fn hash_set_bytes(set: &PtrSet) -> usize {
+    let cap = set.capacity();
+    if cap == 0 {
+        0
+    } else {
+        let buckets = cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(4);
+        buckets * (core::mem::size_of::<usize>() + 1)
+    }
+}
+
+/// Exact usable element capacity `hashbrown` allocates for `shrink_to(cap)` / `with_capacity(cap)`
+/// when entry size is `>= 4` bytes (every `KeyMap<V>` holds at least a `u64` key, and `PtrSet`
+/// holds `usize`, so hashbrown's `<= 3`-byte SIMD minimum never applies).
+///
+/// Maps `0 -> 0`, `1..=3 -> 3` (4 buckets), `4..=7 -> 7` (8 buckets), and for `>= 8`
+/// `buckets = ((cap * 8) / 7).next_power_of_two()` with `(buckets / 8) * 7` usable entries.
+#[inline]
+pub(super) const fn key_map_usable_cap(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    if cap <= 3 {
+        return 3;
+    }
+    if cap <= 7 {
+        return 7;
+    }
+    let Some(scaled) = cap.checked_mul(8) else {
+        return usize::MAX;
+    };
+    let Some(buckets) = (scaled / 7).checked_next_power_of_two() else {
+        return usize::MAX;
+    };
+    (buckets / 8) * 7
+}
+
+#[inline]
 pub(super) fn shrink_key_map<V>(map: &mut KeyMap<V>, idle_rest: bool, active_floor: usize) {
     if map.is_empty() {
-        if idle_rest || map.capacity() > active_floor {
+        if map.capacity() > 0 && (idle_rest || map.capacity() > active_floor) {
             *map = KeyMap::default();
         }
         return;
     }
-    if idle_rest {
-        if map.capacity() > map.len() {
-            map.shrink_to(map.len());
-        }
+    let keep = if idle_rest {
+        map.len()
     } else {
-        let cap = map.len().saturating_mul(2).max(active_floor);
-        if map.capacity() > cap {
-            map.shrink_to(cap);
-        }
+        map.len().saturating_mul(2).max(active_floor)
+    };
+    if map.capacity() > key_map_usable_cap(keep) {
+        map.shrink_to(keep);
     }
 }
 

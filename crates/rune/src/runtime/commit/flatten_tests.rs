@@ -820,14 +820,14 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
     let mut rt = crate::Runtime::new(base_state.clone(), view, (700.0, 640.0), Env::new(true, 2.0));
     rt.frame(0.0);
 
-    // Switch active pair [0, 1] -> [2, 3]: 196 untouched cells reuse + 4 unchanged unkeyed text
-    // children inside fill-mutated cells reuse (200 total), while mutated wrappers bump epoch.
+    // Switch active pair [0, 1] -> [2, 3]: 196 untouched cells + 4 unchanged unkeyed text children
+    // + 19 untouched 10-child rows reuse (219 total), while mutated wrappers bump epoch.
     let epoch_of = |rt: &crate::Runtime<GridS>, k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().epoch();
     let epochs_before = [0, 1, 2, 3, 4].map(|i| epoch_of(&rt, &format!("c-{i}")));
     plain_reuse::reset_plain_slot_reuse_hits();
     rt.update(|s, tx| { tx.instant(); s.active = [2, 3]; });
     rt.frame(1.0 / 60.0);
-    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 200, "196 reused cells + 4 reused unkeyed text children");
+    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 219, "196 reused cells + 4 text children + 19 rows");
     for i in 0..4 { assert_ne!(epoch_of(&rt, &format!("c-{i}")), epochs_before[i], "c-{i} must miss wrapper reuse"); }
     assert_eq!(epoch_of(&rt, "c-4"), epochs_before[4], "untouched c-4 must keep its epoch");
 
@@ -844,12 +844,12 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
 
     // Mutating text, padding, opacity, or key must NOT reuse the mutated cell and must match fresh.
     // Style/opacity mutations on a wrapper still allow its unchanged unkeyed text child to reuse
-    // (200 hits), whereas text and key mutations also invalidate the child (199 hits).
+    // (219 hits with 19 untouched rows), whereas text and key mutations invalidate it (218 hits).
     let mutations: [(&str, &str, u64, fn(&mut GridS)); 4] = [
-        ("mutate-text", "c-12", 199, |s| s.custom_text = Some((12, "UPDATED"))),
-        ("mutate-padding", "c-13", 200, |s| s.custom_pad = Some((13, 10.0))),
-        ("mutate-opacity", "c-14", 200, |s| s.custom_opacity = Some((14, 0.4))),
-        ("mutate-key", "c-15-renamed", 199, |s| s.renamed_key = Some((15, "c-15-renamed"))),
+        ("mutate-text", "c-12", 218, |s| s.custom_text = Some((12, "UPDATED"))),
+        ("mutate-padding", "c-13", 219, |s| s.custom_pad = Some((13, 10.0))),
+        ("mutate-opacity", "c-14", 219, |s| s.custom_opacity = Some((14, 0.4))),
+        ("mutate-key", "c-15-renamed", 218, |s| s.renamed_key = Some((15, "c-15-renamed"))),
     ];
     for (step, (label, target_key, expected_hits, mutate)) in mutations.into_iter().enumerate() {
         let prev_epoch = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).map(Node::epoch);
@@ -879,7 +879,7 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
         s.clickable = Some(16);
     });
     rt.frame(7.0 / 60.0);
-    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 200);
+    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 219);
     let c16_epoch_after = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-16")).unwrap().epoch();
     assert_ne!(c16_epoch_after, c16_epoch_before, "clickable c-16 must miss wrapper reuse");
     rt.click("c-16");

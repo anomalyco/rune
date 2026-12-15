@@ -307,6 +307,46 @@ impl Sent {
         self.rare.as_deref().and_then(|r| r.text_selection.as_ref())
     }
 
+    /// Whether walk-derived non-transform rare metadata matches `node`.
+    #[inline]
+    pub(super) fn same_rare_non_transform(&self, node: &AkNode) -> bool {
+        let (size, pos, rows, row, list_style, sel) = match self.rare.as_deref() {
+            Some(r) => (
+                r.size_of_set,
+                r.position_in_set,
+                r.row_count,
+                r.row_index,
+                r.list_style,
+                r.text_selection,
+            ),
+            None => (None, None, None, None, None, None),
+        };
+        size == node.size_of_set().and_then(NodeIx::from_usize)
+            && pos == node.position_in_set().and_then(NodeIx::from_usize)
+            && rows == node.row_count().and_then(NodeIx::from_usize)
+            && row == node.row_index().and_then(NodeIx::from_usize)
+            && list_style == node.list_style()
+            && sel == node.text_selection().copied()
+    }
+
+    /// Whether `node` matches this retained content hash after substituting `self`'s prior
+    /// bounds and transform (returns `false` when no content hash was retained).
+    pub(super) fn matches_node_ignoring_geometry(&self, node: &AkNode) -> bool {
+        if !self.has_content_hash {
+            return false;
+        }
+        let mut patched = node.clone();
+        match self.bounds() {
+            Some(b) => patched.set_bounds(b),
+            None => patched.clear_bounds(),
+        }
+        match self.transform() {
+            Some(&t) => patched.set_transform(t),
+            None => patched.clear_transform(),
+        }
+        self.matches_hash(hash_node(&patched))
+    }
+
     /// Re-attaches walk-derived set/table/selection attributes onto a rebuilt element node.
     #[inline]
     pub(super) fn apply_scroll_attrs(&self, built: &mut AkNode) {

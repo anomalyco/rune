@@ -62,6 +62,14 @@ mod release;
 mod read_worker_tests;
 #[cfg(test)]
 mod release_tests;
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+    test
+))]
+mod spv;
+#[cfg(test)]
+mod spv_tests;
 #[cfg(test)]
 mod surface_tests;
 #[cfg(test)]

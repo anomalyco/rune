@@ -41,12 +41,12 @@ impl Clock for Arc<FakeClock> {
 fn test_gpu() -> Option<Gpu> {
     #[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]
     {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::NOOP;
+        let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = rune_gpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
-        let instance = wgpu::Instance::new(descriptor);
-        let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-        let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let instance = rune_gpu::Instance::new(descriptor);
+        let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok()?;
+        let (device, queue) = rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()?;
         return Some(Gpu::from_device(instance, adapter, device, queue));
     }
     #[cfg(not(all(target_os = "linux", feature = "test-gpu-noop")))]
@@ -55,7 +55,7 @@ fn test_gpu() -> Option<Gpu> {
     }
 }
 
-fn test_warmed(owner: Option<Arc<GpuLossLatch>>) -> Option<(Warmed, wgpu::Device)> {
+fn test_warmed(owner: Option<Arc<GpuLossLatch>>) -> Option<(Warmed, rune_gpu::Device)> {
     let gpu = test_gpu()?;
     if let Some(latch) = &owner {
         latch.rearm();
@@ -141,7 +141,7 @@ fn warm_prepare_destroy_latches_and_does_not_park() {
     let surface_called = AtomicBool::new(false);
     let res = Gpu::for_surface_setup_with_latch(
         Some(&latch),
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         false,
         |_| {
             surface_called.store(true, Ordering::SeqCst);
@@ -170,10 +170,10 @@ fn warm_prepare_validation_error_latches_without_panicking_and_does_not_park() {
         Some(Arc::clone(&latch)),
         |owner| test_warmed(owner).map(|(w, _)| w),
         Some(Box::new(|device| {
-            drop(device.create_buffer(&wgpu::BufferDescriptor {
+            drop(device.create_buffer(&rune_gpu::BufferDescriptor {
                 label: Some("warm-prepare-validation"),
                 size: 4,
-                usage: wgpu::BufferUsages::empty(),
+                usage: rune_gpu::BufferUsages::empty(),
                 mapped_at_creation: false,
             }));
         })),
@@ -196,7 +196,7 @@ fn parked_device_lost_while_waiting_trips_owner_on_take_and_refuses_fallback() {
     latch.add_wake(Arc::new(move |_| {
         wakes_cb.fetch_add(1, Ordering::SeqCst);
     }));
-    let parked_dev: Arc<Mutex<Option<wgpu::Device>>> = Arc::default();
+    let parked_dev: Arc<Mutex<Option<rune_gpu::Device>>> = Arc::default();
     let parked_dev_cb = Arc::clone(&parked_dev);
 
     warm_on_slot(
@@ -229,7 +229,7 @@ fn parked_device_lost_while_waiting_trips_owner_on_take_and_refuses_fallback() {
     let surface_called = AtomicBool::new(false);
     let res = Gpu::for_surface_setup_with_latch(
         Some(&latch),
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         false,
         |_| {
             surface_called.store(true, Ordering::SeqCst);
@@ -363,10 +363,10 @@ fn live_gpu_warm_prepare_latches_terminal_on_validation_without_marking_shared_g
     gpu.attach_terminal_latch(Arc::clone(&latch));
 
     prepare_on_live_inline(&gpu, &latch, |device| {
-        drop(device.create_buffer(&wgpu::BufferDescriptor {
+        drop(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("live-warm-prepare-validation"),
             size: 4,
-            usage: wgpu::BufferUsages::empty(),
+            usage: rune_gpu::BufferUsages::empty(),
             mapped_at_creation: false,
         }));
     });
@@ -398,7 +398,7 @@ fn app_handle_cloned_before_or_after_gpu_loss_policy_shares_latch_and_refuses_wa
     // Calling handle.warm_gpu_with once latched must refuse immediately without running prepare.
     let ran = Arc::new(AtomicBool::new(false));
     let ran_cb = Arc::clone(&ran);
-    handle_before.warm_gpu_with(wgpu::Features::empty(), move |_| {
+    handle_before.warm_gpu_with(rune_gpu::Features::empty(), move |_| {
         ran_cb.store(true, Ordering::SeqCst);
     });
     assert!(!ran.load(Ordering::SeqCst));

@@ -258,31 +258,31 @@ pub type FilterPipelines = crate::pipelines::cache::BackdropFilterPipelines;
 
 /// Group 1 bind-group layout entries for filtered backdrop compositing (`blurred`, `smp`, and
 /// dynamic `BackdropCompositeUniform`).
-pub const fn filter_bind_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+pub const fn filter_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 3] {
     [
-        wgpu::BindGroupLayoutEntry {
+        rune_gpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Texture {
+                sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                view_dimension: rune_gpu::TextureViewDimension::D2,
                 multisampled: false,
             },
             count: None,
         },
-        wgpu::BindGroupLayoutEntry {
+        rune_gpu::BindGroupLayoutEntry {
             binding: 1,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
             count: None,
         },
-        wgpu::BindGroupLayoutEntry {
+        rune_gpu::BindGroupLayoutEntry {
             binding: 2,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Buffer {
+                ty: rune_gpu::BufferBindingType::Uniform,
                 has_dynamic_offset: true,
-                min_binding_size: wgpu::BufferSize::new(size_of::<BackdropCompositeUniform>() as u64),
+                min_binding_size: rune_gpu::BufferSize::new(size_of::<BackdropCompositeUniform>() as u64),
             },
             count: None,
         },
@@ -304,12 +304,12 @@ pub const fn backdrop_filter_composite_abi_hash() -> u64 {
     )
 }
 
-fn filter_from_wgsl(device: &wgpu::Device, wgsl: &str) -> crate::dxbc::Shaders {
+fn filter_from_wgsl(device: &rune_gpu::Device, wgsl: &str) -> crate::dxbc::Shaders {
     crate::dxbc::Shaders::from_wgsl(device, Some("backdrop blur filter composite"), wgsl)
 }
 
 fn make_filter_shaders(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: crate::pipelines::cache::UberKey,
 ) -> (crate::dxbc::Shaders, bool) {
     let wgsl = filter_composite_wgsl();
@@ -330,15 +330,15 @@ fn make_filter_shaders(
 /// Compiles filtered backdrop composite directly from WGSL bypassing DXBC and
 /// `DevicePipelineCache`, for `regen_dxbc` and `pass_dxbc_is_fresh`.
 pub(crate) fn compile_wgsl_now(
-    device: &wgpu::Device,
-    uber: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    uber: &rune_gpu::BindGroupLayout,
+    format: rune_gpu::TextureFormat,
 ) {
-    let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("backdrop blur filter"),
         entries: &filter_bind_entries(),
     });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("backdrop blur filter composite"),
         bind_group_layouts: &[Some(uber), Some(&bind_layout)],
         immediate_size: 0,
@@ -362,15 +362,15 @@ pub(crate) fn compile_wgsl_now(
 /// use only plain identity `BackdropBlur`).
 pub struct BackdropFilterGpu {
     uber_key: crate::pipelines::cache::UberKey,
-    pub bind_layout: wgpu::BindGroupLayout,
-    pub pipeline_layout: wgpu::PipelineLayout,
+    pub bind_layout: rune_gpu::BindGroupLayout,
+    pub pipeline_layout: rune_gpu::PipelineLayout,
     pub shaders: Option<crate::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     shaders_precompiled: bool,
-    pub composites: Vec<(wgpu::TextureFormat, FilterPipelines)>,
+    pub composites: Vec<(rune_gpu::TextureFormat, FilterPipelines)>,
     pub uniforms: rune_staging::OwnedBuffer,
     pub capacity: usize,
-    pub result: Option<wgpu::BindGroup>,
+    pub result: Option<rune_gpu::BindGroup>,
     pub result_pyramid_gen: u64,
     pub scratch: Vec<u8>,
 }
@@ -379,10 +379,10 @@ impl BackdropFilterGpu {
     /// Initializes or loads the cached bind-group/pipeline layout and optional shader pair for
     /// `uber_key` without allocating any GPU buffer.
     fn init_base(
-        device: &wgpu::Device,
-        uber: &wgpu::BindGroupLayout,
+        device: &rune_gpu::Device,
+        uber: &rune_gpu::BindGroupLayout,
         uber_key: crate::pipelines::cache::UberKey,
-    ) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout, Option<crate::dxbc::Shaders>, bool) {
+    ) -> (rune_gpu::BindGroupLayout, rune_gpu::PipelineLayout, Option<crate::dxbc::Shaders>, bool) {
         super::hooks::register_backdrop_blur();
         use crate::pipelines::cache;
         let device_cache = cache::for_device(device);
@@ -392,11 +392,11 @@ impl BackdropFilterGpu {
         {
             return (base.bind_layout, base.pipeline_layout, base.shaders, base.shaders_precompiled);
         }
-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("backdrop blur filter"),
             entries: &filter_bind_entries(),
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("backdrop blur filter composite"),
             bind_group_layouts: &[Some(uber), Some(&bind_layout)],
             immediate_size: 0,
@@ -420,14 +420,14 @@ impl BackdropFilterGpu {
     /// `DevicePipelineCache` without allocating any GPU buffer or texture, then drops shader
     /// modules immediately.
     pub fn warm_pipelines(
-        device: &wgpu::Device,
-        uber: &wgpu::BindGroupLayout,
+        device: &rune_gpu::Device,
+        uber: &rune_gpu::BindGroupLayout,
         uber_key: crate::pipelines::cache::UberKey,
-        formats: &[wgpu::TextureFormat],
+        formats: &[rune_gpu::TextureFormat],
     ) {
         let (bind_layout, pipeline_layout, mut shaders, mut shaders_precompiled) =
             Self::init_base(device, uber, uber_key);
-        let mut seen: Vec<wgpu::TextureFormat> = Vec::with_capacity(formats.len());
+        let mut seen: Vec<rune_gpu::TextureFormat> = Vec::with_capacity(formats.len());
         for &format in formats {
             if seen.contains(&format) {
                 continue;
@@ -447,8 +447,8 @@ impl BackdropFilterGpu {
     }
 
     pub fn new(
-        device: &wgpu::Device,
-        uber: &wgpu::BindGroupLayout,
+        device: &rune_gpu::Device,
+        uber: &rune_gpu::BindGroupLayout,
         uber_key: crate::pipelines::cache::UberKey,
     ) -> Self {
         let (bind_layout, pipeline_layout, shaders, shaders_precompiled) =
@@ -456,10 +456,10 @@ impl BackdropFilterGpu {
         #[cfg(not(target_os = "windows"))]
         let _ = shaders_precompiled;
         let capacity = MAX_BACKDROP_BLURS;
-        let uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+        let uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("backdrop blur filter uniforms"),
             size: capacity as u64 * SLOT,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
         Self {
@@ -484,10 +484,10 @@ impl BackdropFilterGpu {
 
     #[allow(clippy::too_many_arguments)]
     fn ensure_shaders_into(
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber_key: crate::pipelines::cache::UberKey,
-        bind_layout: &wgpu::BindGroupLayout,
-        pipeline_layout: &wgpu::PipelineLayout,
+        bind_layout: &rune_gpu::BindGroupLayout,
+        pipeline_layout: &rune_gpu::PipelineLayout,
         shaders_slot: &mut Option<crate::dxbc::Shaders>,
         shaders_precompiled: &mut bool,
         device_cache: Option<&crate::pipelines::cache::CacheHandle>,
@@ -523,13 +523,13 @@ impl BackdropFilterGpu {
 
     #[allow(clippy::too_many_arguments)]
     fn build_or_fetch_composite(
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber_key: crate::pipelines::cache::UberKey,
-        bind_layout: &wgpu::BindGroupLayout,
-        pipeline_layout: &wgpu::PipelineLayout,
+        bind_layout: &rune_gpu::BindGroupLayout,
+        pipeline_layout: &rune_gpu::PipelineLayout,
         shaders_slot: &mut Option<crate::dxbc::Shaders>,
         shaders_precompiled: &mut bool,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
     ) -> FilterPipelines {
         let device_cache = crate::pipelines::cache::for_device(device);
         let precompiled_flag = crate::pipelines::cache::pass_precompiled();
@@ -548,7 +548,7 @@ impl BackdropFilterGpu {
             device_cache.as_ref(),
             precompiled_flag,
         );
-        let make_one = |shaders: &crate::dxbc::Shaders, label: &'static str, blend: wgpu::BlendState| {
+        let make_one = |shaders: &crate::dxbc::Shaders, label: &'static str, blend: rune_gpu::BlendState| {
             crate::pipelines::fullscreen::fullscreen_pipeline(
                 device,
                 crate::pipelines::fullscreen::FullscreenPipeline::shaders(
@@ -602,7 +602,7 @@ impl BackdropFilterGpu {
         pipelines
     }
 
-    pub fn ensure_composite(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn ensure_composite(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if self.composites.iter().any(|(f, _)| *f == format) {
             return;
         }
@@ -624,7 +624,7 @@ impl BackdropFilterGpu {
         self.composites.push((format, pipelines));
     }
 
-    pub fn ensure_capacity(&mut self, device: &wgpu::Device, count: usize) -> usize {
+    pub fn ensure_capacity(&mut self, device: &rune_gpu::Device, count: usize) -> usize {
         if count <= self.capacity {
             return self.capacity;
         }
@@ -638,10 +638,10 @@ impl BackdropFilterGpu {
         if target <= self.capacity {
             return self.capacity;
         }
-        self.uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        self.uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("backdrop blur filter uniforms"),
             size: target as u64 * SLOT,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }).into();
         self.capacity = target;
@@ -652,26 +652,26 @@ impl BackdropFilterGpu {
 
     pub fn ensure_result(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         pyramid_gen: u64,
-        up0: &wgpu::TextureView,
-        sampler: &wgpu::Sampler,
+        up0: &rune_gpu::TextureView,
+        sampler: &rune_gpu::Sampler,
     ) {
         if self.result.is_some() && self.result_pyramid_gen == pyramid_gen {
             return;
         }
-        self.result = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.result = Some(device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("backdrop blur filter result"),
             layout: &self.bind_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(up0) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(up0) },
+                rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(sampler) },
+                rune_gpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
                         buffer: &self.uniforms,
                         offset: 0,
-                        size: wgpu::BufferSize::new(size_of::<BackdropCompositeUniform>() as u64),
+                        size: rune_gpu::BufferSize::new(size_of::<BackdropCompositeUniform>() as u64),
                     }),
                 },
             ],

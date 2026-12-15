@@ -22,8 +22,8 @@ use crate::{ActivePass, Atlas, EffectBackdropHook, Instance, Renderer, backdrop_
 pub(crate) struct LayerEffectsHooks {
     pub(crate) prepare_frame_layers: fn(
         &mut Renderer,
-        &wgpu::Device,
-        &wgpu::Queue,
+        &rune_gpu::Device,
+        &rune_gpu::Queue,
         &[Instance],
         (u32, u32),
         &rune_staging::Staging,
@@ -35,18 +35,18 @@ pub(crate) struct LayerEffectsHooks {
         u64,
     ),
     pub(crate) prepare_layers_inner:
-        fn(&mut Renderer, &wgpu::Device, &wgpu::Queue, &[Instance], (u32, u32), bool),
+        fn(&mut Renderer, &rune_gpu::Device, &rune_gpu::Queue, &[Instance], (u32, u32), bool),
     pub(crate) encode_layers_timed_for_rects: fn(
         &Renderer,
-        &mut wgpu::CommandEncoder,
-        Option<&wgpu::RenderPassTimestampWrites<'_>>,
+        &mut rune_gpu::CommandEncoder,
+        Option<&rune_gpu::RenderPassTimestampWrites<'_>>,
         &mut EffectBackdropHook<'_>,
         Option<&[[u32; 4]]>,
     ) -> bool,
     pub(crate) draw_layer_range: fn(
         &Renderer,
         &mut ActivePass<'_, '_>,
-        wgpu::TextureFormat,
+        rune_gpu::TextureFormat,
         Range<u32>,
         Option<usize>,
         &mut EffectBackdropHook<'_>,
@@ -54,13 +54,13 @@ pub(crate) struct LayerEffectsHooks {
     pub(crate) draw_culled_layer_runs: fn(
         &Renderer,
         &mut ActivePass<'_, '_>,
-        wgpu::TextureFormat,
+        rune_gpu::TextureFormat,
         &[Range<u32>],
         &mut EffectBackdropHook<'_>,
         &mut Vec<usize>,
     ),
-    pub(crate) add_layer_format: fn(&mut Renderer, &wgpu::Device, wgpu::TextureFormat),
-    pub(crate) ensure_cutout_format: fn(&mut Renderer, &wgpu::Device, wgpu::TextureFormat),
+    pub(crate) add_layer_format: fn(&mut Renderer, &rune_gpu::Device, rune_gpu::TextureFormat),
+    pub(crate) ensure_cutout_format: fn(&mut Renderer, &rune_gpu::Device, rune_gpu::TextureFormat),
     pub(crate) drop_layer_pipelines: fn(&mut Renderer, bool),
     pub(crate) drop_layer_blur: fn(&mut Renderer),
     pub(crate) drop_effect_shader_modules: fn(&mut Layers),
@@ -74,7 +74,7 @@ pub(crate) struct LayerEffectsHooks {
     pub(crate) trim_spare: fn(&mut Layers, u64),
     pub(crate) trim_spare_to_warm: fn(&mut Renderer),
     pub(crate) trim_layer_slabs: fn(&mut Renderer),
-    pub(crate) refresh_layer_bindings: fn(&mut Renderer, &wgpu::Device),
+    pub(crate) refresh_layer_bindings: fn(&mut Renderer, &rune_gpu::Device),
     pub(crate) sync_layers_cpu_gauge: fn(&mut Layers),
     pub(crate) bump_image_page_content_targets: fn(&mut Layers, usize),
     pub(crate) invalidate_caches_for_image_page: fn(&mut Layers, usize),
@@ -83,53 +83,53 @@ pub(crate) struct LayerEffectsHooks {
     pub(crate) clear_images_targets: fn(&mut Layers),
     pub(crate) layer_step_at: fn(&Layers, u32) -> Option<backdrop_blur::LayerStep>,
     #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
-    pub(crate) precheck_layer_features: fn(&mut Renderer, &wgpu::Device, &[Instance]),
+    pub(crate) precheck_layer_features: fn(&mut Renderer, &rune_gpu::Device, &[Instance]),
     pub(crate) new_layer_blur_uncached:
-        fn(&wgpu::Device, wgpu::TextureFormat) -> layer_blur::Pipeline,
-    pub(crate) build_blur_atlas_pipelines: fn(&mut Renderer, &wgpu::Device),
+        fn(&rune_gpu::Device, rune_gpu::TextureFormat) -> layer_blur::Pipeline,
+    pub(crate) build_blur_atlas_pipelines: fn(&mut Renderer, &rune_gpu::Device),
     pub(crate) clear_blur_atlas_all: fn(&mut Layers),
-    pub(crate) prewarm_layer_blur_for_cache: fn(&mut Renderer, &wgpu::Device),
-    pub(crate) prewarm_blur_atlas_for_cache: fn(&mut Renderer, &wgpu::Device, bool),
+    pub(crate) prewarm_layer_blur_for_cache: fn(&mut Renderer, &rune_gpu::Device),
+    pub(crate) prewarm_blur_atlas_for_cache: fn(&mut Renderer, &rune_gpu::Device, bool),
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) build_layer_blur: fn(
-        &wgpu::Device,
-        wgpu::TextureFormat,
+        &rune_gpu::Device,
+        rune_gpu::TextureFormat,
         #[cfg(any(test, feature = "test-hooks"))] Option<breaker::Feature>,
     ) -> Result<layer_blur::Pipeline, String>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) build_blur_atlas: fn(
-        &wgpu::Device,
-        &wgpu::BindGroupLayout,
-        wgpu::TextureFormat,
-        wgpu::TextureFormat,
+        &rune_gpu::Device,
+        &rune_gpu::BindGroupLayout,
+        rune_gpu::TextureFormat,
+        rune_gpu::TextureFormat,
         &dyn Fn() -> bool,
     ) -> Option<super::blur_atlas::BlurAtlasPipelines>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) build_affine: fn(
-        &wgpu::Device,
-        &wgpu::BindGroupLayout,
+        &rune_gpu::Device,
+        &rune_gpu::BindGroupLayout,
         crate::pipelines::cache::UberKey,
-        wgpu::TextureFormat,
-        wgpu::TextureFormat,
+        rune_gpu::TextureFormat,
+        rune_gpu::TextureFormat,
         &dyn Fn() -> bool,
     ) -> Option<super::affine::AffinePipelines>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) build_mask: fn(
-        &wgpu::Device,
-        &wgpu::BindGroupLayout,
+        &rune_gpu::Device,
+        &rune_gpu::BindGroupLayout,
         crate::pipelines::cache::UberKey,
-        wgpu::TextureFormat,
-        wgpu::TextureFormat,
+        rune_gpu::TextureFormat,
+        rune_gpu::TextureFormat,
         &dyn Fn() -> bool,
     ) -> Option<super::mask::MaskPipelines>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) build_scroll_fade_blur:
         fn(
-            &wgpu::Device,
-            &wgpu::BindGroupLayout,
+            &rune_gpu::Device,
+            &rune_gpu::BindGroupLayout,
             crate::pipelines::cache::UberKey,
-            wgpu::TextureFormat,
-            wgpu::TextureFormat,
+            rune_gpu::TextureFormat,
+            rune_gpu::TextureFormat,
             &dyn Fn() -> bool,
         ) -> Option<super::scroll_fade_blur::ScrollFadeBlurPipelines>,
 }
@@ -202,8 +202,8 @@ fn register_layer_effects_cold() {
 
 fn ensure_cutout_format_impl(
     renderer: &mut Renderer,
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
 ) {
     if let Some(c) = &mut renderer.layers.cutout {
         c.ensure_for_format(device, format);
@@ -230,8 +230,8 @@ pub fn layer_effects_registered() -> bool {
 #[inline]
 pub(crate) fn ensure_cutout_format(
     renderer: &mut Renderer,
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
 ) {
     if renderer.layers.cutout.is_some()
         && let Some(h) = get()

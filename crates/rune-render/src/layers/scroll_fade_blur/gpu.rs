@@ -20,7 +20,7 @@ struct StripRenderSig {
     tmp_rect: [u32; 4],
     edge_dir: [u32; 4],
     curve: [u32; 2],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     srgb_blend: bool,
     fade_stops: [u32; 2],
     bindings: u64,
@@ -35,12 +35,12 @@ struct StripRenderSig {
 pub struct StripTarget {
     pub src: Target,
     pub tmp: rune_staging::OwnedTexture,
-    pub tmp_view: wgpu::TextureView,
+    pub tmp_view: rune_gpu::TextureView,
     pass1_uniform: rune_staging::OwnedBuffer,
-    pub pass1_bind: wgpu::BindGroup,
+    pub pass1_bind: rune_gpu::BindGroup,
     pass2_uniform: rune_staging::OwnedBuffer,
-    pub pass2_bind: wgpu::BindGroup,
-    pub composite: wgpu::BindGroup,
+    pub pass2_bind: rune_gpu::BindGroup,
+    pub composite: rune_gpu::BindGroup,
     composite_parent: Option<(u64, u32)>,
     composite_slab_gen: u64,
     pub quad: rune_staging::OwnedBuffer,
@@ -50,7 +50,7 @@ pub struct StripTarget {
     pub geom: StripGeometry,
     /// Cached composite bind groups for isolated child layers overlapping this strip (`src` slab slot).
     /// Entries track `(child_idx, target_identity, used_custom_globals, bind_group)`.
-    pub child_composites: Vec<(usize, u64, bool, wgpu::BindGroup)>,
+    pub child_composites: Vec<(usize, u64, bool, rune_gpu::BindGroup)>,
     child_composites_slab_gen: u64,
     rendered_sig: Option<StripRenderSig>,
     pub encoded: AtomicBool,
@@ -195,7 +195,7 @@ fn rect_overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
     a[2] > b[0] && a[0] < b[2] && a[3] > b[1] && a[1] < b[3]
 }
 
-fn strip_bucket_fits(tex: &wgpu::Texture, want: [u32; 2], format: wgpu::TextureFormat) -> bool {
+fn strip_bucket_fits(tex: &rune_gpu::Texture, want: [u32; 2], format: rune_gpu::TextureFormat) -> bool {
     let (w, h) = (tex.width(), tex.height());
     tex.format() == format
         && w >= want[0]
@@ -289,7 +289,7 @@ impl Renderer {
     /// Ensures Pass 1 and Pass 2 pipelines exist for active scroll-fade-blur layers.
     pub fn ensure_scroll_fade_blur_pipelines(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         plus_lighter: bool,
     ) {
         const _: () = assert!(BlendMode::COUNT <= 16);
@@ -338,50 +338,50 @@ impl Renderer {
 
     fn make_strip_target(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         cap_bucket: [u32; 2],
         tmp_bucket: [u32; 2],
         geom: StripGeometry,
     ) -> Option<StripTarget> {
         let src = self.make_target(device, cap_bucket);
         let fmt = self.layer_format();
-        let tmp = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+        let tmp = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("scroll fade blur strip"),
-            size: wgpu::Extent3d { width: tmp_bucket[0], height: tmp_bucket[1], depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: tmp_bucket[0], height: tmp_bucket[1], depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: fmt,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         }));
         let tmp_view = tmp.create_view(&Default::default());
-        let pass1_uniform = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+        let pass1_uniform = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("scroll fade blur pass1 uniforms"),
             size: std::mem::size_of::<ScrollFadeBlurUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
-        let pass2_uniform = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+        let pass2_uniform = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("scroll fade blur pass2 uniforms"),
             size: std::mem::size_of::<ScrollFadeBlurUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
         let pipelines = self.layers.scroll_fade_blur.pipelines.as_ref()?;
-        let pass1_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let pass1_bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("scroll fade blur pass1"),
             layout: &pipelines.pass1_bind_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src.view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.image_sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: pass1_uniform.as_entire_binding() },
+                rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(&src.view) },
+                rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&self.image_sampler) },
+                rune_gpu::BindGroupEntry { binding: 2, resource: pass1_uniform.as_entire_binding() },
             ],
         });
-        let pass2_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let pass2_bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("scroll fade blur pass2"),
             layout: &pipelines.pass2_uniform_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: pass2_uniform.as_entire_binding() }],
+            entries: &[rune_gpu::BindGroupEntry { binding: 0, resource: pass2_uniform.as_entire_binding() }],
         });
         let composite = Self::bind_group(
             device,
@@ -511,7 +511,7 @@ impl Renderer {
     /// returns to strength `0`).
     pub fn prepare_scroll_fade_blurs(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
         instances: &[Instance],
     ) {
@@ -699,7 +699,7 @@ impl Renderer {
     }
 
     /// Rebinds each active strip's composite bind group to its nearest materialized parent layer.
-    pub fn rebind_scroll_fade_blur_composites(&mut self, device: &wgpu::Device) {
+    pub fn rebind_scroll_fade_blur_composites(&mut self, device: &rune_gpu::Device) {
         if self.layers.scroll_fade_blur.active.is_empty() {
             return;
         }

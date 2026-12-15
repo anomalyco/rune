@@ -13,8 +13,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_tile_range(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         range: Range<u32>,
         layer_index: usize,
         target: &Target,
@@ -91,8 +91,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_tile_instances(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         range: Range<u32>,
         layer_index: usize,
         target: &Target,

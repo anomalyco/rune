@@ -121,16 +121,16 @@ pub(crate) struct MaterialInputs {
     /// Windows build number from `RtlGetVersion`, or `None` if unavailable.
     pub build: Option<u32>,
     /// Active DX12 swap-chain presentation path (`Gpu::dx12_swapchain_kind()`).
-    pub swapchain: wgpu::Dx12SwapchainKind,
+    pub swapchain: rune_gpu::Dx12SwapchainKind,
     /// Active surface composite alpha mode, or `None` when no GPU surface is configured.
-    pub alpha_mode: Option<wgpu::CompositeAlphaMode>,
+    pub alpha_mode: Option<rune_gpu::CompositeAlphaMode>,
     /// `true` while drawing through the CPU painter (`SurfaceMode::Cpu` / `HandingOver`).
     pub cpu_painter: bool,
     /// Active renderer kind (`RendererKind::Cpu` overlays have no DXGI swap chain and never
     /// host Windows 11 backdrop visuals; views query `Cx::renderer_kind()`).
     pub renderer_kind: crate::RendererKind,
     /// Active GPU adapter type, or `None` when no GPU device is attached.
-    pub device_type: Option<wgpu::DeviceType>,
+    pub device_type: Option<rune_gpu::DeviceType>,
     /// Active whole-window `WindowBackdrop` (`DWMWA_SYSTEMBACKDROP_TYPE` is mutually exclusive
     /// with `DWMWA_USE_HOSTBACKDROPBRUSH`).
     pub window_backdrop: crate::WindowBackdrop,
@@ -176,16 +176,16 @@ pub(crate) const fn eligible(inputs: MaterialInputs) -> bool {
     if build < MIN_HOST_BACKDROP_BUILD {
         return false;
     }
-    if !matches!(inputs.swapchain, wgpu::Dx12SwapchainKind::DxgiFromVisual) {
+    if !matches!(inputs.swapchain, rune_gpu::Dx12SwapchainKind::DxgiFromVisual) {
         return false;
     }
-    if !matches!(inputs.alpha_mode, Some(wgpu::CompositeAlphaMode::PreMultiplied)) {
+    if !matches!(inputs.alpha_mode, Some(rune_gpu::CompositeAlphaMode::PreMultiplied)) {
         return false;
     }
     if inputs.cpu_painter || inputs.renderer_kind.is_cpu() {
         return false;
     }
-    if matches!(inputs.device_type, Some(wgpu::DeviceType::Cpu) | None) {
+    if matches!(inputs.device_type, Some(rune_gpu::DeviceType::Cpu) | None) {
         return false;
     }
     if inputs.window_backdrop.is_active() {

@@ -853,3 +853,13 @@ fn windows_system_font_weight_matches_for_ascii_and_unicode() {
     assert_eq!(inter_ascii, first_face(&mut ts, "Sample…", &[], inter, 0));
     assert_eq!(inter_ascii.2, 500);
 }
+
+#[test]
+fn affinity_parley_roundtrip() {
+    assert_eq!(affinity_to_parley(Affinity::default()), parley::Affinity::default());
+    for aff in [Affinity::Downstream, Affinity::Upstream] {
+        let p = affinity_to_parley(aff);
+        assert_eq!(affinity_from_parley(p), aff);
+        assert_eq!(affinity_from_parley(p.invert()), aff.invert());
+    }
+}

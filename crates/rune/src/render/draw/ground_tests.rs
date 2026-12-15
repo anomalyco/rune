@@ -20,11 +20,11 @@ fn full_rect(viewport: (u32, u32), fill: [f32; 4]) -> Instance {
     }
 }
 
-fn wgpu_color(c: [f32; 4]) -> wgpu::Color {
-    wgpu::Color { r: f64::from(c[0]), g: f64::from(c[1]), b: f64::from(c[2]), a: f64::from(c[3]) }
+fn wgpu_color(c: [f32; 4]) -> rune_gpu::Color {
+    rune_gpu::Color { r: f64::from(c[0]), g: f64::from(c[1]), b: f64::from(c[2]), a: f64::from(c[3]) }
 }
 
-fn plain_target(format: wgpu::TextureFormat, viewport: (u32, u32)) -> PassTarget {
+fn plain_target(format: rune_gpu::TextureFormat, viewport: (u32, u32)) -> PassTarget {
     PassTarget {
         renderer_format: format,
         pass_format: format,
@@ -156,15 +156,15 @@ fn ground_of_rejects_non_plain_or_partial_instances() {
 
 #[test]
 fn cleared_ground_range_enforces_exact_match_and_fail_closed_guards() {
-    use wgpu::TextureFormat as F;
+    use rune_gpu::TextureFormat as F;
 
     let vp = (320, 240);
     let srgb_fill = [0.7353569, 0.7353569, 0.7353569, 1.0];
     let linear_fill = [0.5, 0.5, 0.5, 1.0];
     let srgb_ground = Some(GroundFill { fill: srgb_fill, viewport: vp, srgb_blend: true });
     let lin_ground = Some(GroundFill { fill: linear_fill, viewport: vp, srgb_blend: false });
-    let clear_srgb = wgpu::LoadOp::Clear(wgpu_color(srgb_fill));
-    let clear_lin = wgpu::LoadOp::Clear(wgpu_color(linear_fill));
+    let clear_srgb = rune_gpu::LoadOp::Clear(wgpu_color(srgb_fill));
+    let clear_lin = rune_gpu::LoadOp::Clear(wgpu_color(linear_fill));
 
     // Exact match on cleared whole passes skips index 0.
     assert_eq!(cleared_ground_range(srgb_ground, true, plain_target(F::Rgba8Unorm, vp), false, true, &clear_srgb, 0..12), 1..12);
@@ -190,34 +190,34 @@ fn cleared_ground_range_enforces_exact_match_and_fail_closed_guards() {
     assert!(!clear_matches_ground(wgpu_color(neg_zero), pos_zero));
     assert!(!clear_matches_ground(wgpu_color(pos_zero), neg_zero));
     assert!(!clear_matches_ground(
-        wgpu::Color { r: f64::NAN, g: 0.0, b: 0.0, a: 1.0 },
+        rune_gpu::Color { r: f64::NAN, g: 0.0, b: 0.0, a: 1.0 },
         [f32::NAN, 0.0, 0.0, 1.0],
     ));
     let pos_ground = Some(GroundFill { fill: pos_zero, viewport: vp, srgb_blend: false });
     let neg_ground = Some(GroundFill { fill: neg_zero, viewport: vp, srgb_blend: false });
     assert_eq!(
-        cleared_ground_range(pos_ground, false, plain_target(F::Rgba16Float, vp), false, true, &wgpu::LoadOp::Clear(wgpu_color(neg_zero)), 0..4),
+        cleared_ground_range(pos_ground, false, plain_target(F::Rgba16Float, vp), false, true, &rune_gpu::LoadOp::Clear(wgpu_color(neg_zero)), 0..4),
         0..4,
     );
     assert_eq!(
-        cleared_ground_range(neg_ground, false, plain_target(F::Rgba16Float, vp), false, true, &wgpu::LoadOp::Clear(wgpu_color(neg_zero)), 0..4),
+        cleared_ground_range(neg_ground, false, plain_target(F::Rgba16Float, vp), false, true, &rune_gpu::LoadOp::Clear(wgpu_color(neg_zero)), 0..4),
         1..4,
     );
 
     // Partial damage / retained load (`LoadOp::Load`) never skips.
-    assert_eq!(cleared_ground_range(srgb_ground, true, plain_target(F::Rgba8Unorm, vp), false, true, &wgpu::LoadOp::Load, 0..12), 0..12);
+    assert_eq!(cleared_ground_range(srgb_ground, true, plain_target(F::Rgba8Unorm, vp), false, true, &rune_gpu::LoadOp::Load, 0..12), 0..12);
 
     // Mismatched clear colour (1 ULP delta, transparent, linear-vs-sRGB, NaN) never skips.
     let one_ulp = [f32::from_bits(srgb_fill[0].to_bits() + 1), srgb_fill[1], srgb_fill[2], 1.0];
     for bad_clear in [
         wgpu_color(one_ulp),
         wgpu_color(linear_fill),
-        wgpu::Color::TRANSPARENT,
-        wgpu::Color::BLACK,
-        wgpu::Color { r: f64::NAN, g: 0.0, b: 0.0, a: 1.0 },
+        rune_gpu::Color::TRANSPARENT,
+        rune_gpu::Color::BLACK,
+        rune_gpu::Color { r: f64::NAN, g: 0.0, b: 0.0, a: 1.0 },
     ] {
         assert!(!clear_matches_ground(bad_clear, srgb_fill));
-        let load = wgpu::LoadOp::Clear(bad_clear);
+        let load = rune_gpu::LoadOp::Clear(bad_clear);
         assert_eq!(cleared_ground_range(srgb_ground, true, plain_target(F::Rgba8Unorm, vp), false, true, &load, 0..12), 0..12);
     }
 
@@ -297,7 +297,7 @@ mod gpu_tests {
         atlas: &mut crate::text::Atlas,
         instances: &[Instance],
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         clear: [f32; 4],
     ) -> Vec<u8> {
         let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
@@ -315,7 +315,7 @@ mod gpu_tests {
         atlas: &mut crate::text::Atlas,
         instances: &[Instance],
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         clear: [f32; 4],
     ) -> Vec<u8> {
         let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
@@ -323,13 +323,13 @@ mod gpu_tests {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.encode_layers(&mut enc);
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("reference"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu_color(clear)), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(wgpu_color(clear)), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -345,7 +345,7 @@ mod gpu_tests {
 
     #[test]
     fn matching_clear_skips_root_draw_with_zero_pixel_delta_in_srgb_and_linear() {
-        use wgpu::TextureFormat as F;
+        use rune_gpu::TextureFormat as F;
 
         let Some(gpu) = Gpu::test_headless() else { return };
         let size = (96u32, 80u32);
@@ -382,7 +382,7 @@ mod gpu_tests {
             let skipped_stats = renderer.take_glyph_pack_stats();
             assert_eq!(skipped.len(), expected_bytes, "raw target byte count for {format:?}");
             assert_eq!(
-                renderer.cleared_range(&check_target.view, &wgpu::LoadOp::Clear(wgpu_color(clear)), format, 0..count),
+                renderer.cleared_range(&check_target.view, &rune_gpu::LoadOp::Clear(wgpu_color(clear)), format, 0..count),
                 1..count,
                 "exact clear match must skip instance 0 for {format:?}",
             );
@@ -398,7 +398,7 @@ mod gpu_tests {
             assert_eq!(renderer.take_glyph_pack_stats().emitted_draws, 0);
 
             let wrong_clear = [0.0, 0.0, 0.0, 1.0];
-            assert_eq!(renderer.cleared_range(&check_target.view, &wgpu::LoadOp::Clear(wgpu_color(wrong_clear)), format, 0..1), 0..1);
+            assert_eq!(renderer.cleared_range(&check_target.view, &rune_gpu::LoadOp::Clear(wgpu_color(wrong_clear)), format, 0..1), 0..1);
             let wrong_px = render_pixels(&gpu, &mut renderer, &mut rt.text.atlas, &root_only, size, format, wrong_clear);
             assert_eq!(renderer.take_glyph_pack_stats().emitted_draws, 1);
             assert_eq!(wrong_px, root_px, "root-only raw target bytes must match for {format:?}");
@@ -414,7 +414,7 @@ mod gpu_tests {
                 ]
             };
             assert_eq!(
-                renderer.cleared_range(&check_target.view, &wgpu::LoadOp::Clear(wgpu_color(opposite_clear)), format, 0..1),
+                renderer.cleared_range(&check_target.view, &rune_gpu::LoadOp::Clear(wgpu_color(opposite_clear)), format, 0..1),
                 0..1,
                 "mismatched sRGB/linear clear must not skip for {format:?}",
             );
@@ -423,7 +423,7 @@ mod gpu_tests {
 
     #[test]
     fn quantization_boundaries_signed_zero_and_target_guards_preserve_exact_bytes() {
-        use wgpu::TextureFormat as F;
+        use rune_gpu::TextureFormat as F;
 
         let Some(gpu) = Gpu::test_headless() else { return };
         let size = (32u32, 24u32);
@@ -465,7 +465,7 @@ mod gpu_tests {
                 let root = [full_rect(size, fill)];
                 let skipped = render_pixels(&gpu, &mut renderer, &mut atlas, &root, size, format, fill);
                 assert_eq!(renderer.take_glyph_pack_stats().emitted_draws, 0, "format={format:?} fill={fill:?}");
-                assert_eq!(renderer.cleared_range(&probe.view, &wgpu::LoadOp::Clear(wgpu_color(fill)), format, 0..1), 1..1);
+                assert_eq!(renderer.cleared_range(&probe.view, &rune_gpu::LoadOp::Clear(wgpu_color(fill)), format, 0..1), 1..1);
 
                 let mismatch = if fill[0] == 0.0 { [1.0, 1.0, 1.0, 1.0] } else { [0.0, 0.0, 0.0, 1.0] };
                 let drawn = render_pixels(&gpu, &mut renderer, &mut atlas, &root, size, format, mismatch);
@@ -483,12 +483,12 @@ mod gpu_tests {
         let pos_root = [full_rect(size, pos_zero)];
         let px_pos = render_pixels(&gpu, &mut r16, &mut atlas, &pos_root, size, F::Rgba16Float, neg_zero);
         assert_eq!(r16.take_glyph_pack_stats().emitted_draws, 1, "-0.0 clear must not skip +0.0 root on Rgba16Float");
-        assert_eq!(r16.cleared_range(&probe16.view, &wgpu::LoadOp::Clear(wgpu_color(neg_zero)), F::Rgba16Float, 0..1), 0..1);
+        assert_eq!(r16.cleared_range(&probe16.view, &rune_gpu::LoadOp::Clear(wgpu_color(neg_zero)), F::Rgba16Float, 0..1), 0..1);
         assert_eq!(u16::from_le_bytes([px_pos[0], px_pos[1]]), 0x0000, "drawn +0.0 root must store +0.0 f16 bits");
 
         r16.set_srgb_blend(true);
         r16.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &pos_root, size);
-        assert_eq!(r16.cleared_range(&probe16.view, &wgpu::LoadOp::Clear(wgpu_color(pos_zero)), F::Rgba16Float, 0..1), 0..1);
+        assert_eq!(r16.cleared_range(&probe16.view, &rune_gpu::LoadOp::Clear(wgpu_color(pos_zero)), F::Rgba16Float, 0..1), 0..1);
 
         // 3. Sub-viewport / mismatched target dimensions / mismatched offscreen format fail closed.
         let bg = [0.2, 0.4, 0.6, 1.0];
@@ -509,7 +509,7 @@ mod gpu_tests {
         for bad_size in [(48u32, 36u32), (20u32, 16u32)] {
             let t = Offscreen::with_format(&gpu.device, bad_size.0, bad_size.1, OFFSCREEN_FORMAT);
             assert_eq!(
-                r.cleared_range(&t.view, &wgpu::LoadOp::Clear(wgpu_color(bg)), OFFSCREEN_FORMAT, 0..2),
+                r.cleared_range(&t.view, &rune_gpu::LoadOp::Clear(wgpu_color(bg)), OFFSCREEN_FORMAT, 0..2),
                 0..2,
                 "target size {bad_size:?} != viewport {size:?} must fail closed",
             );
@@ -521,36 +521,36 @@ mod gpu_tests {
 
         r.add_format(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
         let lin_target = Offscreen::with_format(&gpu.device, size.0, size.1, OFFSCREEN_FORMAT_LINEAR);
-        assert_eq!(r.cleared_range(&lin_target.view, &wgpu::LoadOp::Clear(wgpu_color(bg)), OFFSCREEN_FORMAT_LINEAR, 0..2), 0..2);
+        assert_eq!(r.cleared_range(&lin_target.view, &rune_gpu::LoadOp::Clear(wgpu_color(bg)), OFFSCREEN_FORMAT_LINEAR, 0..2), 0..2);
 
         let bgra_target = Offscreen::with_format(&gpu.device, size.0, size.1, F::Bgra8Unorm);
-        assert_eq!(r.cleared_range(&bgra_target.view, &wgpu::LoadOp::Clear(wgpu_color(bg)), OFFSCREEN_FORMAT, 0..2), 0..2);
+        assert_eq!(r.cleared_range(&bgra_target.view, &rune_gpu::LoadOp::Clear(wgpu_color(bg)), OFFSCREEN_FORMAT, 0..2), 0..2);
 
         // 4. Default `Bgra8UnormSrgb` view (and sRGB-twin texture/pass mismatch) passed as `Bgra8Unorm` fails closed.
         let mut r_bgra = Renderer::new(&gpu.device, F::Bgra8Unorm);
         r_bgra.set_glyph_pack_telemetry(true);
         r_bgra.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &pair, size);
-        let srgb_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let srgb_tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("ground-srgb-mismatch"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: F::Bgra8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[F::Bgra8Unorm],
         });
         let default_srgb_view = srgb_tex.create_view(&Default::default());
         assert_eq!(
-            r_bgra.cleared_range(&default_srgb_view, &wgpu::LoadOp::Clear(wgpu_color(bg)), F::Bgra8Unorm, 0..2),
+            r_bgra.cleared_range(&default_srgb_view, &rune_gpu::LoadOp::Clear(wgpu_color(bg)), F::Bgra8Unorm, 0..2),
             0..2,
             "default Bgra8UnormSrgb view passed as Bgra8Unorm must not skip",
         );
-        let twin_view = srgb_tex.create_view(&wgpu::TextureViewDescriptor {
+        let twin_view = srgb_tex.create_view(&rune_gpu::TextureViewDescriptor {
             format: Some(F::Bgra8Unorm),
             ..Default::default()
         });
-        assert_eq!(r_bgra.cleared_range(&twin_view, &wgpu::LoadOp::Clear(wgpu_color(bg)), F::Bgra8Unorm, 0..2), 0..2);
+        assert_eq!(r_bgra.cleared_range(&twin_view, &rune_gpu::LoadOp::Clear(wgpu_color(bg)), F::Bgra8Unorm, 0..2), 0..2);
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         r_bgra.draw(&mut enc, &twin_view, bg);
         r_bgra.submit(&gpu.queue, enc);
@@ -572,7 +572,7 @@ mod gpu_tests {
             assert!(count > 0, "{label}: expected at least one instance");
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             assert_eq!(
-                renderer.cleared_range(&target.view, &wgpu::LoadOp::Clear(wgpu_color(clear)), OFFSCREEN_FORMAT, 0..count),
+                renderer.cleared_range(&target.view, &rune_gpu::LoadOp::Clear(wgpu_color(clear)), OFFSCREEN_FORMAT, 0..count),
                 0..count,
                 "{label} must fail closed and draw instance 0",
             );
@@ -625,13 +625,13 @@ mod gpu_tests {
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &blue_root, size);
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         {
-            let _seed = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _seed = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("seed-red"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &over_target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu_color(red)), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(wgpu_color(red)), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -660,7 +660,7 @@ mod gpu_tests {
         let blur_target = Offscreen::new(&gpu.device, size.0, size.1);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut blur_rt.text.atlas, &blur_rt.instances, size);
         assert_eq!(
-            renderer.cleared_range(&blur_target.view, &wgpu::LoadOp::Clear(wgpu_color(blur_clear)), OFFSCREEN_FORMAT, 0..blur_count),
+            renderer.cleared_range(&blur_target.view, &rune_gpu::LoadOp::Clear(wgpu_color(blur_clear)), OFFSCREEN_FORMAT, 0..blur_count),
             1..blur_count,
         );
         let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -676,7 +676,7 @@ mod gpu_tests {
             &mut enc,
             &blur_ref_target.view,
             OFFSCREEN_FORMAT,
-            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
             0..blur_count,
             &mut |_, _| {},
         );
@@ -695,14 +695,14 @@ mod gpu_tests {
         let mut dmg_rt = Runtime::new(true, damage_view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
         dmg_rt.frame(0.0);
         let mut dmg_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        let dmg_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let dmg_tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("ground-damage-target"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let dmg_view = dmg_tex.create_view(&Default::default());
@@ -751,7 +751,7 @@ mod gpu_tests {
         let t_with = Offscreen::new(&gpu.device, size.0, size.1);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &pair, size);
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        renderer.draw_target_range_with(&mut enc, &t_with.view, OFFSCREEN_FORMAT, wgpu::LoadOp::Clear(wgpu_color(bg)), 0..2, &mut |_, _| {});
+        renderer.draw_target_range_with(&mut enc, &t_with.view, OFFSCREEN_FORMAT, rune_gpu::LoadOp::Clear(wgpu_color(bg)), 0..2, &mut |_, _| {});
         t_with.copy(&mut enc);
         renderer.submit(&gpu.queue, enc);
         assert_eq!(t_with.read(&gpu.device), render_via_caller_pass(&gpu, &mut renderer, &mut atlas, &pair, size, OFFSCREEN_FORMAT, bg));

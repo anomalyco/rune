@@ -31,7 +31,7 @@ fn projection_stride_satisfies_uniform_and_copy_alignment() {
         let stride = align_projection_stride(min_align);
         assert!(stride >= PROJ_BYTES, "min_align={min_align}: stride {stride} < {PROJ_BYTES}");
         assert_eq!(
-            stride % wgpu::COPY_BUFFER_ALIGNMENT,
+            stride % rune_gpu::COPY_BUFFER_ALIGNMENT,
             0,
             "min_align={min_align}: stride {stride} must satisfy COPY_BUFFER_ALIGNMENT",
         );

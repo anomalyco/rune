@@ -446,7 +446,7 @@ const fn grapheme_segmenter() -> GraphemeClusterSegmenterBorrowed<'static> {
 }
 
 #[inline]
-const fn word_segmenter() -> WordSegmenterBorrowed<'static> {
+fn word_segmenter() -> WordSegmenterBorrowed<'static> {
     #[cfg(not(any(
         all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
         all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser"), not(feature = "segmenter-dictionaries")),

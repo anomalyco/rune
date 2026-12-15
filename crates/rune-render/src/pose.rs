@@ -111,7 +111,7 @@ impl Renderer {
 
     /// Stages a one-shot [`StagedPoseOp`] for the immediately following `draw_ui` / `Frame::draw_ui`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn stage_pose_op(&mut self, device: &wgpu::Device, op: StagedPoseOp) {
+    pub fn stage_pose_op(&mut self, device: &rune_gpu::Device, op: StagedPoseOp) {
         let pose = self.ensure_pose_state(device);
         pose.last_submit = None;
         pose.staged = Some(op);
@@ -232,8 +232,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn arm_pose_ui(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         prefix: &[Instance],
         retained: &[Instance],
@@ -273,7 +273,7 @@ impl Renderer {
         let byte_source = self.srgb_blend
             && matches!(
                 self.format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
         self.uploads.next = None;
         self.forget_instances();

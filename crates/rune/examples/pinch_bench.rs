@@ -91,7 +91,7 @@ impl Draw {
         self.renderer.draw(&mut encoder, &self.out.view, rt.clear_color());
         self.renderer.submit(&self.gpu.queue, encoder);
     }
-    fn wait(&self) { self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok(); }
+    fn wait(&self) { self.gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok(); }
 }
 
 const METRICS: &[&str] = &["commits", "cpu_ms", "frame_ms", "encode_ms", "view_ms", "layout_ms", "allocations", "live_only_events"];
