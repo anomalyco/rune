@@ -136,6 +136,21 @@ pub struct ShapedFace {
     pub family: Option<FamilyId>,
 }
 
+/// Bit 31 in `ShapedParagraph::l1_resettable_clusters` tags X9-transparent clusters
+/// (`LRE`, `RLE`, `LRO`, `RLO`, `PDF`, `BN`); clear bit 31 tags directly L1-resettable
+/// clusters (`WS`, `S`, `B`, `FSI`, `LRI`, `RLI`, `PDI`) outside the `Whitespace` fast path.
+pub const L1_ENTRY_X9_BIT: u32 = 0x8000_0000;
+/// Mask extracting the cluster index from an entry in `ShapedParagraph::l1_resettable_clusters`.
+pub const L1_ENTRY_INDEX_MASK: u32 = 0x7FFF_FFFF;
+
+/// UAX #9 Rule L1 classification of one shaped cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum L1Class {
+    Other,
+    Resettable,
+    X9Transparent,
+}
+
 /// Flags carried on [`ShapedRun`].
 pub const RUN_FLAG_HAS_MULTI_SPAN: u16 = 1 << 0;
 pub const RUN_FLAG_IS_EMOJI: u16 = 1 << 1;
@@ -235,7 +250,8 @@ pub struct ShapedParagraph {
     pub large_run_coords: Box<[(u32, u32, u32)]>,
     /// Per-paragraph `(byte_start, base_level)` when paragraphs differ in base direction.
     pub para_base_levels: Box<[(u32, BidiLevel)]>,
-    /// Sorted cluster indices of non-whitespace UAX #9 L1-resettable chars (isolates, PDI, X9).
+    /// Sorted cluster entries for UAX #9 L1 classification outside the `Whitespace` fast path:
+    /// low 31 bits hold `cluster_idx`; bit 31 clear = `L1Class::Resettable`, bit 31 set = `L1Class::X9Transparent`.
     pub l1_resettable_clusters: Box<[u32]>,
     /// Sorted `(cluster_idx, delta)` isolate depth events (`+1` for LRI/RLI/FSI, `-1` for PDI).
     pub isolate_events: Box<[(u32, i8)]>,
@@ -358,12 +374,42 @@ impl ShapedParagraph {
         self.para_base_levels[idx.saturating_sub(1)].1
     }
 
+    /// Returns the UAX #9 Rule L1 classification of `cluster_idx`.
+    #[inline]
+    pub fn l1_class(&self, cluster_idx: usize) -> L1Class {
+        match self.clusters[cluster_idx].whitespace() {
+            Whitespace::Space
+            | Whitespace::IdeographicSpace
+            | Whitespace::Tab
+            | Whitespace::Newline
+            | Whitespace::ControlWhitespace => L1Class::Resettable,
+            Whitespace::NoBreakSpace => L1Class::Other,
+            Whitespace::OtherSpaceSeparator | Whitespace::None => {
+                if self.l1_resettable_clusters.is_empty() {
+                    return L1Class::Other;
+                }
+                let target = (cluster_idx as u32) & L1_ENTRY_INDEX_MASK;
+                match self
+                    .l1_resettable_clusters
+                    .binary_search_by_key(&target, |&entry| entry & L1_ENTRY_INDEX_MASK)
+                {
+                    Ok(pos) => {
+                        if (self.l1_resettable_clusters[pos] & L1_ENTRY_X9_BIT) != 0 {
+                            L1Class::X9Transparent
+                        } else {
+                            L1Class::Resettable
+                        }
+                    }
+                    Err(_) => L1Class::Other,
+                }
+            }
+        }
+    }
+
     /// Whether cluster `cluster_idx` resets to the paragraph level under UAX #9 Rule L1.
     #[inline]
     pub fn is_l1_resettable(&self, cluster_idx: usize) -> bool {
-        self.clusters[cluster_idx].whitespace().is_whitespace()
-            || (!self.l1_resettable_clusters.is_empty()
-                && self.l1_resettable_clusters.binary_search(&(cluster_idx as u32)).is_ok())
+        self.l1_class(cluster_idx) == L1Class::Resettable
     }
 
     /// Returns the exact atom advance for an atom starting at `start` (ending at `end`) with 0-ULP fidelity.

@@ -129,16 +129,32 @@ pub(super) fn cluster_justify_extra(shaped: &ShapedParagraph, ci: usize, j_amt: 
 fn range_advance(shaped: &ShapedParagraph, start: usize, end: usize, j_amt: f32, j_end: u32) -> f32 {
     let mut total = 0.0_f32;
     let mut ci = start;
+    let total_clusters = shaped.clusters.len();
     while ci < end {
+        if shaped.clusters[ci].is_ligature_cont() {
+            total += shaped.clusters[ci].advance;
+            ci += 1;
+            continue;
+        }
         let mut atom_end = ci + 1;
-        while atom_end < end && shaped.clusters[atom_end].is_ligature_cont() {
+        while atom_end < total_clusters && shaped.clusters[atom_end].is_ligature_cont() {
             atom_end += 1;
         }
-        total += shaped.atom_raw_advance(ci, atom_end);
-        if j_amt != 0.0 && shaped.clusters[ci].is_space_or_nbsp() && (atom_end as u32) <= j_end {
-            total += j_amt;
+        if atom_end <= end {
+            total += shaped.atom_raw_advance(ci, atom_end);
+            if j_amt != 0.0 && shaped.clusters[ci].is_space_or_nbsp() && (atom_end as u32) <= j_end {
+                total += j_amt;
+            }
+            ci = atom_end;
+        } else {
+            for c in &shaped.clusters[ci..end] {
+                total += c.advance;
+            }
+            if j_amt != 0.0 && shaped.clusters[ci].is_space_or_nbsp() && (atom_end as u32) <= j_end {
+                total += j_amt;
+            }
+            ci = end;
         }
-        ci = atom_end;
     }
     total
 }
@@ -499,10 +515,11 @@ impl<'a> GlyphRunView<'a> {
     pub fn glyphs(self) -> RunGlyphs<'a> {
         let extra = self.line_extra();
         let (j_amt, j_end) = extra.map_or((0.0, u32::MAX), |e| (e.justify_per_gap, e.justify_end_cluster));
+        let run_end = self.broken.shaped.runs[self.run_index as usize].cluster_end as usize;
         RunGlyphs {
             shaped: &self.broken.shaped,
-            is_rtl: self.is_rtl(),
-            slice_end: self.slice_end as usize,
+            is_rtl: self.item.bidi_level().is_rtl(),
+            run_end,
             cur_start: self.slice_start as usize,
             cur_end: self.slice_end as usize,
             j_amt,
@@ -516,10 +533,28 @@ impl<'a> GlyphRunView<'a> {
     /// Zero-allocation iterator yielding positioned glyphs in visual paint order with absolute
     /// `(x, y)` coordinates (matching `parley::GlyphRun::positioned_glyphs`).
     pub fn positioned_glyphs(self) -> PositionedRunGlyphs<'a> {
+        let extra = self.line_extra();
+        let (j_amt, j_end) = extra.map_or((0.0, u32::MAX), |e| (e.justify_per_gap, e.justify_end_cluster));
+        let is_rtl = self.item.bidi_level().is_rtl();
+        let start = self.slice_start as usize;
+        let end = self.slice_end as usize;
+        let run_end = self.broken.shaped.runs[self.run_index as usize].cluster_end as usize;
         PositionedRunGlyphs {
-            inner: self.glyphs(),
+            shaped: &self.broken.shaped,
+            is_rtl,
+            start,
+            end,
+            run_end,
+            cursor: if is_rtl { end } else { start },
             x: self.offset(),
             baseline: self.baseline(),
+            j_amt,
+            j_end,
+            sub_start: 0,
+            sub_end: 0,
+            sub_gx: 0.0,
+            sub_j_extra: 0.0,
+            sub_update_x: false,
         }
     }
 }

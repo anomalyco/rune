@@ -181,7 +181,10 @@ pub(super) fn is_paragraph_base_clean(layout: &BrokenParagraph, words: &str, pri
             }
             saw_run = true;
             let font = run.font();
-            if font.blob.id() != primary.blob_id || font.index != primary.face_index || font.synthesis != primary.synthesis {
+            if font.blob.id() != primary.blob_id
+                || font.index != primary.face_index
+                || !synthesis_matches_fontique(font.synthesis, primary.synthesis)
+            {
                 return false;
             }
             if gr.glyphs().any(|g| g.id == 0) {
@@ -202,6 +205,30 @@ pub(super) fn is_paragraph_base_clean(layout: &BrokenParagraph, words: &str, pri
     let Ok(face) = skrifa::FontRef::from_index(blob.as_ref(), index) else { return false };
     let charmap = face.charmap();
     words.chars().all(|ch| charmap.map(ch).is_some_and(|gid| gid.to_u32() != 0))
+}
+
+/// Compares a run's `Synthesis` (which may originate from `parley`/`fontique 0.12`, where `slnt`
+/// carries the inverted CSS sign) against `matching::compute_synthesis`'s `primary` synthesis.
+pub(super) fn synthesis_matches_fontique(
+    from_fontique: crate::fonts::locale::Synthesis,
+    primary: crate::fonts::locale::Synthesis,
+) -> bool {
+    if from_fontique == primary {
+        return true;
+    }
+    if from_fontique.embolden != primary.embolden
+        || from_fontique.skew != primary.skew
+        || from_fontique.len != primary.len
+    {
+        return false;
+    }
+    from_fontique
+        .variation_settings()
+        .iter()
+        .zip(primary.variation_settings())
+        .all(|(&(ftag, fval), &(ptag, pval))| {
+            ftag == ptag && (fval == pval || (ftag == *b"slnt" && fval == -pval))
+        })
 }
 
 fn ascii_line_eq(a: &AsciiLine, b: &AsciiLine) -> bool {

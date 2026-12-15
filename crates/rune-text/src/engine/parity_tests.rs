@@ -835,3 +835,150 @@ fn balanced_isolates_and_char_cap_cross_run_and_l1_views_parity() {
     assert_eq!(capped.line(0).unwrap().text_range(), 0..6, "line 0 must include run 1 chars 4..6");
     assert_eq!(capped.line(1).unwrap().text_range(), 6..8, "line 1 must include remaining chars 6..8");
 }
+
+/// Minimal self-contained SFNT with `GSUB` `liga` (`ab`->10, `abc`->11, `אב`->12, `אבג`->13) at 1000 UPEM.
+fn build_ligature_sfnt() -> Vec<u8> {
+    let b16 = |v: &mut Vec<u8>, s: &[u16]| for &x in s { v.extend_from_slice(&x.to_be_bytes()); };
+    let b32 = |v: &mut Vec<u8>, s: &[u32]| for &x in s { v.extend_from_slice(&x.to_be_bytes()); };
+    const ADVS: [u16; 14] = [500, 600, 600, 600, 600, 600, 600, 600, 600, 400, 1400, 2100, 1400, 2100];
+    let mut os2 = vec![0u8; 96];
+    for (o, v) in [(0, 4u16), (4, 400), (6, 5), (62, 0x00C0), (68, 800), (70, (-200i16) as u16), (74, 800), (76, 200)] {
+        os2[o..o + 2].copy_from_slice(&v.to_be_bytes());
+    }
+    let mut cmap = Vec::new();
+    b16(&mut cmap, &[0, 1, 3, 10]);
+    b32(&mut cmap, &[12]);
+    b16(&mut cmap, &[12, 0]);
+    b32(&mut cmap, &[52, 0, 3, 0x20, 0x20, 9, 0x61, 0x64, 1, 0x05D0, 0x05D3, 5]);
+    let mut gsub = Vec::new();
+    b16(&mut gsub, &[1, 0, 10, 42, 56, 3]);
+    for t in [b"DFLT", b"hebr", b"latn"] { gsub.extend_from_slice(t); b16(&mut gsub, &[20]); }
+    b16(&mut gsub, &[4, 0, 0, 0xFFFF, 1, 0, 1]);
+    gsub.extend_from_slice(b"liga");
+    b16(&mut gsub, &[8, 0, 1, 0, 1, 4, 4, 0, 1, 8, 1, 10, 2, 18, 38, 1, 2, 1, 5, 2, 6, 14, 11, 3, 2, 3, 10, 2, 2, 2, 6, 14, 13, 3, 6, 7, 12, 2, 6]);
+    let (mut head, mut hhea, mut hmtx, mut maxp) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    b32(&mut head, &[0x0001_0000, 0x0001_0000, 0, 0x5F0F_3CF5]);
+    b16(&mut head, &[3, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, (-200i16) as u16, 2100, 800, 0, 8, 2, 0, 0]);
+    b32(&mut hhea, &[0x0001_0000]);
+    b16(&mut hhea, &[800, (-200i16) as u16, 0, 2100, 0, 0, 2100, 1, 0, 0, 0, 0, 0, 0, 0, ADVS.len() as u16]);
+    for adv in ADVS { b16(&mut hmtx, &[adv, 0]); }
+    b32(&mut maxp, &[0x0000_5000]);
+    b16(&mut maxp, &[ADVS.len() as u16]);
+    let (mut name, mut strs) = (Vec::new(), Vec::new());
+    let recs = [(1u16, "SynthLig"), (2, "Regular"), (4, "SynthLig"), (6, "SynthLig")];
+    b16(&mut name, &[0, recs.len() as u16, 6 + 12 * recs.len() as u16]);
+    for (id, s) in recs { let at = strs.len() as u16; for u in s.encode_utf16() { b16(&mut strs, &[u]); } b16(&mut name, &[3, 1, 0x0409, id, strs.len() as u16 - at, at]); }
+    name.extend_from_slice(&strs);
+    let mut post = vec![0u8; 32];
+    post[..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+    let mut tables = vec![(*b"GSUB", gsub), (*b"OS/2", os2), (*b"cmap", cmap), (*b"head", head), (*b"hhea", hhea), (*b"hmtx", hmtx), (*b"maxp", maxp), (*b"name", name), (*b"post", post)];
+    tables.sort_by_key(|(t, _)| *t);
+    let (mut out, mut off) = (vec![0u8, 1, 0, 0], 12 + tables.len() * 16);
+    b16(&mut out, &[tables.len() as u16, 128, 3, tables.len() as u16 * 16 - 128]);
+    for (tag, data) in &tables { out.extend_from_slice(tag); b32(&mut out, &[0, off as u32, data.len() as u32]); off += (data.len() + 3) & !3; }
+    for (_, data) in tables { out.extend_from_slice(&data); out.resize((out.len() + 3) & !3, 0); }
+    out
+}
+
+#[test]
+fn multi_span_ltr_and_rtl_ligature_placement() {
+    let mut col = FontCollection::new();
+    col.register_fonts(FontBlob::from_vec(build_ligature_sfnt()), None);
+    let fam = col.family_id("SynthLig").expect("SynthLig registered");
+    let mut scratch = EngineScratch::new();
+    let base = SpanInput::plain(FamilyStack::from_slice(&[fam]), 10.0);
+    let run_case = |sc: &mut EngineScratch, text: &str, split: Option<usize>, dir: BaseDirection| {
+        let overrides = split.map_or_else(Vec::new, |sb| { let mut sp = base.clone(); sp.span_id = 1; sp.range = sb..text.len(); vec![sp] });
+        let shaped = sc.shape_paragraph(text, &base, &overrides, &[], &[], dir, AnalysisMode::default(), LineBreakConfig::default(), false, &col);
+        let bp = sc.break_paragraph(Arc::clone(&shaped), &BreakParams::default());
+        let l0 = bp.line(0).unwrap();
+        let advs: Vec<f32> = l0.glyph_runs().map(|r| r.advance()).collect();
+        let pos: Vec<(u32, u32, u32)> = l0.glyph_runs().flat_map(|r| r.positioned_glyphs()).map(|g| (g.id, g.x.to_bits(), g.advance.to_bits())).collect();
+        (shaped, advs, pos)
+    };
+    let exp = |xs: &[(u32, f32, f32)]| xs.iter().map(|&(i, x, a)| (i, x.to_bits(), a.to_bits())).collect::<Vec<_>>();
+
+    // LTR 2-glyph (`ab` -> gid 10) and 3-glyph (`abc` -> gid 11) split across styles.
+    let (s2, _, u2) = run_case(&mut scratch, "dabd", None, BaseDirection::Ltr);
+    assert!(s2.clusters[2].is_ligature_cont());
+    assert_eq!(u2, exp(&[(4, 0.0, 6.0), (10, 6.0, 14.0), (4, 20.0, 6.0)]));
+    let (_, a2, p2) = run_case(&mut scratch, "dabd", Some(2), BaseDirection::Ltr);
+    assert_eq!((a2, p2), (vec![13.0, 13.0], u2));
+
+    let (s3, _, u3) = run_case(&mut scratch, "dabcd", None, BaseDirection::Ltr);
+    assert!(s3.clusters[2].is_ligature_cont() && s3.clusters[3].is_ligature_cont());
+    assert_eq!(u3, exp(&[(4, 0.0, 6.0), (11, 6.0, 21.0), (4, 27.0, 6.0)]));
+    for (sb, ea) in [(2, vec![13.0, 20.0]), (3, vec![20.0, 13.0])] {
+        let (_, a, p) = run_case(&mut scratch, "dabcd", Some(sb), BaseDirection::Ltr);
+        assert_eq!((a, p), (ea, u3.clone()));
+    }
+
+    // RTL 2-glyph (`אב` -> gid 12) and 3-glyph (`אבג` -> gid 13) split across styles.
+    let rtl2 = "\u{05D3}\u{05D0}\u{05D1}\u{05D3}";
+    let (sr2, _, ur2) = run_case(&mut scratch, rtl2, None, BaseDirection::Rtl);
+    assert!(sr2.clusters[2].is_ligature_cont());
+    assert_eq!(ur2, exp(&[(8, 0.0, 6.0), (12, 6.0, 14.0), (8, 20.0, 6.0)]));
+    let (_, ar2, pr2) = run_case(&mut scratch, rtl2, Some(4), BaseDirection::Rtl);
+    assert_eq!((ar2, pr2), (vec![13.0, 13.0], ur2));
+
+    let rtl3 = "\u{05D3}\u{05D0}\u{05D1}\u{05D2}\u{05D3}";
+    let (sr3, _, ur3) = run_case(&mut scratch, rtl3, None, BaseDirection::Rtl);
+    assert!(sr3.clusters[2].is_ligature_cont() && sr3.clusters[3].is_ligature_cont());
+    assert_eq!(ur3, exp(&[(8, 0.0, 6.0), (13, 6.0, 21.0), (8, 27.0, 6.0)]));
+    for (sb, ea) in [(4, vec![20.0, 13.0]), (6, vec![13.0, 20.0])] {
+        let (_, a, p) = run_case(&mut scratch, rtl3, Some(sb), BaseDirection::Rtl);
+        assert_eq!((a, p), (ea, ur3.clone()));
+    }
+}
+
+#[test]
+fn stage2_l1_nbsp_nnbsp_figure_space_x9_and_positioned_glyphs_parity() {
+    use super::BidiLevel;
+    use super::shaped::L1Class;
+    let mut h = ParityHarness::new();
+    let span = SpanInput::plain(FamilyStack::from_slice(&[h.inter_id]), 14.0);
+    let break_at = |h: &mut ParityHarness, text: &str, cap: u32| {
+        let shaped = h.scratch.shape_paragraph(text, &span, &[], &[], &[], BaseDirection::Rtl, AnalysisMode::default(), LineBreakConfig::default(), true, &h.collection);
+        let mut bp = BrokenParagraph::default();
+        h.scratch.rebreak_into_with(&mut bp, Arc::clone(&shaped), &BreakParams::default(), |_, _| super::LineConstraint { break_max: f32::MAX, char_cap: Some(cap), ..Default::default() });
+        (shaped, bp)
+    };
+
+    // U+00A0 (NBSP, CS) and U+202F (NNBSP, CS) stay LTR; U+2007 (FIGURE SPACE, WS) resets to RTL.
+    for (ch, cls, rtl) in [('\u{00A0}', L1Class::Other, false), ('\u{202F}', L1Class::Other, false), ('\u{2007}', L1Class::Resettable, true)] {
+        let text = format!("مرحبا abc{ch}def");
+        let b = text.find(ch).unwrap();
+        let (sh, bp) = break_at(&mut h, &text, 10);
+        let ci = (0..sh.clusters.len()).find(|&i| sh.cluster_byte_range(i).start == b).unwrap();
+        assert_eq!(sh.l1_class(ci), cls);
+        let l0 = bp.line(0).unwrap();
+        assert_eq!(l0.text_range().end, b + ch.len_utf8());
+        assert_eq!(l0.visual_clusters().find(|v| v.cluster.byte_range().start == b).unwrap().cluster.is_rtl(), rtl);
+    }
+
+    // Trailing `" \u{200B}"` resets both; standalone `"abc\u{00AD}"` leaves SHY at LTR level 2.
+    let t_zw = "مرحبا abc \u{200B}def";
+    let zb = t_zw.find('\u{200B}').unwrap();
+    let (sh_zw, bp_zw) = break_at(&mut h, t_zw, 11);
+    let zci = (0..sh_zw.clusters.len()).find(|&i| sh_zw.cluster_byte_range(i).start == zb).unwrap();
+    assert_eq!(sh_zw.l1_class(zci), L1Class::X9Transparent);
+    let l0_zw = bp_zw.line(0).unwrap();
+    assert!(l0_zw.visual_clusters().find(|v| v.cluster.byte_range().start == zb - 1).unwrap().cluster.is_rtl());
+    assert!(l0_zw.visual_clusters().find(|v| v.cluster.byte_range().start == zb).unwrap().cluster.is_rtl());
+
+    let t_shy = "مرحبا abc\u{00AD}def";
+    let sb = t_shy.find('\u{00AD}').unwrap();
+    let (sh_shy, bp_shy) = break_at(&mut h, t_shy, 10);
+    let sci = (0..sh_shy.clusters.len()).find(|&i| sh_shy.cluster_byte_range(i).start == sb).unwrap();
+    assert_eq!(sh_shy.l1_class(sci), L1Class::X9Transparent);
+    assert!(!bp_shy.line(0).unwrap().visual_clusters().find(|v| v.cluster.byte_range().start == sb).unwrap().cluster.is_rtl());
+
+    // Post-L1 positioned_glyphs() follows the L1-resolved RTL direction of `" \u{2007}"`.
+    let (_, bp_pos) = break_at(&mut h, "مرحبا abc \u{2007}def", 11);
+    let gr0 = bp_pos.line(0).unwrap().glyph_runs().next().expect("L1-reset trailing slice");
+    assert_eq!((gr0.bidi_level(), gr0.is_rtl()), (BidiLevel::new(1), true));
+    let vc_ids: Vec<u32> = gr0.visual_clusters().flat_map(|c| c.glyphs().map(|g| g.id)).collect();
+    let pos: Vec<_> = gr0.positioned_glyphs().collect();
+    assert_eq!(pos.iter().map(|g| g.id).collect::<Vec<_>>(), vc_ids);
+    assert!(pos.len() == 2 && pos[0].id != pos[1].id && pos[0].x < pos[1].x);
+}
