@@ -96,14 +96,9 @@ pub(super) fn with_tnum(features: &'static str) -> &'static str {
     if features.contains("tnum") {
         return features;
     }
-    static INTERNED: std::sync::Mutex<Vec<(&'static str, &'static str)>> = std::sync::Mutex::new(Vec::new());
-    let mut interned = INTERNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(&(_, out)) = interned.iter().find(|(f, _)| *f == features) {
-        return out;
-    }
-    let out: &'static str = Box::leak(format!("{features}, 'tnum' 1").into_boxed_str());
-    interned.push((features, out));
-    out
+    rune::TextStyle::new(0.0, 0.0)
+        .try_intern_features(&format!("{features}, 'tnum' 1"))
+        .map_or("'tnum' 1", |s| s.features)
 }
 
 impl MarkdownStyle {
