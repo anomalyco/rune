@@ -2,7 +2,7 @@
 //! [`LineNumberGutter`](super::LineNumberGutter), [`CodeEditor`](crate::code_editor::CodeEditor),
 //! and [`CodeView`](crate::code_editor::CodeView).
 
-use rune::{Align, Color, Direction, El, LineFill, MotionIntent, Span, Spring, TextStyle, el, text};
+use rune::{Align, Color, Direction, El, LineFill, MotionIntent, Span, Spring, TextEdit, TextStyle, el, text};
 
 use super::GutterPlan;
 use super::plan::AlignedGutterLine;
@@ -199,6 +199,46 @@ pub(in crate::code_editor) fn project_line_fills(
     out
 }
 
+/// Projects visible [`LineFill`] model byte ranges through `edit`'s display/conceal/preedit
+/// transforms onto `display_starts` (aligned with `plan`'s display-line geometry).
+pub(in crate::code_editor) fn project_display_line_fills(
+    fills: &[LineFill],
+    edit: &TextEdit,
+    display_starts: &[usize],
+    display_len: usize,
+    plan: &GutterPlan,
+) -> Vec<ProjectedRowFill> {
+    if fills.is_empty() || display_starts.is_empty() || plan.visible_line_count() == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(fills.len());
+    for fill in fills {
+        let r = fill.range();
+        let bg = fill.bg_color();
+        let left_bar = fill.left_bar_spec();
+        if r.start >= r.end || (bg.is_none() && left_bar.is_none()) {
+            continue;
+        }
+        let mapped = edit.map_range_to_display(r.start, r.end);
+        let (Some(&(ds, _)), Some(&(_, de))) = (mapped.first(), mapped.last()) else {
+            continue;
+        };
+        if ds >= de {
+            continue;
+        }
+        let Some((first_row, last_row)) =
+            byte_range_to_source_lines(display_starts, display_len, ds as usize, de as usize)
+        else {
+            continue;
+        };
+        let Some((y, height)) = visible_span_bounds(plan, first_row, last_row) else {
+            continue;
+        };
+        out.push(ProjectedRowFill { y, height, bg, left_bar });
+    }
+    out
+}
+
 #[inline]
 fn pinned_bg_band(key: String, top: f32, height: f32, color: Color) -> El {
     el().key(key)
@@ -301,7 +341,7 @@ pub(in crate::code_editor) fn build_gutter_fills(
         bar_idx += 1;
     }
 
-    let dot_x = ((pad_l - DOT_SIZE) * 0.5).max(0.0);
+    let dot_x = (pad_l - DOT_SIZE) * 0.5;
     let mut dot_idx = 0usize;
     for fill in gutter_fills {
         if !fill.is_visible() {
@@ -315,7 +355,7 @@ pub(in crate::code_editor) fn build_gutter_fills(
             let Some((y, _, first_subrow_h)) = plan.visible_line_bounds(vis_idx) else {
                 continue;
             };
-            let dot_y = pad_y + y + ((first_subrow_h - DOT_SIZE) * 0.5).max(0.0);
+            let dot_y = pad_y + y + (first_subrow_h - DOT_SIZE) * 0.5;
             out.push(
                 el().key(format!("gutter-line-fill-dot-{dot_idx}"))
                     .pin(Some(dot_x), Some(dot_y), None, None)

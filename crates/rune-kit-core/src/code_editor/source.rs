@@ -277,6 +277,7 @@ impl<'a> CodeView<'a> {
             handle.publish_snapshot(snapshot, settled);
         }
 
+        let gutter_line_fills = std::mem::take(&mut self.surface.gutter_line_fills);
         let content = build_surface_content(
             k,
             &self.surface,
@@ -290,7 +291,7 @@ impl<'a> CodeView<'a> {
                 wrap: self.wrap,
                 active_bg: self.active_line.map(|_| active_line_bg(k)),
                 row_fills,
-                gutter_line_fills: std::mem::take(&mut self.surface.gutter_line_fills),
+                gutter_line_fills,
                 stretch_body: true,
                 editor_select: None,
                 disabled: false,

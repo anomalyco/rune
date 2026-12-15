@@ -596,6 +596,47 @@ fn number_color_dedup_uniform_cjk_inflated_and_plan_cache_reuse() {
 }
 
 #[test]
+fn concealed_text_projects_line_fills_onto_display_rows() {
+    // Model text "a\nb\nc": line 0 = "a\n" (0..2), line 1 = "b\n" (2..4), line 2 = "c" (4..5).
+    // Concealing "b\n" (2..4) collapses display text to "a\nc" (2 rows: row 0 = "a", row 1 = "c").
+    fn view(edit: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        let k = Kit::neutral(true);
+        col().w(360.0).h(140.0).child(
+            CodeEditor::new(edit)
+                .plain()
+                .line_fills_include_gutter(true)
+                .line_fills([
+                    // Fully concealed range: must be suppressed (never bleed onto "c").
+                    LineFill::new(2, 4).bg(BG_ERR).left_bar(2.0, RED),
+                    // Trailing line "c": must project onto display row 1 (not be dropped as OOB row 2).
+                    LineFill::new(4, 5).bg(BG_ADD).left_bar(3.0, GREEN),
+                ])
+                .on_edit(|e: &mut TextEdit| e)
+                .build(&k),
+        )
+    }
+
+    let mut edit = TextEdit::new("a\nb\nc");
+    edit.set_concealed([2..4]);
+    let mut rt = Runtime::new(edit, view, (360.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let k = Kit::neutral(true);
+    let line_px = k.ty.mono.line_px();
+    let g = find(&rt, "gutter").unwrap().rect;
+    let g_bgs = keys_with_prefix(&rt, "gutter-line-fill-bg-");
+    let c_bgs = keys_with_prefix(&rt, "code-line-fill-bg-");
+    let g_bars = keys_with_prefix(&rt, "gutter-line-fill-bar-");
+    assert_eq!(g_bgs.len(), 1, "concealed fill suppressed; trailing 'c' fill stays visible");
+    assert_eq!(c_bgs.len(), 1);
+    assert_eq!(g_bars.len(), 1);
+    assert!((g_bgs[0].rect[1] - (g[1] + PAD_Y + line_px)).abs() < 0.5, "'c' fill must sit on display row 1");
+    assert!((g_bgs[0].rect[1] - c_bgs[0].rect[1]).abs() < 0.01);
+    assert!((g_bgs[0].rect[3] - line_px).abs() < 0.5);
+    assert!((g_bars[0].rect[2] - 3.0).abs() < 0.01);
+}
+
+#[test]
 fn secure_code_editor_suppresses_gutter_line_fills_and_line_fills_include_gutter() {
     const SECRET: &str = "secret-line-0\nsecret-line-1";
 
@@ -606,30 +647,40 @@ fn secure_code_editor_suppresses_gutter_line_fills_and_line_fills_include_gutter
                 .plain()
                 .line_fills_include_gutter(true)
                 .line_fill(LineFill::new(0, 13).bg(BG_ADD).left_bar(3.0, GREEN))
-                .gutter_line_fill(GutterLineFill::line(1).bg(BG_ERR).left_bar(2.0, RED).dot(AMBER).number_color(RED))
+                .gutter_line_fill(GutterLineFill::new(0, 1).bg(BG_ERR).left_bar(2.0, RED).dot(AMBER).number_color(RED))
                 .on_edit(|e: &mut TextEdit| e)
                 .build(&k),
         )
     }
 
+    // TextEdit::new places the caret at the end of SECRET (line 1 is active).
     let mut rt = Runtime::new(TextEdit::new(SECRET), view, (360.0, 140.0), Env::new(true, 1.0));
     let snap_plain = rt.frame_snapshot(0.0).snapshot;
     assert!(!keys_with_prefix(&rt, "gutter-line-fill-").is_empty());
     assert!(!keys_with_prefix(&rt, "code-line-fill-").is_empty());
+    assert!(approx_color(gutter_number_color(&snap_plain, 0), RED));
     assert!(approx_color(gutter_number_color(&snap_plain, 1), RED));
 
     let k = Kit::neutral(true);
-    // Enabling secure mode suppresses BOTH gutter_line_fills (including number_color) and line_fills_include_gutter.
+    // Masked secure mode collapses multiline display to 1 bullet row ("1", active) and suppresses
+    // BOTH gutter_line_fills (including number_color) and line_fills_include_gutter.
     rt.update(|e, _| e.set_secure(true));
     let snap_sec = rt.frame_snapshot(1.0 / 60.0).snapshot;
     assert!(keys_with_prefix(&rt, "gutter-line-fill-").is_empty(), "secure editor must suppress gutter fills");
     assert!(keys_with_prefix(&rt, "code-line-fill-").is_empty(), "secure editor must suppress projected row fills");
-    assert!(approx_color(gutter_number_color(&snap_sec, 1), k.c.text_faint), "secure editor must suppress number_color");
+    assert_eq!(find(&rt, "gutter-numbers").and_then(|e| e.text).as_deref(), Some("1"));
+    assert!(
+        approx_color(gutter_number_color(&snap_sec, 0), k.c.text_base),
+        "masked 1-row secure editor must suppress RED override and keep active-line text_base",
+    );
 
-    // Even when revealed, edit.is_secure() remains true, so suppression stays active.
+    // Revealed secure mode shows both lines ("1\n2") with active caret still on line 1, while
+    // edit.is_secure() remains true so fills and number_color stay suppressed.
     rt.update(|e, _| e.set_revealed(true));
     let snap_rev = rt.frame_snapshot(2.0 / 60.0).snapshot;
     assert!(keys_with_prefix(&rt, "gutter-line-fill-").is_empty());
     assert!(keys_with_prefix(&rt, "code-line-fill-").is_empty());
-    assert!(approx_color(gutter_number_color(&snap_rev, 1), k.c.text_faint));
+    assert_eq!(find(&rt, "gutter-numbers").and_then(|e| e.text).as_deref(), Some("1\n2"));
+    assert!(approx_color(gutter_number_color(&snap_rev, 0), k.c.text_faint), "inactive row 0 uses text_faint");
+    assert!(approx_color(gutter_number_color(&snap_rev, 1), k.c.text_base), "active row 1 uses text_base");
 }

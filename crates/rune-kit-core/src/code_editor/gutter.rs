@@ -26,10 +26,12 @@ use rune::{
 };
 
 pub(crate) use self::caches::{GutterCaches, gutter_caches_slot};
+use self::fills::{
+    build_aligned_gutter_lines, build_gutter_fills, build_gutter_number_spans, resolve_gutter_number_colors,
+};
 pub use self::fills::GutterLineFill;
 pub(super) use self::fills::{
-    ProjectedRowFill, build_aligned_gutter_lines, build_code_pane_row_fills, build_gutter_fills,
-    build_gutter_number_spans, project_line_fills, resolve_gutter_number_colors,
+    ProjectedRowFill, build_code_pane_row_fills, project_display_line_fills, project_line_fills,
 };
 pub(super) use self::plan::{GutterOptions, GutterPlan};
 #[cfg(test)]

@@ -16,7 +16,7 @@ use super::edit::{EditOptions, handle_code_key};
 use super::fold::{FoldMap, resolve_line_starts};
 use super::gutter::{
     EditorGutterSelect, GutterCaches, GutterLineFill, GutterOptions, GutterPlan, ProjectedRowFill, active_line_bg,
-    build_code_pane_row_fills, build_gutter, gutter_caches_slot, project_line_fills,
+    build_code_pane_row_fills, build_gutter, gutter_caches_slot, project_display_line_fills, project_line_fills,
 };
 use super::{CodeEditor, CodeSurfaceOpts};
 use crate::controls::text_input::{editor_input_spec, field_shell, name_field};
@@ -148,7 +148,7 @@ impl CodeEditor {
         let mut pad_x2 = 2.0 * pad_x;
         let mut wrap_pending = false;
         let mut active_line_for_syntax: Option<usize> = None;
-        let plan = if has_plan {
+        let (plan, row_fills) = if has_plan {
             let (display_text, line_count, active_line) = if has_folds {
                 let focus_clamped = if edit.is_composing() {
                     edit.focus.min(edit.text.len())
@@ -205,7 +205,7 @@ impl CodeEditor {
                 line_starts: None,
                 format_numbers: self.surface.line_numbers,
             };
-            if edit.is_secure() {
+            let plan = if edit.is_secure() {
                 GutterPlan::build_with_folds_secure(
                     source_text,
                     &display_text,
@@ -225,15 +225,20 @@ impl CodeEditor {
                     has_folds.then_some(&fold_map),
                     fold_byte_map.as_ref(),
                 )
-            }
+            };
+            let row_fills = if project_line_fills_on {
+                if !has_folds && (edit.has_display_transforms() || edit.preedit().is_some()) {
+                    let display_starts = resolve_line_starts(&display_text, None);
+                    project_display_line_fills(&line_fills, edit, &display_starts, display_text.len(), &plan)
+                } else {
+                    project_line_fills(&line_fills, source_starts.as_deref().unwrap_or(&[]), edit.text.len(), &plan)
+                }
+            } else {
+                Vec::new()
+            };
+            (plan, row_fills)
         } else {
-            GutterPlan::default()
-        };
-
-        let row_fills = if project_line_fills_on {
-            project_line_fills(&line_fills, source_starts.as_deref().unwrap_or(&[]), edit.text.len(), &plan)
-        } else {
-            Vec::new()
+            (GutterPlan::default(), Vec::new())
         };
 
         if let Some(handle) = &self.surface.layout_handle {
