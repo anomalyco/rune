@@ -387,6 +387,87 @@ pub(super) fn check_first_frame_hold(
     }
 }
 
+/// Pure-Rust latch tracking the `pts == 0` first-frame hold lifecycle across initial start,
+/// start/loop seeks, UI frame consumption (`take_frame`), GPU submit (`note_frame_submitted`),
+/// and bounded timeout expiry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FirstFrameLatch {
+    armed: bool,
+    held_since: Option<Instant>,
+    held_frame_id: Option<u64>,
+}
+
+impl FirstFrameLatch {
+    pub(super) const fn new(kind: Kind) -> Self {
+        Self { armed: matches!(kind, Kind::Video), held_since: None, held_frame_id: None }
+    }
+
+    pub(super) fn on_seek(&mut self, at: f64, restart: bool) {
+        self.armed = is_start_seek(at, restart);
+        self.held_since = None;
+        self.held_frame_id = None;
+    }
+
+    pub(super) fn arm(&mut self) {
+        self.armed = true;
+        self.held_since = None;
+        self.held_frame_id = None;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.armed = false;
+        self.held_since = None;
+        self.held_frame_id = None;
+    }
+
+    pub(super) const fn is_holding(&self) -> bool {
+        self.armed && self.held_since.is_some()
+    }
+
+    pub(super) fn on_frame_queued(&mut self, now: Instant) -> bool {
+        if !self.armed {
+            return false;
+        }
+        if self.held_since.is_none() {
+            self.held_since = Some(now);
+        }
+        true
+    }
+
+    pub(super) fn on_frame_taken(&mut self, frame_id: u64, now: Instant) {
+        if self.armed && self.held_since.is_some() {
+            self.held_frame_id = Some(frame_id);
+            self.held_since = Some(now);
+        }
+    }
+
+    pub(super) fn on_frame_submitted(&mut self, frame_id: u64) -> bool {
+        if self.armed && self.held_frame_id.is_some_and(|id| frame_id >= id) {
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) const fn is_awaiting_present(&self, has_latest_frame: bool) -> bool {
+        self.is_holding() && (has_latest_frame || self.held_frame_id.is_some())
+    }
+
+    pub(super) fn poll(&mut self, has_latest_frame: bool, now: Instant) -> FirstFrameHold {
+        let hold = check_first_frame_hold(
+            self.armed,
+            self.held_since,
+            has_latest_frame || self.held_frame_id.is_some(),
+            now,
+        );
+        if hold == FirstFrameHold::Expired {
+            self.clear();
+        }
+        hold
+    }
+}
+
 /// Pure-Rust decision for how the Linux GStreamer worker drives, suppresses, or parks its
 /// pipeline on each loop turn once initial preroll has completed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

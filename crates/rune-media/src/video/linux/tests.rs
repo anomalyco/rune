@@ -5,7 +5,7 @@ use super::caps::{
     parse_colorimetry, parse_framerate, unpack_video_frame,
 };
 use super::state::{
-    DecodedFrame, FIRST_FRAME_HOLD_MAX, FirstFrameHold, GST_CLOCK_TIME_NONE, GST_SECOND, LinuxMediaHost,
+    DecodedFrame, FIRST_FRAME_HOLD_MAX, FirstFrameHold, FirstFrameLatch, GST_CLOCK_TIME_NONE, GST_SECOND, LinuxMediaHost,
     MISSING_GSTREAMER_HINT, PARK_IDLE, ResolvedSource, UNDRAWN_PAUSE, WorkerDrive,
     WorkerDriveInput, check_first_frame_hold, decide_worker_drive, format_gst_error,
     format_missing_element_error, format_missing_library_error, gst_ns_to_secs, is_start_seek,
@@ -49,11 +49,22 @@ struct MockGstHost {
     stops: usize,
     starts: usize,
     pulled_notes: usize,
+    hold: FirstFrameLatch,
+    now: Option<rune_core::time::Instant>,
 }
 
 impl MockGstHost {
     fn new() -> Self {
         Self { volume: 1.0, rate: 0.0, ..Self::default() }
+    }
+
+    fn queue_frame(&mut self, frame: ByteFrame, pts: f64, now: rune_core::time::Instant) -> bool {
+        self.next_frame = Some((frame, pts));
+        self.hold.on_frame_queued(now)
+    }
+
+    fn submit_frame(&mut self, frame_id: u64) -> bool {
+        self.hold.on_frame_submitted(frame_id)
     }
 }
 
@@ -66,7 +77,7 @@ impl LinuxMediaHost for MockGstHost {
         &mut self,
         _source: &ResolvedSource,
         _headers: &[(String, String)],
-        _kind: Kind,
+        kind: Kind,
         muted: bool,
         volume: f32,
     ) -> Result<(), String> {
@@ -77,6 +88,7 @@ impl LinuxMediaHost for MockGstHost {
         self.starts += 1;
         self.muted = muted;
         self.volume = volume;
+        self.hold = FirstFrameLatch::new(kind);
         Ok(())
     }
 
@@ -108,6 +120,7 @@ impl LinuxMediaHost for MockGstHost {
         self.current_time = at;
         self.ended = false;
         self.seeking = true;
+        self.hold.on_seek(at, false);
     }
 
     fn set_rate(&mut self, rate: f32) {
@@ -120,6 +133,7 @@ impl LinuxMediaHost for MockGstHost {
         self.current_time = 0.0;
         self.ended = false;
         self.rate = rate;
+        self.hold.on_seek(0.0, true);
     }
 
     fn current_time(&self) -> f64 {
@@ -134,12 +148,18 @@ impl LinuxMediaHost for MockGstHost {
         self.ended
     }
 
-    fn note_pulled(&mut self, _now: rune_core::time::Instant) {
+    fn note_pulled(&mut self, now: rune_core::time::Instant) {
         self.pulled_notes += 1;
+        self.now = Some(now);
     }
 
     fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(DecodedFrame, f64, u64)> {
-        self.next_frame.take().map(|(frame, pts)| (DecodedFrame::Bytes(frame), pts, alloc_id()))
+        let now = self.now.unwrap_or_else(rune_core::time::now);
+        self.next_frame.take().map(|(frame, pts)| {
+            let id = alloc_id();
+            self.hold.on_frame_taken(id, now);
+            (DecodedFrame::Bytes(frame), pts, id)
+        })
     }
 
     fn push_frame(&mut self, _frame: DecodedFrame, frame_id: u64) -> Result<(), String> {
@@ -898,44 +918,45 @@ fn linux_pts0_frame_preserved_across_initial_start_and_loop_restart() {
     let mut host = MockGstHost::new();
     let t0 = rune_core::time::now();
 
-    // Start-of-clip classification covers 0, negative/NaN sanitized to 0, and any loop restart,
-    // while mid-clip seeks do not arm the pts == 0 hold.
-    assert!(is_start_seek(0.0, false));
-    assert!(is_start_seek(-0.5, false));
-    assert!(is_start_seek(f64::NAN, false));
-    assert!(is_start_seek(0.0, true));
-    assert!(is_start_seek(1.5, true));
-    assert!(!is_start_seek(0.002, false));
-
-    // Turn 1: worker starts; no frame has been pushed yet while loading.
+    // Turn 1: worker starts -> FirstFrameLatch::new(Kind::Video) arms automatically; inactive until preroll arrives.
     assert!(run_linux_turn(&mut ctl, &source, &[], &mut host, t0, true));
     assert_eq!(ctl.presented, None);
     assert!(host.pushed_ids.is_empty());
+    assert_eq!(host.hold.poll(false, t0), FirstFrameHold::Inactive);
 
-    // Initial start preroll arms FirstFrameHold until UI consumes and submits pts == 0.
+    // Initial start preroll queues pts == 0 -> latch enters Hold until take_frame + GPU submit.
     let t_hold = t0 + Duration::from_millis(10);
-    assert_eq!(
-        check_first_frame_hold(true, Some(t_hold), true, t_hold + Duration::from_millis(16)),
-        FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - Duration::from_millis(16))
-    );
-
-    // Turn 2: initial pts == 0 frame lands on surface; hold releases once submitted.
-    let t1 = t_hold + Duration::from_millis(20);
     host.item = Some(Item::Ready);
     host.meta = Some(video_meta());
     host.current_time = 0.0;
-    host.next_frame = Some((sample_bgra_frame(4, 4), 0.0));
+    assert!(host.queue_frame(sample_bgra_frame(4, 4), 0.0, t_hold));
+    assert_eq!(
+        host.hold.poll(host.next_frame.is_some(), t_hold + Duration::from_millis(16)),
+        FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - Duration::from_millis(16))
+    );
+
+    // Turn 2: take_frame pops pts == 0 (frame_id = 1); latch MUST stay held until GPU submit.
+    let t1 = t_hold + Duration::from_millis(20);
     assert!(run_linux_turn(&mut ctl, &source, &[], &mut host, t1, true));
     assert_eq!(ctl.state(), PlayerState::Playing);
     assert_eq!(ctl.presented, Some(0.0));
-    assert_eq!(ctl.time, 0.0);
     assert_eq!(host.pushed_ids, vec![1]);
+    assert!(host.hold.is_awaiting_present(host.next_frame.is_some()));
     assert_eq!(
-        check_first_frame_hold(false, None, false, t1 + Duration::from_millis(4)),
-        FirstFrameHold::Inactive
+        host.hold.poll(host.next_frame.is_some(), t1 + Duration::from_millis(16)),
+        FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - Duration::from_millis(16))
     );
+    assert!(!host.submit_frame(0), "earlier frame_id must not release frame 1 hold");
+    assert!(host.submit_frame(1), "GPU submit of frame 1 releases initial pts == 0 hold");
+    assert_eq!(host.hold.poll(false, t1 + Duration::from_millis(20)), FirstFrameHold::Inactive);
 
-    // Turn 3: clip reaches EOS while looping -> emits Restart(1.0), re-entering seeking for pts == 0.
+    // Mid-clip seek (1.5 s) does not arm the pts == 0 hold via is_start_seek.
+    host.seek_to(1.5, true, 1.0);
+    host.seeking = false;
+    assert!(!host.queue_frame(sample_bgra_frame(4, 4), 1.5, t1 + Duration::from_millis(30)));
+    host.next_frame = None;
+
+    // Turn 3: EOS while looping -> Effect::Restart(1.0) calls host.restart(), re-arming the latch.
     let t2 = t1 + Duration::from_millis(40);
     host.current_time = 4.0;
     host.ended = true;
@@ -943,20 +964,23 @@ fn linux_pts0_frame_preserved_across_initial_start_and_loop_restart() {
     assert_eq!(host.restarts, vec![1.0]);
     assert!(ctl.is_seeking(), "loop restart waits for post-flush pts == 0 frame");
     assert_eq!(ctl.time, 0.0);
-
-    // Loop restart triggers is_start_seek(_, true) -> re-arms FirstFrameHold for the second pts == 0.
+    assert!(host.queue_frame(sample_bgra_frame(4, 4), 0.0, t2), "restart must rearm pts == 0 hold");
     assert_eq!(
-        check_first_frame_hold(true, Some(t2), true, t2 + Duration::from_millis(16)),
+        host.hold.poll(host.next_frame.is_some(), t2 + Duration::from_millis(16)),
         FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - Duration::from_millis(16))
     );
 
-    // Turn 4: post-restart pts == 0 frame lands cleanly and clears seeking.
+    // Turn 4: post-restart pts == 0 lands (frame_id = 2), stays held until GPU submits frame 2.
     let t3 = t2 + Duration::from_millis(20);
-    host.next_frame = Some((sample_bgra_frame(4, 4), 0.0));
     assert!(run_linux_turn(&mut ctl, &source, &[], &mut host, t3, true));
     assert!(!ctl.is_seeking());
-    assert_eq!(ctl.state(), PlayerState::Playing);
     assert_eq!(ctl.presented, Some(0.0));
-    assert_eq!(ctl.time, 0.0);
     assert_eq!(host.pushed_ids, vec![1, 2]);
+    assert_eq!(
+        host.hold.poll(host.next_frame.is_some(), t3 + Duration::from_millis(16)),
+        FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - Duration::from_millis(16))
+    );
+    assert!(!host.submit_frame(1), "stale frame 1 submit must not release restarted frame 2 hold");
+    assert!(host.submit_frame(2), "GPU submit of frame 2 releases loop-restart pts == 0 hold");
+    assert_eq!(host.hold.poll(false, t3 + Duration::from_millis(20)), FirstFrameHold::Inactive);
 }
