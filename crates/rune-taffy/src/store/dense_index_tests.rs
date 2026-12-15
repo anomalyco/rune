@@ -412,7 +412,10 @@ fn key_map_usable_cap_matches_hashbrown_and_shrink_is_idempotent() {
         assert_eq!(inset_map.capacity(), expected, "KeyMap<[f32; 4]>::with_capacity({k})");
     }
     assert_eq!(tables::key_map_usable_cap(usize::MAX), usize::MAX);
-    assert_eq!(tables::key_map_usable_cap(usize::MAX / 8), usize::MAX);
+    assert_eq!(tables::key_map_usable_cap(usize::MAX / 8 + 1), usize::MAX);
+    let max_non_overflow = usize::MAX / 8;
+    let expected_max_non_overflow = (((max_non_overflow * 8) / 7).next_power_of_two() / 8) * 7;
+    assert_eq!(tables::key_map_usable_cap(max_non_overflow), expected_max_non_overflow);
 
     for k in [0usize, 1, 3, 4, 7, 8, 14, 15, 28, 29] {
         // Idle rest shrinks oversized table once to exact usable cap; second call does not reallocate.
