@@ -149,6 +149,7 @@ impl CodeEditor {
         let mut wrap_pending = false;
         let mut active_line_for_syntax: Option<usize> = None;
         let (plan, row_fills) = if has_plan {
+            let mut display_edit_tmp: Option<TextEdit> = None;
             let (display_text, line_count, active_line) = if has_folds {
                 let focus_clamped = if edit.is_composing() {
                     edit.focus.min(edit.text.len())
@@ -166,7 +167,9 @@ impl CodeEditor {
                     if !fold_conceal.is_empty() {
                         tmp.set_concealed(fold_conceal.iter().cloned());
                     }
-                    Cow::Owned(display_text_and_caret(&tmp).0.into_owned())
+                    let text = Cow::Owned(display_text_and_caret(&tmp).0.into_owned());
+                    display_edit_tmp = Some(tmp);
+                    text
                 };
                 (display_text, source_line_count, active_src)
             } else {
@@ -227,9 +230,23 @@ impl CodeEditor {
                 )
             };
             let row_fills = if project_line_fills_on {
-                if !has_folds && (edit.has_display_transforms() || edit.preedit().is_some()) {
+                if edit.has_display_transforms() || edit.preedit().is_some() {
+                    let display_edit: &TextEdit = match &display_edit_tmp {
+                        Some(tmp) => tmp,
+                        None => edit,
+                    };
                     let display_starts = resolve_line_starts(&display_text, None);
-                    project_display_line_fills(&line_fills, edit, &display_starts, display_text.len(), &plan)
+                    let collapsed_src = fold_map
+                        .has_collapsed()
+                        .then(|| (source_starts.as_deref().unwrap_or(&[]), edit.text.len()));
+                    project_display_line_fills(
+                        &line_fills,
+                        display_edit,
+                        &display_starts,
+                        display_text.len(),
+                        collapsed_src,
+                        &plan,
+                    )
                 } else {
                     project_line_fills(&line_fills, source_starts.as_deref().unwrap_or(&[]), edit.text.len(), &plan)
                 }
