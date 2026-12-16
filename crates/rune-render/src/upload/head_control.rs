@@ -11,8 +11,16 @@ use rune_image::{BlockFormat, GpuHeadControl, GpuResidentSlot};
 use crate::Renderer;
 use crate::upload::compressed::{ImageSlotTexture, block_wgpu_format};
 
+mod mip_group;
 #[cfg(any(target_arch = "wasm32", test))]
 mod pinned;
+
+#[cfg(test)]
+pub(crate) use mip_group::MipGroupProbe;
+pub(crate) use mip_group::{
+    OwnedMipGroupControl, OwnedMipGroupLease, checked_block_phys_dims, checked_block_write_layout,
+    checked_rgba_write_layout, max_mip_level_count, validate_block_upload_mips,
+};
 
 /// Tracks `ImageAtlas` IDs whose drawn heads are pinned against background-upload eviction until
 /// the current frame's `queue.submit` completes (or this renderer drops).
@@ -206,6 +214,8 @@ pub(crate) struct ManagedHeadTexture {
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<ManagedHeadTexture>();
+    assert_send_sync::<OwnedMipGroupControl>();
+    assert_send_sync::<OwnedMipGroupLease>();
     assert_send_sync::<PinnedBudgetAtlases>();
 };
 
@@ -428,11 +438,14 @@ impl Renderer {
             let page = &images.pages[index];
             (page.width, page.height)
         };
+        if !format.is_valid() || width == 0 || height == 0 || width.max(height) > self.max_texture_dim {
+            images.clear_page_uploads(index);
+            return false;
+        }
         let (bw, bh) = format.block_dimensions();
-        let native_ok = self.supports_block_format_pub(device, format)
-            && width.is_multiple_of(bw)
-            && height.is_multiple_of(bh)
-            && width.max(height) <= self.max_texture_dim;
+        let native_ok = checked_block_phys_dims(format, width, height, self.max_texture_dim)
+            == Some((width, height))
+            && self.supports_block_format_pub(device, format);
         let target_format = if native_ok {
             block_wgpu_format(format, srgb)
         } else if srgb {
@@ -479,15 +492,24 @@ impl Renderer {
         let force_full = recreated
             || images.pages[index].shared_tail_ref().is_some()
             || images.pages[index].needs_upload_retry();
+        let max_dim = self.max_texture_dim;
         let texture = &self.images[index].as_ref().unwrap().0;
         let uploaded = images.drain_block_tail_uploads(index, force_full, native_ok, |x, y, w, h, bytes| {
+            let Some((copy_w, copy_h, bytes_per_row, rows_per_image)) = (if native_ok {
+                checked_block_write_layout(format, w, h, max_dim, bytes.len())
+                    .filter(|&(pw, ph, _, _)| pw == w && ph == h && x.is_multiple_of(bw) && y.is_multiple_of(bh))
+            } else {
+                checked_rgba_write_layout(w, h, max_dim, bytes.len()).map(|bpr| (w, h, bpr, h))
+            }) else {
+                return;
+            };
+            if x.checked_add(copy_w).is_none_or(|end| end > width)
+                || y.checked_add(copy_h).is_none_or(|end| end > height)
+            {
+                return;
+            }
             #[cfg(any(test, feature = "test-hooks"))]
             crate::upload::worker::note_texture_write();
-            let (bytes_per_row, rows_per_image) = if native_ok {
-                ((w / bw) * 16, h / bh)
-            } else {
-                (w * 4, h)
-            };
             queue.write_texture(
                 rune_gpu::TexelCopyTextureInfo {
                     texture,
@@ -501,7 +523,7 @@ impl Renderer {
                     bytes_per_row: Some(bytes_per_row),
                     rows_per_image: Some(rows_per_image),
                 },
-                rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                rune_gpu::Extent3d { width: copy_w, height: copy_h, depth_or_array_layers: 1 },
             );
         });
         if recreated || uploaded {

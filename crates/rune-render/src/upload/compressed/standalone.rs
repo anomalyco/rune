@@ -5,6 +5,9 @@ use rune_image::pixels::ImageAtlas;
 
 use super::{BlockGpuTexture, ImageSlotTexture, PageTexKind, mip_covers, shared_map, shared_map_mut};
 use crate::Renderer;
+use crate::upload::head_control::{
+    ManagedHeadTexture, checked_rgba_write_layout, max_mip_level_count,
+};
 
 impl Renderer {
     #[allow(clippy::too_many_arguments)]
@@ -366,6 +369,8 @@ impl Renderer {
                 images.clear_page_uploads(index);
                 return false;
             };
+            let max_gpu_mips = max_mip_level_count(base_dims.0, base_dims.1) as usize;
+            let total_mips = total_mips.min(base_mip.saturating_add(max_gpu_mips));
             let Ok(gpu_mips) = u32::try_from(total_mips - base_mip) else {
                 images.clear_page_uploads(index);
                 return false;
@@ -393,7 +398,7 @@ impl Renderer {
                 }
                 ExternalUpload::Unavailable => {
                     let Some(texture) = Self::upload_cpu_standalone_texture(
-                        device, queue, &upload, format, base_mip, base_dims, gpu_mips,
+                        device, queue, &upload, format, base_mip, base_dims, gpu_mips, self.max_texture_dim,
                     ) else {
                         images.clear_page_uploads(index);
                         return false;
@@ -403,28 +408,12 @@ impl Renderer {
             };
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             let Some(texture) = Self::upload_cpu_standalone_texture(
-                device, queue, &upload, format, base_mip, base_dims, gpu_mips,
+                device, queue, &upload, format, base_mip, base_dims, gpu_mips, self.max_texture_dim,
             ) else {
                 images.clear_page_uploads(index);
                 return false;
             };
-            if images.is_gpu_budget_active() {
-                let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-                let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-                let control = crate::upload::head_control::ManagedHeadTexture::new_control(
-                    texture.clone(),
-                    None,
-                    self.device_key.as_u64(),
-                    supports_purgeable,
-                );
-                images.attach_budget_head_control(
-                    meta.source_id,
-                    meta.generation,
-                    logical_bytes,
-                    control,
-                    supports_purgeable,
-                );
-            }
+            let uploaded_tex = images.is_gpu_budget_active().then(|| texture.clone());
             let Some(bound) = self.ensure_shared_standalone_entry(
                 device,
                 images,
@@ -443,6 +432,25 @@ impl Renderer {
                 images.clear_page_uploads(index);
                 return false;
             };
+            if let Some(tex) = uploaded_tex
+                && bound.0 == tex
+            {
+                let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
+                let logical_bytes = crate::residency::texture_logical_bytes(&tex);
+                let control = ManagedHeadTexture::new_control(
+                    tex,
+                    None,
+                    self.device_key.as_u64(),
+                    supports_purgeable,
+                );
+                images.attach_budget_head_control(
+                    meta.source_id,
+                    meta.generation,
+                    logical_bytes,
+                    control,
+                    supports_purgeable,
+                );
+            }
             images.finish_standalone_upload(index, upload);
             bound
         } else {
@@ -472,6 +480,7 @@ impl Renderer {
 
     /// Uploads every required mip `0..gpu_mips` from CPU memory, returning `None` if any mip level
     /// is missing so callers never publish or mark a half-populated texture uploaded.
+    #[allow(clippy::too_many_arguments)]
     fn upload_cpu_standalone_texture(
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
@@ -480,18 +489,30 @@ impl Renderer {
         base_mip: usize,
         base_dims: (u32, u32),
         gpu_mips: u32,
+        max_dim: u32,
     ) -> Option<rune_gpu::Texture> {
-        let mut texture: Option<rune_gpu::Texture> = None;
+        if gpu_mips == 0 || gpu_mips > max_mip_level_count(base_dims.0, base_dims.1) {
+            return None;
+        }
+        let mut levels = Vec::with_capacity(gpu_mips as usize);
         for lv in 0..gpu_mips {
             let (w, h, bytes) = upload.mip(base_mip + lv as usize)?;
-            let tex = texture.get_or_insert_with(|| {
-                Self::standalone_image_texture(device, format, base_dims.0, base_dims.1, gpu_mips)
-            });
+            let exp_w = base_dims.0.checked_shr(lv).unwrap_or(0).max(1);
+            let exp_h = base_dims.1.checked_shr(lv).unwrap_or(0).max(1);
+            if w != exp_w || h != exp_h {
+                return None;
+            }
+            let bytes_per_row = checked_rgba_write_layout(w, h, max_dim, bytes.len())?;
+            levels.push((lv, w, h, bytes_per_row, bytes));
+        }
+        let texture =
+            Self::standalone_image_texture(device, format, base_dims.0, base_dims.1, gpu_mips);
+        for (lv, w, h, bytes_per_row, bytes) in levels {
             #[cfg(any(test, feature = "test-hooks"))]
             crate::upload::worker::note_texture_write();
             queue.write_texture(
                 rune_gpu::TexelCopyTextureInfo {
-                    texture: tex,
+                    texture: &texture,
                     mip_level: lv,
                     origin: rune_gpu::Origin3d::ZERO,
                     aspect: rune_gpu::TextureAspect::All,
@@ -499,13 +520,13 @@ impl Renderer {
                 bytes,
                 rune_gpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(w * 4),
+                    bytes_per_row: Some(bytes_per_row),
                     rows_per_image: Some(h),
                 },
                 rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
         }
-        texture
+        Some(texture)
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

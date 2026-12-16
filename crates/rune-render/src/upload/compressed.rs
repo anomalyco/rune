@@ -4,10 +4,17 @@
 
 mod standalone;
 
+use std::sync::Arc;
+
 use rune_image::pixels::ImageAtlas;
 use rune_image::{BlockFormat, BlockPageMeta};
 
 use crate::Renderer;
+use crate::upload::head_control::{
+    ManagedHeadTexture, OwnedMipGroupControl, OwnedMipGroupLease, checked_block_phys_dims,
+    checked_block_write_layout, checked_rgba_write_layout, max_mip_level_count,
+    validate_block_upload_mips,
+};
 
 /// Image-page GPU texture stored in `Renderer::images`: either solely owned by that page slot
 /// (shelf RGBA8, block tail, single-mip block, or software fallback) or a non-owning shared
@@ -78,6 +85,9 @@ pub(crate) struct BlockImageState {
     pub(crate) bind_gen: u64,
     pub(crate) textures: rune_core::fx::FxHashMap<u64, BlockGpuTexture>,
     pub(crate) standalone_textures: rune_core::fx::FxHashMap<u64, BlockGpuTexture>,
+    /// Shared residency control groups for single-mip owned block heads keyed by `(source_id, generation)`.
+    pub(crate) owned_head_groups:
+        rune_core::fx::FxHashMap<(u64, u64), (Arc<OwnedMipGroupControl>, Arc<OwnedMipGroupLease>)>,
     /// Dirty-page incremental sync cursor matching the last uploaded `ImageAtlas`.
     pub(crate) last_atlas_id: Option<u64>,
     pub(crate) last_full_sync_epoch: u64,
@@ -105,6 +115,7 @@ impl Default for BlockImageState {
             bind_gen: 0,
             textures: rune_core::fx::FxHashMap::default(),
             standalone_textures: rune_core::fx::FxHashMap::default(),
+            owned_head_groups: rune_core::fx::FxHashMap::default(),
             last_atlas_id: None,
             last_full_sync_epoch: 0,
             last_dirty_epoch: 0,
@@ -255,8 +266,8 @@ impl Renderer {
             .page_kinds
             .get_mut(index)
             .and_then(Option::take);
-        if let (Some(kind), Some((source_id, _, generation, alloc_id))) = (old_kind, old_key) {
-            match kind {
+        match (old_kind, old_key) {
+            (Some(kind), Some((source_id, _, generation, alloc_id))) => match kind {
                 PageTexKind::Block => {
                     if let Some(bt) = self.uploads.block_images.textures.get_mut(&source_id)
                         && bt.generation == generation
@@ -281,7 +292,20 @@ impl Renderer {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 PageTexKind::SharedTail(_, _) => {}
+            },
+            (None, Some((source_id, mip_level, generation, _))) => {
+                let group_key = (source_id, generation);
+                if self
+                    .uploads
+                    .block_images
+                    .owned_head_groups
+                    .get(&group_key)
+                    .is_some_and(|(group, _)| group.remove_mip(mip_level))
+                {
+                    self.uploads.block_images.owned_head_groups.remove(&group_key);
+                }
             }
+            _ => {}
         }
         if had {
             self.layers.bump_image_structural_gen_only();
@@ -386,28 +410,34 @@ impl Renderer {
         is_new_append: bool,
         dropped_or_replaced: &mut bool,
     ) -> bool {
-        let (bw, bh) = meta.format.block_dimensions();
-        let phys_base_w = meta.base_size[0].next_multiple_of(bw);
-        let phys_base_h = meta.base_size[1].next_multiple_of(bh);
         let page_w = images.pages[index].width;
         let page_h = images.pages[index].height;
-        let phys_page_w = page_w.next_multiple_of(bw);
-        let phys_page_h = page_h.next_multiple_of(bh);
-
-        let native_ok = self.supports_block_format(device, meta.format)
-            && phys_page_w.max(phys_page_h) <= self.max_texture_dim;
+        if !meta.format.is_valid() || page_w == 0 || page_h == 0 {
+            images.clear_page_uploads(index);
+            return false;
+        }
+        let (bw, bh) = meta.format.block_dimensions();
+        let phys_page = checked_block_phys_dims(meta.format, page_w, page_h, self.max_texture_dim);
+        let phys_base = checked_block_phys_dims(
+            meta.format,
+            meta.base_size[0],
+            meta.base_size[1],
+            self.max_texture_dim,
+        );
+        let native_ok = phys_page.is_some() && self.supports_block_format(device, meta.format);
+        if native_ok
+            && phys_base.is_some_and(|(pbw, pbh)| meta.mip_count > max_mip_level_count(pbw, pbh))
+        {
+            images.clear_page_uploads(index);
+            return false;
+        }
         let target_format = block_wgpu_format(meta.format, meta.srgb);
         let multi_mip_ok = native_ok
-            && phys_base_w.max(phys_base_h) <= self.max_texture_dim
-            && ((meta.base_size[0].is_multiple_of(bw) && meta.base_size[1].is_multiple_of(bh))
-                || meta.mip_count <= 1
-                || all_mip_block_grids_match(
-                    meta.base_size,
-                    [phys_base_w, phys_base_h],
-                    meta.mip_count,
-                    bw,
-                    bh,
-                ));
+            && phys_base.is_some_and(|(pbw, pbh)| {
+                (meta.base_size[0].is_multiple_of(bw) && meta.base_size[1].is_multiple_of(bh))
+                    || meta.mip_count <= 1
+                    || all_mip_block_grids_match(meta.base_size, [pbw, pbh], meta.mip_count, bw, bh)
+            });
 
         let key = (meta.source_id, meta.mip_level, meta.generation, meta.gpu_alloc_id);
 
@@ -465,7 +495,13 @@ impl Renderer {
                     || !mip_covers(bt.base_mip, bt.mip_count, meta.mip_level)
             });
             let (bt_tex, view_mip, prior_replaced) = if need_upload {
-                if !mip_covers(0, meta.mip_count, meta.mip_level) {
+                let Some((phys_base_w, phys_base_h)) = phys_base else {
+                    images.clear_page_uploads(index);
+                    return false;
+                };
+                if !mip_covers(0, meta.mip_count, meta.mip_level)
+                    || meta.mip_count > max_mip_level_count(phys_base_w, phys_base_h)
+                {
                     images.clear_page_uploads(index);
                     return false;
                 }
@@ -473,77 +509,51 @@ impl Renderer {
                     images.request_block_reload(index);
                     return true;
                 };
-                let texture = Self::block_image_texture(
-                    device,
-                    target_format,
-                    phys_base_w,
-                    phys_base_h,
-                    meta.mip_count,
-                );
+                if !validate_block_upload_mips(
+                    &upload, meta.format, phys_base_w, phys_base_h, meta.mip_count, self.max_texture_dim,
+                ) {
+                    images.clear_page_uploads(index);
+                    return false;
+                }
+                let texture = Self::block_image_texture(device, target_format, phys_base_w, phys_base_h, meta.mip_count);
                 for lv in 0..meta.mip_count {
-                    if let Some((virt_w, virt_h, bytes)) = upload.level(lv as usize) {
-                        let pw = virt_w.next_multiple_of(bw);
-                        let ph = virt_h.next_multiple_of(bh);
-                        let row_bytes = (pw / bw) * 16;
-                        let rows = ph / bh;
+                    if let Some((virt_w, virt_h, bytes)) = upload.level(lv as usize)
+                        && let Some((pw, ph, row_bytes, rows)) =
+                            checked_block_write_layout(meta.format, virt_w, virt_h, self.max_texture_dim, bytes.len())
+                    {
                         #[cfg(any(test, feature = "test-hooks"))]
                         crate::upload::worker::note_texture_write();
                         queue.write_texture(
                             rune_gpu::TexelCopyTextureInfo {
-                                texture: &texture,
-                                mip_level: lv,
-                                origin: rune_gpu::Origin3d::ZERO,
+                                texture: &texture, mip_level: lv, origin: rune_gpu::Origin3d::ZERO,
                                 aspect: rune_gpu::TextureAspect::All,
                             },
                             bytes,
                             rune_gpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(row_bytes),
-                                rows_per_image: Some(rows),
+                                offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(rows),
                             },
-                            rune_gpu::Extent3d {
-                                width: pw,
-                                height: ph,
-                                depth_or_array_layers: 1,
-                            },
+                            rune_gpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
                         );
                     }
                 }
-                if rune_image::gpu_budget_active() {
-                    let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-                    let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-                    let control = crate::upload::head_control::ManagedHeadTexture::new_control(
-                        texture.clone(),
-                        None,
-                        self.device_key.as_u64(),
-                        supports_purgeable,
-                    );
-                    images.attach_budget_head_control(
-                        meta.source_id,
-                        meta.generation,
-                        logical_bytes,
-                        control,
-                        supports_purgeable,
-                    );
-                }
+                let uploaded_tex = rune_image::gpu_budget_active().then(|| texture.clone());
                 let Some(bound) = self.ensure_shared_block_entry(
-                    device,
-                    images,
-                    index,
-                    meta.source_id,
-                    meta.mip_level,
-                    texture,
-                    meta.generation,
-                    meta.gpu_alloc_id,
-                    target_format,
-                    0,
-                    meta.mip_count,
-                    false,
-                    dropped_or_replaced,
+                    device, images, index, meta.source_id, meta.mip_level, texture, meta.generation,
+                    meta.gpu_alloc_id, target_format, 0, meta.mip_count, false, dropped_or_replaced,
                 ) else {
                     images.clear_page_uploads(index);
                     return false;
                 };
+                if let Some(tex) = uploaded_tex && bound.0 == tex {
+                    let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
+                    let logical_bytes = crate::residency::texture_logical_bytes(&tex);
+                    let control = ManagedHeadTexture::new_control(
+                        tex, None, self.device_key.as_u64(), supports_purgeable,
+                    );
+                    images.attach_budget_head_control(
+                        meta.source_id, meta.generation, logical_bytes, control, supports_purgeable,
+                    );
+                }
                 images.finish_block_upload(index, upload);
                 bound
             } else {
@@ -571,7 +581,7 @@ impl Renderer {
             return false;
         }
 
-        if native_ok {
+        if let Some((phys_page_w, phys_page_h)) = phys_page && native_ok {
             let same_binding = self.uploads.block_images.keys[index] == Some(key)
                 && self.uploads.block_images.page_kinds[index].is_none()
                 && images.pages[index].dirty.is_none()
@@ -592,47 +602,31 @@ impl Renderer {
                 images.clear_page_uploads(index);
                 return false;
             };
+            let Some((pw, ph, row_bytes, rows)) =
+                checked_block_write_layout(meta.format, page_w, page_h, self.max_texture_dim, bytes.len())
+            else {
+                images.clear_page_uploads(index);
+                return false;
+            };
             let replaced = self.unbind_image_page(index);
             *dropped_or_replaced |= replaced;
-            let texture = Self::block_image_texture(device, target_format, phys_page_w, phys_page_h, 1);
-            let row_bytes = (phys_page_w / bw) * 16;
-            let rows = phys_page_h / bh;
+            let texture = Self::block_image_texture(device, target_format, pw, ph, 1);
             #[cfg(any(test, feature = "test-hooks"))]
             crate::upload::worker::note_texture_write();
             queue.write_texture(
                 rune_gpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: rune_gpu::Origin3d::ZERO,
+                    texture: &texture, mip_level: 0, origin: rune_gpu::Origin3d::ZERO,
                     aspect: rune_gpu::TextureAspect::All,
                 },
                 bytes,
                 rune_gpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row_bytes),
-                    rows_per_image: Some(rows),
+                    offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(rows),
                 },
-                rune_gpu::Extent3d {
-                    width: phys_page_w,
-                    height: phys_page_h,
-                    depth_or_array_layers: 1,
-                },
+                rune_gpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
             );
             if rune_image::gpu_budget_active() {
-                let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-                let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-                let control = crate::upload::head_control::ManagedHeadTexture::new_control(
-                    texture.clone(),
-                    None,
-                    self.device_key.as_u64(),
-                    supports_purgeable,
-                );
-                images.attach_budget_head_control(
-                    meta.source_id,
-                    meta.generation,
-                    logical_bytes,
-                    control,
-                    supports_purgeable,
+                self.attach_owned_mip_head_control(
+                    device, images, meta.source_id, meta.generation, meta.mip_level, texture.clone(),
                 );
             }
             let bind = Self::image_bind_group_mip(
@@ -685,6 +679,10 @@ impl Renderer {
             images.clear_page_uploads(index);
             return false;
         };
+        let Some(bytes_per_row) = checked_rgba_write_layout(w, h, self.max_texture_dim, rgba.len()) else {
+            images.clear_page_uploads(index);
+            return false;
+        };
         let replaced = self.unbind_image_page(index);
         *dropped_or_replaced |= replaced;
         let texture = if meta.srgb {
@@ -696,16 +694,12 @@ impl Renderer {
         crate::upload::worker::note_texture_write();
         queue.write_texture(
             rune_gpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: rune_gpu::Origin3d::ZERO,
+                texture: &texture, mip_level: 0, origin: rune_gpu::Origin3d::ZERO,
                 aspect: rune_gpu::TextureAspect::All,
             },
             &rgba,
             rune_gpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
+                offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h),
             },
             rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );

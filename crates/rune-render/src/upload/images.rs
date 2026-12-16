@@ -60,6 +60,7 @@ impl Renderer {
             self.uploads.block_images.mip_levels.clear();
             self.uploads.block_images.textures.clear();
             self.uploads.block_images.standalone_textures.clear();
+            self.uploads.block_images.owned_head_groups.clear();
             self.uploads.block_images.keys.clear();
             self.uploads.block_images.page_kinds.clear();
             self.uploads.block_images.page_rings.clear();
@@ -429,6 +430,7 @@ impl Renderer {
         let had_slots = !self.images.is_empty()
             || !self.uploads.block_images.textures.is_empty()
             || !self.uploads.block_images.standalone_textures.is_empty()
+            || !self.uploads.block_images.owned_head_groups.is_empty()
             || !self.uploads.block_images.page_rings.is_empty();
         if had_slots || had {
             self.images.clear();
@@ -438,6 +440,7 @@ impl Renderer {
             self.uploads.block_images.page_rings.clear();
             self.uploads.block_images.textures.clear();
             self.uploads.block_images.standalone_textures.clear();
+            self.uploads.block_images.owned_head_groups.clear();
             self.uploads.block_images.retry_pages.clear();
             self.uploads.block_images.needs_full_sync = true;
             self.layers.clear_images();
