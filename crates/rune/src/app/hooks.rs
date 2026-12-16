@@ -3,28 +3,7 @@
 use super::options::app_setters;
 use super::*;
 
-/// Decision returned by [`App::on_close_request`] and
-/// [`WindowSpec::on_close_request`](crate::WindowSpec::on_close_request) when a native window
-/// receives a close request (`WindowEvent::CloseRequested`).
-///
-/// ```no_run
-/// use rune::{App, AppSpec, CloseResponse, el};
-///
-/// let spec = AppSpec::new("Draft", (480.0, 320.0), || true, |_, _| el());
-/// App::new(spec)
-///     .on_close_request(|dirty, _| if *dirty { CloseResponse::Defer } else { CloseResponse::Close })
-///     .run();
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseResponse {
-    /// Proceed with closing the window as usual (running [`App::on_close`], and finishing or
-    /// hiding the window according to [`App::keep_running`]).
-    Close,
-    /// Keep the window open and commit any state or [`Tx`] changes made in the hook. Close the
-    /// window later with [`Tx::close_window`], [`AppHandle::close`], or
-    /// [`WindowHandle::close`](crate::WindowHandle::close).
-    Defer,
-}
+pub use rune_el::runtime_pods::app::CloseResponse;
 
 /// Stored hooks for [`App::turn_scope`] or [`App::turn_scope_with_key`].
 pub(crate) enum TurnScope<S> {

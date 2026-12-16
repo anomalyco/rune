@@ -2,45 +2,7 @@
 
 use super::WindowOptions;
 
-/// Controls whether Rune adds interior pointer resize bands inside a window's edges when the
-/// Wayland compositor draws server-side decorations (`DecorationMode::Server`).
-///
-/// Configure per window with [`App::resize_edges`](crate::App::resize_edges),
-/// [`WindowSpec::resize_edges`](crate::WindowSpec::resize_edges), or
-/// [`WindowOptions::resize_edges`](crate::WindowOptions::resize_edges). Defaults to
-/// [`ResizeEdges::Auto`].
-///
-/// Interior resize bands are always skipped when the window is full screen, maximized,
-/// non-resizable, borderless, or already using Rune's own client-side frame. Unlike Rune's
-/// own client-side frame edges, server-decoration resize bands stay outside modal scope so a
-/// press near a window edge while a modal is open dismisses the modal instead of resizing.
-///
-/// Ignored on macOS, Windows, X11, Wayland `DecorationMode::Client`, iOS, Android, and web.
-///
-/// ```no_run
-/// use rune::{App, AppSpec, ResizeEdges, el};
-///
-/// App::new(AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
-///     .resize_edges(ResizeEdges::Never)
-///     .run();
-/// ```
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ResizeEdges {
-    /// Framework default: enable interior resize bands (including on tiled sides) on Wayland
-    /// `DecorationMode::Server` compositors that draw a frame without exterior grab borders
-    /// (currently niri, detected via `NIRI_SOCKET` or `XDG_CURRENT_DESKTOP` containing `niri`),
-    /// while leaving compositors with outer grab handles (such as KWin and labwc) untouched so
-    /// edge-flush controls and scrollbars keep their hits.
-    #[default]
-    Auto,
-    /// Always add interior resize bands on resizable, non-maximized, non-full-screen Wayland
-    /// `DecorationMode::Server` windows, regardless of compositor.
-    Always,
-    /// Never add Rune's interior resize bands in `DecorationMode::Server`, for apps that draw
-    /// their own `.window_resize()` edges.
-    Never,
-}
+pub use rune_el::runtime_pods::window::ResizeEdges;
 
 impl WindowOptions {
     /// Sets the interior resize-edge policy for Wayland `DecorationMode::Server` windows,
