@@ -12,7 +12,9 @@ use std::rc::Rc;
 
 use rune_objc::{AnyObject, Retained, msg_send, objc_bool};
 
-use crate::system_material::{MaterialDraw, PresentFlag, live};
+use crate::system_material::{
+    DeferredTxFlush, DeferredTxFlushEffect, DeferredTxFlushEvent, MaterialDraw, PresentFlag, live,
+};
 
 #[inline]
 fn metal_layer(surface: &rune_gpu::Surface<'_>) -> Option<Retained<AnyObject>> {
@@ -27,6 +29,7 @@ pub(crate) struct Materials {
     flag: Rc<Cell<PresentFlag>>,
     metal: Option<Retained<AnyObject>>,
     live_end: Option<Retained<AnyObject>>,
+    tx_flush: DeferredTxFlush,
 }
 
 impl Materials {
@@ -36,6 +39,7 @@ impl Materials {
             flag: Rc::default(),
             metal: None,
             live_end: None,
+            tx_flush: DeferredTxFlush::Idle,
         }
     }
 
@@ -52,6 +56,47 @@ impl Materials {
     #[inline(always)]
     pub(crate) fn requires_sync(&self) -> bool {
         self.flag.get().written()
+    }
+
+    #[inline(always)]
+    pub(crate) fn requires_quiet_sync(
+        &self,
+        _draws: &[MaterialDraw],
+        _scale: f32,
+        ignore_live_resize: bool,
+    ) -> bool {
+        if ignore_live_resize {
+            self.flag.get().has_non_live_window_transaction()
+        } else {
+            self.flag.get().written()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_frame_presented(
+        &mut self,
+        transactional: bool,
+        resizing: bool,
+        launch_waiting: bool,
+    ) {
+        let _ = self.tx_flush.step(DeferredTxFlushEvent::Presented {
+            transactional,
+            resizing,
+            launch_waiting,
+        });
+    }
+
+    #[inline]
+    pub(crate) fn reset_tx_flush(&mut self) {
+        let _ = self.tx_flush.step(DeferredTxFlushEvent::Reset);
+    }
+
+    #[inline]
+    pub(crate) fn flush_pending_turn_transaction(&mut self) {
+        if self.tx_flush.step(DeferredTxFlushEvent::TurnEnding) == Some(DeferredTxFlushEffect::Flush)
+        {
+            crate::platform::macos::flush_present_transaction();
+        }
     }
 
     #[inline(always)]

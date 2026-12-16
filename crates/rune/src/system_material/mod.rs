@@ -392,6 +392,35 @@ pub(crate) fn materials_require_sync(
     mode == Mode::Unsynced || !has_host || static_frames < STATIC_SETTLE_FRAMES
 }
 
+/// Quiet-path companion to [`materials_require_sync`] for `Gate::QuietTimer` / `quiet_tick`.
+/// When `ignore_live_resize` is `false`, delegates to [`materials_require_sync`]. When `true`
+/// (non-resize ticks during macOS live resize), ignores `PresentFlag::live` alone while still
+/// requiring a synchronous draw for non-live window transactions, `Mode::Unsynced`, pending
+/// unmount hides, missing host views, or any mismatch against the current draws.
+#[cfg_attr(not(any(test, all(target_os = "macos", feature = "desktop-shell"))), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn materials_require_quiet_sync(
+    mode: Mode,
+    active: bool,
+    has_host: bool,
+    has_shown: bool,
+    static_frames: u8,
+    flag: PresentFlag,
+    draws_match: bool,
+    ignore_live_resize: bool,
+) -> bool {
+    if !ignore_live_resize {
+        return materials_require_sync(mode, active, has_host, has_shown, static_frames, flag);
+    }
+    if flag.has_non_live_window_transaction() {
+        return true;
+    }
+    if !active {
+        return has_shown;
+    }
+    mode == Mode::Unsynced || !has_host || !draws_match
+}
+
 /// The Metal layer's `presentsWithTransaction`, which native materials, a moving window frame,
 /// a live resize, a synchronous non-live resize (such as macOS zoom / un-zoom animations), and a
 /// newly created window's order-in launch frame all need. One owner, so none turns it off under
@@ -414,6 +443,12 @@ impl PresentFlag {
     /// Whether the layer presents with transactions.
     pub(crate) fn written(&self) -> bool {
         self.written
+    }
+
+    /// Whether a non-live-resize window transaction owner (`moving`, `launch`, or `sync_resize`)
+    /// currently holds `presentsWithTransaction` open.
+    pub(crate) fn has_non_live_window_transaction(&self) -> bool {
+        self.moving || self.launch || self.sync_resize
     }
 
     /// A window frame animation started or stopped. The value to write, when it changed.
@@ -480,6 +515,67 @@ impl PresentFlag {
             || self.launch
             || self.sync_resize;
         (on != self.written).then(|| { self.written = on; on })
+    }
+}
+
+/// Deferred end-of-turn `CATransaction::flush` state for non-resize transactional presents on macOS.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DeferredTxFlush {
+    #[default]
+    Idle,
+    Armed,
+}
+
+/// Lifecycle inputs driving [`DeferredTxFlush::step`].
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredTxFlushEvent {
+    Presented {
+        transactional: bool,
+        resizing: bool,
+        launch_waiting: bool,
+    },
+    TurnEnding,
+    Reset,
+}
+
+/// Side effect returned by [`DeferredTxFlush::step`].
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredTxFlushEffect {
+    Flush,
+}
+
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+impl DeferredTxFlush {
+    pub(crate) fn step(&mut self, event: DeferredTxFlushEvent) -> Option<DeferredTxFlushEffect> {
+        match (*self, event) {
+            (_, DeferredTxFlushEvent::Reset) => {
+                *self = Self::Idle;
+                None
+            }
+            (
+                _,
+                DeferredTxFlushEvent::Presented {
+                    transactional,
+                    resizing,
+                    launch_waiting,
+                },
+            ) => {
+                if transactional && !resizing && !launch_waiting {
+                    *self = Self::Armed;
+                } else if resizing || launch_waiting {
+                    *self = Self::Idle;
+                }
+                None
+            }
+            (Self::Armed, DeferredTxFlushEvent::TurnEnding) => {
+                *self = Self::Idle;
+                Some(DeferredTxFlushEffect::Flush)
+            }
+            (Self::Idle, DeferredTxFlushEvent::TurnEnding) => None,
+        }
     }
 }
 

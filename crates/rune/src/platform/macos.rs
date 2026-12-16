@@ -66,9 +66,9 @@ pub(crate) use presentation::Prewarm;
 pub(crate) use surface::layer_occluded;
 pub(crate) use surface::{
     PresumeShown, apply_wide_color_layer, disable_layer_actions, flush_launch_transaction,
-    has_metal_device, launching, pin_contents, pin_contents_top_left, present_with_transaction,
-    set_contents_gravity, set_drawable_size, set_layer_contents_gravity, surface_occluded,
-    sync_contents_scale, window_occluded,
+    flush_present_transaction, has_metal_device, launching, pin_contents, pin_contents_top_left,
+    present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity,
+    surface_occluded, sync_contents_scale, window_occluded,
 };
 use geometry::{overlay_rect_on, overlay_rect_on_sized_with, rune_screen_id};
 use presence::Presence;

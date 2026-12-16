@@ -329,6 +329,22 @@ impl DotCycleLayers {
         self.flag.get().written()
     }
 
+    /// Quiet-path companion to [`Self::requires_sync`]: when `ignore_live_resize` is `true`,
+    /// ignores `PresentFlag::live` alone while still forcing sync on non-live window transactions
+    /// or any mismatch against `draws`.
+    pub(crate) fn requires_quiet_sync(
+        &self,
+        draws: &[HostDotCycleDraw],
+        scale: f32,
+        color: DotCycleColorConfig,
+        ignore_live_resize: bool,
+    ) -> bool {
+        if !ignore_live_resize {
+            return self.requires_sync();
+        }
+        self.flag.get().has_non_live_window_transaction() || !self.matches(draws, scale, color)
+    }
+
     /// Reconciles `CAMetalLayer.presentsWithTransaction` after a frame build so any spinner
     /// layer creation, geometry/clip update, or fallback removal commits in the exact same
     /// `CATransaction` as the Metal drawable. Returns `true` when transactions flipped off -> on.

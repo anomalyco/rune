@@ -32,6 +32,28 @@ pub(super) fn quiet_gate_runtime_eligible(rt: &crate::runtime::RuntimeCore) -> b
         && !rt.has_pending_after_presented()
 }
 
+/// Pure surface-geometry and backing-scale agreement check used by
+/// [`WindowFrame::quiet_surface_matches_window`] to fail closed when the live window size or
+/// backing scale diverges from the configured swapchain or runtime viewport.
+#[inline]
+pub(super) fn quiet_surface_matches_geometry(
+    minimized: bool,
+    inner_size: (u32, u32),
+    config_size: (u32, u32),
+    surface_ok: bool,
+    max_dim: u32,
+    window_scale: f32,
+    runtime_scale: f32,
+) -> bool {
+    surface_ok
+        && inner_size == config_size
+        && super::prepare_window_acquire(minimized, inner_size, config_size, surface_ok, max_dim)
+            == super::AcquirePrep::Ready
+        && window_scale.is_finite()
+        && runtime_scale.is_finite()
+        && (window_scale - runtime_scale).abs() <= f32::EPSILON
+}
+
 /// Snapshots the live surface identity and pixel-affecting surface state owned by `win`.
 #[inline]
 pub(super) fn presented_surface(win: &Win, corners: f32) -> PresentedSurface {
@@ -199,6 +221,57 @@ impl Host {
 }
 
 impl WindowFrame<'_> {
+    /// Fails closed if the live window extent or backing scale no longer matches the configured
+    /// swapchain and runtime scale.
+    pub(super) fn quiet_surface_matches_window(&self, win: &Win) -> bool {
+        let Some((gpu, _)) = self.host.gpu.as_ref() else {
+            return false;
+        };
+        let inner = win.window.inner_size();
+        let scale = win.window.scale_factor() as f32;
+        quiet_surface_matches_geometry(
+            win.minimized(),
+            (inner.width, inner.height),
+            (win.config.width, win.config.height),
+            win.surface_ok,
+            crate::window::surface::max_surface_dim(Some(gpu)),
+            scale,
+            self.host.app.rt().window_scale(),
+        )
+    }
+
+    /// Quiet-path macOS native blocking check: ignores `PresentFlag::live` alone during non-resize
+    /// ticks inside a live resize while keeping `PresumeShown`, non-live window transactions, and
+    /// any unsettled or mismatched native materials/views/dot-cycles blocking.
+    #[cfg(target_os = "macos")]
+    pub(super) fn macos_quiet_native_blocking(&self, win: &Win) -> bool {
+        let ignore_live_resize = self.state.live_resize && !self.resizing;
+        let rt = self.host.app.rt();
+        let (draws, scale) = crate::system_material::present_draws(rt);
+        let (nv_draws, _) = crate::native_view::present_draws(rt);
+        let dc_draws = rt.paint.host_dot_cycles();
+        let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
+            color_space: self.host.macos_window.color_space,
+            wide_color: crate::window::is_wide_color_config(&win.config),
+        };
+        macos_native_blocking(
+            self.state.shown.is_some(),
+            win.native
+                .materials
+                .requires_quiet_sync(draws, scale, ignore_live_resize)
+                || win
+                    .native
+                    .native_views
+                    .requires_quiet_sync(nv_draws, scale, ignore_live_resize)
+                || win.native.dot_cycles.requires_quiet_sync(
+                    dc_draws,
+                    scale,
+                    dc_color,
+                    ignore_live_resize,
+                ),
+        )
+    }
+
     /// A quiet result cannot satisfy a native repaint or reveal. X11 can coalesce an
     /// expose into any requested redraw, including a timer wake.
     pub(super) fn may_skip_native_present(&self, _win: &Win) -> bool {
@@ -236,7 +309,8 @@ impl WindowFrame<'_> {
         };
         let rt = self.host.app.rt();
         let base_ok = !hidden
-            && !live_resize
+            && !self.resizing
+            && (!live_resize || self.quiet_surface_matches_window(l))
             && Presented::is_valid(&l.presented)
             && !self.host.app.compositor_animating()
             && !self.host.app.compositor_draws_own()
@@ -286,7 +360,10 @@ impl WindowFrame<'_> {
             return false;
         };
         let origin = self.state.quiet_origin.unwrap_or(QuietOrigin::Timer);
-        if !self.may_skip_native_present(l) {
+        if self.resizing
+            || (self.state.live_resize && !self.quiet_surface_matches_window(l))
+            || !self.may_skip_native_present(l)
+        {
             return false;
         }
         let surface = presented_surface(l, self.state.corners);
@@ -306,12 +383,7 @@ impl WindowFrame<'_> {
             return false;
         }
         #[cfg(target_os = "macos")]
-        if macos_native_blocking(
-            self.state.shown.is_some(),
-            l.native.materials.requires_sync()
-                || l.native.native_views.requires_sync()
-                || l.native.dot_cycles.requires_sync(),
-        ) {
+        if self.macos_quiet_native_blocking(l) {
             return false;
         }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

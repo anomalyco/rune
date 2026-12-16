@@ -25,6 +25,7 @@ struct NativeViewMacHooks {
     has_hosted_first_responder: fn(&dyn Any) -> bool,
     schedule_reclaim_on_rune_press: fn(&dyn Any),
     requires_sync: fn(&dyn Any) -> bool,
+    requires_quiet_sync: fn(&dyn Any, &[NativeViewDraw], f32, bool) -> bool,
     presents_plainly: fn(&dyn Any) -> bool,
     update_draws: fn(
         &mut dyn Any,
@@ -84,6 +85,15 @@ fn schedule_reclaim_on_rune_press_impl(inner: &dyn Any) {
 
 fn requires_sync_impl(inner: &dyn Any) -> bool {
     downcast_ref(inner).requires_sync()
+}
+
+fn requires_quiet_sync_impl(
+    inner: &dyn Any,
+    draws: &[NativeViewDraw],
+    scale: f32,
+    ignore_live_resize: bool,
+) -> bool {
+    downcast_ref(inner).requires_quiet_sync(draws, scale, ignore_live_resize)
 }
 
 fn presents_plainly_impl(inner: &dyn Any) -> bool {
@@ -148,6 +158,7 @@ fn register_native_views_cold() {
         has_hosted_first_responder: has_hosted_first_responder_impl,
         schedule_reclaim_on_rune_press: schedule_reclaim_on_rune_press_impl,
         requires_sync: requires_sync_impl,
+        requires_quiet_sync: requires_quiet_sync_impl,
         presents_plainly: presents_plainly_impl,
         update_draws: update_draws_impl,
         present: present_impl,
@@ -229,6 +240,23 @@ impl NativeViews {
             return self.flag.get().written();
         };
         (h.requires_sync)(inner)
+    }
+
+    pub(crate) fn requires_quiet_sync(
+        &self,
+        draws: &[NativeViewDraw],
+        scale: f32,
+        ignore_live_resize: bool,
+    ) -> bool {
+        let slot = self.inner.borrow();
+        let (Some(inner), Some(h)) = (slot.as_deref(), MAC_NATIVE_VIEW_HOOK.get()) else {
+            return if ignore_live_resize {
+                self.flag.get().has_non_live_window_transaction() || !draws.is_empty()
+            } else {
+                self.flag.get().written()
+            };
+        };
+        (h.requires_quiet_sync)(inner, draws, scale, ignore_live_resize)
     }
 
     pub(crate) fn presents_plainly(&self) -> bool {

@@ -317,6 +317,12 @@ impl WindowFrame<'_> {
             .win
             .as_mut()
             .and_then(|l| l.timer_frame.take_quiet_origin());
+        #[cfg(target_os = "macos")]
+        let _ = native_blocking;
+        #[cfg(target_os = "macos")]
+        let quiet_native_blocking = self.host.win.as_ref().is_some_and(|l| self.macos_quiet_native_blocking(l));
+        #[cfg(not(target_os = "macos"))]
+        let quiet_native_blocking = native_blocking;
         // Only a timer or proven resting producer-only app invalidation woke the window, or an
         // untouched `DisplayTick` arrived with no new input/app work: step before acquiring a
         // drawable so an unchanged frame (0 px movement) never calls `nextDrawable()` or presents
@@ -328,7 +334,7 @@ impl WindowFrame<'_> {
             tracing,
             window_frame_pending,
             frame_moving,
-            native_blocking,
+            quiet_native_blocking,
             app_wake_pending,
             urgent_admitted,
         );
@@ -345,10 +351,11 @@ impl WindowFrame<'_> {
                         && !app_wake_pending
                         && !urgent_admitted
                         && !hidden
-                        && !live_resize
+                        && !self.resizing
+                        && (!live_resize || self.quiet_surface_matches_window(l))
                         && !tracing
                         && !virtual_clock
-                        && !native_blocking
+                        && !quiet_native_blocking
                         && l.surface_ok
                         && l.swap_generation() != 0
                         && Presented::has_shown(&l.presented)
@@ -381,7 +388,7 @@ impl WindowFrame<'_> {
                 else if self.host.app.rt().virtual_fill_sole_pending() { QuietTick::SoleVirtualFill }
                 else { QuietTick::Active };
             #[cfg(target_os = "macos")]
-            l.set_live_resize(false);
+            if !self.state.live_resize { l.set_live_resize(false); }
             l.backoff_step(BackoffEvent::Lapsed);
             #[cfg(target_os = "macos")]
             {
@@ -450,7 +457,8 @@ impl WindowFrame<'_> {
         self.host.frame_reports.latch_input();
         let now = crate::time::now();
         self.state.now = Some(now);
-        self.host.app.rt_mut().host.window_resting = true;
+        self.host.app.rt_mut().host.window_resting = !self.state.live_resize
+            && !self.host.window_motion_moving() && !self.host.window_motion_pending();
         let at = self.state.target.unwrap_or(now);
         #[cfg(target_os = "macos")]
         {
@@ -530,7 +538,10 @@ impl WindowFrame<'_> {
             return false;
         };
         let surface = quiet_app::presented_surface(l, self.state.corners);
-        if !l.surface_ok || surface.swap == 0 || !self.may_skip_native_present(l) {
+        if !l.surface_ok || surface.swap == 0 || self.resizing
+            || (self.state.live_resize && !self.quiet_surface_matches_window(l))
+            || !self.may_skip_native_present(l)
+        {
             return false;
         }
         #[cfg(any(x11, target_os = "windows"))]
@@ -542,12 +553,7 @@ impl WindowFrame<'_> {
             return false;
         }
         #[cfg(target_os = "macos")]
-        if macos_native_blocking(
-            self.state.shown.is_some(),
-            l.native.materials.requires_sync()
-                || l.native.native_views.requires_sync()
-                || l.native.dot_cycles.requires_sync(),
-        ) {
+        if self.macos_quiet_native_blocking(l) {
             return false;
         }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -687,15 +693,16 @@ impl WindowFrame<'_> {
         self.state.now = None;
         // It draws: the link starts, and still says draw at once.
         #[cfg(target_os = "macos")]
-        if self.state.deferred
-            && let Some(l) = self.host.win.as_mut()
-            && l.native.pacing.is_some()
-        {
-            let _dl = StageGuard::enter(FrameStage::DisplayLink);
-            crate::platform::display_link::DisplayLink::start_deferred_slot(
-                &mut l.native.pacing,
-                &l.window,
-            );
+        if let Some(l) = self.host.win.as_mut() {
+            let live = crate::platform::macos::in_live_resize(&l.window);
+            l.set_live_resize(macos_live_resize_transaction(self.state.hidden, live));
+            if self.state.deferred && l.native.pacing.is_some() {
+                let _dl = StageGuard::enter(FrameStage::DisplayLink);
+                crate::platform::display_link::DisplayLink::start_deferred_slot(
+                    &mut l.native.pacing,
+                    &l.window,
+                );
+            }
         }
         #[cfg(target_os = "windows")]
         if let Some(l) = self.host.win.as_mut() {

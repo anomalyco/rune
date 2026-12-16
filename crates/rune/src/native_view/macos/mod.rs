@@ -198,6 +198,26 @@ impl NativeViewsInner {
             || self.static_frames < STATIC_SETTLE_FRAMES
     }
 
+    pub(crate) fn requires_quiet_sync(
+        &self,
+        draws: &[NativeViewDraw],
+        scale: f32,
+        ignore_live_resize: bool,
+    ) -> bool {
+        if !ignore_live_resize {
+            return self.requires_sync();
+        }
+        if self.flag.get().has_non_live_window_transaction() {
+            return true;
+        }
+        if !self.active {
+            return !self.shown.is_empty() || !draws.is_empty();
+        }
+        (self.host.is_none() && self.under_host.is_none())
+            || !shown_matches_draws(&self.shown, draws, scale)
+            || self.needs_reparent_or_prune(draws)
+    }
+
     /// Whether `present` would be a pure pass-through with no native views to update and no active
     /// `CATransaction` presentation flag.
     pub(crate) fn presents_plainly(&self) -> bool {
