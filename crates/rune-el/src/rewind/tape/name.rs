@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 
-use zeroize::Zeroize;
+use rune_core::wipe::wipe;
 
 /// High-two-bit domain tags on [`StableKey::primary`]:
 /// - `00`: path-hashed stable element key (62-bit primary + 64-bit independent secondary = 126 bits)
@@ -185,12 +185,12 @@ impl TapeName {
     #[doc(hidden)] pub fn from_dyn(mut s: String) -> Self {
         if s.is_empty() {
             if s.capacity() > 0 {
-                s.zeroize();
+                wipe(&mut s);
             }
             Self::EMPTY
         } else if s.capacity() != s.len() {
             let boxed: Box<str> = Box::from(s.as_str());
-            s.zeroize();
+            wipe(&mut s);
             Self::Dyn(boxed)
         } else {
             Self::Dyn(s.into_boxed_str())
@@ -219,7 +219,7 @@ impl TapeName {
     #[doc(hidden)] pub fn zeroize_and_clear(&mut self) {
         if let Self::Dyn(boxed) = std::mem::replace(self, Self::EMPTY) {
             let mut s = String::from(boxed);
-            s.zeroize();
+            wipe(&mut s);
         }
     }
 }

@@ -1,5 +1,5 @@
 //! Physical input is queued with its logical fallback, so a preceding click can claim it.
-use zeroize::Zeroize;
+use rune_core::wipe::wipe;
 
 use crate::{Mods, PhysicalKeyCode};
 
@@ -55,7 +55,7 @@ pub enum PhysicalInput {
 
 impl Drop for PhysicalInput {
     fn drop(&mut self) {
-        if let Self::Key { text: Some(text), .. } = self { text.zeroize(); }
+        if let Self::Key { text: Some(text), .. } = self { wipe(text); }
     }
 }
 
