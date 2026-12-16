@@ -74,29 +74,47 @@ pub fn write_bounded(
     if payload.is_empty() {
         return WriteOutcome::Complete;
     }
-    let deadline = driver.now() + timeout;
+    if timeout.is_zero() {
+        return if driver.cancelled() { WriteOutcome::Cancelled } else { WriteOutcome::TimedOut };
+    }
+    let start = driver.now();
+    let deadline = start.checked_add(timeout);
     let mut offset = 0usize;
     while offset < payload.len() {
         if driver.cancelled() {
             return WriteOutcome::Cancelled;
         }
-        let now = driver.now();
-        if now >= deadline {
-            return WriteOutcome::TimedOut;
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-        match driver.poll_writable(timeout_ms) {
-            Poll::Writable => match driver.write(&payload[offset..]) {
-                Write::Bytes(0) => return WriteOutcome::Error,
-                Write::Bytes(n) => offset = offset.saturating_add(n),
-                Write::WouldBlock | Write::Interrupted => {}
-                Write::BrokenPipe => return WriteOutcome::PeerClosed,
-                Write::Error => return WriteOutcome::Error,
-            },
+        let poll_ms = match deadline {
+            Some(dl) => {
+                let now = driver.now();
+                if now >= dl {
+                    return WriteOutcome::TimedOut;
+                }
+                crate::pipe::timeout_ms(dl.saturating_duration_since(now))
+            }
+            None => i32::MAX,
+        };
+        match driver.poll_writable(poll_ms) {
+            Poll::Writable => {
+                let rem_slice = &payload[offset..];
+                match driver.write(rem_slice) {
+                    Write::Bytes(0) => return WriteOutcome::Error,
+                    Write::Bytes(n) if n > rem_slice.len() => return WriteOutcome::Error,
+                    Write::Bytes(n) => offset += n,
+                    Write::WouldBlock | Write::Interrupted => {}
+                    Write::BrokenPipe => return WriteOutcome::PeerClosed,
+                    Write::Error => return WriteOutcome::Error,
+                }
+            }
             Poll::PeerClosed => return WriteOutcome::PeerClosed,
             Poll::Cancelled => return WriteOutcome::Cancelled,
-            Poll::TimedOut => return WriteOutcome::TimedOut,
+            Poll::TimedOut => {
+                if let Some(dl) = deadline
+                    && (poll_ms < i32::MAX || driver.now() >= dl)
+                {
+                    return WriteOutcome::TimedOut;
+                }
+            }
             Poll::Interrupted => {}
             Poll::Error => return WriteOutcome::Error,
         }

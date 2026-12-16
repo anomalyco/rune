@@ -477,3 +477,44 @@ fn drag_item_url_and_url_with_title_validate_and_track_non_empty() {
     assert_eq!(bad.url_str(), None);
     assert_eq!(bad.url_title(), None);
 }
+
+#[test]
+fn promise_name_guards_unicode_whitespace_superscripts_and_post_truncation_reserved() {
+    use super::promise::sanitize_promise_name as sanitize;
+
+    // Trailing Unicode whitespace before the extension dot still matches reserved stems.
+    assert_eq!(sanitize("con\u{00A0}.txt"), "_con\u{00A0}.txt");
+    assert_eq!(sanitize("PRN\u{3000}.pdf"), "_PRN\u{3000}.pdf");
+    assert_eq!(sanitize("aux\u{2003}.log"), "_aux\u{2003}.log");
+
+    // Latin-1 superscript COM1..COM3 and LPT1..LPT3 device names are matched case-insensitively.
+    for raw in [
+        "COM\u{00B9}",
+        "com\u{00B2}",
+        "Com\u{00B3}",
+        "LPT\u{00B9}",
+        "lpt\u{00B2}",
+        "Lpt\u{00B3}",
+        "com\u{00B9}.txt",
+        "LPT\u{00B3}\u{00A0}.log",
+    ] {
+        assert_eq!(sanitize(raw), format!("_{raw}"));
+    }
+    assert_eq!(sanitize("CON\u{00B9}"), "CON\u{00B9}");
+    assert_eq!(sanitize("COM\u{00B0}"), "COM\u{00B0}");
+    assert_eq!(sanitize("COM\u{2074}"), "COM\u{2074}");
+    assert_eq!(sanitize("COM0"), "COM0");
+
+    // Names that become reserved only after truncation and trailing whitespace trimming are guarded.
+    assert_eq!(sanitize(&format!("CON{}a", " ".repeat(252))), "_CON");
+    assert_eq!(sanitize(&format!("CON{}a", "\u{3000}".repeat(84))), "_CON");
+
+    let clean_ext = sanitize(&format!("CON{}x.txt", " ".repeat(249)));
+    assert_eq!(clean_ext, format!("_CON{}.txt", " ".repeat(247)));
+    assert_eq!(clean_ext.len(), 255);
+
+    let clean_sup = sanitize(&format!("com\u{00B2}{}x.txt", " ".repeat(247)));
+    assert_eq!(clean_sup, format!("_com\u{00B2}{}.txt", " ".repeat(245)));
+    assert_eq!(clean_sup.len(), 255);
+    assert!(clean_sup.encode_utf16().count() <= 255);
+}
