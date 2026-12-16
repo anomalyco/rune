@@ -20,6 +20,7 @@ use crate::types::{
 use super::super::command::{
     Dx12CommandBuffer, Dx12CommandEncoder, Dx12ComputePassDescriptor, Dx12QuerySet,
     Dx12RenderPassColorAttachment, Dx12RenderPassDepthStencilAttachment, Dx12RenderPassDescriptor,
+    validate_render_pass_views,
 };
 pub use super::descriptors::*;
 use super::resources::{
@@ -62,42 +63,16 @@ impl Hash for CommandEncoder {
     fn hash<H: Hasher>(&self, state: &mut H) { self.id.hash(state); }
 }
 
-fn map_buffer_uses(uses: BufferUses) -> D3D12_RESOURCE_STATES {
-    if uses.contains(BufferUses::COPY_DST) {
-        D3D12_RESOURCE_STATE_COPY_DEST
-    } else if uses.contains(BufferUses::STORAGE_READ_WRITE) {
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-    } else if uses.contains(BufferUses::COPY_SRC) {
-        D3D12_RESOURCE_STATE_COPY_SOURCE
-    } else if uses.contains(BufferUses::INDIRECT) {
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-    } else if uses.contains(BufferUses::INDEX) {
-        D3D12_RESOURCE_STATE_INDEX_BUFFER
-    } else if uses.intersects(BufferUses::VERTEX | BufferUses::UNIFORM) {
-        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-    } else {
-        D3D12_RESOURCE_STATE_COMMON
+pub(crate) fn map_buffer_uses(uses: BufferUses) -> D3D12_RESOURCE_STATES {
+    let mut state = super::super::map_buffer_state(uses);
+    if uses.contains(BufferUses::QUERY_RESOLVE) {
+        state |= D3D12_RESOURCE_STATE_COPY_DEST;
     }
+    state
 }
 
-fn map_texture_uses(uses: TextureUses) -> D3D12_RESOURCE_STATES {
-    if uses.contains(TextureUses::COLOR_TARGET) {
-        D3D12_RESOURCE_STATE_RENDER_TARGET
-    } else if uses.contains(TextureUses::DEPTH_STENCIL_WRITE) {
-        D3D12_RESOURCE_STATE_DEPTH_WRITE
-    } else if uses.contains(TextureUses::DEPTH_STENCIL_READ) {
-        D3D12_RESOURCE_STATE_DEPTH_READ
-    } else if uses.contains(TextureUses::COPY_DST) {
-        D3D12_RESOURCE_STATE_COPY_DEST
-    } else if uses.contains(TextureUses::COPY_SRC) {
-        D3D12_RESOURCE_STATE_COPY_SOURCE
-    } else if uses.intersects(TextureUses::STORAGE_WRITE_ONLY | TextureUses::STORAGE_READ_WRITE) {
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-    } else if uses.contains(TextureUses::RESOURCE) {
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-    } else {
-        D3D12_RESOURCE_STATE_COMMON
-    }
+pub(crate) fn map_texture_uses(uses: TextureUses) -> D3D12_RESOURCE_STATES {
+    super::super::map_texture_state(uses)
 }
 
 impl CommandEncoder {
@@ -241,6 +216,39 @@ impl CommandEncoder {
         });
     }
 
+    pub(crate) fn stage_map_or_fail<F>(
+        &self,
+        callback: F,
+        stage: impl FnOnce(&mut Dx12CommandEncoder, F),
+    ) where
+        F: FnOnce(Result<(), BufferAsyncError>),
+    {
+        let mut callback = Some(callback);
+        self.with_enc(|enc| {
+            if let Some(cb) = callback.take() {
+                stage(enc, cb);
+            }
+        });
+        if let Some(cb) = callback {
+            cb(Err(BufferAsyncError));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        hub: Arc<ErrorHub>,
+        active_pass: bool,
+    ) -> (Self, Arc<Mutex<Option<Dx12CommandEncoder>>>) {
+        let enc = Arc::new(Mutex::new(None));
+        let active_pass = Arc::new(AtomicBool::new(active_pass));
+        (Self { id: 0, enc: Arc::clone(&enc), active_pass, hub }, enc)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalid_buffer_for_test(hub: Arc<ErrorHub>) -> Buffer {
+        Buffer::invalid(hub, 64, crate::types::BufferUsages::MAP_READ)
+    }
+
     pub fn map_buffer_on_submit<S: RangeBounds<BufferAddress>>(
         &mut self,
         buffer: &Buffer,
@@ -253,7 +261,7 @@ impl CommandEncoder {
             return;
         };
         let range = resolve_bounds(bounds, buf.size());
-        self.with_enc(|enc| enc.map_buffer_on_submit(buf, mode, range, callback));
+        self.stage_map_or_fail(callback, |enc, cb| enc.map_buffer_on_submit(buf, mode, range, cb));
     }
 
     pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
@@ -282,10 +290,21 @@ impl CommandEncoder {
                     let target = map_texture_uses(tt.state);
                     match tt.selector {
                         Some(sel) => {
-                            for layer in sel.layers {
-                                for mip in sel.mips.clone() {
-                                    let sub = raw.calc_subresource(mip, layer);
-                                    enc.queue_texture_subresource(raw, sub, target);
+                            let layers = sel.layers.start.min(raw.array_layer_count)
+                                ..sel.layers.end.min(raw.array_layer_count);
+                            let mips = sel.mips.start.min(raw.mip_level_count)
+                                ..sel.mips.end.min(raw.mip_level_count);
+                            let planes = if raw.plane_slice == 0 {
+                                0..raw.plane_count()
+                            } else {
+                                raw.plane_slice..raw.plane_slice.saturating_add(1)
+                            };
+                            for layer in layers {
+                                for mip in mips.clone() {
+                                    for plane in planes.clone() {
+                                        let sub = raw.calc_subresource_plane(mip, layer, plane);
+                                        enc.queue_texture_subresource(raw, sub, target);
+                                    }
                                 }
                             }
                         }
@@ -317,14 +336,7 @@ impl CommandEncoder {
             self.active_pass.store(false, Ordering::Release);
             return RenderPass::invalid(Arc::clone(&self.enc), hub);
         };
-        if let Some(ts) = &desc.timestamp_writes {
-            if let (Some(qs), Some(idx)) = (&ts.query_set.raw, ts.beginning_of_pass_write_index) {
-                if let Err(err) = enc.write_timestamp(qs, idx) {
-                    report_dx12_error(&hub, &err);
-                }
-            }
-        }
-        let mut color_atts = Vec::with_capacity(desc.color_attachments.len());
+        let mut color_atts = Vec::with_capacity(desc.color_attachments.len().min(8));
         for slot in desc.color_attachments {
             match slot {
                 Some(att) => {
@@ -365,15 +377,27 @@ impl CommandEncoder {
             },
             None => None,
         };
-        let end_ts = desc
-            .timestamp_writes
-            .as_ref()
-            .and_then(|ts| ts.query_set.raw.clone().zip(ts.end_of_pass_write_index));
         let raw_desc = Dx12RenderPassDescriptor {
             label: desc.label,
             color_attachments: &color_atts,
             depth_stencil_attachment: ds_att,
         };
+        if let Err(err) = validate_render_pass_views(&raw_desc) {
+            self.active_pass.store(false, Ordering::Release);
+            report_dx12_error(&hub, &err);
+            return RenderPass::invalid(Arc::clone(&self.enc), hub);
+        }
+        if let Some(ts) = &desc.timestamp_writes {
+            if let (Some(qs), Some(idx)) = (&ts.query_set.raw, ts.beginning_of_pass_write_index) {
+                if let Err(err) = enc.write_timestamp(qs, idx) {
+                    report_dx12_error(&hub, &err);
+                }
+            }
+        }
+        let end_ts = desc
+            .timestamp_writes
+            .as_ref()
+            .and_then(|ts| ts.query_set.raw.clone().zip(ts.end_of_pass_write_index));
         match enc.begin_render_pass(&raw_desc) {
             Ok(mut pass) => {
                 let resolves = core::mem::take(&mut pass.resolves);

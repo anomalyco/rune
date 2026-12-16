@@ -137,6 +137,7 @@ impl Dx12QuerySet {
         device: &ID3D12Device,
         desc: &types::QuerySetDescriptor<types::Label<'_>>,
     ) -> Result<Self, Dx12Error> {
+        pass::validate_query_set_count(desc.count)?;
         let heap_ty = match desc.ty {
             types::QueryType::Occlusion => D3D12_QUERY_HEAP_TYPE_OCCLUSION,
             types::QueryType::Timestamp => D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
@@ -171,6 +172,52 @@ pub struct Dx12RenderPassDescriptor<'a> {
     pub label: types::Label<'a>,
     pub color_attachments: &'a [Option<Dx12RenderPassColorAttachment<'a>>],
     pub depth_stencil_attachment: Option<Dx12RenderPassDepthStencilAttachment<'a>>,
+}
+
+/// Validates render-pass attachment counts, rejects interior `None` slots after trimming trailing
+/// `None` entries, and checks RTV/DSV availability and MSAA resolve target compatibility.
+/// Returns the trimmed color-attachment slice length.
+pub(crate) fn validate_render_pass_views(
+    desc: &Dx12RenderPassDescriptor<'_>,
+) -> Result<usize, Dx12Error> {
+    if desc.color_attachments.len() > 8 {
+        return Err(Dx12Error::InvalidArgument("render pass exceeds 8 color attachments".into()));
+    }
+    let active_len = desc.color_attachments.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+    for opt_ca in &desc.color_attachments[..active_len] {
+        let Some(ca) = opt_ca else {
+            return Err(Dx12Error::InvalidArgument(
+                "render pass color_attachments contains an interior None slot".into(),
+            ));
+        };
+        if ca.view.rtv().is_none() {
+            return Err(Dx12Error::InvalidArgument("color attachment lacks RTV".into()));
+        }
+        if let Some(res) = ca.resolve_target {
+            if res.rtv().is_none() {
+                return Err(Dx12Error::InvalidArgument("resolve target lacks RTV".into()));
+            }
+            if ca.view.texture.sample_count <= 1 || res.texture.sample_count != 1 {
+                return Err(Dx12Error::InvalidArgument(
+                    "resolve requires multisampled color view and single-sampled target".into(),
+                ));
+            }
+            if res.format != ca.view.format {
+                return Err(Dx12Error::InvalidArgument("resolve target format mismatch".into()));
+            }
+            let ca_ext = ca.view.texture.size.mip_level_size(ca.view.base_mip, ca.view.texture.dimension);
+            let res_ext = res.texture.size.mip_level_size(res.base_mip, res.texture.dimension);
+            if (ca_ext.width, ca_ext.height) != (res_ext.width, res_ext.height) {
+                return Err(Dx12Error::InvalidArgument(
+                    "resolve target dimensions must match color attachment".into(),
+                ));
+            }
+        }
+    }
+    if desc.depth_stencil_attachment.as_ref().is_some_and(|ds| ds.view.dsv().is_none()) {
+        return Err(Dx12Error::InvalidArgument("depth attachment lacks DSV".into()));
+    }
+    Ok(active_len)
 }
 
 /// Compute pass descriptor for [`Dx12CommandEncoder::begin_compute_pass`].
@@ -441,6 +488,7 @@ impl Dx12CommandEncoder {
     }
 
     pub fn write_timestamp(&mut self, query_set: &Dx12QuerySet, query_index: u32) -> Result<(), Dx12Error> {
+        pass::validate_timestamp_write(query_set.ty, query_set.count, query_index)?;
         self.retained.query_sets.push(query_set.clone());
         let list = self.ensure_list()?;
         // SAFETY: `query_set.raw` is a live timestamp query heap kept in `self.retained.query_sets`.
@@ -456,6 +504,13 @@ impl Dx12CommandEncoder {
         destination: &Dx12Buffer,
         destination_offset: u64,
     ) -> Result<(), Dx12Error> {
+        let count = pass::validate_query_resolve(
+            query_set.count, &range, destination.usage(), destination.heap_type,
+            destination.size(), destination_offset,
+        )?;
+        if count == 0 {
+            return Ok(());
+        }
         self.queue_buffer_transition(destination, D3D12_RESOURCE_STATE_COPY_DEST);
         self.retained.query_sets.push(query_set.clone());
         self.retained.buffers.push(destination.clone());
@@ -470,7 +525,7 @@ impl Dx12CommandEncoder {
                 &query_set.raw,
                 qtype,
                 range.start,
-                range.end.saturating_sub(range.start),
+                count,
                 &destination.resource,
                 destination_offset,
             );
@@ -511,34 +566,20 @@ impl Dx12CommandEncoder {
         &'a mut self,
         desc: &Dx12RenderPassDescriptor<'_>,
     ) -> Result<Dx12RenderPass<'a>, Dx12Error> {
-        let mut validated_colors = Vec::with_capacity(desc.color_attachments.len());
+        let active_len = validate_render_pass_views(desc)?;
+        let mut validated_colors = Vec::with_capacity(active_len);
         let mut resolves = Vec::new();
         let mut pending_lazy = Vec::new();
         let (mut vp_w, mut vp_h) = (0u32, 0u32);
 
-        for opt_ca in desc.color_attachments {
-            let Some(ca) = opt_ca else { continue };
-            let rtv = ca
-                .view
-                .rtv()
-                .ok_or_else(|| Dx12Error::InvalidArgument("color attachment lacks RTV".into()))?;
+        for ca in desc.color_attachments[..active_len].iter().flatten() {
+            let rtv = ca.view.rtv().expect("validated color attachment RTV");
             init::push_color_attachment_lazy_init(&mut pending_lazy, ca.view, ca.ops);
             if vp_w == 0 {
-                vp_w = (ca.view.texture.size.width >> ca.view.base_mip).max(1);
-                vp_h = (ca.view.texture.size.height >> ca.view.base_mip).max(1);
+                let ext = ca.view.texture.size.mip_level_size(ca.view.base_mip, ca.view.texture.dimension);
+                (vp_w, vp_h) = (ext.width, ext.height);
             }
             if let Some(res_target) = ca.resolve_target {
-                if res_target.rtv().is_none() {
-                    return Err(Dx12Error::InvalidArgument("resolve target lacks RTV".into()));
-                }
-                if ca.view.texture.sample_count <= 1 || res_target.texture.sample_count != 1 {
-                    return Err(Dx12Error::InvalidArgument(
-                        "resolve requires multisampled color view and single-sampled target".into(),
-                    ));
-                }
-                if res_target.format != ca.view.format {
-                    return Err(Dx12Error::InvalidArgument("resolve target format mismatch".into()));
-                }
                 let src_layers = clear::view_layer_range(ca.view);
                 let dst_layers = clear::view_layer_range(res_target);
                 for layer in dst_layers.clone() {
