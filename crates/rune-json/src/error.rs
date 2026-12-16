@@ -36,6 +36,8 @@ pub enum JsonErrorKind {
     InvalidLiteral,
     /// Container nesting exceeded [`crate::ParseOptions::max_depth`].
     MaxDepthExceeded,
+    /// Total parsed JSON value count exceeded [`crate::ParseOptions::max_values`].
+    MaxValuesExceeded,
     /// Object contained a duplicate decoded key when duplicate rejection is enabled.
     DuplicateKey,
     /// Attempted to serialize `NaN`, `+inf`, or `-inf`.
@@ -116,6 +118,7 @@ impl fmt::Display for JsonErrorKind {
             Self::NumberOutOfRange => "number out of finite f64 range",
             Self::InvalidLiteral => "invalid JSON literal",
             Self::MaxDepthExceeded => "maximum nesting depth exceeded",
+            Self::MaxValuesExceeded => "maximum JSON value count exceeded",
             Self::DuplicateKey => "duplicate key in JSON object",
             Self::NonFiniteFloat => "cannot serialize non-finite float (NaN or infinity)",
             Self::InvalidWriterState => "invalid JSON writer state",

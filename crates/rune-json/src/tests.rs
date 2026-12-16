@@ -1,9 +1,12 @@
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{JsonErrorKind, ParseOptions, Value, json, parse_owned_with, to_string_pretty};
+use crate::{
+    JsonErrorKind, ParseOptions, Tape, Value, json, parse_into_with, parse_owned_with, parse_with,
+    to_string_pretty,
+};
 
 mod key_mod {
     pub const NAME: &str = "from_path";
@@ -310,4 +313,282 @@ fn value_drop_cleans_up_macro_and_deep_values() {
     assert!(deep["n"][0].is_object());
     assert!(deep["missing"].is_null());
     drop(deep);
+}
+
+#[test]
+fn max_values_enforced_across_parse_entrypoints() {
+    const CUSTOM_OPTS: ParseOptions = ParseOptions::new().max_values(3);
+    assert_eq!(ParseOptions::new().max_values, usize::MAX);
+    assert_eq!(ParseOptions::default().max_values, usize::MAX);
+    assert_eq!(CUSTOM_OPTS.max_values, 3);
+    assert_eq!(
+        ParseOptions {
+            max_values: 3,
+            ..ParseOptions::new()
+        },
+        CUSTOM_OPTS
+    );
+
+    // Limit 0 rejects every valid value at byte 0, while syntax errors still surface.
+    let zero = ParseOptions::new().max_values(0);
+    for sample in ["null", "true", "false", "0", "\"a\"", "[]", "{}"] {
+        let err = parse_with(sample, zero).unwrap_err();
+        assert_eq!(err.kind, JsonErrorKind::MaxValuesExceeded, "{sample}");
+        assert_eq!(err.offset, 0, "{sample}");
+        assert_eq!(err.line, 1, "{sample}");
+        assert_eq!(err.col, 1, "{sample}");
+        assert_eq!(
+            parse_owned_with(sample, zero).unwrap_err().kind,
+            JsonErrorKind::MaxValuesExceeded,
+            "{sample}"
+        );
+    }
+    assert_eq!(
+        parse_with("", zero).unwrap_err().kind,
+        JsonErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        parse_with("x", zero).unwrap_err().kind,
+        JsonErrorKind::ExpectedValue
+    );
+
+    // Exact count succeeds; limit - 1 fails with `MaxValuesExceeded`.
+    // Object keys are not counted separately from their values.
+    let cases = [
+        ("null", 1usize),
+        ("42", 1),
+        ("[]", 1),
+        ("{}", 1),
+        ("[1, 2]", 3),
+        (r#"{"a": 1, "b": 2}"#, 3),
+        (
+            r#"{"a": [1, {"b": true, "c": "s", "d": null, "e": false}]}"#,
+            8,
+        ),
+    ];
+    for (src, exact) in cases {
+        let ok_opts = ParseOptions::new().max_values(exact);
+        assert!(parse_with(src, ok_opts).is_ok(), "{src} @ {exact}");
+        assert!(parse_owned_with(src, ok_opts).is_ok(), "{src} @ {exact}");
+
+        let fail_opts = ParseOptions::new().max_values(exact - 1);
+        assert_eq!(
+            parse_with(src, fail_opts).unwrap_err().kind,
+            JsonErrorKind::MaxValuesExceeded,
+            "{src} @ {}",
+            exact - 1
+        );
+        assert_eq!(
+            parse_owned_with(src, fail_opts).unwrap_err().kind,
+            JsonErrorKind::MaxValuesExceeded,
+            "{src} @ {}",
+            exact - 1
+        );
+    }
+
+    // Error offset, line, column, and Display text point at the offending value.
+    let multiline = "{\n  \"a\": 1,\n  \"b\": 2\n}";
+    let err = parse_with(multiline, ParseOptions::new().max_values(2)).unwrap_err();
+    assert_eq!(err.kind, JsonErrorKind::MaxValuesExceeded);
+    assert_eq!(err.line, 3);
+    assert_eq!(err.col, 8);
+    assert_eq!(multiline.as_bytes()[err.offset], b'2');
+    assert_eq!(err.kind.to_string(), "maximum JSON value count exceeded");
+    assert!(format!("{err}").contains("line 3, column 8"));
+
+    // Limit applies equally across all value kinds at limit + 1.
+    for extra in ["null", "true", "false", "1", "\"s\"", "[]", "{}"] {
+        let src = format!("[{extra}]");
+        let err = parse_owned_with(&src, ParseOptions::new().max_values(1)).unwrap_err();
+        assert_eq!(err.kind, JsonErrorKind::MaxValuesExceeded, "{src}");
+        assert_eq!(err.offset, 1, "{src}");
+    }
+
+    // Trailing comma / missing value at the exact limit still reports `ExpectedValue`.
+    assert_eq!(
+        parse_with("[1,]", ParseOptions::new().max_values(2))
+            .unwrap_err()
+            .kind,
+        JsonErrorKind::ExpectedValue
+    );
+    assert_eq!(
+        parse_with(r#"{"a":}"#, ParseOptions::new().max_values(1))
+            .unwrap_err()
+            .kind,
+        JsonErrorKind::ExpectedValue
+    );
+
+    // Value count is checked before nesting depth when both limits are hit together.
+    assert_eq!(
+        parse_with("[[]]", ParseOptions::new().max_values(1).max_depth(1))
+            .unwrap_err()
+            .kind,
+        JsonErrorKind::MaxValuesExceeded
+    );
+    assert_eq!(
+        parse_with("[[]]", ParseOptions::new().max_values(2).max_depth(1))
+            .unwrap_err()
+            .kind,
+        JsonErrorKind::MaxDepthExceeded
+    );
+
+    // `Tape` is cleared on failure and resets its value counter on reuse.
+    let mut tape = Tape::new();
+    assert!(parse_into_with(&mut tape, "[1, 2]", CUSTOM_OPTS).is_ok());
+    assert_eq!(
+        parse_into_with(&mut tape, "[1, 2, 3]", CUSTOM_OPTS)
+            .unwrap_err()
+            .kind,
+        JsonErrorKind::MaxValuesExceeded
+    );
+    assert!(tape.is_empty());
+    let reused = tape.parse_with("[10, 20]", CUSTOM_OPTS).unwrap();
+    assert_eq!(reused.len(), 2);
+}
+
+#[test]
+fn value_take_replaces_with_null() {
+    let samples = [
+        Value::Null,
+        Value::Bool(true),
+        Value::Int(-9),
+        Value::Uint(u64::MAX),
+        Value::Float(3.25),
+        Value::from("payload"),
+        json!([1, 2]),
+        json!({ "k": "v" }),
+    ];
+    for expected in samples {
+        let mut slot = expected.clone();
+        let taken = slot.take();
+        assert_eq!(taken, expected);
+        assert_eq!(slot, Value::Null);
+        assert_eq!(slot.take(), Value::Null);
+    }
+
+    let mut doc = json!({ "items": ["first", "second"], "meta": { "id": 7 } });
+    assert_eq!(doc["items"][1].take(), Value::from("second"));
+    assert_eq!(doc["items"][1], Value::Null);
+    assert_eq!(doc["meta"].take(), json!({ "id": 7 }));
+    assert_eq!(doc["meta"], Value::Null);
+}
+
+#[test]
+fn value_remove_preserves_order_and_drops_duplicates() {
+    let mut obj = json!({ "a": 1, "b": 2, "c": 3, "b": 4, "d": 5 });
+    assert_eq!(obj.remove("missing"), None);
+    assert_eq!(obj.remove("b"), Some(Value::Int(4)));
+    assert_eq!(obj.get("b"), None);
+    assert_eq!(obj, json!({ "a": 1, "c": 3, "d": 5 }));
+    assert_eq!(obj.remove("a"), Some(Value::Int(1)));
+    assert_eq!(obj, json!({ "c": 3, "d": 5 }));
+
+    for mut non_obj in [
+        Value::Null,
+        Value::Bool(false),
+        Value::Int(1),
+        Value::Uint(u64::MAX),
+        Value::Float(1.5),
+        Value::from("s"),
+        json!([1, 2]),
+    ] {
+        let before = non_obj.clone();
+        assert_eq!(non_obj.remove("k"), None);
+        assert_eq!(non_obj, before);
+    }
+}
+
+#[test]
+fn index_mut_str_and_usize_semantics() {
+    // Updating existing and inserting new keys preserves insertion order.
+    let mut obj = json!({ "a": 1, "b": 2 });
+    obj["a"] = Value::Int(10);
+    obj["c"] = Value::from("added");
+    let _ = &mut obj["d"];
+    assert_eq!(obj, json!({ "a": 10, "b": 2, "c": "added", "d": null }));
+
+    // Duplicate keys update the last matching entry (matching `get` / `get_mut`).
+    let mut dup = json!({ "k": 1, "other": 2, "k": 3 });
+    dup["k"] = Value::Int(99);
+    assert_eq!(dup["k"], Value::Int(99));
+    assert_eq!(dup.as_object().unwrap().len(), 3);
+    assert_eq!(dup.as_object().unwrap()[0].1, Value::Int(1));
+    assert_eq!(dup.as_object().unwrap()[2].1, Value::Int(99));
+
+    // Indexing `Null` with `&str` promotes it to `Object`, including chained paths.
+    let mut root = Value::Null;
+    root["a"]["b"]["c"] = Value::from(42_i32);
+    assert_eq!(root, json!({ "a": { "b": { "c": 42 } } }));
+
+    // Array indexing mutates in place and chains with `&str` indexing.
+    let mut doc = json!({ "items": [{ "name": "old" }, { "name": "keep" }] });
+    doc["items"][0]["name"] = Value::from("new");
+    doc["items"][1]["extra"] = Value::Bool(true);
+    assert_eq!(
+        doc,
+        json!({ "items": [{ "name": "new" }, { "name": "keep", "extra": true }] })
+    );
+
+    // Inherent `Value::index_mut` remains callable alongside `core::ops::IndexMut<usize>`.
+    if let Some(slot) = doc["items"].index_mut(0) {
+        slot["flag"] = Value::Int(1);
+    }
+    assert_eq!(doc["items"][0]["flag"], Value::Int(1));
+    assert_eq!(doc["items"].index_mut(9), None);
+}
+
+#[test]
+#[should_panic(expected = "cannot access key \"k\" in JSON array")]
+fn index_mut_str_panics_on_array() {
+    let mut v = json!([1, 2]);
+    let _ = &mut v["k"];
+}
+
+#[test]
+#[should_panic(expected = "cannot access key \"k\" in JSON bool")]
+fn index_mut_str_panics_on_bool() {
+    let mut v = Value::Bool(true);
+    let _ = &mut v["k"];
+}
+
+#[test]
+#[should_panic(expected = "cannot access key \"k\" in JSON number")]
+fn index_mut_str_panics_on_number() {
+    let mut v = Value::Int(7);
+    let _ = &mut v["k"];
+}
+
+#[test]
+#[should_panic(expected = "cannot access key \"k\" in JSON string")]
+fn index_mut_str_panics_on_string() {
+    let mut v = Value::from("hi");
+    let _ = &mut v["k"];
+}
+
+#[test]
+#[should_panic(expected = "index out of bounds")]
+fn index_mut_usize_panics_out_of_bounds() {
+    let mut v = json!([1, 2]);
+    let _ = &mut v[2];
+}
+
+#[test]
+#[should_panic(expected = "cannot access index 0 in JSON null")]
+fn index_mut_usize_panics_on_null() {
+    let mut v = Value::Null;
+    let _ = &mut v[0];
+}
+
+#[test]
+#[should_panic(expected = "cannot access index 0 in JSON object")]
+fn index_mut_usize_panics_on_object() {
+    let mut v = json!({ "0": 1 });
+    let _ = &mut v[0];
+}
+
+#[test]
+#[should_panic(expected = "cannot access index 0 in JSON string")]
+fn index_mut_usize_panics_on_string() {
+    let mut v = Value::from("abc");
+    let _ = &mut v[0];
 }

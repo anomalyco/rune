@@ -3,7 +3,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
-use core::ops::Index;
+use core::ops::{Index, IndexMut};
 
 use crate::error::JsonError;
 use crate::tape::Kind;
@@ -245,6 +245,30 @@ impl Value {
         self.as_array_mut()?.get_mut(i)
     }
 
+    /// Takes the value out of `self`, leaving [`Value::Null`] in its place.
+    #[inline]
+    pub fn take(&mut self) -> Self {
+        core::mem::replace(self, Self::Null)
+    }
+
+    /// Removes all entries matching `key` from an `Object` in a single pass
+    /// (preserving the relative order of remaining entries) and returns the
+    /// last matching value, or `None` if `key` is absent or `self` is not an
+    /// `Object`.
+    pub fn remove(&mut self, key: &str) -> Option<Self> {
+        let entries = self.as_object_mut()?;
+        let mut removed = None;
+        entries.retain_mut(|entry| {
+            if entry.0 == key {
+                removed = Some(entry.1.take());
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
     /// Serializes this value to a pretty-printed JSON [`String`] (two-space indent).
     ///
     /// Delegates to [`crate::to_string_pretty`], returning
@@ -274,6 +298,65 @@ impl Index<usize> for Value {
             .and_then(|items| items.get(index))
             .unwrap_or(&NULL)
     }
+}
+
+impl IndexMut<&str> for Value {
+    #[inline]
+    #[track_caller]
+    fn index_mut(&mut self, key: &str) -> &mut Self::Output {
+        if matches!(self, Self::Null) {
+            *self = Self::Object(Vec::new());
+        }
+        match self {
+            Self::Object(entries) => {
+                let pos = match entries.iter().rposition(|(k, _)| k == key) {
+                    Some(pos) => pos,
+                    None => {
+                        entries.push((String::from(key), Self::Null));
+                        entries.len() - 1
+                    }
+                };
+                &mut entries[pos].1
+            }
+            other => panic_index_str(other.kind(), key),
+        }
+    }
+}
+
+impl IndexMut<usize> for Value {
+    #[inline]
+    #[track_caller]
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        match self {
+            Self::Array(items) => &mut items[index],
+            other => panic_index_usize(other.kind(), index),
+        }
+    }
+}
+
+const fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Null => "null",
+        Kind::Bool => "bool",
+        Kind::Int | Kind::Uint | Kind::Float => "number",
+        Kind::String => "string",
+        Kind::Array => "array",
+        Kind::Object => "object",
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_index_str(kind: Kind, key: &str) -> ! {
+    panic!("cannot access key {key:?} in JSON {}", kind_name(kind));
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_index_usize(kind: Kind, index: usize) -> ! {
+    panic!("cannot access index {index} in JSON {}", kind_name(kind));
 }
 
 impl From<bool> for Value {
