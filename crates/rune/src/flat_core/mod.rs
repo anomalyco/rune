@@ -548,7 +548,7 @@ mod native {
                     let next = hit
                         .filter(|&i| {
                             let np = &self.scene.paint[i as usize];
-                            !np.inert && !np.disabled && np.focusable
+                            !np.inert && np.focusable
                         })
                         .and(key);
                     self.set_focused(next)
@@ -577,14 +577,17 @@ mod native {
                 return self.set_focused(None);
             };
             let np = &self.scene.paint[idx];
-            if np.inert || np.disabled || !np.focusable {
+            if np.inert || !np.focusable {
                 return self.set_focused(None);
             }
+            // Check `disabled` independently of focusability (ARIA-disabled controls keep focus
+            // without firing `on_press`; matches `input/focus/keys.rs:591-595`).
             self.invoke_press(idx)
         }
 
         fn invoke_press(&mut self, idx: usize) -> bool {
-            if self.scene.paint[idx].inert || self.scene.paint[idx].disabled {
+            let np = &self.scene.paint[idx];
+            if np.inert || np.disabled {
                 return false;
             }
             let Some(handler) = self.scene.on_press[idx].clone() else {
@@ -668,11 +671,11 @@ mod native {
         scene.key_hash.iter().position(|&k| k == id)
     }
 
+    /// Matches `FlatScene::cycle_focus` and `input/focus/query.rs:333` (`El::disabled` already
+    /// clears `focusable`, while `El::aria_disabled` keeps focus and blocks press in
+    /// `invoke_press` / `is_pressable_key`).
     fn is_focusable_key(scene: &FlatScene, id: u64) -> bool {
-        find_node(scene, id).is_some_and(|i| {
-            let np = &scene.paint[i];
-            !np.inert && !np.disabled && np.focusable
-        })
+        find_node(scene, id).is_some_and(|i| !scene.paint[i].inert && scene.paint[i].focusable)
     }
 
     fn is_pressable_key(scene: &FlatScene, id: u64) -> bool {
