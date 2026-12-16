@@ -66,18 +66,7 @@ fn direct_codecs_roundtrip_png_jpeg_webp_gif_bmp_ico_and_probe() {
     assert_eq!((dec.mips[0].width, dec.mips[0].height), (2, 2));
 
     // 3. GIF (direct gif decode)
-    let mut gif_bytes = Vec::new();
-    {
-        let mut enc = ::image::codecs::gif::GifEncoder::new(&mut gif_bytes);
-        let delay = ::image::Delay::from_numer_denom_ms(100, 1);
-        let f = ::image::Frame::from_parts(
-            ::image::RgbaImage::from_raw(2, 2, rgba.clone()).unwrap(),
-            0,
-            0,
-            delay,
-        );
-        enc.encode_frame(f).unwrap();
-    }
+    let gif_bytes = crate::test_fixtures::encode_gif_frames(2, 2, &[(&rgba, 100)], false);
     let (info, fmt) = probe_raster_with_format(&gif_bytes, ImageLimits::new()).unwrap();
     assert_eq!((fmt, info.encoded_size), (RasterFormat::Gif, [2, 2]));
     let dec = decode(&gif_bytes).expect("direct gif decode");
@@ -90,11 +79,7 @@ fn direct_codecs_roundtrip_png_jpeg_webp_gif_bmp_ico_and_probe() {
             rgb.extend_from_slice(if x < 8 { &[220, 40, 20] } else { &[20, 40, 220] });
         }
     }
-    let mut jpg = Vec::new();
-    {
-        let mut enc = ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 95);
-        enc.encode(&rgb, 16, 8, ::image::ExtendedColorType::Rgb8).unwrap();
-    }
+    let jpg = crate::test_fixtures::encode_jpeg_rgb(16, 8, &rgb, 95, None);
     let mut exif_payload = b"Exif\0\0".to_vec();
     exif_payload.extend_from_slice(&tiff_exif_orientation(6));
     let jpg_exif = inject_jpeg_segment(&jpg, 0xe1, &exif_payload);
@@ -106,7 +91,7 @@ fn direct_codecs_roundtrip_png_jpeg_webp_gif_bmp_ico_and_probe() {
 
     #[cfg(feature = "icc")]
     {
-        let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let p3 = crate::test_fixtures::icc_display_p3();
         let mut app2 = b"ICC_PROFILE\0".to_vec();
         app2.push(1);
         app2.push(1);
@@ -204,10 +189,7 @@ fn build_minimal_cmyk_jpeg(c: u8, m: u8, y: u8, k: u8) -> Vec<u8> {
 fn direct_jpeg_decodes_rgb_grayscale_and_cmyk_with_exact_opaque_rgba() {
     // 1. Solid RGB JPEG (YCbCr 3-component -> RGB -> opaque RGBA)
     let rgb_src = [220u8, 60, 30].repeat(8 * 8);
-    let mut rgb_jpg = Vec::new();
-    ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut rgb_jpg, 100)
-        .encode(&rgb_src, 8, 8, ::image::ExtendedColorType::Rgb8)
-        .unwrap();
+    let rgb_jpg = crate::test_fixtures::encode_jpeg_rgb(8, 8, &rgb_src, 100, None);
     let (w, h, rgba, _) = super::super::jpeg::decode_jpeg(&rgb_jpg, ImageLimits::new(), None).unwrap();
     assert_eq!((w, h), (8, 8));
     for px in rgba.as_chunks::<4>().0 {
@@ -216,11 +198,7 @@ fn direct_jpeg_decodes_rgb_grayscale_and_cmyk_with_exact_opaque_rgba() {
     }
 
     // 2. Grayscale (1-component Luma) JPEG -> opaque neutral RGBA
-    let luma_src = vec![140u8; 8 * 8];
-    let mut luma_jpg = Vec::new();
-    ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut luma_jpg, 100)
-        .encode(&luma_src, 8, 8, ::image::ExtendedColorType::L8)
-        .unwrap();
+    let luma_jpg = crate::test_fixtures::encode_jpeg_solid_luma_8x8(140);
     let (w, h, rgba, _) = super::super::jpeg::decode_jpeg(&luma_jpg, ImageLimits::new(), None).unwrap();
     assert_eq!((w, h), (8, 8));
     for px in rgba.as_chunks::<4>().0 {

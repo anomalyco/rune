@@ -1,0 +1,480 @@
+//! Compiled ICC v2/v4 colour transforms for RGBA8, RGB8, Gray8, and planar `f32` images.
+#![forbid(unsafe_code)]
+
+use super::math::{
+    D50_XYZ, Mat3, Mat3f, colorants_to_xyz_d50, eval_clut_1d, eval_clut_3d, lab_to_xyz_d50,
+    mat3_inv, mat3_mul, mat3_to_f32, mat3f_vec, xyz_d50_to_display_p3, xyz_d50_to_srgb,
+};
+use super::parse::{
+    DataColorSpace, Intent, LabEncoding, LutAToB, Pcs, Profile, ToneCurve, cicp_to_rgb_matrix_trc,
+    eval_lut_1d,
+};
+
+/// Scale factor converting ICC normalized `[0.0, 1.0]` `u1Fixed15` PCS XYZ to CIE XYZ.
+const PCS_XYZ_SCALE: f32 = 65535.0 / 32768.0;
+
+/// Built-in sRGB-transfer destination colour spaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetSpace {
+    Srgb,
+    DisplayP3,
+}
+
+impl TargetSpace {
+    fn xyz_d50_to_linear(self) -> Mat3 {
+        match self {
+            Self::Srgb => xyz_d50_to_srgb(),
+            Self::DisplayP3 => xyz_d50_to_display_p3(),
+        }
+    }
+}
+
+/// Evaluates a parsed `LutAToB` pipeline from normalized input channels to PCS `XYZ` (D50).
+fn eval_a2b_to_xyz_d50(lut: &LutAToB, pcs: Pcs, input: &[f32]) -> [f32; 3] {
+    let mut a_out = [0.0f32; 3];
+    if let Some(ref a_curves) = lut.a_curves {
+        for (i, curve) in a_curves.iter().enumerate() {
+            a_out[i] = curve.eval_f32(input[i]);
+        }
+    } else {
+        for (i, &v) in input.iter().take(3).enumerate() {
+            a_out[i] = v.clamp(0.0, 1.0);
+        }
+    }
+
+    let mut c = if let Some(ref clut) = lut.clut {
+        if lut.in_channels == 1 {
+            eval_clut_1d(&clut.data, clut.grid[0], a_out[0])
+        } else {
+            eval_clut_3d(&clut.data, clut.grid, a_out)
+        }
+    } else if lut.in_channels == 1 {
+        [a_out[0], a_out[0], a_out[0]]
+    } else {
+        a_out
+    };
+
+    if let Some(ref m_curves) = lut.m_curves {
+        for (i, curve) in m_curves.iter().enumerate() {
+            c[i] = curve.eval_f32(c[i]);
+        }
+    }
+
+    if let Some((mat, off)) = lut.matrix {
+        let v = mat3f_vec(mat, c);
+        c = [
+            (v[0] + off[0]).clamp(0.0, 1.0),
+            (v[1] + off[1]).clamp(0.0, 1.0),
+            (v[2] + off[2]).clamp(0.0, 1.0),
+        ];
+    }
+
+    if let Some(ref b_curves) = lut.b_curves {
+        for (i, curve) in b_curves.iter().enumerate() {
+            c[i] = curve.eval_f32(c[i]);
+        }
+    }
+
+    match pcs {
+        Pcs::Xyz => [c[0] * PCS_XYZ_SCALE, c[1] * PCS_XYZ_SCALE, c[2] * PCS_XYZ_SCALE],
+        Pcs::Lab => {
+            let lab = match lut.lab_encoding {
+                LabEncoding::V4 => [c[0] * 100.0, c[1] * 255.0 - 128.0, c[2] * 255.0 - 128.0],
+                LabEncoding::V2Legacy16 => [
+                    c[0] * (65535.0 * 100.0 / 65280.0),
+                    c[1] * (65535.0 / 256.0) - 128.0,
+                    c[2] * (65535.0 / 256.0) - 128.0,
+                ],
+            };
+            lab_to_xyz_d50(lab)
+        }
+    }
+}
+
+/// Selects the appropriate `A2B*` LUT for `intent`, returning `None` when none is present.
+fn select_a2b(profile: &Profile, intent: Intent) -> Option<&LutAToB> {
+    match intent {
+        Intent::Perceptual => profile.a2b0.as_ref().or(profile.a2b1.as_ref()),
+        Intent::RelativeColorimetric | Intent::AbsoluteColorimetric => {
+            profile.a2b1.as_ref().or(profile.a2b0.as_ref())
+        }
+        Intent::Saturation => profile.a2b2.as_ref().or(profile.a2b0.as_ref()),
+    }
+}
+
+/// Extracts an RGB Matrix+TRC from `profile`, falling back to `cicp` only when explicit matrix
+/// tags are absent.
+fn profile_rgb_matrix_trc(profile: &Profile) -> Option<(Mat3, [ToneCurve; 3])> {
+    if let Some(ref m) = profile.rgb_matrix {
+        let mat = colorants_to_xyz_d50(m.r_xyz, m.g_xyz, m.b_xyz, profile.wtpt, profile.chad)?;
+        return Some((mat, [m.r_trc.clone(), m.g_trc.clone(), m.b_trc.clone()]));
+    }
+    if let Some(cicp) = profile.cicp {
+        let m = cicp_to_rgb_matrix_trc(cicp)?;
+        let mat = colorants_to_xyz_d50(m.r_xyz, m.g_xyz, m.b_xyz, None, None)?;
+        return Some((mat, [m.r_trc, m.g_trc, m.b_trc]));
+    }
+    None
+}
+
+fn build_u8_trc_lut(curve: &ToneCurve) -> [f32; 256] {
+    std::array::from_fn(|i| curve.eval(i as f64 / 255.0) as f32)
+}
+
+/// Builds a 4096-entry inverse tone curve LUT by binary searching a forward monotonic `ToneCurve`.
+fn build_inverse_trc_lut(curve: &ToneCurve) -> Vec<f32> {
+    const N: usize = 4096;
+    let mut inv = Vec::with_capacity(N);
+    let y0 = curve.eval(0.0);
+    let y1 = curve.eval(1.0);
+    let ascending = y1 >= y0;
+    for i in 0..N {
+        let target = i as f64 / (N - 1) as f64;
+        let mut lo = 0.0f64;
+        let mut hi = 1.0f64;
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + hi);
+            let ym = curve.eval(mid);
+            if (ym < target) == ascending {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        inv.push((0.5 * (lo + hi)) as f32);
+    }
+    inv
+}
+
+/// Compiled RGB 8-bit transform into an sRGB-transfer destination (`TargetSpace::Srgb` or
+/// `TargetSpace::DisplayP3`).
+pub(crate) enum CompiledTransform {
+    MatrixShaper {
+        lut_r: [f32; 256],
+        lut_g: [f32; 256],
+        lut_b: [f32; 256],
+        matrix: Mat3f,
+    },
+    LutPipeline {
+        lut: LutAToB,
+        pcs: Pcs,
+        xyz_to_dst: Mat3f,
+    },
+}
+
+impl CompiledTransform {
+    /// Compiles an RGB `profile` into a relative-colorimetric transform targeting `target`.
+    pub(crate) fn compile_rgb(profile: &Profile, target: TargetSpace) -> Option<Self> {
+        if profile.color_space != DataColorSpace::Rgb {
+            return None;
+        }
+        let xyz_to_dst = target.xyz_d50_to_linear();
+
+        // Relative colorimetric priority (ICC.1-2022 §8.3): explicit A2B1 > Matrix+TRC > A2B0.
+        if let Some(a2b1) = profile.a2b1.as_ref() {
+            return Some(Self::LutPipeline {
+                lut: a2b1.clone(),
+                pcs: profile.pcs,
+                xyz_to_dst: mat3_to_f32(xyz_to_dst),
+            });
+        }
+        if let Some((src_to_xyz, [r_trc, g_trc, b_trc])) = profile_rgb_matrix_trc(profile) {
+            let fused = mat3_mul(xyz_to_dst, src_to_xyz);
+            return Some(Self::MatrixShaper {
+                lut_r: build_u8_trc_lut(&r_trc),
+                lut_g: build_u8_trc_lut(&g_trc),
+                lut_b: build_u8_trc_lut(&b_trc),
+                matrix: mat3_to_f32(fused),
+            });
+        }
+        if let Some(a2b0) = profile.a2b0.as_ref() {
+            return Some(Self::LutPipeline {
+                lut: a2b0.clone(),
+                pcs: profile.pcs,
+                xyz_to_dst: mat3_to_f32(xyz_to_dst),
+            });
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn map_rgb(&self, r: u8, g: u8, b: u8) -> [u8; 3] {
+        let lin = match self {
+            Self::MatrixShaper { lut_r, lut_g, lut_b, matrix } => {
+                mat3f_vec(*matrix, [lut_r[r as usize], lut_g[g as usize], lut_b[b as usize]])
+            }
+            Self::LutPipeline { lut, pcs, xyz_to_dst } => {
+                let inp = [f32::from(r) * (1.0 / 255.0), f32::from(g) * (1.0 / 255.0), f32::from(b) * (1.0 / 255.0)];
+                let xyz = eval_a2b_to_xyz_d50(lut, *pcs, &inp);
+                mat3f_vec(*xyz_to_dst, xyz)
+            }
+        };
+        [
+            crate::mips::srgb_encode_linear(lin[0]),
+            crate::mips::srgb_encode_linear(lin[1]),
+            crate::mips::srgb_encode_linear(lin[2]),
+        ]
+    }
+
+    /// Transforms straight-alpha RGBA8 pixels in place, preserving alpha.
+    pub(crate) fn apply_rgba_in_place(&self, rgba: &mut [u8]) {
+        let valid_len = rgba.len() - (rgba.len() % 4);
+        match self {
+            Self::MatrixShaper { lut_r, lut_g, lut_b, matrix } => {
+                let m = *matrix;
+                for px in rgba[..valid_len].as_chunks_mut::<4>().0 {
+                    let lr = lut_r[px[0] as usize];
+                    let lg = lut_g[px[1] as usize];
+                    let lb = lut_b[px[2] as usize];
+                    px[0] = crate::mips::srgb_encode_linear(m[0][0] * lr + m[0][1] * lg + m[0][2] * lb);
+                    px[1] = crate::mips::srgb_encode_linear(m[1][0] * lr + m[1][1] * lg + m[1][2] * lb);
+                    px[2] = crate::mips::srgb_encode_linear(m[2][0] * lr + m[2][1] * lg + m[2][2] * lb);
+                }
+            }
+            Self::LutPipeline { .. } => {
+                for px in rgba[..valid_len].as_chunks_mut::<4>().0 {
+                    let out = self.map_rgb(px[0], px[1], px[2]);
+                    px[0] = out[0];
+                    px[1] = out[1];
+                    px[2] = out[2];
+                }
+            }
+        }
+    }
+
+    /// Transforms packed RGB8 pixels in place.
+    pub(crate) fn apply_rgb_in_place(&self, rgb: &mut [u8]) {
+        let valid_len = rgb.len() - (rgb.len() % 3);
+        match self {
+            Self::MatrixShaper { lut_r, lut_g, lut_b, matrix } => {
+                let m = *matrix;
+                for px in rgb[..valid_len].as_chunks_mut::<3>().0 {
+                    let lr = lut_r[px[0] as usize];
+                    let lg = lut_g[px[1] as usize];
+                    let lb = lut_b[px[2] as usize];
+                    px[0] = crate::mips::srgb_encode_linear(m[0][0] * lr + m[0][1] * lg + m[0][2] * lb);
+                    px[1] = crate::mips::srgb_encode_linear(m[1][0] * lr + m[1][1] * lg + m[1][2] * lb);
+                    px[2] = crate::mips::srgb_encode_linear(m[2][0] * lr + m[2][1] * lg + m[2][2] * lb);
+                }
+            }
+            Self::LutPipeline { .. } => {
+                for px in rgb[..valid_len].as_chunks_mut::<3>().0 {
+                    let out = self.map_rgb(px[0], px[1], px[2]);
+                    px[0] = out[0];
+                    px[1] = out[1];
+                    px[2] = out[2];
+                }
+            }
+        }
+    }
+}
+
+/// Compiled Gray ICC profile transform targeting sRGB or Display P3 RGBA8.
+#[allow(dead_code)]
+pub(crate) enum GrayTransform {
+    Shaper {
+        lut: [u8; 256],
+    },
+    Lut {
+        lut: LutAToB,
+        pcs: Pcs,
+        xyz_to_dst: Mat3f,
+    },
+}
+
+#[allow(dead_code)]
+impl GrayTransform {
+    /// Compiles a Grayscale ICC profile targeting `target`.
+    pub(crate) fn compile(profile: &Profile, target: TargetSpace) -> Option<Self> {
+        if profile.color_space != DataColorSpace::Gray {
+            return None;
+        }
+        let xyz_to_dst = target.xyz_d50_to_linear();
+        if let Some(a2b1) = profile.a2b1.as_ref() {
+            return Some(Self::Lut {
+                lut: a2b1.clone(),
+                pcs: profile.pcs,
+                xyz_to_dst: mat3_to_f32(xyz_to_dst),
+            });
+        }
+        if let Some(ref k_trc) = profile.gray_trc {
+            // In D50 PCS, neutral linear luminance `y` maps to `y * D50`, which maps identically
+            // to `[y, y, y]` in any D50-adapted RGB space (`M_dst^-1 * D50 == [1, 1, 1]`).
+            let lut = std::array::from_fn(|i| {
+                let y = k_trc.eval(i as f64 / 255.0) as f32;
+                crate::mips::srgb_encode_linear(y)
+            });
+            return Some(Self::Shaper { lut });
+        }
+        if let Some(a2b0) = profile.a2b0.as_ref() {
+            return Some(Self::Lut {
+                lut: a2b0.clone(),
+                pcs: profile.pcs,
+                xyz_to_dst: mat3_to_f32(xyz_to_dst),
+            });
+        }
+        None
+    }
+
+    /// Converts packed 8-bit grayscale pixels into opaque sRGB/Display P3 RGBA8 bytes.
+    pub(crate) fn apply_gray_to_rgba(&self, gray: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(gray.len() * 4);
+        match self {
+            Self::Shaper { lut } => {
+                for &g in gray {
+                    let s = lut[g as usize];
+                    out.extend_from_slice(&[s, s, s, 255]);
+                }
+            }
+            Self::Lut { lut, pcs, xyz_to_dst } => {
+                let m = *xyz_to_dst;
+                for &g in gray {
+                    let inp = [f32::from(g) * (1.0 / 255.0)];
+                    let xyz = eval_a2b_to_xyz_d50(lut, *pcs, &inp);
+                    let lin = mat3f_vec(m, xyz);
+                    out.extend_from_slice(&[
+                        crate::mips::srgb_encode_linear(lin[0]),
+                        crate::mips::srgb_encode_linear(lin[1]),
+                        crate::mips::srgb_encode_linear(lin[2]),
+                        255,
+                    ]);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Source stage of a general profile-to-profile `f32` transform (maps source channels -> PCS XYZ D50).
+enum F32Source {
+    RgbMatrix { trc: [ToneCurve; 3], to_xyz: Mat3f },
+    GrayCurve(ToneCurve),
+    Lut { lut: LutAToB, pcs: Pcs },
+}
+
+/// Destination stage of a general profile-to-profile `f32` transform (maps PCS XYZ D50 -> dest channels).
+enum F32Dest {
+    RgbMatrix { from_xyz: Mat3f, inv_trc: [Vec<f32>; 3] },
+    GrayCurve { inv_trc: Vec<f32> },
+}
+
+/// General ICC-to-ICC `f32` transform supporting RGB and Gray profiles (used by `jxl-oxide`'s
+/// `ColorManagementSystem` and float colour-conversion tests).
+#[allow(dead_code)]
+pub(crate) struct F32Transform {
+    in_channels: usize,
+    out_channels: usize,
+    src: F32Source,
+    dst: F32Dest,
+}
+
+#[allow(dead_code)]
+impl F32Transform {
+    /// Compiles a transform from `src` profile to `dst` profile for the requested `intent`.
+    pub(crate) fn compile(src: &Profile, dst: &Profile, intent: Intent) -> Option<Self> {
+        let (in_channels, src_stage) = match src.color_space {
+            DataColorSpace::Rgb => {
+                let prefer_lut = match intent {
+                    Intent::RelativeColorimetric | Intent::AbsoluteColorimetric => src.a2b1.as_ref(),
+                    Intent::Perceptual | Intent::Saturation => select_a2b(src, intent),
+                };
+                if let Some(lut) = prefer_lut {
+                    (3, F32Source::Lut { lut: lut.clone(), pcs: src.pcs })
+                } else if let Some((mat, trc)) = profile_rgb_matrix_trc(src) {
+                    (3, F32Source::RgbMatrix { trc, to_xyz: mat3_to_f32(mat) })
+                } else {
+                    let lut = select_a2b(src, intent)?;
+                    (3, F32Source::Lut { lut: lut.clone(), pcs: src.pcs })
+                }
+            }
+            DataColorSpace::Gray => {
+                if let Some(ref k_trc) = src.gray_trc {
+                    (1, F32Source::GrayCurve(k_trc.clone()))
+                } else {
+                    let lut = select_a2b(src, intent)?;
+                    (1, F32Source::Lut { lut: lut.clone(), pcs: src.pcs })
+                }
+            }
+        };
+
+        let (out_channels, dst_stage) = match dst.color_space {
+            DataColorSpace::Rgb => {
+                let (dst_to_xyz, [r_trc, g_trc, b_trc]) = profile_rgb_matrix_trc(dst)?;
+                let from_xyz = mat3_to_f32(mat3_inv(dst_to_xyz)?);
+                let inv_trc = [
+                    build_inverse_trc_lut(&r_trc),
+                    build_inverse_trc_lut(&g_trc),
+                    build_inverse_trc_lut(&b_trc),
+                ];
+                (3, F32Dest::RgbMatrix { from_xyz, inv_trc })
+            }
+            DataColorSpace::Gray => {
+                let k_trc = dst.gray_trc.as_ref()?;
+                (1, F32Dest::GrayCurve { inv_trc: build_inverse_trc_lut(k_trc) })
+            }
+        };
+
+        Some(Self { in_channels, out_channels, src: src_stage, dst: dst_stage })
+    }
+
+    pub(crate) fn num_input_channels(&self) -> usize {
+        self.in_channels
+    }
+
+    pub(crate) fn num_output_channels(&self) -> usize {
+        self.out_channels
+    }
+
+    /// Evaluates one pixel in `f32` (input slice length `>= in_channels`, output slice length
+    /// `>= out_channels`).
+    #[inline]
+    pub(crate) fn eval_pixel(&self, inp: &[f32], out: &mut [f32]) {
+        let xyz = match &self.src {
+            F32Source::RgbMatrix { trc, to_xyz } => {
+                let lin = [
+                    trc[0].eval_f32(inp[0]),
+                    trc[1].eval_f32(inp[1]),
+                    trc[2].eval_f32(inp[2]),
+                ];
+                mat3f_vec(*to_xyz, lin)
+            }
+            F32Source::GrayCurve(k_trc) => {
+                let y = k_trc.eval_f32(inp[0]);
+                [y * (D50_XYZ[0] as f32), y * (D50_XYZ[1] as f32), y * (D50_XYZ[2] as f32)]
+            }
+            F32Source::Lut { lut, pcs } => eval_a2b_to_xyz_d50(lut, *pcs, inp),
+        };
+
+        match &self.dst {
+            F32Dest::RgbMatrix { from_xyz, inv_trc } => {
+                let lin = mat3f_vec(*from_xyz, xyz);
+                out[0] = eval_lut_1d(&inv_trc[0], lin[0]);
+                out[1] = eval_lut_1d(&inv_trc[1], lin[1]);
+                out[2] = eval_lut_1d(&inv_trc[2], lin[2]);
+            }
+            F32Dest::GrayCurve { inv_trc } => {
+                out[0] = eval_lut_1d(inv_trc, xyz[1]);
+            }
+        }
+    }
+
+    /// Transforms planar `f32` channel slices in place (matching `jxl-oxide`'s `PreparedTransform`).
+    pub(crate) fn transform_planar(&self, channels: &mut [&mut [f32]]) {
+        let need = self.in_channels.max(self.out_channels);
+        if channels.len() < need {
+            return;
+        }
+        let len = channels[..need].iter().map(|c| c.len()).min().unwrap_or(0);
+        let mut inp = [0.0f32; 3];
+        let mut out = [0.0f32; 3];
+        for i in 0..len {
+            for (ch, slot) in inp.iter_mut().take(self.in_channels).enumerate() {
+                *slot = channels[ch][i];
+            }
+            self.eval_pixel(&inp[..self.in_channels], &mut out[..self.out_channels]);
+            for (ch, &val) in out.iter().take(self.out_channels).enumerate() {
+                channels[ch][i] = val;
+            }
+        }
+    }
+}

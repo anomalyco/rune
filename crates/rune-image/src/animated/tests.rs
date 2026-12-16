@@ -33,26 +33,12 @@ fn make_test_stream(frames: usize) -> Arc<StreamMotion> {
 }
 
 fn encode_solid_gif(w: u32, h: u32, frames: &[([u8; 4], u32)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
-    enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
-    for &(rgba, delay_ms) in frames {
-        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
-        let delay = image::Delay::from_numer_denom_ms(delay_ms, 1);
-        enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay)).unwrap();
-    }
-    drop(enc);
-    out
+    let conv: Vec<([u8; 4], u16)> = frames.iter().map(|&(c, d)| (c, d as u16)).collect();
+    crate::test_fixtures::encode_gif_solid_frames(w as u16, h as u16, &conv, true)
 }
 
 fn encode_solid_apng(w: u32, h: u32, frames: &[([u8; 4], u16, u16)]) -> Vec<u8> {
-    let make_png = |rgba: [u8; 4]| {
-        let mut out = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::from_pixel(w, h, image::Rgba(rgba))
-            .write_to(&mut out, image::ImageFormat::Png)
-            .unwrap();
-        out.into_inner()
-    };
+    let make_png = |rgba: [u8; 4]| crate::test_fixtures::encode_png_solid(w, h, rgba);
     let png_chunks = |data: &[u8]| -> Vec<([u8; 4], Vec<u8>)> {
         let mut out = Vec::new();
         let mut pos = 8;
@@ -809,11 +795,8 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
     assert!(streamed_apng.decoded().unwrap().unwrap().motion.as_ref().unwrap().is_stream());
 
     // Still PNG with stream_animations_over still decodes cleanly as a scaled still.
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::RgbaImage::from_pixel(64, 32, image::Rgba([40, 80, 120, 255]))
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    let still_png = cache.load_scaled_with_limits(png.into_inner(), 16.0, 1.0, ImageLimits::new().with_stream_animations_over(0));
+    let png = crate::test_fixtures::encode_png_solid(64, 32, [40, 80, 120, 255]);
+    let still_png = cache.load_scaled_with_limits(png, 16.0, 1.0, ImageLimits::new().with_stream_animations_over(0));
     assert_eq!(still_png.wait(), Ok([16, 8]));
     assert!(still_png.decoded().unwrap().unwrap().motion.is_none());
 }

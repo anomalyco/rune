@@ -55,12 +55,11 @@ bmp = []
 # dependency). Off on native targets, ICO/CUR bytes resolve to an `ImageError` naming `ico`. No
 # effect on browser `wasm32`, where the browser decodes ICO/CUR.
 ico = ["png"]
-# Embedded RGB ICC colour-profile classification and conversion to sRGB via `moxcms` (with
-# `default-features = false` and minimal LUT + target shaper paths). Pure-Rust PNG3 `cICP` and
+# Embedded RGB/Gray ICC v2/v4 colour-profile classification and conversion to sRGB via Rune's
+# first-party pure-Rust ICC engine (zero external CMS dependencies). Pure-Rust PNG3 `cICP` and
 # HEIF `nclx` gamut tagging stay enabled even when `icc` is off; disabling `icc` skips
-# `rune-image`'s ICC transforms (tagging pixels `ColorGamut::Srgb`) and removes `moxcms`/`pxfm`
-# from `rune-image`'s dependency graph completely (unless opt-in `jxl` or `exr` is enabled).
-icc = ["dep:moxcms"]
+# `rune-image`'s ICC transforms (tagging pixels `ColorGamut::Srgb`).
+icc = []
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes),
 # and scalable Linux app icons, rasterized by pure-Rust `rune-svg`. Off, native targets resolve
 # SVG images to `Image::error`, while browser `wasm32` rasterizes `ImageCache` SVG/SVGZ loads
@@ -89,12 +88,12 @@ avif = ["dep:avif-parse", "dep:libc", "dep:rav1d", "dep:yuv"]
 # bytes resolve to `Image::error`. No effect on web, where the browser decodes JPEG XL.
 jxl = ["dep:jxl-oxide"]
 # OpenEXR stills (`ImageCache::load`, `file`, and `file_scaled_with_limits` on `.exr` bytes),
-# decoded natively via `image/exr` (the pure-Rust `exr` crate with `rayon` off so decoding stays
-# on the caller's decode thread and spawns no pool), clamping linear float samples to `[0, 1]`
-# with sRGB encoding and enforcing per-load `ImageLimits` budgets before source allocation. Off,
+# decoded natively via direct `exr` (pure Rust with `rayon` off so decoding stays on the
+# caller's decode thread and spawns no pool), clamping linear float samples to `[0, 1]` with
+# sRGB encoding and enforcing per-load `ImageLimits` budgets before source allocation. Off,
 # EXR bytes resolve to `Image::error` and no `exr` crate is linked. No effect on web, where
 # browsers do not decode OpenEXR.
-exr = ["dep:image", "image?/exr"]
+exr = ["dep:exr"]
 # HEIF/HEIC stills (`ImageCache::load` on HEIF/HEIC bytes), decoded natively via runtime-loaded
 # system `libheif` (`libheif.so.1` / `libheif.1.dylib` / `heif.dll`) with no compile-time C
 # headers or static linkage required. Enforces per-load dimension and decoded-buffer byte caps
@@ -105,12 +104,9 @@ heif = ["dep:libc"]
 test-hooks = []
 
 [dependencies]
-# Direct optional raster codecs & embedded ICC conversion; opt-out via default-features = false.
-# `image` is strictly gated behind opt-in `exr` (off by default).
+# Direct optional raster codecs; opt-out via default-features = false (zero `image`/`moxcms` deps).
 gif = { version = "0.14", default-features = false, features = ["std"], optional = true }
-image = { workspace = true, optional = true }
 image-webp = { version = "0.2", optional = true }
-moxcms = { version = "0.8", default-features = false, features = ["lut", "sse_shaper_paths", "neon_shaper_paths"], optional = true }
 png = { workspace = true, optional = true }
 procwatch = { workspace = true }
 rune-svg = { workspace = true, optional = true }
@@ -119,7 +115,8 @@ zune-core = { version = "0.5", default-features = false, features = ["std"], opt
 zune-jpeg = { version = "0.5", default-features = false, features = ["std", "x86", "neon"], optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-jxl-oxide = { version = "0.12", default-features = false, features = ["moxcms"], optional = true }
+exr = { version = "1.74", default-features = false, optional = true }
+jxl-oxide = { version = "0.12", default-features = false, optional = true }
 libc = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies]
@@ -141,9 +138,6 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphic
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }
-
-[dev-dependencies]
-image = { workspace = true, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 
 [lints]
 workspace = true

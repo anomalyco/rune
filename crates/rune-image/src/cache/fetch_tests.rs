@@ -32,10 +32,7 @@ impl Drop for ReleaseOnDrop {
 }
 
 fn encode_test_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
-    out
+    crate::test_fixtures::encode_png_solid(width, height, rgba)
 }
 
 fn scoped_key(account: &str, asset: &str) -> ImageId {

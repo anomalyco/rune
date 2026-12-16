@@ -1,4 +1,3 @@
-use std::io::Cursor;
 use std::sync::Arc;
 
 use crate::{ImageCache, ImageLimits, header, mips, scaled};
@@ -34,10 +33,7 @@ fn encode_solid_rgb_jpeg(w: u32, h: u32, color: [u8; 3]) -> Vec<u8> {
     for _ in 0..h {
         raw.extend_from_slice(&row);
     }
-    let mut out = Vec::new();
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
-    enc.encode(&raw, w, h, image::ExtendedColorType::Rgb8).expect("jpeg encode");
-    out
+    crate::test_fixtures::encode_jpeg_rgb(w, h, &raw, 85, None)
 }
 
 /// Inserts a minimal EXIF APP1 segment with a single Orientation tag (`orient` in 1..=8) right
@@ -281,10 +277,7 @@ fn scaled_png_handles_exif_grayscale_alpha_and_interlaced_source_alloc_fallback(
     assert_eq!(px[3], 128);
 
     // 3. Non-streaming format (BMP) respects with_max_source_alloc fallback!
-    let mut bmp = Vec::new();
-    image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 20, 30, 255]))
-        .write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp)
-        .unwrap();
+    let bmp = crate::test_fixtures::encode_bmp_rgba(64, 64, &[10u8, 20, 30, 255].repeat(64 * 64));
     // 64x64 RGBA = 16384 bytes; output 8x8 RGBA = 256 bytes.
     let too_tight = ImageLimits::new().with_max_alloc(4096);
     assert!(cache.load_scaled_with_limits(bmp.clone(), 8.0, 1.0, too_tight).wait().is_err());
@@ -305,10 +298,7 @@ fn file_scaled_and_file_scaled_with_limits_scale_rasters_isolate_cache_and_prese
     std::fs::create_dir_all(&dir).unwrap();
 
     let small_path = dir.join("small.png");
-    let mut small_png = Vec::new();
-    image::RgbaImage::from_pixel(128, 64, image::Rgba([50, 100, 150, 255]))
-        .write_to(&mut Cursor::new(&mut small_png), image::ImageFormat::Png)
-        .unwrap();
+    let small_png = crate::test_fixtures::encode_png_solid(128, 64, [50, 100, 150, 255]);
     std::fs::write(&small_path, &small_png).unwrap();
 
     let wide_path = dir.join("wide.png");
@@ -406,16 +396,7 @@ fn load_resized_jpeg_respects_exif_orientation_and_preserves_upright_intrinsic_s
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "icc"))]
 #[test]
 fn linear_rgb_icc_converts_before_downsampling_on_png_and_jpeg() {
-    use image::ImageEncoder;
-
-    let linear_icc = moxcms::ColorProfile::new_from_cicp(moxcms::CicpProfile {
-        color_primaries: moxcms::CicpColorPrimaries::Bt709,
-        transfer_characteristics: moxcms::TransferCharacteristics::Linear,
-        matrix_coefficients: moxcms::MatrixCoefficients::Identity,
-        full_range: true,
-    })
-    .encode()
-    .expect("encode linear RGB ICC profile");
+    let linear_icc = crate::test_fixtures::icc_linear_srgb();
 
     // 8x8 black/white 2x2 checkerboard (0 or 255 in linear RGB => also 0 or 255 in sRGB).
     // Averaged in linear light: 0.5 -> sRGB ~188 (deferring Linear->sRGB ICC after sRGB
@@ -429,12 +410,7 @@ fn linear_rgb_icc_converts_before_downsampling_on_png_and_jpeg() {
     }
 
     // PNG with Linear RGB iCCP chunk downscaled 4x -> 2x2.
-    let mut png_bytes = Vec::new();
-    {
-        let mut enc = image::codecs::png::PngEncoder::new(&mut png_bytes);
-        enc.set_icc_profile(linear_icc.clone()).unwrap();
-        enc.write_image(&rgb, 8, 8, image::ExtendedColorType::Rgb8).unwrap();
-    }
+    let png_bytes = crate::test_fixtures::encode_png_rgb(8, 8, &rgb, Some(&linear_icc));
     let cache = ImageCache::new(Arc::new(|| {}));
     let png_scaled = cache.load_scaled(png_bytes, 2.0, 1.0);
     assert_eq!(png_scaled.wait(), Ok([2, 2]));
@@ -447,12 +423,7 @@ fn linear_rgb_icc_converts_before_downsampling_on_png_and_jpeg() {
     }
 
     // JPEG with Linear RGB APP2 ICC downscaled 4x -> 2x2.
-    let mut jpg_bytes = Vec::new();
-    {
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_bytes, 100);
-        enc.set_icc_profile(linear_icc).unwrap();
-        enc.write_image(&rgb, 8, 8, image::ExtendedColorType::Rgb8).unwrap();
-    }
+    let jpg_bytes = crate::test_fixtures::encode_jpeg_rgb(8, 8, &rgb, 100, Some(&linear_icc));
     let jpg_scaled = cache.load_scaled(jpg_bytes, 2.0, 1.0);
     assert_eq!(jpg_scaled.wait(), Ok([2, 2]));
     let jpg_px = jpg_scaled.to_rgba().unwrap().2;

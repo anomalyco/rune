@@ -221,12 +221,10 @@ bytemuck = { version = "1.25", features = ["derive"] }
 half = "2"
 harfrust = { version = "0.12", default-features = false, features = ["std"] }
 icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
-image = { version = "0.25", default-features = false }
 jpeg-decoder = { version = "0.3", default-features = false }
 js-sys = "0.3"
 libc = "0.2.191"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
-moxcms = "0.8"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false }
 objc2-core-foundation = { version = "0.3", default-features = false }

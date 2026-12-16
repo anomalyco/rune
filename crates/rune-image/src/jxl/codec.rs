@@ -1,4 +1,4 @@
-//! Pure-Rust native JPEG XL decoder built on `jxl-oxide` and `moxcms`.
+//! Pure-Rust native JPEG XL decoder built on `jxl-oxide` and Rune's first-party ICC engine.
 //!
 //! Handles bare codestreams (`FF 0A`) and ISO-BMFF containers (`00 00 00 0C 4A 58 4C 20 ...`):
 //! - Orientation is applied once inside `jxl-oxide`'s `Render::stream()`, never a second time
@@ -7,8 +7,8 @@
 //!   right after `ImageHeader` initialization, and before allocating the final RGBA8 buffer, while
 //!   `jxl-oxide`'s `AllocTracker` receives a working-plane budget sized for the validated pixel
 //!   count so multi-megapixel photos (e.g. 12 MP under 256 MiB RGBA8) decode cleanly.
-//! - Wide-gamut, linear, HDR, CMYK, and embedded-ICC images convert to sRGB in floating point via
-//!   `jxl-oxide` + `moxcms`; already-sRGB and sRGB-grey images take the fast path.
+//! - Wide-gamut, linear, HDR, and embedded-ICC images convert to sRGB in floating point via
+//!   `jxl-oxide` + Rune's ICC engine; already-sRGB and sRGB-grey images take the fast path.
 //! - Associated (premultiplied) alpha is unpremultiplied in f32 into straight-alpha sRGB RGBA8.
 //! - Animated JPEG XL stops feeding once keyframe 0 is loaded and renders frame 0 (matching web).
 #![forbid(unsafe_code)]
@@ -85,6 +85,8 @@ pub(super) fn decode_jxl(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32,
     if !limits.fits(image.width(), image.height(), 4) {
         return Err(too_large());
     }
+    #[cfg(feature = "icc")]
+    image.set_cms(RuneCms);
 
     // 3. Configure output colour encoding to sRGB while keeping already-sRGB / sRGB-grey fast.
     let orig_has_black = image.pixel_format().has_black();
@@ -129,7 +131,7 @@ pub(super) fn decode_jxl(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32,
     let render = match image.render_frame(0) {
         Ok(r) => r,
         Err(first_err) => {
-            // If `moxcms` rejected a malformed embedded RGB/grey ICC profile on a non-XYB,
+            // If ICC conversion rejected a malformed embedded RGB/grey ICC profile on a non-XYB,
             // non-CMYK image, fall back to the untagged pixel values (matching `crate::icc`).
             if let Some(icc) = fallback_icc.as_deref()
                 && image.request_icc(icc).is_ok()
@@ -285,5 +287,53 @@ fn unpremultiply_sample(c: f32, a: f32) -> u8 {
         f32_to_u8(c)
     } else {
         f32_to_u8(c / a)
+    }
+}
+
+#[cfg(feature = "icc")]
+struct RuneCms;
+
+#[cfg(feature = "icc")]
+struct RuneJxlTransform(crate::icc::transform::F32Transform);
+
+#[cfg(feature = "icc")]
+impl jxl_oxide::ColorManagementSystem for RuneCms {
+    fn prepare_transform(
+        &self,
+        from_icc: &[u8],
+        to_icc: &[u8],
+        intent: RenderingIntent,
+    ) -> Result<
+        Box<dyn jxl_oxide::PreparedTransform>,
+        Box<dyn std::error::Error + Send + Sync + 'static>,
+    > {
+        let mapped = match intent {
+            RenderingIntent::Perceptual => crate::icc::parse::Intent::Perceptual,
+            RenderingIntent::Relative => crate::icc::parse::Intent::RelativeColorimetric,
+            RenderingIntent::Saturation => crate::icc::parse::Intent::Saturation,
+            RenderingIntent::Absolute => crate::icc::parse::Intent::AbsoluteColorimetric,
+        };
+        let compiled = crate::icc::compile_f32_transform(from_icc, to_icc, mapped)
+            .ok_or_else(|| ImageError("unsupported or malformed ICC profile".into()))?;
+        Ok(Box::new(RuneJxlTransform(compiled)))
+    }
+}
+
+#[cfg(feature = "icc")]
+impl jxl_oxide::PreparedTransform for RuneJxlTransform {
+    fn num_input_channels(&self) -> usize {
+        self.0.num_input_channels()
+    }
+
+    fn num_output_channels(&self) -> usize {
+        self.0.num_output_channels()
+    }
+
+    fn transform(
+        &self,
+        channels: &mut [&mut [f32]],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
+        self.0.transform_planar(channels);
+        Ok(())
     }
 }

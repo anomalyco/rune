@@ -67,7 +67,7 @@ fn the_cache_loads_a_url_once_and_wakes_when_it_lands() {
     let dir = std::env::temp_dir().join(format!("rune-image-url-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("dot.png");
-    image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255])).save(&path).unwrap();
+    std::fs::write(&path, crate::test_fixtures::encode_png_solid(3, 2, [10, 20, 30, 255])).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let cache = ImageCache::new(Arc::new(move || { tx.send(()).ok(); }));
     let by_path = cache.url(path.to_str().unwrap(), 16.0, 2.0);
@@ -113,16 +113,20 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         "rune-image png feature must wire directly to dep:png without dep:image"
     );
     assert!(
-        image_manifest.contains(r#"icc = ["dep:moxcms"]"#),
-        "rune-image icc feature must gate optional moxcms dependency"
+        image_manifest.contains("icc = []"),
+        "rune-image icc feature must use first-party pure-Rust ICC engine without external deps"
     );
     assert!(
-        image_manifest.contains(r#"image = { workspace = true, optional = true }"#),
-        "rune-image image dependency (opt-in exr only) must be optional"
+        !image_manifest.lines().any(|l| l.trim_start().starts_with("moxcms =")),
+        "rune-image must not depend on moxcms"
     );
     assert!(
-        image_manifest.lines().any(|l| l.trim_start().starts_with("moxcms = {") && l.contains("optional = true")),
-        "rune-image moxcms dependency must be optional"
+        !image_manifest.lines().any(|l| l.trim_start().starts_with("image =")),
+        "rune-image must not depend on the image crate"
+    );
+    assert!(
+        image_manifest.contains(r#"exr = ["dep:exr"]"#),
+        "rune-image exr feature must wire directly to dep:exr"
     );
     assert!(
         image_manifest.contains(r#"png = { workspace = true, optional = true }"#),
@@ -219,11 +223,8 @@ fn animated_mime_sniffs_gif_animated_webp_and_apng_only() {
     assert_eq!(animated_mime(&png_with_actl(2)), Some("image/png"));
     assert_eq!(animated_mime(&png_with_actl(1)), None);
 
-    let mut still_png = std::io::Cursor::new(Vec::new());
-    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
-        .write_to(&mut still_png, image::ImageFormat::Png)
-        .unwrap();
-    assert_eq!(animated_mime(still_png.get_ref()), None);
+    let still_png = crate::test_fixtures::encode_png_solid(2, 2, [255, 0, 0, 255]);
+    assert_eq!(animated_mime(&still_png), None);
 
     // Non-animated / browser first-frame-only formats must skip ImageDecoder.
     assert_eq!(animated_mime(&[0xff, 0xd8, 0xff, 0xe0]), None); // JPEG

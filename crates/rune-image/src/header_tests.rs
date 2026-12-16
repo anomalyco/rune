@@ -714,25 +714,22 @@ fn web_header_check_matches_chrome_supported_and_refused_formats() {
     assert!(check(&tga_uncompressed).is_err());
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif", feature = "webp"))]
 #[test]
 fn real_encoded_images_in_every_raster_format_pass_header_check() {
-    let rgba = image::RgbaImage::from_pixel(12, 8, image::Rgba([20, 40, 60, 255]));
-    let rgb = image::RgbImage::from_pixel(12, 8, image::Rgb([20, 40, 60]));
-    for format in [
-        image::ImageFormat::Png,
-        image::ImageFormat::Gif,
-        image::ImageFormat::WebP,
-        image::ImageFormat::Bmp,
-        image::ImageFormat::Ico,
-    ] {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        rgba.write_to(&mut buf, format).unwrap();
-        assert_eq!(check(&buf.into_inner()), Ok(()), "{format:?}");
+    let rgba = [20u8, 40, 60, 255].repeat(12 * 8);
+    let rgb = [20u8, 40, 60].repeat(12 * 8);
+    let samples = [
+        ("Png", crate::test_fixtures::encode_png_rgba(12, 8, &rgba, None)),
+        ("Gif", crate::test_fixtures::encode_gif_frames(12, 8, &[(&rgba, 100)], false)),
+        ("WebP", crate::test_fixtures::encode_webp_rgba(12, 8, &rgba, None)),
+        ("Bmp", crate::test_fixtures::encode_bmp_rgba(12, 8, &rgba)),
+        ("Ico", crate::test_fixtures::encode_ico_rgba(12, 8, &rgba)),
+        ("Jpeg", crate::test_fixtures::encode_jpeg_rgb(12, 8, &rgb, 90, None)),
+    ];
+    for (name, buf) in samples {
+        assert_eq!(check(&buf), Ok(()), "{name}");
     }
-    let mut jpg = std::io::Cursor::new(Vec::new());
-    rgb.write_to(&mut jpg, image::ImageFormat::Jpeg).unwrap();
-    assert_eq!(check(&jpg.into_inner()), Ok(()), "Jpeg");
 }
 
 #[test]

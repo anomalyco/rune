@@ -737,7 +737,7 @@ pub(crate) fn srgb_encode_straight(v: f32) -> u8 {
 
 /// Encodes a linear-light sample in `[0.0, 1.0]` to its nearest sRGB byte using the precomputed
 /// transfer LUT, clamping finite values and mapping non-finite (`NaN`/`±Inf`) samples to `0`.
-#[cfg(any(test, all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
+#[cfg(any(test, feature = "icc", all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
 #[inline]
 pub(crate) fn srgb_encode_linear(v: f32) -> u8 {
     if !v.is_finite() {

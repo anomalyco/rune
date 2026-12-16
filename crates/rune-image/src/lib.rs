@@ -50,8 +50,13 @@ mod icc;
 #[cfg(not(feature = "icc"))]
 #[allow(unused_imports)]
 pub(crate) use codec_stubs::icc;
+#[cfg(test)]
+#[path = "fixtures_tests.rs"]
+pub(crate) mod test_fixtures;
 #[cfg(all(test, feature = "icc", feature = "png"))]
 mod icc_tests;
+#[cfg(all(test, feature = "icc"))]
+mod icc_engine_tests;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "ico"))]
 mod ico;
 #[cfg(test)]
