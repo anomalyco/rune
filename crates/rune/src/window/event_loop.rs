@@ -185,7 +185,7 @@ fn run_configured(
     // A relaunch goes on once the app it restarts has exited.
     crate::render::reopen_prewarm();
     crate::relaunch::wait_for_previous();
-    crate::handoff::drain_prev_pid_asn();
+    super::shell_hooks::handoff_drain_prev_pid_asn();
     super::displays::reset();
     super::display_queue::reset_closed();
     super::tooling_hooks::launch_run_starts();
@@ -367,7 +367,7 @@ fn run_configured(
         wayland_wake: super::wayland_wake::State::default(),
         on_display_close: Vec::new(),
         display_watch: super::displays::DisplayWatch::default(),
-        power_watch: crate::power::PowerWatch::default(),
+        power_watch: super::shell_hooks::PowerWatch::default(),
         clipboard_watch: crate::clipboard::watch::ClipboardWatch::default(),
         memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch::default(),
         network_watch: crate::platform::network::NetworkWatch::default(),
@@ -385,7 +385,7 @@ fn run_configured(
     };
     crate::open_url::incoming::prepare();
     crate::app::service::prepare(&config.service_messages);
-    crate::open_url::instance::start_dbus(config.single_instance_dbus);
+    super::shell_hooks::instance_start_dbus(config.single_instance_dbus);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let wayland_display_ptr = winit::raw_window_handle::HasDisplayHandle::display_handle(&event_loop)
         .ok()
@@ -409,7 +409,7 @@ fn run_configured(
     #[cfg(not(target_os = "linux"))]
     let desktop_pointer_wayland = false;
     let desktop_pointer_proxy = windows.proxy.clone();
-    let _desktop_pointer_guard = crate::desktop_pointer::enter_running(
+    let _desktop_pointer_guard = super::shell_hooks::desktop_pointer_enter_running(
         desktop_pointer_wayland,
         std::sync::Arc::new(move || {
             desktop_pointer_proxy.send_event(WakeEvent::DesktopPointer).is_ok()

@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
-pub(crate) type OnSpotlightOpen<S> = Box<dyn Fn(&mut S, String, &mut crate::Tx)>;
+#[allow(unused_imports)]
+pub(crate) use crate::app::OnSpotlightOpen;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos {

@@ -5,23 +5,15 @@
 
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum PowerEvent {
-    WillSleep,
-    DidWake { user: bool },
-    ScreenLocked,
-    ScreenUnlocked,
-    SessionActive,
-    SessionInactive,
-}
+pub use crate::app::PowerEvent;
 
 #[inline(always)]
 pub fn system_idle_time() -> Option<Duration> {
     None
 }
 
-pub(crate) type OnPower<S> = fn(&mut S, PowerEvent, &mut crate::Tx);
+#[allow(unused_imports)]
+pub(crate) use crate::app::OnPower;
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]

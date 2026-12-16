@@ -75,12 +75,12 @@ impl Windows {
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             if takes_launches {
                 let proxy = this.proxy.clone();
-                crate::open_url::instance::on_relaunch(move || proxy.send_event(WakeEvent::Reopen).is_ok());
+                crate::window::shell_hooks::instance_on_relaunch(move || proxy.send_event(WakeEvent::Reopen).is_ok());
             }
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             {
                 let proxy = this.proxy.clone();
-                crate::system_material::windows::set_policy_waker(std::sync::Arc::new(move || {
+                crate::window::shell_hooks::system_material_set_policy_waker(std::sync::Arc::new(move || {
                     proxy.send_event(WakeEvent::MaterialPolicyChanged).ok();
                 }));
             }
@@ -114,10 +114,10 @@ impl Windows {
             // the app goes on with a window shown. One that came as the app ended (its last window
             // already closing, the quit not started) isn't: the process starts the app again for it.
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-            if crate::open_url::instance::launches_waiting() && !event_loop.exiting() && !crate::quit::quitting() {
+            if crate::window::shell_hooks::instance_launches_waiting() && !event_loop.exiting() && !crate::quit::quitting() {
                 let windows: Vec<_> = this.hosts.iter().map(|h| h.as_ref().map(|h| h.reopen_candidate()).unwrap_or_default()).collect();
                 if crate::platform::reopen::has_visible(&windows) {
-                    crate::open_url::instance::served();
+                    crate::window::shell_hooks::instance_served();
                 }
             }
             if !event_loop.exiting() {
@@ -392,7 +392,7 @@ impl Windows {
             || {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    crate::tray::remove_all();
+                    crate::window::shell_hooks::tray_remove_all();
                     crate::native_menu::hooks::shutdown();
                 }
             },
@@ -406,7 +406,7 @@ impl Windows {
             crate::relaunch::spawn,
             || {
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-                crate::open_url::instance::exited();
+                crate::window::shell_hooks::instance_exited();
             },
         );
     }

@@ -77,7 +77,7 @@ pub(crate) struct DesktopMouseWatch {
 
 impl DesktopMouseWatch {
     pub(crate) fn new(
-        on_sample: impl Fn(i32, i32, crate::desktop_pointer::DesktopPointerKind) + Send + 'static,
+        on_sample: impl Fn(i32, i32, crate::window::desktop_pointer_types::DesktopPointerKind) + Send + 'static,
     ) -> Result<Self, String> {
         let (connection, screen) =
             x11::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
@@ -134,11 +134,11 @@ impl DesktopMouseWatch {
                         Event::XinputRawMotion(_) => {
                             if let Some((rx, ry)) = query_root(&reader) {
                                 last_root = Some((rx, ry));
-                                on_sample(rx, ry, crate::desktop_pointer::DesktopPointerKind::Move);
+                                on_sample(rx, ry, crate::window::desktop_pointer_types::DesktopPointerKind::Move);
                             }
                         }
                         Event::XinputRawButtonPress(ev) => {
-                            if let Some(btn) = crate::desktop_pointer::x11_button(ev.detail) {
+                            if let Some(btn) = crate::window::desktop_pointer_types::x11_button(ev.detail) {
                                 let pos = last_root.or_else(|| {
                                     let p = query_root(&reader);
                                     last_root = p;
@@ -148,13 +148,13 @@ impl DesktopMouseWatch {
                                     on_sample(
                                         rx,
                                         ry,
-                                        crate::desktop_pointer::DesktopPointerKind::Down(btn),
+                                        crate::window::desktop_pointer_types::DesktopPointerKind::Down(btn),
                                     );
                                 }
                             }
                         }
                         Event::XinputRawButtonRelease(ev) => {
-                            if let Some(btn) = crate::desktop_pointer::x11_button(ev.detail) {
+                            if let Some(btn) = crate::window::desktop_pointer_types::x11_button(ev.detail) {
                                 let pos = last_root.or_else(|| {
                                     let p = query_root(&reader);
                                     last_root = p;
@@ -164,7 +164,7 @@ impl DesktopMouseWatch {
                                     on_sample(
                                         rx,
                                         ry,
-                                        crate::desktop_pointer::DesktopPointerKind::Up(btn),
+                                        crate::window::desktop_pointer_types::DesktopPointerKind::Up(btn),
                                     );
                                 }
                             }

@@ -323,7 +323,7 @@ impl Host {
     pub(in crate::window) fn finish_host(&mut self) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(window) = self.native_handle.native_window() {
-            crate::taskbar::remove_window(&window);
+            crate::window::shell_hooks::taskbar_remove_window(&window);
         }
         self.reset_minimized_gpu();
         self.life.finish();
@@ -391,7 +391,7 @@ impl Host {
     pub(super) fn clear_native_handle(&self) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(window) = self.native_handle.native_window() {
-            crate::taskbar::remove_window(&window);
+            crate::window::shell_hooks::taskbar_remove_window(&window);
         }
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = std::sync::Weak::new();
         self.native_handle.native.ready.store(false, Ordering::Release);

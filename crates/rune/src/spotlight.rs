@@ -43,8 +43,8 @@ pub(crate) const SPOTLIGHT_ACTIVITY_ID_KEY: &str = "kCSSearchableItemActivityIde
 /// [`SpotlightItem::thumbnail_png`] is set.
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// [`App::on_spotlight_open`](crate::App::on_spotlight_open)'s hook.
-pub(crate) type OnSpotlightOpen<S> = Box<dyn Fn(&mut S, String, &mut crate::Tx)>;
+#[allow(unused_imports)]
+pub(crate) use crate::app::OnSpotlightOpen;
 
 /// Why a Spotlight indexing or deletion call could not be performed.
 #[derive(Clone, Debug, PartialEq, Eq)]

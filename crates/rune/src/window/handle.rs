@@ -561,9 +561,9 @@ impl WindowHandle {
     /// Shows `state` on the window's taskbar button or launcher icon (see [`crate::Taskbar`]):
     /// Windows draws progress and badge per window, macOS sums counts on the Dock icon, and Linux
     /// aggregates counts, progress, and urgency via `com.canonical.Unity.LauncherEntry`. UI thread.
-    pub fn set_taskbar(&self, state: crate::Taskbar) {
+    pub fn set_taskbar(&self, state: taskbar_types::Taskbar) {
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        if let Ok(window) = self.window() { crate::taskbar::apply_to_window(&window, state); }
+        if let Ok(window) = self.window() { shell_hooks::taskbar_apply_to_window(&window, state); }
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let _ = state;
     }

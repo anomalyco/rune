@@ -87,7 +87,7 @@ impl<S: 'static> App<S> {
             .into_iter()
             .filter_map(|w| w.into_shared_spec::<S>().ok())
             .collect();
-        crate::credentials::note_headless_runtime();
+        super::headless_run::note_headless_runtime();
         let (spec, state, shared, mut runtime) = self.into_parts(None);
         runtime.respect_user_font_smoothing = false;
         let woken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
