@@ -66,6 +66,12 @@ pub(crate) struct ReapedCallbacks<'a> {
 }
 
 impl ReapedCallbacks<'_> {
+    /// Drops the retirement guard while preserving the sorted callbacks; only valid under
+    /// exclusive `&mut Dx12SyncState` ownership in `Drop`.
+    fn into_untracked(self) -> ReapedCallbacks<'static> {
+        ReapedCallbacks { work: self.work, maps: self.maps, guard: None }
+    }
+
     /// Runs callbacks in ascending submission order (map callbacks before work-done callbacks per
     /// submission), advancing the retirement tracker as each earlier submission drains.
     pub(crate) fn run(self) {
@@ -478,7 +484,7 @@ impl Drop for Dx12SyncState {
             Err(err) => {
                 // Reap strictly through the hardware-proven completed serial, never `last_submitted`.
                 let done = self.fence.reached(&self.device).unwrap_or_else(|| self.fence.completed());
-                let reaped = self.reap_completed(done);
+                let reaped = self.reap_completed(done).into_untracked();
                 if err.is_device_lost() || self.removed.load(Ordering::Acquire) {
                     self.removed.store(true, Ordering::Release);
                     self.drain.drain_on_removed();
