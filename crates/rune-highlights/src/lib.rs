@@ -2,9 +2,9 @@
 //! Markdown with (`@pierre/highlights`, Apache-2.0), as Rust.
 //!
 //! Highlights is a set of hand-written lexers, one per language (80 of them), shipped as one
-//! WebAssembly module. On native and non-browser targets, `build.rs` translates
-//! `vendor/highlights.wasm` to Rust at build time so the lexers run with no WebAssembly runtime.
-//! On browser `wasm32-unknown-unknown`, `build.rs` omits the generated Rust translation and
+//! WebAssembly module. On native and non-browser targets, `codegen/translate.rs` pre-translates
+//! `vendor/highlights.wasm` into `src/generated_highlights.rs.inc` so the lexers run with no WebAssembly runtime.
+//! On browser `wasm32-unknown-unknown`, `src/generated_highlights.rs.inc` is excluded and the crate
 //! fetches `highlights.wasm` on demand via the browser's native `WebAssembly` engine (delegating
 //! to [`Lang::AUTO`] until ready), producing the exact same tokens while keeping the main web
 //! bundle small.
@@ -76,7 +76,7 @@ pub use web_state::web_ready_generation;
 pub(crate) use wasm_host::Wasm;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-include!(concat!(env!("OUT_DIR"), "/highlights.rs"));
+include!("generated_highlights.rs.inc");
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};

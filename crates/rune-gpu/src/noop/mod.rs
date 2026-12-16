@@ -138,7 +138,7 @@ impl NoopInstance {
         let enabled = if cfg!(feature = "test-gpu-noop") {
             desc.backend_options.noop.enable || desc.backends == Backends::NOOP
         } else {
-            cfg!(direct_noop) || desc.backend_options.noop.enable || desc.backends == Backends::NOOP
+            cfg!(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android"))))) || desc.backend_options.noop.enable || desc.backends == Backends::NOOP
         };
         Self {
             id: DeviceKey::next(),

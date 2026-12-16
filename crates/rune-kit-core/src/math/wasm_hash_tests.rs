@@ -1,8 +1,15 @@
-//! Freshness check for the committed `math` WebAssembly module and KaTeX font pack when
-//! `feature = "math"` is enabled (zero build-dependencies).
+//! Freshness checks for the committed `math` WebAssembly module and KaTeX font pack.
+//!
+//! Declared directly from `src/lib.rs` (outside `#[cfg(feature = "math")]`) and reading
+//! `wasm_hash.rs` via `include_str!` so default `cargo test -p rune-kit-core --lib` runs it
+//! without enabling `wasmi`.
+
+#![cfg(not(target_arch = "wasm32"))]
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+
+const WASM_HASH_RS: &str = include_str!("wasm_hash.rs");
 
 fn sha256_hex(data: &[u8]) -> String {
     #[rustfmt::skip]
@@ -58,34 +65,36 @@ fn sha256_hex(data: &[u8]) -> String {
 
 fn extract_const<'a>(src: &'a str, name: &str) -> &'a str {
     let needle = format!("const {name}: &str = \"");
-    let start = src.find(&needle).unwrap_or_else(|| panic!("missing {name} in src/math/wasm_hash.rs")) + needle.len();
+    let start = src
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing {name} in src/math/wasm_hash.rs"))
+        + needle.len();
     let rest = &src[start..];
-    &rest[..rest.find('"').unwrap_or_else(|| panic!("unterminated {name} in src/math/wasm_hash.rs"))]
+    let val = &rest[..rest
+        .find('"')
+        .unwrap_or_else(|| panic!("unterminated {name} in src/math/wasm_hash.rs"))];
+    assert_eq!(val.len(), 64, "{name} in src/math/wasm_hash.rs must be a 64-char SHA-256 hex digest");
+    val
 }
 
 fn read(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-fn main() {
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_MATH");
-    if std::env::var_os("CARGO_FEATURE_MATH").is_none() {
-        return;
-    }
-    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let hash_path = root.join("src/math/wasm_hash.rs");
-    let assets = ["assets/math/ratex-math.wasm.deflate", "assets/math/katex-fonts.pack.deflate"];
-    println!("cargo:rerun-if-changed={}", hash_path.display());
-    for rel in assets {
-        println!("cargo:rerun-if-changed={}", root.join(rel).display());
-    }
-
-    let hash_src = std::fs::read_to_string(&hash_path).unwrap_or_else(|e| panic!("read {}: {e}", hash_path.display()));
-    let want_guest = extract_const(&hash_src, "GUEST_SOURCE_SHA256");
-    let wants = ["WASM_DEFLATE_SHA256", "KATEX_FONTS_SHA256"].map(|name| extract_const(&hash_src, name));
-    for (rel, want) in assets.into_iter().zip(wants) {
+#[test]
+fn committed_math_assets_and_guest_sources_match_wasm_hash() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let want_guest = extract_const(WASM_HASH_RS, "GUEST_SOURCE_SHA256");
+    let assets = [
+        ("assets/math/ratex-math.wasm.deflate", extract_const(WASM_HASH_RS, "WASM_DEFLATE_SHA256")),
+        ("assets/math/katex-fonts.pack.deflate", extract_const(WASM_HASH_RS, "KATEX_FONTS_SHA256")),
+    ];
+    for (rel, want) in assets {
         let got = sha256_hex(&read(&root.join(rel)));
-        assert_eq!(got, want, "{rel} is out of sync with src/math/wasm_hash.rs; run scripts/build-math-wasm.sh");
+        assert_eq!(
+            got, want,
+            "{rel} is out of sync with src/math/wasm_hash.rs; run scripts/build-math-wasm.sh"
+        );
     }
 
     // In a workspace checkout, also ensure `tools/ratex-math-wasm/` sources match `wasm_hash.rs`.
@@ -93,9 +102,7 @@ fn main() {
     if guest_dir.join("Cargo.toml").exists() {
         let mut buf = Vec::new();
         for rel in ["rust-toolchain.toml", "Cargo.toml", "Cargo.lock", "src/lib.rs"] {
-            let p = guest_dir.join(rel);
-            println!("cargo:rerun-if-changed={}", p.display());
-            let raw = read(&p);
+            let raw = read(&guest_dir.join(rel));
             buf.extend_from_slice(rel.as_bytes());
             buf.push(0);
             buf.extend(raw.iter().filter(|&&b| b != b'\r'));

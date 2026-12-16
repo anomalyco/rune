@@ -3,18 +3,18 @@
 //! `--cfg=web_sys_unstable_apis`), first-class async pipeline compilation, built-in deferred
 //! buffer `.destroy()`, and native monotonic `NonZeroU64` device identities.
 
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) mod bindings;
 pub(crate) mod cache;
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod command;
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod device;
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod pipeline;
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod resources;
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod surface;
 
 #[cfg(test)]
@@ -34,9 +34,9 @@ use crate::types::{
     TextureViewDimension, VertexFormat, VertexStepMode,
 };
 
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use device::{WebGpuAdapter, WebGpuDevice, WebGpuInstance, raw_js_device};
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use resources::WebGpuQueue;
 
 pub use crate::types::WriteOnly;
@@ -573,7 +573,7 @@ pub const fn query_type_to_webgpu(ty: QueryType) -> Option<&'static str> {
 }
 
 /// Concrete public API re-exports active when `cfg(direct_webgpu)` is selected.
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod exports {
     pub use raw_window_handle as rwh;
     pub use web_sys;

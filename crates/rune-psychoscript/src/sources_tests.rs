@@ -11,8 +11,7 @@ use crate::{ErrorKind, Sources};
 use crate::{precompile_module, precompile_module_stripped};
 
 #[cfg(not(feature = "compiler"))]
-const SMOKE_INIT_PSBC: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/no_compiler_smoke_init.psbc"));
+const SMOKE_INIT_PSBC: &[u8] = include_bytes!("no_compiler_smoke_init.psbc");
 
 #[test]
 #[cfg(feature = "compiler")]

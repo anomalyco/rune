@@ -619,7 +619,7 @@ fn pick_quiet_defers_diagnostic_and_pick_with_propagates_ordinary_request_errors
     assert!(seen.lock().unwrap().is_empty(), "quiet helpers must not invoke diagnostic hooks");
 }
 
-#[cfg(all(target_os = "windows", direct_dx12))]
+#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
 #[test]
 #[allow(unsafe_code)]
 fn dxgi_pick_uses_instance_factory_snapshot_and_rejects_unknown_luid() {

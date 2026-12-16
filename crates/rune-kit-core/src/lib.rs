@@ -57,6 +57,9 @@ pub mod syntax;
 pub mod timeline;
 mod tokens;
 mod tree;
+#[cfg(test)]
+#[path = "math/wasm_hash_tests.rs"]
+mod wasm_hash_tests;
 #[cfg(feature = "wheel-picker")]
 pub mod wheel_picker;
 #[cfg(feature = "zoom-pan")]

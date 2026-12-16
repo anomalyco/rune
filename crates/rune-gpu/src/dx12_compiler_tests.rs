@@ -315,7 +315,7 @@ fn record_and_flush_fxc_fallback_latches_and_emits_diagnostic_once() {
 #[cfg(target_os = "windows")]
 #[test]
 fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
-    #[cfg(not(direct_dx12))]
+    #[cfg(feature = "test-gpu-noop")]
     use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem};
     use rune_core::diagnostic::tap_diagnostics;
 
@@ -402,7 +402,7 @@ fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
         },
     );
 
-    #[cfg(direct_dx12)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     {
         // Direct DX12 never loads `dxcompiler.dll` at instance creation, so the first attempt
         // succeeds directly even when a corrupt `dxcompiler.dll` sits beside the executable.
@@ -413,7 +413,7 @@ fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
         );
         let _ = (&latch, &notice, &reported, &seen);
     }
-    #[cfg(not(direct_dx12))]
+    #[cfg(feature = "test-gpu-noop")]
     {
     assert_eq!(
         attempts.len(),

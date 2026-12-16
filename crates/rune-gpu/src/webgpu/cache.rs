@@ -6,9 +6,9 @@
 //! (`128` entries x `64` bytes). Large strings (`> 64` bytes) and WGSL shader sources (`Atom::Code`)
 //! bypass the cache without evicting resident entries.
 
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use core::cell::{OnceCell, RefCell};
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use wasm_bindgen::JsValue;
 
 use crate::types::{ErrorFilter, IndexFormat, StoreOp, TextureAspect};
@@ -330,14 +330,14 @@ impl<V> BoundedStrCache<V> {
     }
 }
 
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 thread_local! {
     static ATOMS: [OnceCell<JsValue>; Atom::COUNT] = const { [const { OnceCell::new() }; Atom::COUNT] };
     static STR_CACHE: RefCell<BoundedStrCache<JsValue>> = const { RefCell::new(BoundedStrCache::new()) };
 }
 
 /// Borrows the cached JS string for `atom` without cloning or dropping a `JsValue` handle.
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[inline]
 pub(crate) fn with_atom<R>(atom: Atom, f: impl FnOnce(&JsValue) -> R) -> R {
     ATOMS.with(|table| {
@@ -348,7 +348,7 @@ pub(crate) fn with_atom<R>(atom: Atom, f: impl FnOnce(&JsValue) -> R) -> R {
 
 /// Borrows a cached JS string for `s` when `s.len() <= MAX_STR_CACHE_BYTES`, or passes a transient
 /// decoded `JsValue` for longer strings without evicting resident cache entries.
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[inline]
 pub(crate) fn with_cached_str<R>(s: &str, f: impl FnOnce(&JsValue) -> R) -> R {
     if s.len() > MAX_STR_CACHE_BYTES {
@@ -359,7 +359,7 @@ pub(crate) fn with_cached_str<R>(s: &str, f: impl FnOnce(&JsValue) -> R) -> R {
 }
 
 /// Decodes `s` into a transient JS string without caching (used exclusively for WGSL `Atom::Code`).
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[inline]
 pub(crate) fn with_fresh_str<R>(s: &str, f: impl FnOnce(&JsValue) -> R) -> R {
     let val = JsValue::from_str(s);

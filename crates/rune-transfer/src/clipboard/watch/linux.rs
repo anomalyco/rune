@@ -61,7 +61,7 @@ pub(super) fn notify_focused_selection(seat_id: u32, has_offer: bool) {
 pub(super) enum LinuxClipboardWatch {
     WaylandDataControl(ThreadWatch),
     WaylandFocused(FocusedWatch),
-    #[cfg(x11)]
+    #[cfg(feature = "x11")]
     X11Fixes(ThreadWatch),
 }
 
@@ -79,7 +79,7 @@ impl LinuxClipboardWatch {
                 WaylandAttempt::NotRunning => {}
             }
         }
-        #[cfg(x11)]
+        #[cfg(feature = "x11")]
         if std::env::var_os("DISPLAY").is_some()
             && let Some((w, rev)) = start_x11(emit)
         {
@@ -335,7 +335,7 @@ fn run_wayland_loop(
 // X11 XFixesSelectSelectionInput
 // ---------------------------------------------------------------------------
 
-#[cfg(x11)]
+#[cfg(feature = "x11")]
 #[allow(unsafe_code)]
 fn start_x11(emit: EmitFn) -> Option<(ThreadWatch, u64)> {
     use std::os::fd::AsRawFd;

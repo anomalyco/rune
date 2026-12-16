@@ -59,7 +59,7 @@ pub use operation::{DragOperation, DragOperations};
 pub const fn supported(wayland: bool) -> bool {
     cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows"))
         || (cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))
-            && (wayland || cfg!(x11)))
+            && (wayland || cfg!(feature = "x11")))
 }
 
 /// Whether a native overlay starts OS drag sessions on this platform (macOS panels, Windows
@@ -91,7 +91,7 @@ pub const fn supported_overlay_backing(
         return true;
     }
     cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))
-        && (wayland_layer || cfg!(x11))
+        && (wayland_layer || cfg!(feature = "x11"))
 }
 
 /// Pointer travel (points, straight-line) from the press before a drag session starts.

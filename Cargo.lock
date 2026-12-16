@@ -2777,7 +2777,6 @@ dependencies = [
  "unicode-ident",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasmparser",
  "web-sys",
 ]
 

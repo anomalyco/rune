@@ -16,7 +16,7 @@ mod pipeline_direct;
 pub mod resources;
 pub mod surface;
 
-#[cfg(direct_metal)]
+#[cfg(not(feature = "test-gpu-noop"))]
 pub use surface::MetalSurfaceLease;
 pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
 

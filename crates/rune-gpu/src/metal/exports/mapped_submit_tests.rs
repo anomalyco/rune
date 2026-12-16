@@ -408,7 +408,7 @@ fn multi_cb_batch_deferred_map_does_not_poison_later_cb() {
     out_buf.unmap();
 }
 
-#[cfg(direct_metal)]
+#[cfg(not(feature = "test-gpu-noop"))]
 #[test]
 fn write_in_place_returns_false_while_buffer_mapped_or_pending() {
     let Some((device, _queue)) = open_metal() else { return };

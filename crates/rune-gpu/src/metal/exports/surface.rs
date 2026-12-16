@@ -209,27 +209,27 @@ pub struct Surface<'window> {
 ///
 /// Callers must revoke and drop all outstanding leases before reconfiguring, resizing, or
 /// dropping the owning `Surface<'window>`.
-#[cfg(direct_metal)]
+#[cfg(not(feature = "test-gpu-noop"))]
 #[derive(Clone)]
 pub struct MetalSurfaceLease {
     raw: Arc<MetalSurface>,
     bound: Arc<std::sync::Mutex<Option<Arc<MetalQueue>>>>,
 }
 
-#[cfg(direct_metal)]
+#[cfg(not(feature = "test-gpu-noop"))]
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<MetalSurfaceLease>();
 };
 
-#[cfg(direct_metal)]
+#[cfg(not(feature = "test-gpu-noop"))]
 impl fmt::Debug for MetalSurfaceLease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MetalSurfaceLease")
     }
 }
 
-#[cfg(direct_metal)]
+#[cfg(not(feature = "test-gpu-noop"))]
 impl MetalSurfaceLease {
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
@@ -346,7 +346,7 @@ impl Surface<'_> {
 
     /// Creates a cloneable `Send + Sync` lease for off-main-thread drawable acquisition and
     /// presentation while this `Surface<'window>` retains ownership of `_target`.
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     #[must_use]
     pub fn lease(&self) -> MetalSurfaceLease {
         MetalSurfaceLease {

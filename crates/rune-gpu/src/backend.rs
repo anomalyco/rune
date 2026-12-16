@@ -86,7 +86,7 @@ pub fn active_wgpu_backends_for(
 /// fallback is created lazily only when no usable hardware Vulkan adapter exists), and uses
 /// [`default_wgpu_backends`] elsewhere.
 pub fn active_wgpu_backends() -> crate::Backends {
-    if cfg!(direct_vulkan) {
+    if cfg!(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))) {
         return crate::Backends::VULKAN;
     }
     active_wgpu_backends_for(
@@ -105,7 +105,7 @@ pub fn linux_lazy_gl_enabled_for(linux: bool, env: Option<&str>) -> bool {
 /// Whether Linux lazy GL/GLES fallback should probe a `Backends::GL` instance when the
 /// Vulkan-only pass finds no usable hardware Vulkan adapter.
 pub fn linux_lazy_gl_enabled() -> bool {
-    if cfg!(direct_vulkan) {
+    if cfg!(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))) {
         return false;
     }
     linux_lazy_gl_enabled_for(cfg!(all(target_os = "linux", feature = "gles")), env().as_deref())

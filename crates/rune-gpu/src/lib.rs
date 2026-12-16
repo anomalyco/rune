@@ -66,7 +66,7 @@ pub mod vulkan;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[doc(hidden)]
 pub use crate::vulkan::vk_ffi as vk;
-#[cfg(any(direct_webgpu, test))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub mod webgpu;
 pub mod wgsl;
 
@@ -91,25 +91,25 @@ pub use types::*;
 /// Concrete [`types::RequestAdapterOptions`] bound to the active backend's [`Surface`], matching
 /// the two-lifetime signature of `wgpu::RequestAdapterOptions<'a, 'b>`.
 pub type RequestAdapterOptions<'a, 'b> = types::RequestAdapterOptions<&'a Surface<'b>>;
-#[cfg(direct_metal)]
+#[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
 pub use metal::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
-#[cfg(direct_metal)]
+#[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
 pub use metal::exports::*;
-#[cfg(direct_dx12)]
+#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
 pub use dx12::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
-#[cfg(direct_dx12)]
+#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
 pub use dx12::exports::*;
-#[cfg(direct_vulkan)]
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
 pub use vulkan::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
-#[cfg(direct_vulkan)]
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
 pub use vulkan::exports::*;
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use webgpu::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use webgpu::exports::*;
-#[cfg(direct_noop)]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))))]
 pub use noop::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
-#[cfg(direct_noop)]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))))]
 pub use noop::exports::*;
 
 /// A precompiled native Metal pipeline entry (`builtin_table.rs` / crate-local `metal_table.rs`):
@@ -501,12 +501,12 @@ pub unsafe fn create_metal_surface_from_layer(
     if layer.is_null() {
         return Err("null CAMetalLayer pointer".into());
     }
-    #[cfg(direct_metal)]
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
     {
         // SAFETY: caller guarantees non-null `layer` is a valid live `CALayer` / `CAMetalLayer`.
         unsafe { metal::exports::Surface::from_ca_layer(layer) }
     }
-    #[cfg(not(direct_metal))]
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop"))))]
     {
         Err("creating a CAMetalLayer surface requires Rune's native `metal-backend` feature".into())
     }
@@ -514,13 +514,13 @@ pub unsafe fn create_metal_surface_from_layer(
 
 /// Runs `f` on the `CAMetalLayer` `surface` presents into, or `None` on non-Metal surfaces.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-#[cfg_attr(not(direct_metal), allow(unused_variables))]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop"))), allow(unused_variables))]
 pub fn with_layer<R>(surface: &crate::Surface<'_>, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
-    #[cfg(direct_metal)]
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
     {
         Some(f(surface.layer()))
     }
-    #[cfg(not(direct_metal))]
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop"))))]
     {
         None
     }
