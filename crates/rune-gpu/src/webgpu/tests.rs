@@ -227,3 +227,163 @@ fn enum_to_webgpu_idl_strings_are_spec_exact() {
     );
     assert_eq!(query_type_to_webgpu(QueryType::Timestamp), Some("timestamp"));
 }
+
+#[test]
+fn acquire_exception_classification_maps_unconfigured_and_invalid_state_to_outdated() {
+    assert_eq!(
+        classify_acquire_exception(Some("InvalidStateError"), None),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(Some("invalidstateerror"), Some("context lost")),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(Some("INVALIDSTATEERROR"), Some("")),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(None, Some("DOMException: InvalidStateError: canvas changed")),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(Some("Error"), Some("GPUCanvasContext is not configured")),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(None, Some("Canvas context NOT CONFIGURED for presentation")),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(None, Some("Surface is Unconfigured")),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(Some("OperationError"), Some("device lost")),
+        AcquireExceptionStatus::Lost
+    );
+    assert_eq!(
+        classify_acquire_exception(Some("AbortError"), Some("aborted")),
+        AcquireExceptionStatus::Lost
+    );
+    assert_eq!(
+        classify_acquire_exception(Some("TypeError"), Some("unexpected surface error")),
+        AcquireExceptionStatus::Lost
+    );
+    assert_eq!(
+        classify_acquire_exception(None, Some("swapchain allocation failed")),
+        AcquireExceptionStatus::Lost
+    );
+    assert_eq!(classify_acquire_exception(None, None), AcquireExceptionStatus::Lost);
+}
+
+#[test]
+fn device_lost_scope_rejection_matches_operation_and_abort_errors_only() {
+    assert!(is_device_lost_scope_rejection(Some("OperationError")));
+    assert!(is_device_lost_scope_rejection(Some("AbortError")));
+    assert!(!is_device_lost_scope_rejection(Some("GPUValidationError")));
+    assert!(!is_device_lost_scope_rejection(Some("GPUOutOfMemoryError")));
+    assert!(!is_device_lost_scope_rejection(Some("GPUInternalError")));
+    assert!(!is_device_lost_scope_rejection(Some("InvalidStateError")));
+    assert!(!is_device_lost_scope_rejection(Some("operationerror")));
+    assert!(!is_device_lost_scope_rejection(Some("")));
+    assert!(!is_device_lost_scope_rejection(None));
+}
+
+#[test]
+fn error_hub_outer_scopes_capture_post_configure_acquire_and_steady_state_routes_uncaptured() {
+    use std::sync::{Arc, Mutex};
+
+    let hub = crate::error_hub::ErrorHub::new();
+    let uncaptured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let uncaptured_sink = Arc::clone(&uncaptured);
+    hub.on_uncaptured_error(Arc::new(move |err| {
+        uncaptured_sink.lock().unwrap().push(err.to_string());
+    }));
+
+    // Post-configure acquire: caller pushes outer scopes and acquires with zero inner scopes,
+    // so swapchain GPU errors surface in the outer scope instead of being swallowed.
+    let outer_validation = hub.push_error_scope(ErrorFilter::Validation);
+    let outer_oom = hub.push_error_scope(ErrorFilter::OutOfMemory);
+    let outer_internal = hub.push_error_scope(ErrorFilter::Internal);
+    hub.report_internal("SharedImage GOB-alignment swapchain failure");
+    let internal_err = rune_core::task::block_on(outer_internal.pop())
+        .expect("outer internal scope must capture post-configure swapchain error");
+    assert!(internal_err.to_string().contains("SharedImage GOB-alignment"));
+    assert!(rune_core::task::block_on(outer_oom.pop()).is_none());
+    assert!(rune_core::task::block_on(outer_validation.pop()).is_none());
+    assert!(uncaptured.lock().unwrap().is_empty());
+
+    // Steady-state acquire: zero scopes pushed, so runtime swapchain errors route directly to
+    // the device's uncapturederror handler.
+    hub.report_internal("steady-state swapchain error");
+    let seen = uncaptured.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].contains("steady-state swapchain error"));
+}
+
+fn strip_rust_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if ch == '\\' && i < bytes.len() {
+                let esc = src[i..].chars().next().unwrap();
+                out.push(esc);
+                i += esc.len_utf8();
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        if ch == '"' {
+            in_string = true;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[test]
+fn webgpu_surface_get_current_texture_pushes_zero_error_scopes() {
+    let code = strip_rust_comments(include_str!("surface.rs"));
+    assert!(code.contains("configured: Cell<Option<(TextureFormat, TextureUsages)>>"));
+    assert!(code.contains("classify_acquire_exception"));
+    for forbidden in ["push_error_scope", "pop_error_scope", "ErrorFilter", "spawn_local", "RefCell"] {
+        assert!(
+            !code.contains(forbidden),
+            "surface.rs must not use `{forbidden}` in executable code"
+        );
+    }
+}

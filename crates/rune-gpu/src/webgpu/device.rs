@@ -32,8 +32,8 @@ use super::resources::{QueueInner, WebGpuQueue};
 use super::surface::WebGpuSurface;
 use super::{
     classify_adapter_device_type, error_filter_to_webgpu, features_from_webgpu_names,
-    features_to_webgpu_names, next_device_identity, power_preference_to_webgpu,
-    validate_webgpu_device_request,
+    features_to_webgpu_names, is_device_lost_scope_rejection, next_device_identity,
+    power_preference_to_webgpu, validate_webgpu_device_request,
 };
 
 /// Callback trait matching `wgpu::UncapturedErrorHandler` for browser `uncapturederror` events.
@@ -501,7 +501,14 @@ impl ErrorScopeGuard {
             match JsFuture::from(promise).await {
                 Ok(val) if val.is_null() || val.is_undefined() => None,
                 Ok(val) => Some(classify_gpu_error(&val)),
-                Err(err) => Some(classify_gpu_error(&err)),
+                Err(err) => {
+                    let name = get_string(&err, "name");
+                    if is_device_lost_scope_rejection(name.as_deref()) {
+                        None
+                    } else {
+                        Some(classify_gpu_error(&err))
+                    }
+                }
             }
         }
     }
