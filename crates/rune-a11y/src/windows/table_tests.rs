@@ -1,19 +1,23 @@
 //! Unit tests for UIA `IGridProvider`, `IGridItemProvider`, `ITableProvider`, and
 //! `ITableItemProvider` spans and header associations.
 
+use std::mem::ManuallyDrop;
+use std::ptr;
 use std::sync::Arc;
 
-use windows::{
-    Win32::{
-        Foundation::HWND,
-        System::{
-            Com::SAFEARRAY,
-            Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
-            Variant::VT_BSTR,
-        },
-        UI::Accessibility::*,
+use rune_core::com::{BStr, ComPtr, HResult, IUnknown};
+use windows_sys::Win32::{
+    System::{
+        Com::SAFEARRAY,
+        Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
+        Variant::VT_BSTR,
     },
-    core::{BSTR, Error, IUnknown, Interface},
+    UI::Accessibility::*,
+};
+
+use super::com::{
+    IGridItemProvider, IGridProvider, IRawElementProviderSimple, ITableItemProvider,
+    ITableProvider, test_client,
 };
 
 use crate::{A11yTree, ActionRequest, Node, NodeId, NodeRef, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind};
@@ -38,7 +42,7 @@ fn make_context(nodes: Vec<(NodeId, Node)>) -> Arc<Context> {
     };
     let tree = A11yTree::new(update, false);
     Context::new(
-        WindowHandle(HWND::default()),
+        WindowHandle(ptr::null_mut()),
         tree,
         Arc::new(DummyActionHandler),
         false,
@@ -56,9 +60,16 @@ fn find_id(context: &Arc<Context>, key: &str) -> NodeId {
     find(tree.root(), key).unwrap_or_else(|| panic!("missing node {key}"))
 }
 
-fn provider_for(context: &Arc<Context>, key: &str) -> IRawElementProviderSimple {
+fn provider_for(context: &Arc<Context>, key: &str) -> ComPtr<IRawElementProviderSimple> {
     let id = find_id(context, key);
-    context.get_or_create_platform_node(id).unwrap().into_interface()
+    context.get_or_create_platform_node(id).unwrap().into_simple()
+}
+
+fn bstr_from_variant(val: &rune_core::com::Variant) -> String {
+    assert_eq!(val.vt(), VT_BSTR);
+    // SAFETY: `vt()` was verified to be `VT_BSTR`; `ManuallyDrop` borrows without freeing.
+    let bstr = ManuallyDrop::new(unsafe { BStr::from_raw(val.as_raw().Anonymous.Anonymous.Anonymous.bstrVal) });
+    bstr.to_string_lossy()
 }
 
 fn unpack_provider_ids(sa: *mut SAFEARRAY) -> Vec<String> {
@@ -66,25 +77,23 @@ fn unpack_provider_ids(sa: *mut SAFEARRAY) -> Vec<String> {
     let mut ids = Vec::new();
     // SAFETY: `sa` is a 1D `VT_UNKNOWN` SAFEARRAY returned by `safe_array_from_com_slice`.
     let result = unsafe {
-        let lbound = SafeArrayGetLBound(sa, 1);
-        let ubound = SafeArrayGetUBound(sa, 1);
-        let items_res = lbound.and_then(|lb| {
-            ubound.and_then(|ub| {
+        let (mut lb, mut ub) = (0i32, -1i32);
+        let items_res = HResult(SafeArrayGetLBound(sa, 1, &mut lb))
+            .ok()
+            .and_then(|()| HResult(SafeArrayGetUBound(sa, 1, &mut ub)).ok())
+            .and_then(|()| {
                 for i in lb..=ub {
-                    let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
-                    SafeArrayGetElement(sa, &i, std::ptr::from_mut(&mut raw).cast())?;
-                    assert!(!raw.is_null(), "SAFEARRAY element {i} must not be null");
-                    let unk = IUnknown::from_raw(raw);
-                    let simple: IRawElementProviderSimple = unk.cast()?;
-                    let val = simple.GetPropertyValue(UIA_AutomationIdPropertyId)?;
-                    assert_eq!(val.vt(), VT_BSTR);
-                    let bstr: &BSTR = &val.Anonymous.Anonymous.Anonymous.bstrVal;
-                    ids.push(bstr.to_string());
+                    let mut raw: *mut core::ffi::c_void = ptr::null_mut();
+                    HResult(SafeArrayGetElement(sa, &i, ptr::from_mut(&mut raw).cast())).ok()?;
+                    let unk = ComPtr::<IUnknown>::from_raw(raw)
+                        .expect("SAFEARRAY element must not be null");
+                    let simple: ComPtr<IRawElementProviderSimple> = unk.cast()?;
+                    let val = test_client::get_property_value(&simple, UIA_AutomationIdPropertyId)?;
+                    ids.push(bstr_from_variant(&val));
                 }
                 Ok(())
-            })
-        });
-        let destroy_res = SafeArrayDestroy(sa);
+            });
+        let destroy_res = HResult(SafeArrayDestroy(sa)).ok();
         items_res.and(destroy_res)
     };
     result.expect("unpack provider SAFEARRAY");
@@ -161,20 +170,21 @@ fn regular_table_exposes_table_and_table_item_patterns_and_headers() {
 
     let table_el = provider_for(&context, "table");
     // SAFETY: in-process COM provider call in unit test.
-    let table_pat: ITableProvider = unsafe { table_el.GetPatternProvider(UIA_TablePatternId) }
+    let table_pat: ComPtr<ITableProvider> = unsafe { test_client::get_pattern_provider(&table_el, UIA_TablePatternId) }
+        .unwrap()
         .unwrap()
         .cast()
         .unwrap();
     // SAFETY: in-process COM provider calls in unit test.
     unsafe {
-        assert_eq!(table_el.GetPatternProvider(UIA_TableItemPatternId), Err(Error::empty()));
-        assert_eq!(table_pat.RowOrColumnMajor().unwrap(), RowOrColumnMajor_RowMajor);
+        assert!(test_client::get_pattern_provider(&table_el, UIA_TableItemPatternId).unwrap().is_none());
+        assert_eq!(test_client::row_or_column_major(&table_pat).unwrap(), RowOrColumnMajor_RowMajor);
         assert_eq!(
-            unpack_provider_ids(table_pat.GetColumnHeaders().unwrap()),
+            unpack_provider_ids(test_client::get_column_headers(&table_pat).unwrap()),
             vec!["ch_item", "ch_qty", "ch_price"]
         );
         assert_eq!(
-            unpack_provider_ids(table_pat.GetRowHeaders().unwrap()),
+            unpack_provider_ids(test_client::get_row_headers(&table_pat).unwrap()),
             vec!["rh_apples", "rh_bananas"]
         );
     }
@@ -182,38 +192,26 @@ fn regular_table_exposes_table_and_table_item_patterns_and_headers() {
     let cell_el = provider_for(&context, "c_apples_qty");
     // SAFETY: in-process COM provider calls in unit test.
     unsafe {
-        assert_eq!(cell_el.GetPatternProvider(UIA_TablePatternId), Err(Error::empty()));
-        let cell_pat: ITableItemProvider = cell_el
-            .GetPatternProvider(UIA_TableItemPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert_eq!(unpack_provider_ids(cell_pat.GetColumnHeaderItems().unwrap()), vec!["ch_qty"]);
-        assert_eq!(unpack_provider_ids(cell_pat.GetRowHeaderItems().unwrap()), vec!["rh_apples"]);
+        assert!(test_client::get_pattern_provider(&cell_el, UIA_TablePatternId).unwrap().is_none());
+        let cell_pat: ComPtr<ITableItemProvider> = test_client::get_pattern_provider(&cell_el, UIA_TableItemPatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert_eq!(unpack_provider_ids(test_client::get_column_header_items(&cell_pat).unwrap()), vec!["ch_qty"]);
+        assert_eq!(unpack_provider_ids(test_client::get_row_header_items(&cell_pat).unwrap()), vec!["rh_apples"]);
 
-        let cell2_pat: ITableItemProvider = provider_for(&context, "c_bananas_price")
-            .GetPatternProvider(UIA_TableItemPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert_eq!(unpack_provider_ids(cell2_pat.GetColumnHeaderItems().unwrap()), vec!["ch_price"]);
-        assert_eq!(unpack_provider_ids(cell2_pat.GetRowHeaderItems().unwrap()), vec!["rh_bananas"]);
+        let cell2_pat: ComPtr<ITableItemProvider> = test_client::get_pattern_provider(&provider_for(&context, "c_bananas_price"), UIA_TableItemPatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert_eq!(unpack_provider_ids(test_client::get_column_header_items(&cell2_pat).unwrap()), vec!["ch_price"]);
+        assert_eq!(unpack_provider_ids(test_client::get_row_header_items(&cell2_pat).unwrap()), vec!["rh_bananas"]);
 
-        let ch_pat: ITableItemProvider = provider_for(&context, "ch_qty")
-            .GetPatternProvider(UIA_TableItemPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert!(unpack_provider_ids(ch_pat.GetColumnHeaderItems().unwrap()).is_empty());
-        assert!(unpack_provider_ids(ch_pat.GetRowHeaderItems().unwrap()).is_empty());
+        let ch_pat: ComPtr<ITableItemProvider> = test_client::get_pattern_provider(&provider_for(&context, "ch_qty"), UIA_TableItemPatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert!(unpack_provider_ids(test_client::get_column_header_items(&ch_pat).unwrap()).is_empty());
+        assert!(unpack_provider_ids(test_client::get_row_header_items(&ch_pat).unwrap()).is_empty());
 
-        let rh_pat: ITableItemProvider = provider_for(&context, "rh_apples")
-            .GetPatternProvider(UIA_TableItemPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert_eq!(unpack_provider_ids(rh_pat.GetColumnHeaderItems().unwrap()), vec!["ch_item"]);
-        assert!(unpack_provider_ids(rh_pat.GetRowHeaderItems().unwrap()).is_empty());
+        let rh_pat: ComPtr<ITableItemProvider> = test_client::get_pattern_provider(&provider_for(&context, "rh_apples"), UIA_TableItemPatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert_eq!(unpack_provider_ids(test_client::get_column_header_items(&rh_pat).unwrap()), vec!["ch_item"]);
+        assert!(unpack_provider_ids(test_client::get_row_header_items(&rh_pat).unwrap()).is_empty());
     }
 }
 
@@ -256,79 +254,55 @@ fn spanning_headers_and_spanning_cells_match_overlapping_ranges() {
 
     // SAFETY: in-process COM provider calls in unit test.
     unsafe {
-        let grid_pat: ITableProvider = provider_for(&context, "grid")
-            .GetPatternProvider(UIA_TablePatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
+        let grid_pat: ComPtr<ITableProvider> = test_client::get_pattern_provider(&provider_for(&context, "grid"), UIA_TablePatternId)
+            .unwrap().unwrap().cast().unwrap();
         assert_eq!(
-            unpack_provider_ids(grid_pat.GetColumnHeaders().unwrap()),
+            unpack_provider_ids(test_client::get_column_headers(&grid_pat).unwrap()),
             vec!["ch_metric", "ch_q1", "ch_jan", "ch_feb"]
         );
-        assert_eq!(unpack_provider_ids(grid_pat.GetRowHeaders().unwrap()), vec!["rh_sales"]);
+        assert_eq!(unpack_provider_ids(test_client::get_row_headers(&grid_pat).unwrap()), vec!["rh_sales"]);
 
-        let c_jan: ITableItemProvider = provider_for(&context, "c_jan")
-            .GetPatternProvider(UIA_TableItemPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert_eq!(unpack_provider_ids(c_jan.GetColumnHeaderItems().unwrap()), vec!["ch_q1", "ch_jan"]);
-        assert_eq!(unpack_provider_ids(c_jan.GetRowHeaderItems().unwrap()), vec!["rh_sales"]);
+        let c_jan: ComPtr<ITableItemProvider> = test_client::get_pattern_provider(&provider_for(&context, "c_jan"), UIA_TableItemPatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert_eq!(unpack_provider_ids(test_client::get_column_header_items(&c_jan).unwrap()), vec!["ch_q1", "ch_jan"]);
+        assert_eq!(unpack_provider_ids(test_client::get_row_header_items(&c_jan).unwrap()), vec!["rh_sales"]);
 
-        let c_feb: ITableItemProvider = provider_for(&context, "c_feb")
-            .GetPatternProvider(UIA_TableItemPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert_eq!(unpack_provider_ids(c_feb.GetColumnHeaderItems().unwrap()), vec!["ch_q1", "ch_feb"]);
-        assert_eq!(unpack_provider_ids(c_feb.GetRowHeaderItems().unwrap()), vec!["rh_sales"]);
+        let c_feb: ComPtr<ITableItemProvider> = test_client::get_pattern_provider(&provider_for(&context, "c_feb"), UIA_TableItemPatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert_eq!(unpack_provider_ids(test_client::get_column_header_items(&c_feb).unwrap()), vec!["ch_q1", "ch_feb"]);
+        assert_eq!(unpack_provider_ids(test_client::get_row_header_items(&c_feb).unwrap()), vec!["rh_sales"]);
 
-        let c_total: ITableItemProvider = provider_for(&context, "c_total")
-            .GetPatternProvider(UIA_TableItemPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
+        let c_total: ComPtr<ITableItemProvider> = test_client::get_pattern_provider(&provider_for(&context, "c_total"), UIA_TableItemPatternId)
+            .unwrap().unwrap().cast().unwrap();
         assert_eq!(
-            unpack_provider_ids(c_total.GetColumnHeaderItems().unwrap()),
+            unpack_provider_ids(test_client::get_column_header_items(&c_total).unwrap()),
             vec!["ch_q1", "ch_jan", "ch_feb"]
         );
-        assert_eq!(unpack_provider_ids(c_total.GetRowHeaderItems().unwrap()), vec!["rh_sales"]);
+        assert_eq!(unpack_provider_ids(test_client::get_row_header_items(&c_total).unwrap()), vec!["rh_sales"]);
 
-        let ch_jan: ITableItemProvider = provider_for(&context, "ch_jan")
-            .GetPatternProvider(UIA_TableItemPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert_eq!(unpack_provider_ids(ch_jan.GetColumnHeaderItems().unwrap()), vec!["ch_q1"]);
+        let ch_jan: ComPtr<ITableItemProvider> = test_client::get_pattern_provider(&provider_for(&context, "ch_jan"), UIA_TableItemPatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert_eq!(unpack_provider_ids(test_client::get_column_header_items(&ch_jan).unwrap()), vec!["ch_q1"]);
 
-        let ch_q1: ITableItemProvider = provider_for(&context, "ch_q1")
-            .GetPatternProvider(UIA_TableItemPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert!(unpack_provider_ids(ch_q1.GetColumnHeaderItems().unwrap()).is_empty());
+        let ch_q1: ComPtr<ITableItemProvider> = test_client::get_pattern_provider(&provider_for(&context, "ch_q1"), UIA_TableItemPatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert!(unpack_provider_ids(test_client::get_column_header_items(&ch_q1).unwrap()).is_empty());
 
         // GridItem span & Grid::GetItem verification.
-        let total_gi: IGridItemProvider = provider_for(&context, "c_total")
-            .GetPatternProvider(UIA_GridItemPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert_eq!(total_gi.Row().unwrap(), 3);
-        assert_eq!(total_gi.Column().unwrap(), 1);
-        assert_eq!(total_gi.RowSpan().unwrap(), 1);
-        assert_eq!(total_gi.ColumnSpan().unwrap(), 2);
+        let total_gi: ComPtr<IGridItemProvider> = test_client::get_pattern_provider(&provider_for(&context, "c_total"), UIA_GridItemPatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert_eq!(test_client::grid_row(&total_gi).unwrap(), 3);
+        assert_eq!(test_client::grid_column(&total_gi).unwrap(), 1);
+        assert_eq!(test_client::grid_row_span(&total_gi).unwrap(), 1);
+        assert_eq!(test_client::grid_column_span(&total_gi).unwrap(), 2);
 
-        let gp: IGridProvider = provider_for(&context, "grid")
-            .GetPatternProvider(UIA_GridPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert_eq!(gp.RowCount().unwrap(), 4);
-        assert_eq!(gp.ColumnCount().unwrap(), 3);
-        let covered = gp.GetItem(3, 2).unwrap();
-        let val = covered.GetPropertyValue(UIA_AutomationIdPropertyId).unwrap();
-        assert_eq!((*val.Anonymous.Anonymous.Anonymous.bstrVal).to_string(), "c_total");
+        let gp: ComPtr<IGridProvider> = test_client::get_pattern_provider(&provider_for(&context, "grid"), UIA_GridPatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert_eq!(test_client::grid_row_count(&gp).unwrap(), 4);
+        assert_eq!(test_client::grid_column_count(&gp).unwrap(), 3);
+        let covered = test_client::grid_get_item(&gp, 3, 2).unwrap().unwrap();
+        let val = test_client::get_property_value(&covered, UIA_AutomationIdPropertyId).unwrap();
+        assert_eq!(bstr_from_variant(&val), "c_total");
     }
 }
 
@@ -391,34 +365,25 @@ fn treegrid_nested_table_and_non_table_nodes() {
 
     // SAFETY: in-process COM provider calls in unit test.
     unsafe {
-        let outer_pat: ITableProvider = provider_for(&context, "outer_treegrid")
-            .GetPatternProvider(UIA_TablePatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert_eq!(unpack_provider_ids(outer_pat.GetColumnHeaders().unwrap()), vec!["outer_ch"]);
-        assert_eq!(unpack_provider_ids(outer_pat.GetRowHeaders().unwrap()), vec!["outer_rh"]);
+        let outer_pat: ComPtr<ITableProvider> = test_client::get_pattern_provider(&provider_for(&context, "outer_treegrid"), UIA_TablePatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert_eq!(unpack_provider_ids(test_client::get_column_headers(&outer_pat).unwrap()), vec!["outer_ch"]);
+        assert_eq!(unpack_provider_ids(test_client::get_row_headers(&outer_pat).unwrap()), vec!["outer_rh"]);
 
-        let inner_pat: ITableProvider = provider_for(&context, "inner_table")
-            .GetPatternProvider(UIA_TablePatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert_eq!(unpack_provider_ids(inner_pat.GetColumnHeaders().unwrap()), vec!["inner_ch"]);
-        assert_eq!(unpack_provider_ids(inner_pat.GetRowHeaders().unwrap()), vec!["inner_rh"]);
+        let inner_pat: ComPtr<ITableProvider> = test_client::get_pattern_provider(&provider_for(&context, "inner_table"), UIA_TablePatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert_eq!(unpack_provider_ids(test_client::get_column_headers(&inner_pat).unwrap()), vec!["inner_ch"]);
+        assert_eq!(unpack_provider_ids(test_client::get_row_headers(&inner_pat).unwrap()), vec!["inner_rh"]);
 
-        let inner_cell_pat: ITableItemProvider = provider_for(&context, "inner_cell")
-            .GetPatternProvider(UIA_TableItemPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert_eq!(unpack_provider_ids(inner_cell_pat.GetColumnHeaderItems().unwrap()), vec!["inner_ch"]);
-        assert_eq!(unpack_provider_ids(inner_cell_pat.GetRowHeaderItems().unwrap()), vec!["inner_rh"]);
+        let inner_cell_pat: ComPtr<ITableItemProvider> = test_client::get_pattern_provider(&provider_for(&context, "inner_cell"), UIA_TableItemPatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert_eq!(unpack_provider_ids(test_client::get_column_header_items(&inner_cell_pat).unwrap()), vec!["inner_ch"]);
+        assert_eq!(unpack_provider_ids(test_client::get_row_header_items(&inner_cell_pat).unwrap()), vec!["inner_rh"]);
 
         for key in ["uncounted_table", "uncounted_cell", "btn", "orphan_cell"] {
             let el = provider_for(&context, key);
-            assert_eq!(el.GetPatternProvider(UIA_TablePatternId), Err(Error::empty()));
-            assert_eq!(el.GetPatternProvider(UIA_TableItemPatternId), Err(Error::empty()));
+            assert!(test_client::get_pattern_provider(&el, UIA_TablePatternId).unwrap().is_none());
+            assert!(test_client::get_pattern_provider(&el, UIA_TableItemPatternId).unwrap().is_none());
         }
     }
 }
@@ -442,24 +407,18 @@ fn disconnected_context_returns_element_not_available() {
 
     // SAFETY: in-process COM provider calls in unit test.
     unsafe {
-        let table_pat: ITableProvider = provider_for(&context, "t")
-            .GetPatternProvider(UIA_TablePatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        let cell_pat: ITableItemProvider = provider_for(&context, "c")
-            .GetPatternProvider(UIA_TableItemPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
+        let table_pat: ComPtr<ITableProvider> = test_client::get_pattern_provider(&provider_for(&context, "t"), UIA_TablePatternId)
+            .unwrap().unwrap().cast().unwrap();
+        let cell_pat: ComPtr<ITableItemProvider> = test_client::get_pattern_provider(&provider_for(&context, "c"), UIA_TableItemPatternId)
+            .unwrap().unwrap().cast().unwrap();
 
         context.mark_disconnected();
 
-        assert_eq!(table_pat.RowOrColumnMajor(), Err(element_not_available()));
-        assert_eq!(table_pat.GetColumnHeaders(), Err(element_not_available()));
-        assert_eq!(table_pat.GetRowHeaders(), Err(element_not_available()));
-        assert_eq!(cell_pat.GetColumnHeaderItems(), Err(element_not_available()));
-        assert_eq!(cell_pat.GetRowHeaderItems(), Err(element_not_available()));
+        assert_eq!(test_client::row_or_column_major(&table_pat), Err(element_not_available()));
+        assert_eq!(test_client::get_column_headers(&table_pat), Err(element_not_available()));
+        assert_eq!(test_client::get_row_headers(&table_pat), Err(element_not_available()));
+        assert_eq!(test_client::get_column_header_items(&cell_pat), Err(element_not_available()));
+        assert_eq!(test_client::get_row_header_items(&cell_pat), Err(element_not_available()));
     }
 }
 
@@ -499,11 +458,8 @@ fn grid_get_item_stops_at_nested_uncounted_table() {
 
     // SAFETY: in-process COM provider calls in unit test.
     unsafe {
-        let gp: IGridProvider = provider_for(&ctx, "outer")
-            .GetPatternProvider(UIA_GridPatternId)
-            .unwrap()
-            .cast()
-            .unwrap();
-        assert_eq!(gp.GetItem(1, 1), Err(windows::Win32::Foundation::E_INVALIDARG.into()));
+        let gp: ComPtr<IGridProvider> = test_client::get_pattern_provider(&provider_for(&ctx, "outer"), UIA_GridPatternId)
+            .unwrap().unwrap().cast().unwrap();
+        assert_eq!(test_client::grid_get_item(&gp, 1, 1).unwrap_err(), HResult::E_INVALIDARG);
     }
 }

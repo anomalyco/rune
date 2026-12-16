@@ -3525,8 +3525,7 @@ dependencies = [
  "objc2-foundation",
  "rune-core",
  "rune-dbus",
- "windows",
- "windows-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

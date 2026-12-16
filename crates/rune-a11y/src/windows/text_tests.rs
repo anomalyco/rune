@@ -1,19 +1,31 @@
 //! Unit tests for UIA `ITextRangeProvider` spelling annotations (both `TextRun` and shared
 //! `crate::long_text`), visual line expansion, and UIA headings / landmarks.
 
+use core::ffi::c_void;
+use core::mem::ManuallyDrop;
+use core::ptr;
+use core::sync::atomic::AtomicU32;
 use std::sync::Arc;
 
-use windows::{
-    Win32::{
-        Foundation::HWND,
-        System::{
-            Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
-            Variant::{VARIANT, VT_ARRAY, VT_BSTR, VT_EMPTY, VT_I4, VT_UNKNOWN},
-        },
-        UI::Accessibility::*,
-    },
-    core::Interface,
+use rune_core::com::{
+    BStr, ComInterface, ComPtr, ComServer, Guid, HResult, IUnknown, SafeArray, Variant as ComVariant,
+    iunknown_vtbl_for_slot,
 };
+use windows_sys::Win32::{
+    System::{
+        Com::SAFEARRAY,
+        Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayPutElement},
+        Variant::{VARIANT, VT_ARRAY, VT_BSTR, VT_EMPTY, VT_I4, VT_UNKNOWN},
+    },
+    UI::Accessibility::*,
+};
+use windows_sys::core::{BOOL, BSTR};
+
+use super::com::{
+    IRawElementProviderSimple, ITextProvider, ITextRangeProvider, ITextRangeProviderVtbl,
+    test_client,
+};
+use super::util::reserved_mixed_attribute_value;
 
 use crate::text::WeakPosition;
 use crate::{
@@ -45,39 +57,39 @@ fn make_context(nodes: Vec<(NodeId, Node)>) -> Arc<Context> {
         false,
     );
     Context::new(
-        WindowHandle(HWND::default()),
+        WindowHandle(ptr::null_mut()),
         tree,
         Arc::new(DummyActionHandler),
         false,
     )
 }
 
-fn read_annotation_ids(val: &VARIANT) -> Vec<i32> {
+fn read_annotation_ids(val: &ComVariant) -> Vec<i32> {
     assert_eq!(val.vt(), VT_ARRAY | VT_I4);
     // SAFETY: `vt()` was verified to be `VT_ARRAY | VT_I4`.
-    let sa = unsafe { val.Anonymous.Anonymous.Anonymous.parray };
+    let sa = unsafe { val.as_raw().Anonymous.Anonymous.Anonymous.parray };
     assert!(!sa.is_null());
+    let (mut lb, mut ub) = (0i32, -1i32);
     // SAFETY: `sa` is a 1D `VT_I4` SAFEARRAY owned by `val`.
-    let lb = unsafe { SafeArrayGetLBound(sa, 1) }.unwrap();
+    HResult(unsafe { SafeArrayGetLBound(sa, 1, &mut lb) }).ok().unwrap();
     // SAFETY: `sa` is a 1D `VT_I4` SAFEARRAY owned by `val`.
-    let ub = unsafe { SafeArrayGetUBound(sa, 1) }.unwrap();
+    HResult(unsafe { SafeArrayGetUBound(sa, 1, &mut ub) }).ok().unwrap();
     let mut out = Vec::new();
     for i in lb..=ub {
         let mut item = 0i32;
         // SAFETY: `i` is in `[lb, ub]` and `item` matches `VT_I4`.
-        unsafe { SafeArrayGetElement(sa, &i, std::ptr::from_mut(&mut item).cast()) }.unwrap();
+        HResult(unsafe { SafeArrayGetElement(sa, &i, ptr::from_mut(&mut item).cast()) }).ok().unwrap();
         out.push(item);
     }
     out
 }
 
-fn assert_mixed(val: &VARIANT) {
+fn assert_mixed(val: &ComVariant) {
     assert_eq!(val.vt(), VT_UNKNOWN);
-    // SAFETY: returns UIA's global mixed-attribute sentinel `IUnknown`.
-    let expected = unsafe { UiaGetReservedMixedAttributeValue() }.unwrap();
+    let expected = reserved_mixed_attribute_value().unwrap();
     // SAFETY: `vt()` was verified to be `VT_UNKNOWN`.
-    let got = unsafe { (*val.Anonymous.Anonymous.Anonymous.punkVal).as_ref().unwrap() };
-    assert_eq!(got, &expected);
+    let got = unsafe { val.as_raw().Anonymous.Anonymous.Anonymous.punkVal };
+    assert_eq!(got, expected.as_raw());
 }
 
 #[test]
@@ -160,56 +172,40 @@ fn long_and_elided_fields_report_spelling_annotation_types_and_visual_lines() {
     ]);
 
     let weak = Arc::downgrade(&ctx);
-    let range = |id, a, b| -> ITextRangeProvider { PlatformRange::new_long(&weak, id, a, b).into() };
+    let range = |id, a, b| -> ComPtr<ITextRangeProvider> {
+        PlatformRange::new_long(&weak, id, a, b).into_com()
+    };
 
     // SAFETY: in-process COM provider calls in unit test.
     unsafe {
-        let err_val = range(NodeId(1), 6, 11)
-            .GetAttributeValue(UIA_AnnotationTypesAttributeId)
-            .unwrap();
-        assert_eq!(read_annotation_ids(&err_val), vec![AnnotationType_SpellingError.0]);
+        let err_val = test_client::range_get_attribute_value(&range(NodeId(1), 6, 11), UIA_AnnotationTypesAttributeId).unwrap();
+        assert_eq!(read_annotation_ids(&err_val), vec![AnnotationType_SpellingError]);
 
-        let clean_val = range(NodeId(1), 0, 6)
-            .GetAttributeValue(UIA_AnnotationTypesAttributeId)
-            .unwrap();
+        let clean_val = test_client::range_get_attribute_value(&range(NodeId(1), 0, 6), UIA_AnnotationTypesAttributeId).unwrap();
         assert_eq!(clean_val.vt(), VT_EMPTY);
 
-        let mixed_val = range(NodeId(1), 0, 11)
-            .GetAttributeValue(UIA_AnnotationTypesAttributeId)
-            .unwrap();
+        let mixed_val = test_client::range_get_attribute_value(&range(NodeId(1), 0, 11), UIA_AnnotationTypesAttributeId).unwrap();
         assert_mixed(&mixed_val);
 
-        let caret_in_err = range(NodeId(1), 8, 8)
-            .GetAttributeValue(UIA_AnnotationTypesAttributeId)
-            .unwrap();
-        assert_eq!(read_annotation_ids(&caret_in_err), vec![AnnotationType_SpellingError.0]);
+        let caret_in_err = test_client::range_get_attribute_value(&range(NodeId(1), 8, 8), UIA_AnnotationTypesAttributeId).unwrap();
+        assert_eq!(read_annotation_ids(&caret_in_err), vec![AnnotationType_SpellingError]);
 
-        let caret_after_err = range(NodeId(1), 11, 11)
-            .GetAttributeValue(UIA_AnnotationTypesAttributeId)
-            .unwrap();
+        let caret_after_err = test_client::range_get_attribute_value(&range(NodeId(1), 11, 11), UIA_AnnotationTypesAttributeId).unwrap();
         assert_eq!(caret_after_err.vt(), VT_EMPTY);
 
-        let caret_pos = range(NodeId(1), 6, 6)
-            .GetAttributeValue(UIA_CaretPositionAttributeId)
-            .unwrap();
+        let caret_pos = test_client::range_get_attribute_value(&range(NodeId(1), 6, 6), UIA_CaretPositionAttributeId).unwrap();
         assert_eq!(caret_pos.vt(), VT_I4);
-        assert_eq!(caret_pos.Anonymous.Anonymous.Anonymous.lVal, CaretPosition_Unknown.0);
+        assert_eq!(caret_pos.as_raw().Anonymous.Anonymous.Anonymous.lVal, CaretPosition_Unknown);
 
         let line_range = range(NodeId(1), 2, 2);
-        line_range.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
-        assert_eq!(line_range.GetText(-1).unwrap().to_string(), "Hello wrnog world\n");
+        test_client::range_expand_to_enclosing_unit(&line_range, TextUnit_Line).unwrap();
+        assert_eq!(test_client::range_get_text(&line_range, -1).unwrap().to_string_lossy(), "Hello wrnog world\n");
 
-        let e_err = range(NodeId(20), 0, 5)
-            .GetAttributeValue(UIA_AnnotationTypesAttributeId)
-            .unwrap();
-        assert_eq!(read_annotation_ids(&e_err), vec![AnnotationType_SpellingError.0]);
-        let e_hidden = range(NodeId(20), 34, 42)
-            .GetAttributeValue(UIA_AnnotationTypesAttributeId)
-            .unwrap();
+        let e_err = test_client::range_get_attribute_value(&range(NodeId(20), 0, 5), UIA_AnnotationTypesAttributeId).unwrap();
+        assert_eq!(read_annotation_ids(&e_err), vec![AnnotationType_SpellingError]);
+        let e_hidden = test_client::range_get_attribute_value(&range(NodeId(20), 34, 42), UIA_AnnotationTypesAttributeId).unwrap();
         assert_eq!(e_hidden.vt(), VT_EMPTY);
-        let e_mixed = range(NodeId(20), 0, elided_val.len())
-            .GetAttributeValue(UIA_AnnotationTypesAttributeId)
-            .unwrap();
+        let e_mixed = test_client::range_get_attribute_value(&range(NodeId(20), 0, elided_val.len()), UIA_AnnotationTypesAttributeId).unwrap();
         assert_mixed(&e_mixed);
     }
 }
@@ -253,38 +249,36 @@ fn text_runs_report_spelling_annotation_types_and_headings_landmarks_map() {
         (NodeId(12), region),
     ]);
 
-    let input_el: IRawElementProviderSimple =
-        ctx.get_or_create_platform_node(NodeId(1)).unwrap().into_interface();
+    let input_el: ComPtr<IRawElementProviderSimple> =
+        ctx.get_or_create_platform_node(NodeId(1)).unwrap().into_simple();
     // SAFETY: in-process COM provider calls in unit test.
     unsafe {
-        let tp: ITextProvider = input_el
-            .GetPatternProvider(UIA_TextPatternId)
+        let tp: ComPtr<ITextProvider> = test_client::get_pattern_provider(&input_el, UIA_TextPatternId)
+            .unwrap()
             .unwrap()
             .cast()
             .unwrap();
-        let doc = tp.DocumentRange().unwrap();
-        let mixed = doc.GetAttributeValue(UIA_AnnotationTypesAttributeId).unwrap();
+        let doc = test_client::document_range(&tp).unwrap();
+        let mixed = test_client::range_get_attribute_value(&doc, UIA_AnnotationTypesAttributeId).unwrap();
         assert_mixed(&mixed);
 
-        let h1_el: IRawElementProviderSimple =
-            ctx.get_or_create_platform_node(NodeId(10)).unwrap().into_interface();
-        let hl = h1_el.GetPropertyValue(UIA_HeadingLevelPropertyId).unwrap();
+        let h1_el = ctx.get_or_create_platform_node(NodeId(10)).unwrap().into_simple();
+        let hl = test_client::get_property_value(&h1_el, UIA_HeadingLevelPropertyId).unwrap();
         assert_eq!(hl.vt(), VT_I4);
-        assert_eq!(hl.Anonymous.Anonymous.Anonymous.lVal, HeadingLevel1.0);
+        assert_eq!(hl.as_raw().Anonymous.Anonymous.Anonymous.lVal, HeadingLevel1);
 
-        let nav_el: IRawElementProviderSimple =
-            ctx.get_or_create_platform_node(NodeId(11)).unwrap().into_interface();
-        let lm = nav_el.GetPropertyValue(UIA_LandmarkTypePropertyId).unwrap();
+        let nav_el = ctx.get_or_create_platform_node(NodeId(11)).unwrap().into_simple();
+        let lm = test_client::get_property_value(&nav_el, UIA_LandmarkTypePropertyId).unwrap();
         assert_eq!(lm.vt(), VT_I4);
-        assert_eq!(lm.Anonymous.Anonymous.Anonymous.lVal, UIA_NavigationLandmarkTypeId.0);
+        assert_eq!(lm.as_raw().Anonymous.Anonymous.Anonymous.lVal, UIA_NavigationLandmarkTypeId);
 
-        let reg_el: IRawElementProviderSimple =
-            ctx.get_or_create_platform_node(NodeId(12)).unwrap().into_interface();
-        let rlm = reg_el.GetPropertyValue(UIA_LandmarkTypePropertyId).unwrap();
-        assert_eq!(rlm.Anonymous.Anonymous.Anonymous.lVal, UIA_CustomLandmarkTypeId.0);
-        let rloc = reg_el.GetPropertyValue(UIA_LocalizedLandmarkTypePropertyId).unwrap();
+        let reg_el = ctx.get_or_create_platform_node(NodeId(12)).unwrap().into_simple();
+        let rlm = test_client::get_property_value(&reg_el, UIA_LandmarkTypePropertyId).unwrap();
+        assert_eq!(rlm.as_raw().Anonymous.Anonymous.Anonymous.lVal, UIA_CustomLandmarkTypeId);
+        let rloc = test_client::get_property_value(&reg_el, UIA_LocalizedLandmarkTypePropertyId).unwrap();
         assert_eq!(rloc.vt(), VT_BSTR);
-        assert_eq!((*rloc.Anonymous.Anonymous.Anonymous.bstrVal).to_string(), "region");
+        let bstr = ManuallyDrop::new(BStr::from_raw(rloc.as_raw().Anonymous.Anonymous.Anonymous.bstrVal));
+        assert_eq!(bstr.to_string_lossy(), "region");
     }
 }
 #[test]
@@ -518,37 +512,70 @@ fn string_buffer_pool_reuses_and_caps_allocations() {
     .join()
     .unwrap();
 }
-#[windows::core::implement(ITextRangeProvider)]
-struct ForeignRange;
+#[repr(C)]
+struct ForeignRangeCom {
+    vtbl: *const ITextRangeProviderVtbl,
+    refs: AtomicU32,
+}
 
-#[allow(non_snake_case)]
-impl ITextRangeProvider_Impl for ForeignRange_Impl {
-    fn Clone(&self) -> windows::core::Result<ITextRangeProvider> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn Compare(&self, _: windows::core::Ref<ITextRangeProvider>) -> windows::core::Result<windows::core::BOOL> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn CompareEndpoints(&self, _: TextPatternRangeEndpoint, _: windows::core::Ref<ITextRangeProvider>, _: TextPatternRangeEndpoint) -> windows::core::Result<i32> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn ExpandToEnclosingUnit(&self, _: TextUnit) -> windows::core::Result<()> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn FindAttribute(&self, _: UIA_TEXTATTRIBUTE_ID, _: &VARIANT, _: windows::core::BOOL) -> windows::core::Result<ITextRangeProvider> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn FindText(&self, _: &windows::core::BSTR, _: windows::core::BOOL, _: windows::core::BOOL) -> windows::core::Result<ITextRangeProvider> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn GetAttributeValue(&self, _: UIA_TEXTATTRIBUTE_ID) -> windows::core::Result<VARIANT> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn GetBoundingRectangles(&self) -> windows::core::Result<*mut windows::Win32::System::Com::SAFEARRAY> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn GetEnclosingElement(&self) -> windows::core::Result<IRawElementProviderSimple> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn GetText(&self, _: i32) -> windows::core::Result<windows::core::BSTR> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn Move(&self, _: TextUnit, _: i32) -> windows::core::Result<i32> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn MoveEndpointByUnit(&self, _: TextPatternRangeEndpoint, _: TextUnit, _: i32) -> windows::core::Result<i32> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn MoveEndpointByRange(&self, _: TextPatternRangeEndpoint, _: windows::core::Ref<ITextRangeProvider>, _: TextPatternRangeEndpoint) -> windows::core::Result<()> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn Select(&self) -> windows::core::Result<()> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn AddToSelection(&self) -> windows::core::Result<()> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn RemoveFromSelection(&self) -> windows::core::Result<()> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn ScrollIntoView(&self, _: windows::core::BOOL) -> windows::core::Result<()> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
-    fn GetChildren(&self) -> windows::core::Result<*mut windows::Win32::System::Com::SAFEARRAY> { Err(windows::Win32::Foundation::E_NOTIMPL.into()) }
+// SAFETY: `ForeignRangeCom` is `#[repr(C)]` with its single vtable pointer at slot 0 and refcount 1.
+unsafe impl ComServer for ForeignRangeCom {
+    fn ref_count(&self) -> &AtomicU32 { &self.refs }
+    unsafe fn query_interface(this: *mut Self, iid: &Guid) -> Option<*mut c_void> {
+        (*iid == ITextRangeProvider::IID).then_some(this.cast())
+    }
+}
+
+unsafe extern "system" fn f_out_ptr(_: *mut c_void, _: *mut *mut c_void) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_cmp(_: *mut c_void, _: *mut c_void, _: *mut BOOL) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_cmp_ep(_: *mut c_void, _: TextPatternRangeEndpoint, _: *mut c_void, _: TextPatternRangeEndpoint, _: *mut i32) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_unit(_: *mut c_void, _: TextUnit) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_find_attr(_: *mut c_void, _: UIA_TEXTATTRIBUTE_ID, _: VARIANT, _: BOOL, _: *mut *mut c_void) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_find_text(_: *mut c_void, _: BSTR, _: BOOL, _: BOOL, _: *mut *mut c_void) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_attr(_: *mut c_void, _: UIA_TEXTATTRIBUTE_ID, _: *mut VARIANT) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_sa(_: *mut c_void, _: *mut *mut SAFEARRAY) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_text(_: *mut c_void, _: i32, _: *mut BSTR) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_move(_: *mut c_void, _: TextUnit, _: i32, _: *mut i32) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_move_ep(_: *mut c_void, _: TextPatternRangeEndpoint, _: TextUnit, _: i32, _: *mut i32) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_move_range(_: *mut c_void, _: TextPatternRangeEndpoint, _: *mut c_void, _: TextPatternRangeEndpoint) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_void(_: *mut c_void) -> HResult { HResult::E_NOTIMPL }
+unsafe extern "system" fn f_scroll(_: *mut c_void, _: BOOL) -> HResult { HResult::E_NOTIMPL }
+
+static FOREIGN_RANGE_VTBL: ITextRangeProviderVtbl = ITextRangeProviderVtbl {
+    base: iunknown_vtbl_for_slot::<ForeignRangeCom, 0>(),
+    Clone: f_out_ptr,
+    Compare: f_cmp,
+    CompareEndpoints: f_cmp_ep,
+    ExpandToEnclosingUnit: f_unit,
+    FindAttribute: f_find_attr,
+    FindText: f_find_text,
+    GetAttributeValue: f_attr,
+    GetBoundingRectangles: f_sa,
+    GetEnclosingElement: f_out_ptr,
+    GetText: f_text,
+    Move: f_move,
+    MoveEndpointByUnit: f_move_ep,
+    MoveEndpointByRange: f_move_range,
+    Select: f_void,
+    AddToSelection: f_void,
+    RemoveFromSelection: f_void,
+    ScrollIntoView: f_scroll,
+    GetChildren: f_sa,
+};
+
+fn make_foreign_range() -> ComPtr<ITextRangeProvider> {
+    let raw = Box::into_raw(Box::new(ForeignRangeCom {
+        vtbl: &FOREIGN_RANGE_VTBL,
+        refs: AtomicU32::new(1),
+    }))
+    .cast::<c_void>();
+    // SAFETY: `raw` is a fresh `ForeignRangeCom` with refcount 1.
+    unsafe { ComPtr::from_raw(raw).unwrap_unchecked() }
 }
 
 #[test]
 fn foreign_range_and_cross_context_long_range_return_invalid_arg_and_safe_array_drops_refs() {
-    use windows::Win32::System::Ole::SafeArrayPutElement;
-    use windows::Win32::System::Variant::VT_UNKNOWN;
-    use windows::core::{IUnknown, IUnknownImpl};
-    use super::util::{OwnedSafeArray, invalid_arg};
+    use super::util::invalid_arg;
 
     let make_long_ctx = || {
         let mut root = Node::new(Role::Window);
@@ -564,43 +591,70 @@ fn foreign_range_and_cross_context_long_range_return_invalid_arg_and_safe_array_
 
     let ctx_a = make_long_ctx();
     let ctx_b = make_long_ctx();
-    let range_a: ITextRangeProvider = PlatformRange::new_long(&Arc::downgrade(&ctx_a), NodeId(1), 0, 5).into();
-    let range_b: ITextRangeProvider = PlatformRange::new_long(&Arc::downgrade(&ctx_b), NodeId(1), 0, 5).into();
-    let foreign: ITextRangeProvider = ForeignRange.into();
+    let range_a = PlatformRange::new_long(&Arc::downgrade(&ctx_a), NodeId(1), 0, 5).into_com();
+    let range_b = PlatformRange::new_long(&Arc::downgrade(&ctx_b), NodeId(1), 0, 5).into_com();
+    let foreign = make_foreign_range();
 
     // SAFETY: in-process COM provider calls in unit test.
     unsafe {
-        assert_eq!(range_a.Compare(&foreign), Err(invalid_arg()));
+        assert_eq!(test_client::range_compare(&range_a, &foreign), Err(invalid_arg()));
         assert_eq!(
-            range_a.CompareEndpoints(TextPatternRangeEndpoint_Start, &foreign, TextPatternRangeEndpoint_Start),
+            test_client::range_compare_endpoints(&range_a, TextPatternRangeEndpoint_Start, &foreign, TextPatternRangeEndpoint_Start),
             Err(invalid_arg())
         );
         assert_eq!(
-            range_a.MoveEndpointByRange(TextPatternRangeEndpoint_End, &foreign, TextPatternRangeEndpoint_End),
+            test_client::range_move_endpoint_by_range(&range_a, TextPatternRangeEndpoint_End, &foreign, TextPatternRangeEndpoint_End),
             Err(invalid_arg())
         );
         assert_eq!(
-            range_a.CompareEndpoints(TextPatternRangeEndpoint_Start, &range_b, TextPatternRangeEndpoint_Start),
+            test_client::range_compare_endpoints(&range_a, TextPatternRangeEndpoint_Start, &range_b, TextPatternRangeEndpoint_Start),
             Err(invalid_arg())
         );
         assert_eq!(
-            range_a.MoveEndpointByRange(TextPatternRangeEndpoint_End, &range_b, TextPatternRangeEndpoint_End),
+            test_client::range_move_endpoint_by_range(&range_a, TextPatternRangeEndpoint_End, &range_b, TextPatternRangeEndpoint_End),
             Err(invalid_arg())
         );
     }
 
-    // OwnedSafeArray RAII drop releases COM refcounts when not transferred via into_raw().
+    // SafeArray RAII drop releases COM refcounts when not transferred via into_raw().
     let com_obj = super::node::PlatformNode::new(&ctx_a, NodeId(1));
     assert!(com_obj.is_reference_count_one());
     {
-        let sa = OwnedSafeArray::create_vector(VT_UNKNOWN, 1).unwrap();
-        let unk: IUnknown = com_obj.to_interface::<IRawElementProviderSimple>().cast().unwrap();
+        let sa = SafeArray::create_vector(VT_UNKNOWN, 1).unwrap();
+        let unk: ComPtr<IUnknown> = com_obj.to_simple().cast().unwrap();
         assert!(!com_obj.is_reference_count_one());
         let idx = 0i32;
         // SAFETY: `sa` is valid with 1 slot and `unk.as_raw()` is a live `IUnknown`.
-        unsafe { SafeArrayPutElement(sa.as_ptr(), &idx, unk.as_raw()) }.unwrap();
+        HResult(unsafe { SafeArrayPutElement(sa.as_raw(), &idx, unk.as_raw()) }).ok().unwrap();
         drop(unk);
         assert!(!com_obj.is_reference_count_one(), "SAFEARRAY must hold its own COM ref");
     }
-    assert!(com_obj.is_reference_count_one(), "OwnedSafeArray::drop must release COM ref");
+    assert!(com_obj.is_reference_count_one(), "SafeArray::drop must release COM ref");
+}
+
+#[test]
+fn platform_range_com_supports_agile_object_and_free_threaded_marshaler() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut field = Node::new(Role::MultilineTextInput);
+    field.set_value("hello");
+    field.set_text_selection(TextSelection {
+        anchor: WeakPosition { node: NodeId(1), character_index: 0 },
+        focus: WeakPosition { node: NodeId(1), character_index: 0 },
+    });
+    let ctx = make_context(vec![(NodeId(0), root), (NodeId(1), field)]);
+    let range = PlatformRange::new_long(&Arc::downgrade(&ctx), NodeId(1), 0, 5).into_com();
+    let canonical_unk: ComPtr<IUnknown> = range.cast().unwrap();
+    assert_eq!(canonical_unk.as_raw(), range.as_raw());
+
+    let agile: ComPtr<test_client::IAgileObject> = range.cast().unwrap();
+    assert_eq!(agile.as_raw(), canonical_unk.as_raw());
+    drop(agile);
+
+    let marshal0: ComPtr<test_client::IMarshal> = range.cast().unwrap();
+    let marshal1: ComPtr<test_client::IMarshal> = range.cast().unwrap();
+    assert_eq!(marshal0.as_raw(), marshal1.as_raw(), "cached FTM pointer must be reused");
+    let marshal_unk: ComPtr<IUnknown> = marshal0.cast().unwrap();
+    assert_eq!(marshal_unk.as_raw(), canonical_unk.as_raw());
+    drop((marshal_unk, marshal0, marshal1, canonical_unk, range));
 }

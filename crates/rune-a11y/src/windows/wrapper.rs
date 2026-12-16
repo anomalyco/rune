@@ -6,10 +6,8 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use windows::{
-    Win32::{System::Variant::VARIANT, UI::Accessibility::*},
-    core::IUnknown,
-};
+use rune_core::com::{ComPtr, IUnknown, Variant as ComVariant};
+use windows_sys::Win32::UI::Accessibility::*;
 
 use crate::long_text::long_text;
 use crate::{
@@ -17,6 +15,7 @@ use crate::{
     Toggled, common_filter as filter,
 };
 
+use super::com::IRawElementProviderSimple;
 use super::context::Context;
 use super::util::{AriaProperties, QueuedEvent, StrWrapper, Variant, WideString};
 
@@ -428,7 +427,7 @@ impl NodeWrapper<'_> {
             return None;
         }
         let level = self.node.level().map_or(2, |l| l + 1).clamp(1, 9) as i32;
-        Some(HeadingLevel1.0 + level - 1)
+        Some(HeadingLevel1 + level - 1)
     }
 
     /// UIA landmark type IDs for Narrator and NVDA landmark navigation.
@@ -446,7 +445,7 @@ impl NodeWrapper<'_> {
             Role::Region if self.node.label().is_some() => UIA_CustomLandmarkTypeId,
             _ => return None,
         };
-        Some(id.0)
+        Some(id)
     }
 
     pub(crate) fn localized_landmark_type(&mut self) -> Option<StrWrapper<'_>> {
@@ -472,7 +471,7 @@ impl NodeWrapper<'_> {
         &mut self,
         queue: &mut Vec<QueuedEvent>,
         context: &Arc<Context>,
-        element: &IRawElementProviderSimple,
+        element: &ComPtr<IRawElementProviderSimple>,
         old: &mut NodeWrapper<'_>,
     ) {
         self.enqueue_simple_property_changes(queue, context, element, old);
@@ -483,7 +482,7 @@ impl NodeWrapper<'_> {
     fn enqueue_property_implied_events(
         &self,
         queue: &mut Vec<QueuedEvent>,
-        element: &IRawElementProviderSimple,
+        element: &ComPtr<IRawElementProviderSimple>,
         old: &NodeWrapper<'_>,
     ) {
         if self.is_text_pattern_supported()
@@ -504,13 +503,13 @@ pub(crate) fn long_value_unchanged(new: &NodeRef<'_>, old: &NodeRef<'_>) -> bool
 
 pub(crate) fn enqueue_property_change(
     queue: &mut Vec<QueuedEvent>,
-    element: &IRawElementProviderSimple,
+    element: &ComPtr<IRawElementProviderSimple>,
     property_id: UIA_PROPERTY_ID,
     old_value: Variant,
     new_value: Variant,
 ) {
-    let old_value: VARIANT = old_value.into();
-    let new_value: VARIANT = new_value.into();
+    let old_value: ComVariant = old_value.into();
+    let new_value: ComVariant = new_value.into();
     queue.push(QueuedEvent::PropertyChanged {
         element: element.clone(),
         property_id,
@@ -533,7 +532,7 @@ macro_rules! properties {
                 &mut self,
                 queue: &mut Vec<QueuedEvent>,
                 context: &Arc<Context>,
-                element: &IRawElementProviderSimple,
+                element: &ComPtr<IRawElementProviderSimple>,
                 old: &mut NodeWrapper<'_>,
             ) {
                 $({
@@ -581,10 +580,10 @@ macro_rules! properties {
                     }
                 }
                 if changed {
-                    let controls: Vec<IUnknown> = new_ids
+                    let controls: Vec<ComPtr<IUnknown>> = new_ids
                         .into_iter()
                         .filter_map(|id| context.get_or_create_platform_node(id).ok())
-                        .map(|n| n.into_interface::<IRawElementProviderSimple>().into())
+                        .map(|n| n.into_unknown())
                         .collect();
                     enqueue_property_change(
                         queue,
