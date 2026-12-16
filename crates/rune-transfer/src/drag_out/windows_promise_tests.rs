@@ -1,7 +1,7 @@
 use super::*;
 use super::super::ole_com::{IDropSource, create_shell_data_object};
 use rune_core::com::IUnknown;
-use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use rune_win32::Win32::Foundation::TRUE;
 use rune_win32::Win32::System::Ole::{OleInitialize, ReleaseStgMedium};
@@ -330,4 +330,115 @@ fn promise_data_object_com_identity_refcount_and_null_pointer_guards() {
         drop(async_cap);
     }
     assert_eq!(Arc::strong_count(&probe), 1, "final Release from slot 1 must drop PromiseDataObjectCom");
+}
+
+#[test]
+fn releasing_data_object_before_stgmedium_still_cleans_up_staging_dir() {
+    let staged_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let path_sink = Arc::clone(&staged_path);
+    let promised = PromisedFile::new("late.txt", move |dest| {
+        *path_sink.lock().unwrap() = Some(dest.to_path_buf());
+        std::fs::write(dest, b"late payload")
+    });
+
+    // SAFETY: in-process COM/OLE data object test (no window or clipboard interaction).
+    unsafe {
+        let _ = OleInitialize(ptr::null());
+        let inner = create_shell_data_object(ptr::null(), &[]).expect("inner");
+        let data = wrap_with_promises(inner, vec![promised]);
+        let q0 = FORMATETC {
+            cfFormat: file_contents_format(),
+            ptd: ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT,
+            lindex: 0,
+            tymed: TYMED_ISTREAM as u32,
+        };
+        let mut stg = get_data(&data, &q0).expect("GetData lindex 0");
+        assert_eq!(stg.tymed, TYMED_ISTREAM as u32);
+        assert!(!stg.pUnkForRelease.is_null(), "stream STGMEDIUM must supply pUnkForRelease");
+
+        let rel = ComPtr::<IUnknown>::from_raw_add_ref(stg.pUnkForRelease).expect("releaser");
+        assert_eq!(rel.query_interface::<IUnknown>().expect("QI IUnknown").as_raw(), stg.pUnkForRelease);
+        assert_eq!(rel.query_interface::<IDataObject>().unwrap_err(), HResult::E_NOINTERFACE);
+        drop(rel);
+
+        let file = staged_path.lock().unwrap().clone().expect("writer recorded staged file");
+        let dir = file.parent().expect("staging dir").to_path_buf();
+        assert!(dir.exists());
+
+        // Drop the `IDataObject` while the stream `STGMEDIUM` is still open.
+        drop(data);
+        assert!(file.exists(), "staged file must stay alive until STGMEDIUM is released");
+
+        let stream = ComPtr::<IStream>::from_raw_add_ref(stg.u.pstm).expect("IStream");
+        assert_eq!(read_stream(&stream), b"late payload");
+        drop(stream);
+
+        ReleaseStgMedium(&mut stg);
+        assert!(!dir.exists(), "ReleaseStgMedium must close the stream and remove the staging dir");
+    }
+}
+
+#[test]
+fn end_operation_with_open_stream_preserves_sibling_files_until_all_streams_close() {
+    let path0: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let path1: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let sink0 = Arc::clone(&path0);
+    let sink1 = Arc::clone(&path1);
+    let p0 = PromisedFile::new("first.txt", move |dest| {
+        *sink0.lock().unwrap() = Some(dest.to_path_buf());
+        std::fs::write(dest, b"one")
+    });
+    let p1 = PromisedFile::new("second.txt", move |dest| {
+        *sink1.lock().unwrap() = Some(dest.to_path_buf());
+        std::fs::write(dest, b"two")
+    });
+
+    // SAFETY: in-process COM/OLE data object test (no window or clipboard interaction).
+    unsafe {
+        let _ = OleInitialize(ptr::null());
+        let inner = create_shell_data_object(ptr::null(), &[]).expect("inner");
+        let data = wrap_with_promises(inner, vec![p0, p1]);
+        let async_cap = data.cast::<IDataObjectAsyncCapability>().expect("async capability");
+        assert_eq!((async_cap.vtbl().StartOperation)(async_cap.as_raw(), ptr::null_mut()), HResult::S_OK);
+
+        let q0 = FORMATETC {
+            cfFormat: file_contents_format(),
+            ptd: ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT,
+            lindex: 0,
+            tymed: TYMED_ISTREAM as u32,
+        };
+        let q1 = FORMATETC { lindex: 1, ..q0 };
+        let mut stg0 = get_data(&data, &q0).expect("GetData lindex 0");
+        let mut stg1 = get_data(&data, &q1).expect("GetData lindex 1");
+        let file0 = path0.lock().unwrap().clone().expect("file0 path");
+        let file1 = path1.lock().unwrap().clone().expect("file1 path");
+        let dir = file0.parent().expect("staging dir").to_path_buf();
+        assert_eq!(file1.parent(), Some(dir.as_path()));
+
+        // Close `stg1` while keeping `stg0` open, then end the async operation.
+        ReleaseStgMedium(&mut stg1);
+        assert_eq!(
+            (async_cap.vtbl().EndOperation)(async_cap.as_raw(), HResult::S_OK, ptr::null_mut(), 0),
+            HResult::S_OK,
+        );
+        assert!(file0.exists(), "open file must remain while its stream is alive");
+        assert!(file1.exists(), "EndOperation must not remove sibling files while another stream is open");
+
+        // Re-opening the sibling while `stg0` is still held must succeed and defer cleanup again.
+        let mut stg1_again = get_data(&data, &q1).expect("GetData lindex 1 after deferred EndOperation");
+        ReleaseStgMedium(&mut stg0);
+        assert!(dir.exists(), "staging dir must remain until every open stream closes");
+
+        let stream1 = ComPtr::<IStream>::from_raw_add_ref(stg1_again.u.pstm).expect("IStream 1");
+        assert_eq!(read_stream(&stream1), b"two");
+        drop(stream1);
+
+        ReleaseStgMedium(&mut stg1_again);
+        assert!(!dir.exists(), "closing the final stream must remove the staging dir");
+
+        drop(async_cap);
+        drop(data);
+    }
 }

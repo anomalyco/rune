@@ -204,7 +204,7 @@ fn session(p: &Pending) -> Option<DragOutcome> {
                     }
                 }
                 // The shell's own picture of the files, under the pointer.
-                None if !item.paths().is_empty() => {
+                None if !clean_win_paths(item.paths()).is_empty() => {
                     let _ = (helper.vtbl().InitializeFromWindow)(
                         helper.as_raw(),
                         ptr::null_mut(),
@@ -293,9 +293,10 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<ComPtr<IDataObject
             set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(text))?);
             has_text = true;
         }
+        let paths = clean_win_paths(item.paths());
         let mut has_url = false;
         let mut fallback_url: Option<String> = None;
-        if item.paths().is_empty()
+        if paths.is_empty()
             && let Some(url) = item.url_str()
             && write_url_formats(&data, url)
         {
@@ -306,7 +307,7 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<ComPtr<IDataObject
         let mut has_rtf = false;
         for (mime, bytes) in item.custom_data() {
             if !has_url
-                && item.paths().is_empty()
+                && paths.is_empty()
                 && mime_to_win_format(mime) == WinFormatKind::HDrop
                 && let Some(url) = crate::clipboard::uri_list::parse_first_url(bytes)
                 && write_url_formats(&data, &url)
@@ -361,8 +362,8 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<ComPtr<IDataObject
             }
         }
         if !has_text {
-            if let Some(first) = item.paths().first() {
-                set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(&native(first)))?);
+            if let Some(first) = paths.first() {
+                set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(first))?);
             } else if let Some(url) = &fallback_url {
                 set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(url))?);
             }
@@ -379,8 +380,9 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<ComPtr<IDataObject
 unsafe fn data_object(item: &DragItem) -> Option<ComPtr<IDataObject>> {
     // SAFETY: each ID list made here is freed before returning; the data object copies them.
     unsafe {
+        let paths = clean_win_paths(item.paths());
         let full: Vec<*mut ITEMIDLIST> =
-            item.paths().iter().map(|f| ILCreateFromPathW(wide(&native(f)).as_ptr())).collect();
+            paths.iter().map(|f| ILCreateFromPathW(wide(f).as_ptr())).collect();
         let shell = if !full.is_empty() && full.iter().all(|p| !p.is_null()) {
             let parent = ILClone(full[0]);
             let ok = !parent.is_null()
@@ -395,20 +397,25 @@ unsafe fn data_object(item: &DragItem) -> Option<ComPtr<IDataObject>> {
         for f in full.into_iter().filter(|p| !p.is_null()) { ILFree(f); }
         if let Some(data) = shell { return Some(data); }
         let data = create_shell_data_object(ptr::null(), &[])?;
-        if !item.paths().is_empty() { set(&data, CF_HDROP, drop_files(item)?); }
+        if !paths.is_empty() { set(&data, CF_HDROP, drop_files(item)?); }
         Some(data)
     }
 }
 
-/// A `CF_HDROP` medium: `DROPFILES` and the paths, each NUL-terminated, then one more NUL.
+/// A `CF_HDROP` medium: `DROPFILES` and the sanitized paths, each NUL-terminated, then one more
+/// NUL. Returns `None` if no valid paths remain.
 fn drop_files(item: &DragItem) -> Option<HGLOBAL> {
+    let paths = clean_win_paths(item.paths());
+    if paths.is_empty() {
+        return None;
+    }
     // DROPFILES: pFiles, pt, fNC, fWide.
     let header: [u32; 5] = [20, 0, 0, 0, 1];
     let mut bytes: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
     // Encode each path's UTF-16 units straight into the medium, with no per-path or whole-list
     // `u16` buffer in between.
-    for f in item.paths() {
-        bytes.extend(native(f).encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    for f in &paths {
+        bytes.extend(f.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
     }
     bytes.extend_from_slice(&0u16.to_le_bytes());
     hglobal(&bytes)
@@ -468,14 +475,19 @@ fn drag_image(picture: &DragImage, start: &DragOutStart, scale: f32) -> Option<S
         x: (((start.press.0 - fx) / fw.max(1.0)) * w as f32).round().clamp(0.0, w as f32) as i32,
         y: (((start.press.1 - fy) / fh.max(1.0)) * h as f32).round().clamp(0.0, h as f32) as i32,
     };
-    use rune_win32::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS};
+    use rune_win32::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject};
     // SAFETY: a plain C struct, all zeroes valid.
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
     let mut bits: *mut c_void = ptr::null_mut();
     // SAFETY: a DIB section of w x h 32-bit pixels, which `bits` then points into.
     let bitmap = unsafe { CreateDIBSection(ptr::null_mut(), &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0) };
-    if bitmap.is_null() || bits.is_null() { return None; }
+    if bitmap.is_null() { return None; }
+    if bits.is_null() {
+        // SAFETY: `CreateDIBSection` returned a non-null `HBITMAP` without a backing pixel buffer.
+        unsafe { DeleteObject(bitmap); }
+        return None;
+    }
     // SAFETY: the section holds exactly w * h * 4 bytes.
     let out = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize) };
     for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(rgba.pixels()) {
@@ -542,6 +554,19 @@ pub(super) fn wide(s: &str) -> Vec<u16> { rune_core::text::encode_wide_nul(s) }
 
 /// A path as the shell parses it: backslashes.
 fn native(path: &std::path::Path) -> String { path_text(path).replace('/', "\\") }
+
+/// Converts `paths` via [`native`] and drops empty entries or entries containing an interior NUL
+/// (which would split into extra items inside a double-NUL-terminated `CF_HDROP` list or truncate
+/// `ILCreateFromPathW`).
+fn clean_win_paths(paths: &[std::path::PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter_map(|f| {
+            let s = native(f);
+            (!s.is_empty() && !s.contains('\0')).then_some(s)
+        })
+        .collect()
+}
 
 /// Ends the drag when the left button comes up, cancels it on Escape; the system's cursors.
 #[repr(C)]
