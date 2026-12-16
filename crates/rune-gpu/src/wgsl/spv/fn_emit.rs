@@ -52,6 +52,7 @@ pub(super) enum OutputSink {
 
 pub(super) struct FnCtx<'a, 'b> {
     pub(super) b: &'a mut SpvBuilder<'b>,
+    pub(super) cur_fn: &'a FnDecl,
     pub(super) vars: Vec<u32>,
     pub(super) body: Vec<u32>,
     pub(super) locals: HashMap<String, LocalSlot>,
@@ -109,6 +110,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
 
     let mut ctx = FnCtx {
         b,
+        cur_fn: f,
         vars: Vec::new(),
         body: Vec::new(),
         locals,
@@ -305,6 +307,7 @@ pub(crate) fn emit_entry_point(
 
     let mut ctx = FnCtx {
         b,
+        cur_fn: f,
         vars: Vec::new(),
         body: preload,
         locals,

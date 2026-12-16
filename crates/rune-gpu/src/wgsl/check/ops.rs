@@ -456,7 +456,9 @@ pub(super) fn validate_array_length_call(arg_tys: &[Type], span: Span) -> Result
 
 pub(super) fn resolve_std_builtin_return(
     callee: &str,
+    args: &[Expr],
     arg_tys: &[Type],
+    consts: &dyn Fn(&str) -> Option<ConstValue>,
     span: Span,
 ) -> Result<Option<Type>, WgslError> {
     let first_ty = || arg_tys.first().cloned().unwrap_or(Type::Scalar(Scalar::F32));
@@ -464,15 +466,30 @@ pub(super) fn resolve_std_builtin_return(
     let ty = match callee {
         "select" if arg_tys.len() == 3 => first_ty(),
         "any" | "all" if arg_tys.len() == 1 => Type::Scalar(Scalar::Bool),
-        "dot" if arg_tys.len() == 2 => match (&arg_tys[0], &arg_tys[1]) {
-            (Type::Vec(_, s0), Type::Vec(_, s1)) => Type::Scalar(match (*s0, *s1) {
-                (Scalar::F16, _) | (_, Scalar::F16) => Scalar::F16,
-                (Scalar::F32, _) | (_, Scalar::F32) => Scalar::F32,
-                (Scalar::U32, _) | (_, Scalar::U32) => Scalar::U32,
-                (Scalar::I32, Scalar::I32) => Scalar::I32,
-                _ => Scalar::F32,
-            }),
-            _ => Type::Scalar(Scalar::F32),
+        "dot" if args.len() == 2 && arg_tys.len() == 2 => match (&arg_tys[0], &arg_tys[1]) {
+            (Type::Vec(n0, s0), Type::Vec(n1, s1)) if n0 == n1 => {
+                let (l_ai, l_af) = operand_abstractness(&arg_tys[0], &args[0], consts);
+                let (r_ai, r_af) = operand_abstractness(&arg_tys[1], &args[1], consts);
+                let Some(s) = resolve_scalar_pair(*s0, l_ai, l_af, *s1, r_ai, r_af, false) else {
+                    return Err(WgslError::at(
+                        span,
+                        format!("dot() requires matching numeric vector types, got {:?} and {:?}", arg_tys[0], arg_tys[1]),
+                    ));
+                };
+                if s == Scalar::U32
+                    && ((l_ai && has_negative_abstract_int(&args[0], consts))
+                        || (r_ai && has_negative_abstract_int(&args[1], consts)))
+                {
+                    return Err(WgslError::at(span, "dot() cannot convert negative abstract integer to u32"));
+                }
+                Type::Scalar(s)
+            }
+            (a, b) => {
+                return Err(WgslError::at(
+                    span,
+                    format!("dot() requires matching numeric vectors, got {a:?} and {b:?}"),
+                ));
+            }
         },
         "distance" if arg_tys.len() == 2 => Type::Scalar(Scalar::F32),
         "length" if arg_tys.len() == 1 => Type::Scalar(Scalar::F32),

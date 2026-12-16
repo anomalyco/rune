@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use super::{GLSL_PACK_HALF_2X16, GLSL_UNPACK_HALF_2X16};
 use crate::wgsl::WgslError;
-use crate::wgsl::ast::{BinOp, Expr, Literal, Stmt, TemplateArg, TypeExpr, UnOp};
+use crate::wgsl::ast::{BinOp, Expr, FnDecl, Literal, Stmt, TemplateArg, TypeExpr, UnOp};
 use crate::wgsl::check::{Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims};
 use crate::wgsl::spv::fn_emit::{FnCtx, LocalSlot};
 use crate::wgsl::spv::matrix;
@@ -153,11 +153,11 @@ fn expr_contains(expr: &Expr, target: &Expr, d: usize) -> bool {
     })
 }
 
-fn scan_stmts<'m>(stmts: &'m [Stmt], tgt: &Expr, m: &'m ValidatedModule, env: &mut HashMap<&'m str, bool>, d: usize) -> bool {
+fn scan_stmts<'m>(stmts: &'m [Stmt], tgt: &Expr, m: &ValidatedModule, env: &mut HashMap<&'m str, bool>, d: usize) -> bool {
     d < MAX_LOAD_DEPTH && stmts.iter().any(|s| scan_stmt(s, tgt, m, env, d + 1))
 }
 
-fn scan_scoped<'m>(stmts: &'m [Stmt], tgt: &Expr, m: &'m ValidatedModule, env: &mut HashMap<&'m str, bool>, d: usize) -> bool {
+fn scan_scoped<'m>(stmts: &'m [Stmt], tgt: &Expr, m: &ValidatedModule, env: &mut HashMap<&'m str, bool>, d: usize) -> bool {
     let mut inner = env.clone();
     let hit = scan_stmts(stmts, tgt, m, &mut inner, d);
     if hit { *env = inner; }
@@ -168,7 +168,7 @@ fn bind_half(ty: Option<&TypeExpr>, init: Option<&Expr>, env: &HashMap<&str, boo
     ty.map_or_else(|| init.is_some_and(|e| expr_is_half(e, env, m, 0)), |t| type_expr_is_half(m, t))
 }
 
-fn scan_stmt<'m>(stmt: &'m Stmt, tgt: &Expr, m: &'m ValidatedModule, env: &mut HashMap<&'m str, bool>, d: usize) -> bool {
+fn scan_stmt<'m>(stmt: &'m Stmt, tgt: &Expr, m: &ValidatedModule, env: &mut HashMap<&'m str, bool>, d: usize) -> bool {
     match stmt {
         Stmt::Block(s) => scan_scoped(s, tgt, m, env, d),
         Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
@@ -194,8 +194,8 @@ fn scan_stmt<'m>(stmt: &'m Stmt, tgt: &Expr, m: &'m ValidatedModule, env: &mut H
             let mut inner = env.clone();
             let hit = init.as_deref().is_some_and(|s| scan_stmt(s, tgt, m, &mut inner, d))
                 || cond.as_ref().is_some_and(|e| expr_contains(e, tgt, 0))
-                || update.as_deref().is_some_and(|s| scan_stmt(s, tgt, m, &mut inner, d))
-                || scan_stmts(body, tgt, m, &mut inner, d);
+                || scan_scoped(body, tgt, m, &mut inner, d)
+                || update.as_deref().is_some_and(|s| scan_stmt(s, tgt, m, &mut inner, d));
             if hit { *env = inner; }
             hit
         }
@@ -270,12 +270,11 @@ fn call_is_half(callee: &str, targs: &[TemplateArg], args: &[Expr], env: &HashMa
     }
 }
 
-fn find_target_env<'m>(m: &'m ValidatedModule, tgt: &Expr) -> HashMap<&'m str, bool> {
-    for f in &m.ast.functions {
-        let mut env = f.params.iter().map(|p| (p.name.as_str(), type_expr_is_half(m, &p.ty))).collect();
-        if scan_stmts(&f.body, tgt, m, &mut env, 0) { return env; }
-    }
-    HashMap::new()
+/// Scans `f` (the cloned `FnDecl` currently being emitted, not `m.ast.functions`) so pointer
+/// identity resolves the exact lexical AST node even across shadowed bindings.
+fn find_target_env<'f>(m: &ValidatedModule, f: &'f FnDecl, tgt: &Expr) -> HashMap<&'f str, bool> {
+    let mut env = f.params.iter().map(|p| (p.name.as_str(), type_expr_is_half(m, &p.ty))).collect();
+    if scan_stmts(&f.body, tgt, m, &mut env, 0) { env } else { HashMap::new() }
 }
 
 fn is_32_bit_numeric(s: Scalar) -> bool {
@@ -299,7 +298,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         match expr {
             Expr::Lit(Literal::Float(_, Some('h'))) => true,
             Expr::Lit(_) => false,
-            _ => expr_is_half(expr, &find_target_env(self.b.module, expr), self.b.module, 0),
+            _ => {
+                let env = if self.const_visiting.is_empty() { find_target_env(self.b.module, self.cur_fn, expr) } else { HashMap::new() };
+                expr_is_half(expr, &env, self.b.module, 0)
+            }
         }
     }
 

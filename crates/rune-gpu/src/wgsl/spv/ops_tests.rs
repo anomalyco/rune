@@ -443,6 +443,8 @@ fn cs_main() {
         ("u32_to_f16", "let _x = bitcast<f16>(1u);"),
         ("f16_lit_to_u32", "let _x = bitcast<u32>(1.0h);"),
         ("f16_let_lit_to_u32", "let h = 1.0h; let _x = bitcast<u32>(h);"),
+        ("f16_while_let_to_u32", "var go = true; while (go) { let h = 1.0h; let _x = bitcast<u32>(h); go = false; }"),
+        ("f16_shadow_identical_call", "let h: f16 = 1.0h; let _a = bitcast<f16>(h); { let h: f32 = 1.0f; let _b = bitcast<f16>(h); }"),
         ("f16_let_typed_to_u32", "let h: f16 = 1.0; let _x = bitcast<u32>(h);"),
         ("f16_var_to_u32", "var h: f16 = 1.0h; let _x = bitcast<u32>(h);"),
         ("f16_binop_to_u32", "let _x = bitcast<u32>(1.0h + 2.0h);"),
@@ -748,6 +750,10 @@ fn cs_main() {
         ("dot_vec2i_as_f32", "let _x: f32 = dot(vec2i(1, 2), vec2i(3, 4));"),
         ("dot_vec2u_as_f32", "let _x: f32 = dot(vec2u(1u, 2u), vec2u(3u, 4u));"),
         ("dot_vec2u_as_i32", "let _x: i32 = dot(vec2u(1u, 2u), vec2u(3u, 4u));"),
+        ("dot_vec2i_vec2u", "let _x = dot(vec2i(1, 2), vec2u(3u, 4u));"),
+        ("dot_vec2u_vec2i", "let _x = dot(vec2u(1u, 2u), vec2i(3, 4));"),
+        ("dot_vec2_neg_abs_vec2u", "let _x = dot(vec2(-1, 2), vec2u(3u, 4u));"),
+        ("dot_vec2i_vec2f", "let _x = dot(vec2i(1, 2), vec2f(3.0, 4.0));"),
     ] {
         let bad = format!("@compute @workgroup_size(1) fn cs_main() {{ {stmt} }}");
         assert!(compile_to_spv(&bad, &SpvOptions::default()).is_err(), "{label}: must fail");

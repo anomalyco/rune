@@ -733,7 +733,7 @@ impl<'a> BodyChecker<'a> {
         )? {
             return Ok(Some(ty));
         }
-        if let Some(ty) = ops::resolve_std_builtin_return(callee, arg_tys, span)? {
+        if let Some(ty) = ops::resolve_std_builtin_return(callee, args, arg_tys, &lookup, span)? {
             return Ok(Some(ty));
         }
         Ok(tex_builtins::resolve_texture_builtin_return(callee, arg_tys))
