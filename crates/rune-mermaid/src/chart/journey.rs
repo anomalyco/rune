@@ -1,6 +1,8 @@
 //! User journeys (`journey`): tasks left to right under their sections, each with a face at its
 //! score (1 to 5) and dots for the actors in it, and a legend of actors.
 
+use std::collections::{HashMap, HashSet};
+
 use rune::{Align, oklch};
 
 use super::{bold, dark, hue, section_bands, small, soft, solid, strong};
@@ -26,6 +28,7 @@ pub(crate) struct Journey {
 
 pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Journey, ParseFail> {
     let mut j = Journey { title: None, sections: Vec::new(), actors: Vec::new(), tasks: Vec::new() };
+    let mut actor_ids: HashMap<String, usize> = HashMap::new();
     let mut skipped = Skipped::default();
     for &line in body {
         let l = line.text;
@@ -34,6 +37,9 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Journey
             continue;
         }
         if let Some(rest) = word(l, "section") {
+            if j.tasks.len() + j.sections.len() + j.actors.len() >= max_items {
+                return Err(ParseFail::ItemLimit { limit: max_items, kind: "items" });
+            }
             j.sections.push(clean(rest));
             continue;
         }
@@ -53,16 +59,25 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Journey
             skipped.record(line.line, l);
             continue;
         }
-        if j.tasks.len() + j.sections.len() >= max_items {
+        if j.tasks.len() + j.sections.len() + j.actors.len() >= max_items {
             return Err(ParseFail::ItemLimit { limit: max_items, kind: "items" });
         }
         let mut actors = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
         for a in parts.next().unwrap_or("").split(',').map(clean).filter(|a| !a.is_empty()) {
-            let i = j.actors.iter().position(|x| *x == a).unwrap_or_else(|| {
-                j.actors.push(a);
-                j.actors.len() - 1
-            });
-            if !actors.contains(&i) {
+            let i = if let Some(&i) = actor_ids.get(&a) {
+                i
+            } else {
+                // Reserve one slot for the task being pushed below.
+                if j.tasks.len() + j.sections.len() + j.actors.len() + 1 >= max_items {
+                    return Err(ParseFail::ItemLimit { limit: max_items, kind: "items" });
+                }
+                let next = j.actors.len();
+                j.actors.push(a.clone());
+                actor_ids.insert(a, next);
+                next
+            };
+            if seen.insert(i) {
                 actors.push(i);
             }
         }

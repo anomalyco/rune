@@ -4,8 +4,8 @@
 use rune::Align;
 
 use super::pie::number;
-use super::{axis_x, hue, small, solid};
-use crate::canvas::{Canvas, Measured, Scene, ellipse, measure, measure_wrap, room};
+use super::{axis_x, chart_room, hue, sanitize_fit_paint, small, solid};
+use crate::canvas::{Canvas, Measured, Scene, ellipse, measure, measure_wrap};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::{DiagramStyle, clean_quoted, word};
 
@@ -119,14 +119,15 @@ fn list(s: &str) -> Vec<String> {
 }
 
 /// A round step near `raw`: 1, 2 or 5 times a power of ten.
-fn nice(raw: f32) -> f32 {
-    let p = 10f32.powf(raw.max(1e-9).log10().floor());
+fn nice(raw: f64) -> f64 {
+    let p = 10_f64.powf(raw.max(1e-9).log10().floor());
     let m = raw / p;
-    p * if m <= 1.0 {
+    // Allow tiny `f32` widening slack (e.g. `4.9_f32 - (-0.1_f32)` exceeds `5.0` in `f64`).
+    p * if m <= 1.0 + 1e-6 {
         1.0
-    } else if m <= 2.0 {
+    } else if m <= 2.0 + 1e-6 {
         2.0
-    } else if m <= 5.0 {
+    } else if m <= 5.0 + 1e-6 {
         5.0
     } else {
         10.0
@@ -135,23 +136,33 @@ fn nice(raw: f32) -> f32 {
 
 /// The value axis's ends and ticks: `range` as given, or the data's (taking in zero) rounded out.
 pub(crate) fn scale(range: Option<[f32; 2]>, series: &[Series]) -> ([f32; 2], Vec<f32>) {
-    let (lo, hi, step) = match range {
-        Some([lo, hi]) => (lo, hi, nice((hi - lo) / 5.0)),
+    let max_f32 = f64::from(f32::MAX);
+    let (lo_f64, hi_f64, step) = match range {
+        Some([lo, hi]) => {
+            let (lo, hi) = (f64::from(lo), f64::from(hi));
+            (lo, hi, nice((hi - lo) / 5.0))
+        }
         None => {
             let (lo, hi) = series
                 .iter()
                 .flat_map(|s| &s.values)
-                .fold((0.0f32, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
+                .fold((0.0_f64, 0.0_f64), |(a, b), &v| (a.min(f64::from(v)), b.max(f64::from(v))));
             let hi = if hi - lo < 1e-9 { lo + 1.0 } else { hi };
             let step = nice((hi - lo) / 5.0);
-            ((lo / step).floor() * step, (hi / step).ceil() * step, step)
+            (
+                ((lo / step).floor() * step).clamp(-max_f32, max_f32),
+                ((hi / step).ceil() * step).clamp(-max_f32, max_f32),
+                step,
+            )
         }
     };
-    let first = (lo / step - 1e-3).ceil();
+    let (lo, hi) = (lo_f64 as f32, hi_f64 as f32);
+    let first = (lo_f64 / step - 1e-3).ceil();
     let ticks = (0..12)
-        .map(|k| (first + k as f32) * step)
-        .take_while(|t| *t <= hi + step * 1e-3)
-        .map(|t| if t.abs() < step * 1e-3 { 0.0 } else { t })
+        .map(|k| (first + k as f64) * step)
+        .take_while(|t| *t <= hi_f64 + step * 1e-3)
+        .map(|t| if t.abs() < step * 1e-3 { 0.0 } else { t } as f32)
+        .filter(|t| t.is_finite() && *t >= lo && *t <= hi)
         .collect();
     ([lo, hi], ticks)
 }
@@ -164,7 +175,11 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
     let ([lo, hi], ticks) = scale(x.y_range, &x.series);
     let names: Vec<String> = match x.x_range {
         _ if !x.bands.is_empty() => (0..n).map(|i| x.bands.get(i).cloned().unwrap_or_default()).collect(),
-        Some([a, b]) => (0..n).map(|i| number(f64::from(a + (b - a) * i as f32 / (n.max(2) - 1) as f32))).collect(),
+        Some([a, b]) => {
+            let (a, b) = (f64::from(a), f64::from(b));
+            let denom = (n.max(2) - 1) as f64;
+            (0..n).map(|i| number(a + (b - a) * i as f64 / denom)).collect()
+        }
         None => vec![String::new(); n],
     };
     let mut c = Canvas::default();
@@ -185,8 +200,11 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
     let value_title = measure(&x.y_title, note);
     let band_title = measure(&x.x_title, note);
     let mut values: Vec<(f32, Measured)> = ticks.into_iter().map(|t| (t, measure(&number(f64::from(t)), note))).collect();
-    let v01 = |v: f32| ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+    let (lo_f64, hi_f64) = (f64::from(lo), f64::from(hi));
+    let span = hi_f64 - lo_f64;
+    let v01 = |v: f32| if span > 0.0 { ((f64::from(v) - lo_f64) / span).clamp(0.0, 1.0) as f32 } else { 0.0 };
     let base = v01(0.0);
+    let plot_room = chart_room(paint, 120.0);
 
     // Plot bounds and where a value lands along a band, as `point(u px along the bands, v 0..1)`.
     let (x0, y0, x1, y1);
@@ -200,7 +218,7 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
             top += band_title.size[1] + 6.0;
         }
         (x0, y0) = (if lw > 0.0 { lw + 10.0 } else { 0.0 }, top);
-        (x1, y1) = ((room(paint)).max(x0 + 200.0), y0 + band * n as f32);
+        (x1, y1) = (plot_room.max(x0 + 200.0), y0 + band * n as f32);
     } else {
         let vw = values.iter().map(|v| v.1.size[0]).fold(0.0, f32::max);
         if !value_title.text.is_empty() {
@@ -208,7 +226,7 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
             top += value_title.size[1] + 8.0;
         }
         (x0, y0) = (vw + 10.0, top);
-        (x1, y1) = (room(paint).max(x0 + 200.0), top + PLOT_H);
+        (x1, y1) = (plot_room.max(x0 + 200.0), top + PLOT_H);
         let band = (x1 - x0) / n as f32;
         labels = names.iter().map(|t| measure_wrap(t, note, (band - 4.0).max(24.0))).collect();
     }
@@ -273,7 +291,7 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
             c.shape(ellipse(spot(b, v), 3.0, 3.0), color, paint.surface, 1.0);
         }
     }
-    c.finish_fit(paint)
+    c.finish_fit(&sanitize_fit_paint(paint))
 }
 
 #[cfg(test)]

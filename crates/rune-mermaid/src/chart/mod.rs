@@ -15,7 +15,44 @@ pub(crate) mod xychart;
 use rune::{Align, Color, TextStyle, oklch};
 
 use crate::DiagramStyle;
-use crate::canvas::{Canvas, Measured, bezier, rounded_rect};
+use crate::canvas::{Canvas, Measured, bezier, room, rounded_rect};
+
+/// Default drawing room when `paint.max_width` is non-finite (680 px card minus 34 px frame).
+const DEFAULT_ROOM: f32 = 646.0;
+/// Default card width paired with [`DEFAULT_ROOM`].
+const DEFAULT_MAX_WIDTH: f32 = 680.0;
+/// Upper bound on finite chart room so `f32::MAX` widths cannot overflow scene coordinates.
+const MAX_ROOM: f32 = 1.0e6;
+/// Minimum fit scale so `1.0 / scale` stays finite when `min_scale` is `0.0` or non-finite.
+const MIN_FIT_SCALE: f32 = 1.0e-3;
+
+/// Returns `room(paint)` clamped to `[min, MAX_ROOM]`, falling back to [`DEFAULT_ROOM`] when
+/// non-finite so `NaN`, `±Inf`, and `f32::MAX` cannot overflow chart layout coordinates.
+pub(crate) fn chart_room(paint: &DiagramStyle, min: f32) -> f32 {
+    let raw = room(paint);
+    if raw.is_finite() { raw.clamp(min, MAX_ROOM) } else { DEFAULT_ROOM.max(min) }
+}
+
+/// Returns a copy of `paint` whose `max_width` and `min_scale` keep [`Canvas::finish_fit`]
+/// producing a strictly positive, finite scale (avoiding `1.0 / 0.0` when `min_scale` is `0.0`
+/// and `max_width` is non-finite or too narrow for card padding).
+pub(crate) fn sanitize_fit_paint(paint: &DiagramStyle) -> DiagramStyle {
+    DiagramStyle {
+        max_width: if paint.max_width.is_finite() {
+            paint.max_width.clamp(36.0, MAX_ROOM + 34.0)
+        } else if paint.max_width == f32::INFINITY {
+            f32::INFINITY
+        } else {
+            DEFAULT_MAX_WIDTH
+        },
+        min_scale: if paint.min_scale.is_finite() {
+            paint.min_scale.clamp(MIN_FIT_SCALE, 1.0)
+        } else {
+            0.75
+        },
+        ..*paint
+    }
+}
 
 /// Series hues, spread so neighbours never look alike.
 const HUES: [f32; 12] = [255.0, 25.0, 150.0, 70.0, 305.0, 195.0, 350.0, 110.0, 280.0, 170.0, 45.0, 225.0];

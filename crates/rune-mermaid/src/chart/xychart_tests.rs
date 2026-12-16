@@ -66,3 +66,31 @@ fn bars_rise_with_their_values_upright_and_on_their_side() {
         }
     }
 }
+
+#[test]
+fn scales_and_draws_extreme_ranges_and_infinite_width() {
+    let series = vec![Series { kind: Kind::Bar, name: String::new(), values: vec![-3e38, 3e38] }];
+    let ([lo, hi], ticks) = scale(None, &series);
+    assert!(lo.is_finite() && hi.is_finite() && lo <= -3e38 && hi >= 3e38);
+    assert!(!ticks.is_empty());
+    assert!(ticks.iter().all(|t| t.is_finite() && *t >= lo && *t <= hi));
+    assert!(ticks.contains(&0.0), "ticks={ticks:?}");
+
+    for horizontal in [false, true] {
+        let header = if horizontal { "xychart-beta horizontal" } else { "xychart-beta" };
+        let src = format!("{header}\nx-axis -3e38 --> 3e38\ny-axis -3e38 --> 3e38\nbar [-3e38, 3e38]");
+        let paint = DiagramStyle { max_width: f32::INFINITY, ..DiagramStyle::neutral(false) };
+        let s = crate::scene(&src, &paint, None).unwrap();
+        assert!(s.size.iter().all(|v| v.is_finite() && *v > 0.0), "horizontal={horizontal}: {:?}", s.size);
+        assert!(s.labels.iter().all(|l| l.at[0].is_finite() && l.at[1].is_finite()));
+        super::super::tests::assert_finite_scene(&s, &format!("xychart horizontal={horizontal}"));
+        for max_width in [f32::NAN, f32::NEG_INFINITY, 34.0, f32::MAX] {
+            let paint = DiagramStyle { max_width, ..DiagramStyle::neutral(false) }.min_scale(0.0);
+            let s = crate::scene(&src, &paint, None).unwrap();
+            super::super::tests::assert_finite_scene(
+                &s,
+                &format!("xychart horizontal={horizontal} max_width={max_width}"),
+            );
+        }
+    }
+}

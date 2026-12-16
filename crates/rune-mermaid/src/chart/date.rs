@@ -57,9 +57,13 @@ struct Fields {
 }
 
 fn fields(t: f64) -> Fields {
-    let day = (t / DAY).floor();
-    let (y, mo, d) = civil_from_days(day as i64);
-    let rest = (t - day * DAY).max(0.0) as u64;
+    let mut day = (t / DAY).floor() as i64;
+    let mut rest = (t - day as f64 * DAY).max(0.0) as u64;
+    if rest >= DAY as u64 {
+        day += 1;
+        rest = 0;
+    }
+    let (y, mo, d) = civil_from_days(day);
     Fields {
         y,
         mo,
@@ -68,13 +72,17 @@ fn fields(t: f64) -> Fields {
         mi: (rest / MIN as u64 % 60) as u32,
         s: (rest / SEC as u64 % 60) as u32,
         ms: (rest % 1000) as u32,
-        wd: (day as i64 + 4).rem_euclid(7) as u32,
+        wd: (day + 4).rem_euclid(7) as u32,
     }
+}
+
+fn civil_ms(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32, ms: u32) -> f64 {
+    days_from_civil(y, mo, d) as f64 * DAY + h as f64 * HOUR + mi as f64 * MIN + s as f64 * SEC + ms as f64
 }
 
 fn at(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32, ms: u32) -> Option<f64> {
     let ok = (1..=12).contains(&mo) && d >= 1 && d <= days_in_month(y, mo) && h < 24 && mi < 60 && s < 60 && (-9999..=9999).contains(&y);
-    ok.then(|| days_from_civil(y, mo, d) as f64 * DAY + h as f64 * HOUR + mi as f64 * MIN + s as f64 * SEC + ms as f64)
+    ok.then(|| civil_ms(y, mo, d, h, mi, s, ms))
 }
 
 /// `t` moved by `n` calendar months, keeping its day where the month has it.
@@ -83,7 +91,7 @@ fn add_months(t: f64, n: i64) -> f64 {
     let m0 = f.y * 12 + f.mo as i64 - 1 + n;
     let (y, mo) = (m0.div_euclid(12), m0.rem_euclid(12) as u32 + 1);
     let d = f.d.min(days_in_month(y, mo));
-    at(y, mo, d, f.h, f.mi, f.s, f.ms).unwrap_or(t)
+    civil_ms(y, mo, d, f.h, f.mi, f.s, f.ms)
 }
 
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -354,29 +362,34 @@ impl Step {
             Step::Months(n) => {
                 let f = fields(lo);
                 let mut m0 = f.y * 12 + f.mo as i64 - 1;
-                if at(f.y, f.mo, 1, 0, 0, 0, 0).is_some_and(|first| first < lo) {
+                if civil_ms(f.y, f.mo, 1, 0, 0, 0, 0) < lo {
                     m0 += 1;
                 }
                 while m0.rem_euclid(n as i64) != 0 {
                     m0 += 1;
                 }
-                at(m0.div_euclid(12), m0.rem_euclid(12) as u32 + 1, 1, 0, 0, 0, 0).unwrap_or(lo)
+                civil_ms(m0.div_euclid(12), m0.rem_euclid(12) as u32 + 1, 1, 0, 0, 0, 0)
             }
         };
         let mut out = Vec::new();
         while t <= hi + 1e-6 && out.len() < max {
-            out.push(t);
-            t = match self {
-                Step::Ms(ms) => t + ms,
-                Step::Weeks(n) => t + n as f64 * 7.0 * DAY,
+            let cur = t;
+            out.push(cur);
+            let next = match self {
+                Step::Ms(ms) => cur + ms,
+                Step::Weeks(n) => cur + n as f64 * 7.0 * DAY,
                 Step::Days(n) => {
                     // Back to the 1st at month ends, as d3 does.
-                    let next = t + n as f64 * DAY;
-                    let (f, g) = (fields(t), fields(next));
-                    if g.mo != f.mo && g.d > 1 { at(g.y, g.mo, 1, 0, 0, 0, 0).unwrap_or(next) } else { next }
+                    let next = cur + n as f64 * DAY;
+                    let (f, g) = (fields(cur), fields(next));
+                    if g.mo != f.mo && g.d > 1 { civil_ms(g.y, g.mo, 1, 0, 0, 0, 0) } else { next }
                 }
-                Step::Months(n) => add_months(t, n as i64),
+                Step::Months(n) => add_months(cur, n as i64),
             };
+            if !next.is_finite() || next <= cur {
+                break;
+            }
+            t = next;
         }
         out
     }

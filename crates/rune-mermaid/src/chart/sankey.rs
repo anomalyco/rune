@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use rune::Align;
 
 use super::pie::number;
-use super::{hue, s_curve, small, solid};
-use crate::canvas::{Canvas, Scene, measure, room};
+use super::{chart_room, hue, s_curve, sanitize_fit_paint, small, solid};
+use crate::canvas::{Canvas, Scene, measure};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::{DiagramStyle, clean};
 
@@ -121,28 +121,34 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
     let note = small(paint);
     let col = columns(s);
     let cols = col.iter().copied().max().unwrap_or(0) + 1;
-    let (mut ins, mut outs) = (vec![0.0f32; n], vec![0.0f32; n]);
+    let (mut ins, mut outs) = (vec![0.0_f64; n], vec![0.0_f64; n]);
     for &(a, b, v) in &s.links {
+        let v = f64::from(v);
         outs[a] += v;
         ins[b] += v;
     }
-    let value: Vec<f32> = (0..n).map(|i| ins[i].max(outs[i])).collect();
+    let value: Vec<f64> = (0..n).map(|i| ins[i].max(outs[i])).collect();
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); cols];
     for (i, &c) in col.iter().enumerate() {
         members[c].push(i);
     }
+    let max_rows = members.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let height = HEIGHT.max(max_rows as f32 * (PAD + 6.0));
+    let height_f64 = f64::from(height);
+    let pad_f64 = f64::from(PAD);
     let ky = members
         .iter()
-        .map(|m| (HEIGHT - PAD * (m.len() as f32 - 1.0)) / m.iter().map(|&i| value[i]).sum::<f32>().max(1e-6))
-        .fold(f32::MAX, f32::min)
+        .filter(|m| !m.is_empty())
+        .map(|m| (height_f64 - pad_f64 * (m.len() - 1) as f64) / m.iter().map(|&i| value[i]).sum::<f64>().max(1e-6))
+        .fold(f64::MAX, f64::min)
         .max(0.0);
-    let h: Vec<f32> = value.iter().map(|v| (v * ky).max(1.0)).collect();
+    let h: Vec<f32> = value.iter().map(|&v| ((v * ky) as f32).max(1.0)).collect();
 
     // Stack each column, ordered by where its nodes' neighbours sit, centred on the tallest.
     let mut y = vec![0.0f32; n];
     let stack = |y: &mut Vec<f32>, m: &[usize]| {
-        let total: f32 = m.iter().map(|&i| h[i]).sum::<f32>() + PAD * (m.len() as f32 - 1.0);
-        let mut at = (HEIGHT - total) / 2.0;
+        let total: f32 = m.iter().map(|&i| h[i]).sum::<f32>() + PAD * m.len().saturating_sub(1) as f32;
+        let mut at = (height - total) / 2.0;
         for &i in m {
             y[i] = at;
             at += h[i] + PAD;
@@ -157,14 +163,15 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
         let forward = pass % 2 == 0;
         for c in 0..cols {
             let c = if forward { c } else { cols - 1 - c };
-            let mid = |i: usize| {
-                let (mut sum, mut w) = (0.0, 0.0);
+            let mid = |i: usize| -> f32 {
+                let (mut sum, mut w) = (0.0_f64, 0.0_f64);
                 for &(a, b, v) in &s.links {
                     let other = if b == i && forward { a } else if a == i && !forward { b } else { continue };
-                    sum += (y[other] + h[other] / 2.0) * v;
-                    w += v;
+                    let vf = f64::from(v);
+                    sum += f64::from(y[other] + h[other] / 2.0) * vf;
+                    w += vf;
                 }
-                if w > 0.0 { sum / w } else { y[i] + h[i] / 2.0 }
+                if w > 0.0 { (sum / w) as f32 } else { y[i] + h[i] / 2.0 }
             };
             keyed.clear();
             keyed.extend(order[c].iter().enumerate().map(|(pos, &i)| (mid(i), pos, i)));
@@ -176,8 +183,14 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
     }
 
     // Columns spread across the room, leaving the labels of the first and last some space.
-    let width = room(paint);
-    let x_of = |c: usize| if cols == 1 { 0.0 } else { c as f32 * (width - NODE_W) / (cols - 1) as f32 };
+    let width = chart_room(paint, NODE_W + 80.0);
+    let x_of = |c: usize| {
+        if cols == 1 {
+            0.0
+        } else {
+            (c as f64 * (f64::from(width) - f64::from(NODE_W)) / (cols - 1) as f64) as f32
+        }
+    };
     let mut c = Canvas::default();
     let mut links: Vec<usize> = (0..s.links.len()).collect();
     links.sort_unstable_by(|&p, &q| y[s.links[p].1].total_cmp(&y[s.links[q].1]).then_with(|| p.cmp(&q)));
@@ -187,7 +200,7 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
     for &k in &links {
         let (a, _, v) = s.links[k];
         ends[k][0] = out_at[a];
-        out_at[a] += v * ky;
+        out_at[a] += (f64::from(v) * ky) as f32;
     }
     links.sort_unstable_by(|&p, &q| {
         y[s.links[p].0]
@@ -198,10 +211,10 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
     for &k in &links {
         let (_, b, v) = s.links[k];
         ends[k][1] = in_at[b];
-        in_at[b] += v * ky;
+        in_at[b] += (f64::from(v) * ky) as f32;
     }
     for (k, &(a, b, v)) in s.links.iter().enumerate() {
-        let t = (v * ky).max(0.5);
+        let t = ((f64::from(v) * ky) as f32).max(0.5);
         let (sx, tx) = (x_of(col[a]) + NODE_W, x_of(col[b]));
         let mut band = s_curve([sx, ends[k][0]], [tx, ends[k][1]], false);
         band.extend(s_curve([tx, ends[k][1] + t], [sx, ends[k][0] + t], false));
@@ -212,7 +225,7 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
         let x = x_of(col[i]);
         c.fill(vec![[x, y[i]], [x + NODE_W, y[i]], [x + NODE_W, y[i] + h[i]], [x, y[i] + h[i]]], solid(paint, hue(i)));
         label.clear();
-        write!(label, "{} {}", s.nodes[i], number(f64::from(value[i]))).ok();
+        write!(label, "{} {}", s.nodes[i], number(value[i])).ok();
         let m = measure(&label, note);
         let mid = y[i] + h[i] / 2.0 - m.size[1] / 2.0;
         if col[i] + 1 == cols && cols > 1 {
@@ -221,7 +234,7 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
             c.label_at(&m, [x + NODE_W + 6.0, mid], note, paint.text, Align::Start);
         }
     }
-    c.finish_fit(paint)
+    c.finish_fit(&sanitize_fit_paint(paint))
 }
 
 #[cfg(test)]

@@ -3,8 +3,8 @@
 
 use rune::Align;
 
-use super::{bold, hue, ink, section_bands, small, soft, solid, strong};
-use crate::canvas::{Canvas, Measured, Scene, arrowhead, measure_wrap, room, rounded_rect};
+use super::{bold, chart_room, hue, ink, sanitize_fit_paint, section_bands, small, soft, solid, strong};
+use crate::canvas::{Canvas, Measured, Scene, arrowhead, measure_wrap, rounded_rect};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::{DiagramStyle, clean, word};
 
@@ -35,6 +35,9 @@ pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> 
             continue;
         }
         if let Some(rest) = word(l, "section") {
+            if items + 1 > max_items {
+                return Err(ParseFail::ItemLimit { limit: max_items, kind: "items" });
+            }
             t.sections.push(clean(rest));
             items += 1;
             continue;
@@ -78,7 +81,8 @@ fn period_hue(t: &Timeline, i: usize) -> f32 {
 
 pub(crate) fn draw(t: &Timeline, paint: &DiagramStyle) -> Option<Scene> {
     let n = t.periods.len() as f32;
-    if t.down || n * COL + (n - 1.0) * GAP > room(paint) / 0.75 {
+    let plot_room = chart_room(paint, 0.0);
+    if t.down || n * COL + (n - 1.0) * GAP > plot_room / 0.75 {
         return draw_down(t, paint);
     }
     let head = bold(paint.font);
@@ -124,7 +128,7 @@ pub(crate) fn draw(t: &Timeline, paint: &DiagramStyle) -> Option<Scene> {
     let right = x_of(t.periods.len() - 1) + COL + 14.0;
     c.stroke(vec![[-6.0, line_y], [right - 8.0, line_y]], false, 2.0, paint.line);
     c.fill(arrowhead([right, line_y], [1.0, 0.0], 10.0, 9.0), paint.line);
-    c.finish_fit(paint)
+    c.finish_fit(&sanitize_fit_paint(paint))
 }
 
 /// Periods down a line on the left, each with its events as chips flowing to its right.
@@ -135,7 +139,8 @@ fn draw_down(t: &Timeline, paint: &DiagramStyle) -> Option<Scene> {
     let tw = times.iter().map(|m| m.size[0]).fold(0.0, f32::max);
     let spine = tw + 18.0;
     let x0 = spine + 18.0;
-    let x1 = room(paint).max(x0 + 160.0);
+    let plot_room = chart_room(paint, 0.0);
+    let x1 = plot_room.max(x0 + 160.0);
     let mut c = Canvas::default();
     let mut y = 0.0;
     let mut section = None;
@@ -152,7 +157,7 @@ fn draw_down(t: &Timeline, paint: &DiagramStyle) -> Option<Scene> {
             y += band + 10.0;
         }
         let h = period_hue(t, i);
-        let chips: Vec<Measured> = p.events.iter().map(|e| measure_wrap(e, note, x1 - x0 - 2.0 * PAD[0])).collect();
+        let chips: Vec<Measured> = p.events.iter().map(|e| measure_wrap(e, note, (x1 - x0 - 2.0 * PAD[0]).max(24.0))).collect();
         let mut at = Vec::with_capacity(chips.len());
         let (mut cx, mut cy, mut row_h) = (x0, y, 0.0f32);
         for chip in &chips {

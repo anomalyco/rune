@@ -43,3 +43,31 @@ fn draws_tasks_sections_and_actors() {
     let low = |p: &DiagramStyle, score: f32| mood(score, p).to_oklab();
     assert!(low(&paint, 5.0)[0] > 0.5 && low(&paint, 1.0)[0] > 0.5);
 }
+
+#[test]
+fn caps_trailing_sections_and_large_actor_lists() {
+    let sections = format!(
+        "journey\nTask: 5: Me\n{}",
+        (0..MAX_ITEMS).map(|i| format!("section S{i}")).collect::<Vec<_>>().join("\n"),
+    );
+    assert_eq!(
+        crate::try_parse_with(&sections, MAX_ITEMS).err(),
+        Some(crate::MermaidError::ItemLimitExceeded { diagram: "journey".into(), limit: MAX_ITEMS, kind: "items" }),
+    );
+    let actors = format!(
+        "journey\nTask: 5: {}",
+        (0..MAX_ITEMS).map(|i| format!("A{i}")).collect::<Vec<_>>().join(", "),
+    );
+    assert_eq!(
+        crate::try_parse_with(&actors, MAX_ITEMS).err(),
+        Some(crate::MermaidError::ItemLimitExceeded { diagram: "journey".into(), limit: MAX_ITEMS, kind: "items" }),
+    );
+    let dup = crate::parse_with("journey\nTask: 5: Me, Cat, Me, Cat", 3).expect("duplicates count once");
+    let crate::Diagram::Journey(j) = dup.diagram else { panic!("expected journey") };
+    assert_eq!(j.actors, ["Me", "Cat"]);
+    assert_eq!(j.tasks[0].actors, [0, 1]);
+    assert_eq!(
+        crate::try_parse_with("journey\nTask: 5: Me, Cat, Dog", 3).err(),
+        Some(crate::MermaidError::ItemLimitExceeded { diagram: "journey".into(), limit: 3, kind: "items" }),
+    );
+}
