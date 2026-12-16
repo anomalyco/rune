@@ -76,7 +76,7 @@ impl WebFile {
         use wasm_bindgen::JsCast;
         let ops = WEB_FILE_OPS.get()?;
         let promise = (ops.read_web_file)(self.0.id, u32::try_from(max).unwrap_or(u32::MAX));
-        let bytes = wasm_bindgen_futures::JsFuture::from(promise)
+        let bytes = js_sys::futures::JsFuture::from(promise)
             .await
             .ok()?
             .dyn_into::<js_sys::Uint8Array>()

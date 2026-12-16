@@ -1,9 +1,9 @@
 //! Bounded browser fetch enforcing the 16 MiB decoded-byte limit, `\0asm` header validation,
 //! `WebAssembly.compile`, and export/import ABI classification for `mermaid.wasm`.
 
+use js_sys::futures::JsFuture;
 use js_sys::{ArrayBuffer, Reflect, Uint8Array, WebAssembly};
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, ReadableStreamDefaultReader, RequestInit, RequestMode, Response};
 
 use crate::web_state::{

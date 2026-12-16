@@ -59,7 +59,7 @@ extern "C" {
 /// Defers dropping retired `wasm_bindgen::Closure` objects onto the next microtask so callbacks
 /// that synchronously dispose or replace their owner never free their own active JS->Wasm frame.
 pub(crate) fn defer_drop<T: 'static>(value: T) {
-    wasm_bindgen_futures::spawn_local(async move {
+    js_sys::futures::spawn_local(async move {
         drop(value);
     });
 }
