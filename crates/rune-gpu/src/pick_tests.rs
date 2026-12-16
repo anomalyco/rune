@@ -124,7 +124,7 @@ fn only_the_compositors_gpu_shows_once_it_named_one() {
 fn low_power_order_puts_integrated_first_and_software_last() {
     use crate::DeviceType::*;
     let mut devices = [Cpu, DiscreteGpu, Other, IntegratedGpu, VirtualGpu];
-    devices.sort_by_key(|d| power_rank(*d));
+    devices.sort_unstable_by_key(|d| power_rank(*d));
     assert_eq!(devices, [IntegratedGpu, DiscreteGpu, VirtualGpu, Other, Cpu]);
 }
 
