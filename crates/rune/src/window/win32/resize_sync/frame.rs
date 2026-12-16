@@ -18,7 +18,7 @@ use crate::frame::surface_stats::{Pacing, SurfaceMeter};
 use crate::render::{Gpu, Renderer};
 use crate::time::Instant;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-use crate::tooling::Trace;
+use crate::window::tooling_hooks::{TraceFrameTiming, TraceHandle};
 use crate::window::DriverBridge;
 use crate::window::chrome::sync_platform_core;
 use crate::window::host::draw::display_hz;
@@ -43,7 +43,7 @@ pub(super) struct DragFrameConsumers<'a> {
     pub rest_after: std::time::Duration,
     pub damage: &'a mut Damage,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-    pub trace: &'a mut Option<Trace>,
+    pub trace: &'a mut Option<TraceHandle>,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace_start: Option<Instant>,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
@@ -354,13 +354,13 @@ fn run_drag_frame_inner<S: DragSeam>(
     let trace_finished = if let Some(trace) = consumers.trace.as_mut() {
         let start = consumers.trace_start.unwrap_or(now);
         let continuous = !*consumers.idle || consumers.trace_limit.is_some();
-        let timing = crate::tooling::FrameTiming {
+        let timing = TraceFrameTiming {
             target_ms: None,
             drawable: None,
             continuous,
             hz: consumers.refresh_hz,
         };
-        trace.frame_timed_core(
+        trace.frame_timed(
             consumers.app.rt_mut(),
             submitted.saturating_duration_since(start).as_secs_f64() * 1000.0,
             now.elapsed().as_secs_f64() * 1000.0,

@@ -173,18 +173,12 @@ fn run_configured(
     start_prewarm_init: Option<Box<dyn FnOnce()>>,
 ) -> Result<(), String> {
     let _ = (config.accessory, config.open_inactive, config.single_instance_dbus);
-    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     if args.inspect_socket.is_some() {
-        crate::tooling::inspect_socket::check_launch_support(crate::tooling::dev_tooling_enabled())?;
+        super::tooling_hooks::check_inspect_launch_support()?;
     }
     #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
-    {
-        if args.inspect_socket.is_some() {
-            return Err(crate::tooling::inspect_socket::TOOLING_DISABLED_ERROR.to_owned());
-        }
-        if args.window_script.is_some() || args.trace.is_some() {
-            return Err(crate::app::WITHOUT_TOOLING.to_owned());
-        }
+    if args.window_script.is_some() || args.trace.is_some() {
+        return Err(crate::app::WITHOUT_TOOLING.to_owned());
     }
     // Enter lazy update-handoff (`'M'` + Linux `'G'` gate) before waiting on `RUNE_RELAUNCH_AFTER`.
     rune_core::handoff::enter_if_not_yet();
@@ -194,7 +188,7 @@ fn run_configured(
     crate::handoff::drain_prev_pid_asn();
     super::displays::reset();
     super::display_queue::reset_closed();
-    crate::tooling::perf_warn::launch::run_starts();
+    super::tooling_hooks::launch_run_starts();
     crate::platform::ready_signal::run_starts();
     // Start GPU and font prewarm before macOS `NSUserDefaults` / `launch::begin` and
     // `EventLoop::build()` (`NSApplication::sharedApplication`). Neither touches AppKit or
@@ -230,7 +224,7 @@ fn run_configured(
         std::env::var_os("RUNE_OPEN_INACTIVE").is_some(),
     )
     .with_inspect_background(
-        args.inspect_background && crate::tooling::dev_tooling_enabled(),
+        args.inspect_background && super::tooling_hooks::dev_tooling_enabled(),
     );
     // AppKit's saved window state would hold the first window off the screen until the app has
     // launched.
@@ -340,12 +334,12 @@ fn run_configured(
         let wake: crate::runtime::Waker = std::sync::Arc::new(move || {
             wake_proxy.send_event(WakeEvent::InspectSocket).ok();
         });
-        let server = crate::tooling::inspect_socket::transport::InspectServer::bind(
+        Some(super::tooling_hooks::start_inspect_bridge(
             path,
-            crate::tooling::dev_tooling_enabled(),
             wake,
-        )?;
-        Some(super::host::inspect::InspectBridge::new(server, args.window.clone(), args.inspect_background))
+            args.window.clone(),
+            args.inspect_background,
+        )?)
     } else {
         None
     };
@@ -437,7 +431,7 @@ fn run_configured(
         crate::drag_out::shutdown_x11();
     }
     // The windows' interaction timing queued its last rollups as they closed.
-    crate::tooling::interaction::flush();
+    super::tooling_hooks::flush_interaction();
     let warm_shutdown = crate::render::shutdown_prewarm();
     crate::app::service::shutdown();
     crate::clipboard::shutdown(); // Also cover an event-loop error before `exiting`.

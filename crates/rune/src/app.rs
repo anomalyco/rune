@@ -100,7 +100,7 @@ pub(crate) use spec::{apply_scene, resolve_scene, try_apply_scene, with_scene};
 pub(crate) use start::{RunScope, StartError, die, finish_start, finish_try_start_report, started};
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) use start::exit_process;
-#[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)))]
+#[allow(unused_imports)]
 pub(crate) use start::WITHOUT_TOOLING;
 #[cfg(all(
     any(not(target_arch = "wasm32"), feature = "tooling"),
