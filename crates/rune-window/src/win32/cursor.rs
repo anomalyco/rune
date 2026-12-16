@@ -150,9 +150,18 @@ fn cursor_over_client(hwnd: HWND) -> bool {
     if unsafe { WindowFromPoint(pt) } != hwnd {
         return false;
     }
-    let lparam = pack_points(POINTS { x: pt.x as i16, y: pt.y as i16 });
+    let lparam = pack_points(clamp_point_to_points(pt));
     // SAFETY: `hwnd` is a live window on this UI thread and `WindowState` is unlocked.
     unsafe { SendMessageW(hwnd, WM_NCHITTEST, 0, lparam) == HTCLIENT as LRESULT }
+}
+
+/// Clamps a 32-bit Win32 screen [`POINT`] into the signed 16-bit [`POINTS`] `LPARAM` range.
+#[inline]
+pub(crate) fn clamp_point_to_points(pt: POINT) -> POINTS {
+    POINTS {
+        x: pt.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+        y: pt.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+    }
 }
 
 unsafe fn apply_hcursor(cursor: &SelectedCursor, hidden: bool) {

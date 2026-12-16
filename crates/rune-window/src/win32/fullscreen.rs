@@ -31,7 +31,7 @@ use super::event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID;
 use super::monitor::{
     current_monitor, find_matching_devmode, get_monitor_info, monitor_handle_from_hmonitor,
 };
-use super::state::{FullscreenBounds, SavedWindow, WindowFlags, WindowState};
+use super::state::{FullscreenBounds, SavedWindow, WindowFlags, WindowState, clamp_u32_to_i32};
 use super::wndproc::WindowData;
 
 const CLSID_TASKBAR_LIST: Guid = Guid::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
@@ -238,8 +238,8 @@ pub(crate) fn apply_fullscreen_diff(
                     insert_after,
                     r.left,
                     r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
+                    r.right.saturating_sub(r.left),
+                    r.bottom.saturating_sub(r.top),
                     z_flag | activate_flag | SWP_FRAMECHANGED,
                 ));
             }
@@ -252,8 +252,8 @@ pub(crate) fn apply_fullscreen_diff(
                         insert_after,
                         saved.rect.left,
                         saved.rect.top,
-                        saved.rect.right - saved.rect.left,
-                        saved.rect.bottom - saved.rect.top,
+                        saved.rect.right.saturating_sub(saved.rect.left),
+                        saved.rect.bottom.saturating_sub(saved.rect.top),
                         z_flag | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     ));
                 } else {
@@ -362,8 +362,8 @@ pub(crate) fn apply_fullscreen_transition(
             FullscreenBounds::Rect(RECT {
                 left: pos.x,
                 top: pos.y,
-                right: pos.x + size.width as i32,
-                bottom: pos.y + size.height as i32,
+                right: pos.x.saturating_add(clamp_u32_to_i32(size.width)),
+                bottom: pos.y.saturating_add(clamp_u32_to_i32(size.height)),
             })
         }
         None => window_state
@@ -397,34 +397,62 @@ pub(crate) fn apply_fullscreen_transition(
     }
 }
 
+/// Computes the proposed outer rectangle for `WM_WINDOWPOSCHANGING` without overflowing signed
+/// `i32` coordinates or applying negative `WINDOWPOS` extents.
+pub(crate) fn proposed_windowpos_rect(
+    wp_x: i32,
+    wp_y: i32,
+    wp_cx: i32,
+    wp_cy: i32,
+    flags: u32,
+    current_outer: impl FnOnce() -> Option<RECT>,
+) -> Option<RECT> {
+    let nomove = (flags & SWP_NOMOVE) != 0;
+    let nosize = (flags & SWP_NOSIZE) != 0;
+    let cx = wp_cx.max(0);
+    let cy = wp_cy.max(0);
+    match (nomove, nosize) {
+        (true, true) => None,
+        (false, false) => Some(RECT {
+            left: wp_x,
+            top: wp_y,
+            right: wp_x.saturating_add(cx),
+            bottom: wp_y.saturating_add(cy),
+        }),
+        (true, false) => current_outer().map(|cur| RECT {
+            left: cur.left,
+            top: cur.top,
+            right: cur.left.saturating_add(cx),
+            bottom: cur.top.saturating_add(cy),
+        }),
+        (false, true) => current_outer().map(|cur| {
+            let width = (i64::from(cur.right) - i64::from(cur.left)).max(0);
+            let height = (i64::from(cur.bottom) - i64::from(cur.top)).max(0);
+            let clamp_edge = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            RECT {
+                left: wp_x,
+                top: wp_y,
+                right: clamp_edge(i64::from(wp_x) + width),
+                bottom: clamp_edge(i64::from(wp_y) + height),
+            }
+        }),
+    }
+}
+
 /// Keeps fullscreen windows snapped to their monitor during `WM_WINDOWPOSCHANGING`.
 pub(crate) unsafe fn handle_windowposchanging(window: HWND, lparam: LPARAM, userdata: &WindowData) {
+    if lparam == 0 {
+        return;
+    }
     let fullscreen = userdata.window_state_lock().fullscreen.clone();
     let Some(fullscreen) = fullscreen else { return };
     let wp_ptr = std::ptr::with_exposed_provenance_mut::<WINDOWPOS>(lparam as usize);
-    // SAFETY: `lparam` points to a valid `WINDOWPOS` during `WM_WINDOWPOSCHANGING`.
+    // SAFETY: `lparam` is non-null (checked above) and points to a valid `WINDOWPOS` during `WM_WINDOWPOSCHANGING`.
     let wp = unsafe { wp_ptr.read() };
 
-    let nomove = (wp.flags & SWP_NOMOVE) != 0;
-    let nosize = (wp.flags & SWP_NOSIZE) != 0;
-    let new_rect = match (nomove, nosize) {
-        (true, true) => None,
-        (false, false) => {
-            Some(RECT { left: wp.x, top: wp.y, right: wp.x + wp.cx, bottom: wp.y + wp.cy })
-        }
-        (true, false) => WindowArea::Outer.get_rect(window).ok().map(|cur| RECT {
-            left: cur.left,
-            top: cur.top,
-            right: cur.left + wp.cx,
-            bottom: cur.top + wp.cy,
-        }),
-        (false, true) => WindowArea::Outer.get_rect(window).ok().map(|cur| RECT {
-            left: wp.x,
-            top: wp.y,
-            right: wp.x - cur.left + cur.right,
-            bottom: wp.y - cur.top + cur.bottom,
-        }),
-    };
+    let new_rect = proposed_windowpos_rect(wp.x, wp.y, wp.cx, wp.cy, wp.flags, || {
+        WindowArea::Outer.get_rect(window).ok()
+    });
 
     let Some(new_rect) = new_rect else { return };
     // SAFETY: queries monitor covering `new_rect`.
@@ -434,8 +462,8 @@ pub(crate) unsafe fn handle_windowposchanging(window: HWND, lparam: LPARAM, user
         unsafe {
             (&raw mut (*wp_ptr).x).write(r.left);
             (&raw mut (*wp_ptr).y).write(r.top);
-            (&raw mut (*wp_ptr).cx).write(r.right - r.left);
-            (&raw mut (*wp_ptr).cy).write(r.bottom - r.top);
+            (&raw mut (*wp_ptr).cx).write(r.right.saturating_sub(r.left));
+            (&raw mut (*wp_ptr).cy).write(r.bottom.saturating_sub(r.top));
         }
     };
     match fullscreen {

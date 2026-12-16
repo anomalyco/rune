@@ -640,12 +640,8 @@ impl WindowFlags {
     }
 
     pub(crate) fn adjust_size(self, hwnd: HWND, size: PhysicalSize<u32>) -> PhysicalSize<u32> {
-        let rect = RECT { left: 0, top: 0, right: size.width as i32, bottom: size.height as i32 };
-        let rect = self.adjust_rect(hwnd, rect).unwrap_or(rect);
-        PhysicalSize::new(
-            (rect.right - rect.left).unsigned_abs(),
-            (rect.bottom - rect.top).unsigned_abs(),
-        )
+        let zero_frame = self.adjust_rect(hwnd, RECT::default()).unwrap_or_default();
+        outer_size_from_chrome_rect(size, zero_frame)
     }
 
     pub(crate) fn set_size(self, hwnd: HWND, size: PhysicalSize<u32>) {
@@ -657,11 +653,28 @@ impl WindowFlags {
                 ptr::null_mut(),
                 0,
                 0,
-                outer.width as i32,
-                outer.height as i32,
+                clamp_u32_to_i32(outer.width),
+                clamp_u32_to_i32(outer.height),
                 SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOREPOSITION | SWP_NOMOVE | SWP_NOACTIVATE,
             ));
             crate::win32::ignore(InvalidateRgn(hwnd, ptr::null_mut(), 0));
         }
     }
+}
+
+/// Clamps a `u32` pixel extent into the signed Win32 `i32` range.
+#[inline]
+pub(crate) fn clamp_u32_to_i32(v: u32) -> i32 {
+    i32::try_from(v).unwrap_or(i32::MAX)
+}
+
+/// Adds non-client chrome measured from an adjusted zero-sized `RECT` to `size` with saturation.
+#[inline]
+pub(crate) fn outer_size_from_chrome_rect(
+    size: PhysicalSize<u32>,
+    zero_frame: RECT,
+) -> PhysicalSize<u32> {
+    let chrome_w = (i64::from(zero_frame.right) - i64::from(zero_frame.left)).max(0) as u32;
+    let chrome_h = (i64::from(zero_frame.bottom) - i64::from(zero_frame.top)).max(0) as u32;
+    PhysicalSize::new(size.width.saturating_add(chrome_w), size.height.saturating_add(chrome_h))
 }
