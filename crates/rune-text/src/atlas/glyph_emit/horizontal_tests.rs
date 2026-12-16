@@ -4,6 +4,16 @@ use std::rc::Rc;
 use super::*;
 use crate::layout::symbol_spacing::{glyph_bounds_calls, reset_glyph_bounds_calls};
 
+const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+
+/// Builds a local `TextSystem` backed by bundled static `Inter` and `IBM Plex Mono` so
+/// `ui-monospace` cannot resolve to a variable system font (such as macOS `SFNSMono.ttf`),
+/// while keeping script fallback discovery enabled for RTL Arabic/Hebrew runs.
+fn local_text_system() -> TextSystem {
+    TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"))
+}
+
 fn filter_in_x(quads: &[GlyphQuad], x_band: &Range<f32>) -> Vec<GlyphQuad> {
     quads
         .iter()
@@ -40,8 +50,8 @@ fn assert_horizontal_cull_parity(
     max_culled_quads: Option<usize>,
     ctx: &str,
 ) {
-    let mut ts_full = TextSystem::default();
-    let mut ts_culled = TextSystem::default();
+    let mut ts_full = local_text_system();
+    let mut ts_culled = local_text_system();
     for ts in [&mut ts_full, &mut ts_culled] {
         ts.set_glyph_inks(Color::WHITE, spans);
         ts.set_glide(glide);
@@ -82,7 +92,7 @@ fn assert_horizontal_cull_parity(
 
 #[test]
 fn band_glyphs_exceed_and_clear_inline_masks_work_at_boundaries() {
-    let mut ts = TextSystem::default();
+    let mut ts = local_text_system();
     let style = TextStyle::new(14.0, 400.0).mono();
     let text = "0123456789abcdef".repeat(32); // 512 ASCII glyphs
     let layout = ts.layout_rich(&text, &[], style, 1.0, None);
@@ -103,7 +113,7 @@ fn band_glyphs_exceed_and_clear_inline_masks_work_at_boundaries() {
 
 #[test]
 fn hex_88k_start_mid_tail_has_zero_ulp_parity_and_under_256_quads() {
-    let mut ts = TextSystem::default();
+    let mut ts = local_text_system();
     // 16pt mono at 2.0x makes 90,112 hex digits wider than 1.6M px so origin[0] = -1.6M hits the tail.
     let style = TextStyle::new(16.0, 400.0).mono();
     let hex = "0123456789abcdef".repeat(88 * 64);
@@ -141,7 +151,7 @@ fn hex_88k_start_mid_tail_has_zero_ulp_parity_and_under_256_quads() {
 
 #[test]
 fn multi_span_colors_fractional_k_glide_and_effects_match_zero_ulp() {
-    let mut ts = TextSystem::default();
+    let mut ts = local_text_system();
     let style = TextStyle::new(14.0, 400.0).mono();
     let text = "0123456789abcdef".repeat(400); // 6,400 chars
     let spans = vec![
@@ -205,7 +215,7 @@ fn multi_span_colors_fractional_k_glide_and_effects_match_zero_ulp() {
 
 #[test]
 fn rtl_arabic_hebrew_stacked_marks_and_inline_box_match_zero_ulp() {
-    let mut ts = TextSystem::default();
+    let mut ts = local_text_system();
     let style = TextStyle::new(14.0, 400.0).mono();
 
     // 1. RTL Arabic & Hebrew runs with Direction::Rtl.
@@ -245,14 +255,14 @@ fn rtl_arabic_hebrew_stacked_marks_and_inline_box_match_zero_ulp() {
 
     reset_glyph_bounds_calls();
     let mut full_marks = Vec::new();
-    let mut ts_full = TextSystem::default();
+    let mut ts_full = local_text_system();
     ts_full.set_glyph_inks(Color::WHITE, &[]);
     ts_full.glyphs_in_lines(&mark_layout, 0..mark_layout.len(), [mark_mid, 30.0], 1.0, false, &mut full_marks);
     let full_calls = glyph_bounds_calls();
 
     reset_glyph_bounds_calls();
     let mut culled_marks = Vec::new();
-    let mut ts_culled = TextSystem::default();
+    let mut ts_culled = local_text_system();
     ts_culled.set_glyph_inks(Color::WHITE, &[]);
     ts_culled.glyphs_in_lines_in_x(
         &mark_layout,
@@ -307,7 +317,7 @@ fn rtl_arabic_hebrew_stacked_marks_and_inline_box_match_zero_ulp() {
 
 #[test]
 fn clipped_base_with_stacked_marks_crossing_band_edge_and_certified_bounds() {
-    let mut ts = TextSystem::default();
+    let mut ts = local_text_system();
     let style = TextStyle::new(14.0, 400.0).mono();
     let sample = format!("{}a\u{0308}\u{0304}\u{0301}{}", "x".repeat(40), "y".repeat(40));
     let layout = ts.layout_rich(&sample, &[], style, 1.5, None);
@@ -350,7 +360,7 @@ fn clipped_base_with_stacked_marks_crossing_band_edge_and_certified_bounds() {
     // Plain ASCII lines with zero combining marks never inspect font outlines while skipping.
     let ascii = "0123456789abcdef".repeat(300);
     let ascii_layout = ts.layout_rich(&ascii, &[], style, 1.0, None);
-    let mut ts_ascii = TextSystem::default();
+    let mut ts_ascii = local_text_system();
     ts_ascii.set_glyph_inks(Color::WHITE, &[]);
     let mut out = Vec::new();
     reset_glyph_bounds_calls();
