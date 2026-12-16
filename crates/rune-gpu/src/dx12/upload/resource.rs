@@ -280,6 +280,48 @@ pub struct Dx12Texture {
     pub(crate) inner: Arc<Dx12TextureInner>,
 }
 
+/// Validates and resolves `(view_dim, mip_count, layer_count)` for `desc` against texture bounds,
+/// defaulting `D1`/`D2`/`D3` to `1`, `Cube` to `6`, and `D2Array`/`CubeArray` to remaining layers
+/// (matching WebGPU, Vulkan, and Metal), and requiring square `D2` faces for cube views.
+pub(crate) fn resolve_texture_view_range(
+    tex_dim: types::TextureDimension,
+    tex_size: types::Extent3d,
+    tex_mips: u32,
+    tex_layers: u32,
+    desc: &types::TextureViewDescriptor<types::Label<'_>>,
+) -> Result<(types::TextureViewDimension, u32, u32), Dx12Error> {
+    use crate::types::TextureViewDimension as Tvd;
+    let check = |base: u32, count: Option<u32>, def: u32, total: u32, name: &str| {
+        let rem = total.checked_sub(base).filter(|&r| r > 0)
+            .ok_or_else(|| Dx12Error::InvalidArgument(format!("texture view base_{name} out of range")))?;
+        let len = count.unwrap_or(def);
+        (len > 0 && len <= rem).then_some(len)
+            .ok_or_else(|| Dx12Error::InvalidArgument(format!("texture view {name}_count out of range")))
+    };
+    let (base_mip, base_layer) = (desc.base_mip_level, desc.base_array_layer);
+    let mip_count = check(base_mip, desc.mip_level_count, tex_mips.saturating_sub(base_mip), tex_mips, "mip_level")?;
+    let view_dim = desc.dimension.unwrap_or_else(|| {
+        infer_view_dimension(tex_dim, tex_layers, base_layer, desc.array_layer_count.unwrap_or(1))
+    });
+    let layer_count = if tex_dim == types::TextureDimension::D3 {
+        desc.array_layer_count.unwrap_or(1)
+    } else {
+        let def = match view_dim {
+            Tvd::D1 | Tvd::D2 | Tvd::D3 => 1,
+            Tvd::Cube => 6,
+            Tvd::D2Array | Tvd::CubeArray => tex_layers.saturating_sub(base_layer),
+        };
+        check(base_layer, desc.array_layer_count, def, tex_layers, "array_layer")?
+    };
+    let is_cube_tex = tex_dim == types::TextureDimension::D2 && tex_size.width == tex_size.height;
+    if (view_dim == Tvd::Cube && (!is_cube_tex || layer_count != 6))
+        || (view_dim == Tvd::CubeArray && (!is_cube_tex || layer_count == 0 || layer_count % 6 != 0))
+    {
+        return Err(Dx12Error::InvalidArgument("cube texture view requires square D2 texture and valid 6-layer count".into()));
+    }
+    Ok((view_dim, mip_count, layer_count))
+}
+
 impl Dx12Texture {
     pub(crate) fn new(
         device: &ID3D12Device,
@@ -528,30 +570,10 @@ impl Dx12Texture {
         &self,
         desc: &types::TextureViewDescriptor<types::Label<'_>>,
     ) -> Result<Dx12TextureView, Dx12Error> {
-        let check_range = |base: u32, count: Option<u32>, total: u32, name: &str| -> Result<u32, Dx12Error> {
-            let rem = total.checked_sub(base).filter(|&r| r > 0)
-                .ok_or_else(|| Dx12Error::InvalidArgument(format!("texture view base_{name} out of range")))?;
-            let len = count.unwrap_or(rem);
-            (len > 0 && len <= rem).then_some(len)
-                .ok_or_else(|| Dx12Error::InvalidArgument(format!("texture view {name}_count out of range")))
-        };
         let (format, base_mip, base_layer) = (desc.format.unwrap_or(self.format), desc.base_mip_level, desc.base_array_layer);
-        let mip_count = check_range(base_mip, desc.mip_level_count, self.mip_level_count, "mip_level")?;
-        let layer_count = if self.dimension == types::TextureDimension::D3 {
-            desc.array_layer_count.unwrap_or(1)
-        } else {
-            check_range(base_layer, desc.array_layer_count, self.array_layer_count, "array_layer")?
-        };
-        let view_dim = desc.dimension.unwrap_or_else(|| {
-            infer_view_dimension(self.dimension, self.array_layer_count, base_layer, layer_count)
-        });
-        let is_d2 = self.dimension == types::TextureDimension::D2;
-        if (matches!(view_dim, types::TextureViewDimension::Cube) && (!is_d2 || layer_count != 6))
-            || (matches!(view_dim, types::TextureViewDimension::CubeArray)
-                && (!is_d2 || layer_count == 0 || layer_count % 6 != 0))
-        {
-            return Err(Dx12Error::InvalidArgument("cube texture view requires D2 texture and valid 6-layer count".into()));
-        }
+        let (view_dim, mip_count, layer_count) = resolve_texture_view_range(
+            self.dimension, self.size, self.mip_level_count, self.array_layer_count, desc,
+        )?;
         let is_depth = format.has_depth_aspect() || format.has_stencil_aspect();
         let mut inner = Dx12TextureViewInner {
             rtv: None, dsv: None, ro_dsvs: Default::default(), srv: None, uav: None, heaps: Arc::clone(&self.heaps),

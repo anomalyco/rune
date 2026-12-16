@@ -1,11 +1,14 @@
+use super::resource::resolve_texture_view_range;
 use super::ring::validate_staged_texture_source_len;
 use super::{StagedTextureWritePlan, align_up, plan_staged_texture_write, resolve_texture_copy_plane};
 use crate::dx12::Dx12Error;
+use crate::dx12::command::{build_cube_array_srv, build_srv_desc};
 use crate::types::{
     Extent3d, Origin3d, TexelCopyBufferLayout, TextureAspect as Ta, TextureDimension as Td,
-    TextureFormat as Tf,
+    TextureFormat as Tf, TextureViewDescriptor, TextureViewDimension as Tvd,
 };
 use crate::win_com::DXGI_FORMAT;
+use crate::win_com::d3d12::{D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY};
 use crate::win_com::dxgi::*;
 
 const PACKED: TexelCopyBufferLayout =
@@ -318,4 +321,68 @@ fn validate_staged_texture_source_len_rejects_short_slices_and_overflow_before_a
         validate_staged_texture_source_len(7, 8, 0, &plan),
         Err(Dx12Error::InvalidArgument(_))
     ));
+}
+
+#[test]
+fn cube_view_defaults_square_face_validation_and_srv_base_layer() {
+    let sq12 = Extent3d { width: 16, height: 16, depth_or_array_layers: 12 };
+    let rect12 = Extent3d { width: 16, height: 8, depth_or_array_layers: 12 };
+    let mk = |dimension, base_array_layer, array_layer_count| TextureViewDescriptor {
+        dimension,
+        base_array_layer,
+        array_layer_count,
+        ..Default::default()
+    };
+
+    // Cube defaults to 6 layers on larger 2D arrays; CubeArray/D2Array default to remaining layers;
+    // D2/D1/D3 default to 1 (matching WebGPU, Vulkan, and Metal).
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::Cube), 0, None)).unwrap(), (Tvd::Cube, 4, 6));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::Cube), 6, None)).unwrap(), (Tvd::Cube, 4, 6));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::Cube), 2, None)).unwrap(), (Tvd::Cube, 4, 6));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::CubeArray), 0, None)).unwrap(), (Tvd::CubeArray, 4, 12));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::CubeArray), 6, None)).unwrap(), (Tvd::CubeArray, 4, 6));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::D2Array), 2, None)).unwrap(), (Tvd::D2Array, 4, 10));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(None, 2, None)).unwrap(), (Tvd::D2Array, 4, 10));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq12, 4, 12, &mk(Some(Tvd::D2), 2, None)).unwrap(), (Tvd::D2, 4, 1));
+    assert_eq!(resolve_texture_view_range(Td::D1, Extent3d { width: 16, height: 1, depth_or_array_layers: 1 }, 2, 1, &mk(None, 0, None)).unwrap(), (Tvd::D1, 2, 1));
+    assert_eq!(resolve_texture_view_range(Td::D3, Extent3d { width: 8, height: 8, depth_or_array_layers: 8 }, 2, 1, &mk(None, 0, None)).unwrap(), (Tvd::D3, 2, 1));
+
+    // Reject insufficient remaining layers, invalid explicit counts, non-D2, and non-square faces.
+    for (dim, ext, layers, desc) in [
+        (Td::D2, sq12, 12, mk(Some(Tvd::Cube), 7, None)),
+        (Td::D2, Extent3d { width: 16, height: 16, depth_or_array_layers: 4 }, 4, mk(Some(Tvd::Cube), 0, None)),
+        (Td::D2, sq12, 12, mk(Some(Tvd::Cube), 0, Some(12))),
+        (Td::D2, sq12, 12, mk(Some(Tvd::Cube), 0, Some(4))),
+        (Td::D2, sq12, 12, mk(Some(Tvd::CubeArray), 2, None)),
+        (Td::D2, rect12, 12, mk(Some(Tvd::Cube), 0, None)),
+        (Td::D2, rect12, 12, mk(Some(Tvd::CubeArray), 0, None)),
+        (Td::D1, sq12, 6, mk(Some(Tvd::Cube), 0, None)),
+        (Td::D3, sq12, 1, mk(Some(Tvd::Cube), 0, Some(6))),
+    ] {
+        assert!(matches!(
+            resolve_texture_view_range(dim, ext, 4, layers, &desc),
+            Err(Dx12Error::InvalidArgument(_))
+        ));
+    }
+
+    // Cube SRV at base_layer 0 stays TextureCube; nonzero base_layer upgrades to TextureCubeArray
+    // with First2DArrayFace = base_layer and NumCubes = 1 instead of aliasing face 0.
+    let cube0 = build_srv_desc(1, Tf::Rgba8Unorm, Ta::All, Tvd::Cube, 1, 2, 0, 6, 0);
+    assert_eq!(cube0.ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBE);
+    let cube6 = build_srv_desc(1, Tf::Rgba8Unorm, Ta::All, Tvd::Cube, 1, 2, 6, 6, 0);
+    assert_eq!(cube6.ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY);
+    let cube6_arr = build_cube_array_srv(Tvd::Cube, 1, 2, 6, 6);
+    assert_eq!(
+        (cube6_arr.MostDetailedMip, cube6_arr.MipLevels, cube6_arr.First2DArrayFace, cube6_arr.NumCubes),
+        (1, 2, 6, 1)
+    );
+    assert_eq!(cube6_arr.ResourceMinLODClamp.to_bits(), 0);
+    let carr = build_srv_desc(1, Tf::Rgba8Unorm, Ta::All, Tvd::CubeArray, 0, 3, 6, 12, 0);
+    assert_eq!(carr.ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY);
+    let carr_payload = build_cube_array_srv(Tvd::CubeArray, 0, 3, 6, 12);
+    assert_eq!(
+        (carr_payload.MostDetailedMip, carr_payload.MipLevels, carr_payload.First2DArrayFace, carr_payload.NumCubes),
+        (0, 3, 6, 2)
+    );
+    assert_eq!(carr_payload.ResourceMinLODClamp.to_bits(), 0);
 }
