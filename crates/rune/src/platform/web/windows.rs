@@ -651,15 +651,12 @@ impl Running {
                 });
             }
             "ime" => {
-                let changed = self
-                    .in_canvas
-                    .manager
-                    .with_focused_driver(|rt, app, _| {
-                        let ok = rt.web_ime(app, event);
-                        if ok { let _ = rt.frame(app, 0.0); }
-                        ok
-                    })
-                    .unwrap_or(false);
+                let mirror = &mut self.input.mirror;
+                let changed = self.in_canvas.manager.with_focused_driver(|rt, app, _| {
+                    let ok = rt.web_ime(app, event, mirror);
+                    if ok { let _ = rt.frame(app, 0.0); }
+                    ok
+                }).unwrap_or(false);
                 if !changed {
                     return Some(false);
                 }
@@ -756,9 +753,6 @@ impl Running {
         };
         let rune_focused = web_math::focus_policy::has_rune_focus(rt);
         let (reset, caret) = crate::input::host_events::ime_sync_state(rt);
-        if reset {
-            input::cancel_ime(&self.input.handle);
-        }
         let shifted = caret.map(|[x, y, w, h]| [x + content[0], y + content[1], w, h]);
         if self.input.caret != shifted {
             self.input.caret = shifted;
@@ -767,9 +761,9 @@ impl Running {
             }
         }
         self.input.sync_rune_focus_state(rune_focused);
-        if rt.web_context(&mut self.input.mirror) || reset {
-            self.input.sync_mirror();
-        }
+        let step = rt.web_context_step(&mut self.input.mirror, reset);
+        if step.cancel_ime { input::cancel_ime(&self.input.handle); }
+        if step.sync_mirror { self.input.sync_mirror(); }
         let copy_rev = rt.web_copy_stamp();
         let slot_id = self.in_canvas.manager.focused_slot();
         let next_stamp = match (slot_id, copy_rev) {

@@ -1342,11 +1342,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 h.compositionJustEnded = false;
                 h.compositionGen += 1;
                 h.appImePending = false;
+                h.appImePreedit = isAppImeField(textField) ? '' : null;
                 h.appImeJustEnded = false;
             }
         });
         listen(textField, 'compositionupdate', event => {
             if (isAppImeField(textField)) {
+                if (!h.composing) h.appImePreedit = '';
                 h.composing = true;
                 h.composition = event.data ?? '';
                 h.appImePending = true;
@@ -1407,6 +1409,46 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                     if (h.compositionGen === endGen) h.compositionJustEnded = false;
                 });
             }
+        });
+        listen(textField, 'compositioncancel', () => {
+            if (isAppImeField(textField)) {
+                const was = h.composing || h.appImePreedit !== null;
+                h.composing = false;
+                h.composition = '';
+                h.appImePending = false;
+                h.compositionGen += 1;
+                textField.value = '';
+                if (was) {
+                    h.appImeJustEnded = true;
+                    queueMicrotask(() => { h.appImeJustEnded = false; });
+                    emitAppImePreedit('', 0, 0);
+                }
+                return;
+            }
+            if (!h.key || h.field !== textField) {
+                if (h.field === textField) {
+                    h.composing = false; h.composition = '';
+                    h.compositionPending = false; h.compositionJustEnded = false; h.compositionGen += 1;
+                }
+                if (!h.key) textField.value = '';
+                return;
+            }
+            const was = h.composing;
+            h.composing = false;
+            h.composition = '';
+            h.compositionPending = false;
+            h.compositionJustEnded = false;
+            h.compositionGen += 1;
+            if (!was) return;
+            if (textField.value !== h.domValue) textField.value = h.domValue;
+            reselect(h);
+            const [rawStart, rawEnd, dir] = h.selection ?? [h.domValue.length, h.domValue.length, 'forward'];
+            const start = domToRaw(rawStart, h.crlfs);
+            const end = domToRaw(rawEnd, h.crlfs);
+            const backward = dir === 'backward';
+            send({ kind: 'preedit', key: h.key, base: h.base, expected: h.value,
+                start, end, text: '', anchor: backward ? end : start, focus: backward ? start : end });
+            send({ kind: 'sync' });
         });
         listen(textField, 'select', () => {
             if (h.syncing || h.field !== textField || document.activeElement !== textField) return;

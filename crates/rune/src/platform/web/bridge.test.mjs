@@ -7888,6 +7888,69 @@ test('appIme external blur emits disabled without field_blur, cancelIme clears s
     }
 });
 
+test('compositioncancel clears stuck composing without committing, and initial empty appIme preedit emits once', async () => {
+    const { events, h } = setup();
+    try {
+        // Built-in text input: compositioncancel restores DOM value and selection, clears
+        // h.composing, drops queued compositionupdate microtask, and emits empty preedit + sync.
+        bridge.sync(h, 'field', 'hello', 0, 2, 2, false);
+        bridge.activate(h);
+        events.length = 0;
+
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'heかllo';
+        h.textarea.selectionStart = 3;
+        h.textarea.selectionEnd = 3;
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'か' });
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        await Promise.resolve();
+        assert.equal(h.composing, false);
+        assert.equal(h.textarea.value, 'hello');
+        assert.equal(h.textarea.selectionStart, 2);
+        assert.equal(h.textarea.selectionEnd, 2);
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hello', start: 2, end: 2, text: '', anchor: 2, focus: 2 },
+            { kind: 'sync' },
+        ]);
+        // Duplicate/idle compositioncancel is a no-op.
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        assert.deepEqual(events, []);
+
+        // appIme: initial empty preedit (with no prior non-empty preedit) emits once, and
+        // subsequent duplicate empty preedits are suppressed.
+        bridge.sync(h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        bridge.activate(h);
+        await Promise.resolve();
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea._value = '';
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '', isComposing: true });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '', isComposing: true });
+        assert.deepEqual(events, [{ kind: 'ime', phase: 'preedit', text: '' }]);
+        events.length = 0;
+
+        // appIme: compositioncancel without compositionend clears state and emits empty preedit once.
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea._value = 'に';
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'に' });
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        h.textarea.dispatchEvent({ type: 'compositionend', data: '' });
+        await Promise.resolve();
+        assert.equal(h.composing, false);
+        assert.equal(h.textarea.value, '');
+        assert.deepEqual(events, [{ kind: 'ime', phase: 'preedit', text: '' }]);
+        events.length = 0;
+
+        // appIme: compositionupdate('') with no prior compositionstart also emits empty preedit once.
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: '' });
+        await Promise.resolve();
+        assert.deepEqual(events, [{ kind: 'ime', phase: 'preedit', text: '' }]);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('appIme activates in document (page) mode on user gesture and stays parked when disabled', () => {
     const { doc, body, events, h } = setup({ page: true });
     try {
