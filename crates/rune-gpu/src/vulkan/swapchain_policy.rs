@@ -1,0 +1,230 @@
+//! Pure Vulkan swapchain policy helpers: extent validation/clamping, incremental-present rectangle
+//! clamping and state machine, mutable alias view-format resolution, and surface mode selectors.
+
+use super::super::vk_ffi as vk;
+use super::super::{VulkanError, texture_format_to_vk};
+use crate::types::{CompositeAlphaMode, PresentMode, SurfaceColorSpace, TextureFormat};
+
+/// Clamps a `[left, top, right, bottom]` pixel rectangle to `extent`, returning `None` if empty.
+#[must_use]
+pub fn clamp_present_rect(rect: [i32; 4], extent: vk::Extent2D) -> Option<vk::RectLayerKHR> {
+    let max_w = i32::try_from(extent.width).unwrap_or(i32::MAX);
+    let max_h = i32::try_from(extent.height).unwrap_or(i32::MAX);
+    let x0 = rect[0].clamp(0, max_w);
+    let y0 = rect[1].clamp(0, max_h);
+    let x1 = rect[2].clamp(0, max_w);
+    let y1 = rect[3].clamp(0, max_h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(vk::RectLayerKHR {
+        offset: vk::Offset2D { x: x0, y: y0 },
+        extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 },
+        layer: 0,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentRectsMode {
+    Unsupported,
+    AwaitingWholePresent,
+    Ready,
+}
+
+#[derive(Clone, Debug)]
+pub struct PresentRects {
+    mode: PresentRectsMode,
+    extent: vk::Extent2D,
+    rects: Vec<vk::RectLayerKHR>,
+}
+
+impl PresentRects {
+    #[must_use]
+    pub fn new(supported: bool, extent: vk::Extent2D) -> Self {
+        Self {
+            mode: if supported { PresentRectsMode::AwaitingWholePresent } else { PresentRectsMode::Unsupported },
+            extent,
+            rects: Vec::new(),
+        }
+    }
+
+    #[must_use] pub const fn mode(&self) -> PresentRectsMode { self.mode }
+    #[must_use] pub const fn supported(&self) -> bool { !matches!(self.mode, PresentRectsMode::Unsupported) }
+
+    pub fn set(&mut self, rects: &[[i32; 4]]) {
+        self.rects.clear();
+        if !self.supported() {
+            return;
+        }
+        for &rect in rects {
+            if let Some(clamped) = clamp_present_rect(rect, self.extent) {
+                self.rects.push(clamped);
+            }
+        }
+    }
+
+    pub fn on_acquire(&mut self) { self.rects.clear(); }
+    pub fn on_discard(&mut self) { self.rects.clear(); }
+
+    pub fn take_for_present(&mut self) -> Vec<vk::RectLayerKHR> {
+        let rects = core::mem::take(&mut self.rects);
+        match self.mode {
+            PresentRectsMode::Ready => rects,
+            PresentRectsMode::Unsupported | PresentRectsMode::AwaitingWholePresent => Vec::new(),
+        }
+    }
+
+    pub fn on_present_result(&mut self, ok: bool) {
+        if self.mode == PresentRectsMode::Unsupported {
+            return;
+        }
+        self.mode = if ok { PresentRectsMode::Ready } else { PresentRectsMode::AwaitingWholePresent };
+    }
+}
+
+/// Computes a valid non-zero swapchain extent from requested dimensions and surface capabilities
+/// (`VUID-VkSwapchainCreateInfoKHR-imageExtent-01274`).
+///
+/// Rejects zero requested dimensions with [`VulkanError::InvalidArgument`], returns `Ok(None)`
+/// while the surface is minimized or occluded (zero reported extent), honors a fixed
+/// `current_extent`, and otherwise clamps into `[min_image_extent.clamp(1, max), max]`.
+pub(crate) fn compute_swapchain_extent(
+    config_width: u32,
+    config_height: u32,
+    caps: &vk::SurfaceCapabilitiesKHR,
+) -> Result<Option<vk::Extent2D>, VulkanError> {
+    if config_width == 0 || config_height == 0 {
+        return Err(VulkanError::InvalidArgument("swapchain extent must be non-zero"));
+    }
+    if caps.max_image_extent.width == 0
+        || caps.max_image_extent.height == 0
+        || caps.current_extent.width == 0
+        || caps.current_extent.height == 0
+    {
+        return Ok(None);
+    }
+    if caps.current_extent.width != u32::MAX && caps.current_extent.height != u32::MAX {
+        return Ok(Some(caps.current_extent));
+    }
+    let lo_w = caps.min_image_extent.width.clamp(1, caps.max_image_extent.width);
+    let lo_h = caps.min_image_extent.height.clamp(1, caps.max_image_extent.height);
+    Ok(Some(vk::Extent2D {
+        width: config_width.clamp(lo_w, caps.max_image_extent.width),
+        height: config_height.clamp(lo_h, caps.max_image_extent.height),
+    }))
+}
+
+/// Validates swapchain `view_formats` and returns the deduplicated Vulkan format list (starting
+/// with `format`) when a distinct alias view format is requested.
+pub(crate) fn resolve_swapchain_view_formats(
+    format: TextureFormat,
+    view_formats: &[TextureFormat],
+    supports_mutable: bool,
+) -> Result<Option<Vec<vk::Format>>, VulkanError> {
+    let mut vk_formats = Vec::new();
+    for &vf in view_formats {
+        if vf.remove_srgb_suffix() != format.remove_srgb_suffix() {
+            return Err(VulkanError::InvalidArgument("surface view_format is incompatible with surface format"));
+        }
+        if vf == format {
+            continue;
+        }
+        if vk_formats.is_empty() {
+            if !supports_mutable {
+                return Err(VulkanError::Unsupported("surface view_formats require VK_KHR_swapchain_mutable_format"));
+            }
+            vk_formats.push(texture_format_to_vk(format));
+        }
+        let vkf = texture_format_to_vk(vf);
+        if !vk_formats.contains(&vkf) {
+            vk_formats.push(vkf);
+        }
+    }
+    Ok((!vk_formats.is_empty()).then_some(vk_formats))
+}
+
+#[inline]
+pub(super) const fn normalize_suboptimal(raw_suboptimal: bool) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let _ = raw_suboptimal;
+        false
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        raw_suboptimal
+    }
+}
+
+#[must_use]
+pub fn select_present_mode(requested: PresentMode, supported: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
+    let has = |m: vk::PresentModeKHR| supported.contains(&m);
+    match requested {
+        PresentMode::Immediate if has(vk::PresentModeKHR::IMMEDIATE) => vk::PresentModeKHR::IMMEDIATE,
+        PresentMode::Mailbox if has(vk::PresentModeKHR::MAILBOX) => vk::PresentModeKHR::MAILBOX,
+        PresentMode::FifoRelaxed if has(vk::PresentModeKHR::FIFO_RELAXED) => vk::PresentModeKHR::FIFO_RELAXED,
+        PresentMode::AutoNoVsync => {
+            if has(vk::PresentModeKHR::IMMEDIATE) { vk::PresentModeKHR::IMMEDIATE }
+            else if has(vk::PresentModeKHR::MAILBOX) { vk::PresentModeKHR::MAILBOX }
+            else { vk::PresentModeKHR::FIFO }
+        }
+        _ => vk::PresentModeKHR::FIFO,
+    }
+}
+
+/// Selects a single-bit swapchain `preTransform` (`VUID-VkSwapchainCreateInfoKHR-preTransform-01279`).
+///
+/// Prefers `IDENTITY` whenever `supported` includes it because Rune does not pre-rotate rendered
+/// frames, letting the compositor (such as Android SurfaceFlinger after rotation) rotate on
+/// present. Otherwise keeps `current` if it is a single supported bit, or falls back to the lowest
+/// set bit of `supported` (or `IDENTITY` if `supported` is empty).
+#[must_use]
+pub fn select_pre_transform(
+    supported: vk::SurfaceTransformFlagsKHR,
+    current: vk::SurfaceTransformFlagsKHR,
+) -> vk::SurfaceTransformFlagsKHR {
+    if supported.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+        vk::SurfaceTransformFlagsKHR::IDENTITY
+    } else if current.as_raw().count_ones() == 1 && supported.contains(current) {
+        current
+    } else {
+        let raw = supported.as_raw();
+        if raw == 0 {
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        } else {
+            vk::SurfaceTransformFlagsKHR::from_raw(raw & raw.wrapping_neg())
+        }
+    }
+}
+
+pub(super) fn select_composite_alpha(
+    requested: CompositeAlphaMode,
+    supported: vk::CompositeAlphaFlagsKHR,
+) -> vk::CompositeAlphaFlagsKHR {
+    let pref = match requested {
+        CompositeAlphaMode::Opaque => vk::CompositeAlphaFlagsKHR::OPAQUE,
+        CompositeAlphaMode::PreMultiplied => vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+        CompositeAlphaMode::PostMultiplied => vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+        CompositeAlphaMode::Inherit => vk::CompositeAlphaFlagsKHR::INHERIT,
+        CompositeAlphaMode::Auto => {
+            if supported.contains(vk::CompositeAlphaFlagsKHR::OPAQUE) { vk::CompositeAlphaFlagsKHR::OPAQUE }
+            else if supported.contains(vk::CompositeAlphaFlagsKHR::INHERIT) { vk::CompositeAlphaFlagsKHR::INHERIT }
+            else { vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED }
+        }
+    };
+    if supported.contains(pref) { pref }
+    else if supported.contains(vk::CompositeAlphaFlagsKHR::OPAQUE) { vk::CompositeAlphaFlagsKHR::OPAQUE }
+    else if supported.contains(vk::CompositeAlphaFlagsKHR::INHERIT) { vk::CompositeAlphaFlagsKHR::INHERIT }
+    else { vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED }
+}
+
+pub(super) const fn surface_color_space_to_vk(cs: SurfaceColorSpace) -> vk::ColorSpaceKHR {
+    match cs {
+        SurfaceColorSpace::Auto | SurfaceColorSpace::Srgb => vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        SurfaceColorSpace::ExtendedSrgbLinear => vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT,
+        SurfaceColorSpace::ExtendedSrgb => vk::ColorSpaceKHR::EXTENDED_SRGB_NONLINEAR_EXT,
+        SurfaceColorSpace::DisplayP3 | SurfaceColorSpace::ExtendedDisplayP3 => vk::ColorSpaceKHR::DISPLAY_P3_NONLINEAR_EXT,
+        SurfaceColorSpace::Bt2100Pq => vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+        SurfaceColorSpace::Bt2100Hlg => vk::ColorSpaceKHR::HDR10_HLG_EXT,
+    }
+}

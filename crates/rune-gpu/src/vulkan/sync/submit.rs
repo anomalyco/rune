@@ -97,7 +97,7 @@ impl VulkanQueue {
     /// Atomically submits `command_buffers` with cross-device validation (P0-5), mapped-buffer
     /// rejection (P0-2), submission-ordered layout fixups (P1-1), and cycle-free retirement (P1-4).
     pub fn submit(&self, cbs: Vec<VulkanCommandBuffer>) -> Result<u64, VulkanError> {
-        let (res, callbacks) = self.submit_inner(cbs, &mut []);
+        let (res, callbacks) = self.submit_inner(cbs, &mut [], false);
         run_callbacks(callbacks);
         res
     }
@@ -120,16 +120,31 @@ impl VulkanQueue {
     pub(crate) fn submit_for_surfaces_deferred(
         &self, cbs: Vec<VulkanCommandBuffer>, targets: &mut [&mut VulkanSurfaceTexture],
     ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
+        self.submit_for_surfaces_with_mode(cbs, targets, true)
+    }
+
+    /// Like [`Self::submit_for_surfaces_deferred`], letting intermediate multi-submit batches
+    /// (`signal_present = false`) consume each target's acquire semaphore without signaling its
+    /// present semaphore until the frame is actually presented.
+    pub(crate) fn submit_for_surfaces_with_mode(
+        &self,
+        cbs: Vec<VulkanCommandBuffer>,
+        targets: &mut [&mut VulkanSurfaceTexture],
+        signal_present: bool,
+    ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
         for t in targets.iter() {
             if let Err(err) = check_same_device(&self.shared, &t.generation.device) {
                 return (Err(err), fail_and_drop_cbs(cbs));
             }
         }
-        self.submit_inner(cbs, targets)
+        self.submit_inner(cbs, targets, signal_present)
     }
 
     fn submit_inner(
-        &self, mut command_buffers: Vec<VulkanCommandBuffer>, surface_targets: &mut [&mut VulkanSurfaceTexture],
+        &self,
+        mut command_buffers: Vec<VulkanCommandBuffer>,
+        surface_targets: &mut [&mut VulkanSurfaceTexture],
+        signal_present: bool,
     ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
         if self.shared.is_lost() || self.shared.error_hub.is_destroyed_or_lost() {
             return (Err(VulkanError::DeviceLost), fail_and_drop_cbs(command_buffers));
@@ -232,9 +247,10 @@ impl VulkanQueue {
         }
 
         let staged_waits = core::mem::take(&mut *lock_unpoison(&self.pending_waits));
-        let mut wait_sems = Vec::with_capacity(staged_waits.len() + surface_targets.len());
-        let mut wait_stages = Vec::with_capacity(staged_waits.len() + surface_targets.len());
-        let mut wait_vals = Vec::with_capacity(staged_waits.len() + surface_targets.len());
+        let wait_cap = staged_waits.len() + surface_targets.len().saturating_mul(2);
+        let mut wait_sems = Vec::with_capacity(wait_cap);
+        let mut wait_stages = Vec::with_capacity(wait_cap);
+        let mut wait_vals = Vec::with_capacity(wait_cap);
         let mut has_timeline_wait = false;
         for w in &staged_waits {
             wait_sems.push(w.semaphore);
@@ -242,16 +258,25 @@ impl VulkanQueue {
             wait_vals.push(w.value.unwrap_or(0));
             has_timeline_wait |= w.value.is_some();
         }
-        let mut sig_sems = Vec::with_capacity(surface_targets.len() + 1);
-        let mut sig_vals = Vec::with_capacity(surface_targets.len() + 1);
+        let sig_cap = if signal_present { surface_targets.len() } else { 0 } + 1;
+        let mut sig_sems = Vec::with_capacity(sig_cap);
+        let mut sig_vals = Vec::with_capacity(sig_cap);
         for target in surface_targets.iter() {
             if !target.acquire_consumed {
                 wait_sems.push(target.acquire_semaphore());
-                wait_stages.push(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
+                wait_stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
                 wait_vals.push(0);
             }
-            sig_sems.push(target.present_semaphore());
-            sig_vals.push(0);
+            if signal_present {
+                let present_sem = target.present_semaphore();
+                if target.present_signaled && !target.presented {
+                    wait_sems.push(present_sem);
+                    wait_stages.push(vk::PipelineStageFlags::TOP_OF_PIPE);
+                    wait_vals.push(0);
+                }
+                sig_sems.push(present_sem);
+                sig_vals.push(0);
+            }
         }
 
         let fence = match &signal {
@@ -320,7 +345,7 @@ impl VulkanQueue {
                     retained.push(RetainedObject::Callback(done));
                 }
                 for target in surface_targets.iter_mut() {
-                    target.record_submit_consumption(serial);
+                    target.record_submit_consumption(serial, signal_present);
                 }
                 self.shared.sync.commit_submit(signal, retained);
                 drop(submit_guard);
@@ -556,6 +581,78 @@ fn record_compressed_zero_init(
         }
     }
     Ok(())
+}
+
+/// Submits an empty batch waiting on signaled binary `wait_sems` at `TOP_OF_PIPE` to consume them
+/// on discarded, dropped, or early-rejected swapchain frames (`VUID-00067`).
+pub(crate) fn submit_empty_drain(
+    dev: &VulkanDeviceShared,
+    wait_sems: &[vk::Semaphore],
+) -> Result<u64, VulkanError> {
+    let wait_stages = vec![vk::PipelineStageFlags::TOP_OF_PIPE; wait_sems.len()];
+    let wait_vals = vec![0u64; wait_sems.len()];
+    let (res, hardware_lost) = {
+        let _sub = lock_unpoison(&dev.submit_lock);
+        match dev.sync.prepare_submit(&dev.raw) {
+            Err(err) => {
+                let lost = matches!(err, VulkanError::DeviceLost);
+                if lost { dev.mark_hardware_lost_locked(); }
+                (Err(err), lost)
+            }
+            Ok((serial, signal)) => {
+                let (mut sig_sems, mut sig_vals) = (Vec::new(), Vec::new());
+                let fence = match &signal {
+                    SubmitSignal::Timeline { semaphore, value } => {
+                        sig_sems.push(*semaphore);
+                        sig_vals.push(*value);
+                        vk::Fence::null()
+                    }
+                    SubmitSignal::Fence { slot, .. } => slot.raw,
+                };
+                let mut tl = vk::TimelineSemaphoreSubmitInfo {
+                    wait_semaphore_value_count: wait_vals.len() as u32,
+                    p_wait_semaphore_values: wait_vals.as_ptr(),
+                    signal_semaphore_value_count: sig_vals.len() as u32,
+                    p_signal_semaphore_values: sig_vals.as_ptr(),
+                    ..Default::default()
+                };
+                let mut info = vk::SubmitInfo {
+                    wait_semaphore_count: wait_sems.len() as u32,
+                    p_wait_semaphores: wait_sems.as_ptr(),
+                    p_wait_dst_stage_mask: wait_stages.as_ptr(),
+                    signal_semaphore_count: sig_sems.len() as u32,
+                    p_signal_semaphores: sig_sems.as_ptr(),
+                    ..Default::default()
+                };
+                if matches!(signal, SubmitSignal::Timeline { .. }) {
+                    // SAFETY: `info`, `tl`, and wait/signal slices stay live across `vkQueueSubmit`.
+                    unsafe { vk::push_next(&mut info, &mut tl) };
+                }
+                let q_res = {
+                    let _q = lock_unpoison(&dev.queue_lock);
+                    // SAFETY: minimal empty submit consuming signaled acquire/present semaphores.
+                    unsafe { dev.raw.queue_submit(dev.graphics_queue, &[info], fence) }
+                };
+                match q_res {
+                    Ok(()) => {
+                        dev.sync.commit_submit(signal, Vec::new());
+                        (Ok(serial), false)
+                    }
+                    Err(err) => {
+                        dev.sync.rollback_submit(signal);
+                        let mapped = VulkanError::from_vk("vkQueueSubmit", err);
+                        let lost = matches!(mapped, VulkanError::DeviceLost);
+                        if lost { dev.mark_hardware_lost_locked(); }
+                        (Err(mapped), lost)
+                    }
+                }
+            }
+        }
+    };
+    if hardware_lost {
+        dev.notify_hardware_lost();
+    }
+    res
 }
 
 fn apply_final_image_states(transitions: &[SubresourceTransition]) {
