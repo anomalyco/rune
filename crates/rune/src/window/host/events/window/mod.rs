@@ -501,10 +501,11 @@ impl Host {
         if (outcome.sync_host || is_left)
             && let Some(l) = self.win.as_mut()
         {
-            let rt = self.app.rt_mut();
-            if let Some(action) = rt.take_titlebar_action() {
-                l.run_titlebar_action(rt, action);
+            if let Some(action) = self.app.rt_mut().take_titlebar_action() {
+                l.run_titlebar_action(self.app.rt_mut(), action);
+                finish_host_titlebar_action(&mut *self.app, action);
             }
+            let rt = self.app.rt_mut();
             if let Some(edge) = rt.take_window_resize_drag()
                 && l.drag_resize_window(edge)
             {

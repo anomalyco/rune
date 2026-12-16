@@ -590,6 +590,7 @@ impl Host {
         self.apply_tx_aspect_ratio();
         if !painting && let Some(action) = self.app.rt_mut().take_titlebar_action() && let Some(w) = self.win.as_ref() {
             w.run_titlebar_action(self.app.rt_mut(), action);
+            super::events::finish_host_titlebar_action(&mut *self.app, action);
         }
         self.start_pending_drag_out();
         let Some((request, min)) = take_clamped_frame_request(

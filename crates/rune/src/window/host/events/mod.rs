@@ -118,10 +118,11 @@ impl Host {
         // cannot take quiet-timer, loop-only, macOS satisfied-paint, or stale handover skips.
         self.idle = false;
         if let Some(l) = self.win.as_mut() {
-            let rt = self.app.rt_mut();
-            if let Some(action) = rt.take_titlebar_action() {
-                l.run_titlebar_action(rt, action);
+            if let Some(action) = self.app.rt_mut().take_titlebar_action() {
+                l.run_titlebar_action(self.app.rt_mut(), action);
+                finish_host_titlebar_action(&mut *self.app, action);
             }
+            let rt = self.app.rt_mut();
             if let Some(edge) = rt.take_window_resize_drag()
                 && l.drag_resize_window(edge)
             {
@@ -181,6 +182,25 @@ impl Host {
 pub(in crate::window) fn startup_updates<S: 'static>(shared: &Shared<S>, shortcuts: &crate::shortcuts::Guard, run: impl FnMut(crate::app::Update<S>)) {
     let _receiving = shortcuts.receiving();
     shared.take_updates().into_iter().for_each(run);
+}
+
+/// Releases host-side pointer state after an OS window drag starts so a swallowed button-up cannot
+/// leave buttons or captures stuck. Cancels the pointer outright when an element holds an active
+/// pointer interaction; on a bare titlebar drag, releases via `release_off_plane(Primary)` so
+/// `buttons_down` and hover clear while keeping `TitlebarPress::Armed(Pair)` intact for
+/// double-click zoom. Leaves `TitlebarAction::DoubleClick` untouched.
+pub(in crate::window) fn finish_host_titlebar_action(
+    app: &mut dyn WindowApp,
+    action: crate::runtime::TitlebarAction,
+) {
+    if action != crate::runtime::TitlebarAction::Drag {
+        return;
+    }
+    if app.rt().has_active_pointer_interaction() {
+        app.rt_mut().cancel_pointer();
+    } else if app.rt().any_button_down() {
+        let _ = app.release_off_plane(crate::PointerButton::Primary);
+    }
 }
 
 /// Logical-point deadzone for pure-hover subpixel jitter while a viewport is actively scrolling
