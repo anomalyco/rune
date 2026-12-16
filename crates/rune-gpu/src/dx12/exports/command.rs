@@ -17,10 +17,13 @@ use crate::types::{
     TextureTransition, TextureUses,
 };
 
+use super::super::Dx12Error;
+use super::super::command::validate::{
+    extract_pass_timestamps, stage_pass_begin, validate_resource_state,
+};
 use super::super::command::{
     Dx12CommandBuffer, Dx12CommandEncoder, Dx12ComputePassDescriptor, Dx12QuerySet,
     Dx12RenderPassColorAttachment, Dx12RenderPassDepthStencilAttachment, Dx12RenderPassDescriptor,
-    validate_render_pass_views,
 };
 pub use super::descriptors::*;
 use super::resources::{
@@ -63,16 +66,16 @@ impl Hash for CommandEncoder {
     fn hash<H: Hasher>(&self, state: &mut H) { self.id.hash(state); }
 }
 
-pub(crate) fn map_buffer_uses(uses: BufferUses) -> D3D12_RESOURCE_STATES {
+pub(crate) fn map_buffer_uses(uses: BufferUses) -> Result<D3D12_RESOURCE_STATES, Dx12Error> {
     let mut state = super::super::map_buffer_state(uses);
     if uses.contains(BufferUses::QUERY_RESOLVE) {
         state |= D3D12_RESOURCE_STATE_COPY_DEST;
     }
-    state
+    validate_resource_state(state)
 }
 
-pub(crate) fn map_texture_uses(uses: TextureUses) -> D3D12_RESOURCE_STATES {
-    super::super::map_texture_state(uses)
+pub(crate) fn map_texture_uses(uses: TextureUses) -> Result<D3D12_RESOURCE_STATES, Dx12Error> {
+    validate_resource_state(super::super::map_texture_state(uses))
 }
 
 impl CommandEncoder {
@@ -279,37 +282,41 @@ impl CommandEncoder {
     ) {
         let bufs: Vec<_> = buffer_transitions.collect();
         let texs: Vec<_> = texture_transitions.collect();
+        let hub = &self.hub;
         self.with_enc(|enc| {
-            for bt in bufs {
-                if let Some(raw) = &bt.buffer.raw {
-                    enc.queue_buffer_transition(raw, map_buffer_uses(bt.state));
-                }
-            }
-            for tt in texs {
-                if let Some(raw) = &tt.texture.raw {
-                    let target = map_texture_uses(tt.state);
-                    match tt.selector {
-                        Some(sel) => {
-                            let layers = sel.layers.start.min(raw.array_layer_count)
-                                ..sel.layers.end.min(raw.array_layer_count);
-                            let mips = sel.mips.start.min(raw.mip_level_count)
-                                ..sel.mips.end.min(raw.mip_level_count);
-                            let planes = if raw.plane_slice == 0 {
-                                0..raw.plane_count()
-                            } else {
-                                raw.plane_slice..raw.plane_slice.saturating_add(1)
-                            };
-                            for layer in layers {
-                                for mip in mips.clone() {
-                                    for plane in planes.clone() {
-                                        let sub = raw.calc_subresource_plane(mip, layer, plane);
-                                        enc.queue_texture_subresource(raw, sub, target);
-                                    }
+            let Ok(buf_targets) = bufs.iter()
+                .filter_map(|bt| bt.buffer.raw.as_ref().map(|r| map_buffer_uses(bt.state).map(|s| (r, s))))
+                .collect::<Result<Vec<_>, _>>()
+                .inspect_err(|err| report_dx12_error(hub, err))
+            else { return };
+            let Ok(tex_targets) = texs.iter()
+                .filter_map(|tt| tt.texture.raw.as_ref().map(|r| map_texture_uses(tt.state).map(|s| (r, &tt.selector, s))))
+                .collect::<Result<Vec<_>, _>>()
+                .inspect_err(|err| report_dx12_error(hub, err))
+            else { return };
+            for (raw, target) in buf_targets { enc.queue_buffer_transition(raw, target); }
+            for (raw, selector, target) in tex_targets {
+                match selector {
+                    Some(sel) => {
+                        let layers = sel.layers.start.min(raw.array_layer_count)
+                            ..sel.layers.end.min(raw.array_layer_count);
+                        let mips = sel.mips.start.min(raw.mip_level_count)
+                            ..sel.mips.end.min(raw.mip_level_count);
+                        let planes = if raw.plane_slice == 0 {
+                            0..raw.plane_count()
+                        } else {
+                            raw.plane_slice..raw.plane_slice.saturating_add(1)
+                        };
+                        for layer in layers {
+                            for mip in mips.clone() {
+                                for plane in planes.clone() {
+                                    let sub = raw.calc_subresource_plane(mip, layer, plane);
+                                    enc.queue_texture_subresource(raw, sub, target);
                                 }
                             }
                         }
-                        None => enc.queue_texture_transition(raw, target),
                     }
+                    None => enc.queue_texture_transition(raw, target),
                 }
             }
         });
@@ -382,23 +389,18 @@ impl CommandEncoder {
             color_attachments: &color_atts,
             depth_stencil_attachment: ds_att,
         };
-        if let Err(err) = validate_render_pass_views(&raw_desc) {
-            self.active_pass.store(false, Ordering::Release);
-            report_dx12_error(&hub, &err);
-            return RenderPass::invalid(Arc::clone(&self.enc), hub);
-        }
-        if let Some(ts) = &desc.timestamp_writes {
-            if let (Some(qs), Some(idx)) = (&ts.query_set.raw, ts.beginning_of_pass_write_index) {
-                if let Err(err) = enc.write_timestamp(qs, idx) {
-                    report_dx12_error(&hub, &err);
-                }
+        let ts_spec = desc.timestamp_writes.as_ref().and_then(|ts| {
+            ts.query_set.raw.as_ref().map(|qs| (qs, ts.beginning_of_pass_write_index, ts.end_of_pass_write_index))
+        });
+        let (begin_ts, end_ts) = match extract_pass_timestamps(ts_spec) {
+            Ok(v) => v,
+            Err(err) => {
+                self.active_pass.store(false, Ordering::Release);
+                report_dx12_error(&hub, &err);
+                return RenderPass::invalid(Arc::clone(&self.enc), hub);
             }
-        }
-        let end_ts = desc
-            .timestamp_writes
-            .as_ref()
-            .and_then(|ts| ts.query_set.raw.clone().zip(ts.end_of_pass_write_index));
-        match enc.begin_render_pass(&raw_desc) {
+        };
+        match enc.begin_render_pass_with_timestamp(&raw_desc, begin_ts) {
             Ok(mut pass) => {
                 let resolves = core::mem::take(&mut pass.resolves);
                 core::mem::forget(pass);
@@ -438,31 +440,32 @@ impl CommandEncoder {
             self.active_pass.store(false, Ordering::Release);
             return ComputePass::invalid(Arc::clone(&self.enc), hub);
         };
-        if let Some(ts) = &desc.timestamp_writes {
-            if let (Some(qs), Some(idx)) = (&ts.query_set.raw, ts.beginning_of_pass_write_index) {
-                if let Err(err) = enc.write_timestamp(qs, idx) {
-                    report_dx12_error(&hub, &err);
-                }
+        let ts_spec = desc.timestamp_writes.as_ref().and_then(|ts| {
+            ts.query_set.raw.as_ref().map(|qs| (qs, ts.beginning_of_pass_write_index, ts.end_of_pass_write_index))
+        });
+        let (begin_ts, end_ts) = match extract_pass_timestamps(ts_spec) {
+            Ok(v) => v,
+            Err(err) => {
+                self.active_pass.store(false, Ordering::Release);
+                report_dx12_error(&hub, &err);
+                return ComputePass::invalid(Arc::clone(&self.enc), hub);
             }
-        }
-        let end_ts = desc
-            .timestamp_writes
-            .as_ref()
-            .and_then(|ts| ts.query_set.raw.clone().zip(ts.end_of_pass_write_index));
-        match enc.begin_compute_pass(&Dx12ComputePassDescriptor { label: desc.label }) {
-            Ok(pass) => {
-                core::mem::forget(pass);
-                ComputePass {
-                    enc: Arc::clone(&self.enc),
-                    active_pass: Some(Arc::clone(&self.active_pass)),
-                    hub,
-                    active: true,
-                    uav_resources: Vec::new(),
-                    had_dispatch: false,
-                    end_ts,
-                    _marker: PhantomData,
-                }
-            }
+        };
+        match stage_pass_begin(
+            enc,
+            |e| e.begin_compute_pass(&Dx12ComputePassDescriptor { label: desc.label }).map(core::mem::forget),
+            |e| begin_ts.map_or(Ok(()), |(qs, idx)| e.write_timestamp(qs, idx)),
+        ) {
+            Ok(()) => ComputePass {
+                enc: Arc::clone(&self.enc),
+                active_pass: Some(Arc::clone(&self.active_pass)),
+                hub,
+                active: true,
+                uav_resources: Vec::new(),
+                had_dispatch: false,
+                end_ts,
+                _marker: PhantomData,
+            },
             Err(err) => {
                 self.active_pass.store(false, Ordering::Release);
                 report_dx12_error(&hub, &err);

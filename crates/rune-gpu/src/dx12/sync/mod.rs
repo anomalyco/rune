@@ -727,6 +727,7 @@ impl Dx12Queue {
 
             let serial = self.sync.fence.next_serial();
             for cb in &submitted_buffers {
+                cb.retained.commit_query_writes();
                 for buf in &cb.retained.buffers {
                     buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
                 }

@@ -10,7 +10,7 @@ use std::ptr;
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT, DxWrapper};
 
-use super::Dx12CommandEncoder;
+use super::{Dx12CommandEncoder, validate};
 use crate::dx12::upload::{
     BufferTextureCopyPlan, Dx12Buffer, Dx12Texture, ResolvedTextureCopyPlane, VolumeCopyPlan,
     is_full_subresource_slice, plan_buffer_texture_copy, resolve_dx12_texture_copy,
@@ -622,15 +622,13 @@ impl Dx12CommandEncoder {
                 "copy_texture_to_texture multi-planar origin and size must align to 2x2".into(),
             ));
         }
-        let requires_full = src_full || dst_full;
-        if requires_full
-            && (!is_full_subresource_slice(src.dimension, src_ext, src_origin, size)
-                || !is_full_subresource_slice(dst.dimension, dst_ext, dst_origin, size))
-        {
-            return Err(Dx12Error::InvalidArgument(
-                "copy_texture_to_texture depth-stencil copy must cover the full subresource".into(),
-            ));
-        }
+        let ds_full = src_full || dst_full;
+        let requires_full = ds_full || src.sample_count > 1;
+        validate::validate_msaa_and_full_copy(
+            src.sample_count, ds_full,
+            src.dimension, src_ext, src_origin,
+            dst.dimension, dst_ext, dst_origin, size,
+        )?;
         if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
             return Ok(());
         }
@@ -663,6 +661,7 @@ impl Dx12CommandEncoder {
             ));
         }
         let subrects = dst.take_copy_subrects();
+        validate::validate_copy_subrects(src.sample_count, &subrects)?;
         for layer in src_layers.clone() {
             self.record_subresource_use(src, src_mip, layer)?;
         }

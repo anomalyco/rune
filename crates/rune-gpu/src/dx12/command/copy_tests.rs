@@ -460,46 +460,278 @@ fn query_validators_enforce_counts_types_ranges_and_destination_rules() {
 }
 
 #[test]
-fn map_buffer_and_texture_uses_preserve_combined_states_and_query_resolve() {
+fn map_buffer_and_texture_uses_preserve_read_states_and_reject_combined_writes() {
+    use crate::dx12::command::validate::validate_resource_state;
     use crate::dx12::exports::command::{map_buffer_uses, map_texture_uses};
     use crate::types::{BufferUses, TextureUses};
 
     let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
         | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    assert_eq!(map_buffer_uses(BufferUses::empty()), D3D12_RESOURCE_STATE_COMMON);
-    assert_eq!(map_buffer_uses(BufferUses::QUERY_RESOLVE), D3D12_RESOURCE_STATE_COPY_DEST);
-    assert_eq!(map_buffer_uses(BufferUses::STORAGE_READ_ONLY), srv);
+    assert_eq!(map_buffer_uses(BufferUses::empty()).unwrap(), D3D12_RESOURCE_STATE_COMMON);
+    assert_eq!(map_buffer_uses(BufferUses::QUERY_RESOLVE).unwrap(), D3D12_RESOURCE_STATE_COPY_DEST);
     assert_eq!(
-        map_buffer_uses(BufferUses::STORAGE_READ_WRITE),
+        map_buffer_uses(BufferUses::COPY_DST | BufferUses::QUERY_RESOLVE).unwrap(),
+        D3D12_RESOURCE_STATE_COPY_DEST
+    );
+    assert_eq!(map_buffer_uses(BufferUses::STORAGE_READ_ONLY).unwrap(), srv);
+    assert_eq!(
+        map_buffer_uses(BufferUses::STORAGE_READ_WRITE).unwrap(),
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS
     );
     assert_eq!(
         map_buffer_uses(
             BufferUses::VERTEX | BufferUses::INDEX | BufferUses::INDIRECT | BufferUses::COPY_SRC
-        ),
+        )
+        .unwrap(),
         D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
             | D3D12_RESOURCE_STATE_INDEX_BUFFER
             | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
             | D3D12_RESOURCE_STATE_COPY_SOURCE
     );
+    for bad in [
+        BufferUses::COPY_DST | BufferUses::COPY_SRC,
+        BufferUses::QUERY_RESOLVE | BufferUses::COPY_SRC,
+        BufferUses::QUERY_RESOLVE | BufferUses::STORAGE_READ_WRITE,
+        BufferUses::COPY_DST | BufferUses::STORAGE_READ_WRITE,
+        BufferUses::STORAGE_READ_WRITE | BufferUses::STORAGE_READ_ONLY,
+        BufferUses::STORAGE_READ_WRITE | BufferUses::VERTEX,
+    ] {
+        assert!(
+            matches!(map_buffer_uses(bad), Err(Dx12Error::InvalidArgument(_))),
+            "expected invalid buffer state for {:#x}", bad.bits()
+        );
+    }
 
-    assert_eq!(map_texture_uses(TextureUses::empty()), D3D12_RESOURCE_STATE_COMMON);
-    assert_eq!(map_texture_uses(TextureUses::COLOR_TARGET), D3D12_RESOURCE_STATE_RENDER_TARGET);
-    assert_eq!(map_texture_uses(TextureUses::DEPTH_STENCIL_READ), D3D12_RESOURCE_STATE_DEPTH_READ);
+    assert_eq!(map_texture_uses(TextureUses::empty()).unwrap(), D3D12_RESOURCE_STATE_COMMON);
     assert_eq!(
-        map_texture_uses(TextureUses::DEPTH_STENCIL_WRITE | TextureUses::DEPTH_STENCIL_READ),
+        map_texture_uses(TextureUses::COLOR_TARGET).unwrap(),
+        D3D12_RESOURCE_STATE_RENDER_TARGET
+    );
+    assert_eq!(
+        map_texture_uses(TextureUses::DEPTH_STENCIL_READ).unwrap(),
+        D3D12_RESOURCE_STATE_DEPTH_READ
+    );
+    assert_eq!(
+        map_texture_uses(TextureUses::DEPTH_STENCIL_WRITE | TextureUses::DEPTH_STENCIL_READ).unwrap(),
         D3D12_RESOURCE_STATE_DEPTH_WRITE
     );
     assert_eq!(
-        map_texture_uses(TextureUses::STORAGE_READ_ONLY),
+        map_texture_uses(TextureUses::STORAGE_READ_ONLY).unwrap(),
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS
     );
     assert_eq!(
-        map_texture_uses(TextureUses::RESOURCE | TextureUses::COPY_SRC),
-        srv | D3D12_RESOURCE_STATE_COPY_SOURCE
+        map_texture_uses(TextureUses::RESOURCE | TextureUses::COPY_SRC | TextureUses::DEPTH_STENCIL_READ)
+            .unwrap(),
+        srv | D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_DEPTH_READ
     );
-    assert_eq!(map_texture_uses(TextureUses::COPY_DST), D3D12_RESOURCE_STATE_COPY_DEST);
-    assert_eq!(map_texture_uses(TextureUses::PRESENT), D3D12_RESOURCE_STATE_PRESENT);
+    assert_eq!(map_texture_uses(TextureUses::COPY_DST).unwrap(), D3D12_RESOURCE_STATE_COPY_DEST);
+    assert_eq!(map_texture_uses(TextureUses::PRESENT).unwrap(), D3D12_RESOURCE_STATE_PRESENT);
+    for bad in [
+        TextureUses::COPY_DST | TextureUses::COPY_SRC,
+        TextureUses::COLOR_TARGET | TextureUses::RESOURCE,
+        TextureUses::COLOR_TARGET | TextureUses::COPY_DST,
+        TextureUses::STORAGE_READ_ONLY | TextureUses::RESOURCE,
+        TextureUses::STORAGE_READ_WRITE | TextureUses::COPY_SRC,
+        TextureUses::DEPTH_STENCIL_WRITE | TextureUses::RESOURCE,
+    ] {
+        assert!(
+            matches!(map_texture_uses(bad), Err(Dx12Error::InvalidArgument(_))),
+            "expected invalid texture state for {:#x}", bad.bits()
+        );
+    }
+
+    assert_eq!(
+        validate_resource_state(D3D12_RESOURCE_STATE_RESOLVE_DEST).unwrap(),
+        D3D12_RESOURCE_STATE_RESOLVE_DEST
+    );
+    assert_eq!(
+        validate_resource_state(D3D12_RESOURCE_STATE_GENERIC_READ).unwrap(),
+        D3D12_RESOURCE_STATE_GENERIC_READ
+    );
+    for raw in [
+        D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ,
+        D3D12_RESOURCE_STATE_RESOLVE_DEST | D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+        D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    ] {
+        assert!(
+            matches!(validate_resource_state(raw), Err(Dx12Error::InvalidArgument(_))),
+            "expected invalid raw state for {:#x}", raw.0
+        );
+    }
+}
+
+#[test]
+fn msaa_texture_copies_require_full_subresources_zero_offsets_and_no_dirty_rects() {
+    use crate::dx12::command::validate::{validate_copy_subrects, validate_msaa_and_full_copy};
+
+    let ext16 = Extent3d { width: 16, height: 12, depth_or_array_layers: 1 };
+    let ext16_arr = Extent3d { width: 16, height: 12, depth_or_array_layers: 4 };
+    let ext32 = Extent3d { width: 32, height: 12, depth_or_array_layers: 1 };
+    let partial = Extent3d { width: 8, height: 12, depth_or_array_layers: 1 };
+    let zero = Extent3d { width: 0, height: 0, depth_or_array_layers: 1 };
+    let z = Origin3d::ZERO;
+
+    assert!(validate_msaa_and_full_copy(4, false, Td::D2, ext16, z, Td::D2, ext16, z, ext16).is_ok());
+    assert!(validate_msaa_and_full_copy(
+        4, false, Td::D2, ext16_arr, Origin3d { x: 0, y: 0, z: 2 },
+        Td::D2, ext16_arr, Origin3d { x: 0, y: 0, z: 1 }, ext16,
+    ).is_ok());
+    assert!(validate_msaa_and_full_copy(1, false, Td::D2, ext16, Origin3d { x: 4, y: 0, z: 0 }, Td::D2, ext32, Origin3d { x: 8, y: 0, z: 0 }, partial).is_ok());
+
+    for (i, (samples, ds, s_ext, s_org, d_ext, d_org, sz)) in [
+        (4, false, ext16, z, ext16, z, partial),
+        (4, false, ext16, z, ext16, z, zero),
+        (4, false, ext16, Origin3d { x: 4, y: 0, z: 0 }, ext16, z, partial),
+        (4, false, ext16, Origin3d { x: 0, y: 2, z: 0 }, ext16, z, Extent3d { width: 16, height: 10, depth_or_array_layers: 1 }),
+        (4, false, ext16, z, ext16, Origin3d { x: 4, y: 0, z: 0 }, partial),
+        (4, false, ext16, z, ext32, z, ext16),
+        (4, false, ext32, z, ext16, z, ext16),
+        (1, true, ext16, z, ext16, z, partial),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            matches!(
+                validate_msaa_and_full_copy(samples, ds, Td::D2, s_ext, s_org, Td::D2, d_ext, d_org, sz),
+                Err(Dx12Error::InvalidArgument(_))
+            ),
+            "expected MSAA/full-copy rejection for case {i}"
+        );
+    }
+
+    assert!(validate_copy_subrects(1, &[[0, 0, 8, 8]]).is_ok());
+    assert!(validate_copy_subrects(4, &[]).is_ok());
+    assert!(matches!(validate_copy_subrects(4, &[[0, 0, 8, 8]]), Err(Dx12Error::InvalidArgument(_))));
+    assert!(matches!(validate_copy_subrects(2, &[[0, 0, 16, 12]]), Err(Dx12Error::InvalidArgument(_))));
+}
+
+#[test]
+fn query_write_tracking_rejects_unwritten_slots_and_commits_only_on_submit() {
+    use std::sync::Arc;
+    use crate::dx12::command::validate::{LocalQueryWrites, QueryWriteBits};
+
+    let shared = Arc::new(QueryWriteBits::new(130));
+    let mut enc1 = LocalQueryWrites::default();
+    assert!(enc1.validate_written(&shared, &(0..0)).is_ok());
+    assert!(matches!(enc1.validate_written(&shared, &(0..1)), Err(Dx12Error::InvalidArgument(_))));
+
+    // Abandoned encoder and unsubmitted command buffer writes stay invisible to shared state.
+    enc1.record_write(&shared, 0);
+    enc1.record_write(&shared, 63);
+    enc1.record_write(&shared, 64);
+    assert!(enc1.validate_written(&shared, &(63..65)).is_ok());
+    assert!(matches!(enc1.validate_written(&shared, &(0..2)), Err(Dx12Error::InvalidArgument(_))));
+    assert!(!shared.is_committed(0) && !shared.is_committed(63) && !shared.is_committed(64));
+
+    let mut pending = Vec::new();
+    enc1.drain_into(&mut pending);
+    drop(pending);
+    let mut enc2 = LocalQueryWrites::default();
+    assert!(matches!(enc2.validate_written(&shared, &(0..1)), Err(Dx12Error::InvalidArgument(_))));
+
+    // Submitted writes commit across 64-bit word boundaries and merge with later encoder writes.
+    enc2.record_write(&shared, 63);
+    enc2.record_write(&shared, 127);
+    let mut submitted = Vec::new();
+    enc2.drain_into(&mut submitted);
+    for w in &submitted {
+        w.commit();
+    }
+    let mut enc3 = LocalQueryWrites::default();
+    enc3.record_write(&shared, 64);
+    assert!(enc3.validate_written(&shared, &(63..65)).is_ok());
+    assert!(enc3.validate_written(&shared, &(127..128)).is_ok());
+    assert!(matches!(enc3.validate_written(&shared, &(127..129)), Err(Dx12Error::InvalidArgument(_))));
+}
+
+#[test]
+fn pass_timestamps_validate_and_emit_strictly_after_fallible_setup() {
+    use crate::dx12::command::validate::{stage_pass_begin, validate_pass_timestamps};
+    use crate::types::QueryType;
+
+    assert!(validate_pass_timestamps(QueryType::Timestamp, 4, Some(0), Some(1)).is_ok());
+    assert!(validate_pass_timestamps(QueryType::Timestamp, 4, Some(3), None).is_ok());
+    assert!(validate_pass_timestamps(QueryType::Timestamp, 4, None, Some(2)).is_ok());
+    assert!(validate_pass_timestamps(QueryType::Timestamp, 4, None, None).is_ok());
+    for (ty, cnt, b, e) in [
+        (QueryType::Occlusion, 4, Some(0), Some(1)),
+        (QueryType::Occlusion, 4, None, None),
+        (QueryType::Timestamp, 4, Some(4), Some(1)),
+        (QueryType::Timestamp, 4, Some(0), Some(4)),
+        (QueryType::Timestamp, 4, Some(2), Some(2)),
+    ] {
+        assert!(
+            matches!(validate_pass_timestamps(ty, cnt, b, e), Err(Dx12Error::InvalidArgument(_))),
+            "expected timestamp rejection for ({ty:?}, {cnt}, {b:?}, {e:?})"
+        );
+    }
+
+    let mut log = Vec::new();
+    let failed: Result<(), &str> = stage_pass_begin(
+        &mut log,
+        |l| {
+            l.push("setup");
+            Err("dsv alloc failed")
+        },
+        |l| {
+            l.push("stamp");
+            Ok(())
+        },
+    );
+    assert_eq!(failed, Err("dsv alloc failed"));
+    assert_eq!(log, ["setup"]);
+
+    let mut ok_log = Vec::new();
+    let ok: Result<u32, &str> = stage_pass_begin(
+        &mut ok_log,
+        |l| {
+            l.push("setup");
+            Ok(42)
+        },
+        |l| {
+            l.push("stamp");
+            Ok(())
+        },
+    );
+    assert_eq!(ok, Ok(42));
+    assert_eq!(ok_log, ["setup", "stamp"]);
+}
+
+#[test]
+fn render_pass_attachment_sample_counts_and_resolve_layer_counts_must_match() {
+    use crate::dx12::command::validate::{
+        validate_attachment_sample_count, validate_resolve_layer_counts,
+    };
+
+    let mut samples = None;
+    assert!(validate_attachment_sample_count(&mut samples, 4).is_ok());
+    assert!(validate_attachment_sample_count(&mut samples, 4).is_ok());
+    assert!(matches!(
+        validate_attachment_sample_count(&mut samples, 1),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+    assert_eq!(samples, Some(4));
+
+    let mut single = None;
+    assert!(validate_attachment_sample_count(&mut single, 1).is_ok());
+    assert!(matches!(
+        validate_attachment_sample_count(&mut single, 4),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+
+    for n in [1, 2, 4] {
+        assert!(validate_resolve_layer_counts(n, n).is_ok());
+    }
+    for (src, dst) in [(4, 2), (2, 4), (1, 2), (2, 1)] {
+        assert!(
+            matches!(validate_resolve_layer_counts(src, dst), Err(Dx12Error::InvalidArgument(_))),
+            "expected layer count mismatch rejection for ({src}, {dst})"
+        );
+    }
 }
 
 #[test]
