@@ -496,7 +496,7 @@ impl RuntimeCore {
             });
             drop(m);
             self.commit.state_unchanged = saved_unchanged;
-            warnings.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut warnings, |a, b| a < b);
             warnings
         }
     }

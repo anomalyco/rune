@@ -304,7 +304,7 @@ impl RuntimeCore {
         for s in &self.paint.keep.cycles.slots {
             s.push_rewind_nodes(&self.tree.nodes, &mut changed);
         }
-        changed.sort_unstable();
+        rune_core::sort::sort_usize(&mut changed);
         changed.dedup();
         self.motion.record_rewind_slot_deltas(self.clock, self.viewport, &self.tree.nodes, &self.paint, &changed, &mut deltas);
         self.paint.keep.cycles.rewind_changed = changed;

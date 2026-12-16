@@ -76,7 +76,7 @@ impl RuntimeCore {
         out.extend(self.motion.grows.iter().filter(|(_, g)| g.mask > 0.01).filter_map(|(&id, _)| {
             self.tree.node_by_id(id).map(|n| (n.path.to_string(), "mask", true))
         }));
-        out.sort();
+        rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
         out.dedup();
         out
     }
