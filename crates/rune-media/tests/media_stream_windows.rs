@@ -2,8 +2,12 @@
 //! memory is probed and played straight from its bytes, with no temporary file and accurate
 //! duration/state.
 
+mod common;
+
 #[cfg(not(target_os = "windows"))]
-fn main() {}
+fn main() {
+    let _ = common::should_run_test("media_stream_windows", false);
+}
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
@@ -17,6 +21,10 @@ fn main() {
     unsafe extern "system" {
         /// `CoInitializeEx(NULL, COINIT_MULTITHREADED)`, the apartment Media Foundation wants.
         fn CoInitializeEx(reserved: *const core::ffi::c_void, coinit: u32) -> i32;
+    }
+
+    if !common::should_run_test("media_stream_windows", true) {
+        return;
     }
 
     // SAFETY: the first COM initialisation on this process's main thread; Media Foundation uses
