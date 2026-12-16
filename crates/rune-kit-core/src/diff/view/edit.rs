@@ -13,7 +13,7 @@ use rune::{
 use super::marks::clamp_char_range;
 use super::rows::{MAX_SHAPED_LINE_BYTES, truncate_shaped_line};
 use super::spans::{LineSurface, layer, raw_byte_from_tabbed, tabbed};
-use super::{CODE_PAD, Cell, DiffHandlers, DiffView, View};
+use super::{CODE_PAD, Cell, DiffHandlers, DiffView, Look, View};
 use crate::diff::edit::Keyed;
 use crate::diff::state::DiffState;
 use crate::diff::{DiffMode, LineKind, LineRef, Side};
@@ -103,23 +103,9 @@ impl View {
     fn edit_code(&self, st: &DiffState, f: usize, c: &Cell<'_>, highlights: Vec<TextHighlight>, row_fill: Color) -> El {
         let l = &self.look;
         let Some(edit) = st.edit_field_ref() else { return col() };
-        let n = c.new.unwrap_or(0);
-        let syntax: Vec<(Range<usize>, Color)> = st
-            .highlights_for(f, Side::New, n, &edit.text)
-            .into_iter()
-            .filter_map(|(r, p)| clamp_char_range(&edit.text, r).map(|r| (r, l.syntax.paint(p))))
-            .collect();
-        let word = l.tints(c.kind).map(|t| t.word);
         // Word changes and paint highlights are byte ranges of the text the diff was built from.
         let same_text = c.text == edit.text;
-        let changes = if same_text { c.changes } else { &[] };
-        let surface = LineSurface {
-            line_fill: row_fill,
-            base_ink: l.text,
-            word_fill: word,
-            contrast_floor: l.text_floor,
-        };
-        let (line_ink, spans) = layer(edit.text.len(), &syntax, word.map_or(&[][..], |_| changes), surface);
+        let (line_ink, spans) = edit_spans(l, st, f, c, &edit.text, row_fill);
         let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
         let mut field = text_input(edit, l.font);
         if st.wraps() {
@@ -152,6 +138,36 @@ impl View {
         }
         box_el.child(self.bind.bind_field(field))
     }
+}
+
+pub(super) fn edit_spans(
+    l: &Look,
+    st: &DiffState,
+    f: usize,
+    c: &Cell<'_>,
+    text: &str,
+    row_fill: Color,
+) -> (Color, Vec<rune::Span>) {
+    let n = c.new.unwrap_or(0);
+    let syntax: Vec<(Range<usize>, Color)> = st
+        .highlights_for(f, Side::New, n, text)
+        .into_iter()
+        .filter_map(|(r, p)| clamp_char_range(text, r).map(|r| (r, l.syntax.paint(p))))
+        .collect();
+    let word = l.tints(c.kind).map(|t| t.word);
+    // Word changes and paint highlights are byte ranges of the text the diff was built from.
+    let changes: Vec<Range<usize>> = if c.text == text && word.is_some() {
+        c.changes.iter().filter_map(|r| clamp_char_range(text, r.clone())).collect()
+    } else {
+        Vec::new()
+    };
+    let surface = LineSurface {
+        line_fill: row_fill,
+        base_ink: l.text,
+        word_fill: word,
+        contrast_floor: l.text_floor,
+    };
+    layer(text.len(), &syntax, &changes, surface)
 }
 
 fn notify<S>(on_edit: &Option<EditFn<S>>, s: &mut S, f: usize, ev: DiffEdit, tx: &mut Tx) {
