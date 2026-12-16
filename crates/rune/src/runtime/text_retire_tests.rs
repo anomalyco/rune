@@ -13,11 +13,21 @@ use crate::{
 const INTER: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../assets/IBMPlexMono-Regular.ttf");
 
+fn pinned_text() -> crate::text::TextSystem {
+    let mut text = crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    text.set_respect_user_font_smoothing(false);
+    text
+}
+
 fn make_editor_doc(lines: usize) -> String {
     (0..lines)
         .map(|i| format!("line {i:04} incremental paragraph retirement body"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn make_short_editor_doc(lines: usize) -> String {
+    (0..lines).map(|i| format!("l{i:05}")).collect::<Vec<_>>().join("\n")
 }
 
 fn settle_all_text<S: 'static>(rt: &mut Runtime<S>) {
@@ -71,31 +81,40 @@ fn switch_view(s: &SwitchState, cx: &mut Cx<SwitchState>) -> El {
                         .viewport_text_fill(false)
                         .on_edit(|st: &mut SwitchState| &mut st.edit),
                 );
-            if s.animate_exit {
-                pane = pane.transition(Transition::opacity());
-            }
+            pane = pane.transition(if s.animate_exit {
+                Transition::opacity()
+            } else {
+                Transition::none()
+            });
             pane
         }
         Route::Home => col()
             .key("home-pane")
             .size(380.0, 240.0)
+            .transition(Transition::none())
             .child(text("Home").key("home-title").font(TextStyle::new(14.0, 400.0))),
     };
     col().key("root").size(400.0, 260.0).child(body)
 }
 
 fn setup_settled_editor(lines: usize, animate_exit: bool) -> Runtime<SwitchState> {
-    let mut rt = Runtime::new(
+    setup_settled_editor_doc(make_editor_doc(lines), lines, animate_exit)
+}
+
+fn setup_settled_editor_doc(doc: String, lines: usize, animate_exit: bool) -> Runtime<SwitchState> {
+    let mut rt = Runtime::with_text(
         SwitchState {
             route: Route::Editor,
-            edit: TextEdit::new(make_editor_doc(lines)),
+            edit: TextEdit::new(doc),
             animate_exit,
             time_scale: None,
         },
         switch_view,
         (400.0, 260.0),
         Env::new(true, 1.0),
+        pinned_text(),
     );
+    rt.set_system_reduced_motion(false);
     rt.frame(0.0);
     settle_all_text(&mut rt);
     // Advance text cache generation past the fill commit while the editor remains mounted
@@ -110,7 +129,7 @@ fn setup_settled_editor(lines: usize, animate_exit: bool) -> Runtime<SwitchState
 #[test]
 fn settled_editor_switch_to_home_enqueues_on_exit_and_drains_via_idle_build_skips() {
     let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
-    let mut rt = setup_settled_editor(3_000, true);
+    let mut rt = setup_settled_editor(12_000, true);
 
     // Switch away from the settled editor to static "Home".
     rt.update(|s, _| s.route = Route::Home);
@@ -130,7 +149,7 @@ fn settled_editor_switch_to_home_enqueues_on_exit_and_drains_via_idle_build_skip
     assert!(exit_frames > 5, "exit animation should run multiple frames before pruning");
     assert!(
         rt.core().text.retired_paragraph_records() > 0,
-        "exit-prune frame must enqueue without draining the entire 3,000-line layout"
+        "exit-prune frame must enqueue without draining the entire 12,000-line layout"
     );
     assert!(
         rt.core().text.recycled_layout_bytes() > 0,
@@ -202,7 +221,7 @@ fn switch_and_return_mid_exit_hits_cache_and_mid_drain_reuses_pool_strict() {
 
     // 2. Switch to Home, wait until exit finishes + 1 quiet drain frame (mid-drain), then return
     //    to Editor with `set_paint_keep_strict(true)`.
-    let mut rt_drain = setup_settled_editor(3_000, true);
+    let mut rt_drain = setup_settled_editor(12_000, true);
     rt_drain.set_paint_keep_strict(true);
     rt_drain.update(|s, _| s.route = Route::Home);
     let mut frames = 0usize;
@@ -249,6 +268,7 @@ fn shared_second_view_keeps_layout_pinned_until_last_viewer_closes() {
                 col()
                     .key("pane-a")
                     .size(380.0, 140.0)
+                    .transition(Transition::none())
                     .scroll(ScrollSpec { stick_bottom: false })
                     .child(
                         text_input(&s.edit, TextStyle::new(13.0, 400.0).mono().lh(18.0))
@@ -265,6 +285,7 @@ fn shared_second_view_keeps_layout_pinned_until_last_viewer_closes() {
                 col()
                     .key("pane-b")
                     .size(380.0, 140.0)
+                    .transition(Transition::none())
                     .scroll(ScrollSpec { stick_bottom: false })
                     .child(
                         text_input(&s.edit, TextStyle::new(13.0, 400.0).mono().lh(18.0))
@@ -280,7 +301,7 @@ fn shared_second_view_keeps_layout_pinned_until_last_viewer_closes() {
     }
 
     let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
-    let mut rt = Runtime::new(
+    let mut rt = Runtime::with_text(
         DualState {
             show_a: true,
             show_b: false,
@@ -289,7 +310,9 @@ fn shared_second_view_keeps_layout_pinned_until_last_viewer_closes() {
         dual_view,
         (400.0, 320.0),
         Env::new(true, 1.0),
+        pinned_text(),
     );
+    rt.set_system_reduced_motion(false);
     rt.frame(0.0);
     settle_all_text(&mut rt);
     rt.update(|s, _| s.show_b = true);
@@ -300,7 +323,10 @@ fn shared_second_view_keeps_layout_pinned_until_last_viewer_closes() {
     drop((pl_a, pl_b));
 
     // Close view A while view B remains mounted: layout stays pinned (no retirement).
-    rt.update(|s, _| s.show_a = false);
+    rt.update(|s, tx| {
+        s.show_a = false;
+        tx.instant();
+    });
     rt.frame(1.0 / 60.0);
     rt.core_mut().trim_after_view_close();
     assert!(
@@ -309,7 +335,10 @@ fn shared_second_view_keeps_layout_pinned_until_last_viewer_closes() {
     );
 
     // Close view B and trigger post-close cold trim: now unpinned -> retires incrementally.
-    rt.update(|s, _| s.show_b = false);
+    rt.update(|s, tx| {
+        s.show_b = false;
+        tx.instant();
+    });
     rt.frame(1.0 / 60.0);
     rt.core_mut().trim_after_view_close();
     assert!(
@@ -328,12 +357,13 @@ fn shared_second_view_keeps_layout_pinned_until_last_viewer_closes() {
 #[test]
 fn time_scale_zero_preserves_text_fill_and_drains_retired_paragraphs() {
     let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
-    let mut rt = setup_settled_editor(3_000, false);
+    let mut rt = setup_settled_editor(12_000, false);
 
     // Freeze animation time (`time_scale == 0.0`) and switch immediately to Home.
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.time_scale = Some(0.0);
         s.route = Route::Home;
+        tx.instant();
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.time_scale(), 0.0);
@@ -373,6 +403,7 @@ fn post_frame_cold_trim_enqueuing_retirement_arms_quiet_wakeup_without_dirtying_
     // Switch to Home and request post-frame cold trim; commit finishes settled (`!animating`).
     rt.update(|s, tx| {
         s.route = Route::Home;
+        tx.instant();
         tx.request_cold_trim();
     });
     rt.frame(1.0 / 60.0);
@@ -425,13 +456,16 @@ fn post_frame_cold_trim_enqueuing_retirement_arms_quiet_wakeup_without_dirtying_
 #[test]
 fn runtime_frame_with_commit_and_timer_substep_runs_single_retirement_slice_with_zero_fallback() {
     let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
-    let mut rt = setup_settled_editor(3_000, false);
+    // Use 8,000 short unique paragraphs: stays well under the 16 MiB protected SLRU cap while
+    // keeping enough records that a single 500 µs active slice cannot drain them all at once.
+    let mut rt = setup_settled_editor_doc(make_short_editor_doc(8_000), 8_000, false);
     // Promote into protected SLRU so post-frame ColdTrim enqueues with `stepped_in_frame == false`.
     rt.update(|s, _| s.time_scale = Some(1.0));
     rt.frame(1.0 / 60.0);
 
     rt.update(|s, tx| {
         s.route = Route::Home;
+        tx.instant();
         tx.request_cold_trim();
     });
     rt.frame(1.0 / 60.0);
@@ -449,7 +483,7 @@ fn runtime_frame_with_commit_and_timer_substep_runs_single_retirement_slice_with
     assert!(rt.stats.commits > commits_before, "frame must have committed and called end_commit");
     assert!(
         rt.core().text.has_retired_paragraphs(),
-        "single active slice must leave remaining records of 3,000-line layout queued"
+        "single active slice must leave remaining records of 8,000-line layout queued"
     );
     assert_eq!(
         rt.core().text.retired_slice_counts(),
