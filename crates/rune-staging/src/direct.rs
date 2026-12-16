@@ -97,6 +97,39 @@ pub(crate) fn checked_texture_write_layout(
     })
 }
 
+/// Validates format compatibility, block alignment, and mip-0 bounds for copying a non-empty
+/// `width × height` row band from `(0, src_y)` in `src` to `(0, dst_y)` in `dst`.
+pub(crate) fn checked_copy_texture_rows_geometry(
+    src_format: rune_gpu::TextureFormat,
+    dst_format: rune_gpu::TextureFormat,
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    src_y: u32,
+    dst_y: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    if src_format.remove_srgb_suffix() != dst_format.remove_srgb_suffix() {
+        return false;
+    }
+    let (bw, bh) = src_format.block_dimensions();
+    if bw == 0 || bh == 0 || dst_format.block_dimensions() != (bw, bh) {
+        return false;
+    }
+    if src_y % bh != 0 || dst_y % bh != 0 || width % bw != 0 || height % bh != 0 {
+        return false;
+    }
+    width <= src_width
+        && width <= dst_width
+        && src_y.checked_add(height).is_some_and(|end| end <= src_height)
+        && dst_y.checked_add(height).is_some_and(|end| end <= dst_height)
+}
+
 impl Inner {
     pub(crate) fn has_pending_texture(&self, texture: &rune_gpu::Texture) -> bool {
         self.recorded_textures.contains(texture)
@@ -232,12 +265,27 @@ impl Staging {
 
     /// Copies rows `0..rows` from `src` into `dst`, preferring the registered in-place shared
     /// texture copier when available and falling back to a staged GPU-to-GPU copy when `src`
-    /// supports `COPY_SRC`. Returns `false` when neither path is supported so callers can fall
-    /// back safely without triggering validation errors.
+    /// supports `COPY_SRC`. Returns `false` when the copy formats or block geometry are invalid,
+    /// or when neither path is supported, so callers can fall back safely without triggering
+    /// validation errors.
     pub fn try_copy_texture_rows(&self, src: &rune_gpu::Texture, dst: &rune_gpu::Texture, rows: u32) -> bool {
         let width = src.width().min(dst.width());
         let height = rows.min(src.height()).min(dst.height());
         if width == 0 || height == 0 { return true; }
+        if !checked_copy_texture_rows_geometry(
+            src.format(),
+            dst.format(),
+            src.width(),
+            src.height(),
+            dst.width(),
+            dst.height(),
+            0,
+            0,
+            width,
+            height,
+        ) {
+            return false;
+        }
         let has_copy_src = src.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
         if let Some(direct) = rune_gpu::direct::try_direct_copy_texture_rows() {
             let (has_pending, recorded_active) = if self.busy() {

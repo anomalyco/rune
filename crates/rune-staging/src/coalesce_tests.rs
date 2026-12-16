@@ -379,7 +379,10 @@ fn record_holds_active_chunks_across_max_pending_and_tracks_recorded_textures() 
 
 #[test]
 fn checked_texture_write_layout_handles_block_formats_and_padded_u32_overflow() {
-    use crate::direct::{TextureWriteLayout, checked_texture_rows_height, checked_texture_write_layout};
+    use crate::direct::{
+        TextureWriteLayout, checked_copy_texture_rows_geometry, checked_texture_rows_height,
+        checked_texture_write_layout,
+    };
     use rune_gpu::{AstcBlock, AstcChannel, COPY_BYTES_PER_ROW_ALIGNMENT, TextureFormat};
 
     // Zero dimensions and zero-sized textures are rejected.
@@ -447,6 +450,37 @@ fn checked_texture_write_layout_handles_block_formats_and_padded_u32_overflow() 
     assert_eq!(checked_texture_rows_height(TextureFormat::Bc1RgbaUnorm, 8, 16), Some(4));
     assert_eq!(checked_texture_rows_height(TextureFormat::Bc1RgbaUnorm, 8, 40), Some(8));
     assert_eq!(checked_texture_rows_height(TextureFormat::Bc1RgbaUnorm, 6, 32), None);
+
+    // Copy-row geometry rejects misaligned, zero-sized, out-of-bounds, and incompatible formats.
+    let bc1 = TextureFormat::Bc1RgbaUnorm;
+    for (src_fmt, dst_fmt, src_y, dst_y, w, h) in [
+        (bc1, bc1, 0, 0, 8, 1),
+        (bc1, bc1, 2, 0, 8, 4),
+        (bc1, bc1, 0, 2, 8, 4),
+        (bc1, bc1, 0, 0, 6, 4),
+        (bc1, bc1, 0, 0, 8, 0),
+        (bc1, bc1, 0, 0, 12, 4),
+        (bc1, bc1, u32::MAX - 3, 0, 8, 4),
+        (bc1, TextureFormat::Rgba8Unorm, 0, 0, 8, 4),
+    ] {
+        assert!(
+            !checked_copy_texture_rows_geometry(src_fmt, dst_fmt, 8, 8, 8, 8, src_y, dst_y, w, h),
+            "expected invalid copy geometry ({src_fmt:?} -> {dst_fmt:?}, {src_y}, {dst_y}, {w}, {h})",
+        );
+    }
+    assert!(checked_copy_texture_rows_geometry(bc1, bc1, 8, 8, 8, 8, 0, 0, 8, 4));
+    assert!(checked_copy_texture_rows_geometry(
+        bc1,
+        TextureFormat::Bc1RgbaUnormSrgb,
+        8,
+        8,
+        8,
+        8,
+        0,
+        4,
+        8,
+        4,
+    ));
 
     // BC7 (4x4 blocks, 16 bytes/block) when row_bytes is already 256-byte aligned.
     assert_eq!(
