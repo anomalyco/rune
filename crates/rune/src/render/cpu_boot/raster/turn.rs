@@ -37,7 +37,13 @@ pub(super) fn prerender_one(
     if w == 0 || h == 0 {
         return None;
     }
-    let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let bytes = (w as usize)
+        .checked_mul(h as usize)?
+        .checked_mul(4)
+        .filter(|&b| b <= isize::MAX as usize)?;
+    let mut px = Vec::new();
+    px.try_reserve_exact(bytes).ok()?;
+    px.resize(bytes, 0u8);
     let d = [-t[0] as f32, -t[1] as f32];
     let moved: Vec<Instance> = scene.instances[l.begin as usize + 1..l.end as usize]
         .iter()
@@ -46,7 +52,6 @@ pub(super) fn prerender_one(
     let layer_origin = [scene.origin[0] + t[0] as f32, scene.origin[1] + t[1] as f32];
     let part = scene.part_at(&moved, (w, h), l.begin + 1, layer_origin);
     let part_bins = Bins::of(&part);
-    let mut px = vec![0u8; bytes];
     let all: Vec<u32> = (0..part_bins.tile_count() as u32).collect();
     let ctx = RunScratch {
         cached: None,

@@ -263,13 +263,19 @@ fn turned_layer_handles_nan_or_overshoot_opacity_and_extreme_pivots_without_over
     let (atlas, images) = (Atlas::new(), ImageAtlas::default());
     let scene = Scene::new(&full, &atlas, &images, SIZE, CLEAR);
     let mut scratch = CpuEffectScratch::default();
-    let bad = [i32::MIN, 0, i32::MAX, 4];
-    let layer = Layer {
-        begin: 0, end: 2, show: Show::Render, bounds: bad, vis: bad, edges: bad,
-        additive: false, blend_mode: BlendMode::Normal, hole: [0.0; 4],
-        turn: Some(Turn { cs: [0.0, 1.0], pivot: [32.0, 32.0], target: bad }),
-        cache: None, cache_ref: None, cpu_effect: false,
-    };
-    assert!(super::prerender_one(&scene, layer, &Spawn(1), &Spawn(1), &mut scratch, None).is_none());
-    assert!(prerender_one_effect_layer(&scene, layer, &Spawn(1), &Spawn(1), &mut scratch, None).is_none());
+    for bad in [
+        [i32::MIN, 0, i32::MAX, 4],
+        [0, 0, i32::MAX, i32::MAX],
+        #[cfg(target_pointer_width = "32")]
+        [0, 0, 1 << 29, 1],
+    ] {
+        let layer = Layer {
+            begin: 0, end: 2, show: Show::Render, bounds: bad, vis: bad, edges: bad,
+            additive: false, blend_mode: BlendMode::Normal, hole: [0.0; 4],
+            turn: Some(Turn { cs: [0.0, 1.0], pivot: [32.0, 32.0], target: bad }),
+            cache: None, cache_ref: None, cpu_effect: false,
+        };
+        assert!(super::prerender_one(&scene, layer, &Spawn(1), &Spawn(1), &mut scratch, None).is_none());
+        assert!(prerender_one_effect_layer(&scene, layer, &Spawn(1), &Spawn(1), &mut scratch, None).is_none());
+    }
 }
