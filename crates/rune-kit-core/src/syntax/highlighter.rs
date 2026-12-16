@@ -348,7 +348,7 @@ fn last_builtin_provisional() -> bool {
 }
 
 #[inline]
-fn clear_builtin_provisional() {
+pub(in crate::syntax) fn clear_builtin_provisional() {
     #[cfg(feature = "syntax")]
     LEXERS.with_borrow_mut(|l| l.clear_last_provisional());
 }

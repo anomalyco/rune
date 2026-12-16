@@ -371,3 +371,37 @@ fn syntax_theme_with_weight_ignores_non_finite_values() {
     assert_eq!(base.with_weight(Syntax::Keyword, 0.0).weight(Syntax::Keyword), Some(1.0));
     assert_eq!(base.with_weight(Syntax::Keyword, 1500.0).weight(Syntax::Keyword), Some(1000.0));
 }
+
+#[cfg(feature = "syntax")]
+#[test]
+fn uncached_and_builtin_early_returns_clear_stale_provisional_flag() {
+    LEXERS.with_borrow_mut(Lexers::rest);
+    let huge_single_line = "a".repeat(MAX_SOURCE + 16);
+    let cases = [
+        (None, "let x = 1;"),
+        (Some("plain"), "let x = 1;"),
+        (Some("rust"), ""),
+        (Some("rust"), huge_single_line.as_str()),
+    ];
+
+    for (lang, code) in cases {
+        LEXERS.with_borrow_mut(|l| l.set_last_provisional_for_test(true));
+        assert!(Highlighter::last_builtin_provisional());
+        assert!(lex_builtin_uncached(lang, code).is_empty());
+        assert!(
+            !Highlighter::last_builtin_provisional(),
+            "lex_builtin_uncached({lang:?}) early return must clear stale provisional flag",
+        );
+
+        let bounded = coloured_prefix(code);
+        LEXERS.with_borrow_mut(|l| l.set_last_provisional_for_test(true));
+        assert!(Highlighter::last_builtin_provisional());
+        assert!(builtin_rc(lang, bounded).is_empty());
+        assert!(
+            !Highlighter::last_builtin_provisional(),
+            "builtin_rc({lang:?}) early return must clear stale provisional flag",
+        );
+    }
+
+    LEXERS.with_borrow_mut(Lexers::rest);
+}
