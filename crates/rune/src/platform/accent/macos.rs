@@ -1,13 +1,15 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, Sel};
-use objc2::{MainThreadMarker, class, msg_send, sel};
-use objc2_foundation::NSString;
+use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSThread};
+use rune_objc::{
+    AnyObject, BOOL, ConcreteBlock, NO, NSString, RcBlock, Sel, YES, class, from_objc_bool,
+    msg_send, sel,
+};
 
 use super::SystemAccent;
 use crate::Color;
@@ -49,7 +51,7 @@ pub(super) fn current() -> SystemAccent {
         }
         return accent;
     }
-    if MainThreadMarker::new().is_none() {
+    if !NSThread::is_main_thread() {
         return SystemAccent::DEFAULT;
     }
     ensure_watched();
@@ -82,14 +84,20 @@ fn read() -> SystemAccent {
 /// # Safety
 /// Must be called on the AppKit main thread with a valid `NSColorSpace` pointer (or null).
 unsafe fn resolve_selector(selector: Sel, space: *mut AnyObject) -> Option<Color> {
+    // SAFETY: caller guarantees the AppKit main thread; `selector` is a zero-arg `NSColor` class
+    // getter returning an autoreleased `NSColor *` or nil.
     let color: *mut AnyObject = unsafe { msg_send![class!(NSColor), performSelector: selector] };
     if color.is_null() || space.is_null() {
         return None;
     }
+    // SAFETY: `color` is a non-null `NSColor` and `space` is a non-null `NSColorSpace` pointer
+    // guaranteed valid by the caller.
     let srgb: *mut AnyObject = unsafe { msg_send![color, colorUsingColorSpace: space] };
     if srgb.is_null() {
         return None;
     }
+    // SAFETY: `srgb` is a non-null `NSColor` in the requested RGB color space, so all four RGBA
+    // `CGFloat` (`f64`) component getters are valid.
     let [r, g, b, a]: [f64; 4] = unsafe {
         [
             msg_send![srgb, redComponent],
@@ -127,16 +135,17 @@ fn resolve_all(appearance: &str, space: *mut AnyObject) -> [Option<Color>; 3] {
     // returning so `out` stays live for the duration of the call.
     unsafe {
         let name = NSString::from_str(appearance);
-        let appearance: *mut AnyObject = msg_send![class!(NSAppearance), appearanceNamed: &*name];
-        let draws: Bool = if appearance.is_null() {
-            Bool::NO
+        let appearance: *mut AnyObject =
+            msg_send![class!(NSAppearance), appearanceNamed: name.as_objc_ptr()];
+        let draws: BOOL = if appearance.is_null() {
+            NO
         } else {
             msg_send![appearance, respondsToSelector: sel!(performAsCurrentDrawingAppearance:)]
         };
-        if draws.as_bool() {
-            let block = block2::StackBlock::new(read);
-            let block: &block2::DynBlock<dyn Fn() + '_> = &block;
-            let _: () = msg_send![appearance, performAsCurrentDrawingAppearance: block];
+        if from_objc_bool(draws) {
+            let block = ConcreteBlock::new(read);
+            let (): () =
+                msg_send![appearance, performAsCurrentDrawingAppearance: block.as_ptr()];
         } else {
             read();
         }
@@ -148,10 +157,10 @@ fn ensure_watched() {
     thread_local! {
         static WATCHING: Cell<bool> = const { Cell::new(false) };
     }
-    if MainThreadMarker::new().is_none() || WATCHING.replace(true) {
+    if !NSThread::is_main_thread() || WATCHING.replace(true) {
         return;
     }
-    let block = block2::RcBlock::new(|_: *mut AnyObject| {
+    let block = RcBlock::new(|_: NonNull<NSNotification>| {
         store(read());
         // SAFETY: main thread (the observer has no queue, and AppKit posts this there);
         // `windows` is an NSArray of NSWindow, each with a content view or nil.
@@ -163,28 +172,21 @@ fn ensure_watched() {
                 let window: *mut AnyObject = msg_send![windows, objectAtIndex: i];
                 let view: *mut AnyObject = msg_send![window, contentView];
                 if !view.is_null() {
-                    let _: () = msg_send![view, setNeedsDisplay: Bool::YES];
+                    let (): () = msg_send![view, setNeedsDisplay: YES];
                 }
             }
         }
     });
-    // SAFETY: main thread; the observer lives for the process, so its token is leaked.
-    unsafe {
-        let center: Retained<AnyObject> = msg_send![class!(NSNotificationCenter), defaultCenter];
-        let name = NSString::from_str("NSSystemColorsDidChangeNotification");
-        let token: Option<Retained<AnyObject>> = msg_send![
-            &*center,
-            addObserverForName: &*name,
-            object: std::ptr::null::<AnyObject>(),
-            queue: std::ptr::null::<AnyObject>(),
-            usingBlock: &*block
-        ];
-        std::mem::forget(token);
-    }
+    let center = NSNotificationCenter::default_center();
+    let name = NSString::from_str("NSSystemColorsDidChangeNotification");
+    // SAFETY: main thread; `block` captures no state, and the observer lives for the process,
+    // so its retained token is intentionally leaked.
+    let token = unsafe { center.add_observer_for_name(Some(&name), None, None, &block) };
+    std::mem::forget(token);
 }
 
 pub(super) fn watch() {
-    if MainThreadMarker::new().is_none() {
+    if !NSThread::is_main_thread() {
         return;
     }
     ensure_watched();

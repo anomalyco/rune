@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+use std::ptr::NonNull;
 #[cfg(target_os = "macos")]
 use std::sync::{Arc, Weak};
 use std::sync::{
@@ -12,14 +13,11 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
-use block2::RcBlock;
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{MainThreadMarker, msg_send};
-use objc2_foundation::{
-    NSCurrentLocaleDidChangeNotification, NSNotificationName, NSString,
-    NSSystemClockDidChangeNotification,
+use rune_objc::foundation::{
+    NSCurrentLocaleDidChangeNotification, NSNotification, NSNotificationCenter, NSOperationQueue,
+    NSSystemClockDidChangeNotification, NSThread,
 };
+use rune_objc::{AnyObject, NSString, RcBlock, Retained, autoreleasepool, lookup_class, msg_send};
 #[cfg(target_os = "macos")]
 use winit::window::Window;
 
@@ -39,28 +37,32 @@ static WAKERS: Mutex<Vec<crate::Waker>> = Mutex::new(Vec::new());
 /// Reflects both the user's region default and the explicit System Settings / Settings "24-Hour
 /// Time" switch. Safe to call from any thread.
 fn read_apple_hour_cycle() -> Option<HourCycle> {
-    autoreleasepool(|_| {
-        let formatter_cls = AnyClass::get(c"NSDateFormatter")?;
-        let locale_cls = AnyClass::get(c"NSLocale")?;
+    autoreleasepool(|| {
+        let formatter_cls = lookup_class(c"NSDateFormatter")?;
+        let locale_cls = lookup_class(c"NSLocale")?;
         // SAFETY: `+[NSLocale autoupdatingCurrentLocale]` is a thread-safe Foundation class
-        // method returning an autoreleased `NSLocale`.
-        let locale: Option<Retained<AnyObject>> =
+        // method returning a `+0` autoreleased `NSLocale`, retained inside this pool.
+        let locale_raw: *mut AnyObject =
             unsafe { msg_send![locale_cls, autoupdatingCurrentLocale] };
-        let locale = locale?;
+        // SAFETY: `locale_raw` is null or a valid `NSLocale` returned by Foundation above.
+        let locale = unsafe { Retained::retain_raw(locale_raw) }?;
         let template = NSString::from_str("j");
         // SAFETY: `+[NSDateFormatter dateFormatFromTemplate:options:locale:]` takes
-        // `(NSString *, NSUInteger, NSLocale *)` and returns an autoreleased nullable `NSString *`;
-        // `Option<Retained<NSString>>` retains any non-nil result safely inside this pool.
-        let pattern: Option<Retained<NSString>> = unsafe {
+        // `(NSString *, NSUInteger, NSLocale *)` and returns an autoreleased nullable `NSString *`,
+        // copied to UTF-8 while inside this autorelease pool.
+        let pattern: *const AnyObject = unsafe {
             msg_send![
                 formatter_cls,
-                dateFormatFromTemplate: &*template,
+                dateFormatFromTemplate: template.as_objc_ptr(),
                 options: 0usize,
-                locale: &*locale
+                locale: locale.as_ptr()
             ]
         };
-        let pattern = pattern?;
-        let text = pattern.to_string();
+        if pattern.is_null() {
+            return None;
+        }
+        // SAFETY: `pattern` is a non-null autoreleased `NSString *` live in this pool.
+        let text = unsafe { NSString::read_ptr(pattern) };
         rune_core::hour_cycle::from_apple_format_template(&text)
     })
 }
@@ -110,49 +112,33 @@ fn refresh_and_notify() {
 }
 
 fn register_observer(
-    center: &AnyObject,
-    name: &NSNotificationName,
-    queue: *const AnyObject,
+    center: &NSNotificationCenter,
+    name: *const AnyObject,
+    queue: Option<&NSOperationQueue>,
 ) -> Option<Retained<AnyObject>> {
-    let block = RcBlock::new(|_: *mut AnyObject| {
+    // SAFETY: `name` is an immutable Foundation `NSNotificationName` extern static (`NSString *`).
+    let ns_name = unsafe { NSString::retain_ptr(name) }?;
+    let block = RcBlock::new(|_: NonNull<NSNotification>| {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(refresh_and_notify)).is_err() {
             eprintln!("rune: Apple hour-cycle notification callback panicked");
         }
     });
-    // SAFETY: `center` is a live `NSNotificationCenter`, `queue` is either null or a live
-    // `NSOperationQueue`, `name` is an immutable Foundation `NSNotificationName`, and
-    // `addObserverForName:object:queue:usingBlock:` copies `block` and returns a retained token.
-    unsafe {
-        msg_send![
-            center,
-            addObserverForName: name,
-            object: std::ptr::null::<AnyObject>(),
-            queue: queue,
-            usingBlock: &*block
-        ]
-    }
+    // SAFETY: `center` is a live `NSNotificationCenter`, `queue` is either `None` or a live
+    // `NSOperationQueue`, `ns_name` is an immutable Foundation notification name, and `block`
+    // captures no state and catches panics before unwinding across Objective-C.
+    Some(unsafe { center.add_observer_for_name(Some(&ns_name), None, queue, &block) })
 }
 
 fn ensure_observers() {
     thread_local! {
         static WATCHING: Cell<bool> = const { Cell::new(false) };
     }
-    if MainThreadMarker::new().is_none() || WATCHING.replace(true) {
+    if !NSThread::is_main_thread() || WATCHING.replace(true) {
         return;
     }
-    let center: Option<Retained<AnyObject>> = AnyClass::get(c"NSNotificationCenter").and_then(|cls| {
-        // SAFETY: `+[NSNotificationCenter defaultCenter]` is a Foundation process singleton.
-        unsafe { msg_send![cls, defaultCenter] }
-    });
-    if let Some(center) = center {
-        let main_queue: Option<Retained<AnyObject>> =
-            AnyClass::get(c"NSOperationQueue").and_then(|cls| {
-                // SAFETY: `+[NSOperationQueue mainQueue]` is a Foundation process singleton.
-                unsafe { msg_send![cls, mainQueue] }
-            });
-        let queue_ptr = main_queue
-            .as_deref()
-            .map_or(std::ptr::null(), std::ptr::from_ref);
+    if lookup_class(c"NSNotificationCenter").is_some() {
+        let center = NSNotificationCenter::default_center();
+        let main_queue = lookup_class(c"NSOperationQueue").map(|_| NSOperationQueue::main_queue());
         // SAFETY: Foundation exports immutable, process-lifetime `NSNotificationName` globals
         // whose runtime values (such as `kCFLocaleCurrentLocaleDidChangeNotification`) can differ
         // from their symbol names.
@@ -163,7 +149,7 @@ fn ensure_observers() {
             ]
         };
         for name in names {
-            if let Some(token) = register_observer(&center, name, queue_ptr) {
+            if let Some(token) = register_observer(&center, name, main_queue.as_deref()) {
                 std::mem::forget(token);
             }
         }

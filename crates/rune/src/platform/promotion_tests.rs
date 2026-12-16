@@ -425,7 +425,7 @@ fn promotion_state_machine_deduplicates_transitions_and_honors_unsupported() {
 fn promotion_native_source_uses_linked_common_modes_and_runtime_guards() {
     let src = concat!(include_str!("promotion.rs"), include_str!("promotion/native.rs"));
     assert!(
-        src.contains("static NSRunLoopCommonModes: &'static NSString;"),
+        src.contains("static NSRunLoopCommonModes: *const AnyObject;"),
         "promotion.rs must link Foundation's NSRunLoopCommonModes extern static"
     );
     assert!(
@@ -441,7 +441,7 @@ fn promotion_native_source_uses_linked_common_modes_and_runtime_guards() {
         assert!(!src.contains(forbidden), "promotion.rs must not contain {forbidden}");
     }
     assert!(
-        src.contains("respondsToSelector(sel!(displayLinkWithTarget:selector:))"),
+        src.contains("responds_to_selector(sel!(displayLinkWithTarget:selector:))"),
         "macOS < 14 requires runtime respondsToSelector: guard on NSView"
     );
     assert!(
@@ -618,11 +618,13 @@ fn unified_ca_display_link_source_guards() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_promotion_target_and_encoding_smoke() {
-    use objc2::encode::{Encode, Encoding};
-    assert_eq!(
-        FrameRateRange::ENCODING,
-        Encoding::Struct("CAFrameRateRange", &[f32::ENCODING, f32::ENCODING, f32::ENCODING]),
-    );
+    use std::mem::{align_of, offset_of, size_of};
+    use rune_objc::quartz_core::CAFrameRateRange;
+    assert_eq!(size_of::<FrameRateRange>(), size_of::<CAFrameRateRange>());
+    assert_eq!(align_of::<FrameRateRange>(), align_of::<CAFrameRateRange>());
+    assert_eq!(offset_of!(FrameRateRange, minimum), offset_of!(CAFrameRateRange, minimum));
+    assert_eq!(offset_of!(FrameRateRange, maximum), offset_of!(CAFrameRateRange, maximum));
+    assert_eq!(offset_of!(FrameRateRange, preferred), offset_of!(CAFrameRateRange, preferred));
     assert!(super::native::smoke_test_target());
     let mut hint = super::PromotionHint::default();
     hint.sync(None);
@@ -643,24 +645,66 @@ fn hz_period_ns_handles_valid_and_invalid_refresh_rates() {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod test_mocks {
+    use std::ffi::CStr;
     use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::{mem, ptr};
 
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, NSObject, Sel};
-    use objc2::{AnyThread, ClassType, DefinedClass, define_class, msg_send, sel};
-    use objc2_app_kit::NSView;
+    use rune_objc::{
+        AnyObject, BOOL, Class, ClassBuilder, Imp, Retained, Sel, class, from_objc_bool,
+        ivar_ptr_mut, msg_send, msg_send_super, register_once, sel,
+    };
 
     use super::FrameRateRange;
+
+    const IVAR: &CStr = c"_rune_mock_ivars";
+    const SET_PAUSED_ENC: &CStr = if cfg!(target_arch = "aarch64") { c"v@:B" } else { c"v@:c" };
 
     /// Thread-safe class-level check for `-[NSView displayLinkWithTarget:selector:]` (macOS 14+).
     pub(super) fn ns_view_instances_respond_to_display_link() -> bool {
         // SAFETY: `+instancesRespondToSelector:` is a thread-safe `NSObject` class method.
+        from_objc_bool(unsafe { msg_send![class!(NSView), instancesRespondToSelector: sel!(displayLinkWithTarget:selector:)] })
+    }
+
+    unsafe fn ivars_ref<'a, T>(this: *mut AnyObject) -> &'a T {
+        // SAFETY: `this` is a live mock instance with initialized `IVAR` pointing to a boxed `T`.
+        unsafe { &*(*ivar_ptr_mut::<*mut T>(this, IVAR).expect("mock ivar")) }
+    }
+
+    unsafe extern "C-unwind" fn dealloc_ivars<T>(this: *mut AnyObject, _cmd: Sel) {
+        // SAFETY: `this` is deallocating with no live callers; `IVAR` is null or a `Box::into_raw`
+        // pointer from `alloc_with_ivars`.
         unsafe {
-            msg_send![
-                NSView::class(),
-                instancesRespondToSelector: sel!(displayLinkWithTarget:selector:)
-            ]
+            if let Some(slot) = ivar_ptr_mut::<*mut T>(this, IVAR) {
+                let raw = ptr::replace(slot, ptr::null_mut());
+                if !raw.is_null() {
+                    drop(Box::from_raw(raw));
+                }
+            }
+            let (): () = msg_send_super![this, class!(NSObject), dealloc];
+        }
+    }
+
+    fn alloc_with_ivars<T>(cls: &'static Class, value: T) -> Retained<AnyObject> {
+        // SAFETY: `cls` is a registered `NSObject` subclass; `alloc` zero-initializes `IVAR`.
+        let raw: *mut AnyObject = unsafe {
+            let alloc: *mut AnyObject = msg_send![cls, alloc];
+            msg_send![alloc, init]
+        };
+        // SAFETY: `raw` is `+1` retained per the `init` method family.
+        let obj = unsafe { Retained::from_retained(raw) }.expect("mock alloc/init returned nil");
+        let boxed = Box::into_raw(Box::new(value));
+        // SAFETY: `obj` owns the unshared `IVAR` slot until returned.
+        unsafe { ptr::write(ivar_ptr_mut::<*mut T>(obj.as_ptr(), IVAR).expect("mock ivar"), boxed); }
+        obj
+    }
+
+    fn add_boxed_ivar<T>(b: &mut ClassBuilder) {
+        // SAFETY: `^v` encodes a raw pointer; `dealloc_ivars<T>` matches `void (*)(id, SEL)`.
+        unsafe {
+            assert!(b.add_ivar::<*mut T>(IVAR, c"^v"));
+            let imp = mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel), Imp>(dealloc_ivars::<T>);
+            assert!(b.add_method(sel!(dealloc), imp, c"v@:"));
         }
     }
 
@@ -686,139 +730,119 @@ mod test_mocks {
             self.duration_bits.store(duration.to_bits(), Ordering::SeqCst);
         }
 
-        pub(super) fn target_ptr(&self) -> *mut AnyObject {
-            self.retained_target.load(Ordering::SeqCst)
-        }
-
+        pub(super) fn target_ptr(&self) -> *mut AnyObject { self.retained_target.load(Ordering::SeqCst) }
         fn release_target(&self) {
-            let ptr = self.retained_target.swap(std::ptr::null_mut(), Ordering::SeqCst);
-            if !ptr.is_null() {
-                // SAFETY: `ptr` was stored from `Retained::into_raw` when retained.
-                drop(unsafe { Retained::from_raw(ptr) });
-            }
+            let raw = self.retained_target.swap(ptr::null_mut(), Ordering::SeqCst);
+            // SAFETY: `raw` is null or was stored from `Retained::into_raw` when retained.
+            drop(unsafe { Retained::from_retained(raw) });
         }
     }
+    impl Drop for MockLinkRecorder { fn drop(&mut self) { self.release_target(); } }
 
-    impl Drop for MockLinkRecorder {
-        fn drop(&mut self) {
-            self.release_target();
-        }
+    type MockLinkIvars = Arc<MockLinkRecorder>;
+    static MOCK_LINK_CLS: OnceLock<&'static Class> = OnceLock::new();
+    pub(super) struct MockDisplayLink;
+
+    unsafe fn link_rec<'a>(this: *mut AnyObject) -> &'a MockLinkRecorder {
+        // SAFETY: `this` is a live `RuneTestMockCaDisplayLink`.
+        unsafe { ivars_ref::<MockLinkIvars>(this) }
     }
-
-    pub(super) struct MockLinkIvars {
-        rec: Arc<MockLinkRecorder>,
+    unsafe extern "C-unwind" fn link_ts(this: *mut AnyObject, _: Sel) -> f64 {
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        f64::from_bits(unsafe { link_rec(this) }.timestamp_bits.load(Ordering::SeqCst))
     }
-
-    define_class!(
-        /// Thread-safe mock `CADisplayLink` exercising real Objective-C `CAFrameRateRange`,
-        /// `CFTimeInterval`, `paused`, strong target retain, and `invalidate` semantics.
-        #[unsafe(super(NSObject))]
-        #[name = "RuneTestMockCaDisplayLink"]
-        #[ivars = MockLinkIvars]
-        pub(super) struct MockDisplayLink;
-
-        impl MockDisplayLink {
-            #[unsafe(method(timestamp))]
-            fn timestamp(&self) -> f64 {
-                f64::from_bits(self.ivars().rec.timestamp_bits.load(Ordering::SeqCst))
-            }
-
-            #[unsafe(method(targetTimestamp))]
-            fn target_timestamp(&self) -> f64 {
-                f64::from_bits(self.ivars().rec.target_timestamp_bits.load(Ordering::SeqCst))
-            }
-
-            #[unsafe(method(duration))]
-            fn duration(&self) -> f64 {
-                f64::from_bits(self.ivars().rec.duration_bits.load(Ordering::SeqCst))
-            }
-
-            #[unsafe(method(setPaused:))]
-            fn set_paused(&self, paused: bool) {
-                crate::sync::lock_unpoisoned(&self.ivars().rec.paused_writes).push(paused);
-                crate::sync::lock_unpoisoned(&self.ivars().rec.ops).push(MockOp::Paused(paused));
-            }
-
-            #[unsafe(method(setPreferredFrameRateRange:))]
-            fn set_preferred_frame_rate_range(&self, range: FrameRateRange) {
-                crate::sync::lock_unpoisoned(&self.ivars().rec.range_writes).push(range);
-                crate::sync::lock_unpoisoned(&self.ivars().rec.ops).push(MockOp::Range(range));
-            }
-
-            #[unsafe(method(invalidate))]
-            fn invalidate(&self) {
-                self.ivars().rec.invalidations.fetch_add(1, Ordering::SeqCst);
-                self.ivars().rec.release_target();
-            }
-        }
-    );
+    unsafe extern "C-unwind" fn link_target_ts(this: *mut AnyObject, _: Sel) -> f64 {
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        f64::from_bits(unsafe { link_rec(this) }.target_timestamp_bits.load(Ordering::SeqCst))
+    }
+    unsafe extern "C-unwind" fn link_dur(this: *mut AnyObject, _: Sel) -> f64 {
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        f64::from_bits(unsafe { link_rec(this) }.duration_bits.load(Ordering::SeqCst))
+    }
+    unsafe extern "C-unwind" fn link_set_paused(this: *mut AnyObject, _: Sel, paused: BOOL) {
+        let paused = from_objc_bool(paused);
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        let rec = unsafe { link_rec(this) };
+        crate::sync::lock_unpoisoned(&rec.paused_writes).push(paused);
+        crate::sync::lock_unpoisoned(&rec.ops).push(MockOp::Paused(paused));
+    }
+    unsafe extern "C-unwind" fn link_set_range(this: *mut AnyObject, _: Sel, range: FrameRateRange) {
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        let rec = unsafe { link_rec(this) };
+        crate::sync::lock_unpoisoned(&rec.range_writes).push(range);
+        crate::sync::lock_unpoisoned(&rec.ops).push(MockOp::Range(range));
+    }
+    unsafe extern "C-unwind" fn link_invalidate(this: *mut AnyObject, _: Sel) {
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        let rec = unsafe { link_rec(this) };
+        rec.invalidations.fetch_add(1, Ordering::SeqCst);
+        rec.release_target();
+    }
 
     impl MockDisplayLink {
-        pub(super) fn new(rec: Arc<MockLinkRecorder>) -> Retained<Self> {
-            let this = Self::alloc().set_ivars(MockLinkIvars { rec });
-            // SAFETY: `NSObject`'s `-init` initializes a freshly allocated instance.
-            unsafe { msg_send![super(this), init] }
+        pub(super) fn new(rec: Arc<MockLinkRecorder>) -> Retained<AnyObject> {
+            let cls = register_once(&MOCK_LINK_CLS, class!(NSObject), c"RuneTestMockCaDisplayLink", |b| {
+                add_boxed_ivar::<MockLinkIvars>(b);
+                // SAFETY: each function pointer and encoding matches the corresponding `CADisplayLink` selector.
+                unsafe {
+                    assert!(b.add_method(sel!(timestamp), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> f64, Imp>(link_ts), c"d@:"));
+                    assert!(b.add_method(sel!(targetTimestamp), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> f64, Imp>(link_target_ts), c"d@:"));
+                    assert!(b.add_method(sel!(duration), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> f64, Imp>(link_dur), c"d@:"));
+                    assert!(b.add_method(sel!(setPaused:), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, BOOL), Imp>(link_set_paused), SET_PAUSED_ENC));
+                    assert!(b.add_method(sel!(setPreferredFrameRateRange:), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, FrameRateRange), Imp>(link_set_range), c"v@:{CAFrameRateRange=fff}"));
+                    assert!(b.add_method(sel!(invalidate), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel), Imp>(link_invalidate), c"v@:"));
+                }
+            });
+            alloc_with_ivars(cls, rec)
         }
     }
 
-    pub(super) struct MockViewIvars {
-        rec: Arc<MockLinkRecorder>,
-        return_nil: bool,
-    }
+    struct MockViewIvars { rec: Arc<MockLinkRecorder>, return_nil: bool }
+    static MOCK_VIEW_CLS: OnceLock<&'static Class> = OnceLock::new();
+    pub(super) struct MockViewSupported;
 
-    define_class!(
-        /// Mock view implementing macOS 14+ `-[NSView displayLinkWithTarget:selector:]`.
-        #[unsafe(super(NSObject))]
-        #[name = "RuneTestMockSupportedView"]
-        #[ivars = MockViewIvars]
-        pub(super) struct MockViewSupported;
-
-        impl MockViewSupported {
-            #[unsafe(method(displayLinkWithTarget:selector:))]
-            fn display_link(&self, target: *mut AnyObject, _sel: Sel) -> *mut AnyObject {
-                if self.ivars().return_nil {
-                    return std::ptr::null_mut();
+    unsafe extern "C-unwind" fn view_display_link(this: *mut AnyObject, _: Sel, target: *mut AnyObject, _sel: Sel) -> *mut AnyObject {
+        // SAFETY: `this` is a live `RuneTestMockSupportedView`.
+        let ivars = unsafe { ivars_ref::<MockViewIvars>(this) };
+        if ivars.return_nil { return ptr::null_mut(); }
+        let link = MockDisplayLink::new(Arc::clone(&ivars.rec));
+        if !target.is_null() {
+            // SAFETY: `target` is a live ObjC object passed by caller; simulate strong retain.
+            if let Some(retained) = unsafe { Retained::retain_raw(target) } {
+                let prev = ivars.rec.retained_target.swap(retained.into_raw(), Ordering::SeqCst);
+                if !prev.is_null() {
+                    // SAFETY: `prev` came from `Retained::into_raw`.
+                    drop(unsafe { Retained::from_retained(prev) });
                 }
-                let link = MockDisplayLink::new(Arc::clone(&self.ivars().rec));
-                if !target.is_null() {
-                    // SAFETY: `target` is a live ObjC object passed by caller; simulate
-                    // `CADisplayLink`'s strong retain on its target until `invalidate`.
-                    if let Some(retained) = unsafe { Retained::retain(target) } {
-                        let prev = self
-                            .ivars()
-                            .rec
-                            .retained_target
-                            .swap(Retained::into_raw(retained), Ordering::SeqCst);
-                        if !prev.is_null() {
-                            // SAFETY: `prev` came from `Retained::into_raw`.
-                            drop(unsafe { Retained::from_raw(prev) });
-                        }
-                    }
-                }
-                Retained::autorelease_return(link).cast::<AnyObject>()
             }
         }
-    );
+        link.autorelease()
+    }
 
     impl MockViewSupported {
-        pub(super) fn new(rec: Arc<MockLinkRecorder>, return_nil: bool) -> Retained<Self> {
-            let this = Self::alloc().set_ivars(MockViewIvars { rec, return_nil });
-            // SAFETY: `NSObject`'s `-init` initializes a freshly allocated instance.
-            unsafe { msg_send![super(this), init] }
+        pub(super) fn new(rec: Arc<MockLinkRecorder>, return_nil: bool) -> Retained<AnyObject> {
+            let cls = register_once(&MOCK_VIEW_CLS, class!(NSObject), c"RuneTestMockSupportedView", |b| {
+                add_boxed_ivar::<MockViewIvars>(b);
+                // SAFETY: matches `id (*)(id, SEL, id, SEL)` (`displayLinkWithTarget:selector:`).
+                unsafe {
+                    let imp = mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Sel) -> *mut AnyObject, Imp>(view_display_link);
+                    assert!(b.add_method(sel!(displayLinkWithTarget:selector:), imp, c"@@:@:"));
+                }
+            });
+            alloc_with_ivars(cls, MockViewIvars { rec, return_nil })
         }
     }
 
-    define_class!(
-        /// Mock view lacking `displayLinkWithTarget:selector:` (simulates macOS 12–13).
-        #[unsafe(super(NSObject))]
-        #[name = "RuneTestMockUnsupportedView"]
-        pub(super) struct MockViewUnsupported;
-    );
+    static MOCK_UNSUPPORTED_CLS: OnceLock<&'static Class> = OnceLock::new();
+    pub(super) struct MockViewUnsupported;
 
     impl MockViewUnsupported {
-        pub(super) fn new() -> Retained<Self> {
-            // SAFETY: `MockViewUnsupported` inherits directly from `NSObject` with no ivars.
-            unsafe { msg_send![Self::class(), new] }
+        pub(super) fn new() -> Retained<AnyObject> {
+            let cls = register_once(&MOCK_UNSUPPORTED_CLS, class!(NSObject), c"RuneTestMockUnsupportedView", |_| {});
+            // SAFETY: stateless `NSObject` subclass; `+new` returns a `+1` retained instance.
+            let raw: *mut AnyObject = unsafe { msg_send![cls, new] };
+            // SAFETY: `raw` is `+1` retained per the `new` method family.
+            unsafe { Retained::from_retained(raw) }.expect("mock unsupported view +new returned nil")
         }
     }
 }
@@ -838,26 +862,17 @@ fn macos_ca_display_link_availability_and_fallback_detection() {
     let media_now = super::current_media_time();
     assert!(media_now.is_finite() && media_now > 0.0, "CACurrentMediaTime must be positive");
 
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-
     // macOS 12-13 simulation: view without displayLinkWithTarget:selector: returns None -> CV fallback.
     let unsupported = MockViewUnsupported::new();
     // SAFETY: `unsupported` is a live NSObject subclass instance owned by this test.
-    let attached = unsafe {
-        let obj: &AnyObject = &*Retained::as_ptr(&unsupported).cast::<AnyObject>();
-        super::CaDisplayLink::attach_to_object(obj, None, 0, |_, _, _| {})
-    };
+    let attached = unsafe { super::CaDisplayLink::attach_to_object(&unsupported, None, 0, |_, _, _| {}) };
     assert!(attached.is_none(), "unsupported NSView must return None for CVDisplayLink fallback");
 
     // View whose displayLinkWithTarget:selector: returns nil also falls back cleanly to CVDisplayLink.
     let rec = Arc::new(MockLinkRecorder::default());
     let nil_view = MockViewSupported::new(rec, true);
     // SAFETY: `nil_view` is a live NSObject subclass instance owned by this test.
-    let attached_nil = unsafe {
-        let obj: &AnyObject = &*Retained::as_ptr(&nil_view).cast::<AnyObject>();
-        super::CaDisplayLink::attach_to_object(obj, None, 0, |_, _, _| {})
-    };
+    let attached_nil = unsafe { super::CaDisplayLink::attach_to_object(&nil_view, None, 0, |_, _, _| {}) };
     assert!(attached_nil.is_none(), "nil CADisplayLink must return None for CVDisplayLink fallback");
 }
 
@@ -867,15 +882,13 @@ fn macos_ca_display_link_availability_and_fallback_detection() {
 fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
-    use objc2::msg_send;
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::AnyObject;
+    use rune_objc::{AnyObject, Retained, autoreleasepool, msg_send};
     use test_mocks::{MockLinkRecorder, MockOp, MockViewSupported};
 
     let drop_probe = Arc::new(());
     let r120 = range(80.0, 120.0, 120.0);
 
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         let rec = Arc::new(MockLinkRecorder::default());
         let view = MockViewSupported::new(Arc::clone(&rec), false);
         let ticks = Arc::new(Mutex::new(Vec::<(f64, f64, f64)>::new()));
@@ -884,8 +897,7 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
 
         // SAFETY: `view` is a live mock NSObject responding to `displayLinkWithTarget:selector:`.
         let mut ca = unsafe {
-            let obj: &AnyObject = &*Retained::as_ptr(&view).cast::<AnyObject>();
-            super::CaDisplayLink::attach_to_object(obj, None, 0, move |ts, target, dur| {
+            super::CaDisplayLink::attach_to_object(&view, None, 0, move |ts, target, dur| {
                 let _keep = &probe_cb;
                 crate::sync::lock_unpoisoned(&ticks_cb).push((ts, target, dur));
             })
@@ -940,7 +952,7 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
         assert!(!target_ptr.is_null(), "mock CADisplayLink strongly retains target while live");
         // SAFETY: `target_ptr` is strongly retained by `rec` right now.
         let lingering: Retained<AnyObject> =
-            unsafe { Retained::retain(target_ptr) }.expect("retain target");
+            unsafe { Retained::retain_raw(target_ptr) }.expect("retain target");
 
         // Invalidate detaches once, releases mock link's strong retain, and suppresses later ops.
         ca.invalidate();

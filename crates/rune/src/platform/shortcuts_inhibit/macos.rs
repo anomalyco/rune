@@ -161,8 +161,9 @@ mod native {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use objc2::{MainThreadMarker, msg_send, rc::Retained};
-    use objc2_app_kit::{NSApplication, NSRunningApplication, NSView, NSWindow};
+    use rune_objc::app_kit::{NSApplication, NSRunningApplication, NSView, NSWindow};
+    use rune_objc::foundation::NSThread;
+    use rune_objc::{Retained, msg_send};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use super::{MacIntercepted, cg_flags_to_mods, classify_macos_shortcut};
@@ -234,15 +235,16 @@ mod native {
     }
 
     fn target_window_is_key(target_addr: usize) -> bool {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return false;
-        };
-        if !NSRunningApplication::currentApplication().isActive() {
+        if !NSThread::is_main_thread() {
             return false;
         }
-        let app = NSApplication::sharedApplication(mtm);
+        if !NSRunningApplication::current_application().is_active() {
+            return false;
+        }
+        // SAFETY: verified main thread above.
+        let app = unsafe { NSApplication::shared_application() };
         // SAFETY: main-thread query of `-[NSApplication keyWindow]`.
-        let key_window: *const NSWindow = unsafe { msg_send![&app, keyWindow] };
+        let key_window: *const NSWindow = unsafe { msg_send![&*app, keyWindow] };
         !key_window.is_null() && (key_window as usize) == target_addr
     }
 
@@ -364,7 +366,7 @@ mod native {
             if unsafe { AXIsProcessTrusted() } == 0 {
                 return Err(AcquireError::PermissionRequired);
             }
-            if MainThreadMarker::new().is_none() {
+            if !NSThread::is_main_thread() {
                 return Err(AcquireError::Unsupported);
             }
             let RawWindowHandle::AppKit(handle) = window
