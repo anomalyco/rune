@@ -42,21 +42,26 @@ mod native_rt {
 
     #[inline(always)]
     fn at(addr: i32, offset: u64) -> usize {
-        addr as u32 as usize + offset as usize
+        usize::try_from(offset)
+            .ok()
+            .and_then(|off| (addr as u32 as usize).checked_add(off))
+            .unwrap_or_else(|| trap())
     }
 
     /// `N` bytes of memory at `at`. Out of bounds traps: one cold call per access rather than an
     /// inlined panic with its own location, which would double the code's size.
     #[inline(always)]
     fn read<const N: usize>(mem: &[u8], at: usize) -> [u8; N] {
+        let end = at.checked_add(N).unwrap_or_else(|| trap());
         let mut b = [0u8; N];
-        b.copy_from_slice(mem.get(at..at + N).unwrap_or_else(|| trap()));
+        b.copy_from_slice(mem.get(at..end).unwrap_or_else(|| trap()));
         b
     }
 
     #[inline(always)]
     fn write<const N: usize>(mem: &mut [u8], at: usize, v: [u8; N]) {
-        mem.get_mut(at..at + N)
+        let end = at.checked_add(N).unwrap_or_else(|| trap());
+        mem.get_mut(at..end)
             .unwrap_or_else(|| trap())
             .copy_from_slice(&v);
     }
@@ -151,16 +156,19 @@ mod native_rt {
 
         pub fn copy(&mut self, dst: i32, src: i32, n: i32) {
             let (d, s, n) = (dst as u32 as usize, src as u32 as usize, n as u32 as usize);
-            if d.max(s) + n > self.mem.len() {
+            let d_end = d.checked_add(n).unwrap_or_else(|| trap());
+            let s_end = s.checked_add(n).unwrap_or_else(|| trap());
+            if d_end > self.mem.len() || s_end > self.mem.len() {
                 trap();
             }
-            self.mem.copy_within(s..s + n, d);
+            self.mem.copy_within(s..s_end, d);
         }
 
         pub fn fill(&mut self, dst: i32, v: i32, n: i32) {
             let (d, n) = (dst as u32 as usize, n as u32 as usize);
+            let end = d.checked_add(n).unwrap_or_else(|| trap());
             self.mem
-                .get_mut(d..d + n)
+                .get_mut(d..end)
                 .unwrap_or_else(|| trap())
                 .fill(v as u8);
         }
@@ -230,16 +238,32 @@ mod native_rt {
         }
 
         pub(crate) fn highlight_records(&mut self, lang: crate::Lang, src: &str) -> &[u8] {
+            if lang.0 == 0 || (lang.0 as usize) >= crate::langs::NAMES.len() {
+                trap();
+            }
             let len = src.len();
-            let need = (1 + (len + crate::SLACK).div_ceil(PAGE)) * PAGE;
+            let len_u32 = u32::try_from(len).unwrap_or_else(|_| trap());
+            let max_pages = MAX_PAGES.min(isize::MAX as usize / PAGE);
+            let pages = len
+                .checked_add(crate::SLACK)
+                .and_then(|n| n.div_ceil(PAGE).checked_add(1))
+                .unwrap_or_else(|| trap());
+            if pages > max_pages {
+                trap();
+            }
+            let need = pages.checked_mul(PAGE).unwrap_or_else(|| trap());
             if self.mem.len() < need {
+                let extra = need - self.mem.len();
+                if self.mem.try_reserve_exact(extra).is_err() {
+                    trap();
+                }
                 self.mem.resize(need, 0);
             }
             self.mem[crate::INPUT..crate::INPUT + len].copy_from_slice(src.as_bytes());
             self.mem[crate::INPUT + len] = 0;
             self.mem[0] = lang.0;
             self.mem[1] = crate::RECORDS;
-            self.mem[2..6].copy_from_slice(&(len as u32).to_le_bytes());
+            self.mem[2..6].copy_from_slice(&len_u32.to_le_bytes());
             self.highlight();
             let word = |at: usize| {
                 u32::from_le_bytes([

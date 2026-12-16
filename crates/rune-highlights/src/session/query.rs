@@ -363,7 +363,7 @@ pub(super) fn live_line_str(wasm: &mut Wasm, line: usize) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
-pub(super) fn decode_line_tokens(
+pub(crate) fn decode_line_tokens(
     out: &mut Vec<(Range<usize>, Token)>,
     line_text: &str,
     utf16_len: usize,
@@ -378,7 +378,8 @@ pub(super) fn decode_line_tokens(
             out.reserve(tok_bytes.len() / 8);
             for chunk in tok_bytes.as_chunks::<8>().0 {
                 let end = (u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize)
-                    .min(len);
+                    .min(len)
+                    .max(start);
                 let ty = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
                 if ty != 0 && end > start && (ty as usize) < Token::COUNT {
                     out.push((start..end, Token(ty as u8)));
@@ -389,7 +390,7 @@ pub(super) fn decode_line_tokens(
             out.reserve(tok_bytes.len() / 4);
             for chunk in tok_bytes.as_chunks::<4>().0 {
                 let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let end = ((word & 0x00ff_ffff) as usize).min(len);
+                let end = ((word & 0x00ff_ffff) as usize).min(len).max(start);
                 let ty = word >> 24;
                 if ty != 0 && end > start && (ty as usize) < Token::COUNT {
                     out.push((start..end, Token(ty as u8)));
@@ -405,7 +406,7 @@ pub(super) fn decode_line_tokens(
         for chunk in tok_bytes.as_chunks::<8>().0 {
             let end_u16 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
             let ty = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            let end = cursor.byte_at(end_u16);
+            let end = cursor.byte_at(end_u16).max(start);
             if ty != 0 && end > start && (ty as usize) < Token::COUNT {
                 out.push((start..end, Token(ty as u8)));
             }
@@ -417,11 +418,25 @@ pub(super) fn decode_line_tokens(
             let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let end_u16 = (word & 0x00ff_ffff) as usize;
             let ty = word >> 24;
-            let end = cursor.byte_at(end_u16);
+            let end = cursor.byte_at(end_u16).max(start);
             if ty != 0 && end > start && (ty as usize) < Token::COUNT {
                 out.push((start..end, Token(ty as u8)));
             }
             start = end;
         }
+    }
+}
+
+#[cfg(test)]
+impl HighlightSession {
+    // Exposes decode_line_tokens to crate-root unit tests while keeping session::query private.
+    pub(crate) fn decode_line_tokens_for_test(
+        out: &mut Vec<(Range<usize>, Token)>,
+        line_text: &str,
+        utf16_len: usize,
+        tok_bytes: &[u8],
+        wide: bool,
+    ) {
+        decode_line_tokens(out, line_text, utf16_len, tok_bytes, wide);
     }
 }
