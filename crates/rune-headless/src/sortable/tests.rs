@@ -489,7 +489,6 @@ fn keyboard_cross_group_move_skips_locked_restores_origin_and_uses_custom_announ
         SortableAnnouncement::Cancelled { label, group, position, total, .. } => {
             format!("CANCEL:{label}:{}:{position}/{total}", group.unwrap_or("-"))
         }
-        _ => String::new(),
     });
     let mut st = SortableState::new().announcement_formatter_fn(custom);
     assert_eq!(st, st.clone());

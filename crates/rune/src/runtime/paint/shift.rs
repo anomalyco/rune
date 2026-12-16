@@ -25,7 +25,9 @@ mod verify;
 #[cfg(debug_assertions)]
 pub(super) use verify::check_shifted;
 pub(in crate::runtime::paint) use replay::{intern_shift_origin, resolve_shift_origin};
-pub(super) use replay::{ShiftedColdEntry, copy_kept_visible, copy_shifted, remap_kept_inh_cold_one, shift_drawn, shift_hit, shift_scroll_y};
+pub(super) use replay::{ShiftedColdEntry, copy_kept_visible, copy_shifted, remap_kept_inh_cold_one};
+#[cfg(debug_assertions)]
+pub(super) use replay::{shift_drawn, shift_hit, shift_scroll_y};
 pub(super) use siblings::copy_shifted_or_siblings;
 #[cfg(test)]
 pub(in crate::runtime) use siblings::{reset_shifted_sibling_bulk_copy_stats, shifted_sibling_bulk_copy_stats};
@@ -53,7 +55,7 @@ const EMPTY_BOUNDS: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY,
 
 /// Per-node metadata recorded alongside `PaintRec` to decide and execute scroll-translated reuse.
 #[derive(Clone, Copy)]
-pub(super) struct ShiftRec {
+pub(in crate::runtime::paint) struct ShiftRec {
     /// Hash of `Inh` without `dx`, `dy`, `snap.rigid`, `group_rect`, `clip`, `paint_clip`,
     /// `fade_origin` and `paint_fade_origin`.
     pub(super) inh_base: u64,

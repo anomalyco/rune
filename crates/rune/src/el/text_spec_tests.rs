@@ -714,7 +714,6 @@ fn settled_multiline_text_input_ime_lifecycle_retains_shaped_paragraphs_and_secu
         let _ = s.edit.ime(&Ime::Commit("日".into()));
     });
     rt.frame(t);
-    t += 1.0 / 60.0;
     let pl_commit = ed_layout(&rt);
     assert!(!pl_commit.waiting(), "committing IME preedit must stay settled");
     assert!(Rc::ptr_eq(&pl_commit.paragraphs[2].layout, &head_rc));

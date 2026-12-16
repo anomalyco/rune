@@ -172,7 +172,7 @@ fn eager_wrap_override_and_on_focus_group_move_and_handler() {
             grp = grp.focus_group_wrap(w);
         }
         grp = if s.use_handler {
-            grp.on_focus_group_move_handler(|mut state: StateAccess<'_>, mv, _| {
+            grp.on_focus_group_move_handler(|state: StateAccess<'_>, mv, _| {
                 if let Some(s) = state.cast::<State>() {
                     s.moves.push(mv);
                 }
@@ -315,7 +315,7 @@ fn virtual_focus_group_axis_rtl_wrap_and_move_callbacks() {
             list = list.dir(Direction::Rtl);
         }
         list = if s.use_handler {
-            list.on_focus_group_move_handler(|mut state: StateAccess<'_>, mv, _| {
+            list.on_focus_group_move_handler(|state: StateAccess<'_>, mv, _| {
                 if let Some(s) = state.cast::<VState>() {
                     s.moves.push(mv);
                 }

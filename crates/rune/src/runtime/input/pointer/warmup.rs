@@ -118,7 +118,7 @@ fn with_isolated<R>(rt: &mut Runtime<WarmupState>, f: impl FnOnce(&mut Runtime<W
             self.0.core().host.companion.detach_from_thread_runtimes();
         }
     }
-    let mut guard = DetachOnDrop(rt);
+    let guard = DetachOnDrop(rt);
     f(guard.0)
 }
 

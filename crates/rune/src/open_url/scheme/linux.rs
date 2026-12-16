@@ -392,11 +392,8 @@ pub(super) fn status_in_xdg(
 /// Ensures a `.desktop` file declaring `x-scheme-handler/<scheme>` exists for this app and returns
 /// its desktop ID, reusing matching packaged/Nix installs without shadowing them and performing
 /// user `.desktop` edits under an exclusive read-modify-write lock.
-pub(super) fn ensure_desktop_entry_for_scheme(
-    xdg: &XdgPaths,
-    identity: &AppIdentity,
-    scheme: &str,
-) -> Result<String, UrlSchemeError> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn ensure_desktop_entry_for_scheme(xdg: &XdgPaths, identity: &AppIdentity, scheme: &str) -> Result<String, UrlSchemeError> {
     let _proc_lock = LINUX_FS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ensure_desktop_entry_for_scheme_locked(xdg, identity, scheme)
 }

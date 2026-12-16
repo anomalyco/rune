@@ -90,11 +90,6 @@ pub use web::{
     clipboard_read_primary_format, clipboard_write_formats, set_keep_alive,
 };
 
-#[cfg(target_os = "linux")]
-fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    rune_core::sync::lock_unpoisoned(m)
-}
-
 /// Registers host-owned platform callbacks in `rune-transfer` once.
 pub(crate) fn ensure_host_hooks() {
     static INIT: Once = Once::new();

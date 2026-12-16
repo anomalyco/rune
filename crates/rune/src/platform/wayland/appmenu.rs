@@ -13,6 +13,7 @@ mod wire {
 
     #[cfg(test)]
     use rune_core::linux_wayland::backend::ObjectId;
+    #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
     use rune_core::linux_wayland::Proxy;
     use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
     use rune_core::linux_wayland::plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;

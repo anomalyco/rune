@@ -34,7 +34,7 @@ struct StreamTableState {
 }
 
 fn measure_streaming_tables(table_count: usize, scale: f32) -> (usize, usize, u32, u32) {
-    let view = |s: &StreamTableState, _: &mut rune::Cx<StreamTableState>| {
+    let view = |_: &StreamTableState, _: &mut rune::Cx<StreamTableState>| {
         let gspec = GrowthSpec {
             spring: GROWTH,
             edge: StreamEdge { mask_max: 0.0, floor: 0.0, ..edge::FEATHER },

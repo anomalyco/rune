@@ -324,7 +324,7 @@ fn anchored_scope_joins_modal_surface_and_builder_guards() {
         clicks: usize,
         open: bool,
     }
-    fn view(s: &S, _: &mut Cx<S>) -> El {
+    fn view(_: &S, _: &mut Cx<S>) -> El {
         // Mount scoped rect overlay BEFORE the modal to prove layer_order lifts it above modal too.
         let scoped = col()
             .key("caret-pop")

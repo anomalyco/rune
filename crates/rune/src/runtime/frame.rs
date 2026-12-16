@@ -385,7 +385,7 @@ impl RuntimeCore {
             }
         }
         let owned = self.begin_outer_frame_scope();
-        let mut guard = Guard { core: self, owned };
+        let guard = Guard { core: self, owned };
         guard.core.frame_split_inner(app, catch_up, dt)
     }
 

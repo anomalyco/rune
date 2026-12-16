@@ -5,16 +5,6 @@
 //! (`X11AppMenuState`, `AppMenuAtoms`) tested on every host; only the `x11rb` property
 //! read/write/delete runs under `#[cfg(x11)]` on the shared `X11Connection`.
 
-/// X11 window property holding the `com.canonical.dbusmenu` D-Bus service name.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const PROP_SERVICE_NAME: &[u8] = b"_KDE_NET_WM_APPMENU_SERVICE_NAME";
-/// X11 window property holding the `com.canonical.dbusmenu` D-Bus object path.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const PROP_OBJECT_PATH: &[u8] = b"_KDE_NET_WM_APPMENU_OBJECT_PATH";
-/// X11 `UTF8_STRING` property type atom name.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const ATOM_UTF8_STRING: &[u8] = b"UTF8_STRING";
-
 /// Interned X11 atoms for KDE/Canonical AppMenu window properties.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]

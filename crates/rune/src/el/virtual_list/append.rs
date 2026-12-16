@@ -144,6 +144,7 @@ impl VirtualList {
     /// index, measured height and birth commit. Returns `None`, changing nothing, when any new
     /// key duplicates an existing row or another new key (the caller then falls back to
     /// [`Self::set_keys_deduping`]). Otherwise returns `Some(anchor)`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn append_row_keys(
         &mut self,
         new: Vec<RowKey>,

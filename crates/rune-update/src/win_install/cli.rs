@@ -97,7 +97,7 @@ pub fn run_if_asked_with_product(
     data_dir: impl FnOnce() -> Option<PathBuf>,
 ) {
     // Keep `WIN_INSTALL_MARKER` live in the final PE image across LTO/linker GC.
-    drop(std::hint::black_box(&WIN_INSTALL_MARKER));
+    let _ = std::hint::black_box(&WIN_INSTALL_MARKER);
 
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let action = match parse_action(&args) {

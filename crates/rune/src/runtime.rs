@@ -93,8 +93,10 @@ pub use input::paste::PasteRequest;
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::PointerTarget;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) use input::InputWarmupScratch;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
-pub(crate) use input::{InputWarmupScratch, WarmupStage};
+pub(crate) use input::WarmupStage;
 mod interaction;
 mod key_index;
 pub(crate) mod layout_read;
@@ -127,7 +129,9 @@ mod scroll;
 pub(crate) mod selection;
 pub(crate) mod semantic;
 pub(crate) mod shared_state;
-pub(crate) use shared_state::{HeadlessLifecycle, HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+pub(crate) use shared_state::{HeadlessLifecycle, SharedState, SharedWindowDefaults};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use shared_state::{HostRuntime, shared_runtime_for_spec};
 pub(crate) mod subtree_capture;
 mod system_settings;
 mod text_fill;

@@ -59,7 +59,7 @@ pub struct NumberFieldState {
     pub(super) draft: DraftState,
     pub(super) scrub: ScrubState,
     pub(super) codec_scrub: CodecScrubState,
-    pub(super) last_controlled: Option<self::controlled::Controlled>,
+    last_controlled: Option<self::controlled::Controlled>,
 }
 
 impl NumberFieldState {

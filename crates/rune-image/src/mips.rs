@@ -103,7 +103,7 @@ pub fn take_sub_mip_builds_on_current_thread() -> u64 {
     SUB_MIP_BUILDS.with(|c| c.replace(0))
 }
 
-#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
+#[cfg(all(test, any(feature = "svg", all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))))]
 pub(super) fn mip_chain_with_intrinsic(
     width: u32,
     height: u32,
@@ -113,7 +113,7 @@ pub(super) fn mip_chain_with_intrinsic(
     mip_chain_with_options(width, height, bytes, intrinsic, ColorGamut::Srgb, true)
 }
 
-#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
+#[cfg(test)]
 pub(crate) fn mip_chain_with_options(
     width: u32,
     height: u32,

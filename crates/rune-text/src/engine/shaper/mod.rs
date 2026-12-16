@@ -240,7 +240,7 @@ impl Shaper {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn shape_segment(
+    fn shape_segment(
         &mut self,
         text: &str,
         analysis: &Analysis,

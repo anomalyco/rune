@@ -119,7 +119,7 @@ pub(crate) trait AppDriver: ViewDriver {
 
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::runtime) enum HotSlotPoll {
+pub(crate) enum HotSlotPoll {
     /// No hot slot attached, no staged cdylib, or swap finished/ignored without requiring restart.
     Continue,
     /// State schema changed (`ReloadOutcome::RestartRequired`): skip re-running stale `setup`

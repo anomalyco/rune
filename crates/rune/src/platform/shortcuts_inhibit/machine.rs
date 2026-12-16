@@ -50,7 +50,7 @@ impl State {
     }
 
     /// Whether the caller currently opts in to inhibiting system shortcuts for this window.
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn requested(self) -> bool {
         self.requested
     }

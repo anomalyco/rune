@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
 use winit::event_loop::OwnedDisplayHandle;
-use winit::raw_window_handle::{
-    HasDisplayHandle, RawDisplayHandle, WaylandDisplayHandle, WaylandWindowHandle,
-};
+#[cfg(x11)]
+use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use winit::raw_window_handle::{WaylandDisplayHandle, WaylandWindowHandle};
 
 use crate::platform::layer_shell::SharedGlobals;
 

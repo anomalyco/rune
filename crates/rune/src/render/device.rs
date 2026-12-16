@@ -544,7 +544,7 @@ impl Gpu {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
+    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")), allow(dead_code))]
     fn new_wgpu_instance(backends: rune_gpu::Backends, unlimited_vulkan: bool) -> (rune_gpu::Instance, bool) {
         #[cfg(target_os = "linux")]
         {
@@ -688,8 +688,8 @@ impl GpuMetaCache {
     }
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 thread_local! {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     static GPU_META_CACHE: std::cell::RefCell<GpuMetaCache> =
         const { std::cell::RefCell::new(GpuMetaCache::new()) };
 }

@@ -118,11 +118,6 @@ impl ShortcutsInhibit {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const fn status(&self) -> ShortcutsInhibitStatus {
-        self.state.status()
-    }
-
     pub(crate) fn set_requested(
         &mut self,
         requested: bool,

@@ -292,7 +292,7 @@ pub(crate) struct AfterPresentedTracker {
     in_flight: VecDeque<InFlight>,
     surface_gen: u64,
     completed_scratch: Vec<(u64, PresentedOutcome)>,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     outcomes_scratch: Vec<(u64, PresentedOutcome)>,
     #[cfg(target_os = "macos")]
     raw_callbacks_scratch: Vec<(u64, Option<crate::time::Instant>)>,
@@ -317,7 +317,7 @@ impl AfterPresentedTracker {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     #[inline]
     pub(crate) fn take_outcomes_scratch(&mut self) -> Vec<(u64, PresentedOutcome)> {
         let mut buf = std::mem::take(&mut self.outcomes_scratch);
@@ -325,7 +325,7 @@ impl AfterPresentedTracker {
         buf
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     #[inline]
     pub(crate) fn recycle_outcomes_scratch(&mut self, mut buf: Vec<(u64, PresentedOutcome)>) {
         buf.clear();

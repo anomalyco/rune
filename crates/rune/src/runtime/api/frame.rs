@@ -18,7 +18,7 @@ impl<S: 'static> Runtime<S> {
             }
         }
         let owned = self.core_mut().begin_outer_frame_scope();
-        let mut guard = Guard { rt: self, owned };
+        let guard = Guard { rt: self, owned };
         f(&mut *guard.rt)
     }
 

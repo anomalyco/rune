@@ -169,7 +169,7 @@ fn nested_virtual_growth_single_step_jump_delegates_to_arrives_whole_without_ove
         last_h: f32,
     }
 
-    fn view(s: &State, _: &mut Cx<State>) -> El {
+    fn view(_: &State, _: &mut Cx<State>) -> El {
         let spring = Spring::new(0.18, 0.0);
         let spec = GrowthSpec { spring, ..GrowthSpec::default() };
         let inner = col()
@@ -259,7 +259,7 @@ fn visible_trailing_sibling_after_virtual_rows_in_non_growth_thread_stays_statio
         clicks: usize,
     }
 
-    fn view(s: &State, _: &mut Cx<State>) -> El {
+    fn view(_: &State, _: &mut Cx<State>) -> El {
         let rows = col()
             .key("thread-rows")
             .w_full()

@@ -201,7 +201,7 @@ impl Tx {
             }
         }
         let prev = self.input_cause.replace(cause);
-        let mut guard = Guard { tx: self, prev };
+        let guard = Guard { tx: self, prev };
         f(guard.tx)
     }
 
@@ -218,7 +218,7 @@ impl Tx {
             }
         }
         let prev = std::mem::replace(&mut self.physical_key, key);
-        let mut guard = Guard { tx: self, prev };
+        let guard = Guard { tx: self, prev };
         f(guard.tx)
     }
 

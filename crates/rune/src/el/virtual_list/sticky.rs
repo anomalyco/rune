@@ -230,6 +230,7 @@ impl PinnedHeaders {
         PinnedHeadersIter { inner: self.clone(), pos: 0 }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub fn retain_map(&self, mut f: impl FnMut(usize) -> Option<usize>) -> Self {
         let mut out = Self::EMPTY;
@@ -326,6 +327,7 @@ impl VirtualList {
 
     /// Logical bottom (in list content coordinates, without `pad_top`) of the section started by
     /// sticky header `header_index`. `None` when `header_index` is not a registered sticky header.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn section_end(&self, header_index: usize) -> Option<f64> {
         self.sticky_section(header_index).map(|(_, end)| end)
     }

@@ -1,6 +1,5 @@
 use std::cell::Cell;
 
-use super::*;
 use crate::render::Instance;
 use crate::{Color, Cx, El, Env, Runtime, TextStyle, col, effect, el, row};
 

@@ -9,7 +9,6 @@
 //!    instantaneous release, outer clip/viewport/soft-fade/rounded-corner crossings, offscreen
 //!    siblings, and child with concurrent own hover/opacity/offset spring while sibling cards reuse.
 
-use super::*;
 use crate::render::Instance;
 use crate::text::outline::Support;
 use crate::{Color, Cx, El, Env, FontSmoothing, Runtime, Spring, TextStyle, col, el, row, text};

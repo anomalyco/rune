@@ -6,7 +6,7 @@ use super::{
 use super::super::{ActivePass, CopyRect, clamp_copy_rect};
 use super::super::super::*;
 
-fn supports_first_instance(gpu: &Gpu) -> bool {
+fn supports_first_instance(_gpu: &Gpu) -> bool {
     true
 }
 
