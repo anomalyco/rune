@@ -1,0 +1,1 @@
+- Fix `rune_headless::TabStrip` to keep unselected enabled tabs focusable for `TabActivation::Manual` (relying on `focus_group()` for a single Tab stop), preserve explicit/stable tab keys and caller `Tx::focus`/`Tx::blur` requests during `Alt+Arrow` reorder, stop hijacking keys when focus sits on a non-tab descendant, and chain caller `El::on_press` handlers via `chain_on_press`.

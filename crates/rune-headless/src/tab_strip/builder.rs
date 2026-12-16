@@ -285,7 +285,9 @@ impl TabStrip {
         let (dragged_idx, target_idx) = self.drag_snapshot.unwrap_or((None, None));
 
         let mut list = prepare_tablist(self.tablist, &self.key, self.orientation, self.activation, Some(self.label));
+        let track_reorder = self.keyboard_reorder && self.on_reorder.is_some();
         let mut nav_meta = Vec::with_capacity(count);
+        let mut explicit_keys = Vec::with_capacity(if track_reorder { count } else { 0 });
         let mut children = Vec::with_capacity(count);
 
         for (i, mut item) in self.items.into_iter().enumerate() {
@@ -307,6 +309,9 @@ impl TabStrip {
                 .render_tab
                 .as_ref()
                 .map_or_else(|| item.trigger.take().unwrap_or_else(el), |r| r(snapshot));
+            if track_reorder {
+                explicit_keys.push(raw_tab.key_ref().is_some());
+            }
             let (mut tab_el, tab_key) = ensure_tab_key(raw_tab, &self.key, i);
             tab_el = tab_el.label(item.label.clone());
             apply_opt!(tab_el; item.controls.take() => controls);
@@ -318,7 +323,7 @@ impl TabStrip {
                     let cb = on_select.clone();
                     let id = item.id.clone();
                     let drag_lens = self.drag_state.clone();
-                    tab_el = tab_el.on_press(TxHandler::from_erased(move |mut s, tx| {
+                    tab_el = tab_el.chain_on_press(TxHandler::from_erased(move |mut s, tx| {
                         if let Some(lens) = &drag_lens
                             && lens(s.reborrow()).take_swallow_click()
                         {
@@ -399,7 +404,7 @@ impl TabStrip {
                 }
             }
 
-            let tab_focusable = !item.disabled && is_selected;
+            let tab_focusable = !item.disabled;
             let entry = if let Some(render_wrap) = &self.render_tab_wrapper {
                 tab_el = aria_tab(tab_el, i, count, is_selected, tab_focusable);
                 let mut wrap = render_wrap(snapshot, tab_el, close_btn);
@@ -435,8 +440,10 @@ impl TabStrip {
             children.push(entry);
         }
 
-        if self.on_select.is_some() || (self.keyboard_reorder && self.on_reorder.is_some()) {
+        if self.on_select.is_some() || track_reorder {
             let meta: Rc<[NavMeta]> = nav_meta.into();
+            let explicit_keys: Box<[bool]> = explicit_keys.into_boxed_slice();
+            let base_key = self.key;
             let orientation = self.orientation;
             let cfg = TabRovingConfig {
                 axis: orientation_to_axis(orientation),
@@ -446,14 +453,19 @@ impl TabStrip {
             };
             let on_select = self.on_select.clone();
             let on_reorder = self.on_reorder.clone();
-            let keyboard_reorder = self.keyboard_reorder;
             let ranges = group_ranges;
 
             list = list.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| -> bool {
-                let focused_idx = focused_nav_index(&meta, tx).or(selected);
+                // Only fall back to `selected` when focus sits on the tablist container itself;
+                // leave keys on non-tab descendants (such as a focusable close button) alone.
+                let focused_idx = match focused_nav_index(&meta, tx) {
+                    Some(idx) => Some(idx),
+                    None if tx.key_on_focused() => selected,
+                    None => return false,
+                };
 
                 // Alt+Arrow and Alt+Shift+Arrow keyboard reorder within pin/group partition bounds.
-                if keyboard_reorder
+                if track_reorder
                     && let Some(cb) = &on_reorder
                     && ev.mods.alt
                     && !ev.mods.cmd
@@ -484,7 +496,18 @@ impl TabStrip {
                                 as usize;
                             if dst != idx {
                                 cb(s, idx, dst, tx);
-                                tx.focus(meta[dst].key.clone(), true);
+                                let caller_set_focus = tx.blur
+                                    || tx.cold().is_some_and(|cold| cold.focus_to.is_some());
+                                if !caller_set_focus {
+                                    // Keep explicit/stable keys on the moved tab; only shift default
+                                    // positional `{key}-tab-{index}` keys to `dst`.
+                                    let focus_key = if explicit_keys[idx] {
+                                        meta[idx].key.clone()
+                                    } else {
+                                        format!("{base_key}-tab-{dst}")
+                                    };
+                                    tx.focus(focus_key, true);
+                                }
                             }
                             return true;
                         }
