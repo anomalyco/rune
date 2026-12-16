@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use rune_objc::app_kit::{
     NSBitmapFormat, NSBitmapImageRep, NSColorSpace, NSCursor, NSDeviceRGBColorSpace, NSImage,
 };
+use rune_objc::foundation::NSThread;
 use rune_objc::{
     BOOL, NSInteger, NSPoint, NSSize, NSString, Retained, autoreleasepool, from_objc_bool,
     msg_send,
@@ -142,27 +143,31 @@ pub(crate) fn ns_cursor(
     build_ns_cursor(d).map(to_objc2_cursor)
 }
 
+fn resolve_rune_cursor(cursor: Cursor) -> Option<Retained<NSCursor>> {
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    let resolved = match cursor {
+        Cursor::Hidden => winit::platform::macos::invisible_ns_cursor(),
+        Cursor::Image(image) => native(image).unwrap_or_else(NSCursor::arrow_cursor),
+        other => winit::platform::macos::ns_cursor_for_icon(crate::cursor::os::icon(other)),
+    };
+    Some(resolved)
+}
+
 /// Resolves AppKit's `NSCursor` for `cursor` without calling `-[NSCursor set]`. Main thread.
-// TODO(rune-objc): Return `rune_objc::Retained<NSCursor>` once `rune-window` and `image_tests.rs` migrate.
+// TODO(rune-objc): Return `rune_objc::Retained<NSCursor>` once `image_tests.rs` migrates.
 pub(crate) fn resolve_ns_cursor(
     cursor: Cursor,
 ) -> Option<objc2::rc::Retained<objc2_app_kit::NSCursor>> {
-    let mtm = objc2::MainThreadMarker::new()?;
-    let resolved = match cursor {
-        Cursor::Hidden => winit::platform::macos::invisible_ns_cursor(mtm),
-        Cursor::Image(image) => {
-            to_objc2_cursor(native(image).unwrap_or_else(NSCursor::arrow_cursor))
-        }
-        other => winit::platform::macos::ns_cursor_for_icon(crate::cursor::os::icon(other), mtm),
-    };
-    Some(resolved)
+    resolve_rune_cursor(cursor).map(to_objc2_cursor)
 }
 
 /// `[NSCursor set]` for `cursor`. Main thread.
 pub(crate) fn set_ns_cursor(cursor: Cursor) {
     #[cfg(feature = "macos-background-cursor")]
     sets_cursor_in_background();
-    if let Some(ns) = resolve_ns_cursor(cursor) {
+    if let Some(ns) = resolve_rune_cursor(cursor) {
         ns.set();
     }
 }

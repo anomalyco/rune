@@ -31,13 +31,13 @@ pub(crate) fn screen_reader_active() -> bool {
 #[allow(unsafe_code)]
 mod native {
     use std::cell::RefCell;
-    use std::ptr::{self, NonNull};
+    use std::ptr::NonNull;
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use rune_objc::app_kit::{NSView, NSWorkspace};
-    use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSPoint};
+    use rune_objc::foundation::{NSArray, NSNotification, NSNotificationCenter, NSObject, NSPoint};
     use rune_objc::{AnyObject, NSString, RcBlock, Retained, Weak, autoreleasepool, lookup_class};
     use winit::platform::macos::{MacosA11yQuery, MacosA11yViewHandler, WindowExtMacOS};
 
@@ -75,77 +75,35 @@ mod native {
         }
     }
 
-    // TODO(rune-objc): drop bridge once rune-window switches
-    /// Transfers a `+1` retain count from `rune_objc::Retained` to `objc2::rc::Retained`
-    /// without retaining or releasing the underlying Objective-C object.
-    ///
-    /// # Safety
-    ///
-    /// `retained` must point to a valid Objective-C instance compatible with `U`.
-    #[inline]
-    unsafe fn into_objc2_retained<T, U: objc2::Message>(
-        retained: Retained<T>,
-    ) -> objc2::rc::Retained<U> {
-        let raw = retained.into_raw().cast::<U>();
-        // SAFETY: `retained` transfers an owned `+1` retain count for a valid, non-null object
-        // compatible with `U`.
-        unsafe { objc2::rc::Retained::from_raw(raw) }.expect("Retained::into_raw is non-null")
-    }
-
-    // TODO(rune-objc): drop bridge once rune-window switches
     impl MacosA11yViewHandler for RuneViewA11yHandler {
-        fn accessibility_children(
-            &self,
-            _view: &objc2_app_kit::NSView,
-        ) -> MacosA11yQuery<objc2::rc::Retained<objc2_foundation::NSArray<objc2_foundation::NSObject>>>
-        {
+        fn accessibility_children(&self, _view: &NSView) -> MacosA11yQuery<Retained<NSArray>> {
             let Some(query) = self.begin_query() else {
                 return MacosA11yQuery::FallbackToSuper;
             };
-            let children = query.view_children();
-            // SAFETY: `children` is a `+1` retained `NSArray` of `NSObject` subclasses; ownership
-            // transfers directly to `objc2::rc::Retained` with no retain-count change.
-            let bridged = unsafe { into_objc2_retained(children) };
-            MacosA11yQuery::Handled(Some(bridged))
+            MacosA11yQuery::Handled(Some(query.view_children()))
         }
 
         fn accessibility_focused_ui_element(
             &self,
-            _view: &objc2_app_kit::NSView,
-        ) -> MacosA11yQuery<objc2::rc::Retained<objc2_foundation::NSObject>> {
+            _view: &NSView,
+        ) -> MacosA11yQuery<Retained<NSObject>> {
             let Some(query) = self.begin_query() else {
                 return MacosA11yQuery::FallbackToSuper;
             };
-            let focused = query.focus().map(|obj| {
-                // SAFETY: `obj` is a `+1` retained `NSObject` (`PlatformNode`); ownership
-                // transfers directly to `objc2::rc::Retained` with no retain-count change.
-                unsafe { into_objc2_retained(obj) }
-            });
-            MacosA11yQuery::Handled(focused)
+            MacosA11yQuery::Handled(query.focus())
         }
 
         fn accessibility_hit_test(
             &self,
-            view: &objc2_app_kit::NSView,
-            point: objc2_foundation::NSPoint,
-        ) -> MacosA11yQuery<objc2::rc::Retained<objc2_foundation::NSObject>> {
+            view: &NSView,
+            point: NSPoint,
+        ) -> MacosA11yQuery<Retained<NSObject>> {
             let Some(query) = self.begin_query() else {
                 return MacosA11yQuery::FallbackToSuper;
             };
-            // SAFETY: `view` is a live `NSView` borrowed for this call; `rune_objc::app_kit::NSView`
-            // is an align-1 zero-sized opaque `RefType` wrapper for the same Objective-C object.
-            let rune_view = unsafe {
-                NonNull::new_unchecked(ptr::from_ref(view).cast_mut().cast::<NSView>()).as_ref()
-            };
-            let rune_point = NSPoint::new(point.x, point.y);
             // Both `self.state` RefCell borrow and `SharedA11yTree` lock are released before
             // `query.hit_test` runs AppKit coordinate conversion on `view`.
-            let hit = query.hit_test(rune_view, rune_point).map(|obj| {
-                // SAFETY: `obj` is a `+1` retained `NSObject` (`PlatformNode`); ownership
-                // transfers directly to `objc2::rc::Retained` with no retain-count change.
-                unsafe { into_objc2_retained(obj) }
-            });
-            MacosA11yQuery::Handled(hit)
+            MacosA11yQuery::Handled(query.hit_test(view, point))
         }
     }
 
@@ -167,13 +125,9 @@ mod native {
             activation: Activation,
             actions: Actions,
         ) -> Option<Self> {
-            // TODO(rune-objc): drop bridge once rune-window switches
-            let mtm = objc2::MainThreadMarker::new()?;
-            let ns_view = window.ns_view(mtm)?;
-            let view_ptr = objc2::rc::Retained::as_ptr(&ns_view).cast_mut();
-            // SAFETY: `ns_view` keeps the live `NSView` alive across `Weak::from_raw`, and
-            // `NSView` supports Objective-C zeroing weak references.
-            let view = unsafe { Weak::from_raw(view_ptr.cast::<NSView>()) };
+            let ns_view = window.ns_view()?;
+            let view_ptr = ns_view.as_ptr();
+            let view = Weak::from_retained(&ns_view);
             app::install();
             let shared = activation.0.clone();
             let (registration, direct_view_active) = app::register_window(&shared);
@@ -214,13 +168,7 @@ mod native {
     impl Drop for Adapter {
         fn drop(&mut self) {
             if let Some(view) = self.view.load() {
-                // TODO(rune-objc): drop bridge once rune-window switches
-                // SAFETY: `view` is a live retained `NSView`; `objc2_app_kit::NSView` is an
-                // align-1 zero-sized opaque wrapper for the same Objective-C object.
-                let objc2_view = unsafe {
-                    NonNull::new_unchecked(view.as_ptr().cast::<objc2_app_kit::NSView>()).as_ref()
-                };
-                winit::platform::macos::clear_a11y_view_handler(objc2_view, self.handler_token);
+                winit::platform::macos::clear_a11y_view_handler(&view, self.handler_token);
             }
             let dropped = self
                 .state

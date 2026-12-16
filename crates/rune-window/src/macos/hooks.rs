@@ -5,34 +5,39 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
-use block2::Block;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Sel};
-use objc2::{ClassType, MainThreadMarker, sel};
-use objc2_app_kit::{NSApplication, NSMenu, NSView, NSWindow};
-use objc2_foundation::NSObjectProtocol;
+use rune_objc::app_kit::{
+    NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSMenu, NSView, NSWindow,
+};
+use rune_objc::foundation::NSArray;
+use rune_objc::{AnyObject, Block, NSPoint, NSString, Retained, Sel, msg_send, sel};
 
+use super::MainThreadMarker;
 use super::app::RuneApplicationDelegate;
+use super::objc::{is_kind_of, obj_responds_to};
 use super::window_delegate::RuneWindowDelegate;
 use crate::keyboard::SmolStr;
 use crate::platform::macos::OptionAsAlt;
 
 #[link(name = "AppKit", kind = "framework")]
+#[allow(clashing_extern_declarations)]
 unsafe extern "C" {
     static NSApp: *mut AnyObject;
 }
 
-/// Returns `true` when AppKit's global `NSApp` singleton has already been initialized.
-pub(crate) fn has_shared_application(_mtm: MainThreadMarker) -> bool {
-    // SAFETY: `_mtm` proves AppKit main-thread execution; `NSApp` is AppKit's global pointer,
-    // null until `+[NSApplication sharedApplication]` initializes it. Reading the pointer itself
-    // does not instantiate `NSApplication`.
+/// Returns `true` when called on the main thread and AppKit's global `NSApp` singleton has
+/// already been initialized.
+pub(crate) fn has_shared_application() -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    // SAFETY: `MainThreadMarker::new()` proved AppKit main-thread execution; `NSApp` is AppKit's
+    // global pointer, null until `+[NSApplication sharedApplication]` initializes it. Reading the
+    // pointer itself does not instantiate `NSApplication`.
     let raw: *mut AnyObject = unsafe { (&raw const NSApp).read() };
     !raw.is_null()
 }
 
-pub(crate) type DockMenuProvider =
-    Box<dyn Fn(MainThreadMarker) -> Option<Retained<NSMenu>>>;
+pub(crate) type DockMenuProvider = Box<dyn Fn() -> Option<Retained<NSMenu>>>;
 pub(crate) type ReopenHandler = Box<dyn Fn(bool) -> bool>;
 pub(crate) type ShouldTerminateHandler = fn() -> usize;
 pub(crate) type ContinueUserActivityHandler = fn(&AnyObject) -> bool;
@@ -48,26 +53,27 @@ thread_local! {
 }
 
 /// Returns `true` when `NSApp` exists and has a non-Rune `NSApplicationDelegate` installed.
-fn has_foreign_delegate(mtm: MainThreadMarker) -> bool {
-    if !has_shared_application(mtm) {
+fn has_foreign_delegate(_mtm: MainThreadMarker) -> bool {
+    if !has_shared_application() {
         return false;
     }
-    let app = NSApplication::sharedApplication(mtm);
-    app.delegate()
-        .is_some_and(|delegate| !delegate.isKindOfClass(RuneApplicationDelegate::class()))
+    // SAFETY: `_mtm` proves main-thread execution and `NSApp` is already initialized.
+    let app = unsafe { NSApplication::shared_application() };
+    app.delegate().is_some_and(|delegate| !is_kind_of(&delegate, RuneApplicationDelegate::class()))
 }
 
 /// Returns `true` when `NSApp` exists and has a non-Rune delegate responding to `selector`.
-fn foreign_delegate_responds(mtm: MainThreadMarker, selector: Sel) -> bool {
-    if !has_shared_application(mtm) {
+fn foreign_delegate_responds(_mtm: MainThreadMarker, selector: Sel) -> bool {
+    if !has_shared_application() {
         return false;
     }
-    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: `_mtm` proves main-thread execution and `NSApp` is already initialized.
+    let app = unsafe { NSApplication::shared_application() };
     let Some(delegate) = app.delegate() else {
         return false;
     };
-    !delegate.isKindOfClass(RuneApplicationDelegate::class())
-        && delegate.respondsToSelector(selector)
+    !is_kind_of(&delegate, RuneApplicationDelegate::class())
+        && obj_responds_to(&delegate, selector)
 }
 
 pub(crate) fn set_standard_menu_action_handler(handler: Option<StandardMenuActionHandler>) {
@@ -102,16 +108,17 @@ pub(crate) fn is_standard_menu_selector(selector: Sel) -> bool {
 pub(crate) fn set_dock_menu_provider(
     provider: Option<DockMenuProvider>,
 ) -> Result<(), &'static str> {
-    let Some(mtm) = MainThreadMarker::new() else {
+    if MainThreadMarker::new().is_none() {
         return Err("menus require the main thread");
-    };
+    }
     if provider.is_some() {
-        let app = NSApplication::sharedApplication(mtm);
+        // SAFETY: `MainThreadMarker::new()` confirmed main-thread execution above.
+        let app = unsafe { NSApplication::shared_application() };
         let Some(delegate) = app.delegate() else {
             return Err("missing application delegate");
         };
-        if !delegate.isKindOfClass(RuneApplicationDelegate::class()) {
-            if delegate.respondsToSelector(sel!(applicationDockMenu:)) {
+        if !is_kind_of(&delegate, RuneApplicationDelegate::class()) {
+            if obj_responds_to(&delegate, sel!(applicationDockMenu:)) {
                 return Err("application delegate already supplies a Dock menu");
             }
             return Err("could not install Dock menu hook");
@@ -121,10 +128,10 @@ pub(crate) fn set_dock_menu_provider(
     Ok(())
 }
 
-pub(crate) fn invoke_dock_menu_provider(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
+pub(crate) fn invoke_dock_menu_provider() -> Option<Retained<NSMenu>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         DOCK_MENU_PROVIDER
-            .try_with(|slot| slot.try_borrow().ok().and_then(|p| p.as_ref().map(|f| f(mtm))))
+            .try_with(|slot| slot.try_borrow().ok().and_then(|p| p.as_ref().map(|f| f())))
             .ok()
             .flatten()
             .flatten()
@@ -218,11 +225,8 @@ pub(crate) fn invoke_continue_user_activity_handler(activity: &AnyObject) -> boo
 /// Detaches any adopted panel registered on `source`'s [`RuneWindowDelegate`].
 pub(crate) fn detach_panel_for_source(source: &NSWindow) {
     if let Some(delegate) = source.delegate()
-        && delegate.isKindOfClass(RuneWindowDelegate::class())
+        && let Some(delegate) = RuneWindowDelegate::downcast_ref(&delegate)
     {
-        // SAFETY: Verified `isKindOfClass(RuneWindowDelegate::class())` immediately above.
-        let delegate: Retained<RuneWindowDelegate> =
-            unsafe { Retained::cast_unchecked(delegate) };
         delegate.detach_from_panel();
     }
 }
@@ -282,7 +286,7 @@ pub(crate) fn should_direct_commit(
     true
 }
 
-/// Objective-C block type for `application:continueUserActivity:restorationHandler:`, encoding
+/// Objective-C block type for `application:continueUserActivity:restorationHandler:`, registered
 /// as `@?` in the Objective-C runtime method signature (`B@:@@@?` on arm64, `c@:@@@?` on x86_64).
 pub(crate) type RestorationHandlerBlock = Block<dyn Fn(*mut AnyObject)>;
 
@@ -332,6 +336,7 @@ impl KeyMetadataQueue {
         self.active.direct_commit.take()
     }
 }
+
 impl super::view::RuneView {
     pub(crate) fn mouse_down_can_move_window(&self) -> bool {
         self.view_state().mouse_down_can_move_window.get()
@@ -350,26 +355,21 @@ impl super::view::RuneView {
         dragged_types: &[&str],
         handler: Option<std::rc::Rc<dyn crate::platform::macos::MacosDragDestination>>,
     ) -> bool {
-        use objc2::msg_send;
-        use objc2_foundation::{NSArray, NSString};
-
         let enabled = handler.is_some();
         *self.view_state().drag_destination.borrow_mut() = handler;
         if enabled {
             if !dragged_types.is_empty() {
-                let ns_types: Vec<Retained<NSString>> =
+                let ns_types: Vec<NSString> =
                     dragged_types.iter().map(|s| NSString::from_str(s)).collect();
-                let arr = NSArray::from_retained_slice(&ns_types);
-                // SAFETY: Main-thread AppKit `-[NSView registerForDraggedTypes:]` with `NSArray<NSString>`.
-                unsafe {
-                    let _: () = msg_send![self, registerForDraggedTypes: &*arr];
-                }
+                let ptrs: Vec<*const AnyObject> =
+                    ns_types.iter().map(NSString::as_objc_ptr).collect();
+                // SAFETY: `ns_types` keeps every `NSString` alive across `NSArray::from_ptrs`.
+                let arr = unsafe { NSArray::from_ptrs(&ptrs) };
+                // SAFETY: Main-thread AppKit `-[NSView registerForDraggedTypes:]` with `NSString`s.
+                unsafe { self.register_for_dragged_types(&arr) };
             }
         } else {
-            // SAFETY: Main-thread AppKit `-[NSView unregisterDraggedTypes]`.
-            unsafe {
-                let _: () = msg_send![self, unregisterDraggedTypes];
-            }
+            self.unregister_dragged_types();
         }
         true
     }
@@ -434,11 +434,9 @@ impl super::view::RuneView {
         }
     }
 
-    pub(crate) fn record_fn_flags_changed(&self, event: &objc2_app_kit::NSEvent) {
-        if self.view_state().fn_tracking_enabled.get() && event.keyCode() == 0x3f {
-            let pressed = event
-                .modifierFlags()
-                .contains(objc2_app_kit::NSEventModifierFlags::Function);
+    pub(crate) fn record_fn_flags_changed(&self, event: &NSEvent) {
+        if self.view_state().fn_tracking_enabled.get() && event.key_code() == 0x3f {
+            let pressed = event.modifier_flags().contains(NSEventModifierFlags::Function);
             self.view_state().fn_transitions.borrow_mut().push(pressed);
         }
     }
@@ -451,30 +449,26 @@ impl super::view::RuneView {
         *self.view_state().media_key_handler.borrow_mut() = handler;
     }
 
-    pub(crate) fn handle_system_defined_event(&self, event: &objc2_app_kit::NSEvent) -> bool {
-        use objc2::msg_send;
-
+    pub(crate) fn handle_system_defined_event(&self, event: &NSEvent) -> bool {
         let Some(handler) = self.view_state().media_key_handler.borrow().clone() else {
             return false;
         };
+        let subtype = event.subtype().0;
         // SAFETY: `event` is a live `NSEventType::SystemDefined` on the AppKit main thread.
-        let (subtype, data1): (i16, isize) =
-            unsafe { (msg_send![event, subtype], msg_send![event, data1]) };
-        let flags = event.modifierFlags().bits();
+        let data1: isize = unsafe { msg_send![event, data1] };
+        let flags = event.modifier_flags().bits();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(subtype, data1, flags)))
             .unwrap_or(false)
     }
-}
-impl super::view::RuneView {
-    pub(crate) fn passes_hit_test_filter(&self, point: objc2_foundation::NSPoint) -> bool {
+
+    pub(crate) fn passes_hit_test_filter(&self, point: NSPoint) -> bool {
         let Some(filter) = self.view_state().hit_test_filter.borrow().clone() else {
             return true;
         };
-        // SAFETY: `self` is a live `RuneView` on the AppKit main thread.
-        let superview = unsafe { self.superview() };
-        let local = self.convertPoint_fromView(point, superview.as_deref());
+        let superview = self.superview();
+        let local = self.convert_point_from_view(point, superview.as_deref());
         let bounds = self.bounds();
-        let y = if self.isFlipped() {
+        let y = if self.is_flipped() {
             local.y - bounds.origin.y
         } else {
             bounds.origin.y + bounds.size.height - local.y
@@ -482,11 +476,11 @@ impl super::view::RuneView {
         filter((local.x - bounds.origin.x) as f32, y as f32)
     }
 
-    pub(crate) fn cursor_icon(&self) -> Retained<objc2_app_kit::NSCursor> {
+    pub(crate) fn cursor_icon(&self) -> Retained<NSCursor> {
         self.view_state().cursor_state.borrow().cursor.clone()
     }
 
-    pub(crate) fn set_cursor_icon(&self, icon: Retained<objc2_app_kit::NSCursor>) {
+    pub(crate) fn set_cursor_icon(&self, icon: Retained<NSCursor>) {
         self.view_state().cursor_state.borrow_mut().cursor = icon;
     }
 
@@ -517,7 +511,7 @@ impl super::view::RuneView {
         self.view_state().option_as_alt.get()
     }
 
-    pub(crate) fn update_modifiers(&self, ns_event: &objc2_app_kit::NSEvent, is_flags_changed: bool) {
+    pub(crate) fn update_modifiers(&self, ns_event: &NSEvent, is_flags_changed: bool) {
         let current = super::keyboard::event_mods(ns_event);
         let prev = self.view_state().modifiers.get();
         self.view_state().modifiers.set(current);
@@ -535,9 +529,9 @@ impl super::view::RuneView {
         }
     }
 
-    pub(crate) fn mouse_click(&self, event: &objc2_app_kit::NSEvent, state: crate::event::ElementState) {
+    pub(crate) fn mouse_click(&self, event: &NSEvent, state: crate::event::ElementState) {
         use crate::event::{MouseButton, WindowEvent};
-        let button = match event.buttonNumber() {
+        let button = match event.button_number() {
             0 => MouseButton::Left,
             1 => MouseButton::Right,
             2 => MouseButton::Middle,
@@ -549,20 +543,20 @@ impl super::view::RuneView {
         self.queue_event(WindowEvent::MouseInput { device_id: super::DEVICE_ID, state, button });
     }
 
-    pub(crate) fn mouse_motion(&self, event: &objc2_app_kit::NSEvent) {
+    pub(crate) fn mouse_motion(&self, event: &NSEvent) {
         self.mouse_motion_inner(event, false);
     }
 
-    pub(crate) fn mouse_motion_inner(&self, event: &objc2_app_kit::NSEvent, dedup: bool) {
-        let window_point = event.locationInWindow();
-        let view_point = self.convertPoint_fromView(window_point, None);
+    pub(crate) fn mouse_motion_inner(&self, event: &NSEvent, dedup: bool) {
+        let window_point = event.location_in_window();
+        let view_point = self.convert_point_from_view(window_point, None);
         let frame = self.frame();
 
         if (view_point.x.is_sign_negative()
             || view_point.y.is_sign_negative()
             || view_point.x > frame.size.width
             || view_point.y > frame.size.height)
-            && objc2_app_kit::NSEvent::pressedMouseButtons() == 0
+            && NSEvent::pressed_mouse_buttons() == 0
         {
             return;
         }

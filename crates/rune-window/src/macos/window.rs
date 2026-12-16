@@ -5,28 +5,28 @@
 use std::ops::Range;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
-#[allow(deprecated)]
-use objc2_app_kit::NSWindowFullScreenButton;
-use objc2_app_kit::{
-    NSAppKitVersionNumber, NSAppKitVersionNumber10_12, NSBackingStoreType, NSColor, NSEvent,
-    NSEventType, NSResponder, NSScreen, NSWindow, NSWindowButton, NSWindowSharingType,
-    NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
-};
-use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{
     AppKitDisplayHandle, AppKitWindowHandle, DisplayHandle, HandleError, RawDisplayHandle,
     RawWindowHandle, WindowHandle,
 };
+use rune_objc::app_kit::{
+    NSAppKitVersionNumber, NSAppKitVersionNumber10_12, NSBackingStoreType, NSColor, NSEvent,
+    NSEventType, NSScreen, NSView, NSWindow, NSWindowButton, NSWindowFullScreenButton,
+    NSWindowSharingType, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
+};
+use rune_objc::{
+    AnyObject, BOOL, Class, NSPoint, NSRect, NSSize, NSString, Retained, Sel, YES, autoreleasepool,
+    class, msg_send, msg_send_super, objc_bool, register_once, sel,
+};
 
-use super::{MainThreadBound, ffi};
 use super::app::RuneApplicationDelegate;
 use super::monitor::{flip_window_screen_coordinates, ns_screen_for_display_id};
+use super::objc::{ENC_BOOL_0, ENC_VOID_1, add_m, impl_objc_subclass, retain_obj};
 use super::view::RuneView;
 use super::window_delegate::{AdoptedPanel, RuneWindowDelegate};
+use super::{MainThreadBound, MainThreadMarker, ffi};
 use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
@@ -40,50 +40,78 @@ use crate::window::{
     WindowAttributes, WindowButtons, WindowId, WindowLevel,
 };
 
-define_class!(
-    #[unsafe(super(NSWindow, NSResponder, NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RuneWindow"]
-    #[derive(Debug)]
-    pub(crate) struct RuneWindow;
+impl_objc_subclass!(RuneWindow => NSWindow);
 
-    impl RuneWindow {
-        #[unsafe(method(canBecomeMainWindow))]
-        fn can_become_main_window(&self) -> bool {
-            true
-        }
+static RUNE_WINDOW_CLASS: OnceLock<&'static Class> = OnceLock::new();
 
-        #[unsafe(method(canBecomeKeyWindow))]
-        fn can_become_key_window(&self) -> bool {
-            true
-        }
+unsafe extern "C-unwind" fn imp_return_yes(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
+    YES
+}
 
-        #[unsafe(method(sendEvent:))]
-        fn send_event(&self, event: &NSEvent) {
-            // SAFETY: Forwarding `sendEvent:` to `NSWindow`'s superclass implementation.
-            let _: () = unsafe { msg_send![super(self), sendEvent: event] };
-            if event.r#type() == NSEventType::MouseMoved
-                && let Some(content_view) = self.contentView()
-                && let Some(rune_view) = content_view.downcast_ref::<RuneView>()
-            {
-                let is_first_responder = self.firstResponder().is_some_and(|responder| {
-                    ptr::eq(
-                        Retained::as_ptr(&responder),
-                        Retained::as_ptr(&content_view).cast::<NSResponder>(),
-                    )
-                });
-                if !is_first_responder {
-                    rune_view.mouse_motion_if_changed(event);
-                }
-            }
+unsafe extern "C-unwind" fn imp_send_event(this: *mut AnyObject, _cmd: Sel, event: *mut NSEvent) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: Forwarding `sendEvent:` to `NSWindow`'s superclass implementation.
+    unsafe {
+        let (): () = msg_send_super![this, class!(NSWindow), sendEvent: event];
+    }
+    if event.is_null() {
+        return;
+    }
+    // SAFETY: `this` is a live `RuneWindow` and `event` is a non-null live `NSEvent`.
+    let (win, ev) = unsafe { (&*this.cast::<RuneWindow>(), &*event) };
+    if ev.event_type() == NSEventType::MouseMoved
+        && let Some(content_view) = win.content_view()
+        && let Some(rune_view) = RuneView::downcast_ref(content_view.as_any_object())
+    {
+        let is_first_responder = win
+            .first_responder()
+            .is_some_and(|responder| ptr::eq(responder.as_objc_ptr(), content_view.as_objc_ptr()));
+        if !is_first_responder {
+            rune_view.mouse_motion_if_changed(ev);
         }
     }
-);
+}
 
 impl RuneWindow {
+    pub(crate) fn class() -> &'static Class {
+        register_once(&RUNE_WINDOW_CLASS, class!(NSWindow), c"RuneWindow", |b| {
+            // SAFETY: IMP signatures match `NSWindow` method ABIs and Objective-C type encodings.
+            unsafe {
+                add_m!(
+                    b,
+                    sel!(canBecomeMainWindow),
+                    imp_return_yes,
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL,
+                    ENC_BOOL_0
+                );
+                add_m!(
+                    b,
+                    sel!(canBecomeKeyWindow),
+                    imp_return_yes,
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL,
+                    ENC_BOOL_0
+                );
+                add_m!(
+                    b,
+                    sel!(sendEvent:),
+                    imp_send_event,
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSEvent),
+                    ENC_VOID_1
+                );
+            }
+        })
+    }
+
     #[inline]
     pub(crate) fn id(&self) -> WindowId {
         WindowId(ptr::from_ref(self).addr() as u64)
+    }
+
+    #[inline]
+    pub(crate) fn to_ns_window(&self) -> Retained<NSWindow> {
+        retain_obj::<NSWindow>(self)
     }
 }
 
@@ -93,29 +121,32 @@ pub(crate) fn new_ns_window(
     attrs: &WindowAttributes,
     mtm: MainThreadMarker,
 ) -> Option<(Retained<RuneWindow>, Retained<RuneView>)> {
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
+        let main_screen = || {
+            // SAFETY: `mtm` proves main-thread execution.
+            unsafe { NSScreen::main_screen() }
+        };
         let screen = match &attrs.fullscreen {
             Some(Fullscreen::Borderless(Some(monitor))) => match *monitor.native_id_info() {
                 MonitorNativeId::MacOS { display_id } => {
-                    ns_screen_for_display_id(display_id, mtm).or_else(|| NSScreen::mainScreen(mtm))
+                    ns_screen_for_display_id(display_id, mtm).or_else(main_screen)
                 }
-                _ => NSScreen::mainScreen(mtm),
+                _ => main_screen(),
             },
             Some(Fullscreen::Exclusive(mode)) => match *mode.monitor().native_id_info() {
                 MonitorNativeId::MacOS { display_id } => {
-                    ns_screen_for_display_id(display_id, mtm).or_else(|| NSScreen::mainScreen(mtm))
+                    ns_screen_for_display_id(display_id, mtm).or_else(main_screen)
                 }
-                _ => NSScreen::mainScreen(mtm),
+                _ => main_screen(),
             },
-            Some(Fullscreen::Borderless(None)) => NSScreen::mainScreen(mtm),
+            Some(Fullscreen::Borderless(None)) => main_screen(),
             None => None,
         };
 
         let frame = match &screen {
             Some(screen) => screen.frame(),
             None => {
-                let scale = NSScreen::mainScreen(mtm)
-                    .map_or(1.0, |s| s.backingScaleFactor());
+                let scale = main_screen().map_or(1.0, |s| s.backing_scale_factor());
                 let size = match attrs.inner_size {
                     Some(s) => {
                         let logical = s.to_logical::<f64>(scale);
@@ -161,61 +192,68 @@ pub(crate) fn new_ns_window(
             masks |= NSWindowStyleMask::FullSizeContentView;
         }
 
-        // SAFETY: Designated `NSWindow` initializer on freshly allocated `RuneWindow`.
-        let window: Option<Retained<RuneWindow>> = unsafe {
-            msg_send![
-                super(mtm.alloc::<RuneWindow>().set_ivars(())),
+        let cls = RuneWindow::class();
+        // SAFETY: Designated `NSWindow` initializer on freshly allocated `RuneWindow`; returns a
+        // `+1` owned `RuneWindow *` or null.
+        let inited: *mut RuneWindow = unsafe {
+            let raw: *mut AnyObject = msg_send![cls, alloc];
+            if raw.is_null() {
+                return None;
+            }
+            let obj: *mut AnyObject = msg_send![
+                raw,
                 initWithContentRect: frame,
                 styleMask: masks,
                 backing: NSBackingStoreType::Buffered,
-                defer: false,
-            ]
+                defer: objc_bool(false),
+            ];
+            obj.cast::<RuneWindow>()
         };
-        let window = window?;
+        // SAFETY: `inited` is null or `+1` retained per the `init` method family.
+        let window = unsafe { Retained::from_retained(inited) }?;
 
         // Prevent AppKit from over-releasing `RuneWindow` on `close`.
         // SAFETY: `window` is a freshly created `RuneWindow` owned by `Retained`.
-        unsafe { window.setReleasedWhenClosed(false) };
+        unsafe { window.set_released_when_closed(false) };
 
-        window.setTitle(&NSString::from_str(&attrs.title));
-        window.setAcceptsMouseMovedEvents(true);
+        window.set_title(&NSString::from_str(&attrs.title));
+        window.set_accepts_mouse_moved_events(true);
 
         if let Some(identifier) = &attrs.macos.tabbing_identifier {
-            window.setTabbingIdentifier(&NSString::from_str(identifier));
-            window.setTabbingMode(NSWindowTabbingMode::Preferred);
+            window.set_tabbing_identifier(&NSString::from_str(identifier));
+            window.set_tabbing_mode(NSWindowTabbingMode::Preferred);
         }
         if attrs.content_protected {
-            window.setSharingType(NSWindowSharingType::None);
+            window.set_sharing_type(NSWindowSharingType::None);
         }
         if attrs.macos.titlebar_transparent {
-            window.setTitlebarAppearsTransparent(true);
+            window.set_titlebar_appears_transparent(true);
         }
         if attrs.macos.title_hidden {
-            window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+            window.set_title_visibility(NSWindowTitleVisibility::Hidden);
         }
         if attrs.macos.titlebar_buttons_hidden {
             for btn in [
-                #[allow(deprecated)]
                 NSWindowFullScreenButton,
                 NSWindowButton::MiniaturizeButton,
                 NSWindowButton::CloseButton,
                 NSWindowButton::ZoomButton,
             ] {
-                if let Some(button) = window.standardWindowButton(btn) {
-                    button.setHidden(true);
+                if let Some(button) = window.standard_window_button(btn) {
+                    button.set_hidden(true);
                 }
             }
         }
         if attrs.macos.movable_by_window_background {
-            window.setMovableByWindowBackground(true);
+            window.set_movable_by_window_background(true);
         }
         if !attrs.enabled_buttons.contains(WindowButtons::MAXIMIZE)
-            && let Some(button) = window.standardWindowButton(NSWindowButton::ZoomButton)
+            && let Some(button) = window.standard_window_button(NSWindowButton::ZoomButton)
         {
-            button.setEnabled(false);
+            button.set_enabled(false);
         }
         if !attrs.macos.has_shadow {
-            window.setHasShadow(false);
+            window.set_has_shadow(false);
         }
         if attrs.position.is_none() {
             window.center();
@@ -227,19 +265,26 @@ pub(crate) fn new_ns_window(
             attrs.macos.accepts_first_mouse,
             attrs.macos.option_as_alt,
         );
-        #[allow(deprecated)]
-        view.setWantsBestResolutionOpenGLSurface(!attrs.macos.disallow_hidpi);
+        let best_res = objc_bool(!attrs.macos.disallow_hidpi);
+        // SAFETY: `view` is a live `RuneView` on the main thread; setter takes `BOOL`.
+        unsafe {
+            let (): () = msg_send![&*view, setWantsBestResolutionOpenGLSurface: best_res];
+        }
         // SAFETY: `NSAppKitVersionNumber` is an immutable AppKit framework global.
-        if unsafe { NSAppKitVersionNumber }.floor() > NSAppKitVersionNumber10_12 {
-            view.setWantsLayer(true);
+        let appkit_ver = unsafe { NSAppKitVersionNumber };
+        if appkit_ver.floor() > NSAppKitVersionNumber10_12 {
+            view.set_wants_layer(true);
         }
 
-        window.setContentView(Some(&view));
-        window.setInitialFirstResponder(Some(&view));
+        window.set_content_view(Some(&view));
+        // SAFETY: `window` and `view` are live AppKit objects on the main thread.
+        unsafe {
+            let (): () = msg_send![&*window, setInitialFirstResponder: view.as_ptr()];
+        }
 
         if attrs.transparent {
-            window.setOpaque(false);
-            window.setBackgroundColor(Some(&NSColor::clearColor()));
+            window.set_opaque(false);
+            window.set_background_color(Some(&NSColor::clear_color()));
         }
 
         Some((window, view))
@@ -255,7 +300,7 @@ pub(crate) struct MacOsWindow {
 
 impl Drop for MacOsWindow {
     fn drop(&mut self) {
-        self.window.get_on_main(|window| autoreleasepool(|_| window.close()));
+        self.window.get_on_main(|window| autoreleasepool(|| window.close()));
     }
 }
 
@@ -265,7 +310,7 @@ impl MacOsWindow {
         attrs: WindowAttributes,
         mtm: MainThreadMarker,
     ) -> Result<Self, OsError> {
-        let delegate = autoreleasepool(|_| RuneWindowDelegate::new(app_delegate, attrs, mtm))?;
+        let delegate = autoreleasepool(|| RuneWindowDelegate::new(app_delegate, attrs, mtm))?;
         let id = delegate.id();
         let window = delegate.window().retain();
         Ok(Self {
@@ -280,16 +325,19 @@ impl MacOsWindow {
         self.delegate.get_on_main(|d| f(d))
     }
 
-    pub(crate) fn ns_view(&self, mtm: MainThreadMarker) -> Retained<objc2_app_kit::NSView> {
-        self.delegate.get(mtm).view().into_super()
+    pub(crate) fn ns_view(&self) -> Option<Retained<NSView>> {
+        let mtm = MainThreadMarker::new()?;
+        Some(self.delegate.get(mtm).view().to_ns_view())
     }
 
-    pub(crate) fn ns_window(&self, mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
+    pub(crate) fn ns_window(&self) -> Option<Retained<NSWindow>> {
+        let mtm = MainThreadMarker::new()?;
         self.delegate.get(mtm).view().window_opt()
     }
 
-    pub(crate) fn source_ns_window(&self, mtm: MainThreadMarker) -> Retained<NSWindow> {
-        self.delegate.get(mtm).window().retain().into_super()
+    pub(crate) fn source_ns_window(&self) -> Option<Retained<NSWindow>> {
+        let mtm = MainThreadMarker::new()?;
+        Some(self.delegate.get(mtm).window().to_ns_window())
     }
 
     pub(crate) fn mouse_down_can_move_window(&self) -> bool {
@@ -392,8 +440,7 @@ impl WindowBackend for MacOsWindow {
             return Err(HandleError::Unavailable);
         };
         let view = self.delegate.get(mtm).view();
-        let ptr = NonNull::new(Retained::as_ptr(&view).cast_mut().cast())
-            .ok_or(HandleError::Unavailable)?;
+        let ptr = NonNull::new(view.as_ptr().cast()).ok_or(HandleError::Unavailable)?;
         let raw = RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr));
         // SAFETY: `self` owns `delegate` which retains `RuneView` for the lifetime of `&self`.
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
@@ -404,6 +451,7 @@ impl WindowBackend for MacOsWindow {
         // SAFETY: `AppKitDisplayHandle` holds no borrowed pointer and is valid process-wide.
         Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
+
     fn id(&self) -> WindowId {
         self.id
     }
@@ -678,6 +726,7 @@ impl MacOsWindow {
         self.on_main(RuneWindowDelegate::cancel_pending_hide);
     }
 }
+
 impl RuneWindowDelegate {
     pub(crate) fn set_title(&self, title: &str) {
         let ns_title = NSString::from_str(title);
@@ -686,28 +735,28 @@ impl RuneWindowDelegate {
             adopted.as_ref().filter(|a| a.ordinary).map(|a| a.panel.clone())
         };
         if let Some(panel) = ordinary_panel {
-            panel.setTitle(&ns_title);
+            panel.set_title(&ns_title);
         }
-        self.window().setTitle(&ns_title);
+        self.window().set_title(&ns_title);
     }
 
     pub(crate) fn title(&self) -> String {
-        self.window().title().to_string()
+        self.window().title().to_string_utf8()
     }
 
     pub(crate) fn set_transparent(&self, transparent: bool) {
-        self.window().setOpaque(!transparent);
+        self.window().set_opaque(!transparent);
         let color = if transparent {
-            NSColor::clearColor()
+            NSColor::clear_color()
         } else {
-            NSColor::windowBackgroundColor()
+            NSColor::window_background_color()
         };
-        self.window().setBackgroundColor(Some(&color));
+        self.window().set_background_color(Some(&color));
     }
 
     pub(crate) fn set_blur(&self, blur: bool) {
         let radius = if blur { 80 } else { 0 };
-        let win_num = self.window().windowNumber();
+        let win_num = self.window().window_number();
         // SAFETY: Private CGS blur API on the main thread with valid `windowNumber`.
         unsafe {
             ffi::CGSSetWindowBackgroundBlurRadius(ffi::CGSMainConnectionID(), win_num, radius);
@@ -715,7 +764,7 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn is_visible(&self) -> Option<bool> {
-        Some(self.effective_window().isVisible())
+        Some(self.effective_window().is_visible())
     }
 
     pub(crate) fn set_content_aspect_ratio(&self, ratio: Option<(f64, f64)>) {
@@ -723,8 +772,19 @@ impl RuneWindowDelegate {
         self.state().content_aspect_ratio.set(size);
         let target = self.geometry_window();
         match size {
-            Some(sz) => target.setContentAspectRatio(sz),
-            None => target.setContentResizeIncrements(NSSize::new(1.0, 1.0)),
+            Some(sz) => {
+                // SAFETY: `target` is a live `NSWindow` on the main thread.
+                unsafe {
+                    let (): () = msg_send![&*target, setContentAspectRatio: sz];
+                }
+            }
+            None => {
+                // SAFETY: `target` is a live `NSWindow` on the main thread.
+                unsafe {
+                    let (): () =
+                        msg_send![&*target, setContentResizeIncrements: NSSize::new(1.0, 1.0)];
+                }
+            }
         }
     }
 
@@ -735,7 +795,7 @@ impl RuneWindowDelegate {
         hit_test: Option<Rc<dyn Fn(f32, f32) -> bool>>,
     ) -> bool {
         *self.state().adopted_panel.borrow_mut() =
-            Some(AdoptedPanel { panel: panel.retain(), ordinary });
+            Some(AdoptedPanel { panel: retain_obj(panel), ordinary });
         self.view().set_hit_test_filter(hit_test);
         true
     }

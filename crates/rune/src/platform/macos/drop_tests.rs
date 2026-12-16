@@ -396,11 +396,11 @@ fn drag_destination_is_native_on_rune_view_without_isa_subclassing() {
     let drop_rs = std::fs::read_to_string(manifest.join("src/platform/macos/drop.rs"))
         .expect("read platform/macos/drop.rs");
     for sel in [
-        "#[unsafe(method(draggingEntered:))]",
-        "#[unsafe(method(draggingUpdated:))]",
-        "#[unsafe(method(draggingExited:))]",
-        "#[unsafe(method(prepareForDragOperation:))]",
-        "#[unsafe(method(performDragOperation:))]",
+        "sel!(draggingEntered:)",
+        "sel!(draggingUpdated:)",
+        "sel!(draggingExited:)",
+        "sel!(prepareForDragOperation:)",
+        "sel!(performDragOperation:)",
     ] {
         assert!(view.contains(sel), "RuneView must implement {sel} natively");
     }

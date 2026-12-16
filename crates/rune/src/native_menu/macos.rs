@@ -273,16 +273,8 @@ pub(super) fn answered_dock_menu() -> Option<Retained<NSMenu>> {
 }
 
 fn install_dock_hook() -> Result<(), MenuError> {
-    // TODO(rune-objc): remove bridge once rune-window migrates
-    winit::platform::macos::set_dock_menu_provider(Some(Box::new(|_mtm| {
-        current_dock_menu().and_then(|menu| {
-            let raw = menu.into_raw().cast::<objc2_app_kit::NSMenu>();
-            // SAFETY: `into_raw` transfers `+1` ownership of a non-null `NSMenu *`;
-            // `objc2::rc::Retained::from_raw` adopts that retain count without retaining.
-            unsafe { objc2::rc::Retained::from_raw(raw) }
-        })
-    })))
-    .map_err(|msg| MenuError::Backend(msg.into()))
+    winit::platform::macos::set_dock_menu_provider(Some(Box::new(current_dock_menu)))
+        .map_err(|msg| MenuError::Backend(msg.into()))
 }
 
 pub(super) struct Native {
