@@ -2,7 +2,7 @@
 //! split dimensions, spatial motion paths, gradients, and decomposed `Transform2D` tracks).
 
 use rune_motion::Easing;
-use serde_json::{Map, Value};
+use rune_json::Value;
 
 use crate::color::Color;
 use crate::shape::Path;
@@ -10,8 +10,8 @@ use crate::shape::Path;
 use super::compose::combine_pair_tracks;
 use super::limits::{LottieError, LottieLimits, LottieWarning, LottieWarningKind};
 use super::parse::{
-    field_array, field_bool, field_f64, field_obj, parse_bezier_path, parse_vec2,
-    srgb_array_to_color, val_f32,
+    JsonObj, field_array, field_bool, field_f64, field_obj, obj_get, obj_has, parse_bezier_path,
+    parse_vec2, srgb_array_to_color, val_f32,
 };
 use super::super::track::{Track, TrackEasing, TrackKey, VectorLerp};
 
@@ -174,21 +174,21 @@ pub(super) fn path_track_vertex_count(track: &Track<Path>) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
-pub(super) fn check_expression(prop: &Map<String, Value>, ctx: &mut LowerCtx<'_>) {
-    if let Some(Value::String(expr)) = prop.get("x")
+pub(super) fn check_expression(prop: &JsonObj, ctx: &mut LowerCtx<'_>) {
+    if let Some(Value::String(expr)) = obj_get(prop, "x")
         && !expr.trim().is_empty()
     {
         ctx.warn(LottieWarningKind::ExpressionIgnored, "property expressions are ignored");
     }
 }
 
-pub(super) fn is_animated_prop(prop: &Map<String, Value>) -> bool {
+pub(super) fn is_animated_prop(prop: &JsonObj) -> bool {
     if field_bool(prop, "a") {
         return true;
     }
     if let Some(arr) = field_array(prop, "k")
         && let Some(first) = arr.first().and_then(Value::as_object)
-        && first.contains_key("t")
+        && obj_has(first, "t")
     {
         return true;
     }
@@ -197,13 +197,13 @@ pub(super) fn is_animated_prop(prop: &Map<String, Value>) -> bool {
 
 fn first_handle_f32(v: &Value) -> Option<f32> {
     match v {
-        Value::Number(_) => val_f32(v),
+        Value::Int(_) | Value::Uint(_) | Value::Float(_) => val_f32(v),
         Value::Array(arr) => arr.first().and_then(val_f32),
         _ => None,
     }
 }
 
-pub(super) fn parse_keyframe_easing(kf: &Map<String, Value>) -> TrackEasing {
+pub(super) fn parse_keyframe_easing(kf: &JsonObj) -> TrackEasing {
     if field_bool(kf, "h") {
         return TrackEasing::Hold;
     }
@@ -213,16 +213,16 @@ pub(super) fn parse_keyframe_easing(kf: &Map<String, Value>) -> TrackEasing {
     let Some(i) = field_obj(kf, "i") else {
         return TrackEasing::Linear;
     };
-    let Some(ox) = o.get("x").and_then(first_handle_f32) else {
+    let Some(ox) = obj_get(o, "x").and_then(first_handle_f32) else {
         return TrackEasing::Linear;
     };
-    let Some(oy) = o.get("y").and_then(first_handle_f32) else {
+    let Some(oy) = obj_get(o, "y").and_then(first_handle_f32) else {
         return TrackEasing::Linear;
     };
-    let Some(ix) = i.get("x").and_then(first_handle_f32) else {
+    let Some(ix) = obj_get(i, "x").and_then(first_handle_f32) else {
         return TrackEasing::Linear;
     };
-    let Some(iy) = i.get("y").and_then(first_handle_f32) else {
+    let Some(iy) = obj_get(i, "y").and_then(first_handle_f32) else {
         return TrackEasing::Linear;
     };
     let ox = ox.clamp(0.0, 1.0);
@@ -290,7 +290,7 @@ fn build_track_from_raw<T: VectorLerp>(mut keys: Vec<RawKey<T>>, default: T) -> 
 
 fn extract_scalar(v: &Value) -> Option<f32> {
     match v {
-        Value::Number(_) => val_f32(v),
+        Value::Int(_) | Value::Uint(_) | Value::Float(_) => val_f32(v),
         Value::Array(arr) => arr.first().and_then(val_f32),
         _ => None,
     }
@@ -314,7 +314,7 @@ pub(super) fn parse_scalar_track(
         return Ok(Track::constant(default * scale));
     };
     check_expression(prop, ctx);
-    let Some(k) = prop.get("k") else {
+    let Some(k) = obj_get(prop, "k") else {
         return Ok(Track::constant(default * scale));
     };
     if !is_animated_prop(prop) {
@@ -332,14 +332,13 @@ pub(super) fn parse_scalar_track(
     for (idx, item) in arr.iter().enumerate() {
         let Some(kf) = item.as_object() else { continue };
         let Some(frame) = field_f64(kf, "t") else { continue };
-        let start_val = kf
-            .get("s")
+        let start_val = obj_get(kf, "s")
             .and_then(extract_scalar)
             .or_else(|| {
                 idx.checked_sub(1)
                     .and_then(|p| arr.get(p))
                     .and_then(Value::as_object)
-                    .and_then(|p| p.get("e"))
+                    .and_then(|p| obj_get(p, "e"))
                     .and_then(extract_scalar)
             })
             .unwrap_or(default);
@@ -389,12 +388,12 @@ pub(super) fn parse_vec2_track(
         return Ok(Track::constant(scaled_default));
     };
     check_expression(prop, ctx);
-    if field_bool(prop, "s") && (prop.contains_key("x") || prop.contains_key("y")) {
-        let tx = parse_scalar_track(prop.get("x"), default[0], scale, time, ctx)?;
-        let ty = parse_scalar_track(prop.get("y"), default[1], scale, time, ctx)?;
+    if field_bool(prop, "s") && (obj_has(prop, "x") || obj_has(prop, "y")) {
+        let tx = parse_scalar_track(obj_get(prop, "x"), default[0], scale, time, ctx)?;
+        let ty = parse_scalar_track(obj_get(prop, "y"), default[1], scale, time, ctx)?;
         return combine_pair_tracks(&tx, &ty, ctx);
     }
-    let Some(k) = prop.get("k") else {
+    let Some(k) = obj_get(prop, "k") else {
         return Ok(Track::constant(scaled_default));
     };
     if !is_animated_prop(prop) {
@@ -413,19 +412,18 @@ pub(super) fn parse_vec2_track(
     for (idx, item) in arr.iter().enumerate() {
         let Some(kf) = item.as_object() else { continue };
         let Some(frame) = field_f64(kf, "t") else { continue };
-        let start = kf
-            .get("s")
+        let start = obj_get(kf, "s")
             .and_then(parse_vec2)
             .or_else(|| {
                 idx.checked_sub(1)
                     .and_then(|p| arr.get(p))
                     .and_then(Value::as_object)
-                    .and_then(|p| p.get("e"))
+                    .and_then(|p| obj_get(p, "e"))
                     .and_then(parse_vec2)
             })
             .unwrap_or(default);
-        let to = kf.get("to").and_then(parse_vec2).unwrap_or([0.0, 0.0]);
-        let ti = kf.get("ti").and_then(parse_vec2).unwrap_or([0.0, 0.0]);
+        let to = obj_get(kf, "to").and_then(parse_vec2).unwrap_or([0.0, 0.0]);
+        let ti = obj_get(kf, "ti").and_then(parse_vec2).unwrap_or([0.0, 0.0]);
         keys.push((
             time.frame_to_raw_secs(frame),
             [start[0] * scale, start[1] * scale],
@@ -486,11 +484,11 @@ pub(super) fn parse_color_track(
         return Ok(Track::constant(default));
     };
     check_expression(prop, ctx);
-    let Some(k) = prop.get("k") else {
+    let Some(k) = obj_get(prop, "k") else {
         return Ok(Track::constant(default));
     };
     if !is_animated_prop(prop) {
-        let c = k.as_array().and_then(|a| srgb_array_to_color(a)).unwrap_or(default);
+        let c = k.as_array().and_then(srgb_array_to_color).unwrap_or(default);
         return Ok(Track::constant(c));
     }
     let Some(arr) = k.as_array() else {
@@ -504,17 +502,16 @@ pub(super) fn parse_color_track(
     for (idx, item) in arr.iter().enumerate() {
         let Some(kf) = item.as_object() else { continue };
         let Some(frame) = field_f64(kf, "t") else { continue };
-        let c = kf
-            .get("s")
+        let c = obj_get(kf, "s")
             .and_then(Value::as_array)
-            .and_then(|a| srgb_array_to_color(a))
+            .and_then(srgb_array_to_color)
             .or_else(|| {
                 idx.checked_sub(1)
                     .and_then(|p| arr.get(p))
                     .and_then(Value::as_object)
-                    .and_then(|p| p.get("e"))
+                    .and_then(|p| obj_get(p, "e"))
                     .and_then(Value::as_array)
-                    .and_then(|a| srgb_array_to_color(a))
+                    .and_then(srgb_array_to_color)
             })
             .unwrap_or(default);
         raw.push(RawKey {
@@ -540,7 +537,7 @@ pub(super) fn parse_path_track(
         return Ok(Track::constant(Path::new()));
     };
     check_expression(prop, ctx);
-    let Some(k) = prop.get("k") else {
+    let Some(k) = obj_get(prop, "k") else {
         return Ok(Track::constant(Path::new()));
     };
     if !is_animated_prop(prop) {
@@ -558,11 +555,11 @@ pub(super) fn parse_path_track(
     for (idx, item) in arr.iter().enumerate() {
         let Some(kf) = item.as_object() else { continue };
         let Some(frame) = field_f64(kf, "t") else { continue };
-        let shape_val = kf.get("s").or_else(|| {
+        let shape_val = obj_get(kf, "s").or_else(|| {
             idx.checked_sub(1)
                 .and_then(|p| arr.get(p))
                 .and_then(Value::as_object)
-                .and_then(|p| p.get("e"))
+                .and_then(|p| obj_get(p, "e"))
         });
         let path = match shape_val {
             Some(v) => parse_bezier_path(v, reverse, ctx)?,

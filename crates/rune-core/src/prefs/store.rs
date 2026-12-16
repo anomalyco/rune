@@ -4,9 +4,10 @@
 
 use std::{collections::BTreeMap, fmt, io};
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::PrefsError;
+use super::value::{parse_map_str, write_map_compact};
 
 /// A string key-value store the settings' JSON lives in, as the web's `Storage` is.
 pub(crate) trait StringStore {
@@ -48,7 +49,7 @@ impl Keyed {
             Some(text) => text,
             None => return Ok(None),
         };
-        if let Ok(values) = serde_json::from_str(&text) {
+        if let Some(values) = parse_map_str(&text) {
             return Ok(Some(values));
         }
         let bad_key = [self.key.as_str(), ".bad"].concat();
@@ -59,7 +60,7 @@ impl Keyed {
 
     /// Writes all of `values` as the entry, whole.
     pub(super) fn save(&self, values: &BTreeMap<String, Value>) -> Result<(), PrefsError> {
-        let json = serde_json::to_string(values).map_err(|e| PrefsError::Serialize(e.to_string()))?;
+        let json = write_map_compact(values)?;
         self.store.set(&self.key, &json)
     }
 

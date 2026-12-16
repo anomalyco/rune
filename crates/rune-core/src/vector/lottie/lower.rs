@@ -6,13 +6,13 @@ mod masks;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use rune_json::Value;
 
 use super::anim::{LowerCtx, TimeMap};
 use super::compose::parse_transform;
 use super::dotlottie::{DotLottieLimits, LottieImageAsset, decode_data_uri_image, strip_utf8_bom};
 use super::limits::{LottieAnimation, LottieError, LottieLimits, LottieMarker};
-use super::parse::{field_array, field_bool, field_f32, field_f64, field_i64, field_str, parse_bounded_json};
+use super::parse::{JsonObj, field_array, field_bool, field_f32, field_f64, field_i64, field_str, obj_get, parse_bounded_json};
 use super::shapes::estimate_nodes_bytes;
 use crate::vector::{Track, Transform2D, VectorScene};
 
@@ -98,14 +98,14 @@ where
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let mut precomps: HashMap<&str, &Map<String, Value>> = HashMap::new();
+    let mut precomps: HashMap<&str, &JsonObj> = HashMap::new();
     let mut image_assets: Vec<LottieImageAsset> = Vec::new();
     let mut total_image_bytes: usize = 0;
     if let Some(assets) = field_array(root, "assets") {
         for asset in assets {
             let Some(obj) = asset.as_object() else { continue };
             let Some(id) = field_str(obj, "id") else { continue };
-            if obj.get("layers").and_then(Value::as_array).is_some() {
+            if obj_get(obj, "layers").and_then(Value::as_array).is_some() {
                 precomps.insert(id, obj);
             } else if let Some(p) = field_str(obj, "p") {
                 if image_assets.len() >= max_image_assets {

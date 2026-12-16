@@ -140,11 +140,11 @@ fn ready_receipt_formats_sanitizes_and_writes_atomically() {
         assert!(text.ends_with('\n') && text.lines().count() == 1);
         #[cfg(feature = "json")]
         {
-            let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(parsed["pid"], 42);
-            assert_eq!(parsed["bundle_id"], "com.example/app\\main");
-            assert_eq!(parsed["ready_ms"], 123);
-            assert_eq!(parsed["rune"], "0.1.0");
+            let parsed = rune_json::parse_owned(&text).unwrap();
+            assert_eq!(parsed["pid"], rune_json::Value::Int(42));
+            assert_eq!(parsed["bundle_id"], rune_json::Value::from("com.example/app\\main"));
+            assert_eq!(parsed["ready_ms"], rune_json::Value::Int(123));
+            assert_eq!(parsed["rune"], rune_json::Value::from("0.1.0"));
         }
         assert_eq!(
             text.trim_end(),

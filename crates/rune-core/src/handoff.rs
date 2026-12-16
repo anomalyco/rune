@@ -650,7 +650,7 @@ pub fn is_inside_install_dir(candidate: &Path, install_dir: &Path) -> bool {
     target.len() >= base.len() && target[..base.len()] == base[..]
 }
 
-/// Writes `s` as an RFC 8259 JSON string literal without requiring `serde_json`.
+/// Writes `s` as an RFC 8259 JSON string literal without requiring the optional `json` feature.
 fn write_json_str(out: &mut impl Write, s: &str) -> io::Result<()> {
     out.write_all(b"\"")?;
     let bytes = s.as_bytes();

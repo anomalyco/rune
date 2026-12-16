@@ -622,6 +622,73 @@ fn clear_quarantines_corrupt_store_entry_before_overwriting() {
 }
 
 #[test]
+fn prefs_value_conversions_cover_tuples_slices_maps_and_reject_non_finite() {
+    type Placement = ((i32, i32), (u32, u32), f64, bool, bool, Option<((i32, i32), (u32, u32))>);
+
+    let dir = Dir::new("value-types");
+    let path = dir.0.join(FILE);
+    let mut prefs = Prefs::at(&path);
+    let placement: Placement = ((-12, 48), (1280, 720), 2.0, false, true, Some(((0, 0), (800, 600))));
+    prefs.set("placement", &placement).unwrap();
+    let owned_folds = vec![String::from("Sidebar"), String::from("Buttons")];
+    let folds_slice: &[String] = &owned_folds;
+    prefs.set("folds", &folds_slice).unwrap();
+    let mut labels = BTreeMap::new();
+    labels.insert(String::from("a"), 1u8);
+    labels.insert(String::from("b"), 2u8);
+    prefs.set("labels", &labels).unwrap();
+    let raw = rune_json::json!({ "ok": true, "n": 42 });
+    prefs.set("raw", &raw).unwrap();
+    prefs.set("none_opt", &None::<u32>).unwrap();
+    prefs.set("big_u64", &u64::MAX).unwrap();
+    assert!(!prefs.reload(), "reloading freshly written values must report unchanged");
+
+    assert!(matches!(prefs.set("nan32", &f32::NAN), Err(PrefsError::Serialize(_))));
+    assert!(matches!(prefs.set("inf64", &f64::INFINITY), Err(PrefsError::Serialize(_))));
+    assert!(matches!(
+        prefs.set("bad_raw", &Value::Array(vec![Value::Float(f64::NEG_INFINITY)])),
+        Err(PrefsError::Serialize(_)),
+    ));
+    assert!(!prefs.last_save_ok());
+
+    let again = Prefs::at(&path);
+    assert_eq!(again.get::<Placement>("placement"), Some(placement));
+    assert_eq!(again.get::<Vec<String>>("folds"), Some(owned_folds));
+    assert_eq!(again.get::<BTreeMap<String, u8>>("labels"), Some(labels));
+    assert_eq!(again.get::<Value>("raw"), Some(raw));
+    assert_eq!(again.get::<Option<u32>>("none_opt"), Some(None));
+    assert_eq!(again.get::<u64>("big_u64"), Some(u64::MAX));
+    assert_eq!(again.get::<u8>("big_u64"), None);
+    assert_eq!(again.get::<(i32, i32)>("placement"), None);
+}
+
+#[test]
+fn prefs_nested_maps_use_last_duplicate_key_before_decoding() {
+    let raw = rune_json::parse_owned(r#"{"a":"old","a":2,"b":9}"#).unwrap();
+    let btree = BTreeMap::<String, u8>::from_prefs_value(&raw).unwrap();
+    assert_eq!(btree.len(), 2);
+    assert_eq!(btree.get("a"), Some(&2));
+    assert_eq!(btree.get("b"), Some(&9));
+
+    let hash = std::collections::HashMap::<String, u8>::from_prefs_value(&raw).unwrap();
+    assert_eq!(hash.len(), 2);
+    assert_eq!(hash.get("a"), Some(&2));
+    assert_eq!(hash.get("b"), Some(&9));
+
+    let bad_last = rune_json::parse_owned(r#"{"a":2,"a":"bad"}"#).unwrap();
+    assert_eq!(BTreeMap::<String, u8>::from_prefs_value(&bad_last), None);
+    assert_eq!(std::collections::HashMap::<String, u8>::from_prefs_value(&bad_last), None);
+
+    let store = MemStore::default();
+    store.put(&store::key("dup"), r#"{"labels":{"a":"old","a":2}}"#);
+    let prefs = store.open("dup");
+    assert_eq!(
+        prefs.get::<BTreeMap<String, u8>>("labels"),
+        Some(BTreeMap::from([(String::from("a"), 2)])),
+    );
+}
+
+#[test]
 fn prefs_cross_threads() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Prefs>();

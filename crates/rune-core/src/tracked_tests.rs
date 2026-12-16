@@ -259,46 +259,6 @@ fn tracked_partial_eq_records_reads_on_both_sides() {
     assert!(*cache.get(|| x == y));
 }
 
-#[cfg(feature = "json")]
-#[test]
-fn tracked_serialize_records_read() {
-    let mut label = Tracked::new(String::from("alpha"));
-    let mut unrelated = Tracked::new(0u32);
-
-    let (json, reads) = tracked_reads(|| serde_json::to_string(&label).expect("serialize string"));
-    assert_eq!(json, "\"alpha\"");
-    *unrelated = 1;
-    assert!(!reads.changed(), "unrelated cell must not invalidate Serialize read");
-    *label = String::from("beta");
-    assert!(reads.changed(), "mutating serialized Tracked must invalidate recorded reads");
-
-    // Compound serialization records every serialized Tracked cell.
-    let a = Tracked::new(3u32);
-    let mut b = Tracked::new(4u32);
-    let (pair_json, pair_reads) =
-        tracked_reads(|| serde_json::to_string(&(&a, &b)).expect("serialize tuple"));
-    assert_eq!(pair_json, "[3,4]");
-    assert!(!pair_reads.changed());
-    *b = 5;
-    assert!(pair_reads.changed(), "mutating second serialized element must invalidate reads");
-
-    // Selector cache invalidates when a serialized Tracked value changes.
-    let cache = crate::Selector::new();
-    let mut count = Tracked::new(7u32);
-    assert_eq!(
-        cache.get(|| serde_json::to_string(&count).expect("serialize count")).as_str(),
-        "7"
-    );
-    assert_eq!(
-        cache.get(|| panic!("unchanged serialized Tracked should hit Selector cache")).as_str(),
-        "7"
-    );
-    *count = 8;
-    assert_eq!(
-        cache.get(|| serde_json::to_string(&count).expect("serialize updated count")).as_str(),
-        "8"
-    );
-}
 #[test]
 fn tracked_create_drop_10k_cycles_bounds_tls_versions_and_reuses_slots() {
     std::thread::spawn(|| {

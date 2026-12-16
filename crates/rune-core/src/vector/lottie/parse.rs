@@ -1,9 +1,6 @@
-//! Bounded JSON streaming deserialization and low-level Bodymovin value helpers.
+//! Bounded iterative JSON parsing and low-level Bodymovin value helpers.
 
-use std::fmt;
-
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Number, Value};
+use rune_json::{JsonErrorKind, ParseOptions, Value};
 
 use crate::color::{Color, hex as parse_hex_str, srgb_decode};
 use crate::shape::Path;
@@ -11,129 +8,23 @@ use crate::shape::Path;
 use super::anim::LowerCtx;
 use super::limits::{LottieError, LottieLimits};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BudgetBreach {
-    Depth,
-    Values,
+/// Borrowed JSON object member slice ([`Value::Object`] payload).
+pub(super) type JsonObj = [(String, Value)];
+
+/// Looks up `key` in a JSON object slice (last matching key wins if duplicates exist).
+#[inline]
+pub(super) fn obj_get<'a>(obj: &'a JsonObj, key: &str) -> Option<&'a Value> {
+    obj.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
-struct ParseCounter {
-    values: usize,
-    breach: Option<BudgetBreach>,
+/// Returns `true` if `obj` contains at least one entry named `key`.
+#[inline]
+pub(super) fn obj_has(obj: &JsonObj, key: &str) -> bool {
+    obj.iter().any(|(k, _)| k == key)
 }
 
-struct BoundedSeed<'a> {
-    depth: usize,
-    max_depth: usize,
-    max_values: usize,
-    counter: &'a mut ParseCounter,
-}
-
-impl<'de> DeserializeSeed<'de> for BoundedSeed<'_> {
-    type Value = Value;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        if self.counter.values >= self.max_values {
-            self.counter.breach = Some(BudgetBreach::Values);
-            return Err(de::Error::custom("json value limit exceeded"));
-        }
-        self.counter.values += 1;
-        deserializer.deserialize_any(BoundedVisitor {
-            depth: self.depth,
-            max_depth: self.max_depth,
-            max_values: self.max_values,
-            counter: self.counter,
-        })
-    }
-}
-
-struct BoundedVisitor<'a> {
-    depth: usize,
-    max_depth: usize,
-    max_values: usize,
-    counter: &'a mut ParseCounter,
-}
-
-impl<'de> Visitor<'de> for BoundedVisitor<'_> {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("any valid JSON value")
-    }
-
-    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
-        Ok(Value::Bool(v))
-    }
-
-    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
-        Ok(Value::Number(Number::from(v)))
-    }
-
-    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
-        Ok(Value::Number(Number::from(v)))
-    }
-
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
-        Ok(Number::from_f64(v).map(Value::Number).unwrap_or(Value::Null))
-    }
-
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
-        Ok(Value::String(v.to_owned()))
-    }
-
-    fn visit_string<E: de::Error>(self, v: String) -> Result<Value, E> {
-        Ok(Value::String(v))
-    }
-
-    fn visit_none<E: de::Error>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        if self.depth >= self.max_depth {
-            self.counter.breach = Some(BudgetBreach::Depth);
-            return Err(de::Error::custom("json depth limit exceeded"));
-        }
-        let mut out = Vec::new();
-        while let Some(elem) = seq.next_element_seed(BoundedSeed {
-            depth: self.depth + 1,
-            max_depth: self.max_depth,
-            max_values: self.max_values,
-            counter: &mut *self.counter,
-        })? {
-            out.push(elem);
-        }
-        Ok(Value::Array(out))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        if self.depth >= self.max_depth {
-            self.counter.breach = Some(BudgetBreach::Depth);
-            return Err(de::Error::custom("json depth limit exceeded"));
-        }
-        let mut out = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let val = map.next_value_seed(BoundedSeed {
-                depth: self.depth + 1,
-                max_depth: self.max_depth,
-                max_values: self.max_values,
-                counter: &mut *self.counter,
-            })?;
-            out.insert(key, val);
-        }
-        Ok(Value::Object(out))
-    }
-}
-
-/// Parses UTF-8 JSON bytes into a [`serde_json::Value`] while strictly enforcing byte size,
-/// container nesting depth, and total value count during streaming deserialization.
+/// Parses UTF-8 JSON bytes into a [`Value`] while strictly enforcing byte size, container nesting
+/// depth, and total value count during iterative parsing.
 pub(super) fn parse_bounded_json(
     bytes: &[u8],
     limits: &LottieLimits,
@@ -141,26 +32,19 @@ pub(super) fn parse_bounded_json(
     if bytes.len() > limits.max_bytes {
         return Err(LottieError::InputTooLarge { bytes: bytes.len(), max: limits.max_bytes });
     }
-    let mut counter = ParseCounter { values: 0, breach: None };
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    let seed = BoundedSeed {
-        depth: 0,
-        max_depth: limits.max_json_depth,
-        max_values: limits.max_json_values,
-        counter: &mut counter,
-    };
-    let parsed = seed.deserialize(&mut de);
-    if let Some(breach) = counter.breach {
-        return Err(match breach {
-            BudgetBreach::Depth => LottieError::JsonDepthExceeded { max: limits.max_json_depth },
-            BudgetBreach::Values => {
-                LottieError::JsonNodeLimitExceeded { max: limits.max_json_values }
-            }
-        });
-    }
-    let value = parsed.map_err(|e| LottieError::InvalidJson(e.to_string()))?;
-    de.end().map_err(|e| LottieError::InvalidJson(e.to_string()))?;
-    Ok(value)
+    let text = std::str::from_utf8(bytes).map_err(|e| LottieError::InvalidJson(e.to_string()))?;
+    let options = ParseOptions::new()
+        .max_depth(limits.max_json_depth)
+        .max_values(limits.max_json_values);
+    rune_json::parse_owned_with(text, options).map_err(|e| match e.kind {
+        JsonErrorKind::MaxDepthExceeded => {
+            LottieError::JsonDepthExceeded { max: limits.max_json_depth }
+        }
+        JsonErrorKind::MaxValuesExceeded => {
+            LottieError::JsonNodeLimitExceeded { max: limits.max_json_values }
+        }
+        _ => LottieError::InvalidJson(e.to_string()),
+    })
 }
 
 #[inline]
@@ -176,45 +60,42 @@ pub(super) fn val_f32(v: &Value) -> Option<f32> {
 }
 
 #[inline]
-pub(super) fn field_f64(obj: &Map<String, Value>, key: &str) -> Option<f64> {
-    obj.get(key).and_then(val_f64)
+pub(super) fn field_f64(obj: &JsonObj, key: &str) -> Option<f64> {
+    obj_get(obj, key).and_then(val_f64)
 }
 
 #[inline]
-pub(super) fn field_f32(obj: &Map<String, Value>, key: &str) -> Option<f32> {
-    obj.get(key).and_then(val_f32)
+pub(super) fn field_f32(obj: &JsonObj, key: &str) -> Option<f32> {
+    obj_get(obj, key).and_then(val_f32)
 }
 
 #[inline]
-pub(super) fn field_i64(obj: &Map<String, Value>, key: &str) -> Option<i64> {
-    obj.get(key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+pub(super) fn field_i64(obj: &JsonObj, key: &str) -> Option<i64> {
+    obj_get(obj, key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
 }
 
 #[inline]
-pub(super) fn field_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
-    obj.get(key).and_then(Value::as_str)
+pub(super) fn field_str<'a>(obj: &'a JsonObj, key: &str) -> Option<&'a str> {
+    obj_get(obj, key).and_then(Value::as_str)
 }
 
 #[inline]
-pub(super) fn field_bool(obj: &Map<String, Value>, key: &str) -> bool {
-    match obj.get(key) {
+pub(super) fn field_bool(obj: &JsonObj, key: &str) -> bool {
+    match obj_get(obj, key) {
         Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64().is_some_and(|i| i != 0),
-        _ => false,
+        Some(v) => v.as_i64().is_some_and(|i| i != 0),
+        None => false,
     }
 }
 
 #[inline]
-pub(super) fn field_array<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a [Value]> {
-    obj.get(key).and_then(Value::as_array).map(Vec::as_slice)
+pub(super) fn field_array<'a>(obj: &'a JsonObj, key: &str) -> Option<&'a [Value]> {
+    obj_get(obj, key).and_then(Value::as_array)
 }
 
 #[inline]
-pub(super) fn field_obj<'a>(
-    obj: &'a Map<String, Value>,
-    key: &str,
-) -> Option<&'a Map<String, Value>> {
-    obj.get(key).and_then(Value::as_object)
+pub(super) fn field_obj<'a>(obj: &'a JsonObj, key: &str) -> Option<&'a JsonObj> {
+    obj_get(obj, key).and_then(Value::as_object)
 }
 
 /// Decodes a Lottie sRGB color array (`[r, g, b]` or `[r, g, b, a]`, supporting both standard
@@ -263,7 +144,7 @@ pub(super) fn parse_bezier_path(
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Path, LottieError> {
     let obj = match val {
-        Value::Object(m) => m,
+        Value::Object(m) => m.as_slice(),
         Value::Array(arr) => match arr.first().and_then(Value::as_object) {
             Some(m) => m,
             None => return Ok(Path::new()),
