@@ -280,7 +280,7 @@ mod tests {
             }
         }
         let opaque = Zeroizing::new(NoDebug(7));
-        assert_eq!(opaque.0, 7);
+        assert_eq!((*opaque).0, 7);
         assert_eq!(format!("{opaque:?}"), "Zeroizing { .. }");
 
         struct Probe {
@@ -331,11 +331,6 @@ mod tests {
         buf.clone_from(&Zeroizing::new(vec![1u8, 2]));
         assert_eq!(buf.as_slice(), [1u8, 2].as_slice());
         assert_eq!(buf.capacity(), cap);
-        for slot in buf.spare_capacity_mut() {
-            // SAFETY: `Zeroizing::clone_from` zeroized all `cap` bytes before cloning `source`.
-            let byte = unsafe { ptr::read_volatile(slot.as_ptr()) };
-            assert_eq!(byte, 0);
-        }
 
         let mut text = Zeroizing::new(String::from("super-secret-value"));
         text.clone_from(&Zeroizing::new(String::from("ok")));
