@@ -198,7 +198,7 @@ for arg in "$@"; do
       has_hot_feature=1
       cargo_args+=("$arg")
       ;;
-    --features|-F)
+    --features)
       expect_features=1
       cargo_args+=("$arg")
       ;;
@@ -208,16 +208,34 @@ for arg in "$@"; do
       fi
       cargo_args+=("$arg")
       ;;
-    -F=*)
-      if feature_list_has_hot "${arg#-F=}"; then
-        has_hot_feature=1
-      fi
-      cargo_args+=("$arg")
-      ;;
-    -F?*)
-      if feature_list_has_hot "${arg#-F}"; then
-        has_hot_feature=1
-      fi
+    -[!-]*)
+      # Scan grouped short options (e.g. `-vFhot`, `-vF hot`, `-vvF rune/hot`,
+      # `-rFhot`) past flag-only short options (`-v`, `-q`, `-r`) and stop at
+      # the first value-taking option (`-F`, `-p`, `-j`, `-Z`, `-C`, or any
+      # unknown flag) so values like `-pFhot` are not mistaken for `-F hot`.
+      short_cluster="${arg#-}"
+      short_len="${#short_cluster}"
+      short_i=0
+      while [ "$short_i" -lt "$short_len" ]; do
+        short_ch="${short_cluster:$short_i:1}"
+        case "$short_ch" in
+          v|q|r)
+            ;;
+          F)
+            short_rest="${short_cluster:$((short_i + 1))}"
+            if [ -z "$short_rest" ]; then
+              expect_features=1
+            elif feature_list_has_hot "${short_rest#=}"; then
+              has_hot_feature=1
+            fi
+            break
+            ;;
+          *)
+            break
+            ;;
+        esac
+        short_i=$((short_i + 1))
+      done
       cargo_args+=("$arg")
       ;;
     --target)
