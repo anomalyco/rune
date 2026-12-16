@@ -122,6 +122,133 @@ fn gated_submit_overlaps_build_and_publishes_only_after_approve() {
 }
 
 #[test]
+fn second_caller_submit_and_join_while_pending_waits_for_approve() {
+    let coord = Arc::new(FillPipelineCoordinator::<usize>::new());
+    let cache = Arc::new(Mutex::new(HashMap::<UberKey, usize>::new()));
+    let key = UberKey::Windfoil { precompiled: false };
+
+    let build_calls = Arc::new(AtomicUsize::new(0));
+    let publish_calls = Arc::new(AtomicUsize::new(0));
+    let post_publish_calls = Arc::new(AtomicUsize::new(0));
+    let (second_submitted_tx, second_submitted_rx) = mpsc::channel();
+
+    let bc = Arc::clone(&build_calls);
+    let pc = Arc::clone(&publish_calls);
+    let ppc = Arc::clone(&post_publish_calls);
+    let c_pub = Arc::clone(&cache);
+    let guard = coord
+        .submit_gated(
+            key,
+            || cache_get(&cache, key),
+            move || FillWork {
+                build: Box::new(move |_cancel| {
+                    bc.fetch_add(1, Ordering::AcqRel);
+                    Some(123)
+                }),
+                publish: Box::new(move |val| {
+                    pc.fetch_add(1, Ordering::AcqRel);
+                    let prev = c_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, val);
+                    FillPublishOutcome::Published(prev)
+                }),
+                post_publish: Box::new(move || {
+                    ppc.fetch_add(1, Ordering::AcqRel);
+                }),
+            },
+        )
+        .expect("initial gated submit must enqueue warmup");
+
+    // Wait until the worker finishes `build` and is parked awaiting approval.
+    guard.wait_until_worker_blocked_for_test();
+    assert_eq!(build_calls.load(Ordering::Acquire), 1);
+    assert_eq!(publish_calls.load(Ordering::Acquire), 0);
+    assert_eq!(post_publish_calls.load(Ordering::Acquire), 0);
+    assert_eq!(cache_get(&cache, key), None);
+
+    let join_done = Arc::new(AtomicUsize::new(0));
+
+    // First caller joins the pending slot before approval so both callers contend on it.
+    let coord1 = Arc::clone(&coord);
+    let done1 = Arc::clone(&join_done);
+    let first_waiter = std::thread::spawn(move || {
+        let got = coord1.join_or_take(key);
+        done1.fetch_add(1, Ordering::AcqRel);
+        got
+    });
+
+    // Second caller attempts duplicate submits for the same key while approval is still pending,
+    // then blocks on `join_or_take` without corrupting the in-flight entry.
+    let coord2 = Arc::clone(&coord);
+    let cache2 = Arc::clone(&cache);
+    let done2 = Arc::clone(&join_done);
+    let second_waiter = std::thread::spawn(move || {
+        assert!(
+            coord2
+                .submit_gated(
+                    key,
+                    || cache_get(&cache2, key),
+                    || panic!("duplicate gated submit while pending must not create work"),
+                )
+                .is_none(),
+            "duplicate gated submit while pending must return None",
+        );
+        assert!(
+            !coord2.submit(
+                key,
+                || cache_get(&cache2, key),
+                || panic!("duplicate submit while pending must not create work"),
+            ),
+            "duplicate pre-approved submit while pending must return false",
+        );
+        second_submitted_tx
+            .send(())
+            .expect("signal duplicate submits returned");
+        let got = coord2.join_or_take(key);
+        done2.fetch_add(1, Ordering::AcqRel);
+        got
+    });
+
+    second_submitted_rx
+        .recv()
+        .expect("second caller duplicate submits must complete");
+    coord.wait_for_waiters_for_test(key, 2);
+
+    assert_eq!(
+        join_done.load(Ordering::Acquire),
+        0,
+        "both callers must remain blocked while approval is pending",
+    );
+    assert_eq!(build_calls.load(Ordering::Acquire), 1);
+    assert_eq!(publish_calls.load(Ordering::Acquire), 0);
+    assert_eq!(post_publish_calls.load(Ordering::Acquire), 0);
+    assert_eq!(cache_get(&cache, key), None);
+
+    guard.approve();
+
+    assert_eq!(
+        first_waiter.join().expect("first waiter must not panic"),
+        Some(123),
+    );
+    assert_eq!(
+        second_waiter.join().expect("second waiter must not panic"),
+        Some(123),
+    );
+    assert_eq!(join_done.load(Ordering::Acquire), 2);
+    assert_eq!(build_calls.load(Ordering::Acquire), 1);
+    assert_eq!(publish_calls.load(Ordering::Acquire), 1);
+    assert_eq!(post_publish_calls.load(Ordering::Acquire), 1);
+    assert_eq!(cache_get(&cache, key), Some(123));
+    assert_eq!(
+        coord.join_or_take(key),
+        None,
+        "tracking entry must be removed after waiters complete",
+    );
+    assert!(!coord.is_shutdown());
+}
+
+#[test]
 fn gated_submit_rejected_on_drop_discards_and_allows_retry() {
     let coord = Arc::new(FillPipelineCoordinator::<TrackedPipeline>::new());
     let cache = Arc::new(Mutex::new(HashMap::<UberKey, TrackedPipeline>::new()));
