@@ -554,6 +554,7 @@ impl TextSystem {
             .saturating_add(self.layouts.recycled_bytes())
             .saturating_add(self.grid_layouts.heap_bytes())
             .saturating_add(self.paragraphs.heap_bytes())
+            .saturating_add(self.paragraphs.wrap_cache_heap_bytes())
             .saturating_add(self.elisions.heap_bytes())
             .saturating_add(self.runs.heap_bytes())
             .saturating_add(self.shape_index.map_bytes())

@@ -263,6 +263,10 @@ pub struct AsciiLine {
     pub(crate) fast_break: AsciiFastBreak,
     /// True when every printable ASCII character has the same advance (a fixed-pitch face).
     pub fixed_pitch: bool,
+    /// True when every printable ASCII character has a finite, strictly positive advance.
+    pub(in crate::paragraphs) all_positive: bool,
+    /// True when the style's shaped span metrics carry non-zero `letter_spacing`.
+    pub(in crate::paragraphs) has_letter_spacing: bool,
     pub(in crate::paragraphs) empty: Rc<BrokenParagraph>,
 }
 

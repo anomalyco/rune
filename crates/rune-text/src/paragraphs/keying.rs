@@ -5,7 +5,9 @@ use std::hash::{Hash, Hasher};
 use super::*;
 
 pub(crate) mod hints;
+mod settled;
 pub(super) use hints::*;
+use settled::settled_paragraph_bounds;
 
 /// Summary of a packed waiting run emitted by [`key_paragraphs`].
 #[derive(Clone, Copy)]
@@ -22,7 +24,6 @@ pub(super) type Found = (usize, usize, Flow, u64, Box<[(u32, u32)]>, Option<Foun
 
 /// What lets lines wait as runs while they're keyed: printable ASCII's measures at the field's
 /// width, optional fixed-pitch wrapped/tab config, and eager edge counts.
-#[derive(Clone, Copy)]
 pub(super) struct Runs<'a> {
     pub(super) ascii: &'a AsciiLine,
     pub(super) max_width: Option<f32>,
@@ -30,6 +31,7 @@ pub(super) struct Runs<'a> {
     pub(super) eager: (usize, usize),
     pub(super) fixed_wrap: Option<lazy::FixedWrapCfg>,
     pub(super) pairs: Option<&'a lazy::AsciiPairCache>,
+    pub(super) wrap_stage: Option<&'a mut lazy::WrapStage>,
 }
 
 /// Hashes layout-affecting spans overlapping `a..b` onto `h`.
@@ -39,13 +41,32 @@ pub(super) fn hash_layout_spans(layout_spans: &[Span], a: usize, b: usize, isola
     }
 }
 
+/// Like [`run_key_words`], also returning the intermediate [`hash::KeyHasher`] state right
+/// before `(lines, "run")` when `layout_spans` is empty so a cached run whose visual line
+/// count changes finishes its exact key in O(1) via [`finish_plain_run_key`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_key_with_digest(words: &str, a: usize, b: usize, style_key: u64, flow: Flow, lines: u32, layout_spans: &[Span], disjoint: bool) -> (u64, Option<u64>) {
+    let mut h = hash::KeyHasher::default();
+    (words, style_key, flow == Flow::Rtl).hash(&mut h);
+    let pre = layout_spans.is_empty().then(|| h.finish());
+    (lines, "run").hash(&mut h);
+    hash_layout_spans(layout_spans, a, b, &[], disjoint, &mut h);
+    (h.finish(), pre)
+}
+
+/// Finishes a span-free waiting-run key from a `pre_lines_hash` snapshot taken before
+/// `(lines, "run")`, producing a 0-bit-identical key to [`run_key_words`].
+#[inline]
+pub(in crate::paragraphs) fn finish_plain_run_key(pre_lines_hash: u64, lines: u32) -> u64 {
+    let mut h = hash::KeyHasher::from_state(pre_lines_hash);
+    (lines, "run").hash(&mut h);
+    h.finish()
+}
+
 /// Key of a waiting run whose text slice is `words` covering document bytes `a..b`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_key_words(words: &str, a: usize, b: usize, style_key: u64, flow: Flow, lines: u32, layout_spans: &[Span], disjoint: bool) -> u64 {
-    let mut h = hash::KeyHasher::default();
-    (words, style_key, flow == Flow::Rtl, lines, "run").hash(&mut h);
-    hash_layout_spans(layout_spans, a, b, &[], disjoint, &mut h);
-    h.finish()
+    run_key_with_digest(words, a, b, style_key, flow, lines, layout_spans, disjoint).0
 }
 
 /// Key of a waiting run covering `a..b` of `content` with `lines` lines.
@@ -83,25 +104,33 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
     // The other width's keying of these bytes, this layout pass, read them already.
     let key = [spec.content.as_ptr().addr(), spec.content.len(), a, z];
     let cache = scan.take_if(|s| runs.is_some() && s.key == key);
-    let lines = match (&cache, runs) {
+    let lines = match (&cache, &runs) {
         (Some(c), _) => c.ends.len(),
         (None, Some(r)) if r.edit => count_newlines(&spec.content.as_bytes()[a..z]) + 1,
         _ => 0,
     };
-    let runs = runs.filter(|r| !r.edit || lines > LAZY_MIN || (!spec.wrap_anywhere && r.ascii.narrow(r.max_width)));
-    let mut record = (runs.is_some_and(|r| r.edit) && cache.is_none()).then(|| LineScan { key, ends: Vec::with_capacity(lines), flags: Vec::with_capacity(lines) });
+    let mut runs = runs.filter(|r| !r.edit || lines > LAZY_MIN || (!spec.wrap_anywhere && r.ascii.narrow(r.max_width)));
+    let mut record = (runs.as_ref().is_some_and(|r| r.edit) && cache.is_none()).then(|| LineScan { key, ends: Vec::with_capacity(lines), flags: Vec::with_capacity(lines) });
     let mut split = spec.content[a..z].split('\n');
-    let is_narrow = !spec.wrap_anywhere && runs.is_some_and(|r| r.ascii.narrow(r.max_width));
-    let allow_pairs = !is_narrow && runs.is_some_and(|r| r.max_width.is_none_or(|w| w > 0.0));
-    if allow_pairs && let Some(pairs) = runs.and_then(|r| r.pairs) {
+    let is_narrow = !spec.wrap_anywhere && runs.as_ref().is_some_and(|r| r.ascii.narrow(r.max_width));
+    let allow_pairs = !is_narrow && runs.as_ref().is_some_and(|r| r.max_width.is_none_or(|w| w > 0.0));
+    if allow_pairs && let Some(pairs) = runs.as_ref().and_then(|r| r.pairs) {
         pairs.add_scan_bytes(z.saturating_sub(a));
     }
-    let line_h = runs.map_or(0.0, |r| r.ascii.height);
+    let line_h = runs.as_ref().map_or(0.0, |r| r.ascii.height);
     // The run being gathered: (a, b, narrow_h, widths, vis_lines, src_lines, flow, fixed_wrap).
     let mut run: Option<(usize, usize, f32, [f32; 2], u32, u32, Flow, bool)> = None;
-    let close = |run: &mut Option<(usize, usize, f32, [f32; 2], u32, u32, Flow, bool)>, found: &mut Vec<Found>| {
-        if let Some((a, b, nh, widths, n, _, flow, fixed_wrap)) = run.take() {
-            let key = run_key(spec.content, a, b, style_key, flow, n, layout_spans, disjoint_spans);
+    let mut wrap_stage = runs.as_mut().and_then(|r| r.wrap_stage.take());
+    let close = |run: &mut Option<(usize, usize, f32, [f32; 2], u32, u32, Flow, bool)>, found: &mut Vec<Found>, wrap_stage: &mut Option<&mut lazy::WrapStage>| {
+        if let Some((a, b, nh, widths, n, src_lines, flow, fixed_wrap)) = run.take() {
+            let (key, pre) = if fixed_wrap && src_lines >= 2 && wrap_stage.is_some() && layout_spans.is_empty() {
+                run_key_with_digest(&spec.content[a..b], a, b, style_key, flow, n, layout_spans, disjoint_spans)
+            } else {
+                (run_key(spec.content, a, b, style_key, flow, n, layout_spans, disjoint_spans), None)
+            };
+            if let (Some(ws), Some(pre)) = (wrap_stage.as_deref_mut(), pre) {
+                ws.push_run(a, b, pre);
+            }
             let height = if is_narrow { nh } else { lazy::advance_waiting_y(0.0, n, line_h) as f32 };
             found.push((a, b, flow, key, Box::default(), Some(FoundRun { height, widths, lines: n, fixed_wrap })));
         }
@@ -126,7 +155,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         let (a, b, k) = (start, start + words.len(), found.len());
         start += raw_len + 1;
         let last_flow = run.map(|r| r.6).or_else(|| found.last().map(|f| f.2)).unwrap_or(start_flow);
-        if let Some(r) = runs {
+        if let Some(r) = runs.as_ref() {
             // A measure of the narrowest width is never shown: none of its lines needs shaping.
             let near = r.edit && !(!spec.wrap_anywhere && r.ascii.narrow(r.max_width)) && (j < r.eager.0 || j + r.eager.1 >= lines);
             let has_span = if layout_spans.is_empty() {
@@ -154,6 +183,9 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 Some((h, [w, w], 1u32, false))
             } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false)) && let Some(m) = fw.measure_line_with_pairs(r.ascii, words, tab_ok == Some(true), if allow_pairs { r.pairs } else { None }) {
                 has_tab = m.has_tab;
+                if let Some(ws) = wrap_stage.as_deref_mut() {
+                    ws.push_row(a, words.len(), m, letter(), words.len() < raw_len);
+                }
                 Some((m.height, m.widths, m.lines, true))
             } else {
                 None
@@ -165,15 +197,15 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 rec.flags.push((if plain { PRINTABLE } else if tab { TAB_ASCII } else { 0 }) | if (plain || tab) && letter() { LETTER } else { 0 });
             }
             if let Some((height, w, vlines, wrapped)) = fits {
-                if run.is_some_and(|g| g.7 != wrapped || (wrapped && g.6 == Flow::Rtl) || (g.7 && flow == Flow::Rtl)) { close(&mut run, found); }
+                if run.is_some_and(|g| g.7 != wrapped || (wrapped && g.6 == Flow::Rtl) || (g.7 && flow == Flow::Rtl)) { close(&mut run, found, &mut wrap_stage); }
                 match &mut run {
                     Some(g) => { g.1 = b; g.2 += height; g.3 = [g.3[0].max(w[0]), g.3[1].max(w[1])]; g.4 = g.4.saturating_add(vlines); g.5 += 1; g.6 = flow; g.7 |= wrapped; }
                     None => run = Some((a, b, height, w, vlines, 1, flow, wrapped)),
                 }
-                if run.is_some_and(|g| g.5 as usize >= RUN_LINES) { close(&mut run, found); }
+                if run.is_some_and(|g| g.5 as usize >= RUN_LINES) { close(&mut run, found, &mut wrap_stage); }
                 continue;
             }
-            close(&mut run, found);
+            close(&mut run, found, &mut wrap_stage);
         }
         let isolates: Box<[(u32, u32)]> = spec.pills.iter().filter(|p| inside(p, a, b)).map(|p| (p.start - a as u32, p.end - a as u32)).collect();
         let flow = forced.or_else(|| flow_of(words, &isolates)).unwrap_or(last_flow);
@@ -211,7 +243,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         }
         found.push((a, b, flow, h.finish(), isolates, None));
     }
-    close(&mut run, found);
+    close(&mut run, found, &mut wrap_stage);
     *scan = record.or(cache);
 }
 
@@ -277,124 +309,6 @@ pub(super) fn plain_paragraph_key(
     h.finish()
 }
 
-/// Forward-matches prefix paragraphs and backward-matches suffix paragraphs of a settled
-/// (`prev.lazy.is_none()`) plain-block layout against `content` using each paragraph's stored
-/// byte span, exact `\n` vs `\r\n` separator parity, resolved `Flow`, and 64-bit paragraph key.
-/// Returns `None` when neither end matches (for example a wholesale paste) so lazy deferral still
-/// runs.
-#[allow(clippy::too_many_arguments)]
-fn settled_paragraph_bounds(
-    prev: &ParagraphLayout,
-    old_len: usize,
-    content: &str,
-    layout_spans: &[Span],
-    layout_disjoint: bool,
-    style_key: u64,
-    forced: Option<Flow>,
-    start_flow: Flow,
-) -> Option<(usize, usize)> {
-    let ps = &prev.paragraphs;
-    let new_bytes = content.as_bytes();
-    let new_len = new_bytes.len();
-    let mut raw_prefix = 0usize;
-    let mut head_matched = 0usize;
-    let mut prev_flow = start_flow;
-    let mut fwd_cur = prev.shift_cursor_at(0);
-
-    for (i, p) in ps.iter().enumerate() {
-        if !p.is_shaped() || p.is_run() {
-            break;
-        }
-        let (a, b) = p.byte_range_shifted(fwd_cur.delta_at(i));
-        if b < a || b > new_len || !content.is_char_boundary(a) || !content.is_char_boundary(b) {
-            break;
-        }
-        let next_prefix = if let Some(next_a) = prev.paragraph_start_byte(i + 1) {
-            let Some(sep) = next_a.checked_sub(b) else {
-                break;
-            };
-            let sep_ok = match sep {
-                1 => new_bytes.get(b) == Some(&b'\n') && !(b > a && new_bytes[b - 1] == b'\r'),
-                2 => new_bytes.get(b) == Some(&b'\r') && new_bytes.get(b + 1) == Some(&b'\n'),
-                _ => false,
-            };
-            if !sep_ok {
-                break;
-            }
-            next_a
-        } else {
-            if b != old_len || b != new_len {
-                break;
-            }
-            new_len
-        };
-        let words = &content[a..b];
-        if words.as_bytes().contains(&b'\n') {
-            break;
-        }
-        let flow = forced.or_else(|| flow_of(words, &[])).unwrap_or(prev_flow);
-        if flow != p.flow()
-            || plain_paragraph_key(words, a, b, style_key, flow, layout_spans, layout_disjoint) != p.key
-        {
-            break;
-        }
-        prev_flow = flow;
-        raw_prefix = next_prefix;
-        head_matched = i + 1;
-    }
-
-    let mut raw_suffix = 0usize;
-    for i in (head_matched.max(1)..ps.len()).rev() {
-        let p = prev.paragraph(i).expect("i < len");
-        if !p.is_shaped() || p.is_run() {
-            break;
-        }
-        let (old_a, old_b) = (p.start_byte(), p.end_byte());
-        if old_b < old_a || old_b > old_len {
-            break;
-        }
-        if i + 1 == ps.len() && old_b != old_len {
-            break;
-        }
-        let prev_end = prev.paragraph(i - 1).expect("i > 0").end_byte();
-        let Some(sep_before) = old_a.checked_sub(prev_end) else {
-            break;
-        };
-        let Some(new_a) = new_len.checked_sub(old_len - old_a) else {
-            break;
-        };
-        let new_b = new_a + (old_b - old_a);
-        if new_b > new_len
-            || new_a < sep_before
-            || new_a - sep_before < raw_prefix
-            || !content.is_char_boundary(new_a)
-            || !content.is_char_boundary(new_b)
-        {
-            break;
-        }
-        let sep_ok = match sep_before {
-            1 => new_bytes[new_a - 1] == b'\n' && !(new_a >= 2 && new_bytes[new_a - 2] == b'\r'),
-            2 => new_bytes[new_a - 2] == b'\r' && new_bytes[new_a - 1] == b'\n',
-            _ => false,
-        };
-        if !sep_ok {
-            break;
-        }
-        let words = &content[new_a..new_b];
-        if words.as_bytes().contains(&b'\n') {
-            break;
-        }
-        let flow = forced.or_else(|| flow_of(words, &[])).unwrap_or(ps[i - 1].flow());
-        if flow != p.flow()
-            || plain_paragraph_key(words, new_a, new_b, style_key, flow, layout_spans, layout_disjoint) != p.key
-        {
-            break;
-        }
-        raw_suffix = old_len - prev_end;
-    }
-
-    (raw_prefix > 0 || raw_suffix > 0).then_some((raw_prefix, raw_suffix))
-}
 
 /// Computes [`ReuseBounds`] for `prev`'s paragraphs that `content` keeps byte for byte (newline
 /// and layout spans included), requiring verified `(model_id, prev_rev, prev_hash, new_hash)` and

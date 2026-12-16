@@ -170,10 +170,12 @@ impl TextSystem {
         } else {
             None
         };
-        let probe_runs = probe_ascii.as_deref().map(|m| Runs {
-            ascii: m, max_width, edit: true, eager: (EAGER_START, EAGER_END), pairs: None,
-            fixed_wrap: (allow_fw && layout_spans.is_empty()).then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten(),
-        });
+        let mut wrap_stage = lazy::WrapStage::default();
+        let has_probe_runs = probe_ascii.is_some();
+        let probe_runs = if let Some(m) = probe_ascii.as_deref() {
+            let fixed_wrap = (allow_fw && layout_spans.is_empty()).then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten();
+            Some(Runs { ascii: m, max_width, edit: true, eager: (EAGER_START, EAGER_END), pairs: None, fixed_wrap, wrap_stage: fixed_wrap.is_some().then_some(&mut wrap_stage) })
+        } else { None };
         let mut dirty_found = take_dirty_found();
         dirty_found.clear();
         key_paragraphs(spec, layout_spans, style_key, layout_disjoint, at, dirty_end, head_flow, forced, probe_runs, &mut self.line_scan, &mut dirty_found);
@@ -246,7 +248,7 @@ impl TextSystem {
         } else {
             old_mid.iter().filter(|p| !p.is_shaped()).count()
         };
-        let new_mid_waiting = if probe_runs.is_some() {
+        let new_mid_waiting = if has_probe_runs {
             dirty_found.iter().filter(|f| f.5.is_some()).count()
         } else {
             0
@@ -729,39 +731,16 @@ impl TextSystem {
         let new_id = types::ParagraphLayoutId::next();
         let next_lazy = finish_spliced_lazy(
             SplicedLazyCtx {
-                spec,
-                scale,
-                whole,
-                cache_key,
-                style_key,
-                forced,
-                start_flow,
-                layout_spans,
-                layout_disjoint,
-                last_paragraphs: self.last_paragraphs.as_deref(),
-                prev_id,
-                new_id,
-                prev_para_len,
-                new_para_len: paragraphs.len(),
-                old_len,
-                prev_was_settled,
-                prev_has_shaped,
-                old_mid_all_shaped,
-                prev_cost_units,
-                prev_cost_shaped,
-                old_mid_shaped_bytes,
-                old_mid_shaped_count,
-                new_mid_shaped_bytes,
-                new_mid_shaped_count,
-                mid_has_blank,
-                any_tail_rebroken,
-                still_waiting,
-                next_waiting, new_mid_has_fw,
+                spec, scale, max_width, whole, cache_key, style_key, forced, start_flow,
+                layout_spans, layout_disjoint, last_paragraphs: self.last_paragraphs.as_deref(),
+                prev_id, new_id, prev_para_len, new_para_len: paragraphs.len(), old_len,
+                prev_was_settled, prev_has_shaped, old_mid_all_shaped, prev_cost_units,
+                prev_cost_shaped, old_mid_shaped_bytes, old_mid_shaped_count, new_mid_shaped_bytes,
+                new_mid_shaped_count, mid_has_blank, any_tail_rebroken, still_waiting, next_waiting,
+                new_mid_has_fw, allow_fw, wrap_edit: (at, t_old, t_new), epoch_start, stamped_epoch,
+                family_features_hash: self.family_features_hash,
             },
-            &keyed,
-            prev_lazy_rc,
-            verified_lazy_content,
-            probe_ascii,
+            &keyed, prev_lazy_rc, verified_lazy_content, probe_ascii, wrap_stage,
         );
         SpliceOutcome::Spliced(ParagraphLayout {
             id: new_id,

@@ -429,6 +429,7 @@ impl TextSystem {
                         }
                         refresh_keyed_hint(pl, spec);
                         pl.shaped_epoch.set(self.shaped_epoch);
+                        Lazy::roll_shaped_epoch(&pl.lazy, self.shaped_epoch);
                         if proof_changed {
                             let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
                             (pl.id, pl.disjoint_spans, pl.span_proof) = (new_id, want_disjoint, want_proof);
@@ -440,6 +441,7 @@ impl TextSystem {
                     return Some(pl_rc);
                 }
                 probe.shaped_epoch.set(self.shaped_epoch);
+                Lazy::roll_shaped_epoch(&probe.lazy, self.shaped_epoch);
                 refresh_keyed_hint(&probe, spec);
                 if !proof_changed {
                     return Some(probe);
@@ -455,6 +457,7 @@ impl TextSystem {
                 _ => return None,
             };
             pl_rc.shaped_epoch.set(self.shaped_epoch);
+            Lazy::roll_shaped_epoch(&pl_rc.lazy, self.shaped_epoch);
             refresh_keyed_hint(&pl_rc, spec);
             if pl_rc.disjoint_spans != want_disjoint || pl_rc.span_proof != want_proof {
                 if let Some(pl) = Rc::get_mut(&mut pl_rc) {
@@ -615,6 +618,7 @@ impl TextSystem {
         let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
         (pl.id, pl.width, pl.full_width, pl.height) = (new_id, width_top2.max, full_width_top2.max, total_h);
         pl.shaped_epoch.set(self.shaped_epoch);
+        Lazy::roll_shaped_epoch(&pl.lazy, self.shaped_epoch);
         (pl.disjoint_spans, pl.span_proof) = (want_disjoint, want_proof);
         if let Some(k) = pl.keyed.as_mut() {
             k.set_metrics(width_top2, full_width_top2, exact_int_y);
