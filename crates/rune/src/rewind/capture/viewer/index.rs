@@ -320,11 +320,10 @@ pub(super) fn collect_suspicious_frames(
         });
     }
 
-    findings.sort_by(|a, b| {
-        a.observed_frame
-            .cmp(&b.observed_frame)
-            .then_with(|| a.kind.sort_priority().cmp(&b.kind.sort_priority()))
-    });
+    // Stable two-pass LSD sort keeps exact `(observed_frame, sort_priority)` tie order without
+    // truncating 64-bit `observed_frame` indices.
+    rune_core::sort::sort_by_u64_key_stable(&mut findings, |f| u64::from(f.kind.sort_priority()));
+    rune_core::sort::sort_by_u64_key_stable(&mut findings, |f| f.observed_frame);
 
     if let Some(BadFrameFinding {
         frame_index,

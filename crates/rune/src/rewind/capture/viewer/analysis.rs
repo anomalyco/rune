@@ -488,11 +488,9 @@ impl CaptureAnalysis {
         }
 
         // Total order with unique element IDs from `touched` — zero ties possible.
-        deltas.sort_unstable_by(|a, b| {
-            b.jump
-                .cmp(&a.jump)
-                .then_with(|| b.distance_pt.total_cmp(&a.distance_pt))
-                .then_with(|| a.id.cmp(&b.id))
+        rune_core::sort::small_sort_unstable_by(&mut deltas, |a, b| {
+            (b.jump, rune_core::sort::f32_sort_key(b.distance_pt), a.id)
+                < (a.jump, rune_core::sort::f32_sort_key(a.distance_pt), b.id)
         });
 
         let elements = state
@@ -590,7 +588,7 @@ impl CaptureAnalysis {
         let Some([vx, vy]) = transform.stage_to_viewport(stage_x, stage_y) else {
             return Vec::new();
         };
-        let mut hits: Vec<(f32, u32)> = boxes
+        let mut hits: Vec<(u32, u32)> = boxes
             .iter()
             .filter_map(|el| {
                 let [x, y, w, h] = el.shot.rect;
@@ -606,11 +604,11 @@ impl CaptureAnalysis {
                     && vx <= x + w_eff + slop_x
                     && vy >= y - slop_y
                     && vy <= y + h_eff + slop_y;
-                hit.then_some((w_eff * h_eff, el.id))
+                hit.then_some((rune_core::sort::f32_sort_key(w_eff * h_eff), el.id))
             })
             .collect();
         // Equal keys carry identical `(area, id)` tuples, so unstable sort is order-identical.
-        hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        rune_core::sort::sort_u32_pairs(&mut hits);
         hits.into_iter().map(|(_, id)| id).collect()
     }
 

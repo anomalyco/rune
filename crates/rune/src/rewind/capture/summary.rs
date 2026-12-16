@@ -155,7 +155,10 @@ impl Runecap {
             .collect();
         let max = active.iter().copied().max_by(f32::total_cmp)?;
         let mid = active.len() / 2;
-        let median = *active.select_nth_unstable_by(mid, f32::total_cmp).1;
+        rune_core::sort::small_sort_unstable_by(&mut active, |&a, &b| {
+            rune_core::sort::f32_sort_key(a) < rune_core::sort::f32_sort_key(b)
+        });
+        let median = active[mid];
         Some((median, max))
     }
 
