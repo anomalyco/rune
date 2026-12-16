@@ -189,10 +189,16 @@ pub(super) fn parse_io_attrs(
             ));
         }
     }
-    if let Some(span) = inv_span
-        && !matches!(binding, Some(FieldBinding::Builtin(b)) if b == "position")
-    {
-        return Err(WgslError::at(span, "@invariant is only valid on @builtin(position)"));
+    if let Some(span) = inv_span {
+        if !matches!(binding, Some(FieldBinding::Builtin(b)) if b == "position") {
+            return Err(WgslError::at(span, "@invariant is only valid on @builtin(position)"));
+        }
+        if !matches!(ty, Type::Vec(4, Scalar::F32)) {
+            return Err(WgslError::at(
+                span,
+                "@invariant @builtin(position) requires type vec4<f32>",
+            ));
+        }
     }
     Ok(out)
 }

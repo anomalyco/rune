@@ -224,6 +224,33 @@ fn rejects_invalid_interpolate_and_invariant_attributes() {
 }
 
 #[test]
+fn rejects_non_vec4_f32_invariant_position() {
+    let invalid = [
+        ("scalar f32 field", "struct S { @invariant @builtin(position) pos: f32, };"),
+        ("vec3<f32> field", "struct S { @invariant @builtin(position) pos: vec3<f32>, };"),
+        ("vec4<i32> field", "struct S { @invariant @builtin(position) pos: vec4<i32>, };"),
+        (
+            "scalar f32 param",
+            "@fragment fn fs(@invariant @builtin(position) pos: f32) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }",
+        ),
+        (
+            "scalar f32 return",
+            "@vertex fn vs() -> @invariant @builtin(position) f32 { return 0.0; }",
+        ),
+    ];
+    for (label, src) in invalid {
+        let Err(err) = parse_and_validate(src) else {
+            panic!("{label} should fail validation:\n{src}");
+        };
+        assert!(
+            err.message.contains("vec4<f32>"),
+            "{label} should mention vec4<f32>, got: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
 fn blur_atlas_and_backdrop_composite_emit_nointerpolation_and_compile_with_fxc() {
     let clip = include_str!("../../../rune-render/src/shaders/clip.wgsl");
     let blur_body = include_str!("../../../rune-render/src/shaders/blur_atlas_composite.wgsl");
