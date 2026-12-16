@@ -701,21 +701,30 @@ impl Renderer {
         fill.encode(encoder, &pages);
     }
 
-    /// Submits the fills `prepare` staged on their own, the uploads ahead of them, for a draw
-    /// into a pass its caller opened (`draw_range`), or a prepare no draw followed.
-    pub fn submit_fills(&self) {
-        let handles = {
-            let fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
-            fills.as_ref().map(|p| (p.device.clone(), p.queue.clone()))
-        };
-        let Some((device, queue)) = handles else {
-            return;
-        };
+    /// Returns cloned `(device, queue)` handles for pending staged fills, if any.
+    pub(crate) fn pending_fill_handles(&self) -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+        let fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
+        fills.as_ref().map(|p| (p.device.clone(), p.queue.clone()))
+    }
+
+    /// Submits staged fills (and the uploads ahead of them) on a dedicated encoder without
+    /// synchronizing `unsubmitted_flush` or globals fallback tracking. Called only by
+    /// [`Self::submit_pending_fills_synchronized`].
+    pub(crate) fn submit_fills_raw(&self, device: &rune_gpu::Device, queue: &rune_gpu::Queue) {
         let mut encoder = self.track_command_encoder(
             device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: Some("atlas fill") }),
         );
         self.flush_uploads(encoder.encoder_mut());
-        encoder.submit_on(&queue);
+        encoder.submit_on(queue);
+    }
+
+    /// Submits the fills `prepare` staged on their own, the uploads ahead of them, for a draw
+    /// into a pass its caller opened (`draw_range`), or a prepare no draw followed.
+    ///
+    /// Delegates through `submit_pending_fills_synchronized` so `unsubmitted_flush` and staged
+    /// globals fallback tracking stay synchronized across every caller.
+    pub fn submit_fills(&self) {
+        let _ = self.submit_pending_fills_synchronized();
     }
 }
 

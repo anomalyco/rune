@@ -49,9 +49,115 @@ struct PreparedHead<'a> {
     estimated_bytes: usize,
 }
 
+enum StagedHeadPlan<'a> {
+    Ready(PreparedHead<'a>),
+    Oversized,
+    Invalid,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LevelCheck {
+    Ok(usize),
+    Oversized,
+    Invalid,
+}
+
 #[inline]
-fn align_up(v: usize, align: usize) -> usize {
-    (v + (align - 1)) & !(align - 1)
+fn checked_align_up(v: usize, align: usize) -> Option<usize> {
+    if !align.is_power_of_two() {
+        return None;
+    }
+    v.checked_add(align - 1).map(|x| x & !(align - 1))
+}
+
+#[inline]
+fn max_batch_buffer_cap(max_buffer_size: u64) -> usize {
+    usize::try_from(max_buffer_size)
+        .unwrap_or(usize::MAX)
+        .min(MAX_BATCH_STAGING_BYTES)
+}
+
+fn accumulate_staged_level(
+    estimated: usize,
+    max_buf: usize,
+    align: usize,
+    row_bytes: usize,
+    rows: usize,
+    bytes_len: usize,
+) -> LevelCheck {
+    if row_bytes == 0 || rows == 0 {
+        return LevelCheck::Invalid;
+    }
+    let Some(src_total) = row_bytes.checked_mul(rows) else {
+        return LevelCheck::Invalid;
+    };
+    if bytes_len < src_total || u32::try_from(rows).is_err() {
+        return LevelCheck::Invalid;
+    }
+    let Some(padded_row) = checked_align_up(row_bytes, align) else {
+        return LevelCheck::Invalid;
+    };
+    if u32::try_from(padded_row).is_err() {
+        return LevelCheck::Invalid;
+    }
+    let Some(padded_total) = padded_row.checked_mul(rows) else {
+        return LevelCheck::Oversized;
+    };
+    let Some(next) = estimated
+        .checked_add(STAGING_SLICE_ALIGN)
+        .and_then(|v| v.checked_add(padded_total))
+    else {
+        return LevelCheck::Oversized;
+    };
+    if next > max_buf {
+        LevelCheck::Oversized
+    } else {
+        LevelCheck::Ok(next)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_prepared_head<'a>(
+    device: &rune_gpu::Device,
+    device_key: u64,
+    payload: &GpuUploadPayload,
+    budgeted: bool,
+    texture: rune_gpu::Texture,
+    format: rune_gpu::TextureFormat,
+    base_mip: u32,
+    mip_count: u32,
+    is_block_native: bool,
+    levels: Vec<PreparedLevel<'a>>,
+    estimated_bytes: usize,
+) -> StagedHeadPlan<'a> {
+    let logical_bytes = crate::residency::texture_logical_bytes(&texture);
+    let budget_head = budgeted.then(|| {
+        let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
+        let control = crate::upload::head_control::ManagedHeadTexture::new_control(
+            texture.clone(),
+            Some(payload.slot_weak()),
+            device_key,
+            supports_purgeable,
+        );
+        (logical_bytes, control, supports_purgeable)
+    });
+    let uploaded = Arc::new(UploadedImageTexture {
+        texture: texture.clone(),
+        device_key,
+        generation: payload.generation,
+        format,
+        base_mip,
+        mip_count,
+        is_block_native,
+    });
+    StagedHeadPlan::Ready(PreparedHead {
+        texture,
+        uploaded,
+        logical_bytes,
+        budget_head,
+        levels,
+        estimated_bytes,
+    })
 }
 
 /// Rolls back staged bytes and queued copies for a payload cancelled mid-mip so no copy in the
@@ -71,24 +177,39 @@ fn append_staged_rows(
     src: &[u8],
     src_row_bytes: usize,
     rows: usize,
-) -> (u64, u32) {
-    let aligned_off = align_up(staging.len(), STAGING_SLICE_ALIGN);
-    staging.resize(aligned_off, 0);
+) -> Option<(u64, u32, u32)> {
+    if src_row_bytes == 0 || rows == 0 {
+        return None;
+    }
+    let rows_u32 = u32::try_from(rows).ok()?;
+    let src_total = src_row_bytes.checked_mul(rows)?;
+    if src.len() < src_total {
+        return None;
+    }
     let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-    let padded_row = align_up(src_row_bytes, align);
+    let padded_row = checked_align_up(src_row_bytes, align)?;
+    let padded_row_u32 = u32::try_from(padded_row).ok()?;
+    let padded_total = padded_row.checked_mul(rows)?;
+    let aligned_off = checked_align_up(staging.len(), STAGING_SLICE_ALIGN)?;
+    let end = aligned_off.checked_add(padded_total)?;
+    if end > isize::MAX as usize {
+        return None;
+    }
+    let aligned_off_u64 = u64::try_from(aligned_off).ok()?;
+
+    staging.resize(aligned_off, 0);
     if padded_row == src_row_bytes {
-        staging.extend_from_slice(&src[..src_row_bytes * rows]);
+        staging.extend_from_slice(&src[..src_total]);
     } else {
-        let start = staging.len();
-        staging.resize(start + padded_row * rows, 0);
+        staging.resize(end, 0);
         for r in 0..rows {
-            let dst_off = start + r * padded_row;
+            let dst_off = aligned_off + r * padded_row;
             let src_off = r * src_row_bytes;
             staging[dst_off..dst_off + src_row_bytes]
                 .copy_from_slice(&src[src_off..src_off + src_row_bytes]);
         }
     }
-    (aligned_off as u64, padded_row as u32)
+    Some((aligned_off_u64, padded_row_u32, rows_u32))
 }
 
 fn cancel_pending_publishes(device_key: u64, publishes: &mut Vec<PendingPublish<'_>>) {
@@ -115,7 +236,12 @@ fn flush_staged_batch(
         cancel_pending_publishes(device_key, publishes);
         return;
     }
-    let buf_len = align_up(staging.len().max(4), 4);
+    let Some(buf_len) = checked_align_up(staging.len().max(4), 4) else {
+        staging.clear();
+        copies.clear();
+        cancel_pending_publishes(device_key, publishes);
+        return;
+    };
     staging.resize(buf_len, 0);
     let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("rune image batch staging"),
@@ -190,7 +316,7 @@ pub(super) fn upload_batch_shared_encoder(
 ) {
     let device_key = worker.device_key();
     let budgeted = rune_image::gpu_budget_active();
-    let max_buf = (device.limits().max_buffer_size as usize).min(MAX_BATCH_STAGING_BYTES);
+    let max_buf = max_batch_buffer_cap(device.limits().max_buffer_size);
     let mut staging: Vec<u8> = Vec::new();
     let mut copies: Vec<StagedCopy> = Vec::new();
     let mut publishes: Vec<PendingPublish<'_>> = Vec::new();
@@ -211,15 +337,18 @@ pub(super) fn upload_batch_shared_encoder(
         if budgeted && !payload.has_live_tail(device_key) {
             let _ = worker.ensure_tail(device, queue, payload);
         }
-        let Some(plan) = prepare_staged_head(worker, device, payload, budgeted) else {
-            payload.cancel(device_key);
-            continue;
+        let plan = match prepare_staged_head(worker, device, payload, budgeted, max_buf) {
+            StagedHeadPlan::Ready(plan) => plan,
+            StagedHeadPlan::Oversized => {
+                flush_staged_batch(worker, device, queue, &mut staging, &mut copies, &mut publishes);
+                upload_payload(worker, device, queue, payload);
+                continue;
+            }
+            StagedHeadPlan::Invalid => {
+                payload.cancel(device_key);
+                continue;
+            }
         };
-        if plan.estimated_bytes > max_buf {
-            flush_staged_batch(worker, device, queue, &mut staging, &mut copies, &mut publishes);
-            upload_payload(worker, device, queue, payload);
-            continue;
-        }
         if !copies.is_empty() && staging.len().saturating_add(plan.estimated_bytes) > max_buf {
             flush_staged_batch(worker, device, queue, &mut staging, &mut copies, &mut publishes);
         }
@@ -231,14 +360,18 @@ pub(super) fn upload_batch_shared_encoder(
                 ok = false;
                 break;
             }
-            let (offset, bytes_per_row) =
-                append_staged_rows(&mut staging, &level.bytes, level.src_row_bytes, level.rows);
+            let Some((offset, bytes_per_row, rows_per_image)) =
+                append_staged_rows(&mut staging, &level.bytes, level.src_row_bytes, level.rows)
+            else {
+                ok = false;
+                break;
+            };
             copies.push(StagedCopy {
                 texture: plan.texture.clone(),
                 mip_level: level.mip_level,
                 offset,
                 bytes_per_row,
-                rows_per_image: level.rows as u32,
+                rows_per_image,
                 extent: level.extent,
             });
         }
@@ -266,14 +399,24 @@ fn prepare_staged_head<'a>(
     device: &rune_gpu::Device,
     payload: &'a GpuUploadPayload,
     budgeted: bool,
-) -> Option<PreparedHead<'a>> {
+    max_buf: usize,
+) -> StagedHeadPlan<'a> {
     let device_key = worker.device_key();
     let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
     if payload.is_blocks() {
-        let info = payload.block_info()?;
+        let Some(info) = payload.block_info() else {
+            return StagedHeadPlan::Invalid;
+        };
         let (bw, bh) = info.format.block_dimensions();
-        let phys_base_w = info.base_size[0].next_multiple_of(bw);
-        let phys_base_h = info.base_size[1].next_multiple_of(bh);
+        if bw == 0 || bh == 0 || info.base_size[0] == 0 || info.base_size[1] == 0 {
+            return StagedHeadPlan::Invalid;
+        }
+        let (Some(phys_base_w), Some(phys_base_h)) = (
+            info.base_size[0].checked_next_multiple_of(bw),
+            info.base_size[1].checked_next_multiple_of(bh),
+        ) else {
+            return StagedHeadPlan::Invalid;
+        };
         let feats = device.features();
         let native_ok = match info.format {
             rune_image::BlockFormat::Bc7 => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_BC),
@@ -291,7 +434,7 @@ fn prepare_staged_head<'a>(
             if budgeted {
                 payload.release_gpu_only_cpu();
             }
-            return None;
+            return StagedHeadPlan::Invalid;
         }
         let multi_mip_ok = native_ok
             && phys_base_w.max(phys_base_h) <= worker.max_texture_dim()
@@ -305,17 +448,41 @@ fn prepare_staged_head<'a>(
                     bh,
                 ));
         if multi_mip_ok {
-            let mut levels = Vec::with_capacity(effective_mips as usize);
+            let mut levels = Vec::with_capacity((effective_mips as usize).min(32));
             let mut estimated = 0usize;
             for lv in 0..effective_mips {
-                let (virt_w, virt_h, bytes) = payload.block_level(lv as usize)?;
-                let pw = virt_w.next_multiple_of(bw);
-                let ph = virt_h.next_multiple_of(bh);
-                let row_bytes = ((pw / bw) * 16) as usize;
-                let rows = (ph / bh) as usize;
-                estimated = estimated
-                    .saturating_add(STAGING_SLICE_ALIGN)
-                    .saturating_add(align_up(row_bytes, align).saturating_mul(rows));
+                let Some((virt_w, virt_h, bytes)) = payload.block_level(lv as usize) else {
+                    return StagedHeadPlan::Invalid;
+                };
+                if virt_w == 0 || virt_h == 0 {
+                    return StagedHeadPlan::Invalid;
+                }
+                let (Some(pw), Some(ph)) =
+                    (virt_w.checked_next_multiple_of(bw), virt_h.checked_next_multiple_of(bh))
+                else {
+                    return StagedHeadPlan::Invalid;
+                };
+                let Some(row_bytes) = usize::try_from(pw / bw)
+                    .ok()
+                    .and_then(|blocks| blocks.checked_mul(16))
+                else {
+                    return StagedHeadPlan::Invalid;
+                };
+                let Some(rows) = usize::try_from(ph / bh).ok() else {
+                    return StagedHeadPlan::Invalid;
+                };
+                estimated = match accumulate_staged_level(
+                    estimated,
+                    max_buf,
+                    align,
+                    row_bytes,
+                    rows,
+                    bytes.len(),
+                ) {
+                    LevelCheck::Ok(next) => next,
+                    LevelCheck::Oversized => return StagedHeadPlan::Oversized,
+                    LevelCheck::Invalid => return StagedHeadPlan::Invalid,
+                };
                 levels.push(PreparedLevel {
                     mip_level: lv,
                     bytes: std::borrow::Cow::Borrowed(bytes),
@@ -331,107 +498,127 @@ fn prepare_staged_head<'a>(
                 phys_base_h,
                 effective_mips,
             );
-            let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-            let budget_head = budgeted.then(|| {
-                let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-                let control = crate::upload::head_control::ManagedHeadTexture::new_control(
-                    texture.clone(),
-                    Some(payload.slot_weak()),
-                    device_key,
-                    supports_purgeable,
-                );
-                (logical_bytes, control, supports_purgeable)
-            });
-            let uploaded = Arc::new(UploadedImageTexture {
-                texture: texture.clone(),
+            return finalize_prepared_head(
+                device,
                 device_key,
-                generation: payload.generation,
-                format: target_format,
-                base_mip: 0,
-                mip_count: effective_mips,
-                is_block_native: true,
-            });
-            return Some(PreparedHead {
+                payload,
+                budgeted,
                 texture,
-                uploaded,
-                logical_bytes,
-                budget_head,
+                target_format,
+                0,
+                effective_mips,
+                true,
                 levels,
-                estimated_bytes: estimated,
-            });
+                estimated,
+            );
         }
 
         let mut base_mip = 0usize;
-        let mut decoded_levels = Vec::new();
+        let mut base_dims = None;
+        let mut levels = Vec::new();
+        let mut estimated = 0usize;
         for lv in 0..effective_mips as usize {
-            let (w, h, rgba) = payload.decode_block_level_rgba(lv)?;
-            if decoded_levels.is_empty() {
+            if let Some((w, h, _)) = payload.block_level(lv) {
+                if base_dims.is_none()
+                    && (w == 0 || h == 0 || w.max(h) > worker.max_texture_dim())
+                {
+                    base_mip = lv + 1;
+                    continue;
+                }
+                if w == 0 || h == 0 {
+                    return StagedHeadPlan::Invalid;
+                }
+                let Some(row_bytes) = usize::try_from(w).ok().and_then(|v| v.checked_mul(4)) else {
+                    return StagedHeadPlan::Invalid;
+                };
+                let Some(rows) = usize::try_from(h).ok() else {
+                    return StagedHeadPlan::Invalid;
+                };
+                let Some(min_bytes) = row_bytes.checked_mul(rows) else {
+                    return StagedHeadPlan::Invalid;
+                };
+                match accumulate_staged_level(estimated, max_buf, align, row_bytes, rows, min_bytes)
+                {
+                    LevelCheck::Ok(_) => {}
+                    LevelCheck::Oversized => return StagedHeadPlan::Oversized,
+                    LevelCheck::Invalid => return StagedHeadPlan::Invalid,
+                }
+            }
+            let Some((w, h, rgba)) = payload.decode_block_level_rgba(lv) else {
+                return StagedHeadPlan::Invalid;
+            };
+            if base_dims.is_none() {
                 if w == 0 || h == 0 || w.max(h) > worker.max_texture_dim() {
                     base_mip = lv + 1;
                     continue;
                 }
                 base_mip = lv;
+                base_dims = Some((w, h));
+            } else if w == 0 || h == 0 {
+                return StagedHeadPlan::Invalid;
             }
-            decoded_levels.push((w, h, rgba));
-        }
-        let &(bw0, bh0, _) = decoded_levels.first()?;
-        let fallback_format = if info.srgb {
-            rune_gpu::TextureFormat::Rgba8UnormSrgb
-        } else {
-            rune_gpu::TextureFormat::Rgba8Unorm
-        };
-        let gpu_mips = decoded_levels.len() as u32;
-        let mut levels = Vec::with_capacity(decoded_levels.len());
-        let mut estimated = 0usize;
-        for (i, (w, h, rgba)) in decoded_levels.into_iter().enumerate() {
-            let row_bytes = (w as usize) * 4;
-            let rows = h as usize;
-            estimated = estimated
-                .saturating_add(STAGING_SLICE_ALIGN)
-                .saturating_add(align_up(row_bytes, align).saturating_mul(rows));
+            let Some(row_bytes) = usize::try_from(w).ok().and_then(|v| v.checked_mul(4)) else {
+                return StagedHeadPlan::Invalid;
+            };
+            let Some(rows) = usize::try_from(h).ok() else {
+                return StagedHeadPlan::Invalid;
+            };
+            estimated = match accumulate_staged_level(
+                estimated,
+                max_buf,
+                align,
+                row_bytes,
+                rows,
+                rgba.len(),
+            ) {
+                LevelCheck::Ok(next) => next,
+                LevelCheck::Oversized => return StagedHeadPlan::Oversized,
+                LevelCheck::Invalid => return StagedHeadPlan::Invalid,
+            };
+            let Some(mip_level) = u32::try_from(levels.len()).ok() else {
+                return StagedHeadPlan::Invalid;
+            };
             levels.push(PreparedLevel {
-                mip_level: i as u32,
+                mip_level,
                 bytes: std::borrow::Cow::Owned(rgba),
                 src_row_bytes: row_bytes,
                 rows,
                 extent: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             });
         }
+        let Some((bw0, bh0)) = base_dims else {
+            return StagedHeadPlan::Invalid;
+        };
+        let (Some(gpu_mips), Some(base_mip_u32)) =
+            (u32::try_from(levels.len()).ok(), u32::try_from(base_mip).ok())
+        else {
+            return StagedHeadPlan::Invalid;
+        };
+        let fallback_format = if info.srgb {
+            rune_gpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            rune_gpu::TextureFormat::Rgba8Unorm
+        };
         let texture =
             Renderer::standalone_image_texture(device, fallback_format, bw0, bh0, gpu_mips);
-        let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-        let budget_head = budgeted.then(|| {
-            let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-            let control = crate::upload::head_control::ManagedHeadTexture::new_control(
-                texture.clone(),
-                Some(payload.slot_weak()),
-                device_key,
-                supports_purgeable,
-            );
-            (logical_bytes, control, supports_purgeable)
-        });
-        let uploaded = Arc::new(UploadedImageTexture {
-            texture: texture.clone(),
+        return finalize_prepared_head(
+            device,
             device_key,
-            generation: payload.generation,
-            format: fallback_format,
-            base_mip: base_mip as u32,
-            mip_count: gpu_mips,
-            is_block_native: false,
-        });
-        return Some(PreparedHead {
+            payload,
+            budgeted,
             texture,
-            uploaded,
-            logical_bytes,
-            budget_head,
+            fallback_format,
+            base_mip_u32,
+            gpu_mips,
+            false,
             levels,
-            estimated_bytes: estimated,
-        });
+            estimated,
+        );
     }
 
     let total_mips = payload.mip_count();
     if total_mips == 0 {
-        return None;
+        return StagedHeadPlan::Invalid;
     }
     let effective_mips = if budgeted {
         rune_image::head_mip_count(payload.size(), total_mips)
@@ -442,7 +629,7 @@ fn prepare_staged_head<'a>(
         if budgeted {
             payload.release_gpu_only_cpu();
         }
-        return None;
+        return StagedHeadPlan::Invalid;
     }
     let mut base_mip = 0usize;
     let mut base_dims = (0u32, 0u32);
@@ -458,18 +645,41 @@ fn prepare_staged_head<'a>(
         base_mip += 1;
     }
     if base_dims.0 == 0 || base_dims.1 == 0 {
-        return None;
+        return StagedHeadPlan::Invalid;
     }
-    let gpu_mips = (effective_mips - base_mip) as u32;
-    let mut levels = Vec::with_capacity(gpu_mips as usize);
+    let (Some(gpu_mips), Some(base_mip_u32)) = (
+        u32::try_from(effective_mips - base_mip).ok(),
+        u32::try_from(base_mip).ok(),
+    ) else {
+        return StagedHeadPlan::Invalid;
+    };
+    let mut levels = Vec::with_capacity((gpu_mips as usize).min(32));
     let mut estimated = 0usize;
     for lv in 0..gpu_mips {
-        let (w, h, bytes) = payload.rgba_mip(base_mip + lv as usize)?;
-        let row_bytes = (w as usize) * 4;
-        let rows = h as usize;
-        estimated = estimated
-            .saturating_add(STAGING_SLICE_ALIGN)
-            .saturating_add(align_up(row_bytes, align).saturating_mul(rows));
+        let Some((w, h, bytes)) = payload.rgba_mip(base_mip + lv as usize) else {
+            return StagedHeadPlan::Invalid;
+        };
+        if w == 0 || h == 0 {
+            return StagedHeadPlan::Invalid;
+        }
+        let Some(row_bytes) = usize::try_from(w).ok().and_then(|v| v.checked_mul(4)) else {
+            return StagedHeadPlan::Invalid;
+        };
+        let Some(rows) = usize::try_from(h).ok() else {
+            return StagedHeadPlan::Invalid;
+        };
+        estimated = match accumulate_staged_level(
+            estimated,
+            max_buf,
+            align,
+            row_bytes,
+            rows,
+            bytes.len(),
+        ) {
+            LevelCheck::Ok(next) => next,
+            LevelCheck::Oversized => return StagedHeadPlan::Oversized,
+            LevelCheck::Invalid => return StagedHeadPlan::Invalid,
+        };
         levels.push(PreparedLevel {
             mip_level: lv,
             bytes: std::borrow::Cow::Borrowed(bytes),
@@ -481,39 +691,27 @@ fn prepare_staged_head<'a>(
     let format = rune_gpu::TextureFormat::Rgba8UnormSrgb;
     let texture =
         Renderer::standalone_image_texture(device, format, base_dims.0, base_dims.1, gpu_mips);
-    let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-    let budget_head = budgeted.then(|| {
-        let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-        let control = crate::upload::head_control::ManagedHeadTexture::new_control(
-            texture.clone(),
-            Some(payload.slot_weak()),
-            device_key,
-            supports_purgeable,
-        );
-        (logical_bytes, control, supports_purgeable)
-    });
-    let uploaded = Arc::new(UploadedImageTexture {
-        texture: texture.clone(),
+    finalize_prepared_head(
+        device,
         device_key,
-        generation: payload.generation,
-        format,
-        base_mip: base_mip as u32,
-        mip_count: gpu_mips,
-        is_block_native: false,
-    });
-    Some(PreparedHead {
+        payload,
+        budgeted,
         texture,
-        uploaded,
-        logical_bytes,
-        budget_head,
+        format,
+        base_mip_u32,
+        gpu_mips,
+        false,
         levels,
-        estimated_bytes: estimated,
-    })
+        estimated,
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{append_staged_rows, rollback_staged_payload};
+    use super::{
+        LevelCheck, MAX_BATCH_STAGING_BYTES, STAGING_SLICE_ALIGN, accumulate_staged_level,
+        append_staged_rows, checked_align_up, max_batch_buffer_cap, rollback_staged_payload,
+    };
 
     /// Regression test (#6505): cancelling a payload between mip levels rolls back both its
     /// staged bytes and queued copy descriptors while preserving earlier payloads in the batch.
@@ -523,20 +721,100 @@ mod tests {
         let mut copies: Vec<(&'static str, u32, u64)> = Vec::new();
 
         // Payload A stages 2 mip levels successfully.
-        let (off_a0, _) = append_staged_rows(&mut staging, &[1u8; 64], 16, 4);
+        let (off_a0, _, rows_a0) =
+            append_staged_rows(&mut staging, &[1u8; 64], 16, 4).expect("stage a0");
+        assert_eq!(rows_a0, 4);
         copies.push(("tex_a", 0, off_a0));
-        let (off_a1, _) = append_staged_rows(&mut staging, &[2u8; 16], 8, 2);
+        let (off_a1, _, rows_a1) =
+            append_staged_rows(&mut staging, &[2u8; 16], 8, 2).expect("stage a1");
+        assert_eq!(rows_a1, 2);
         copies.push(("tex_a", 1, off_a1));
         let staging_cp = staging.len();
         let copies_cp = copies.len();
 
         // Payload B stages mip 0, then cancels before mip 1 -> must roll back completely!
-        let (off_b0, _) = append_staged_rows(&mut staging, &[9u8; 64], 16, 4);
+        let (off_b0, _, _) =
+            append_staged_rows(&mut staging, &[9u8; 64], 16, 4).expect("stage b0");
         copies.push(("tex_b_destroyed", 0, off_b0));
         rollback_staged_payload(&mut staging, &mut copies, staging_cp, copies_cp);
 
         assert_eq!(staging.len(), staging_cp);
         assert_eq!(copies.len(), 2);
         assert!(copies.iter().all(|&(name, _, _)| name == "tex_a"));
+    }
+
+    #[test]
+    fn checked_align_up_and_max_batch_buffer_cap_reject_overflow_and_32bit_4gib_truncation() {
+        assert_eq!(checked_align_up(0, 0), None);
+        assert_eq!(checked_align_up(16, 3), None);
+        assert_eq!(checked_align_up(16, 255), None);
+        assert_eq!(checked_align_up(5, 1), Some(5));
+        assert_eq!(checked_align_up(0, 256), Some(0));
+        assert_eq!(checked_align_up(1, 256), Some(256));
+        assert_eq!(checked_align_up(256, 256), Some(256));
+        assert_eq!(checked_align_up(257, 256), Some(512));
+        assert_eq!(checked_align_up(usize::MAX, 2), None);
+        assert_eq!(checked_align_up(usize::MAX, 256), None);
+        assert_eq!(checked_align_up(usize::MAX - 10, 16), None);
+
+        assert_eq!(max_batch_buffer_cap(0), 0);
+        assert_eq!(max_batch_buffer_cap(4096), 4096);
+        assert_eq!(max_batch_buffer_cap(MAX_BATCH_STAGING_BYTES as u64), MAX_BATCH_STAGING_BYTES);
+        assert_eq!(
+            max_batch_buffer_cap(MAX_BATCH_STAGING_BYTES as u64 + 1),
+            MAX_BATCH_STAGING_BYTES,
+        );
+        // 4 GiB must clamp to MAX_BATCH_STAGING_BYTES rather than truncating to 0 on 32-bit.
+        assert_eq!(max_batch_buffer_cap(1u64 << 32), MAX_BATCH_STAGING_BYTES);
+        assert_eq!(max_batch_buffer_cap(u64::MAX), MAX_BATCH_STAGING_BYTES);
+
+        // `append_staged_rows` rejects zero dims, short slices, and overflow without mutating.
+        let mut staging = vec![0xAAu8; 7];
+        assert_eq!(append_staged_rows(&mut staging, &[0u8; 64], 0, 4), None);
+        assert_eq!(append_staged_rows(&mut staging, &[0u8; 64], 16, 0), None);
+        assert_eq!(append_staged_rows(&mut staging, &[0u8; 63], 16, 4), None);
+        assert_eq!(append_staged_rows(&mut staging, &[], usize::MAX / 2 + 1, 2), None);
+        assert_eq!(append_staged_rows(&mut staging, &[], usize::MAX, 1), None);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(append_staged_rows(&mut staging, &[], 1, u32::MAX as usize + 1), None);
+        assert_eq!(staging, vec![0xAAu8; 7]);
+
+        // `accumulate_staged_level` flags invalid inputs and oversized single/multi-mip totals.
+        let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        assert_eq!(accumulate_staged_level(0, MAX_BATCH_STAGING_BYTES, align, 0, 4, 64), LevelCheck::Invalid);
+        assert_eq!(accumulate_staged_level(0, MAX_BATCH_STAGING_BYTES, align, 16, 0, 64), LevelCheck::Invalid);
+        assert_eq!(accumulate_staged_level(0, MAX_BATCH_STAGING_BYTES, align, 16, 4, 63), LevelCheck::Invalid);
+        assert_eq!(
+            accumulate_staged_level(0, MAX_BATCH_STAGING_BYTES, align, 2048 * 4, 2048, 2048 * 2048 * 4),
+            LevelCheck::Oversized,
+        );
+        let mip0 = accumulate_staged_level(
+            0,
+            MAX_BATCH_STAGING_BYTES,
+            align,
+            1400 * 4,
+            1400,
+            1400 * 1400 * 4,
+        );
+        let LevelCheck::Ok(est0) = mip0 else {
+            panic!("expected mip 0 to fit within 8 MiB batch cap, got {mip0:?}");
+        };
+        assert_eq!(est0, STAGING_SLICE_ALIGN + 5632 * 1400);
+        assert_eq!(
+            accumulate_staged_level(est0, MAX_BATCH_STAGING_BYTES, align, 700 * 4, 700, 700 * 700 * 4),
+            LevelCheck::Oversized,
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            accumulate_staged_level(
+                0,
+                usize::MAX,
+                align,
+                u32::MAX as usize - 10,
+                1,
+                u32::MAX as usize - 10,
+            ),
+            LevelCheck::Invalid,
+        );
     }
 }

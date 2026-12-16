@@ -132,8 +132,9 @@ impl Uploads {
         }
     }
 
-    /// Marks a fallback-zero write confirmed after `submit_fills` flushed and submitted it on its
-    /// dedicated atlas-fill encoder.
+    /// Marks a fallback-zero write confirmed after the caller claimed `FALLBACK_STAGED` via
+    /// [`Self::take_staged_globals_fallback`] and `submit_fills` flushed and submitted it on its
+    /// dedicated atlas-fill encoder without recording an unconfirmed `EncodeTracker` token.
     #[inline]
     pub(crate) fn confirm_flushed_fills_globals_fallback(&self) {
         let _confirmed = self.globals_fallback_state.compare_exchange(
