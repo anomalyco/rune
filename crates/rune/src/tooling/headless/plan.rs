@@ -495,7 +495,7 @@ fn render_settled_plan_compositor(
     let mut animating = false;
     loop {
         let timed_out = deadline.is_some_and(|d| crate::time::now() >= d);
-        let cap_hit = ready_now && extra_passes >= settle::MAX_COMPOSITOR_SETTLE_PASSES;
+        let cap_hit = (ready_now || deadline.is_none()) && extra_passes >= settle::MAX_COMPOSITOR_SETTLE_PASSES;
         if timed_out || cap_hit {
             if let Some(outcome) =
                 settle::finish_compositor_settle_stop(has_timeout, ready_now, k, real_t, start)

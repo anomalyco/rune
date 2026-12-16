@@ -142,9 +142,9 @@ pub(super) fn run_shuttered_frame(
         }
         let mut prerendered_cpu = None;
         let mut prerendered_gpu = None;
-        if is_first_sub && state.args.settle && state.is_settle_frame(ctx.k) && has_comp {
+        if state.args.settle && state.is_settle_frame(ctx.k) && has_comp {
             let mut settle_update_ms = sub_update_ms;
-            let Some((pass, _, _)) = settle::settle_compositor_frame(
+            let Some(settled) = settle::settle_compositor_frame(
                 state,
                 win.app.as_mut(),
                 &win.shared_core,
@@ -165,8 +165,12 @@ pub(super) fn run_shuttered_frame(
             ) else {
                 break;
             };
+            if let Some(outcome) = settled.outcome {
+                state.settle_outcome =
+                    Some(state.settle_outcome.map_or(outcome, |prev| prev.merge(outcome)));
+            }
             total_update_ms += (settle_update_ms - sub_update_ms).max(0.0);
-            match pass {
+            match settled.pass {
                 settle::PendingPass::Cpu { comp_animating } => prerendered_cpu = Some(comp_animating),
                 settle::PendingPass::Gpu { encoder, comp_animating } => {
                     prerendered_gpu = Some((encoder, comp_animating));
@@ -383,6 +387,10 @@ pub(super) fn run_shuttered_frame(
             state.record_error("blocking GPU readback is unsupported on web".into());
             break;
         }
+    }
+
+    if state.has_comp && let Some(outcome) = state.settle_outcome {
+        state.settle_summary.record(outcome);
     }
 
     frame_scope.end();

@@ -21,8 +21,9 @@ use super::{
 /// Maximum sleep interval between readiness polls when a background worker does not call `wake()`.
 const SETTLE_POLL_STEP: Duration = Duration::from_millis(2);
 
-/// Maximum extra zero-dt compositor passes `--settle` runs once `App::settle_ready` is true and
-/// the compositor keeps requesting redraws (`Frame::request_redraw` / `CpuFrame::request_redraw`).
+/// Maximum extra zero-dt compositor passes `--settle` runs once `App::settle_ready` is true (or
+/// when the timeout deadline overflows `Instant`) and the compositor keeps requesting redraws
+/// (`Frame::request_redraw` / `CpuFrame::request_redraw`).
 pub(in crate::tooling::headless) const MAX_COMPOSITOR_SETTLE_PASSES: usize = 256;
 
 /// Fallback wall-clock bound for compositor `--settle` convergence when no `App::settle_ready`
@@ -39,6 +40,14 @@ pub(in crate::tooling::headless) struct SettleReadyOutcome {
 }
 
 impl SettleReadyOutcome {
+    pub(in crate::tooling::headless) fn merge(self, other: Self) -> Self {
+        Self {
+            ready: self.ready && other.ready,
+            timed_out: self.timed_out || other.timed_out,
+            wait_ms: self.wait_ms + other.wait_ms,
+        }
+    }
+
     pub(in crate::tooling::headless) fn to_json(self) -> Value {
         json!({
             "ready": self.ready,
@@ -93,6 +102,14 @@ fn round_ms(ms: f64) -> f64 {
 pub(in crate::tooling::headless) enum PendingPass {
     Cpu { comp_animating: bool },
     Gpu { encoder: rune_gpu::CommandEncoder, comp_animating: bool },
+}
+
+/// Final pass and optional readiness outcome returned by [`settle_compositor_frame`].
+pub(in crate::tooling::headless) struct SettledCompositorFrame {
+    pub(in crate::tooling::headless) pass: PendingPass,
+    pub(in crate::tooling::headless) gpu_frame: Option<AcquiredGpuFrame>,
+    pub(in crate::tooling::headless) copy_for_implicit_snap: bool,
+    pub(in crate::tooling::headless) outcome: Option<SettleReadyOutcome>,
 }
 
 /// Per-frame timing and target flags passed into [`settle_compositor_frame`].
@@ -316,18 +333,26 @@ fn encode_compositor_pass(
     dt: f64,
     update_ms: f64,
 ) -> Option<PendingPass> {
+    let (mut gpu_dt, mut gpu_update_ms) = (dt, update_ms);
     if let Some(c) = state.cpu.as_mut() {
+        let ran_cpu_compositor = app.has_compositor() && app.compositor_supports_cpu();
         match c.paint_app(app, dt, update_ms) {
             Ok(comp_animating) => return Some(PendingPass::Cpu { comp_animating }),
             Err(hard) => {
                 if !promote_to_gpu(state, app, hard, gpu_frame, copy_for_implicit_snap, params) {
                     return None;
                 }
+                if ran_cpu_compositor {
+                    // `paint_app` already ran `Compositor::render_cpu` with `dt` before failing;
+                    // retry on GPU at zero dt so compositor time is not double-counted.
+                    gpu_dt = 0.0;
+                    gpu_update_ms = 0.0;
+                }
             }
         }
     }
     let (encoder, comp_animating) =
-        encode_gpu_compositor_pass(state, app, gpu_frame.as_ref(), dt, update_ms);
+        encode_gpu_compositor_pass(state, app, gpu_frame.as_ref(), gpu_dt, gpu_update_ms);
     Some(PendingPass::Gpu { encoder, comp_animating })
 }
 
@@ -398,7 +423,8 @@ fn sync_compositor_settle_step(
 /// Encodes pass 1 of a custom compositor on a `--settle` frame and, if readiness or queued local
 /// work (including `Frame::request_redraw` / `CpuFrame::request_redraw`) remains, submits
 /// intermediate passes and pumps zero-dt follow-up passes until converged, timed out, or capped.
-/// Returns the final unsubmitted pass so overlays, captures, and readback run once.
+/// Returns the final unsubmitted pass and optional readiness outcome so overlays, captures, and
+/// readback run once and shuttered callers can merge outcomes across subframes before recording.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::tooling::headless) fn settle_compositor_frame(
     state: &mut HeadlessLoop<'_>,
@@ -410,7 +436,7 @@ pub(in crate::tooling::headless) fn settle_compositor_frame(
     params: CompositorSettleParams,
     runtime_animating: &mut bool,
     update_ms: &mut f64,
-) -> Option<(PendingPass, Option<AcquiredGpuFrame>, bool)> {
+) -> Option<SettledCompositorFrame> {
     let (mut gpu_frame, mut copy_for_implicit_snap) = if params.acquire_sink && state.gpu.is_some() {
         state.acquire_gpu_frame(params.k, params.real_t, params.want_pixels)
     } else {
@@ -434,12 +460,9 @@ pub(in crate::tooling::headless) fn settle_compositor_frame(
     )?;
     let (settled, mut ready_now, mut local_work) = compositor_pass_settled(app, ready_before_pass);
     if settled {
-        if has_timeout {
-            let outcome = SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 0.0 };
-            state.settle_outcome = Some(outcome);
-            state.settle_summary.record(outcome);
-        }
-        return Some((pass, gpu_frame, copy_for_implicit_snap));
+        let outcome = has_timeout
+            .then_some(SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 0.0 });
+        return Some(SettledCompositorFrame { pass, gpu_frame, copy_for_implicit_snap, outcome });
     }
 
     let start = crate::time::now();
@@ -448,15 +471,11 @@ pub(in crate::tooling::headless) fn settle_compositor_frame(
     let mut extra_passes: usize = 0;
     loop {
         let timed_out = deadline.is_some_and(|d| crate::time::now() >= d);
-        let cap_hit = ready_now && extra_passes >= MAX_COMPOSITOR_SETTLE_PASSES;
+        let cap_hit = (ready_now || deadline.is_none()) && extra_passes >= MAX_COMPOSITOR_SETTLE_PASSES;
         if timed_out || cap_hit {
-            if let Some(outcome) =
-                finish_compositor_settle_stop(has_timeout, ready_now, params.k, params.log_t, start)
-            {
-                state.settle_outcome = Some(outcome);
-                state.settle_summary.record(outcome);
-            }
-            return Some((pass, gpu_frame, copy_for_implicit_snap));
+            let outcome =
+                finish_compositor_settle_stop(has_timeout, ready_now, params.k, params.log_t, start);
+            return Some(SettledCompositorFrame { pass, gpu_frame, copy_for_implicit_snap, outcome });
         }
 
         extra_passes += 1;
@@ -492,16 +511,12 @@ pub(in crate::tooling::headless) fn settle_compositor_frame(
         )?;
         let status = compositor_pass_settled(app, ready_before);
         if status.0 {
-            if has_timeout {
-                let outcome = SettleReadyOutcome {
-                    ready: true,
-                    timed_out: false,
-                    wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-                };
-                state.settle_outcome = Some(outcome);
-                state.settle_summary.record(outcome);
-            }
-            return Some((pass, gpu_frame, copy_for_implicit_snap));
+            let outcome = has_timeout.then(|| SettleReadyOutcome {
+                ready: true,
+                timed_out: false,
+                wait_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+            return Some(SettledCompositorFrame { pass, gpu_frame, copy_for_implicit_snap, outcome });
         }
         ready_now = status.1;
         local_work = status.2;
@@ -542,11 +557,17 @@ impl<F> HeadlessFrame<'_, '_, F> {
         info.runtime_animating = runtime_animating;
         info.animating = runtime_animating;
         info.update_ms = update_ms;
-        let Some((pass, gpu_frame, copy_for_implicit_snap)) = settled else {
+        let Some(SettledCompositorFrame { pass, gpu_frame, copy_for_implicit_snap, outcome }) =
+            settled
+        else {
             self.want_pixels = false;
             self.first_pixels = false;
             return RenderPrep::Ready(PreparedHeadlessFrame::NoGpu);
         };
+        if let Some(outcome) = outcome {
+            self.state.settle_outcome = Some(outcome);
+            self.state.settle_summary.record(outcome);
+        }
         let s = &*self.state;
         let chrome =
             (want_pixels && s.args.chrome_overlay).then(|| self.app.rt().headless_chrome_current());

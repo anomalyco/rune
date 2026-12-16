@@ -330,3 +330,90 @@ fn cpu_compositor_snap_settle_drives_cpu_frame_request_redraw() {
     assert_eq!(*dts.lock().unwrap(), vec![0.0, 0.0, 0.0]);
     assert_primary(read_center(&snap, 8, 8), 1, "cpu settled snap green");
 }
+
+#[test]
+fn snap_settle_caps_overflowing_timeout_when_never_ready() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = crate::tooling::headless_run::test_turn();
+
+    struct SpinCompositor { calls: Arc<AtomicUsize> }
+    impl Compositor<()> for SpinCompositor {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            f.request_redraw();
+            clear_target(f, GREEN);
+        }
+    }
+
+    let dir = TempDir::new("cap-overflow");
+    let (snap, tree) = (dir.path().join("snap.png"), dir.path().join("tree.json"));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let spec = AppSpec::new("comp-settle-overflow", (8.0, 8.0), || (), |_, _| el().w_full().h_full());
+    let app = App::new(spec)
+        .compositor(SpinCompositor { calls: Arc::clone(&calls) })
+        .settle_ready(Duration::MAX, |_| false);
+    crate::tooling::headless(app, snap_args(&snap, Some(&tree)));
+
+    let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), MAX_COMPOSITOR_SETTLE_PASSES + 1);
+    assert_eq!(json["settle"]["ready"].as_bool(), Some(false));
+    assert_eq!(json["settle"]["timedOut"].as_bool(), Some(true));
+}
+
+#[cfg(feature = "cpu-boot")]
+#[test]
+fn cpu_compositor_shutter_settle_drains_redraws_on_every_subframe() {
+    let _turn = crate::tooling::headless_run::test_turn();
+
+    struct CpuShutterCompositor { remaining: usize, dts: Arc<Mutex<Vec<f64>>> }
+    impl Compositor<()> for CpuShutterCompositor {
+        fn render(&mut self, _f: &mut Frame<'_, ()>) {
+            panic!("CpuFirst::Only must not invoke GPU Compositor::render");
+        }
+        fn supports_cpu(&self) -> bool { true }
+        fn render_cpu(&mut self, f: &mut CpuFrame<'_, ()>) {
+            self.dts.lock().unwrap().push(f.dt);
+            if f.dt > 0.0 { self.remaining = 2; }
+            self.remaining = self.remaining.saturating_sub(1);
+            if self.remaining > 0 { f.request_redraw(); }
+            let bgra = if self.remaining == 0 { [0, 255, 0, 255] } else { [0, 0, 0, 255] };
+            let (w, h) = f.size;
+            let mut target = f.target_mut();
+            for y in 0..h {
+                for x in 0..w { target.write_bgra(x, y, bgra); }
+            }
+        }
+    }
+
+    let dir = TempDir::new("cpu-shutter");
+    let snap = dir.path().join("snap.png");
+    let dts = Arc::new(Mutex::new(Vec::new()));
+    let spec = AppSpec::new("comp-settle-shutter", (8.0, 8.0), || (), |_, _| el().w_full().h_full());
+    let app = App::new(spec)
+        .cpu_first(crate::CpuFirst::Only)
+        .compositor(CpuShutterCompositor { remaining: 0, dts: Arc::clone(&dts) });
+    let args = crate::tooling::Args::parse_from(vec![
+        "--snap".into(), snap.to_string_lossy().into_owned(),
+        "--fps".into(), "10".into(),
+        "--shutter".into(), "3:360".into(),
+        "--scale".into(), "1".into(),
+        "--settle".into(),
+    ]);
+    crate::tooling::headless(app, args);
+
+    let dts = dts.lock().unwrap().clone();
+    assert_eq!(dts.len(), 6, "expected 2 passes per subframe across 3 subframes, got {dts:?}");
+    assert!(
+        dts[0] > 0.0 && dts[1] == 0.0 && dts[2] > 0.0 && dts[3] == 0.0 && dts[4] > 0.0 && dts[5] == 0.0,
+        "{dts:?}",
+    );
+    assert_primary(read_center(&snap, 4, 4), 1, "settled shutter snap green");
+}
+
+#[test]
+fn settle_ready_outcome_merge_accumulates_wait_and_preserves_timeout() {
+    let ok = super::SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 4.5 };
+    let late = super::SettleReadyOutcome { ready: false, timed_out: true, wait_ms: 10.0 };
+    let merged = ok.merge(late);
+    assert!(!merged.ready && merged.timed_out && (merged.wait_ms - 14.5).abs() < 1e-9);
+}
