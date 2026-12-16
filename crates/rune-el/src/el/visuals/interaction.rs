@@ -143,7 +143,7 @@ impl El {
     pub fn hover_scale(mut self, scale: f32) -> Self {
         let s = (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
         if s.is_some() {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
         }
         if s.is_some() || self.vis.cold.hover_scale.is_some() {
             self.vis.cold_mut().hover_scale = s;
@@ -183,11 +183,11 @@ impl El {
         } else {
             [1.0, 1.0]
         };
-        if s != [1.0, 1.0] {
+        if s[0] != s[1] {
             rune_core::render_used::mark_layer_effects();
-            if s[0] != s[1] {
-                rune_core::render_used::mark_effect_warm();
-            }
+            rune_core::render_used::mark_effect_warm();
+        } else if s != [1.0, 1.0] {
+            rune_core::render_used::mark_layer_isolation();
         }
         if s != [1.0, 1.0] || !self.handlers.is_empty() {
             self.handlers.press_scale = s;
@@ -253,7 +253,7 @@ impl El {
 
     /// Opacity factor `rest` normally and `hovered` while the nearest ancestor group is hovered.
     pub fn group_opacity(mut self, rest: f32, hovered: f32) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.vis.cold_mut().group_opacity = Some([rest, hovered]);
+        rune_core::render_used::mark_layer_isolation(); self.vis.cold_mut().group_opacity = Some([rest, hovered]);
         self
     }
 
@@ -331,7 +331,7 @@ impl El {
     pub fn group_scale(mut self, scale: f32) -> Self {
         let s = (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
         if s.is_some() {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
         }
         if s.is_some() || self.vis.cold.group_scale.is_some() {
             self.vis.cold_mut().group_scale = s;

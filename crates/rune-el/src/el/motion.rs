@@ -389,7 +389,7 @@ impl El {
         /// instant/settle transactions still land immediately. A new element's entrance runs on
         /// its [`transition`](Self::transition) and multiplies this opacity; hold all of it with
         /// [`enter_delay`](Self::enter_delay).
-        [cold(opacity_motion)] opacity_motion(anim: impl Into<Anim>) => { rune_core::render_used::mark_layer_effects(); Some(Box::new(anim.into())) };
+        [cold(opacity_motion)] opacity_motion(anim: impl Into<Anim>) => { rune_core::render_used::mark_layer_isolation(); Some(Box::new(anim.into())) };
         /// When this element travels, its leading edge moves on `lead` and its trailing edge on `trail`
         /// (width leads).
         [cold(lead)] lead(lead: Spring, trail: Spring) => Some((lead, trail));
@@ -400,7 +400,7 @@ impl El {
         /// while the row's height carries the motion, so a label that changes width in place jumps
         /// its neighbours. Vertical place stays with the row's growth.
         [el(e)] animate_layout() => {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
             e.flags.set(ElFlags::ANIMATE_LAYOUT, true);
         };
         /// Land every change inside this element at once, as a [`Tx::instant`] commit would, even
@@ -413,7 +413,7 @@ impl El {
         /// exit and change on their own motion again. A favicon that fades in as it loads, inside a
         /// panel whose contents land at once.
         [cold(animated_changes)] animated_changes() => {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
             true
         };
         /// Mount what this element and its subtree gain whole, as on a first frame, in any commit:
@@ -458,7 +458,7 @@ impl El {
         /// their height, and text it mounts shows whole. Motion already running keeps running, and
         /// streaming growth and loops keep moving. A handler that means the motion anyway calls
         /// [`Tx::animated`](crate::Tx::animated).
-        [cold(transition)] transition(t: Transition) => { if t != Transition::none() { rune_core::render_used::mark_layer_effects(); } Some(Box::new(t)) };
+        [cold(transition)] transition(t: Transition) => { if t.insertion.blur > 0.0 || t.removal.blur > 0.0 || t.insertion.scale != 1.0 || t.removal.scale != 1.0 { rune_core::render_used::mark_layer_effects(); } else if t != Transition::none() { rune_core::render_used::mark_layer_isolation(); } Some(Box::new(t)) };
         /// Override the enter and exit curves for this element's presence [`transition`](Self::transition),
         /// accepting any [`Anim`] (including timed [`Curve::tween`](crate::Curve::tween) curves and
         /// [`Anim::INSTANT`]) in place of `Transition::springs`.
@@ -480,7 +480,7 @@ impl El {
         /// # let _ = menu;
         /// ```
         [cold(transition_motion)] transition_motion(enter: impl Into<Anim>, exit: impl Into<Anim>) => {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
             Some(Box::new((enter.into(), exit.into())))
         };
         /// Override the enter and exit curves for the non-spatial effects lanes of this element's
@@ -515,7 +515,7 @@ impl El {
         /// # drop(dialog);
         /// ```
         [cold(transition_opacity_motion)] transition_opacity_motion(enter: impl Into<Anim>, exit: impl Into<Anim>) => {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
             Some(Box::new((enter.into(), exit.into())))
         };
         /// Play this element's entrance [`transition`](Self::transition) even in a
@@ -536,7 +536,7 @@ impl El {
         /// # let _ = dialog;
         /// ```
         [cold(enter_in_instant)] enter_in_instant() => {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
             true
         };
         /// Shared-element motion (SwiftUI `matchedGeometryEffect`, Motion `layoutId`). When an
@@ -554,7 +554,7 @@ impl El {
         /// [`motion`](Self::motion) sets one. Under Reduce Motion nothing is matched: the old one
         /// exits and the new one enters by their own transitions, in place.
         /// When two elements share an id in one tree, the last one in tree order is matched.
-        [cold(matched)] matched(id: impl Into<String>) => { rune_core::render_used::mark_layer_effects(); Some(Rc::from(id.into())) };
+        [cold(matched)] matched(id: impl Into<String>) => { rune_core::render_used::mark_layer_isolation(); Some(Rc::from(id.into())) };
         /// Override the curve this [`matched`](Self::matched) element flies on, accepting any
         /// [`Anim`] (a spring, a timed [`Curve::tween`](crate::Curve::tween), or [`Anim::INSTANT`]).
         ///
@@ -628,7 +628,7 @@ impl El {
         /// motion holds it at its calm pose unless the spec is
         /// [`LoopSpec::essential`](rune_motion::LoopSpec::essential).
         [cold(looping)] looping(spec: rune_motion::LoopSpec) => {
-            rune_core::render_used::mark_layer_effects(); if matches!(spec.kind, rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. } | rune_motion::LoopKind::Sequence(_)) { crate::el::used::mark_vector(); }
+            rune_core::render_used::mark_layer_isolation(); if matches!(spec.kind, rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. } | rune_motion::LoopKind::Sequence(_)) { crate::el::used::mark_vector(); }
             Some(Box::new(spec))
         };
         /// Play a slide ([`LoopSpec::slide`](rune_motion::LoopSpec::slide)), conic-angle
@@ -686,7 +686,7 @@ impl El {
     /// or looping continuously with [`Sequence::repeating`](rune_motion::Sequence::repeating)
     /// (holding its calm first pose under Reduce Motion and cooling smoothly on removal).
     pub fn sequence(self, frames: rune_motion::Sequence) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.looping(rune_motion::LoopSpec::sequence(frames))
+        rune_core::render_used::mark_layer_isolation(); self.looping(rune_motion::LoopSpec::sequence(frames))
     }
 
     /// A box-shadow keyframe sequence ([`ShadowBeat`](rune_motion::ShadowBeat)) on the shared
