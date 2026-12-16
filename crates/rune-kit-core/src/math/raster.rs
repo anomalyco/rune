@@ -260,6 +260,25 @@ fn color_rgba8(c: Color) -> [u8; 4] {
     ]
 }
 
+/// Validates and clamps math rasterization inputs to the KaTeX `1.21em` domain shared with the
+/// cache key, returning `(em_pt, default_rgba, scale)` or `None` on non-finite or non-positive input.
+#[inline]
+pub(super) fn resolve_params(body_pt: f32, ink: Color, scale: f32) -> Option<(f32, [u8; 4], f32)> {
+    if !body_pt.is_finite()
+        || body_pt <= 0.0
+        || !scale.is_finite()
+        || scale <= 0.0
+        || !ink.r.is_finite()
+        || !ink.g.is_finite()
+        || !ink.b.is_finite()
+        || !ink.a.is_finite()
+    {
+        return None;
+    }
+    let em_pt = (body_pt * KATEX_EM_RATIO).clamp(8.0, 72.0);
+    Some((em_pt, color_rgba8(ink), scale.clamp(0.5, 3.0)))
+}
+
 #[inline]
 pub(super) fn resolve_color(item_color: [u8; 4], default_rgba: [u8; 4]) -> [u8; 4] {
     // RaTeX leaves unstyled items at opaque black (0, 0, 0, 255); recolour those to theme `ink`
@@ -597,8 +616,7 @@ fn rasterize_native(
 /// Rasterises a validated `DisplayList` into straight-alpha RGBA `Pixels`.
 /// Returns `None` if dimensions exceed host texture/pixel caps or a printable glyph is unsupported.
 pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f32) -> Option<Rasterized> {
-    let em_pt = (body_pt * KATEX_EM_RATIO).clamp(8.0, 72.0);
-    let scale = scale.clamp(0.5, 3.0);
+    let (em_pt, default_rgba, scale) = resolve_params(body_pt, ink, scale)?;
     let logical_w = dl.width * em_pt + 2.0 * RASTER_MARGIN_PT;
     let logical_h = (dl.height + dl.depth) * em_pt + 2.0 * RASTER_MARGIN_PT;
     if !logical_w.is_finite()
@@ -625,7 +643,6 @@ pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f
     let faces = FontFaces::new(&store);
     let em_px = em_pt * scale;
     let margin_px = RASTER_MARGIN_PT * scale;
-    let default_rgba = color_rgba8(ink);
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     let out = rasterize_native(dl, &faces, px_w, px_h, em_px, margin_px, default_rgba)?;

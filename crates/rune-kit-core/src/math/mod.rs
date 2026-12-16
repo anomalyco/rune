@@ -16,7 +16,7 @@
 
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{Color, Direction, El, Pixels, Waker, col, el};
@@ -148,7 +148,7 @@ impl Hash for MathKey {
 impl MathKey {
     #[cfg(test)]
     fn new(src: &str, body_pt: f32, ink: Color, scale: f32) -> Self {
-        BorrowedMathKey::new(src, true, body_pt, ink, scale).to_owned_key()
+        BorrowedMathKey::new(src, true, body_pt, ink, scale).expect("valid math key").to_owned_key()
     }
 
     #[inline]
@@ -181,20 +181,9 @@ struct BorrowedMathKey<'a> {
 
 impl<'a> BorrowedMathKey<'a> {
     #[inline]
-    fn new(src: &'a str, display: bool, body_pt: f32, ink: Color, scale: f32) -> Self {
-        let ink_rgba = [
-            (ink.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (ink.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (ink.b.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (ink.a.clamp(0.0, 1.0) * 255.0).round() as u8,
-        ];
-        Self {
-            src,
-            display,
-            em_bits: body_pt.clamp(8.0, 72.0).to_bits(),
-            ink: ink_rgba,
-            scale_bits: scale.clamp(0.5, 3.0).to_bits(),
-        }
+    fn new(src: &'a str, display: bool, body_pt: f32, ink: Color, scale: f32) -> Option<Self> {
+        let (em_pt, ink, scale) = raster::resolve_params(body_pt, ink, scale)?;
+        Some(Self { src, display, em_bits: em_pt.to_bits(), ink, scale_bits: scale.to_bits() })
     }
 
     #[inline]
@@ -280,10 +269,13 @@ static CLIENTS: Mutex<Vec<std::sync::Weak<ClientState>>> = Mutex::new(Vec::new()
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static BASE_URL_EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static RESTING_ALL: AtomicBool = AtomicBool::new(false);
 
 fn cache() -> &'static Mutex<MathCache> {
     CACHE.get_or_init(|| Mutex::new(MathCache::default()))
 }
+
+fn resume_from_rest() { if let Ok(mut g) = cache().lock() { g.finished.bump_all(); } notify_clients(); }
 
 #[derive(Default)]
 struct ClientState {
@@ -301,10 +293,11 @@ impl Default for Client {
     fn default() -> Self {
         let state = Arc::new(ClientState::default());
         state.seen.store(GENERATION.load(Ordering::Acquire), Ordering::Relaxed);
-        if let Ok(mut list) = CLIENTS.lock() {
+        if CLIENTS.lock().is_ok_and(|mut list| {
             list.retain(|c| c.strong_count() > 0);
             list.push(Arc::downgrade(&state));
-        }
+            RESTING_ALL.swap(false, Ordering::AcqRel)
+        }) { resume_from_rest(); }
         Self(state)
     }
 }
@@ -328,30 +321,51 @@ impl Client {
 
     /// This window shows math again (after [`Client::rest`]).
     pub fn hold(&self) {
-        self.0.resting.store(false, Ordering::Relaxed);
+        self.0.resting.store(false, Ordering::Release);
+        if CLIENTS.lock().is_ok_and(|_guard| RESTING_ALL.swap(false, Ordering::AcqRel)) { resume_from_rest(); }
     }
 
     /// This window shows no math now. Cached bitmaps go only once every window rests: another
     /// window's rows still draw them.
     pub fn rest(&self) {
-        self.0.resting.store(true, Ordering::Relaxed);
-        let all_rest = CLIENTS.lock().is_ok_and(|list| list.iter().filter_map(std::sync::Weak::upgrade).all(|c| c.resting.load(Ordering::Relaxed)));
+        self.0.resting.store(true, Ordering::Release);
+        let all_rest = CLIENTS.lock().is_ok_and(|mut list| {
+            let mut all = true;
+            list.retain(|weak| {
+                let Some(client) = weak.upgrade() else { return false };
+                all &= client.resting.load(Ordering::Acquire);
+                true
+            });
+            RESTING_ALL.store(all, Ordering::Release);
+            all
+        });
         if all_rest {
-            let mut dropped_bitmaps = Vec::new();
-            if let Some(c) = CACHE.get()
-                && let Ok(mut guard) = c.lock()
-            {
+            let (mut dropped_bitmaps, mut still_resting) = (Vec::new(), false);
+            if let Ok(mut guard) = cache().lock() && RESTING_ALL.load(Ordering::Acquire) {
                 dropped_bitmaps = guard.take_bitmaps();
                 let MathCache { entries, finished, .. } = &mut *guard;
                 let kept: std::collections::HashSet<(&str, bool)> =
                     entries.keys().map(|k| (k.src.as_ref(), k.display)).collect();
                 finished.retain(|sk| kept.contains(&(sk.src.as_ref(), sk.display)));
+                still_resting = true;
             }
             drop(dropped_bitmaps);
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            sandbox::request_rest();
-            raster::clear_font_store();
+            if still_resting {
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                sandbox::request_rest();
+                raster::clear_font_store();
+            }
         }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // `Client` is `!Clone`, so dropping it always ends this window's lease even if
+        // `notify_clients` momentarily holds an upgraded `Arc<ClientState>`.
+        let waker = self.0.waker.lock().ok().and_then(|mut w| w.take());
+        drop(waker);
+        self.rest();
     }
 }
 
@@ -449,15 +463,19 @@ fn finish_job(key: MathKey, rendered: Option<raster::Rasterized>) {
         }),
         None => CacheEntry::Failed,
     };
-    let evicted = if let Ok(mut guard) = cache().lock() {
+    let (evicted, discarded) = if let Ok(mut guard) = cache().lock() {
         let src_key = key.src_key();
-        let evicted = guard.insert_returning_evicted(key, entry);
+        let out = if matches!(entry, CacheEntry::Ready(_)) && RESTING_ALL.load(Ordering::Acquire) {
+            guard.remove_entry(&key);
+            (Vec::new(), Some(entry))
+        } else {
+            (guard.insert_returning_evicted(key, entry), None)
+        };
         guard.finished.record(src_key);
-        evicted
-    } else {
-        Vec::new()
-    };
+        out
+    } else { (Vec::new(), Some(entry)) };
     drop(evicted);
+    drop(discarded);
     notify_clients();
 }
 
@@ -532,7 +550,7 @@ fn set_web_math_base_url_inner(base_url: &str) {
 /// Sends what a full queue held back while it has room (on the UI thread: the web worker's queue
 /// lives there).
 fn pump_waiting() {
-    loop {
+    while !RESTING_ALL.load(Ordering::Acquire) {
         let Some(job) = CACHE.get().and_then(|c| c.lock().ok()?.waiting.pop_front()) else { return };
         if !send(job.key.clone(), job.em_pt, job.ink, job.scale) {
             if let Ok(mut guard) = cache().lock() {
@@ -639,26 +657,28 @@ fn poll_or_enqueue_styled(source: &str, display: bool, body_pt: f32, ink: Color,
     if trimmed.is_empty() || wire_len > MAX_INPUT_BYTES {
         return MathStatus::Failed;
     }
+    let Some(lookup) = BorrowedMathKey::new(trimmed, display, body_pt, ink, scale) else {
+        return MathStatus::Failed;
+    };
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     if web_worker::assets_failed() {
         return MathStatus::Failed;
     }
     pump_waiting();
-    let lookup = BorrowedMathKey::new(trimmed, display, body_pt, ink, scale);
     let commit = rune::commit_generation();
     enum Outcome {
         Hit(MathStatus),
         Miss(MathKey),
     }
     let (outcome, seen, evicted) = {
-        let Ok(mut guard) = cache().lock() else {
-            return MathStatus::Failed;
-        };
+        let Ok(mut guard) = cache().lock() else { return MathStatus::Failed };
         guard.commit = guard.commit.max(commit);
         // Read with the status, so a render finishing before the row's build ends still moves it.
         let seen = guard.finished.get(trimmed, display);
         if let Some(status) = guard.hit_borrowed(&lookup, commit) {
             (Outcome::Hit(status), seen, Vec::new())
+        } else if RESTING_ALL.load(Ordering::Acquire) {
+            (Outcome::Hit(MathStatus::Pending), seen, Vec::new())
         } else {
             let key = lookup.to_owned_key();
             let evicted = guard.insert_returning_evicted(key.clone(), CacheEntry::Pending);
@@ -675,7 +695,7 @@ fn poll_or_enqueue_styled(source: &str, display: bool, body_pt: f32, ink: Color,
                 // The queue is full: the render waits its turn (still Pending), or, past that, this build
                 // shows the code and the next build of the row asks again.
                 let Ok(mut guard) = cache().lock() else { return MathStatus::Failed };
-                if guard.waiting.len() < MAX_WAITING {
+                if !RESTING_ALL.load(Ordering::Acquire) && guard.waiting.len() < MAX_WAITING {
                     guard.waiting.push_back(Waiting { key: key.clone(), em_pt: body_pt, ink, scale });
                     MathStatus::Pending
                 } else {
@@ -712,7 +732,7 @@ pub(crate) fn view(
         .label(source.trim().to_owned())
         .size(rendered.width_pt, rendered.height_pt)
         .pixels(&rendered.pixels);
-    let needs_scroll = match avail_width {
+    let needs_scroll = match avail_width.filter(|w| w.is_finite() && *w >= 0.0) {
         Some(avail) => rendered.width_pt > avail,
         None => scroll_wide,
     };
@@ -725,7 +745,7 @@ pub(crate) fn view(
             .child(img);
     }
     let mut scroller = col().key("scroll").w_full().scroll_x();
-    if wide_fade > 0.0 {
+    if wide_fade.is_finite() && wide_fade > 0.0 {
         scroller = scroller.scroll_edge_fade(wide_fade);
     }
     col()
@@ -752,12 +772,13 @@ pub(crate) fn hibernate_worker_for_test() {
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f32) {
     let Some((tex, display)) = inline_tex(raw) else { return };
-    let key = BorrowedMathKey::new(tex, display, body_pt, ink, scale).to_owned_key();
+    let Some(key) = BorrowedMathKey::new(tex, display, body_pt, ink, scale).map(|k| k.to_owned_key()) else { return };
     let ratex_input = key.ratex_tex();
     let rendered = eval_wire_for_proof(&ratex_input).and_then(|bytes| {
         let dl = wire::decode(&bytes)?;
         raster::rasterize(&dl, body_pt, ink, scale)
     });
+    RESTING_ALL.store(false, Ordering::Release);
     finish_job(key, rendered);
 }
 

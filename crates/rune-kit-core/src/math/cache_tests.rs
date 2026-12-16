@@ -169,6 +169,8 @@ fn rows_isolate_same_key_across_runtimes_on_one_thread() {
         el()
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let id_a = Rc::new(Cell::new(0));
     let id_b = Rc::new(Cell::new(0));
     let ver_a = Rc::new(Cell::new(u64::MAX));
@@ -219,6 +221,8 @@ fn collect_pops_frame_when_closure_unwinds() {
     const SRC_INNER_PANIC: &str = "__test_4029_panic_inner__";
     const SRC_OUTER_OK: &str = "__test_4029_outer_ok__";
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let seen_top = cache().lock().unwrap().finished.get(SRC_TOP_PANIC, true);
     let top_res = std::panic::catch_unwind(|| {
         collect("panic-top-4029", || {
@@ -332,6 +336,8 @@ fn clear_failed_drops_only_failed_entries_and_keeps_lru_consistent() {
 fn base_url_epoch_invalidates_memoized_fallback_and_unseen_rows() {
     const SRC_RECOVER: &str = "__test_base_url_epoch_recover__";
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Row built while assets were failed: no pending math recorded (`waiting` is empty).
     collect("fallback-row-epoch", || ());
     let v0 = version_with_epoch("fallback-row-epoch", 0);
@@ -365,8 +371,8 @@ fn base_url_epoch_invalidates_memoized_fallback_and_unseen_rows() {
 #[test]
 fn math_key_separates_inline_and_display_without_prefix_alloc() {
     let mut c = MathCache::default();
-    let inline = BorrowedMathKey::new("x^2", false, 14.0, Color::WHITE, 2.0);
-    let display = BorrowedMathKey::new("x^2", true, 14.0, Color::WHITE, 2.0);
+    let inline = BorrowedMathKey::new("x^2", false, 14.0, Color::WHITE, 2.0).expect("valid key");
+    let display = BorrowedMathKey::new("x^2", true, 14.0, Color::WHITE, 2.0).expect("valid key");
     let inline_owned = inline.to_owned_key();
     let display_owned = display.to_owned_key();
     assert_ne!(inline_owned, display_owned);
@@ -392,6 +398,8 @@ fn math_key_separates_inline_and_display_without_prefix_alloc() {
 
 #[test]
 fn ready_inline_math_does_not_mark_display_ready_or_hide_from_find() {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mk = |id| RenderedMath {
         id,
         pixels: Pixels::new(),
@@ -404,8 +412,8 @@ fn ready_inline_math_does_not_mark_display_ready_or_hide_from_find() {
 
     // Unit MathCache: inline readiness is independent of display readiness, including eviction.
     let mut c = MathCache::default();
-    let inline_key = BorrowedMathKey::new("x^2", false, 14.0, Color::WHITE, 2.0).to_owned_key();
-    let display_key = BorrowedMathKey::new("x^2", true, 14.0, Color::WHITE, 2.0).to_owned_key();
+    let inline_key = BorrowedMathKey::new("x^2", false, 14.0, Color::WHITE, 2.0).expect("valid key").to_owned_key();
+    let display_key = BorrowedMathKey::new("x^2", true, 14.0, Color::WHITE, 2.0).expect("valid key").to_owned_key();
     c.insert(inline_key.clone(), CacheEntry::Ready(mk(1)));
     assert!(c.is_rendered_styled("x^2", false));
     assert!(!c.is_rendered_styled("x^2", true), "ready inline $x^2$ must not mark display $$x^2$$ ready");
@@ -424,8 +432,8 @@ fn ready_inline_math_does_not_mark_display_ready_or_hide_from_find() {
     // Global cache + Markdown::find integration: ready inline `$x$` does NOT hide a pending/failed
     // fenced `math` block with the same TeX source from conversation search.
     const UNIQUE_TEX: &str = "alpha_inline_vs_display_8078";
-    let g_inline = BorrowedMathKey::new(UNIQUE_TEX, false, 14.0, Color::WHITE, 2.0).to_owned_key();
-    let g_display = BorrowedMathKey::new(UNIQUE_TEX, true, 14.0, Color::WHITE, 2.0).to_owned_key();
+    let g_inline = BorrowedMathKey::new(UNIQUE_TEX, false, 14.0, Color::WHITE, 2.0).expect("valid key").to_owned_key();
+    let g_display = BorrowedMathKey::new(UNIQUE_TEX, true, 14.0, Color::WHITE, 2.0).expect("valid key").to_owned_key();
     cache().lock().unwrap().insert(g_inline.clone(), CacheEntry::Ready(mk(10)));
     assert!(is_rendered_inline(UNIQUE_TEX));
     assert!(!is_rendered(UNIQUE_TEX), "display is_rendered must stay false when only inline is ready");
@@ -448,6 +456,8 @@ fn ready_inline_math_does_not_mark_display_ready_or_hide_from_find() {
 #[test]
 fn finished_and_row_tracking_separate_inline_and_display_styles() {
     const SRC: &str = "__test_8078_style_dep_isolation__";
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let seen_display = cache().lock().unwrap().finished.get(SRC, true);
     let seen_inline = cache().lock().unwrap().finished.get(SRC, false);
 
