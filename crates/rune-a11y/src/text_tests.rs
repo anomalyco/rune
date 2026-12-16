@@ -778,9 +778,17 @@ fn nested_editable_roots_cyclic_line_index_and_reversed_degenerate_ranges() {
     let cyc_input = cyc.node_by_id(NodeId(1)).unwrap();
     assert_eq!(cyc_input.line_range_from_index(0).unwrap().text(), "a");
     assert_eq!(cyc_input.line_range_from_index(1).unwrap().text(), "b");
+    assert!(cyc_input.line_range_from_index(2).is_none());
     assert!(cyc_input.line_range_from_index(3).is_none());
     assert!(cyc_input.line_range_from_index(10_000).is_none());
     assert!(cyc_input.line_range_from_index(usize::MAX).is_none());
+
+    let mut adj_b = text_run("b");
+    adj_b.set_next_on_line(NodeId(2));
+    let adj = multi_run_tree(vec![(NodeId(2), text_run("a")), (NodeId(3), adj_b)]);
+    let adj_input = adj.node_by_id(NodeId(1)).unwrap();
+    assert_eq!(adj_input.line_range_from_index(0).unwrap().text(), "a");
+    assert!(adj_input.line_range_from_index(1).is_none());
 
     // 3. Reversed equivalent endpoints across an empty run stay degenerate without leaking run2.
     let mut r0 = text_run("a");

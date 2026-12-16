@@ -255,7 +255,11 @@ impl<'a> NodeRef<'a> {
         let end = if pos.is_document_end() {
             pos
         } else {
-            pos.forward_to_line_end()
+            let end = pos.forward_to_line_end();
+            if end.partial_cmp(&pos) != Some(core::cmp::Ordering::Greater) {
+                return None;
+            }
+            end
         };
         Some(TextRange::new(*self, pos.inner, end.inner))
     }
