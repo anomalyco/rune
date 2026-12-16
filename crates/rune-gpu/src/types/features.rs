@@ -1,8 +1,8 @@
 //! GPU feature flags supported across Rune's direct GPU backends.
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
     pub struct Features: u64 {
         const DEPTH_CLIP_CONTROL = 1 << 0;
         const DEPTH32FLOAT_STENCIL8 = 1 << 1;
@@ -56,6 +56,22 @@ impl Features {
     #[must_use]
     pub const fn all_experimental_mask() -> Self {
         Self::EXPERIMENTAL_MESH_SHADER
+    }
+}
+
+impl core::fmt::Debug for Features {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        struct Body(Features);
+        impl core::fmt::Debug for Body {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                super::flags::fmt_flags_body(
+                    f,
+                    self.0.bits(),
+                    self.0.iter_names().map(|(n, b)| (n, b.bits())),
+                )
+            }
+        }
+        f.debug_tuple("Features").field(&Body(*self)).finish()
     }
 }
 

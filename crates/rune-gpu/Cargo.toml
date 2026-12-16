@@ -39,10 +39,10 @@ wgpu-metal-fallback = []
 wgpu-webgpu = []
 
 [dependencies]
-bitflags = "2"
 bytemuck = { workspace = true }
 procwatch = { workspace = true }
 raw-window-handle = { version = "0.6", default-features = false, features = ["alloc"] }
+rune-alloc = { workspace = true }
 rune-core = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

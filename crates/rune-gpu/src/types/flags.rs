@@ -2,9 +2,9 @@
 
 use super::Backend;
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct Backends: u32 {
         const NOOP = 1 << Backend::Noop as u32;
         const VULKAN = 1 << Backend::Vulkan as u32;
@@ -59,9 +59,9 @@ impl Backends {
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct InstanceFlags: u32 {
         const DEBUG = 1 << 0;
         const VALIDATION = 1 << 1;
@@ -150,9 +150,9 @@ pub(crate) fn parse_env_bool(val: &str) -> Option<bool> {
     Some(!falsy)
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct BufferUsages: u32 {
         const MAP_READ = 1 << 0;
         const MAP_WRITE = 1 << 1;
@@ -167,8 +167,8 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+rune_alloc::bitflags! {
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct BufferUses: u16 {
         const MAP_READ = 1 << 0;
         const MAP_WRITE = 1 << 1;
@@ -203,9 +203,9 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct TextureUsages: u32 {
         const COPY_SRC = 1 << 0;
         const COPY_DST = 1 << 1;
@@ -217,8 +217,8 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+rune_alloc::bitflags! {
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct TextureUses: u16 {
         const UNINITIALIZED = 1 << 0;
         const PRESENT = 1 << 1;
@@ -249,9 +249,9 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct TextureChannel: u16 {
         const RED = 1 << 0;
         const GREEN = 1 << 1;
@@ -271,9 +271,9 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct TextureFormatFeatureFlags: u32 {
         const FILTERABLE = 1 << 0;
         const MULTISAMPLE_X2 = 1 << 1;
@@ -311,9 +311,9 @@ impl TextureFormatFeatureFlags {
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct ShaderStages: u32 {
         const NONE = 0;
         const VERTEX = 1 << 0;
@@ -323,9 +323,9 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct ColorWrites: u32 {
         const RED = 1 << 0;
         const GREEN = 1 << 1;
@@ -342,9 +342,9 @@ impl Default for ColorWrites {
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct SurfaceColorSpaces: u32 {
         const SRGB = 1 << 0;
         const EXTENDED_SRGB_LINEAR = 1 << 1;
@@ -356,12 +356,78 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Ord, Eq, Hash)]
+rune_alloc::bitflags! {
+    #[derive(Clone, Copy, PartialEq, PartialOrd, Ord, Eq, Hash)]
     pub struct WgslLanguageFeatures: u32 {
+        #[allow(non_upper_case_globals)]
         const ReadOnlyAndReadWriteStorageTextures = 1 << 0;
+        #[allow(non_upper_case_globals)]
         const Packed4x8IntegerDotProduct = 1 << 1;
+        #[allow(non_upper_case_globals)]
         const UnrestrictedPointerParameters = 1 << 2;
+        #[allow(non_upper_case_globals)]
         const PointerCompositeAccess = 1 << 3;
     }
 }
+
+/// Formats a bitmask body matching `bitflags` 2's `Debug` output (`A | B`, `A | 0x80`, or `0x0`).
+pub(super) fn fmt_flags_body(
+    f: &mut core::fmt::Formatter<'_>,
+    raw: u64,
+    iter: impl Iterator<Item = (&'static str, u64)>,
+) -> core::fmt::Result {
+    let mut written = false;
+    let mut remaining = raw;
+    for (flag, bits) in iter {
+        if written {
+            f.write_str(" | ")?;
+        }
+        f.write_str(flag)?;
+        remaining &= !bits;
+        written = true;
+    }
+    if !written || remaining != 0 {
+        if written {
+            f.write_str(" | ")?;
+        }
+        write!(f, "{remaining:#x}")?;
+    }
+    Ok(())
+}
+
+macro_rules! impl_flags_debug {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            impl core::fmt::Debug for $ty {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    struct Body($ty);
+                    impl core::fmt::Debug for Body {
+                        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                            fmt_flags_body(
+                                f,
+                                u64::from(self.0.bits()),
+                                self.0.iter_names().map(|(n, b)| (n, u64::from(b.bits()))),
+                            )
+                        }
+                    }
+                    f.debug_tuple(stringify!($ty)).field(&Body(*self)).finish()
+                }
+            }
+        )+
+    };
+}
+
+impl_flags_debug!(
+    Backends,
+    InstanceFlags,
+    BufferUsages,
+    BufferUses,
+    TextureUsages,
+    TextureUses,
+    TextureChannel,
+    TextureFormatFeatureFlags,
+    ShaderStages,
+    ColorWrites,
+    SurfaceColorSpaces,
+    WgslLanguageFeatures,
+);

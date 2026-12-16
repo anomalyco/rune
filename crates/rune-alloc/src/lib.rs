@@ -42,6 +42,14 @@ mod small_buf;
 mod small_vec;
 
 pub use alloc::collections::TryReserveError;
+#[doc(hidden)]
+pub use flags::BitFlagsSpec;
+#[doc(hidden)]
+pub use flags::FlagBits;
+pub use flags::FlagsIter;
+pub use flags::FlagsIterNames;
+#[doc(hidden)]
+pub use flags::__bitflags_str_eq;
 pub use flat_map::Entry;
 pub use flat_map::FlatMap;
 pub use flat_map::IntoIter;
