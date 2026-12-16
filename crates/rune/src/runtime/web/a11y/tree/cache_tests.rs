@@ -1,0 +1,646 @@
+//! Deterministic walk-cache and 3-tier patch-diff tests for the web DOM accessibility mirror.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use super::super::super::patch::PatchState;
+use super::super::super::{A11yItem, A11yMirror};
+use crate::{
+    Cx, Direction, El, Env, Key, KeyEvent, LiveRegion, LiveText, Mods, Runtime, ScrollSpec,
+    TextCase, TextEdit, TextStyle, TouchPhase, col, el, memo, row, text, text_input,
+};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MirrorModel {
+    nodes: BTreeMap<String, Value>,
+    children: BTreeMap<String, Vec<String>>,
+    dir: Option<String>,
+}
+
+impl MirrorModel {
+    fn from_full(items: &[A11yItem], dir: &str) -> Self {
+        let mut fresh = PatchState::default();
+        let mut model = Self { dir: Some(dir.to_owned()), ..Self::default() };
+        if let Some(patch) = fresh.diff(items) {
+            model.apply_patch(&patch);
+        }
+        model
+    }
+
+    fn apply_patch(&mut self, patch: &Value) {
+        assert_eq!(patch["p"], 1, "patch protocol marker");
+        if let Some(d) = patch.get("dir").and_then(Value::as_str) {
+            self.dir = Some(d.to_owned());
+        }
+        if let Some(removed) = patch.get("d").and_then(Value::as_array) {
+            for k in removed {
+                let key = k.as_str().expect("removed key");
+                self.nodes.remove(key);
+                self.children.remove(key);
+                for list in self.children.values_mut() {
+                    list.retain(|c| c != key);
+                }
+            }
+        }
+        if let Some(upserts) = patch.get("u").and_then(Value::as_array) {
+            for item in upserts {
+                self.nodes.insert(patch_item_key(item), item.clone());
+            }
+        }
+        if let Some(orders) = patch.get("o").and_then(Value::as_object) {
+            for (parent_key, kids_val) in orders {
+                let kids: Vec<String> = kids_val
+                    .as_array()
+                    .expect("child array")
+                    .iter()
+                    .map(|v| v.as_str().expect("child key").to_owned())
+                    .collect();
+                for kid in &kids {
+                    for (other_parent, list) in &mut self.children {
+                        if other_parent != parent_key {
+                            list.retain(|c| c != kid);
+                        }
+                    }
+                }
+                self.children.insert(parent_key.clone(), kids);
+            }
+        }
+        self.children.retain(|_, list| !list.is_empty());
+    }
+}
+
+fn patch_item_key(item: &Value) -> String {
+    let kind = item["k"].as_str().unwrap();
+    let path = item["p"].as_str().unwrap();
+    let tag = match kind {
+        "group" | "textbox" => item.get("g").and_then(Value::as_str).unwrap_or("div").to_owned(),
+        "heading" => format!("h{}", item.get("l").and_then(Value::as_u64).unwrap_or(2)),
+        "button" => "button".to_owned(),
+        "link" => "a".to_owned(),
+        "image" | "progressbar" | "scroll_x" => "div".to_owned(),
+        _ => "p".to_owned(),
+    };
+    match item.get("ca").and_then(Value::as_str) {
+        Some(ca) => format!("{tag}:{path}\x1f{ca}"),
+        None => format!("{tag}:{path}"),
+    }
+}
+
+fn materialized(mirror: &A11yMirror) -> Vec<A11yItem> {
+    mirror
+        .tree_cache
+        .items()
+        .iter()
+        .map(|ci| {
+            let mut it = (*ci.item).clone();
+            it.parent = ci.parent;
+            it
+        })
+        .collect()
+}
+
+fn sync_and_check<S: 'static>(
+    rt: &Runtime<S>,
+    mirror: &mut A11yMirror,
+    model: &mut MirrorModel,
+    label: &str,
+) -> Option<Value> {
+    let patch = rt
+        .core()
+        .web_a11y_patch(mirror)
+        .map(|raw| serde_json::from_str::<Value>(raw).expect("valid patch json"));
+    if let Some(p) = &patch {
+        model.apply_patch(p);
+    }
+    let full = rt.web_a11y_items();
+    assert_eq!(materialized(mirror), full, "{label}: cached items diverge from full walk");
+    assert_eq!(
+        *model,
+        MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()),
+        "{label}: patched model diverges from full oracle",
+    );
+    patch
+}
+
+fn assert_synced<S: 'static>(
+    rt: &Runtime<S>,
+    mirror: &mut A11yMirror,
+    model: &mut MirrorModel,
+    label: &str,
+) {
+    let _patch = sync_and_check(rt, mirror, model, label);
+}
+
+fn next_u64(seed: &mut u64) -> u64 {
+    *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *seed;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[test]
+fn typing_in_1000_row_thread_rebuilds_zero_messages_and_skips_patch_diff() {
+    struct State { draft: TextEdit }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut list = col().key("list").w_full();
+        for i in 0..1_000usize {
+            list = list.child(memo(format!("m-{i}"), 0u64, move || {
+                text(format!("Message {i}")).key(format!("t-{i}")).w_full().h(24.0)
+            }));
+        }
+        let pane = col().key("pane").w_full().h(500.0).scroll(ScrollSpec { stick_bottom: false }).child(list);
+        let composer = text_input(&s.draft, crate::tok::type_::BODY)
+            .key("composer").single_line().label("Message").size(300.0, 36.0)
+            .on_edit(|s: &mut State| &mut s.draft);
+        let send = el()
+            .key("send").role("button").disabled(s.draft.text.is_empty()).size(80.0, 36.0)
+            .on_press(|_: &mut State| {})
+            .child(text("Send").key("send-lbl"));
+        col().key("root").size(440.0, 600.0).child(pane).child(row().key("bar").w_full().h(40.0).child(composer).child(send))
+    }
+
+    let mut rt = Runtime::new(State { draft: TextEdit::new("") }, view, (440.0, 600.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("composer", true));
+    rt.frame(0.0);
+    assert!(rt.state.draft.focused, "composer focused before typing");
+
+    let mut mirror = A11yMirror::default();
+    let mut model = MirrorModel::default();
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "initial").is_some());
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
+
+    for k in 1..=30usize {
+        let commits_before = rt.core().commit.commits;
+        rt.key(KeyEvent { key: Key::Text("a".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.draft.text.len(), k);
+        assert!(rt.core().commit.commits > commits_before);
+        let patch = sync_and_check(&rt, &mut mirror, &mut model, &format!("key-{k}"));
+        let ws = mirror.tree_cache.last_stats();
+        let ps = mirror.patch.last_stats();
+        if k == 1 {
+            // Keystroke 1 enables the Send button while reusing all 1,000 messages + scroller.
+            assert!(patch.is_some(), "keystroke 1 updates Send button disabled state");
+            assert_eq!(ws.items_rebuilt, 1);
+            assert_eq!((ps.tier, ps.sent_compared, ps.orders_rebuilt), (2, 1, 0));
+        } else {
+            assert!(patch.is_none(), "keystroke {k} emits no patch");
+            assert_eq!((ws.items_rebuilt, ws.unchanged, ws.items_reused), (0, true, 1_002));
+            assert!(ws.subtrees_reused >= 2 && ws.nodes_visited < 10, "unexpected walk stats: {ws:?}");
+            assert_eq!((ps.tier, ps.sent_compared, ps.orders_rebuilt), (1, 0, 0));
+        }
+    }
+
+    // In web_automation mode the focused textbox stays mounted, so only that 1 item rebuilds/diffs.
+    rt.core_mut().host.web_automation = true;
+    let mut auto_mirror = A11yMirror::default();
+    let mut auto_model = MirrorModel::default();
+    assert!(sync_and_check(&rt, &mut auto_mirror, &mut auto_model, "auto-init").is_some());
+    for k in 1..=5usize {
+        rt.key(KeyEvent { key: Key::Text("b".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        let patch = sync_and_check(&rt, &mut auto_mirror, &mut auto_model, &format!("auto-{k}"));
+        let p = patch.expect("automation keystroke emits textbox value upsert");
+        assert_eq!(p["u"].as_array().map(Vec::len), Some(1));
+        assert_eq!(auto_mirror.tree_cache.last_stats().items_rebuilt, 1);
+        let ps = auto_mirror.patch.last_stats();
+        assert_eq!((ps.tier, ps.sent_compared, ps.orders_rebuilt), (2, 1, 0));
+    }
+}
+
+#[test]
+fn touch_and_wheel_scroll_settle_on_long_thread_rebuilds_only_scroller_and_sticky_headers() {
+    fn view_plain(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = col().key("list").w_full();
+        for i in 0..1_000usize {
+            list = list.child(memo(format!("r-{i}"), 0u64, move || {
+                text(format!("Row {i}")).key(format!("t-{i}")).w_full().h(40.0)
+            }));
+        }
+        col().w_full().h_full().child(
+            col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+
+    let mut rt = Runtime::new((), view_plain, (400.0, 240.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    let mut model = MirrorModel::default();
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "plain-init").is_some());
+
+    // Wheel scroll settle rebuilds only the scroller on the same_topology fast path.
+    let c0 = rt.core().commit.commits;
+    rt.wheel(200.0, 120.0, -240.0);
+    for _ in 0..180 {
+        rt.frame(1.0 / 60.0);
+        if !rt.core().web_a11y_scroll_active() { break; }
+    }
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "wheel-settle").is_some());
+    let ws = mirror.tree_cache.last_stats();
+    let ps = mirror.patch.last_stats();
+    assert_eq!(rt.core().commit.commits, c0);
+    assert_eq!((ws.same_topology, ws.items_rebuilt, ps.tier, ps.sent_compared, ps.orders_rebuilt), (true, 1, 2, 1, 0));
+
+    // Touch pan held still before release (no fling) scrolls cleanly and rebuilds only the scroller.
+    let c1 = rt.core().commit.commits;
+    rt.touch(1, TouchPhase::Started, 200.0, 200.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 200.0, 120.0, 0.01);
+    rt.touch(1, TouchPhase::Ended, 200.0, 120.0, 0.5);
+    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "touch-settle").is_some());
+    let ws = mirror.tree_cache.last_stats();
+    let ps = mirror.patch.last_stats();
+    if rt.core().commit.commits == c1 { assert!(ws.same_topology); }
+    assert_eq!((ws.items_rebuilt, ps.tier, ps.sent_compared, ps.orders_rebuilt), (1, 2, 1, 0));
+
+    // With a sticky header, scroll rebuilds only the scroller + counter-shifted sticky header (2).
+    fn view_sticky(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = col().key("list").w_full().child(
+            row().key("hdr").w_full().h(30.0).sticky_top(0.0).child(text("Section A").key("hdr-text").h(30.0)),
+        );
+        for i in 0..200usize {
+            list = list.child(text(format!("Row {i}")).key(format!("r{i}")).w_full().h(40.0));
+        }
+        col().w_full().h_full().child(
+            col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    let mut srt = Runtime::new((), view_sticky, (400.0, 200.0), Env::new(false, 1.0));
+    srt.frame(0.0);
+    let mut sm = A11yMirror::default();
+    let mut smod = MirrorModel::default();
+    assert!(sync_and_check(&srt, &mut sm, &mut smod, "sticky-init").is_some());
+    srt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 160.0));
+    srt.frame(0.0);
+    let sp = sync_and_check(&srt, &mut sm, &mut smod, "sticky-scroll").expect("sticky patch");
+    assert_eq!(sp["u"].as_array().map(Vec::len), Some(2));
+    let sws = sm.tree_cache.last_stats();
+    let sps = sm.patch.last_stats();
+    assert_eq!((sws.items_rebuilt, sps.tier, sps.sent_compared, sps.orders_rebuilt), (2, 2, 2, 0));
+
+    // Virtual rows: staying rows stay reused across CommitWhy::VIRTUAL window shifts.
+    fn view_virtual(_: &(), _: &mut Cx<()>) -> El {
+        let rows = col().key("rows").w_full().growth(crate::el::GrowthSpec::default()).virtual_rows(
+            200,
+            40.0,
+            |_: &(), i| Cow::Owned(format!("m{i}")),
+            |_: &(), i| text(format!("Message {i}")).w_full().h(40.0),
+        );
+        col().w_full().h_full().child(
+            col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(rows),
+        )
+    }
+    let mut vrt = Runtime::new((), view_virtual, (400.0, 240.0), Env::new(false, 1.0));
+    vrt.frame(0.0);
+    for _ in 0..8 { vrt.frame(1.0 / 60.0); }
+    let mut vm = A11yMirror::default();
+    let mut vmod = MirrorModel::default();
+    assert!(sync_and_check(&vrt, &mut vm, &mut vmod, "virt-init").is_some());
+    vrt.wheel(200.0, 120.0, -300.0);
+    for _ in 0..120 {
+        vrt.frame(1.0 / 60.0);
+        if !vrt.core().web_a11y_scroll_active() { break; }
+    }
+    assert!(sync_and_check(&vrt, &mut vm, &mut vmod, "virt-scroll").is_some());
+    let vws = vm.tree_cache.last_stats();
+    assert!(vws.items_reused > 0, "staying virtual rows must be reused: {vws:?}");
+    assert!(vws.items_rebuilt < vrt.web_a11y_items().len(), "expected fewer rebuilt than total: {vws:?}");
+}
+
+#[test]
+fn streaming_tokens_in_1000_row_thread_rebuilds_only_active_message() {
+    struct State { rev: u64, active: String }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut list = col().key("list").w_full();
+        for i in 0..999usize {
+            list = list.child(memo(format!("m-{i}"), 0u64, move || {
+                text(format!("Message {i}")).key(format!("t-{i}")).w_full().h(24.0)
+            }));
+        }
+        let active = s.active.clone();
+        list = list.child(memo("m-999", s.rev, move || {
+            text(active).key("t-999").w_full().h(24.0)
+        }));
+        col().w_full().h_full().child(
+            col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+
+    let mut rt = Runtime::new(State { rev: 0, active: "start".into() }, view, (440.0, 600.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    let mut model = MirrorModel::default();
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "stream-init").is_some());
+    for k in 1..=10u64 {
+        rt.update(|s, _| { s.rev = k; s.active = format!("tok {k}"); });
+        rt.frame(1.0 / 60.0);
+        let patch = sync_and_check(&rt, &mut mirror, &mut model, &format!("stream-{k}")).expect("stream patch");
+        assert_eq!(patch["u"].as_array().map(Vec::len), Some(1));
+        let ws = mirror.tree_cache.last_stats();
+        let ps = mirror.patch.last_stats();
+        assert_eq!((ws.items_rebuilt, ps.tier, ps.sent_compared, ps.orders_rebuilt), (1, 2, 1, 0));
+    }
+
+    // Zero-commit LiveText streaming also rebuilds only the active message on same_topology.
+    let live = LiveText::new("live 0");
+    fn view_live(live: &LiveText, _: &mut Cx<LiveText>) -> El {
+        let mut list = col().key("list").w_full();
+        for i in 0..999usize {
+            list = list.child(memo(format!("m-{i}"), 0u64, move || {
+                text(format!("Message {i}")).key(format!("t-{i}")).w_full().h(24.0)
+            }));
+        }
+        list = list.child(text("live 0").key("t-999").live_text(live).w_full().h(24.0));
+        col().w_full().h_full().child(
+            col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    let mut lrt = Runtime::new(live.clone(), view_live, (440.0, 600.0), Env::new(false, 1.0));
+    lrt.frame(0.0);
+    let mut lm = A11yMirror::default();
+    let mut lmod = MirrorModel::default();
+    assert!(sync_and_check(&lrt, &mut lm, &mut lmod, "live-init").is_some());
+    for k in 1..=5u64 {
+        let c0 = lrt.core().commit.commits;
+        live.set(format!("live {k}"));
+        lrt.frame(1.0 / 60.0);
+        assert_eq!(lrt.core().commit.commits, c0);
+        assert!(sync_and_check(&lrt, &mut lm, &mut lmod, &format!("live-{k}")).is_some());
+        let ws = lm.tree_cache.last_stats();
+        let ps = lm.patch.last_stats();
+        assert_eq!((ws.same_topology, ws.items_rebuilt, ps.tier, ps.sent_compared, ps.orders_rebuilt), (true, 1, 2, 1, 0));
+    }
+}
+
+#[test]
+fn inline_joins_flow_paragraphs_focus_handoff_and_cross_subtree_relations_match_full_oracle() {
+    struct State {
+        split_inline: bool,
+        mid: String,
+        flow_mid: String,
+        flow_upper: bool,
+        show_flow_mid: bool,
+        fa: TextEdit,
+        fb: TextEdit,
+        title_ver: u64,
+        title: String,
+        live_desc: LiveText,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        let mut line = row().key("line").w(400.0).h(24.0).child(text("let").key("tok-a").font(st).h(20.0));
+        if s.split_inline { line = line.child(el().key("gap").size(40.0, 20.0)); }
+        line = line.child(text(s.mid.clone()).key("tok-b").font(st).h(20.0)).child(text("=1").key("tok-c").font(st).h(20.0));
+
+        let mut flow_row = row().key("flow-wrap").w(400.0).h(24.0).child(text("alpha").key("flow-0").font(st));
+        if s.show_flow_mid {
+            let mut w = text(s.flow_mid.clone()).key("flow-1").font(st);
+            if s.flow_upper { w = w.text_case(TextCase::Uppercase); }
+            flow_row = flow_row.child(row().child(w));
+        }
+        flow_row = flow_row.child(text("gamma").key("flow-2").font(st));
+
+        let title = s.title.clone();
+        col().size(420.0, 300.0)
+            .child(line)
+            .child(flow_row)
+            .child(text_input(&s.fa, st).key("fa").single_line().label("A").size(160.0, 28.0).on_edit(|s: &mut State| &mut s.fa))
+            .child(text_input(&s.fb, st).key("fb").single_line().label("B").size(160.0, 28.0).on_edit(|s: &mut State| &mut s.fb))
+            .child(memo("ext-m", s.title_ver, move || text(title).key("ext-title").h(20.0)))
+            .child(text("desc0").key("ext-desc").live_text(&s.live_desc).h(20.0))
+            .child(memo("panel-m", 0u64, || {
+                el().key("panel").role("region").labelled_by("ext-title").described_by("ext-desc").size(120.0, 24.0)
+            }))
+    }
+
+    let live_desc = LiveText::new("desc0");
+    let mut rt = Runtime::new(
+        State {
+            split_inline: true, mid: "x".into(), flow_mid: "beta".into(), flow_upper: false,
+            show_flow_mid: true, fa: TextEdit::new("1"), fb: TextEdit::new("2"),
+            title_ver: 0, title: "Title A".into(), live_desc: live_desc.clone(),
+        },
+        view, (420.0, 300.0), Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    let mut model = MirrorModel::default();
+    assert_synced(&rt, &mut mirror, &mut model, "init");
+
+    // 1. Inline join merges into a previously reused trailing item, edits while merged, then splits.
+    rt.update(|s, _| s.split_inline = false);
+    rt.frame(0.0);
+    assert_synced(&rt, &mut mirror, &mut model, "inline-merge");
+    rt.update(|s, _| s.mid = "count".into());
+    rt.frame(0.0);
+    assert_synced(&rt, &mut mirror, &mut model, "inline-edit");
+    rt.update(|s, _| s.split_inline = true);
+    rt.frame(0.0);
+    assert_synced(&rt, &mut mirror, &mut model, "inline-split");
+
+    // 2. Flow paragraph edit, text_case split, removal, and restore across unkeyed 1-word wrapper.
+    rt.update(|s, _| s.flow_mid = "delta".into());
+    rt.frame(0.0);
+    assert_synced(&rt, &mut mirror, &mut model, "flow-edit");
+    rt.update(|s, _| s.flow_upper = true);
+    rt.frame(0.0);
+    assert_synced(&rt, &mut mirror, &mut model, "flow-upper");
+    rt.update(|s, _| s.show_flow_mid = false);
+    rt.frame(0.0);
+    assert_synced(&rt, &mut mirror, &mut model, "flow-hide");
+    rt.update(|s, _| { s.show_flow_mid = true; s.flow_upper = false; });
+    rt.frame(0.0);
+    assert_synced(&rt, &mut mirror, &mut model, "flow-restore");
+
+    // 3. Focus handoff onto, between, and off non-combo text inputs without epoch change.
+    rt.update(|_, tx| tx.focus("fa", true));
+    rt.frame(0.0);
+    assert_synced(&rt, &mut mirror, &mut model, "focus-fa");
+    rt.update(|_, tx| tx.focus("fb", true));
+    rt.frame(0.0);
+    assert_synced(&rt, &mut mirror, &mut model, "focus-fb");
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.0);
+    assert_synced(&rt, &mut mirror, &mut model, "blur");
+
+    // 4. Cross-subtree labelled_by (commit) and described_by (LiveText) update memoized panel.
+    rt.update(|s, _| { s.title_ver += 1; s.title = "Title B".into(); });
+    rt.frame(0.0);
+    assert_synced(&rt, &mut mirror, &mut model, "rel-commit");
+    assert!(model.nodes.values().any(|v| v["p"].as_str().is_some_and(|p| p.ends_with("/panel")) && v["t"] == "Title B"));
+    live_desc.set("desc1");
+    rt.frame(1.0 / 60.0);
+    assert_synced(&rt, &mut mirror, &mut model, "rel-live");
+    assert!(model.nodes.values().any(|v| v["p"].as_str().is_some_and(|p| p.ends_with("/panel")) && v["d"] == "desc1"));
+}
+
+#[test]
+fn differential_multi_commit_ui_fuzz_matches_fresh_full_walk_and_patch() {
+    #[derive(Clone)]
+    struct Card {
+        id: u64,
+        kind: u8,
+        label: String,
+        hidden: bool,
+        inert: bool,
+        disabled: bool,
+        aria_disabled: bool,
+        busy: bool,
+        expanded: bool,
+        rtl: bool,
+        tagged: bool,
+    }
+    struct State {
+        tick: u64,
+        rtl_root: bool,
+        zoom: f32,
+        modal: bool,
+        cards: Vec<Card>,
+        fa: TextEdit,
+        fb: TextEdit,
+        live: LiveText,
+    }
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.zoom(s.zoom);
+        let st = TextStyle::new(14.0, 400.0);
+        let mut list = col().key("list").w_full();
+        for c in &s.cards {
+            let mut node = match c.kind % 6 {
+                0 => text(c.label.clone()).font(st).h(24.0),
+                1 => el().role("button").label(c.label.clone()).size(120.0, 24.0).on_press(|_: &mut State| {}),
+                2 => text(c.label.clone()).role("heading").font(st).h(24.0),
+                3 => row().w(260.0).h(24.0)
+                    .child(text(c.label.clone()).key(format!("ia-{}", c.id)).font(st).h(20.0))
+                    .child(text("tail").key(format!("ib-{}", c.id)).font(st).h(20.0)),
+                4 => row().key(format!("fw-{}", c.id)).w(260.0).h(24.0)
+                    .child(text(c.label.clone()).key("flow-0").font(st))
+                    .child(row().child(text("end").key("flow-1").font(st))),
+                _ => col().role("region").labelled_by("live-src").live_region(LiveRegion::Polite).size(200.0, 24.0)
+                    .child(text(c.label.clone()).key(format!("rt-{}", c.id)).font(st)),
+            };
+            if c.kind % 6 != 4 { node = node.key(format!("c-{}", c.id)); }
+            if c.hidden { node = node.a11y_hidden(); }
+            if c.inert { node = node.inert(); }
+            if c.disabled { node = node.disabled(true); }
+            if c.aria_disabled { node = node.aria_disabled(true); }
+            if c.busy { node = node.busy(true); }
+            if c.expanded { node = node.expanded(true); }
+            if c.rtl { node = node.dir(Direction::Rtl); }
+            if c.tagged { node = node.test_id("card-tag"); }
+            list = list.child(node);
+        }
+        let mut root = col().key("root").size(400.0, 500.0)
+            .dir(if s.rtl_root { Direction::Rtl } else { Direction::Ltr })
+            .child(text("src0").key("live-src").live_text(&s.live).h(20.0))
+            .child(col().key("pane").w_full().h(300.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+            .child(text_input(&s.fa, st).key("fa").single_line().label("A").size(160.0, 28.0).on_edit(|s: &mut State| &mut s.fa))
+            .child(text_input(&s.fb, st).key("fb").single_line().label("B").size(160.0, 28.0).on_edit(|s: &mut State| &mut s.fb));
+        if s.modal {
+            root = root.child(
+                col().key("dlg").role("dialog").label("Modal").size(200.0, 120.0)
+                    .modal(true, |s: &mut State| s.modal = false)
+                    .child(text("Inside modal").key("dlg-t")),
+            );
+        }
+        let _ = s.tick;
+        root
+    }
+
+    let live = LiveText::new("src0");
+    let mut rt = Runtime::new(
+        State {
+            tick: 0, rtl_root: false, zoom: 1.0, modal: false,
+            cards: Vec::new(), fa: TextEdit::new(""), fb: TextEdit::new("ok"), live: live.clone(),
+        },
+        view, (400.0, 500.0), Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    let mut snap_mirror = A11yMirror::default();
+    let mut model = MirrorModel::default();
+    assert_synced(&rt, &mut mirror, &mut model, "fuzz-0");
+    let mut last_snap = rt.core().web_a11y(&mut snap_mirror).expect("init snap").to_owned();
+    assert_eq!(last_snap, rt.a11y_json());
+
+    let mut seed = 0x5eed_8135_cafe_babe_u64;
+    let mut next_id = 1u64;
+    for step in 1..=100usize {
+        let r = next_u64(&mut seed);
+        match r % 10 {
+            0 | 1 if rt.state.cards.len() < 18 => {
+                let id = next_id; next_id += 1;
+                let pos = (next_u64(&mut seed) as usize) % (rt.state.cards.len() + 1);
+                let kind = (next_u64(&mut seed) % 6) as u8;
+                rt.update(|s, _| s.cards.insert(pos, Card {
+                    id, kind, label: format!("item-{id}"), hidden: false, inert: false,
+                    disabled: false, aria_disabled: false, busy: false, expanded: false, rtl: false, tagged: false,
+                }));
+            }
+            2 if !rt.state.cards.is_empty() => {
+                let pos = (next_u64(&mut seed) as usize) % rt.state.cards.len();
+                rt.update(|s, _| { s.cards.remove(pos); });
+            }
+            3 if rt.state.cards.len() >= 2 => {
+                let a = (next_u64(&mut seed) as usize) % rt.state.cards.len();
+                let b = (next_u64(&mut seed) as usize) % rt.state.cards.len();
+                rt.update(|s, _| s.cards.swap(a, b));
+            }
+            4 | 5 if !rt.state.cards.is_empty() => {
+                let pos = (next_u64(&mut seed) as usize) % rt.state.cards.len();
+                let bit = next_u64(&mut seed) % 10;
+                rt.update(|s, _| {
+                    let c = &mut s.cards[pos];
+                    match bit {
+                        0 => c.label = format!("v{step}-{}", c.id),
+                        1 => c.kind = c.kind.wrapping_add(1),
+                        2 => c.hidden = !c.hidden,
+                        3 => c.inert = !c.inert,
+                        4 => c.disabled = !c.disabled,
+                        5 => c.aria_disabled = !c.aria_disabled,
+                        6 => c.busy = !c.busy,
+                        7 => c.expanded = !c.expanded,
+                        8 => c.rtl = !c.rtl,
+                        _ => c.tagged = !c.tagged,
+                    }
+                });
+            }
+            6 => {
+                let target = next_u64(&mut seed) % 3;
+                rt.update(|_, tx| match target {
+                    0 => tx.focus("fa", true),
+                    1 => tx.focus("fb", true),
+                    _ => tx.blur(),
+                });
+            }
+            7 => {
+                let y = ((next_u64(&mut seed) % 20) * 15) as f32;
+                rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, y));
+            }
+            8 => { live.set(format!("src-{step}")); }
+            _ => {
+                let flip = next_u64(&mut seed) % 4;
+                if flip == 3 { rt.core_mut().host.web_automation = !rt.core().host.web_automation; }
+                rt.update(|s, _| {
+                    s.tick += 1;
+                    match flip {
+                        0 => s.rtl_root = !s.rtl_root,
+                        1 => s.zoom = if s.zoom == 1.0 { 1.25 } else { 1.0 },
+                        2 => s.modal = !s.modal,
+                        _ => {}
+                    }
+                });
+            }
+        }
+        rt.frame(1.0 / 60.0);
+        assert_synced(&rt, &mut mirror, &mut model, &format!("fuzz-{step}"));
+        assert!(rt.core().web_a11y_patch(&mut mirror).is_none(), "fuzz-{step}: redundant patch");
+        if let Some(s) = rt.core().web_a11y(&mut snap_mirror) {
+            last_snap = s.to_owned();
+        }
+        assert_eq!(last_snap, rt.a11y_json(), "fuzz-{step}: snapshot diverges");
+    }
+}

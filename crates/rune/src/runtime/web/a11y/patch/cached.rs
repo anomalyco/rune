@@ -1,0 +1,433 @@
+//! Span-aware 3-tier `O(changed)` incremental patch diffing over [`MirrorTreeCache`].
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+
+use std::rc::Rc;
+
+use serde_json::{Value, json};
+
+use super::super::tree::cache::{
+    CachedBuf, CachedItem, MirrorTreeCache, ReusedItemSpan, covers_all_unchanged,
+};
+use super::{DiffScratch, OrderEntry, PatchState, SentEntry, SentItem, build_patch_value};
+use crate::runtime::HashMap;
+
+#[inline]
+fn parent_key(items: &[CachedItem], idx: usize) -> &str {
+    match items[idx].parent {
+        Some(p) => &items[p].key,
+        None => "",
+    }
+}
+
+#[inline]
+fn parent_rc<'a>(items: &'a [CachedItem], idx: usize, empty: &'a Rc<str>) -> &'a Rc<str> {
+    opt_parent_rc(items, items[idx].parent, empty)
+}
+
+#[inline]
+fn opt_parent_rc<'a>(items: &'a [CachedItem], parent: Option<usize>, empty: &'a Rc<str>) -> &'a Rc<str> {
+    parent.map_or(empty, |p| &items[p].key)
+}
+
+#[inline]
+fn parent_origin(items: &[CachedItem], idx: usize) -> [f32; 2] {
+    match items[idx].parent {
+        Some(p) => [items[p].item.rect[0], items[p].item.rect[1]],
+        None => [0.0, 0.0],
+    }
+}
+
+#[inline]
+fn origins_match(prev: &[CachedItem], next: &[CachedItem], op: Option<usize>, np: Option<usize>) -> bool {
+    let oa = op.map_or([0.0f32, 0.0], |p| [prev[p].item.rect[0], prev[p].item.rect[1]]);
+    let na = np.map_or([0.0f32, 0.0], |p| [next[p].item.rect[0], next[p].item.rect[1]]);
+    oa[0].to_bits() == na[0].to_bits() && oa[1].to_bits() == na[1].to_bits()
+}
+
+#[inline]
+fn for_each_new_gap(len: usize, spans: &[ReusedItemSpan], mut f: impl FnMut(usize) -> bool) -> bool {
+    let mut cur = 0usize;
+    for sp in spans {
+        for idx in cur..sp.new_start {
+            if !f(idx) { return false; }
+        }
+        cur = sp.new_start + sp.len;
+    }
+    for idx in cur..len {
+        if !f(idx) { return false; }
+    }
+    true
+}
+
+#[inline]
+fn for_each_old_gap(len: usize, spans: &[(usize, usize)], mut f: impl FnMut(usize)) {
+    let mut cur = 0usize;
+    for &(start, slen) in spans {
+        for idx in cur..start { f(idx); }
+        cur = start + slen;
+    }
+    for idx in cur..len { f(idx); }
+}
+
+fn upsert_one(
+    sent: &mut HashMap<String, SentEntry>,
+    items: &[CachedItem],
+    idx: usize,
+    upserts: &mut Vec<Value>,
+    #[cfg(test)] sent_compared: &mut usize,
+) {
+    let ci = &items[idx];
+    let origin = parent_origin(items, idx);
+    #[cfg(test)] { *sent_compared += 1; }
+    let key: &str = &ci.key;
+    if let Some(entry) = sent.get_mut(key) {
+        if !entry.item.matches_ref(&ci.item, origin) {
+            entry.item = SentItem::from_owned((*ci.item).clone(), origin);
+            upserts.push(entry.item.to_patch_json());
+        }
+    } else {
+        let normalized = SentItem::from_owned((*ci.item).clone(), origin);
+        upserts.push(normalized.to_patch_json());
+        sent.insert(key.to_owned(), SentEntry { item: normalized, seen_epoch: 0, dirty_epoch: 0, drop_epoch: 0 });
+    }
+}
+
+fn sync_order_entry(
+    orders: &mut HashMap<String, OrderEntry>,
+    parent_key: &str,
+    next_indices: &[usize],
+    items: &[CachedItem],
+    epoch: u64,
+    changed_orders: &mut serde_json::Map<String, Value>,
+) {
+    let same = orders.get_mut(parent_key).is_some_and(|existing| {
+        existing.seen_epoch = epoch;
+        existing.children.len() == next_indices.len()
+            && existing.children.iter().zip(next_indices.iter()).all(|(old_k, &ci)| {
+                let ck: &str = &items[ci].key;
+                old_k.as_str() == ck
+            })
+    });
+    if !same {
+        let entry = if let Some(existing) = orders.get_mut(parent_key) {
+            existing.children.clear();
+            existing.seen_epoch = epoch;
+            existing
+        } else {
+            orders.entry(parent_key.to_owned()).or_insert_with(|| OrderEntry {
+                children: Vec::with_capacity(next_indices.len()),
+                seen_epoch: epoch,
+            })
+        };
+        entry.children.reserve(next_indices.len());
+        for &ci in next_indices {
+            let ck: &str = &items[ci].key;
+            entry.children.push(ck.to_owned());
+        }
+        changed_orders.insert(parent_key.to_owned(), json!(entry.children));
+    }
+}
+
+impl PatchState {
+    /// Diffs the latest cached mirror snapshot against the previously sent state using:
+    /// - Tier 1: `O(spans)` zero-item-change root-metadata-only check.
+    /// - Tier 2: `O(K)` same-order-topology probe of only the `K` non-reused items.
+    /// - Tier 3: span-skipping general diff when keys are unique and `prev` matches `sent`.
+    /// - Full fallback when `!can_delta` or duplicate keys exist.
+    pub(crate) fn diff_cached(
+        &mut self,
+        cache: &MirrorTreeCache,
+        root_dir: &'static str,
+        root_lang: Option<&str>,
+        field_labels: (&str, &str),
+    ) -> Option<Value> {
+        let (prev, next, spans) = (cache.prev_buf(), cache.cur_buf(), cache.reused_spans());
+        let next_id = next.build_id;
+        #[cfg(test)] { self.last_stats = super::PatchDiffStats::default(); }
+        let out = self.diff_cached_inner(prev, next, spans, root_dir, root_lang, field_labels);
+        // Always advance `synced_build_id` before returning, including on `None` returns.
+        self.synced_build_id = Some(next_id);
+        out
+    }
+
+    fn diff_cached_inner(
+        &mut self,
+        prev: &CachedBuf,
+        next: &CachedBuf,
+        spans: &[ReusedItemSpan],
+        root_dir: &'static str,
+        root_lang: Option<&str>,
+        field_labels: (&str, &str),
+    ) -> Option<Value> {
+        let can_delta = self.synced_build_id == Some(prev.build_id) && prev.build_id != 0;
+        if can_delta && covers_all_unchanged(prev.items.len(), next.items.len(), spans) {
+            #[cfg(test)] { self.last_stats.tier = 1; }
+            let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
+            return build_patch_value(Vec::new(), Vec::new(), serde_json::Map::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
+        }
+        if !can_delta || self.sent_has_dup_keys {
+            return self.diff_cached_full(next, root_dir, root_lang, field_labels);
+        }
+        // Tier 2: same length, identical span offsets and parents, and matching `(key, parent_key)`
+        // at every non-reused index -> zero order scans and zero `sent.retain` scans.
+        if prev.items.len() == next.items.len()
+            && spans.iter().all(|sp| sp.old_start == sp.new_start && sp.parent_same)
+            && for_each_new_gap(next.items.len(), spans, |idx| {
+                let (ok, nk): (&str, &str) = (&prev.items[idx].key, &next.items[idx].key);
+                ok == nk && parent_key(&prev.items, idx) == parent_key(&next.items, idx)
+            })
+        {
+            let mut upserts = Vec::new();
+            #[cfg(test)] let mut sent_compared = 0usize;
+            for_each_new_gap(next.items.len(), spans, |idx| {
+                upsert_one(&mut self.sent, &next.items, idx, &mut upserts, #[cfg(test)] &mut sent_compared);
+                true
+            });
+            #[cfg(test)] { self.last_stats = super::PatchDiffStats { tier: 2, sent_compared, orders_rebuilt: 0 }; }
+            let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
+            return build_patch_value(Vec::new(), upserts, serde_json::Map::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
+        }
+        self.diff_cached_tier3(prev, next, spans, root_dir, root_lang, field_labels)
+    }
+
+    fn diff_cached_tier3(
+        &mut self,
+        prev: &CachedBuf,
+        next: &CachedBuf,
+        spans: &[ReusedItemSpan],
+        root_dir: &'static str,
+        root_lang: Option<&str>,
+        field_labels: (&str, &str),
+    ) -> Option<Value> {
+        let drop_epoch = self.bump_epoch();
+        self.scratch.old_spans.clear();
+        self.scratch.old_spans.reserve(spans.len());
+        let (mut sorted, mut prev_os) = (true, 0usize);
+        for sp in spans {
+            if sp.old_start < prev_os { sorted = false; }
+            prev_os = sp.old_start;
+            self.scratch.old_spans.push((sp.old_start, sp.len));
+        }
+        if !sorted { self.scratch.old_spans.sort_unstable_by_key(|&(s, _)| s); }
+        let mut check_end = 0usize;
+        for &(s, l) in &self.scratch.old_spans {
+            if s < check_end || s + l > prev.items.len() {
+                return self.diff_cached_full(next, root_dir, root_lang, field_labels);
+            }
+            check_end = s + l;
+        }
+        // Mark the `K_old` non-reused previous keys so we can detect duplicate keys against the
+        // retained reused set in `O(K_old + K_new)` before mutating any item or order entry.
+        for_each_old_gap(prev.items.len(), &self.scratch.old_spans, |oi| {
+            let ks: &str = &prev.items[oi].key;
+            if let Some(e) = self.sent.get_mut(ks) { e.drop_epoch = drop_epoch; }
+        });
+        self.scratch.key_seen.clear();
+        let unique = for_each_new_gap(next.items.len(), spans, |ni| {
+            let k = &next.items[ni].key;
+            let ks: &str = k;
+            if self.scratch.key_seen.insert(Rc::clone(k), (ni, 0)).is_some()
+                || self.sent.get(ks).is_some_and(|e| e.drop_epoch != drop_epoch)
+            {
+                return false;
+            }
+            true
+        });
+        if !unique {
+            self.scratch.key_seen.clear();
+            return self.diff_cached_full(next, root_dir, root_lang, field_labels);
+        }
+
+        let mut upserts = Vec::new();
+        #[cfg(test)] let mut sent_compared = 0usize;
+        let mut cur = 0usize;
+        for sp in spans {
+            for ni in cur..sp.new_start {
+                upsert_one(&mut self.sent, &next.items, ni, &mut upserts, #[cfg(test)] &mut sent_compared);
+            }
+            if !sp.parent_same && !origins_match(&prev.items, &next.items, sp.old_outer_parent, sp.new_outer_parent) {
+                for ni in sp.new_start..sp.new_start + sp.len {
+                    if next.items[ni].parent == sp.new_outer_parent {
+                        upsert_one(&mut self.sent, &next.items, ni, &mut upserts, #[cfg(test)] &mut sent_compared);
+                    }
+                }
+            }
+            cur = sp.new_start + sp.len;
+        }
+        for ni in cur..next.items.len() {
+            upsert_one(&mut self.sent, &next.items, ni, &mut upserts, #[cfg(test)] &mut sent_compared);
+        }
+
+        let empty = self.scratch.empty_key();
+        let DiffScratch { old_spans, key_seen, parent_slot, order_parents_rc, order_lists, .. } = &mut self.scratch;
+        parent_slot.clear();
+        order_parents_rc.clear();
+        let mark = |parent_slot: &mut HashMap<Rc<str>, usize>, pk: &Rc<str>| {
+            let ps: &str = pk;
+            if !parent_slot.contains_key(ps) { parent_slot.insert(Rc::clone(pk), usize::MAX); }
+        };
+        let mut removed = Vec::new();
+        for_each_old_gap(prev.items.len(), old_spans, |oi| {
+            let ok = &prev.items[oi].key;
+            let oks: &str = ok;
+            mark(parent_slot, parent_rc(&prev.items, oi, &empty));
+            if self.orders.contains_key(oks) { mark(parent_slot, ok); }
+            if !key_seen.contains_key(oks) {
+                self.sent.remove(oks);
+                removed.push(oks.to_owned());
+            }
+        });
+        removed.sort_unstable();
+        for_each_new_gap(next.items.len(), spans, |ni| {
+            mark(parent_slot, parent_rc(&next.items, ni, &empty));
+            true
+        });
+        let (mut prev_oe, mut prev_ne) = (0usize, 0usize);
+        for sp in spans {
+            let opk = opt_parent_rc(&prev.items, sp.old_outer_parent, &empty);
+            let npk = opt_parent_rc(&next.items, sp.new_outer_parent, &empty);
+            let (os, ns): (&str, &str) = (opk, npk);
+            if os != ns || sp.old_start != sp.new_start || sp.old_start != prev_oe || sp.new_start != prev_ne {
+                mark(parent_slot, opk);
+                mark(parent_slot, npk);
+            }
+            prev_oe = sp.old_start + sp.len;
+            prev_ne = sp.new_start + sp.len;
+        }
+
+        let mut changed_orders = serde_json::Map::new();
+        if !parent_slot.is_empty() {
+            let (mut k, mut s_idx) = (0usize, 0usize);
+            while k < next.items.len() {
+                while s_idx < spans.len() && spans[s_idx].new_start + spans[s_idx].len <= k { s_idx += 1; }
+                let in_span = spans.get(s_idx).filter(|sp| k >= sp.new_start);
+                if let Some(sp) = in_span && k == sp.new_start {
+                    let ok: &str = sp.new_outer_parent.map_or("", |p| &next.items[p].key);
+                    if !parent_slot.contains_key(ok) {
+                        k = sp.new_start + sp.len;
+                        continue;
+                    }
+                }
+                let pk = parent_key(&next.items, k);
+                if let Some(slot_ref) = parent_slot.get_mut(pk) {
+                    if *slot_ref == usize::MAX {
+                        let slot = order_parents_rc.len();
+                        *slot_ref = slot;
+                        order_parents_rc.push(Rc::clone(parent_rc(&next.items, k, &empty)));
+                        if slot == order_lists.len() { order_lists.push(Vec::new()); } else { order_lists[slot].clear(); }
+                    }
+                    order_lists[*slot_ref].push(k);
+                }
+                if let Some(sp) = in_span {
+                    let skip = next.items[k].skip_len.max(1) as usize;
+                    let ks: &str = &next.items[k].key;
+                    if skip > 1 && k + skip <= sp.new_start + sp.len && !parent_slot.contains_key(ks) {
+                        k += skip;
+                        continue;
+                    }
+                }
+                k += 1;
+            }
+            for (slot, pk_rc) in order_parents_rc.iter().enumerate() {
+                sync_order_entry(&mut self.orders, pk_rc, &order_lists[slot], &next.items, 0, &mut changed_orders);
+            }
+            for (pk_rc, &slot) in parent_slot.iter() {
+                if slot == usize::MAX {
+                    let ps: &str = pk_rc;
+                    self.orders.remove(ps);
+                }
+            }
+        }
+        #[cfg(test)] { self.last_stats = super::PatchDiffStats { tier: 3, sent_compared, orders_rebuilt: order_parents_rc.len() }; }
+        self.scratch.clear_rc_maps();
+        self.sent_has_dup_keys = false;
+        let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
+        build_patch_value(removed, upserts, changed_orders, Some(root_dir), Some(root_lang), Some(field_labels), meta)
+    }
+
+    fn diff_cached_full(
+        &mut self,
+        next: &CachedBuf,
+        root_dir: &'static str,
+        root_lang: Option<&str>,
+        field_labels: (&str, &str),
+    ) -> Option<Value> {
+        let items = &next.items;
+        let epoch = self.bump_epoch();
+        let empty = self.scratch.empty_key();
+        let DiffScratch { is_final, order_parents_rc, order_lists, upsert_order, parent_slot, key_seen, .. } = &mut self.scratch;
+        is_final.clear(); is_final.resize(items.len(), true);
+        order_parents_rc.clear();
+        upsert_order.clear();
+        parent_slot.clear();
+        key_seen.clear();
+        for idx in 0..items.len() {
+            let key = &items[idx].key;
+            let pkey = parent_rc(items, idx, &empty);
+            let pks: &str = pkey;
+            let slot = match parent_slot.get(pks).copied() {
+                Some(slot) => slot,
+                None => {
+                    let slot = order_parents_rc.len();
+                    order_parents_rc.push(Rc::clone(pkey));
+                    if slot == order_lists.len() { order_lists.push(Vec::new()); } else { order_lists[slot].clear(); }
+                    parent_slot.insert(Rc::clone(pkey), slot);
+                    slot
+                }
+            };
+            if let Some((prev_idx, old_slot)) = key_seen.insert(Rc::clone(key), (idx, slot)) {
+                is_final[prev_idx] = false;
+                let ks: &str = key;
+                order_lists[old_slot].retain(|&other| {
+                    let os: &str = &items[other].key;
+                    os != ks
+                });
+            } else {
+                upsert_order.push(idx);
+            }
+            order_lists[slot].push(idx);
+        }
+        let has_dup = key_seen.len() < items.len();
+        #[cfg(test)] let mut sent_compared = 0usize;
+        for (idx, ci) in items.iter().enumerate() {
+            if !is_final[idx] { continue; }
+            let origin = parent_origin(items, idx);
+            let ks: &str = &ci.key;
+            #[cfg(test)] { sent_compared += 1; }
+            if let Some(entry) = self.sent.get_mut(ks) {
+                entry.seen_epoch = epoch;
+                if !entry.item.matches_ref(&ci.item, origin) {
+                    entry.item = SentItem::from_owned((*ci.item).clone(), origin);
+                    entry.dirty_epoch = epoch;
+                }
+            } else {
+                self.sent.insert(
+                    ks.to_owned(),
+                    SentEntry { item: SentItem::from_owned((*ci.item).clone(), origin), seen_epoch: epoch, dirty_epoch: epoch, drop_epoch: 0 },
+                );
+            }
+        }
+        let mut removed = Vec::new();
+        self.sent.retain(|k, entry| {
+            if entry.seen_epoch == epoch { true } else { removed.push(k.clone()); false }
+        });
+        removed.sort_unstable();
+        let mut upserts = Vec::new();
+        for &idx in upsert_order.iter() {
+            let ks: &str = &items[idx].key;
+            if let Some(entry) = self.sent.get(ks) && entry.dirty_epoch == epoch {
+                upserts.push(entry.item.to_patch_json());
+            }
+        }
+        let mut changed_orders = serde_json::Map::new();
+        for (slot, pk_rc) in order_parents_rc.iter().enumerate() {
+            sync_order_entry(&mut self.orders, pk_rc, &order_lists[slot], items, epoch, &mut changed_orders);
+        }
+        self.orders.retain(|_, entry| entry.seen_epoch == epoch);
+        #[cfg(test)] { self.last_stats = super::PatchDiffStats { tier: 0, sent_compared, orders_rebuilt: order_parents_rc.len() }; }
+        self.scratch.clear_rc_maps();
+        self.sent_has_dup_keys = has_dup;
+        let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
+        build_patch_value(removed, upserts, changed_orders, Some(root_dir), Some(root_lang), Some(field_labels), meta)
+    }
+}

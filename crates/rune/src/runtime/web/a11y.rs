@@ -77,6 +77,9 @@ pub(crate) struct A11yMirror {
     labels_epoch: u64,
     focused_path: String,
     json: String,
+    /// Content revision of `tree_cache` last serialized into `json`.
+    json_content_id: Option<u64>,
+    tree_cache: tree::MirrorTreeCache,
     patch: patch::PatchState,
     patch_json: String,
     /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, label

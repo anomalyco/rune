@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use super::{A11yItem, A11yMirror, FrameStamp, RuntimeCore, schedule};
+use super::{A11yMirror, FrameStamp, RuntimeCore, schedule};
 use crate::runtime::{
     AnimSource, P_GROUP_SCALE, P_H_FRAC, P_HOVER_SCALE, P_LIVE_H, P_LIVE_W, P_PRESS_OX, P_PRESS_OY,
     P_PRESS_SCALE, P_PRESS_SCALE_Y, P_SCALE, P_W_FRAC,
@@ -403,15 +403,17 @@ impl RuntimeCore {
         mirror.labels_epoch = labels_epoch;
         self.kbd.focus.path().unwrap_or_default().clone_into(&mut mirror.focused_path);
         mirror.built = true;
-        let items = self.web_a11y_items();
+        self.sync_web_a11y_cache(&mut mirror.tree_cache);
         let lang_str = root_lang.map(|l| l.to_string());
         let (text_label, password_label) = super::patch::resolved_field_labels();
-        let patch = mirror.patch.diff_owned_with_root(
-            items,
+        let patch = mirror.patch.diff_cached(
+            &mirror.tree_cache,
             root_dir,
             lang_str.as_deref(),
             (&text_label, &password_label),
-        )?;
+        );
+        mirror.tree_cache.release_oversized_prev();
+        let patch = patch?;
         mirror.patch_json = serde_json::to_string(&patch).unwrap_or_else(|_| r#"{"p":1}"#.into());
         Some(&mirror.patch_json)
     }
@@ -422,6 +424,7 @@ impl RuntimeCore {
         self.refresh_mirror_caches(mirror);
         let vp = self.mirror_viewport();
         let zoom = self.zoom().to_bits();
+        let zoom_changed = mirror.zoom != zoom;
         let sd = self.scroll_digest();
         let pd = self.positioned_digest_for(mirror);
         // Spatial motion moves drawn boxes without a commit: follow it while it runs, and once more where it stops.
@@ -434,7 +437,7 @@ impl RuntimeCore {
             && mirror.live_text_gen == self.frame.live_text_gen
             && mirror.live_layout_gen == self.frame.live_layout_gen
             && mirror.viewport == vp
-            && mirror.zoom == zoom
+            && !zoom_changed
             && mirror.scroll_digest == sd
             && mirror.positioned_digest == pd
             && mirror.focused_path == focused
@@ -456,7 +459,24 @@ impl RuntimeCore {
         mirror.positioned_digest = pd;
         focused.clone_into(&mut mirror.focused_path);
         mirror.built = true;
-        let values: Vec<Value> = self.web_a11y_items().iter().map(A11yItem::to_json).collect();
+        self.sync_web_a11y_cache(&mut mirror.tree_cache);
+        let content_id = mirror.tree_cache.content_id();
+        if !zoom_changed
+            && mirror.tree_cache.last_sync_unchanged()
+            && mirror.json_content_id == Some(content_id)
+            && !mirror.json.is_empty()
+        {
+            mirror.tree_cache.release_oversized_prev();
+            return None;
+        }
+        let values: Vec<Value> = mirror
+            .tree_cache
+            .items()
+            .iter()
+            .map(|ci| Value::Object(super::patch::item_json_fields(&ci.item, ci.parent)))
+            .collect();
+        mirror.json_content_id = Some(content_id);
+        mirror.tree_cache.release_oversized_prev();
         let next = serde_json::to_string(&values).unwrap_or_else(|_| "[]".into());
         if mirror.json == next {
             return None;
