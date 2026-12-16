@@ -319,11 +319,12 @@ pub(super) fn step_uniform_grid(
             let cs = &solver.store.styles[ci];
             let cpad = cs.padding().resolve_or_zero(Some(s.col_w));
             let cborder = cs.border().resolve_or_zero(Some(s.col_w));
-            let pb = (cpad + cborder).sum_axes();
+            let finite = |v: Option<f32>| v.filter(|x| x.is_finite());
+            let pb = (cpad + cborder).sum_axes().map(|v| if v.is_finite() { v } else { 0.0 });
             let adj = if cs.box_sizing() == BoxSizing::ContentBox { pb } else { Size::ZERO };
-            let inh = cs.size().maybe_resolve(area_size).maybe_add(adj);
-            let min_sz = cs.min_size().maybe_resolve(area_size).maybe_add(adj).or(pb.map(Some)).maybe_max(pb);
-            let max_sz = cs.max_size().maybe_resolve(area_size).maybe_add(adj);
+            let inh = cs.size().maybe_resolve(area_size).maybe_add(adj).map(finite);
+            let min_sz = cs.min_size().maybe_resolve(area_size).maybe_add(adj).map(finite).or(pb.map(Some)).maybe_max(pb);
+            let max_sz = cs.max_size().maybe_resolve(area_size).maybe_add(adj).map(finite);
             let js = cs.justify_self().unwrap_or(s.sig.justify_items);
             let as_ = cs.align_self().unwrap_or(s.sig.align_items);
             let ah = match js.keyword { AlignItemsKeyword::Normal => if inh.width.is_some() { AlignSelf::START } else { AlignSelf::STRETCH }, _ => js };
@@ -333,7 +334,7 @@ pub(super) fn step_uniform_grid(
             let amh = s.row_h.maybe_sub(margin.top).maybe_sub(margin.bottom).max(0.0);
             let w = inh.width.or_else(|| (margin.left.is_some() && margin.right.is_some() && ah.keyword == AlignItemsKeyword::Stretch).then_some(amw));
             let h = inh.height.or_else(|| (margin.top.is_some() && margin.bottom.is_some() && av.keyword == AlignItemsKeyword::Stretch).then_some(amh));
-            let known = Size { width: w, height: h }.maybe_clamp(min_sz, max_sz);
+            let known = Size { width: w, height: h }.map(finite).maybe_clamp(min_sz, max_sz);
             let ins = cs.inset();
             let ih = ins.horizontal_components().map(|v| v.resolve_to_option(Some(s.col_w)));
             let iv = ins.vertical_components().map(|v| v.resolve_to_option(Some(s.row_h)));
@@ -363,7 +364,8 @@ pub(super) fn step_uniform_grid(
                 return StepOutcome::PushChild { slot: child, input: inp, round_for_parent: false };
             }
         };
-        let sz = known.unwrap_or(lo.size).maybe_clamp(min_sz, max_sz);
+        let lo_sz = lo.size.map(|v| if v.is_finite() { v } else { 0.0 });
+        let sz = known.unwrap_or(lo_sz).maybe_clamp(min_sz, max_sz);
         let (x, _, xm) = align_item_axis(area.horizontal_components(), align_h, sz.width, pos, ins_h, margin.horizontal_components(), 0.0);
         let (y, y_no_rel, ym) = align_item_axis(area.vertical_components(), align_v, sz.height, pos, ins_v, margin.vertical_components(), 0.0);
         if ord == 0 {

@@ -908,6 +908,42 @@ fn grid_fr_tracks_handle_non_finite_constraints_and_min_gt_max() {
         approx(st_cs.box_layout(blk).w, 180.0);
         approx(st_cs.box_layout(sib).x, 180.0);
     }
+
+    // Nested grid child with min_width = +inf and max_width = 180 stays finite in uniform and general parent grids.
+    for outer_cols in [[(240.0, 0.0), (240.0, 0.0)], [(240.0, 0.0), (200.0, 0.0)]] {
+        let mut st_ng = LayoutStore::new();
+        st_ng.begin_commit();
+        let m0 = st_ng.begin_children();
+        let (gc0, _) = st_ng.sync_node(10, 1, LayoutStyle::rune_base(FlexDirection::Row), None, false, m0, false);
+        let m1 = st_ng.begin_children();
+        let (gc1, _) = st_ng.sync_node(11, 2, LayoutStyle::rune_base(FlexDirection::Row), None, false, m1, false);
+        let im = st_ng.begin_children();
+        st_ng.push_child(gc0);
+        st_ng.push_child(gc1);
+        let mut is = LayoutStyle::rune_base(FlexDirection::Row);
+        is.set_grid_columns(&[(100.0, 0.0), (100.0, 0.0)]);
+        is.set_grid_auto_rows(&[GridTrack::fixed(30.0)]);
+        is.set_min_width(length(f32::INFINITY));
+        is.set_max_width(length(180.0));
+        let (inner, _) = st_ng.sync_node(2, 0, is, None, false, im, false);
+        let sm = st_ng.begin_children();
+        let (sib, _) = st_ng.sync_node(3, 0, LayoutStyle::rune_base(FlexDirection::Row), None, false, sm, false);
+        let om = st_ng.begin_children();
+        st_ng.push_child(inner);
+        st_ng.push_child(sib);
+        let mut os = LayoutStyle::rune_base(FlexDirection::Row);
+        os.set_grid_columns(&outer_cols);
+        os.set_grid_auto_rows(&[GridTrack::fixed(60.0)]);
+        let (outer, _) = st_ng.sync_node(1, 0, os, None, false, om, false);
+        st_ng.finish_flatten();
+        st_ng.compute_layout(outer, Size::MAX_CONTENT, def_leaf);
+        assert_box_finite(st_ng.box_layout(outer));
+        assert_box_finite(st_ng.box_layout(inner));
+        assert_box_finite(st_ng.box_layout(gc0));
+        assert_box_finite(st_ng.box_layout(gc1));
+        assert_box_finite(st_ng.box_layout(sib));
+        approx(st_ng.box_layout(inner).w, 180.0);
+    }
 }
 
 #[test]
