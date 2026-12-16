@@ -2,15 +2,16 @@
 //! `ScrollFade::blur`.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
-use super::super::descriptor::{DescriptorSlot, QUAD_BYTES, SCROLL_FADE_BLUR_UNIFORM_BYTES};
-use super::super::plan::{Disposition, Planned, bucket_of};
+use super::super::descriptor::{DescriptorCtx, DescriptorSlot, QUAD_BYTES, SCROLL_FADE_BLUR_UNIFORM_BYTES};
+use super::super::plan::{Disposition, Planned};
 use super::super::{Target, slab};
 use super::{
-    ScrollFadeBlurPipelines, ScrollFadeBlurUniforms,
-    ScrollFadeExemptRange, StripGeometry, StripLayout,
+    ChildCompositeSpec, ScrollFadeBlurPipelines, ScrollFadeBlurUniforms, ScrollFadeExemptRange,
+    StripGeometry, StripLayout, strip_bucket, strip_sync_confirmed, trim_child_composites,
 };
+pub use super::{ChildComposite, ChildCompositeKey, scissor_for_rect};
 use crate::{BlendMode, Instance, Kind, LayerSpec, Renderer};
 
 /// Content fingerprint of one active blurred strip's captured source + Pass 1 blur output.
@@ -42,18 +43,16 @@ pub struct StripTarget {
     pub pass2_bind: rune_gpu::BindGroup,
     pub composite: rune_gpu::BindGroup,
     composite_parent: Option<(u64, u32)>,
+    pub composite_binding: u64,
     composite_slab_gen: u64,
     pub quad: rune_staging::OwnedBuffer,
     pass1_cache: DescriptorSlot<SCROLL_FADE_BLUR_UNIFORM_BYTES>,
     pass2_cache: DescriptorSlot<SCROLL_FADE_BLUR_UNIFORM_BYTES>,
     quad_cache: DescriptorSlot<QUAD_BYTES>,
     pub geom: StripGeometry,
-    /// Cached composite bind groups for isolated child layers overlapping this strip (`src` slab slot).
-    /// Entries track `(child_idx, target_identity, used_custom_globals, bind_group)`.
-    pub child_composites: Vec<(usize, u64, bool, rune_gpu::BindGroup)>,
-    child_composites_slab_gen: u64,
+    /// Cached composite bind groups for direct isolated child layers overlapping this strip.
+    pub child_composites: Vec<ChildComposite>,
     rendered_sig: Option<StripRenderSig>,
-    pub encoded: AtomicBool,
     pub skip_render: bool,
 }
 
@@ -61,7 +60,7 @@ impl StripTarget {
     fn invalidate_render_reuse(&mut self) {
         self.rendered_sig = None;
         self.skip_render = false;
-        self.encoded.store(false, Ordering::Release);
+        self.src.encode_sync.invalidate();
     }
 
     fn forget_descriptors(&mut self) {
@@ -71,7 +70,25 @@ impl StripTarget {
     }
 
     #[inline]
-    pub fn descriptors_confirmed(&self, ctx: super::super::descriptor::DescriptorCtx) -> bool {
+    pub fn sync_confirmed(&self, ctx: DescriptorCtx, unsubmitted_flush: bool) -> bool {
+        strip_sync_confirmed(
+            &self.src.encode_sync,
+            self.src.encoded_lost_gen,
+            self.src.encoded_error_gen,
+            ctx,
+            unsubmitted_flush,
+        )
+    }
+
+    #[inline]
+    pub fn render_confirmed(&self, ctx: DescriptorCtx, slabs: &slab::LayerSlabs, unsubmitted_flush: bool) -> bool {
+        self.sync_confirmed(ctx, unsubmitted_flush)
+            && slabs.projection_is_confirmed(self.src.slab_slot.index(), ctx)
+            && self.pass1_cache.is_confirmed_for(ctx)
+    }
+
+    #[inline]
+    pub fn descriptors_confirmed(&self, ctx: DescriptorCtx) -> bool {
         self.pass1_cache.is_confirmed_for(ctx)
             && self.pass2_cache.is_confirmed_for(ctx)
             && self.quad_cache.is_confirmed_for(ctx)
@@ -106,6 +123,8 @@ pub struct ActiveScrollFadeBlur {
 pub struct ScrollFadeBlurState {
     pub pipelines: Option<ScrollFadeBlurPipelines>,
     pub active: Vec<ActiveScrollFadeBlur>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub child_bind_creates: u64,
 }
 
 impl ScrollFadeBlurState {
@@ -197,10 +216,11 @@ fn rect_overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
 
 fn strip_bucket_fits(tex: &rune_gpu::Texture, want: [u32; 2], format: rune_gpu::TextureFormat) -> bool {
     let (w, h) = (tex.width(), tex.height());
-    tex.format() == format
+    w > 0 && h > 0 && want[0] > 0 && want[1] > 0
+        && tex.format() == format
         && w >= want[0]
         && h >= want[1]
-        && u64::from(w) * u64::from(h) <= 2 * u64::from(want[0]) * u64::from(want[1])
+        && u64::from(w) * u64::from(h) <= u64::from(want[0]).saturating_mul(u64::from(want[1])).saturating_mul(2)
 }
 
 /// Calls `f` on every sub-range of `range` not excluded by `exempt` (optionally filtered by
@@ -257,32 +277,6 @@ fn hash_exempt(exempt: &[ScrollFadeExemptRange]) -> u64 {
         h.write_u8(ex.edge_mask);
     }
     h.finish()
-}
-
-pub fn scissor_for_rect(
-    rect: [f32; 4],
-    origin: [f32; 2],
-    size: [u32; 2],
-    outer: Option<[u32; 4]>,
-) -> Option<[u32; 4]> {
-    let cx0 = rect[0].max(origin[0]);
-    let cy0 = rect[1].max(origin[1]);
-    let cx1 = rect[2].min(origin[0] + size[0] as f32);
-    let cy1 = rect[3].min(origin[1] + size[1] as f32);
-    if !(cx1 > cx0 && cy1 > cy0) {
-        return None;
-    }
-    let mut x0 = ((cx0 - origin[0]).floor().clamp(0.0, size[0] as f32)) as u32;
-    let mut y0 = ((cy0 - origin[1]).floor().clamp(0.0, size[1] as f32)) as u32;
-    let mut x1 = ((cx1 - origin[0]).ceil().clamp(0.0, size[0] as f32)) as u32;
-    let mut y1 = ((cy1 - origin[1]).ceil().clamp(0.0, size[1] as f32)) as u32;
-    if let Some([ox, oy, ow, oh]) = outer {
-        x0 = x0.max(ox);
-        y0 = y0.max(oy);
-        x1 = x1.min(ox + ow);
-        y1 = y1.min(oy + oh);
-    }
-    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 }
 
 impl Renderer {
@@ -343,6 +337,13 @@ impl Renderer {
         tmp_bucket: [u32; 2],
         geom: StripGeometry,
     ) -> Option<StripTarget> {
+        let max_dim = self.max_texture_dim;
+        if cap_bucket[0] == 0 || cap_bucket[1] == 0 || tmp_bucket[0] == 0 || tmp_bucket[1] == 0
+            || cap_bucket[0] > max_dim || cap_bucket[1] > max_dim
+            || tmp_bucket[0] > max_dim || tmp_bucket[1] > max_dim
+        {
+            return None;
+        }
         let src = self.make_target(device, cap_bucket);
         let fmt = self.layer_format();
         let tmp = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
@@ -405,6 +406,7 @@ impl Renderer {
             pass2_bind,
             composite,
             composite_parent: None,
+            composite_binding: self.layers.bindings,
             composite_slab_gen: src_slab_gen,
             quad,
             pass1_cache: DescriptorSlot::new(),
@@ -412,9 +414,7 @@ impl Renderer {
             quad_cache: DescriptorSlot::new(),
             geom,
             child_composites: Vec::new(),
-            child_composites_slab_gen: src_slab_gen,
             rendered_sig: None,
-            encoded: AtomicBool::new(false),
             skip_render: false,
         })
     }
@@ -525,10 +525,19 @@ impl Renderer {
         }
         let layer_fmt = self.layer_format();
         let max_dim = self.max_texture_dim;
+        let viewport_valid = self.layers.viewport.0 > 0 && self.layers.viewport.1 > 0 && max_dim > 0;
+        self.layers.encode_tracker.prune_finished();
+        let unsubmitted_flush = self.uploads.unsubmitted_flush.load(Ordering::Acquire);
         let ctx = self.descriptor_ctx(staging);
         let mut next_active = Vec::new();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let mut child_bind_creates = 0u64;
         for index in 0..self.layers.plan.len() {
             if !matches!(self.layers.planner.dispositions.get(index), Some(Disposition::ScrollFadeBlur { .. })) {
+                continue;
+            }
+            if !viewport_valid {
+                self.layers.planner.dispositions[index] = Disposition::Inline;
                 continue;
             }
             let l = self.layers.plan[index];
@@ -539,15 +548,15 @@ impl Renderer {
                 self.layers.planner.dispositions[index] = Disposition::Inline;
                 continue;
             }
-            let dims_fit = layout.strips.iter().flatten().all(|geom| {
-                let cap_wh = [geom.cap_rect[2] - geom.cap_rect[0], geom.cap_rect[3] - geom.cap_rect[1]];
-                let tmp_wh = [geom.tmp_rect[2] - geom.tmp_rect[0], geom.tmp_rect[3] - geom.tmp_rect[1]];
-                let (cap_bucket, cw, ch) = bucket_of([0.0, 0.0, cap_wh[0], cap_wh[1]]);
-                let (tmp_bucket, tw, th) = bucket_of([0.0, 0.0, tmp_wh[0], tmp_wh[1]]);
-                cw > 0 && ch > 0 && tw > 0 && th > 0
-                    && cap_bucket[0] <= max_dim && cap_bucket[1] <= max_dim
-                    && tmp_bucket[0] <= max_dim && tmp_bucket[1] <= max_dim
-            });
+            let mut buckets: [Option<([u32; 2], [u32; 2], [u32; 2])>; 4] = [None; 4];
+            let mut dims_fit = true;
+            for edge in 0..4 {
+                let Some(geom) = layout.strips[edge] else { continue };
+                match (strip_bucket(geom.cap_rect, max_dim), strip_bucket(geom.tmp_rect, max_dim)) {
+                    (Some((cb, ce)), Some((tb, _))) => buckets[edge] = Some((cb, ce, tb)),
+                    _ => { dims_fit = false; break; }
+                }
+            }
             if !dims_fit {
                 self.layers.planner.dispositions[index] = Disposition::Inline;
                 continue;
@@ -556,14 +565,18 @@ impl Renderer {
             let mut all_fit = true;
             for edge in 0..4 {
                 let Some(geom) = layout.strips[edge] else { continue };
-                let cap_wh = [geom.cap_rect[2] - geom.cap_rect[0], geom.cap_rect[3] - geom.cap_rect[1]];
-                let tmp_wh = [geom.tmp_rect[2] - geom.tmp_rect[0], geom.tmp_rect[3] - geom.tmp_rect[1]];
-                let (cap_bucket, _, _) = bucket_of([0.0, 0.0, cap_wh[0], cap_wh[1]]);
-                let (tmp_bucket, _, _) = bucket_of([0.0, 0.0, tmp_wh[0], tmp_wh[1]]);
-                let reused = old_strips.iter().position(|st| {
-                    strip_bucket_fits(&st.src.texture, cap_bucket, layer_fmt)
+                let Some((cap_bucket, cap_ext, tmp_bucket)) = buckets[edge] else { continue };
+                let sig = self.compute_strip_render_sig(index, &geom, &draw.exempt_ranges, instances);
+                let fits = |st: &StripTarget| {
+                    !st.src.encode_sync.has_unsubmitted()
+                        && !st.src.encode_sync.has_unsubmitted_readers()
+                        && strip_bucket_fits(&st.src.texture, cap_bucket, layer_fmt)
                         && strip_bucket_fits(&st.tmp, tmp_bucket, layer_fmt)
-                });
+                };
+                let reused = sig
+                    .and_then(|s| old_strips.iter().position(|st| fits(st) && st.rendered_sig == Some(s) && st.src.encode_sync.is_confirmed()))
+                    .or_else(|| old_strips.iter().position(|st| fits(st) && st.geom.edge == edge))
+                    .or_else(|| old_strips.iter().position(fits));
                 let mut st = match reused {
                     Some(pos) => {
                         let mut st = old_strips.swap_remove(pos);
@@ -576,25 +589,21 @@ impl Renderer {
                     }
                     None => match self.make_strip_target(device, cap_bucket, tmp_bucket, geom) {
                         Some(st) => st,
-                        None => {
-                            all_fit = false;
-                            break;
-                        }
+                        None => { all_fit = false; break; }
                     },
                 };
-                let sig = self.compute_strip_render_sig(index, &geom, &draw.exempt_ranges, instances);
                 if let Some(sig) = sig
                     && st.rendered_sig == Some(sig)
-                    && st.encoded.load(Ordering::Acquire)
-                    && self.layers.slabs.projection_is_confirmed(st.src.slab_slot.index(), ctx)
-                    && st.pass1_cache.is_confirmed_for(ctx)
+                    && st.render_confirmed(ctx, &self.layers.slabs, unsubmitted_flush)
                 {
                     st.skip_render = true;
                 } else {
                     st.skip_render = false;
                     st.rendered_sig = sig;
-                    st.encoded.store(false, Ordering::Release);
-                    let proj = [geom.cap_rect[0], geom.cap_rect[1], cap_wh[0], cap_wh[1]];
+                    st.src.encoded_lost_gen = ctx.lost_gen;
+                    st.src.encoded_error_gen = ctx.error_gen;
+                    st.src.encode_sync.invalidate();
+                    let proj = [geom.cap_rect[0], geom.cap_rect[1], cap_ext[0] as f32, cap_ext[1] as f32];
                     self.layers.slabs.write_projection_cached(st.src.slab_slot.index(), proj, ctx, &mut self.layers.descriptor_commit);
                     let p1 = geom.pass1_uniforms(draw.clip_rect);
                     self.layers.descriptor_commit.write_pod(&mut st.pass1_cache, staging, &st.pass1_uniform, &p1, ctx);
@@ -615,9 +624,13 @@ impl Renderer {
                 quad.fade = l.fade;
                 self.layers.descriptor_commit.write_pod(&mut st.quad_cache, staging, &st.quad, &quad, ctx);
 
-                // Prepare projection-rebound composites for any direct materialized child layers
-                // overlapping this strip's capture rect.
-                st.child_composites.clear();
+                // Reuse cached projection-rebound composites for direct materialized child layers
+                // overlapping this strip's capture rect, evicting unused or stale entries in place.
+                for entry in &mut st.child_composites { entry.used = false; }
+                let bindings = self.layers.bindings;
+                let slab_gen = self.layers.slabs.generation();
+                let src_slot = st.src.slab_slot.index();
+                let src_proj = self.layers.slabs.projection_binding(src_slot);
                 for child_idx in (index + 1)..self.layers.plan.len() {
                     let c = self.layers.plan[child_idx];
                     if c.begin >= l.end {
@@ -659,27 +672,28 @@ impl Renderer {
                         continue;
                     }
                     if let Some(tc) = self.layers.targets[child_idx].as_ref() {
-                        let src_proj = self.layers.slabs.projection_binding(st.src.slab_slot.index());
-                        let want_custom = c.fade_stops.is_some() && tc.composite_globals.is_some();
-                        let globals_buf = if want_custom {
-                            tc.composite_globals.as_ref().map_or(&self.globals, |(b, _)| b)
-                        } else {
-                            &self.globals
-                        };
-                        let bg = slab::bind_group(
-                            device,
-                            &self.bind_layout,
-                            globals_buf,
-                            self.uber.outlines(),
-                            &self.atlas,
-                            &tc.texture,
-                            &self.image_sampler,
-                            src_proj,
+                        let spec = ChildCompositeSpec::for_target(
+                            tc, c.fade_stops, &self.globals, bindings, slab_gen, src_slot, src_proj,
+                            &self.image_sampler, &self.bind_layout,
                         );
-                        st.child_composites.push((child_idx, tc.identity, want_custom, bg));
+                        if let Some(entry) = st.child_composites.iter_mut().find(|e| !e.used && e.key.matches(&spec)) {
+                            entry.child_idx = child_idx;
+                            entry.used = true;
+                        } else {
+                            let bind_group = slab::bind_group(
+                                device, &self.bind_layout, spec.globals, self.uber.outlines(),
+                                &self.atlas, &tc.texture, &self.image_sampler, src_proj,
+                            );
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            { child_bind_creates += 1; }
+                            st.child_composites.push(ChildComposite {
+                                child_idx, key: ChildCompositeKey::from_spec(&spec), bind_group, used: true,
+                            });
+                        }
                     }
                 }
-                st.child_composites_slab_gen = self.layers.slabs.generation();
+                st.child_composites.retain(|e| e.used);
+                trim_child_composites(&mut st.child_composites);
                 strips[edge] = Some(st);
             }
             if !all_fit {
@@ -694,6 +708,8 @@ impl Renderer {
                 exempt_ranges: draw.exempt_ranges,
             });
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        { self.layers.scroll_fade_blur.child_bind_creates += child_bind_creates; }
         self.layers.scroll_fade_blur.active = next_active;
         // Any remaining entries in `old_strips` drop right here, releasing VRAM immediately.
     }
@@ -703,68 +719,51 @@ impl Renderer {
         if self.layers.scroll_fade_blur.active.is_empty() {
             return;
         }
+        let bindings = self.layers.bindings;
         let slab_gen = self.layers.slabs.generation();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let mut child_bind_creates = 0u64;
         for i in 0..self.layers.scroll_fade_blur.active.len() {
             let layer_index = self.layers.scroll_fade_blur.active[i].layer_index;
-            let parent = self.layer_target(self.layers.plan[layer_index].parent);
-            let parent_info = parent.and_then(|p| {
-                self.layers.targets[p]
-                    .as_ref()
-                    .map(|t| (t.identity, t.slab_slot.index()))
+            let parent_info = self.layer_target(self.layers.plan[layer_index].parent).and_then(|p| {
+                self.layers.targets[p].as_ref().map(|t| (t.identity, t.slab_slot.index()))
             });
             let outlines = self.uber.outlines();
+            let (layout, main_globals, atlas, sampler) = (&self.bind_layout, &*self.globals, &self.atlas, &self.image_sampler);
             let layers = &mut self.layers;
-            let plan = &layers.plan;
-            let slabs = &layers.slabs;
-            let targets = &layers.targets;
+            let (plan, slabs, targets) = (&layers.plan, &layers.slabs, &layers.targets);
             let parent_proj = parent_info.and_then(|(_, slot)| slabs.projection_binding(slot));
             for st in layers.scroll_fade_blur.active[i].strips.iter_mut().flatten() {
                 if st.composite_parent != parent_info
+                    || st.composite_binding != bindings
                     || (parent_info.is_some() && st.composite_slab_gen != slab_gen)
                 {
-                    st.composite = slab::bind_group(
-                        device,
-                        &self.bind_layout,
-                        &self.globals,
-                        outlines,
-                        &self.atlas,
-                        &st.tmp,
-                        &self.image_sampler,
-                        parent_proj,
-                    );
+                    st.composite = slab::bind_group(device, layout, main_globals, outlines, atlas, &st.tmp, sampler, parent_proj);
                     st.composite_parent = parent_info;
+                    st.composite_binding = bindings;
                     st.composite_slab_gen = slab_gen;
                 }
-                let slab_stale = st.child_composites_slab_gen != slab_gen;
-                let src_proj = slabs.projection_binding(st.src.slab_slot.index());
-                for (child_idx, _, used_custom, bg) in &mut st.child_composites {
-                    if let Some(tc) = targets[*child_idx].as_ref() {
-                        let want_custom =
-                            plan[*child_idx].fade_stops.is_some() && tc.composite_globals.is_some();
-                        if !slab_stale && *used_custom == want_custom {
-                            continue;
-                        }
-                        let globals_buf = if want_custom {
-                            tc.composite_globals.as_ref().map_or(&self.globals, |(b, _)| b)
-                        } else {
-                            &self.globals
-                        };
-                        *bg = slab::bind_group(
-                            device,
-                            &self.bind_layout,
-                            globals_buf,
-                            outlines,
-                            &self.atlas,
-                            &tc.texture,
-                            &self.image_sampler,
-                            src_proj,
-                        );
-                        *used_custom = want_custom;
+                let src_slot = st.src.slab_slot.index();
+                let src_proj = slabs.projection_binding(src_slot);
+                st.child_composites.retain_mut(|entry| {
+                    let Some(tc) = targets.get(entry.child_idx).and_then(Option::as_ref) else { return false };
+                    let fade_stops = plan.get(entry.child_idx).and_then(|l| l.fade_stops);
+                    let spec = ChildCompositeSpec::for_target(
+                        tc, fade_stops, main_globals, bindings, slab_gen, src_slot, src_proj, sampler, layout,
+                    );
+                    if !entry.key.matches(&spec) {
+                        entry.bind_group = slab::bind_group(device, layout, spec.globals, outlines, atlas, &tc.texture, sampler, src_proj);
+                        entry.key = ChildCompositeKey::from_spec(&spec);
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        { child_bind_creates += 1; }
                     }
-                }
-                st.child_composites_slab_gen = slab_gen;
+                    true
+                });
+                trim_child_composites(&mut st.child_composites);
             }
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        { self.layers.scroll_fade_blur.child_bind_creates += child_bind_creates; }
     }
 
 }

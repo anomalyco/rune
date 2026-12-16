@@ -2,12 +2,16 @@
 //! (interior + Pass 2 cross-axis blur & fade + exempt sticky subtrees).
 
 use std::ops::Range;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
+use super::super::encode::TargetEncodeSync;
 use super::super::plan::Disposition;
 use super::super::Target;
 use super::gpu::{StripTarget, for_each_non_exempt_span, is_range_exempt, scissor_for_rect};
-use super::ScrollFadeExemptRange;
+use super::{
+    ChildCompositeSpec, ScrollFadeExemptRange, clamp_scissor_rect, intersect_scissor_rects,
+    scissor_for_rect_bounded, validated_strip_extent,
+};
 use crate::{ActivePass, BatchBind, BlendMode, EffectBackdropHook, NO_CLIP, Renderer};
 
 impl Renderer {
@@ -25,13 +29,17 @@ impl Renderer {
         let layer_fmt = self.layer_format();
         let Some(pass1_pipeline) = pipelines.get_pass1(layer_fmt) else { return };
         let l = self.layers.plan[layer_index];
+        let mut recorded: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
         for (edge, slot) in active.strips.iter().enumerate() {
             let Some(st) = slot else { continue };
             if st.skip_render {
                 continue;
             }
-            let cap_w = (st.geom.cap_rect[2] - st.geom.cap_rect[0]).max(1.0);
-            let cap_h = (st.geom.cap_rect[3] - st.geom.cap_rect[1]).max(1.0);
+            let src_size = [st.src.texture.width(), st.src.texture.height()];
+            let tmp_tex_size = [st.tmp.width(), st.tmp.height()];
+            let Some(cap_size) = validated_strip_extent(st.geom.cap_rect, src_size) else { continue };
+            let Some(tmp_size) = validated_strip_extent(st.geom.tmp_rect, tmp_tex_size) else { continue };
+            let (cap_w, cap_h) = (cap_size[0] as f32, cap_size[1] as f32);
             {
                 self.frame_draw_counters.add_pass();
                 let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
@@ -63,7 +71,7 @@ impl Renderer {
                 *first = false;
                 pass.set_viewport(0.0, 0.0, cap_w, cap_h, 0.0, 1.0);
                 let origin = [st.geom.cap_rect[0], st.geom.cap_rect[1]];
-                let size = [cap_w as u32, cap_h as u32];
+                let size = cap_size;
                 let edge_bit = 1u8 << edge;
                 self.draw_strip_range(
                     &mut pass,
@@ -78,8 +86,7 @@ impl Renderer {
                     None,
                 );
             }
-            let tmp_w = (st.geom.tmp_rect[2] - st.geom.tmp_rect[0]).max(1.0);
-            let tmp_h = (st.geom.tmp_rect[3] - st.geom.tmp_rect[1]).max(1.0);
+            let (tmp_w, tmp_h) = (tmp_size[0] as f32, tmp_size[1] as f32);
             {
                 self.frame_draw_counters.add_pass();
                 let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
@@ -104,7 +111,12 @@ impl Renderer {
                 self.frame_draw_counters.add_draws(1);
                 pass.draw(0..3, 0..1);
             }
-            st.encoded.store(true, Ordering::Release);
+            let seq = self.layers.encode_tracker.alloc_seq();
+            st.src.encode_sync.on_record(seq);
+            recorded.push((Arc::clone(&st.src.encode_sync), seq));
+        }
+        if !recorded.is_empty() {
+            self.layers.encode_tracker.record_encoder(encoder, recorded);
         }
     }
 
@@ -139,9 +151,24 @@ impl Renderer {
                 let disp = self.layers.planner.dispositions.get(child_idx).copied().unwrap_or(Disposition::Skip);
                 match disp {
                     Disposition::Render { .. } | Disposition::Cached { .. } => {
-                        if let Some(t) = self.layers.targets[child_idx].as_ref()
-                            && let Some((_, _, _, bg)) = st.child_composites.iter().find(|&&(ci, id, _, _)| ci == child_idx && id == t.identity)
-                        {
+                        let child_bg = self.layers.targets[child_idx].as_ref().and_then(|t| {
+                            let spec = ChildCompositeSpec::for_target(
+                                t,
+                                l.fade_stops,
+                                &self.globals,
+                                self.layers.bindings,
+                                self.layers.slabs.generation(),
+                                st.src.slab_slot.index(),
+                                self.layers.slabs.projection_binding(st.src.slab_slot.index()),
+                                &self.image_sampler,
+                                &self.bind_layout,
+                            );
+                            st.child_composites
+                                .iter()
+                                .find(|e| e.child_idx == child_idx && e.key.matches(&spec))
+                                .map(|entry| (t, &entry.bind_group))
+                        });
+                        if let Some((t, bg)) = child_bg {
                             let blend_mode = if !l.blend_mode.is_normal() {
                                 l.blend_mode
                             } else {
@@ -211,10 +238,10 @@ impl Renderer {
                                     pass, format, l.begin + 1..l.end, layer_index, st, exempt,
                                     edge_bit, origin, size, Some(next),
                                 );
-                                match outer_scissor {
-                                    Some([ox, oy, ow, oh]) => pass.set_scissor_rect(ox, oy, ow, oh),
-                                    None => pass.set_scissor_rect(0, 0, size[0], size[1]),
-                                }
+                                let [rx, ry, rw, rh] = outer_scissor
+                                    .and_then(|o| clamp_scissor_rect(o, size))
+                                    .unwrap_or([0, 0, size[0], size[1]]);
+                                pass.set_scissor_rect(rx, ry, rw, rh);
                             }
                         } else {
                             self.draw_strip_range(
@@ -325,18 +352,44 @@ impl Renderer {
             self.draw_layer_range(pass, format, l.begin + 1..l.end, target, hook);
             return;
         };
-        let (origin, size) = self.target_frame(target);
-        let outer = pass.scissor();
+        let (origin, raw_size) = self.target_frame(target);
+        let size = active_pass_size(pass, raw_size);
+        if size[0] == 0 || size[1] == 0 || !origin.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let raw_outer = pass.scissor();
+        let restore_outer = match raw_outer {
+            Some(o) => match clamp_scissor_rect(o, size) {
+                Some(c) => Some(c),
+                None => return,
+            },
+            None => None,
+        };
+        let clamped_bound = match pass.bound() {
+            Some(b) => match clamp_scissor_rect(b, size) {
+                Some(c) => Some(c),
+                None => return,
+            },
+            None => None,
+        };
+        if let (Some(o), Some(b)) = (restore_outer, clamped_bound)
+            && intersect_scissor_rects(o, b).is_none()
+        {
+            return;
+        }
+        if restore_outer != raw_outer {
+            pass.set_scissor(restore_outer, size);
+        }
 
         // 1. Direct sharp interior (zero offscreen texture for the middle of the viewport).
         if let Some(int_rect) = active.layout.interior
-            && let Some(int_scissor) = scissor_for_rect(int_rect, origin, size, outer)
+            && let Some(int_scissor) = scissor_for_rect_bounded(int_rect, origin, size, restore_outer, clamped_bound)
         {
             pass.set_scissor(Some(int_scissor), size);
             for_each_non_exempt_span(l.begin + 1..l.end, &active.exempt_ranges, None, |span| {
                 self.draw_layer_range(pass, format, span, target, hook);
             });
-            pass.set_scissor(outer, size);
+            pass.set_scissor(restore_outer, size);
         }
 
         // 2. Blurred strip composites (cross-axis Gaussian + `clip_alpha_stops` after blur).
@@ -349,6 +402,9 @@ impl Renderer {
             && let Some(pipeline) = pipelines.get_pass2(format, blend_mode)
         {
             for st in active.strips.iter().flatten() {
+                if st.tmp.width() == 0 || st.tmp.height() == 0 {
+                    continue;
+                }
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &st.composite, &[]);
                 pass.set_bind_group(1, &st.pass2_bind, &[]);
@@ -377,12 +433,23 @@ impl Renderer {
                 if (ex.edge_mask & (1 << 3)) == 0 && let Some(s) = active.layout.strips[3] {
                     clip[3] = clip[3].min(s.vis_rect[1]);
                 }
-                if let Some(sc) = scissor_for_rect(clip, origin, size, outer) {
+                if let Some(sc) = scissor_for_rect_bounded(clip, origin, size, restore_outer, clamped_bound) {
                     pass.set_scissor(Some(sc), size);
                     self.draw_layer_range(pass, format, ex.start..ex.end, target, hook);
-                    pass.set_scissor(outer, size);
+                    pass.set_scissor(restore_outer, size);
                 }
             }
         }
+    }
+}
+
+#[inline]
+fn active_pass_size(pass: &ActivePass<'_, '_>, size: [u32; 2]) -> [u32; 2] {
+    match pass {
+        ActivePass::Owned(owned) => {
+            let t = owned.view.texture();
+            [size[0].min(t.width()), size[1].min(t.height())]
+        }
+        ActivePass::Borrowed { .. } | ActivePass::Parked => size,
     }
 }
