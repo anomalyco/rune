@@ -116,7 +116,6 @@ fn prepare_surfaces_preserves_unrelated_layer_render_reuse_and_admits_stationary
         return;
     };
     crate::layers::register_layer_effects();
-    crate::backdrop_blur::register_backdrop_blur();
     let size = (128u32, 64u32);
     let mut atlas = Atlas::new();
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
@@ -400,7 +399,6 @@ fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_re
     let Some((device, queue)) = test_gpu() else {
         return;
     };
-    crate::layers::register_layer_effects();
     crate::backdrop_blur::register_backdrop_blur();
     let size = (128u32, 64u32);
     let clear = [0.0, 0.0, 0.0, 1.0];

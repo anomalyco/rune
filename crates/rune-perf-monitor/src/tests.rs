@@ -358,6 +358,7 @@ fn non_finite_or_negative_upstream_timings_are_rejected_without_corrupting_histo
 fn steady_state_observations_allocate_zero_bytes_and_preserve_recorder_watermark() {
     let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
     mon.set_visible(true);
+    mon.set_export_recording(true);
     let base = rune::time::now();
     let observe_frame = |mon: &mut WindowMonitor, i: u64| {
         let start = base + Duration::from_millis(i * 4);

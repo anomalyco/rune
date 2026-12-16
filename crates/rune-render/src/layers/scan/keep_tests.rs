@@ -60,7 +60,6 @@ fn glyph_inst(x: f32, y: f32) -> Instance {
 }
 
 fn inline_layer(bounds: [f32; 4], clip: [f32; 4]) -> Instance {
-    crate::layers::register_layer_effects();
     Instance::begin_layer(bounds, clip, LayerSpec::default())
 }
 
@@ -328,7 +327,6 @@ fn try_keep_inline_only_layers_across_viewport_resize_and_offscreen_fail_closed(
     let Some((device, queue)) = test_device_and_queue() else {
         return;
     };
-    crate::layers::register_layer_effects();
     let Ok(mut renderer) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
         return;
     };
