@@ -8,13 +8,15 @@
 //! `SelfOrigin` containment, or non-contiguous parent spans apply.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+use std::sync::Arc;
+
 use rune_motion::{NodeId, Vec2};
 
 use super::super::round1;
 use crate::LiveRegion;
 use crate::a11y::node::A11yModalMask;
 use crate::el::ScrollAxes;
-use crate::present::{HitQuery, LayerSample};
+use crate::present::{HitQuery, LayerSample, PresentBridge, PresentedFrame};
 use crate::runtime::paint::build::pose as paint_pose;
 use crate::runtime::{P_PRESS_OX, P_PRESS_OY, RuntimeCore};
 
@@ -113,27 +115,41 @@ impl RuntimeCore {
         keep_pres_group || keep_pres_live_box
     }
 
+    /// Selects the active `PresentedFrame` for `bridge` using the same frame-selection rules as
+    /// `PresentBridge::presented_content_pose`.
     #[inline]
-    fn retained_root_sample(&self, id: NodeId) -> Option<LayerSample> {
+    pub(in super::super) fn retained_selected_frame(
+        &self,
+        bridge: &PresentBridge,
+    ) -> Option<Arc<PresentedFrame>> {
+        if !bridge.has_active_layers() {
+            return None;
+        }
+        let confirmed_only = bridge.uses_confirmed_only_hits();
+        let query = bridge.effective_hit_query(&HitQuery::hover(Vec2::ZERO, self.present_event_time_s()));
+        bridge
+            .select_frame_for_query(&query)
+            .map(|(f, _, _)| f)
+            .ok()
+            .or_else(|| (!confirmed_only).then(|| bridge.latest_frame()).flatten())
+    }
+
+    #[inline]
+    fn retained_root_sample(&self, id: NodeId) -> Option<(LayerSample, Vec2, bool)> {
         let bridge = self.paint.present.as_deref()?;
         if !bridge.has_active_layers() {
             return None;
         }
         let content = bridge.contents.iter().find(|c| c.root_node == id)?;
-        let confirmed_only = bridge.uses_confirmed_only_hits();
-        let query = bridge.effective_hit_query(&HitQuery::hover(Vec2::ZERO, self.present_event_time_s()));
-        let frame = bridge
-            .select_frame_for_query(&query)
-            .map(|(f, _, _)| f)
-            .ok()
-            .or_else(|| (!confirmed_only).then(|| bridge.latest_frame()).flatten())?;
-        frame.layer(content.layer_id).copied()
+        let frame = self.retained_selected_frame(bridge)?;
+        let sample = *frame.layer(content.layer_id)?;
+        Some((sample, content.base_scroll_offset, content.painted_coverage.fixed_viewport_box))
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
     #[inline]
     pub(super) fn has_retained_scroll_root(&self, id: NodeId) -> bool {
-        self.retained_root_sample(id).is_some_and(|s| s.populated_scroll.is_some())
+        self.retained_root_sample(id).is_some_and(|(s, _, _)| s.populated_scroll.is_some())
     }
 
     /// Active scroll shift `[sx, sy]` in view points for node `i`, reading the presented retained
@@ -141,7 +157,7 @@ impl RuntimeCore {
     /// `st.drawn`.
     pub(super) fn node_scroll_shift(&self, i: usize, is_scroll_x: bool) -> [f64; 2] {
         let id = self.tree.nodes[i].id;
-        if let Some(sample) = self.retained_root_sample(id)
+        if let Some((sample, _, _)) = self.retained_root_sample(id)
             && sample.populated_scroll.is_some()
         {
             let raw = [
@@ -230,12 +246,35 @@ impl RuntimeCore {
             extra[0] += f64::from(self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0));
             extra[1] += f64::from(self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0));
         }
-        if let Some(sample) = self.retained_root_sample(n.id) {
-            let t = sample.snapped_translation;
-            if t.x != 0.0 || t.y != 0.0 {
+        let mut retained_child_scroll = [0.0f64; 2];
+        if let Some((sample, base_scroll, fixed_viewport_box)) = self.retained_root_sample(n.id) {
+            let is_scrollport = n.scroll.is_some() || fixed_viewport_box;
+            let scroll_delta = if sample.populated_scroll.is_some() {
+                [
+                    f64::from(sample.snapped_scroll_offset.x) - f64::from(base_scroll.x),
+                    f64::from(sample.snapped_scroll_offset.y) - f64::from(base_scroll.y),
+                ]
+            } else {
+                [0.0, 0.0]
+            };
+            // Match `presented_pose_for`: scrollports stay at `snapped_translation` (their DOM
+            // container or unmirrored-scroll branch carries scroll), while retained layers using
+            // `with_scroll()` without `El::scroll()` slide with the presenter's `content_delta`.
+            let root_delta = if is_scrollport {
+                [f64::from(sample.snapped_translation.x), f64::from(sample.snapped_translation.y)]
+            } else {
+                [
+                    f64::from(sample.snapped_translation.x) - scroll_delta[0],
+                    f64::from(sample.snapped_translation.y) - scroll_delta[1],
+                ]
+            };
+            if root_delta[0] != 0.0 || root_delta[1] != 0.0 {
                 let inv = 1.0 / up.scale.max(1e-4);
-                extra[0] += f64::from(t.x) * inv;
-                extra[1] += f64::from(t.y) * inv;
+                extra[0] += root_delta[0] * inv;
+                extra[1] += root_delta[1] * inv;
+            }
+            if is_scrollport && n.scroll.is_none() {
+                retained_child_scroll = scroll_delta;
             }
         }
         let base_w = f64::from(exact.w).max(0.0);
@@ -293,6 +332,10 @@ impl RuntimeCore {
                 child_extra[0] -= scroll[0] * inv;
                 child_extra[1] -= scroll[1] * inv;
             }
+        } else if retained_child_scroll != [0.0, 0.0] {
+            let inv = 1.0 / sc_i.max(1e-4);
+            child_extra[0] -= retained_child_scroll[0] * inv;
+            child_extra[1] -= retained_child_scroll[1] * inv;
         }
         (
             rect,
