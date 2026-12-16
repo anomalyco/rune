@@ -92,7 +92,7 @@ pub const SUBSTEP: f32 = 1.0 / 240.0;
 /// 144 or 165 Hz a frame would otherwise advance one substep or two, unevenly). At most a second.
 #[doc(hidden)]
 pub fn substeps(dt: f32) -> Substeps {
-    let dt = dt.clamp(0.0, 1.0);
+    let dt = if dt.is_finite() { dt.clamp(0.0, 1.0) } else { 0.0 };
     let whole = (dt / SUBSTEP + 1e-4).floor();
     let left = dt - whole * SUBSTEP;
     Substeps { whole: whole as u32, left: if left > 1e-6 { left } else { 0.0 } }
@@ -271,8 +271,13 @@ pub struct GrowTrack {
 const SETTLE: f32 = 1.0 / 16.0;
 const SETTLE_V: f32 = 1.5;
 
+fn with_safe_duration(spring: Spring, dur: f32) -> Spring {
+    Spring::try_new(dur, spring.bounce).unwrap_or(spring)
+}
+
 impl GrowTrack {
     pub fn settled(h: f32) -> GrowTrack {
+        let h = if h.is_finite() { h } else { 0.0 };
         GrowTrack { h, v: 0.0, target: h, age: 0.0, mask: 0.0, linear_edge: false, streaming: false, whole: false, duration: 0.0, span: 0.0, motion: Motion::Spring, stage: Stage::Free, lift: Lift::None, restore: 0.0, give: None, pace: Pace::Rest, rate: 0.0, raw_rate: 0.0, a: 0.0, rest_age: 0.0, rested_at: None, was_moving: false, h_exact: f64::from(h) }
     }
 
@@ -316,6 +321,9 @@ impl GrowTrack {
     }
 
     pub fn retarget(&mut self, target: f32) {
+        if !target.is_finite() {
+            return;
+        }
         if (target - self.target).abs() > 1e-4 {
             let lift = self.lift();
             // `rest_age` counts only resting substeps (never active climb time): a word after a
@@ -561,9 +569,26 @@ impl GrowTrack {
     /// [`Self::step`] for `dt` seconds, at most a `SUBSTEP`.
     #[doc(hidden)]
     pub fn step_by(&mut self, dt: f32, spring: Spring, edge: &StreamEdge, carrying_tail: bool, superseded: bool) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        if !self.target.is_finite() {
+            self.target = if self.h.is_finite() { self.h } else { 0.0 };
+        }
+        if !self.h.is_finite() || !self.h_exact.is_finite() {
+            self.set_exact_h(f64::from(self.target));
+        }
+        if !self.v.is_finite() {
+            self.v = 0.0;
+        }
+        if !self.age.is_finite() || self.age < 0.0 {
+            self.age = 0.0;
+        }
         let prev_h = self.h;
         self.set_superseded(superseded);
-        let spring = spring.with_duration(spring.duration.max(self.duration) * edge.duration.max(0.05));
+        let base_dur = if self.duration.is_finite() { spring.duration.max(self.duration) } else { spring.duration };
+        let dur_mul = if edge.duration.is_finite() { edge.duration.max(0.05) } else { 1.0 };
+        let spring = with_safe_duration(spring, base_dur * dur_mul);
         let aim = self.stage.aim(self.target);
         let (h64, aim64, target64) = (self.exact_h(), f64::from(aim), f64::from(self.target));
         let rem64 = aim64 - h64;
@@ -611,7 +636,7 @@ impl GrowTrack {
             // `WHOLE_REACH` so long glides into spare room never lurch. Sample displacement from
             // `aim` and integrate in `f64` so large coordinates never stall short of `SETTLE`.
             let own = if matches!(self.stage, Stage::RideTo(_)) {
-                own.with_duration(own.duration.max(GROWTH.duration * (self.span / WHOLE_REACH).sqrt()))
+                with_safe_duration(own, own.duration.max(GROWTH.duration * (self.span / WHOLE_REACH).sqrt()))
             } else {
                 own
             };
@@ -626,7 +651,7 @@ impl GrowTrack {
             // Content that arrived complete has nothing to read as it opens: one critically
             // damped glide on the spring, however far, which a pinned viewport follows.
             self.rest_age = 0.0;
-            let spring = spring.with_duration(spring.duration * (self.span / WHOLE_REACH).sqrt().max(1.0));
+            let spring = with_safe_duration(spring, spring.duration * (self.span / WHOLE_REACH).sqrt().max(1.0));
             let rem_t = target64 - h64;
             let (o, v) = spring.sample((-rem_t) as f32, self.v, 0.0, dt);
             let next64 = target64 + f64::from(o);
@@ -645,7 +670,8 @@ impl GrowTrack {
             if self.streaming && rem > 0.0 && rem < caps::NEAR {
                 // Desktop's near-target slowdown, with its 0.65 px floor tapering over the last
                 // 4 points so the row settles instead of stopping dead.
-                cap = cap.min((0.085 * rem + 0.65 * (rem / 4.0).min(1.0)) * 60.0 * edge.catch_up);
+                let catch_up = if edge.catch_up.is_finite() { edge.catch_up.max(0.0) } else { 1.0 };
+                cap = cap.min((0.085 * rem + 0.65 * (rem / 4.0).min(1.0)) * 60.0 * catch_up);
             }
             // A cap that drops (near the target, carrying the tail) brakes at most MAX_DECEL, and
             // never faster than lets the row still stop exactly at its target.
@@ -654,7 +680,8 @@ impl GrowTrack {
             // The last points ease out exponentially, so a lagging row never arrives at speed.
             cap = cap.min(caps::APPROACH * rem.abs() + caps::APPROACH_MIN);
             let mut d = target64 + f64::from(o) - h64;
-            let lim = f64::from(cap * dt);
+            let lim = f64::from(cap.max(0.0) * dt);
+            let lim = if lim.is_finite() && lim >= 0.0 { lim } else { 0.0 };
             d = d.clamp(-lim, lim);
             // A growth bent toward a nearer target lands there instead of overshooting.
             let landed = (rem_t >= 0.0 && d >= rem_t) || (rem_t <= 0.0 && d <= rem_t);
