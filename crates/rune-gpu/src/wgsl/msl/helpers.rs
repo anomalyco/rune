@@ -31,6 +31,18 @@ inline int2 _rune_sign(int2 x) { return metal::select(metal::select(int2(-1), in
 inline int3 _rune_sign(int3 x) { return metal::select(metal::select(int3(-1), int3(1), x > int3(0)), int3(0), x == int3(0)); }\n\
 inline int4 _rune_sign(int4 x) { return metal::select(metal::select(int4(-1), int4(1), x > int4(0)), int4(0), x == int4(0)); }\n\n";
 
+/// Address-space-overloaded compound matrix multiply-assign helpers so side-effecting LHS
+/// expressions evaluate exactly once in both statements and `for`-loop updates.
+pub(super) const MSL_MAT_MUL_ASSIGN_HELPERS: &str = "\
+template<typename L, typename R> inline void _rune_mat_mul_assign(device L& a, R b) { a = (a * b); }\n\
+template<typename L, typename R> inline void _rune_mat_mul_assign(thread L& a, R b) { a = (a * b); }\n\
+template<typename L, typename R> inline void _rune_mat_mul_assign(threadgroup L& a, R b) { a = (a * b); }\n\n";
+
+/// Texture dimension helpers so non-trivial mip-level arguments evaluate exactly once.
+pub(super) const MSL_TEX_DIMS_HELPERS: &str = "\
+template<typename T> inline uint2 _rune_tex_dims2(T t, uint l) { return uint2(t.get_width(l), t.get_height(l)); }\n\
+template<typename T> inline uint3 _rune_tex_dims3(T t, uint l) { return uint3(t.get_width(l), t.get_height(l), t.get_depth(l)); }\n\n";
+
 pub(super) fn collect_buffer_structs_for(
     ty: &Type,
     module: &ValidatedModule,
@@ -478,7 +490,8 @@ impl<'a> MslWriter<'a> {
         let layout = self.module.struct_layout_for(&s.name, in_uniform);
         let is_vs_in = self.io_structs.get(&s.name) == Some(&WgslStage::Vertex);
         let is_frag_out = self.frag_out_structs.contains(&s.name);
-        let plain_aggregate = !is_frag_out && struct_has_param_only_builtin(self.module, &s.name);
+        let plain_aggregate = self.conflicting_io_structs.contains(&s.name)
+            || (!is_frag_out && struct_has_param_only_builtin(self.module, &s.name));
         writeln!(self.out, "struct {out_name} {{").ok();
         let mut cursor = 0u32;
         let mut pad_idx = 0u32;

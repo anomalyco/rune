@@ -339,7 +339,87 @@ struct FsOut {
     assert!(out.source.contains("uint _f0 [[user(locn0)]] [[flat]];"), "MSL:\n{}", out.source);
     assert!(out.source.contains("int _f1 [[user(locn1)]] [[flat]];"), "MSL:\n{}", out.source);
     assert!(out.source.contains("float2 _f2 [[user(locn2)]];"), "MSL:\n{}", out.source);
+    assert!(!out.source.contains("_RuneFsOut_"), "non-conflicting FsOut wrapped:\n{}", out.source);
+    assert!(
+        out.source.contains("fragment FsOut fs_struct(VsOut in [[stage_in]])"),
+        "non-conflicting VsOut/FsOut fast path changed:\n{}",
+        out.source
+    );
     verify_msl_with_xcrun("issue_8631_flat_and_color", &out.source);
+}
+
+#[test]
+fn issue_8631_reused_frag_io_struct_synthesizes_wrappers() {
+    let fs_src = r#"
+struct SharedIo {
+    @location(0) color: vec4<f32>,
+    @location(1) @interpolate(flat) id: u32,
+}
+@fragment fn fs_reuse(in: SharedIo) -> SharedIo {
+    if (in.id == 0u) {
+        return in;
+    }
+    return SharedIo(in.color * 0.5, in.id + 1u);
+}
+"#;
+    let out = compile_to_msl(fs_src, &MslOptions::default()).expect("compile reused frag IO");
+    assert!(
+        out.source.contains("struct SharedIo {\n    float4 color;\n    uint id;\n};"),
+        "reused IO struct must be attribute-free:\n{}",
+        out.source
+    );
+    assert!(out.source.contains("struct _RuneStageIn_fs_reuse {"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("float4 _f0 [[user(locn0)]];"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("uint _f1 [[user(locn1)]] [[flat]];"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("struct _RuneFsOut_fs_reuse {"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("float4 color [[color(0)]];"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("uint id [[color(1)]];"), "MSL:\n{}", out.source);
+    assert!(
+        out.source.contains(
+            "fragment _RuneFsOut_fs_reuse fs_reuse(_RuneStageIn_fs_reuse _rune_in [[stage_in]])"
+        ),
+        "MSL:\n{}",
+        out.source
+    );
+    assert!(
+        out.source.contains("const SharedIo in = SharedIo{ _rune_in._f0, _rune_in._f1 };"),
+        "MSL:\n{}",
+        out.source
+    );
+    assert!(
+        out.source.contains("return _RuneFsOut_fs_reuse{ _rune_ret.color, _rune_ret.id };"),
+        "MSL:\n{}",
+        out.source
+    );
+    assert!(
+        out.source.contains("return _RuneFsOut_fs_reuse{ _rune_ret_0.color, _rune_ret_0.id };"),
+        "MSL:\n{}",
+        out.source
+    );
+    verify_msl_with_xcrun("issue_8631_reused_frag_io", &out.source);
+
+    let vs_fs_src = r#"
+struct VsAndFsOut {
+    @location(0) pos: vec4<f32>,
+}
+@vertex fn vs_in(in: VsAndFsOut) -> @builtin(position) vec4<f32> {
+    return in.pos;
+}
+@fragment fn fs_out() -> VsAndFsOut {
+    return VsAndFsOut(vec4<f32>(1.0, 0.0, 0.0, 1.0));
+}
+"#;
+    let vs_fs = compile_to_msl(vs_fs_src, &MslOptions::default()).expect("compile vs_in/fs_out");
+    assert!(
+        vs_fs.source.contains("struct VsAndFsOut {\n    float4 pos;\n};"),
+        "MSL:\n{}",
+        vs_fs.source
+    );
+    assert!(vs_fs.source.contains("struct _RuneStageIn_vs_in {"), "MSL:\n{}", vs_fs.source);
+    assert!(vs_fs.source.contains("float4 _f0 [[attribute(0)]];"), "MSL:\n{}", vs_fs.source);
+    assert!(vs_fs.source.contains("struct _RuneFsOut_fs_out {"), "MSL:\n{}", vs_fs.source);
+    assert!(vs_fs.source.contains("float4 pos [[color(0)]];"), "MSL:\n{}", vs_fs.source);
+    verify_msl_with_xcrun("issue_8631_reused_vs_in_fs_out", &vs_fs.source);
 }
 
 #[test]
@@ -471,7 +551,39 @@ fn sample_helper(
     ] {
         assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
     }
+    assert!(!out.source.contains("_rune_tex_dims"), "unexpected tex dims helper:\n{}", out.source);
     verify_msl_with_xcrun("issue_8358_textures", &out.source);
+}
+
+#[test]
+fn issue_8358_texture_dimensions_side_effecting_lod() {
+    let src = r#"
+@group(0) @binding(0) var t2: texture_2d<f32>;
+@group(0) @binding(1) var t3: texture_3d<f32>;
+var<private> mip_cursor: u32 = 0u;
+fn next_level() -> u32 {
+    let lvl = mip_cursor;
+    mip_cursor = mip_cursor + 1u;
+    return lvl;
+}
+@fragment fn fs_dims() -> @location(0) vec4<f32> {
+    let d2 = textureDimensions(t2, next_level());
+    let d3 = textureDimensions(t3, next_level());
+    let lvl = 0u;
+    let id = textureDimensions(t2, lvl);
+    let lit = textureDimensions(t2, 0);
+    return vec4<f32>(f32(d2.x + d3.z + id.x + lit.x), 0.0, 0.0, 1.0);
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile tex dims lod");
+    assert_eq!(out.source.matches("inline uint2 _rune_tex_dims2(T t, uint l)").count(), 1, "MSL:\n{}", out.source);
+    assert_eq!(out.source.matches("inline uint3 _rune_tex_dims3(T t, uint l)").count(), 1, "MSL:\n{}", out.source);
+    assert!(out.source.contains("_rune_tex_dims2(t2, uint(next_level("), "MSL:\n{}", out.source);
+    assert!(out.source.contains("_rune_tex_dims3(t3, uint(next_level("), "MSL:\n{}", out.source);
+    assert!(out.source.contains("uint2(t2.get_width(lvl), t2.get_height(lvl))"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("uint2(t2.get_width(0), t2.get_height(0))"), "MSL:\n{}", out.source);
+    assert_eq!(out.source.matches("next_level(").count(), 3, "MSL:\n{}", out.source);
+    verify_msl_with_xcrun("issue_8358_tex_dims_lod", &out.source);
 }
 
 #[test]
@@ -483,9 +595,13 @@ struct U {
     m44: mat4x4<f32>,
     m32: mat3x2<f32>,
 }
+struct Item {
+    m: mat4x4<f32>,
+}
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read_write> mats: array<mat4x4<f32>>;
 @group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<storage, read_write> items: array<Item>;
 var<private> cursor: u32 = 0u;
 
 fn next_idx() -> u32 {
@@ -512,6 +628,12 @@ fn cs_mat() {
     mats[0u] *= u.m44;
     mats[next_idx()] *= u.m44;
     mats[next_idx()] *= u.m44;
+    items[next_idx()].m *= u.m44;
+    for (var j = 0u; j < 1u; mats[next_idx()] *= u.m44) {
+        j += 1u;
+    }
+    var local_mats: array<mat4x4<f32>, 2>;
+    local_mats[next_idx()] *= u.m44;
     let x = 3.0;
     var neg_x = -x;
     if (x > 0.0) {
@@ -521,7 +643,7 @@ fn cs_mat() {
     }
     let after = -x;
     out[0u] = neg_f[0u][0u] + f32(neg_h[0u][0u]) + acc_m[0u][0u] + acc_v.x
-        + scaled[0u][0u] + neg_x + after;
+        + scaled[0u][0u] + local_mats[0u][0u][0u] + neg_x + after;
 }
 "#;
     let out = compile_to_msl(src, &MslOptions::default()).expect("compile matrix MSL");
@@ -532,14 +654,20 @@ fn cs_mat() {
     assert!(out.source.contains("acc_v = (acc_v * u.m44))"), "MSL:\n{}", out.source);
     assert!(out.source.contains("scaled *= 2.0f;"), "MSL:\n{}", out.source);
     assert!(out.source.contains("mats[0u] = (mats[0u] * u.m44);"), "MSL:\n{}", out.source);
-    assert!(out.source.contains("const auto _rune_idx = next_idx("), "MSL:\n{}", out.source);
-    assert!(out.source.contains("mats[_rune_idx] = (mats[_rune_idx] * u.m44);"), "MSL:\n{}", out.source);
-    assert!(out.source.contains("const auto _rune_idx_0 = next_idx("), "MSL:\n{}", out.source);
-    assert!(
-        out.source.contains("mats[_rune_idx_0] = (mats[_rune_idx_0] * u.m44);"),
-        "MSL:\n{}",
-        out.source
-    );
+    for space in ["device", "thread", "threadgroup"] {
+        let decl = format!(
+            "template<typename L, typename R> inline void _rune_mat_mul_assign({space} L& a, R b) {{ a = (a * b); }}"
+        );
+        assert_eq!(out.source.matches(&decl).count(), 1, "MSL:\n{}", out.source);
+    }
+    assert!(out.source.contains("_rune_mat_mul_assign(mats[next_idx("), "MSL:\n{}", out.source);
+    assert!(out.source.contains("_rune_mat_mul_assign(items[next_idx("), "MSL:\n{}", out.source);
+    assert!(out.source.contains(")].m, u.m44);"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("; _rune_mat_mul_assign(mats[next_idx("), "MSL:\n{}", out.source);
+    assert!(out.source.contains(")], u.m44)) {"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("_rune_mat_mul_assign(local_mats[next_idx("), "MSL:\n{}", out.source);
+    assert!(!out.source.contains("_rune_idx"), "MSL:\n{}", out.source);
+    assert_eq!(out.source.matches("next_idx(").count(), 6, "MSL:\n{}", out.source);
     assert!(out.source.contains("auto neg_x = (-x);"), "MSL:\n{}", out.source);
     assert!(out.source.contains("const auto inner = (x * -1.0f);"), "MSL:\n{}", out.source);
     assert!(out.source.contains("const auto after = (-x);"), "MSL:\n{}", out.source);

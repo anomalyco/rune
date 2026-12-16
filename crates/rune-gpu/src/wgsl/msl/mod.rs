@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -17,7 +18,7 @@ mod stage_in;
 mod texture;
 use bindings::{PrivateGlobal, ResolvedGlobals, collect_used_names, resolve_globals};
 use helpers::*;
-use stage_in::{expr_contains_call, resolve_struct_name};
+use stage_in::{IoStructRoles, RetWrap, collect_io_struct_roles, expr_contains_call};
 use super::{WgslError, WgslStage};
 
 /// Metal slot assignment for one `@group/@binding` resource.
@@ -83,6 +84,7 @@ pub(super) struct MslWriter<'a> {
     pub(super) struct_names: HashSet<String>,
     pub(super) io_structs: HashMap<String, WgslStage>,
     pub(super) frag_out_structs: HashSet<String>,
+    pub(super) conflicting_io_structs: HashSet<String>,
     pub(super) buffer_structs: HashSet<String>,
     pub(super) uniform_only_structs: HashSet<String>,
     pub(super) shared_uniform_structs: HashSet<String>,
@@ -98,6 +100,8 @@ pub(super) struct MslWriter<'a> {
     rename_counter: usize,
     /// Stack tracking loop/switch nesting for WGSL `continuing` block propagation on `continue`.
     continuing_stack: Vec<LoopFrame>,
+    need_mat_mul_assign: bool,
+    pub(super) need_tex_dims_helper: Cell<bool>,
 }
 
 impl<'a> MslWriter<'a> {
@@ -106,27 +110,8 @@ impl<'a> MslWriter<'a> {
             resolve_globals(module, opts)?;
 
         let struct_names = module.structs().keys().cloned().collect();
-        let mut helper_names = HashSet::new();
-        let mut io_structs = HashMap::new();
-        let mut frag_out_structs = HashSet::new();
-        for f in &module.ast.functions {
-            let stage = entry_stage(&f.attrs);
-            if let Some(st) = stage {
-                for p in &f.params {
-                    if let Some(sn) = resolve_struct_name(module, &p.ty) {
-                        io_structs.insert(sn, st);
-                    }
-                }
-                if st == WgslStage::Fragment
-                    && let Some(rt) = &f.return_ty
-                    && let Some(sn) = resolve_struct_name(module, rt)
-                {
-                    frag_out_structs.insert(sn);
-                }
-            } else if reachable_fns.as_ref().is_none_or(|rf| rf.contains(&f.name)) {
-                helper_names.insert(f.name.clone());
-            }
-        }
+        let IoStructRoles { io_structs, frag_out_structs, conflicting_io_structs, helper_names } =
+            collect_io_struct_roles(module, reachable_fns.as_ref());
 
         let mut uniform_structs = HashSet::new();
         let mut storage_structs = HashSet::new();
@@ -167,6 +152,7 @@ impl<'a> MslWriter<'a> {
             struct_names,
             io_structs,
             frag_out_structs,
+            conflicting_io_structs,
             buffer_structs,
             uniform_only_structs,
             shared_uniform_structs,
@@ -178,6 +164,8 @@ impl<'a> MslWriter<'a> {
             renames: HashMap::new(),
             rename_counter: 0,
             continuing_stack: Vec::new(),
+            need_mat_mul_assign: false,
+            need_tex_dims_helper: Cell::new(false),
         })
     }
 
@@ -186,6 +174,7 @@ impl<'a> MslWriter<'a> {
         if module_calls_builtin(&self.module.ast, "sign") {
             self.out.push_str(MSL_SIGN_HELPERS);
         }
+        let helper_insert = self.out.len();
 
         // Top-level constants
         for c in &self.module.ast.consts {
@@ -245,6 +234,16 @@ impl<'a> MslWriter<'a> {
                 self.write_function(f, Some(stage))?;
             }
         }
+        let mut preamble = String::new();
+        if self.need_mat_mul_assign {
+            preamble.push_str(MSL_MAT_MUL_ASSIGN_HELPERS);
+        }
+        if self.need_tex_dims_helper.get() {
+            preamble.push_str(MSL_TEX_DIMS_HELPERS);
+        }
+        if !preamble.is_empty() {
+            self.out.insert_str(helper_insert, &preamble);
+        }
         Ok(())
     }
 
@@ -296,21 +295,8 @@ impl<'a> MslWriter<'a> {
             None => "",
         };
 
-        // Bare vertex @builtin(position) and fragment @builtin(frag_depth) need wrapper structs.
-        let wrap_ret = match (stage, builtin_attr_name(&f.return_attrs)) {
-            (Some(WgslStage::Vertex), Some("position")) => {
-                let wrap = format!("_RuneVsOut_{}", f.name);
-                writeln!(self.out, "struct {wrap} {{ {ret_ty} _pos [[position]]; }};").ok();
-                Some(wrap)
-            }
-            (Some(WgslStage::Fragment), Some("frag_depth")) => {
-                let wrap = format!("_RuneFsOut_{}", f.name);
-                writeln!(self.out, "struct {wrap} {{ {ret_ty} _depth [[depth(any)]]; }};").ok();
-                Some(wrap)
-            }
-            _ => None,
-        };
-        let actual_ret = wrap_ret.as_deref().unwrap_or(&ret_ty);
+        let wrap_ret = self.plan_ret_wrap(f, stage, &ret_ty);
+        let actual_ret = wrap_ret.as_ref().map_or(ret_ty.as_str(), RetWrap::msl_type);
 
         write!(self.out, "{stage_kw}{actual_ret} {}(", msl_fn_name(&f.name, stage.is_some())).ok();
         let mut first = true;
@@ -397,7 +383,7 @@ impl<'a> MslWriter<'a> {
             }
         }
         for stmt in &f.body {
-            self.write_stmt(stmt, 1, wrap_ret.as_deref());
+            self.write_stmt(stmt, 1, wrap_ret.as_ref());
         }
         self.out.push_str("}\n\n");
         Ok(())
@@ -436,7 +422,7 @@ impl<'a> MslWriter<'a> {
         }
     }
 
-    fn write_scoped_stmts(&mut self, stmts: &[Stmt], indent: usize, wrap_ret: Option<&str>) {
+    fn write_scoped_stmts(&mut self, stmts: &[Stmt], indent: usize, wrap_ret: Option<&RetWrap>) {
         let saved_locals = self.locals.clone();
         let saved_local_tys = self.local_tys.clone();
         let saved_renames = self.renames.clone();
@@ -448,7 +434,7 @@ impl<'a> MslWriter<'a> {
         self.renames = saved_renames;
     }
 
-    fn write_stmt(&mut self, stmt: &Stmt, indent: usize, wrap_ret: Option<&str>) {
+    fn write_stmt(&mut self, stmt: &Stmt, indent: usize, wrap_ret: Option<&RetWrap>) {
         let pad = "    ".repeat(indent);
         match stmt {
             Stmt::Block(stmts) => {
@@ -485,27 +471,8 @@ impl<'a> MslWriter<'a> {
                 }
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
-                if *op == AssignOp::Mul
-                    && matches!(self.resolve_expr_type(rhs), Some(Type::Mat(..)))
-                {
-                    let r = self.emit_expr(rhs);
-                    if let Expr::Index { base, index } = lhs
-                        && expr_contains_call(index)
-                    {
-                        let base_s = self.emit_expr(base);
-                        let idx_s = self.emit_expr(index);
-                        let tmp = self.alloc_unique("_rune_idx");
-                        writeln!(self.out, "{pad}const auto {tmp} = {idx_s};").ok();
-                        writeln!(self.out, "{pad}{base_s}[{tmp}] = ({base_s}[{tmp}] * {r});").ok();
-                    } else {
-                        let l = self.emit_expr(lhs);
-                        writeln!(self.out, "{pad}{l} = ({l} * {r});").ok();
-                    }
-                } else {
-                    let l = self.emit_expr(lhs);
-                    let r = self.emit_expr(rhs);
-                    writeln!(self.out, "{pad}{l} {} {r};", assign_op_str(*op)).ok();
-                }
+                let s = self.emit_assign_expr(lhs, *op, rhs);
+                writeln!(self.out, "{pad}{s};").ok();
             }
             Stmt::PhonyAssign { rhs, .. } => {
                 let r = self.emit_expr(rhs);
@@ -516,9 +483,20 @@ impl<'a> MslWriter<'a> {
                 writeln!(self.out, "{pad}{l}{};", if *incr { "++" } else { "--" }).ok();
             }
             Stmt::Return { value, .. } => match (value, wrap_ret) {
-                (Some(v), Some(wrap)) => {
+                (Some(v), Some(RetWrap::Bare(wrap))) => {
                     let e = self.emit_expr(v);
                     writeln!(self.out, "{pad}return {wrap} {{ {e} }};").ok();
+                }
+                (Some(v), Some(RetWrap::Struct { wrap_name, src_name, fields })) => {
+                    let e = self.emit_expr(v);
+                    let tmp = self.alloc_unique("_rune_ret");
+                    let args =
+                        fields.iter().map(|fld| format!("{tmp}.{fld}")).collect::<Vec<_>>().join(", ");
+                    writeln!(
+                        self.out,
+                        "{pad}{{ const {src_name} {tmp} = {e}; return {wrap_name}{{ {args} }}; }}"
+                    )
+                    .ok();
                 }
                 (Some(v), None) => {
                     let e = self.emit_expr(v);
@@ -630,6 +608,21 @@ impl<'a> MslWriter<'a> {
         }
     }
 
+    fn emit_assign_expr(&mut self, lhs: &Expr, op: AssignOp, rhs: &Expr) -> String {
+        let l = self.emit_expr(lhs);
+        let r = self.emit_expr(rhs);
+        if op == AssignOp::Mul && matches!(self.resolve_expr_type(rhs), Some(Type::Mat(..))) {
+            if expr_contains_call(lhs) {
+                self.need_mat_mul_assign = true;
+                format!("_rune_mat_mul_assign({l}, {r})")
+            } else {
+                format!("{l} = ({l} * {r})")
+            }
+        } else {
+            format!("{l} {} {r}", assign_op_str(op))
+        }
+    }
+
     fn inline_simple_stmt(&mut self, stmt: &Stmt) -> String {
         match stmt {
             Stmt::Var { name, ty, init, .. } => {
@@ -648,17 +641,7 @@ impl<'a> MslWriter<'a> {
                     format!("{ty_str} {msl_name} = {{}}")
                 }
             }
-            Stmt::Assign { lhs, op, rhs, .. } => {
-                let l = self.emit_expr(lhs);
-                let r = self.emit_expr(rhs);
-                if *op == AssignOp::Mul
-                    && matches!(self.resolve_expr_type(rhs), Some(Type::Mat(..)))
-                {
-                    format!("{l} = ({l} * {r})")
-                } else {
-                    format!("{l} {} {r}", assign_op_str(*op))
-                }
-            }
+            Stmt::Assign { lhs, op, rhs, .. } => self.emit_assign_expr(lhs, *op, rhs),
             Stmt::IncrDecr { lhs, incr, .. } => {
                 format!("{}{}", self.emit_expr(lhs), if *incr { "++" } else { "--" })
             }

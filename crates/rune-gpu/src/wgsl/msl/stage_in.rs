@@ -2,9 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
 use super::MslWriter;
 use super::helpers::{
-    builtin_attr_name, msl_builtin_attr, msl_field_attr, msl_ident, msl_type_from_resolved,
+    builtin_attr_name, entry_stage, msl_builtin_attr, msl_field_attr, msl_ident,
+    msl_type_from_resolved,
 };
 use crate::wgsl::WgslStage;
 use crate::wgsl::ast::*;
@@ -90,14 +94,93 @@ fn parse_flat_attr(attrs: &[Attribute]) -> Option<InterpolationType> {
     })
 }
 
-fn needs_stage_in_synthesis(module: &ValidatedModule, f: &FnDecl) -> bool {
+/// Entry-point I/O struct classifications and reachable helper function names for one module.
+pub(super) struct IoStructRoles {
+    pub(super) io_structs: HashMap<String, WgslStage>,
+    pub(super) frag_out_structs: HashSet<String>,
+    /// Structs used in two or more incompatible attribute roles (`vs_in` `[[attribute]]`,
+    /// `vs_out`/`fs_in` `[[user(locnN)]]`, and `fs_out` `[[color(N)]]`).
+    pub(super) conflicting_io_structs: HashSet<String>,
+    pub(super) helper_names: HashSet<String>,
+}
+
+pub(super) fn collect_io_struct_roles(
+    module: &ValidatedModule,
+    reachable_fns: Option<&HashSet<String>>,
+) -> IoStructRoles {
+    const VS_IN: u8 = 1 << 0;
+    const VARYING: u8 = 1 << 1;
+    const FS_OUT: u8 = 1 << 2;
+    let mut helper_names = HashSet::new();
+    let mut io_structs = HashMap::new();
+    let mut frag_out_structs = HashSet::new();
+    let mut roles: HashMap<String, u8> = HashMap::new();
+    for f in &module.ast.functions {
+        if let Some(st) = entry_stage(&f.attrs) {
+            let in_bit = match st {
+                WgslStage::Vertex => VS_IN,
+                WgslStage::Fragment => VARYING,
+                WgslStage::Compute => 0,
+            };
+            for p in &f.params {
+                if let Some(sn) = resolve_struct_name(module, &p.ty) {
+                    if in_bit != 0 {
+                        *roles.entry(sn.clone()).or_insert(0) |= in_bit;
+                    }
+                    io_structs.insert(sn, st);
+                }
+            }
+            if let Some(rt) = &f.return_ty
+                && let Some(sn) = resolve_struct_name(module, rt)
+            {
+                match st {
+                    WgslStage::Vertex => {
+                        *roles.entry(sn).or_insert(0) |= VARYING;
+                    }
+                    WgslStage::Fragment => {
+                        *roles.entry(sn.clone()).or_insert(0) |= FS_OUT;
+                        frag_out_structs.insert(sn);
+                    }
+                    WgslStage::Compute => {}
+                }
+            }
+        } else if reachable_fns.is_none_or(|rf| rf.contains(&f.name)) {
+            helper_names.insert(f.name.clone());
+        }
+    }
+    let conflicting_io_structs =
+        roles.into_iter().filter(|(_, bits)| bits.count_ones() > 1).map(|(k, _)| k).collect();
+    IoStructRoles { io_structs, frag_out_structs, conflicting_io_structs, helper_names }
+}
+
+/// Synthesized wrapper struct for an entry-point return value.
+pub(super) enum RetWrap {
+    /// Bare `@builtin(position)` or `@builtin(frag_depth)` wrapped in a single-field struct.
+    Bare(String),
+    /// Conflicting I/O struct packed field-by-field into a stage-specific output wrapper.
+    Struct { wrap_name: String, src_name: String, fields: Vec<String> },
+}
+
+impl RetWrap {
+    pub(super) fn msl_type(&self) -> &str {
+        match self {
+            Self::Bare(name) | Self::Struct { wrap_name: name, .. } => name,
+        }
+    }
+}
+
+fn needs_stage_in_synthesis(
+    module: &ValidatedModule,
+    conflicting: &HashSet<String>,
+    f: &FnDecl,
+) -> bool {
     let mut struct_count = 0usize;
     for p in &f.params {
         if has_location_attr(&p.attrs) {
             return true;
         }
         if let Some(sn) = resolve_struct_name(module, &p.ty) {
-            if struct_has_param_only_builtin(module, &sn) {
+            if struct_has_param_only_builtin(module, &sn) || conflicting.contains(&sn) {
                 return true;
             }
             struct_count += 1;
@@ -171,9 +254,64 @@ impl<'a> MslWriter<'a> {
         }
     }
 
+    pub(super) fn plan_ret_wrap(
+        &mut self,
+        f: &FnDecl,
+        stage: Option<WgslStage>,
+        ret_ty: &str,
+    ) -> Option<RetWrap> {
+        // Bare vertex @builtin(position) and fragment @builtin(frag_depth) need wrapper structs.
+        match (stage, builtin_attr_name(&f.return_attrs)) {
+            (Some(WgslStage::Vertex), Some("position")) => {
+                let wrap = format!("_RuneVsOut_{}", f.name);
+                writeln!(self.out, "struct {wrap} {{ {ret_ty} _pos [[position]]; }};").ok();
+                return Some(RetWrap::Bare(wrap));
+            }
+            (Some(WgslStage::Fragment), Some("frag_depth")) => {
+                let wrap = format!("_RuneFsOut_{}", f.name);
+                writeln!(self.out, "struct {wrap} {{ {ret_ty} _depth [[depth(any)]]; }};").ok();
+                return Some(RetWrap::Bare(wrap));
+            }
+            _ => {}
+        }
+        let st @ (WgslStage::Vertex | WgslStage::Fragment) = stage? else { return None };
+        let module = self.module;
+        let sn = resolve_struct_name(module, f.return_ty.as_ref()?)?;
+        if !self.conflicting_io_structs.contains(&sn) {
+            return None;
+        }
+        let is_frag_out = st == WgslStage::Fragment;
+        let prefix = if is_frag_out { "_RuneFsOut" } else { "_RuneVsOut" };
+        let wrap_name = format!("{prefix}_{}", f.name);
+        let decl = module.ast.structs.iter().find(|s| s.name == sn);
+        let sl = module.struct_layout(&sn)?;
+        let mut field_defs = Vec::with_capacity(sl.fields.len());
+        let mut fields = Vec::with_capacity(sl.fields.len());
+        for (fidx, fl) in sl.fields.iter().enumerate() {
+            let f_msl_ty = decl
+                .and_then(|d| d.fields.get(fidx))
+                .map(|df| self.msl_type_expr(&df.ty))
+                .unwrap_or_else(|| msl_type_from_resolved(&fl.ty));
+            let fname = msl_ident(&fl.name);
+            let attr = fl
+                .binding
+                .as_ref()
+                .map(|b| msl_field_attr(b, false, is_frag_out, fl.interpolation, &fl.ty))
+                .unwrap_or_default();
+            field_defs.push(format!("    {f_msl_ty} {fname}{attr};"));
+            fields.push(fname);
+        }
+        writeln!(self.out, "struct {wrap_name} {{").ok();
+        for line in &field_defs {
+            writeln!(self.out, "{line}").ok();
+        }
+        writeln!(self.out, "}};").ok();
+        Some(RetWrap::Struct { wrap_name, src_name: sn, fields })
+    }
+
     pub(super) fn plan_stage_in(&mut self, f: &FnDecl, stage: WgslStage) -> Option<StageInPlan> {
         let module = self.module;
-        if !needs_stage_in_synthesis(module, f) {
+        if !needs_stage_in_synthesis(module, &self.conflicting_io_structs, f) {
             return None;
         }
         let is_vs_in = stage == WgslStage::Vertex;
