@@ -93,3 +93,106 @@ fn unused_images_under_both_caps_stay() {
     text.color_icons.begin_frame();
     assert_eq!(text.color_icons.images.len(), 10);
 }
+
+#[test]
+fn color_icons_rest_evicts_unused_rasters_and_accounts_map_capacity() {
+    use crate::layout::cache::hashbrown_map_bytes;
+    let mut text = TextSystem::default();
+    let check_gauge = |ts: &TextSystem| {
+        let expected = ts
+            .color_icons
+            .bytes
+            .saturating_add(hashbrown_map_bytes(
+                ts.color_icons.images.capacity(),
+                std::mem::size_of::<((IconCacheKey, u32, Paint, u16), Entry)>(),
+            ))
+            .saturating_add(hashbrown_map_bytes(
+                ts.color_icons.kinds.capacity(),
+                std::mem::size_of::<(usize, Kind)>(),
+            ))
+            .saturating_add(hashbrown_map_bytes(
+                ts.color_icons.dynamic_kinds.capacity(),
+                std::mem::size_of::<(u64, (Kind, bool))>(),
+            ));
+        assert_eq!(ts.color_icons.estimated_bytes(), expected);
+        if procwatch::gauges_enabled() {
+            assert_eq!(ts.color_icons.gauge_bytes(), expected);
+        }
+    };
+    check_gauge(&text);
+    assert_eq!(text.color_icons.estimated_bytes(), 0);
+
+    // Static kind classification updates kinds capacity and syncs the gauge.
+    let _ = text.icon_kind(&BROKEN);
+    assert!(text.color_icons.kinds.capacity() > 0);
+    assert!(text.color_icons.estimated_bytes() > 0);
+    check_gauge(&text);
+
+    // Populate raster entries and dynamic kind entries across capacity growth.
+    #[cfg(feature = "svg")]
+    for px in 1..=64u32 {
+        assert!(text.color_icon(&OWN, px, Color::WHITE, false).is_some());
+    }
+    #[cfg(not(feature = "svg"))]
+    for px in 1..=64u32 {
+        let _ = text.color_icon(&BROKEN, px, Color::WHITE, false);
+    }
+    for i in 0..64u32 {
+        let dyn_icon = OwnedIcon::from_parts(format!("rest-dyn-{i}"), 16.0, BROKEN.body);
+        let _ = text.icon_kind_source(&IconSource::from(dyn_icon));
+    }
+    assert_eq!(text.color_icons.images.len(), 64);
+    assert_eq!(text.color_icons.dynamic_kinds.len(), 64);
+    #[cfg(feature = "svg")]
+    assert!(text.color_icons.bytes > 0);
+    let peak_img_cap = text.color_icons.images.capacity();
+    let peak_dyn_cap = text.color_icons.dynamic_kinds.capacity();
+    check_gauge(&text);
+
+    // ActiveSoft trim keeps entries even after begin_frame clears used bits.
+    text.begin_frame();
+    text.trim_unused();
+    assert_eq!(text.color_icons.images.len(), 64);
+    assert_eq!(text.color_icons.dynamic_kinds.len(), 64);
+    check_gauge(&text);
+
+    // Touch one raster and one dynamic icon; rest() drops everything else and shrinks maps.
+    #[cfg(feature = "svg")]
+    assert!(text.color_icon(&OWN, 16, Color::WHITE, false).is_some());
+    #[cfg(not(feature = "svg"))]
+    let _ = text.color_icon(&BROKEN, 16, Color::WHITE, false);
+    let kept_dyn = OwnedIcon::from_parts("rest-dyn-kept", 16.0, BROKEN.body);
+    let _ = text.icon_kind_source(&IconSource::from(kept_dyn));
+
+    let _ = text.rest();
+    assert_eq!(text.color_icons.images.len(), 1);
+    assert_eq!(text.color_icons.dynamic_kinds.len(), 1);
+    #[cfg(feature = "svg")]
+    assert_eq!(text.color_icons.bytes, 16 * 16 * 4);
+    assert!(text.color_icons.images.capacity() < peak_img_cap);
+    assert!(text.color_icons.dynamic_kinds.capacity() < peak_dyn_cap);
+    check_gauge(&text);
+
+    // Repeated rest() without begin_frame() preserves icons painted on the latest frame.
+    let img_cap = text.color_icons.images.capacity();
+    let dyn_cap = text.color_icons.dynamic_kinds.capacity();
+    let _ = text.rest();
+    assert_eq!(text.color_icons.images.len(), 1);
+    assert_eq!(text.color_icons.dynamic_kinds.len(), 1);
+    assert_eq!(text.color_icons.images.capacity(), img_cap);
+    assert_eq!(text.color_icons.dynamic_kinds.capacity(), dyn_cap);
+    check_gauge(&text);
+
+    // After another begin_frame() with no redraws, rest() drops empty image/dynamic maps to
+    // zero capacity while retaining static kinds and keeping the gauge exact.
+    text.begin_frame();
+    let _ = text.rest();
+    assert_eq!(text.color_icons.images.len(), 0);
+    assert_eq!(text.color_icons.images.capacity(), 0);
+    assert_eq!(text.color_icons.bytes, 0);
+    assert_eq!(text.color_icons.dynamic_kinds.len(), 0);
+    assert_eq!(text.color_icons.dynamic_kinds.capacity(), 0);
+    let expected_kinds = if cfg!(feature = "svg") { 2 } else { 1 };
+    assert_eq!(text.color_icons.kinds.len(), expected_kinds);
+    check_gauge(&text);
+}

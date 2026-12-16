@@ -107,19 +107,25 @@ struct Entry {
 impl ColorIcons {
     #[inline]
     pub(crate) fn estimated_bytes(&self) -> usize {
-        let dyn_bytes = if self.dynamic_kinds.is_empty() {
-            0
-        } else {
-            self.dynamic_kinds
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(u64, (Kind, bool))>())
-        };
-        self.bytes.saturating_add(dyn_bytes)
+        use crate::layout::cache::hashbrown_map_bytes;
+        self.bytes
+            .saturating_add(hashbrown_map_bytes(
+                self.images.capacity(),
+                std::mem::size_of::<((IconCacheKey, u32, Paint, u16), Entry)>(),
+            ))
+            .saturating_add(hashbrown_map_bytes(
+                self.kinds.capacity(),
+                std::mem::size_of::<(usize, Kind)>(),
+            ))
+            .saturating_add(hashbrown_map_bytes(
+                self.dynamic_kinds.capacity(),
+                std::mem::size_of::<(u64, (Kind, bool))>(),
+            ))
     }
 
     #[inline]
     fn sync_gauge(&mut self) {
-        sync_gauge_parts(&mut self.gauge, self.bytes, &self.dynamic_kinds);
+        self.gauge.set(self.estimated_bytes());
     }
 
     #[cfg(test)]
@@ -158,14 +164,35 @@ impl ColorIcons {
     }
 
     pub(crate) fn trim(&mut self) {
-        let cap = self.images.len().saturating_mul(2).max(16);
-        if self.images.capacity() > crate::hash_usable_cap(cap) {
-            self.images.shrink_to(cap);
+        self.trim_with_mode(false);
+    }
+
+    pub(crate) fn trim_with_mode(&mut self, keep_held: bool) {
+        fn shrink_or_reset<K: Eq + std::hash::Hash, V>(m: &mut FxMap<K, V>) {
+            if m.is_empty() {
+                if m.capacity() > 0 {
+                    *m = FxMap::default();
+                }
+                return;
+            }
+            let cap = m.len().saturating_mul(2).max(16);
+            if m.capacity() > crate::hash_usable_cap(cap) {
+                m.shrink_to(cap);
+            }
         }
-        let dcap = self.dynamic_kinds.len().saturating_mul(2).max(16);
-        if self.dynamic_kinds.capacity() > crate::hash_usable_cap(dcap) {
-            self.dynamic_kinds.shrink_to(dcap);
+        if !keep_held {
+            self.images.retain(|_, e| e.used);
+            self.bytes = self
+                .images
+                .values()
+                .filter_map(|e| e.pixels.as_ref())
+                .map(bytes_of)
+                .fold(0usize, usize::saturating_add);
+            self.dynamic_kinds.retain(|_, (_, used)| *used);
         }
+        shrink_or_reset(&mut self.images);
+        shrink_or_reset(&mut self.dynamic_kinds);
+        shrink_or_reset(&mut self.kinds);
         self.sync_gauge();
     }
 
@@ -212,11 +239,15 @@ impl TextSystem {
         let icon = super::swapped(icon);
         let at = std::ptr::from_ref(icon).addr();
         let key = IconCacheKey::Static(at);
+        let cap_before = self.color_icons.kinds.capacity();
         let k = *self
             .color_icons
             .kinds
             .entry(at)
             .or_insert_with(|| classify(IconData::from_icon(icon), key, &mut self.animated_icons));
+        if self.color_icons.kinds.capacity() != cap_before {
+            self.color_icons.sync_gauge();
+        }
         (icon, key, k)
     }
 
@@ -341,25 +372,19 @@ impl TextSystem {
         };
         let (scale_q, scale) = super::stroke_scale::quantize(stroke_scale);
         let cache_key = (key, px, paint, scale_q);
-        let entry = match self.color_icons.images.entry(cache_key) {
-            std::collections::hash_map::Entry::Occupied(occ) => {
-                let entry = occ.into_mut();
-                entry.used = true;
-                entry
-            }
-            std::collections::hash_map::Entry::Vacant(vac) => {
-                let one_c = matches!(paint, Paint::One(_)).then_some(color);
-                let pixels = rasterize(icon, px, paint.current_rgba(), one_c, scale);
-                self.color_icons.bytes += pixels.as_ref().map_or(0, bytes_of);
-                sync_gauge_parts(
-                    &mut self.color_icons.gauge,
-                    self.color_icons.bytes,
-                    &self.color_icons.dynamic_kinds,
-                );
-                vac.insert(Entry { pixels, used: true })
-            }
-        };
-        entry.pixels.as_ref()
+        if let Some(entry) = self.color_icons.images.get_mut(&cache_key) {
+            entry.used = true;
+        } else {
+            let one_c = matches!(paint, Paint::One(_)).then_some(color);
+            let pixels = rasterize(icon, px, paint.current_rgba(), one_c, scale);
+            self.color_icons.bytes = self
+                .color_icons
+                .bytes
+                .saturating_add(pixels.as_ref().map_or(0, bytes_of));
+            self.color_icons.images.insert(cache_key, Entry { pixels, used: true });
+            self.color_icons.sync_gauge();
+        }
+        self.color_icons.images.get(&cache_key)?.pixels.as_ref()
     }
 }
 
@@ -382,20 +407,6 @@ fn classify(icon: IconData<'_>, key: IconCacheKey, animated: &mut anim::Animated
         return Kind::AnimatedMono;
     }
     Kind::Mono
-}
-
-#[inline]
-fn sync_gauge_parts(
-    gauge: &mut crate::layout::cache::CacheLease,
-    bytes: usize,
-    dynamic_kinds: &FxMap<u64, (Kind, bool)>,
-) {
-    let dyn_bytes = if dynamic_kinds.is_empty() {
-        0
-    } else {
-        dynamic_kinds.capacity().saturating_mul(std::mem::size_of::<(u64, (Kind, bool))>())
-    };
-    gauge.set(bytes.saturating_add(dyn_bytes));
 }
 
 fn bytes_of(p: &Pixels) -> usize {
