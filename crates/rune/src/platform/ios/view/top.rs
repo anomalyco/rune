@@ -372,6 +372,7 @@ mod tests {
             false
         }
         fn pointer_leave(&mut self) -> bool { false }
+        fn trackpad(&mut self, _output: crate::platform::ios::trackpad::TrackpadOutput, _mods: Mods) {}
         fn pointer_target_at(&self, _x: f32, _y: f32) -> PointerTarget { PointerTarget::default() }
         fn current_pointer_target(&self) -> PointerTarget { PointerTarget::default() }
         fn system_context_menu_at(

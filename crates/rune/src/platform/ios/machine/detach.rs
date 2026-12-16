@@ -47,6 +47,12 @@ fn clear_hover(state: &mut State, effects: &mut Effects<Effect>) {
     }
 }
 
+fn cancel_trackpad_gestures(state: &mut State, effects: &mut Effects<Effect>) {
+    for output in state.trackpad.cancel_all() {
+        effects.push(Effect::Trackpad(output));
+    }
+}
+
 fn cancel_hardware_keys(state: &mut State, effects: &mut Effects<Effect>) {
     let _ = keys::step_repeat(&mut state.repeat_seq, &mut state.key_repeat, RepeatEvent::Cancel);
     let had_keys = state.held_keys.clear_any();
@@ -75,6 +81,7 @@ pub(super) fn detach_everything(state: &mut State, effects: &mut Effects<Effect>
     state.refresh_period_secs = DEFAULT_REFRESH_PERIOD_SECS;
     cancel_active_touches(state, effects);
     clear_hover(state, effects);
+    cancel_trackpad_gestures(state, effects);
     cancel_hardware_keys(state, effects);
     if !matches!(why, Detach::Destroy) && (state.link == LinkState::Running || state.wake_timer.is_some()) {
         state.pending_wake = true;

@@ -13,12 +13,12 @@ mod host;
 use super::*;
 use crate::machine::{Attempt, Effects};
 
-/// Native desktop hosts without OS-supplied trackpad momentum or edge bounce (Linux and BSDs).
+/// Native hosts without OS-supplied trackpad momentum or edge bounce (Linux, BSDs, and iOS).
 /// macOS AppKit sends its own momentum phases; Windows precision touchpads and web browsers do
 /// not send phased trackpad scroll pairs here.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const NATIVE_DEFAULT: bool =
-    cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")));
+    cfg!(all(unix, not(target_os = "macos"), not(target_os = "android")));
 
 /// Rolling window (seconds) over which release velocity is measured before finger lift.
 const VELOCITY_WINDOW: f64 = 0.06;
