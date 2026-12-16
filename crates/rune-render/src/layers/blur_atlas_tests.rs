@@ -12,8 +12,9 @@ use super::pack::{
     pack_depth_pages_into, pack_reduced_layout, pack_reduced_layout_into, padded_tile_area,
 };
 use super::plan::reuse::{
-    Depth0PageView, MAX_DUPLICATE_NODE_ID_RUN, MAX_POOLED_PLAN_PAGES, pack_depth0_with_cohort_into,
-    try_reuse_depth0_cohort, try_reuse_depth0_pages_into,
+    Depth0PageView, MAX_ACTIVE_SLOT_SCAN, MAX_DUPLICATE_NODE_ID_RUN, MAX_POOLED_PLAN_PAGES,
+    pack_depth0_with_cohort_into, take_slot_tree_scans, try_reuse_depth0_cohort,
+    try_reuse_depth0_pages_into,
 };
 use super::plan::{finalize_packed_range, has_blur_atlas_candidate};
 use super::{
@@ -459,30 +460,13 @@ fn shelf_packer_zero_candidate_alloc_bit_identical_across_mixed_and_overflow_inp
             }
             let expected = ref_pack_depth_pages(&items, 1, max_dim);
             let mut pages = scratch.take_plan_vec();
-            pack_depth_pages_into(
-                &items,
-                1,
-                max_dim,
-                &mut scratch.pack_sort,
-                &mut scratch.pack_keep,
-                &mut scratch.plan_pages_pool,
-                &mut pages,
-            );
+            pack_depth_pages_into(&items, 1, max_dim, &mut scratch.pack_sort, &mut scratch.pack_keep, &mut scratch.plan_pages_pool, &mut pages);
             assert_eq!(pages, expected, "depth pack mismatch for n={n} max_dim={max_dim}");
             scratch.recycle_plan(BlurAtlasPlan { pages });
-
             if n <= 32 {
                 let valid: Vec<PackInput> = items.iter().copied().filter(|i| i.width > 0 && i.height > 0).collect();
-                let exp_red = ref_pack_reduced_layout(&valid, max_dim);
-                let sz = pack_reduced_layout_into(
-                    &valid,
-                    max_dim,
-                    &mut scratch.pack_sort,
-                    &mut scratch.pack_keep,
-                    &mut scratch.pack_tiles,
-                    &mut red_out,
-                );
-                assert_eq!(sz.map(|s| (red_out.clone(), s)), exp_red);
+                let sz = pack_reduced_layout_into(&valid, max_dim, &mut scratch.pack_sort, &mut scratch.pack_keep, &mut scratch.pack_tiles, &mut red_out);
+                assert_eq!(sz.map(|s| (red_out.clone(), s)), ref_pack_reduced_layout(&valid, max_dim));
             }
             if max_dim == 1024 && n == 256 {
                 largest_items = items;
@@ -511,75 +495,22 @@ fn shelf_packer_zero_candidate_alloc_bit_identical_across_mixed_and_overflow_inp
         .map(|i| PackInput { layer_index: i, width: 48 + (i as u32 % 19), height: 40 + (i as u32 % 13) })
         .collect();
     let mut warm_red_out = Vec::new();
-    let warm_pages = {
-        let mut pages = warm_scratch.take_plan_vec();
-        pack_depth_pages_into(
-            &largest_items,
-            0,
-            2048,
-            &mut warm_scratch.pack_sort,
-            &mut warm_scratch.pack_keep,
-            &mut warm_scratch.plan_pages_pool,
-            &mut pages,
-        );
-        pages
+    let run_warm = |s: &mut BlurAtlasScratch, out: &mut Vec<(usize, [u32; 2], [u32; 2])>, red: bool| {
+        let mut pages = s.take_plan_vec();
+        pack_depth_pages_into(&largest_items, 0, 2048, &mut s.pack_sort, &mut s.pack_keep, &mut s.plan_pages_pool, &mut pages);
+        assert!(pages.len() <= MAX_POOLED_PLAN_PAGES);
+        s.recycle_plan(BlurAtlasPlan { pages });
+        if red {
+            assert!(pack_reduced_layout_into(&warm_red, 2048, &mut s.pack_sort, &mut s.pack_keep, &mut s.pack_tiles, out).is_some());
+        }
     };
-    assert!(warm_pages.len() <= MAX_POOLED_PLAN_PAGES);
-    warm_scratch.recycle_plan(BlurAtlasPlan { pages: warm_pages });
-    // Run warm-up passes so swapped `pack_sort`/`pack_keep` and recycled page shells settle.
-    for _ in 0..4 {
-        let mut pages = warm_scratch.take_plan_vec();
-        pack_depth_pages_into(
-            &largest_items,
-            0,
-            2048,
-            &mut warm_scratch.pack_sort,
-            &mut warm_scratch.pack_keep,
-            &mut warm_scratch.plan_pages_pool,
-            &mut pages,
-        );
-        warm_scratch.recycle_plan(BlurAtlasPlan { pages });
-        assert!(
-            pack_reduced_layout_into(
-                &warm_red,
-                2048,
-                &mut warm_scratch.pack_sort,
-                &mut warm_scratch.pack_keep,
-                &mut warm_scratch.pack_tiles,
-                &mut warm_red_out,
-            )
-            .is_some()
-        );
-    }
-    let baseline = warm_scratch.heap_bytes();
-    let plan_ptr = warm_scratch.recycled_plan_vec.as_ptr();
-    let red_ptr = warm_red_out.as_ptr();
-    let red_cap = warm_red_out.capacity();
+    run_warm(&mut warm_scratch, &mut warm_red_out, false);
+    for _ in 0..4 { run_warm(&mut warm_scratch, &mut warm_red_out, true); }
+    let (baseline, plan_ptr) = (warm_scratch.heap_bytes(), warm_scratch.recycled_plan_vec.as_ptr());
+    let (red_ptr, red_cap) = (warm_red_out.as_ptr(), warm_red_out.capacity());
     for _ in 0..32 {
-        let mut pages = warm_scratch.take_plan_vec();
-        pack_depth_pages_into(
-            &largest_items,
-            0,
-            2048,
-            &mut warm_scratch.pack_sort,
-            &mut warm_scratch.pack_keep,
-            &mut warm_scratch.plan_pages_pool,
-            &mut pages,
-        );
-        warm_scratch.recycle_plan(BlurAtlasPlan { pages });
-        assert!(
-            pack_reduced_layout_into(
-                &warm_red,
-                2048,
-                &mut warm_scratch.pack_sort,
-                &mut warm_scratch.pack_keep,
-                &mut warm_scratch.pack_tiles,
-                &mut warm_red_out,
-            )
-            .is_some()
-        );
-        assert_eq!(warm_scratch.heap_bytes(), baseline);
-        assert_eq!(warm_scratch.recycled_plan_vec.as_ptr(), plan_ptr);
+        run_warm(&mut warm_scratch, &mut warm_red_out, true);
+        assert_eq!((warm_scratch.heap_bytes(), warm_scratch.recycled_plan_vec.as_ptr()), (baseline, plan_ptr));
         assert_eq!((warm_red_out.as_ptr(), warm_red_out.capacity()), (red_ptr, red_cap));
     }
 }
@@ -788,6 +719,21 @@ fn page_view<'a>(sz: [u32; 2], cohort_layout: &'a [CohortSlotPlacement], occupie
     Depth0PageView { active_size: sz, tex_size: sz, cohort_layout, occupied_tiles }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn test_device() -> Option<rune_gpu::Device> {
+    let (opts, desc) = (rune_gpu::RequestAdapterOptions::default(), rune_gpu::DeviceDescriptor::default());
+    let inst = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    if let Ok(a) = rune_core::task::block_on(inst.request_adapter(&opts))
+        && let Ok((d, _)) = rune_core::task::block_on(a.request_device(&desc)) { return Some(d); }
+    #[cfg(feature = "test-gpu-noop")] {
+        let mut id = rune_gpu::InstanceDescriptor::new_without_display_handle();
+        (id.backends, id.backend_options.noop.enable) = (rune_gpu::Backends::NOOP, true);
+        let a = rune_core::task::block_on(rune_gpu::Instance::new(id).request_adapter(&opts)).ok()?;
+        rune_core::task::block_on(a.request_device(&desc)).ok().map(|(d, _)| d)
+    }
+    #[cfg(not(feature = "test-gpu-noop"))] { None }
+}
+
 #[test]
 fn cohort_reuse_matches_brute_force_and_caps_duplicate_node_ids() {
     let contains = |o: [i32; 4], i: [i32; 4]| {
@@ -908,6 +854,55 @@ fn cohort_reuse_matches_brute_force_and_caps_duplicate_node_ids() {
     assert!(try_reuse_depth0_cohort(1, |_| page_view([2048, 2048], &mix_p, &[]), &mix_a, &mix_c, 8192, &mut scratch, &mut pages));
     assert_eq!((pages[0].tiles.len(), pages[0].tiles[0].capture_rect, pages[0].tiles[128].capture_rect), (256, [0, 0, 52000, 100], [25600, 0, 120, 60]));
     scratch.recycle_plan(BlurAtlasPlan { pages });
+
+    // Repack fallback & full `plan_blur_atlas` stay non-quadratic for duplicate runs & dense overlaps.
+    let assert_all_packed = |packed: &[PackedPage], n: usize, expect_cohort: usize| {
+        let mut ids: Vec<usize> = packed.iter().flat_map(|p| p.tiles.iter().map(|t| {
+            assert_eq!((t.capture_rect, t.sub_offset, t.sub_size), ([4, 4, 60, 60], [0, 0], [60, 60]));
+            t.layer_index
+        })).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..n).collect::<Vec<_>>());
+        assert_eq!(packed.iter().map(|p| p.cohort_slots.len()).sum::<usize>(), expect_cohort);
+    };
+    let cap = MAX_DUPLICATE_NODE_ID_RUN;
+    for (act, coh, exp_cohort, max_scans) in [
+        (&ov_active[..], &ov_cohort[..], 0usize, 0usize),
+        (&ov_active[..1], &ov_cohort[..cap + 1], 0, 0),
+        (&ov_active[..cap], &ov_cohort[..cap], cap, cap * cap),
+        (&ov_active[..], &u_coh[..], 0, MAX_ACTIVE_SLOT_SCAN + 1),
+    ] {
+        let _ = take_slot_tree_scans();
+        let mut p = scratch.take_plan_vec();
+        pack_depth0_with_cohort_into(act, coh, act.len(), 8192, |_| [4, 4, 60, 60], &mut scratch, &mut p);
+        assert!(take_slot_tree_scans() <= max_scans);
+        assert_all_packed(&p, act.len(), exp_cohort);
+        scratch.recycle_plan(BlurAtlasPlan { pages: p });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(device) = test_device() {
+        use crate::{OFFSCREEN_FORMAT, Renderer, breaker::Feature};
+        let mut r = Renderer::new(&device, OFFSCREEN_FORMAT);
+        r.check_features(&device, |f| matches!(f, Feature::Isolation | Feature::LayerBlur));
+        assert!(r.layers.blur.is_some() && r.breakers.blur_atlas.working());
+        let fmt = r.layer_format();
+        for (layouts, coh, max_scans) in [(&ov_in[..], &ov_cohort[..], 0), (std::slice::from_ref(&u_ov), &u_coh[..], 2 * (MAX_ACTIVE_SLOT_SCAN + 1))] {
+            r.layers.blur_atlas.pages.clear();
+            for layout in layouts {
+                let mut pg = r.make_atlas_page(&device, 0, [64, 64], [64, 64], fmt, layout.len());
+                (pg.capture_valid, pg.cohort_layout) = (true, layout.clone());
+                r.layers.blur_atlas.pages.push(pg);
+            }
+            r.layers.blur_atlas.active_pages = layouts.len();
+            r.layers.plan = (0..256u32).map(|i| { let mut l = make_layer(Planned::Inline, 1.0); (l.begin, l.end, l.edges) = (i * 2, i * 2 + 2, [4.0, 4.0, 64.0, 64.0]); l }).collect();
+            r.set_presence_blur_cohort(coh);
+            let _ = take_slot_tree_scans();
+            let plan = r.plan_blur_atlas(true);
+            assert!(take_slot_tree_scans() <= max_scans);
+            assert_all_packed(&plan.pages, 256, 0);
+            assert!(r.layers.plan.iter().all(|l| l.blur_atlas));
+        }
+    }
 
     // Multiplicity branches: p_len=1/c_len=2, p_len=2/c_len=1, and p_len=2/c_len=2 (earliest slot wins).
     let one = [placed_slot(7, [0, 0, 40, 40], [0, 0])];
