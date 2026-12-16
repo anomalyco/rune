@@ -63,6 +63,8 @@ pub(super) struct View {
     pos: Cell<ScrollPos>,
     reported_dir: Cell<Option<rune::Direction>>,
     rect: Live<[f32; 4]>,
+    #[cfg(test)]
+    raw_rect: Cell<Option<[f32; 4]>>,
     dwell_live: Live<f32>,
     dwell_seq: Cell<u64>,
     dwell_running: Cell<bool>,
@@ -94,6 +96,8 @@ pub(super) fn view(key: &str) -> Rc<View> {
         pos: Cell::new(ScrollPos::default()),
         reported_dir: Cell::new(None),
         rect: Live::new([0.0; 4]),
+        #[cfg(test)]
+        raw_rect: Cell::new(None),
         dwell_live: Live::new(1.0),
         dwell_seq: Cell::new(0),
         dwell_running: Cell::new(false),
@@ -114,6 +118,10 @@ pub(super) fn watch(scroll: El, v: &Rc<View>) -> El {
 
 /// Where the strip's scroll viewport drew, `[x, y, w, h]` in window points.
 pub(super) fn rect(v: &View) -> [f32; 4] {
+    #[cfg(test)]
+    if let Some(raw) = v.raw_rect.get() {
+        return raw;
+    }
     v.rect.get()
 }
 
@@ -130,7 +138,7 @@ pub(super) fn reported_rtl(v: &View) -> Option<bool> {
 
 /// Logical distance along the strip's axis (from tab 0) corresponding to window `point`.
 pub(super) fn along_at_point(v: &View, point: [f32; 2], vertical: bool, rtl_x: bool) -> f32 {
-    let vp = v.rect.get();
+    let vp = rect(v);
     let a = usize::from(vertical);
     let local = if !vertical && rtl_x { vp[0] + vp[2] - point[0] } else { point[a] - vp[a] };
     local + offset(v, vertical)
@@ -208,7 +216,7 @@ pub(super) fn step(v: &View, key: &str, vertical: bool, d: &Drag, tx: &mut Tx) -
 }
 
 pub(super) fn step_point(v: &View, key: &str, vertical: bool, p: [f32; 2], drag_rtl: bool, tx: &mut Tx) -> bool {
-    let (at, [x, y, w, h]) = (v.pos.get(), v.rect.get());
+    let (at, [x, y, w, h]) = (v.pos.get(), rect(v));
     let a = usize::from(vertical);
     let (start, len, across, side) = if vertical { (y, h, p[0], (x, w)) } else { (x, w, p[1], (y, h)) };
     if !(p[0].is_finite()
@@ -251,7 +259,14 @@ pub(super) fn step_point(v: &View, key: &str, vertical: bool, p: [f32; 2], drag_
 #[cfg(test)]
 pub(super) fn seed_for_test(v: &View, pos: ScrollPos, rect: [f32; 4]) {
     v.pos.set(pos);
-    v.rect.set(rect);
+    if rect.into_iter().all(f32::is_finite) {
+        v.raw_rect.set(None);
+        v.rect.set(rect);
+    } else {
+        // `Live::set` ignores NaN and clamps ±inf to ±`f32::MAX`, so store non-finite rects out of
+        // band instead of letting a prior finite rect or clamped `f32::MAX` stand in.
+        v.raw_rect.set(Some(rect));
+    }
 }
 
 #[cfg(test)]

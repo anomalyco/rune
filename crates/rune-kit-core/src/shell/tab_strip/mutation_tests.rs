@@ -554,6 +554,8 @@ fn nan_pointer_deltas_and_negative_scroll_max_never_bypass_slop_or_panic() {
         ([5.0, 0.0], [f32::INFINITY, 0.0], [0.0, 0.0, 100.0, 40.0], [2.0, 20.0]),
         ([5.0, 0.0], [100.0, 0.0], [f32::NAN, 0.0, 100.0, 40.0], [2.0, 20.0]),
         ([5.0, 0.0], [100.0, 0.0], [0.0, 0.0, f32::INFINITY, 40.0], [2.0, 20.0]),
+        ([5.0, 0.0], [100.0, 0.0], [0.0, f32::NAN, 100.0, 40.0], [2.0, 20.0]),
+        ([5.0, 0.0], [100.0, 0.0], [0.0, 0.0, 100.0, f32::NEG_INFINITY], [2.0, 20.0]),
         ([5.0, 0.0], [100.0, 0.0], [0.0, 0.0, 100.0, 40.0], [f32::NAN, 20.0]),
         ([5.0, 0.0], [100.0, 0.0], [0.0, 0.0, 100.0, 40.0], [2.0, f32::NEG_INFINITY]),
     ] {
@@ -562,6 +564,16 @@ fn nan_pointer_deltas_and_negative_scroll_max_never_bypass_slop_or_panic() {
         auto_scroll::seed_for_test(&v, pos, rect);
         assert!(!auto_scroll::step_point(&v, "s", false, pt, false, &mut tx));
     }
+
+    auto_scroll::seed_for_test(&v, pos, [f32::NAN, 0.0, 100.0, 40.0]);
+    assert!(auto_scroll::rect(&v)[0].is_nan());
+    auto_scroll::seed_for_test(&v, pos, [0.0, 0.0, f32::INFINITY, 40.0]);
+    assert!(auto_scroll::rect(&v)[2].is_infinite() && auto_scroll::rect(&v)[2].is_sign_positive());
+    pos.offset = [5.0, 0.0];
+    pos.max = [100.0, 0.0];
+    auto_scroll::seed_for_test(&v, pos, [0.0, 0.0, 100.0, 40.0]);
+    assert_eq!(auto_scroll::rect(&v), [0.0, 0.0, 100.0, 40.0]);
+    assert!(auto_scroll::step_point(&v, "s", false, [2.0, 20.0], false, &mut tx));
 }
 
 #[test]

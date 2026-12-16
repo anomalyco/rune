@@ -347,4 +347,12 @@ fn code_editor_decorations_shift_across_ime_preedit_and_clear_when_masked_secure
     rt.update(|s, _| s.edit.set_revealed(true));
     rt.frame(1.0 / 60.0);
     assert_eq!(count_wavy_instances(&rt), 1, "revealed secure CodeEditor restores decorations in live paint");
+    assert!(
+        deco_fills(&rt.frame_snapshot(1.0 / 60.0).snapshot).is_empty(),
+        "revealed secure CodeEditor snapshot must stay redacted",
+    );
+
+    rt.update(|s, _| s.edit.set_revealed(false));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(count_wavy_instances(&rt), 0, "re-masking secure CodeEditor must clear mapped decorations");
 }

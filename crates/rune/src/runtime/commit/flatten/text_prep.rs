@@ -95,7 +95,7 @@ fn clear_live_text_conflict_cold(t: &mut crate::cold::SharedBox<TextSpec>, reaso
 fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
     // Rich links carry URLs and can expose them through hover, copy and tree children.
     let keep_revealed_deco = input.is_none() && t.cold.secure_revealed;
-    let keep_revealed_input_span_styles = input.is_some_and(|inp| !crate::runtime::hooks::input_prep_flags(inp).is_masked);
+    let keep_revealed_input = input.is_some_and(|inp| !crate::runtime::hooks::input_prep_flags(inp).is_masked);
     t.selectable = false;
     if let Some(cold) = t.cold.get_mut_if_some() {
         cold.text_indent = 0.0;
@@ -107,19 +107,24 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
             } else {
                 (Vec::new(), Vec::new())
             };
-            let span_styles = if keep_revealed_input_span_styles {
-                std::mem::take(&mut cold.rare.span_styles)
-                    .into_iter()
-                    .filter_map(|s| s.for_text_input())
-                    .collect()
+            let (span_styles, text_decorations) = if keep_revealed_input {
+                let rare = &mut *cold.rare;
+                (
+                    std::mem::take(&mut rare.span_styles)
+                        .into_iter()
+                        .filter_map(|s| s.for_text_input())
+                        .collect(),
+                    std::mem::take(&mut rare.text_decorations),
+                )
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             cold.clear_content_ranges(true);
             if let Some(rare) = cold.rare.get_mut_if_some() {
                 rare.strikes = strikes;
                 rare.highlights = highlights;
                 rare.span_styles = span_styles;
+                rare.text_decorations = text_decorations;
                 rare.trailing_last_line = None;
                 rare.hanging_indent = crate::text::HangingIndent::None;
                 rare.line_layouts.clear();
