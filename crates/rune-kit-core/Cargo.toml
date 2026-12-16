@@ -8,7 +8,7 @@ description = "Core implementation of generic, themable components for Rune (`Ki
 [dependencies]
 procwatch = { workspace = true }
 rune = { workspace = true }
-rune-core = { workspace = true, optional = true }
+rune-deflate = { workspace = true, default-features = false, optional = true }
 rune-headless = { workspace = true }
 # The built-in syntax highlighter: Desktop's own lexers (syntax).
 rune-highlights = { workspace = true, optional = true }
@@ -97,7 +97,7 @@ mermaid = ["markdown", "dep:rune-mermaid"]
 # background worker (native), or browser WebAssembly in a terminable Web Worker (`wasm32`).
 math = [
     "markdown",
-    "dep:rune-core",
+    "dep:rune-deflate",
     "dep:skrifa",
     "dep:rune-svg",
     "dep:wasmi",

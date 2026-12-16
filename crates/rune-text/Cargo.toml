@@ -60,7 +60,7 @@ embedded-fonts = ["text-full", "embedded-sans", "embedded-mono"]
 # as raw RFC 1951 DEFLATE streams (~0.57 MiB compressed vs ~1.19 MiB raw) and inflated lazily on
 # first use; on browser `wasm32`, cut-Inter faces are embedded and full Inter faces are fetched on
 # demand.
-embedded-sans = ["text-full"]
+embedded-sans = ["text-full", "dep:rune-deflate"]
 # Alias for `embedded-sans`.
 embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular (~152 KiB) as the default monospace font on browser `wasm32`.
@@ -107,6 +107,9 @@ zeroize = { workspace = true, optional = true }
 # Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`
 # links it unconditionally below for fetched WOFF2 web fonts.
 brotli-decompressor = { workspace = true, optional = true }
+# Optional on native and WASI targets (enabled by `embedded-sans`) for lazy inflation of bundled
+# Inter `.ttf.deflate` faces; browser `wasm32` embeds uncompressed cut-Inter faces instead.
+rune-deflate = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # Fetched web fonts on `wasm32` may arrive as WOFF2 (`platform::web::page_fonts`).
