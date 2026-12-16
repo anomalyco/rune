@@ -506,7 +506,7 @@ fn fs() -> @location(0) vec4<f32> {
         hlsl.source
     );
     assert!(
-        hlsl.source.contains("const float2 b = atan2(float2(1, 1), float2(0.5f, 0.5f));"),
+        hlsl.source.contains("const float2 b = atan2(float2(1, 1), float2(0.5, 0.5));"),
         "HLSL must infer `float2` for `let b = atan2(vec2(1, 1), vec2f(0.5, 0.5))`:\n{}",
         hlsl.source
     );
