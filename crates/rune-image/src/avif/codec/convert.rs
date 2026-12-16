@@ -1,16 +1,231 @@
+#![forbid(unsafe_code)]
+
 use std::ffi::c_int;
 
 use rav1d::include::dav1d::headers::{DAV1D_MC_IDENTITY, DAV1D_MC_UNKNOWN, Dav1dMatrixCoefficients};
 use rav1d::include::dav1d::picture::Dav1dPicture;
-use yuv::{YuvPlanarImage, YuvRange};
+// Only these two enum types remain across the untouched `picture.rs` boundary (Step A cutover);
+// all planar conversions below run on first-party safe Rust with zero `yuv` function calls.
+use yuv::{YuvRange, YuvStandardMatrix};
 
 use super::super::checked_rgba_bytes_with;
 use super::super::limits::too_large;
+use super::invalid;
 use super::picture::{
     Chroma, Matrix, picture_chroma, picture_matrix, picture_range, plane_u8, plane_u16, seq_hdr,
 };
-use super::{avif_err, invalid};
 use crate::{ImageError, ImageLimits};
+
+/// Fractional precision bits for the 8-bit fixed-point inverse YCbCr matrix (higher bit depths
+/// shift by `FIXED_SHIFT + (bpc - 8)` so coefficients keep >= 20 significant bits at every depth).
+const FIXED_SHIFT: u32 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Range {
+    Limited,
+    Full,
+}
+
+impl Range {
+    #[inline]
+    fn from_yuv(range: YuvRange) -> Self {
+        match range {
+            YuvRange::Limited => Self::Limited,
+            YuvRange::Full => Self::Full,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StandardMatrix {
+    Bt601,
+    Bt709,
+    Bt2020,
+    Smpte240,
+    Bt470_6,
+    Fcc,
+    Custom(f64, f64),
+}
+
+impl StandardMatrix {
+    #[inline]
+    fn from_yuv(matrix: YuvStandardMatrix) -> Self {
+        match matrix {
+            YuvStandardMatrix::Bt601 => Self::Bt601,
+            YuvStandardMatrix::Bt709 => Self::Bt709,
+            YuvStandardMatrix::Bt2020 => Self::Bt2020,
+            YuvStandardMatrix::Smpte240 => Self::Smpte240,
+            YuvStandardMatrix::Bt470_6 => Self::Bt470_6,
+            YuvStandardMatrix::Fcc => Self::Fcc,
+            YuvStandardMatrix::Custom(kr, kb) => Self::Custom(f64::from(kr), f64::from(kb)),
+        }
+    }
+
+    #[inline]
+    fn kr_kb(self) -> (f64, f64) {
+        match self {
+            Self::Bt601 => (0.299, 0.114),
+            Self::Bt709 => (0.2126, 0.0722),
+            Self::Bt2020 => (0.2627, 0.0593),
+            Self::Smpte240 => (0.212, 0.087),
+            Self::Bt470_6 => (0.2220, 0.0713),
+            Self::Fcc => (0.30, 0.11),
+            Self::Custom(kr, kb) => (kr, kb),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ColorMatrix {
+    Identity,
+    YCgCo,
+    Standard(StandardMatrix),
+}
+
+impl ColorMatrix {
+    #[inline]
+    fn from_picture(matrix: Matrix) -> Self {
+        match matrix {
+            Matrix::Identity => Self::Identity,
+            Matrix::YCgCo => Self::YCgCo,
+            Matrix::Standard(m) => Self::Standard(StandardMatrix::from_yuv(m)),
+        }
+    }
+}
+
+trait Sample: Copy {
+    const MAX_BPC: u32;
+    fn to_i32(self) -> i32;
+}
+
+impl Sample for u8 {
+    const MAX_BPC: u32 = 8;
+    #[inline]
+    fn to_i32(self) -> i32 { i32::from(self) }
+}
+
+impl Sample for u16 {
+    const MAX_BPC: u32 = 16;
+    #[inline]
+    fn to_i32(self) -> i32 { i32::from(self) }
+}
+
+#[derive(Clone, Copy)]
+struct Plane<'a, T> {
+    data: &'a [T],
+    stride: usize,
+}
+
+impl<'a, T> Plane<'a, T> {
+    #[inline]
+    fn new(data: &'a [T], stride: usize) -> Self { Self { data, stride } }
+
+    fn validate(self, w: usize, h: usize) -> Result<(), ImageError> {
+        if w == 0 || h == 0 || self.stride < w {
+            return Err(invalid("invalid plane dimensions"));
+        }
+        let needed = (h - 1).checked_mul(self.stride).and_then(|n| n.checked_add(w)).ok_or_else(too_large)?;
+        if self.data.len() < needed {
+            return Err(invalid("plane buffer is smaller than image dimensions"));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn row(self, y: usize, w: usize) -> &'a [T] {
+        let start = y * self.stride;
+        &self.data[start..start + w]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct YuvPlanes<'a, T> {
+    y: Plane<'a, T>,
+    u: Plane<'a, T>,
+    v: Plane<'a, T>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RangeParams {
+    y_bias: i32,
+    c_bias: i32,
+    y_span: i32,
+    c_span: i32,
+}
+
+impl RangeParams {
+    #[inline]
+    fn new(bpc: u32, range: Range) -> Self {
+        let shift = bpc - 8;
+        let c_bias = 1i32 << (bpc - 1);
+        match range {
+            Range::Full => {
+                let span = (1i32 << bpc) - 1;
+                Self { y_bias: 0, c_bias, y_span: span, c_span: span }
+            }
+            Range::Limited => Self { y_bias: 16 << shift, c_bias, y_span: 219 << shift, c_span: 224 << shift },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct YcbcrTransform {
+    y_bias: i64,
+    c_bias: i64,
+    y_coef: i64,
+    cr_r: i64,
+    cb_b: i64,
+    cr_g: i64,
+    cb_g: i64,
+    shift: u32,
+    round: i64,
+}
+
+impl YcbcrTransform {
+    fn new(matrix: StandardMatrix, bpc: u32, range: Range) -> Result<Self, ImageError> {
+        let (kr, kb) = matrix.kr_kb();
+        let kg = 1.0 - kr - kb;
+        if !kr.is_finite() || !kb.is_finite() || !kg.is_finite() || kg.abs() < 1e-6 {
+            return Err(invalid("invalid YCbCr matrix coefficients"));
+        }
+        let params = RangeParams::new(bpc, range);
+        let shift = FIXED_SHIFT + (bpc - 8);
+        let scale = f64::from(1u32 << shift);
+        let y_scale = 255.0 / f64::from(params.y_span) * scale;
+        let c_scale = 255.0 / f64::from(params.c_span) * scale;
+
+        let to_fixed = |v: f64| -> Result<i64, ImageError> {
+            // Keep `coef * (sample - bias)` (magnitude <= 65_535) far below `i64::MAX`.
+            if !v.is_finite() || v.abs() > 1e12 {
+                return Err(invalid("YCbCr matrix coefficient out of range"));
+            }
+            Ok(v.round() as i64)
+        };
+
+        Ok(Self {
+            y_bias: i64::from(params.y_bias),
+            c_bias: i64::from(params.c_bias),
+            y_coef: to_fixed(y_scale)?,
+            cr_r: to_fixed(2.0 * (1.0 - kr) * c_scale)?,
+            cb_b: to_fixed(2.0 * (1.0 - kb) * c_scale)?,
+            cr_g: to_fixed(2.0 * (1.0 - kr) * kr / kg * c_scale)?,
+            cb_g: to_fixed(2.0 * (1.0 - kb) * kb / kg * c_scale)?,
+            shift,
+            round: 1i64 << (shift - 1),
+        })
+    }
+
+    #[inline]
+    fn pixel(self, y: i32, u: i32, v: i32) -> [u8; 4] {
+        let ys = (i64::from(y) - self.y_bias) * self.y_coef;
+        let cb = i64::from(u) - self.c_bias;
+        let cr = i64::from(v) - self.c_bias;
+        let r = ((ys + self.cr_r * cr + self.round) >> self.shift).clamp(0, 255) as u8;
+        let g = ((ys - self.cr_g * cr - self.cb_g * cb + self.round) >> self.shift).clamp(0, 255) as u8;
+        let b = ((ys + self.cb_b * cb + self.round) >> self.shift).clamp(0, 255) as u8;
+        [r, g, b, 255]
+    }
+}
 
 pub(super) fn picture_to_rgba(pic: &Dav1dPicture, limits: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
     let (Ok(w), Ok(h)) = (usize::try_from(pic.p.w), usize::try_from(pic.p.h)) else {
@@ -22,7 +237,7 @@ pub(super) fn picture_to_rgba(pic: &Dav1dPicture, limits: ImageLimits) -> Result
         8 | 10 | 12 | 16 => pic.p.bpc as u32,
         _ => return Err(invalid("unsupported bit depth")),
     };
-    let range = picture_range(pic);
+    let range = Range::from_yuv(picture_range(pic));
 
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(byte_len).map_err(|_| too_large())?;
@@ -30,232 +245,189 @@ pub(super) fn picture_to_rgba(pic: &Dav1dPicture, limits: ImageLimits) -> Result
 
     match (chroma, bpc) {
         (Chroma::Mono, 8) => {
-            let (y, stride) = plane_u8(pic, 0, w, h, chroma)?;
-            write_mono8(y, stride, w, h, range, &mut pixels);
+            let (y, ys) = plane_u8(pic, 0, w, h, chroma)?;
+            convert_mono(Plane::new(y, ys), w, h, 8, range, &mut pixels)?;
         }
         (Chroma::Mono, _) => {
-            let (y, stride) = plane_u16(pic, 0, w, h, chroma)?;
-            write_mono16(&y, stride, w, h, bpc, range, &mut pixels);
+            let (y, ys) = plane_u16(pic, 0, w, h, chroma)?;
+            convert_mono(Plane::new(&y, ys), w, h, bpc, range, &mut pixels)?;
         }
         (_, 8) => {
-            let matrix = picture_matrix(pic)?;
-            convert_yuv8(pic, w32, h32, chroma, matrix, range, &mut pixels)?;
+            let matrix = ColorMatrix::from_picture(picture_matrix(pic)?);
+            let (y, ys) = plane_u8(pic, 0, w, h, chroma)?;
+            let (u, us) = plane_u8(pic, 1, w, h, chroma)?;
+            let (v, vs) = plane_u8(pic, 2, w, h, chroma)?;
+            let planes = YuvPlanes { y: Plane::new(y, ys), u: Plane::new(u, us), v: Plane::new(v, vs) };
+            convert_color(planes, w, h, 8, chroma, matrix, range, &mut pixels)?;
         }
         (_, _) => {
-            let matrix = picture_matrix(pic)?;
-            convert_yuv16(pic, w32, h32, bpc, chroma, matrix, range, &mut pixels)?;
+            let matrix = ColorMatrix::from_picture(picture_matrix(pic)?);
+            let (y, ys) = plane_u16(pic, 0, w, h, chroma)?;
+            let (u, us) = plane_u16(pic, 1, w, h, chroma)?;
+            let (v, vs) = plane_u16(pic, 2, w, h, chroma)?;
+            let planes = YuvPlanes { y: Plane::new(&y, ys), u: Plane::new(&u, us), v: Plane::new(&v, vs) };
+            convert_color(planes, w, h, bpc, chroma, matrix, range, &mut pixels)?;
         }
     }
     Ok((w32, h32, pixels))
 }
 
-fn convert_yuv8(
-    pic: &Dav1dPicture,
-    w: u32,
-    h: u32,
-    chroma: Chroma,
-    matrix: Matrix,
-    range: YuvRange,
-    pixels: &mut [u8],
-) -> Result<(), ImageError> {
-    let (y, ys) = plane_u8(pic, 0, w as usize, h as usize, chroma)?;
-    let (u, us) = plane_u8(pic, 1, w as usize, h as usize, chroma)?;
-    let (v, vs) = plane_u8(pic, 2, w as usize, h as usize, chroma)?;
-    let planar = YuvPlanarImage {
-        y_plane: y,
-        y_stride: u32::try_from(ys).map_err(|_| too_large())?,
-        u_plane: u,
-        u_stride: u32::try_from(us).map_err(|_| too_large())?,
-        v_plane: v,
-        v_stride: u32::try_from(vs).map_err(|_| too_large())?,
-        width: w,
-        height: h,
-    };
-    let dst_stride = w.checked_mul(4).ok_or_else(too_large)?;
-    let res = match (matrix, chroma) {
-        (Matrix::Identity, Chroma::Cs444) => yuv::gbr_to_rgba(&planar, pixels, dst_stride, range),
-        (Matrix::Identity, _) => return Err(invalid("identity matrix requires 4:4:4 sampling")),
-        (Matrix::YCgCo, Chroma::Cs444) => yuv::ycgco444_to_rgba(&planar, pixels, dst_stride, range),
-        (Matrix::YCgCo, Chroma::Cs422) => yuv::ycgco422_to_rgba(&planar, pixels, dst_stride, range),
-        (Matrix::YCgCo, Chroma::Cs420) => yuv::ycgco420_to_rgba(&planar, pixels, dst_stride, range),
-        (Matrix::Standard(m), Chroma::Cs444) => yuv::yuv444_to_rgba(&planar, pixels, dst_stride, range, m),
-        (Matrix::Standard(m), Chroma::Cs422) => yuv::yuv422_to_rgba(&planar, pixels, dst_stride, range, m),
-        (Matrix::Standard(m), Chroma::Cs420) => yuv::yuv420_to_rgba(&planar, pixels, dst_stride, range, m),
-        (_, Chroma::Mono) => return Err(invalid("monochrome in color conversion")),
-    };
-    res.map_err(|e| avif_err(&e))
+fn validate_bpc<T: Sample>(bpc: u32) -> Result<(), ImageError> {
+    if matches!(bpc, 8 | 10 | 12 | 16) && bpc <= T::MAX_BPC {
+        Ok(())
+    } else {
+        Err(invalid("unsupported bit depth"))
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn convert_yuv16(
-    pic: &Dav1dPicture,
-    w: u32,
-    h: u32,
-    bpc: u32,
-    chroma: Chroma,
-    matrix: Matrix,
-    range: YuvRange,
-    pixels: &mut [u8],
-) -> Result<(), ImageError> {
-    let (y, ys) = plane_u16(pic, 0, w as usize, h as usize, chroma)?;
-    let (u, us) = plane_u16(pic, 1, w as usize, h as usize, chroma)?;
-    let (v, vs) = plane_u16(pic, 2, w as usize, h as usize, chroma)?;
-
-    if matches!(matrix, Matrix::Identity) {
-        if chroma != Chroma::Cs444 {
-            return Err(invalid("identity matrix requires 4:4:4 sampling"));
-        }
-        write_gbr16(&y, ys, &u, us, &v, vs, w as usize, h as usize, bpc, range, pixels);
-        return Ok(());
+fn validate_dst(w: usize, h: usize, pixels: &[u8]) -> Result<(), ImageError> {
+    if w == 0 || h == 0 {
+        return Err(invalid("invalid plane dimensions"));
     }
-
-    if matches!(matrix, Matrix::YCgCo) {
-        return convert_ycgco16(&y, ys, &u, us, &v, vs, w, h, bpc, chroma, range, pixels);
-    }
-
-    let Matrix::Standard(m) = matrix else { unreachable!() };
-    let planar = YuvPlanarImage {
-        y_plane: &y,
-        y_stride: u32::try_from(ys).map_err(|_| too_large())?,
-        u_plane: &u,
-        u_stride: u32::try_from(us).map_err(|_| too_large())?,
-        v_plane: &v,
-        v_stride: u32::try_from(vs).map_err(|_| too_large())?,
-        width: w,
-        height: h,
-    };
-    let dst_stride = w.checked_mul(4).ok_or_else(too_large)?;
-    let res = match (bpc, chroma) {
-        (10, Chroma::Cs444) => yuv::i410_to_rgba(&planar, pixels, dst_stride, range, m),
-        (10, Chroma::Cs422) => yuv::i210_to_rgba(&planar, pixels, dst_stride, range, m),
-        (10, Chroma::Cs420) => yuv::i010_to_rgba(&planar, pixels, dst_stride, range, m),
-        (12, Chroma::Cs444) => yuv::i412_to_rgba(&planar, pixels, dst_stride, range, m),
-        (12, Chroma::Cs422) => yuv::i212_to_rgba(&planar, pixels, dst_stride, range, m),
-        (12, Chroma::Cs420) => yuv::i012_to_rgba(&planar, pixels, dst_stride, range, m),
-        _ => return Err(invalid("unsupported bit depth for YUV conversion")),
-    };
-    res.map_err(|e| avif_err(&e))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn convert_ycgco16(
-    y: &[u16],
-    ys: usize,
-    u: &[u16],
-    us: usize,
-    v: &[u16],
-    vs: usize,
-    w: u32,
-    h: u32,
-    bpc: u32,
-    chroma: Chroma,
-    range: YuvRange,
-    pixels: &mut [u8],
-) -> Result<(), ImageError> {
-    if bpc != 10 && bpc != 12 {
-        return Err(invalid("unsupported YCgCo bit depth"));
-    }
-    let w_usize = w as usize;
-    let h_usize = h as usize;
-    let strip_rows = if chroma == Chroma::Cs420 { 2usize } else { 1usize };
-    let strip_elems = strip_rows.checked_mul(w_usize).and_then(|n| n.checked_mul(4)).ok_or_else(too_large)?;
-    let mut strip = Vec::new();
-    strip.try_reserve_exact(strip_elems).map_err(|_| too_large())?;
-    strip.resize(strip_elems, 0u16);
-    let dst_stride = w.checked_mul(4).ok_or_else(too_large)?;
-    let ys32 = u32::try_from(ys).map_err(|_| too_large())?;
-    let us32 = u32::try_from(us).map_err(|_| too_large())?;
-    let vs32 = u32::try_from(vs).map_err(|_| too_large())?;
-    let max_val = (1u32 << bpc) - 1;
-
-    let mut row = 0usize;
-    while row < h_usize {
-        let rows_here = (h_usize - row).min(strip_rows);
-        let c_row = if chroma == Chroma::Cs420 { row / 2 } else { row };
-        let c_rows = if chroma == Chroma::Cs420 { 1usize } else { rows_here };
-        let planar = YuvPlanarImage {
-            y_plane: &y[row * ys..(row + rows_here) * ys],
-            y_stride: ys32,
-            u_plane: &u[c_row * us..(c_row + c_rows) * us],
-            u_stride: us32,
-            v_plane: &v[c_row * vs..(c_row + c_rows) * vs],
-            v_stride: vs32,
-            width: w,
-            height: rows_here as u32,
-        };
-        let out_u16 = &mut strip[..rows_here * w_usize * 4];
-        let res = match (bpc, chroma) {
-            (10, Chroma::Cs444) => yuv::icgc410_to_rgba10(&planar, out_u16, dst_stride, range),
-            (10, Chroma::Cs422) => yuv::icgc210_to_rgba10(&planar, out_u16, dst_stride, range),
-            (10, Chroma::Cs420) => yuv::icgc010_to_rgba10(&planar, out_u16, dst_stride, range),
-            (12, Chroma::Cs444) => yuv::icgc412_to_rgba12(&planar, out_u16, dst_stride, range),
-            (12, Chroma::Cs422) => yuv::icgc212_to_rgba12(&planar, out_u16, dst_stride, range),
-            (12, Chroma::Cs420) => yuv::icgc012_to_rgba12(&planar, out_u16, dst_stride, range),
-            _ => unreachable!(),
-        };
-        res.map_err(|e| avif_err(&e))?;
-
-        let dst_row = &mut pixels[row * w_usize * 4..(row + rows_here) * w_usize * 4];
-        for (src, dst) in out_u16.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0) {
-            dst[0] = ((u32::from(src[0]).min(max_val) * 255 + max_val / 2) / max_val) as u8;
-            dst[1] = ((u32::from(src[1]).min(max_val) * 255 + max_val / 2) / max_val) as u8;
-            dst[2] = ((u32::from(src[2]).min(max_val) * 255 + max_val / 2) / max_val) as u8;
-            dst[3] = 255;
-        }
-        row += rows_here;
+    let needed = w.checked_mul(h).and_then(|n| n.checked_mul(4)).ok_or_else(too_large)?;
+    if pixels.len() < needed {
+        return Err(invalid("destination RGBA buffer is too small"));
     }
     Ok(())
 }
 
-fn write_mono8(y: &[u8], stride: usize, w: usize, h: usize, range: YuvRange, pixels: &mut [u8]) {
-    for row in 0..h {
-        let src = &y[row * stride..row * stride + w];
-        let dst = &mut pixels[row * w * 4..(row + 1) * w * 4];
-        for (&v, px) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
-            let g = sample_to_u8(u16::from(v), 8, range);
-            *px = [g, g, g, 255];
-        }
+#[inline]
+fn chroma_dims(w: usize, h: usize, chroma: Chroma) -> (usize, usize) {
+    match chroma {
+        Chroma::Mono | Chroma::Cs444 => (w, h),
+        Chroma::Cs422 => (w.div_ceil(2), h),
+        Chroma::Cs420 => (w.div_ceil(2), h.div_ceil(2)),
     }
 }
 
-fn write_mono16(y: &[u16], stride: usize, w: usize, h: usize, bpc: u32, range: YuvRange, pixels: &mut [u8]) {
-    for row in 0..h {
-        let src = &y[row * stride..row * stride + w];
-        let dst = &mut pixels[row * w * 4..(row + 1) * w * 4];
-        for (&v, px) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
-            let g = sample_to_u8(v, bpc, range);
-            *px = [g, g, g, 255];
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_gbr16(
-    g_plane: &[u16],
-    gs: usize,
-    b_plane: &[u16],
-    bs: usize,
-    r_plane: &[u16],
-    rs: usize,
+fn convert_mono<T: Sample>(
+    y_plane: Plane<'_, T>,
     w: usize,
     h: usize,
     bpc: u32,
-    range: YuvRange,
+    range: Range,
     pixels: &mut [u8],
-) {
+) -> Result<(), ImageError> {
+    validate_bpc::<T>(bpc)?;
+    validate_dst(w, h, pixels)?;
+    y_plane.validate(w, h)?;
+    let params = RangeParams::new(bpc, range);
+    let row_bytes = w * 4;
     for row in 0..h {
-        let g_row = &g_plane[row * gs..row * gs + w];
-        let b_row = &b_plane[row * bs..row * bs + w];
-        let r_row = &r_plane[row * rs..row * rs + w];
-        let dst = &mut pixels[row * w * 4..(row + 1) * w * 4];
-        for x in 0..w {
-            let off = x * 4;
-            dst[off] = sample_to_u8(r_row[x], bpc, range);
-            dst[off + 1] = sample_to_u8(g_row[x], bpc, range);
-            dst[off + 2] = sample_to_u8(b_row[x], bpc, range);
-            dst[off + 3] = 255;
+        let src = y_plane.row(row, w);
+        let dst = &mut pixels[row * row_bytes..(row + 1) * row_bytes];
+        for (&v, px) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+            let g = scale_clamped_to_u8(v.to_i32() - params.y_bias, params.y_span);
+            *px = [g, g, g, 255];
         }
     }
+    Ok(())
+}
+
+fn convert_color<T: Sample>(
+    planes: YuvPlanes<'_, T>,
+    w: usize,
+    h: usize,
+    bpc: u32,
+    chroma: Chroma,
+    matrix: ColorMatrix,
+    range: Range,
+    pixels: &mut [u8],
+) -> Result<(), ImageError> {
+    validate_bpc::<T>(bpc)?;
+    if chroma == Chroma::Mono {
+        return Err(invalid("monochrome in color conversion"));
+    }
+    if matches!(matrix, ColorMatrix::Identity) && chroma != Chroma::Cs444 {
+        return Err(invalid("identity matrix requires 4:4:4 sampling"));
+    }
+    validate_dst(w, h, pixels)?;
+    planes.y.validate(w, h)?;
+    let (cw, ch) = chroma_dims(w, h, chroma);
+    planes.u.validate(cw, ch)?;
+    planes.v.validate(cw, ch)?;
+
+    match matrix {
+        ColorMatrix::Identity => write_gbr(planes, w, h, RangeParams::new(bpc, range), pixels),
+        ColorMatrix::YCgCo => {
+            let params = RangeParams::new(bpc, range);
+            write_sampled(planes, w, h, cw, chroma, pixels, |y, u, v| ycgco_pixel(y, u, v, params));
+        }
+        ColorMatrix::Standard(m) => {
+            let transform = YcbcrTransform::new(m, bpc, range)?;
+            write_sampled(planes, w, h, cw, chroma, pixels, |y, u, v| transform.pixel(y, u, v));
+        }
+    }
+    Ok(())
+}
+
+fn write_sampled<T: Sample, F: Fn(i32, i32, i32) -> [u8; 4]>(
+    planes: YuvPlanes<'_, T>,
+    w: usize,
+    h: usize,
+    cw: usize,
+    chroma: Chroma,
+    pixels: &mut [u8],
+    pixel: F,
+) {
+    let row_bytes = w * 4;
+    let y_shift = usize::from(chroma == Chroma::Cs420);
+    let halve_x = chroma != Chroma::Cs444;
+    for row in 0..h {
+        let y_row = planes.y.row(row, w);
+        let c_row = row >> y_shift;
+        let u_row = planes.u.row(c_row, cw);
+        let v_row = planes.v.row(c_row, cw);
+        let out = pixels[row * row_bytes..(row + 1) * row_bytes].as_chunks_mut::<4>().0;
+        if halve_x {
+            let pairs = w / 2;
+            for cx in 0..pairs {
+                let (u, v, x) = (u_row[cx].to_i32(), v_row[cx].to_i32(), cx * 2);
+                out[x] = pixel(y_row[x].to_i32(), u, v);
+                out[x + 1] = pixel(y_row[x + 1].to_i32(), u, v);
+            }
+            if w % 2 != 0 {
+                let x = pairs * 2;
+                out[x] = pixel(y_row[x].to_i32(), u_row[pairs].to_i32(), v_row[pairs].to_i32());
+            }
+        } else {
+            for x in 0..w {
+                out[x] = pixel(y_row[x].to_i32(), u_row[x].to_i32(), v_row[x].to_i32());
+            }
+        }
+    }
+}
+
+fn write_gbr<T: Sample>(planes: YuvPlanes<'_, T>, w: usize, h: usize, params: RangeParams, pixels: &mut [u8]) {
+    let row_bytes = w * 4;
+    for row in 0..h {
+        // AV1 / H.273 Identity order: plane 0 = G, plane 1 = B, plane 2 = R.
+        let g_row = planes.y.row(row, w);
+        let b_row = planes.u.row(row, w);
+        let r_row = planes.v.row(row, w);
+        let out = pixels[row * row_bytes..(row + 1) * row_bytes].as_chunks_mut::<4>().0;
+        for x in 0..w {
+            out[x] = [
+                scale_clamped_to_u8(r_row[x].to_i32() - params.y_bias, params.y_span),
+                scale_clamped_to_u8(g_row[x].to_i32() - params.y_bias, params.y_span),
+                scale_clamped_to_u8(b_row[x].to_i32() - params.y_bias, params.y_span),
+                255,
+            ];
+        }
+    }
+}
+
+/// Inverse YCgCo to RGBA8; range expansion applies after the transform, matching `yuv` 0.8.
+#[inline]
+fn ycgco_pixel(y: i32, u: i32, v: i32, params: RangeParams) -> [u8; 4] {
+    let (yv, cg, co) = (y - params.y_bias, u - params.c_bias, v - params.c_bias);
+    let t = yv - cg;
+    [
+        scale_clamped_to_u8(t + co, params.y_span),
+        scale_clamped_to_u8(yv + cg, params.y_span),
+        scale_clamped_to_u8(t - co, params.y_span),
+        255,
+    ]
 }
 
 pub(super) fn apply_alpha(
@@ -281,42 +453,282 @@ pub(super) fn apply_alpha(
         8 | 10 | 12 | 16 => alpha.p.bpc as u32,
         _ => return Err(invalid("unsupported alpha bit depth")),
     };
-    let range = picture_range(alpha);
+    let range = Range::from_yuv(picture_range(alpha));
     let (w_usize, h_usize) = (w as usize, h as usize);
+    validate_dst(w_usize, h_usize, pixels)?;
     if bpc == 8 {
         let (y, stride) = plane_u8(alpha, 0, w_usize, h_usize, chroma)?;
-        for row in 0..h_usize {
-            let src = &y[row * stride..row * stride + w_usize];
-            let dst = &mut pixels[row * w_usize * 4..(row + 1) * w_usize * 4];
-            for (&a, px) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
-                px[3] = sample_to_u8(u16::from(a), 8, range);
-            }
-            if premultiplied {
-                super::super::unpremultiply_row(dst);
-            }
-        }
+        write_alpha_plane(Plane::new(y, stride), w_usize, h_usize, 8, range, pixels, premultiplied)
     } else {
         let (y, stride) = plane_u16(alpha, 0, w_usize, h_usize, chroma)?;
-        for row in 0..h_usize {
-            let src = &y[row * stride..row * stride + w_usize];
-            let dst = &mut pixels[row * w_usize * 4..(row + 1) * w_usize * 4];
-            for (&a, px) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
-                px[3] = sample_to_u8(a, bpc, range);
-            }
-            if premultiplied {
-                super::super::unpremultiply_row(dst);
-            }
+        write_alpha_plane(Plane::new(&y, stride), w_usize, h_usize, bpc, range, pixels, premultiplied)
+    }
+}
+
+fn write_alpha_plane<T: Sample>(
+    plane: Plane<'_, T>,
+    w: usize,
+    h: usize,
+    bpc: u32,
+    range: Range,
+    pixels: &mut [u8],
+    premultiplied: bool,
+) -> Result<(), ImageError> {
+    validate_bpc::<T>(bpc)?;
+    plane.validate(w, h)?;
+    let params = RangeParams::new(bpc, range);
+    let row_bytes = w * 4;
+    for row in 0..h {
+        let src = plane.row(row, w);
+        let dst = &mut pixels[row * row_bytes..(row + 1) * row_bytes];
+        for (&a, px) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+            px[3] = scale_clamped_to_u8(a.to_i32() - params.y_bias, params.y_span);
+        }
+        if premultiplied {
+            super::super::unpremultiply_row(dst);
         }
     }
     Ok(())
 }
 
 #[inline]
-fn sample_to_u8(v: u16, bpc: u32, range: YuvRange) -> u8 {
-    let (min, span) = match range {
-        YuvRange::Full => (0u32, (1u32 << bpc) - 1),
-        YuvRange::Limited => (16u32 << (bpc - 8), 219u32 << (bpc - 8)),
-    };
-    let clamped = u32::from(v).saturating_sub(min).min(span);
-    ((clamped * 255 + span / 2) / span) as u8
+fn scale_clamped_to_u8(val: i32, span: i32) -> u8 {
+    let clamped = val.clamp(0, span) as u32;
+    let span_u = span as u32;
+    ((clamped * 255 + span_u / 2) / span_u) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_packed(
+        y: &[u16],
+        u: &[u16],
+        v: &[u16],
+        w: usize,
+        h: usize,
+        bpc: u32,
+        chroma: Chroma,
+        matrix: ColorMatrix,
+        range: Range,
+    ) -> Vec<u8> {
+        let (cw, _) = chroma_dims(w, h, chroma);
+        let mut out = vec![0u8; w * h * 4];
+        if bpc == 8 {
+            let y8: Vec<u8> = y.iter().map(|&s| s as u8).collect();
+            let u8p: Vec<u8> = u.iter().map(|&s| s as u8).collect();
+            let v8p: Vec<u8> = v.iter().map(|&s| s as u8).collect();
+            let planes = YuvPlanes { y: Plane::new(&y8, w), u: Plane::new(&u8p, cw), v: Plane::new(&v8p, cw) };
+            convert_color(planes, w, h, 8, chroma, matrix, range, &mut out).unwrap();
+        } else {
+            let planes = YuvPlanes { y: Plane::new(y, w), u: Plane::new(u, cw), v: Plane::new(v, cw) };
+            convert_color(planes, w, h, bpc, chroma, matrix, range, &mut out).unwrap();
+        }
+        out
+    }
+
+    fn encode_ycbcr(rgb: [f64; 3], matrix: StandardMatrix, bpc: u32, range: Range) -> [u16; 3] {
+        let (kr, kb) = matrix.kr_kb();
+        let kg = 1.0 - kr - kb;
+        let [r, g, b] = rgb;
+        let y = kr * r + kg * g + kb * b;
+        let cb = (b - y) / (2.0 * (1.0 - kb));
+        let cr = (r - y) / (2.0 * (1.0 - kr));
+        let p = RangeParams::new(bpc, range);
+        let max = f64::from((1u32 << bpc) - 1);
+        let q = |v: f64| v.round().clamp(0.0, max) as u16;
+        [
+            q(f64::from(p.y_bias) + y * f64::from(p.y_span)),
+            q(f64::from(p.c_bias) + cb * f64::from(p.c_span)),
+            q(f64::from(p.c_bias) + cr * f64::from(p.c_span)),
+        ]
+    }
+
+    fn encode_ycgco(rgb: [f64; 3], bpc: u32, range: Range) -> [u16; 3] {
+        let p = RangeParams::new(bpc, range);
+        let [r, g, b] = rgb.map(|c| c * f64::from(p.y_span));
+        let max = f64::from((1u32 << bpc) - 1);
+        let q = |v: f64| v.round().clamp(0.0, max) as u16;
+        [
+            q(f64::from(p.y_bias) + 0.25 * r + 0.5 * g + 0.25 * b),
+            q(f64::from(p.c_bias) - 0.25 * r + 0.5 * g - 0.25 * b),
+            q(f64::from(p.c_bias) + 0.5 * r - 0.5 * b),
+        ]
+    }
+
+    #[test]
+    fn standard_matrices_roundtrip_primaries_across_depths_and_ranges() {
+        let matrices = [
+            StandardMatrix::Bt601,
+            StandardMatrix::Bt709,
+            StandardMatrix::Bt2020,
+            StandardMatrix::Fcc,
+            StandardMatrix::Smpte240,
+            StandardMatrix::Bt470_6,
+        ];
+        let colors: [(&str, [f64; 3], [u8; 3], bool); 9] = [
+            ("black", [0.0, 0.0, 0.0], [0, 0, 0], true),
+            ("white", [1.0, 1.0, 1.0], [255, 255, 255], true),
+            ("red", [1.0, 0.0, 0.0], [255, 0, 0], false),
+            ("green", [0.0, 1.0, 0.0], [0, 255, 0], false),
+            ("blue", [0.0, 0.0, 1.0], [0, 0, 255], false),
+            ("cyan", [0.0, 1.0, 1.0], [0, 255, 255], false),
+            ("magenta", [1.0, 0.0, 1.0], [255, 0, 255], false),
+            ("yellow", [1.0, 1.0, 0.0], [255, 255, 0], false),
+            ("midgray", [0.5, 0.5, 0.5], [128, 128, 128], false),
+        ];
+        let samplings = [(Chroma::Cs444, "444"), (Chroma::Cs422, "422"), (Chroma::Cs420, "420")];
+        for matrix in matrices {
+            for range in [Range::Limited, Range::Full] {
+                for bpc in [8u32, 10, 12, 16] {
+                    for (chroma, cname) in samplings {
+                        let (cw, ch) = chroma_dims(3, 3, chroma);
+                        for (label, rgb, exp, exact) in colors {
+                            let [y, u, v] = encode_ycbcr(rgb, matrix, bpc, range);
+                            let (up, vp) = (vec![u; cw * ch], vec![v; cw * ch]);
+                            let out = run_packed(&[y; 9], &up, &vp, 3, 3, bpc, chroma, ColorMatrix::Standard(matrix), range);
+                            let tol = u8::from(!exact);
+                            for px in out.as_chunks::<4>().0 {
+                                assert_eq!(px[3], 255);
+                                for c in 0..3 {
+                                    assert!(
+                                        px[c].abs_diff(exp[c]) <= tol,
+                                        "{matrix:?} {range:?} {bpc}b {cname} {label}: got {px:?}, want {exp:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matrices_produce_distinct_outputs_for_same_chroma() {
+        let greens = [StandardMatrix::Bt601, StandardMatrix::Bt709, StandardMatrix::Bt2020].map(|m| {
+            run_packed(&[128], &[40], &[220], 1, 1, 8, Chroma::Cs444, ColorMatrix::Standard(m), Range::Full)[1]
+        });
+        assert_eq!(greens, [93, 101, 90]);
+    }
+
+    #[test]
+    fn identity_gbr_and_ycgco_across_depths_and_ranges() {
+        for bpc in [8u32, 10, 12, 16] {
+            for range in [Range::Limited, Range::Full] {
+                let p = RangeParams::new(bpc, range);
+                let (lo, hi) = (p.y_bias as u16, (p.y_bias + p.y_span) as u16);
+                let g = [lo, hi, lo, hi, lo];
+                let b = [lo, hi, lo, lo, hi];
+                let r = [lo, hi, hi, lo, lo];
+                let out = run_packed(&g, &b, &r, 5, 1, bpc, Chroma::Cs444, ColorMatrix::Identity, range);
+                assert_eq!(
+                    out,
+                    [0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255],
+                    "GBR {bpc}b {range:?}"
+                );
+                let primaries = [
+                    ([0.0, 0.0, 0.0], [0u8, 0, 0]),
+                    ([1.0, 1.0, 1.0], [255, 255, 255]),
+                    ([1.0, 0.0, 0.0], [255, 0, 0]),
+                    ([0.0, 1.0, 0.0], [0, 255, 0]),
+                    ([0.0, 0.0, 1.0], [0, 0, 255]),
+                ];
+                for (rgb, exp) in primaries {
+                    let [y, u, v] = encode_ycgco(rgb, bpc, range);
+                    let got = run_packed(&[y], &[u], &[v], 1, 1, bpc, Chroma::Cs444, ColorMatrix::YCgCo, range);
+                    assert_eq!(got[3], 255);
+                    for c in 0..3 {
+                        assert!(got[c].abs_diff(exp[c]) <= 1, "YCgCo {bpc}b {range:?}: got {got:?}, want {exp:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn monochrome_400_limited_full_and_clamping() {
+        let mut out8 = [0u8; 20];
+        let y8 = [0u8, 16, 126, 235, 255];
+        convert_mono(Plane::new(&y8, 5), 5, 1, 8, Range::Limited, &mut out8).unwrap();
+        assert_eq!(out8, [0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255, 255, 255, 255, 255]);
+        convert_mono(Plane::new(&y8, 5), 5, 1, 8, Range::Full, &mut out8).unwrap();
+        assert_eq!([out8[0], out8[4], out8[16]], [0, 16, 255]);
+
+        for (bpc, mid_full, lo_lim, hi_lim) in
+            [(10u32, 512u16, 64u16, 940u16), (12, 2048, 256, 3760), (16, 32768, 4096, 60160)]
+        {
+            let mut out = [0u8; 12];
+            convert_mono(Plane::new(&[0u16, mid_full, u16::MAX], 3), 3, 1, bpc, Range::Full, &mut out).unwrap();
+            assert_eq!([out[0], out[4], out[8]], [0, 128, 255]);
+            convert_mono(Plane::new(&[0u16, lo_lim, hi_lim], 3), 3, 1, bpc, Range::Limited, &mut out).unwrap();
+            assert_eq!([out[0], out[4], out[8]], [0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn odd_dimensions_subsampling_and_padded_strides() {
+        fn px(buf: &[u8], x: usize, y: usize) -> &[u8] { &buf[(y * 3 + x) * 4..(y * 3 + x + 1) * 4] }
+        let m = ColorMatrix::Standard(StandardMatrix::Bt709);
+        let y_packed = [128u16; 9];
+        let packed_out = run_packed(&y_packed, &[40, 220, 200, 60], &[220, 40, 200, 60], 3, 3, 8, Chroma::Cs420, m, Range::Full);
+        // Stride 5 with poison padding (0x55) and a tight last row (2 * 5 + 3 = 13).
+        let y_padded = [128u8, 128, 128, 0x55, 0x55, 128, 128, 128, 0x55, 0x55, 128, 128, 128];
+        let u_padded = [40u8, 220, 0x55, 200, 60];
+        let v_padded = [220u8, 40, 0x55, 200, 60];
+        let mut padded_out = [0u8; 36];
+        let planes = YuvPlanes { y: Plane::new(&y_padded, 5), u: Plane::new(&u_padded, 3), v: Plane::new(&v_padded, 3) };
+        convert_color(planes, 3, 3, 8, Chroma::Cs420, m, Range::Full, &mut padded_out).unwrap();
+        assert_eq!(packed_out.as_slice(), padded_out.as_slice());
+
+        assert_eq!(px(&packed_out, 0, 0), px(&packed_out, 1, 0));
+        assert_eq!(px(&packed_out, 0, 0), px(&packed_out, 0, 1));
+        assert_ne!(px(&packed_out, 0, 0), px(&packed_out, 2, 0));
+        assert_ne!(px(&packed_out, 0, 0), px(&packed_out, 0, 2));
+        assert_eq!(px(&packed_out, 0, 2), px(&packed_out, 1, 2));
+        assert_ne!(px(&packed_out, 0, 2), px(&packed_out, 2, 2));
+
+        let out422 = run_packed(&y_packed, &[40, 220, 200, 60, 100, 180], &[220, 40, 200, 60, 180, 100], 3, 3, 8, Chroma::Cs422, m, Range::Full);
+        assert_eq!(px(&out422, 0, 0), px(&out422, 1, 0));
+        assert_ne!(px(&out422, 0, 0), px(&out422, 0, 1));
+        assert_eq!(px(&out422, 0, 1), px(&out422, 1, 1));
+        assert_ne!(px(&out422, 0, 1), px(&out422, 2, 1));
+    }
+
+    #[test]
+    fn rejects_invalid_planes_dimensions_and_matrices() {
+        let mut out = [0u8; 16];
+        let buf4 = [128u8; 4];
+        let ok = Plane::new(&buf4, 2);
+        let ok3 = YuvPlanes { y: ok, u: ok, v: ok };
+        let bt601 = ColorMatrix::Standard(StandardMatrix::Bt601);
+        assert!(convert_mono(ok, 0, 1, 8, Range::Full, &mut out).is_err());
+        assert!(convert_mono(ok, 1, 0, 8, Range::Full, &mut out).is_err());
+        assert!(convert_mono(Plane::new(&[0u8; 4], 1), 2, 2, 8, Range::Full, &mut out).is_err());
+        assert!(convert_mono(Plane::new(&[0u8; 4], usize::MAX), 2, 2, 8, Range::Full, &mut out).is_err());
+        let short_u = YuvPlanes { y: ok, u: Plane::new(&[128u8; 1], 2), v: ok };
+        assert!(convert_color(short_u, 2, 2, 8, Chroma::Cs444, bt601, Range::Full, &mut out).is_err());
+        assert!(convert_mono(ok, 2, 2, 8, Range::Full, &mut [0u8; 15]).is_err());
+        assert!(convert_mono(ok, 2, 2, 9, Range::Full, &mut out).is_err());
+        assert!(convert_mono(ok, 2, 2, 10, Range::Full, &mut out).is_err());
+        assert!(convert_color(ok3, 2, 2, 8, Chroma::Cs420, ColorMatrix::Identity, Range::Full, &mut out).is_err());
+        assert!(convert_color(ok3, 2, 2, 8, Chroma::Mono, bt601, Range::Full, &mut out).is_err());
+        for (kr, kb) in [(0.5, 0.5), (f64::NAN, 0.1), (f64::INFINITY, 0.0)] {
+            assert!(YcbcrTransform::new(StandardMatrix::Custom(kr, kb), 8, Range::Full).is_err());
+        }
+    }
+
+    #[test]
+    fn alpha_plane_writes_straight_and_unpremultiplied() {
+        let mut pixels = [64u8, 0, 128, 99, 200, 100, 50, 99];
+        write_alpha_plane(Plane::new(&[128u8, 0], 2), 2, 1, 8, Range::Full, &mut pixels, false).unwrap();
+        assert_eq!(pixels, [64, 0, 128, 128, 200, 100, 50, 0]);
+        write_alpha_plane(Plane::new(&[128u8, 0], 2), 2, 1, 8, Range::Full, &mut pixels, true).unwrap();
+        assert_eq!(pixels, [128, 0, 255, 128, 0, 0, 0, 0]);
+
+        let mut p10 = [0u8; 12];
+        write_alpha_plane(Plane::new(&[64u16, 502, 940], 3), 3, 1, 10, Range::Limited, &mut p10, false).unwrap();
+        assert_eq!([p10[3], p10[7], p10[11]], [0, 128, 255]);
+    }
 }
