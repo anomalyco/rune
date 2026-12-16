@@ -21,7 +21,7 @@ use shelf::Shelf;
 pub use sparse::AtlasBacking;
 use sparse::{SparsePage, clamp_rows, mark_dirty, union_rows};
 
-pub const ATLAS_SIZE: u32 = 2048;
+pub use rune_paint::atlas::ATLAS_SIZE;
 /// Monotonic unique identity generator for each [`Atlas`] instance (`0` is reserved as unowned).
 static NEXT_ATLAS_OWNER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// Initial CPU backing rows allocated on a glyph atlas page's first mask (2048 × 128 = 256 KiB);

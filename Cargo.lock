@@ -2624,6 +2624,7 @@ dependencies = [
  "rune-json",
  "rune-justify",
  "rune-motion",
+ "rune-paint",
  "rune-svg",
  "rune-unicode",
  "rune-win32",

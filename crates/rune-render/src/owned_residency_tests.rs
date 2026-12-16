@@ -8,10 +8,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
+use rune_text::Atlas;
 
 use crate::upload::ImageSlotTexture;
 use crate::{
-    ATLAS_PAGE0_START_ROWS, Atlas, ImageAtlas, Instance, KIND_BACKDROP_BLUR, KIND_LAYER_END, KIND_RECT,
+    ATLAS_PAGE0_START_ROWS, ImageAtlas, Instance, KIND_BACKDROP_BLUR, KIND_LAYER_END, KIND_RECT,
     LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer,
 };
 

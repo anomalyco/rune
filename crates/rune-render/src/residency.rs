@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use rune_image::pixels::ImageAtlas;
-use rune_text::Atlas;
+use rune_paint::atlas::{AtlasCpuResidency, GlyphAtlas};
 use rune_core::fx::FxHashMap;
 
 mod accounting;
@@ -216,7 +216,7 @@ pub fn publish_window_residency(snapshot: WindowResidency) {
 pub fn publish_core_frame_residency_if_enabled(
     renderer: &Renderer,
     window_id: u64,
-    atlas: &Atlas,
+    atlas: &dyn GlyphAtlas,
     images: &ImageAtlas,
     detail: ResidencyDetail,
 ) -> Option<ResidencySample> {
@@ -238,7 +238,7 @@ pub fn purge_lost_device_epoch(lost_epoch: u64) {
     });
 }
 
-fn set_cpu_atlas(dst: &mut OwnerResidency, c: rune_text::AtlasCpuResidency) {
+fn set_cpu_atlas(dst: &mut OwnerResidency, c: AtlasCpuResidency) {
     *dst = OwnerResidency::default();
     dst.add_classified(
         c.allocated_bytes,
@@ -252,7 +252,7 @@ fn set_cpu_atlas(dst: &mut OwnerResidency, c: rune_text::AtlasCpuResidency) {
 
 /// Computes CPU-side glyph atlas residency and overlays it onto an optional cached GPU snapshot.
 pub fn runtime_cpu_residency(
-    atlas: &Atlas,
+    atlas: &dyn GlyphAtlas,
     cached_gpu: Option<WindowResidency>,
 ) -> WindowResidency {
     let mut snap = cached_gpu.unwrap_or_else(|| WindowResidency::new(0, 0));
@@ -301,13 +301,13 @@ impl Renderer {
     pub fn residency_snapshot(
         &self,
         window_id: u64,
-        atlas: Option<&Atlas>,
+        atlas: Option<&dyn GlyphAtlas>,
         images: Option<&ImageAtlas>,
     ) -> WindowResidency {
         self.residency_snapshot_into(window_id, atlas, images, None)
     }
 
-    fn fill_glyph_residency(&self, snap: &mut WindowResidency, atlas: Option<&Atlas>) {
+    fn fill_glyph_residency(&self, snap: &mut WindowResidency, atlas: Option<&dyn GlyphAtlas>) {
         let gpu = snap.owner_mut(ResourceOwner::GpuGlyphAtlas);
         let p0_alloc = texture_logical_bytes(&self.atlas);
         let p0_used = atlas.map_or(p0_alloc, |a| {
@@ -335,7 +335,7 @@ impl Renderer {
         if let variant::Uber::Windfoil { outlines, .. } = &self.uber {
             let alloc = texture_logical_bytes(outlines);
             let used = atlas.map_or(alloc, |a| {
-                (a.outlines.used_len() as u64)
+                (a.outlines().used_len() as u64)
                     .saturating_mul(std::mem::size_of::<[u32; 4]>() as u64)
                     .min(alloc)
             });

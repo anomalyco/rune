@@ -29,7 +29,7 @@ mod types;
 pub use lease::PoseLeaseEncoder;
 
 use rune_present::{LayerContentKey, PosePlan, PoseSubmit, RetainedLayerId};
-use rune_text::Atlas;
+use rune_paint::atlas::GlyphAtlas;
 
 pub use types::{ArmedGpuLayout, ArmedPoseDraw, PoseArmInput, PoseGpuState, StagedPoseOp};
 
@@ -239,7 +239,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         prefix: &[Instance],
         retained: &[Instance],
         suffix: &[Instance],

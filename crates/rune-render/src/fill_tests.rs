@@ -1,6 +1,9 @@
 //! Unit tests for `FillPass` packed projection uniform alignment, cached per-page `TextureView`
 //! invalidation, `FillPass::shrink_if_oversized`, and idle residency reporting (`0` used bytes).
 
+#[cfg(not(target_arch = "wasm32"))]
+use rune_text::Atlas;
+
 use super::*;
 
 #[test]

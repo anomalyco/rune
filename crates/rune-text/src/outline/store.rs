@@ -53,7 +53,7 @@ pub(super) static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune
 
 /// Texels per row of the store's texture.
 #[doc(hidden)]
-pub const WIDTH: u32 = 1024;
+pub use rune_paint::atlas::OUTLINE_WIDTH as WIDTH;
 /// Rows the store may fill (32 MiB of texels) before it starts again.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_ROWS: u32 = 2048;
@@ -95,39 +95,8 @@ pub(crate) struct Glyph {
     pub upem: f32,
 }
 
-/// What the renderer can do with outlines: its shader machine (render/variant.rs) as text sees
-/// it, set at each upload, or `MasksOnly` when the CPU painter fills queued atlas masks.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Support {
-    /// No renderer has said: its shader may still become one that draws outlines.
-    #[default]
-    Untried,
-    /// The renderer fills queued outline masks in batch (`cpu_boot::fill_masks`) and samples
-    /// cached atlas masks for both resting and moving text instead of emitting per-pixel
-    /// `Emit::Outline` primitives.
-    MasksOnly,
-    /// The renderer draws outline glyphs directly and fills queued outline masks.
-    Drawn,
-    /// It can't: text draws from the atlas alone.
-    Unavailable,
-}
-
-impl Support {
-    /// Whether moving text may emit per-pixel `Emit::Outline` primitives (the GPU Windfoil
-    /// shader is built, or untried so it may still adopt one).
-    #[inline]
-    pub const fn draws_outlines(self) -> bool {
-        matches!(self, Self::Untried | Self::Drawn)
-    }
-
-    /// Whether resting outline glyphs queue fills for a batch mask filler (GPU `atlas_fill` or
-    /// CPU `cpu_boot::fill_masks`) rather than filling one by one on the layout thread.
-    #[inline]
-    pub const fn queues_fills(self) -> bool {
-        matches!(self, Self::MasksOnly | Self::Drawn)
-    }
-}
+pub use rune_paint::atlas::OutlineSupport as Support;
 
 /// What [`OutlineStore::glyph`] found.
 pub(crate) enum Found {
@@ -181,7 +150,7 @@ impl Default for OutlineStore {
 impl OutlineStore {
     /// Rows the GPU outline texture starts at and shrinks back to when settled (64 KiB).
     #[doc(hidden)]
-    pub const MIN_ROWS: u32 = 4;
+    pub const MIN_ROWS: u32 = rune_paint::atlas::OUTLINE_MIN_ROWS;
     /// Active soft ceiling (256 rows = 4 MiB) enforced on unpinned frame boundaries so the store
     /// never drifts toward [`MAX_ROWS`] (32 MiB) across long sessions while still permitting
     /// single-frame bursts and pinned text flights up to [`MAX_ROWS`].

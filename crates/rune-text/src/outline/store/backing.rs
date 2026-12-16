@@ -3,17 +3,8 @@
 
 use super::{OUTLINE_GROW_ROWS, OUTLINE_MAX_GROW_ROWS, OutlineStore, WIDTH};
 
-/// Where an [`OutlineStore`]'s texels live after GPU upload.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OutlineBacking {
-    /// Full `[u32; 4]` texel shadow retained on the CPU (`cpu_boot`, recordings, CPU fallback).
-    #[default]
-    Cpu,
-    /// GPU texture owns uploaded texels; CPU retains only the un-uploaded pending tail
-    /// (`texel_base..used`) and drops it to `0 B` immediately after [`OutlineStore::drain_dirty_rects`].
-    Gpu,
-}
+pub use rune_paint::atlas::OutlineBacking;
 
 impl OutlineStore {
     /// Current backing mode (`OutlineBacking::Cpu` or `OutlineBacking::Gpu`).

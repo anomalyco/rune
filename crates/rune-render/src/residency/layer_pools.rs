@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 
 use rune_image::pixels::ImageAtlas;
-use rune_text::Atlas;
+use rune_paint::atlas::GlyphAtlas;
 
 use super::{OwnerResidency, ResourceOwner, WindowResidency, texture_logical_bytes};
 use crate::{Renderer, pass};
@@ -303,7 +303,7 @@ impl Renderer {
     pub fn residency_snapshot_with_layer_pools(
         &self,
         window_id: u64,
-        atlas: Option<&Atlas>,
+        atlas: Option<&dyn GlyphAtlas>,
         images: Option<&ImageAtlas>,
     ) -> (WindowResidency, LayerSurfacePools) {
         let mut pools = LayerSurfacePools::ZERO;
@@ -317,7 +317,7 @@ impl Renderer {
     pub fn residency_sample(
         &self,
         window_id: u64,
-        atlas: Option<&Atlas>,
+        atlas: Option<&dyn GlyphAtlas>,
         images: Option<&ImageAtlas>,
         detail: ResidencyDetail,
     ) -> ResidencySample {
@@ -336,7 +336,7 @@ impl Renderer {
     pub(super) fn residency_snapshot_into(
         &self,
         window_id: u64,
-        atlas: Option<&Atlas>,
+        atlas: Option<&dyn GlyphAtlas>,
         images: Option<&ImageAtlas>,
         pools: Option<&mut LayerSurfacePools>,
     ) -> WindowResidency {

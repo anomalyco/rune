@@ -311,7 +311,7 @@ impl Renderer {
     /// Subpixel text can blend by channel from now on: it switches at its next frame, on the CPU
     /// and the GPU together, which the window is asked for.
     fn lcd_built(&self) {
-        rune_text::note_dual_source(true);
+        rune_paint::atlas::note_dual_source(true);
         if let Some(wake) = &self.frame_wake {
             wake.notify();
         }
@@ -331,7 +331,7 @@ impl Renderer {
 
     fn refuse_lcd(why: &str) -> Lcd {
         Self::emit_lcd_refused(why);
-        rune_text::note_dual_source(false);
+        rune_paint::atlas::note_dual_source(false);
         Lcd::Refused
     }
 

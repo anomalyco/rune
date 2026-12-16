@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-pub(crate) use rune_render::SubtreeCapture;
+pub(crate) type SubtreeCapture = rune_render::SubtreeCapture<crate::text::FontSmoothing>;
 
 use super::{Gpu, Renderer};
 

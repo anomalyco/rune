@@ -3,11 +3,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytemuck::Zeroable;
+use rune_text::Atlas;
 
 use crate::draw::compact_glyph::{
     CompactGlyphBuilding, CompactGlyphPlan, CompactGlyphState, CompactLifecycleEvent,
 };
-use crate::{Atlas, ImageAtlas, Instance, KIND_EFFECT, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, Renderer};
+use crate::{ImageAtlas, Instance, KIND_EFFECT, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, Renderer};
 
 static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
 

@@ -330,7 +330,7 @@ fn reclamation_entry_points_exist_across_native_and_wasm32() {
     let _prune_images: fn(&mut crate::Renderer, &crate::ImageAtlas) -> bool =
         crate::Renderer::prune_images;
     let _sync_outlines: fn(&mut crate::Renderer, u32) = crate::Renderer::sync_outline_used_rows;
-    let _sync_atlas: fn(&mut crate::Renderer, &crate::Atlas) = crate::Renderer::sync_atlas_used_rows;
+    let _sync_atlas: fn(&mut crate::Renderer, &dyn crate::GlyphAtlas) = crate::Renderer::sync_atlas_used_rows;
     let _blur_give_back: fn(&mut crate::backdrop_blur::BackdropBlur) =
         crate::backdrop_blur::BackdropBlur::give_back;
     let _blur_drop_shader: fn(&mut crate::backdrop_blur::BackdropBlur) =

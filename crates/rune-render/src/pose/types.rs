@@ -1,7 +1,7 @@
 //! Armed GPU layout, staged op and GPU state types of the pose-only draw path.
 
 use rune_present::{LayerContentKey, POSE_MAX_CHROME_QUADS, PosePlan, PoseSubmit, RetainedLayerId};
-use rune_text::Atlas;
+use rune_paint::atlas::GlyphAtlas;
 
 use crate::{ElementShaderDraw, Instance, LayerDropShadowDraw, LayerMaskDraw, LayerMotionBlurDraw};
 
@@ -42,7 +42,7 @@ pub enum StagedPoseOp {
 /// Borrowed frame inputs for arming and drawing one retained pose layer on [`Renderer`](crate::Renderer) without
 /// copying the instance stream.
 pub struct PoseArmInput<'a> {
-    pub atlas: &'a mut Atlas,
+    pub atlas: &'a mut dyn GlyphAtlas,
     pub prefix: &'a [Instance],
     pub retained: &'a [Instance],
     pub suffix: &'a [Instance],
