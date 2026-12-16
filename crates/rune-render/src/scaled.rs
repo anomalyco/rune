@@ -368,6 +368,11 @@ impl Renderer {
                     hook,
                 );
                 self.add_format(device, format);
+                // `add_layer_format` is a no-op while `LAYER_EFFECTS_HOOK` is unregistered; the
+                // padded backdrop-crop composite below emits `Instance::begin_layer` and can run
+                // before any `Kind::Layer` (for example backdrop-blur-only scaled draws or direct
+                // `ScaledPaint` callers with non-zero `backdrop_pad`).
+                crate::layers::register_layer_isolation();
                 self.add_layer_format(device, format);
                 // Match `Renderer::globals` sizing (`globals_target_offset + 16`) so
                 // `Self::bind_group(..., None)` binds the trailing 16-byte fallback slot at

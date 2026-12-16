@@ -331,9 +331,14 @@ fn app_kit_abi_constants_statics_and_headless_objects() {
     // Safe headless / thread-safe AppKit object smoke test.
     autoreleasepool(|| {
         let cur = NSRunningApplication::current_application();
-        assert_eq!(
-            cur.process_identifier(),
-            i32::try_from(std::process::id()).expect("pid fits i32")
+        let pid = cur.process_identifier();
+        let expected = i32::try_from(std::process::id()).expect("pid fits i32");
+        // Per Apple's `NSRunningApplication.processIdentifier` docs, processes
+        // without a LaunchServices PID (such as unbundled CLI test binaries on
+        // headless macOS runners) return `-1`.
+        assert!(
+            pid == expected || pid == -1,
+            "unexpected NSRunningApplication pid: {pid} (expected {expected} or -1)",
         );
 
         let _clear = NSColor::clear_color();
