@@ -40,6 +40,33 @@ pub(super) fn advance_range(ascii: &AsciiLine, line_bytes: &[u8], start: usize, 
     sum
 }
 
+/// Resolves single-line LTR selection endpoints in `f64` starting from `x0`, matching
+/// `layout::cursor::selection::range_boxes_unclamped` (full-line `f32` advance vs `f64` cluster sum).
+#[inline]
+fn range_x_f64(ascii: &AsciiLine, line_bytes: &[u8], x0: f32, line_adv: f32, ra: usize, rb: usize) -> (f32, f32) {
+    let mut cx = f64::from(x0);
+    if ra == 0 && rb == line_bytes.len() {
+        return (x0, (cx + f64::from(line_adv)) as f32);
+    }
+    let mut xa = cx;
+    for (i, &b) in line_bytes[..rb].iter().enumerate() {
+        if i == ra {
+            xa = cx;
+        }
+        cx += f64::from(ascii.char_advance(b, line_bytes.get(i + 1).copied()));
+    }
+    if ra == rb {
+        xa = cx;
+    }
+    (xa as f32, cx as f32)
+}
+
+#[inline]
+fn trailing_newline_x(x0: f32, line_adv: f32, newline: f32) -> (f32, f32) {
+    let end = f64::from(x0) + f64::from(line_adv);
+    (end as f32, (end + f64::from(newline)) as f32)
+}
+
 #[inline]
 pub(super) fn waiting_base_y(pl: &ParagraphLayout, p: &Piece<'_>) -> f64 {
     f64::from(p.y) + f64::from(pl.paragraphs[p.index].y_frac)
@@ -430,8 +457,11 @@ fn line_x_at(
         return Some(rtl_caret_x(&clusters, x0, col));
     }
     let line_adv = advance_range(&lazy.ascii, bytes, 0, bytes.len());
-    let x0 = line_x_offset(pl, p, bytes, &lazy.ascii, line_adv);
-    Some(x0 + advance_range(&lazy.ascii, bytes, 0, col))
+    let mut cx = line_x_offset(pl, p, bytes, &lazy.ascii, line_adv);
+    for (i, &b) in bytes[..col.min(bytes.len())].iter().enumerate() {
+        cx += lazy.ascii.char_advance(b, bytes.get(i + 1).copied());
+    }
+    Some(cx)
 }
 
 pub(super) fn caret(
@@ -686,14 +716,14 @@ pub(super) fn push_range_boxes(
         }
         let (bx0, mut bx1) = if pl.paragraphs[p.index].is_fixed_wrap() {
             let Some((x0, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa.min(sb), sb, line_bytes) else { return };
-            if sa < sb { (xa, xb) } else { (x0 + wl.line_adv, x0 + wl.line_adv + pl.newline) }
+            if sa < sb { (xa, xb) } else { trailing_newline_x(x0, wl.line_adv, pl.newline) }
         } else {
             let line_adv = advance_range(ascii, line_bytes, 0, line_bytes.len());
             let x0 = line_x_offset(pl, p, line_bytes, ascii, line_adv);
             if sa < sb {
-                (x0 + advance_range(ascii, line_bytes, 0, sa - wl.start), x0 + advance_range(ascii, line_bytes, 0, sb - wl.start))
+                range_x_f64(ascii, line_bytes, x0, line_adv, sa - wl.start, sb - wl.start)
             } else {
-                (x0 + line_adv, x0 + line_adv + pl.newline)
+                trailing_newline_x(x0, line_adv, pl.newline)
             }
         };
         if sa < sb && nl_selected {
@@ -750,7 +780,7 @@ pub(super) fn push_inline_boxes(
         } else {
             let line_adv = advance_range(ascii, line_bytes, 0, line_bytes.len());
             let x0 = line_x_offset(pl, p, line_bytes, ascii, line_adv);
-            (x0 + advance_range(ascii, line_bytes, 0, sa - wl.start), x0 + advance_range(ascii, line_bytes, 0, sb - wl.start))
+            range_x_f64(ascii, line_bytes, x0, line_adv, sa - wl.start, sb - wl.start)
         };
         if bx1 > bx0 {
             out.push(BoundingBox::new(bx0, y0, bx1, y1));

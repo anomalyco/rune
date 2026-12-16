@@ -238,6 +238,12 @@ fn prop_wrapped_waiting_matches_drained_oracle_0ulp_across_matrix() {
                                 assert_eq!(wb.2, db.2, "{label}: range_box line {k}");
                                 assert_bb_0ulp_x(wb.0, db.0, exact_y, &format!("{label}: range_box {k}"));
                             }
+                            let wi = wf.inline_range_boxes(ls, mid);
+                            let di = df.inline_range_boxes(ls, mid);
+                            assert_eq!(wi.len(), di.len(), "{label}: inline_range_boxes len");
+                            for (k, (wb, db)) in wi.iter().zip(&di).enumerate() {
+                                assert_eq!((wb.x0.to_bits(), wb.x1.to_bits()), (db.x0.to_bits(), db.x1.to_bits()), "{label}: inline_range_box {k} x");
+                            }
                             let cb = df.caret(mid, Affinity::Downstream, 0.0);
                             let y_mid = (cb.y0 + cb.y1) * 0.5;
                             for x in [-4.0, 0.0, cb.x0 + 1.0, 400.0 * scale] {
