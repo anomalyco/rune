@@ -19,8 +19,8 @@ use crate::langs::TOKENS;
 use crate::session::LineEnding;
 
 use quotes::{
-    scan_double_quote, scan_multiline_string, scan_raw_double_quote, scan_single_quote,
-    scan_single_quote_or_lifetime, try_prefixed_literal,
+    resume_single_quote_probe, scan_double_quote, scan_multiline_string, scan_raw_double_quote,
+    scan_single_quote, scan_single_quote_or_lifetime, try_prefixed_literal,
 };
 use scan::{
     classify_ident, floor_or_ceil_char_boundary, is_ascii_ident_start, is_call_suffix,
@@ -102,6 +102,26 @@ pub(crate) enum LineState {
 
 const _: () = assert!(size_of::<LineState>() <= 2);
 
+/// Sub-phase for bounded lookahead after a candidate char literal closing a single quote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CharTailMode {
+    Normal,
+    DoubleQuote,
+    FindQuote,
+}
+
+/// Resumable sub-line lookahead state for distinguishing `'ident` lifetimes from `'...'` strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SingleQuoteProbe {
+    /// Scanning a leading strict identifier starting at `open + 1` up to `probe`.
+    Ident { probe: u32 },
+    /// Scanning for the next unescaped `'` from `probe`, tracking the latest blocker offset
+    /// (`u32::MAX` when none has been seen) after `ident_end`.
+    Close { ident_end: u32, probe: u32, last_blocker: u32 },
+    /// Checking whether a candidate char literal at `close` can stand alone by scanning from `probe`.
+    CharTail { ident_end: u32, close: u32, last_blocker: u32, probe: u32, mode: CharTailMode },
+}
+
 /// Sub-line resumable scanner state (adds single-line `"..."`, `'...'`, and line-comment preemption
 /// without spilling single-line constructs across line boundaries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +129,8 @@ pub(crate) enum ScanState {
     Line(LineState),
     SingleLineDoubleQuote,
     SingleLineSingleQuote { close: u32 },
+    SingleLineSingleQuoteProbe(SingleQuoteProbe),
+    SingleLineLabel { end: u32 },
     SingleLineComment { doc: bool },
 }
 
@@ -125,6 +147,8 @@ impl ScanState {
             Self::Line(s) => s,
             Self::SingleLineDoubleQuote
             | Self::SingleLineSingleQuote { .. }
+            | Self::SingleLineSingleQuoteProbe(_)
+            | Self::SingleLineLabel { .. }
             | Self::SingleLineComment { .. } => LineState::Normal,
         }
     }
@@ -274,20 +298,24 @@ pub(crate) fn lex_line_slice(
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut i = start_byte;
+    let mut probe_bytes = 0usize;
 
     while i < len {
         #[cfg(test)]
         record_scan_ops(1);
+        let advanced = i - start_byte;
         if let Some(limit) = max_bytes
-            && i > start_byte
-            && i - start_byte >= limit
+            && (advanced > 0 || probe_bytes > 0)
+            && advanced.saturating_add(probe_bytes) >= limit
         {
             break;
         }
+        let step_max = max_bytes.map(|limit| limit.saturating_sub(probe_bytes));
+        let probe_limit = max_bytes.map(|limit| limit.saturating_sub(advanced));
         match state {
             ScanState::Line(LineState::BlockComment { depth, doc }) => {
                 let (next_i, next_state) =
-                    scan_block_comment(line, i, start_byte, depth, doc, max_bytes, &mut out);
+                    scan_block_comment(line, i, start_byte, depth, doc, step_max, &mut out);
                 i = next_i;
                 state = next_state;
                 if matches!(state, ScanState::Line(LineState::Normal)) {
@@ -301,7 +329,7 @@ pub(crate) fn lex_line_slice(
                 | LineState::BacktickString),
             ) => {
                 let (next_i, next_state) =
-                    scan_multiline_string(line, i, start_byte, delim, max_bytes, &mut out);
+                    scan_multiline_string(line, i, start_byte, delim, step_max, &mut out);
                 i = next_i;
                 state = next_state;
                 if matches!(state, ScanState::Line(LineState::Normal)) {
@@ -310,7 +338,7 @@ pub(crate) fn lex_line_slice(
             }
             ScanState::Line(LineState::RawDoubleQuote { hashes }) => {
                 let (next_i, next_state) =
-                    scan_raw_double_quote(line, i, start_byte, hashes, max_bytes, &mut out);
+                    scan_raw_double_quote(line, i, start_byte, hashes, step_max, &mut out);
                 i = next_i;
                 state = next_state;
                 if matches!(state, ScanState::Line(LineState::Normal)) {
@@ -319,7 +347,7 @@ pub(crate) fn lex_line_slice(
             }
             ScanState::SingleLineDoubleQuote => {
                 let (next_i, next_state) =
-                    scan_double_quote(line, i, i, start_byte, max_bytes, &mut out);
+                    scan_double_quote(line, i, i, start_byte, step_max, &mut out);
                 i = next_i;
                 state = next_state;
                 if matches!(state, ScanState::Line(LineState::Normal)) {
@@ -328,16 +356,52 @@ pub(crate) fn lex_line_slice(
             }
             ScanState::SingleLineSingleQuote { close } => {
                 let (next_i, next_state) =
-                    scan_single_quote(line, i, i, close as usize, start_byte, max_bytes, &mut out);
+                    scan_single_quote(line, i, i, close as usize, start_byte, step_max, &mut out);
                 i = next_i;
                 state = next_state;
                 if matches!(state, ScanState::Line(LineState::Normal)) {
                     ctx = ctx.advance(b'\'');
                 }
             }
+            ScanState::SingleLineSingleQuoteProbe(probe) => {
+                let (next_i, next_state) = resume_single_quote_probe(
+                    line,
+                    i,
+                    probe,
+                    &mut ctx,
+                    probe_limit,
+                    &mut probe_bytes,
+                    &mut out,
+                );
+                i = next_i;
+                state = next_state;
+                if matches!(state, ScanState::Line(LineState::Normal)) && i > 0 {
+                    ctx = ctx.advance(bytes[i - 1]);
+                }
+            }
+            ScanState::SingleLineLabel { end } => {
+                let end = floor_or_ceil_char_boundary(line, (end as usize).min(len));
+                if i >= end {
+                    state = ScanState::Line(LineState::Normal);
+                    continue;
+                }
+                let stop = match step_max {
+                    Some(limit) if end - start_byte > limit => {
+                        floor_or_ceil_char_boundary(line, start_byte.saturating_add(limit).max(i + 1))
+                            .min(end)
+                    }
+                    _ => end,
+                };
+                push_run(&mut out, i, stop, TOK_LABEL);
+                i = stop;
+                if i >= end {
+                    ctx = ctx.advance(bytes[i - 1]);
+                    state = ScanState::Line(LineState::Normal);
+                }
+            }
             ScanState::SingleLineComment { doc } => {
                 let tok = if doc { TOK_COMMENT_DOC } else { TOK_COMMENT };
-                let end = match max_bytes {
+                let end = match step_max {
                     Some(limit) if len - start_byte > limit => {
                         floor_or_ceil_char_boundary(line, start_byte.saturating_add(limit).max(i + 1))
                     }
@@ -355,7 +419,7 @@ pub(crate) fn lex_line_slice(
                 if b.is_ascii_whitespace() {
                     i += 1;
                     while i < len && bytes[i].is_ascii_whitespace() {
-                        if let Some(limit) = max_bytes
+                        if let Some(limit) = step_max
                             && i - start_byte >= limit
                         {
                             break;
@@ -473,11 +537,17 @@ pub(crate) fn lex_line_slice(
                         state = ScanState::Line(LineState::TripleSingleQuote);
                         continue;
                     }
-                    let (next_i, next_state) =
-                        scan_single_quote_or_lifetime(line, i, &mut ctx, &mut out);
+                    let (next_i, next_state) = scan_single_quote_or_lifetime(
+                        line,
+                        i,
+                        &mut ctx,
+                        probe_limit,
+                        &mut probe_bytes,
+                        &mut out,
+                    );
                     i = next_i;
                     state = next_state;
-                    if matches!(state, ScanState::Line(LineState::Normal)) {
+                    if matches!(state, ScanState::Line(LineState::Normal)) && i > 0 {
                         ctx = ctx.advance(bytes[i - 1]);
                     }
                     continue;

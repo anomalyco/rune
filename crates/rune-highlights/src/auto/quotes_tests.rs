@@ -2,7 +2,10 @@ use std::ops::Range;
 
 use crate::{HighlightSession, Highlighter, Lang, SessionConfig, SessionPhase, StepBudget, Token};
 
-use super::{LexCtx, LineState, ScanState, lex_line_slice, quotes, take_scan_ops};
+use super::{
+    CharTailMode, LexCtx, LineState, ScanState, SingleQuoteProbe, lex_line_slice, quotes,
+    take_scan_ops,
+};
 
 fn assert_valid_runs(src: &str, runs: &[(Range<usize>, Token)]) {
     let mut prev_end = 0usize;
@@ -100,6 +103,7 @@ fn lifetimes_do_not_pair_with_comment_or_double_quoted_apostrophes() {
     for (src, expected) in [
         ("let a = 'hello world';", "'hello world'"),
         ("let b = 'http://example.com/';", "'http://example.com/'"),
+        ("let s = 'https://example.com/a?b=1#c';", "'https://example.com/a?b=1#c'"),
         ("let c = 'foo--bar';", "'foo--bar'"),
         ("let m = { k: 'hello world' };", "'hello world'"),
         ("let z = x + 'hello world';", "'hello world'"),
@@ -110,7 +114,27 @@ fn lifetimes_do_not_pair_with_comment_or_double_quoted_apostrophes() {
         let p = pairs(&mut h, src);
         assert!(p.contains(&(expected, "string")), "{src}: {p:?}");
         assert!(!p.iter().any(|&(_, k)| k == "label"), "{src}: {p:?}");
+        assert_one_byte_parity(&mut h, src);
     }
+
+    // Loop labels (`'outer:`) remain labels even alongside URL strings on the same line.
+    let loop_src = "'outer: loop { break 'outer; }";
+    let lp = pairs(&mut h, loop_src);
+    assert_eq!(lp.iter().filter(|&&t| t == ("'outer", "label")).count(), 2, "{lp:?}");
+    assert!(!lp.iter().any(|&(_, k)| k == "string"), "{lp:?}");
+    assert_one_byte_parity(&mut h, loop_src);
+
+    let url_and_loop = "let u = 'http://example.com/'; 'outer: loop { break 'outer; }";
+    let ulp = pairs(&mut h, url_and_loop);
+    assert!(ulp.contains(&("'http://example.com/'", "string")), "{ulp:?}");
+    assert_eq!(ulp.iter().filter(|&&t| t == ("'outer", "label")).count(), 2, "{ulp:?}");
+    assert_one_byte_parity(&mut h, url_and_loop);
+
+    let label_comment = "'outer: // ' !";
+    let lcp = pairs(&mut h, label_comment);
+    assert!(lcp.contains(&("'outer", "label")), "{lcp:?}");
+    assert!(lcp.contains(&("// ' !", "comment")), "{lcp:?}");
+    assert_one_byte_parity(&mut h, label_comment);
 
     let escaped = r#"let d = 'a\"b c'; let u = 'hello \u{41} world';"#;
     let ep = pairs(&mut h, escaped);
@@ -142,10 +166,13 @@ fn lifetimes_do_not_pair_with_comment_or_double_quoted_apostrophes() {
         SessionConfig::new().with_max_line_bytes(None),
     );
     let _ = take_scan_ops();
+    let mut session_ops = 0usize;
     while session.is_pending() {
         let _ = session.step(0..1, StepBudget::new(1, 2_048));
+        let step_ops = take_scan_ops();
+        assert!(step_ops <= 2_048 * 8, "adv step ops={step_ops} (> 16384)");
+        session_ops += step_ops;
     }
-    let session_ops = take_scan_ops();
     assert!(session_ops <= adv.len() * 6, "session ops={session_ops} len={}", adv.len());
     assert_eq!(session.doc_tokens_in_lines(0..1), want);
 }
@@ -154,16 +181,34 @@ fn lifetimes_do_not_pair_with_comment_or_double_quoted_apostrophes() {
 fn single_quoted_strings_preempt_within_step_byte_budget_and_match_oneshot() {
     assert!(size_of::<LineState>() <= 2);
     assert_eq!(ScanState::SingleLineSingleQuote { close: 10 }.finish_line(), LineState::Normal);
+    assert_eq!(
+        ScanState::SingleLineSingleQuoteProbe(SingleQuoteProbe::Ident { probe: 4 }).finish_line(),
+        LineState::Normal
+    );
+    assert_eq!(
+        ScanState::SingleLineSingleQuoteProbe(SingleQuoteProbe::CharTail {
+            ident_end: 2,
+            close: 4,
+            last_blocker: u32::MAX,
+            probe: 7,
+            mode: CharTailMode::Normal,
+        })
+        .finish_line(),
+        LineState::Normal
+    );
+    assert_eq!(ScanState::SingleLineLabel { end: 10 }.finish_line(), LineState::Normal);
 
     let cases = [
-        ("ident_sq", format!("let a = '{}';", "a".repeat(100_000))),
-        ("multi_sq", format!("let b = 'hello {}';", "word ".repeat(20_000))),
-        ("non_ident_sq", format!("let c = '{}';", "1234\\n".repeat(16_500))),
-        ("escaped_ident_sq", format!("let d = 'prefix {}';", "a\\'".repeat(33_000))),
+        ("ident_sq", format!("let a = '{}';", "a".repeat(100_000)), "string"),
+        ("multi_sq", format!("let b = 'hello {}';", "word ".repeat(20_000)), "string"),
+        ("non_ident_sq", format!("let c = '{}';", "1234\\n".repeat(16_500)), "string"),
+        ("escaped_ident_sq", format!("let d = 'prefix {}';", "a\\'".repeat(33_000)), "string"),
+        ("unclosed_long_ident", format!("let e = '{}", "a".repeat(100_000)), "label"),
+        ("char_tail_sq", format!("let f = 'a ','{}", " ".repeat(100_000)), "label"),
     ];
 
     let mut oneshot = Highlighter::new();
-    for (label, line) in &cases {
+    for (label, line, expected_kind) in &cases {
         let _ = take_scan_ops();
         let want = oneshot.highlight(Lang::AUTO, line);
         let oneshot_ops = take_scan_ops();
@@ -173,7 +218,10 @@ fn single_quoted_strings_preempt_within_step_byte_budget_and_match_oneshot() {
             line.len()
         );
         assert_valid_runs(line, &want);
-        assert!(want.iter().any(|(_, t)| t.name() == "string"), "{label}: missing string run");
+        assert!(
+            want.iter().any(|(_, t)| t.name() == *expected_kind),
+            "{label}: missing {expected_kind} run"
+        );
 
         let mut session = HighlightSession::with_config(
             Lang::AUTO,
@@ -181,9 +229,16 @@ fn single_quoted_strings_preempt_within_step_byte_budget_and_match_oneshot() {
             SessionConfig::new().with_max_line_bytes(None),
         );
         let _ = take_scan_ops();
+        let mut session_ops = 0usize;
         let mut steps = 0usize;
         while session.is_pending() {
             let r = session.step(0..1, StepBudget::new(1, 2_048));
+            let step_ops = take_scan_ops();
+            assert!(
+                step_ops <= 2_048 * 8,
+                "{label}: step {steps} performed {step_ops} scan ops (> 16384)"
+            );
+            session_ops += step_ops;
             assert!(
                 r.bytes_processed <= 2_048 + 520,
                 "{label}: step {steps} processed {} bytes (> budget)",
@@ -192,7 +247,6 @@ fn single_quoted_strings_preempt_within_step_byte_budget_and_match_oneshot() {
             steps += 1;
             assert!(steps <= (line.len() / 1_024) + 8, "{label}: too many steps ({steps})");
         }
-        let session_ops = take_scan_ops();
         assert!(
             session_ops <= line.len() * 6,
             "{label}: session ops {session_ops} exceeded 6 * {}",
