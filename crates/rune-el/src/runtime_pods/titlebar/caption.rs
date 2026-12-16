@@ -18,16 +18,27 @@ use crate::{Color, El, ResizeEdge};
 use super::{Caption, linux};
 
 pub use buttons::{acting, button_el};
-pub use symbols::symbol_el;
 #[cfg(any(
     not(any(
-        all(target_os = "windows", feature = "desktop-shell"),
+        all(
+            any(
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_vendor = "apple"),
+                    not(target_os = "android"),
+                    not(target_family = "wasm"),
+                ),
+            ),
+            feature = "desktop-shell",
+        ),
         feature = "headless"
     )),
     feature = "test-support",
     test,
 ))]
 pub use symbols::symbol_el_flat;
+pub use symbols::{symbol_el, uses_vector_symbols};
 
 /// A round button's circle, in points: libadwaita's window controls.
 pub const ROUND_CIRCLE: f32 = 24.0;

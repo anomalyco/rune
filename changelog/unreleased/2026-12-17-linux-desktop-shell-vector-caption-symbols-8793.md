@@ -1,0 +1,1 @@
+- **Use vector caption symbols on Linux/Unix desktop builds with `desktop-shell` (`rune-el`):** Keep own-frame caption buttons on stroked `Shape` glyphs when `desktop-shell` is enabled on non-Apple/Android/Wasm Unix targets without requiring `headless`, while keeping Windows, macOS, and lean builds without `desktop-shell` unchanged (#8793).

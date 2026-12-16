@@ -5,7 +5,18 @@
 use crate::el::el;
 #[cfg(any(
     not(any(
-        all(target_os = "windows", feature = "desktop-shell"),
+        all(
+            any(
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_vendor = "apple"),
+                    not(target_os = "android"),
+                    not(target_family = "wasm"),
+                ),
+            ),
+            feature = "desktop-shell",
+        ),
         feature = "headless"
     )),
     feature = "test-support",
@@ -14,7 +25,18 @@ use crate::el::el;
 use crate::el::{row, text};
 use crate::{Color, El};
 #[cfg(any(
-    all(target_os = "windows", feature = "desktop-shell"),
+    all(
+        any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_vendor = "apple"),
+                not(target_os = "android"),
+                not(target_family = "wasm"),
+            ),
+        ),
+        feature = "desktop-shell",
+    ),
     feature = "headless",
     test
 ))]
@@ -26,7 +48,18 @@ use super::super::CaptionButton;
 /// lean-build close buttons.
 #[cfg(any(
     not(any(
-        all(target_os = "windows", feature = "desktop-shell"),
+        all(
+            any(
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_vendor = "apple"),
+                    not(target_os = "android"),
+                    not(target_family = "wasm"),
+                ),
+            ),
+            feature = "desktop-shell",
+        ),
         feature = "headless"
     )),
     feature = "test-support",
@@ -35,7 +68,18 @@ use super::super::CaptionButton;
 const CLOSE_GLYPH_SCALE: f32 = 1.4;
 #[cfg(any(
     not(any(
-        all(target_os = "windows", feature = "desktop-shell"),
+        all(
+            any(
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_vendor = "apple"),
+                    not(target_os = "android"),
+                    not(target_family = "wasm"),
+                ),
+            ),
+            feature = "desktop-shell",
+        ),
         feature = "headless"
     )),
     feature = "test-support",
@@ -43,12 +87,26 @@ const CLOSE_GLYPH_SCALE: f32 = 1.4;
 ))]
 const CLOSE_GLYPH_WEIGHT: f32 = 400.0;
 
+/// Pure decision predicate mirroring the compile-time `#[cfg(...)]` gate in [`symbol_el`]: returns
+/// `true` when caption buttons emit vector `Shape` glyphs rather than flat `el()` / `text()`
+/// primitives.
+#[inline]
+pub const fn uses_vector_symbols(
+    is_win_or_unix_desktop: bool,
+    desktop_shell: bool,
+    headless: bool,
+    is_test: bool,
+) -> bool {
+    (is_win_or_unix_desktop && desktop_shell) || headless || is_test
+}
+
 /// The symbol, laid out in device pixels so its strokes land on whole pixels: `scale` is device
 /// pixels per view point, `window` per window point, which sizes the glyph.
 ///
-/// Lean builds outside Windows with `desktop-shell`, `headless`, and tests emit flat `el()` /
-/// `text()` primitives via `symbol_el_flat` so `titlebar::frame` never constructs a `Shape`
-/// (keeping `USED_VECTOR` unlatched so LTO can strip `VectorHooks`).
+/// Lean builds outside Windows or non-Apple/Android/Wasm Unix desktop targets with `desktop-shell`,
+/// `headless`, and tests emit flat `el()` / `text()` primitives via `symbol_el_flat` so
+/// `titlebar::frame` never constructs a `Shape` (keeping `USED_VECTOR` unlatched so LTO can strip
+/// `VectorHooks`).
 pub fn symbol_el(
     button: CaptionButton,
     maximized: bool,
@@ -57,7 +115,18 @@ pub fn symbol_el(
     (scale, window): (f32, f32),
 ) -> El {
     #[cfg(any(
-        all(target_os = "windows", feature = "desktop-shell"),
+        all(
+            any(
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_vendor = "apple"),
+                    not(target_os = "android"),
+                    not(target_family = "wasm"),
+                ),
+            ),
+            feature = "desktop-shell",
+        ),
         feature = "headless",
         test
     ))]
@@ -108,7 +177,18 @@ pub fn symbol_el(
             .a11y_hidden()
     }
     #[cfg(not(any(
-        all(target_os = "windows", feature = "desktop-shell"),
+        all(
+            any(
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_vendor = "apple"),
+                    not(target_os = "android"),
+                    not(target_family = "wasm"),
+                ),
+            ),
+            feature = "desktop-shell",
+        ),
         feature = "headless",
         test
     )))]
@@ -122,7 +202,18 @@ pub fn symbol_el(
 /// opacity modifiers so `USED_VECTOR` and `LAYER_EFFECTS_HOOK` remain unregistered.
 #[cfg(any(
     not(any(
-        all(target_os = "windows", feature = "desktop-shell"),
+        all(
+            any(
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_vendor = "apple"),
+                    not(target_os = "android"),
+                    not(target_family = "wasm"),
+                ),
+            ),
+            feature = "desktop-shell",
+        ),
         feature = "headless"
     )),
     feature = "test-support",
@@ -197,7 +288,18 @@ pub fn symbol_el_flat(
 /// Two rounded squares: the front one at the bottom left, and the top and right edges of the
 /// one behind it.
 #[cfg(any(
-    all(target_os = "windows", feature = "desktop-shell"),
+    all(
+        any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_vendor = "apple"),
+                not(target_os = "android"),
+                not(target_family = "wasm"),
+            ),
+        ),
+        feature = "desktop-shell",
+    ),
     feature = "headless",
     test
 ))]
@@ -231,7 +333,18 @@ fn restore(g: f32, s: f32, (scale, window): (f32, f32), ink: Color) -> Shape {
 
 /// A filled rectangle at pixel coordinates, as points.
 #[cfg(any(
-    all(target_os = "windows", feature = "desktop-shell"),
+    all(
+        any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_vendor = "apple"),
+                not(target_os = "android"),
+                not(target_family = "wasm"),
+            ),
+        ),
+        feature = "desktop-shell",
+    ),
     feature = "headless",
     test
 ))]
@@ -248,7 +361,18 @@ fn quad(x: f32, y: f32, w: f32, h: f32, pt: f32) -> Vec<[f32; 2]> {
 /// `[top-left, top-right, bottom-right, bottom-left]`, clockwise from the top-left corner's
 /// start, as points.
 #[cfg(any(
-    all(target_os = "windows", feature = "desktop-shell"),
+    all(
+        any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_vendor = "apple"),
+                not(target_os = "android"),
+                not(target_family = "wasm"),
+            ),
+        ),
+        feature = "desktop-shell",
+    ),
     feature = "headless",
     test
 ))]
