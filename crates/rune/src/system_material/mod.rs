@@ -20,8 +20,10 @@ mod tests;
 use crate::Color;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) use params::{BoundedMaskCache, build_fade_mask_pixels};
+#[cfg(all(target_os = "macos", feature = "macos-backdrop"))]
+pub(crate) use params::BackdropColorMatrix;
 #[cfg(any(test, all(target_os = "macos", feature = "macos-backdrop")))]
-pub(crate) use params::{BackdropColorMatrix, BackdropFilterSpec, backdrop_filter_plan};
+pub(crate) use params::{BackdropFilterSpec, backdrop_filter_plan};
 #[cfg(test)]
 pub(crate) use params::{
     DEFAULT_BACKDROP_BLUR, MAX_MATERIAL_BLUR, MAX_MATERIAL_BRIGHTNESS, backdrop_color_matrix,
