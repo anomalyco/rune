@@ -24,7 +24,7 @@ pub use model::{
     DiffBacking, DiffOptions, FileDiff, FileStatus, Hunk, Line, LineKind, LineRef, Side,
 };
 pub use pairs::{SplitRow, pair_lines};
-pub use parse::{parse, parse_folded};
+pub use parse::{parse, parse_folded, strip_ansi};
 pub use rows::{
     DiffHighlight, DiffKeyAction, DiffLineRange, DiffLineRef, DiffMode, DiffVisibleRow,
 };
