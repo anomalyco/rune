@@ -746,6 +746,7 @@ impl TextSystem {
         columns: TextColumns,
         options: RichLayoutOptions,
     ) -> Rc<ColumnLayout> {
+        let scale = sanitize_scale(scale);
         let col_w = ColumnLayout::column_width_for(max_width, columns, scale);
         let input = TextInput {
             mono_tab_columns: options.mono_tab_columns_value(),
@@ -774,6 +775,7 @@ impl TextSystem {
         max_lines: usize,
         align: Alignment,
     ) -> Rc<ColumnLayout> {
+        let scale = sanitize_scale(scale);
         let col_w = ColumnLayout::column_width_for(break_width, columns, scale);
         let layout = self.layout_for_spec(spec, scale, col_w, align);
         Rc::new(ColumnLayout::build_clamped(
