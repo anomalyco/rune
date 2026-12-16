@@ -19,6 +19,14 @@ pub enum FontError {
     InvalidGlyphId,
     /// Composite glyph recursion exceeded the safety depth or component cap.
     CompositeDepthExceeded,
+    /// A CFF/CFF2 CharString subroutine call exceeded the specification depth limit.
+    SubroutineDepthExceeded,
+    /// A CFF/CFF2 CharString exceeded the safety operation limit.
+    CharStringLimitExceeded,
+    /// A CFF/CFF2 CharString contained malformed bytecode or stack underflow/overflow.
+    InvalidCharString,
+    /// A `GSUB` lookup expanded the glyph buffer beyond the safety cap.
+    ExpansionLimitExceeded,
     /// A table or subtable used an unsupported format or version.
     UnsupportedFormat,
     /// An offset or count calculation overflowed integer bounds.
@@ -38,6 +46,16 @@ impl fmt::Display for FontError {
             Self::InvalidGlyphId => f.write_str("glyph identifier out of range"),
             Self::CompositeDepthExceeded => {
                 f.write_str("composite glyph exceeded recursion or component limit")
+            }
+            Self::SubroutineDepthExceeded => {
+                f.write_str("charstring subroutine call depth exceeded limit")
+            }
+            Self::CharStringLimitExceeded => {
+                f.write_str("charstring exceeded maximum operator limit")
+            }
+            Self::InvalidCharString => f.write_str("invalid CFF/CFF2 charstring bytecode"),
+            Self::ExpansionLimitExceeded => {
+                f.write_str("GSUB lookup expanded glyph buffer beyond safety limit")
             }
             Self::UnsupportedFormat => f.write_str("unsupported font table format"),
             Self::Overflow => f.write_str("integer overflow while decoding font data"),

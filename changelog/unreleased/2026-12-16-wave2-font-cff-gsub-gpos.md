@@ -1,0 +1,1 @@
+- Extend `rune-font` with `CFF`/`CFF2` Type 2 CharString outlines (including CID `FDArray`/`FDSelect` and variable `vsindex`/`blend`), `GDEF`/`GSUB`/`GPOS` OpenType shaping (`ShapePlan` and reusable `ShapeBuffer` over `rune-unicode`), `COLR` v0/v1 + `CPAL` color palettes, and `vhea`/`vmtx` vertical metrics.

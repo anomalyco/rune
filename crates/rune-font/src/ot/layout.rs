@@ -1,0 +1,525 @@
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+
+use crate::be::{F2Dot14, GlyphId, Tag, f2dot14_at, slice_at, tags, tail_at, try_reserve, u16_at, u32_at};
+use crate::error::FontError;
+use crate::ot::gdef::{Gdef, GlyphClass};
+use crate::ot::shape::{DEFAULT_FEATURES, FeatureSetting};
+
+/// OpenType `LookupFlag` bit masks shared by `GSUB` and `GPOS`.
+pub mod lookup_flag {
+    pub const RIGHT_TO_LEFT: u16 = 0x0001;
+    pub const IGNORE_BASE_GLYPHS: u16 = 0x0002;
+    pub const IGNORE_LIGATURES: u16 = 0x0004;
+    pub const IGNORE_MARKS: u16 = 0x0008;
+    pub const USE_MARK_FILTERING_SET: u16 = 0x0010;
+    pub const MARK_ATTACHMENT_TYPE_MASK: u16 = 0xFF00;
+}
+
+pub(crate) const ATTACH_NONE: u8 = 0;
+pub(crate) const ATTACH_CURSIVE: u8 = 1;
+pub(crate) const ATTACH_MARK: u8 = 2;
+
+/// Internal glyph slot carried through `GSUB` and `GPOS` passes inside [`crate::ShapeBuffer`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GlyphInfo {
+    pub gid: GlyphId,
+    pub cluster: u32,
+    pub x_advance: f32,
+    pub y_advance: f32,
+    pub x_offset: f32,
+    pub y_offset: f32,
+    pub lig_id: u16,
+    pub lig_comp: u8,
+    pub attach_type: u8,
+    pub attach_chain: i32,
+}
+
+/// Active lookup index and its resolved OpenType feature parameter value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LookupEntry {
+    pub index: u16,
+    pub value: u32,
+}
+
+/// Shared zero-copy header for OpenType `GSUB` and `GPOS` tables (v1.0 and v1.1).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LayoutTable<'a> {
+    pub script_list: &'a [u8],
+    pub feature_list: &'a [u8],
+    pub lookup_list: &'a [u8],
+    pub feature_variations: Option<&'a [u8]>,
+    pub lookup_count: u16,
+}
+
+impl<'a> LayoutTable<'a> {
+    pub fn parse(data: &'a [u8], tag: Tag) -> Result<Self, FontError> {
+        let err = FontError::InvalidTable(tag);
+        if data.len() < 10 {
+            return Err(err);
+        }
+        let major = u16_at(data, 0).ok_or(err)?;
+        if major != 1 {
+            return Err(FontError::UnsupportedFormat);
+        }
+        let minor = u16_at(data, 2).ok_or(err)?;
+        let script_off = u16_at(data, 4).ok_or(err)? as usize;
+        let feature_off = u16_at(data, 6).ok_or(err)? as usize;
+        let lookup_off = u16_at(data, 8).ok_or(err)? as usize;
+        let script_list = tail_at(data, script_off).ok_or(err)?;
+        let feature_list = tail_at(data, feature_off).ok_or(err)?;
+        let lookup_list = tail_at(data, lookup_off).ok_or(err)?;
+        let lookup_count = u16_at(lookup_list, 0).ok_or(err)?;
+        let feature_variations = if minor >= 1 && data.len() >= 14 {
+            let fv_off = u32_at(data, 10).ok_or(err)? as usize;
+            if fv_off != 0 {
+                Some(tail_at(data, fv_off).ok_or(err)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            script_list,
+            feature_list,
+            lookup_list,
+            feature_variations,
+            lookup_count,
+        })
+    }
+
+    /// Returns the parsed [`LookupHeader`] for `index`, if in range and valid.
+    pub fn lookup(&self, index: u16) -> Option<LookupHeader<'a>> {
+        if index >= self.lookup_count {
+            return None;
+        }
+        let off = u16_at(self.lookup_list, 2 + index as usize * 2)? as usize;
+        let data = tail_at(self.lookup_list, off)?;
+        let lookup_type = u16_at(data, 0)?;
+        let flag = u16_at(data, 2)?;
+        let subtable_count = u16_at(data, 4)?;
+        let mfs_off = 6usize.checked_add((subtable_count as usize).checked_mul(2)?)?;
+        let mark_filtering_set = if (flag & lookup_flag::USE_MARK_FILTERING_SET) != 0 {
+            u16_at(data, mfs_off)
+        } else {
+            None
+        };
+        Some(LookupHeader {
+            lookup_type,
+            flag,
+            subtable_count,
+            mark_filtering_set,
+            data,
+        })
+    }
+
+    /// Finds the preferred `LangSys` table for `(script, language)`, falling back to `DFLT` / default.
+    pub fn find_lang_sys(&self, script: Tag, language: Option<Tag>) -> Option<&'a [u8]> {
+        let script_table = find_tagged_record(self.script_list, script)
+            .or_else(|| find_tagged_record(self.script_list, tags::DFLT))?;
+        if let Some(lang) = language {
+            let lang_count = u16_at(script_table, 2)? as usize;
+            let needle = lang.to_u32();
+            for i in 0..lang_count {
+                let base = 4 + i * 6;
+                if u32_at(script_table, base) == Some(needle) {
+                    let off = u16_at(script_table, base + 4)? as usize;
+                    if let Some(ls) = tail_at(script_table, off) {
+                        return Some(ls);
+                    }
+                }
+            }
+        }
+        let dflt_off = u16_at(script_table, 0)? as usize;
+        if dflt_off == 0 {
+            return None;
+        }
+        tail_at(script_table, dflt_off)
+    }
+
+    /// Collects sorted, deduplicated active lookups for `(script, language, features, coords)`.
+    ///
+    /// Returns `true` when at least one `kern` feature lookup was enabled and collected.
+    pub fn collect_lookups(
+        &self,
+        script: Tag,
+        language: Option<Tag>,
+        is_rtl: bool,
+        features: &[FeatureSetting],
+        coords: &[F2Dot14],
+        out: &mut Vec<LookupEntry>,
+    ) -> Result<bool, FontError> {
+        out.clear();
+        let Some(lang_sys) = self.find_lang_sys(script, language) else {
+            return Ok(false);
+        };
+        let subst_table = self.matching_feature_subst(coords);
+        let mut has_kern = false;
+
+        let req_idx = u16_at(lang_sys, 2).unwrap_or(0xFFFF);
+        if req_idx != 0xFFFF {
+            has_kern |= self.add_feature(req_idx, true, is_rtl, features, subst_table, out)?;
+        }
+        let feat_count = u16_at(lang_sys, 4).unwrap_or(0) as usize;
+        let max_feats = lang_sys.len().saturating_sub(6) / 2;
+        for i in 0..feat_count.min(max_feats) {
+            if let Some(fi) = u16_at(lang_sys, 6 + i * 2) {
+                has_kern |= self.add_feature(fi, false, is_rtl, features, subst_table, out)?;
+            }
+        }
+
+        out.sort_unstable_by_key(|e| e.index);
+        out.dedup_by_key(|e| e.index);
+        out.retain(|e| e.index < self.lookup_count);
+        Ok(has_kern)
+    }
+
+    fn add_feature(
+        &self,
+        feature_idx: u16,
+        required: bool,
+        is_rtl: bool,
+        features: &[FeatureSetting],
+        subst_table: Option<&'a [u8]>,
+        out: &mut Vec<LookupEntry>,
+    ) -> Result<bool, FontError> {
+        let Some(count) = u16_at(self.feature_list, 0) else {
+            return Ok(false);
+        };
+        if feature_idx >= count {
+            return Ok(false);
+        }
+        let base = 2 + feature_idx as usize * 6;
+        let Some(raw_tag) = u32_at(self.feature_list, base) else {
+            return Ok(false);
+        };
+        let tag = Tag::from_u32(raw_tag);
+        let value = resolve_feature_value(tag, required, is_rtl, features);
+        if value == 0 {
+            return Ok(false);
+        }
+        let feat_table = subst_table
+            .and_then(|st| lookup_feature_subst(st, feature_idx))
+            .or_else(|| {
+                let off = u16_at(self.feature_list, base + 4)? as usize;
+                tail_at(self.feature_list, off)
+            });
+        let Some(feat) = feat_table else {
+            return Ok(false);
+        };
+        let lc = u16_at(feat, 2).unwrap_or(0) as usize;
+        let take = lc.min(feat.len().saturating_sub(4) / 2);
+        try_reserve(out, take)?;
+        for i in 0..take {
+            if let Some(li) = u16_at(feat, 4 + i * 2) {
+                out.push(LookupEntry { index: li, value });
+            }
+        }
+        Ok(tag == tags::KERN && take > 0)
+    }
+
+    fn matching_feature_subst(&self, coords: &[F2Dot14]) -> Option<&'a [u8]> {
+        let fv = self.feature_variations?;
+        if u16_at(fv, 0) != Some(1) {
+            return None;
+        }
+        let count = u32_at(fv, 4)? as usize;
+        for i in 0..count {
+            let base = 8usize.checked_add(i.checked_mul(8)?)?;
+            let cond_off = u32_at(fv, base)? as usize;
+            let subst_off = u32_at(fv, base + 4)? as usize;
+            let matched = if cond_off == 0 {
+                true
+            } else {
+                tail_at(fv, cond_off).is_some_and(|cs| condition_set_matches(cs, coords))
+            };
+            if matched {
+                return if subst_off == 0 { None } else { tail_at(fv, subst_off) };
+            }
+        }
+        None
+    }
+}
+
+fn condition_set_matches(cs: &[u8], coords: &[F2Dot14]) -> bool {
+    let Some(count) = u16_at(cs, 0).map(|c| c as usize) else {
+        return false;
+    };
+    for i in 0..count {
+        let Some(off) = u32_at(cs, 2 + i * 4).map(|o| o as usize) else {
+            return false;
+        };
+        let Some(cond) = tail_at(cs, off) else {
+            return false;
+        };
+        if u16_at(cond, 0) != Some(1) {
+            return false;
+        }
+        let (Some(axis), Some(min_v), Some(max_v)) = (
+            u16_at(cond, 2).map(|a| a as usize),
+            f2dot14_at(cond, 4),
+            f2dot14_at(cond, 6),
+        ) else {
+            return false;
+        };
+        let coord = coords.get(axis).copied().unwrap_or(F2Dot14::ZERO);
+        if coord.0 < min_v.0 || coord.0 > max_v.0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn lookup_feature_subst(subst: &[u8], feature_idx: u16) -> Option<&[u8]> {
+    if u16_at(subst, 0) != Some(1) {
+        return None;
+    }
+    let count = u16_at(subst, 4)? as usize;
+    for i in 0..count {
+        let base = 6 + i * 6;
+        if u16_at(subst, base)? == feature_idx {
+            let off = u32_at(subst, base + 2)? as usize;
+            return tail_at(subst, off);
+        }
+    }
+    None
+}
+
+fn find_tagged_record(list: &[u8], tag: Tag) -> Option<&[u8]> {
+    let count = u16_at(list, 0)? as usize;
+    let needle = tag.to_u32();
+    for i in 0..count {
+        let base = 2 + i * 6;
+        if u32_at(list, base)? == needle {
+            let off = u16_at(list, base + 4)? as usize;
+            return tail_at(list, off);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_feature_value(
+    tag: Tag,
+    required: bool,
+    is_rtl: bool,
+    features: &[FeatureSetting],
+) -> u32 {
+    if let Some(setting) = features.iter().rev().find(|s| s.tag == tag) {
+        return setting.value;
+    }
+    if required {
+        return 1;
+    }
+    if DEFAULT_FEATURES.contains(&tag) {
+        return 1;
+    }
+    if is_rtl && (tag == tags::RTLA || tag == tags::RTLM) {
+        return 1;
+    }
+    0
+}
+
+/// Decoded header of a single `GSUB` or `GPOS` `Lookup` table.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LookupHeader<'a> {
+    pub lookup_type: u16,
+    pub flag: u16,
+    pub subtable_count: u16,
+    pub mark_filtering_set: Option<u16>,
+    pub data: &'a [u8],
+}
+
+impl<'a> LookupHeader<'a> {
+    /// Returns `(effective_lookup_type, subtable_slice)`, unwrapping `ext_type` extensions once.
+    pub fn subtable(&self, index: usize, ext_type: u16) -> Option<(u16, &'a [u8])> {
+        if index >= self.subtable_count as usize {
+            return None;
+        }
+        let off = u16_at(self.data, 6 + index * 2)? as usize;
+        let raw = tail_at(self.data, off)?;
+        if self.lookup_type == ext_type {
+            if u16_at(raw, 0)? != 1 {
+                return None;
+            }
+            let inner_type = u16_at(raw, 2)?;
+            if inner_type == ext_type {
+                return None;
+            }
+            let inner_off = u32_at(raw, 4)? as usize;
+            Some((inner_type, tail_at(raw, inner_off)?))
+        } else {
+            Some((self.lookup_type, raw))
+        }
+    }
+
+    /// Returns `true` when `gid` should be ignored under this lookup's `LookupFlag`.
+    #[inline]
+    pub fn should_skip(&self, gdef: Option<&Gdef<'_>>, gid: GlyphId) -> bool {
+        let Some(gdef) = gdef else {
+            return false;
+        };
+        if self.flag & (0x001E | lookup_flag::MARK_ATTACHMENT_TYPE_MASK) == 0 {
+            return false;
+        }
+        match gdef.glyph_class(gid) {
+            GlyphClass::Base => (self.flag & lookup_flag::IGNORE_BASE_GLYPHS) != 0,
+            GlyphClass::Ligature => (self.flag & lookup_flag::IGNORE_LIGATURES) != 0,
+            GlyphClass::Mark => {
+                if (self.flag & lookup_flag::IGNORE_MARKS) != 0 {
+                    return true;
+                }
+                let mac = (self.flag & lookup_flag::MARK_ATTACHMENT_TYPE_MASK) >> 8;
+                if mac != 0 && gdef.mark_attach_class(gid) != mac {
+                    return true;
+                }
+                if (self.flag & lookup_flag::USE_MARK_FILTERING_SET) != 0 {
+                    if let Some(set_idx) = self.mark_filtering_set {
+                        return !gdef.mark_glyph_set_contains(set_idx, gid);
+                    }
+                }
+                false
+            }
+            GlyphClass::Unclassified | GlyphClass::Component => false,
+        }
+    }
+}
+
+/// Returns the next non-ignored glyph index strictly after `index` (and `< limit`).
+#[inline]
+pub(crate) fn next_glyph(
+    glyphs: &[GlyphInfo],
+    index: usize,
+    limit: usize,
+    gdef: Option<&Gdef<'_>>,
+    header: &LookupHeader<'_>,
+) -> Option<usize> {
+    let end = limit.min(glyphs.len());
+    let mut i = index.checked_add(1)?;
+    while i < end {
+        if !header.should_skip(gdef, glyphs[i].gid) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns the previous non-ignored glyph index strictly before `index`.
+#[inline]
+pub(crate) fn prev_glyph(
+    glyphs: &[GlyphInfo],
+    index: usize,
+    gdef: Option<&Gdef<'_>>,
+    header: &LookupHeader<'_>,
+) -> Option<usize> {
+    let mut i = index;
+    while i > 0 {
+        i -= 1;
+        if !header.should_skip(gdef, glyphs[i].gid) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Looks up `gid` inside an OpenType `Coverage` table (formats 1 and 2).
+pub(crate) fn coverage_index(cov: &[u8], gid: GlyphId) -> Option<usize> {
+    match u16_at(cov, 0)? {
+        1 => {
+            let count = u16_at(cov, 2)? as usize;
+            let glyphs = slice_at(cov, 4, count.checked_mul(2)?)?;
+            let mut lo = 0usize;
+            let mut hi = count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                match u16_at(glyphs, mid * 2)?.cmp(&gid.0) {
+                    Ordering::Less => lo = mid + 1,
+                    Ordering::Greater => hi = mid,
+                    Ordering::Equal => return Some(mid),
+                }
+            }
+            None
+        }
+        2 => {
+            let count = u16_at(cov, 2)? as usize;
+            let ranges = slice_at(cov, 4, count.checked_mul(6)?)?;
+            let mut lo = 0usize;
+            let mut hi = count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let end = u16_at(ranges, mid * 6 + 2)?;
+                if end < gid.0 {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo >= count {
+                return None;
+            }
+            let base = lo * 6;
+            let start = u16_at(ranges, base)?;
+            if gid.0 < start {
+                return None;
+            }
+            let start_idx = u16_at(ranges, base + 4)? as usize;
+            Some(start_idx + (gid.0 - start) as usize)
+        }
+        _ => None,
+    }
+}
+
+/// Looks up the class value for `gid` inside an OpenType `ClassDef` table (formats 1 and 2).
+pub(crate) fn class_def(cd: &[u8], gid: GlyphId) -> u16 {
+    let Some(format) = u16_at(cd, 0) else {
+        return 0;
+    };
+    match format {
+        1 => {
+            let (Some(start), Some(count)) = (u16_at(cd, 2), u16_at(cd, 4)) else {
+                return 0;
+            };
+            let Some(delta) = gid.0.checked_sub(start) else {
+                return 0;
+            };
+            if delta >= count {
+                return 0;
+            }
+            u16_at(cd, 6 + delta as usize * 2).unwrap_or(0)
+        }
+        2 => {
+            let Some(count) = u16_at(cd, 2).map(|c| c as usize) else {
+                return 0;
+            };
+            let Some(ranges) = count.checked_mul(6).and_then(|n| slice_at(cd, 4, n)) else {
+                return 0;
+            };
+            let mut lo = 0usize;
+            let mut hi = count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let Some(end) = u16_at(ranges, mid * 6 + 2) else {
+                    return 0;
+                };
+                if end < gid.0 {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo >= count {
+                return 0;
+            }
+            let base = lo * 6;
+            let Some(start) = u16_at(ranges, base) else {
+                return 0;
+            };
+            if gid.0 < start {
+                return 0;
+            }
+            u16_at(ranges, base + 4).unwrap_or(0)
+        }
+        _ => 0,
+    }
+}

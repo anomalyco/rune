@@ -78,10 +78,35 @@ pub mod tags {
     pub const AVAR: Tag = Tag::new(*b"avar");
     pub const HVAR: Tag = Tag::new(*b"HVAR");
     pub const GVAR: Tag = Tag::new(*b"gvar");
+    pub const CFF: Tag = Tag::new(*b"CFF ");
+    pub const CFF2: Tag = Tag::new(*b"CFF2");
+    pub const VHEA: Tag = Tag::new(*b"vhea");
+    pub const VMTX: Tag = Tag::new(*b"vmtx");
+    pub const VVAR: Tag = Tag::new(*b"VVAR");
+    pub const COLR: Tag = Tag::new(*b"COLR");
+    pub const CPAL: Tag = Tag::new(*b"CPAL");
+    pub const GDEF: Tag = Tag::new(*b"GDEF");
+    pub const GSUB: Tag = Tag::new(*b"GSUB");
     pub const KERN: Tag = Tag::new(*b"kern");
     pub const GPOS: Tag = Tag::new(*b"GPOS");
     pub const DFLT: Tag = Tag::new(*b"DFLT");
     pub const LATN: Tag = Tag::new(*b"latn");
+    pub const CCMP: Tag = Tag::new(*b"ccmp");
+    pub const LOCL: Tag = Tag::new(*b"locl");
+    pub const LIGA: Tag = Tag::new(*b"liga");
+    pub const CLIG: Tag = Tag::new(*b"clig");
+    pub const CALT: Tag = Tag::new(*b"calt");
+    pub const MARK: Tag = Tag::new(*b"mark");
+    pub const MKMK: Tag = Tag::new(*b"mkmk");
+    pub const RCLT: Tag = Tag::new(*b"rclt");
+    pub const RLIG: Tag = Tag::new(*b"rlig");
+    pub const RTLA: Tag = Tag::new(*b"rtla");
+    pub const RTLM: Tag = Tag::new(*b"rtlm");
+    pub const DLIG: Tag = Tag::new(*b"dlig");
+    pub const SMCP: Tag = Tag::new(*b"smcp");
+    pub const TNUM: Tag = Tag::new(*b"tnum");
+    pub const PNUM: Tag = Tag::new(*b"pnum");
+    pub const ZERO: Tag = Tag::new(*b"zero");
     pub const WGHT: Tag = Tag::new(*b"wght");
     pub const WDTH: Tag = Tag::new(*b"wdth");
     pub const OPSZ: Tag = Tag::new(*b"opsz");
@@ -280,6 +305,11 @@ impl<'a> Cursor<'a> {
     }
 
     #[inline]
+    pub fn read_i32(&mut self) -> Result<i32, FontError> {
+        Ok(i32::from_be_bytes(self.read_array::<4>()?))
+    }
+
+    #[inline]
     pub fn read_f2dot14(&mut self) -> Result<F2Dot14, FontError> {
         Ok(F2Dot14(self.read_i16()?))
     }
@@ -325,6 +355,11 @@ pub(crate) fn i32_at(data: &[u8], offset: usize) -> Option<i32> {
 #[inline]
 pub(crate) fn f2dot14_at(data: &[u8], offset: usize) -> Option<F2Dot14> {
     i16_at(data, offset).map(F2Dot14)
+}
+
+#[inline]
+pub(crate) fn fixed_at(data: &[u8], offset: usize) -> Option<Fixed> {
+    i32_at(data, offset).map(Fixed)
 }
 
 #[inline]

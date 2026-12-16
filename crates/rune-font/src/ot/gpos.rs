@@ -1,0 +1,417 @@
+use core::cmp::Ordering;
+
+use crate::be::{F2Dot14, slice_at, tags, tail_at, u16_at};
+use crate::error::FontError;
+use crate::hvar::ItemVariationStore;
+use crate::ot::context::{ContextMatch, match_chain_context, match_context, nth_non_ignored};
+use crate::ot::gdef::{Gdef, GlyphClass};
+use crate::ot::gsub::MAX_NESTING_DEPTH;
+use crate::ot::layout::{
+    ATTACH_CURSIVE, ATTACH_MARK, GlyphInfo, LayoutTable, LookupHeader, class_def, coverage_index,
+    lookup_flag, next_glyph, prev_glyph,
+};
+use crate::ot::value::{read_anchor, read_mark_record, read_value_record, value_record_size};
+
+const GPOS_SINGLE: u16 = 1;
+const GPOS_PAIR: u16 = 2;
+const GPOS_CURSIVE: u16 = 3;
+const GPOS_MARK_TO_BASE: u16 = 4;
+const GPOS_MARK_TO_LIG: u16 = 5;
+const GPOS_MARK_TO_MARK: u16 = 6;
+const GPOS_CONTEXT: u16 = 7;
+const GPOS_CHAIN_CONTEXT: u16 = 8;
+const GPOS_EXTENSION: u16 = 9;
+
+/// Zero-copy `GPOS` (glyph positioning) table reader supporting lookup types 1 through 9.
+#[derive(Clone, Copy, Debug)]
+pub struct Gpos<'a> {
+    pub(crate) layout: LayoutTable<'a>,
+}
+
+impl<'a> Gpos<'a> {
+    /// Parses a `GPOS` table (version 1.0 or 1.1) from its raw bytes.
+    pub fn parse(data: &'a [u8]) -> Result<Self, FontError> {
+        Ok(Self {
+            layout: LayoutTable::parse(data, tags::GPOS)?,
+        })
+    }
+
+    /// Returns the number of lookups stored in the table's `LookupList`.
+    #[inline]
+    pub const fn lookup_count(&self) -> u16 {
+        self.layout.lookup_count
+    }
+
+    pub(crate) fn apply_lookup(
+        &self,
+        lookup_idx: u16,
+        gdef: Option<&Gdef<'_>>,
+        ivs: Option<ItemVariationStore<'_>>,
+        coords: &[F2Dot14],
+        glyphs: &mut [GlyphInfo],
+        budget: &mut usize,
+    ) {
+        let Some(header) = self.layout.lookup(lookup_idx) else {
+            return;
+        };
+        if header.subtable_count == 0 || glyphs.is_empty() {
+            return;
+        }
+        let mut pos = 0usize;
+        while pos < glyphs.len() {
+            if header.should_skip(gdef, glyphs[pos].gid) {
+                pos += 1;
+                continue;
+            }
+            if let Some(next) = self.apply_at(&header, pos, glyphs.len(), gdef, ivs, coords, glyphs, budget, 0) {
+                pos = next.max(pos + 1);
+            } else {
+                pos += 1;
+            }
+        }
+    }
+
+    fn apply_at(
+        &self,
+        header: &LookupHeader<'a>,
+        pos: usize,
+        limit: usize,
+        gdef: Option<&Gdef<'_>>,
+        ivs: Option<ItemVariationStore<'_>>,
+        coords: &[F2Dot14],
+        glyphs: &mut [GlyphInfo],
+        budget: &mut usize,
+        depth: usize,
+    ) -> Option<usize> {
+        if depth >= MAX_NESTING_DEPTH || pos >= glyphs.len() || pos >= limit || *budget == 0 {
+            return None;
+        }
+        for s in 0..header.subtable_count as usize {
+            let Some((kind, sub)) = header.subtable(s, GPOS_EXTENSION) else {
+                continue;
+            };
+            let next = match kind {
+                GPOS_SINGLE => apply_single(sub, pos, ivs, coords, glyphs),
+                GPOS_PAIR => apply_pair(sub, pos, limit, gdef, header, ivs, coords, glyphs),
+                GPOS_CURSIVE => apply_cursive(sub, pos, limit, gdef, header, ivs, coords, glyphs),
+                GPOS_MARK_TO_BASE => apply_mark_to_base(sub, pos, gdef, ivs, coords, glyphs),
+                GPOS_MARK_TO_LIG => apply_mark_to_lig(sub, pos, gdef, ivs, coords, glyphs),
+                GPOS_MARK_TO_MARK => apply_mark_to_mark(sub, pos, gdef, header, ivs, coords, glyphs),
+                GPOS_CONTEXT => match_context(sub, glyphs, pos, limit, gdef, header)
+                    .map(|m| self.apply_context(m, pos, header, gdef, ivs, coords, glyphs, budget, depth)),
+                GPOS_CHAIN_CONTEXT => match_chain_context(sub, glyphs, pos, limit, gdef, header)
+                    .map(|m| self.apply_context(m, pos, header, gdef, ivs, coords, glyphs, budget, depth)),
+                _ => None,
+            };
+            if next.is_some() {
+                *budget = budget.saturating_sub(1);
+                return next;
+            }
+        }
+        None
+    }
+
+    fn apply_context(
+        &self,
+        matched: ContextMatch<'a>,
+        pos: usize,
+        outer: &LookupHeader<'a>,
+        gdef: Option<&Gdef<'_>>,
+        ivs: Option<ItemVariationStore<'_>>,
+        coords: &[F2Dot14],
+        glyphs: &mut [GlyphInfo],
+        budget: &mut usize,
+        depth: usize,
+    ) -> usize {
+        for i in 0..matched.count {
+            let Some(seq_idx) = u16_at(matched.records, i * 4).map(|v| v as usize) else {
+                break;
+            };
+            let Some(lookup_idx) = u16_at(matched.records, i * 4 + 2) else {
+                break;
+            };
+            let Some(target) = nth_non_ignored(glyphs, pos, matched.match_end, seq_idx, gdef, outer) else {
+                continue;
+            };
+            let Some(inner) = self.layout.lookup(lookup_idx) else {
+                continue;
+            };
+            let _ = self.apply_at(
+                &inner,
+                target,
+                matched.match_end,
+                gdef,
+                ivs,
+                coords,
+                glyphs,
+                budget,
+                depth + 1,
+            );
+        }
+        matched.match_end
+    }
+}
+
+fn apply_single(
+    sub: &[u8],
+    pos: usize,
+    ivs: Option<ItemVariationStore<'_>>,
+    coords: &[F2Dot14],
+    glyphs: &mut [GlyphInfo],
+) -> Option<usize> {
+    let format = u16_at(sub, 0)?;
+    let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
+    let cov_idx = coverage_index(cov, glyphs[pos].gid)?;
+    let vf = u16_at(sub, 4)?;
+    let sz = value_record_size(vf);
+    let rec_off = match format {
+        1 => 6usize,
+        2 => {
+            if cov_idx >= u16_at(sub, 6)? as usize {
+                return None;
+            }
+            8usize.checked_add(cov_idx.checked_mul(sz)?)?
+        }
+        _ => return None,
+    };
+    if rec_off.checked_add(sz)? > sub.len() {
+        return None;
+    }
+    read_value_record(sub, sub, rec_off, vf, ivs, coords).apply(&mut glyphs[pos]);
+    Some(pos + 1)
+}
+
+fn apply_pair(
+    sub: &[u8],
+    pos: usize,
+    limit: usize,
+    gdef: Option<&Gdef<'_>>,
+    header: &LookupHeader<'_>,
+    ivs: Option<ItemVariationStore<'_>>,
+    coords: &[F2Dot14],
+    glyphs: &mut [GlyphInfo],
+) -> Option<usize> {
+    let second = next_glyph(glyphs, pos, limit, gdef, header)?;
+    let format = u16_at(sub, 0)?;
+    let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
+    let cov_idx = coverage_index(cov, glyphs[pos].gid)?;
+    let vf1 = u16_at(sub, 4)?;
+    let vf2 = u16_at(sub, 6)?;
+    let sz1 = value_record_size(vf1);
+    let sz2 = value_record_size(vf2);
+    let right_gid = glyphs[second].gid;
+
+    match format {
+        1 => {
+            if cov_idx >= u16_at(sub, 8)? as usize {
+                return None;
+            }
+            let ps = tail_at(sub, u16_at(sub, 10 + cov_idx * 2)? as usize)?;
+            let count = u16_at(ps, 0)? as usize;
+            let stride = 2usize.checked_add(sz1)?.checked_add(sz2)?;
+            let records = slice_at(ps, 2, count.checked_mul(stride)?)?;
+            let mut lo = 0usize;
+            let mut hi = count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let base = mid * stride;
+                match u16_at(records, base)?.cmp(&right_gid.0) {
+                    Ordering::Less => lo = mid + 1,
+                    Ordering::Greater => hi = mid,
+                    Ordering::Equal => {
+                        read_value_record(sub, records, base + 2, vf1, ivs, coords)
+                            .apply(&mut glyphs[pos]);
+                        read_value_record(sub, records, base + 2 + sz1, vf2, ivs, coords)
+                            .apply(&mut glyphs[second]);
+                        return Some(if vf2 != 0 { second + 1 } else { pos + 1 });
+                    }
+                }
+            }
+            None
+        }
+        2 => {
+            let cd1 = tail_at(sub, u16_at(sub, 8)? as usize)?;
+            let cd2 = tail_at(sub, u16_at(sub, 10)? as usize)?;
+            let c1_count = u16_at(sub, 12)? as usize;
+            let c2_count = u16_at(sub, 14)? as usize;
+            let c1 = class_def(cd1, glyphs[pos].gid) as usize;
+            let c2 = class_def(cd2, right_gid) as usize;
+            if c1 >= c1_count || c2 >= c2_count {
+                return None;
+            }
+            let cell = sz1.checked_add(sz2)?;
+            let off = 16usize.checked_add(c1.checked_mul(c2_count)?.checked_add(c2)?.checked_mul(cell)?)?;
+            if off.checked_add(cell)? > sub.len() {
+                return None;
+            }
+            read_value_record(sub, sub, off, vf1, ivs, coords).apply(&mut glyphs[pos]);
+            read_value_record(sub, sub, off + sz1, vf2, ivs, coords).apply(&mut glyphs[second]);
+            Some(if vf2 != 0 { second + 1 } else { pos + 1 })
+        }
+        _ => None,
+    }
+}
+
+fn apply_cursive(
+    sub: &[u8],
+    pos: usize,
+    limit: usize,
+    gdef: Option<&Gdef<'_>>,
+    header: &LookupHeader<'_>,
+    ivs: Option<ItemVariationStore<'_>>,
+    coords: &[F2Dot14],
+    glyphs: &mut [GlyphInfo],
+) -> Option<usize> {
+    if u16_at(sub, 0) != Some(1) {
+        return None;
+    }
+    let second = next_glyph(glyphs, pos, limit, gdef, header)?;
+    let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
+    let count = u16_at(sub, 4)? as usize;
+    let idx1 = coverage_index(cov, glyphs[pos].gid)?;
+    let idx2 = coverage_index(cov, glyphs[second].gid)?;
+    if idx1 >= count || idx2 >= count {
+        return None;
+    }
+    let exit = read_anchor(sub, u16_at(sub, 6 + idx1 * 4 + 2)?, ivs, coords)?;
+    let entry = read_anchor(sub, u16_at(sub, 6 + idx2 * 4)?, ivs, coords)?;
+    if (header.flag & lookup_flag::RIGHT_TO_LEFT) != 0 {
+        glyphs[second].x_advance -= entry.0;
+        glyphs[second].x_offset -= entry.0;
+        glyphs[pos].x_advance = exit.0;
+        glyphs[pos].y_offset = entry.1 - exit.1;
+        glyphs[pos].attach_type = ATTACH_CURSIVE;
+        glyphs[pos].attach_chain = second as i32 - pos as i32;
+    } else {
+        glyphs[pos].x_advance = exit.0;
+        glyphs[second].x_offset -= entry.0;
+        glyphs[second].x_advance -= entry.0;
+        glyphs[second].y_offset = exit.1 - entry.1;
+        glyphs[second].attach_type = ATTACH_CURSIVE;
+        glyphs[second].attach_chain = pos as i32 - second as i32;
+    }
+    Some(pos + 1)
+}
+
+fn find_preceding_base(glyphs: &[GlyphInfo], pos: usize, gdef: Option<&Gdef<'_>>, want: GlyphClass) -> Option<usize> {
+    let mut i = pos;
+    while i > 0 {
+        i -= 1;
+        let cls = gdef.map_or(GlyphClass::Unclassified, |g| g.glyph_class(glyphs[i].gid));
+        if cls == GlyphClass::Mark {
+            continue;
+        }
+        return (cls == want || cls == GlyphClass::Unclassified).then_some(i);
+    }
+    None
+}
+
+fn attach_mark(glyphs: &mut [GlyphInfo], mark_idx: usize, base_idx: usize, base: (f32, f32), mark: (f32, f32)) {
+    glyphs[mark_idx].x_offset = base.0 - mark.0;
+    glyphs[mark_idx].y_offset = base.1 - mark.1;
+    glyphs[mark_idx].attach_type = ATTACH_MARK;
+    glyphs[mark_idx].attach_chain = base_idx as i32 - mark_idx as i32;
+}
+
+fn apply_mark_to_base(
+    sub: &[u8],
+    pos: usize,
+    gdef: Option<&Gdef<'_>>,
+    ivs: Option<ItemVariationStore<'_>>,
+    coords: &[F2Dot14],
+    glyphs: &mut [GlyphInfo],
+) -> Option<usize> {
+    if u16_at(sub, 0) != Some(1) {
+        return None;
+    }
+    let mark_idx = coverage_index(tail_at(sub, u16_at(sub, 2)? as usize)?, glyphs[pos].gid)?;
+    let base_pos = find_preceding_base(glyphs, pos, gdef, GlyphClass::Base)?;
+    let base_idx = coverage_index(tail_at(sub, u16_at(sub, 4)? as usize)?, glyphs[base_pos].gid)?;
+    let class_count = u16_at(sub, 6)? as usize;
+    let mark_array = tail_at(sub, u16_at(sub, 8)? as usize)?;
+    let base_array = tail_at(sub, u16_at(sub, 10)? as usize)?;
+    let (mark_class, mark_anchor) = read_mark_record(mark_array, mark_idx, ivs, coords)?;
+    if mark_class >= class_count || base_idx >= u16_at(base_array, 0)? as usize {
+        return None;
+    }
+    let off = 2usize.checked_add(base_idx.checked_mul(class_count)?.checked_add(mark_class)?.checked_mul(2)?)?;
+    let base_anchor = read_anchor(base_array, u16_at(base_array, off)?, ivs, coords)?;
+    attach_mark(glyphs, pos, base_pos, base_anchor, mark_anchor);
+    Some(pos + 1)
+}
+
+fn apply_mark_to_lig(
+    sub: &[u8],
+    pos: usize,
+    gdef: Option<&Gdef<'_>>,
+    ivs: Option<ItemVariationStore<'_>>,
+    coords: &[F2Dot14],
+    glyphs: &mut [GlyphInfo],
+) -> Option<usize> {
+    if u16_at(sub, 0) != Some(1) {
+        return None;
+    }
+    let mark_idx = coverage_index(tail_at(sub, u16_at(sub, 2)? as usize)?, glyphs[pos].gid)?;
+    let lig_pos = find_preceding_base(glyphs, pos, gdef, GlyphClass::Ligature)?;
+    let lig_idx = coverage_index(tail_at(sub, u16_at(sub, 4)? as usize)?, glyphs[lig_pos].gid)?;
+    let class_count = u16_at(sub, 6)? as usize;
+    let mark_array = tail_at(sub, u16_at(sub, 8)? as usize)?;
+    let lig_array = tail_at(sub, u16_at(sub, 10)? as usize)?;
+    let (mark_class, mark_anchor) = read_mark_record(mark_array, mark_idx, ivs, coords)?;
+    if mark_class >= class_count || lig_idx >= u16_at(lig_array, 0)? as usize {
+        return None;
+    }
+    let attach = tail_at(lig_array, u16_at(lig_array, 2 + lig_idx * 2)? as usize)?;
+    let comp_count = u16_at(attach, 0)? as usize;
+    if comp_count == 0 {
+        return None;
+    }
+    let (mark, lig) = (glyphs[pos], glyphs[lig_pos]);
+    let comp = if mark.lig_id != 0 && mark.lig_id == lig.lig_id && mark.lig_comp > 0 {
+        (mark.lig_comp as usize - 1).min(comp_count - 1)
+    } else {
+        comp_count - 1
+    };
+    let off = 2usize.checked_add(comp.checked_mul(class_count)?.checked_add(mark_class)?.checked_mul(2)?)?;
+    let lig_anchor = read_anchor(attach, u16_at(attach, off)?, ivs, coords)?;
+    attach_mark(glyphs, pos, lig_pos, lig_anchor, mark_anchor);
+    Some(pos + 1)
+}
+
+fn apply_mark_to_mark(
+    sub: &[u8],
+    pos: usize,
+    gdef: Option<&Gdef<'_>>,
+    header: &LookupHeader<'_>,
+    ivs: Option<ItemVariationStore<'_>>,
+    coords: &[F2Dot14],
+    glyphs: &mut [GlyphInfo],
+) -> Option<usize> {
+    if u16_at(sub, 0) != Some(1) {
+        return None;
+    }
+    let mark1_idx = coverage_index(tail_at(sub, u16_at(sub, 2)? as usize)?, glyphs[pos].gid)?;
+    let prev = prev_glyph(glyphs, pos, gdef, header)?;
+    if let Some(gdef) = gdef {
+        let cls = gdef.glyph_class(glyphs[prev].gid);
+        if cls != GlyphClass::Mark && cls != GlyphClass::Unclassified {
+            return None;
+        }
+    }
+    let (m1, m2) = (glyphs[pos], glyphs[prev]);
+    if m1.lig_id != 0 && m1.lig_id == m2.lig_id && m1.lig_comp != 0 && m2.lig_comp != 0 && m1.lig_comp != m2.lig_comp {
+        return None;
+    }
+    let mark2_idx = coverage_index(tail_at(sub, u16_at(sub, 4)? as usize)?, glyphs[prev].gid)?;
+    let class_count = u16_at(sub, 6)? as usize;
+    let mark1_array = tail_at(sub, u16_at(sub, 8)? as usize)?;
+    let mark2_array = tail_at(sub, u16_at(sub, 10)? as usize)?;
+    let (mark_class, mark1_anchor) = read_mark_record(mark1_array, mark1_idx, ivs, coords)?;
+    if mark_class >= class_count || mark2_idx >= u16_at(mark2_array, 0)? as usize {
+        return None;
+    }
+    let off = 2usize.checked_add(mark2_idx.checked_mul(class_count)?.checked_add(mark_class)?.checked_mul(2)?)?;
+    let mark2_anchor = read_anchor(mark2_array, u16_at(mark2_array, off)?, ivs, coords)?;
+    attach_mark(glyphs, pos, prev, mark2_anchor, mark1_anchor);
+    Some(pos + 1)
+}

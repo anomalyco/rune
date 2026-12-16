@@ -1,7 +1,9 @@
+use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::be::{
-    F2Dot14, GlyphId, f2dot14_at, i16_at, i32_at, slice_at, tags, tail_at, u8_at, u16_at, u32_at,
+    F2Dot14, GlyphId, Tag, f2dot14_at, i16_at, i32_at, slice_at, tags, tail_at, try_reserve, u8_at,
+    u16_at, u32_at,
 };
 use crate::error::FontError;
 
@@ -78,7 +80,12 @@ pub struct ItemVariationStore<'a> {
 impl<'a> ItemVariationStore<'a> {
     /// Parses an `ItemVariationStore` from its start slice.
     pub fn parse(data: &'a [u8]) -> Result<Self, FontError> {
-        let err = FontError::InvalidTable(tags::HVAR);
+        Self::parse_with_tag(data, tags::HVAR)
+    }
+
+    /// Parses an `ItemVariationStore` tagging validation errors with `tag`.
+    pub(crate) fn parse_with_tag(data: &'a [u8], tag: Tag) -> Result<Self, FontError> {
+        let err = FontError::InvalidTable(tag);
         if data.len() < 8 {
             return Err(err);
         }
@@ -149,6 +156,44 @@ impl<'a> ItemVariationStore<'a> {
             }
         }
         scalar
+    }
+
+    /// Fills `out` with region scalars for `ItemVariationData[outer]`, returning its region count.
+    pub(crate) fn region_scalars(
+        &self,
+        outer: u16,
+        coords: &[F2Dot14],
+        out: &mut Vec<f32>,
+    ) -> Result<Option<usize>, FontError> {
+        out.clear();
+        if outer >= self.data_count {
+            return Ok(None);
+        }
+        let Some(sub_off) = u32_at(self.data, 8 + outer as usize * 4).map(|o| o as usize) else {
+            return Ok(None);
+        };
+        if sub_off == 0 {
+            return Ok(Some(0));
+        }
+        let Some(sub) = tail_at(self.data, sub_off) else {
+            return Ok(None);
+        };
+        let Some(count) = u16_at(sub, 4).map(|c| c as usize) else {
+            return Ok(None);
+        };
+        let Some(indices) = count.checked_mul(2).and_then(|n| slice_at(sub, 6, n)) else {
+            return Ok(None);
+        };
+        try_reserve(out, count)?;
+        for r in 0..count {
+            let region_idx = u16_at(indices, r * 2).unwrap_or(u16::MAX);
+            out.push(if coords.is_empty() {
+                0.0
+            } else {
+                self.region_scalar(region_idx, coords)
+            });
+        }
+        Ok(Some(count))
     }
 
     /// Computes the accumulated delta for `(outer, inner)` at normalized `coords`.

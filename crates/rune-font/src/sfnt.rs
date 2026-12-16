@@ -2,16 +2,19 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::be::{F2Dot14, GlyphId, Tag, slice_at, tags, u16_at, u32_at};
+use crate::cff::{Cff, Cff2};
 use crate::cmap::Cmap;
+use crate::color::{Colr, Cpal};
 use crate::error::FontError;
-use crate::glyf::{GlyphScratch, outline_glyph, outline_glyph_scaled};
+use crate::glyf::GlyphScratch;
 use crate::gvar::Gvar;
 use crate::hvar::Hvar;
 use crate::kern::{GposKern, Kern};
 use crate::latin::{AsciiCache, LatinKern};
-use crate::metrics::{Head, Hhea, Hmtx, Maxp, Os2, Post};
+use crate::metrics::{Head, Hhea, Hmtx, Maxp, Os2, Post, Vhea, Vmtx};
 use crate::name::Name;
-use crate::outline::{GlyphMetrics, OutlineSink};
+use crate::ot::{Gdef, Gpos, Gsub, ShapeBuffer, ShapePlan};
+use crate::outline::{GlyphMetrics, OutlineSink, outline_glyph, outline_glyph_scaled};
 use crate::var::{Avar, Fvar, normalize_coords};
 
 /// TrueType 1.0 SFNT signature (`0x00010000`).
@@ -247,6 +250,14 @@ impl<'a> FontRef<'a> {
         Hhea::parse(self.expect_table(tags::HHEA)?)
     }
 
+    /// Parses the optional `vhea` vertical header table, if present.
+    pub fn vhea(&self) -> Result<Option<Vhea>, FontError> {
+        match self.table_record(tags::VHEA) {
+            None => Ok(None),
+            Some(_) => Vhea::parse(self.expect_table(tags::VHEA)?).map(Some),
+        }
+    }
+
     /// Parses the `maxp` table.
     pub fn maxp(&self) -> Result<Maxp, FontError> {
         Maxp::parse(self.expect_table(tags::MAXP)?)
@@ -271,6 +282,97 @@ impl<'a> FontRef<'a> {
             hhea.number_of_h_metrics,
             maxp.num_glyphs,
         )
+    }
+
+    /// Parses the optional `vmtx` vertical metrics table using counts from `vhea` and `maxp`.
+    pub fn vmtx(&self) -> Result<Option<Vmtx<'a>>, FontError> {
+        let Some(vhea) = self.vhea()? else {
+            return Ok(None);
+        };
+        if self.table_record(tags::VMTX).is_none() {
+            return Ok(None);
+        }
+        let maxp = self.maxp()?;
+        Vmtx::parse(
+            self.expect_table(tags::VMTX)?,
+            vhea.number_of_long_ver_metrics,
+            maxp.num_glyphs,
+        )
+        .map(Some)
+    }
+
+    /// Returns `true` when this face carries `CFF ` or `CFF2` outlines.
+    #[inline]
+    pub fn has_cff(&self) -> bool {
+        self.table_record(tags::CFF).is_some() || self.table_record(tags::CFF2).is_some()
+    }
+
+    /// Parses the optional `CFF ` (version 1) outline table.
+    pub fn cff(&self) -> Result<Option<Cff<'a>>, FontError> {
+        match self.table_record(tags::CFF) {
+            None => Ok(None),
+            Some(_) => Cff::parse(self.expect_table(tags::CFF)?).map(Some),
+        }
+    }
+
+    /// Parses the optional `CFF2` (version 2) variable outline table.
+    pub fn cff2(&self) -> Result<Option<Cff2<'a>>, FontError> {
+        match self.table_record(tags::CFF2) {
+            None => Ok(None),
+            Some(_) => Cff2::parse(self.expect_table(tags::CFF2)?).map(Some),
+        }
+    }
+
+    /// Parses the optional `GDEF` glyph definition table.
+    pub fn gdef(&self) -> Result<Option<Gdef<'a>>, FontError> {
+        match self.table_record(tags::GDEF) {
+            None => Ok(None),
+            Some(_) => Gdef::parse(self.expect_table(tags::GDEF)?).map(Some),
+        }
+    }
+
+    /// Parses the optional `GSUB` glyph substitution table.
+    pub fn gsub(&self) -> Result<Option<Gsub<'a>>, FontError> {
+        match self.table_record(tags::GSUB) {
+            None => Ok(None),
+            Some(_) => Gsub::parse(self.expect_table(tags::GSUB)?).map(Some),
+        }
+    }
+
+    /// Parses the optional `GPOS` glyph positioning table.
+    pub fn gpos(&self) -> Result<Option<Gpos<'a>>, FontError> {
+        match self.table_record(tags::GPOS) {
+            None => Ok(None),
+            Some(_) => Gpos::parse(self.expect_table(tags::GPOS)?).map(Some),
+        }
+    }
+
+    /// Parses the optional `CPAL` color palette table.
+    pub fn cpal(&self) -> Result<Option<Cpal<'a>>, FontError> {
+        match self.table_record(tags::CPAL) {
+            None => Ok(None),
+            Some(_) => Cpal::parse(self.expect_table(tags::CPAL)?).map(Some),
+        }
+    }
+
+    /// Parses the optional `COLR` color glyph table (v0/v1).
+    pub fn colr(&self) -> Result<Option<Colr<'a>>, FontError> {
+        match self.table_record(tags::COLR) {
+            None => Ok(None),
+            Some(_) => Colr::parse(self.expect_table(tags::COLR)?).map(Some),
+        }
+    }
+
+    /// Shapes `text` in unscaled font units using `plan` into reusable `buf`.
+    #[inline]
+    pub fn shape(
+        &self,
+        text: &str,
+        plan: &ShapePlan,
+        coords: &[F2Dot14],
+        buf: &mut ShapeBuffer,
+    ) -> Result<(), FontError> {
+        plan.shape(self, text, coords, buf)
     }
 
     /// Parses the `name` table (format 0 or 1).

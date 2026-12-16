@@ -4,11 +4,12 @@ use crate::be::{
     Cursor, F2Dot14, GlyphId, hypot_f32, i16_at, round_f32, round_f32_to_i32, tags, try_reserve,
     u16_at, u32_at,
 };
+use crate::cff::CffScratch;
 use crate::error::FontError;
 use crate::gvar::{Gvar, GvarInput, GvarScratch, Point};
-use crate::metrics::{Head, Hmtx, Maxp};
 use crate::hvar::Hvar;
-use crate::outline::{GlyphMetrics, OutlineSink, ScaledSink, compute_bbox, emit_contours, points_x_min};
+use crate::metrics::{Head, Hmtx, Maxp};
+use crate::outline::{GlyphMetrics, OutlineSink, compute_bbox, emit_contours, points_x_min};
 use crate::sfnt::FontRef;
 use crate::var::has_non_zero_coords;
 
@@ -70,6 +71,7 @@ pub struct GlyphScratch {
     flags: Vec<u8>,
     components: Vec<Component>,
     gvar: GvarScratch,
+    pub(crate) cff: CffScratch,
 }
 
 impl GlyphScratch {
@@ -83,6 +85,7 @@ impl GlyphScratch {
             flags: Vec::new(),
             components: Vec::new(),
             gvar: GvarScratch::new(),
+            cff: CffScratch::new(),
         }
     }
 
@@ -546,7 +549,7 @@ pub(crate) fn apply_gvar_ascii_advances(
 }
 
 /// Emits the TrueType outline of `gid` in unscaled font units (y-up) at `coords`.
-pub fn outline_glyph<S: OutlineSink + ?Sized>(
+pub(crate) fn outline_glyf_glyph<S: OutlineSink + ?Sized>(
     font: &FontRef<'_>,
     gid: GlyphId,
     coords: &[F2Dot14],
@@ -568,30 +571,4 @@ pub fn outline_glyph<S: OutlineSink + ?Sized>(
         lsb: loaded.lsb,
         bbox,
     })
-}
-
-/// Emits the TrueType outline of `gid` scaled by `scale` (typically `px_size / units_per_em`).
-pub fn outline_glyph_scaled<S: OutlineSink + ?Sized>(
-    font: &FontRef<'_>,
-    gid: GlyphId,
-    coords: &[F2Dot14],
-    scale: f32,
-    scratch: &mut GlyphScratch,
-    sink: &mut S,
-) -> Result<GlyphMetrics, FontError> {
-    let mut scaled = ScaledSink { inner: sink, scale };
-    let mut metrics = outline_glyph(font, gid, coords, scratch, &mut scaled)?;
-    metrics.advance_width *= scale;
-    metrics.lsb *= scale;
-    if let Some(rect) = &mut metrics.bbox {
-        let x0 = rect.x_min * scale;
-        let x1 = rect.x_max * scale;
-        let y0 = rect.y_min * scale;
-        let y1 = rect.y_max * scale;
-        rect.x_min = x0.min(x1);
-        rect.x_max = x0.max(x1);
-        rect.y_min = y0.min(y1);
-        rect.y_max = y0.max(y1);
-    }
-    Ok(metrics)
 }
