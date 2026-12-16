@@ -31,6 +31,7 @@ mod linux;
 #[doc(hidden)]
 pub mod pause;
 mod revision;
+mod sort;
 mod substitutions;
 #[doc(hidden)]
 pub use revision::{TestOverrideGuard, revision, thread_learn_count, with_test_misspelled};
@@ -175,7 +176,7 @@ thread_local! {
 /// Empty where the platform finds each text's language itself (macOS) or has no checker.
 pub fn available_languages() -> Vec<String> {
     let mut found = platform::available();
-    found.sort_by_cached_key(|tag| language_name(tag));
+    sort::by_cached_str_key(&mut found, |tag| language_name(tag));
     found
 }
 
@@ -260,7 +261,7 @@ pub fn language_name_in(tag: &str, locale: &str) -> Option<String> {
 #[doc(hidden)]
 pub fn sort_names_in<T>(items: &mut [(String, T)], locale: &str) {
     if !platform::sort_in(items, locale) {
-        items.sort_by_cached_key(|(name, _)| name.to_lowercase());
+        sort::by_cached_str_key(items, |(name, _)| name.to_lowercase());
     }
 }
 
@@ -464,7 +465,7 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
             at += line.len() + 1;
         }
         let mut fresh: Vec<&str> = open.iter().flat_map(|&(_, l, _)| words(l).map(|(_, s)| s)).filter(|s| !w.known.contains_key(*s) && !w.asked.contains(*s)).collect();
-        fresh.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut fresh, |a, b| a < b);
         fresh.dedup();
         if !fresh.is_empty() {
             w.clear_known_if_over(fresh.len());

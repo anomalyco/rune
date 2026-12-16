@@ -306,7 +306,7 @@ impl SessionState {
                 self.suggestions.insert(Box::from(word), normalized);
             }
         }
-        ranges.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| a < b);
         ranges.dedup();
         let has_marks = !ranges.is_empty();
         Some(DeliveredBatch {
