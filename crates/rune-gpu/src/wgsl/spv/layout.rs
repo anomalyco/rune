@@ -2,26 +2,125 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, HashSet};
+
 use super::fn_emit::FnCtx;
 use super::*;
 
 /// Maximum constituent count that fits in `OpCompositeConstruct`'s 16-bit word count (`65535 - 3`).
 pub(super) const MAX_COMPOSITE_CONSTITUENTS: u32 = u16::MAX as u32 - 3;
 
+/// Maximum struct/array nesting depth traversed by SPIR-V composite layout emission.
+pub(super) const MAX_COMPOSITE_DEPTH: usize = 64;
+
 /// Fixed arrays longer than this threshold copy via a structured `OpLoopMerge` loop instead of
 /// unrolling into `OpCompositeConstruct`.
 const MAX_UNROLLED_ARRAY_COPY: u32 = 64;
 
-fn has_large_array(module: &ValidatedModule, ty: &Type) -> bool {
-    match ty {
-        Type::Array { elem, len: Some(n), .. } => {
-            *n > MAX_UNROLLED_ARRAY_COPY || has_large_array(module, elem)
-        }
-        Type::Struct(sn) => module
-            .struct_layout(sn)
-            .is_some_and(|sl| sl.fields.iter().any(|f| has_large_array(module, &f.ty))),
-        _ => false,
+/// Iteratively verifies that `root` does not exceed [`MAX_COMPOSITE_DEPTH`] struct/array levels
+/// (and rejects cyclic struct graphs), memoizing per-struct subtree heights to avoid DAG blowup.
+pub(super) fn check_composite_depth(
+    module: &ValidatedModule,
+    root: &Type,
+) -> Result<(), WgslError> {
+    if !matches!(root, Type::Struct(_) | Type::Array { .. }) {
+        return Ok(());
     }
+    enum Step<'a> {
+        Enter(&'a Type, usize),
+        LeaveArray,
+        LeaveStruct(&'a str, usize),
+    }
+    let mut stack = vec![Step::Enter(root, 0)];
+    let mut heights: HashMap<&str, Option<usize>> = HashMap::new();
+    let mut results: Vec<usize> = Vec::new();
+    let depth_err = || {
+        WgslError::msg(format!(
+            "SPIR-V: composite type nesting exceeded maximum depth ({MAX_COMPOSITE_DEPTH})"
+        ))
+    };
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(ty, depth) => match ty {
+                Type::Array { elem, .. } => {
+                    if depth >= MAX_COMPOSITE_DEPTH {
+                        return Err(depth_err());
+                    }
+                    stack.push(Step::LeaveArray);
+                    stack.push(Step::Enter(elem, depth + 1));
+                }
+                Type::Struct(sn) => {
+                    if depth >= MAX_COMPOSITE_DEPTH {
+                        return Err(depth_err());
+                    }
+                    match heights.get(sn.as_str()).copied() {
+                        Some(None) => return Err(depth_err()),
+                        Some(Some(h)) => {
+                            if depth.saturating_add(h) > MAX_COMPOSITE_DEPTH {
+                                return Err(depth_err());
+                            }
+                            results.push(h);
+                        }
+                        None => {
+                            let Some(sl) = module.struct_layout(sn) else {
+                                results.push(0);
+                                continue;
+                            };
+                            heights.insert(sn.as_str(), None);
+                            stack.push(Step::LeaveStruct(sn.as_str(), sl.fields.len()));
+                            for f in &sl.fields {
+                                stack.push(Step::Enter(&f.ty, depth + 1));
+                            }
+                        }
+                    }
+                }
+                _ => results.push(0),
+            },
+            Step::LeaveArray => {
+                let h = results.pop().unwrap_or(0);
+                results.push(h + 1);
+            }
+            Step::LeaveStruct(sn, field_count) => {
+                let mut h = 0usize;
+                for _ in 0..field_count {
+                    h = h.max(results.pop().unwrap_or(0) + 1);
+                }
+                heights.insert(sn, Some(h));
+                results.push(h);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_large_array(module: &ValidatedModule, ty: &Type) -> bool {
+    if check_composite_depth(module, ty).is_err() {
+        return false;
+    }
+    let mut seen_structs: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&Type> = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Type::Array { elem, len: Some(n), .. } => {
+                if *n > MAX_UNROLLED_ARRAY_COPY {
+                    return true;
+                }
+                stack.push(elem);
+            }
+            Type::Struct(sn) => {
+                if !seen_structs.insert(sn.as_str()) {
+                    continue;
+                }
+                if let Some(sl) = module.struct_layout(sn) {
+                    for f in &sl.fields {
+                        stack.push(&f.ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
@@ -45,24 +144,24 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         push_inst(&mut self.vars, OP_VARIABLE, &[idx_ptr_ty, idx_var, SC_FUNCTION]);
         push_inst(&mut self.body, OP_STORE, &[idx_var, zero]);
         push_inst(&mut self.body, OP_BRANCH, &[hdr]);
-        push_inst(&mut self.body, OP_LABEL, &[hdr]);
+        self.emit_label(hdr);
         push_inst(&mut self.body, OP_LOOP_MERGE, &[merge, cont, 0]);
         push_inst(&mut self.body, OP_BRANCH, &[cond]);
-        push_inst(&mut self.body, OP_LABEL, &[cond]);
+        self.emit_label(cond);
         let (i, cmp) = (self.b.alloc_id(), self.b.alloc_id());
         push_inst(&mut self.body, OP_LOAD, &[u32_ty, i, idx_var]);
         push_inst(&mut self.body, OP_U_LESS_THAN, &[bool_ty, cmp, i, limit]);
         push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[cmp, body_lbl, merge]);
-        push_inst(&mut self.body, OP_LABEL, &[body_lbl]);
+        self.emit_label(body_lbl);
         body(self, i)?;
         push_inst(&mut self.body, OP_BRANCH, &[cont]);
-        push_inst(&mut self.body, OP_LABEL, &[cont]);
+        self.emit_label(cont);
         let (i2, next) = (self.b.alloc_id(), self.b.alloc_id());
         push_inst(&mut self.body, OP_LOAD, &[u32_ty, i2, idx_var]);
         push_inst(&mut self.body, OP_I_ADD, &[u32_ty, next, i2, one]);
         push_inst(&mut self.body, OP_STORE, &[idx_var, next]);
         push_inst(&mut self.body, OP_BRANCH, &[hdr]);
-        push_inst(&mut self.body, OP_LABEL, &[merge]);
+        self.emit_label(merge);
         Ok(())
     }
 
@@ -129,6 +228,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         ty: &Type,
         sc: u32,
     ) -> Result<(), WgslError> {
+        check_composite_depth(self.b.module, ty)?;
         if !matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT) {
             push_inst(&mut self.body, OP_STORE, &[ptr_id, src_id]);
             return Ok(());
@@ -213,6 +313,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     /// Converts a plain SPIR-V composite value to the decorated block layout required by `sc`.
     fn convert_layout_for_sc(&mut self, src_id: u32, ty: &Type, sc: u32) -> Result<u32, WgslError> {
+        check_composite_depth(self.b.module, ty)?;
         if !matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT) {
             return Ok(src_id);
         }

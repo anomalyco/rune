@@ -4,15 +4,19 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use super::builtins_tests::for_each_spv_inst;
+use super::fn_emit::{DEC_CENTROID, DEC_INVARIANT, DEC_NO_PERSPECTIVE, OP_PHI};
 use super::matrix::OP_CONSTANT_NULL;
 use super::{
-    DEC_ARRAY_STRIDE, DEC_OFFSET, OP_ACCESS_CHAIN, OP_COMPOSITE_CONSTRUCT, OP_CONSTANT,
-    OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_F_UNORD_NOT_EQUAL, OP_LABEL, OP_LOAD,
-    OP_LOOP_MERGE,
-    OP_MEMBER_DECORATE, OP_STORE, OP_TYPE_POINTER, OP_VARIABLE, SC_FUNCTION, SC_STORAGE_BUFFER,
-    SC_UNIFORM, SpvOptions,
+    DEC_ARRAY_STRIDE, DEC_FLAT, DEC_LOCATION, DEC_OFFSET, OP_ACCESS_CHAIN, OP_BRANCH,
+    OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT,
+    OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_ENTRY_POINT, OP_F_ADD,
+    OP_F_ORD_GREATER_THAN, OP_F_UNORD_NOT_EQUAL, OP_FUNCTION, OP_FUNCTION_CALL, OP_FUNCTION_END,
+    OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_LOOP_MERGE, OP_MEMBER_DECORATE,
+    OP_SELECTION_MERGE, OP_STORE, OP_SWITCH, OP_TYPE_POINTER, OP_VARIABLE, SC_FUNCTION, SC_INPUT,
+    SC_OUTPUT, SC_STORAGE_BUFFER, SC_UNIFORM, SpvOptions,
 };
 use crate::wgsl::tests::verify_spirv_with_spirv_val;
 use crate::wgsl::{compile_to_spv, parse_and_validate};
@@ -389,4 +393,510 @@ fn cs_main() {
     assert!(has_true && has_false, "expected both OpConstantTrue and OpConstantFalse");
     assert!(has_funord_ne, "runtime bool(z / z) must emit OpFUnordNotEqual for NaN semantics");
     verify_spirv_with_spirv_val("const_bool_casts_fold", &spv);
+}
+
+#[test]
+fn short_circuit_logical_ops_emit_selection_merge_and_valid_phi_predecessors() {
+    let src = r#"
+struct State {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+}
+
+@group(0) @binding(0) var<storage, read> flags: vec4<u32>;
+@group(0) @binding(1) var<storage, read_write> out: State;
+
+fn bump() -> bool {
+    out.d = out.d + 1u;
+    return true;
+}
+
+fn bump_idx() -> bool {
+    out.c = out.c + 1u;
+    return true;
+}
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    let a = flags.x != 0u;
+    let b = flags.y != 0u;
+    let c = flags.z != 0u;
+    let d = flags.w != 0u;
+    let and_res = a && bump();
+    let or_res = b || bump();
+    let nested = (a && b && bump()) || (c && (d || bump()));
+    var count: u32 = 0u;
+    while (count < 2u && (a || b)) {
+        count += 1u;
+    }
+    var arr: array<vec4<u32>, 2>;
+    arr[0u] = vec4<u32>(1u, 2u, 3u, 4u);
+    arr[1u] = vec4<u32>(5u, 6u, 7u, 8u);
+    let swiz = arr[select(0u, 1u, a && bump_idx())].xy;
+    if (and_res && or_res && nested) {
+        out.a = count;
+        out.b = swiz.x + swiz.y;
+    }
+}
+"#;
+    let spv = compile_to_spv(src, &SpvOptions::default())
+        .expect("short-circuit logical ops shader must compile to SPIR-V");
+
+    let mut total_fn_calls = 0usize;
+    let mut logical_and_or = 0usize;
+    let mut total_phis = 0usize;
+    let mut total_sel_merges = 0usize;
+
+    let mut labels: HashSet<u32> = HashSet::new();
+    let mut branch_targets: Vec<u32> = Vec::new();
+    let mut preds: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut phis: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut cur_label: Option<u32> = None;
+    let mut saw_non_phi = false;
+    let mut in_fn = false;
+
+    let check_fn = |labels: &HashSet<u32>,
+                    branch_targets: &[u32],
+                    preds: &HashMap<u32, Vec<u32>>,
+                    phis: &[(u32, Vec<u32>)]| {
+        for tgt in branch_targets {
+            assert!(labels.contains(tgt), "branch/merge targets undefined label {tgt}");
+        }
+        for (blk, parents) in phis {
+            let mut expected = preds.get(blk).cloned().unwrap_or_default();
+            expected.sort_unstable();
+            let mut got = parents.clone();
+            got.sort_unstable();
+            assert_eq!(got, expected, "OpPhi in block {blk} has mismatched predecessors");
+            let uniq: HashSet<u32> = parents.iter().copied().collect();
+            assert_eq!(uniq.len(), parents.len(), "OpPhi in block {blk} has duplicate parents");
+        }
+    };
+
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_FUNCTION if inst.len() >= 5 => {
+            in_fn = true;
+            cur_label = None;
+            saw_non_phi = false;
+            labels.clear();
+            branch_targets.clear();
+            preds.clear();
+            phis.clear();
+        }
+        OP_FUNCTION_END => {
+            check_fn(&labels, &branch_targets, &preds, &phis);
+            in_fn = false;
+            cur_label = None;
+        }
+        OP_LABEL if in_fn && inst.len() >= 2 => {
+            assert!(labels.insert(inst[1]), "duplicate OpLabel {}", inst[1]);
+            cur_label = Some(inst[1]);
+            saw_non_phi = false;
+        }
+        OP_PHI if in_fn && inst.len() >= 5 => {
+            assert!(!saw_non_phi, "OpPhi emitted after non-OpPhi instruction in block {cur_label:?}");
+            let blk = cur_label.expect("OpPhi must be inside a block");
+            let mut parents = Vec::new();
+            for pair in inst[3..].chunks_exact(2) {
+                parents.push(pair[1]);
+            }
+            phis.push((blk, parents));
+            total_phis += 1;
+        }
+        OP_SELECTION_MERGE if in_fn && inst.len() >= 3 => {
+            saw_non_phi = true;
+            branch_targets.push(inst[1]);
+            total_sel_merges += 1;
+        }
+        OP_LOOP_MERGE if in_fn && inst.len() >= 4 => {
+            saw_non_phi = true;
+            branch_targets.push(inst[1]);
+            branch_targets.push(inst[2]);
+        }
+        OP_BRANCH if in_fn && inst.len() >= 2 => {
+            saw_non_phi = true;
+            let src_blk = cur_label.expect("OpBranch must be inside a block");
+            branch_targets.push(inst[1]);
+            preds.entry(inst[1]).or_default().push(src_blk);
+        }
+        OP_BRANCH_CONDITIONAL if in_fn && inst.len() >= 4 => {
+            saw_non_phi = true;
+            let src_blk = cur_label.expect("OpBranchConditional must be inside a block");
+            branch_targets.push(inst[2]);
+            branch_targets.push(inst[3]);
+            preds.entry(inst[2]).or_default().push(src_blk);
+            preds.entry(inst[3]).or_default().push(src_blk);
+        }
+        OP_FUNCTION_CALL if in_fn && inst.len() >= 4 => {
+            saw_non_phi = true;
+            total_fn_calls += 1;
+        }
+        OP_LOGICAL_AND | OP_LOGICAL_OR if in_fn => {
+            saw_non_phi = true;
+            logical_and_or += 1;
+        }
+        _ if in_fn && cur_label.is_some() => {
+            saw_non_phi = true;
+        }
+        _ => {}
+    });
+
+    assert_eq!(logical_and_or, 0, "runtime &&/|| must not emit branchless OpLogicalAnd/Or");
+    assert!(total_phis >= 10, "expected short-circuit OpPhi for every runtime &&/||, got {total_phis}");
+    assert!(total_sel_merges >= total_phis, "every OpPhi merge needs an OpSelectionMerge");
+    assert_eq!(
+        total_fn_calls, 5,
+        "speculative emit_lvalue rollback must keep 4 bump() + 1 bump_idx() call without duplication"
+    );
+    verify_spirv_with_spirv_val("short_circuit_logical_ops", &spv);
+
+    // Module-const logical expressions must stay branchless while resolving const_visiting.
+    let const_src = r#"
+const C_AND = true && false;
+const C_OR = false || true;
+@group(0) @binding(0) var<storage, read_write> out: vec4<u32>;
+@compute @workgroup_size(1)
+fn cs_main() {
+    out = vec4<u32>(u32(C_AND), u32(C_OR), 0u, 1u);
+}
+"#;
+    let const_spv = compile_to_spv(const_src, &SpvOptions::default())
+        .expect("module-const logical ops must compile");
+    let (mut has_and, mut has_or, mut const_phis) = (false, false, 0usize);
+    for_each_spv_inst(&const_spv, |op, _| match op {
+        OP_LOGICAL_AND => has_and = true,
+        OP_LOGICAL_OR => has_or = true,
+        OP_PHI => const_phis += 1,
+        _ => {}
+    });
+    assert!(has_and && has_or, "module-const &&/|| must keep branchless OpLogicalAnd/Or");
+    assert_eq!(const_phis, 0, "module-const &&/|| must not emit OpPhi");
+    verify_spirv_with_spirv_val("const_logical_ops_branchless", &const_spv);
+}
+
+#[test]
+fn exponential_composite_const_dag_memoizes_linearly_and_preserves_dominance() {
+    let mut src = String::from("const C0 = vec2<f32>(1.0, 0.5);
+");
+    for i in 1..=31 {
+        writeln!(src, "const C{i} = C{prev} + C{prev};", prev = i - 1).expect("write");
+    }
+    src.push_str(
+        r#"
+@group(0) @binding(0) var<storage, read> cond: vec4<u32>;
+@group(0) @binding(1) var<storage, read_write> out: vec4<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    var acc = C31 + C31;
+    if (cond.x != 0u) {
+        acc += C31;
+    } else {
+        acc += C31;
+    }
+    let guarded = (cond.y != 0u) && (C31.x > 0.0);
+    acc += C31;
+    out = vec4<f32>(acc.x, acc.y, f32(guarded), 1.0);
+}
+"#,
+    );
+
+    let spv = compile_to_spv(&src, &SpvOptions::default())
+        .expect("31-level composite-const DAG must compile without exponential blowup");
+    assert!(spv.len() < 4_000, "memoized DAG should stay compact, got {} words", spv.len());
+
+    let mut cur_blk = 0u32;
+    let mut fadd_blk: HashMap<u32, u32> = HashMap::new();
+    let mut fadd_count = 0usize;
+    fn count_cross_block(ids: &[u32], blk: u32, map: &HashMap<u32, u32>) -> usize {
+        ids.iter().filter(|id| map.get(id).is_some_and(|&def_blk| def_blk != blk)).count()
+    }
+    let mut cross_block_uses = 0usize;
+
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_LABEL if inst.len() >= 2 => cur_blk = inst[1],
+        OP_F_ADD if inst.len() >= 5 => {
+            cross_block_uses += count_cross_block(&inst[3..5], cur_blk, &fadd_blk);
+            fadd_blk.insert(inst[2], cur_blk);
+            fadd_count += 1;
+        }
+        OP_STORE if inst.len() >= 3 => {
+            cross_block_uses += count_cross_block(&inst[1..3], cur_blk, &fadd_blk);
+        }
+        OP_COMPOSITE_EXTRACT if inst.len() >= 4 => {
+            cross_block_uses += count_cross_block(&inst[3..4], cur_blk, &fadd_blk);
+        }
+        OP_COMPOSITE_CONSTRUCT if inst.len() >= 4 => {
+            cross_block_uses += count_cross_block(&inst[3..], cur_blk, &fadd_blk);
+        }
+        OP_F_ORD_GREATER_THAN if inst.len() >= 5 => {
+            cross_block_uses += count_cross_block(&inst[3..5], cur_blk, &fadd_blk);
+        }
+        _ => {}
+    });
+
+    assert!(fadd_count < 250, "expected linear OpFAdd count, got {fadd_count}");
+    assert!(fadd_count >= 150, "expected fresh per-block DAG emission, got {fadd_count}");
+    assert_eq!(cross_block_uses, 0, "const_memo must not reuse SSA IDs across OpLabel boundaries");
+    verify_spirv_with_spirv_val("exponential_composite_const_dag", &spv);
+}
+
+#[test]
+fn deep_struct_chains_and_const_expr_trees_return_clean_err_without_stack_overflow() {
+    let mut structs = String::from("struct S0 { x: u32, }
+");
+    for i in 1..=120 {
+        writeln!(structs, "struct S{i} {{ a: S{prev}, }}", prev = i - 1).expect("write");
+    }
+    for (label, suffix) in [
+        (
+            "storage_global",
+            "@group(0) @binding(0) var<storage, read> g: S120; @compute @workgroup_size(1) fn cs_main() {}",
+        ),
+        (
+            "local_var",
+            "@compute @workgroup_size(1) fn cs_main() { var s: S120; _ = s.a; }",
+        ),
+        (
+            "zero_ctor",
+            "@compute @workgroup_size(1) fn cs_main() { let s = S120(); _ = s.a; }",
+        ),
+    ] {
+        let src = format!("{structs}{suffix}
+");
+        let err = compile_to_spv(&src, &SpvOptions::default())
+            .expect_err("deep struct chain must return depth error");
+        assert!(err.to_string().contains("depth"), "{label}: unexpected error: {err}");
+    }
+
+    // Diamond struct DAG within MAX_COMPOSITE_DEPTH compiles in linear time.
+    let mut diamond = String::from("struct D0 { x: u32, }
+");
+    for i in 1..=20 {
+        writeln!(diamond, "struct D{i} {{ a: D{p}, b: D{p}, }}", p = i - 1).expect("write");
+    }
+    diamond.push_str(
+        "@group(0) @binding(0) var<storage, read> d: D20; @compute @workgroup_size(1) fn cs_main() {}
+",
+    );
+    compile_to_spv(&diamond, &SpvOptions::default())
+        .expect("20-level diamond struct DAG within depth cap must compile");
+
+    // Deep switch case selector expressions (> MAX_CONST_DEPTH = 64, <= MAX_PARSE_DEPTH = 128).
+    for (label, ty, term) in [("signed", "i32", "1i"), ("unsigned", "u32", "1u")] {
+        let mut expr = format!("0{}", if ty == "i32" { "i" } else { "u" });
+        for _ in 0..75 {
+            expr.push_str(" + ");
+            expr.push_str(term);
+        }
+        let src = format!(
+            "fn pick(x: {ty}) -> u32 {{ switch (x) {{ case {expr}: {{ return 1u; }} default: {{ return 0u; }} }} }}
+             @compute @workgroup_size(1) fn cs_main() {{ _ = pick(0{}); }}
+",
+            if ty == "i32" { "i" } else { "u" }
+        );
+        let err = compile_to_spv(&src, &SpvOptions::default())
+            .expect_err("deep switch selector const tree must fail cleanly");
+        assert!(err.to_string().contains("depth"), "{label}: unexpected error: {err}");
+    }
+
+    // Deep emit_expr chain (> MAX_SPV_DEPTH = 256) below MAX_CONST_DEPTH (64).
+    let mut chain = String::from("const E0 = vec2<f32>(1.0, 0.0);
+");
+    for i in 1..=50 {
+        let p = i - 1;
+        writeln!(chain, "const E{i} = E{p} + E{p} + E{p} + E{p} + E{p} + E{p} + E{p};")
+            .expect("write");
+    }
+    chain.push_str(
+        "@group(0) @binding(0) var<storage, read_write> out: vec4<f32>;
+         @compute @workgroup_size(1) fn cs_main() { let v = E50; out = vec4<f32>(v.x, v.y, 0.0, 1.0); }
+",
+    );
+    let err = compile_to_spv(&chain, &SpvOptions::default())
+        .expect_err("deep composite-const expression chain must hit MAX_SPV_DEPTH");
+    assert!(err.to_string().contains("depth"), "unexpected error: {err}");
+}
+
+#[test]
+fn entry_point_const_locations_interpolation_invariance_and_local_switch_consts_pass_spirv_val() {
+    let src = r#"
+const LOC_BASE: u32 = 1u;
+const LOC_POS: u32 = LOC_BASE - 1u;
+const LOC_OUT: u32 = 0u;
+const MOD_TAG: i32 = 100i;
+
+struct VsOut {
+    @invariant @builtin(position) pos: vec4<f32>,
+    @location(LOC_BASE) @interpolate(flat) tag_u: u32,
+    @location(LOC_BASE + 1u) @interpolate(flat) flat_f: f32,
+    @location(LOC_BASE + 2u) @interpolate(linear, centroid) lin_uv: vec2<f32>,
+    @location(LOC_BASE + 3u) @interpolate(perspective, centroid) persp_uv: vec2<f32>,
+    @location(LOC_BASE + 4u) @interpolate(linear) lin_only: vec2<f32>,
+}
+
+@vertex
+fn vs_main(@location(LOC_POS) p: vec2<f32>, @location(LOC_BASE) id: u32) -> VsOut {
+    var o: VsOut;
+    o.pos = vec4<f32>(p.x, p.y, 0.0, 1.0);
+    o.tag_u = id;
+    o.flat_f = f32(id);
+    o.lin_uv = p;
+    o.persp_uv = p;
+    o.lin_only = p;
+    return o;
+}
+
+@vertex
+fn vs_direct(@location(LOC_POS) p: vec2<f32>) -> @invariant @builtin(position) vec4<f32> {
+    return vec4<f32>(p.x, p.y, 0.0, 1.0);
+}
+
+fn eval_local_switches(si: i32, su: u32) -> u32 {
+    const MOD_TAG: i32 = 7i;
+    const NEG_K: i32 = -3i;
+    const BASE_U: u32 = 10u;
+    const HIGH_U: u32 = BASE_U + 5u;
+    const TOP_U: u32 = 0x80000000u;
+    var acc: u32 = 0u;
+    switch (si) {
+        case MOD_TAG: { acc += 1u; }
+        case NEG_K: { acc += 2u; }
+        case -NEG_K: { acc += 3u; }
+        case NEG_K + 1i: { acc += 4u; }
+        default: { acc += 5u; }
+    }
+    {
+        const MOD_TAG: i32 = 99i;
+        switch (si) {
+            case MOD_TAG: { acc += 10u; }
+            default: {}
+        }
+    }
+    switch (su) {
+        case BASE_U: { acc += 20u; }
+        case HIGH_U: { acc += 30u; }
+        case TOP_U: { acc += 40u; }
+        default: {}
+    }
+    return acc;
+}
+
+@fragment
+fn fs_main(i: VsOut) -> @location(LOC_OUT) vec4<f32> {
+    let s = eval_local_switches(i32(i.tag_u), i.tag_u);
+    let sum = i.flat_f + i.lin_uv.x + i.persp_uv.y + i.lin_only.x + i.pos.x + f32(s);
+    return vec4<f32>(sum, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_direct(
+    @invariant @builtin(position) pos: vec4<f32>,
+    @location(LOC_POS) @interpolate(flat) id: u32,
+    @location(LOC_BASE) @interpolate(linear, centroid) uv: vec2<f32>,
+) -> @location(LOC_OUT) vec4<f32> {
+    return vec4<f32>(pos.x + f32(id), uv.x, uv.y, 1.0);
+}
+"#;
+    let spv = compile_to_spv(src, &SpvOptions::default())
+        .expect("entry-point const locations, interp/invariant, and local switch consts must compile");
+
+    let mut var_stage: HashMap<u32, u32> = HashMap::new();
+    let mut var_sc: HashMap<u32, u32> = HashMap::new();
+    let mut bare_decs: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut locations: HashSet<u32> = HashSet::new();
+    let mut switch_lits: HashSet<u32> = HashSet::new();
+
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_ENTRY_POINT if inst.len() >= 4 => {
+            let exec_model = inst[1];
+            let mut k = 3usize;
+            while k < inst.len() && !inst[k].to_le_bytes().contains(&0) {
+                k += 1;
+            }
+            if k < inst.len() {
+                for &vid in &inst[k + 1..] {
+                    var_stage.insert(vid, exec_model);
+                }
+            }
+        }
+        OP_VARIABLE if inst.len() >= 4 => {
+            var_sc.insert(inst[2], inst[3]);
+        }
+        OP_DECORATE if inst.len() >= 3 => {
+            if inst[2] == DEC_LOCATION && inst.len() >= 4 {
+                locations.insert(inst[3]);
+            } else if inst.len() == 3 {
+                bare_decs.entry(inst[1]).or_default().push(inst[2]);
+            }
+        }
+        OP_SWITCH if inst.len() >= 3 => {
+            for pair in inst[3..].chunks_exact(2) {
+                switch_lits.insert(pair[0]);
+            }
+        }
+        _ => {}
+    });
+
+    for loc in 0u32..=5 {
+        assert!(locations.contains(&loc), "missing const-evaluated @location({loc})");
+    }
+
+    let (mut flat_cnt, mut nopersp_cnt, mut centroid_cnt, mut inv_cnt) = (0, 0, 0, 0);
+    for (vid, decs) in &bare_decs {
+        let uniq: HashSet<u32> = decs.iter().copied().collect();
+        assert_eq!(uniq.len(), decs.len(), "duplicate OpDecorate on variable {vid}: {decs:?}");
+        let stage = var_stage.get(vid).copied();
+        let sc = var_sc.get(vid).copied();
+        let is_inter = (stage == Some(0) && sc == Some(SC_OUTPUT))
+            || (stage == Some(4) && sc == Some(SC_INPUT));
+        for &d in decs {
+            if matches!(d, DEC_FLAT | DEC_NO_PERSPECTIVE | DEC_CENTROID) {
+                assert!(is_inter, "interp decoration {d} emitted outside inter-stage var {vid}");
+            }
+            match d {
+                DEC_FLAT => flat_cnt += 1,
+                DEC_NO_PERSPECTIVE => nopersp_cnt += 1,
+                DEC_CENTROID => centroid_cnt += 1,
+                DEC_INVARIANT => {
+                    assert_eq!(
+                        (stage, sc),
+                        (Some(0), Some(SC_OUTPUT)),
+                        "Invariant emitted on non-vertex-output var {vid}"
+                    );
+                    inv_cnt += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(flat_cnt, 5, "expected 5 Flat decorations without duplicates");
+    assert_eq!(nopersp_cnt, 5, "expected 5 NoPerspective decorations");
+    assert_eq!(centroid_cnt, 5, "expected 5 Centroid decorations");
+    assert_eq!(inv_cnt, 2, "expected 2 Invariant decorations on vertex outputs only");
+
+    assert!(!switch_lits.contains(&100u32), "local const must shadow module MOD_TAG");
+    for expected in [7u32, (-3i32) as u32, 3u32, (-2i32) as u32, 99u32, 10u32, 15u32, 0x8000_0000] {
+        assert!(switch_lits.contains(&expected), "missing local-const switch literal {expected:#x}");
+    }
+
+    verify_spirv_with_spirv_val("entry_point_io_and_local_switch_consts", &spv);
+
+    for (label, bad) in [
+        (
+            "shadowed_by_let",
+            "const TAG: i32 = 1i; fn f(x: i32) { let TAG: i32 = x; switch (x) { case TAG: {} default: {} } } @compute @workgroup_size(1) fn cs_main() {}",
+        ),
+        (
+            "negated_local_u32",
+            "fn f(x: u32) { const K: u32 = 1u; switch (x) { case -K: {} default: {} } } @compute @workgroup_size(1) fn cs_main() {}",
+        ),
+    ] {
+        assert!(
+            compile_to_spv(bad, &SpvOptions::default()).is_err(),
+            "{label}: invalid local switch selector must fail"
+        );
+    }
 }

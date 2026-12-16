@@ -10,12 +10,34 @@ use super::texture::LocalConst;
 use crate::wgsl::check::{FieldBinding, Scalar, Type};
 use crate::wgsl::{WgslError, WgslStage};
 
+#[path = "flow.rs"]
+mod flow;
+#[cfg(test)]
+pub(super) use self::flow::{DEC_CENTROID, DEC_INVARIANT, DEC_NO_PERSPECTIVE, OP_PHI};
+
+const MAX_SPV_DEPTH: usize = 256;
+
+/// Evaluated function-local integer `const` value retained for `switch` selector resolution.
+#[derive(Clone, Copy)]
+pub(super) struct LocalInt {
+    pub(super) val: i64,
+    pub(super) unsigned: bool,
+}
+
+/// Saved function-body emitter state for rolling back speculative `emit_lvalue` probes.
+pub(super) struct BodySnapshot {
+    vars_len: usize,
+    body_len: usize,
+    cur_label: u32,
+    const_memo: HashMap<String, Val>,
+}
+
 #[derive(Clone)]
 pub(super) enum LocalSlot {
     /// Immutable SSA value (`let` or function parameter).
     Value(Val),
     /// Function-local `const` retaining its evaluated integer/offset value for shadowing checks.
-    Const { val: Val, cval: Option<LocalConst> },
+    Const { val: Val, cval: Option<LocalConst>, ival: Option<LocalInt> },
     /// Mutable `OpVariable ... Function` pointer.
     Var { ptr_id: u32, ty: Type },
     /// `OpTypePointer UniformConstant` handle parameter (texture or sampler passed to helper fn).
@@ -34,6 +56,9 @@ pub(super) struct FnCtx<'a, 'b> {
     pub(super) body: Vec<u32>,
     pub(super) locals: HashMap<String, LocalSlot>,
     pub(super) const_visiting: HashSet<String>,
+    pub(super) const_memo: HashMap<String, Val>,
+    pub(super) cur_label: u32,
+    depth: usize,
     pub(super) ret_ty: Type,
     pub(super) output_sink: OutputSink,
     pub(super) terminated: bool,
@@ -88,6 +113,9 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         body: Vec::new(),
         locals,
         const_visiting: HashSet::new(),
+        const_memo: HashMap::new(),
+        cur_label: entry_label,
+        depth: 0,
         ret_ty,
         output_sink: OutputSink::None,
         terminated: false,
@@ -117,8 +145,10 @@ pub(crate) fn emit_entry_point(
     let mut locals = HashMap::new();
     let mut preload = Vec::new();
 
+    let ep_info = b.module.entry_point(&f.name).cloned();
+
     // Entry point inputs -> Input storage-class variables
-    for p in &f.params {
+    for (idx, p) in f.params.iter().enumerate() {
         let pt = resolve_ast_type(b.module, &p.ty)?;
         if let Type::Struct(sn) = &pt {
             let sl = b
@@ -132,6 +162,18 @@ pub(crate) fn emit_entry_point(
                     WgslError::msg(format!("I/O struct '{sn}.{}' missing @location/@builtin", fl.name))
                 })?;
                 let vid = emit_io_var(b, SC_INPUT, &fl.ty, binding, stage)?;
+                flow::decorate_io_attrs(
+                    b,
+                    vid,
+                    SC_INPUT,
+                    stage,
+                    &fl.ty,
+                    flow::IoDecor {
+                        interpolation: fl.interpolation,
+                        sampling: fl.sampling,
+                        invariant: fl.invariant,
+                    },
+                );
                 interface_vars.push(vid);
                 let fty_id = b.intern_type(b.spv_type_for(&fl.ty, false)?)?;
                 let loaded = b.alloc_id();
@@ -145,10 +187,26 @@ pub(crate) fn emit_entry_point(
             push_inst(&mut preload, OP_COMPOSITE_CONSTRUCT, &w);
             locals.insert(p.name.clone(), LocalSlot::Value(Val { id: composed, ty: pt }));
         } else {
-            let binding = attr_to_binding(&p.attrs).ok_or_else(|| {
-                WgslError::msg(format!("entry param '{}' missing @location/@builtin", p.name))
-            })?;
+            let io = ep_info.as_ref().and_then(|e| e.inputs.get(idx));
+            let binding = io
+                .and_then(|i| i.binding.clone())
+                .or_else(|| attr_to_binding(&p.attrs))
+                .ok_or_else(|| {
+                    WgslError::msg(format!("entry param '{}' missing @location/@builtin", p.name))
+                })?;
             let vid = emit_io_var(b, SC_INPUT, &pt, &binding, stage)?;
+            flow::decorate_io_attrs(
+                b,
+                vid,
+                SC_INPUT,
+                stage,
+                &pt,
+                flow::IoDecor {
+                    interpolation: io.and_then(|i| i.interpolation),
+                    sampling: io.and_then(|i| i.sampling),
+                    invariant: io.is_some_and(|i| i.invariant),
+                },
+            );
             interface_vars.push(vid);
             let fty_id = b.intern_type(b.spv_type_for(&pt, false)?)?;
             let loaded = b.alloc_id();
@@ -176,16 +234,44 @@ pub(crate) fn emit_entry_point(
                     WgslError::msg(format!("output struct '{sn}.{}' missing @location/@builtin", fl.name))
                 })?;
                 let vid = emit_io_var(b, SC_OUTPUT, &fl.ty, binding, stage)?;
+                flow::decorate_io_attrs(
+                    b,
+                    vid,
+                    SC_OUTPUT,
+                    stage,
+                    &fl.ty,
+                    flow::IoDecor {
+                        interpolation: fl.interpolation,
+                        sampling: fl.sampling,
+                        invariant: fl.invariant,
+                    },
+                );
                 interface_vars.push(vid);
                 fields.push(IoField { var_id: vid, ty: fl.ty.clone() });
             }
             OutputSink::Struct { fields }
         }
         other => {
-            let binding = attr_to_binding(&f.return_attrs).ok_or_else(|| {
-                WgslError::msg(format!("entry '{}' return missing @location/@builtin", f.name))
-            })?;
+            let io = ep_info.as_ref().and_then(|e| e.output.as_ref());
+            let binding = io
+                .and_then(|i| i.binding.clone())
+                .or_else(|| attr_to_binding(&f.return_attrs))
+                .ok_or_else(|| {
+                    WgslError::msg(format!("entry '{}' return missing @location/@builtin", f.name))
+                })?;
             let vid = emit_io_var(b, SC_OUTPUT, other, &binding, stage)?;
+            flow::decorate_io_attrs(
+                b,
+                vid,
+                SC_OUTPUT,
+                stage,
+                other,
+                flow::IoDecor {
+                    interpolation: io.and_then(|i| i.interpolation),
+                    sampling: io.and_then(|i| i.sampling),
+                    invariant: io.is_some_and(|i| i.invariant),
+                },
+            );
             interface_vars.push(vid);
             OutputSink::Single(IoField { var_id: vid, ty: other.clone() })
         }
@@ -206,7 +292,7 @@ pub(crate) fn emit_entry_point(
             push_inst(&mut b.exec_modes, OP_EXECUTION_MODE, &[fn_id, 7]); // OriginUpperLeft
         }
         WgslStage::Compute => {
-            let wg = b.module.entry_point(&f.name).map_or([1, 1, 1], |e| e.workgroup_size);
+            let wg = ep_info.as_ref().map_or([1, 1, 1], |e| e.workgroup_size);
             push_inst(&mut b.exec_modes, OP_EXECUTION_MODE, &[fn_id, 17, wg[0], wg[1], wg[2]]);
         }
         WgslStage::Vertex => {}
@@ -223,6 +309,9 @@ pub(crate) fn emit_entry_point(
         body: preload,
         locals,
         const_visiting: HashSet::new(),
+        const_memo: HashMap::new(),
+        cur_label: entry_label,
+        depth: 0,
         ret_ty,
         output_sink,
         terminated: false,
@@ -255,6 +344,18 @@ fn attr_to_binding(attrs: &[Attribute]) -> Option<FieldBinding> {
     None
 }
 
+fn coerce_local_int(iv: LocalInt, hint: Option<&Type>) -> Option<LocalInt> {
+    match hint {
+        Some(Type::Scalar(Scalar::U32)) => {
+            u32::try_from(iv.val).ok().map(|v| LocalInt { val: i64::from(v), unsigned: true })
+        }
+        Some(Type::Scalar(Scalar::I32)) => {
+            i32::try_from(iv.val).ok().map(|v| LocalInt { val: i64::from(v), unsigned: false })
+        }
+        _ => Some(iv),
+    }
+}
+
 impl<'a, 'b> FnCtx<'a, 'b> {
     fn emit_block(&mut self, stmts: &[Stmt]) -> Result<(), WgslError> {
         for stmt in stmts {
@@ -267,6 +368,18 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt) -> Result<(), WgslError> {
+        if self.depth >= MAX_SPV_DEPTH {
+            return Err(WgslError::msg(format!(
+                "SPIR-V: statement nesting exceeded maximum depth ({MAX_SPV_DEPTH})"
+            )));
+        }
+        self.depth += 1;
+        let res = self.emit_stmt_inner(stmt);
+        self.depth -= 1;
+        res
+    }
+
+    fn emit_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), WgslError> {
         match stmt {
             Stmt::Block(s) => {
                 let saved = self.locals.clone();
@@ -278,8 +391,20 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let hint = ty.as_ref().map(|t| resolve_ast_type(self.b.module, t)).transpose()?;
                 let is_const = matches!(stmt, Stmt::Const { .. });
                 let cval = (is_const && matches!(hint, None | Some(Type::Scalar(Scalar::I32) | Type::Vec(2, Scalar::I32)))).then(|| self.eval_local_const(init)).transpose()?.flatten();
+                let ival = if is_const
+                    && matches!(hint, None | Some(Type::Scalar(Scalar::I32 | Scalar::U32)))
+                {
+                    matrix::eval_const_int(self.b.module, &self.locals, init)?
+                        .and_then(|iv| coerce_local_int(iv, hint.as_ref()))
+                } else {
+                    None
+                };
                 let v = self.emit_expr(init, hint.as_ref())?;
-                let slot = if is_const { LocalSlot::Const { val: v, cval } } else { LocalSlot::Value(v) };
+                let slot = if is_const {
+                    LocalSlot::Const { val: v, cval, ival }
+                } else {
+                    LocalSlot::Value(v)
+                };
                 self.locals.insert(name.clone(), slot);
                 Ok(())
             }
@@ -380,200 +505,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Ok(())
             }
             Stmt::If { cond, then_body, else_body, .. } => {
-                let c = self.emit_expr(cond, Some(&Type::Scalar(Scalar::Bool)))?;
-                let then_lbl = self.b.alloc_id();
-                let merge_lbl = self.b.alloc_id();
-                let else_lbl = if else_body.is_some() { self.b.alloc_id() } else { merge_lbl };
-                push_inst(&mut self.body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
-                push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[c.id, then_lbl, else_lbl]);
-
-                push_inst(&mut self.body, OP_LABEL, &[then_lbl]);
-                self.terminated = false;
-                let saved = self.locals.clone();
-                self.emit_block(then_body)?;
-                let then_term = self.terminated;
-                if !then_term {
-                    push_inst(&mut self.body, OP_BRANCH, &[merge_lbl]);
-                }
-                self.locals = saved;
-
-                let else_term = if let Some(eb) = else_body {
-                    push_inst(&mut self.body, OP_LABEL, &[else_lbl]);
-                    self.terminated = false;
-                    let saved_e = self.locals.clone();
-                    self.emit_block(eb)?;
-                    let et = self.terminated;
-                    if !et {
-                        push_inst(&mut self.body, OP_BRANCH, &[merge_lbl]);
-                    }
-                    self.locals = saved_e;
-                    et
-                } else {
-                    false
-                };
-
-                push_inst(&mut self.body, OP_LABEL, &[merge_lbl]);
-                if then_term && else_term {
-                    self.emit_unreachable_return()?;
-                } else {
-                    self.terminated = false;
-                }
-                Ok(())
+                self.emit_if(cond, then_body, else_body.as_deref())
             }
             Stmt::For { init, cond, update, body, .. } => {
-                let saved = self.locals.clone();
-                if let Some(init_s) = init {
-                    self.emit_stmt(init_s)?;
-                }
-                let header_lbl = self.b.alloc_id();
-                let cond_lbl = self.b.alloc_id();
-                let body_lbl = self.b.alloc_id();
-                let cont_lbl = self.b.alloc_id();
-                let merge_lbl = self.b.alloc_id();
-                push_inst(&mut self.body, OP_BRANCH, &[header_lbl]);
-                push_inst(&mut self.body, OP_LABEL, &[header_lbl]);
-                // SPIR-V 1.3 requires OpLoopMerge to IMMEDIATELY precede the block terminator.
-                push_inst(&mut self.body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
-                if let Some(cond_e) = cond {
-                    push_inst(&mut self.body, OP_BRANCH, &[cond_lbl]);
-                    push_inst(&mut self.body, OP_LABEL, &[cond_lbl]);
-                    let c = self.emit_expr(cond_e, Some(&Type::Scalar(Scalar::Bool)))?;
-                    push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[c.id, body_lbl, merge_lbl]);
-                } else {
-                    push_inst(&mut self.body, OP_BRANCH, &[body_lbl]);
-                }
-                push_inst(&mut self.body, OP_LABEL, &[body_lbl]);
-                self.terminated = false;
-                let saved_body = self.locals.clone();
-                self.loop_stack.push((merge_lbl, cont_lbl));
-                self.emit_block(body)?;
-                self.loop_stack.pop();
-                self.locals = saved_body;
-                if !self.terminated {
-                    push_inst(&mut self.body, OP_BRANCH, &[cont_lbl]);
-                }
-                push_inst(&mut self.body, OP_LABEL, &[cont_lbl]);
-                self.terminated = false;
-                if let Some(upd_s) = update {
-                    self.emit_stmt(upd_s)?;
-                }
-                push_inst(&mut self.body, OP_BRANCH, &[header_lbl]);
-                push_inst(&mut self.body, OP_LABEL, &[merge_lbl]);
-                self.terminated = false;
-                self.locals = saved;
-                Ok(())
+                self.emit_for_loop(init.as_deref(), cond.as_ref(), update.as_deref(), body)
             }
-            Stmt::While { cond, body, .. } => self.emit_stmt(&Stmt::For {
-                init: None,
-                cond: Some(cond.clone()),
-                update: None,
-                body: body.clone(),
-                span: Default::default(),
-            }),
-            Stmt::Loop { body, continuing, .. } => {
-                let saved = self.locals.clone();
-                let header_lbl = self.b.alloc_id();
-                let body_lbl = self.b.alloc_id();
-                let cont_lbl = self.b.alloc_id();
-                let merge_lbl = self.b.alloc_id();
-                push_inst(&mut self.body, OP_BRANCH, &[header_lbl]);
-                push_inst(&mut self.body, OP_LABEL, &[header_lbl]);
-                push_inst(&mut self.body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
-                push_inst(&mut self.body, OP_BRANCH, &[body_lbl]);
-                push_inst(&mut self.body, OP_LABEL, &[body_lbl]);
-                self.terminated = false;
-                self.loop_stack.push((merge_lbl, cont_lbl));
-                self.emit_block(body)?;
-                self.loop_stack.pop();
-                if !self.terminated {
-                    push_inst(&mut self.body, OP_BRANCH, &[cont_lbl]);
-                }
-                push_inst(&mut self.body, OP_LABEL, &[cont_lbl]);
-                self.terminated = false;
-                if let Some(cont) = continuing {
-                    // SPIR-V 1.3 requires the continue block's `break if cond;` exit to be a
-                    // direct `OpBranchConditional %cond %merge %header` back-edge terminator.
-                    let break_if_cond = match cont.last() {
-                        Some(Stmt::If { cond, then_body, else_body: None, .. })
-                            if matches!(then_body.as_slice(), [Stmt::Break(_)]) =>
-                        {
-                            Some(cond)
-                        }
-                        _ => None,
-                    };
-                    let prefix = if break_if_cond.is_some() { &cont[..cont.len() - 1] } else { cont.as_slice() };
-                    self.loop_stack.push((merge_lbl, cont_lbl));
-                    self.emit_block(prefix)?;
-                    self.loop_stack.pop();
-                    if let Some(cond) = break_if_cond && !self.terminated {
-                        let c = self.emit_expr(cond, Some(&Type::Scalar(Scalar::Bool)))?;
-                        push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[c.id, merge_lbl, header_lbl]);
-                        self.terminated = true;
-                    }
-                }
-                if !self.terminated {
-                    push_inst(&mut self.body, OP_BRANCH, &[header_lbl]);
-                }
-                push_inst(&mut self.body, OP_LABEL, &[merge_lbl]);
-                self.terminated = false;
-                self.locals = saved;
-                Ok(())
-            }
-            Stmt::Switch { selector, cases, .. } => {
-                let sel = self.emit_expr(selector, None)?;
-                let signed = match &sel.ty {
-                    Type::Scalar(Scalar::I32) => true,
-                    Type::Scalar(Scalar::U32) => false,
-                    other => {
-                        return Err(WgslError::msg(format!(
-                            "SPIR-V: switch selector must be i32 or u32, got {other:?}"
-                        )));
-                    }
-                };
-                let merge_lbl = self.b.alloc_id();
-                let mut case_lbls = Vec::with_capacity(cases.len());
-                let mut default_lbl = merge_lbl;
-                for c in cases {
-                    let lbl = self.b.alloc_id();
-                    if c.is_default {
-                        default_lbl = lbl;
-                    }
-                    case_lbls.push(lbl);
-                }
-                let mut sw_words = vec![sel.id, default_lbl];
-                for (c, &lbl) in cases.iter().zip(&case_lbls) {
-                    for s_expr in &c.selectors {
-                        let lit = matrix::eval_switch_selector(self.b.module, s_expr, signed)?;
-                        sw_words.push(lit);
-                        sw_words.push(lbl);
-                    }
-                }
-                push_inst(&mut self.body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
-                push_inst(&mut self.body, OP_SWITCH, &sw_words);
-                let enclosing_cont = self.loop_stack.last().map(|&(_, c)| c);
-                self.loop_stack.push((merge_lbl, enclosing_cont.unwrap_or(merge_lbl)));
-                let cases_start = self.body.len();
-                for (c, &lbl) in cases.iter().zip(&case_lbls) {
-                    push_inst(&mut self.body, OP_LABEL, &[lbl]);
-                    self.terminated = false;
-                    let saved = self.locals.clone();
-                    self.emit_block(&c.body)?;
-                    if !self.terminated {
-                        push_inst(&mut self.body, OP_BRANCH, &[merge_lbl]);
-                    }
-                    self.locals = saved;
-                }
-                self.loop_stack.pop();
-                push_inst(&mut self.body, OP_LABEL, &[merge_lbl]);
-                if default_lbl != merge_lbl
-                    && !matrix::body_branches_to(&self.body[cases_start..], merge_lbl)
-                {
-                    self.emit_unreachable_return()?;
-                } else {
-                    self.terminated = false;
-                }
-                Ok(())
-            }
+            Stmt::While { cond, body, .. } => self.emit_for_loop(None, Some(cond), None, body),
+            Stmt::Loop { body, continuing, .. } => self.emit_loop(body, continuing.as_deref()),
+            Stmt::Switch { selector, cases, .. } => self.emit_switch(selector, cases),
             Stmt::Break(_) => {
                 let &(merge_lbl, _) = self.loop_stack.last()
                     .ok_or_else(|| WgslError::msg("SPIR-V: break outside loop"))?;
@@ -602,6 +541,18 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     pub(super) fn emit_expr(&mut self, expr: &Expr, hint: Option<&Type>) -> Result<Val, WgslError> {
+        if self.depth >= MAX_SPV_DEPTH {
+            return Err(WgslError::msg(format!(
+                "SPIR-V: expression nesting exceeded maximum depth ({MAX_SPV_DEPTH})"
+            )));
+        }
+        self.depth += 1;
+        let res = self.emit_expr_inner(expr, hint);
+        self.depth -= 1;
+        res
+    }
+
+    fn emit_expr_inner(&mut self, expr: &Expr, hint: Option<&Type>) -> Result<Val, WgslError> {
         match expr {
             Expr::Lit(Literal::Bool(v)) => {
                 Ok(Val { id: self.b.intern_const_bool(*v)?, ty: Type::Scalar(Scalar::Bool) })
@@ -695,6 +646,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Ok(Val { id, ty: v.ty })
             }
             Expr::Binary { op, left, right } => {
+                if matches!(op, BinOp::LogAnd | BinOp::LogOr) && self.const_visiting.is_empty() {
+                    return self.emit_short_circuit(*op, left, right);
+                }
                 let l = self.emit_expr(left, None)?;
                 let r_hint = match &l.ty {
                     Type::Scalar(_) => Some(l.ty.clone()),
@@ -713,9 +667,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 // Fast-path: load directly from global/local pointer when indexing a struct member.
                 // For nested structs in a Block storage class, copy fields into a Plain struct value
                 // so the loaded SSA value has the same Plain SPIR-V type as function parameters/locals.
-                if let Ok((ptr_id, ty)) = self.emit_lvalue(expr) {
-                    let sc = self.lvalue_storage_class(expr);
-                    return self.load_from_ptr(ptr_id, &ty, sc);
+                if let Some(val) = self.try_load_place(expr)? {
+                    return Ok(val);
                 }
                 let bv = self.emit_expr(base, None)?;
                 if let Type::Struct(sn) = &bv.ty {
@@ -758,9 +711,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Err(WgslError::msg(format!("SPIR-V: cannot access '.{field}' on {:?}", bv.ty)))
             }
             Expr::Index { base, index } => {
-                if let Ok((ptr_id, ty)) = self.emit_lvalue(expr) {
-                    let sc = self.lvalue_storage_class(expr);
-                    return self.load_from_ptr(ptr_id, &ty, sc);
+                if let Some(val) = self.try_load_place(expr)? {
+                    return Ok(val);
                 }
                 // Value-based array index: spill to Function temporary and OpAccessChain
                 let bv = self.emit_expr(base, None)?;
