@@ -3343,3 +3343,125 @@ test('copy_i18n_blobs ignores application src/i18n.rs and src/i18n/manifest.json
         rmSync(ws.dir, { recursive: true, force: true });
     }
 });
+
+function encodeUleb128(value) {
+    const out = [];
+    let v = value >>> 0;
+    do {
+        let byte = v & 0x7f;
+        v >>>= 7;
+        if (v !== 0) byte |= 0x80;
+        out.push(byte);
+    } while (v !== 0);
+    return out;
+}
+
+function makeWasmWithTargetFeatures(entries) {
+    const name = Buffer.from('target_features', 'utf8');
+    const body = [...encodeUleb128(name.length), ...name, ...encodeUleb128(entries.length)];
+    for (const [prefix, feature] of entries) {
+        const featBytes = Buffer.from(feature, 'utf8');
+        body.push(prefix.charCodeAt(0), ...encodeUleb128(featBytes.length), ...featBytes);
+    }
+    return Buffer.from([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x00, ...encodeUleb128(body.length), ...body,
+    ]);
+}
+
+const EXPECTED_DEFAULT_WASM_FEATURES = [
+    'mutable-globals',
+    'sign-ext',
+    'nontrapping-float-to-int',
+    'multivalue',
+    'bulk-memory',
+    'reference-types',
+];
+
+test('emits default wasm_features in assets.json and stamps BUILD_WASM_FEATURES in --dual-gpu loader.js (#8629)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        const singleAssets = JSON.parse(readFileSync(join(ws.out, 'assets.json'), 'utf8'));
+        assert.deepEqual(singleAssets.wasm_features, EXPECTED_DEFAULT_WASM_FEATURES);
+
+        const dualOut = join(ws.dir, 'out-dual');
+        execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--no-html', '--out', dualOut], { cwd: ws.dir, env: ws.env });
+        const dualAssets = JSON.parse(readFileSync(join(dualOut, 'assets.json'), 'utf8'));
+        assert.deepEqual(dualAssets.wasm_features, EXPECTED_DEFAULT_WASM_FEATURES);
+
+        const loaderJs = readFileSync(join(dualOut, 'loader.js'), 'utf8');
+        assert.ok(loaderJs.startsWith('// Runtime GPU variant loader for `scripts/web-build.sh --dual-gpu`.\n'));
+        assert.equal(loaderJs.includes('const BUILD_WASM_FEATURES = null;'), false);
+        assert.ok(
+            loaderJs.includes(`const BUILD_WASM_FEATURES = ${JSON.stringify(EXPECTED_DEFAULT_WASM_FEATURES)};`),
+            'loader.js must stamp canonical default BUILD_WASM_FEATURES',
+        );
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('scans pre-bindgen target_features custom section (+simd128, +wide-arithmetic, =atomics) and ignores unknown/disallowed flags (#8629)', async () => {
+    const ws = makeStubWorkspace();
+    try {
+        const primaryWasm = join(ws.dir, 'primary.wasm');
+        const webglWasm = join(ws.dir, 'webgl.wasm');
+        writeFileSync(primaryWasm, makeWasmWithTargetFeatures([
+            ['+', 'simd128'],
+            ['+', 'wide-arithmetic'],
+            ['+', 'call-indirect-overlong'],
+            ['-', 'tail-call'],
+        ]));
+        writeFileSync(webglWasm, makeWasmWithTargetFeatures([
+            ['=', 'atomics'],
+        ]));
+
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        const targetLine = "printf '\\0asm\\1\\0\\0\\0' > \"$artifact_dir/demo.wasm\"";
+        assert.ok(origCargo.includes(targetLine), 'stub cargo must contain expected demo.wasm write line');
+        const copySnippet = `if [[ "$*" == *"rune/webgl"* ]]; then cp "${toPosix(webglWasm)}" "$artifact_dir/demo.wasm"; else cp "${toPosix(primaryWasm)}" "$artifact_dir/demo.wasm"; fi`;
+        writeFileSync(cargoPath, origCargo.replace(targetLine, copySnippet));
+        chmodSync(cargoPath, 0o755);
+
+        // Stub wasm-bindgen overwrites output with bare 8-byte wasm (no target_features),
+        // confirming web-build.sh scans the pre-bindgen cargo artifact.
+        execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+
+        const expected = [...EXPECTED_DEFAULT_WASM_FEATURES, 'simd128', 'threads', 'wide-arithmetic'];
+        const assetsDoc = JSON.parse(readFileSync(join(ws.out, 'assets.json'), 'utf8'));
+        assert.deepEqual(assetsDoc.wasm_features, expected);
+
+        const loaderJs = readFileSync(join(ws.out, 'loader.js'), 'utf8');
+        assert.ok(
+            loaderJs.includes(`const BUILD_WASM_FEATURES = ${JSON.stringify(expected)};`),
+            'loader.js must embed merged target_features without unknown flags',
+        );
+
+        const builtLoader = await import(`${pathToFileURL(join(ws.out, 'loader.js')).href}?t=feat-${Date.now()}`);
+        const simdMissing = await builtLoader.checkWasmSupport({
+            webAssembly: {
+                validate: (bytes) => bytes !== builtLoader.WASM_FEATURE_PROBES.simd128,
+                compile: async () => ({}),
+                instantiate: async () => ({}),
+            },
+        });
+        assert.equal(simdMissing.supported, false);
+        assert.equal(simdMissing.reason, 'missing-features');
+        assert.deepEqual([...simdMissing.unsupported], ['simd128']);
+
+        const wideMissing = await builtLoader.checkWasmSupport({
+            webAssembly: {
+                validate: (bytes) => bytes !== builtLoader.WASM_FEATURE_PROBES['wide-arithmetic'],
+                compile: async () => ({}),
+                instantiate: async () => ({}),
+            },
+        });
+        assert.equal(wideMissing.supported, false);
+        assert.equal(wideMissing.reason, 'missing-features');
+        assert.deepEqual([...wideMissing.unsupported], ['wide-arithmetic']);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
