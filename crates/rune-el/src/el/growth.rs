@@ -14,7 +14,7 @@ impl El {
     /// Make this column a growth stack (see [`GrowthSpec`]). Required alongside
     /// [`El::virtualize`] on the same element.
     pub fn growth(mut self, spec: GrowthSpec) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.cold_mut().growth = Some(Box::new(spec));
         self
     }

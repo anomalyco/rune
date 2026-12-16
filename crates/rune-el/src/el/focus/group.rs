@@ -99,7 +99,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, FocusGroupMove, &mut Tx) + 'static,
     ) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.cold_mut().focus.on_group_move =
+        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus.on_group_move =
             Some(Rc::new(move |s, mv, tx| f(downcast::<S>(s), mv, tx)));
         self
     }
@@ -113,7 +113,7 @@ impl El {
         mut self,
         f: impl Fn(StateAccess<'_>, FocusGroupMove, &mut Tx) + 'static,
     ) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.cold_mut().focus.on_group_move =
+        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus.on_group_move =
             Some(Rc::new(move |s, mv, tx| f(StateAccess::new(s), mv, tx)));
         self
     }

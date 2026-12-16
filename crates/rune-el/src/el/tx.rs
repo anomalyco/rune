@@ -638,7 +638,7 @@ impl Tx {
     /// requests a commit after `live_only()`. `motion()` still chooses the layout spring. The
     /// last call to `instant()` or `animated()` in this handler wins.
     pub fn animated(&mut self) {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.commit = self.commit.animated();
         self.asked_motion = true;
     }

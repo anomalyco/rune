@@ -471,7 +471,7 @@ fn state<S: 'static>(s: crate::states::States<'_>) -> &mut S {
 }
 
 impl El {
-    fn canvas_input(&mut self) -> &mut CanvasInput { rune_core::render_used::mark_layer_effects(); self.handlers.gestures.get_or_insert_with(Default::default) }
+    fn canvas_input(&mut self) -> &mut CanvasInput { rune_core::render_used::mark_layer_isolation(); self.handlers.gestures.get_or_insert_with(Default::default) }
 
     fn set_gesture_arena(mut self, setup: impl Fn(&mut crate::GestureArena) + 'static, handler: GestureArenaFn) -> Self {
         self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec { setup: Rc::new(setup), handler }));
@@ -783,7 +783,7 @@ impl El {
     /// logical, as `on_key` sees it: Space is `Key::Text(" ")`. A canvas that pans while Space
     /// is held starts on Space's press in `on_key` and stops here.
     pub fn on_key_up<S: 'static>(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.cold_mut().focus.key_up = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
+        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus.key_up = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
         self
     }
 }

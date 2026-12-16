@@ -38,7 +38,7 @@ impl El {
         if seconds == 0.0 && self.vis.cold.enter_delay == 0.0 {
             return self;
         }
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.vis.cold_mut().enter_delay = seconds;
         self
     }
@@ -74,7 +74,7 @@ impl El {
         if seconds == 0.0 && self.vis.cold.exit_delay == 0.0 {
             return self;
         }
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.vis.cold_mut().exit_delay = seconds;
         self
     }
