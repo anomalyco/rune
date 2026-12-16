@@ -4,8 +4,8 @@ use common::{
     base_tables, build_layout, build_lookup, build_sfnt, cov1, gsub_single2, pi32, pu16, pu32,
 };
 use rune_font::{
-    Direction, EmbeddedBitmaps, FontError, FontRef, GlyphId, SFNT_TRUETYPE, ShapeBuffer, ShapePlan,
-    Stat, Tag, glyph_mask, tags,
+    Cmap, ComplexShaper, Direction, EmbeddedBitmaps, FontError, FontRef, GlyphId, IndicScript,
+    SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Stat, Tag, glyph_mask, guess_script_direction, tags,
 };
 
 fn gsub_lig(first: u16, rest: &[u16], lig_gid: u16) -> Vec<u8> {
@@ -394,4 +394,221 @@ fn p2_4_stat_exact_fixed_match_beats_adjacent_tolerance() {
     assert_eq!(stat.match_axis_value(tags::WGHT, 400.0).unwrap().value_name_id(), 311);
     assert_eq!(stat.match_axis_value(tags::WGHT, 500.0), None);
     assert_eq!(stat.match_axis_value(tags::ITAL, 1.0).unwrap().value_name_id(), 320);
+}
+
+#[test]
+fn p4_canonical_compose_and_default_ignorables() {
+    let mut buf = ShapeBuffer::new();
+
+    // Missing combining mark U+0301 composes with 'e' -> 'é' (both adjacent and past ccc 220).
+    let missing_mark = build_sfnt(
+        SFNT_TRUETYPE,
+        base_tables(8, &[('e', 1), ('é', 2), ('\u{0323}', 3)], &[]),
+    );
+    let f_miss = FontRef::from_data(&missing_mark).unwrap();
+    let plan = ShapePlan::new(&f_miss, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    plan.shape(&f_miss, "e\u{0301}", &[], &mut buf).unwrap();
+    assert_eq!(shape_gids(&buf), vec![2]);
+    assert_eq!(buf.glyphs()[0].cluster, 0);
+    plan.shape(&f_miss, "e\u{0323}\u{0301}", &[], &mut buf).unwrap();
+    assert_eq!(shape_gids(&buf), vec![2, 3]);
+    assert_eq!(buf.glyphs().iter().map(|g| g.cluster).collect::<Vec<_>>(), vec![0, 1]);
+
+    // When U+0301 is mapped in cmap (and no ccmp), both glyphs stay separate for mark positioning.
+    let present_mark = build_sfnt(
+        SFNT_TRUETYPE,
+        base_tables(8, &[('e', 1), ('é', 2), ('\u{0301}', 4)], &[]),
+    );
+    let f_pres = FontRef::from_data(&present_mark).unwrap();
+    let plan_p = ShapePlan::new(&f_pres, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    plan_p.shape(&f_pres, "e\u{0301}", &[], &mut buf).unwrap();
+    assert_eq!(shape_gids(&buf), vec![1, 4]);
+
+    // Default-ignorables: unmapped dropped (no .notdef box/advance); mapped kept with zero advance.
+    let ign = build_sfnt(
+        SFNT_TRUETYPE,
+        base_tables(12, &[('a', 1), ('b', 2), ('\u{00AD}', 9)], &[]),
+    );
+    let f_ign = FontRef::from_data(&ign).unwrap();
+    let plan_i = ShapePlan::new(&f_ign, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    plan_i.shape(&f_ign, "a\u{200E}\u{2060}b", &[], &mut buf).unwrap();
+    assert_eq!(shape_gids(&buf), vec![1, 2]);
+    plan_i.shape(&f_ign, "a\u{00AD}b", &[], &mut buf).unwrap();
+    assert_eq!(shape_gids(&buf), vec![1, 9, 2]);
+    assert_eq!(buf.glyphs()[1].x_advance, 0.0);
+    assert_eq!(buf.glyphs()[1].y_advance, 0.0);
+}
+
+#[test]
+fn p4_script_v2_to_v1_fallback_and_bidi_isolates() {
+    let build_gsub = |scripts: &[(Tag, u16)], outputs: &[u16]| {
+        let mut sl = Vec::new();
+        pu16(&mut sl, scripts.len() as u16);
+        let mut s_off = 2 + scripts.len() * 6;
+        for &(tag, _) in scripts {
+            sl.extend_from_slice(&tag.to_bytes());
+            pu16(&mut sl, s_off as u16);
+            s_off += 12;
+        }
+        for &(_, fi) in scripts {
+            for v in [4u16, 0, 0, 0xFFFF, 1, fi] {
+                pu16(&mut sl, v);
+            }
+        }
+        let mut fl = Vec::new();
+        pu16(&mut fl, outputs.len() as u16);
+        let mut f_off = 2 + outputs.len() * 6;
+        for _ in outputs {
+            fl.extend_from_slice(&tags::CCMP.to_bytes());
+            pu16(&mut fl, f_off as u16);
+            f_off += 6;
+        }
+        for i in 0..outputs.len() {
+            for v in [0u16, 1, i as u16] {
+                pu16(&mut fl, v);
+            }
+        }
+        let lookups: Vec<Vec<u8>> = outputs
+            .iter()
+            .map(|&to| build_lookup(1, 0, None, &[&gsub_single2(&[1], &[to])]))
+            .collect();
+        let mut ll = Vec::new();
+        pu16(&mut ll, lookups.len() as u16);
+        let mut l_off = 2 + lookups.len() * 2;
+        for l in &lookups {
+            pu16(&mut ll, l_off as u16);
+            l_off += l.len();
+        }
+        for l in &lookups {
+            ll.extend_from_slice(l);
+        }
+        let mut out = Vec::new();
+        for v in [
+            1u16,
+            0,
+            10,
+            (10 + sl.len()) as u16,
+            (10 + sl.len() + fl.len()) as u16,
+        ] {
+            pu16(&mut out, v);
+        }
+        out.extend_from_slice(&sl);
+        out.extend_from_slice(&fl);
+        out.extend_from_slice(&ll);
+        out
+    };
+    let make_font = |scripts: &[(Tag, u16)]| {
+        let mut t = base_tables(40, &[('\u{0915}', 1)], &[]);
+        t.push((tags::GSUB, build_gsub(scripts, &[10, 20, 30])));
+        build_sfnt(SFNT_TRUETYPE, t)
+    };
+    let mut buf = ShapeBuffer::new();
+
+    // Prefers dev2 over deva and DFLT.
+    let b_v2 = make_font(&[(tags::DFLT, 2), (tags::DEV2, 0), (tags::DEVA, 1)]);
+    let f_v2 = FontRef::from_data(&b_v2).unwrap();
+    let p_v2 = ShapePlan::new(&f_v2, tags::DEV2, None, Direction::Ltr, &[], &[]).unwrap();
+    assert_eq!(p_v2.script(), tags::DEV2);
+    assert_eq!(p_v2.complex_shaper(), ComplexShaper::Indic { script: IndicScript::Devanagari, is_v2: true });
+    p_v2.shape(&f_v2, "\u{0915}", &[], &mut buf).unwrap();
+    assert_eq!(shape_gids(&buf), vec![10]);
+
+    // Falls back dev2 -> deva before DFLT and switches complex shaper to is_v2 = false.
+    let b_v1 = make_font(&[(tags::DFLT, 2), (tags::DEVA, 1)]);
+    let f_v1 = FontRef::from_data(&b_v1).unwrap();
+    let p_v1 = ShapePlan::new(&f_v1, tags::DEV2, None, Direction::Ltr, &[], &[]).unwrap();
+    assert_eq!(p_v1.script(), tags::DEVA);
+    assert_eq!(p_v1.complex_shaper(), ComplexShaper::Indic { script: IndicScript::Devanagari, is_v2: false });
+    p_v1.shape(&f_v1, "\u{0915}", &[], &mut buf).unwrap();
+    assert_eq!(shape_gids(&buf), vec![20]);
+
+    // Falls back to DFLT when neither dev2 nor deva exists.
+    let b_df = make_font(&[(tags::DFLT, 2)]);
+    let f_df = FontRef::from_data(&b_df).unwrap();
+    let p_df = ShapePlan::new(&f_df, tags::DEV2, None, Direction::Ltr, &[], &[]).unwrap();
+    assert_eq!(p_df.script(), tags::DEV2);
+    p_df.shape(&f_df, "\u{0915}", &[], &mut buf).unwrap();
+    assert_eq!(shape_gids(&buf), vec![30]);
+
+    // UAX #9 P2 isolate skipping and paragraph-boundary termination.
+    assert_eq!(guess_script_direction("\u{2066}\u{0627}\u{2069}hello").1, Direction::Ltr);
+    assert_eq!(guess_script_direction("\u{2066}hello\u{2069}\u{0627}").1, Direction::Rtl);
+    assert_eq!(guess_script_direction("\u{2068}\u{2067}\u{0627}\u{2069}x\u{2069}").1, Direction::Ltr);
+    for sep in ["\n", "\r", "\u{0085}", "\u{2029}"] {
+        let s = format!("123{sep}\u{0627}");
+        assert_eq!(guess_script_direction(&s).1, Direction::Ltr, "sep={sep:?}");
+    }
+}
+
+#[test]
+fn p4_cmap_formats_10_13_symbol_and_macroman() {
+    let wrap = |plat: u16, enc: u16, sub: &[u8]| {
+        let mut out = Vec::with_capacity(12 + sub.len());
+        for v in [0u16, 1, plat, enc] {
+            pu16(&mut out, v);
+        }
+        pu32(&mut out, 12);
+        out.extend_from_slice(sub);
+        out
+    };
+
+    // Format 10 trimmed array.
+    let mut f10 = Vec::new();
+    pu16(&mut f10, 10);
+    pu16(&mut f10, 0);
+    pu32(&mut f10, 24);
+    pu32(&mut f10, 0);
+    pu32(&mut f10, 0x1F600);
+    pu32(&mut f10, 2);
+    pu16(&mut f10, 77);
+    pu16(&mut f10, 88);
+    let w10 = wrap(3, 10, &f10);
+    let c10 = Cmap::parse(&w10).unwrap();
+    assert_eq!(c10.map_codepoint(0x1F5FF), None);
+    assert_eq!(c10.map_codepoint(0x1F600), Some(GlyphId(77)));
+    assert_eq!(c10.map_codepoint(0x1F601), Some(GlyphId(88)));
+    assert_eq!(c10.map_codepoint(0x1F602), None);
+
+    // Format 13 many-to-one range.
+    let mut f13 = Vec::new();
+    pu16(&mut f13, 13);
+    pu16(&mut f13, 0);
+    pu32(&mut f13, 28);
+    pu32(&mut f13, 0);
+    pu32(&mut f13, 1);
+    pu32(&mut f13, 0x20000);
+    pu32(&mut f13, 0x20005);
+    pu32(&mut f13, 55);
+    let w13 = wrap(0, 4, &f13);
+    let c13 = Cmap::parse(&w13).unwrap();
+    assert_eq!(c13.map_codepoint(0x1FFFF), None);
+    assert_eq!(c13.map_codepoint(0x20000), Some(GlyphId(55)));
+    assert_eq!(c13.map_codepoint(0x20003), Some(GlyphId(55)));
+    assert_eq!(c13.map_codepoint(0x20005), Some(GlyphId(55)));
+    assert_eq!(c13.map_codepoint(0x20006), None);
+
+    // Windows symbol (3, 0): 0x0041 falls back to 0xF041 -> gid 42.
+    let mut f4 = Vec::new();
+    for v in [
+        4u16, 32, 0, 4, 4, 1, 0, 0xF041, 0xFFFF, 0, 0xF041, 0xFFFF,
+        42u16.wrapping_sub(0xF041), 1, 0, 0,
+    ] {
+        pu16(&mut f4, v);
+    }
+    let wsym = wrap(3, 0, &f4);
+    let csym = Cmap::parse(&wsym).unwrap();
+    assert_eq!(csym.map('A'), Some(GlyphId(42)));
+    assert_eq!(csym.map('\u{F041}'), Some(GlyphId(42)));
+    assert_eq!(csym.map('B'), None);
+
+    // MacRoman (1, 0): Unicode 'é' -> 0x8E, '€' -> 0xDB; unmapped C1 control returns None.
+    let mut f0 = vec![0u8; 262];
+    f0[2..4].copy_from_slice(&262u16.to_be_bytes());
+    f0[6 + 0x8E] = 15;
+    f0[6 + 0xDB] = 16;
+    let wmac = wrap(1, 0, &f0);
+    let cmac = Cmap::parse(&wmac).unwrap();
+    assert_eq!(cmac.map('é'), Some(GlyphId(15)));
+    assert_eq!(cmac.map('€'), Some(GlyphId(16)));
+    assert_eq!(cmac.map('\u{0080}'), None);
 }

@@ -55,12 +55,22 @@ impl Iterator for CmapRecordIter<'_> {
 
 impl ExactSizeIterator for CmapRecordIter<'_> {}
 
-/// Zero-copy `cmap` (character-to-glyph mapping) table reader supporting formats 0, 4, 6, 12, and 14.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PrimaryEncoding {
+    #[default]
+    Unicode,
+    WindowsSymbol,
+    MacRoman,
+}
+
+/// Zero-copy `cmap` (character-to-glyph mapping) table reader supporting formats 0, 4, 6, 10, 12,
+/// 13, and 14, with Windows symbol `(3, 0)` and MacRoman `(1, 0)` fallback remapping.
 #[derive(Clone, Copy, Debug)]
 pub struct Cmap<'a> {
     data: &'a [u8],
     num_tables: u16,
     primary_offset: Option<usize>,
+    primary_encoding: PrimaryEncoding,
     uvs_offset: Option<usize>,
 }
 
@@ -80,7 +90,7 @@ impl<'a> Cmap<'a> {
             return Err(err);
         }
 
-        let mut best_primary: Option<(u8, usize)> = None;
+        let mut best_primary: Option<(u8, usize, PrimaryEncoding)> = None;
         let mut uvs_offset: Option<usize> = None;
 
         for i in 0..num_tables as usize {
@@ -98,21 +108,27 @@ impl<'a> Cmap<'a> {
                 uvs_offset = Some(offset);
                 continue;
             }
-            if !matches!(format, 0 | 4 | 6 | 12) {
+            if !matches!(format, 0 | 4 | 6 | 10 | 12 | 13) {
                 continue;
             }
             let Some(rank) = subtable_rank(platform, encoding, format) else {
                 continue;
             };
-            if best_primary.is_none_or(|(best_rank, _)| rank > best_rank) {
-                best_primary = Some((rank, offset));
+            let enc = match (platform, encoding) {
+                (3, 0) => PrimaryEncoding::WindowsSymbol,
+                (1, 0) => PrimaryEncoding::MacRoman,
+                _ => PrimaryEncoding::Unicode,
+            };
+            if best_primary.is_none_or(|(best_rank, _, _)| rank > best_rank) {
+                best_primary = Some((rank, offset, enc));
             }
         }
 
         Ok(Self {
             data,
             num_tables,
-            primary_offset: best_primary.map(|(_, off)| off),
+            primary_offset: best_primary.map(|(_, off, _)| off),
+            primary_encoding: best_primary.map_or(PrimaryEncoding::Unicode, |(_, _, enc)| enc),
             uvs_offset,
         })
     }
@@ -147,12 +163,27 @@ impl<'a> Cmap<'a> {
         self.map_codepoint(ch as u32)
     }
 
-    /// Maps a raw Unicode code point using the highest-priority Unicode subtable.
+    /// Maps a raw Unicode code point using the highest-priority subtable (remapping
+    /// `0x0000..=0x00FF` to `0xF000..=0xF0FF` for Windows symbol `(3, 0)` and Unicode to
+    /// MacRoman bytes for `(1, 0)`).
     #[inline]
     pub fn map_codepoint(&self, codepoint: u32) -> Option<GlyphId> {
         let offset = self.primary_offset?;
         let sub = tail_at(self.data, offset)?;
-        Self::map_subtable(sub, codepoint)
+        match self.primary_encoding {
+            PrimaryEncoding::Unicode => Self::map_subtable(sub, codepoint),
+            PrimaryEncoding::WindowsSymbol => {
+                let direct = Self::map_subtable(sub, codepoint);
+                if direct.is_some_and(|g| g != GlyphId::NOTDEF) || codepoint > 0xFF {
+                    direct
+                } else {
+                    Self::map_subtable(sub, 0xF000 + codepoint).or(direct)
+                }
+            }
+            PrimaryEncoding::MacRoman => {
+                Self::map_subtable(sub, u32::from(unicode_to_mac_roman(codepoint)?))
+            }
+        }
     }
 
     /// Maps a Unicode Variation Sequence `(ch, variation_selector)` using Format 14, if present.
@@ -162,16 +193,29 @@ impl<'a> Cmap<'a> {
         map_format_14(sub, ch as u32, variation_selector as u32)
     }
 
-    /// Maps a code point within a specific `cmap` subtable slice (formats 0, 4, 6, or 12).
+    /// Maps a code point within a specific `cmap` subtable slice (formats 0, 4, 6, 10, 12, or 13).
     pub fn map_subtable(sub: &[u8], codepoint: u32) -> Option<GlyphId> {
         match u16_at(sub, 0)? {
             0 => map_format_0(sub, codepoint),
             4 => map_format_4(sub, codepoint),
             6 => map_format_6(sub, codepoint),
-            12 => map_format_12(sub, codepoint),
+            10 => map_format_10(sub, codepoint),
+            12 => map_segmented_32(sub, codepoint, false),
+            13 => map_segmented_32(sub, codepoint, true),
             _ => None,
         }
     }
+}
+
+fn unicode_to_mac_roman(codepoint: u32) -> Option<u8> {
+    if codepoint < 0x80 {
+        return Some(codepoint as u8);
+    }
+    let ch = char::from_u32(codepoint)?;
+    crate::name::MAC_ROMAN_HIGH
+        .iter()
+        .position(|&c| c == ch)
+        .map(|idx| (idx + 0x80) as u8)
 }
 
 fn subtable_rank(platform: u16, encoding: u16, format: u16) -> Option<u8> {
@@ -186,8 +230,9 @@ fn subtable_rank(platform: u16, encoding: u16, format: u16) -> Option<u8> {
         _ => return None,
     };
     let fmt_bonus = match format {
-        12 => 4,
-        4 => 3,
+        12 => 5,
+        13 => 4,
+        10 | 4 => 3,
         6 => 2,
         0 => 1,
         _ => return None,
@@ -287,7 +332,23 @@ fn map_format_6(sub: &[u8], codepoint: u32) -> Option<GlyphId> {
     u16_at(sub, 10usize.checked_add((delta as usize).checked_mul(2)?)?).map(GlyphId)
 }
 
-fn map_format_12(sub: &[u8], codepoint: u32) -> Option<GlyphId> {
+fn map_format_10(sub: &[u8], codepoint: u32) -> Option<GlyphId> {
+    let length = u32_at(sub, 4)? as usize;
+    if length > sub.len() || length < 20 {
+        return None;
+    }
+    let sub = &sub[..length];
+    let start_code = u32_at(sub, 12)?;
+    let num_chars = u32_at(sub, 16)?;
+    let delta = codepoint.checked_sub(start_code)?;
+    if delta >= num_chars {
+        return None;
+    }
+    let off = 20usize.checked_add((delta as usize).checked_mul(2)?)?;
+    u16_at(sub, off).map(GlyphId)
+}
+
+fn map_segmented_32(sub: &[u8], codepoint: u32, constant_gid: bool) -> Option<GlyphId> {
     let length = u32_at(sub, 4)? as usize;
     if length > sub.len() || length < 16 {
         return None;
@@ -319,7 +380,11 @@ fn map_format_12(sub: &[u8], codepoint: u32) -> Option<GlyphId> {
         return None;
     }
     let start_gid = u32_at(sub, base + 8)?;
-    let gid = start_gid.checked_add(codepoint - start_code)?;
+    let gid = if constant_gid {
+        start_gid
+    } else {
+        start_gid.checked_add(codepoint - start_code)?
+    };
     u16::try_from(gid).ok().map(GlyphId)
 }
 

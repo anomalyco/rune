@@ -10,6 +10,7 @@ use crate::ot::complex::{
 };
 use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR};
 use crate::ot::layout::{GlyphInfo, LookupEntry, resolve_feature_value};
+use crate::ot::normalize::{compose_missing_marks, is_default_ignorable, resolve_script_tag};
 use crate::ot::value::resolve_attachments;
 use crate::sfnt::FontRef;
 use crate::var::has_non_zero_coords;
@@ -174,9 +175,12 @@ impl ShapePlan {
         coords: &[F2Dot14],
     ) -> Result<Self, FontError> {
         let is_rtl = direction == Direction::Rtl;
+        let gsub = font.gsub()?;
+        let gpos = font.gpos()?;
+        let script = resolve_script_tag(gsub.as_ref(), gpos.as_ref(), script);
         let complex = ComplexShaper::from_script(script);
         let mut gsub_lookups = Vec::new();
-        if let Some(gsub) = font.gsub()? {
+        if let Some(gsub) = gsub {
             if complex == ComplexShaper::Default {
                 gsub.layout
                     .collect_lookups(script, language, is_rtl, features, coords, &mut gsub_lookups)?;
@@ -188,7 +192,7 @@ impl ShapePlan {
             }
         }
         let mut gpos_lookups = Vec::new();
-        let has_gpos_kern = if let Some(gpos) = font.gpos()? {
+        let has_gpos_kern = if let Some(gpos) = gpos {
             if complex == ComplexShaper::Default {
                 gpos.layout
                     .collect_lookups(script, language, is_rtl, features, coords, &mut gpos_lookups)?
@@ -317,6 +321,8 @@ impl ShapePlan {
             });
         }
 
+        compose_missing_marks(&cmap, &mut buf.glyphs);
+
         let input_len = buf.glyphs.len();
         let max_len = input_len
             .saturating_mul(MAX_GSUB_EXPANSION_FACTOR)
@@ -367,9 +373,9 @@ impl ShapePlan {
             }
         }
 
-        // Hide unmapped ZWJ/ZWNJ (.notdef) after GSUB so shaping saw them without rendering boxes.
+        // Hide unmapped default-ignorables (.notdef) after GSUB so shaping saw them without boxes.
         buf.glyphs.retain(|g| {
-            !(is_default_ignorable_joiner(g.codepoint) && g.gid == GlyphId::NOTDEF)
+            !(is_default_ignorable(g.codepoint) && g.gid == GlyphId::NOTDEF)
         });
 
         for g in &mut buf.glyphs {
@@ -386,12 +392,14 @@ impl ShapePlan {
             apply_gvar_glyph_advances(font, &mut buf.glyphs, coords, &mut buf.glyf_scratch)?;
         }
         for g in &mut buf.glyphs {
-            if is_default_ignorable_joiner(g.codepoint)
+            if is_default_ignorable(g.codepoint)
                 && g.lig_id == 0
                 && cmap.map(g.codepoint) == Some(g.gid)
             {
                 g.x_advance = 0.0;
                 g.y_advance = 0.0;
+                g.x_offset = 0.0;
+                g.y_offset = 0.0;
             }
         }
 
@@ -446,11 +454,6 @@ impl ShapePlan {
         }
         Ok(())
     }
-}
-
-#[inline]
-const fn is_default_ignorable_joiner(ch: char) -> bool {
-    matches!(ch, '\u{200C}' | '\u{200D}')
 }
 
 #[inline]

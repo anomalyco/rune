@@ -13,14 +13,13 @@ default = []
 # filters, and iterative software rasterizer.
 svg = ["dep:rune-deflate"]
 # Isolated SFNT/TTC `<text>`/`<tspan>`/`<tref>`/`<foreignObject>` shaping and glyph outline
-# emission via `harfrust` + `skrifa` with zero host OS font leakage.
-text = ["svg", "dep:skrifa", "dep:harfrust"]
+# emission via `rune-font` with zero host OS font leakage.
+text = ["svg", "dep:rune-font"]
 
 [dependencies]
-harfrust = { version = "0.12", default-features = false, features = ["std"], optional = true }
 rune-core = { workspace = true }
 rune-deflate = { workspace = true, default-features = false, optional = true }
-skrifa = { workspace = true, optional = true }
+rune-font = { workspace = true, optional = true }
 
 [lints]
 workspace = true

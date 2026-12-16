@@ -5,7 +5,7 @@
 //! Default features expose only [`geom`], [`path_stroke`], [`aaa`], and [`Pixmap`] (depending
 //! solely on `rune-core`). Enabling the `svg` feature adds the full sandboxed SVG/SVGZ compiler,
 //! CSS cascade, gradients, patterns, clips, masks, markers, filters, and iterative rasterizer.
-//! Enabling `text` adds isolated SFNT/TTC `<text>` shaping via `harfrust` + `skrifa`.
+//! Enabling `text` adds isolated SFNT/TTC `<text>` shaping via `rune-font`.
 
 pub mod aaa;
 pub mod blit;
