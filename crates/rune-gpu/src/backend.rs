@@ -281,7 +281,10 @@ pub fn free_features(adapter: &crate::Adapter) -> crate::Features {
 static MISSING: std::sync::Mutex<crate::Features> = std::sync::Mutex::new(crate::Features::empty());
 
 /// Requested features absent from `native`, ignoring experimental bits unless opted in.
-#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(wgpu_backend, target_vendor = "apple", feature = "wgpu-metal-fallback"))),
+    allow(dead_code)
+)]
 fn missing_for_native(
     wanted: crate::Features,
     native: crate::Features,
@@ -294,16 +297,15 @@ fn missing_for_native(
 /// backend: only when the native backend is the default, neither the app nor the environment
 /// asked for it, and it lacks one of `wanted`'s effective (experimental-filtered) features.
 /// Says so once.
-#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback")), allow(unused_variables))]
+#[cfg_attr(
+    not(all(wgpu_backend, target_vendor = "apple", feature = "wgpu-metal-fallback")),
+    allow(unused_variables)
+)]
 pub fn wgpu_for(wanted: crate::Features) -> bool {
-    #[cfg(all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))]
+    #[cfg(all(wgpu_backend, target_vendor = "apple", feature = "wgpu-metal-fallback"))]
     {
-        #[cfg(direct_metal)]
-        let native_features = crate::metal::exports::convert::from_wgpu_features(crate::metal::FEATURES);
-        #[cfg(not(direct_metal))]
-        let native_features = crate::metal::FEATURES;
-        let missing = missing_for_native(wanted, native_features, crate::experimental::current());
-        if !missing.is_empty() && DEFAULT == GpuBackend::Metal && defaulted(env().as_deref(), chosen()) {
+        let missing = missing_for_native(wanted, crate::Features::empty(), crate::experimental::current());
+        if !missing.is_empty() && defaulted(env().as_deref(), chosen()) {
             *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
@@ -475,7 +477,10 @@ fn report_metal_os_unsupported() {
     );
 }
 
-#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(wgpu_backend, target_vendor = "apple", feature = "wgpu-metal-fallback"))),
+    allow(dead_code)
+)]
 #[cold]
 #[inline(never)]
 fn report_metal_feature_fallback(missing: crate::Features) {

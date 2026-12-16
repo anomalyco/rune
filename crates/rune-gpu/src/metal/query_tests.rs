@@ -9,7 +9,7 @@ use super::*;
 const SIZE: u32 = 16;
 
 fn native_adapter() -> wgpu::Adapter {
-    rune_core::task::block_on(instance().request_adapter(&Default::default()))
+    rune_core::task::block_on(super::custom_test::instance().request_adapter(&Default::default()))
         .expect("native Metal adapter")
 }
 
@@ -258,7 +258,7 @@ fn adapter_query_features_and_timestamp_period_match_hardware_probe() {
     let (device, queue) = device_with(&native, wgpu::Features::empty());
     let (_, wgpu_queue) = device_with(&theirs, wgpu::Features::empty());
 
-    let raw = raw_device(&device).expect("native raw MTLDevice");
+    let raw = &device.as_custom::<super::MetalDevice>().expect("native raw MTLDevice").shared.device;
     let caps = query::probe_counter_caps(raw);
     let features = native.features();
 

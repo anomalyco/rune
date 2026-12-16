@@ -678,7 +678,6 @@ pub(in crate::runtime) fn same_root_el(
         && same_handlers(&el.handlers, handlers)
         && el.scale == *scale
         && cold.live.is_empty()
-        && cold.input.is_none()
         && (crate::el::ElColdSlot::cold_ptr_eq(&el.cold, cold)
             || same_el_cold(&el.cold, cold, expanded_virtual_root))
 }

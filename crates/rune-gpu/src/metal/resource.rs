@@ -248,6 +248,11 @@ impl BufferRaw {
 
 impl MetalBuffer {
     pub(crate) fn new(shared: &Arc<Shared>, size: u64, usage: wgpu::BufferUsages, label: Option<&str>) -> Self {
+        if usage.is_empty() {
+            let name = label.unwrap_or("buffer");
+            shared.report(wgpu::ErrorFilter::Validation, format!("{name}: buffer usage must not be empty"));
+            return MetalBuffer { store: Arc::new(Store::invalid(size)), shared: shared.clone(), usage };
+        }
         let store = match BufferRaw::new(shared, size, label) {
             Some(raw) => Store::new(raw),
             None => {

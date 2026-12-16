@@ -486,6 +486,8 @@ pub fn mix_inline_boxes(key: u64, inline_boxes: &[InlineBoxRun]) -> u64 {
             b.slot.height().to_bits(),
             b.slot.alignment(),
             b.slot.baseline_offset().map(f32::to_bits),
+            b.slot.keeps_with_prev(),
+            b.slot.keeps_with_next(),
         )
             .hash(&mut h);
     }

@@ -1,28 +1,30 @@
 //! `GPUCanvasContext` surface wrapper supporting `HtmlCanvasElement` and `OffscreenCanvas`,
 //! canvas resize on `configure()`, preferred canvas format + encoded extended-range `rgba16float`
-//! tone mapping, and error-scope-isolated `getCurrentTexture()` acquisition.
+//! tone mapping, and unscoped `getCurrentTexture()` acquisition so outer caller scopes and the
+//! device's `uncapturederror` listener observe swapchain errors directly.
 
-use core::cell::RefCell;
+use core::cell::Cell;
 use core::fmt;
 use core::marker::PhantomData;
 
 use js_sys::Array;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::types::{
-    CompositeAlphaMode, CreateSurfaceError, DisplayHdrInfo, ErrorFilter, Features, PresentMode,
+    CompositeAlphaMode, CreateSurfaceError, DisplayHdrInfo, Features, PresentMode,
     SurfaceCapabilities, SurfaceColorSpaces, SurfaceConfiguration, SurfaceFormatCapabilities,
     SurfaceTarget, TextureFormat, TextureUsages,
 };
 
-use super::bindings::{Gpu, GpuCanvasContext, js_error_message, js_obj, set_prop, set_str, set_u32};
+use super::bindings::{
+    Gpu, GpuCanvasContext, get_string, js_error_message, js_obj, set_prop, set_str, set_u32,
+};
 use super::device::{WebGpuAdapter, WebGpuDevice};
 use super::resources::WebGpuTexture;
 use super::{
-    texture_format_to_webgpu, webgpu_alpha_mode, webgpu_color_space, webgpu_to_texture_format,
-    webgpu_tone_mapping_mode,
+    AcquireExceptionStatus, classify_acquire_exception, texture_format_to_webgpu,
+    webgpu_alpha_mode, webgpu_color_space, webgpu_to_texture_format, webgpu_tone_mapping_mode,
 };
 
 /// Result of acquiring the next swapchain frame from [`WebGpuSurface::get_current_texture`].
@@ -77,15 +79,14 @@ pub struct WebGpuSurface<'window> {
     gpu: Gpu,
     canvas: SurfaceCanvas,
     context: GpuCanvasContext,
-    config: RefCell<Option<SurfaceConfiguration>>,
-    device: RefCell<Option<WebGpuDevice>>,
+    configured: Cell<Option<(TextureFormat, TextureUsages)>>,
     _marker: PhantomData<&'window ()>,
 }
 
 impl fmt::Debug for WebGpuSurface<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebGpuSurface")
-            .field("configured", &self.config.borrow().is_some())
+            .field("configured", &self.configured.get().is_some())
             .finish()
     }
 }
@@ -149,8 +150,7 @@ impl<'window> WebGpuSurface<'window> {
             gpu,
             canvas,
             context,
-            config: RefCell::new(None),
-            device: RefCell::new(None),
+            configured: Cell::new(None),
             _marker: PhantomData,
         }
     }
@@ -251,14 +251,8 @@ impl<'window> WebGpuSurface<'window> {
         }
 
         match self.context.configure(&js_cfg) {
-            Ok(()) => {
-                *self.config.borrow_mut() = Some(config.clone());
-                *self.device.borrow_mut() = Some(device.clone());
-            }
-            Err(_) => {
-                *self.config.borrow_mut() = None;
-                *self.device.borrow_mut() = None;
-            }
+            Ok(()) => self.configured.set(Some((config.format, config.usage))),
+            Err(_) => self.configured.set(None),
         }
     }
 
@@ -270,56 +264,33 @@ impl<'window> WebGpuSurface<'window> {
 
     /// Unconfigures the `GPUCanvasContext` and releases its swapchain association.
     pub fn unconfigure(&self) {
-        self.context.unconfigure();
-        *self.config.borrow_mut() = None;
-        *self.device.borrow_mut() = None;
+        let _unconfigured = self.context.unconfigure();
+        self.configured.set(None);
     }
 
-    /// Acquires the current frame's swapchain texture wrapped inside browser error scopes so
-    /// Dawn/Vulkan `SwapchainError`s stay isolated from unrelated device scopes.
+    /// Acquires the current frame's swapchain texture directly without pushing per-frame
+    /// browser error scopes, allowing post-configure caller scopes (such as `acquire_texture`)
+    /// and the device's `uncapturederror` listener to observe swapchain errors.
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
-        let cfg = self.config.borrow().clone();
-        let dev = self.device.borrow().clone();
-        let Some(cfg) = cfg else {
+        let Some((format, usage)) = self.configured.get() else {
             return CurrentSurfaceTexture::Lost;
         };
 
-        let scopes = dev.as_ref().map(|d| {
-            (
-                d.push_error_scope(ErrorFilter::Validation),
-                d.push_error_scope(ErrorFilter::OutOfMemory),
-                d.push_error_scope(ErrorFilter::Internal),
-            )
-        });
-
-        let acquired = self.context.get_current_texture();
-
-        if let Some((validation, oom, internal)) = scopes {
-            let internal_fut = internal.pop();
-            let oom_fut = oom.pop();
-            let validation_fut = validation.pop();
-            spawn_local(async move {
-                let _ = internal_fut.await;
-                let _ = oom_fut.await;
-                let _ = validation_fut.await;
-            });
-        }
-
-        match acquired {
+        match self.context.get_current_texture() {
             Ok(raw_tex) => {
-                let texture = WebGpuTexture::from_raw(raw_tex, cfg.format, cfg.usage);
+                let texture = WebGpuTexture::from_raw(raw_tex, format, usage);
                 CurrentSurfaceTexture::Success(WebGpuSurfaceTexture {
                     texture,
                     suboptimal: false,
                 })
             }
             Err(err) => {
-                let msg = js_error_message(&err);
-                if msg.contains("InvalidStateError") || msg.contains("unconfigured") {
-                    CurrentSurfaceTexture::Outdated
-                } else {
-                    CurrentSurfaceTexture::Lost
+                let name = get_string(&err, "name");
+                let msg = get_string(&err, "message").unwrap_or_else(|| js_error_message(&err));
+                match classify_acquire_exception(name.as_deref(), Some(msg.as_str())) {
+                    AcquireExceptionStatus::Outdated => CurrentSurfaceTexture::Outdated,
+                    AcquireExceptionStatus::Lost => CurrentSurfaceTexture::Lost,
                 }
             }
         }

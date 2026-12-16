@@ -116,7 +116,7 @@ pub(super) struct ShapeScratch {
     pub(super) routes: Vec<(Range<usize>, Route)>,
     pub(super) named_excluded: Vec<Range<usize>>,
     pub(super) span_spacing: Vec<Option<(f32, f32)>>,
-    pub(super) placed_boxes: Vec<(usize, usize, f32, f32, crate::engine::VerticalAlign, Option<f32>)>,
+    pub(super) placed_boxes: Vec<crate::engine::InlineBox>,
     pub(super) span_axes: Vec<Option<Rc<[crate::engine::Variation]>>>,
     pub(super) resolved_styles: ResolvedSpanStyles,
     pub(super) stacks: [Vec<FontFamilyName<'static>>; 6],

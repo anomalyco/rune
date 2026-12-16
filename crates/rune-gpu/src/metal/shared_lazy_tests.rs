@@ -11,7 +11,7 @@ use objc2_metal::{MTLDevice, MTLGPUFamily, MTLOrigin, MTLRegion, MTLSize, MTLTex
 use wgpu::TextureUsages as U;
 
 use crate::lazy_init::Subresource;
-use super::bench::gpu;
+use super::custom_test::gpu;
 use super::resource::MetalTexture;
 use super::{MetalDevice, Shared};
 

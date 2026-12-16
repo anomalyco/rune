@@ -1,6 +1,6 @@
 use objc2_metal::{MTLDevice, MTLGPUFamily, MTLResource, MTLStorageMode};
 
-use super::bench::gpu;
+use super::custom_test::gpu;
 use super::resource::MetalTexture;
 use super::*;
 
@@ -671,7 +671,7 @@ fn a_raw_texture_described_with_no_mips_or_layers_views_one_of_each() {
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     };
-    let tex = texture_from_raw(raw, &desc, std::sync::Arc::new(()));
+    let tex = wgpu::Texture::from_custom(super::resource::MetalTexture::from_raw(raw, &desc, std::sync::Arc::new(())), &desc);
     let view = tex.create_view(&Default::default());
     let range = view.as_custom::<MetalView>().unwrap().raw.range;
     assert_eq!((range.base_mip, range.mips, range.base_layer, range.layers), (0, 1, 0, 1));

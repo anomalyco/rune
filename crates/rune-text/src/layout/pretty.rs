@@ -16,7 +16,7 @@ use icu_segmenter::options::LineBreakOptions;
 use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
 use rune_core::fx::FxHashMap;
 
-use crate::engine::{BreakReason, BrokenParagraph, LineView, PositionedItem};
+use crate::engine::{BreakReason, BrokenParagraph, InlineBoxKind, LineView, PositionedItem};
 
 static PRETTY: AtomicBool = AtomicBool::new(false);
 static LINE_SEGMENTER: OnceLock<LineSegmenterBorrowed<'static>> = OnceLock::new();
@@ -189,19 +189,35 @@ struct Candidate {
     penalty: f32,
 }
 
+#[derive(Clone, Copy)]
+struct BoxInfo {
+    index: usize,
+    keep_with_prev: bool,
+    keep_with_next: bool,
+    transparent_zero: bool,
+}
+
 /// The room each line of a paragraph's last stretch gets to break as Chromium's pretty wrapping
 /// does, for [`super::line_break::break_lines_capped`]: `((paragraph, line in it), room)` in
 /// device px. Empty when every greedy line stands. `layout` is broken greedily at `max_width`
 /// (device px) and unindented; `font_size` is its style's, in points.
 pub(super) fn caps(layout: &BrokenParagraph, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Vec<((usize, usize), f32)> {
     let lines: Vec<LineView<'_>> = layout.lines().collect();
-    // Inline boxes (a pill's chip, a link's icon) take room in a line: each one's byte, by id.
-    let boxes: FxHashMap<u64, usize> = if layout.inline_boxes().next().is_none() {
+    // Inline boxes (a pill's chip, a link's icon) take room in a line: each one's metadata, by id.
+    let boxes: FxHashMap<u64, BoxInfo> = if layout.inline_boxes().next().is_none() {
         FxHashMap::default()
     } else {
         let mut map = FxHashMap::default();
         for b in layout.inline_boxes() {
-            map.entry(b.id).or_insert(b.index);
+            if b.kind != InlineBoxKind::InFlow {
+                continue;
+            }
+            map.entry(b.id).or_insert(BoxInfo {
+                index: b.index,
+                keep_with_prev: b.keep_with_prev,
+                keep_with_next: b.keep_with_next,
+                transparent_zero: b.transparent_break && b.width == 0.0,
+            });
         }
         map
     };
@@ -228,7 +244,7 @@ fn trimmed(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 /// The line breaks one paragraph's lines take instead, as (line in the paragraph, room).
-fn paragraph(lines: &[LineView<'_>], boxes: &FxHashMap<u64, usize>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Option<Vec<(usize, f32)>> {
+fn paragraph(lines: &[LineView<'_>], boxes: &FxHashMap<u64, BoxInfo>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Option<Vec<(usize, f32)>> {
     let n = lines.len();
     // A line that holds no text (only an inline box) reports an empty range at `usize::MAX`:
     // nothing here can slice such a line, so keep the greedy breaks.
@@ -264,7 +280,48 @@ fn paragraph(lines: &[LineView<'_>], boxes: &FxHashMap<u64, usize>, text: &str, 
     let window = &lines[first..];
     let span = window[0].text_range().start..trimmed(text, last.text_range()).end;
     let last_words = trimmed(text, last.text_range());
-    let breaks = line_breaks(text, span.clone(), no_wrap_ranges);
+    let mut breaks = line_breaks(text, span.clone(), no_wrap_ranges);
+    if !boxes.is_empty() && !breaks.is_empty() {
+        let is_hws = |ch: char| {
+            matches!(
+                ch,
+                ' ' | '\t' | '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}'
+                    | '\u{202F}' | '\u{205F}' | '\u{3000}'
+            )
+        };
+        breaks.retain(|&b| {
+            !boxes.values().any(|info| {
+                let idx = info.index;
+                let forbid_prev = info.keep_with_prev && b <= idx && {
+                    let mut prev_ws = idx;
+                    if prev_ws <= text.len() && text.is_char_boundary(prev_ws) {
+                        for ch in text[..prev_ws].chars().rev() {
+                            if is_hws(ch) {
+                                prev_ws -= ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    b >= prev_ws
+                };
+                let forbid_next = info.keep_with_next && b > idx && {
+                    let mut after_ws = idx;
+                    if after_ws <= text.len() && text.is_char_boundary(after_ws) {
+                        for ch in text[after_ws..].chars() {
+                            if is_hws(ch) {
+                                after_ws += ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    b <= after_ws
+                };
+                forbid_prev || forbid_next
+            })
+        });
+    }
     if breaks.iter().any(|&b| b > last_words.start && b < last_words.end) {
         return None;
     }
@@ -283,7 +340,11 @@ fn paragraph(lines: &[LineView<'_>], boxes: &FxHashMap<u64, usize>, text: &str, 
                     }
                 }
                 PositionedItem::InlineBox(b) => {
-                    let at = boxes.get(&b.id).copied().unwrap_or(0);
+                    let info = boxes.get(&b.id).copied();
+                    if info.is_some_and(|i| i.transparent_zero && !i.keep_with_prev && !i.keep_with_next) {
+                        continue;
+                    }
+                    let at = info.map_or(0, |i| i.index);
                     clusters.push((at, x, b.width, false));
                     x += b.width;
                 }

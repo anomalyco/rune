@@ -251,10 +251,32 @@ impl Adapter {
     #[must_use] pub fn get_info(&self) -> AdapterInfo { convert::from_wgpu_adapter_info(super::info(&self.0.device)) }
     #[must_use] pub fn features(&self) -> Features { convert::from_wgpu_features(self.0.features) }
     #[must_use] pub fn limits(&self) -> Limits { convert::from_wgpu_limits(&super::limits(&self.0.device, self.0.caps)) }
-    #[must_use] pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
+    #[must_use]
+    pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities {
+        let mut downlevel = DownlevelCapabilities::default();
+        downlevel.flags.set(
+            crate::types::DownlevelFlags::INDIRECT_EXECUTION,
+            crate::features::supports_indirect_first_instance(self.0.caps),
+        );
+        downlevel
+    }
     #[must_use] pub fn is_surface_supported(&self, _surface: &Surface<'_>) -> bool { true }
-    #[must_use] pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
-        format.guaranteed_format_features(self.features())
+    #[must_use]
+    pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
+        let samples = crate::features::SampleCounts {
+            x2: self.0.device.supportsTextureSampleCount(2),
+            x4: self.0.device.supportsTextureSampleCount(4),
+            x8: self.0.device.supportsTextureSampleCount(8),
+        };
+        let w = crate::features::texture_format_features(
+            convert::to_wgpu_texture_format(format),
+            self.0.features,
+            samples,
+        );
+        TextureFormatFeatures {
+            allowed_usages: convert::from_wgpu_texture_usages(w.allowed_usages),
+            flags: crate::types::TextureFormatFeatureFlags::from_bits_truncate(w.flags.bits()),
+        }
     }
     #[must_use] pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
         PresentationTimestamp(super::query::presentation_timestamp().0)

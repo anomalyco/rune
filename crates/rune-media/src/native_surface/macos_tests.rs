@@ -616,6 +616,7 @@ fn assert_p010_metal_import_roundtrip(device: &rune_gpu::Device, queue: &rune_gp
 fn p010_x420_xf20_metal_import_roundtrip_wgpu() {
     // A default wgpu Metal device without TEXTURE_FORMAT_16BIT_NORM returns a clear Err (no panic).
     if let Some(plain) = super::super::gpu_tests::Gpu::headless_wgpu()
+        && !rune_gpu::backend::native(&plain.device)
         && !plain.device.features().contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM)
     {
         let raw = create_raw_p010_pixel_buffer(4, 4, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 64, 512, 512);
