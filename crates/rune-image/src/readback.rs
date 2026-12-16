@@ -111,6 +111,9 @@ impl Image {
     /// assert_eq!(image.to_rgba(), Some((2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255])));
     /// ```
     pub fn to_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        if !rune_core::render_used::image_used() {
+            return None;
+        }
         match self.decoded_slot()?.ok()? {
             DecodedSlot::Retained(decoded) => decoded_to_rgba(decoded),
             DecodedSlot::GpuOnly(handle) => {

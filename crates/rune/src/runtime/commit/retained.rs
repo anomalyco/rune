@@ -607,7 +607,10 @@ impl Measurement<'_> {
                     && arr_close(self.nodes[oi].target, nodes[ni].target)
             });
         }
-        if bounds_ok && (!self.virtuals.is_empty() || !self.virtual_items.is_empty()) {
+        if crate::el::used::USED_VIRTUAL.load(std::sync::atomic::Ordering::Relaxed)
+            && bounds_ok
+            && (!self.virtuals.is_empty() || !self.virtual_items.is_empty())
+        {
             let in_dirty = |p: &str| plans.iter().any(|plan| path_eq_or_under(p, &plan.path));
             let dirty_retry = any_dirty_virtual
                 && self.measure_virtuals_matching(&nodes, tx.commit.pins_bottom(), Some(tx), in_dirty);

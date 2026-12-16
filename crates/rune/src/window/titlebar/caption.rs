@@ -9,9 +9,9 @@
 use std::rc::Rc;
 
 use crate::el::{el, row, text};
-#[cfg(any(target_os = "windows", feature = "headless", test))]
+#[cfg(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test))]
 use crate::{Color, El, LineCap, ResizeEdge, Shape};
-#[cfg(not(any(target_os = "windows", feature = "headless", test)))]
+#[cfg(not(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test)))]
 use crate::{Color, El, ResizeEdge};
 
 #[cfg(any(target_os = "windows", feature = "headless", test))]
@@ -69,9 +69,9 @@ const SYSTEM_BAR_TITLE_WEIGHT: f32 = 600.0;
 const SYSTEM_BAR_TITLE_PAD: f32 = 12.0;
 /// Multiplication-sign (`×`) size ratio relative to the `10 pt` symbol box and weight for flat
 /// lean-build close buttons.
-#[cfg(any(not(any(target_os = "windows", feature = "headless")), test))]
+#[cfg(any(not(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless")), test))]
 const CLOSE_GLYPH_SCALE: f32 = 1.4;
-#[cfg(any(not(any(target_os = "windows", feature = "headless")), test))]
+#[cfg(any(not(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless")), test))]
 const CLOSE_GLYPH_WEIGHT: f32 = 400.0;
 
 /// Installs [`crate::Transition::none`] without calling `El::transition`, so window chrome does
@@ -427,11 +427,11 @@ fn caption_label(label: crate::Label<'_>) -> String {
 /// The symbol, laid out in device pixels so its strokes land on whole pixels: `scale` is device
 /// pixels per view point, `window` per window point, which sizes the glyph.
 ///
-/// Lean builds outside Windows, `headless`, and tests emit flat `el()` / `text()` primitives via
-/// `symbol_el_flat` so `titlebar::frame` never constructs a `Shape` (keeping `USED_VECTOR`
-/// unlatched so LTO can strip `VectorHooks`).
+/// Lean builds outside Windows with `desktop-shell`, `headless`, and tests emit flat `el()` /
+/// `text()` primitives via `symbol_el_flat` so `titlebar::frame` never constructs a `Shape`
+/// (keeping `USED_VECTOR` unlatched so LTO can strip `VectorHooks`).
 fn symbol_el(button: CaptionButton, maximized: bool, ink: Color, (w, h): (f32, f32), (scale, window): (f32, f32)) -> El {
-    #[cfg(any(target_os = "windows", feature = "headless", test))]
+    #[cfg(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test))]
     {
         let g = (10.0 * window).round();
         let s = window.round().max(1.0);
@@ -457,7 +457,7 @@ fn symbol_el(button: CaptionButton, maximized: bool, ink: Color, (w, h): (f32, f
         };
         el().absolute(x * pt, y * pt).size(g * pt, g * pt).shape(shape).a11y_hidden()
     }
-    #[cfg(not(any(target_os = "windows", feature = "headless", test)))]
+    #[cfg(not(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test)))]
     {
         symbol_el_flat(button, maximized, ink, (w, h), (scale, window))
     }
@@ -466,7 +466,7 @@ fn symbol_el(button: CaptionButton, maximized: bool, ink: Color, (w, h): (f32, f
 /// Flat `el()` / `text()` caption symbol with the same `g × g` device-pixel box as [`symbol_el`],
 /// staying on upright rectangles and a centered `×` glyph with zero `Shape`, `.rotate()`, or
 /// opacity modifiers so `USED_VECTOR` and `LAYER_EFFECTS_HOOK` remain unregistered.
-#[cfg(any(not(any(target_os = "windows", feature = "headless")), test))]
+#[cfg(any(not(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless")), test))]
 fn symbol_el_flat(button: CaptionButton, maximized: bool, ink: Color, (w, h): (f32, f32), (scale, window): (f32, f32)) -> El {
     let g = (10.0 * window).round();
     let s = window.round().max(1.0);
@@ -520,7 +520,7 @@ fn symbol_el_flat(button: CaptionButton, maximized: bool, ink: Color, (w, h): (f
 
 /// Two rounded squares: the front one at the bottom left, and the top and right edges of the
 /// one behind it.
-#[cfg(any(target_os = "windows", feature = "headless", test))]
+#[cfg(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test))]
 fn restore(g: f32, s: f32, (scale, window): (f32, f32), ink: Color) -> Shape {
     let pt = 1.0 / scale;
     let sep = 2.0 * window;
@@ -539,7 +539,7 @@ fn restore(g: f32, s: f32, (scale, window): (f32, f32), ink: Color) -> Shape {
 }
 
 /// A filled rectangle at pixel coordinates, as points.
-#[cfg(any(target_os = "windows", feature = "headless", test))]
+#[cfg(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test))]
 fn quad(x: f32, y: f32, w: f32, h: f32, pt: f32) -> Vec<[f32; 2]> {
     vec![[x * pt, y * pt], [(x + w) * pt, y * pt], [(x + w) * pt, (y + h) * pt], [x * pt, (y + h) * pt]]
 }
@@ -547,7 +547,7 @@ fn quad(x: f32, y: f32, w: f32, h: f32, pt: f32) -> Vec<[f32; 2]> {
 /// The outline of the rectangle `[left, top, right, bottom]` (pixels) with corner radii
 /// `[top-left, top-right, bottom-right, bottom-left]`, clockwise from the top-left corner's
 /// start, as points.
-#[cfg(any(target_os = "windows", feature = "headless", test))]
+#[cfg(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test))]
 fn rounded([l, t, r, b]: [f32; 4], radii: [f32; 4], pt: f32) -> Vec<[f32; 2]> {
     let corners = [([l, t], radii[0], 180.0), ([r, t], radii[1], 270.0), ([r, b], radii[2], 0.0), ([l, b], radii[3], 90.0)];
     let cap: usize = corners.iter().map(|&(_, radius, _)| if radius > 0.0 { 5 } else { 1 }).sum();
