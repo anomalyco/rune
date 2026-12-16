@@ -70,6 +70,7 @@ pub use f16::F16_ONE;
 pub use f16::F16_ZERO;
 pub use f16::f16_to_f32;
 pub use f16::f32_to_f16;
+pub use piz::PIZ_TABLE_BYTES;
 pub use types::Box2i;
 pub use types::Channel;
 pub use types::Chromaticities;

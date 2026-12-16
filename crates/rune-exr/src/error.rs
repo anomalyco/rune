@@ -26,6 +26,8 @@ pub enum ExrError {
     InvalidSignature,
     /// OpenEXR file version was not `2`.
     UnsupportedVersion(u8),
+    /// OpenEXR version/flags header word set unknown or reserved flag bits.
+    UnsupportedFlags(u32),
     /// Single-part tiled OpenEXR images are not supported.
     UnsupportedTiled,
     /// Deep-data OpenEXR images are not supported.
@@ -99,6 +101,9 @@ impl fmt::Display for ExrError {
             Self::UnexpectedEof => f.write_str("unexpected end of OpenEXR data"),
             Self::InvalidSignature => f.write_str("invalid OpenEXR file signature"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported OpenEXR version {v}"),
+            Self::UnsupportedFlags(flags) => {
+                write!(f, "unsupported OpenEXR header flags {flags:#010x}")
+            }
             Self::UnsupportedTiled => f.write_str("tiled OpenEXR images are not supported"),
             Self::UnsupportedDeep => f.write_str("deep OpenEXR images are not supported"),
             Self::UnsupportedMultipart => f.write_str("multi-part OpenEXR images are not supported"),
@@ -353,13 +358,6 @@ pub(crate) fn try_alloc_cap<T>(cap: usize, max_bytes: usize) -> Result<Vec<T>, E
         v.try_reserve_exact(cap).map_err(|_| oom())?;
     }
     Ok(v)
-}
-
-/// Allocates a `Vec<T>` of `count` copies of `fill` for fixed-size codec tables bounded only by
-/// the allocator.
-#[inline]
-pub(crate) fn try_alloc_table<T: Copy>(count: usize, fill: T) -> Result<Vec<T>, ExrError> {
-    try_alloc_filled(count, fill, isize::MAX as usize)
 }
 
 /// Maps a `DeflateError` into [`ExrError`], preserving `max_bytes` on overflow.

@@ -1,7 +1,8 @@
 use rune_exr::f16::{F16_NAN, F16_ONE, F16_ZERO, f16_to_f32, f32_to_f16};
 use rune_exr::{
     Box2i, Chromaticities, Compression, DecodeScratch, EXR_MAGIC, EncodeOptions, ExrError,
-    ExrLimits, LineOrder, PixelType, decode_display_f32, decode_info, decode_rgba_f16,
+    ExrLimits, LineOrder, PIZ_TABLE_BYTES, PixelType, decode_display_f32, decode_info,
+    decode_rgba_f16,
     decode_rgba_f16_with_scratch, decode_rgba_f32, decode_rgba_f32_with_scratch,
     encode_gray_f16_with_options, encode_gray_f32_with_options, encode_rgb_f16_with_options,
     encode_rgb_f32_with_options, encode_rgba_f16, encode_rgba_f16_with_options, encode_rgba_f32,
@@ -833,11 +834,112 @@ fn piz_decode_uncompressed_fallback_zero_block_wdec14_and_float() {
 }
 
 #[test]
+fn piz_skewed_huffman_long_codes_and_budget_atomic_scratch_reuse() {
+    assert_eq!(PIZ_TABLE_BYTES, 860_168);
+
+    // Build a skewed Kraft-1 canonical table over 18 symbols (0..=16 + rlc=17) with code lengths
+    // [1, 2, 3, ..., 16, 17, 17]. Symbols 14..=17 have lengths 15, 16, 17, 17 (> 14) and all share
+    // the 0x0000 14-bit prefix bucket.
+    let lens: [u32; 18] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 17];
+    let mut counts = [0u64; 59];
+    for &l in &lens {
+        counts[l as usize] += 1;
+    }
+    let mut c = 0u64;
+    for i in (1..=58).rev() {
+        let nc = (c + counts[i]) >> 1;
+        counts[i] = c;
+        c = nc;
+    }
+    assert_eq!(c, 1);
+    let mut codes = [0u64; 18];
+    for (s, &l) in lens.iter().enumerate() {
+        codes[s] = counts[l as usize];
+        counts[l as usize] += 1;
+    }
+
+    let mut tw = BitWriter::new();
+    for &l in &lens {
+        tw.write(u64::from(l), 6);
+    }
+    let (table_bytes, _) = tw.finish();
+
+    // 1024x1 HALF Y row (ny = 1 so wav2_decode is a no-op): symbols 0..=16, then 1006 copies of 0
+    // encoded via the 17-bit rlc symbol 17, ending on 17-bit symbol 16 right at stream end.
+    let mut pw = BitWriter::new();
+    for s in 0..17usize {
+        pw.write(codes[s], lens[s]);
+    }
+    pw.write(codes[0], lens[0]); // 1 of 1006
+    let mut rem = 1005usize;
+    while rem > 0 {
+        let rep = rem.min(255);
+        pw.write(codes[17], lens[17]); // 17-bit RLC code
+        pw.write(rep as u64, 8);
+        rem -= rep;
+    }
+    pw.write(codes[16], lens[16]); // 17-bit symbol at exact EOF
+    let (payload_bytes, n_bits) = pw.finish();
+
+    let mut huf = Vec::new();
+    huf.extend_from_slice(&0u32.to_le_bytes()); // im = 0
+    huf.extend_from_slice(&17u32.to_le_bytes()); // i_m = rlc = 17
+    huf.extend_from_slice(&(table_bytes.len() as u32).to_le_bytes());
+    huf.extend_from_slice(&(n_bits as u32).to_le_bytes());
+    huf.extend_from_slice(&0u32.to_le_bytes());
+    huf.extend_from_slice(&table_bytes);
+    huf.extend_from_slice(&payload_bytes);
+
+    // Bitmap containing 0..=16 (bit 0 implicit): byte 0 = 0xFE, byte 1 = 0xFF, byte 2 = 0x01.
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(&0u16.to_le_bytes());
+    chunk.extend_from_slice(&2u16.to_le_bytes());
+    chunk.extend_from_slice(&[0xFE, 0xFF, 0x01]);
+    chunk.extend_from_slice(&(huf.len() as u32).to_le_bytes());
+    chunk.extend_from_slice(&huf);
+    let raw_len = 1024 * 2;
+    assert!(chunk.len() < raw_len);
+
+    let exr = build_raw_exr(2, (0, 0, 1023, 0), (0, 0, 1023, 0), 4, &[("Y", 1)], &[], &[(0, chunk)]);
+
+    // P1.1 + P1.3: tight max_bytes fails before allocating PIZ tables or long_syms, and the same
+    // DecodeScratch remains clean and succeeds once max_bytes is raised.
+    let mut scratch = DecodeScratch::new();
+    let tiny = ExrLimits { max_bytes: 4096, ..ExrLimits::default() };
+    assert!(matches!(
+        decode_rgba_f16_with_scratch(&exr, tiny, &mut scratch),
+        Err(ExrError::MemoryLimitExceeded { .. })
+    ));
+    let no_long_room = ExrLimits { max_bytes: PIZ_TABLE_BYTES + raw_len, ..ExrLimits::default() };
+    assert!(matches!(
+        decode_rgba_f16_with_scratch(&exr, no_long_room, &mut scratch),
+        Err(ExrError::MemoryLimitExceeded { .. })
+    ));
+
+    let exact_ok = ExrLimits { max_bytes: PIZ_TABLE_BYTES + raw_len + 64, ..ExrLimits::default() };
+    let dec = decode_rgba_f16_with_scratch(&exr, exact_ok, &mut scratch).unwrap();
+    for s in 0..17usize {
+        assert_eq!(dec.pixels[s * 4], s as u16, "mismatch at symbol {s}");
+    }
+    for i in 17..1023usize {
+        assert_eq!(dec.pixels[i * 4], 0, "mismatch in zero run at {i}");
+    }
+    assert_eq!(dec.pixels[1023 * 4], 16, "mismatch at trailing 17-bit symbol");
+
+    // Warm scratch must still enforce a tighter max_bytes on subsequent calls.
+    assert!(matches!(
+        decode_rgba_f16_with_scratch(&exr, no_long_room, &mut scratch),
+        Err(ExrError::MemoryLimitExceeded { .. })
+    ));
+}
+
+#[test]
 fn error_display_and_io_conversion() {
     let errs = [
         ExrError::UnexpectedEof,
         ExrError::InvalidSignature,
         ExrError::UnsupportedVersion(1),
+        ExrError::UnsupportedFlags(0x2002),
         ExrError::UnsupportedTiled,
         ExrError::UnsupportedDeep,
         ExrError::UnsupportedMultipart,

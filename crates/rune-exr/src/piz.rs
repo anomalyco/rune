@@ -2,8 +2,9 @@
 //! 2D Haar wavelet).
 
 use alloc::vec::Vec;
+use core::mem::size_of;
 
-use crate::error::{ExrError, oom, try_alloc_table};
+use crate::error::{ExrError, oom, try_alloc_filled};
 use crate::types::Channel;
 
 const BITMAP_SIZE: usize = 1 << 13;
@@ -18,6 +19,15 @@ const LONG_ZEROCODE_RUN: u32 = 63;
 const SHORTEST_LONG_RUN: u32 = 2 + LONG_ZEROCODE_RUN - SHORT_ZEROCODE_RUN;
 const LONG_BIT: u64 = 1u64 << 63;
 
+/// Total byte footprint of the five fixed-size lookup tables allocated for a compressed `PIZ`
+/// chunk (`860,168` bytes: bitmap, reverse LUT, canonical Huffman codes, 14-bit decode table, and
+/// long-code bucket counts).
+pub const PIZ_TABLE_BYTES: usize = BITMAP_SIZE
+    + LUT_SIZE * size_of::<u16>()
+    + HUF_ENCSIZE * size_of::<u64>()
+    + HUF_DECSIZE * size_of::<u64>()
+    + HUF_DECSIZE * size_of::<u32>();
+
 #[derive(Clone, Copy, Debug, Default)]
 struct LongCode {
     code: u64,
@@ -25,12 +35,8 @@ struct LongCode {
     len: u8,
 }
 
-/// Reusable fixed-size lookup tables and `u16` staging buffer for `PIZ` decoding.
-///
-/// Allocated lazily on the first compressed `PIZ` chunk so `NONE`/`RLE`/`ZIPS`/`ZIP` decodes incur
-/// zero `PIZ` memory overhead.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct PizScratch {
+#[derive(Clone, Debug)]
+struct PizTables {
     bitmap: Vec<u8>,
     lut: Vec<u16>,
     hcode: Vec<u64>,
@@ -38,20 +44,36 @@ pub(crate) struct PizScratch {
     /// bit 63 set = `LONG_BIT | (count << 32) | start`.
     hdec: Vec<u64>,
     long_counts: Vec<u32>,
+}
+
+/// Reusable fixed-size lookup tables and `u16` staging buffer for `PIZ` decoding.
+///
+/// Tables are allocated lazily and atomically on the first compressed `PIZ` chunk so
+/// `NONE`/`RLE`/`ZIPS`/`ZIP` decodes incur zero `PIZ` overhead and a failed allocation leaves the
+/// scratch buffer clean for reuse.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PizScratch {
+    tables: Option<PizTables>,
     long_syms: Vec<LongCode>,
     samples: Vec<u16>,
 }
 
 impl PizScratch {
-    fn ensure_tables(&mut self) -> Result<(), ExrError> {
-        if self.bitmap.is_empty() {
-            self.bitmap = try_alloc_table(BITMAP_SIZE, 0u8)?;
-            self.lut = try_alloc_table(LUT_SIZE, 0u16)?;
-            self.hcode = try_alloc_table(HUF_ENCSIZE, 0u64)?;
-            self.hdec = try_alloc_table(HUF_DECSIZE, 0u64)?;
-            self.long_counts = try_alloc_table(HUF_DECSIZE, 0u32)?;
-        }
-        Ok(())
+    fn get_or_init_parts(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<(&mut PizTables, &mut Vec<LongCode>, &mut Vec<u16>), ExrError> {
+        let tables = match self.tables {
+            Some(ref mut t) => t,
+            None => self.tables.insert(PizTables {
+                bitmap: try_alloc_filled(BITMAP_SIZE, 0u8, max_bytes)?,
+                lut: try_alloc_filled(LUT_SIZE, 0u16, max_bytes)?,
+                hcode: try_alloc_filled(HUF_ENCSIZE, 0u64, max_bytes)?,
+                hdec: try_alloc_filled(HUF_DECSIZE, 0u64, max_bytes)?,
+                long_counts: try_alloc_filled(HUF_DECSIZE, 0u32, max_bytes)?,
+            }),
+        };
+        Ok((tables, &mut self.long_syms, &mut self.samples))
     }
 }
 
@@ -131,6 +153,9 @@ fn huf_unpack_enc_table(
             sym += 1;
         }
     }
+    if reader.pos != table_bytes.len() {
+        return Err(ExrError::TrailingData);
+    }
     Ok(())
 }
 
@@ -185,6 +210,8 @@ fn huf_build_dec_table(
     hdec: &mut [u64],
     long_counts: &mut [u32],
     long_syms: &mut Vec<LongCode>,
+    base_bytes: usize,
+    max_bytes: usize,
 ) -> Result<(), ExrError> {
     hdec.fill(0);
     long_counts.fill(0);
@@ -209,6 +236,14 @@ fn huf_build_dec_table(
         }
     }
 
+    let needed = total_long.checked_mul(size_of::<LongCode>()).and_then(|b| base_bytes.checked_add(b));
+    match needed {
+        Some(n) if n <= (isize::MAX as usize) && n <= max_bytes => {}
+        Some(n) if n <= (isize::MAX as usize) => {
+            return Err(ExrError::MemoryLimitExceeded { needed: Some(n), max: max_bytes });
+        }
+        _ => return Err(ExrError::MemoryLimitExceeded { needed: None, max: max_bytes }),
+    }
     long_syms.clear();
     if total_long > long_syms.capacity() {
         long_syms.try_reserve_exact(total_long).map_err(|_| oom())?;
@@ -253,6 +288,9 @@ fn huf_decode(
     let n_bytes = n_bits.div_ceil(8);
     if n_bytes > data.len() {
         return Err(ExrError::UnexpectedEof);
+    }
+    if n_bytes < data.len() {
+        return Err(ExrError::TrailingData);
     }
     let rem_bits = n_bits & 7;
     let last_bits = if rem_bits == 0 { 8 } else { rem_bits };
@@ -339,6 +377,9 @@ fn huf_decode(
             out[out_pos] = u16::try_from(lit).map_err(|_| ExrError::InvalidData)?;
             out_pos += 1;
         }
+    }
+    if lc != 0 || byte_pos != n_bytes {
+        return Err(ExrError::TrailingData);
     }
 
     Ok(())
@@ -429,25 +470,35 @@ pub(crate) fn decompress_piz(
     if out.len() % 2 != 0 || out.len() > max_bytes {
         return Err(ExrError::InvalidData);
     }
-    let total_u16 = out.len() / 2;
-    scratch.ensure_tables()?;
+    let samples_bytes = out.len();
+    let total_u16 = samples_bytes / 2;
+    let base_bytes = match PIZ_TABLE_BYTES.checked_add(samples_bytes) {
+        Some(n) if n <= (isize::MAX as usize) && n <= max_bytes => n,
+        Some(n) if n <= (isize::MAX as usize) => {
+            return Err(ExrError::MemoryLimitExceeded { needed: Some(n), max: max_bytes });
+        }
+        _ => return Err(ExrError::MemoryLimitExceeded { needed: None, max: max_bytes }),
+    };
 
     let mut pos = 0usize;
     let min_nz = read_le_u16(packed, &mut pos)? as usize;
     let max_nz = read_le_u16(packed, &mut pos)? as usize;
-    if max_nz >= BITMAP_SIZE {
+    // Allow empty-bitmap sentinels: (8191, 0) from OpenEXR's ImfPizCompressor and (8192, 0).
+    let is_empty_sentinel = max_nz == 0 && (min_nz == BITMAP_SIZE || min_nz == BITMAP_SIZE - 1);
+    if !is_empty_sentinel && (min_nz > max_nz || max_nz >= BITMAP_SIZE) {
         return Err(ExrError::InvalidData);
     }
 
-    scratch.bitmap.fill(0);
+    let (tables, long_syms, samples) = scratch.get_or_init_parts(max_bytes)?;
+    tables.bitmap.fill(0);
     if min_nz <= max_nz {
         let len = max_nz - min_nz + 1;
         let end = pos.checked_add(len).ok_or(ExrError::UnexpectedEof)?;
         let slice = packed.get(pos..end).ok_or(ExrError::UnexpectedEof)?;
-        scratch.bitmap[min_nz..=max_nz].copy_from_slice(slice);
+        tables.bitmap[min_nz..=max_nz].copy_from_slice(slice);
         pos = end;
     }
-    let max_val = reverse_lut_from_bitmap(&scratch.bitmap, &mut scratch.lut);
+    let max_val = reverse_lut_from_bitmap(&tables.bitmap, &mut tables.lut);
 
     let huf_len = usize::try_from(read_le_u32(packed, &mut pos)? as i32)
         .map_err(|_| ExrError::InvalidData)?;
@@ -457,11 +508,11 @@ pub(crate) fn decompress_piz(
         return Err(ExrError::TrailingData);
     }
 
-    scratch.samples.clear();
-    if total_u16 > scratch.samples.capacity() {
-        scratch.samples.try_reserve_exact(total_u16).map_err(|_| oom())?;
+    samples.clear();
+    if total_u16 > samples.capacity() {
+        samples.try_reserve_exact(total_u16).map_err(|_| oom())?;
     }
-    scratch.samples.resize(total_u16, 0u16);
+    samples.resize(total_u16, 0u16);
 
     let mut hpos = 0usize;
     let im = read_le_u32(huf, &mut hpos)? as usize;
@@ -475,31 +526,26 @@ pub(crate) fn decompress_piz(
     let table_end = hpos.checked_add(table_len).ok_or(ExrError::UnexpectedEof)?;
     let table_bytes = huf.get(hpos..table_end).ok_or(ExrError::UnexpectedEof)?;
 
-    huf_unpack_enc_table(table_bytes, im, i_m, &mut scratch.hcode)?;
-    huf_canonical_code_table(&mut scratch.hcode, im, i_m)?;
+    huf_unpack_enc_table(table_bytes, im, i_m, &mut tables.hcode)?;
+    huf_canonical_code_table(&mut tables.hcode, im, i_m)?;
     huf_build_dec_table(
-        &scratch.hcode,
+        &tables.hcode,
         im,
         i_m,
-        &mut scratch.hdec,
-        &mut scratch.long_counts,
-        &mut scratch.long_syms,
+        &mut tables.hdec,
+        &mut tables.long_counts,
+        long_syms,
+        base_bytes,
+        max_bytes,
     )?;
-    huf_decode(
-        &huf[table_end..],
-        n_bits,
-        i_m as u32,
-        &scratch.hdec,
-        &scratch.long_syms,
-        &mut scratch.samples,
-    )?;
+    huf_decode(&huf[table_end..], n_bits, i_m as u32, &tables.hdec, long_syms, samples)?;
 
     let mut ch_base = 0usize;
     for ch in channels {
         let stride = ch.pixel_type.u16_count();
         for lane in 0..stride {
             wav2_decode(
-                &mut scratch.samples,
+                samples,
                 ch_base + lane,
                 width,
                 stride,
@@ -517,8 +563,11 @@ pub(crate) fn decompress_piz(
         for ch in channels {
             let row_u16 = width * ch.pixel_type.u16_count();
             let src_start = base + y * row_u16;
-            for &sym in &scratch.samples[src_start..src_start + row_u16] {
-                let le = scratch.lut[usize::from(sym)].to_le_bytes();
+            for &sym in &samples[src_start..src_start + row_u16] {
+                if sym > max_val {
+                    return Err(ExrError::InvalidData);
+                }
+                let le = tables.lut[usize::from(sym)].to_le_bytes();
                 out[dst_pos] = le[0];
                 out[dst_pos + 1] = le[1];
                 dst_pos += 2;

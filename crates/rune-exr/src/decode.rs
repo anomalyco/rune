@@ -96,9 +96,6 @@ fn build_channel_mapping(
     let mut row_bytes: u64 = 0;
 
     for ch in channels {
-        if ch.x_sampling != 1 || ch.y_sampling != 1 {
-            return Err(ExrError::UnsupportedSubsampling);
-        }
         let byte_offset = usize::try_from(row_bytes).map_err(|_| ExrError::InvalidDimensions)?;
         let plan = ChannelPlan { byte_offset, pixel_type: ch.pixel_type };
         match ch.name.as_str() {
@@ -145,11 +142,6 @@ fn prepare_scanlines<'a>(
     }
     let lines_per_block = compression.scanlines_per_block();
     let num_chunks = data_h.div_ceil(lines_per_block);
-    if let Some(attr) = parsed.chunk_count_attr {
-        if usize::try_from(attr).ok() != Some(num_chunks) {
-            return Err(ExrError::InvalidHeader);
-        }
-    }
 
     let max_lines = lines_per_block.min(data_h);
     let max_chunk_bytes = (row_raw_bytes as u64)

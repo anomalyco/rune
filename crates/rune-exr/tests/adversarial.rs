@@ -1,5 +1,8 @@
+use std::mem::size_of;
+
 use rune_exr::{
-    Box2i, Chromaticities, Compression, EXR_MAGIC, EncodeOptions, ExrError, ExrLimits, LineOrder,
+    Box2i, Channel, Chromaticities, Compression, EXR_MAGIC, EncodeOptions, ExrError, ExrLimits,
+    LineOrder,
     decode_display_f32, decode_info, decode_rgba_f16, decode_rgba_f32, encode_rgba_f16,
     encode_rgba_f32, encode_rgba_f32_with_options, is_exr,
 };
@@ -99,8 +102,8 @@ fn version_flags_and_part_type_rejections() {
     let lim = ExrLimits::default();
     assert_eq!(decode_info(&minimal_header(1, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedVersion(1)));
     assert_eq!(decode_info(&minimal_header(3, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedVersion(3)));
-    assert_eq!(decode_info(&minimal_header(2 | 0x0100, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::InvalidHeader));
-    assert_eq!(decode_info(&minimal_header(2 | 0x2000, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::InvalidHeader));
+    assert_eq!(decode_info(&minimal_header(2 | 0x0100, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedFlags(2 | 0x0100)));
+    assert_eq!(decode_info(&minimal_header(2 | 0x2000, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedFlags(2 | 0x2000)));
     assert_eq!(decode_info(&minimal_header(2 | 0x0200 | 0x0800, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::InvalidHeader));
     assert_eq!(decode_info(&minimal_header(2 | 0x0200 | 0x1000, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::InvalidHeader));
     assert_eq!(decode_info(&minimal_header(2 | 0x0200, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedTiled));
@@ -154,9 +157,24 @@ fn overflow_windows_and_limits_enforced() {
     let tiny_h = ExrLimits { max_header_bytes: 4, ..lim };
     assert_eq!(decode_info(&valid, tiny_h), Err(ExrError::HeaderTooLarge { max: 4 }));
 
-    // Channel limit.
+    // Channel count and channel-list byte accounting (Vec<Channel> + String names).
     let tight_c = ExrLimits { max_channels: 3, ..lim };
     assert_eq!(decode_info(&valid, tight_c), Err(ExrError::ChannelsExceeded { max: 3 }));
+    let ch_exact = 4 * size_of::<Channel>() + 4; // A, B, G, R
+    assert!(decode_info(&valid, ExrLimits { max_bytes: ch_exact, ..lim }).is_ok());
+    assert!(matches!(
+        decode_info(&valid, ExrLimits { max_bytes: ch_exact - 1, ..lim }),
+        Err(ExrError::MemoryLimitExceeded { .. })
+    ));
+    let long_name = "Y_".to_owned() + &"n".repeat(200);
+    let long_ch = chlist_bytes(&[(long_name.as_str(), 1, 1, 1)]);
+    let long_hdr = minimal_header(2 | 0x0400, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &long_ch, &[]);
+    let long_need = size_of::<Channel>() + long_name.len();
+    assert!(decode_info(&long_hdr, ExrLimits { max_bytes: long_need, ..lim }).is_ok());
+    assert!(matches!(
+        decode_info(&long_hdr, ExrLimits { max_bytes: long_need - 1, ..lim }),
+        Err(ExrError::MemoryLimitExceeded { .. })
+    ));
 
     // Header attribute with size = i32::MAX fails immediately without reading past max_header_bytes.
     let mut bomb_attr = EXR_MAGIC.to_vec();
@@ -190,9 +208,10 @@ fn malformed_channels_attributes_and_long_name_bounds() {
     trailing.push(0);
     assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &trailing, &[]), lim), Err(ExrError::InvalidHeader));
 
-    // Subsampled channel rejected on decode.
+    // Subsampled channel rejected consistently by both decode_info and decode_*.
     let sub = chlist_bytes(&[("Y", 1, 2, 1)]);
     let sub_exr = with_single_chunk(minimal_header(2, (0, 0, 1, 0), (0, 0, 1, 0), 0, 0, &sub, &[]), 0, &[0, 0]);
+    assert_eq!(decode_info(&sub_exr, lim), Err(ExrError::UnsupportedSubsampling));
     assert_eq!(decode_rgba_f32(&sub_exr, lim), Err(ExrError::UnsupportedSubsampling));
 
     // Missing RGB/Y (only Z).
@@ -209,6 +228,7 @@ fn malformed_channels_attributes_and_long_name_bounds() {
         0,
         &[0, 0],
     );
+    assert_eq!(decode_info(&bad_cc, lim), Err(ExrError::InvalidHeader));
     assert_eq!(decode_rgba_f32(&bad_cc, lim), Err(ExrError::InvalidHeader));
 
     let mut nan_chr = [0u8; 32];
@@ -363,5 +383,91 @@ fn corrupt_offsets_chunks_rle_zlib_bomb_and_piz() {
     assert_eq!(
         encode_rgba_f32_with_options(1, 1, &[0.0; 4], &EncodeOptions { chromaticities: Some(bad_c), ..EncodeOptions::default() }),
         Err(ExrError::InvalidEncodeOptions)
+    );
+}
+#[test]
+fn piz_strict_bitmap_lut_and_huffman_trailing_validation() {
+    let lim = ExrLimits::default();
+    let ch = chlist_bytes(&[("Y", 1, 1, 1)]);
+    // 100x1 HALF Y = 200 raw bytes; ny = 1 so wav2_decode is a no-op.
+    let hdr = minimal_header(2, (0, 0, 99, 0), (0, 0, 99, 0), 4, 0, &ch, &[]);
+
+    // Builds a valid 2-symbol (0 + rlc=1, lengths [1, 1], codes 0 and 1) PIZ chunk emitting
+    // 100 zeros, with optional trailing table byte, trailing payload byte, or extra declared bit.
+    let make_chunk = |min_nz: u16, max_nz: u16, extra_tbl: bool, extra_pay: bool, extra_bits: u32| {
+        // Table: two 6-bit length=1 entries => 000001_000001_0000 = [0x04, 0x10].
+        let mut tbl = vec![0x04u8, 0x10];
+        if extra_tbl {
+            tbl.push(0x00);
+        }
+        // Payload: sym 0 (bit 0) + rlc 1 (bit 1) + repeat 99 (0110_0011) = 10 bits => [0x58, 0xC0].
+        let mut pay = vec![0x58u8, 0xC0];
+        if extra_pay {
+            pay.push(0x00);
+        }
+        let n_bits = 10 + extra_bits;
+        let mut huf = Vec::new();
+        huf.extend_from_slice(&0u32.to_le_bytes());
+        huf.extend_from_slice(&1u32.to_le_bytes());
+        huf.extend_from_slice(&(tbl.len() as u32).to_le_bytes());
+        huf.extend_from_slice(&n_bits.to_le_bytes());
+        huf.extend_from_slice(&0u32.to_le_bytes());
+        huf.extend_from_slice(&tbl);
+        huf.extend_from_slice(&pay);
+
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&min_nz.to_le_bytes());
+        chunk.extend_from_slice(&max_nz.to_le_bytes());
+        chunk.extend_from_slice(&(huf.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(&huf);
+        chunk
+    };
+
+    // Both empty-bitmap sentinels (8191, 0) and (8192, 0) decode cleanly when exact.
+    assert!(decode_rgba_f16(&with_single_chunk(hdr.clone(), 0, &make_chunk(8191, 0, false, false, 0)), lim).is_ok());
+    assert!(decode_rgba_f16(&with_single_chunk(hdr.clone(), 0, &make_chunk(8192, 0, false, false, 0)), lim).is_ok());
+
+    // P2.1: trailing table byte, trailing payload byte, and unconsumed declared bit fail.
+    assert_eq!(
+        decode_rgba_f16(&with_single_chunk(hdr.clone(), 0, &make_chunk(8192, 0, true, false, 0)), lim),
+        Err(ExrError::TrailingData)
+    );
+    assert_eq!(
+        decode_rgba_f16(&with_single_chunk(hdr.clone(), 0, &make_chunk(8192, 0, false, true, 0)), lim),
+        Err(ExrError::TrailingData)
+    );
+    assert_eq!(
+        decode_rgba_f16(&with_single_chunk(hdr.clone(), 0, &make_chunk(8192, 0, false, false, 1)), lim),
+        Err(ExrError::TrailingData)
+    );
+
+    // P2.2: out-of-range or non-sentinel inverted (min_nz, max_nz) pairs are rejected.
+    for (min_nz, max_nz) in [(100u16, 50u16), (8191, 1), (8192, 1), (8193, 0), (65535, 0), (0, 8192)] {
+        assert_eq!(
+            decode_rgba_f16(&with_single_chunk(hdr.clone(), 0, &make_chunk(min_nz, max_nz, false, false, 0)), lim),
+            Err(ExrError::InvalidData),
+            "expected InvalidData for bitmap range ({min_nz}, {max_nz})"
+        );
+    }
+
+    // P2.2: decoded wavelet index > max_val (empty bitmap => max_val = 0, emit symbol 1).
+    // Symbols 0, 1, rlc=2 with lengths [2, 2, 1]: canonical codes sym0=00, sym1=01, rlc=1.
+    // Table: 000010_000010_000001_000000 (18 bits -> 3 bytes) = [0x08, 0x20, 0x40].
+    // Payload: sym1 (01) + rlc (1) + repeat 99 (0110_0011) = 11 bits -> 0110_1100 0110_0000 = [0x6C, 0x60].
+    let mut huf = Vec::new();
+    huf.extend_from_slice(&0u32.to_le_bytes());
+    huf.extend_from_slice(&2u32.to_le_bytes());
+    huf.extend_from_slice(&3u32.to_le_bytes());
+    huf.extend_from_slice(&11u32.to_le_bytes());
+    huf.extend_from_slice(&0u32.to_le_bytes());
+    huf.extend_from_slice(&[0x08, 0x20, 0x40, 0x6C, 0x60]);
+    let mut oob_chunk = Vec::new();
+    oob_chunk.extend_from_slice(&8192u16.to_le_bytes());
+    oob_chunk.extend_from_slice(&0u16.to_le_bytes());
+    oob_chunk.extend_from_slice(&(huf.len() as u32).to_le_bytes());
+    oob_chunk.extend_from_slice(&huf);
+    assert_eq!(
+        decode_rgba_f16(&with_single_chunk(hdr, 0, &oob_chunk), lim),
+        Err(ExrError::InvalidData)
     );
 }

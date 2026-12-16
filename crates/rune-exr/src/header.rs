@@ -2,6 +2,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::mem::size_of;
 use core::str;
 
 use crate::error::{ExrError, ExrLimits, oom};
@@ -24,7 +25,6 @@ const FLAG_MULTIPART: u32 = 0x1000;
 pub(crate) struct ParsedHeader {
     pub(crate) info: ExrInfo,
     pub(crate) offset_table_pos: usize,
-    pub(crate) chunk_count_attr: Option<i32>,
 }
 
 #[derive(Default)]
@@ -140,47 +140,84 @@ fn parse_chlist(
     val: &[u8],
     max_name_len: usize,
     max_channels: usize,
+    max_bytes: usize,
 ) -> Result<Vec<Channel>, ExrError> {
+    // Pass 1: validate entries and account for Vec<Channel> + String bytes before allocating.
     let mut pos = 0usize;
-    let mut channels: Vec<Channel> = Vec::new();
+    let mut count = 0usize;
+    let mut total_bytes = 0usize;
+    let mut terminated = false;
     while pos < val.len() {
         if val[pos] == 0 {
             pos += 1;
-            if channels.is_empty() || pos != val.len() {
+            if count == 0 || pos != val.len() {
                 return Err(ExrError::InvalidHeader);
             }
-            channels.sort_unstable_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-            for pair in channels.windows(2) {
-                if pair[0].name == pair[1].name {
-                    return Err(ExrError::InvalidHeader);
-                }
-            }
-            return Ok(channels);
+            terminated = true;
+            break;
         }
-        if channels.len() >= max_channels {
+        if count >= max_channels {
             return Err(ExrError::ChannelsExceeded { max: max_channels });
         }
         let name_bytes =
             read_cstr(val, &mut pos, max_name_len, val.len()).map_err(|_| ExrError::InvalidHeader)?;
-        let name_str = str::from_utf8(name_bytes).map_err(|_| ExrError::InvalidHeader)?;
+        let _ = str::from_utf8(name_bytes).map_err(|_| ExrError::InvalidHeader)?;
         let desc_end = pos.checked_add(16).ok_or(ExrError::InvalidHeader)?;
         let desc = val.get(pos..desc_end).ok_or(ExrError::InvalidHeader)?;
         let raw_type = i32::from_le_bytes([desc[0], desc[1], desc[2], desc[3]]);
-        let pixel_type = PixelType::from_i32(raw_type).ok_or(ExrError::InvalidHeader)?;
-        let p_linear = desc[4] != 0;
+        let _ = PixelType::from_i32(raw_type).ok_or(ExrError::InvalidHeader)?;
         let x_sampling = i32::from_le_bytes([desc[8], desc[9], desc[10], desc[11]]);
         let y_sampling = i32::from_le_bytes([desc[12], desc[13], desc[14], desc[15]]);
         if x_sampling <= 0 || y_sampling <= 0 {
             return Err(ExrError::InvalidHeader);
         }
+        if x_sampling != 1 || y_sampling != 1 {
+            return Err(ExrError::UnsupportedSubsampling);
+        }
+        let next = size_of::<Channel>()
+            .checked_add(name_bytes.len())
+            .and_then(|e| total_bytes.checked_add(e));
+        match next {
+            Some(n) if n <= (isize::MAX as usize) && n <= max_bytes => total_bytes = n,
+            Some(n) if n <= (isize::MAX as usize) => {
+                return Err(ExrError::MemoryLimitExceeded { needed: Some(n), max: max_bytes });
+            }
+            _ => return Err(ExrError::MemoryLimitExceeded { needed: None, max: max_bytes }),
+        }
+        pos = desc_end;
+        count += 1;
+    }
+    if !terminated {
+        return Err(ExrError::InvalidHeader);
+    }
+
+    // Pass 2: reserve exact capacity once.
+    let mut channels: Vec<Channel> = Vec::new();
+    channels.try_reserve_exact(count).map_err(|_| oom())?;
+    pos = 0;
+    for _ in 0..count {
+        let name_bytes =
+            read_cstr(val, &mut pos, max_name_len, val.len()).map_err(|_| ExrError::InvalidHeader)?;
+        let name_str = str::from_utf8(name_bytes).map_err(|_| ExrError::InvalidHeader)?;
+        let desc = &val[pos..pos + 16];
+        let raw_type = i32::from_le_bytes([desc[0], desc[1], desc[2], desc[3]]);
+        let pixel_type = PixelType::from_i32(raw_type).ok_or(ExrError::InvalidHeader)?;
+        let p_linear = desc[4] != 0;
+        let x_sampling = i32::from_le_bytes([desc[8], desc[9], desc[10], desc[11]]);
+        let y_sampling = i32::from_le_bytes([desc[12], desc[13], desc[14], desc[15]]);
         let mut name = String::new();
         name.try_reserve_exact(name_str.len()).map_err(|_| oom())?;
         name.push_str(name_str);
-        channels.try_reserve(1).map_err(|_| oom())?;
         channels.push(Channel { name, pixel_type, p_linear, x_sampling, y_sampling });
-        pos = desc_end;
+        pos += 16;
     }
-    Err(ExrError::InvalidHeader)
+    channels.sort_unstable_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    for pair in channels.windows(2) {
+        if pair[0].name == pair[1].name {
+            return Err(ExrError::InvalidHeader);
+        }
+    }
+    Ok(channels)
 }
 
 fn set_once<T>(slot: &mut Option<T>, value: T) -> Result<(), ExrError> {
@@ -201,12 +238,15 @@ fn apply_attribute(
     kind: &[u8],
     val: &[u8],
     max_name_len: usize,
-    max_channels: usize,
+    limits: ExrLimits,
 ) -> Result<(), ExrError> {
     match name {
         b"channels" => {
             require_kind(kind, b"chlist")?;
-            set_once(&mut attrs.channels, parse_chlist(val, max_name_len, max_channels)?)
+            set_once(
+                &mut attrs.channels,
+                parse_chlist(val, max_name_len, limits.max_channels, limits.max_bytes)?,
+            )
         }
         b"compression" => {
             require_kind(kind, b"compression")?;
@@ -325,7 +365,7 @@ pub(crate) fn parse_header(bytes: &[u8], limits: ExrLimits) -> Result<ParsedHead
         return Err(ExrError::UnsupportedVersion(version));
     }
     if (flags & 0x0100) != 0 || (flags >> 13) != 0 {
-        return Err(ExrError::InvalidHeader);
+        return Err(ExrError::UnsupportedFlags(flags));
     }
     let is_tiled = (flags & FLAG_TILED) != 0;
     let has_long_names = (flags & FLAG_LONG_NAMES) != 0;
@@ -357,17 +397,24 @@ pub(crate) fn parse_header(bytes: &[u8], limits: ExrLimits) -> Result<ParsedHead
             pos += 1;
             let data_window = attrs.data_window.ok_or(ExrError::InvalidHeader)?;
             let display_window = attrs.display_window.ok_or(ExrError::InvalidHeader)?;
+            let compression = attrs.compression.ok_or(ExrError::InvalidHeader)?;
             let (dw, dh) = data_window.dimensions()?;
             let (pw, ph) = display_window.dimensions()?;
             limits.check_dimensions(dw, dh)?;
             limits.check_dimensions(pw, ph)?;
+            if let Some(attr) = attrs.chunk_count_attr {
+                let expected_chunks = (dh as usize).div_ceil(compression.scanlines_per_block());
+                if usize::try_from(attr).ok() != Some(expected_chunks) {
+                    return Err(ExrError::InvalidHeader);
+                }
+            }
 
             return Ok(ParsedHeader {
                 info: ExrInfo {
                     version,
                     has_long_names,
                     channels: attrs.channels.ok_or(ExrError::InvalidHeader)?,
-                    compression: attrs.compression.ok_or(ExrError::InvalidHeader)?,
+                    compression,
                     data_window,
                     display_window,
                     line_order: attrs.line_order.ok_or(ExrError::InvalidHeader)?,
@@ -381,7 +428,6 @@ pub(crate) fn parse_header(bytes: &[u8], limits: ExrLimits) -> Result<ParsedHead
                     white_luminance: attrs.white_luminance,
                 },
                 offset_table_pos: pos,
-                chunk_count_attr: attrs.chunk_count_attr,
             });
         }
 
@@ -399,7 +445,7 @@ pub(crate) fn parse_header(bytes: &[u8], limits: ExrLimits) -> Result<ParsedHead
         let val = bytes.get(pos..val_end).ok_or(ExrError::UnexpectedEof)?;
         pos = val_end;
 
-        apply_attribute(&mut attrs, name, kind, val, max_name_len, limits.max_channels)?;
+        apply_attribute(&mut attrs, name, kind, val, max_name_len, limits)?;
     }
 
     Err(ExrError::InvalidHeader)
