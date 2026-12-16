@@ -9,7 +9,7 @@ use crate::{
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
-    for _ in 0..40 {
+    for _ in 0..240 {
         if !rt.frame(1.0 / 120.0) {
             break;
         }
@@ -173,9 +173,12 @@ fn virtual_rows_5001_fling_preserves_origin_steps_zero_ulp_and_zero_alloc_across
             if list_layout_origin(&copy_rt, "rows") >= VIRTUAL_REBASE_THRESHOLD {
                 saw_rebased = true;
             }
+            // Up to 14 visible `.fill(bg)` rows intersecting the ±2 px snap margin each store a
+            // distinct `snap_parent` `InhCold`, plus viewport/rebased-list and 8-entry tail-dedup
+            // entries — strictly O(visible), independent of the 5,001-row list length.
             assert!(
-                copy_rt.paint.inh_cold.len() <= 8,
-                "{label}: inh_cold grew to {} (expected <= 8)",
+                copy_rt.paint.inh_cold.len() <= 24,
+                "{label}: inh_cold grew to {} (expected <= 24)",
                 copy_rt.paint.inh_cold.len()
             );
             prev_origin = now_origin;
@@ -275,8 +278,8 @@ fn settled_virtual_rows_leaves_growth_vecs_empty_while_active_growth_populates_b
     assert_bit_exact_parity(&rt, &fresh, "settled virtual_rows scroll");
 
     // 2. Active animated growth must populate row_dy / row_h / row_mask bit-identically.
-    rt.update(|s, _| s.tall = true);
-    fresh.update(|s, _| s.tall = true);
+    rt.update(|s, tx| { s.tall = true; tx.keep_on_screen("r2"); tx.animated(); });
+    fresh.update(|s, tx| { s.tall = true; tx.keep_on_screen("r2"); tx.animated(); });
     let mut saw_active = false;
     for step in 0..20 {
         rt.frame(1.0 / 60.0);

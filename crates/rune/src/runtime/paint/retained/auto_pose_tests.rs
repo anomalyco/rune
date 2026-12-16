@@ -676,6 +676,7 @@ fn deferred_overscan_certifies_mounted_pose_only_and_fails_closed_at_mounted_bou
                     col()
                         .key("rows")
                         .w_full()
+                        .growth(GrowthSpec::default())
                         .virtual_overscan(2.0, 0.5)
                         .virtual_fill(VirtualFill::Lazy)
                         .virtual_rows(
@@ -746,6 +747,7 @@ fn large_step_outside_painted_coverage_does_not_lock_out_rearm() {
                     col()
                         .key("rows")
                         .w_full()
+                        .growth(GrowthSpec::default())
                         .virtual_overscan(1.0, 0.25)
                         .virtual_rows(
                             400,
@@ -806,6 +808,7 @@ fn armed_pose_admits_unchanged_after_presented_frames_without_disarming() {
                     col()
                         .key("rows")
                         .w_full()
+                        .growth(GrowthSpec::default())
                         .virtual_overscan(2.0, 0.5)
                         .virtual_rows(
                             200,
