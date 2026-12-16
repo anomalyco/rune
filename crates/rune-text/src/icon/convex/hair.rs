@@ -13,20 +13,114 @@ use super::raster::{gradient, rasterize};
 use rune_svg::Transform;
 
 /// Draws `path` (user units) under `ctm` stroked `width` device pixels wide, at most one, into
-/// `out` (`px` × `px`, cleared first); `ctm` places it `origin` device pixels off the canvas.
-pub(in super::super) fn render(path: &[El], ctm: Transform, width: f32, origin: [f32; 2], px: u32, out: &mut [u8]) {
+/// `out` (`px` × `px`, row-major) over its tight covered pixel AABB `[x0, y0, x1, y1]`, leaving
+/// pixels outside the returned rectangle untouched. `ctm` places it `origin` device pixels off the
+/// canvas.
+pub(in super::super) fn render(
+    path: &[El],
+    ctm: Transform,
+    width: f32,
+    origin: [f32; 2],
+    px: u32,
+    out: &mut [u8],
+    scratch: &mut super::ConvexScratch,
+) -> Option<[u32; 4]> {
     // `newCoverage`: the width's share of full, to a byte.
     let coverage = (width.clamp(0.0, 1.0) * 255.0).round() / 255.0;
-    let (lines, quads, conics) = gather(path, ctm);
+    let super::ConvexScratch {
+        acc_f32,
+        snapped,
+        hair_pts: pts,
+        hair_attr: attr,
+        hair_indices: indices,
+        hair_lines: lines,
+        hair_quads: quads,
+        hair_conics: conics,
+        quad_scratch,
+        ..
+    } = scratch;
+    build_mesh(path, ctm, coverage, lines, quads, conics, quad_scratch, pts, attr, indices);
+    let (pts, attr, indices) = (&*pts, &*attr, &*indices);
+    rasterize(
+        pts.len(),
+        |i| pts[i],
+        indices,
+        origin,
+        px,
+        out,
+        acc_f32,
+        snapped,
+        |tri, snapped_tri| {
+            let d = |k: usize| gradient(tri, snapped_tri, |i| attr[i].1[k]);
+            match attr[tri[0]].0 {
+                Kind::Line => TriGrad::Line,
+                Kind::Quad => TriGrad::Quad { du: d(0), dv: d(1) },
+                Kind::Conic => TriGrad::Conic { dk: d(0), dl: d(1), dm: d(2) },
+            }
+        },
+        |tri, w, grad| {
+            let at = |k: usize| (0..3).map(|i| w[i] * attr[tri[i]].1[k] as f64).sum::<f64>() as f32;
+            let (f, g) = match *grad {
+                TriGrad::Line => return at(0),
+                // `GrQuadEffect`, hairline: one less the implicit distance, times the coverage.
+                TriGrad::Quad { du, dv } => {
+                    let (u, v) = (at(0), at(1));
+                    (u * u - v, [2.0 * u * du[0] - dv[0], 2.0 * u * du[1] - dv[1]])
+                }
+                // `GrConicEffect`, likewise for k² - lm.
+                TriGrad::Conic { dk, dl, dm } => {
+                    let (k, l, m) = (at(0), at(1), at(2));
+                    let g = |a: usize| 2.0 * k * dk[a] - l * dm[a] - m * dl[a];
+                    (k * k - l * m, [g(0), g(1)])
+                }
+            };
+            let gm = (g[0] * g[0] + g[1] * g[1]).sqrt();
+            if gm == 0.0 {
+                return 0.0;
+            }
+            (1.0 - f.abs() / gm).max(0.0) * coverage
+        },
+    )
+}
+
+#[cfg(test)]
+pub(in super::super) fn mesh(path: &[El], ctm: Transform, width: f32) -> (Vec<[f32; 2]>, Vec<(u8, [f32; 3])>, Vec<usize>, f32) {
+    let coverage = (width.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+    let (mut lines, mut quads, mut conics, mut quad_scratch) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut pts, mut attr, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+    build_mesh(path, ctm, coverage, &mut lines, &mut quads, &mut conics, &mut quad_scratch, &mut pts, &mut attr, &mut indices);
+    let tagged = attr
+        .into_iter()
+        .map(|(k, v)| (match k { Kind::Line => 0, Kind::Quad => 1, Kind::Conic => 2 }, v))
+        .collect();
+    (pts, tagged, indices, coverage)
+}
+
+fn build_mesh(
+    path: &[El],
+    ctm: Transform,
+    coverage: f32,
+    lines: &mut Vec<V>,
+    quads: &mut Vec<V>,
+    conics: &mut Vec<Conic>,
+    quad_scratch: &mut Vec<V>,
+    pts: &mut Vec<[f32; 2]>,
+    attr: &mut Vec<(Kind, [f32; 3])>,
+    indices: &mut Vec<usize>,
+) {
+    gather(path, ctm, lines, quads, conics, quad_scratch);
     // Every vertex: its position, its kind, and a line's coverage, a quad's (u, v) or a conic's
     // (k, l, m).
     let n_lines = lines.len() / 2;
     let n_curves = quads.len() / 3 + conics.len();
     let vert_cap = n_lines * 6 + n_curves * 5;
     let idx_cap = n_lines * 18 + n_curves * 9;
-    let mut pts: Vec<[f32; 2]> = Vec::with_capacity(vert_cap);
-    let mut attr: Vec<(Kind, [f32; 3])> = Vec::with_capacity(vert_cap);
-    let mut indices: Vec<usize> = Vec::with_capacity(idx_cap);
+    pts.clear();
+    attr.clear();
+    indices.clear();
+    pts.reserve(vert_cap);
+    attr.reserve(vert_cap);
+    indices.reserve(idx_cap);
     for l in lines.as_chunks::<2>().0 {
         let Some(hex) = line(l[0], l[1], coverage) else { continue };
         let base = pts.len();
@@ -42,7 +136,7 @@ pub(in super::super) fn render(path: &[El], ctm: Transform, width: f32, origin: 
         attr.extend(pent.iter().map(|p| (Kind::Quad, [m[0] * p.x + m[1] * p.y + m[2], m[3] * p.x + m[4] * p.y + m[5], 0.0])));
         indices.extend([0, 1, 2, 2, 4, 3, 1, 4, 2].map(|i| base + i));
     }
-    for (c, w) in conics {
+    for &(c, w) in conics.iter() {
         let Some(pent) = bloat_quad(c) else { continue };
         let klm = conic_klm(c, w);
         let base = pts.len();
@@ -50,39 +144,23 @@ pub(in super::super) fn render(path: &[El], ctm: Transform, width: f32, origin: 
         attr.extend(pent.iter().map(|p| (Kind::Conic, klm.map(|r| r[0] * p.x + r[1] * p.y + r[2]))));
         indices.extend([0, 1, 2, 2, 4, 3, 1, 4, 2].map(|i| base + i));
     }
-    rasterize(&pts, &indices, origin, px, out, |tri, w| {
-        let at = |k: usize| (0..3).map(|i| w[i] * attr[tri[i]].1[k] as f64).sum::<f64>() as f32;
-        let d = |k: usize| gradient(&pts, tri, |i| attr[i].1[k], origin);
-        let (f, g) = match attr[tri[0]].0 {
-            Kind::Line => return at(0),
-            // `GrQuadEffect`, hairline: one less the implicit distance, times the coverage.
-            Kind::Quad => {
-                let (u, v, du, dv) = (at(0), at(1), d(0), d(1));
-                (u * u - v, [2.0 * u * du[0] - dv[0], 2.0 * u * du[1] - dv[1]])
-            }
-            // `GrConicEffect`, likewise for k² - lm.
-            Kind::Conic => {
-                let (k, l, m, dk, dl, dm) = (at(0), at(1), at(2), d(0), d(1), d(2));
-                let g = |a: usize| 2.0 * k * dk[a] - l * dm[a] - m * dl[a];
-                (k * k - l * m, [g(0), g(1)])
-            }
-        };
-        let gm = (g[0] * g[0] + g[1] * g[1]).sqrt();
-        if gm == 0.0 {
-            return 0.0;
-        }
-        (1.0 - f.abs() / gm).max(0.0) * coverage
-    });
 }
 
 /// A conic's control triangle and weight, in device pixels.
-type Conic = ([V; 3], f32);
+pub(super) type Conic = ([V; 3], f32);
 
 #[derive(Clone, Copy)]
-enum Kind {
+pub(super) enum Kind {
     Line,
     Quad,
     Conic,
+}
+
+#[derive(Clone, Copy)]
+enum TriGrad {
+    Line,
+    Quad { du: [f32; 2], dv: [f32; 2] },
+    Conic { dk: [f32; 2], dl: [f32; 2], dm: [f32; 2] },
 }
 
 /// `GrPathUtils::getConicKLM`: the rows k, l and m of the conic's implicit form, scaled so the
@@ -100,9 +178,18 @@ fn conic_klm(p: [V; 3], w: f32) -> [[f32; 3]; 3] {
 
 /// `gather_lines_and_quads`: line segments (pairs), quads (triples) and conics with their
 /// weights, in device pixels.
-fn gather(path: &[El], ctm: Transform) -> (Vec<V>, Vec<V>, Vec<Conic>) {
+fn gather(
+    path: &[El],
+    ctm: Transform,
+    lines: &mut Vec<V>,
+    quads: &mut Vec<V>,
+    conics: &mut Vec<Conic>,
+    quad_scratch: &mut Vec<V>,
+) {
     let map = |p: V| super::map(ctm, p);
-    let (mut lines, mut quads, mut conics) = (Vec::new(), Vec::new(), Vec::new());
+    lines.clear();
+    quads.clear();
+    conics.clear();
     let add_quad = |q: [V; 3], lines: &mut Vec<V>, quads: &mut Vec<V>| {
         if degenerate(q) {
             lines.extend([q[0], q[1], q[1], q[2]]);
@@ -119,30 +206,36 @@ fn gather(path: &[El], ctm: Transform) -> (Vec<V>, Vec<V>, Vec<Conic>) {
                 cur = p;
             }
             El::Quad(c, p) => {
-                for q in chop_at_max_curvature([cur, c, p]) {
-                    add_quad(q.map(map), &mut lines, &mut quads);
+                let (parts, n) = chop_at_max_curvature([cur, c, p]);
+                for &q in &parts[..n] {
+                    add_quad(q.map(map), lines, quads);
                 }
                 cur = p;
             }
             El::Conic(c, p, w) => {
                 // Cut where it curves most, and each half again, for a tighter fit.
-                for (q, w) in split_conic([cur, c, p], w).into_iter().flat_map(|(q, w)| split_conic(q, w)) {
-                    let d = q.map(map);
-                    if degenerate(d) {
-                        lines.extend([d[0], d[1], d[1], d[2]]);
-                    } else {
-                        conics.push((d, w));
+                let (first, first_n) = split_conic([cur, c, p], w);
+                for &(q, w) in &first[..first_n] {
+                    let (second, second_n) = split_conic(q, w);
+                    for &(q, w) in &second[..second_n] {
+                        let d = q.map(map);
+                        if degenerate(d) {
+                            lines.extend([d[0], d[1], d[1], d[2]]);
+                        } else {
+                            conics.push((d, w));
+                        }
                     }
                 }
                 cur = p;
             }
             El::Cubic(c1, c2, p) => {
                 let d = [map(cur), map(c1), map(c2), map(p)];
-                for c in chop_at_inflections(d) {
-                    let mut q = Vec::new();
-                    cubic_to_quads(c, 1.0, &mut q, 0, true, true);
-                    for t in q.as_chunks::<3>().0 {
-                        add_quad([t[0], t[1], t[2]], &mut lines, &mut quads);
+                let (chops, count) = chop_at_inflections(d);
+                for &c in &chops[..count] {
+                    quad_scratch.clear();
+                    cubic_to_quads(c, 1.0, quad_scratch, 0, true, true);
+                    for t in quad_scratch.as_chunks::<3>().0 {
+                        add_quad([t[0], t[1], t[2]], lines, quads);
                     }
                 }
                 cur = p;
@@ -155,14 +248,14 @@ fn gather(path: &[El], ctm: Transform) -> (Vec<V>, Vec<V>, Vec<Conic>) {
             }
         }
     }
-    (lines, quads, conics)
 }
 
 /// `split_conic`: the conic cut at its quad's point of most curvature, if that's inside it.
-fn split_conic(p: [V; 3], w: f32) -> Vec<([V; 3], f32)> {
+fn split_conic(p: [V; 3], w: f32) -> ([([V; 3], f32); 2], usize) {
+    let empty = ([V::default(); 3], 0.0);
     let t = max_curvature(p);
     if !(t > 0.0 && t < 1.0) {
-        return vec![(p, w)];
+        return ([(p, w), empty], 1);
     }
     // `SkConic::chopAt`: de Casteljau on the conic's homogeneous points, back in standard form.
     let h = [[p[0].x, p[0].y, 1.0], [p[1].x * w, p[1].y * w, w], [p[2].x, p[2].y, 1.0]];
@@ -174,9 +267,9 @@ fn split_conic(p: [V; 3], w: f32) -> Vec<([V; 3], f32)> {
     let halves = [([p[0], down(ab), down(abc)], ab[2] / root), ([down(abc), down(bc), p[2]], bc[2] / root)];
     let finite = halves.iter().all(|(q, w)| w.is_finite() && q.iter().all(|v| v.x.is_finite() && v.y.is_finite()));
     if !finite {
-        return vec![(p, w)];
+        return ([(p, w), empty], 1);
     }
-    halves.to_vec()
+    (halves, 2)
 }
 
 /// `SkFindQuadMaxCurvature`.
@@ -210,15 +303,15 @@ fn line_sqd(pt: V, a: V, b: V) -> f32 {
 }
 
 /// `SkChopQuadAtMaxCurvature`.
-fn chop_at_max_curvature(p: [V; 3]) -> Vec<[V; 3]> {
+fn chop_at_max_curvature(p: [V; 3]) -> ([[V; 3]; 2], usize) {
     let t = max_curvature(p);
     if t > 0.0 && t < 1.0 {
         let mix = |a: V, b: V| (b - a) * t + a;
         let (ab, bc) = (mix(p[0], p[1]), mix(p[1], p[2]));
         let abc = mix(ab, bc);
-        return vec![[p[0], ab, abc], [abc, bc, p[2]]];
+        return ([[p[0], ab, abc], [abc, bc, p[2]]], 2);
     }
-    vec![p]
+    ([p, [V::default(); 3]], 1)
 }
 
 /// `convert_noninflect_cubic_to_quads`, its tangents kept at the ends asked for.

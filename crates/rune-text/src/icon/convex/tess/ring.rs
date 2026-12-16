@@ -10,7 +10,7 @@ use super::{Curve, Ring, RingPt, Tess, duplicate};
 const ROUND_CAP_THRESHOLD: f32 = 0.8;
 
 #[derive(Clone, Copy)]
-struct Candidate {
+pub(super) struct Candidate {
     pt: V,
     originating: Option<usize>,
     orig_edge: usize,
@@ -136,37 +136,56 @@ impl Tess {
         self.add_tri(last, last_perp, first_perp);
     }
 
-    /// `createInsetRings`: rings inward until `target_depth`, at most eight. The final ring.
-    pub(super) fn inset_rings(&mut self, first: Ring, initial_depth: f32, initial_coverage: f32, target_depth: f32, target_coverage: f32) -> Option<Ring> {
-        if first.0.len() < 3 {
-            return None;
+    /// `createInsetRings`: rings inward until `target_depth`, at most eight, leaving the final ring
+    /// in `current` while reusing `next`, `cands`, and `dst`. Returns `true` when a ring of 3+ pts
+    /// remains before the iteration cap.
+    pub(super) fn inset_rings(
+        &mut self,
+        current: &mut Ring,
+        next: &mut Ring,
+        cands: &mut Vec<Candidate>,
+        dst: &mut Vec<usize>,
+        initial_depth: f32,
+        initial_coverage: f32,
+        target_depth: f32,
+        target_coverage: f32,
+    ) -> bool {
+        if current.0.len() < 3 {
+            return false;
         }
-        let mut current = first;
         let mut i = 0;
         while i < 8 {
-            let mut next = Ring::default();
-            let done = self.inset_ring(&current, &mut next, initial_depth, initial_coverage, target_depth, target_coverage, i == 0);
-            current = next;
+            next.0.clear();
+            let done = self.inset_ring(current, next, cands, dst, initial_depth, initial_coverage, target_depth, target_coverage, i == 0);
+            std::mem::swap(current, next);
             if done {
                 break;
             }
-            self.init_ring(&mut current);
+            self.init_ring(current);
             i += 1;
         }
         // Bailing after eight (a fill would fan the last ring; a stroke leaves it).
-        if i == 8 {
-            return None;
+        if i == 8 || current.0.len() < 3 {
+            return false;
         }
-        if current.0.len() < 3 {
-            return None;
-        }
-        self.init_ring(&mut current);
-        Some(current)
+        self.init_ring(current);
+        true
     }
 
     /// `createInsetRing`: true when done.
     #[allow(clippy::too_many_arguments)]
-    fn inset_ring(&mut self, last: &Ring, next: &mut Ring, initial_depth: f32, initial_coverage: f32, target_depth: f32, target_coverage: f32, force_new: bool) -> bool {
+    fn inset_ring(
+        &mut self,
+        last: &Ring,
+        next: &mut Ring,
+        cands: &mut Vec<Candidate>,
+        dst: &mut Vec<usize>,
+        initial_depth: f32,
+        initial_coverage: f32,
+        target_depth: f32,
+        target_coverage: f32,
+        force_new: bool,
+    ) -> bool {
         let n = last.0.len();
         let (mut min_dist, mut min_t, mut min_edge) = (f32::MAX, 0.0f32, usize::MAX);
         for cur in 0..n {
@@ -190,8 +209,10 @@ impl Tess {
             depth = target_depth;
             done = true;
         }
-        let mut cands: Vec<Candidate> = Vec::with_capacity(n);
-        let mut dst = vec![0usize; n];
+        cands.clear();
+        cands.reserve(n);
+        dst.clear();
+        dst.resize(n, 0);
         let along = |t: &Tess, i: usize| t.pt_along_bisector(last.0[i].index, last.0[i].bisector, last.0[i].orig_edge, depth);
         let fresh = |t: &Tess, i: usize, pt: V| Candidate { pt, originating: Some(last.0[i].index), orig_edge: last.0[i].orig_edge, needs_new: !t.movable[last.0[i].index] };
         // Where a point can't be placed Ganesh gives up on the ring (and fans a fill's).
@@ -203,7 +224,7 @@ impl Tess {
             if !duplicate(p, cands[cands.len() - 1].pt) {
                 cands.push(fresh(self, cur, p));
             } else {
-                fuse_prior(&mut cands, last.0[cur].orig_edge);
+                fuse_prior(cands, last.0[cur].orig_edge);
             }
             *slot = cands.len() - 1;
         }
@@ -217,7 +238,7 @@ impl Tess {
                 cands.len() - 1
             }
             (true, false) => {
-                fuse_prior(&mut cands, last.0[cur].orig_edge);
+                fuse_prior(cands, last.0[cur].orig_edge);
                 cands.len() - 1
             }
             (false, true) => {
@@ -227,7 +248,7 @@ impl Tess {
             }
             (true, true) => {
                 if !duplicate(cands[0].pt, cands[cands.len() - 1].pt) {
-                    fuse_prior(&mut cands, last.0[cur].orig_edge);
+                    fuse_prior(cands, last.0[cur].orig_edge);
                     cands.len() - 1
                 } else {
                     if cands.len() > 1 {
@@ -251,7 +272,7 @@ impl Tess {
                 }
             }
         };
-        for c in &cands {
+        for c in cands.iter() {
             let idx = match c.originating {
                 Some(o) if !(c.needs_new || force_new) => {
                     self.pts[o] = c.pt;

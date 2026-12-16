@@ -236,6 +236,19 @@ pub(super) fn mul_mask(dst: &mut [u8], mask: &[u8]) {
     }
 }
 
+/// Multiplies `dst` in-place by `mask` over the half-open rectangle `[x0, y0, x1, y1]`
+/// within a row-major buffer of width `stride`.
+pub(super) fn mul_mask_rect(dst: &mut [u8], mask: &[u8], stride: usize, rect: [u32; 4]) {
+    let [x0, y0, x1, y1] = rect.map(|v| v as usize);
+    for y in y0..y1 {
+        let start = y * stride + x0;
+        let end = y * stride + x1;
+        for (d, &m) in dst[start..end].iter_mut().zip(&mask[start..end]) {
+            *d = ((*d as u32 * m as u32 + 127) / 255) as u8;
+        }
+    }
+}
+
 /// True when every pixel in `mask` has zero coverage.
 pub(super) fn is_empty_mask(mask: &[u8]) -> bool {
     !mask.iter().any(|&c| c != 0)
