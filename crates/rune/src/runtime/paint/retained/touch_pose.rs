@@ -258,8 +258,93 @@ impl RuntimeCore {
         ) && self.animating
     }
 
+    /// Whether `bridge`'s staged pose frame belongs solely to the unconsumed final pan delta
+    /// recorded when a deferred web touch-scroll lift launched the active coasting viewport.
+    #[inline]
+    pub(super) fn bridge_ready_is_deferred_touch_pan(&self, bridge: &PresentBridge) -> bool {
+        let Some((vp, expected_frame)) = self.paint.deferred_touch_coast_pan else {
+            return false;
+        };
+        matches!(
+            self.pointer.touch_scroll(),
+            Some(TouchScroll::Coasting { id, .. }) if id == vp
+        ) && !bridge.is_animating()
+            && bridge.has_pending_pose_wheel()
+            && bridge.armed_pose_layer().is_some_and(|a| a.root_node == vp)
+            && bridge.latest_frame().map(|f| f.frame_id) == expected_frame
+    }
+
+    /// Arms `AnimSource::SCROLL` and `self.animating` when a deferred web `TouchPhase::Ended` lift
+    /// leaves a touch-scroll fling eligible for `PoseOnly` stepping, recording any unconsumed
+    /// same-viewport final pan frame in `PresentBridge` so the next `PoseOnly` frame flushes that
+    /// delta and advances momentum together instead of stalling or falling back to `Full`.
+    ///
+    /// Returns `true` only when the next `rAF` may stay on `WebFrameTouch::ScrollOnly`; returns
+    /// `false` (leaving `self.animating` and `anim_sources` unchanged) for zero-momentum settles,
+    /// overscroll rebounds, unarmed layers, or independent presenter work so the caller promotes
+    /// `frame_touch` to `Full` cleanly without spinning.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn prepare_deferred_touch_coast_for_pose(&mut self) -> bool {
+        self.paint.deferred_touch_coast_pan = None;
+        let Some(TouchScroll::Coasting { id, .. }) = self.pointer.touch_scroll() else {
+            return false;
+        };
+        let Some((sx, sy)) = self
+            .scroll
+            .scrolls
+            .get(&id)
+            .map(|st| (st.x.offset as f32, st.offset as f32))
+        else {
+            return false;
+        };
+        let Some((armed, pending_pan, independent_ready)) =
+            self.paint.present.as_deref().and_then(|bridge| {
+                if !bridge.has_base_stream() || bridge.contents.len() != 1 {
+                    return None;
+                }
+                let armed = bridge.armed_pose_layer()?.clone();
+                let latest = bridge.latest_frame();
+                let latest_id = latest.as_deref().map(|f| f.frame_id);
+                let tol_x = 1e-3_f32.max(1e-6 * sx.abs());
+                let tol_y = 1e-3_f32.max(1e-6 * sy.abs());
+                let offset_matches = latest
+                    .as_deref()
+                    .and_then(|f| f.layer(armed.layer_id))
+                    .is_some_and(|l| {
+                        (l.scroll_offset.x - sx).abs() <= tol_x
+                            && (l.scroll_offset.y - sy).abs() <= tol_y
+                    });
+                let pending_pan = armed.root_node == id
+                    && !bridge.is_animating()
+                    && bridge.has_pending_pose_wheel()
+                    && offset_matches;
+                let independent_ready = bridge.can_take_pose_only_frame() && !pending_pan;
+                Some((
+                    armed,
+                    pending_pan.then_some((id, latest_id)),
+                    independent_ready,
+                ))
+            })
+        else {
+            return false;
+        };
+        if independent_ready || armed.root_node != id {
+            return false;
+        }
+        let prev_sources = self.motion.anim_sources();
+        self.motion.add_anim_sources(AnimSource::SCROLL);
+        if self.can_pose_only_touch_coast(&armed).is_err() {
+            self.motion.set_anim_sources(prev_sources);
+            return false;
+        }
+        self.animating = true;
+        self.paint.deferred_touch_coast_pan = pending_pan;
+        true
+    }
+
     /// Like [`Self::step_retained_pose_only`], also advancing a single armed touch-coasting scroll
-    /// viewport directly onto the retained pose when no wheel/presenter frame is already pending.
+    /// viewport directly onto the retained pose when no independent wheel/presenter frame is
+    /// already pending (merging an unconsumed final pan delta recorded on deferred lift).
     ///
     /// Fail-closed and atomic: if a touch fling is active while the presenter already has
     /// independent pending work, or if preflight / `step_retained_pose_only` fails (edge contact,
@@ -274,6 +359,12 @@ impl RuntimeCore {
         atlas_epoch: u64,
         binding_epoch: u64,
     ) -> Result<PosePlan, PoseRejectReason> {
+        let deferred_pan = self
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| self.bridge_ready_is_deferred_touch_pan(b));
+        self.paint.deferred_touch_coast_pan = None;
         let touch_coasting = self.touch_coast_animating();
         let wheel_easing = self
             .paint
@@ -292,11 +383,12 @@ impl RuntimeCore {
                 binding_epoch,
             );
         }
-        let already_ready = self
-            .paint
-            .present
-            .as_deref()
-            .is_some_and(PresentBridge::can_take_pose_only_frame);
+        let already_ready = !deferred_pan
+            && self
+                .paint
+                .present
+                .as_deref()
+                .is_some_and(PresentBridge::can_take_pose_only_frame);
         if touch_coasting && already_ready {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
