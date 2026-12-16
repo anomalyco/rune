@@ -18,9 +18,6 @@ rune = { workspace = true, default-features = true, optional = true }
 rune-fx = { workspace = true, optional = true }
 rune-gpu = { workspace = true, optional = true }
 
-[dev-dependencies]
-proptest = { version = "1", default-features = false, features = ["std"] }
-
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gungraun = "=0.20.0"
 
