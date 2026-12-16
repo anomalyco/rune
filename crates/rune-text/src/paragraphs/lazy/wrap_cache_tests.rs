@@ -774,3 +774,176 @@ fn shared_cache_only_wrap_cache_trims_and_empty_rc_box_is_accounted() {
     assert!(!pl_e.has_wrap_cache());
     assert_eq!(pl_e.wrap_cache_accounting(), None);
 }
+
+#[test]
+fn held_clone_24_run_drag_matches_sole_owner_with_zero_rescans_and_immutable_snapshots() {
+    let runs = 24usize;
+    let deferred = runs * RUN_LINES;
+    let total_rows = EAGER_START + deferred + EAGER_END;
+    assert_eq!((total_rows, deferred), (12_316, 12_288));
+    let doc = build_doc(total_rows, "\n", |i| {
+        let pad = "a".repeat((i % 19) + 1);
+        let tail = "word ".repeat((i % 5) + 4);
+        format!("{pad} row {i:04} AV To alpha beta gamma delta epsilon zeta eta theta iota {tail}end")
+    });
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let spec = editor_input(&doc, style);
+    let steps = 8usize;
+    let cap = super::wrap_cache::FIXED_WRAP_CACHE_MAX_BYTES;
+    let wc_of = |pl: &ParagraphLayout| {
+        Rc::clone(pl.lazy.as_deref().and_then(|l| l.wrap_cache.as_ref()).expect("wrap_cache"))
+    };
+    let take_counts = || {
+        (
+            layout::take_rebreak_run_rescans(),
+            take_wrap_cache_run_rehashes(),
+            take_wrap_cache_row_hits(),
+            take_wrap_cache_row_misses(),
+            take_wrap_cache_run_digest_hits(),
+        )
+    };
+    let mut cold_ts = local_text_system();
+    let cold_319 = unwrap_pl(cold_ts.layout_text(&spec, true, 1.0, Some(319.0), Alignment::Start, None));
+    let cold_316 = unwrap_pl(cold_ts.layout_text(&spec, true, 1.0, Some(316.0), Alignment::Start, None));
+
+    // Run A: sole owner across widths 319.5 ..= 316.0 (never cloned during the drag).
+    let mut ts_a = local_text_system();
+    let mut pl_a = unwrap_pl(ts_a.layout_text_owned(&spec, true, 1.0, Some(320.0), Alignment::Start, None));
+    assert_eq!(wc_of(&pl_a).borrow().row_count(), deferred);
+    assert_eq!(
+        pl_a.paragraphs.iter().filter(|p| !p.is_shaped() && p.is_run() && p.is_fixed_wrap()).count(),
+        runs,
+    );
+    let drained0_ref = drain_clone(&pl_a);
+    let mut ref_counts = Vec::with_capacity(steps);
+    for step in 1..=steps {
+        let w = 320.0 - (step as f32) * 0.5;
+        let _ = take_counts();
+        pl_a = unwrap_pl(ts_a.layout_text_owned(&spec, true, 1.0, Some(w), Alignment::Start, Some(TextLayout::Paragraphs(pl_a))));
+        let (rescans, rehashes, hits, misses, digests) = take_counts();
+        assert_eq!((rescans, rehashes), (0, 0), "run A step {step}");
+        assert_eq!(hits + misses, deferred, "run A step {step}");
+        {
+            let wc = wc_of(&pl_a);
+            let c = wc.borrow();
+            assert_eq!(c.gauge_bytes(), c.heap_bytes(), "run A step {step}");
+            assert!(c.heap_bytes() <= cap, "run A step {step}");
+        }
+        if step == 2 { assert_layout_bits_eq(&pl_a, &cold_319, "runA-319"); }
+        if step == steps { assert_layout_bits_eq(&pl_a, &cold_316, "runA-316"); }
+        ref_counts.push((hits, misses, digests));
+    }
+    drop(pl_a);
+    ts_a.last_paragraphs = None;
+    ts_a.paragraphs.clear();
+    assert_eq!(ts_a.paragraphs.wrap_cache_heap_bytes(), 0);
+
+    // Run B: transient held clone across each layout call (previously triggered the 256 KiB cliff).
+    let mut ts_b = local_text_system();
+    let mut pl_b = unwrap_pl(ts_b.layout_text_owned(&spec, true, 1.0, Some(320.0), Alignment::Start, None));
+    for step in 1..=steps {
+        let w = 320.0 - (step as f32) * 0.5;
+        let held = Rc::clone(&pl_b);
+        let _ = take_counts();
+        pl_b = unwrap_pl(ts_b.layout_text_owned(&spec, true, 1.0, Some(w), Alignment::Start, Some(TextLayout::Paragraphs(pl_b))));
+        let (rescans, rehashes, hits, misses, digests) = take_counts();
+        assert_eq!((rescans, rehashes), (0, 0), "run B step {step}");
+        assert_eq!((hits, misses, digests), ref_counts[step - 1], "run B step {step}");
+        {
+            let wc = wc_of(&pl_b);
+            let c = wc.borrow();
+            assert_eq!(c.gauge_bytes(), c.heap_bytes(), "run B step {step}");
+            assert!(c.heap_bytes() <= cap, "run B step {step}");
+        }
+        drop(held);
+        if step == 2 { assert_layout_bits_eq(&pl_b, &cold_319, "runB-319"); }
+        if step == steps { assert_layout_bits_eq(&pl_b, &cold_316, "runB-316"); }
+    }
+    drop(pl_b);
+    ts_b.last_paragraphs = None;
+    ts_b.paragraphs.clear();
+    assert_eq!(ts_b.paragraphs.wrap_cache_heap_bytes(), 0);
+
+    // Run C: retain initial + all 8 snapshots, then apply an edit at byte 0 and step to 315.5.
+    let mut ts_c = local_text_system();
+    let mut pl_c = unwrap_pl(ts_c.layout_text_owned(&spec, true, 1.0, Some(320.0), Alignment::Start, None));
+    let capture = |pl: &Rc<ParagraphLayout>| {
+        let wc = wc_of(pl);
+        let c = wc.borrow();
+        assert_eq!(c.gauge_bytes(), c.heap_bytes());
+        assert!(c.heap_bytes() <= cap);
+        (Rc::clone(pl), Rc::as_ptr(&wc), c.heap_bytes(), c.run_count(), c.full_row_snapshot())
+    };
+    let mut snaps = vec![capture(&pl_c)];
+    let mut snap_wcs = vec![wc_of(&pl_c)];
+    for step in 1..=steps {
+        let w = 320.0 - (step as f32) * 0.5;
+        let _ = take_counts();
+        pl_c = unwrap_pl(ts_c.layout_text_owned(&spec, true, 1.0, Some(w), Alignment::Start, Some(TextLayout::Paragraphs(pl_c))));
+        let (rescans, rehashes, hits, misses, digests) = take_counts();
+        assert_eq!((rescans, rehashes), (0, 0), "run C step {step}");
+        assert_eq!((hits, misses, digests), ref_counts[step - 1], "run C step {step}");
+        let wc = wc_of(&pl_c);
+        snaps.push(capture(&pl_c));
+        snap_wcs.push(Rc::clone(&wc));
+        let wc_refs: Vec<_> = snap_wcs.iter().collect();
+        let dedup = FixedWrapCache::dedup_gauge_bytes(&wc_refs);
+        assert_eq!(ts_c.paragraphs.wrap_cache_heap_bytes(), dedup, "run C step {step} dedup");
+        if step == 1 {
+            let shared = snap_wcs[0].borrow().shared_chunk_count(&wc.borrow());
+            assert!(shared > (768 * 3) / 4, "step 1 shared chunks {shared} <= 576");
+            assert!(dedup <= 430 * 1024, "step 1 dedup bytes {dedup} > 430 KiB");
+        }
+        if step == 2 { assert_layout_bits_eq(&pl_c, &cold_319, "runC-319"); }
+        if step == steps { assert_layout_bits_eq(&pl_c, &cold_316, "runC-316"); }
+    }
+
+    let mut edited = doc.clone();
+    edited.insert_str(0, "XYZ");
+    let edit_spec = editor_input(&edited, style);
+    let _ = take_counts();
+    pl_c = unwrap_pl(ts_c.layout_text_owned(&edit_spec, true, 1.0, Some(316.0), Alignment::Start, Some(TextLayout::Paragraphs(pl_c))));
+    assert_eq!(layout::take_rebreak_run_rescans(), 0, "post-drag edit");
+    {
+        let wc = wc_of(&pl_c);
+        assert_eq!(snap_wcs.last().unwrap().borrow().shared_chunk_count(&wc.borrow()), 768);
+        assert!(wc.borrow().shift_count() >= 1);
+        snaps.push(capture(&pl_c));
+        snap_wcs.push(wc);
+    }
+    let _ = take_counts();
+    pl_c = unwrap_pl(ts_c.layout_text_owned(&edit_spec, true, 1.0, Some(315.5), Alignment::Start, Some(TextLayout::Paragraphs(pl_c))));
+    let (rescans, rehashes, hits, misses, _) = take_counts();
+    assert_eq!((rescans, rehashes), (0, 0), "post-drag 315.5");
+    assert_eq!(hits + misses, deferred, "post-drag 315.5");
+    {
+        let wc = wc_of(&pl_c);
+        assert_eq!(wc.borrow().gauge_bytes(), wc.borrow().heap_bytes());
+        assert!(wc.borrow().heap_bytes() <= cap);
+        snap_wcs.push(wc);
+    }
+    let cold_315 = unwrap_pl(cold_ts.layout_text(&edit_spec, true, 1.0, Some(315.5), Alignment::Start, None));
+    assert_layout_bits_eq(&pl_c, &cold_315, "post-drag-315.5");
+    let final_refs: Vec<_> = snap_wcs.iter().collect();
+    assert_eq!(ts_c.paragraphs.wrap_cache_heap_bytes(), FixedWrapCache::dedup_gauge_bytes(&final_refs));
+
+    for (idx, (pl, ptr, bytes, run_cnt, rows)) in snaps.iter().enumerate() {
+        let wc = wc_of(pl);
+        assert_eq!(Rc::as_ptr(&wc), *ptr, "snap {idx} ptr changed");
+        let c = wc.borrow();
+        assert_eq!(c.heap_bytes(), *bytes, "snap {idx} heap_bytes changed");
+        assert_eq!(c.gauge_bytes(), *bytes, "snap {idx} gauge_bytes changed");
+        assert_eq!(c.run_count(), *run_cnt, "snap {idx} run_count changed");
+        assert_eq!(c.full_row_snapshot(), *rows, "snap {idx} rows changed");
+    }
+    let drained0 = drain_clone(&snaps[0].0);
+    assert_layout_bits_eq(&drained0, &drained0_ref, "snap0-drain");
+
+    drop(final_refs);
+    drop(snap_wcs);
+    drop(snaps);
+    drop(pl_c);
+    ts_c.last_paragraphs = None;
+    ts_c.paragraphs.clear();
+    assert_eq!(ts_c.paragraphs.wrap_cache_heap_bytes(), 0);
+}
