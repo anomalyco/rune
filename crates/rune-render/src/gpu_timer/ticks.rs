@@ -153,7 +153,7 @@ pub fn summarize_strict_gpu_series_ms(
         let ms = strict_ticks_to_gpu_ms(begin, end, period_ns).map_err(|err| (sample_idx, err))?;
         scratch.push(ms);
     }
-    scratch.sort_unstable_by(f64::total_cmp);
+    rune_core::sort::small_sort_unstable_by(scratch, |a, b| a.total_cmp(b).is_lt());
     let len = scratch.len();
     Ok((scratch[len / 2], scratch[len * 9 / 10]))
 }

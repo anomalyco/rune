@@ -53,7 +53,7 @@ impl LayerSlabs {
         let (needed, new_cap, free_sorted) = {
             let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut free_sorted: Vec<u32> = st.free.iter().map(|r| r.0).collect();
-            free_sorted.sort_unstable();
+            rune_core::sort::sort_u32(&mut free_sorted);
             let mut hi = st.next;
             while hi > 0 && free_sorted.last() == Some(&(hi - 1)) {
                 free_sorted.pop();

@@ -214,7 +214,7 @@ impl Renderer {
         let surface_positions: Vec<u32> = match &self.surfaces {
             Some(s) if !s.is_empty() => {
                 let mut pos: Vec<u32> = (0..s.len()).map(|idx| s.before_instance(idx)).collect();
-                pos.sort_unstable();
+                rune_core::sort::sort_u32(&mut pos);
                 pos
             }
             _ => Vec::new(),

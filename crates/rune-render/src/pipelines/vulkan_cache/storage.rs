@@ -238,8 +238,8 @@ fn prune_stale_files(dir: &Path, prefix: &str, keep_name: &str, policy: PrunePol
             let keep_siblings = max_bins.saturating_sub(1);
             if siblings.len() > keep_siblings {
                 if keep_siblings > 0 {
-                    siblings.select_nth_unstable_by(keep_siblings, |a, b| {
-                        b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+                    rune_core::sort::small_sort_unstable_by(&mut siblings, |a, b| {
+                        b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).is_lt()
                     });
                 }
                 for (_, _, path) in &siblings[keep_siblings..] {

@@ -522,7 +522,7 @@ impl TiledLayers {
             }
         }
         for (_, _, _, coords) in out.values_mut() {
-            coords.sort_unstable();
+            rune_core::sort::sort_u64(coords);
             coords.dedup();
         }
     }

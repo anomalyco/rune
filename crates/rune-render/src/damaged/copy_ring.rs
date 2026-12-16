@@ -343,7 +343,10 @@ fn to_sorted_xywh(rects: &[[u32; 4]]) -> RectList<[u32; 4]> {
         debug_assert!(pushed);
     }
     // Canonical top-to-bottom, left-to-right order regardless of ring-buffer slot rotation.
-    out.as_mut_slice().sort_unstable_by_key(|&[x, y, w, h]| (y, x, w, h));
+    rune_core::sort::small_sort_unstable_by(
+        out.as_mut_slice(),
+        |&[xa, ya, wa, ha], &[xb, yb, wb, hb]| (ya, xa, wa, ha) < (yb, xb, wb, hb),
+    );
     out
 }
 

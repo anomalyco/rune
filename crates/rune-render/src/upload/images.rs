@@ -147,7 +147,7 @@ impl Renderer {
                 to_visit.extend(old_len..new_len);
             }
             if to_visit.len() > 1 {
-                to_visit.sort_unstable();
+                rune_core::sort::sort_usize(&mut to_visit);
                 to_visit.dedup();
             }
         }

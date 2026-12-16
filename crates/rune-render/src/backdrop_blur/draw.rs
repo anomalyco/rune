@@ -6,7 +6,10 @@ impl Renderer {
         self.layers.pending_backdrop_filters.clear();
         self.layers.pending_backdrop_filters.extend_from_slice(filters);
         if !self.layers.pending_backdrop_filters.is_sorted_by_key(|f| f.instance) {
-            self.layers.pending_backdrop_filters.sort_unstable_by_key(|f| f.instance);
+            rune_core::sort::small_sort_unstable_by(
+                &mut self.layers.pending_backdrop_filters,
+                |a, b| a.instance < b.instance,
+            );
         }
     }
 

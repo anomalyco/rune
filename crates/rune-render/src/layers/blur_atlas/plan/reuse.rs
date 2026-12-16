@@ -50,7 +50,7 @@ fn index_cohort_by_node(cohort: &[BlurCohortSlot], out: &mut Vec<(u64, usize)>) 
     for (ci, cs) in cohort.iter().enumerate() {
         out.push((cs.node_id, ci));
     }
-    out.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(out, |a, b| a < b);
     !has_oversized_node_id_run(out.as_slice(), |&(nid, _)| nid)
 }
 
@@ -85,10 +85,14 @@ fn build_slot_tree(
     let span_y = (i64::from(max_y) - i64::from(min_y)).max(1) as u128;
     let axis = usize::from(sum_w.saturating_mul(span_y) > sum_h.saturating_mul(span_x));
     let other = 1 - axis;
-    scratch.placed_by_node.sort_unstable_by_key(|&(_, a, b)| {
-        let r = rect_of_entry(a, b);
-        (r[axis], r[other], a, b)
-    });
+    rune_core::sort::small_sort_unstable_by(
+        &mut scratch.placed_by_node,
+        |&(_, aa, ab), &(_, ba, bb)| {
+            let ra = rect_of_entry(aa, ab);
+            let rb = rect_of_entry(ba, bb);
+            (ra[axis], ra[other], aa, ab) < (rb[axis], rb[other], ba, bb)
+        },
+    );
     let cap = n.next_power_of_two();
     scratch.slot_max_end.clear();
     scratch.slot_max_end.resize(cap * 2, i32::MIN);
@@ -308,7 +312,7 @@ pub(in super::super) fn try_reuse_depth0_cohort<'a>(
             scratch.placed_by_node.push((placed.node_id, pi as u32, si as u32));
         }
     }
-    scratch.placed_by_node.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut scratch.placed_by_node, |a, b| a < b);
     if has_oversized_node_id_run(&scratch.placed_by_node, |&(nid, _, _)| nid) {
         return false;
     }
@@ -389,7 +393,9 @@ pub(in super::super) fn try_reuse_depth0_cohort<'a>(
         }
         let view = page_at(pi);
         let dst = &mut pages[base + pi];
-        dst.tiles.sort_unstable_by_key(|t| t.layer_index);
+        rune_core::sort::small_sort_unstable_by(&mut dst.tiles, |a, b| {
+            a.layer_index < b.layer_index
+        });
         dst.cohort_slots.clear();
         dst.cohort_slots.reserve(view.cohort_layout.len());
         for &placed in view.cohort_layout {
@@ -536,7 +542,7 @@ pub(in super::super) fn pack_depth0_with_cohort_into(
     }
 
     if !scratch.active_meta.windows(2).all(|w| w[0].0 < w[1].0) {
-        scratch.active_meta.sort_unstable_by_key(|m| m.0);
+        rune_core::sort::small_sort_unstable_by(&mut scratch.active_meta, |a, b| a.0 < b.0);
     }
 
     pack_depth_pages_into(
@@ -593,7 +599,9 @@ pub(in super::super) fn pack_depth0_with_cohort_into(
             }
         }
         page.tiles.truncate(write);
-        page.tiles.sort_unstable_by_key(|t| t.layer_index);
+        rune_core::sort::small_sort_unstable_by(&mut page.tiles, |a, b| {
+            a.layer_index < b.layer_index
+        });
     }
     // Preserve delayed-only cohort pages so Frame 1 pre-allocates every cohort page once.
     retain_non_empty_pages(pages, base, &mut scratch.plan_pages_pool);
@@ -690,7 +698,9 @@ pub(in super::super) fn try_reuse_depth0_pages_into<'a>(
                     bucket_dim(tight_h, atlas_max_dim),
                 ];
                 if within_shrink_budget(have_tex, min_need, active_padded_area, atlas_max_dim) {
-                    page.tiles.sort_unstable_by_key(|t| t.layer_index);
+                    rune_core::sort::small_sort_unstable_by(&mut page.tiles, |a, b| {
+                        a.layer_index < b.layer_index
+                    });
                     page.depth = 0;
                     page.size = prev.active_size;
                     page.reserved_padded_area = active_padded_area;

@@ -219,7 +219,7 @@ impl DeviceTailPool {
                 page.reclaim_completed_frees();
                 candidates.push((idx, page.live_slots));
             }
-            candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+            rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| b.1 < a.1);
             let mut found = None;
             for (idx, _) in candidates {
                 let page = &mut st.pages[idx];

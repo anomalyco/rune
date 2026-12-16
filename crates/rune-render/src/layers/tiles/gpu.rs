@@ -575,8 +575,9 @@ impl Renderer {
                     target: t,
                 });
             }
-            cur.tiles
-                .sort_unstable_by_key(|t| pack_tile_coord(t.key.col, t.key.row));
+            rune_core::sort::small_sort_unstable_by(&mut cur.tiles, |a, b| {
+                pack_tile_coord(a.key.col, a.key.row) < pack_tile_coord(b.key.col, b.key.row)
+            });
             if !cur.missing.is_empty() {
                 #[cfg(any(test, feature = "test-hooks"))]
                 let skip_cull = self.layers.tiled.disable_spatial_cull;
