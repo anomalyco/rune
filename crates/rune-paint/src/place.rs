@@ -117,8 +117,8 @@ impl Instance {
         if self.kind() == Some(Kind::Layer) && (dx != 0.0 || dy != 0.0) {
             if self.is_affine_layer() {
                 let [delta_x, delta_y] = affine_translation_delta(self.border, [dx, dy]);
-                nudge(&mut self.uv[0], delta_x);
-                nudge(&mut self.uv[1], delta_y);
+                nudge_affine(&mut self.uv[0], delta_x);
+                nudge_affine(&mut self.uv[1], delta_y);
             } else if self.is_perspective_layer() {
                 let h = [
                     self.border[0], self.border[1], self.uv[0],
@@ -199,8 +199,8 @@ impl Instance {
             if self.is_affine_layer() {
                 let q64 = |v: f64| (v * 64.0).round() as i64;
                 let [delta_x, delta_y] = affine_translation_delta(self.border, origin);
-                h.write_i64(q64(f64::from(self.uv[0]) - f64::from(delta_x)));
-                h.write_i64(q64(f64::from(self.uv[1]) - f64::from(delta_y)));
+                h.write_i64(q64(f64::from(self.uv[0]) + affine_delta_step(self.uv[0], -delta_x)));
+                h.write_i64(q64(f64::from(self.uv[1]) + affine_delta_step(self.uv[1], -delta_y)));
                 h.write_u32(self.uv[2].to_bits());
                 h.write_u32(self.uv[3].to_bits());
             } else {
@@ -222,13 +222,36 @@ impl Instance {
 
 /// Conjugation translation delta `[dx - (a * dx + b * dy), dy - (c * dx + d * dy)]` for
 /// `T(dx, dy) * A * T(-dx, -dy)`, evaluated in `f64` to avoid near-identity cancellation and
-/// rounded once to `f32` (`Instance::uv` storage precision) so `Instance::translate_geometry` and
-/// `Instance::hash_relative` cancel the exact same rounded delta.
+/// premature `f32` overflow before adding into `Instance::uv`.
 #[inline(always)]
-fn affine_translation_delta([a, b, c, d]: [f32; 4], [dx, dy]: [f32; 2]) -> [f32; 2] {
+fn affine_translation_delta([a, b, c, d]: [f32; 4], [dx, dy]: [f32; 2]) -> [f64; 2] {
     let (a, b, c, d) = (f64::from(a), f64::from(b), f64::from(c), f64::from(d));
     let (dx, dy) = (f64::from(dx), f64::from(dy));
-    [(dx - (a * dx + b * dy)) as f32, (dy - (c * dx + d * dy)) as f32]
+    [dx - (a * dx + b * dy), dy - (c * dx + d * dy)]
+}
+
+/// Snaps a conjugation delta to `f32` storage precision when both `delta` and `v + delta` stay
+/// finite with the same finiteness as the exact `f64` sum, so `Instance::translate_geometry` and
+/// `Instance::hash_relative` cancel the exact same rounded step without spurious `f32` overflow.
+#[inline(always)]
+fn affine_delta_step(v: f32, delta: f64) -> f64 {
+    let rounded = delta as f32;
+    if rounded.is_finite()
+        && (v + rounded).is_finite()
+        && ((f64::from(v) + delta) as f32).is_finite()
+    {
+        f64::from(rounded)
+    } else {
+        delta
+    }
+}
+
+#[inline(always)]
+fn nudge_affine(v: &mut f32, delta: f64) {
+    let step = affine_delta_step(*v, delta);
+    if step != 0.0 {
+        *v = (f64::from(*v) + step) as f32;
+    }
 }
 
 #[inline(always)]

@@ -584,6 +584,36 @@ fn affine_translate_and_hash_relative_stay_invariant_at_deep_scroll() {
     assert_eq!(scaled.uv[1], 0.0);
     assert_eq!(hash_at(&scaled, [0.0, 0.0]), scaled_h0);
 
+    // Keep the conjugation addition in `f64` when the delta overflows `f32` on its own while
+    // `tx + delta` still fits in `f32` (`2^127 + (2.5 - 2.5 * 2^127) = -1.5 * 2^127`).
+    let huge_scale = f32::from_bits(0x7f00_0000);
+    let huge_tx = f32::from_bits(0x7f00_0000);
+    let huge_dx = 2.5_f32;
+    let mut huge = Instance::begin_layer([0.0, 0.0, 10.0, 10.0], NO_CLIP, LayerSpec::default())
+        .affine([huge_scale, 0.0, 0.0, huge_scale, huge_tx, 0.0]);
+    let huge_h0 = hash_at(&huge, [0.0, 0.0]);
+    huge.translate_geometry(huge_dx, 0.0);
+    let huge_expected =
+        (f64::from(huge_tx) + (f64::from(huge_dx) - f64::from(huge_scale) * f64::from(huge_dx)))
+            as f32;
+    assert!(huge.uv[0].is_finite());
+    assert_eq!(huge.uv[0].to_bits(), 0xff40_0000);
+    assert_eq!(huge.uv[0].to_bits(), huge_expected.to_bits());
+    assert_eq!(huge.uv[1].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(hash_at(&huge, [huge_dx, 0.0]), huge_h0);
+    huge.translate_geometry(-huge_dx, 0.0);
+    assert_eq!(huge.uv[0].to_bits(), huge_tx.to_bits());
+    assert_eq!(hash_at(&huge, [0.0, 0.0]), huge_h0);
+
+    // Likewise, if a finite rounded delta would overflow `tx + rounded` while the exact `f64`
+    // sum remains finite, avoid spilling to `+inf`.
+    let edge_b = f32::from_bits(0x7180_0000);
+    let edge_dx = -f32::from_bits(0x3f7f_ffff);
+    let mut edge = Instance::begin_layer([0.0, 0.0, 10.0, 10.0], NO_CLIP, LayerSpec::default())
+        .affine([huge_scale, edge_b, 0.0, 1.0, huge_tx, 0.0]);
+    edge.translate_geometry(edge_dx, 1.0);
+    assert_eq!(edge.uv[0].to_bits(), f32::MAX.to_bits());
+
     // Pure identity linear part produces zero conjugation delta and preserves `-0.0` bits.
     let mut id = Instance::begin_layer([0.0, 0.0, 10.0, 10.0], NO_CLIP, LayerSpec::default())
         .affine([1.0, 0.0, 0.0, 1.0, -0.0, -0.0]);
