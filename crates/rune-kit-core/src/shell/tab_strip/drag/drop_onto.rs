@@ -2,13 +2,14 @@
 //! hover dwell state shared by in-strip drags and incoming cross-strip drags
 //! (`TabDragState::set_incoming`).
 
+use std::ops::Range;
 use std::time::Duration;
 
 use rune::{Anim, AnimExt};
 
-use super::super::TabDropOnto;
+use super::super::{TabDropOnto, TabGroupReorder, TabGroupTearOut, TabReorder, TabTearOut};
 use super::super::auto_scroll::{self, DropOntoSnapshot};
-use super::TabDragState;
+use super::{GroupReorderRelease, GroupTearOutRelease, TabDragState};
 
 /// Leading and trailing edge-band fraction for drop-onto-enabled tabs (`0.25` leading / `0.50`
 /// middle / `0.25` trailing), matching `SortableList`.
@@ -192,6 +193,172 @@ pub(in super::super) fn validate_drop_onto(
         target_id: target_id.to_owned(),
         target_index,
     })
+}
+
+/// Partitions `pinned_count..count` into top-level draggable units (groups and ungrouped tabs),
+/// returning `(unit_ranges, unit_is_group, group_unit)`.
+pub(super) fn unpinned_units(
+    count: usize,
+    pinned_count: usize,
+    groups: &[(&str, Range<usize>)],
+) -> (Vec<Range<usize>>, Vec<bool>, Vec<usize>) {
+    let pinned = pinned_count.min(count);
+    let mut ranges = Vec::new();
+    let mut is_group = Vec::new();
+    let mut group_unit = vec![0; groups.len()];
+    let mut next_group = 0usize;
+    let mut i = pinned;
+    while i <= count {
+        while next_group < groups.len() && groups[next_group].1.start <= i {
+            let r = &groups[next_group].1;
+            let start = r.start.clamp(pinned, count);
+            let end = r.end.clamp(start, count);
+            group_unit[next_group] = ranges.len();
+            ranges.push(start..end);
+            is_group.push(true);
+            i = i.max(end);
+            next_group += 1;
+        }
+        if i >= count {
+            break;
+        }
+        ranges.push(i..(i + 1));
+        is_group.push(false);
+        i += 1;
+    }
+    (ranges, is_group, group_unit)
+}
+
+/// Revalidates a single-tab reorder release against the latest published strip snapshot.
+pub(in super::super) fn validate_tab_reorder(snap: &DropOntoSnapshot, id: &str, to: usize) -> Option<TabReorder> {
+    let live_from = snap.ids.iter().position(|tid| tid == id)?;
+    if snap.hidden.get(live_from).copied().unwrap_or(true) {
+        return None;
+    }
+    let (lo, hi) = snap.partitions.get(live_from).copied()?;
+    if hi <= lo || !(lo..hi).contains(&live_from) || !(lo..hi).contains(&to) || to >= snap.ids.len() {
+        return None;
+    }
+    if to == live_from
+        || snap.hidden.get(to).copied().unwrap_or(true)
+        || snap.pinned.get(to) != snap.pinned.get(live_from)
+        || snap.partitions.get(to).copied() != Some((lo, hi))
+    {
+        return None;
+    }
+    Some(TabReorder { id: id.to_owned(), from: live_from, to })
+}
+
+/// Revalidates a single-tab tear-out release against the latest published strip snapshot.
+pub(in super::super) fn validate_tab_tear_out(
+    snap: &DropOntoSnapshot,
+    id: &str,
+    offset: [f32; 2],
+    window_point: Option<[f32; 2]>,
+    screen_point: Option<(i32, i32)>,
+) -> Option<TabTearOut> {
+    let index = snap.ids.iter().position(|tid| tid == id)?;
+    if snap.hidden.get(index).copied().unwrap_or(true) {
+        return None;
+    }
+    if !snap.tear_lone && snap.ids.len() <= 1 {
+        return None;
+    }
+    if !(offset[0].is_finite() && offset[1].is_finite()) {
+        return None;
+    }
+    Some(TabTearOut { id: id.to_owned(), index, offset, window_point, screen_point })
+}
+
+/// Revalidates a tab-group reorder release against the latest published strip snapshot so mid-drag
+/// mutations cannot emit out-of-range indices, no-op moves, or destinations splitting another group.
+pub(in super::super) fn validate_group_reorder(
+    snap: &DropOntoSnapshot,
+    r: GroupReorderRelease,
+) -> Option<TabGroupReorder> {
+    let live_from_group = snap.groups.iter().position(|(gid, _)| gid == &r.id)?;
+    let live_range = snap.groups[live_from_group].1.clone();
+    let count = snap.ids.len();
+    let pinned = snap.pinned_count.min(count);
+    if live_range.start < pinned || live_range.start > live_range.end || live_range.end > count {
+        return None;
+    }
+    let len = live_range.len();
+    let remaining = count - len;
+    if r.to < pinned || r.to > remaining {
+        return None;
+    }
+    let mut min_group = 0usize;
+    let mut max_group = 0usize;
+    for (gi, (_, gr)) in snap.groups.iter().enumerate() {
+        if gi == live_from_group {
+            continue;
+        }
+        if gr.start < pinned || gr.start > gr.end || gr.end > count {
+            return None;
+        }
+        if gr.start < live_range.end && live_range.start < gr.end {
+            return None;
+        }
+        let s = if gr.start >= live_range.end { gr.start - len } else { gr.start };
+        let e = if gr.end >= live_range.end { gr.end - len } else { gr.end };
+        if r.to > s && r.to < e {
+            return None;
+        }
+        if e < r.to || (s < e && e == r.to) {
+            min_group += 1;
+        }
+        if e <= r.to {
+            max_group += 1;
+        }
+    }
+    let live_to_group = r.to_group.clamp(min_group, max_group);
+    if r.to == live_range.start && live_to_group == live_from_group {
+        return None;
+    }
+    let tab_ids = if live_range.is_empty() {
+        r.tab_ids.into_vec()
+    } else {
+        snap.ids[live_range.clone()].to_vec()
+    };
+    Some(TabGroupReorder {
+        id: r.id,
+        from: live_range,
+        to: r.to,
+        from_group: live_from_group,
+        to_group: live_to_group,
+        tab_ids,
+    })
+}
+
+/// Revalidates a tab-group tear-out release against the latest published strip snapshot.
+pub(in super::super) fn validate_group_tear_out(
+    snap: &DropOntoSnapshot,
+    t: GroupTearOutRelease,
+    window_point: Option<[f32; 2]>,
+    screen_point: Option<(i32, i32)>,
+) -> Option<TabGroupTearOut> {
+    let live_gi = snap.groups.iter().position(|(gid, _)| gid == &t.id)?;
+    let live_range = snap.groups[live_gi].1.clone();
+    let count = snap.ids.len();
+    let pinned = snap.pinned_count.min(count);
+    if live_range.start < pinned || live_range.start > live_range.end || live_range.end > count {
+        return None;
+    }
+    if !(t.offset[0].is_finite() && t.offset[1].is_finite()) {
+        return None;
+    }
+    let groups: Vec<(&str, Range<usize>)> = snap.groups.iter().map(|(id, r)| (id.as_str(), r.clone())).collect();
+    let (unit_ranges, _, _) = unpinned_units(count, pinned, &groups);
+    if !snap.tear_lone && pinned + unit_ranges.len() <= 1 {
+        return None;
+    }
+    let tab_ids = if live_range.is_empty() {
+        t.tab_ids.into_vec()
+    } else {
+        snap.ids[live_range.clone()].to_vec()
+    };
+    Some(TabGroupTearOut { id: t.id, range: live_range, tab_ids, offset: t.offset, window_point, screen_point })
 }
 
 /// Geometrically resolves which visible tab's middle 50% band (`[0.25, 0.75)`) contains incoming

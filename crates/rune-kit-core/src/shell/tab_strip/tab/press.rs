@@ -17,10 +17,10 @@ pub(in super::super) struct DragTarget {
     pub auto: Rc<auto_scroll::View>,
 }
 
-pub(in super::super) fn drag_down(drag: &mut TabDragState, t: &DragTarget, d: &Drag, has_select: bool, tx: &mut Tx) -> bool {
+pub(in super::super) fn drag_down(drag: &mut TabDragState, t: &DragTarget, d: &Drag, id: &str, has_select: bool, tx: &mut Tx) -> bool {
     let rtl_x = !t.vertical && d.direction() == Direction::Rtl;
     let grab_along = (if t.vertical { d.y } else if rtl_x { d.w - d.x } else { d.x }) - t.lane.lead_pad;
-    drag.press(&t.lane, [d.x, d.y], grab_along, auto_scroll::offset(&t.auto, t.vertical), rtl_x);
+    drag.press(id, &t.lane, [d.x, d.y], grab_along, auto_scroll::offset(&t.auto, t.vertical), rtl_x);
     // The button going down switches to the tab, in this frame (`tab-nav.tsx`'s
     // `onMouseDown`); a press on the selected tab changes nothing that shows.
     if has_select && t.select_early {
@@ -70,14 +70,15 @@ pub(in super::super) fn drag_move(
     {
         tx.drag_repeat_after(wait);
     }
+    let torn = drag.torn_out();
+    let emit_tear = want_tear_move && (torn || was_torn);
     if step.changed {
         // The tabs it passes spring aside; it follows the pointer exactly.
         tx.animated();
-    } else if tx.drag_repeat() && !auto_scrolling {
+    } else if !auto_scrolling && !emit_tear {
         tx.live_only();
     }
-    let torn = drag.torn_out();
-    (want_tear_move && (torn || was_torn)).then(|| TabTearMove {
+    emit_tear.then(|| TabTearMove {
         id: id.to_owned(),
         index: t.lane.index,
         torn,

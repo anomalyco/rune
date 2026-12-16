@@ -311,9 +311,7 @@ pub(super) fn drag_move(
         tx.live_only();
         return None;
     }
-    if drag.reordering() {
-        let _ = auto_scroll::step(&t.auto, &t.scroll, t.vertical, d, tx);
-    }
+    let auto_scrolling = drag.reordering() && auto_scroll::step(&t.auto, &t.scroll, t.vertical, d, tx);
     let scrolled = drag.scrolled_since(auto_scroll::offset(&t.auto, t.vertical));
     let (dx, dy) = (d.dx, d.dy);
     let (along, across) = if t.vertical {
@@ -324,11 +322,15 @@ pub(super) fn drag_move(
         (dx + scrolled, dy)
     };
     let was_torn = drag.torn_out();
-    if drag.follow_group(&t.lane, along, across, [dx, dy]) {
-        tx.animated();
-    }
+    let changed = drag.follow_group(&t.lane, along, across, [dx, dy]);
     let torn = drag.torn_out();
-    (want_tear_move && (torn || was_torn)).then(|| TabGroupTearMove {
+    let emit_tear = want_tear_move && (torn || was_torn);
+    if changed {
+        tx.animated();
+    } else if !auto_scrolling && !emit_tear {
+        tx.live_only();
+    }
+    emit_tear.then(|| TabGroupTearMove {
         id: t.lane.id.clone(),
         range: t.lane.range.clone(),
         tab_ids: t.lane.tab_ids.clone(),
