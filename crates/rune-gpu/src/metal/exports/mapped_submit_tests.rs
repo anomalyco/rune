@@ -653,3 +653,38 @@ fn private_texture_zero_init_and_subrect_b2t_t2t_t2b_roundtrip() {
     rb.unmap();
     assert!(rune_core::task::block_on(scope.pop()).is_none());
 }
+
+#[test]
+fn multisampled_color_texture_init_and_missing_render_attachment_validation() {
+    let Some((device, _queue)) = open_metal() else { return };
+    if !device.0.shared.sample_counts.x4 {
+        return;
+    }
+    let ok_scope = device.push_error_scope(ErrorFilter::Validation);
+    let msaa = device.create_texture(&exports::TextureDescriptor {
+        label: Some("msaa_ok"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    assert!(msaa.raw.raw.is_valid());
+    assert!(rune_core::task::block_on(ok_scope.pop()).is_none());
+
+    let bad_scope = device.push_error_scope(ErrorFilter::Validation);
+    let bad = device.create_texture(&exports::TextureDescriptor {
+        label: Some("msaa_no_rt"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    assert!(!bad.raw.raw.is_valid());
+    assert!(rune_core::task::block_on(bad_scope.pop()).is_some());
+}

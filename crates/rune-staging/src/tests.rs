@@ -21,7 +21,9 @@ pub(crate) fn gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
     crate::set_direct_texture(|_, _, _| false);
     crate::set_direct_texture_rect(|_, _, _, _, _, _| false);
     crate::set_direct_copy_texture_rows(|_, _, _| false);
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    desc.backend_options.noop.enable = true;
+    let instance = rune_gpu::Instance::new(desc);
     let adapter = match block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,
         Err(error) => {

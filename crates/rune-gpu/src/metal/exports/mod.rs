@@ -435,17 +435,52 @@ impl Device {
 
     #[must_use]
     pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
+        use crate::types::{TextureDimension, TextureUsages};
+        if desc.sample_count > 1
+            && !desc.format.is_depth_stencil_format()
+            && !desc.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+        {
+            let name = desc.label.unwrap_or("texture");
+            self.0.shared.report(
+                ErrorFilter::Validation,
+                format!("{name}: multisampled {:?} texture requires RENDER_ATTACHMENT usage", desc.format),
+            );
+            return Texture::new(MetalTexture::invalid(&self.0.shared, desc));
+        }
         let texture = MetalTexture::new(&self.0.shared, self.0.features, desc);
         let raw = texture.raw.clone();
         if !raw.is_valid() || raw.is_shared() || raw.is_lazy() {
             return Texture::new(texture);
         }
-        if raw.format.is_depth_stencil_format() && raw.dimension == crate::types::TextureDimension::D2 {
+        if raw.format.is_depth_stencil_format() && raw.dimension == TextureDimension::D2 {
             let subs = (0..raw.layers).flat_map(|layer| {
                 (0..raw.mips).map(move |mip| crate::lazy_init::Subresource { mip, layer })
             });
             self.0.shared.clear_subresources(&raw, subs);
-        } else if raw.sample_count == 1 {
+        } else if raw.sample_count > 1 {
+            let can_render_clear = raw.dimension == TextureDimension::D2
+                && raw.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+                && !raw.format.is_compressed()
+                && !raw.format.is_multi_planar_format()
+                && raw.format != TextureFormat::Rgb9e5Ufloat;
+            if can_render_clear {
+                let subs = (0..raw.layers).flat_map(|layer| {
+                    (0..raw.mips).map(move |mip| crate::lazy_init::Subresource { mip, layer })
+                });
+                self.0.shared.clear_subresources(&raw, subs);
+            } else {
+                let name = desc.label.unwrap_or("texture");
+                self.0.shared.report(
+                    ErrorFilter::Validation,
+                    format!(
+                        "{name}: multisampled {:?} texture (sample_count={}) cannot be zero-initialized",
+                        raw.format, raw.sample_count,
+                    ),
+                );
+                drop(raw);
+                return Texture::new(MetalTexture::invalid(&self.0.shared, desc));
+            }
+        } else {
             let Some(zeros) = self.0.shared.zeros() else {
                 drop(raw);
                 return Texture::new(MetalTexture::invalid(&self.0.shared, desc));

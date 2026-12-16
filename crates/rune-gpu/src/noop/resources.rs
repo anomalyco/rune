@@ -144,6 +144,10 @@ impl NoopBuffer {
         }
     }
 
+    pub(crate) fn is_valid(&self) -> bool {
+        self.inner.valid.load(Ordering::Acquire)
+    }
+
     #[inline]
     #[must_use]
     pub fn size(&self) -> BufferAddress {
@@ -302,6 +306,16 @@ impl<'a> NoopBufferSlice<'a> {
         mode: MapMode,
         callback: impl FnOnce(Result<(), BufferAsyncError>) + crate::types::WasmNotSend + 'static,
     ) {
+        let at = self.buffer.inner.device.current_submission();
+        self.map_async_at(at, mode, callback);
+    }
+
+    pub(crate) fn map_async_at(
+        &self,
+        at: u64,
+        mode: MapMode,
+        callback: impl FnOnce(Result<(), BufferAsyncError>) + crate::types::WasmNotSend + 'static,
+    ) {
         let range = self.offset..self.offset.saturating_add(self.size);
         let invalid = !self.buffer.inner.valid.load(Ordering::Acquire)
             || self.buffer.inner.destroyed.load(Ordering::Acquire)
@@ -311,7 +325,7 @@ impl<'a> NoopBufferSlice<'a> {
             self.buffer
                 .inner
                 .device
-                .enqueue_callback(PendingCallback::Map(Box::new(move || {
+                .enqueue_callback_at(at, PendingCallback::Map(Box::new(move || {
                     callback(Err(BufferAsyncError));
                 })));
             return;
@@ -328,7 +342,7 @@ impl<'a> NoopBufferSlice<'a> {
                 self.buffer
                     .inner
                     .device
-                    .enqueue_callback(PendingCallback::Map(Box::new(move || {
+                    .enqueue_callback_at(at, PendingCallback::Map(Box::new(move || {
                         callback(Err(BufferAsyncError));
                     })));
                 return;
@@ -345,7 +359,7 @@ impl<'a> NoopBufferSlice<'a> {
         self.buffer
             .inner
             .device
-            .enqueue_callback(PendingCallback::Map(Box::new(move || {
+            .enqueue_callback_at(at, PendingCallback::Map(Box::new(move || {
                 let ok = {
                     let mut st = inner.map_state.lock().unwrap_or_else(|e| e.into_inner());
                     if matches!(&*st, MapState::Pending { generation, .. } if *generation == expected_gen)

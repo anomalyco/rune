@@ -477,3 +477,144 @@ fn texture_subrect_b2t_t2t_self_copy_and_t2b_preserves_neighbors_and_zeros() {
     assert_eq!(&*rb.slice(0..4).get_mapped_range().unwrap(), &[0, 0, 0, 0]);
     rb.unmap();
 }
+
+#[test]
+fn create_buffer_init_invalid_usage_reports_validation_without_panicking() {
+    let (_adapter, device, _queue) = open_device(&enabled_instance());
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let buf = device.create_buffer_init(&exports::util::BufferInitDescriptor {
+        label: Some("bad_init"),
+        contents: &[1, 2, 3, 4],
+        usage: BufferUsages::empty(),
+    });
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
+    assert!(buf.slice(..).get_mapped_range().is_err());
+}
+
+#[test]
+fn texture_copy_validation_rejects_unaligned_compressed_missing_strides_and_reports_oom() {
+    let (_adapter, device, queue) = open_device(&enabled_instance());
+    let bc1 = device.create_texture(&exports::TextureDescriptor {
+        label: Some("bc1"),
+        size: Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Bc1RgbaUnorm,
+        usage: TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let block = [0u8; 8];
+    let bad_origin = device.push_error_scope(ErrorFilter::Validation);
+    queue.write_texture(
+        TexelCopyTextureInfo { texture: &bc1, mip_level: 0, origin: Origin3d { x: 2, y: 0, z: 0 }, aspect: TextureAspect::All },
+        &block,
+        TexelCopyBufferLayout::default(),
+        Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+    );
+    assert!(rune_core::task::block_on(bad_origin.pop()).is_some(), "unaligned compressed origin");
+
+    let bad_size = device.push_error_scope(ErrorFilter::Validation);
+    queue.write_texture(
+        TexelCopyTextureInfo { texture: &bc1, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All },
+        &block,
+        TexelCopyBufferLayout::default(),
+        Extent3d { width: 2, height: 4, depth_or_array_layers: 1 },
+    );
+    assert!(rune_core::task::block_on(bad_size.pop()).is_some(), "unaligned compressed size");
+
+    let arr = device.create_texture(&exports::TextureDescriptor {
+        label: Some("arr"),
+        size: Extent3d { width: 2, height: 2, depth_or_array_layers: 2 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let data = [0u8; 32];
+    let bad_rpi = device.push_error_scope(ErrorFilter::Validation);
+    queue.write_texture(
+        arr.as_image_copy(),
+        &data,
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: None },
+        Extent3d { width: 2, height: 2, depth_or_array_layers: 2 },
+    );
+    assert!(rune_core::task::block_on(bad_rpi.pop()).is_some(), "missing rows_per_image for depth > 1");
+
+    let bad_bpr = device.push_error_scope(ErrorFilter::Validation);
+    queue.write_texture(
+        arr.as_image_copy(),
+        &data[..16],
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: None, rows_per_image: None },
+        Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+    );
+    assert!(rune_core::task::block_on(bad_bpr.pop()).is_some(), "missing bytes_per_row for height > 1");
+
+    let huge = device.create_texture(&exports::TextureDescriptor {
+        label: Some("huge_oom"),
+        size: Extent3d { width: 1 << 31, height: 1 << 30, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let oom = device.push_error_scope(ErrorFilter::OutOfMemory);
+    queue.write_texture(
+        huge.as_image_copy(),
+        &[1, 2, 3, 4],
+        TexelCopyBufferLayout::default(),
+        Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+    );
+    assert!(rune_core::task::block_on(oom.pop()).is_some(), "expected OOM on unallocatable mip write");
+}
+
+#[test]
+fn concurrent_submits_order_callbacks_and_publish_monotonically() {
+    let (_adapter, device, queue) = open_device(&enabled_instance());
+    let events = Arc::new(Mutex::new(Vec::<(usize, &'static str)>::new()));
+    let indices = Arc::new(Mutex::new(Vec::new()));
+    let bufs: Vec<_> = (0..4)
+        .map(|_| {
+            device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: 16,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        })
+        .collect();
+    std::thread::scope(|s| {
+        for (id, buf) in bufs.iter().cloned().enumerate() {
+            let (d, q, ev, idx_log) = (device.clone(), queue.clone(), Arc::clone(&events), Arc::clone(&indices));
+            s.spawn(move || {
+                let mut enc = d.create_command_encoder(&CommandEncoderDescriptor::default());
+                let (e1, e2) = (Arc::clone(&ev), Arc::clone(&ev));
+                enc.on_submitted_work_done(move || e1.lock().unwrap().push((id, "done")));
+                enc.map_buffer_on_submit(&buf, MapMode::Read, .., move |r| {
+                    assert!(r.is_ok());
+                    e2.lock().unwrap().push((id, "map"));
+                });
+                let sub = q.submit([enc.finish()]);
+                idx_log.lock().unwrap().push(sub.index);
+                d.poll(PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
+            });
+        }
+    });
+    for buf in &bufs {
+        buf.unmap();
+    }
+    let mut got = indices.lock().unwrap().clone();
+    got.sort_unstable();
+    assert_eq!(got, vec![1, 2, 3, 4]);
+    let log = events.lock().unwrap();
+    assert_eq!(log.len(), 8);
+    for id in 0..4usize {
+        let map_pos = log.iter().position(|e| *e == (id, "map")).unwrap();
+        let done_pos = log.iter().position(|e| *e == (id, "done")).unwrap();
+        assert!(map_pos < done_pos, "submission {id}: map must precede work_done");
+    }
+}

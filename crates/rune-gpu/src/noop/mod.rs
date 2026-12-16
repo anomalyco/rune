@@ -82,21 +82,32 @@ pub(crate) struct NoopDeviceInner {
     pub(crate) adapter_info: AdapterInfo,
     pub(crate) counters: NoopCounters,
     next_encoder_id: AtomicU64,
+    submit_lock: Mutex<()>,
+    next_submission: AtomicU64,
     last_submission: AtomicU64,
     pending_callbacks: Mutex<VecDeque<(u64, PendingCallback)>>,
 }
 
 impl NoopDeviceInner {
+    pub(crate) fn current_submission(&self) -> u64 {
+        self.last_submission.load(Ordering::Acquire)
+    }
+
     pub(crate) fn enqueue_callback(&self, cb: PendingCallback) {
-        let at = self.last_submission.load(Ordering::Acquire);
-        self.enqueue_callback_at(at, cb);
+        self.enqueue_callback_at(self.current_submission(), cb);
     }
 
     pub(crate) fn enqueue_callback_at(&self, at: u64, cb: PendingCallback) {
-        self.pending_callbacks
+        let mut guard = self
+            .pending_callbacks
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back((at, cb));
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.back().is_some_and(|(last, _)| *last > at) {
+            let pos = guard.iter().rposition(|(stamp, _)| *stamp <= at).map_or(0, |i| i + 1);
+            guard.insert(pos, (at, cb));
+        } else {
+            guard.push_back((at, cb));
+        }
     }
 
     fn drain_callbacks_through(&self, target: u64) {
@@ -267,6 +278,8 @@ impl NoopAdapter {
             adapter_info: self.info.clone(),
             counters: NoopCounters::default(),
             next_encoder_id: AtomicU64::new(1),
+            submit_lock: Mutex::new(()),
+            next_submission: AtomicU64::new(0),
             last_submission: AtomicU64::new(0),
             pending_callbacks: Mutex::new(VecDeque::new()),
         });
@@ -339,16 +352,16 @@ impl NoopDevice {
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
         self.inner.hub.fire_pending_destroy_on_poll();
+        let last = self.inner.last_submission.load(Ordering::Acquire);
         let (target, status) = match poll_type {
             PollType::Wait { submission_index: Some(idx), .. } => {
-                let last = self.inner.last_submission.load(Ordering::Acquire);
                 if idx.index > last {
                     return Err(PollError::WrongSubmissionIndex(idx.index, last));
                 }
                 (idx.index, PollStatus::WaitSucceeded)
             }
-            PollType::Wait { submission_index: None, .. } => (u64::MAX, PollStatus::WaitSucceeded),
-            PollType::Poll => (u64::MAX, PollStatus::QueueEmpty),
+            PollType::Wait { submission_index: None, .. } => (last, PollStatus::WaitSucceeded),
+            PollType::Poll => (last, PollStatus::QueueEmpty),
         };
         self.inner.drain_callbacks_through(target);
         Ok(status)
@@ -503,7 +516,8 @@ impl NoopQueue {
         if batch.is_empty() {
             return SubmissionIndex::new(self.inner.last_submission.load(Ordering::Acquire));
         }
-        let idx = self.inner.last_submission.fetch_add(1, Ordering::AcqRel) + 1;
+        let _submit = self.inner.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = self.inner.next_submission.fetch_add(1, Ordering::AcqRel) + 1;
         let mut deferred_maps = Vec::new();
         let mut work_done = Vec::new();
         for cb in batch {
@@ -541,11 +555,12 @@ impl NoopQueue {
             work_done.extend(cb.work_done);
         }
         for (buffer, mode, range, callback) in deferred_maps {
-            buffer.slice(range).map_async(mode, callback);
+            buffer.slice(range).map_async_at(idx, mode, callback);
         }
         for cb in work_done {
             self.inner.enqueue_callback_at(idx, PendingCallback::WorkDone(cb));
         }
+        self.inner.last_submission.store(idx, Ordering::Release);
         SubmissionIndex::new(idx)
     }
 
@@ -709,13 +724,14 @@ pub mod exports {
                     usage: descriptor.usage,
                     mapped_at_creation: true,
                 });
+                if !buffer.is_valid() {
+                    return buffer;
+                }
                 if padded > 0 {
-                    let mut view = buffer
-                        .slice(..padded)
-                        .get_mapped_range_mut()
-                        .expect("mapped_at_creation noop buffer must be mappable");
-                    view[..descriptor.contents.len()].copy_from_slice(descriptor.contents);
-                    view[descriptor.contents.len()..].fill(0);
+                    if let Ok(mut view) = buffer.slice(..padded).get_mapped_range_mut() {
+                        view[..descriptor.contents.len()].copy_from_slice(descriptor.contents);
+                        view[descriptor.contents.len()..].fill(0);
+                    }
                 }
                 buffer.unmap();
                 buffer
