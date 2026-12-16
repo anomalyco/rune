@@ -161,6 +161,8 @@ struct ComboboxCore {
     trailing: Option<RowTrailingFn>,
     render_option: Option<RowContentFn>,
     disabled: bool,
+    invalid: bool,
+    read_only: bool,
     animate_filtering: bool,
     label: Option<String>,
     surface: PopupSurface,
@@ -178,8 +180,8 @@ impl ComboboxCore {
             search_placeholder: None, search_label: None, empty: "No results".into(), width: None,
             fill: false, menu_width: MenuWidth::default(), max_height: 192.0,
             placement: Placement::BottomStart, trigger: None, footer: None, show_check: true,
-            leading: None, trailing: None, render_option: None, disabled: false,
-            animate_filtering: false, label: None, surface: PopupSurface::default(),
+            leading: None, trailing: None, render_option: None, disabled: false, invalid: false,
+            read_only: false, animate_filtering: false, label: None, surface: PopupSurface::default(),
             modal_wheel_outside: false,
         }
     }
@@ -211,6 +213,8 @@ impl ComboboxCore {
                 key: &self.key,
                 open: self.state.is_open(),
                 disabled: self.disabled,
+                invalid: self.invalid,
+                read_only: self.read_only,
                 fill: self.fills_trigger(k),
                 width: self.resolved_width(),
                 label: self.label.as_deref(),
@@ -231,7 +235,19 @@ impl ComboboxCore {
 
     fn make_trigger(&mut self, k: &Kit, bind: &dyn ComboboxBind) -> El {
         let mut trigger = match self.trigger.take() {
-            Some(trigger) => trigger,
+            Some(mut trigger) => {
+                if self.disabled {
+                    trigger = trigger.disabled(true).focusable(false).tab_always(false);
+                } else {
+                    if self.invalid {
+                        trigger = trigger.invalid(true);
+                    }
+                    if self.read_only {
+                        trigger = trigger.read_only(true);
+                    }
+                }
+                trigger
+            }
             None if self.multiple => self.multi_trigger(k, bind),
             None => {
                 let name = self.label.as_deref().unwrap_or(&self.placeholder);
@@ -245,17 +261,25 @@ impl ComboboxCore {
                     .placeholder(self.placeholder.clone())
                     .label(name)
                     .appearance(SelectAppearance::Field)
-                    .disabled(self.disabled);
+                    .disabled(self.disabled)
+                    .invalid(self.invalid);
                 if let Some(w) = self.width {
                     s = s.width(w);
                 }
                 if self.fills_trigger(k) {
                     s = s.fill();
                 }
-                s.trigger(k)
+                let mut trigger = s.trigger(k);
+                if self.invalid && !self.disabled {
+                    trigger = trigger.invalid(true);
+                }
+                if self.read_only && !self.disabled {
+                    trigger = trigger.read_only(true);
+                }
+                trigger
             }
         };
-        if !self.disabled {
+        if !self.disabled && !self.read_only {
             let initial = if self.multiple {
                 self.selected.first().cloned()
             } else {
@@ -407,7 +431,7 @@ impl ComboboxCore {
     }
 
     fn build_trigger(mut self, k: &Kit, bind: &dyn ComboboxBind) -> El {
-        let open = self.state.is_open() && !self.disabled;
+        let open = self.state.is_open() && !self.disabled && !self.read_only;
         let fill = self.fills_trigger(k);
         let trigger = self.make_trigger(k, bind);
         let anchor = anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(open)));
@@ -415,7 +439,7 @@ impl ComboboxCore {
     }
 
     fn build_overlay(self, k: &Kit, layer: &mut Vec<El>, bind: &dyn ComboboxBind) {
-        if !self.state.is_open() || self.disabled {
+        if !self.state.is_open() || self.disabled || self.read_only {
             return;
         }
         let has_custom_trigger = self.trigger.is_some();
@@ -426,7 +450,7 @@ impl ComboboxCore {
         let has_custom_trigger = self.trigger.is_some();
         let fill = self.fills_trigger(k);
         let trigger = self.make_trigger(k, bind);
-        let anchor = if !self.state.is_open() || self.disabled {
+        let anchor = if !self.state.is_open() || self.disabled || self.read_only {
             anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(false)))
         } else {
             self.build_open_popover(k, Some(trigger), has_custom_trigger, bind).build(k, layer)
@@ -527,6 +551,14 @@ impl<S: 'static> Combobox<S> {
         /// pressing it opens and closes the popover.
         [some] trigger(trigger: El) => core.trigger;
         [set] disabled(disabled: bool) => core.disabled;
+        /// Marks the combobox invalid (`aria-invalid` on the trigger, and the kit's danger outline
+        /// or forced-colours dashed border on default triggers). Overridden by [`Self::disabled`].
+        [set] invalid(invalid: bool) => core.invalid;
+        /// Marks the combobox read-only (`aria-readonly` on the trigger): keeps it undimmed and
+        /// focusable for reading (including roving chip navigation in multi-select mode), hides
+        /// default chip remove buttons, suppresses chip deletion, and prevents opening the
+        /// popover. Overridden by [`Self::disabled`].
+        [set] read_only(read_only: bool) => core.read_only;
         /// Animate each keystroke's filtering: the popover springs to its new height and the
         /// rows crossfade, as [`crate::PopupList::animate_filtering`]. Off by default.
         [set] animate_filtering(animate: bool) => core.animate_filtering;
@@ -635,8 +667,8 @@ impl<S: 'static> Combobox<S> {
     /// `rune::memo` subtree and overlays mount at the window root.
     pub fn build_trigger(self, k: &Kit) -> El { self.core.build_trigger(k, &self.handlers) }
     /// Pushes only the open popover's dismiss scrim and anchored surface (`{key}-content`,
-    /// anchored to `{key}-trigger` with focus return) into `layer`. Does nothing while closed or
-    /// disabled. Pair with [`Self::build_trigger`] using the same `key`.
+    /// anchored to `{key}-trigger` with focus return) into `layer`. Does nothing while closed,
+    /// disabled, or read-only. Pair with [`Self::build_trigger`] using the same `key`.
     pub fn build_overlay(self, k: &Kit, layer: &mut Vec<El>) { self.core.build_overlay(k, layer, &self.handlers); }
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El { self.core.build(k, layer, &self.handlers) }
 }

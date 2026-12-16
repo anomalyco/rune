@@ -11,12 +11,14 @@ use rune_headless::{
 
 use super::{ChipContentFn, ChipWithFn, ComboboxBind};
 use crate::overlays::overlay::trigger_key;
-use crate::{Kit, over};
+use crate::{Kit, State};
 
 pub(super) struct MultiTriggerSpec<'a> {
     pub(super) key: &'a str,
     pub(super) open: bool,
     pub(super) disabled: bool,
+    pub(super) invalid: bool,
+    pub(super) read_only: bool,
     pub(super) fill: bool,
     pub(super) width: f32,
     pub(super) label: Option<&'a str>,
@@ -37,7 +39,10 @@ pub(super) fn build_multi_trigger(
     bind: &dyn ComboboxBind,
 ) -> El {
     let c = &k.c;
-    let open = spec.open && !spec.disabled;
+    let m = k.field_metrics();
+    let show_invalid = spec.invalid && !spec.disabled;
+    let read_only = spec.read_only && !spec.disabled;
+    let open = spec.open && !spec.disabled && !spec.read_only;
     let name = spec.label.unwrap_or(spec.placeholder);
     let trigger_value = resolve_combobox_multi_trigger_value(
         spec.options,
@@ -62,7 +67,7 @@ pub(super) fn build_multi_trigger(
             text(spec.placeholder)
                 .key("placeholder")
                 .font(k.ty.ui_compact)
-                .color(k.field_placeholder_color())
+                .color(if show_invalid && k.invalid_text { c.danger.fg } else { k.field_placeholder_color() })
                 .truncate()
                 .a11y_hidden(),
         );
@@ -91,40 +96,12 @@ pub(super) fn build_multi_trigger(
                 id,
                 spec.labels.remove_label(label),
                 spec.labels.removed_announcement(label),
-                spec.disabled,
+                spec.disabled || spec.read_only,
                 bind.chip_remove_handler(id.to_owned()),
             );
             let mut chip = if let Some(render_with) = spec.render_chip_with {
                 render_with(chip_state, remove_handle)
             } else {
-                let remove_visual = if touch {
-                    let hit_s = k.touch_floor(btn_s);
-                    let pad_y = ((hit_s - chip_h) * 0.5).max(0.0);
-                    let mut vis = el()
-                        .key("remove-visual")
-                        .size(btn_s, btn_s)
-                        .center()
-                        .radius(k.radius.sm)
-                        .a11y_hidden()
-                        .child(icon(k.glyph.close, close_s).color(c.icon_muted).a11y_hidden());
-                    if !spec.disabled {
-                        vis = k.apply_hover_motion(vis.group_fill(c.hover));
-                    }
-                    el().size(hit_s, hit_s)
-                        .my(-pad_y)
-                        .center()
-                        .radius(k.radius.sm)
-                        .hover_group_pointer()
-                        .child(vis)
-                } else {
-                    let b = el()
-                        .size(btn_s, btn_s)
-                        .center()
-                        .radius(k.radius.sm)
-                        .child(icon(k.glyph.close, close_s).color(c.icon_muted).a11y_hidden());
-                    if !spec.disabled { k.apply_hover_motion(b.hover(c.hover)) } else { b }
-                };
-                let remove_btn = remove_handle.bind(remove_visual);
                 let inner = match spec.render_chip {
                     Some(render) => render(chip_state).a11y_hidden(),
                     None => text(label)
@@ -135,17 +112,49 @@ pub(super) fn build_multi_trigger(
                         .truncate()
                         .a11y_hidden(),
                 };
-                row()
+                let pill = row()
                     .min_h(chip_h)
-                    .pl(if touch { 10.0 } else { 6.0 })
-                    .pr(if touch { 0.0 } else { 2.0 })
                     .gap(2.0)
                     .center_y()
                     .radius(k.radius.sm)
                     .fill(c.layer_02)
-                    .border(1.0, c.border_base)
-                    .child(inner)
-                    .child(remove_btn)
+                    .border(1.0, c.border_base);
+                if read_only {
+                    pill.px(if touch { 10.0 } else { 6.0 }).child(inner)
+                } else {
+                    let remove_visual = if touch {
+                        let hit_s = k.touch_floor(btn_s);
+                        let pad_y = ((hit_s - chip_h) * 0.5).max(0.0);
+                        let mut vis = el()
+                            .key("remove-visual")
+                            .size(btn_s, btn_s)
+                            .center()
+                            .radius(k.radius.sm)
+                            .a11y_hidden()
+                            .child(icon(k.glyph.close, close_s).color(c.icon_muted).a11y_hidden());
+                        if !spec.disabled {
+                            vis = k.apply_hover_motion(vis.group_fill(c.hover));
+                        }
+                        el().size(hit_s, hit_s)
+                            .my(-pad_y)
+                            .center()
+                            .radius(k.radius.sm)
+                            .hover_group_pointer()
+                            .child(vis)
+                    } else {
+                        let b = el()
+                            .size(btn_s, btn_s)
+                            .center()
+                            .radius(k.radius.sm)
+                            .child(icon(k.glyph.close, close_s).color(c.icon_muted).a11y_hidden());
+                        if !spec.disabled { k.apply_hover_motion(b.hover(c.hover)) } else { b }
+                    };
+                    let remove_btn = remove_handle.bind(remove_visual);
+                    pill.pl(if touch { 10.0 } else { 6.0 })
+                        .pr(if touch { 0.0 } else { 2.0 })
+                        .child(inner)
+                        .child(remove_btn)
+                }
             };
             chip = chip
                 .key(combobox_chip_key(spec.key, id))
@@ -157,7 +166,9 @@ pub(super) fn build_multi_trigger(
                 .keyboard_focus_only();
             if !spec.disabled {
                 chip = chip.focus_ring(1.5, 0.0, c.border_focus).focus_ring_always();
-                chip = bind.bind_trigger(chip, spec.selected.first().cloned(), spec.key.to_owned());
+                if !spec.read_only {
+                    chip = bind.bind_trigger(chip, spec.selected.first().cloned(), spec.key.to_owned());
+                }
                 chip = bind.bind_chip(
                     chip,
                     spec.key.to_owned(),
@@ -166,6 +177,7 @@ pub(super) fn build_multi_trigger(
                     id.to_owned(),
                     label.to_owned(),
                     spec.labels.clone(),
+                    spec.read_only,
                 );
             }
             chips = chips.child(chip);
@@ -179,13 +191,11 @@ pub(super) fn build_multi_trigger(
     let base = row().center_y();
     let mut t = if spec.fill { base.w_full().shrink() } else { base.w(spec.width) }
         .key(trigger_key(&[spec.key, "-value"].concat()))
-        .min_h(k.touch_floor(k.text_size(28.0)))
-        .pl(if spec.selected.is_empty() { 8.0 } else { 4.0 })
+        .min_h(m.height)
+        .pl(if spec.selected.is_empty() { m.padding_x } else { (m.padding_x - 4.0).max(4.0) })
         .pr(6.0)
         .py(3.0)
         .gap(6.0)
-        .radius(k.radius.md)
-        .fill(if open { over(c.hover, c.bg_base) } else { c.bg_base })
         .role("combobox")
         .label(name)
         .disabled(spec.disabled)
@@ -193,19 +203,33 @@ pub(super) fn build_multi_trigger(
         .tab_always(!spec.disabled)
         .child(chips)
         .child(chevron_el);
+    if show_invalid {
+        t = t.invalid(true);
+    }
+    if read_only {
+        t = t.read_only(true);
+    }
     if !spec.disabled && !spec.selected.is_empty() {
-        t = bind.bind_trigger_chip_key(t, spec.key.to_owned(), selected_rc);
+        t = bind.bind_trigger_chip_key(t, spec.key.to_owned(), selected_rc, read_only);
     }
     if let Some(val) = trigger_value {
         t = t.a11y_value(val);
     }
-    t = k.elevate(t, k.elevation.input());
     t = if open || spec.disabled {
         t.no_focus_ring()
+    } else if let Some(highlight) = k.forced {
+        t.focus_within_ring(2.0, 2.0, highlight)
+    } else if show_invalid {
+        t.no_focus_ring()
     } else {
-        k.apply_hover_motion(
-            t.focus_within_ring(1.0, -1.0, c.border_focus).focus_within_flat().hover(c.hover),
-        )
+        t.focus_within_ring(m.focus_width, m.focus_offset, c.border_focus).focus_within_flat()
     };
-    k.disabled_dim(t, spec.disabled)
+    let shell_state = if spec.disabled {
+        State::Disabled
+    } else if open {
+        State::Hover
+    } else {
+        State::Rest
+    };
+    crate::controls::text_input::shell(k, t, shell_state, show_invalid, false)
 }

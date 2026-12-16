@@ -7,9 +7,10 @@ use std::rc::Rc;
 use rune::{Direction, El, LiveRegion, Tx, TxHandler};
 use rune_headless::{
     ComboboxChipKeyOutcome, ComboboxFilter, ComboboxLabels, ComboboxOption,
-    ComboboxSearchKeyConfig, ComboboxSearchKeyOutcome, ComboboxState, handle_combobox_chip_key,
-    handle_combobox_search_key_with, handle_combobox_search_preview_key,
-    handle_combobox_trigger_chip_key, on_combobox_search_change, toggle_combobox,
+    ComboboxSearchKeyConfig, ComboboxSearchKeyOutcome, ComboboxState,
+    handle_combobox_chip_key_with, handle_combobox_search_key_with,
+    handle_combobox_search_preview_key, handle_combobox_trigger_chip_key_with,
+    on_combobox_search_change, toggle_combobox,
 };
 
 use crate::overlays::popup_list::{PopupHandlers, PopupListCore};
@@ -21,7 +22,13 @@ pub(super) type SearchChange<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
 
 pub(super) trait ComboboxBind {
     fn bind_trigger(&self, trigger: El, current: Option<String>, key: String) -> El;
-    fn bind_trigger_chip_key(&self, trigger: El, key: String, selected: Rc<[String]>) -> El;
+    fn bind_trigger_chip_key(
+        &self,
+        trigger: El,
+        key: String,
+        selected: Rc<[String]>,
+        read_only: bool,
+    ) -> El;
     fn chip_remove_handler(&self, id: String) -> Option<TxHandler>;
     fn bind_chip(
         &self,
@@ -32,6 +39,7 @@ pub(super) trait ComboboxBind {
         id: String,
         label: String,
         labels: ComboboxLabels,
+        read_only: bool,
     ) -> El;
     fn bind_popover(&self, popover: Popover) -> Popover;
     fn bind_field(
@@ -75,10 +83,18 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
         })
     }
 
-    fn bind_trigger_chip_key(&self, trigger: El, key: String, selected: Rc<[String]>) -> El {
+    fn bind_trigger_chip_key(
+        &self,
+        trigger: El,
+        key: String,
+        selected: Rc<[String]>,
+        read_only: bool,
+    ) -> El {
         let access = self.access.clone();
         trigger.chain_on_key(move |s: &mut S, ev, tx| {
-            handle_combobox_trigger_chip_key(access(s), &key, &selected, ev, tx)
+            let state = access(s);
+            let effective_open = !read_only && state.is_open();
+            handle_combobox_trigger_chip_key_with(state, &key, &selected, ev, tx, effective_open)
         })
     }
 
@@ -98,6 +114,7 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
         id: String,
         label: String,
         labels: ComboboxLabels,
+        read_only: bool,
     ) -> El {
         let focus_access = self.access.clone();
         let focus_id = id;
@@ -107,8 +124,16 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
             focus_access(s).sync_focused_chip(&focus_id, focused);
         })
         .chain_on_key(move |s: &mut S, ev, tx| {
-            match handle_combobox_chip_key(
-                key_access(s),
+            if read_only
+                && ev.mods == rune::Mods::default()
+                && matches!(ev.key, rune::Key::Backspace | rune::Key::Delete)
+            {
+                return true;
+            }
+            let state = key_access(s);
+            let effective_open = !read_only && state.is_open();
+            match handle_combobox_chip_key_with(
+                state,
                 &key,
                 &selected,
                 index,
@@ -116,6 +141,7 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
                 &labels,
                 ev,
                 tx,
+                effective_open,
             ) {
                 ComboboxChipKeyOutcome::Ignored => false,
                 ComboboxChipKeyOutcome::Handled => true,
