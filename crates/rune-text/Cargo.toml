@@ -16,11 +16,9 @@ text-full = [
     "dep:bytemuck",
     "dep:harfrust",
     "dep:libc",
-    "dep:objc2-core-foundation",
-    "dep:objc2-core-graphics",
-    "dep:objc2-core-text",
     "dep:procwatch",
     "dep:rune-justify",
+    "dep:rune-objc",
     "dep:rune-svg",
     "dep:rune-unicode",
     "dep:skrifa",
@@ -36,9 +34,7 @@ text-full = [
 # `font-types`/`bytemuck_derive`/`syn` dependencies.
 text-system = [
     "dep:libc",
-    "dep:objc2-core-foundation",
-    "dep:objc2-core-graphics",
-    "dep:objc2-core-text",
+    "dep:rune-objc",
     "dep:rune-win32",
 ]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js`,
@@ -129,16 +125,10 @@ web-sys = { workspace = true, optional = true, features = [
 ] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-objc2-core-foundation = { workspace = true, optional = true, features = ["std", "CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFLocale", "CFNumber", "CFPreferences", "CFString", "CFURL"] }
-# CoreGraphics bitmap context rasterization (iOS colour emoji under `text-full`, and grayscale
-# glyph masks across Apple platforms under `text-system`).
-objc2-core-graphics = { workspace = true, optional = true, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
-# CoreText font fallback/family lookups (`text-full`), iOS colour emoji rasterization, and
-# `CTLine`/`CTRun`/`CTTypesetter` shaping (`text-system`).
-objc2-core-text = { version = "0.3.2", default-features = false, optional = true, features = ["std", "CTFont", "CTFontCollection", "CTFontDescriptor", "CTFontManager", "CTFontTraits", "CTLine", "CTRun", "CTStringAttributes", "CTTypesetter", "objc2-core-graphics"] }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2 = { workspace = true }
+# Minimal Apple runtime, CoreFoundation, CoreGraphics bitmap context rasterization (iOS colour
+# emoji under `text-full`, and grayscale glyph masks across Apple platforms under `text-system`),
+# and CoreText font fallback/family lookups and `CTLine`/`CTRun`/`CTTypesetter` shaping.
+rune-objc = { workspace = true, optional = true, features = ["core-graphics", "core-text"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rune-win32 = { workspace = true, optional = true }

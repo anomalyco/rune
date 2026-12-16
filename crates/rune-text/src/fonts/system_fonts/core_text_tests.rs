@@ -392,7 +392,7 @@ fn nameless_sfnt(ch: char) -> Vec<u8> {
 /// unregistering and deleting the file on drop.
 struct RegisteredTempFont {
     path: PathBuf,
-    url: CFRetained<CFURL>,
+    url: CfRef<CFURL>,
     registered: bool,
 }
 
@@ -403,16 +403,14 @@ impl RegisteredTempFont {
         let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
         let path = dir.join(format!("rune-text-nameless-{}-{id}.ttf", std::process::id()));
         std::fs::write(&path, bytes).expect("write temporary nameless font");
-        let url = CFURL::from_file_path(&path).expect("file URL for temporary nameless font");
+        let url = CFURL::from_file_system_representation(path.as_os_str().as_encoded_bytes(), false)
+            .expect("file URL for temporary nameless font");
         let registered = if register {
-            // SAFETY: `url` is a live file URL pointing to a valid `.ttf` file and `error` is null.
-            unsafe {
-                objc2_core_text::CTFontManagerRegisterFontsForURL(
-                    &url,
-                    objc2_core_text::CTFontManagerScope::Process,
-                    std::ptr::null_mut(),
-                )
-            }
+            rune_objc::core_text::register_fonts_for_url(
+                &url,
+                rune_objc::core_text::CTFontManagerScope::Process,
+            )
+            .is_ok()
         } else {
             false
         };
@@ -427,14 +425,10 @@ impl RegisteredTempFont {
 impl Drop for RegisteredTempFont {
     fn drop(&mut self) {
         if self.registered {
-            // SAFETY: `self.url` was registered in `Process` scope by `Self::create`; `error` is null.
-            unsafe {
-                objc2_core_text::CTFontManagerUnregisterFontsForURL(
-                    &self.url,
-                    objc2_core_text::CTFontManagerScope::Process,
-                    std::ptr::null_mut(),
-                );
-            }
+            drop(rune_objc::core_text::unregister_fonts_for_url(
+                &self.url,
+                rune_objc::core_text::CTFontManagerScope::Process,
+            ));
         }
         drop(std::fs::remove_file(&self.path));
     }
@@ -447,17 +441,15 @@ fn find_uncovered_bmp_chars(count: usize) -> Vec<char> {
         '\u{A930}', '\u{1C00}', '\u{AA00}', '\u{A800}', '\u{1A00}', '\u{1900}', '\u{1980}',
         '\u{1B05}', '\u{A840}', '\u{A882}', '\u{ABC0}', '\u{2AF9}',
     ];
-    // SAFETY: queries CoreText's system UI font for single BMP characters only.
-    let Some(base) =
-        (unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) })
-    else {
+    let Some(base) = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) else {
         return Vec::new();
     };
     let is_uncovered = |ch: char| {
         let text = CFString::from_str(ch.encode_utf8(&mut [0; 4]));
-        let range = CFRange { location: 0, length: text.length() };
-        // SAFETY: `base` is a live `CTFont` and `range` spans `text`.
-        let fallback = unsafe { CTFont::for_string_with_language(&base, &text, range, None) };
+        let range = CFRange::new(0, text.utf16_len() as CFIndex);
+        let Some(fallback) = base.for_string_with_language(&text, range, None) else {
+            return false;
+        };
         // SAFETY: `fallback` is a live `CTFont`.
         unsafe { font_family_name(&fallback) }.as_deref().is_some_and(is_last_resort)
     };
@@ -474,16 +466,13 @@ fn find_uncovered_bmp_chars(count: usize) -> Vec<char> {
 }
 
 /// Returns the first `CTFontDescriptor` contained in `url`.
-fn descriptor_from_url(url: &CFURL) -> CFRetained<CTFontDescriptor> {
+fn descriptor_from_url(url: &CFURL) -> CfRef<CTFontDescriptor> {
+    let descs =
+        create_font_descriptors_from_url(url).expect("descriptors from temporary nameless .ttf");
     // SAFETY: `url` points to a valid `.ttf` file; CoreText documents the returned array as
     // containing `CTFontDescriptor` items.
-    unsafe {
-        let descs: CFRetained<CFArray<CTFontDescriptor>> = CFRetained::cast_unchecked(
-            CTFontManagerCreateFontDescriptorsFromURL(url)
-                .expect("descriptors from temporary nameless .ttf"),
-        );
-        descs.get(0).expect("descriptor from temporary nameless .ttf")
-    }
+    unsafe { array_get_cf::<CTFontDescriptor>(&descs, 0, CTFontDescriptor::cf_type_id()) }
+        .expect("descriptor from temporary nameless .ttf")
 }
 
 /// A fallback font whose `name` table has zero records (`CTFontCopyFamilyName` returns `NULL`)
@@ -493,24 +482,24 @@ fn descriptor_from_url(url: &CFURL) -> CFRetained<CTFontDescriptor> {
 fn nameless_font_family_name_and_stand_in_do_not_panic() {
     let ch = '\u{E123}';
     let bytes = nameless_sfnt(ch);
-    let data = objc2_core_foundation::CFData::from_bytes(&bytes);
+    let data = rune_objc::CFData::from_bytes(&bytes);
+    let descs = rune_objc::core_text::create_font_descriptors_from_data(&data)
+        .expect("descriptors array from nameless SFNT bytes");
     // SAFETY: `data` is a live `CFData` containing a valid SFNT; the returned array holds
     // `CTFontDescriptor` items per CoreText documentation.
-    let data_font = unsafe {
-        let descs: CFRetained<CFArray<CTFontDescriptor>> = CFRetained::cast_unchecked(
-            objc2_core_text::CTFontManagerCreateFontDescriptorsFromData(&data),
-        );
-        let desc = descs.get(0).expect("descriptor from nameless SFNT bytes");
-        CTFont::with_font_descriptor(&desc, 12.0, std::ptr::null())
-    };
+    let desc =
+        unsafe { array_get_cf::<CTFontDescriptor>(&descs, 0, CTFontDescriptor::cf_type_id()) }
+            .expect("descriptor from nameless SFNT bytes");
+    let data_font =
+        CTFont::with_font_descriptor(&desc, 12.0, None).expect("font from nameless SFNT descriptor");
     // SAFETY: `data_font` is a live `CTFont`.
     assert_eq!(unsafe { font_family_name(&data_font) }, None);
     assert!(covers(&data_font, ch), "nameless in-memory font must cover {ch:?}");
 
     let temp = RegisteredTempFont::create(&bytes, false);
     let url_desc = descriptor_from_url(&temp.url);
-    // SAFETY: `url_desc` is a live `CTFontDescriptor` from `temp.url`.
-    let url_font = unsafe { CTFont::with_font_descriptor(&url_desc, 12.0, std::ptr::null()) };
+    let url_font =
+        CTFont::with_font_descriptor(&url_desc, 12.0, None).expect("font from nameless URL descriptor");
     // SAFETY: `url_font` is a live `CTFont`.
     assert_eq!(unsafe { font_family_name(&url_font) }, None);
     assert!(covers(&url_font, ch), "nameless URL-backed font must cover {ch:?}");
@@ -545,21 +534,22 @@ fn fallback_family_files_handles_process_registered_nameless_font() {
 
     let desc_a = descriptor_from_url(&temp_a.url);
     let desc_b = descriptor_from_url(&temp_b.url);
+    let ui = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)
+        .expect("macOS system UI font");
     // SAFETY: attaches live `CTFontDescriptor`s to a copy of the system UI base font's
     // `kCTFontCascadeListAttribute` so `CTFontCreateForStringWithLanguage` deterministically
     // resolves `ch_a` and `ch_b` onto the nameless fonts.
-    let base = unsafe {
-        let ui = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)
-            .expect("macOS system UI font");
-        let key: &CFString = kCTFontCascadeListAttribute;
-        let cascade = CFArray::from_objects(&[&*desc_a, &*desc_b]);
-        let attrs = CFDictionary::<CFString, CFType>::from_slices(&[key], &[cascade.as_ref()]);
-        ui.copy_with_attributes(
-            0.0,
-            std::ptr::null(),
-            Some(&CTFontDescriptor::with_attributes(attrs.as_opaque())),
-        )
+    let cascade_desc = unsafe {
+        let cascade = CFArray::from_ptrs(&[desc_a.as_type_ref(), desc_b.as_type_ref()]);
+        let attrs = CFDictionary::from_pairs(
+            &[kCTFontCascadeListAttribute.cast()],
+            &[cascade.as_type_ref()],
+        );
+        CTFontDescriptor::with_attributes(&attrs).expect("cascade descriptor")
     };
+    let base = ui
+        .copy_with_attributes(0.0, None, Some(&cascade_desc))
+        .expect("base font with custom cascade");
 
     let mut public_scans = 0usize;
     let mut queried_families: Vec<String> = Vec::new();

@@ -7,18 +7,17 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
-use objc2_core_foundation::{
-    CFAllocator, CFAllocatorContext, CFArray, CFData, CFIndex, CFRetained, CGFloat, CGPoint,
+use rune_objc::cf::CFAllocator;
+use rune_objc::core_graphics::{CGColorSpace, CGContext, CGImageAlphaInfo};
+use rune_objc::core_text::{
+    CTFont, CTFontDescriptor, CTFontOrientation, create_font_descriptors_from_data,
 };
-use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, kCGColorSpaceSRGB};
-use objc2_core_text::{
-    CTFont, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromData, CTFontOrientation,
-};
-use crate::fonts::blob::FontBlob as Blob;
+use rune_objc::{CFAllocatorContext, CFData, CFIndex, CGFloat, CGPoint, CfRef};
 use rune_svg::Placement;
+
+use crate::fonts::blob::FontBlob as Blob;
 
 /// The widest and tallest image drawn, in pixels, as for a COLR glyph: a larger glyph has none.
 const MAX_SIDE: usize = 1024;
@@ -30,7 +29,7 @@ const MARGIN: f64 = 1.0;
 /// alone: a font is made from it at the size of each glyph drawn. Core Text reads the bytes
 /// in place, so what a face adds to memory is what Core Text keeps for the font it parsed.
 pub(crate) struct Face {
-    descriptor: CFRetained<CTFontDescriptor>,
+    descriptor: CfRef<CTFontDescriptor>,
 }
 
 /// Takes a count on the `Arc<Blob>` behind `info` for the allocator being made.
@@ -52,7 +51,7 @@ unsafe extern "C-unwind" fn release_blob(info: *const c_void) {
 unsafe extern "C-unwind" fn leave_bytes(_bytes: *mut c_void, _info: *mut c_void) {}
 
 /// `blob`'s bytes as a `CFData` that points at them where they are.
-fn font_data(blob: &Blob) -> Option<CFRetained<CFData>> {
+fn font_data(blob: &Blob) -> Option<CfRef<CFData>> {
     let bytes: &[u8] = blob.as_ref();
     let length = CFIndex::try_from(bytes.len()).ok().filter(|&length| length > 0)?;
     let info = Arc::into_raw(Arc::new(blob.clone()));
@@ -77,10 +76,10 @@ fn font_data(blob: &Blob) -> Option<CFRetained<CFData>> {
     // `Sync`). The count `Arc::into_raw` took is given back here, whether or not the
     // allocator was made; `context` is read during the call only.
     unsafe {
-        let deallocator = CFAllocator::new(None, &mut context);
+        let deallocator = CFAllocator::create(None, &mut context);
         drop(Arc::from_raw(info));
         let deallocator = deallocator?;
-        CFData::with_bytes_no_copy(None, bytes.as_ptr(), length, Some(&*deallocator))
+        CFData::from_bytes_no_copy(None, bytes.as_ptr(), length, Some(&deallocator))
     }
 }
 
@@ -88,16 +87,15 @@ impl Face {
     /// Face `index` of the font file in `blob`, or `None` when Core Text finds no such face in it.
     pub(super) fn open(blob: &Blob, index: u32) -> Option<Face> {
         let data = font_data(blob)?;
-        // SAFETY: `data` is a live `CFData`, which Core Text keeps for as long as a descriptor
-        // or font made from it reads the bytes. What comes back is an array of font
-        // descriptors, as Core Text documents it: an empty one for data it can't read, never
-        // NULL, which the binding would panic on.
-        //
         // The descriptor at `index` is taken as the file's face `index`. Core Text doesn't
         // document the array's order; this assumes it is the order of the faces in the file.
-        let descriptors: CFRetained<CFArray<CTFontDescriptor>> =
-            unsafe { CFRetained::cast_unchecked(CTFontManagerCreateFontDescriptorsFromData(&data)) };
-        Some(Face { descriptor: descriptors.get(index as usize)? })
+        let descriptors = create_font_descriptors_from_data(&data)?;
+        let raw = descriptors.get_raw(index as usize)?;
+        // SAFETY: `data` is a live `CFData`, which Core Text keeps for as long as a descriptor
+        // or font made from it reads the bytes. Core Text documents the returned array as
+        // holding `CTFontDescriptor` elements; `CFArrayGetValueAtIndex` follows the Get Rule.
+        let descriptor = unsafe { CfRef::from_get_rule(raw.cast::<CTFontDescriptor>()) }?;
+        Some(Face { descriptor })
     }
 }
 
@@ -107,20 +105,8 @@ pub(super) fn rasterize_rgba(face: &Face, glyph: u16, size: f32) -> Option<(Vec<
     if !size.is_finite() || size <= 0.0 {
         return None;
     }
-    // SAFETY: a font made from a live descriptor, with no matrix; one glyph id is read from
-    // `glyph`, and a null pointer asks for the overall bounds alone. Core Text documents that
-    // it always answers a descriptor with a font, a fallback one when nothing matches, never
-    // NULL, which the binding would panic on.
-    let (font, bounds) = unsafe {
-        let font = CTFont::with_font_descriptor(&face.descriptor, size as CGFloat, std::ptr::null());
-        let bounds = font.bounding_rects_for_glyphs(
-            CTFontOrientation::Default,
-            NonNull::from(&glyph),
-            std::ptr::null_mut(),
-            1,
-        );
-        (font, bounds)
-    };
+    let font = CTFont::with_font_descriptor(&face.descriptor, size as CGFloat, None)?;
+    let bounds = font.bounding_rects_for_glyphs(CTFontOrientation::Default, &[glyph], None);
     if !(bounds.origin.x.is_finite()
         && bounds.origin.y.is_finite()
         && bounds.size.width.is_finite()
@@ -142,25 +128,24 @@ pub(super) fn rasterize_rgba(face: &Face, glyph: u16, size: f32) -> Option<(Vec<
         return None;
     }
     let mut data = vec![0u8; w * h * 4];
-    // SAFETY: `kCGColorSpaceSRGB` is a constant string of Core Graphics.
-    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
-    // SAFETY: `data` is `h` rows of `w` four-byte pixels, the layout the context is told of,
-    // and outlives the context, which is released before `data` is read. One glyph id and
-    // one position are read from `glyph` and `at`.
-    unsafe {
-        let context = CGBitmapContextCreate(
+    let space = CGColorSpace::srgb()?;
+    // SAFETY: `data` is `h` rows of `w` four-byte pixels, matching the bitmap layout passed to
+    // `CGContext::new_bitmap`, and `context` is dropped before `data` is read or unpremultiplied.
+    let context = unsafe {
+        CGContext::new_bitmap(
             data.as_mut_ptr().cast(),
             w,
             h,
             8,
             w * 4,
-            Some(&*space),
+            Some(&space),
             CGImageAlphaInfo::PremultipliedLast.0,
-        )?;
-        // The pen, in the bitmap's own coordinates: its origin is the bottom-left pixel, y up.
-        let at = CGPoint::new(-x0, -y0);
-        font.draw_glyphs(NonNull::from(&glyph), NonNull::from(&at), 1, &context);
-    }
+        )
+    }?;
+    // The pen, in the bitmap's own coordinates: its origin is the bottom-left pixel, y up.
+    let at = CGPoint::new(-x0, -y0);
+    font.draw_glyphs(&[glyph], &[at], &context);
+    drop(context);
     super::unpremultiply_rgba(&mut data);
     // The bitmap's first row in memory is its top one, `h` pixels above its bottom edge at `y0`.
     Some((data, Placement { left: x0 as i32, top: y1 as i32, width: w as u32, height: h as u32 }))

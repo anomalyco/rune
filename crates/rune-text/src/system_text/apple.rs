@@ -6,16 +6,15 @@
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use core::ptr::{self, NonNull};
-
-use objc2_core_foundation::{
-    CFArray, CFAttributedString, CFDictionary, CFIndex, CFNumber, CFRange, CFRetained, CFString,
-    CFType, CGFloat, CGPoint, CGSize,
-};
-use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo};
-use objc2_core_text::{
+use rune_objc::cf::CFGetTypeID;
+use rune_objc::core_graphics::{CGColorSpace, CGContext, CGImageAlphaInfo};
+use rune_objc::core_text::{
     CTFont, CTFontDescriptor, CTFontOrientation, CTFontSymbolicTraits, CTFontUIFontType, CTLine,
     CTRun, CTTypesetter, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
+};
+use rune_objc::{
+    CFAttributedString, CFDictionary, CFIndex, CFNumber, CFRange, CFString, CGFloat, CGPoint,
+    CGSize, CfRef,
 };
 
 use super::{
@@ -35,7 +34,7 @@ struct ResolvedKey {
 }
 
 pub(super) struct AppleEngine {
-    faces: Vec<CFRetained<CTFont>>,
+    faces: Vec<CfRef<CTFont>>,
     resolved: Vec<(ResolvedKey, u32)>,
     glyph_scratch: Vec<u16>,
     pos_scratch: Vec<CGPoint>,
@@ -66,9 +65,8 @@ impl AppleEngine {
         let base_font = self.faces.get(base_font_id as usize)?.clone();
 
         if text.is_empty() {
-            // SAFETY: `base_font` is a live `CTFont`.
             let (ascent, descent, leading) =
-                unsafe { (base_font.ascent(), base_font.descent(), base_font.leading()) };
+                (base_font.ascent(), base_font.descent(), base_font.leading());
             let ascent = (ascent as f32).max(0.0);
             let descent = (descent as f32).max(0.0);
             let line_height = (ascent + descent + (leading as f32).max(0.0)).max(style.size_px);
@@ -86,18 +84,20 @@ impl AppleEngine {
         let utf16_len = utf16_to_utf8.len().saturating_sub(1);
         let utf16_len_cf = CFIndex::try_from(utf16_len).ok()?;
 
-        // SAFETY: `kCTFontAttributeName` is a read-only CoreText static string.
-        let font_key: &CFString = unsafe { kCTFontAttributeName };
-        let attrs = CFDictionary::<CFString, CTFont>::from_slices(&[font_key], &[base_font.as_ref()]);
         let cf_text = CFString::from_str(text);
-        // SAFETY: `cf_text` and `attrs` are live CoreFoundation objects.
-        let attr_str = unsafe { CFAttributedString::new(None, Some(&cf_text), Some(attrs.as_opaque())) }?;
+        // SAFETY: `kCTFontAttributeName` is a read-only CoreText static `CFStringRef`, and
+        // `base_font` and `cf_text` are live CoreFoundation objects.
+        let (attrs, attr_str) = unsafe {
+            let attrs =
+                CFDictionary::from_pairs(&[kCTFontAttributeName.cast()], &[base_font.as_type_ref()]);
+            let attr_str = CFAttributedString::create(&cf_text, Some(&attrs))?;
+            (attrs, attr_str)
+        };
 
-        let mut ct_lines: Vec<(CFRetained<CTLine>, usize)> = Vec::new();
+        let mut ct_lines: Vec<(CfRef<CTLine>, usize)> = Vec::new();
         if let Some(mw) = max_width {
             let utf16: Vec<u16> = text.encode_utf16().collect();
-            // SAFETY: `attr_str` is a live `CFAttributedString`.
-            let typesetter = unsafe { CTTypesetter::with_attributed_string(&attr_str) };
+            let typesetter = CTTypesetter::with_attributed_string(&attr_str)?;
             let mut start: CFIndex = 0;
             while start < utf16_len_cf {
                 // SAFETY: `typesetter` is live and `start` is within `0..utf16_len_cf`.
@@ -107,22 +107,18 @@ impl AppleEngine {
                     break;
                 }
                 // SAFETY: `CFRange { location: start, length: step }` stays within `attr_str`.
-                let line = unsafe { typesetter.line(CFRange::new(start, step)) };
+                let line = unsafe { typesetter.line(CFRange::new(start, step)) }?;
                 ct_lines.push((line, start as usize));
                 start += step;
             }
             if text.ends_with('\n') {
                 let empty_cf = CFString::from_str("");
                 // SAFETY: `empty_cf` and `attrs` are live CoreFoundation objects.
-                let empty_attr = unsafe {
-                    CFAttributedString::new(None, Some(&empty_cf), Some(attrs.as_opaque()))
-                }?;
-                // SAFETY: `empty_attr` is a live `CFAttributedString`.
-                ct_lines.push((unsafe { CTLine::with_attributed_string(&empty_attr) }, utf16_len));
+                let empty_attr = unsafe { CFAttributedString::create(&empty_cf, Some(&attrs)) }?;
+                ct_lines.push((CTLine::with_attributed_string(&empty_attr)?, utf16_len));
             }
         } else if !text.contains('\n') {
-            // SAFETY: `attr_str` is a live `CFAttributedString`.
-            let line = unsafe { CTLine::with_attributed_string(&attr_str) };
+            let line = CTLine::with_attributed_string(&attr_str)?;
             ct_lines.push((line, 0));
         } else {
             let mut utf16_start = 0usize;
@@ -130,10 +126,8 @@ impl AppleEngine {
                 let part_u16: usize = part.chars().map(char::len_utf16).sum();
                 let part_cf = CFString::from_str(part);
                 // SAFETY: `part_cf` and `attrs` are live CoreFoundation objects.
-                let part_attr =
-                    unsafe { CFAttributedString::new(None, Some(&part_cf), Some(attrs.as_opaque())) }?;
-                // SAFETY: `part_attr` is a live `CFAttributedString`.
-                let line = unsafe { CTLine::with_attributed_string(&part_attr) };
+                let part_attr = unsafe { CFAttributedString::create(&part_cf, Some(&attrs)) }?;
+                let line = CTLine::with_attributed_string(&part_attr)?;
                 ct_lines.push((line, utf16_start));
                 utf16_start = utf16_start.saturating_add(part_u16).saturating_add(1);
             }
@@ -145,65 +139,66 @@ impl AppleEngine {
             let mut ascent: CGFloat = 0.0;
             let mut descent: CGFloat = 0.0;
             let mut leading: CGFloat = 0.0;
-            // SAFETY: `line` is live and metric out pointers are writable.
-            let width = unsafe { line.typographic_bounds(&mut ascent, &mut descent, &mut leading) };
+            let width =
+                line.typographic_bounds(Some(&mut ascent), Some(&mut descent), Some(&mut leading));
             let ascent = (ascent as f32).max(0.0);
             let descent = (descent as f32).max(0.0);
             let line_height = (ascent + descent + (leading as f32).max(0.0)).max(style.size_px);
             let baseline_y = y_cursor + ascent;
 
-            // SAFETY: `CTLine::glyph_runs` returns a `CFArray` containing `CTRun` elements.
-            let runs: CFRetained<CFArray<CTRun>> =
-                unsafe { CFRetained::cast_unchecked(line.glyph_runs()) };
             let mut glyphs = Vec::new();
-            for run_idx in 0..runs.len() {
-                let Some(run) = runs.get(run_idx) else { continue };
-                // SAFETY: `run` is a live `CTRun`.
-                let count_cf = unsafe { run.glyph_count() };
-                if count_cf <= 0 {
-                    continue;
-                }
-                let count = count_cf as usize;
-                let range = CFRange::new(0, count_cf);
+            if let Some(runs) = line.glyph_runs() {
+                let run_ty = CTRun::cf_type_id();
+                for run_idx in 0..runs.len() {
+                    let Some(run_raw) = runs.get_raw(run_idx).filter(|p| !p.is_null()) else {
+                        continue;
+                    };
+                    // SAFETY: `CTLineGetGlyphRuns` returns `CTRun` objects kept alive by `runs`,
+                    // and `CFGetTypeID` verifies the element type before borrowing as `&CTRun`.
+                    let run = unsafe {
+                        if CFGetTypeID(run_raw) != run_ty {
+                            continue;
+                        }
+                        &*run_raw.cast::<CTRun>()
+                    };
+                    let count_cf = run.glyph_count();
+                    if count_cf <= 0 {
+                        continue;
+                    }
+                    let count = count_cf as usize;
+                    let range = CFRange::new(0, count_cf);
 
-                let run_font = run_font_or_default(&run, &base_font);
-                // SAFETY: `run_font` is a live `CTFont`.
-                let raw_em = unsafe { run_font.size() } as f32;
-                let run_em_size = if is_valid_size(raw_em) { raw_em } else { style.size_px };
-                let run_font_id = self.intern_font(run_font)?;
+                    let run_font = run_font_or_default(run, &base_font);
+                    let raw_em = run_font.size() as f32;
+                    let run_em_size = if is_valid_size(raw_em) { raw_em } else { style.size_px };
+                    let run_font_id = self.intern_font(run_font)?;
 
-                self.glyph_scratch.resize(count, 0);
-                self.pos_scratch.resize(count, CGPoint::ZERO);
-                self.adv_scratch.resize(count, CGSize::ZERO);
-                self.idx_scratch.resize(count, 0);
+                    self.glyph_scratch.resize(count, 0);
+                    self.pos_scratch.resize(count, CGPoint::default());
+                    self.adv_scratch.resize(count, CGSize::default());
+                    self.idx_scratch.resize(count, 0);
 
-                let g_ptr = NonNull::new(self.glyph_scratch.as_mut_ptr())?;
-                let p_ptr = NonNull::new(self.pos_scratch.as_mut_ptr())?;
-                let a_ptr = NonNull::new(self.adv_scratch.as_mut_ptr())?;
-                let i_ptr = NonNull::new(self.idx_scratch.as_mut_ptr())?;
-                // SAFETY: All four scratch buffers hold `count` writable elements matching `range`.
-                unsafe {
-                    run.glyphs(range, g_ptr);
-                    run.positions(range, p_ptr);
-                    run.advances(range, a_ptr);
-                    run.string_indices(range, i_ptr);
-                }
+                    run.glyphs(range, &mut self.glyph_scratch);
+                    run.positions(range, &mut self.pos_scratch);
+                    run.advances(range, &mut self.adv_scratch);
+                    run.string_indices(range, &mut self.idx_scratch);
 
-                let last_byte = utf16_to_utf8.last().copied().unwrap_or(0);
-                let is_split = max_width.is_none() && text.contains('\n');
-                for k in 0..count {
-                    let raw_idx = self.idx_scratch[k].max(0) as usize;
-                    let u16_idx = if is_split { line_u16_base.saturating_add(raw_idx) } else { raw_idx };
-                    let cluster = utf16_to_utf8.get(u16_idx).copied().unwrap_or(last_byte);
-                    glyphs.push(GlyphPlacement {
-                        font_id: run_font_id,
-                        glyph_id: self.glyph_scratch[k],
-                        x: self.pos_scratch[k].x as f32,
-                        y: baseline_y - self.pos_scratch[k].y as f32,
-                        advance: (self.adv_scratch[k].width as f32).max(0.0),
-                        em_size: run_em_size,
-                        cluster,
-                    });
+                    let last_byte = utf16_to_utf8.last().copied().unwrap_or(0);
+                    let is_split = max_width.is_none() && text.contains('\n');
+                    for k in 0..count {
+                        let raw_idx = self.idx_scratch[k].max(0) as usize;
+                        let u16_idx = if is_split { line_u16_base.saturating_add(raw_idx) } else { raw_idx };
+                        let cluster = utf16_to_utf8.get(u16_idx).copied().unwrap_or(last_byte);
+                        glyphs.push(GlyphPlacement {
+                            font_id: run_font_id,
+                            glyph_id: self.glyph_scratch[k],
+                            x: self.pos_scratch[k].x as f32,
+                            y: baseline_y - self.pos_scratch[k].y as f32,
+                            advance: (self.adv_scratch[k].width as f32).max(0.0),
+                            em_size: run_em_size,
+                            cluster,
+                        });
+                    }
                 }
             }
 
@@ -227,23 +222,13 @@ impl AppleEngine {
         size_px: f32,
     ) -> Option<GlyphMask> {
         let cached = self.faces.get(font_id as usize)?.clone();
-        // SAFETY: `cached` is a live `CTFont`.
-        let font = if ((unsafe { cached.size() }) as f32 - size_px).abs() > 1e-3 {
-            // SAFETY: `cached` is live; passing null matrix and attributes rescales the face.
-            unsafe { cached.copy_with_attributes(f64::from(size_px), ptr::null(), None) }
+        let font = if (cached.size() as f32 - size_px).abs() > 1e-3 {
+            cached.copy_with_attributes(f64::from(size_px), None, None)?
         } else {
             cached
         };
 
-        // SAFETY: `font` is live and `glyph_id` is a single readable `CGGlyph`.
-        let bounds = unsafe {
-            font.bounding_rects_for_glyphs(
-                CTFontOrientation::Default,
-                NonNull::from(&glyph_id),
-                ptr::null_mut(),
-                1,
-            )
-        };
+        let bounds = font.bounding_rects_for_glyphs(CTFontOrientation::Default, &[glyph_id], None);
         if !(bounds.origin.x.is_finite()
             && bounds.origin.y.is_finite()
             && bounds.size.width.is_finite()
@@ -266,9 +251,10 @@ impl AppleEngine {
 
         let mut pixels = vec![0u8; w.checked_mul(h)?];
         let space = CGColorSpace::new_device_gray()?;
-        // SAFETY: `pixels` holds `h` rows of `w` 8-bit gray samples and outlives `context`.
-        unsafe {
-            let context = CGBitmapContextCreate(
+        // SAFETY: `pixels` holds `h` rows of `w` 8-bit gray samples and `context` is dropped before
+        // `pixels` is returned.
+        let context = unsafe {
+            CGContext::new_bitmap(
                 pixels.as_mut_ptr().cast(),
                 w,
                 h,
@@ -276,14 +262,15 @@ impl AppleEngine {
                 w,
                 Some(&space),
                 CGImageAlphaInfo::None.0,
-            )?;
-            CGContext::set_should_antialias(Some(&context), true);
-            CGContext::set_allows_font_smoothing(Some(&context), true);
-            CGContext::set_should_smooth_fonts(Some(&context), true);
-            CGContext::set_gray_fill_color(Some(&context), 1.0, 1.0);
-            let at = CGPoint::new(-x0, -y0);
-            font.draw_glyphs(NonNull::from(&glyph_id), NonNull::from(&at), 1, &context);
-        }
+            )
+        }?;
+        context.set_should_antialias(true);
+        context.set_allows_font_smoothing(true);
+        context.set_should_smooth_fonts(true);
+        context.set_gray_fill_color(1.0, 1.0);
+        let at = CGPoint::new(-x0, -y0);
+        font.draw_glyphs(&[glyph_id], &[at], &context);
+        drop(context);
 
         Some(GlyphMask {
             width: w as u32,
@@ -328,47 +315,39 @@ impl AppleEngine {
 
         let size = f64::from(style.size_px);
         let mut font = match kind {
-            // SAFETY: CoreText UI font creation with `None` locale uses the default UI language.
-            0 => unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, size, None) }?,
-            // SAFETY: Same as above for the user fixed-pitch UI font.
-            1 => unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::UserFixedPitch, size, None) }?,
+            0 => CTFont::new_ui_font_for_language(CTFontUIFontType::System, size, None)?,
+            1 => CTFont::new_ui_font_for_language(CTFontUIFontType::UserFixedPitch, size, None)?,
             _ => {
                 let cf_name = CFString::from_str(name);
-                // SAFETY: `cf_name` is a live `CFString`; null matrix uses identity.
-                unsafe { CTFont::with_name(&cf_name, size, ptr::null()) }
+                CTFont::with_name(&cf_name, size, None)?
             }
         };
 
         if weight != 400 {
             let ct_weight = css_weight_to_ct(weight);
-            let num = CFNumber::new_cgfloat(ct_weight);
-            // SAFETY: `kCTFontWeightTrait` and `kCTFontTraitsAttribute` are static CFStrings.
-            let traits = unsafe {
-                CFDictionary::<CFString, CFNumber>::from_slices(&[kCTFontWeightTrait], &[num.as_ref()])
+            let num = CFNumber::from_cgfloat(ct_weight);
+            // SAFETY: `kCTFontWeightTrait` and `kCTFontTraitsAttribute` are static `CFStringRef`s,
+            // and `num` and `traits` are live CoreFoundation objects matching CoreText's descriptor
+            // attribute schema.
+            let desc = unsafe {
+                let traits =
+                    CFDictionary::from_pairs(&[kCTFontWeightTrait.cast()], &[num.as_type_ref()]);
+                let attrs = CFDictionary::from_pairs(
+                    &[kCTFontTraitsAttribute.cast()],
+                    &[traits.as_type_ref()],
+                );
+                CTFontDescriptor::with_attributes(&attrs)?
             };
-            // SAFETY: `kCTFontTraitsAttribute` is a static CFString and `traits` is valid.
-            let attrs = unsafe {
-                CFDictionary::<CFString, CFDictionary>::from_slices(
-                    &[kCTFontTraitsAttribute],
-                    &[traits.as_opaque()],
-                )
-            };
-            // SAFETY: `attrs` is a valid CoreText descriptor attribute dictionary.
-            let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_opaque()) };
-            // SAFETY: `font` and `desc` are live.
-            font = unsafe { font.copy_with_attributes(size, ptr::null(), Some(&desc)) };
+            font = font.copy_with_attributes(size, None, Some(&desc))?;
         }
 
         if style.italic {
-            // SAFETY: `font` is a live `CTFont`.
-            if let Some(italic_font) = unsafe {
-                font.copy_with_symbolic_traits(
-                    size,
-                    ptr::null(),
-                    CTFontSymbolicTraits::TraitItalic,
-                    CTFontSymbolicTraits::TraitItalic,
-                )
-            } {
+            if let Some(italic_font) = font.copy_with_symbolic_traits(
+                size,
+                None,
+                CTFontSymbolicTraits::TraitItalic,
+                CTFontSymbolicTraits::TraitItalic,
+            ) {
                 font = italic_font;
             }
         }
@@ -381,9 +360,9 @@ impl AppleEngine {
         Some(id)
     }
 
-    fn intern_font(&mut self, font: CFRetained<CTFont>) -> Option<u32> {
-        let needle = CFRetained::as_ptr(&font);
-        if let Some(pos) = self.faces.iter().position(|f| CFRetained::as_ptr(f) == needle) {
+    fn intern_font(&mut self, font: CfRef<CTFont>) -> Option<u32> {
+        let needle = font.as_ptr();
+        if let Some(pos) = self.faces.iter().position(|f| f.as_ptr() == needle) {
             return u32::try_from(pos).ok();
         }
         if self.faces.len() >= MAX_CACHED_FACES {
@@ -395,16 +374,24 @@ impl AppleEngine {
     }
 }
 
-fn run_font_or_default(run: &CTRun, fallback: &CFRetained<CTFont>) -> CFRetained<CTFont> {
-    // SAFETY: `CTRun::attributes` returns a `CFDictionary` keyed by `CFString`.
-    let attrs: CFRetained<CFDictionary<CFString, CFType>> =
-        unsafe { CFRetained::cast_unchecked(run.attributes()) };
-    // SAFETY: `kCTFontAttributeName` is a read-only CoreText static string.
-    let key: &CFString = unsafe { kCTFontAttributeName };
-    attrs
-        .get(key)
-        .and_then(|v| v.downcast::<CTFont>().ok())
-        .unwrap_or_else(|| fallback.clone())
+fn run_font_or_default(run: &CTRun, fallback: &CfRef<CTFont>) -> CfRef<CTFont> {
+    let Some(attrs) = run.attributes() else {
+        return fallback.clone();
+    };
+    // SAFETY: `kCTFontAttributeName` is a read-only CoreText static `CFStringRef`, and
+    // `CTRunGetAttributes` stores valid CoreFoundation values.
+    let raw = unsafe { attrs.get_raw(kCTFontAttributeName.cast()) }.filter(|p| !p.is_null());
+    if let Some(raw) = raw {
+        // SAFETY: `raw` is a non-null CoreFoundation object stored in `attrs`.
+        let is_font = unsafe { CFGetTypeID(raw) } == CTFont::cf_type_id();
+        if is_font {
+            // SAFETY: `raw` matched `CTFont::cf_type_id()` and follows the Get Rule.
+            if let Some(font) = unsafe { CfRef::from_get_rule(raw.cast::<CTFont>()) } {
+                return font;
+            }
+        }
+    }
+    fallback.clone()
 }
 
 fn css_weight_to_ct(weight: u16) -> f64 {

@@ -154,10 +154,10 @@ fn system_font_advances_match_core_text_at_every_scale() {
 
 /// AppKit's `monospacedSystemFont(ofSize:weight:)`, autoreleased.
 fn monospaced_system_font(size: f32, weight: f64) -> Ref {
-    let font: *mut objc2::runtime::AnyObject =
+    let font: *mut rune_objc::AnyObject =
         // SAFETY: `+[NSFont monospacedSystemFontOfSize:weight:]` takes two `CGFloat` (`f64`)
         // arguments and returns an autoreleased `NSFont*` (toll-free bridged to `CTFontRef`).
-        unsafe { objc2::msg_send![objc2::class!(NSFont), monospacedSystemFontOfSize: size as f64, weight: weight] };
+        unsafe { rune_objc::msg_send![rune_objc::class!(NSFont), monospacedSystemFontOfSize: size as f64, weight: weight] };
     font as Ref
 }
 

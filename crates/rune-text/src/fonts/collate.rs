@@ -83,23 +83,56 @@ fn collate(a: &str, b: &str) -> Ordering {
 #[allow(unsafe_code)]
 fn collate(a: &str, b: &str) -> Ordering {
     use std::cell::RefCell;
+    use std::ptr;
 
-    use objc2_core_foundation::{CFLocale, CFRange, CFRetained, CFString, CFStringCompareFlags};
+    use rune_objc::cf::{CFAllocatorRef, CFStringRef, CFTypeRef};
+    use rune_objc::{CFIndex, CFOptionFlags, CFRange, CFString, CFType, CfRef};
+
+    const COMPARE_CASE_INSENSITIVE: CFOptionFlags = 1;
+    const COMPARE_LOCALIZED: CFOptionFlags = 32;
+    const COMPARE_NUMERICALLY: CFOptionFlags = 64;
+    const COMPARE_WIDTH_INSENSITIVE: CFOptionFlags = 256;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C-unwind" {
+        fn CFLocaleCreate(allocator: CFAllocatorRef, locale_identifier: CFStringRef) -> CFTypeRef;
+        fn CFStringCompareWithOptionsAndLocale(
+            the_string1: CFStringRef,
+            the_string2: CFStringRef,
+            range_to_compare: CFRange,
+            compare_options: CFOptionFlags,
+            locale: CFTypeRef,
+        ) -> CFIndex;
+    }
 
     thread_local! {
-        static LOCALE: RefCell<(u64, Option<CFRetained<CFLocale>>)> = const { RefCell::new((u64::MAX, None)) };
+        static LOCALE: RefCell<(u64, Option<CfRef<CFType>>)> = const { RefCell::new((u64::MAX, None)) };
     }
     let (x, y) = (CFString::from_str(a), CFString::from_str(b));
-    let flags = CFStringCompareFlags::CompareCaseInsensitive | CFStringCompareFlags::CompareNumerically | CFStringCompareFlags::CompareLocalized | CFStringCompareFlags::CompareWidthInsensitive;
+    let flags = COMPARE_CASE_INSENSITIVE
+        | COMPARE_NUMERICALLY
+        | COMPARE_LOCALIZED
+        | COMPARE_WIDTH_INSENSITIVE;
     LOCALE.with_borrow_mut(|(epoch, locale)| {
         let now = super::language::epoch();
         if *epoch != now {
             *epoch = now;
-            *locale = super::language::chosen_tag().and_then(|tag| CFLocale::new(None, Some(&CFString::from_str(&tag))));
+            *locale = super::language::chosen_tag().and_then(|tag| {
+                let id = CFString::from_str(&tag);
+                // SAFETY: null selects the default allocator, `id` is a live `CFString`, and
+                // `CFLocaleCreate` returns null or a `+1` retained `CFLocale` (`CFType`) per the
+                // Create Rule.
+                unsafe { CfRef::from_create_rule(CFLocaleCreate(ptr::null(), id.as_ptr()).cast::<CFType>()) }
+            });
         }
-        // SAFETY: both strings are live CFStrings, the range covers all of the first.
-        let result = unsafe { x.compare_with_options_and_locale(Some(&y), CFRange { location: 0, length: x.length() }, flags, locale.as_deref()) };
-        result.0.cmp(&0)
+        let range = CFRange::new(0, x.utf16_len() as CFIndex);
+        let locale_ptr = locale.as_ref().map_or(ptr::null(), CfRef::as_type_ref);
+        // SAFETY: both strings are live `CFString`s, `range` covers all of `x`, and `locale_ptr`
+        // is either null (system default locale) or a live `CFLocaleRef`.
+        let result = unsafe {
+            CFStringCompareWithOptionsAndLocale(x.as_ptr(), y.as_ptr(), range, flags, locale_ptr)
+        };
+        result.cmp(&0)
     })
 }
 
