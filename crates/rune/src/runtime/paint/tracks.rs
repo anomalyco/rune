@@ -121,7 +121,7 @@ impl Finder {
                                 .filter(|sp| sp.len > 0)
                                 .map(|sp| (sp.old_start.min(n_old), sp.old_start.saturating_add(sp.len).min(n_old)))
                                 .collect();
-                            ranges.sort_unstable_by_key(|&(s, _)| s);
+                            rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| a.0 < b.0);
                             let mut cur = 0usize;
                             for (s, e) in ranges {
                                 for idx in cur..s {

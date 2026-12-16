@@ -406,7 +406,9 @@ impl RuntimeCore {
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
         // Apply highest instance offset first so earlier `abs_start..abs_end` and
         // `base_start..base_end` spans stay valid even under `last_build_tree_order`.
-        patches.sort_unstable_by_key(|p| std::cmp::Reverse((p.painted, p.abs_start, p.node_idx)));
+        rune_core::sort::small_sort_unstable_by(&mut patches, |a, b| {
+            (b.painted, b.abs_start, b.node_idx) < (a.painted, a.abs_start, a.node_idx)
+        });
         let mut any_active = false;
         let mut any_delta = false;
         let mut any_neg_delta = false;

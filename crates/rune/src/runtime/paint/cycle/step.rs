@@ -80,7 +80,7 @@ impl RuntimeCore {
         for s in &c.dot_cycles {
             s.push_indices(&mut out);
         }
-        out.sort_unstable();
+        rune_core::sort::sort_u32(&mut out);
         out.dedup();
         (c.paint, out)
     }
@@ -343,7 +343,7 @@ impl RuntimeCore {
         if rewind_active {
             self.record_loop_rewind(&opacity_plan);
         }
-        patched.sort_unstable();
+        rune_core::sort::sort_u32(patched);
         patched.dedup();
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
@@ -791,7 +791,7 @@ impl RuntimeCore {
                 c.track_slots[idx].push_rewind_nodes(&self.tree.nodes, &mut changed);
             }
         }
-        changed.sort_unstable();
+        rune_core::sort::sort_usize(&mut changed);
         changed.dedup();
         self.motion.record_rewind_slot_deltas(self.clock, self.viewport, &self.tree.nodes, &self.paint, &changed, &mut deltas);
         self.paint.keep.cycles.rewind_changed = changed;

@@ -90,7 +90,7 @@ impl PaintState {
                 // Reuse `order_lifted` (cleared immediately below) for descending non-default indices.
                 self.order_lifted.clear();
                 self.order_lifted.extend(self.order_ranks.iter().map(|&(_, i)| i));
-                self.order_ranks.sort_unstable();
+                rune_core::sort::small_sort_unstable_by(&mut self.order_ranks, |a, b| a < b);
                 let split = self.order_ranks.partition_point(|&(r, _)| r < (0, 0));
                 for &(_, i) in self.order_ranks[split..].iter().rev() {
                     prepend(&mut self.order_first, &mut self.order_next, i as usize);
@@ -128,7 +128,7 @@ impl PaintState {
         if tree.has_raise {
             self.order_lifted.extend((0..n).filter(|&i| tree.nodes[i].vis_flags.raise()).map(|i| i as u32));
         }
-        self.order_lifted.sort_unstable();
+        rune_core::sort::sort_u32(&mut self.order_lifted);
         self.order_lifted.dedup();
         self.lifted_anchors.clear();
         self.order_lifted_pos.clear();
@@ -242,8 +242,10 @@ impl PaintState {
                 let lifted_pos = &self.order_lifted_pos;
                 self.order_lifted.clear();
                 self.order_lifted.extend((0..n).filter(|&i| lifted_pos[i] != 0).map(|i| i as u32));
-                self.order_lifted.sort_unstable_by_key(|&i| lifted_pos[i as usize]);
-                self.lifted_anchors.sort_unstable();
+                rune_core::sort::small_sort_unstable_by(&mut self.order_lifted, |&a, &b| {
+                    lifted_pos[a as usize] < lifted_pos[b as usize]
+                });
+                rune_core::sort::sort_u32(&mut self.lifted_anchors);
                 self.lifted_anchors.dedup();
             }
         }
@@ -345,7 +347,7 @@ fn place_exit_slots(
     if placed.is_empty() {
         return;
     }
-    placed.sort_unstable_by_key(|&(e, _)| e);
+    rune_core::sort::sort_u32_pairs(&mut placed);
     if placed.len() <= 8 {
         for (e, s) in placed {
             let parent = tree.nodes[e as usize].parent().map_or(0, |p| p + 1);

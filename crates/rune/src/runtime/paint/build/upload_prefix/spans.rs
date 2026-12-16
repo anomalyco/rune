@@ -163,7 +163,9 @@ pub(super) fn merge_clean_span(
     if count < MAX_INTERIOR_CLEAN_SPANS {
         spans[count] = span;
         *span_count = (count + 1) as u8;
-        spans[..*span_count as usize].sort_unstable_by_key(|s| s.start);
+        rune_core::sort::small_sort_unstable_by(&mut spans[..*span_count as usize], |a, b| {
+            a.start < b.start
+        });
         *prefix_has_layers |= has_layers;
         return;
     }
@@ -177,7 +179,7 @@ pub(super) fn merge_clean_span(
     }
     if span.len() > min_len {
         spans[min_idx] = span;
-        spans.sort_unstable_by_key(|s| s.start);
+        rune_core::sort::small_sort_unstable_by(spans.as_mut_slice(), |a, b| a.start < b.start);
         *prefix_has_layers |= has_layers;
     }
 }
@@ -640,7 +642,9 @@ impl RuntimeCore {
         }
 
         flush_open_span(&mut open, &mut best, &mut best_len);
-        best[..best_len].sort_unstable_by_key(|&(sp, _)| sp.start);
+        rune_core::sort::small_sort_unstable_by(&mut best[..best_len], |a, b| {
+            a.0.start < b.0.start
+        });
         let mut any_layers = false;
         for (idx, &(sp, has_layers)) in best[..best_len].iter().enumerate() {
             out_spans[idx] = sp;
