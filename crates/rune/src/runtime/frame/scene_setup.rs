@@ -59,7 +59,7 @@ thread_local! {
 
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
-    /// Scoped buffer for [`scene_window`] calls. `None` outside any [`with_scene_setup_windows`]
+    /// Scoped buffer for `scene_window` calls. `None` outside any [`with_scene_setup_windows`]
     /// scope so stray calls drop their spec immediately rather than pinning it in TLS.
     static SCENE_WINDOWS: std::cell::RefCell<Option<Vec<Box<dyn std::any::Any>>>> = const {
         std::cell::RefCell::new(None)
@@ -86,60 +86,25 @@ pub fn scene_focus(key: impl Into<String>, ring: bool) {
     SCENE_SETUP.with(|cell| cell.borrow_mut().focus = Some((key.into(), ring)));
 }
 
-/// Register a secondary window sharing the app's state `S` so it is hosted before frame 0 and
-/// selectable with `--scene <name> --window <key>`.
-///
-/// Callable from scene fns (`AppSpec::scenes`, `rune-register`), `AppSpec::init` and
-/// `AppSpec::setup`. Requested windows open in call order using the same key validation and
-/// duplicate-key handling as [`Tx::open_shared_window`](crate::Tx::open_shared_window) and
-/// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) (empty keys and keys
-/// already open are skipped). If `S` does not match the hosting app's state type, the spec is
-/// dropped cleanly (logging in debug builds). Outside a scene setup scope, in Playground previews,
-/// and on `wasm32`, the spec is dropped without opening a window.
-pub fn scene_window<S: 'static>(spec: crate::SharedWindowSpec<S>) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut spec = Some(spec);
-        SCENE_WINDOWS.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            if let Some(windows) = guard.as_mut()
-                && let Some(spec) = spec.take()
-            {
-                windows.push(Box::new(spec));
-            }
-        });
-        drop(spec);
-    }
-    #[cfg(target_arch = "wasm32")]
-    drop(spec);
-}
-
-/// Downcasts type-erased [`scene_window`] specs recorded in a scope to `SharedWindowSpec<S>`,
-/// dropping mismatched specs cleanly (logging in debug builds).
+/// Appends a type-erased scene window spec to the active [`with_scene_setup_windows`] scope,
+/// dropping it outside the thread-local borrow when called outside any scope.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn downcast_scene_windows<S: 'static>(
-    raw: Vec<Box<dyn std::any::Any>>,
-) -> Vec<crate::SharedWindowSpec<S>> {
-    let mut out = Vec::with_capacity(raw.len());
-    for boxed in raw {
-        match boxed.downcast::<crate::SharedWindowSpec<S>>() {
-            Ok(spec) => out.push(*spec),
-            Err(other) => {
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "rune: scene_window state type mismatch (expected {})",
-                    std::any::type_name::<S>()
-                );
-                drop(other);
-            }
+pub(crate) fn push_scene_window_any(spec: Box<dyn std::any::Any>) {
+    let mut spec = Some(spec);
+    SCENE_WINDOWS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some(windows) = guard.as_mut()
+            && let Some(spec) = spec.take()
+        {
+            windows.push(spec);
         }
-    }
-    out
+    });
+    drop(spec);
 }
 
 /// Runs `f` (a scene fn, `init`, `setup`, or Playground story) with fresh scene setup and
 /// shared-window buffers, returning its result alongside any [`scene_hover`] / [`scene_focus`]
-/// and [`scene_window`] calls it recorded. Inner buffers are restored and dropped on panic so
+/// and `scene_window` calls it recorded. Inner buffers are restored and dropped on panic so
 /// stray windows never leak across scenes or unwinds.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_scene_setup_windows<T>(
@@ -202,7 +167,7 @@ pub(crate) fn with_scene_setup_windows<T>(
 
 /// Runs `f` (a scene fn, `init`, `setup`, or Playground story) with a fresh scene setup buffer
 /// and returns its result alongside any [`scene_hover`] / [`scene_focus`] calls it recorded.
-/// Any [`scene_window`] specs recorded inside `f` are scoped to `f` and dropped on return or
+/// Any `scene_window` specs recorded inside `f` are scoped to `f` and dropped on return or
 /// unwind.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn with_scene_setup<T>(f: impl FnOnce() -> T) -> (T, SceneSetup) {

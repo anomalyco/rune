@@ -536,3 +536,43 @@ impl<S: 'static> crate::el::SharedWindowOpen for SharedWindowSpec<S> {
         (handle, request)
     }
 }
+
+/// Register a secondary window sharing the app's state `S` so it is hosted before frame 0 and
+/// selectable with `--scene <name> --window <key>`.
+///
+/// Callable from scene fns (`AppSpec::scenes`, `rune-register`), `AppSpec::init` and
+/// `AppSpec::setup`. Requested windows open in call order using the same key validation and
+/// duplicate-key handling as [`Tx::open_shared_window`](crate::Tx::open_shared_window) and
+/// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) (empty keys and keys
+/// already open are skipped). If `S` does not match the hosting app's state type, the spec is
+/// dropped cleanly (logging in debug builds). Outside a scene setup scope, in Playground previews,
+/// and on `wasm32`, the spec is dropped without opening a window.
+pub fn scene_window<S: 'static>(spec: SharedWindowSpec<S>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::runtime::push_scene_window_any(Box::new(spec));
+    #[cfg(target_arch = "wasm32")]
+    drop(spec);
+}
+
+/// Downcasts type-erased [`scene_window`] specs recorded in a scope to `SharedWindowSpec<S>`,
+/// dropping mismatched specs cleanly (logging in debug builds).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn downcast_scene_windows<S: 'static>(
+    raw: Vec<Box<dyn std::any::Any>>,
+) -> Vec<SharedWindowSpec<S>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for boxed in raw {
+        match boxed.downcast::<SharedWindowSpec<S>>() {
+            Ok(spec) => out.push(*spec),
+            Err(other) => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "rune: scene_window state type mismatch (expected {})",
+                    std::any::type_name::<S>()
+                );
+                drop(other);
+            }
+        }
+    }
+    out
+}
