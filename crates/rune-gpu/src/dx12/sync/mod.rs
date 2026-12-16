@@ -68,11 +68,13 @@ pub struct Dx12SyncState {
     pub device: ID3D12Device,
     pub queue: ID3D12CommandQueue,
     pub fence: Dx12Fence,
+    idle_fence: Dx12Fence,
     pub removal_fence: RemovalFence,
     pub drain: DrainTracker,
     pub upload_ring: Arc<UploadRing>,
     pub removed: Arc<AtomicBool>,
     pub(crate) submit_lock: Mutex<()>,
+    reap_lock: Mutex<()>,
     allocator_pool: Mutex<Vec<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState)>>,
     temp_lists: Mutex<Vec<Option<SendCom<ID3D12CommandList>>>>,
     in_flight: Mutex<VecDeque<InFlightSubmission>>,
@@ -89,17 +91,20 @@ impl Dx12SyncState {
         removed: Arc<AtomicBool>,
     ) -> Result<Self, Dx12Error> {
         let fence = Dx12Fence::new(&device, Arc::clone(&removed))?;
+        let idle_fence = Dx12Fence::new(&device, Arc::clone(&removed))?;
         let removal_fence = RemovalFence::new(&device, Arc::clone(&removed))?;
         let drain = DrainTracker::new(&device, is_software, Arc::clone(&removed));
         Ok(Self {
             device,
             queue,
             fence,
+            idle_fence,
             removal_fence,
             drain,
             upload_ring,
             removed,
             submit_lock: Mutex::new(()),
+            reap_lock: Mutex::new(()),
             allocator_pool: Mutex::new(Vec::new()),
             temp_lists: Mutex::new(Vec::new()),
             in_flight: Mutex::new(VecDeque::new()),
@@ -187,6 +192,8 @@ impl Dx12SyncState {
         Vec<Box<dyn FnOnce() + Send>>,
         Vec<Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>>,
     ) {
+        // Lock order: never acquire `submit_lock` or run user callbacks while holding `reap_lock`.
+        let _reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired_buffers = Vec::new();
         {
             let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,9 +205,11 @@ impl Dx12SyncState {
         }
         for batch in retired_buffers {
             for mut cb in batch {
-                // Drop command list & retained GPU dependencies before resetting/pooling allocator.
+                // Drop command list & retained GPU dependencies before resetting/pooling allocator
+                // and before releasing `reap_lock` so concurrent `configure` sees dropped refs.
                 drop(cb.list.take());
                 drop(cb.retained);
+                drop(cb.initial_tex_states);
                 if let (Some(alloc), Some(trim)) = (cb.allocator.take(), cb.trim_state.take()) {
                     self.release_allocator(alloc, trim, cb.stats);
                 }
@@ -240,6 +249,109 @@ impl Dx12SyncState {
     ) -> Vec<Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>> {
         let mut cbs = self.map_callbacks.lock().unwrap_or_else(|e| e.into_inner());
         cbs.drain(..).map(|p| p.callback).collect()
+    }
+
+    /// Invokes callbacks collected by [`Self::reap_completed`] strictly outside all internal locks.
+    pub(crate) fn run_reaped_callbacks(
+        work_cbs: Vec<Box<dyn FnOnce() + Send>>,
+        map_cbs: Vec<Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>>,
+    ) {
+        for cb in map_cbs {
+            cb(Ok(()));
+        }
+        for cb in work_cbs {
+            cb();
+        }
+    }
+
+    /// Reaps completed submissions through `completed` and runs their callbacks outside `reap_lock`.
+    pub(crate) fn reap_and_run_callbacks(&self, completed: u64) {
+        let (work_cbs, map_cbs) = self.reap_completed(completed);
+        Self::run_reaped_callbacks(work_cbs, map_cbs);
+    }
+
+    /// Drains and fails all pending buffer-map callbacks on device loss outside internal locks.
+    pub(crate) fn fail_and_run_pending_maps_on_loss(&self) {
+        for cb in self.fail_pending_maps_on_loss() {
+            cb(Err(types::BufferAsyncError));
+        }
+    }
+
+    /// Signals a fresh value on the dedicated `idle_fence` and blocks until the GPU reaches it,
+    /// fencing queue-ordered work outside `Dx12Queue::submit` (such as `Present1`) without
+    /// advancing `self.fence` serials reserved for `map_buffer_on_submit`.
+    ///
+    /// Returns the highest `self.fence` submission serial queued before the idle signal.
+    pub(crate) fn wait_for_queue_idle(&self) -> Result<u64, Dx12Error> {
+        let (submitted, idle_serial) = {
+            let submit_guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.removal_fence.is_removed(&self.device) {
+                return Err(Dx12Error::DeviceLost("wait_for_queue_idle on removed device".into()));
+            }
+            let submitted = self.fence.last_submitted();
+            let idle_serial = self.idle_fence.next_serial();
+            // SAFETY: `self.queue` and `self.idle_fence.raw` are live COM objects; `submit_lock`
+            // orders `Signal` after prior submits and keeps `idle_fence` strictly monotonic.
+            if let Err(err) = unsafe { self.queue.Signal(&self.idle_fence.raw, idle_serial) } {
+                let e = Dx12Error::from_win("ID3D12CommandQueue::Signal(idle)", &err);
+                let lost = e.is_device_lost();
+                if lost {
+                    self.removed.store(true, Ordering::Release);
+                }
+                drop(submit_guard);
+                if lost {
+                    self.drain.drain_on_removed();
+                }
+                return Err(e);
+            }
+            (submitted, idle_serial)
+        };
+        let _ = self.idle_fence.wait(&self.device, idle_serial, None)?;
+        Ok(submitted)
+    }
+
+    fn drain_removed_and_reap(&self) {
+        self.removed.store(true, Ordering::Release);
+        self.drain.drain_on_removed();
+        self.reap_and_run_callbacks(self.fence.completed());
+        self.fail_and_run_pending_maps_on_loss();
+    }
+
+    /// Waits for queue idle, reaps completed submissions, and dispatches ready callbacks strictly
+    /// outside internal locks. Returns `Ok(())` when completion is proven or the device is lost;
+    /// on a non-device-loss failure where GPU completion is unproven, reaps strictly through the
+    /// hardware-proven completed serial and invokes `on_unproven` BEFORE running any user callback
+    /// so callers can leak potentially live resources before a panic can unwind and drop them.
+    pub(crate) fn drain_idle_and_reap(&self, on_unproven: impl FnOnce()) -> Result<(), Dx12Error> {
+        match self.wait_for_queue_idle() {
+            Ok(_) => match self.fence.reached(&self.device) {
+                Some(done) => {
+                    self.reap_and_run_callbacks(done);
+                    Ok(())
+                }
+                None => {
+                    self.drain_removed_and_reap();
+                    Ok(())
+                }
+            },
+            Err(err) if err.is_device_lost() => {
+                self.drain_removed_and_reap();
+                Ok(())
+            }
+            Err(err) => {
+                let done = self.fence.reached(&self.device).unwrap_or_else(|| self.fence.completed());
+                let (work, maps) = self.reap_completed(done);
+                if self.removed.load(Ordering::Acquire) {
+                    self.drain.drain_on_removed();
+                    Self::run_reaped_callbacks(work, maps);
+                    self.fail_and_run_pending_maps_on_loss();
+                    return Ok(());
+                }
+                on_unproven();
+                Self::run_reaped_callbacks(work, maps);
+                Err(err)
+            }
+        }
     }
 
     /// Reconciles a command buffer's recorded local subresource states against committed shared
@@ -345,14 +457,46 @@ impl Dx12SyncState {
 impl Drop for Dx12SyncState {
     fn drop(&mut self) {
         if self.removed.load(Ordering::Acquire) {
-            self.drain.drain_on_removed();
-        } else {
-            let last = self.fence.last_submitted();
-            if last > 0 {
-                // Wait in 100 ms slices until the GPU actually reaches `last` OR `GetDeviceRemovedReason`
-                // confirms device removal — never dropping live GPU allocators after a short timeout!
-                if self.fence.wait(&self.device, last, None).is_err() {
+            self.drain_removed_and_reap();
+            return;
+        }
+        match self.wait_for_queue_idle() {
+            Ok(_) => self.reap_and_run_callbacks(self.fence.last_submitted()),
+            Err(err) => {
+                // Reap strictly through the hardware-proven completed serial, never `last_submitted`.
+                let done = self.fence.reached(&self.device).unwrap_or_else(|| self.fence.completed());
+                let (work_cbs, map_cbs) = self.reap_completed(done);
+                if err.is_device_lost() || self.removed.load(Ordering::Acquire) {
+                    self.removed.store(true, Ordering::Release);
                     self.drain.drain_on_removed();
+                    Self::run_reaped_callbacks(work_cbs, map_cbs);
+                    self.fail_and_run_pending_maps_on_loss();
+                } else {
+                    // GPU completion is unproven: leak the WARP drain-marker buffer and detach and
+                    // forget remaining submissions BEFORE dropping or invoking any user callback so
+                    // unwinding cannot unmap or release potentially live GPU resources.
+                    self.drain.leak_marker();
+                    let mut remaining = std::mem::take(
+                        &mut *self.in_flight.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
+                    let (mut staged_work, mut staged_maps) = (Vec::new(), Vec::new());
+                    for sub in &mut remaining {
+                        for cb in &mut sub.buffers {
+                            staged_work.append(&mut cb.pending_work_done);
+                            staged_maps.append(&mut cb.pending_maps);
+                        }
+                    }
+                    std::mem::forget(remaining);
+                    drop((staged_work, staged_maps));
+                    let work: Vec<_> = self
+                        .work_callbacks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drain(..)
+                        .collect();
+                    drop(work);
+                    Self::run_reaped_callbacks(work_cbs, map_cbs);
+                    self.fail_and_run_pending_maps_on_loss();
                 }
             }
         }

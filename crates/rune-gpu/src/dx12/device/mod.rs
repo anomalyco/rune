@@ -56,12 +56,13 @@ impl Dx12Instance {
         Self::new_inner(flags, types::Dx12UseFrameLatencyWaitableObject::Wait)
     }
 
-    /// Creates a DX12 instance honoring `options` (applying environment overrides to the
-    /// frame-latency waitable-object policy).
+    /// Creates a DX12 instance honoring `options` (applying environment overrides to instance
+    /// flags and the frame-latency waitable-object policy).
     pub fn new_with_options(
         flags: types::InstanceFlags,
         options: &types::Dx12BackendOptions,
     ) -> Result<Self, Dx12Error> {
+        let flags = flags.with_env();
         let waitable_mode = options.latency_waitable_object.clone().with_env();
         Self::new_inner(flags, waitable_mode)
     }
@@ -699,10 +700,7 @@ impl Dx12Device {
                     Ok(true) => {}
                     Ok(false) => return Err(types::PollError::Timeout),
                     Err(e) if e.is_device_lost() => {
-                        let failed = self.sync.fail_pending_maps_on_loss();
-                        for cb in failed {
-                            cb(Err(types::BufferAsyncError));
-                        }
+                        self.sync.fail_and_run_pending_maps_on_loss();
                         return Ok(types::PollStatus::Poll);
                     }
                     Err(_) => return Err(types::PollError::Timeout),
@@ -712,20 +710,11 @@ impl Dx12Device {
 
         let Some(completed) = self.sync.fence.reached(&self.raw) else {
             // Device removed: fail pending map callbacks cleanly and NEVER fire work-done callbacks.
-            let failed = self.sync.fail_pending_maps_on_loss();
-            for cb in failed {
-                cb(Err(types::BufferAsyncError));
-            }
+            self.sync.fail_and_run_pending_maps_on_loss();
             return Ok(types::PollStatus::Poll);
         };
 
-        let (work_cbs, map_cbs) = self.sync.reap_completed(completed);
-        for cb in map_cbs {
-            cb(Ok(()));
-        }
-        for cb in work_cbs {
-            cb();
-        }
+        self.sync.reap_and_run_callbacks(completed);
         if completed >= last_submitted {
             Ok(types::PollStatus::QueueEmpty)
         } else if wait_target.is_some() {
@@ -733,6 +722,22 @@ impl Dx12Device {
         } else {
             Ok(types::PollStatus::Poll)
         }
+    }
+
+    /// Fences the direct queue until all prior GPU work (including `Present1`) finishes, then
+    /// polls to reap completed submissions and invoke ready callbacks strictly outside locks.
+    pub(crate) fn wait_for_queue_idle(&self) -> Result<(), Dx12Error> {
+        if let Err(err) = self.sync.wait_for_queue_idle() {
+            if err.is_device_lost() {
+                self.sync.fail_and_run_pending_maps_on_loss();
+            } else {
+                let done = self.sync.fence.reached(&self.raw).unwrap_or_else(|| self.sync.fence.completed());
+                self.sync.reap_and_run_callbacks(done);
+            }
+            return Err(err);
+        }
+        self.poll(types::PollType::Poll).ok();
+        Ok(())
     }
 }
 

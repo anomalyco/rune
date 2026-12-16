@@ -108,7 +108,7 @@ impl InstanceFlags {
     #[must_use]
     pub fn with_env(mut self) -> Self {
         fn env(key: &str) -> Option<bool> {
-            rune_core::env::var(key).map(|s| s != "0")
+            rune_core::env::var(key).and_then(|s| parse_env_bool(&s))
         }
         if let Some(bit) = env("WGPU_VALIDATION") {
             self.set(Self::VALIDATION, bit);
@@ -133,6 +133,21 @@ impl InstanceFlags {
         }
         self
     }
+}
+
+/// Parses an environment boolean override: empty/whitespace returns `None`,
+/// `0`/`false`/`off`/`no` (ASCII case-insensitive) return `Some(false)`, and any other
+/// non-empty value returns `Some(true)`.
+pub(crate) fn parse_env_bool(val: &str) -> Option<bool> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let falsy = trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no");
+    Some(!falsy)
 }
 
 bitflags::bitflags! {
