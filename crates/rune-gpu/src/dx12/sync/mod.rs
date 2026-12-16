@@ -310,21 +310,47 @@ impl Dx12SyncState {
         Ok(submitted)
     }
 
-    /// Waits for queue idle, then reaps completed submissions and dispatches ready callbacks
-    /// (or fails pending map callbacks on device loss) strictly outside all internal locks.
-    pub(crate) fn drain_idle_and_reap(&self) {
+    fn drain_removed_and_reap(&self) {
+        self.removed.store(true, Ordering::Release);
+        self.drain.drain_on_removed();
+        self.reap_and_run_callbacks(self.fence.completed());
+        self.fail_and_run_pending_maps_on_loss();
+    }
+
+    /// Waits for queue idle, reaps completed submissions, and dispatches ready callbacks strictly
+    /// outside internal locks. Returns `Ok(())` when completion is proven or the device is lost;
+    /// on a non-device-loss failure where GPU completion is unproven, reaps strictly through the
+    /// hardware-proven completed serial and invokes `on_unproven` BEFORE running any user callback
+    /// so callers can leak potentially live resources before a panic can unwind and drop them.
+    pub(crate) fn drain_idle_and_reap(&self, on_unproven: impl FnOnce()) -> Result<(), Dx12Error> {
         match self.wait_for_queue_idle() {
             Ok(_) => match self.fence.reached(&self.device) {
-                Some(done) => self.reap_and_run_callbacks(done),
-                None => self.fail_and_run_pending_maps_on_loss(),
+                Some(done) => {
+                    self.reap_and_run_callbacks(done);
+                    Ok(())
+                }
+                None => {
+                    self.drain_removed_and_reap();
+                    Ok(())
+                }
             },
             Err(err) if err.is_device_lost() => {
-                self.removed.store(true, Ordering::Release);
-                self.drain.drain_on_removed();
-                self.fail_and_run_pending_maps_on_loss();
-                drop(self.reap_completed(self.fence.completed()));
+                self.drain_removed_and_reap();
+                Ok(())
             }
-            Err(_) => {}
+            Err(err) => {
+                let done = self.fence.reached(&self.device).unwrap_or_else(|| self.fence.completed());
+                let (work, maps) = self.reap_completed(done);
+                if self.removed.load(Ordering::Acquire) {
+                    self.drain.drain_on_removed();
+                    Self::run_reaped_callbacks(work, maps);
+                    self.fail_and_run_pending_maps_on_loss();
+                    return Ok(());
+                }
+                on_unproven();
+                Self::run_reaped_callbacks(work, maps);
+                Err(err)
+            }
         }
     }
 
@@ -431,28 +457,26 @@ impl Dx12SyncState {
 impl Drop for Dx12SyncState {
     fn drop(&mut self) {
         if self.removed.load(Ordering::Acquire) {
-            self.drain.drain_on_removed();
-            drop(self.reap_completed(self.fence.completed()));
+            self.drain_removed_and_reap();
             return;
         }
         match self.wait_for_queue_idle() {
-            Ok(_) => drop(self.reap_completed(self.fence.last_submitted())),
+            Ok(_) => self.reap_and_run_callbacks(self.fence.last_submitted()),
             Err(err) => {
                 // Reap strictly through the hardware-proven completed serial, never `last_submitted`.
                 let done = self.fence.reached(&self.device).unwrap_or_else(|| self.fence.completed());
-                drop(self.reap_completed(done));
+                let (work_cbs, map_cbs) = self.reap_completed(done);
                 if err.is_device_lost() || self.removed.load(Ordering::Acquire) {
                     self.removed.store(true, Ordering::Release);
                     self.drain.drain_on_removed();
+                    Self::run_reaped_callbacks(work_cbs, map_cbs);
+                    self.fail_and_run_pending_maps_on_loss();
                 } else {
-                    // GPU completion is unproven: leak remaining submissions rather than releasing
-                    // potentially live allocators/resources under the GPU.
-                    let mut remaining: Vec<InFlightSubmission> = self
-                        .in_flight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .drain(..)
-                        .collect();
+                    // GPU completion is unproven: detach and forget remaining submissions BEFORE
+                    // dropping or invoking any user callback so unwinding cannot drop live GPU work.
+                    let mut remaining = std::mem::take(
+                        &mut *self.in_flight.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
                     let (mut staged_work, mut staged_maps) = (Vec::new(), Vec::new());
                     for sub in &mut remaining {
                         for cb in &mut sub.buffers {
@@ -460,6 +484,7 @@ impl Drop for Dx12SyncState {
                             staged_maps.append(&mut cb.pending_maps);
                         }
                     }
+                    std::mem::forget(remaining);
                     drop((staged_work, staged_maps));
                     let work: Vec<_> = self
                         .work_callbacks
@@ -468,8 +493,8 @@ impl Drop for Dx12SyncState {
                         .drain(..)
                         .collect();
                     drop(work);
+                    Self::run_reaped_callbacks(work_cbs, map_cbs);
                     self.fail_and_run_pending_maps_on_loss();
-                    std::mem::forget(remaining);
                 }
             }
         }

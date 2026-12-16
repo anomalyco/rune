@@ -277,19 +277,23 @@ impl Dx12Surface {
         if device.is_lost() {
             return Err(SurfaceError::Lost);
         }
+        let foreign_of = |g: &SurfaceInner| match &g.state {
+            SwapchainState::Configured(sc) if !Arc::ptr_eq(&sc.sync, &device.sync) => {
+                Some(Arc::clone(&sc.sync))
+            }
+            _ => None,
+        };
+        let drain_foreign = |sync: &Dx12SyncState| {
+            // Leave the existing swapchain preserved in `self.inner` if drain fails unproven.
+            sync.drain_idle_and_reap(|| {}).map_err(|e| {
+                SurfaceError::Other(format!("previous device queue idle wait before configure: {e}"))
+            })
+        };
         // Drain any different device owning this surface before draining `device` or inspecting
         // backbuffer strong counts, so its in-flight `"dx12_present"` references drop first.
-        let mut drained_foreign = {
-            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            match &g.state {
-                SwapchainState::Configured(sc) if !Arc::ptr_eq(&sc.sync, &device.sync) => {
-                    Some(Arc::clone(&sc.sync))
-                }
-                _ => None,
-            }
-        };
+        let mut drained_foreign = foreign_of(&self.inner.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(ref old_sync) = drained_foreign {
-            old_sync.drain_idle_and_reap();
+            drain_foreign(old_sync)?;
         }
         device.wait_for_queue_idle().map_err(|e| {
             if e.is_device_lost() {
@@ -320,18 +324,12 @@ impl Dx12Surface {
         let mut retired_sync: Option<Arc<Dx12SyncState>> = None;
         let mut guard = loop {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let foreign = match &g.state {
-                SwapchainState::Configured(sc) if !Arc::ptr_eq(&sc.sync, &device.sync) => {
-                    Some(Arc::clone(&sc.sync))
-                }
-                _ => None,
-            };
-            match foreign {
+            match foreign_of(&g) {
                 Some(old_sync)
                     if !drained_foreign.as_ref().is_some_and(|d| Arc::ptr_eq(d, &old_sync)) =>
                 {
                     drop(g);
-                    old_sync.drain_idle_and_reap();
+                    drain_foreign(&old_sync)?;
                     drained_foreign = Some(old_sync);
                 }
                 _ => break g,
@@ -574,11 +572,20 @@ impl Dx12Surface {
                 SwapchainState::Unconfigured | SwapchainState::Lost => None,
             }
         };
-        if let Some(mut sc) = taken {
+        if let Some(sc) = taken {
             let sync = Arc::clone(&sc.sync);
-            sync.drain_idle_and_reap();
-            sc.buffers.clear();
-            drop(sc);
+            let mut slot = Some(sc);
+            let drained = sync.drain_idle_and_reap(|| {
+                if let Some(live) = slot.take() {
+                    std::mem::forget(live);
+                }
+            });
+            if drained.is_ok() {
+                if let Some(mut old) = slot {
+                    old.buffers.clear();
+                    drop(old);
+                }
+            }
         }
     }
 

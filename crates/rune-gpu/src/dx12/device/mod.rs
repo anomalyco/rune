@@ -730,6 +730,9 @@ impl Dx12Device {
         if let Err(err) = self.sync.wait_for_queue_idle() {
             if err.is_device_lost() {
                 self.sync.fail_and_run_pending_maps_on_loss();
+            } else {
+                let done = self.sync.fence.reached(&self.raw).unwrap_or_else(|| self.sync.fence.completed());
+                self.sync.reap_and_run_callbacks(done);
             }
             return Err(err);
         }
