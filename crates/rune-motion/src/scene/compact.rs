@@ -241,17 +241,19 @@ impl Scene {
         self.visuals.compact_with_resting(&mut self.nodes, &mut self.resting.nodes);
         self.presences.compact(&mut self.nodes);
 
-        // 4. Retire settled built-in tracks that have returned to each resting `Present` node's
-        //    base value (when no live `set_touched` updates are pending) so the store compaction
-        //    pass immediately below can reclaim their lane/track storage.
+        // 4. Drop any cached track handles (`hot_tracks`, `cold_tracks`, `presence_opacity_tracks`)
+        //    invalidated directly via `Scene::store_mut()` (removed, generation-reused, or
+        //    reassigned to another `(node, prop)` owner, e.g. after replacing the store) before
+        //    retirement and store/slab compaction so stale handles never pin slots, retire a
+        //    different track, or get re-stamped onto a new occupant during remap.
+        self.prune_stale_cached_tracks();
+
+        // 4b. Retire settled built-in tracks that have returned to each resting `Present` node's
+        //     base value (when no live `set_touched` updates are pending) so the store compaction
+        //     pass immediately below can reclaim their lane/track storage.
         if !self.store.has_live_pending_sets() {
             self.retire_settled_base_tracks();
         }
-
-        // 4b. Drop any cached hot-track handles invalidated directly via `Scene::store_mut()`
-        //     (including removed or generation-reused slots) before store/slab compaction so
-        //     stale handles never pin `HotTrackSlab` slots while other animations run.
-        self.prune_stale_hot_tracks();
 
         // 5. Compact animation-store lanes/extra/pending/clocks while active or while external
         //    (`!scene_owned`) tracks are live (preserving their `TrackId`s), or full track+lane
@@ -359,27 +361,47 @@ impl Scene {
         }
     }
 
-    fn prune_stale_hot_tracks(&mut self) {
-        if self.hot_tracks.live_len() == 0 {
-            return;
-        }
-        for node in &mut self.nodes {
-            if !node.is_alive() || node.hot_slot == NONE {
-                continue;
-            }
-            let hot_slot = node.hot_slot;
-            for (h, slot) in self.hot_tracks.slot_mut(hot_slot).iter_mut().enumerate() {
-                if let Some(id) = *slot
-                    && !self.store.contains(id)
-                {
-                    *slot = None;
-                    node.track_mask &= !(1u16 << HOT_PROPS[h].0);
+    fn prune_stale_cached_tracks(&mut self) {
+        if self.hot_tracks.live_len() != 0 {
+            for node in &mut self.nodes {
+                if !node.is_alive() || node.hot_slot == NONE {
+                    continue;
+                }
+                let hot_slot = node.hot_slot;
+                for (h, slot) in self.hot_tracks.slot_mut(hot_slot).iter_mut().enumerate() {
+                    if let Some(id) = *slot
+                        && self.store.owner(id) != Some((node.id, HOT_PROPS[h]))
+                    {
+                        *slot = None;
+                        node.track_mask &= !(1u16 << HOT_PROPS[h].0);
+                    }
+                }
+                if (node.track_mask & HOT_TRACK_MASK) == 0 {
+                    self.hot_tracks.free(hot_slot);
+                    node.hot_slot = NONE;
                 }
             }
-            if (node.track_mask & HOT_TRACK_MASK) == 0 {
-                self.hot_tracks.free(hot_slot);
-                node.hot_slot = NONE;
-            }
+        }
+        if !self.cold_tracks.is_empty() {
+            let store = &self.store;
+            let nodes = &mut self.nodes;
+            self.cold_tracks.retain(|&key, id| {
+                let (slot, prop_id) = split_cold_track_key(key);
+                let Some(node) = nodes.get_mut(slot as usize) else {
+                    return false;
+                };
+                if node.is_alive() && store.owner(*id) == Some((node.id, prop_id)) {
+                    true
+                } else {
+                    node.track_mask &= !(1u16 << prop_id.0);
+                    false
+                }
+            });
+        }
+        if !self.presence_opacity_tracks.is_empty() {
+            let store = &self.store;
+            self.presence_opacity_tracks
+                .retain(|&node_key, id| store.owner(*id) == Some((NodeId(node_key), prop::PRESENCE_OPACITY.id)));
         }
     }
 

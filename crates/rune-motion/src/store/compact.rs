@@ -226,10 +226,10 @@ impl AnimationStore {
     ///   sub-clocks, trailing dead track slots, and maps/transient buffers without renumbering
     ///   live `t_meta` slots (preserving every external [`TrackId`]) and returns `None`.
     /// - Once idle with only scene-owned tracks, also compacts `t_meta` track slots, bumps
-    ///   `min_generation` past all discarded generations (and assigns the new generation to
-    ///   relocated tracks so pre-compaction dead handles never alias), invalidates dead
-    ///   `MotionEvent::Settled` handles, and returns `Some(remap)` so `Scene` can refresh its
-    ///   cached track handles.
+    ///   `min_generation` past all discarded generations (wrapping `u32::MAX -> 1` to skip `0`, not
+    ///   guaranteeing infinite ABA prevention) and assigns the new generation to relocated tracks,
+    ///   invalidates dead `MotionEvent::Settled` handles, and returns `Some(remap)` so `Scene` can
+    ///   refresh its cached track handles.
     pub(crate) fn compact_with_remap(&mut self) -> Option<Vec<u32>> {
         let has_external_tracks = self.t_meta.iter().any(|m| m.is_alive() && !m.is_scene_owned());
         if !self.active.is_empty() || has_external_tracks {

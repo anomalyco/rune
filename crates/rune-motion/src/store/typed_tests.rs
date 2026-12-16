@@ -211,6 +211,8 @@ fn pre_compaction_dead_track_ids_never_alias_survivors_or_fresh_allocations() {
     for i in 0..150u64 {
         store.remove(NodeId(1000 + i), TEST_X);
     }
+    // Wrapping `u32::MAX -> 1` only skips `0` to preserve `NonZeroU32` niche-packing; it does not
+    // guarantee infinite ABA prevention once all 2^32 - 1 non-zero generations have been exhausted.
     assert!(store.compact_with_remap().is_some());
     assert_eq!(store.min_generation, NonZeroU32::MIN, "u32::MAX wraps cleanly to 1");
     let wrapped = store.set(NodeId(2000), TEST_X, 9.0);

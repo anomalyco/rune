@@ -220,7 +220,8 @@ pub struct AnimationStore {
     t_held: Vec<bool>,
     track_free: Vec<u32>,
     /// Minimum generation assigned to newly pushed or relocated track slots; bumped past all seen
-    /// generations whenever compaction discards dead slots so stale handles never alias.
+    /// generations whenever compaction discards dead slots. Wraps `u32::MAX -> 1` to keep
+    /// `NonZeroU32` valid (avoiding `0` rather than guaranteeing infinite ABA prevention).
     min_generation: NonZeroU32,
 
     /// Index 0 stands for the store's own clock and is never read.
