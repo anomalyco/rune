@@ -147,7 +147,7 @@ pub fn capture_app<S: 'static>(
     } else {
         widths.to_vec()
     };
-    normalized.sort_unstable();
+    rune_core::sort::sort_u32(&mut normalized);
     normalized.dedup();
     if normalized.is_empty() || normalized.len() > MAX_VIEWPORTS {
         return Err(invalid(format_args!(

@@ -29,7 +29,7 @@ fn prepare_export(spec_size: (f32, f32), args: &Args) -> Result<ExportPlan, Stri
     let out = args.html.clone().expect("--html");
     let base_size = args.stage.or(args.size).unwrap_or(spec_size);
     let mut widths = if args.html_widths.is_empty() { vec![base_size.0] } else { args.html_widths.clone() };
-    widths.sort_unstable_by(f32::total_cmp);
+    rune_core::sort::small_sort_unstable_by(&mut widths, |a, b| a.total_cmp(b).is_lt());
     widths.dedup();
     let height = base_size.1;
     let scale = args.scale.unwrap_or(2.0);

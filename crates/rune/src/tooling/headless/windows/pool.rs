@@ -27,7 +27,17 @@ impl WindowPool {
             None => None,
         };
         let mut z: Vec<usize> = (0..windows.len()).collect();
-        z.sort_unstable_by_key(|&i| ({ #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] { windows[i].z_rank() } #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))] { u8::from(windows[i].on_top) } }, i));
+        let rank = |i: usize| {
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            {
+                windows[i].z_rank()
+            }
+            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+            {
+                u8::from(windows[i].on_top)
+            }
+        };
+        rune_core::sort::small_sort_unstable_by(&mut z, |&a, &b| (rank(a), a) < (rank(b), b));
         let active = capture
             .filter(|&i| windows[i].can_key() || target_key.is_some())
             .or_else(|| z.iter().rev().copied().find(|&i| windows[i].can_key()));
