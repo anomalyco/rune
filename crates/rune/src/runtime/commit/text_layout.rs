@@ -580,7 +580,13 @@ pub(in crate::runtime) fn can_keep_reused_text_layout(
 ) -> bool {
     let Some(layout) = node.text_layout() else { return false };
     if epoch_stale
-        || matches!(layout, TextLayout::Paragraphs(p) if p.waiting())
+        || matches!(
+            layout,
+            TextLayout::Paragraphs(p)
+                if p.waiting()
+                    || p.max_width() != spec.wrap.then_some(w * scale + FIT_SLACK)
+                    || p.align() != line_alignment(spec)
+        )
         || reflow.is_some_and(|r| r.live)
         || node.input.is_some()
         || spec.redacted
@@ -647,6 +653,10 @@ pub(in crate::runtime) fn can_keep_carried_single_line_layout(
 /// Prior single-layout identity and elision recorded when a live-size measure drops a node's layout.
 pub(in crate::runtime) type ReleasedText = (Option<crate::text::LayoutId>, Option<(usize, usize)>);
 pub(in crate::runtime) type ReleasedTextMap = HashMap<usize, ReleasedText>;
+
+/// Pre-measure settled `ParagraphLayout` ids (`None` when initially waiting) recorded for
+/// `ReusedSpan` nodes whose layout changed during Taffy leaf measurement.
+pub(in crate::runtime) type ChangedParagraphs = Vec<(usize, Option<std::num::NonZeroU64>)>;
 
 /// Whether an input field currently shows a multi-line placeholder whose wrapped height
 /// contributes to its intrinsic layout height.

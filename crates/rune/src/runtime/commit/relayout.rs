@@ -813,3 +813,5 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod paragraph_reuse_tests;

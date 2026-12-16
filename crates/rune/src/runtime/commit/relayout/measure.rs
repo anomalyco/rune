@@ -24,7 +24,7 @@ impl Measurement<'_> {
         nodes.clear();
         nodes.reserve(len);
         for slot in self.nodes.iter_mut() {
-            if slot.input.is_some() || slot.is_secure() || slot.text().is_some_and(|t| t.by_paragraph(false)) {
+            if slot.input.is_some() || slot.is_secure() {
                 // The new nodes lay their text out again; the cache then holds the only reference.
                 // A by-paragraph field's goes with it, to re-break its paragraphs from.
                 let kept = slot.take_text_layout().filter(|l| matches!(l, TextLayout::Paragraphs(_)));
@@ -39,6 +39,14 @@ impl Measurement<'_> {
                 nodes.push(copy);
             } else if slot.has_table_overflow() {
                 let mut n = Node::clone_moved(slot);
+                // Overflow slots are excluded from `ReusedSpan`, so `leaf_measure` skips recording
+                // their pre-measure paragraph id; bump to a fresh epoch so `preserve_unchanged_epochs`
+                // restores `slot.epoch` only if the original settled `ParagraphLayout` still matches.
+                if matches!(n.text_layout(), Some(TextLayout::Paragraphs(_)))
+                    || slot.text().is_some_and(|t| t.by_paragraph(false))
+                {
+                    n.epoch = crate::runtime::paint_keep::next_epoch();
+                }
                 n.set_virtual_mount(false);
                 nodes.push(n);
             } else {
@@ -372,8 +380,10 @@ impl Measurement<'_> {
         let mut above_fit_styles = Vec::new();
         let mut carried_non_reused = false;
         let mut bumped_reused_epoch = false;
+        let mut para_changed = text_layout::ChangedParagraphs::new();
         for attempt in 0..2 {
             carried_non_reused = false;
+            para_changed.clear();
             if attempt > 0 {
                 bumped_reused_epoch = true;
             }
@@ -388,7 +398,7 @@ impl Measurement<'_> {
             };
             {
                 let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
-                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
+                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
                 // If synchronous fallback registration (e.g. a prewarmed CJK/script cache hit)
                 // advanced `text_epoch` mid-pass, earlier text leaves and reused memos were
                 // measured in the old fonts; re-dirty text leaves and re-measure in the new fonts.
@@ -400,7 +410,7 @@ impl Measurement<'_> {
                     if has_trailing != Some(false) {
                         trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale, Some(self.departing_glides));
                     }
-                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
                 }
                 let mut solve_room = room;
                 if self.content_sizing.fits_width()
@@ -413,7 +423,7 @@ impl Measurement<'_> {
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
                     solve_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
                 }
                 // `aspect_fit` elements laid out filling their room; fix each at the largest box
                 // at its ratio inside it and lay out again, so siblings and alignment follow.
@@ -429,7 +439,7 @@ impl Measurement<'_> {
                     has_aspect_fit = refit;
                 }
                 if refit {
-                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
                 }
                 // Auto-height `El::line_widget` children measure at their enclosing text field's
                 // resolved content width and feed the measured height back into paragraph gaps on
@@ -439,7 +449,7 @@ impl Measurement<'_> {
                         if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes, Some(self.departing_glides)) {
                             break;
                         }
-                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
+                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
                     }
                 }
             }
@@ -469,13 +479,13 @@ impl Measurement<'_> {
             let fit_ran = place_summary.has_above_fit
                 && self.fit_anchored(&mut taffy, &nodes, &mut above_fit_styles);
             if fit_ran {
-                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
+                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
                 if has_auto_line_widgets != Some(false) {
                     for _ in 0..3 {
                         if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes, Some(self.departing_glides)) {
                             break;
                         }
-                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
+                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
                     }
                 }
                 applied_culls = eager_scroll_cull::mark_deferred_rows(
@@ -493,19 +503,18 @@ impl Measurement<'_> {
             } else {
                 &[]
             };
-            let mut clean_idx = 0usize;
-            let mut span_idx = 0usize;
-            let mut i = 0usize;
+            if para_changed.len() > 1 {
+                para_changed.sort_by_key(|&(idx, _)| idx);
+                para_changed.dedup_by_key(|(idx, _)| *idx);
+            }
+            let (mut clean_idx, mut span_idx, mut pc_idx, mut i) = (0usize, 0usize, 0usize, 0usize);
             while i < nodes.len() {
                 if !clean_text.is_empty() && text.text_epoch() == text_epoch {
-                    while clean_idx < clean_text.len() && clean_text[clean_idx].1 <= i {
-                        clean_idx += 1;
-                    }
-                    if let Some(&(cs, ce)) = clean_text.get(clean_idx)
-                        && cs == i
-                    {
-                        i = ce;
-                        continue;
+                    while clean_idx < clean_text.len() && clean_text[clean_idx].1 <= i { clean_idx += 1; }
+                    if let Some(&(cs, ce)) = clean_text.get(clean_idx) && cs <= i {
+                        while pc_idx < para_changed.len() && para_changed[pc_idx].0 < i { pc_idx += 1; }
+                        let skip_end = para_changed.get(pc_idx).map_or(ce, |&(j, _)| ce.min(j));
+                        if skip_end > i { i = skip_end; continue; }
                     }
                 }
                 let cur_i = i;
@@ -530,11 +539,14 @@ impl Measurement<'_> {
                 let reflow = reused_old.and_then(|old| {
                     self.reflow_widths.filter(|m| !m.is_empty()).and_then(|m| m.get(&old.id).copied())
                 });
+                while pc_idx < para_changed.len() && para_changed[pc_idx].0 < i { pc_idx += 1; }
+                let orig_para = para_changed.get(pc_idx).filter(|&&(j, _)| j == i).map(|&(_, id)| id);
                 let kept_valid = attempt == 0 && if let Some(old) = reused_old {
                     if is_live {
                         text_layout::can_keep_live_text_layout(&nodes[i], spec, old, self.tables, w, epoch_stale, reflow)
                     } else {
-                        text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, self.tables, w, scale, epoch_stale, reflow)
+                        orig_para.is_none_or(|old_id| matches!(nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if Some(p.id()) == old_id))
+                            && text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, self.tables, w, scale, epoch_stale, reflow)
                     }
                 } else {
                     let carried = text_layout::can_keep_carried_single_line_layout(&nodes[i], spec, w, scale, epoch_stale);
@@ -548,7 +560,12 @@ impl Measurement<'_> {
                     continue;
                 }
                 let reflow_relaid = reflow.is_some();
-                let had_waiting = matches!(nodes[i].text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting());
+                let had_waiting = orig_para == Some(None)
+                    || matches!(nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
+                let prev_para_id = orig_para.unwrap_or_else(|| match nodes[i].text_layout() {
+                    Some(TextLayout::Paragraphs(p)) if !p.waiting() => Some(p.id()),
+                    _ => None,
+                });
                 if is_live {
                     if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
                         lay_out_text_inner(text, &mut nodes[i], self.tables, w, scale, true);
@@ -570,7 +587,9 @@ impl Measurement<'_> {
                     text_layout::release_non_paragraph_layout(&mut nodes[i]);
                 }
                 lay_out_text(text, &mut nodes[i], self.tables, w, scale);
-                if !epoch_bumped && (reflow_relaid || had_waiting || nodes[i].text_epoch() != prev_text_epoch) {
+                let para_id_changed = (reused_old.is_some() || prev_para_id.is_some())
+                    && matches!(nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if Some(p.id()) != prev_para_id);
+                if !epoch_bumped && (reflow_relaid || had_waiting || para_id_changed || nodes[i].text_epoch() != prev_text_epoch) {
                     nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
                     if reused_old.is_some() { bumped_reused_epoch = true; }
                 }

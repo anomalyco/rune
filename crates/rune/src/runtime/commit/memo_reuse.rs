@@ -561,8 +561,13 @@ pub(in crate::runtime) fn restore_moved_nodes(
             if let Some((layout, _, _)) = departing_glides.remove(&n.id) {
                 n.set_text_layout(Some(crate::text::TextLayout::Single(layout)));
                 n.set_elided(None);
-            } else if n.is_secure() || !same_box {
+            } else if n.is_secure() {
                 n.set_text_layout(None);
+                n.set_elided(None);
+            } else if !same_box {
+                if !matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(_))) {
+                    n.set_text_layout(None);
+                }
                 n.set_elided(None);
             }
             n.clear_run_layout();
