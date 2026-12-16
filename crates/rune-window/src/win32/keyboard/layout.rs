@@ -5,7 +5,7 @@ use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use bitflags::bitflags;
+use rune_alloc::bitflags;
 use rune_win32::Win32::System::SystemServices::{LANG_JAPANESE, LANG_KOREAN};
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW, ToUnicodeEx,

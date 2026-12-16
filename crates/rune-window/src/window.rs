@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use bitflags::bitflags;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
+use rune_alloc::bitflags;
 
 use crate::backend::{WindowBackend, WindowInner};
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
@@ -57,7 +57,7 @@ impl AsyncRequestSerial {
 
 bitflags! {
     /// Standard title-bar window control buttons.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub struct WindowButtons: u32 {
         const CLOSE = 1 << 0;
         const MINIMIZE = 1 << 1;
@@ -202,7 +202,7 @@ impl WaylandTiledEdges {
 
 bitflags! {
     /// Compositor window-management capabilities reported by Wayland `xdg_toplevel` v5+.
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct WaylandWmCapabilities: u16 {
         const WINDOW_MENU = 1 << 0;
         const MAXIMIZE = 1 << 1;
@@ -210,6 +210,8 @@ bitflags! {
         const MINIMIZE = 1 << 3;
     }
 }
+
+crate::impl_flags_debug!(WindowButtons, WaylandWmCapabilities);
 
 /// Confirmed Wayland `xdg_toplevel` / `xdg-decoration` configure snapshot.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]

@@ -27,13 +27,15 @@ const NX_DEVICELALTKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_0
 const NX_DEVICERALTKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_0040);
 const NX_DEVICERCTLKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_2000);
 
-bitflags::bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+rune_alloc::bitflags! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) struct ModLocationMask: u8 {
         const LEFT  = 0b0001;
         const RIGHT = 0b0010;
     }
 }
+
+crate::impl_flags_debug!(ModLocationMask);
 
 impl ModLocationMask {
     pub(crate) fn from_location(loc: KeyLocation) -> Self {

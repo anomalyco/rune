@@ -6,7 +6,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use bitflags::bitflags;
+use rune_alloc::bitflags;
 use rune_win32::Win32::Foundation::{HWND, RECT};
 use rune_win32::Win32::Graphics::Gdi::InvalidateRgn;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
@@ -63,7 +63,7 @@ pub(crate) enum ImeState {
 }
 
 bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(crate) struct CursorFlags: u8 {
         const GRABBED   = 1 << 0;
         const HIDDEN    = 1 << 1;
@@ -121,7 +121,7 @@ impl MouseProperties {
 
 bitflags! {
     /// Mirrors Win32 window style and lifecycle state for minimal style-diff updates.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(crate) struct WindowFlags: u32 {
         const RESIZABLE                    = 1 << 0;
         const MINIMIZABLE                  = 1 << 1;
@@ -152,6 +152,8 @@ bitflags! {
         const EXCLUSIVE_FULLSCREEN_OR_MASK = Self::ALWAYS_ON_TOP.bits();
     }
 }
+
+crate::impl_flags_debug!(CursorFlags, WindowFlags);
 
 /// Lock-free atomic snapshot of hot-path Win32 window queries (`scale_factor`, `has_focus`,
 /// `is_visible`), updated alongside every `WindowState` write so `WM_MOUSEMOVE` never acquires

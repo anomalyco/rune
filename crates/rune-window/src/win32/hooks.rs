@@ -10,7 +10,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Mutex;
 
-use bitflags::bitflags;
+use rune_alloc::bitflags;
 use rune_win32::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     DM_POINTERHITTEST, HTCLIENT, MA_ACTIVATE, PostMessageW, WM_ACTIVATE, WM_ACTIVATEAPP,
@@ -47,7 +47,7 @@ use super::ignore;
 
 bitflags! {
     /// Fast bitmask of installed hooks on a window (0 `RefCell` borrows when bits are clear).
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub(crate) struct HookMask: u16 {
         const POPUP_PARENT = 1 << 0;
         const NATIVE_VIEW  = 1 << 1;
@@ -63,6 +63,8 @@ bitflags! {
         const TASKBAR_BTN  = 1 << 11;
     }
 }
+
+crate::impl_flags_debug!(HookMask);
 
 /// Button family for pairing `WM_MOUSEACTIVATE` with the client button-down message that follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
