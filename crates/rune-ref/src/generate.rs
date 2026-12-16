@@ -140,7 +140,7 @@ pub fn dashed(seed: u64, count: usize) -> Scene {
             + (p.rect[3] - bw - rc[3] - rc[0]).max(0.0)
             + rc.iter().map(|r| r * 1.5707964).sum::<f32>();
         let periods = total / (dash + gap);
-        if (periods - libm::floorf(periods) - 0.5).abs() < 1e-3 {
+        if (periods - rune_libm::floorf(periods) - 0.5).abs() < 1e-3 {
             gap += 0.25;
         }
         p.uv = [dash, gap, (b(1) % 32) as f32 * 0.75 - 6.0, 0.0];
@@ -161,7 +161,7 @@ pub fn radial(seed: u64, count: usize) -> Scene {
         let soft = if b(1) % 4 == 0 { p.params[2] } else { 0.0 };
         p.uv = if b(0) % 4 == 0 {
             let angle = (b(2) % 16) as f32 * (std::f32::consts::TAU / 16.0);
-            let (dx, dy) = (libm::sinf(angle), -libm::cosf(angle));
+            let (dx, dy) = (rune_libm::sinf(angle), -rune_libm::cosf(angle));
             let span = (dx.abs() * p.rect[2] + dy.abs() * p.rect[3]).max(1.0);
             [dx / span, dy / span, 0.0, 0.0]
         } else {

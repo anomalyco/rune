@@ -2437,12 +2437,12 @@ name = "rune-ref"
 version = "0.0.1"
 dependencies = [
  "gungraun",
- "libm",
  "rune",
  "rune-core",
  "rune-fx",
  "rune-gpu",
  "rune-json",
+ "rune-libm",
  "rune-paint",
 ]
 

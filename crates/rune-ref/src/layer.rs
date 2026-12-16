@@ -1,6 +1,6 @@
 //! Bounded layer planning matching `rune::render::layers` and `Instance::layer_bounds`.
 use crate::{NO_CLIP, Primitive};
-use libm::{ceilf, cosf, floorf, roundf, sinf};
+use rune_libm::{ceilf, cosf, floorf, roundf, sinf};
 
 /// Maximum offscreen dimension for a cached subtree (`layers::MAX_CACHE_DIM`).
 const MAX_CACHE_DIM: f32 = 4096.0;
