@@ -210,3 +210,54 @@ fn substitutions_suppressed_on_secure_code_and_paste() {
     type_str(&mut budgeted, "omw ");
     assert_eq!(budgeted.text, "omw ");
 }
+
+#[test]
+fn substitutions_never_overwrite_whole_pills_partial_code_spans_or_concealed_delimiters() {
+    // Whole pill matching a text-replacement shortcut stays intact.
+    let mut pill = TextEdit::new("")
+        .rich()
+        .with_substitutions(TextSubstitutions::PROSE)
+        .with_text_replacements([TextReplacement::new("omw", "On my way!")]);
+    pill.insert_pill("tag:omw", "omw");
+    type_str(&mut pill, " ");
+    assert_eq!(pill.text, "omw ");
+    assert_eq!(pill.pills().collect::<Vec<_>>(), vec![(0..3, "tag:omw")]);
+
+    // Smart dash never replaces a preceding dash pill.
+    let mut dash_pill = TextEdit::new("").rich().with_substitutions(TextSubstitutions::PROSE);
+    dash_pill.insert_pill("tag:dash", "-");
+    type_str(&mut dash_pill, "-");
+    assert_eq!(dash_pill.text, "--");
+    assert_eq!(dash_pill.pills().collect::<Vec<_>>(), vec![(0..1, "tag:dash")]);
+
+    // Partial inline `Mark::Code` span inside a shortcut blocks expansion even after plain text.
+    let mut code = TextEdit::from_parts(
+        "omw",
+        vec![MarkRange::new(0..2, Mark::Code)],
+        vec![Block::Paragraph],
+    )
+    .with_substitutions(TextSubstitutions::PROSE)
+    .with_text_replacements([TextReplacement::new("omw", "On my way!")]);
+    code.set_caret(3);
+    type_str(&mut code, " ");
+    assert_eq!(code.text, "omw ");
+    assert_eq!(code.marks(), &[MarkRange::new(0..2, Mark::Code)]);
+
+    // Overlapping concealed delimiters or replacement ranges suppress substitutions.
+    let mut concealed = TextEdit::new("--")
+        .with_concealed([0..2])
+        .with_substitutions(TextSubstitutions::PROSE);
+    concealed.set_caret(2);
+    type_str(&mut concealed, "-");
+    assert_eq!(concealed.text, "---");
+    assert_eq!(concealed.concealed(), &[0..2]);
+
+    let mut replaced = TextEdit::new("omw")
+        .with_replacements([(0..2, "OM")])
+        .with_substitutions(TextSubstitutions::PROSE)
+        .with_text_replacements([TextReplacement::new("omw", "On my way!")]);
+    replaced.set_caret(3);
+    type_str(&mut replaced, " ");
+    assert_eq!(replaced.text, "omw ");
+    assert_eq!(replaced.replacements(), &[(0..2, "OM".to_owned())]);
+}

@@ -98,14 +98,23 @@ impl TextEdit {
                 let e = Self::clamp_char_boundary(&self.text, m.end);
                 (s < e && !self.text.as_bytes()[s..e].contains(&b'\n')).then_some((s, e))
             })
-            .filter(|&(s, _)| !strip_code || self.blocks.get(self.line_of_byte(s)) != Block::Code)
             .collect();
         if pills.is_empty() {
             return (a, b);
         }
         pills.sort_unstable();
+        let bytes = self.text.as_bytes();
+        let mut cur_byte = 0;
+        let mut cur_line = 0;
         let mut end = 0;
         pills.retain(|&(s, e)| {
+            if strip_code {
+                cur_line += count_newlines(&bytes[cur_byte..s]);
+                cur_byte = s;
+                if self.blocks.get(cur_line) == Block::Code {
+                    return false;
+                }
+            }
             if s >= end {
                 end = e;
                 true
@@ -129,7 +138,12 @@ impl TextEdit {
 
     /// The pill strictly containing byte `i` (`start < i < end`).
     pub(crate) fn pill_around(&self, i: usize) -> Option<(usize, usize)> {
-        self.marks.iter().find(|m| m.mark.is_pill() && m.start < i && i < m.end).map(|m| (m.start, m.end))
+        self.pills().find(|(r, _)| r.start < i && i < r.end).map(|(r, _)| (r.start, r.end))
+    }
+
+    /// Whether the half-open byte range `a..b` overlaps any valid [`Mark::Pill`].
+    pub(crate) fn range_intersects_pill(&self, a: usize, b: usize) -> bool {
+        a < b && self.pills().any(|(r, _)| r.start < b && a < r.end)
     }
 
     /// `i` moved out of any pill it lands inside, to its end when `forward`, else its start.

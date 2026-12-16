@@ -162,3 +162,150 @@ fn rich_drag_with_preceding_soft_break_does_not_underflow() {
     assert_eq!((e.anchor, e.focus), (8, 18));
     assert_eq!(e.soft_breaks(), &[1, 3]);
 }
+
+#[test]
+fn stale_pill_direct_text_mutation_never_panics_in_read_only_drag_queries() {
+    let mut src = TextEdit::new("ok").rich();
+    src.set_selection(0, 2);
+    let payload = src.extract_drag_slice().expect("slice");
+
+    // Stale pill extending past truncated text and starting mid-UTF-8 after direct text mutation.
+    let mut e = TextEdit::new("a ").rich().with_input_budget(InputBudget::chars(10));
+    e.set_caret(2);
+    e.insert_pill("p:1", "abcdef");
+    e.text = "xé!".into();
+    e.anchor = 0;
+    e.focus = 99;
+    assert_eq!(e.pill_around(2), None);
+    assert_eq!(e.pill_around(3), None);
+    assert!(!e.range_intersects_pill(0, 4));
+    assert_eq!(e.snap_drop_offset(2), 1);
+    assert_eq!(e.snap_drop_offset(99), 4);
+    assert!(e.can_insert_full_drag_slice_at(2, &payload));
+    assert!(e.can_insert_full_drag_slice_at(99, &payload));
+    let extracted = e.extract_drag_slice().expect("clamped selection");
+    assert_eq!(extracted.plain(), "xé!");
+    assert!(extracted.marks.is_empty());
+
+    // In-bounds stale pill whose end lands mid-UTF-8; tight budget exercises char-count slicing.
+    let mut mid = TextEdit::new("").rich().with_input_budget(InputBudget::chars(5));
+    mid.insert_pill("p:2", "ab");
+    mid.text = "hé!".into();
+    mid.anchor = 0;
+    mid.focus = 1;
+    assert_eq!(mid.pill_around(1), None);
+    assert_eq!(mid.snap_drop_offset(1), 1);
+    assert!(mid.can_insert_full_drag_slice_at(1, &payload));
+    assert_eq!(mid.extract_drag_slice().expect("mid-utf8 pill ignored").plain(), "h");
+
+    // Stale pill on valid char boundaries that now spans a newline.
+    let mut nl = TextEdit::new("").rich().with_input_budget(InputBudget::chars(10));
+    nl.insert_pill("p:3", "abcd");
+    nl.text = "ab\ncd".into();
+    nl.anchor = 1;
+    nl.focus = 3;
+    assert_eq!(nl.pill_around(2), None);
+    assert!(!nl.range_intersects_pill(0, 5));
+    assert_eq!(nl.snap_drop_offset(2), 2);
+    assert!(nl.can_insert_full_drag_slice_at(2, &payload));
+    let nl_slice = nl.extract_drag_slice().expect("newline-spanning pill ignored");
+    assert_eq!(nl_slice.plain(), "b\n");
+    assert!(nl_slice.marks.is_empty());
+
+    // Stale concealed range past mutated text end clamps cleanly to UTF-8 boundaries.
+    let mut c = TextEdit::new("a12345").with_concealed([1..6]).with_input_budget(InputBudget::chars(10));
+    c.text = "hé!".into();
+    assert_eq!(c.snap_drop_offset(2), 1);
+    assert_eq!(c.snap_drop_offset(3), 4);
+    assert!(c.can_insert_full_drag_slice_at(2, &payload));
+    assert!(c.can_insert_full_drag_slice_at(99, &payload));
+}
+
+#[test]
+fn budgeted_rich_drag_preserves_pills_and_marks_and_snaps_off_crlf_transforms_and_rules() {
+    // Same-field move on a budgeted rich field preserves pills and marks when it fits in full.
+    let mut e = TextEdit::new("hi ").rich().with_input_budget(InputBudget::chars(12));
+    e.set_caret(3);
+    e.insert_pill("u:1", "@ada");
+    e.insert(" bold");
+    e.set_selection(8, 12);
+    e.toggle_mark(Mark::Bold);
+    e.clear_history();
+
+    e.set_selection(3, 12);
+    assert!(e.drag_selection_to(0, false));
+    assert_eq!(e.text, "@ada boldhi ");
+    assert_eq!(e.pills().collect::<Vec<_>>(), vec![(0..4, "u:1")]);
+    assert!(e.marks().iter().any(|m| m.mark == Mark::Bold && m.start == 5 && m.end == 9));
+
+    // Single-line rich fit/insert accounts for `flatten_line` (`\n` -> `' '`).
+    let mut multi_src = TextEdit::from_parts(
+        "hi\n@ada",
+        vec![MarkRange::new(0..2, Mark::Bold), MarkRange::new(3..7, Mark::Pill("u:2".into()))],
+        vec![Block::Paragraph, Block::Bullet(0)],
+    )
+    .with_soft_breaks(vec![1]);
+    multi_src.set_selection(0, 7);
+    let multi_slice = multi_src.extract_drag_slice().expect("multi slice");
+
+    let mut sl_tight = TextEdit::new("x").rich().with_input_budget(InputBudget::chars(7));
+    sl_tight.set_single_line(true);
+    assert!(!sl_tight.can_insert_full_drag_slice_at(1, &multi_slice));
+
+    let mut sl_exact = TextEdit::new("x").rich().with_input_budget(InputBudget::chars(8));
+    sl_exact.set_single_line(true);
+    assert!(sl_exact.can_insert_full_drag_slice_at(1, &multi_slice));
+    assert_eq!(sl_exact.insert_drag_slice_at(1, &multi_slice), Some((1, 8)));
+    assert_eq!(sl_exact.text, "xhi @ada");
+    assert_eq!(sl_exact.pills().collect::<Vec<_>>(), vec![(4..8, "u:2")]);
+    assert!(sl_exact.marks().iter().any(|m| m.mark == Mark::Bold && m.start == 1 && m.end == 3));
+
+    // Over-budget drop falls back to truncated plain insertion without retaining rich marks.
+    let mut ml_over = TextEdit::new("ab").rich().with_input_budget(InputBudget::chars(5));
+    assert!(!ml_over.can_insert_full_drag_slice_at(2, &multi_slice));
+    assert_eq!(ml_over.insert_drag_slice_at(2, &multi_slice), Some((2, 5)));
+    assert_eq!(ml_over.text, "abhi\n");
+    assert!(ml_over.marks().is_empty());
+
+    // Multi-line rich drop under budget preserves blocks, soft breaks, marks, and pills.
+    let mut ml_ok = TextEdit::new("z").rich().with_input_budget(InputBudget::chars(8));
+    assert!(ml_ok.can_insert_full_drag_slice_at(1, &multi_slice));
+    assert_eq!(ml_ok.insert_drag_slice_at(1, &multi_slice), Some((1, 8)));
+    assert_eq!(ml_ok.text, "zhi\n@ada");
+    assert_eq!(ml_ok.blocks(), &[Block::Paragraph, Block::Bullet(0)]);
+    assert_eq!(ml_ok.soft_breaks(), &[1]);
+    assert_eq!(ml_ok.pills().collect::<Vec<_>>(), vec![(4..8, "u:2")]);
+    assert!(ml_ok.marks().iter().any(|m| m.mark == Mark::Bold && m.start == 1 && m.end == 3));
+
+    // Drop offsets snap off mid-CRLF, concealed/replacement transforms, pills, and rule lines.
+    let mut crlf = TextEdit::new("a\r\nb");
+    assert_eq!(crlf.snap_drop_offset(2), 1);
+    assert!(crlf.insert_text_at(2, "X"));
+    assert_eq!(crlf.text, "aX\r\nb");
+
+    let xform = TextEdit::new("a***b1234c")
+        .with_concealed([1..4])
+        .with_replacements([(5..9, "R")]);
+    assert_eq!(xform.snap_drop_offset(2), 1);
+    assert_eq!(xform.snap_drop_offset(3), 4);
+    assert_eq!(xform.snap_drop_offset(6), 5);
+    assert_eq!(xform.snap_drop_offset(8), 9);
+
+    let mut overlap = TextEdit::new("a123456b").rich();
+    overlap.replace_with_pill(3..7, "p:x", "3456");
+    overlap.set_concealed([1..5]);
+    assert_eq!(overlap.snap_drop_offset(3), 7);
+
+    let mut rule = TextEdit::from_parts(
+        "ab\n\ncd",
+        vec![],
+        vec![Block::Paragraph, Block::Rule, Block::Paragraph],
+    );
+    assert_eq!(rule.snap_drop_offset(3), 4);
+    assert!(rule.insert_text_at(3, "X"));
+    assert_eq!(rule.text, "ab\n\nXcd");
+    assert_eq!(rule.blocks(), &[Block::Paragraph, Block::Rule, Block::Paragraph]);
+
+    let crlf_rule = TextEdit::from_parts("a\r\n", vec![], vec![Block::Paragraph, Block::Rule]);
+    assert_eq!(crlf_rule.snap_drop_offset(3), 1);
+}
