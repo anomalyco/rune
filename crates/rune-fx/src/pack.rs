@@ -390,7 +390,7 @@ impl FxLayer {
     }
 
     /// Second stage, only for layers that survived culling: per-frame CPU tables into `data`.
-    pub(crate) fn fill(&self, i: &mut InstRaw, data: &mut Vec<[f32; 4]>) {
+    pub(crate) fn fill(&self, i: &mut InstRaw, data: &mut Vec<[f32; 4]>, blue_noise: &mut Option<u32>) {
         let t = i.t[0];
         let rm = self.reduced_motion;
         match &self.fx {
@@ -416,7 +416,7 @@ impl FxLayer {
                 let tt = if rm { CALM_T } else { t };
                 i.xf = [cpu::aurora(p, self.shape.rect, tt, self.seed, data), cpu::AURORA_SAMPLES as f32, 0.0, 0.0];
             }
-            Fx::Fill(p) => p.tables(i, self.shape.rect, t, self.seed, data),
+            Fx::Fill(p) => p.tables(i, self.shape.rect, t, self.seed, data, blue_noise),
             _ => {}
         }
     }

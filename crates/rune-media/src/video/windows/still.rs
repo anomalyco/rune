@@ -4,7 +4,7 @@
 use super::super::thumbnails::{DecodedFrame, ThumbnailPrecision};
 use super::super::{Kind, MediaSource, Meta, nv12};
 use super::mf::{self, Decode, Picture};
-use crate::native_surface::ByteFrame;
+use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
 use crate::win_com::mf::{MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR};
 use crate::win_com::{HResult, hr_message};
 use core::marker::PhantomData;
@@ -188,25 +188,12 @@ impl ThumbnailDecoder {
             ThumbnailPrecision::Exact => self.decode_exact(target)?,
             ThumbnailPrecision::NearestKeyframe => self.decode_keyframe(target)?,
         };
-        let (uw, uh, rgba) = nv12::byte_frame_to_rgba(&frame, self.still.picture.orient)?;
-        let (nw, nh) = self.still.picture.natural;
-        let (tw, th) = rune_image::scaled_dimensions(nw.max(1), nh.max(1), max_size);
-        let (tw, th) = if uw > 0 && uh > 0 && (tw > uw || th > uh) {
-            let scale = (f64::from(uw) / f64::from(tw)).min(f64::from(uh) / f64::from(th));
-            (
-                (f64::from(tw) * scale).round().clamp(1.0, f64::from(uw)) as u32,
-                (f64::from(th) * scale).round().clamp(1.0, f64::from(uh)) as u32,
-            )
-        } else {
-            (tw, th)
-        };
-        let (width, height, rgba) = if (tw, th) == (uw, uh) {
-            (uw, uh, rgba)
-        } else {
-            let out = rune_image::downsample_rgba(uw, uh, &rgba, tw, th)
-                .map_err(|e| e.to_string())?;
-            (tw, th, out)
-        };
+        let (width, height, rgba) = decode_thumbnail_frame(
+            &frame,
+            self.still.picture.orient,
+            self.still.picture.natural,
+            max_size,
+        )?;
         Ok(DecodedFrame { width, height, rgba, gamut: frame.color.gamut, actual_time: pts.max(0.0) })
     }
 
@@ -284,3 +271,270 @@ impl ThumbnailDecoder {
         }
     }
 }
+
+fn thumbnail_target_size(upright: [u32; 2], natural: (u32, u32), max_size: u32) -> (u32, u32) {
+    let [uw, uh] = upright;
+    let (nw, nh) = natural;
+    let (tw, th) = rune_image::scaled_dimensions(nw.max(1), nh.max(1), max_size);
+    if uw > 0 && uh > 0 && (tw > uw || th > uh) {
+        let scale = (f64::from(uw) / f64::from(tw)).min(f64::from(uh) / f64::from(th));
+        (
+            (f64::from(tw) * scale).round().clamp(1.0, f64::from(uw)) as u32,
+            (f64::from(th) * scale).round().clamp(1.0, f64::from(uh)) as u32,
+        )
+    } else {
+        (tw, th)
+    }
+}
+
+/// Converts a decoded frame into an upright thumbnail, streaming NV12 rows through linear-light
+/// area averaging whenever the target is smaller than the frame (avoiding a 31.6–126.6 MiB
+/// intermediate 4K/8K RGBA8 buffer while preserving full color-conversion parity via `nv12`).
+fn decode_thumbnail_frame(
+    frame: &ByteFrame,
+    orient: Orient,
+    natural: (u32, u32),
+    max_size: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err("decoded an empty frame".into());
+    }
+    let upright @ [uw, uh] = orient.upright([frame.width, frame.height]);
+    let (tw, th) = thumbnail_target_size(upright, natural, max_size);
+    if matches!(frame.format, Format::Nv12Video | Format::Nv12Full) && (tw < uw || th < uh) {
+        let (dw, dh) = if orient.swaps() { (th, tw) } else { (tw, th) };
+        let luma_stride = frame.width as usize;
+        let chroma_stride = (frame.width.div_ceil(2) as usize)
+            .checked_mul(2)
+            .ok_or("NV12 chroma stride overflow")?;
+        return downsample_nv12_to_rgba(
+            &frame.planes[0],
+            luma_stride,
+            &frame.planes[1],
+            chroma_stride,
+            frame.width,
+            frame.height,
+            dw,
+            dh,
+            frame.format,
+            frame.color,
+            orient,
+        );
+    }
+    let (uw, uh, rgba) = nv12::byte_frame_to_rgba(frame, orient)?;
+    if (tw, th) == (uw, uh) {
+        Ok((uw, uh, rgba))
+    } else {
+        let out = rune_image::downsample_rgba(uw, uh, &rgba, tw, th).map_err(|e| e.to_string())?;
+        Ok((tw, th, out))
+    }
+}
+
+/// Precomputed 8-bit sRGB -> linear light lookup table for streaming linear-light downsampling.
+static SRGB_TO_LINEAR: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| rune_core::color::srgb_decode(i as f32 / 255.0))
+});
+
+#[inline]
+fn linear_to_srgb_u8(v: f64) -> u8 {
+    (rune_core::color::srgb_encode(v.clamp(0.0, 1.0) as f32).clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Inverse (transpose) of `nv12::source_coord`: maps a downsampled buffer coordinate `(bx, by)` to
+/// its upright coordinate `(ux, uy)` inside `(uw, uh)`.
+#[inline]
+fn upright_coord(orient: Orient, uw: usize, uh: usize, bx: usize, by: usize) -> (usize, usize) {
+    let [m0, m1, m2, m3] = orient.0;
+    let ux = match (m0, m2) {
+        (1, 0) => bx,
+        (-1, 0) => uw - 1 - bx,
+        (0, 1) => by,
+        (0, -1) => uw - 1 - by,
+        _ => bx.min(uw - 1),
+    };
+    let uy = match (m1, m3) {
+        (1, 0) => bx,
+        (-1, 0) => uh - 1 - bx,
+        (0, 1) => by,
+        (0, -1) => uh - 1 - by,
+        _ => by.min(uh - 1),
+    };
+    (ux.min(uw - 1), uy.min(uh - 1))
+}
+
+#[inline]
+fn resample_row_linear(
+    rgba_row: &[u8],
+    src_w: usize,
+    dst_w: usize,
+    lut: &[f32; 256],
+    out: &mut [[f64; 3]],
+) {
+    let sw = src_w as u64;
+    let dw = dst_w as u64;
+    let mut sx = 0usize;
+    let mut sx_rem = dw;
+    for acc in out.iter_mut() {
+        let mut need = sw;
+        let mut r = 0.0f64;
+        let mut g = 0.0f64;
+        let mut b = 0.0f64;
+        while need > 0 {
+            let take = need.min(sx_rem);
+            let w = take as f64;
+            let base = sx * 4;
+            r += f64::from(lut[rgba_row[base] as usize]) * w;
+            g += f64::from(lut[rgba_row[base + 1] as usize]) * w;
+            b += f64::from(lut[rgba_row[base + 2] as usize]) * w;
+            need -= take;
+            sx_rem -= take;
+            if sx_rem == 0 {
+                sx += 1;
+                sx_rem = dw;
+            }
+        }
+        *acc = [r, g, b];
+    }
+}
+
+/// Streams NV12 luma (`R8`) and interleaved chroma (`RG8`) 1–2 source rows at a time through
+/// `nv12::byte_frame_to_rgba`, decodes sRGB to linear light via a 256-entry LUT, area-averages
+/// into a single-row `f64` accumulator, and encodes each finished thumbnail row directly into its
+/// oriented upright sRGB RGBA8 position.
+///
+/// Keeps scratch memory bounded to `~32–64 KiB` (avoiding the `31.6 MiB` 4K / `126.6 MiB` 8K
+/// full-frame RGBA8 intermediate) while preserving linear-light brightness (`188` for 50/50
+/// black/white) and full BT.601/BT.709/BT.2020/HDR conversion parity.
+#[allow(clippy::too_many_arguments)]
+fn downsample_nv12_to_rgba(
+    luma: &[u8],
+    luma_stride: usize,
+    chroma: &[u8],
+    chroma_stride: usize,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    format: Format,
+    color: ColorInfo,
+    orient: Orient,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if !matches!(format, Format::Nv12Video | Format::Nv12Full) {
+        return Err("expected NV12 frame format".into());
+    }
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Err("NV12 thumbnail dimensions must be non-zero".into());
+    }
+    if dst_w > src_w || dst_h > src_h {
+        return Err("NV12 thumbnail target exceeds source dimensions".into());
+    }
+    let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
+    let cw = sw.div_ceil(2);
+    let ch = sh.div_ceil(2);
+    let uv_row_bytes = cw.checked_mul(2).ok_or("NV12 chroma row size overflow")?;
+    if luma_stride < sw || chroma_stride < uv_row_bytes {
+        return Err("NV12 plane stride is narrower than row width".into());
+    }
+    let luma_needed = (sh - 1)
+        .checked_mul(luma_stride)
+        .and_then(|off| off.checked_add(sw))
+        .ok_or("NV12 luma buffer size overflow")?;
+    let chroma_needed = (ch - 1)
+        .checked_mul(chroma_stride)
+        .and_then(|off| off.checked_add(uv_row_bytes))
+        .ok_or("NV12 chroma buffer size overflow")?;
+    if luma.len() < luma_needed || chroma.len() < chroma_needed {
+        return Err("decoded NV12 buffer is truncated".into());
+    }
+
+    let [uw_u32, uh_u32] = orient.upright([dst_w, dst_h]);
+    let (uw, uh) = (uw_u32 as usize, uh_u32 as usize);
+    let out_len = uw
+        .checked_mul(uh)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or("NV12 thumbnail buffer size overflow")?;
+    let mut out = vec![0u8; out_len];
+
+    // Cap each decoded strip at ~32 KiB of RGBA8 (2 rows sharing one chroma row up to 4K width,
+    // 1 row for wider frames such as 8K or odd trailing rows).
+    let max_strip_rows = if sw <= 4096 { 2 } else { 1 };
+    let rgba_row_bytes = sw.checked_mul(4).ok_or("NV12 row RGBA size overflow")?;
+    let mut strip_frame = ByteFrame {
+        width: src_w,
+        height: 1,
+        format,
+        color,
+        planes: [Vec::with_capacity(sw * max_strip_rows), Vec::with_capacity(uv_row_bytes)],
+    };
+    let mut strip_rgba: Vec<u8> = Vec::new();
+    let mut strip_start = usize::MAX;
+    let mut strip_len = 0usize;
+
+    let lut = &*SRGB_TO_LINEAR;
+    let mut row_buf = vec![[0.0f64; 3]; dw];
+    let mut col_acc = vec![[0.0f64; 3]; dw];
+    let sh_u64 = sh as u64;
+    let dh_u64 = dh as u64;
+    let inv_weight = 1.0 / (sw as f64 * sh as f64);
+    let mut sy = 0usize;
+    let mut sy_rem = dh_u64;
+    let mut loaded_sy = usize::MAX;
+
+    for dy in 0..dh {
+        let mut need = sh_u64;
+        col_acc.fill([0.0; 3]);
+        while need > 0 {
+            if loaded_sy != sy {
+                if sy < strip_start || sy >= strip_start.saturating_add(strip_len) {
+                    let rows = if max_strip_rows == 2 && sy.is_multiple_of(2) && sy + 1 < sh {
+                        2
+                    } else {
+                        1
+                    };
+                    strip_frame.height = rows as u32;
+                    strip_frame.planes[0].clear();
+                    for r in 0..rows {
+                        let y_off = (sy + r) * luma_stride;
+                        strip_frame.planes[0].extend_from_slice(&luma[y_off..y_off + sw]);
+                    }
+                    let uv_off = (sy / 2) * chroma_stride;
+                    strip_frame.planes[1].clear();
+                    strip_frame.planes[1].extend_from_slice(&chroma[uv_off..uv_off + uv_row_bytes]);
+                    let (_, _, decoded) = nv12::byte_frame_to_rgba(&strip_frame, Orient::UP)?;
+                    strip_rgba = decoded;
+                    strip_start = sy;
+                    strip_len = rows;
+                }
+                let local_row = sy - strip_start;
+                let row_slice = &strip_rgba[local_row * rgba_row_bytes..(local_row + 1) * rgba_row_bytes];
+                resample_row_linear(row_slice, sw, dw, lut, &mut row_buf);
+                loaded_sy = sy;
+            }
+            let take = need.min(sy_rem);
+            let w = take as f64;
+            for (acc, &[r, g, b]) in col_acc.iter_mut().zip(&row_buf) {
+                acc[0] += r * w;
+                acc[1] += g * w;
+                acc[2] += b * w;
+            }
+            need -= take;
+            sy_rem -= take;
+            if sy_rem == 0 {
+                sy += 1;
+                sy_rem = dh_u64;
+            }
+        }
+        for (dx, &[r, g, b]) in col_acc.iter().enumerate() {
+            let (ux, uy) = upright_coord(orient, uw, uh, dx, dy);
+            let dst = (uy * uw + ux) * 4;
+            out[dst] = linear_to_srgb_u8(r * inv_weight);
+            out[dst + 1] = linear_to_srgb_u8(g * inv_weight);
+            out[dst + 2] = linear_to_srgb_u8(b * inv_weight);
+            out[dst + 3] = 255;
+        }
+    }
+    Ok((uw_u32, uh_u32, out))
+}
+#[cfg(test)]
+#[path = "still_tests.rs"]
+mod tests;

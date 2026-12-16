@@ -54,12 +54,40 @@ impl BlurPyramid {
         let down = make("fx blur down");
         let up = make("fx blur up");
         let result = up[0].clone();
-        let bind = |src, fine| blur_bind(device, bgl, src, fine, sampler, uniforms);
-        let m = down.len();
-        let down_binds = (1..m).map(|k| bind(&down[k - 1], dummy)).collect();
-        let up_binds = (0..m - 1).map(|k| (bind(&down[k + 1], &down[k]), (k + 2 < m).then(|| bind(&up[k + 1], &down[k])))).collect();
+        let (down_binds, up_binds) = make_pyramid_binds(device, bgl, &down, &up, dummy, sampler, uniforms);
         BlurPyramid { size: viewport, down, up, result, down_binds, up_binds }
     }
+
+    pub(super) fn rebind_uniforms(
+        &mut self,
+        device: &rune_gpu::Device,
+        bgl: &rune_gpu::BindGroupLayout,
+        dummy: &rune_gpu::TextureView,
+        sampler: &rune_gpu::Sampler,
+        uniforms: &rune_gpu::Buffer,
+    ) {
+        let (down_binds, up_binds) = make_pyramid_binds(device, bgl, &self.down, &self.up, dummy, sampler, uniforms);
+        self.down_binds = down_binds;
+        self.up_binds = up_binds;
+    }
+}
+
+type UpBinds = Vec<(rune_gpu::BindGroup, Option<rune_gpu::BindGroup>)>;
+
+fn make_pyramid_binds(
+    device: &rune_gpu::Device,
+    bgl: &rune_gpu::BindGroupLayout,
+    down: &[rune_gpu::TextureView],
+    up: &[rune_gpu::TextureView],
+    dummy: &rune_gpu::TextureView,
+    sampler: &rune_gpu::Sampler,
+    uniforms: &rune_gpu::Buffer,
+) -> (Vec<rune_gpu::BindGroup>, UpBinds) {
+    let bind = |src, fine| blur_bind(device, bgl, src, fine, sampler, uniforms);
+    let m = down.len();
+    let down_binds = (1..m).map(|k| bind(&down[k - 1], dummy)).collect();
+    let up_binds = (0..m - 1).map(|k| (bind(&down[k + 1], &down[k]), (k + 2 < m).then(|| bind(&up[k + 1], &down[k])))).collect();
+    (down_binds, up_binds)
 }
 
 impl FxRenderer {
@@ -76,21 +104,29 @@ impl FxRenderer {
     pub fn blur_backdrop(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, encoder: &mut rune_gpu::CommandEncoder, backdrop: &rune_gpu::TextureView, layer: usize) -> bool {
         let staging = self.staging(device, queue);
         self.set_layer_backdrop(device, backdrop, layer);
-        let Some(Some(p)) = self.prepared.get(layer) else { return false };
-        let (Some(pyr), true) = (self.blur.as_ref(), p.blur_px > 0.0) else { return false };
-        let mips = pyr.down.len();
-        if mips < 2 {
+        let Some(Some(p)) = self.prepared.get(layer).copied() else { return false };
+        let Some(mips) = self.blur.as_ref().map(|pyr| pyr.down.len()) else { return false };
+        if p.blur_px <= 0.0 || mips < 2 {
             return false;
         }
         // Pyramid level (half-res mip) whose blur matches the sigma; the fraction crossfades levels.
         let level = (p.blur_px / 2.0).max(1.0).log2().clamp(0.0, (mips - 1) as f32);
         let n = (level.ceil() as usize).clamp(1, mips - 1);
         let frac = (level - (n - 1) as f32).clamp(0.0, 1.0);
-        let Some((frac_slot, upload)) = alloc_blur_weight(&mut self.blur_weights, frac) else {
+        let Some(plan) = plan_blur_weight(self.blur_uniforms.is_pool(), &mut self.blur_weights, frac) else {
             return false;
         };
-        if upload {
-            staging.write_buffer(&self.blur_uniforms, (frac_slot * 256) as u64, bytemuck::cast_slice(&[frac, 0.0f32, 0.0, 0.0]));
+        if plan.promote_pool && self.blur_uniforms.ensure_pool(device) {
+            let buf = self.blur_uniforms.buffer().expect("blur uniform pool");
+            if let Some(pyr) = self.blur.as_mut() {
+                pyr.rebind_uniforms(device, &self.blur_bgl, &self.dummy, &self.sampler, buf);
+            }
+            self.blur_binds.clear();
+        }
+        let blur_buf = self.blur_uniforms.ensure_static(device);
+        let frac_slot = plan.slot;
+        if plan.upload {
+            staging.write_buffer(blur_buf, (frac_slot * 256) as u64, bytemuck::cast_slice(&[frac, 0.0f32, 0.0, 0.0]));
         }
         let margin = p.blur_px * 3.0 + 8.0;
         let [vw, vh] = self.viewport;
@@ -112,8 +148,9 @@ impl FxRenderer {
             (x0, y0, x1.max(x0 + 1) - x0, y1.max(y0 + 1) - y0)
         };
         let first = self.blur_binds.find(|k| k == backdrop, || {
-            (backdrop.clone(), blur_bind(device, &self.blur_bgl, backdrop, &self.dummy, &self.sampler, &self.blur_uniforms))
+            (backdrop.clone(), blur_bind(device, &self.blur_bgl, backdrop, &self.dummy, &self.sampler, blur_buf))
         });
+        let pyr = self.blur.as_ref().expect("blur pyramid");
         let first = self.blur_binds.get(first);
         let cleared = &mut self.blur_cleared;
         let mut run = |pipe: &rune_gpu::RenderPipeline, dst: &rune_gpu::TextureView, bg: &rune_gpu::BindGroup, slot: usize, m: usize, attachment: u32| {

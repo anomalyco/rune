@@ -18,6 +18,12 @@ impl<K> BindSet<K> {
         std::mem::swap(&mut self.now, &mut self.last);
     }
 
+    /// Drop every cached bind group across both current and previous frames.
+    pub(crate) fn clear(&mut self) {
+        self.now.clear();
+        self.last.clear();
+    }
+
     /// The index of a group whose key passes `is`, reusing this or last frame's before calling `make`.
     pub(crate) fn find(&mut self, is: impl Fn(&K) -> bool, make: impl FnOnce() -> (K, rune_gpu::BindGroup)) -> usize {
         if let Some(i) = self.now.iter().position(|(k, _)| is(k)) {

@@ -45,7 +45,8 @@ impl FxRenderer {
         if frame.layers.iter().any(wants_blur) {
             self.blur_passes.get();
             if self.blur.as_ref().is_none_or(|b| b.size != frame.viewport) {
-                self.blur = Some(BlurPyramid::new(device, frame.viewport, &self.blur_bgl, &self.dummy, &self.sampler, &self.blur_uniforms));
+                let blur_uniforms = self.blur_uniforms.ensure_static(device);
+                self.blur = Some(BlurPyramid::new(device, frame.viewport, &self.blur_bgl, &self.dummy, &self.sampler, blur_uniforms));
             }
         } else {
             // Freed with the last frosted layer: two half-resolution Rgba16Float mip chains.
@@ -54,6 +55,7 @@ impl FxRenderer {
         if let Some(sims) = self.sims.as_mut() {
             sims.begin_frame();
         }
+        let mut blue_noise = None;
         for (index, layer) in frame.layers.iter().enumerate() {
             let slot = slots.get(index).copied().unwrap_or_default();
             let Some((kind, mut inst, b)) = layer.pack() else {
@@ -71,7 +73,7 @@ impl FxRenderer {
                 self.prepared.push(None);
                 continue;
             }
-            layer.fill(&mut inst, &mut self.scratch_xf);
+            layer.fill(&mut inst, &mut self.scratch_xf, &mut blue_noise);
             let grid = match (&layer.fx, self.sims.as_mut()) {
                 (Fx::Fire(p), Some(sims)) if matches!(p.style, FireStyle::Top | FireStyle::Heat) => {
                     let pl = sims.plan(device, layer, p, b, layer.reduced_motion);
