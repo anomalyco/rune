@@ -346,3 +346,75 @@ fn tile_gallop_matches_binary_search_with_disjoint_and_sparse_flats() {
         ),
     );
 }
+
+#[test]
+fn retained_painter_invalidates_tiles_when_fade_stops_lcd_or_backdrop_filter_matrix_changes() {
+    use super::base_hash;
+    use super::super::{CpuPainter, Target, paint};
+    use crate::color_matrix::ColorMatrix;
+    use crate::render::{BACKDROP_FILTER_PARAM, BackdropFilterDraw, KIND_BACKDROP_BLUR};
+
+    let size = (128u32, 64u32);
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let clear = [0.1, 0.2, 0.3, 1.0];
+    let insts = [
+        rect([0.0, 0.0, 128.0, 64.0], [0.8, 0.3, 0.2, 1.0]),
+        Instance {
+            rect: [16.0, 8.0, 48.0, 24.0],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            params: [4.0, KIND_BACKDROP_BLUR, BACKDROP_FILTER_PARAM, 1.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        },
+    ];
+    let base_scene = Scene::new(&insts[..1], &atlas, &images, size, clear).srgb_blend(true).lcd(false);
+    let h0 = base_hash(&base_scene);
+    assert_ne!(h0, base_hash(&Scene::new(&insts[..1], &atlas, &images, size, clear).srgb_blend(true).lcd(false).fade_stops([0.25, 0.75])));
+    assert_ne!(h0, base_hash(&Scene::new(&insts[..1], &atlas, &images, size, clear).srgb_blend(true).lcd(true)));
+    assert_ne!(h0, base_hash(&Scene::new(&insts[..1], &atlas, &images, size, clear).srgb_blend(false).lcd(false)));
+
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let ref_paint = |scene: &Scene<'_>| {
+        let mut out = vec![0u8; (size.0 * size.1 * 4) as usize];
+        paint(scene, &mut Target::new(&mut out, size.0, size.1), 1).expect("reference paint");
+        out
+    };
+    let make = |stops: [f32; 2], lcd: bool| {
+        Scene::new(&insts, &atlas, &images, size, clear).srgb_blend(true).fade_stops(stops).lcd(lcd)
+    };
+    let f_a = [BackdropFilterDraw::new(1, ColorMatrix::sepia(0.9))];
+    let f_b = [BackdropFilterDraw::new(1, ColorMatrix::invert(1.0))];
+
+    let s_a = make([0.0, 0.0], false).backdrop_filters(&f_a);
+    assert_eq!(painter.paint(&s_a, &mut Target::new(&mut buf, size.0, size.1)).expect("p0").dirty_tiles, 4);
+    let ref_a = ref_paint(&s_a);
+    assert_eq!(buf, ref_a);
+
+    assert_eq!(painter.paint(&s_a, &mut Target::new(&mut buf, size.0, size.1)).expect("idle").dirty_tiles, 0);
+    assert_eq!(
+        painter.paint(&make([0.2, 0.8], false).backdrop_filters(&f_a), &mut Target::new(&mut buf, size.0, size.1)).expect("fade").dirty_tiles,
+        4,
+    );
+    assert_eq!(
+        painter.paint(&make([0.2, 0.8], true).backdrop_filters(&f_a), &mut Target::new(&mut buf, size.0, size.1)).expect("lcd").dirty_tiles,
+        4,
+    );
+
+    let s_b = make([0.2, 0.8], true).backdrop_filters(&f_b);
+    let p_b = painter.paint(&s_b, &mut Target::new(&mut buf, size.0, size.1)).expect("matrix");
+    assert!(p_b.dirty_tiles > 0, "backdrop filter matrix mutation must invalidate tiles");
+    let ref_b = ref_paint(&s_b);
+    assert_ne!(ref_b, ref_a, "distinct backdrop filter matrices must produce distinct pixels");
+    assert_eq!(buf, ref_b, "retained buffer must match updated backdrop filter matrix");
+
+    let s_none = make([0.2, 0.8], true).backdrop_filters(&[]);
+    let p_none = painter.paint(&s_none, &mut Target::new(&mut buf, size.0, size.1)).expect("remove");
+    assert!(p_none.dirty_tiles > 0, "removing backdrop filter must invalidate tiles");
+    assert_eq!(buf, ref_paint(&s_none), "retained buffer must match unfiltered backdrop");
+
+    let s_lin = Scene::new(&insts[..1], &atlas, &images, size, clear).degraded(true).srgb_blend(true);
+    painter.paint(&s_lin, &mut Target::new(&mut buf, size.0, size.1)).expect("degraded srgb");
+    let p_lin = painter.paint(&s_lin.srgb_blend(false), &mut Target::new(&mut buf, size.0, size.1)).expect("degraded linear");
+    assert_eq!(p_lin.dirty_tiles, 4, "srgb_blend toggle must invalidate all tiles");
+}

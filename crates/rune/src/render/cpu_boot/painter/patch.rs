@@ -156,6 +156,20 @@ impl CpuPainter {
         {
             return None;
         }
+        let backdrop_filters_unchanged = prev.bins.blurs.iter().all(|&(at, _)| {
+            let idx = at as usize;
+            let Some(inst) = scene.instances.get(idx) else { return false };
+            let b = prev.bins.bounds[idx];
+            !(b[2] > b[0]
+                && b[3] > b[1]
+                && inst.kind() == Some(Kind::BackdropBlur)
+                && inst.params[2] == crate::render::BACKDROP_FILTER_PARAM)
+                || damage::instance(scene, &prev.bins, idx, &mut self.image_stamps)
+                    == self.each[idx]
+        });
+        if !backdrop_filters_unchanged {
+            return None;
+        }
         // The whole list at memcmp's speed first: most idle frames changed nothing.
         let images_unchanged = self.image_stamps.pages_unchanged(scene);
         if images_unchanged

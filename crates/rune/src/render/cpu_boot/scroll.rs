@@ -568,38 +568,30 @@ fn same(
     both: [f32; 4],
 ) -> bool {
     let (a, b) = (&scene.instances[n as usize], &prev.instances[m as usize]);
-    let (wa, wb) = (words(a), words(b));
     let kind = a.kind();
     if !movable(kind) { return false; }
-    let marker = matches!(kind, Some(Kind::Layer | Kind::LayerEnd));
-    // A turned or cached layer's end composites an offscreen buffer whose source coordinates do
-    // not live in the `LayerEnd` marker bytes.
-    if marker && (bins.scope.get(&n).is_some_and(|&p| bins.layers[p as usize].turn.is_some() || bins.layers[p as usize].cache_ref.is_some() || bins.layers[p as usize].cpu_effect)
-        || prev.bins.scope.get(&m).is_some_and(|&q| prev.bins.layers[q as usize].turn.is_some() || prev.bins.layers[q as usize].cache_ref.is_some() || prev.bins.layers[q as usize].cpu_effect)) { return false; }
-    if marker {
-        let new_ic = bins.scope.get(&n).and_then(|&p| match bins.layers[p as usize].show {
-            Show::InlineCutout(slot) => Some((&bins.layers[p as usize], slot)),
-            _ => None,
-        });
-        let old_ic = prev.bins.scope.get(&m).and_then(|&q| match prev.bins.layers[q as usize].show {
-            Show::InlineCutout(slot) => Some((&prev.bins.layers[q as usize], slot)),
-            _ => None,
-        });
-        match (new_ic, old_ic) {
-            (Some(new_ic), Some(old_ic)) => {
-                return inline_cutout_moved(scene, bins, prev, stamps, new_ic, old_ic, (dx, dy), (r, back, both));
-            }
-            (None, None) => {}
-            _ => return false,
+    // Resolve `Layer` and `LayerEnd` before `words(a) == words(b)` so zero-payload `LayerEnd`
+    // records compare via their opening `Kind::Layer` across `(dx, dy)` instead of `(0, 0)`.
+    if matches!(kind, Some(Kind::Layer | Kind::LayerEnd)) {
+        if b.kind() != kind { return false; }
+        let (Some(&p), Some(&q)) = (bins.scope.get(&n), prev.bins.scope.get(&m)) else { return false };
+        let (l, o) = (&bins.layers[p as usize], &prev.bins.layers[q as usize]);
+        if l.turn.is_some() || l.cache_ref.is_some() || l.cpu_effect
+            || o.turn.is_some() || o.cache_ref.is_some() || o.cpu_effect
+        {
+            return false;
         }
-    }
-    if wa == wb {
-        // In place: it must look the same everywhere it reaches over both.
-        return if marker {
-            layer_same(bins, prev, n, m, 0, 0) && layer_covers(scene, bins, n, both, dx, dy)
-        } else {
-            flat_over(a, both) || (dx == 0 && rows_alike(a, both, scene.dither)) || (dy == 0 && cols_alike(a, both))
+        return match (l.show, o.show) {
+            (Show::InlineCutout(ls), Show::InlineCutout(os)) => inline_cutout_moved(
+                scene, bins, prev, stamps, new_images, (l, ls), (o, os), (dx, dy), (r, back, both),
+            ),
+            (Show::InlineCutout(_), _) | (_, Show::InlineCutout(_)) => false,
+            _ => scope_marker_same(scene, prev, (l, n), (o, m), (dx, dy), (r, back, both)),
         };
+    }
+    if words(a) == words(b) {
+        // In place: it must look the same everywhere it reaches over both.
+        return flat_over(a, both) || (dx == 0 && rows_alike(a, both, scene.dither)) || (dy == 0 && cols_alike(a, both));
     }
     if !moved_by(a, b, dx, dy) { return false; }
     if scene.dither && is_dithered(a, kind) && !dither_shift_exact(a, b, dx, dy) { return false; }
@@ -614,8 +606,7 @@ fn same(
     if kind == Some(Kind::Image) && stamps.page_changed(scene, a) && !image_same(prev, new_images, n, m) {
         return false;
     }
-    if !clip_same(a, b, dx, dy, r, back, both) { return false; }
-    !marker || layer_same(bins, prev, n, m, dx, dy)
+    clip_same(a, b, dx, dy, r, back, both)
 }
 
 /// Whether `a`'s clip over `r` evaluates identically to `b`'s clip over `back` (shifted by `dx, dy`).
@@ -686,7 +677,7 @@ pub(super) fn dither_shift_exact(a: &Instance, b: &Instance, dx: i32, dy: i32) -
 /// Whether an inline leaf cutout scope moved cleanly by `(dx, dy)` (outer marker, leaf, and holes).
 #[allow(clippy::too_many_arguments)]
 fn inline_cutout_moved(
-    scene: &Scene<'_>, bins: &Bins, prev: &Prev, stamps: &ImageStamps,
+    scene: &Scene<'_>, bins: &Bins, prev: &Prev, stamps: &ImageStamps, new_images: &[(u32, u64)],
     new_ic: (&super::bin::Layer, u32), old_ic: (&super::bin::Layer, u32),
     delta: (i32, i32), rects: ([f32; 4], [f32; 4], [f32; 4]),
 ) -> bool {
@@ -702,27 +693,36 @@ fn inline_cutout_moved(
     let (Some(la), Some(lb)) = (scene.instances.get(sa.leaf as usize), prev.instances.get(sb.leaf as usize)) else { return false };
     moved_by(ba, bb, dx, dy) && clip_same(ba, bb, dx, dy, r, back, both)
         && moved_by(la, lb, dx, dy) && clip_same(la, lb, dx, dy, r, back, both)
-        && !(la.kind() == Some(Kind::Image) && stamps.page_changed(scene, la))
+        && !(la.kind() == Some(Kind::Image) && stamps.page_changed(scene, la) && !image_same(prev, new_images, sa.leaf, sb.leaf))
 }
 
-/// Whether the layer plans of markers `n` (new) and `m` (old) are the same `(dx, dy)` apart.
-fn layer_same(bins: &Bins, prev: &Prev, n: u32, m: u32, dx: i32, dy: i32) -> bool {
-    let (Some(&p), Some(&q)) = (bins.scope.get(&n), prev.bins.scope.get(&m)) else { return false };
-    let (l, o) = (&bins.layers[p as usize], &prev.bins.layers[q as usize]);
-    // A hole moves with its layer (`Instance::points`).
+/// Whether non-inline layer scope markers `n` (new) and `m` (old) match `(dx, dy)` apart via their
+/// opening `Kind::Layer` records (`tile_moved` already verifies clipped bounds shift inside `tile`).
+fn scope_marker_same(
+    scene: &Scene<'_>, prev: &Prev, (l, n): (&super::bin::Layer, u32), (o, m): (&super::bin::Layer, u32),
+    (dx, dy): (i32, i32), (r, back, both): ([f32; 4], [f32; 4], [f32; 4]),
+) -> bool {
+    let (Some(ba), Some(bb)) = (scene.instances.get(l.begin as usize), prev.instances.get(o.begin as usize)) else { return false };
+    if ba.kind() != Some(Kind::Layer) || bb.kind() != Some(Kind::Layer) { return false; }
+    if words(ba) == words(bb) {
+        return layer_props_same(l, o, n, m, 0, 0) && layer_covers(scene, l, both, dx, dy);
+    }
+    moved_by(ba, bb, dx, dy) && clip_same(ba, bb, dx, dy, r, back, both) && layer_props_same(l, o, n, m, dx, dy)
+}
+
+fn layer_props_same(l: &super::bin::Layer, o: &super::bin::Layer, n: u32, m: u32, dx: i32, dy: i32) -> bool {
     let hole = if o.hole[3] > 0.0 { [o.hole[0] + dx as f32, o.hole[1] + dy as f32, o.hole[2], o.hole[3]] } else { o.hole };
-    l.show == o.show && l.additive == o.additive && l.hole == hole
-        && l.bounds == [o.bounds[0] + dx, o.bounds[1] + dy, o.bounds[2] + dx, o.bounds[3] + dy]
+    (n == l.begin) == (m == o.begin) && (n == l.end) == (m == o.end)
+        && l.show == o.show && l.additive == o.additive && l.blend_mode == o.blend_mode && l.hole == hole
 }
 
 /// Whether a layer in place composites the same over `both`: its target covers them along every
 /// shifted axis, with no hole and its clip whole there.
-fn layer_covers(scene: &Scene<'_>, bins: &Bins, n: u32, both: [f32; 4], dx: i32, dy: i32) -> bool {
-    let Some(&p) = bins.scope.get(&n) else { return false };
-    let l = &bins.layers[p as usize];
+fn layer_covers(scene: &Scene<'_>, l: &super::bin::Layer, both: [f32; 4], dx: i32, dy: i32) -> bool {
     if !matches!(l.show, Show::Render | Show::InlineCutout(_)) { return true; }
     let b = l.bounds.map(|v| v as f32);
-    let c = Clip::of(&scene.instances[l.begin as usize]);
+    let begin = &scene.instances[l.begin as usize];
+    let c = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(scene.fade_stops));
     l.hole[3] <= 0.0
         && (dx == 0 || (b[0] <= both[0] && b[2] >= both[2] && clip_axis_alike(&c, both, true)))
         && (dy == 0 || (b[1] <= both[1] && b[3] >= both[3] && clip_axis_alike(&c, both, false)))
