@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::length::{
-    AutoRepeatMode, GridTemplateComponent, GridTemplateRepetition, GridTrack, RepetitionCount,
-    TrackDef,
+    AutoRepeatMode, GridTemplateComponent, GridTemplateRepetition, GridTrack, MAX_GRID_TRACKS,
+    RepetitionCount, TrackDef, TrackTag,
 };
 use crate::types::{Display, Style};
 
@@ -48,25 +48,40 @@ fn components_to_track_def(comps: &[GridTemplateComponent]) -> Option<TrackDef> 
         };
         if let Some(mode) = mode {
             let t = rep.tracks[0];
-            let min_px = t.min_val.max(0.0);
-            let share = if t.max_raw().is_fr() { t.max_val } else { 0.0 };
-            return Some(TrackDef::AutoRepeat { mode, min_px, share });
+            if t.min_tag == TrackTag::Fixed && t.min_val.is_finite() && t.min_val >= 0.0 {
+                if t.max_tag == TrackTag::Fr && t.max_val.is_finite() && t.max_val > 0.0 {
+                    return Some(TrackDef::AutoRepeat { mode, min_px: t.min_val, share: t.max_val });
+                }
+                if t.max_tag == TrackTag::Fixed && t.max_val == t.min_val {
+                    return Some(TrackDef::AutoRepeat { mode, min_px: t.min_val, share: 0.0 });
+                }
+            }
         }
     }
     let mut flat = Vec::new();
     for c in comps {
+        if flat.len() == MAX_GRID_TRACKS {
+            break;
+        }
         match c {
             GridTemplateComponent::Single(t) => flat.push(*t),
-            GridTemplateComponent::Repeat(rep) => match rep.count {
-                RepetitionCount::Count(n) => {
-                    for _ in 0..n {
-                        flat.extend_from_slice(&rep.tracks);
+            GridTemplateComponent::Repeat(rep) => {
+                if rep.tracks.is_empty() {
+                    continue;
+                }
+                let reps = match rep.count {
+                    RepetitionCount::Count(n) => usize::from(n),
+                    RepetitionCount::AutoFit | RepetitionCount::AutoFill => 1,
+                };
+                for _ in 0..reps {
+                    let rem = MAX_GRID_TRACKS - flat.len();
+                    if rem == 0 {
+                        break;
                     }
+                    let take = rep.tracks.len().min(rem);
+                    flat.extend_from_slice(&rep.tracks[..take]);
                 }
-                RepetitionCount::AutoFit | RepetitionCount::AutoFill => {
-                    flat.extend_from_slice(&rep.tracks);
-                }
-            },
+            }
         }
     }
     if flat.is_empty() { None } else { Some(TrackDef::Explicit(flat.into_boxed_slice())) }

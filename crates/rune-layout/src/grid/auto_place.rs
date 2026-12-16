@@ -2,15 +2,15 @@
 //! tracks, multi-span placement, and sparse/dense occupancy bitset auto-placement.
 
 use crate::geom::Line;
-use crate::length::{AutoRepeatMode, GridPlacement, GridTrack, LengthPercentage, TrackDef};
+use crate::length::{
+    AutoRepeatMode, GridPlacement, GridTrack, LengthPercentage, MAX_GRID_TRACKS, TrackDef,
+};
 use crate::scratch::{GridItemState, GridTrackState, SolverScratch};
 use crate::solver::LayoutSolver;
 use crate::solver::aspect::resolve_grid_child_sizing;
 use crate::store::SlotId;
 use crate::types::{AlignSelf, BoxGenerationMode, GridAutoFlow};
 
-/// Upper bound on tracks per axis in the general CSS Grid solver (matches `auto-fit`/`auto-fill`).
-const MAX_GRID_TRACKS: usize = 4096;
 const MAX_GRID_TRACKS_I32: i32 = MAX_GRID_TRACKS as i32;
 const MAX_OCC_WORDS: usize = (MAX_GRID_TRACKS * MAX_GRID_TRACKS).div_ceil(64);
 

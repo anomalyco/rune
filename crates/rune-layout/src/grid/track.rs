@@ -105,13 +105,11 @@ pub(super) fn step_size_tracks(
                     t.infinitely_growable = false;
                 }
                 let has_intrinsic = tracks.iter().any(|t| !t.is_collapsed && t.has_intrinsic());
-                let max_span = solver.store.scratch.grid_items[ib..ie]
-                    .iter()
-                    .map(|it| it.span_on(axis))
-                    .max()
-                    .unwrap_or(0);
-                if has_intrinsic && max_span > 0 {
-                    *stage = TrackStage::Intrinsic { span: 1, substep: 0, cursor: ib as u32 };
+                if has_intrinsic
+                    && let Some(span) =
+                        next_item_span(&solver.store.scratch.grid_items[ib..ie], axis, 0)
+                {
+                    *stage = TrackStage::Intrinsic { span, substep: 0, cursor: ib as u32 };
                 } else {
                     *stage = TrackStage::MeasureFlex { cursor: ib as u32 };
                 }
@@ -208,17 +206,12 @@ pub(super) fn step_size_tracks(
                 }
                 if substep < 4 {
                     *stage = TrackStage::Intrinsic { span, substep: substep + 1, cursor: ib as u32 };
+                } else if let Some(next_span) =
+                    next_item_span(&solver.store.scratch.grid_items[ib..ie], axis, span)
+                {
+                    *stage = TrackStage::Intrinsic { span: next_span, substep: 0, cursor: ib as u32 };
                 } else {
-                    let max_span = solver.store.scratch.grid_items[ib..ie]
-                        .iter()
-                        .map(|it| it.span_on(axis))
-                        .max()
-                        .unwrap_or(0);
-                    if span < max_span {
-                        *stage = TrackStage::Intrinsic { span: span + 1, substep: 0, cursor: ib as u32 };
-                    } else {
-                        *stage = TrackStage::MeasureFlex { cursor: ib as u32 };
-                    }
+                    *stage = TrackStage::MeasureFlex { cursor: ib as u32 };
                 }
             }
             TrackStage::MeasureFlex { cursor } => {
@@ -284,6 +277,11 @@ pub(super) fn step_size_tracks(
 }
 
 #[inline]
+fn next_item_span(items: &[GridItemState], axis: AbstractAxis, after: u16) -> Option<u16> {
+    items.iter().map(|it| it.span_on(axis)).filter(|&s| s > after).min()
+}
+
+#[inline]
 fn track_affected(t: &GridTrackState, substep: u8) -> bool {
     match substep {
         0 => t.min.is_auto(),
@@ -306,10 +304,13 @@ fn distribute_extra(
     for c in c0..c1 {
         tracks[2 * c + 1].incurred_increase = 0.0;
     }
-    for _ in 0..8 {
-        if remaining <= 1e-4 {
+    let max_iters = tracks.len().saturating_add(1);
+    let mut iters = 0usize;
+    loop {
+        if !remaining.is_finite() || remaining <= 1e-4 || iters >= max_iters {
             break;
         }
+        iters += 1;
         let mut active = 0usize;
         for c in c0..c1 {
             let t = &tracks[2 * c + 1];
@@ -324,18 +325,27 @@ fn distribute_extra(
             break;
         }
         let share = remaining / active as f32;
-        let mut spent = 0.0;
+        let mut spent = 0.0f32;
+        let mut any_clamped = false;
         for c in c0..c1 {
             let t = &mut tracks[2 * c + 1];
             if !t.is_collapsed && track_affected(t, substep) {
                 let cap = track_headroom(t, updates_max, axis_inner);
-                let add = share.min((cap - t.incurred_increase).max(0.0));
-                t.incurred_increase += add;
-                spent += add;
+                if cap > t.incurred_increase + 1e-4 {
+                    let room = (cap - t.incurred_increase).max(0.0);
+                    if share >= room {
+                        any_clamped = true;
+                        t.incurred_increase = cap;
+                        spent += room;
+                    } else {
+                        t.incurred_increase += share;
+                        spent += share;
+                    }
+                }
             }
         }
         remaining -= spent;
-        if spent <= 1e-5 {
+        if !any_clamped || remaining <= 1e-4 || spent <= 1e-5 {
             break;
         }
     }

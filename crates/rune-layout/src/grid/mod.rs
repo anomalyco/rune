@@ -261,11 +261,19 @@ pub(crate) fn step_grid(
                     let (ins_h, ins_v) = {
                         let ins = solver.store.styles[slot.0 as usize].inset();
                         (
-                            ins.horizontal_components().map(|v| v.resolve_to_option(Some(aw))),
-                            ins.vertical_components().map(|v| v.resolve_to_option(Some(ah))),
+                            ins.horizontal_components()
+                                .map(|v| v.resolve_to_option(Some(aw)).map(finite_or_zero)),
+                            ins.vertical_components()
+                                .map(|v| v.resolve_to_option(Some(ah)).map(finite_or_zero)),
                         )
                     };
-                    let row_max_b = solver.store.scratch.grid_baselines.get(bb + it.row_start as usize).copied();
+                    let row_max_b = solver
+                        .store
+                        .scratch
+                        .grid_baselines
+                        .get(bb + it.row_start as usize)
+                        .copied()
+                        .filter(|v| v.is_finite());
                     let (layout, contrib, y_no_rel, base) = place::finalize_item_layout(
                         &it, &prep, ins_h, ins_v, row_max_b, s.border, s.is_scroll, &lo,
                     );
@@ -366,6 +374,16 @@ pub(crate) fn step_grid(
 }
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+fn finite_pos_or_zero(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn resolve_outer_axis(
     known: Option<f32>,
     track_sum: f32,
@@ -373,8 +391,8 @@ fn resolve_outer_axis(
     min_size: Option<f32>,
     max_size: Option<f32>,
 ) -> f32 {
-    let inset = if inset.is_finite() { inset } else { 0.0 };
-    let track_sum = if track_sum.is_finite() { track_sum } else { 0.0 };
+    let inset = finite_or_zero(inset);
+    let track_sum = finite_or_zero(track_sum);
     let content = track_sum + inset;
     let fallback = if content.is_finite() { content } else { inset };
     let base = known.filter(|v| v.is_finite()).unwrap_or(fallback);
@@ -413,7 +431,7 @@ fn begin_placement(solver: &mut LayoutSolver<'_, '_>, s: &mut GridResumeState) {
         .any(|it| it.align_self.keyword == AlignItemsKeyword::Baseline);
     let bb = sc.grid_baselines.len();
     if any_baseline {
-        sc.grid_baselines.resize(bb + s.row_count as usize, 0.0);
+        sc.grid_baselines.resize(bb + s.row_count as usize, f32::NEG_INFINITY);
         s.step = GridStep::Baselines { cursor: s.item_base, waiting: false, baseline_base: bb as u32 };
     } else {
         s.step = GridStep::FinalPlace {

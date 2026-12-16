@@ -3,7 +3,7 @@
 use crate::geom::Size;
 use crate::length::{
     AutoRepeatMode, CompactLength, Dimension, GridTrack, LengthPercentage, LengthPercentageAuto,
-    TrackDef, TrackSizingFunction,
+    MAX_GRID_TRACKS, TrackDef, TrackSizingFunction,
 };
 use crate::types::{
     AlignContent, AlignItems, AlignSelf, BoxSizing, Contain, Direction, Display, FlexDirection,
@@ -22,6 +22,7 @@ fn build_min_share_tracks(tracks: &[(f32, f32)]) -> Option<TrackDef> {
     if tracks.is_empty() {
         return None;
     }
+    let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
     let boxed: Box<[GridTrack]> =
         tracks.iter().map(|&(min, share)| GridTrack::from_min_share(min, share)).collect();
     Some(TrackDef::Explicit(boxed))
@@ -482,7 +483,7 @@ impl LayoutStyle {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_equal_columns(&mut self, n: usize) {
         self.activate_grid_display(true);
-        let tracks = vec![GridTrack::fr(1.0); n.max(1)].into_boxed_slice();
+        let tracks = vec![GridTrack::fr(1.0); n.clamp(1, MAX_GRID_TRACKS)].into_boxed_slice();
         self.modify_grid(|g| g.cols = Some(TrackDef::Explicit(tracks)));
     }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -494,6 +495,7 @@ impl LayoutStyle {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_grid_column_tracks(&mut self, tracks: &[TrackSizingFunction]) {
         self.activate_grid_display(true);
+        let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
         let def = (!tracks.is_empty()).then(|| TrackDef::Explicit(tracks.to_vec().into_boxed_slice()));
         self.modify_grid(|g| g.cols = def);
     }
@@ -513,7 +515,7 @@ impl LayoutStyle {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_equal_rows(&mut self, n: usize) {
         self.activate_grid_display(true);
-        let tracks = vec![GridTrack::fr(1.0); n.max(1)].into_boxed_slice();
+        let tracks = vec![GridTrack::fr(1.0); n.clamp(1, MAX_GRID_TRACKS)].into_boxed_slice();
         self.modify_grid(|g| g.rows = Some(TrackDef::Explicit(tracks)));
     }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -525,6 +527,7 @@ impl LayoutStyle {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_grid_row_tracks(&mut self, tracks: &[TrackSizingFunction]) {
         self.activate_grid_display(true);
+        let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
         let def = (!tracks.is_empty()).then(|| TrackDef::Explicit(tracks.to_vec().into_boxed_slice()));
         self.modify_grid(|g| g.rows = def);
     }
@@ -546,6 +549,7 @@ impl LayoutStyle {
         if !tracks.is_empty() {
             crate::solver::mark_css_grid();
         }
+        let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
         self.modify_grid(|g| {
             let rows = g.auto_rows().to_vec();
             ColdStyle::set_auto_tracks(g, tracks.to_vec(), rows);
@@ -556,6 +560,7 @@ impl LayoutStyle {
         if !tracks.is_empty() {
             crate::solver::mark_css_grid();
         }
+        let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
         self.modify_grid(|g| {
             let cols = g.auto_cols().to_vec();
             ColdStyle::set_auto_tracks(g, cols, tracks.to_vec());

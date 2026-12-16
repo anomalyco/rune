@@ -55,7 +55,7 @@ impl LayoutStyle {
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_grid_cell(&mut self, column: usize) {
-        self.set_grid_lines(column as i16 + 1, 1, 1, 1);
+        self.set_grid_place(column, 1, 0, 1);
     }
 
     /// Spans all explicit columns (`grid-column: 1 / -1`) while leaving `grid-row: auto`.
@@ -146,8 +146,15 @@ impl LayoutStyle {
     /// Moves this style's outer box sizing and placement onto a fresh column wrapper style and
     /// resets this style's outer box to fill that column.
     pub fn take_box_placement(&mut self) -> Self {
+        let prev_disp_bits = self.mode_flags & MODE_DISPLAY_MASK;
         if self.extra.is_none() {
-            let hidden = self.is_hidden();
+            let hidden = prev_disp_bits >= DISP_NONE_WAS_FLEX;
+            let inner_disp_bits = match prev_disp_bits {
+                DISP_GRID | DISP_NONE_WAS_GRID => DISP_GRID,
+                DISP_BLOCK | DISP_NONE_WAS_BLOCK => DISP_BLOCK,
+                DISP_FLOW_ROOT | DISP_NONE_WAS_FLOW_ROOT => DISP_FLOW_ROOT,
+                _ => DISP_FLEX,
+            };
             let definite_height = ((self.len_tags >> 2) & 0b11) <= 1
                 && f32::from_bits(self.size_vals[IDX_SIZE_H]).is_finite();
             let scrolls_y = decode_overflow(self.box_flags >> 6) == Overflow::Scroll;
@@ -172,7 +179,7 @@ impl LayoutStyle {
             self.flex_grow_f16 = ONE_F16;
             self.flex_shrink_f16 = ONE_F16;
             self.mode_flags = (self.mode_flags & !(MODE_DISPLAY_MASK | moved))
-                | DISP_FLEX
+                | inner_disp_bits
                 | (1 << MODE_POS_SHIFT)
                 | if keep_basis_zero { MODE_BASIS_ZERO } else { 0 };
             self.align_self_u8 = ALIGN_SELF_NONE;
@@ -204,7 +211,15 @@ impl LayoutStyle {
             ..crate::types::Style::DEFAULT
         };
         if b.display == Display::None {
-            b.display = if was_grid { Display::Grid } else { Display::Flex };
+            b.display = if was_grid || prev_disp_bits == DISP_NONE_WAS_GRID {
+                Display::Grid
+            } else {
+                match prev_disp_bits {
+                    DISP_NONE_WAS_BLOCK => Display::Block,
+                    DISP_NONE_WAS_FLOW_ROOT => Display::FlowRoot,
+                    _ => Display::Flex,
+                }
+            };
         }
         b.position = Position::Relative;
         b.inset = Rect {

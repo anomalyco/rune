@@ -11,7 +11,7 @@
 use crate::geom::{Line, Rect};
 use crate::length::{
     AUTO_GRID_LINE, AutoTracks, CompactLength, Dimension, GridPlacement, GridStyle, GridTrack,
-    LengthPercentage, LengthPercentageAuto,
+    LengthPercentage, LengthPercentageAuto, MAX_GRID_TRACKS,
 };
 use crate::types::{
     AlignItems, BoxSizing, Contain, Direction, GridAutoFlow, Position, TextAlign,
@@ -484,7 +484,13 @@ impl ColdStyle {
     }
 
     #[inline]
-    pub(super) fn set_auto_tracks(gs: &mut GridStyle, cols: Vec<GridTrack>, rows: Vec<GridTrack>) {
+    pub(super) fn set_auto_tracks(
+        gs: &mut GridStyle,
+        mut cols: Vec<GridTrack>,
+        mut rows: Vec<GridTrack>,
+    ) {
+        cols.truncate(MAX_GRID_TRACKS);
+        rows.truncate(MAX_GRID_TRACKS);
         if cols.is_empty() && rows.is_empty() {
             gs.auto_tracks = None;
         } else {

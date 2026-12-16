@@ -1,6 +1,7 @@
 //! Iterative `O(dirty)` uniform fixed-track CSS Grid fast path.
 
 use crate::geom::{AvailableSpace, Line, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size};
+use crate::length::MAX_GRID_TRACKS;
 use crate::scratch::{
     apply_alignment_fallback, compute_alignment_offset, compute_scrollable_overflow_contribution,
     sum_axis_gaps,
@@ -20,6 +21,7 @@ use crate::types::{
 };
 
 use super::place::{align_item_axis, grid_child_baseline};
+use super::{finite_or_zero, finite_pos_or_zero};
 
 #[derive(Debug, Clone)]
 pub(crate) struct UniformResumeState {
@@ -72,10 +74,10 @@ pub(super) fn try_enter_uniform_grid(
     if count == 0 {
         return None;
     }
-    let pad = st.padding().resolve_or_zero(inputs.parent_size.width);
-    let border = st.border().resolve_or_zero(inputs.parent_size.width);
-    let inset = pad + border;
-    let inset_sum = inset.sum_axes();
+    let pad = st.padding().resolve_or_zero(inputs.parent_size.width).map(finite_or_zero);
+    let border = st.border().resolve_or_zero(inputs.parent_size.width).map(finite_or_zero);
+    let inset = (pad + border).map(finite_or_zero);
+    let inset_sum = inset.sum_axes().map(finite_or_zero);
     let known = inputs.known_dimensions;
     let inner_w = known.width.map(|w| (w - inset_sum.width).max(0.0));
     let inner_h = known.height.map(|h| (h - inset_sum.height).max(0.0));
@@ -91,22 +93,38 @@ pub(super) fn try_enter_uniform_grid(
     let auto_r = inspect_uniform_auto(gs.auto_rows())?;
     let (cols, col_w, rows, row_h) = if flow.is_row() {
         let (ec, cw) = inspect_uniform_axis(gs.cols.as_ref())??;
+        let ec = ec.min(MAX_GRID_TRACKS);
         let needed_r = count.div_ceil(ec);
         let (er, rh) = match inspect_uniform_axis(gs.rows.as_ref())? {
-            Some((r, h)) if r >= needed_r => (r, h),
-            Some((r, h)) if auto_r == Some(h) => (needed_r.max(r), h),
+            Some((r, h)) => {
+                let r = r.min(MAX_GRID_TRACKS);
+                if r >= needed_r {
+                    (r, h)
+                } else if auto_r == Some(h) {
+                    (needed_r, h)
+                } else {
+                    return None;
+                }
+            }
             None => (needed_r, auto_r?),
-            _ => return None,
         };
         (ec, cw, er, rh)
     } else {
         let (er, rh) = inspect_uniform_axis(gs.rows.as_ref())??;
+        let er = er.min(MAX_GRID_TRACKS);
         let needed_c = count.div_ceil(er);
         let (ec, cw) = match inspect_uniform_axis(gs.cols.as_ref())? {
-            Some((c, w)) if c >= needed_c => (c, w),
-            Some((c, w)) if auto_c == Some(w) => (needed_c.max(c), w),
+            Some((c, w)) => {
+                let c = c.min(MAX_GRID_TRACKS);
+                if c >= needed_c {
+                    (c, w)
+                } else if auto_c == Some(w) {
+                    (needed_c, w)
+                } else {
+                    return None;
+                }
+            }
             None => (needed_c, auto_c?),
-            _ => return None,
         };
         (ec, cw, er, rh)
     };
@@ -317,10 +335,10 @@ pub(super) fn step_uniform_grid(
         };
         let (cpad, cborder, margin, known, min_sz, max_sz, align_h, align_v, pos, ins_h, ins_v, cov, contain, sw) = {
             let cs = &solver.store.styles[ci];
-            let cpad = cs.padding().resolve_or_zero(Some(s.col_w));
-            let cborder = cs.border().resolve_or_zero(Some(s.col_w));
+            let cpad = cs.padding().resolve_or_zero(Some(s.col_w)).map(finite_or_zero);
+            let cborder = cs.border().resolve_or_zero(Some(s.col_w)).map(finite_or_zero);
             let finite = |v: Option<f32>| v.filter(|x| x.is_finite());
-            let pb = (cpad + cborder).sum_axes().map(|v| if v.is_finite() { v } else { 0.0 });
+            let pb = (cpad + cborder).sum_axes().map(finite_or_zero);
             let adj = if cs.box_sizing() == BoxSizing::ContentBox { pb } else { Size::ZERO };
             let inh = cs.size().maybe_resolve(area_size).maybe_add(adj).map(finite);
             let min_sz = cs.min_size().maybe_resolve(area_size).maybe_add(adj).map(finite).or(pb.map(Some)).maybe_max(pb);
@@ -329,16 +347,17 @@ pub(super) fn step_uniform_grid(
             let as_ = cs.align_self().unwrap_or(s.sig.align_items);
             let ah = match js.keyword { AlignItemsKeyword::Normal => if inh.width.is_some() { AlignSelf::START } else { AlignSelf::STRETCH }, _ => js };
             let av = match as_.keyword { AlignItemsKeyword::Normal => if inh.height.is_some() { AlignSelf::START } else { AlignSelf::STRETCH }, _ => as_ };
-            let margin = cs.margin().map(|m| m.resolve_to_option(Some(s.col_w)));
-            let amw = s.col_w.maybe_sub(margin.left).maybe_sub(margin.right).max(0.0);
-            let amh = s.row_h.maybe_sub(margin.top).maybe_sub(margin.bottom).max(0.0);
+            let margin = cs.margin().map(|m| m.resolve_to_option(Some(s.col_w)).map(finite_or_zero));
+            let amw = finite_or_zero(s.col_w.maybe_sub(margin.left).maybe_sub(margin.right)).max(0.0);
+            let amh = finite_or_zero(s.row_h.maybe_sub(margin.top).maybe_sub(margin.bottom)).max(0.0);
             let w = inh.width.or_else(|| (margin.left.is_some() && margin.right.is_some() && ah.keyword == AlignItemsKeyword::Stretch).then_some(amw));
             let h = inh.height.or_else(|| (margin.top.is_some() && margin.bottom.is_some() && av.keyword == AlignItemsKeyword::Stretch).then_some(amh));
             let known = Size { width: w, height: h }.map(finite).maybe_clamp(min_sz, max_sz);
             let ins = cs.inset();
-            let ih = ins.horizontal_components().map(|v| v.resolve_to_option(Some(s.col_w)));
-            let iv = ins.vertical_components().map(|v| v.resolve_to_option(Some(s.row_h)));
-            (cpad, cborder, margin, known, min_sz, max_sz, ah, av, cs.position(), ih, iv, cs.overflow(), cs.contain(), cs.scrollbar_width())
+            let ih = ins.horizontal_components().map(|v| v.resolve_to_option(Some(s.col_w)).map(finite_or_zero));
+            let iv = ins.vertical_components().map(|v| v.resolve_to_option(Some(s.row_h)).map(finite_or_zero));
+            let sw = finite_pos_or_zero(cs.scrollbar_width());
+            (cpad, cborder, margin, known, min_sz, max_sz, ah, av, cs.position(), ih, iv, cs.overflow(), cs.contain(), sw)
         };
         let mut lo = if s.waiting {
             s.waiting = false;
@@ -352,8 +371,8 @@ pub(super) fn step_uniform_grid(
                 known_dimensions_are_definite: Size { width: true, height: true },
                 parent_size: area_size.map(Some),
                 available_space: Size {
-                    width: AvailableSpace::Definite(s.col_w.maybe_sub(margin.left).maybe_sub(margin.right).max(0.0)),
-                    height: AvailableSpace::Definite(s.row_h.maybe_sub(margin.top).maybe_sub(margin.bottom).max(0.0)),
+                    width: AvailableSpace::Definite(finite_or_zero(s.col_w.maybe_sub(margin.left).maybe_sub(margin.right)).max(0.0)),
+                    height: AvailableSpace::Definite(finite_or_zero(s.row_h.maybe_sub(margin.top).maybe_sub(margin.bottom)).max(0.0)),
                 },
                 vertical_margins_are_collapsible: Line::FALSE,
             };

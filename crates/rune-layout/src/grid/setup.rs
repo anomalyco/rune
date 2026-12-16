@@ -6,7 +6,10 @@ use crate::solver::{LayoutSolver, StepOutcome};
 use crate::store::SlotId;
 use crate::types::{BoxSizing, Direction, LayoutInput, LayoutOutput, Overflow, RequestedAxis, RunMode, SizingMode};
 
-use super::{GridResumeState, GridStep, auto_place, step_grid, track, uniform};
+use super::{
+    GridResumeState, GridStep, auto_place, finite_or_zero, finite_pos_or_zero, step_grid, track,
+    uniform,
+};
 
 fn grid_has_oof_children(solver: &mut LayoutSolver<'_, '_>, node: SlotId) -> bool {
     let m = solver.store.meta[node.0 as usize];
@@ -56,9 +59,9 @@ pub(crate) fn enter_grid(
     let idx = node.0 as usize;
     let st = &solver.store.styles[idx];
     let (eff_size, ratio) = resolve_container_size_and_ratio(st, ctx);
-    let padding = st.padding().resolve_or_zero(inputs.parent_size.width);
-    let border = st.border().resolve_or_zero(inputs.parent_size.width);
-    let pb_sum = (padding + border).sum_axes();
+    let padding = st.padding().resolve_or_zero(inputs.parent_size.width).map(finite_or_zero);
+    let border = st.border().resolve_or_zero(inputs.parent_size.width).map(finite_or_zero);
+    let pb_sum = (padding + border).sum_axes().map(finite_or_zero);
     let adj = if st.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
     let finite = |v: Option<f32>| v.filter(|x| x.is_finite());
     let min_size = st.min_size().maybe_resolve(inputs.parent_size).maybe_apply_aspect_ratio(ratio).maybe_add(adj).map(finite);
@@ -72,8 +75,7 @@ pub(crate) fn enter_grid(
         (Some(a), Some(b)) if b <= a => Some(a),
         _ => None,
     });
-    let finite_pb = pb_sum.map(|v| if v.is_finite() { v } else { 0.0 });
-    let known_outer = inputs.known_dimensions.map(finite).or(mm_def.or(clamped_style).maybe_max(finite_pb));
+    let known_outer = inputs.known_dimensions.map(finite).or(mm_def.or(clamped_style).maybe_max(pb_sum));
     if inputs.run_mode == RunMode::ComputeSize {
         if let Size { width: Some(w), height: Some(h) } = known_outer {
             return (None, StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: w, height: h })));
@@ -88,14 +90,14 @@ pub(crate) fn enter_grid(
 
     let overflow = st.overflow();
     let is_scroll = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
-    let sw = st.scrollbar_width();
+    let sw = finite_pos_or_zero(st.scrollbar_width());
     let direction = st.direction();
     let scrollbar_gutter = overflow.transpose().map(|o| if o == Overflow::Scroll { sw } else { 0.0 });
-    let mut content_inset = padding + border;
-    content_inset.bottom += scrollbar_gutter.y;
+    let mut content_inset = (padding + border).map(finite_or_zero);
+    content_inset.bottom = finite_or_zero(content_inset.bottom + scrollbar_gutter.y);
     match direction {
-        Direction::Ltr => content_inset.right += scrollbar_gutter.x,
-        Direction::Rtl => content_inset.left += scrollbar_gutter.x,
+        Direction::Ltr => content_inset.right = finite_or_zero(content_inset.right + scrollbar_gutter.x),
+        Direction::Rtl => content_inset.left = finite_or_zero(content_inset.left + scrollbar_gutter.x),
     }
     let align_content = st.align_content();
     let justify_content = st.justify_content();
@@ -151,7 +153,7 @@ pub(crate) fn enter_grid(
         }
     }
 
-    let inset_sum = content_inset.sum_axes();
+    let inset_sum = content_inset.sum_axes().map(finite_or_zero);
     let inner_size = known_outer.maybe_sub(inset_sum).maybe_max(Size::ZERO);
     let avail_space = Size {
         width: known_outer
