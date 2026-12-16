@@ -63,6 +63,10 @@ pub(crate) struct PlatformRuntimeHooks {
     pub(crate) text_scale_sanitize: fn(f32) -> f32,
     #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) reduced_transparency: fn() -> bool,
+    pub(crate) contrast_preset: fn() -> Option<crate::SystemContrast>,
+    pub(crate) increased_contrast_preset: fn() -> bool,
+    pub(crate) reduced_transparency_preset: fn() -> bool,
+    pub(crate) text_scale_preset: fn() -> Option<f32>,
     #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) bold_text: fn() -> bool,
     #[cfg(any(feature = "a11y-tree", test))]
@@ -370,6 +374,26 @@ pub(crate) fn sanitize_text_scale(scale: f32) -> f32 {
 #[inline]
 pub(crate) fn reduced_transparency() -> bool {
     (platform().reduced_transparency)()
+}
+
+#[inline]
+pub(crate) fn contrast_preset() -> Option<crate::SystemContrast> {
+    (platform().contrast_preset)()
+}
+
+#[inline]
+pub(crate) fn increased_contrast_preset() -> bool {
+    (platform().increased_contrast_preset)()
+}
+
+#[inline]
+pub(crate) fn reduced_transparency_preset() -> bool {
+    (platform().reduced_transparency_preset)()
+}
+
+#[inline]
+pub(crate) fn text_scale_preset() -> Option<f32> {
+    (platform().text_scale_preset)()
 }
 
 #[cfg(any(feature = "a11y-tree", test))]

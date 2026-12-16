@@ -434,8 +434,8 @@ impl RuntimeCore {
     }
 }
 
-/// Dispatch table for `El::video` / `El::native_surface` media frame pulling, GPU surface
-/// preparation, inspection, and Windows DirectComposition video layers.
+/// Dispatch table for `El::video` / `El::native_surface` media frame pulling, inspection, and
+/// Windows DirectComposition video layers.
 #[cfg(feature = "media")]
 pub(crate) struct VideoHooks {
     pub(in crate::runtime) paint_surface: fn(
@@ -457,10 +457,6 @@ pub(crate) struct VideoHooks {
     pub(in crate::runtime) has_pull_video: fn(&[crate::native_surface::SurfaceDraw]) -> bool,
     pub(in crate::runtime) inspect_videos:
         fn(&[types::Node]) -> HashMap<String, crate::video::Snapshot>,
-    pub(in crate::runtime) build_gpu_surfaces:
-        fn(&mut crate::render::Renderer, &rune_gpu::Device, &RuntimeCore),
-    pub(in crate::runtime) prepare_gpu_surfaces:
-        fn(&mut crate::render::Renderer, &rune_gpu::Device, &rune_gpu::Queue, &RuntimeCore, (u32, u32)),
     #[cfg(target_os = "windows")]
     pub(crate) video_layer:
         fn(&Arc<crate::video::Shared>, Option<(u32, u32)>) -> crate::video::LayerStatus,
@@ -472,26 +468,6 @@ pub(crate) struct VideoHooks {
 
 #[cfg(feature = "media")]
 static VIDEO_HOOK: HookSlot<VideoHooks> = HookSlot::new();
-
-#[cfg(feature = "media")]
-fn build_gpu_surfaces_impl(
-    renderer: &mut crate::render::Renderer,
-    device: &rune_gpu::Device,
-    rt: &RuntimeCore,
-) {
-    renderer.build_surfaces(device, &rt.surfaces, rt.live_notifier());
-}
-
-#[cfg(feature = "media")]
-fn prepare_gpu_surfaces_impl(
-    renderer: &mut crate::render::Renderer,
-    device: &rune_gpu::Device,
-    queue: &rune_gpu::Queue,
-    rt: &RuntimeCore,
-    size: (u32, u32),
-) {
-    renderer.prepare_surfaces(device, queue, &rt.surfaces, size);
-}
 
 /// Registers the video/native-surface subsystem hooks on first `El::native_surface`, `El::video`,
 /// or `Runtime::surfaces` / `Runtime::surfaces_mut` use.
@@ -508,14 +484,13 @@ pub(crate) fn register_video() {
 #[cold]
 #[inline(never)]
 fn register_video_cold() {
+    crate::el::used::mark_video();
     VIDEO_HOOK.register(VideoHooks {
         paint_surface: paint::content::video::paint_surface_leaf,
         snapshot_surface: paint::content::video::snapshot_surface_leaf,
         fold_unpulled: paint::content::video::fold_unpulled,
         has_pull_video: paint::content::video::has_pull_video,
         inspect_videos: paint::content::video::inspect_videos,
-        build_gpu_surfaces: build_gpu_surfaces_impl,
-        prepare_gpu_surfaces: prepare_gpu_surfaces_impl,
         #[cfg(target_os = "windows")]
         video_layer: crate::video::layer,
         #[cfg(target_os = "windows")]
@@ -633,41 +608,10 @@ pub(in crate::runtime) fn inspect_videos(
     (h.inspect_videos)(nodes)
 }
 
+/// Compatibility re-exports for the renderer-typed GPU surface hooks hosted in
+/// [`crate::render::runtime_hooks`].
 #[cfg(feature = "media")]
-#[inline]
-pub(crate) fn build_gpu_surfaces(
-    renderer: &mut crate::render::Renderer,
-    device: &rune_gpu::Device,
-    rt: &RuntimeCore,
-) {
-    let Some(h) = video() else {
-        debug_assert!(
-            rt.surfaces.is_empty(),
-            "GPU surfaces queued without video hook registered"
-        );
-        return;
-    };
-    (h.build_gpu_surfaces)(renderer, device, rt);
-}
-
-#[cfg(feature = "media")]
-#[inline]
-pub(crate) fn prepare_gpu_surfaces(
-    renderer: &mut crate::render::Renderer,
-    device: &rune_gpu::Device,
-    queue: &rune_gpu::Queue,
-    rt: &RuntimeCore,
-    size: (u32, u32),
-) {
-    let Some(h) = video() else {
-        debug_assert!(
-            rt.surfaces.is_empty(),
-            "GPU surfaces prepared without video hook registered"
-        );
-        return;
-    };
-    (h.prepare_gpu_surfaces)(renderer, device, queue, rt, size);
-}
+pub(crate) use crate::render::runtime_hooks::{build_gpu_surfaces, prepare_gpu_surfaces};
 
 #[cfg(test)]
 #[path = "hooks_tests.rs"]
