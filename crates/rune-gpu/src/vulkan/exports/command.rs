@@ -379,9 +379,6 @@ impl CommandEncoder {
                     active_pass: Some(Arc::clone(&self.active_pass)),
                     hub,
                     active: true,
-                    current_layout: vk::PipelineLayout::null(),
-                    push_constant_stages: vk::ShaderStageFlags::empty(),
-                    push_constant_size: 0,
                     occlusion_query_set: occlusion_qs,
                     active_occlusion_query: None,
                     end_timestamp,
@@ -412,9 +409,6 @@ impl CommandEncoder {
                 active_pass: None,
                 hub,
                 active: false,
-                current_layout: vk::PipelineLayout::null(),
-                push_constant_stages: vk::ShaderStageFlags::empty(),
-                push_constant_size: 0,
                 end_timestamp: None,
                 _marker: PhantomData,
             };
@@ -427,9 +421,6 @@ impl CommandEncoder {
                 active_pass: None,
                 hub,
                 active: false,
-                current_layout: vk::PipelineLayout::null(),
-                push_constant_stages: vk::ShaderStageFlags::empty(),
-                push_constant_size: 0,
                 end_timestamp: None,
                 _marker: PhantomData,
             };
@@ -441,6 +432,7 @@ impl CommandEncoder {
                 }
             }
         }
+        enc.pass_binds.reset();
         let end_timestamp = desc
             .timestamp_writes
             .as_ref()
@@ -450,9 +442,6 @@ impl CommandEncoder {
             active_pass: Some(Arc::clone(&self.active_pass)),
             hub,
             active: true,
-            current_layout: vk::PipelineLayout::null(),
-            push_constant_stages: vk::ShaderStageFlags::empty(),
-            push_constant_size: 0,
             end_timestamp,
             _marker: PhantomData,
         }
@@ -485,9 +474,6 @@ pub struct RenderPass<'a> {
     active_pass: Option<Arc<AtomicBool>>,
     hub: Arc<ErrorHub>,
     active: bool,
-    current_layout: vk::PipelineLayout,
-    push_constant_stages: vk::ShaderStageFlags,
-    push_constant_size: u32,
     occlusion_query_set: Option<VulkanQuerySet>,
     active_occlusion_query: Option<u32>,
     end_timestamp: Option<(VulkanQuerySet, u32)>,
@@ -501,9 +487,6 @@ impl RenderPass<'_> {
             active_pass: None,
             hub,
             active: false,
-            current_layout: vk::PipelineLayout::null(),
-            push_constant_stages: vk::ShaderStageFlags::empty(),
-            push_constant_size: 0,
             occlusion_query_set: None,
             active_occlusion_query: None,
             end_timestamp: None,
@@ -520,9 +503,6 @@ impl RenderPass<'_> {
             active_pass: self.active_pass.take(),
             hub: Arc::clone(&self.hub),
             active,
-            current_layout: self.current_layout,
-            push_constant_stages: self.push_constant_stages,
-            push_constant_size: self.push_constant_size,
             occlusion_query_set: self.occlusion_query_set.take(),
             active_occlusion_query: self.active_occlusion_query.take(),
             end_timestamp: self.end_timestamp.take(),
@@ -536,17 +516,11 @@ impl RenderPass<'_> {
         let Some(enc) = guard.as_mut() else { return };
         let mut temp = super::super::command::VulkanRenderPass {
             encoder: enc,
-            current_layout: self.current_layout,
-            push_constant_stages: self.push_constant_stages,
-            push_constant_size: self.push_constant_size,
             occlusion_query_set: self.occlusion_query_set.take(),
             active_occlusion_query: self.active_occlusion_query.take(),
             end_timestamp: None,
         };
         f(&mut temp);
-        self.current_layout = temp.current_layout;
-        self.push_constant_stages = temp.push_constant_stages;
-        self.push_constant_size = temp.push_constant_size;
         self.occlusion_query_set = temp.occlusion_query_set.take();
         self.active_occlusion_query = temp.active_occlusion_query.take();
         // Do not run `VulkanRenderPass::drop` (which ends the render pass); `exports::RenderPass::drop` ends it.
@@ -554,9 +528,13 @@ impl RenderPass<'_> {
     }
 
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
-        let Some(pl) = pipeline.raw() else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| { if let Err(err) = p.set_pipeline(pl) { report_vk_error(&hub, &err); } });
+        match pipeline.raw() {
+            Some(pl) => self.with_raw_pass(|p| {
+                if let Err(err) = p.set_pipeline(pl) { report_vk_error(&hub, &err); }
+            }),
+            None => self.with_raw_pass(|p| p.encoder.pass_binds.clear_pipeline_layout()),
+        }
     }
 
     pub fn set_bind_group<'b>(
@@ -565,9 +543,22 @@ impl RenderPass<'_> {
         bind_group: impl Into<Option<&'b BindGroup>>,
         offsets: &[DynamicOffset],
     ) {
-        let Some(bg) = bind_group.into().and_then(|b| b.raw.as_ref()) else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| { if let Err(err) = p.set_bind_group(index, bg, offsets) { report_vk_error(&hub, &err); } });
+        match bind_group.into() {
+            None => self.with_raw_pass(|p| {
+                if let Err(err) = p.set_bind_group(index, None, offsets) { report_vk_error(&hub, &err); }
+            }),
+            Some(bg) => match &bg.raw {
+                Some(raw) => self.with_raw_pass(|p| {
+                    if let Err(err) = p.set_bind_group(index, Some(raw), offsets) { report_vk_error(&hub, &err); }
+                }),
+                None => self.with_raw_pass(|p| {
+                    if let Err(err) = p.encoder.pass_binds.poison_bind_group(index) {
+                        report_vk_error(&hub, &err);
+                    }
+                }),
+            },
+        }
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'_>) {
@@ -661,6 +652,7 @@ impl Drop for RenderPass<'_> {
         // SAFETY: closes the render pass opened by `CommandEncoder::begin_render_pass`.
         unsafe { enc.shared.raw.cmd_end_render_pass(enc.active) };
         enc.record_cmd(1);
+        enc.pass_binds.reset();
         enc.flush_post_pass_transitions();
         if let Some((qs, idx)) = self.end_timestamp.take() {
             enc.write_timestamp(&qs, idx).ok();
@@ -674,9 +666,6 @@ pub struct ComputePass<'a> {
     active_pass: Option<Arc<AtomicBool>>,
     hub: Arc<ErrorHub>,
     active: bool,
-    current_layout: vk::PipelineLayout,
-    push_constant_stages: vk::ShaderStageFlags,
-    push_constant_size: u32,
     end_timestamp: Option<(VulkanQuerySet, u32)>,
     _marker: PhantomData<&'a mut CommandEncoder>,
 }
@@ -691,9 +680,6 @@ impl ComputePass<'_> {
             active_pass: self.active_pass.take(),
             hub: Arc::clone(&self.hub),
             active,
-            current_layout: self.current_layout,
-            push_constant_stages: self.push_constant_stages,
-            push_constant_size: self.push_constant_size,
             end_timestamp: self.end_timestamp.take(),
             _marker: PhantomData,
         }
@@ -705,22 +691,20 @@ impl ComputePass<'_> {
         let Some(enc) = guard.as_mut() else { return };
         let mut temp = super::super::command::VulkanComputePass {
             encoder: enc,
-            current_layout: self.current_layout,
-            push_constant_stages: self.push_constant_stages,
-            push_constant_size: self.push_constant_size,
             end_timestamp: None,
         };
         f(&mut temp);
-        self.current_layout = temp.current_layout;
-        self.push_constant_stages = temp.push_constant_stages;
-        self.push_constant_size = temp.push_constant_size;
         core::mem::forget(temp);
     }
 
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
-        let Some(pl) = &pipeline.raw else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| { if let Err(err) = p.set_pipeline(pl) { report_vk_error(&hub, &err); } });
+        match &pipeline.raw {
+            Some(pl) => self.with_raw_pass(|p| {
+                if let Err(err) = p.set_pipeline(pl) { report_vk_error(&hub, &err); }
+            }),
+            None => self.with_raw_pass(|p| p.encoder.pass_binds.clear_pipeline_layout()),
+        }
     }
 
     pub fn set_bind_group<'b>(
@@ -729,9 +713,22 @@ impl ComputePass<'_> {
         bind_group: impl Into<Option<&'b BindGroup>>,
         offsets: &[DynamicOffset],
     ) {
-        let Some(bg) = bind_group.into().and_then(|b| b.raw.as_ref()) else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| { if let Err(err) = p.set_bind_group(index, bg, offsets) { report_vk_error(&hub, &err); } });
+        match bind_group.into() {
+            None => self.with_raw_pass(|p| {
+                if let Err(err) = p.set_bind_group(index, None, offsets) { report_vk_error(&hub, &err); }
+            }),
+            Some(bg) => match &bg.raw {
+                Some(raw) => self.with_raw_pass(|p| {
+                    if let Err(err) = p.set_bind_group(index, Some(raw), offsets) { report_vk_error(&hub, &err); }
+                }),
+                None => self.with_raw_pass(|p| {
+                    if let Err(err) = p.encoder.pass_binds.poison_bind_group(index) {
+                        report_vk_error(&hub, &err);
+                    }
+                }),
+            },
+        }
     }
 
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
@@ -760,6 +757,7 @@ impl Drop for ComputePass<'_> {
         self.active = false;
         let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(enc) = guard.as_mut() else { return };
+        enc.pass_binds.reset();
         enc.flush_post_pass_transitions();
         if let Some((qs, idx)) = self.end_timestamp.take() {
             enc.write_timestamp(&qs, idx).ok();

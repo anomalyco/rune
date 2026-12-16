@@ -517,6 +517,13 @@ impl VulkanAdapter {
             _ => DeviceType::Other,
         };
         let device_api_version = props.api_version.min(instance.api_version);
+        if device_api_version < vk::API_VERSION_1_1
+            && !supported_extensions
+                .iter()
+                .any(|e| e.as_c_str() == khr::maintenance1::NAME)
+        {
+            return Ok(None);
+        }
 
         let physical_properties = VulkanPhysicalProperties {
             api_version: props.api_version,
