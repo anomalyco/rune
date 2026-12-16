@@ -1,6 +1,8 @@
 //! Unit tests for `rune-light`'s crate-local precompiled SPIR-V 1.3 shader archive
 //! (`light_vulkan.spv`).
 
+#![forbid(unsafe_code)]
+
 use super::spv;
 
 #[test]

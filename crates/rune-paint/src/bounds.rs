@@ -2,6 +2,8 @@
 //! damage and isolated layers count (`damage_quad_bounds`, `layer_bounds`) and the pixels it
 //! covers (`pixel_bounds`).
 
+#![forbid(unsafe_code)]
+
 use crate::instance::{Instance, KIND_GLYPH, KIND_SLOT_LUT, Kind, kind_slot};
 use crate::shader_consts;
 

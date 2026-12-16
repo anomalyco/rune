@@ -1,5 +1,7 @@
 //! `LightRenderer::render`: upload a scene and record its lighting passes.
 
+#![forbid(unsafe_code)]
+
 use super::*;
 
 impl LightRenderer {
@@ -66,7 +68,7 @@ impl LightRenderer {
             bg: [s.background_gloss, s.background_roughness, s.contact_ao, s.rim],
             ext: [s.albedo_floor, g.emission, packed.headroom, 0.0],
         };
-        self.staging.write_buffer(&self.frame, 0, bytemuck::bytes_of(&fu));
+        self.staging.write_buffer(&self.frame, 0, bytemuck::bytes_of(&fu.to_words()));
         self.staging.flush(encoder);
 
         let query = self.query.as_ref().filter(|_| self.timed);

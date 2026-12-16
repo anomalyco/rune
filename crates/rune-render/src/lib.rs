@@ -11,6 +11,7 @@ pub(crate) use rune_text::{ATLAS_SIZE, Atlas};
 #[doc(hidden)]
 pub mod backdrop_blur;
 mod blend;
+mod pod;
 #[doc(hidden)]
 pub mod breaker;
 #[doc(hidden)]

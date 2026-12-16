@@ -1,5 +1,7 @@
 //! Small wgpu helpers shared by the light and glass renderers.
 
+#![forbid(unsafe_code)]
+
 pub(crate) const COMMON: &str = include_str!("shaders/common.wgsl");
 
 pub(crate) fn module(device: &rune_gpu::Device, label: &str, src: &str) -> rune_gpu::ShaderModule {

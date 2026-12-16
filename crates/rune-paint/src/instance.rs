@@ -3,8 +3,7 @@
 
 use std::mem::{offset_of, size_of};
 
-use bytemuck::{Pod, Zeroable};
-
+use bytemuck::Zeroable;
 use rune_core::{Blend, BlendMode, Color};
 
 mod pack;
@@ -257,9 +256,34 @@ pub const KIND_EFFECT: f32 = Kind::Effect.as_f32();
 /// device pixels per point.
 pub const KIND_BACKDROP_BLUR: f32 = Kind::BackdropBlur.as_f32();
 
+macro_rules! impl_pod_zeroable {
+    ($name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
+        const _: () = {
+            const fn assert_pod<T: bytemuck::Pod>() {}
+            $(assert_pod::<$ty>();)+
+            const fn _check_fields(v: &$name) {
+                let $name { $($field),+ } = v;
+                $(let _: &$ty = $field;)+
+            }
+            let _ = _check_fields;
+            assert!(
+                core::mem::size_of::<$name>() == 0 $(+ core::mem::size_of::<$ty>())+
+            );
+        };
+        // SAFETY: `#[repr(C)]` struct whose fields are exhaustively matched with exact types above,
+        // every field implements `bytemuck::Pod` (hence `Zeroable`), and `size_of` equals the sum
+        // of field sizes so there are zero implicit padding bytes.
+        #[allow(unsafe_code)]
+        unsafe impl bytemuck::Zeroable for $name {}
+        // SAFETY: Every bit pattern is valid for every `Pod` field and zero padding bytes exist.
+        #[allow(unsafe_code)]
+        unsafe impl bytemuck::Pod for $name {}
+    };
+}
+
 /// Uniform block bound at `@group(0) @binding(0)` by `shader.wgsl` and `backdrop_composite.wgsl`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct Globals {
     pub viewport: [f32; 2],
     /// Padding to 16-byte alignment for `flags`.
@@ -274,10 +298,11 @@ const _: () = {
     assert!(offset_of!(Globals, pad) == 8);
     assert!(offset_of!(Globals, flags) == 16);
 };
+impl_pod_zeroable!(Globals { viewport: [f32; 2], pad: [f32; 2], flags: [f32; 4] });
 
 /// One instance, in device pixels.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct Instance {
     pub rect: [f32; 4],
     pub radii: [f32; 4],
@@ -298,7 +323,21 @@ pub struct Instance {
     pub fade: [u32; 4],
 }
 
-const _: () = assert!(size_of::<Instance>() == 128);
+const _: () = {
+    assert!(size_of::<Instance>() == 128);
+    assert!(offset_of!(Instance, rect) == 0);
+    assert!(offset_of!(Instance, radii) == 16);
+    assert!(offset_of!(Instance, fill) == 32);
+    assert!(offset_of!(Instance, border) == 48);
+    assert!(offset_of!(Instance, params) == 64);
+    assert!(offset_of!(Instance, uv) == 80);
+    assert!(offset_of!(Instance, clip) == 96);
+    assert!(offset_of!(Instance, fade) == 112);
+};
+impl_pod_zeroable!(Instance {
+    rect: [f32; 4], radii: [f32; 4], fill: [f32; 4], border: [f32; 4],
+    params: [f32; 4], uv: [f32; 4], clip: [f32; 4], fade: [u32; 4],
+});
 
 /// Word count of [`Instance`] when viewed as `[u32; INSTANCE_WORDS]`.
 pub const INSTANCE_WORDS: usize = size_of::<Instance>() / 4;

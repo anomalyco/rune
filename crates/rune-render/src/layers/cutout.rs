@@ -12,7 +12,8 @@ mod wgsl;
 
 use std::mem::{offset_of, size_of};
 
-use bytemuck::{Pod, Zeroable};
+#[cfg(test)]
+use bytemuck::Zeroable;
 
 use super::*;
 pub use pipelines::{InlineCutoutPipelines, bind_entries};
@@ -71,7 +72,7 @@ impl InlineCutoutDraw {
 
 /// GPU uniform block matching `InlineCutoutUniforms` in `wgsl::WGSL`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct InlineCutoutUniforms {
     pub layer_clip: [f32; 4],
     pub layer_fade: [u32; 4],
@@ -86,6 +87,9 @@ const _: () = {
     assert!(offset_of!(InlineCutoutUniforms, hole_meta) == 32);
     assert!(offset_of!(InlineCutoutUniforms, holes) == 48);
 };
+crate::pod::impl_pod_zeroable!(InlineCutoutUniforms {
+    layer_clip: [f32; 4], layer_fade: [u32; 4], hole_meta: [u32; 4], holes: [[f32; 4]; MAX_INLINE_CUTOUT_HOLES],
+});
 
 /// Full WGSL source (`clip.wgsl` + inline cutout leaf shader).
 pub fn source() -> String {

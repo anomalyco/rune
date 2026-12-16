@@ -308,7 +308,7 @@ pub(super) fn upload_grid(
             0.0
         };
         bytes[k * SLOT..k * SLOT + std::mem::size_of::<SimUniform>()]
-            .copy_from_slice(bytemuck::bytes_of(&u));
+            .copy_from_slice(bytemuck::bytes_of(&u.to_rows()));
     }
     match staging {
         Some(s) => s.write_buffer(&g.uniforms, 0, bytes),

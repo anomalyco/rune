@@ -1,12 +1,12 @@
 //! [`Prim`] and [`Light`]: the lit primitive and the light, in device pixels, with their builders.
 
-use bytemuck::{Pod, Zeroable};
+#![forbid(unsafe_code)]
 
 use crate::{FLAG_EMISSIVE, FLAG_GI_HINT, FLAG_OCCLUDER, FLAG_RAISED, FLAG_UNLIT};
 
 /// One lit primitive, in device pixels. Mirrors Rune's `Instance` rect/radii plus lighting fields.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prim {
     /// x, y, w, h
     pub rect: [f32; 4],
@@ -141,7 +141,7 @@ impl Prim {
 
 /// A light, in device pixels. `z` is height above the UI plane.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Light {
     /// x, y, z, source radius
     pub pos: [f32; 4],

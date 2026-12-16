@@ -6,7 +6,7 @@ use std::collections::HashMap;
 pub const ATLAS: u32 = 2048;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct UiInst {
     pub rect: [f32; 4],
     pub p: [f32; 4],
@@ -15,6 +15,13 @@ pub struct UiInst {
     pub border: [f32; 4],
     pub uv: [f32; 4],
     pub vp: [f32; 4],
+}
+
+impl UiInst {
+    #[inline]
+    pub const fn to_rows(&self) -> [[f32; 4]; 7] {
+        [self.rect, self.p, self.fill, self.fill2, self.border, self.uv, self.vp]
+    }
 }
 
 /// sRGB hex + alpha -> premultiplied linear.
@@ -119,6 +126,7 @@ pub struct UiRenderer {
     bg: Option<rune_gpu::BindGroup>,
     buf: rune_gpu::Buffer,
     cap: usize,
+    scratch: Vec<[[f32; 4]; 7]>,
     pub atlas_tex: rune_gpu::Texture,
     atlas_view: rune_gpu::TextureView,
     sampler: rune_gpu::Sampler,
@@ -206,7 +214,7 @@ impl UiRenderer {
         });
         let cap = 1024;
         let buf = Self::buffer(device, cap);
-        UiRenderer { pipeline, bgl, bg: None, buf, cap, atlas_tex, atlas_view, sampler }
+        UiRenderer { pipeline, bgl, bg: None, buf, cap, scratch: Vec::new(), atlas_tex, atlas_view, sampler }
     }
 
     fn buffer(device: &rune_gpu::Device, cap: usize) -> rune_gpu::Buffer {
@@ -242,7 +250,9 @@ impl UiRenderer {
             }));
         }
         if !insts.is_empty() {
-            queue.write_buffer(&self.buf, 0, bytemuck::cast_slice(insts));
+            self.scratch.clear();
+            self.scratch.extend(insts.iter().map(UiInst::to_rows));
+            queue.write_buffer(&self.buf, 0, bytemuck::cast_slice(&self.scratch));
         }
     }
 

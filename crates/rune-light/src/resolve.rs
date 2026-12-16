@@ -11,6 +11,8 @@
 //! ([`ResolveMode::Headroom`]), unclamped scene-linear output ([`ResolveMode::Linear`]), or
 //! premultiplied coverage preservation ([`OutputAlpha::Premultiplied`]) for downstream compositing.
 
+#![forbid(unsafe_code)]
+
 use crate::LightRenderer;
 
 /// Knee of the soft shoulder as a fraction of the target headroom (`0.8` at SDR headroom `1.0`).

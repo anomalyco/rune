@@ -14,6 +14,10 @@ pub use compact_glyph::{
     COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphRun,
     CompactGlyphStyle, MIN_COMPACT_GLYPH_RUN,
 };
+
+// Kept in parent `draw` module so `compact_glyph.rs` and all its submodules stay `#![forbid(unsafe_code)]`.
+crate::pod::impl_pod_zeroable!(CompactGlyphInstance { rect: [f32; 4], uv_origin: [u16; 2], style_index: u32 });
+crate::pod::impl_pod_zeroable!(CompactGlyphStyle { fill: [f32; 4], clip: [f32; 4], fade: [u32; 4], gamma_and_pad: [f32; 4] });
 pub use glyph_pack::GlyphPackRecorder;
 pub use glyph_pack::{
     COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES,

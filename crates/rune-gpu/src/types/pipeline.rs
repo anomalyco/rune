@@ -4,8 +4,6 @@
 use core::hash::{Hash, Hasher};
 use core::num::NonZeroU32;
 
-use bytemuck::{Pod, Zeroable};
-
 use super::{
     BufferAddress, BufferSize, ColorWrites, Label, LoadOpDontCare, ShaderLocation, ShaderStages,
     TextureFormat, TextureViewDimension, VertexFormat,
@@ -606,14 +604,40 @@ pub struct PipelineCacheDescriptor<'a> {
 }
 
 
+macro_rules! impl_pod_zeroable {
+    ($name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
+        const _: () = {
+            const fn assert_pod<T: bytemuck::Pod>() {}
+            $(assert_pod::<$ty>();)+
+            const fn _check_fields(v: &$name) {
+                let $name { $($field),+ } = v;
+                $(let _: &$ty = $field;)+
+            }
+            let _ = _check_fields;
+            assert!(
+                core::mem::size_of::<$name>() == 0 $(+ core::mem::size_of::<$ty>())+
+            );
+        };
+        // SAFETY: `#[repr(C)]` struct whose fields are exhaustively matched with exact types above,
+        // every field implements `bytemuck::Pod` (hence `Zeroable`), and `size_of` equals the sum
+        // of field sizes so there are zero implicit padding bytes.
+        #[allow(unsafe_code)]
+        unsafe impl bytemuck::Zeroable for $name {}
+        // SAFETY: Every bit pattern is valid for every `Pod` field and zero padding bytes exist.
+        #[allow(unsafe_code)]
+        unsafe impl bytemuck::Pod for $name {}
+    };
+}
+
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct DrawIndirectArgs {
     pub vertex_count: u32,
     pub instance_count: u32,
     pub first_vertex: u32,
     pub first_instance: u32,
 }
+impl_pod_zeroable!(DrawIndirectArgs { vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32 });
 
 impl DrawIndirectArgs {
     #[must_use]
@@ -623,7 +647,7 @@ impl DrawIndirectArgs {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct DrawIndexedIndirectArgs {
     pub index_count: u32,
     pub instance_count: u32,
@@ -631,6 +655,7 @@ pub struct DrawIndexedIndirectArgs {
     pub base_vertex: i32,
     pub first_instance: u32,
 }
+impl_pod_zeroable!(DrawIndexedIndirectArgs { index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32 });
 
 impl DrawIndexedIndirectArgs {
     #[must_use]
@@ -640,12 +665,13 @@ impl DrawIndexedIndirectArgs {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct DispatchIndirectArgs {
     pub x: u32,
     pub y: u32,
     pub z: u32,
 }
+impl_pod_zeroable!(DispatchIndirectArgs { x: u32, y: u32, z: u32 });
 
 impl DispatchIndirectArgs {
     #[must_use]

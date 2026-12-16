@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::glass::{Glass, GlassLight, GlassU};
 use crate::resolve::{FRAME_FLAG_ALPHA_PREMUL, FRAME_FLAG_ENCODE_SRGB, FRAME_FLAG_RESOLVE_LINEAR, SHOULDER_KNEE};
 use crate::{Cascade, FLAG_EMISSIVE, FLAG_GI_HINT, FLAG_OCCLUDER, FLAG_RAISED, FLAG_UNLIT, FrameU, Light, Prim};

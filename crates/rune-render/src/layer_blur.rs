@@ -1,6 +1,6 @@
 //! Separable premultiplied Gaussian. Wider kernels use continuously scaled intermediate
 //! resolution; the final reconstruction returns to the layer so composite bindings stay stable.
-use bytemuck::{Pod, Zeroable};
+use bytemuck::Zeroable;
 
 use super::instance::shader_consts;
 
@@ -10,7 +10,7 @@ pub fn sigma(value: f32) -> f32 { rune_paint::layer_blur_sigma(value) }
 const TAPS: usize = shader_consts::LAYER_BLUR_TAPS; // centre + ceil(3 * MAX_SIGMA / 2) pairs; padded for Pod arrays
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 pub struct Uniforms {
     pub meta: [f32; 4], // used width, height, axis (0 horizontal), tap count
     pub mapping: [f32; 4], // output->input scale xy
@@ -23,6 +23,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Uniforms, mapping) == 16);
     assert!(std::mem::offset_of!(Uniforms, taps) == 32);
 };
+crate::pod::impl_pod_zeroable!(Uniforms { meta: [f32; 4], mapping: [f32; 4], taps: [[f32; 4]; TAPS] });
 
 #[derive(Clone)]
 pub struct Pipeline {

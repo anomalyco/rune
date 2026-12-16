@@ -17,7 +17,7 @@ fn packed(l: &FxLayer) -> Option<(InstRaw, Vec<[f32; 4]>)> {
 }
 
 fn bits(i: &InstRaw) -> Vec<u32> {
-    bytemuck::bytes_of(i).chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    i.to_words().to_vec()
 }
 
 #[test]

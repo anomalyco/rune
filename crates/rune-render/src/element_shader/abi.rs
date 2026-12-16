@@ -3,8 +3,6 @@
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
 
-use bytemuck::{Pod, Zeroable};
-
 /// Maximum number of `f32` uniform scalars a custom element shader can receive (16 `vec4<f32>`
 /// slots = 256 bytes).
 pub const MAX_SHADER_UNIFORM_FLOATS: usize = 64;
@@ -322,7 +320,7 @@ fn rune_param(index: u32) -> f32 {
 /// Uniform buffer ABI for one auxiliary texture slot, matching `RuneShaderTex` in
 /// [`ELEMENT_SHADER_PRELUDE_WGSL`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ShaderTexUniform {
     pub atlas_uv: [f32; 4],
     pub place_rect: [f32; 4],
@@ -333,7 +331,7 @@ pub struct ShaderTexUniform {
 
 /// Uniform buffer ABI matching `RuneShaderUniforms` in [`ELEMENT_SHADER_PRELUDE_WGSL`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct UniformBlock {
     pub size: [f32; 2],
     pub pixel_size: [f32; 2],
@@ -365,6 +363,14 @@ const _: () = {
     assert!(offset_of!(UniformBlock, params) == 48);
     assert!(offset_of!(UniformBlock, tex) == 304);
 };
+crate::pod::impl_pod_zeroable!(ShaderTexUniform {
+    atlas_uv: [f32; 4], place_rect: [f32; 4], size: [f32; 2], flags: u32, _pad: u32,
+});
+crate::pod::impl_pod_zeroable!(UniformBlock {
+    size: [f32; 2], pixel_size: [f32; 2], layer_offset: [f32; 2], layer_size: [f32; 2],
+    scale: f32, time: f32, param_count: u32, srgb_blend: u32,
+    params: [[f32; 4]; 16], tex: [ShaderTexUniform; MAX_SHADER_TEXTURES],
+});
 
 /// What Rune draws for an `El::shader` layer while its GPU pipeline is compiling
 /// asynchronously (on a native background worker thread or a WebGPU async error scope).

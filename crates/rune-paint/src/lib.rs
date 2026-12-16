@@ -4,7 +4,10 @@
 //! fade/clip-radius packing helpers, word offsets, geometry bounds, and point-translation tables
 //! with zero runtime, windowing, or GPU dependencies.
 
-#![forbid(unsafe_code)]
+// Deny `unsafe_code` at the crate root; every pure submodule carries `#![forbid(unsafe_code)]`.
+// The sole `#[allow(unsafe_code)]` in this crate is the field-sum-verified `Pod`/`Zeroable`
+// implementation on `Globals` and `Instance` in `instance.rs`.
+#![deny(unsafe_code)]
 
 mod bounds;
 mod f16;
@@ -12,15 +15,7 @@ mod homography;
 mod instance;
 mod layer;
 mod place;
-
-/// Constants and ABI parameters parsed directly from `shaders/*.wgsl` by `build.rs`.
-#[allow(
-    clippy::excessive_precision,
-    reason = "the generated constants keep the digits the WGSL source wrote"
-)]
-pub mod shader_consts {
-    include!(concat!(env!("OUT_DIR"), "/shader_consts.rs"));
-}
+pub mod shader_consts;
 
 pub use bounds::{
     LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, invert_affine_2x3, turned_bounds,
@@ -45,5 +40,7 @@ pub use rune_core::{Blend, BlendMode, Color};
 
 #[cfg(test)]
 mod f16_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod shader_consts_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod shader_sources_tests;
