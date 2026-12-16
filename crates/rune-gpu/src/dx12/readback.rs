@@ -318,6 +318,58 @@ impl Drop for Dx12BufferViewMut<'_> {
 pub type Dx12MappedRange<'a> = Dx12BufferView<'a>;
 pub type Dx12MappedRangeMut<'a> = Dx12BufferViewMut<'a>;
 
+type MapAsyncCb = Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>;
+type PendingMapSlot = Arc<Mutex<Option<(u64, MapAsyncCb)>>>;
+
+fn take_pending_map_cb(slot: &PendingMapSlot, expected_gen: u64) -> Option<MapAsyncCb> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|(stored_gen, _)| *stored_gen == expected_gen) {
+        guard.take().map(|(_, cb)| cb)
+    } else {
+        None
+    }
+}
+
+fn cancel_pending_map(
+    st: &mut BufferMapState,
+    pending_map_cb: &PendingMapSlot,
+    event: BufferMapEvent,
+) -> Option<MapAsyncCb> {
+    let eff = st.step(event);
+    (eff == BufferMapEffect::CompleteErr)
+        .then(|| pending_map_cb.lock().unwrap_or_else(|e| e.into_inner()).take())
+        .flatten()
+        .map(|(_, cb)| cb)
+}
+
+fn complete_pending_map(
+    map_state: &Mutex<BufferMapState>,
+    pending_map_cb: &PendingMapSlot,
+    expected_gen: u64,
+    ok: bool,
+) {
+    let ev = if ok {
+        BufferMapEvent::GpuComplete { generation: expected_gen }
+    } else {
+        BufferMapEvent::DeviceLost { generation: expected_gen }
+    };
+    let (eff, cb) = {
+        let mut st = map_state.lock().unwrap_or_else(|e| e.into_inner());
+        let eff = st.step(ev);
+        let cb = take_pending_map_cb(pending_map_cb, expected_gen);
+        (eff, cb)
+    };
+    if let Some(callback) = cb {
+        match eff {
+            BufferMapEffect::CompleteOk => callback(Ok(())),
+            BufferMapEffect::CompleteErr | BufferMapEffect::IgnoreStale => {
+                callback(Err(types::BufferAsyncError));
+            }
+            BufferMapEffect::AwaitSubmission { .. } | BufferMapEffect::None => {}
+        }
+    }
+}
+
 impl Dx12Buffer {
     /// Requests asynchronous CPU mapping of `range` on this host-visible buffer (zero `Map` FFI).
     pub fn map_async(
@@ -382,56 +434,51 @@ impl Dx12Buffer {
         };
         let generation = self.map_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let effective_sub = if already_done { 0 } else { submission };
-        let effect = {
+        let mut awaiting = None;
+        let mut stale_cb = None;
+        let immediate: Option<Box<dyn FnOnce() + Send>> = {
             let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.step(BufferMapEvent::RequestMap {
+            match st.step(BufferMapEvent::RequestMap {
                 mode,
                 range,
                 submission: effective_sub,
                 generation,
-            })
-        };
-        match effect {
-            BufferMapEffect::CompleteOk => Some(Box::new(move || callback(Ok(())))),
-            BufferMapEffect::CompleteErr => Some(Box::new(move || callback(Err(types::BufferAsyncError)))),
-            BufferMapEffect::AwaitSubmission {
-                submission: sub,
-                generation: expected_gen,
-            } => {
-                let map_state = Arc::clone(&self.map_state);
-                let sync: Arc<Dx12SyncState> = Arc::clone(&self.sync);
-                sync.map_callbacks
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(PendingMapCallback {
-                        submission: sub,
-                        callback: Box::new(move |res| {
-                            let ev = if res.is_ok() {
-                                BufferMapEvent::GpuComplete {
-                                    generation: expected_gen,
-                                }
-                            } else {
-                                BufferMapEvent::DeviceLost {
-                                    generation: expected_gen,
-                                }
-                            };
-                            let eff = map_state.lock().unwrap_or_else(|e| e.into_inner()).step(ev);
-                            match eff {
-                                BufferMapEffect::CompleteOk => callback(Ok(())),
-                                BufferMapEffect::CompleteErr => callback(Err(types::BufferAsyncError)),
-                                BufferMapEffect::IgnoreStale => {
-                                    // Superseded by `unmap()` / newer map request: notify caller
-                                    // cleanly with `Err` without altering the newer state!
-                                    callback(Err(types::BufferAsyncError));
-                                }
-                                BufferMapEffect::AwaitSubmission { .. } | BufferMapEffect::None => {}
-                            }
-                        }),
-                    });
-                None
+            }) {
+                BufferMapEffect::CompleteOk => Some(Box::new(move || callback(Ok(())))),
+                BufferMapEffect::CompleteErr => {
+                    Some(Box::new(move || callback(Err(types::BufferAsyncError))))
+                }
+                BufferMapEffect::AwaitSubmission {
+                    submission: sub,
+                    generation: expected_gen,
+                } => {
+                    stale_cb = self
+                        .pending_map_cb
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .replace((expected_gen, Box::new(callback)));
+                    awaiting = Some((sub, expected_gen));
+                    None
+                }
+                BufferMapEffect::IgnoreStale | BufferMapEffect::None => None,
             }
-            BufferMapEffect::IgnoreStale | BufferMapEffect::None => None,
+        };
+        drop(stale_cb);
+        if let Some((sub, expected_gen)) = awaiting {
+            let map_state = Arc::clone(&self.map_state);
+            let pending_map_cb = Arc::clone(&self.pending_map_cb);
+            let sync: Arc<Dx12SyncState> = Arc::clone(&self.sync);
+            sync.map_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(PendingMapCallback {
+                    submission: sub,
+                    callback: Box::new(move |res| {
+                        complete_pending_map(&map_state, &pending_map_cb, expected_gen, res.is_ok());
+                    }),
+                });
         }
+        immediate
     }
 
     fn resolve_mapped_base_ptr(&self) -> Result<NonNull<u8>, types::MapRangeError> {
@@ -521,26 +568,62 @@ impl Dx12Buffer {
     /// [`Dx12BufferView`] or [`Dx12BufferViewMut`] guard is still alive, and enqueues any
     /// `DEFAULT`-heap `mapped_at_creation` staging slice for GPU copy on the next submit.
     pub fn unmap(&self) -> Result<(), Dx12Error> {
-        let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
-        let leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
-        if !leases.is_empty() {
-            return Err(Dx12Error::InvalidArgument(
-                "cannot unmap buffer while mapped range views are still alive".into(),
-            ));
-        }
-        let _ = st.step(BufferMapEvent::Unmap);
-        let staged = self
-            .creation_staging
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(slice) = staged {
-            self.sync
-                .upload_ring
-                .enqueue_staged_buffer_slice(slice, self.clone(), 0, self.size());
+        let (cancelled, dropped_staged) = {
+            let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
+            let leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+            if !leases.is_empty() {
+                return Err(Dx12Error::InvalidArgument(
+                    "cannot unmap buffer while mapped range views are still alive".into(),
+                ));
+            }
+            let cancelled = cancel_pending_map(&mut st, &self.pending_map_cb, BufferMapEvent::Unmap);
+            let staged = self
+                .creation_staging
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let dropped_staged = if let Some(slice) = staged {
+                if *st == BufferMapState::Destroyed {
+                    Some(slice)
+                } else {
+                    self.sync
+                        .upload_ring
+                        .enqueue_staged_buffer_slice(slice, self.clone(), 0, self.size());
+                    None
+                }
+            } else {
+                None
+            };
+            (cancelled, dropped_staged)
+        };
+        drop(dropped_staged);
+        if let Some(cb) = cancelled {
+            cb(Err(types::BufferAsyncError));
         }
         Ok(())
+    }
+
+    /// Transitions the buffer to [`BufferMapState::Destroyed`], drops any unqueued
+    /// `mapped_at_creation` staging slice without enqueueing it to the upload ring (once no mapped
+    /// range views are live), and immediately cancels any pending map callback outside all locks.
+    pub(crate) fn destroy_buffer(&self) {
+        let (cancelled, staged) = {
+            let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
+            let leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+            let staged = leases
+                .is_empty()
+                .then(|| self.creation_staging.lock().unwrap_or_else(|e| e.into_inner()).take())
+                .flatten();
+            let cancelled =
+                cancel_pending_map(&mut st, &self.pending_map_cb, BufferMapEvent::Destroy);
+            (cancelled, staged)
+        };
+        drop(staged);
+        if let Some(cb) = cancelled {
+            cb(Err(types::BufferAsyncError));
+        }
     }
 
     /// Owned counterpart of [`Self::get_mapped_range`] with no lifetime parameter.
@@ -624,5 +707,80 @@ mod tests {
             BufferMapEffect::CompleteOk
         );
         assert!(matches!(st, BufferMapState::Mapped { .. }));
+    }
+
+    #[test]
+    fn unmap_and_destroy_immediately_cancel_pending_map_and_block_remapping() {
+        let map_state = Mutex::new(BufferMapState::Unmapped);
+        let pending_cb: PendingMapSlot = Arc::new(Mutex::new(None));
+        let results = Arc::new(Mutex::new(Vec::<(u64, bool)>::new()));
+        let make_cb = |tag: u64, log: &Arc<Mutex<Vec<(u64, bool)>>>| -> MapAsyncCb {
+            let log = Arc::clone(log);
+            Box::new(move |res| log.lock().unwrap().push((tag, res.is_ok())))
+        };
+
+        {
+            let mut st = map_state.lock().unwrap();
+            assert_eq!(
+                st.step(BufferMapEvent::RequestMap {
+                    mode: types::MapMode::Read,
+                    range: 0..64,
+                    submission: 1,
+                    generation: 1,
+                }),
+                BufferMapEffect::AwaitSubmission { submission: 1, generation: 1 }
+            );
+            *pending_cb.lock().unwrap() = Some((1, make_cb(1, &results)));
+        }
+        let cancelled1 = {
+            let mut st = map_state.lock().unwrap();
+            cancel_pending_map(&mut st, &pending_cb, BufferMapEvent::Unmap)
+        };
+        assert_eq!(*map_state.lock().unwrap(), BufferMapState::Unmapped);
+        cancelled1.expect("unmap must return pending callback")(Err(types::BufferAsyncError));
+        assert_eq!(*results.lock().unwrap(), vec![(1, false)]);
+
+        {
+            let mut st = map_state.lock().unwrap();
+            assert_eq!(
+                st.step(BufferMapEvent::RequestMap {
+                    mode: types::MapMode::Write,
+                    range: 0..64,
+                    submission: 2,
+                    generation: 2,
+                }),
+                BufferMapEffect::AwaitSubmission { submission: 2, generation: 2 }
+            );
+            *pending_cb.lock().unwrap() = Some((2, make_cb(2, &results)));
+        }
+        complete_pending_map(&map_state, &pending_cb, 1, true);
+        assert!(matches!(*map_state.lock().unwrap(), BufferMapState::PendingMap { generation: 2, .. }));
+        assert_eq!(*results.lock().unwrap(), vec![(1, false)]);
+
+        let cancelled2 = {
+            let mut st = map_state.lock().unwrap();
+            cancel_pending_map(&mut st, &pending_cb, BufferMapEvent::Destroy)
+        };
+        assert_eq!(*map_state.lock().unwrap(), BufferMapState::Destroyed);
+        cancelled2.expect("destroy must return pending callback")(Err(types::BufferAsyncError));
+        assert_eq!(*results.lock().unwrap(), vec![(1, false), (2, false)]);
+
+        complete_pending_map(&map_state, &pending_cb, 2, true);
+        assert_eq!(*map_state.lock().unwrap(), BufferMapState::Destroyed);
+        assert_eq!(*results.lock().unwrap(), vec![(1, false), (2, false)]);
+
+        let mut st = map_state.lock().unwrap();
+        assert_eq!(
+            st.step(BufferMapEvent::RequestMap {
+                mode: types::MapMode::Read,
+                range: 0..64,
+                submission: 3,
+                generation: 3,
+            }),
+            BufferMapEffect::CompleteErr
+        );
+        assert_eq!(*st, BufferMapState::Destroyed);
+        assert!(cancel_pending_map(&mut st, &pending_cb, BufferMapEvent::Unmap).is_none());
+        assert_eq!(*st, BufferMapState::Destroyed);
     }
 }

@@ -30,6 +30,22 @@ use super::{Dx12Error, map_texture_format};
 pub const DEFAULT_HEAP_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
 pub(crate) const PLACED_MAX_RESOURCE_SIZE: u64 = DEFAULT_HEAP_BLOCK_SIZE / 2;
 
+/// Rounds `offset` up to the next multiple of `align` (treating `align <= 1` as `1`), supporting
+/// both power-of-two and non-power-of-two alignments without overflowing `u64`.
+#[inline]
+pub(crate) const fn align_up(offset: u64, align: u64) -> Option<u64> {
+    if align <= 1 {
+        return Some(offset);
+    }
+    if align.is_power_of_two() {
+        let Some(v) = offset.checked_add(align - 1) else { return None };
+        Some(v & !(align - 1))
+    } else {
+        let rem = offset % align;
+        if rem == 0 { Some(offset) } else { offset.checked_add(align - rem) }
+    }
+}
+
 /// Returns `true` when a `DEFAULT` resource with `size_in_bytes` and `alignment` fits inside a
 /// 64 KiB-aligned 4 MiB placed block; larger or 4 MiB-aligned MSAA resources fall back to
 /// `CreateCommittedResource`.
@@ -81,10 +97,9 @@ impl PlacedBlock {
     }
 
     fn alloc(&mut self, size: u64, align: u64) -> Option<Range<u64>> {
-        let align = align.max(1);
         for i in 0..self.free.len() {
             let r = self.free[i].clone();
-            let aligned = (r.start.checked_add(align - 1)?) & !(align - 1);
+            let aligned = align_up(r.start, align)?;
             let end = aligned.checked_add(size)?;
             if end <= r.end {
                 let prefix = r.start..aligned;

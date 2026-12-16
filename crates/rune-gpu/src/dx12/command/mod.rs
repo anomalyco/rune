@@ -16,6 +16,8 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use clear::build_cube_array_srv;
 pub(crate) use clear::{
     build_dsv_desc, build_rtv_desc, build_srv_desc, build_uav_desc, d3d12_plane_count,
     infer_view_dimension, srv_plane_slice,

@@ -363,11 +363,31 @@ pub(crate) fn infer_view_dimension(
     }
 }
 
+/// Builds the `D3D12_TEXCUBE_ARRAY_SRV` payload for `Cube` (`base_layer > 0`) and `CubeArray` SRVs.
+#[inline]
+pub(crate) const fn build_cube_array_srv(
+    view_dim: types::TextureViewDimension,
+    base_mip: u32,
+    mip_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+) -> D3D12_TEXCUBE_ARRAY_SRV {
+    D3D12_TEXCUBE_ARRAY_SRV {
+        MostDetailedMip: base_mip,
+        MipLevels: mip_count,
+        First2DArrayFace: base_layer,
+        NumCubes: if matches!(view_dim, types::TextureViewDimension::Cube) { 1 } else { layer_count / 6 },
+        ResourceMinLODClamp: 0.0,
+    }
+}
+
 /// Builds a `D3D12_SHADER_RESOURCE_VIEW_DESC` targeting the exact mip, array slice, and plane.
 ///
-/// D3D12's non-array `Texture2D` / `Texture2DMS` SRVs have no `FirstArraySlice`, so `D2` views
-/// with `base_layer > 0` or `layer_count > 1` use `Texture2DArray` / `Texture2DMSArray`
-/// (matching `build_rtv_desc` and `build_dsv_desc`) instead of silently aliasing layer 0.
+/// D3D12's non-array `Texture2D` / `Texture2DMS` SRVs have no `FirstArraySlice` and `TextureCube`
+/// has no `First2DArrayFace`, so `D2` views with `base_layer > 0` or `layer_count > 1` use
+/// `Texture2DArray` / `Texture2DMSArray` (matching `build_rtv_desc` and `build_dsv_desc`) and
+/// `Cube` views with `base_layer > 0` use `TextureCubeArray` (`NumCubes = 1`) instead of silently
+/// aliasing slice or face 0.
 pub(crate) fn build_srv_desc(
     sample_count: u32,
     format: types::TextureFormat,
@@ -431,7 +451,7 @@ pub(crate) fn build_srv_desc(
                 ResourceMinLODClamp: 0.0,
             };
         }
-        types::TextureViewDimension::Cube => {
+        types::TextureViewDimension::Cube if base_layer == 0 => {
             srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
             srv_desc.Anonymous.TextureCube = D3D12_TEXCUBE_SRV {
                 MostDetailedMip: base_mip,
@@ -439,15 +459,10 @@ pub(crate) fn build_srv_desc(
                 ResourceMinLODClamp: 0.0,
             };
         }
-        types::TextureViewDimension::CubeArray => {
+        types::TextureViewDimension::Cube | types::TextureViewDimension::CubeArray => {
             srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
-            srv_desc.Anonymous.TextureCubeArray = D3D12_TEXCUBE_ARRAY_SRV {
-                MostDetailedMip: base_mip,
-                MipLevels: mip_count,
-                First2DArrayFace: base_layer,
-                NumCubes: layer_count / 6,
-                ResourceMinLODClamp: 0.0,
-            };
+            srv_desc.Anonymous.TextureCubeArray =
+                build_cube_array_srv(view_dim, base_mip, mip_count, base_layer, layer_count);
         }
         types::TextureViewDimension::D3 => {
             srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
