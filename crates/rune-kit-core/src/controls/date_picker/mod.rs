@@ -12,8 +12,9 @@ use rune_headless::CalendarNavAction;
 pub use self::field::DateField;
 use crate::{DateValue, Kit, State, Weekday, glyphs};
 pub use rune_headless::{
-    CalendarDay, CalendarMonth, CalendarRangeState, DateFieldState, DateLabels, DatePickerEffect, DatePickerEvent,
-    DatePickerPhase, DatePickerState, DatePopoverPhase, DateRange, DateSelectionMode, MonthGrid, RangeRole,
+    CalendarDay, CalendarMonth, CalendarRangeState, DateFieldState, DateLabels, DatePickerEffect,
+    DatePickerEvent, DatePickerPhase, DatePickerState, DatePopoverPhase, DateRange, DateSegment,
+    DateSelectionMode, MonthGrid, RangeRole, SegmentEditPhase,
 };
 
 const CELL_W: f32 = 32.0;

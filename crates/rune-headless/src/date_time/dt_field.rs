@@ -247,7 +247,7 @@ impl DateTimeField {
 
         let box_el = self
             .common
-            .finish_container(show_invalid, seg_row, picker_btn, wire.as_ref());
+            .finish_container(&prefix, show_invalid, seg_row, picker_btn, wire.as_ref());
 
         if !built_in_picker {
             return (box_el, None);

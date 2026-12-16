@@ -2,8 +2,8 @@
 
 use super::labels::DateLabels;
 use super::machine::{
-    Change, DateTimeSegment, DateTimeSpec, FormattedSegment, SegmentEditEvent, SegmentEditPhase,
-    apply_no_effect, next_field_id,
+    Change, DateSegment, DateTimeSegment, DateTimeSpec, FormattedSegment, SegmentEditEvent,
+    SegmentEditPhase, apply_no_effect, next_field_id,
 };
 use super::picker_state::{DatePickerState, DatePopoverPhase};
 use super::slots::DateSlots;
@@ -62,6 +62,42 @@ impl DateTimeFieldState {
     /// The last accepted valid [`DateTimeValue`] (`None` when empty or incomplete).
     pub fn value(&self) -> Option<DateTimeValue> {
         self.value
+    }
+
+    /// Current draft value stored in `segment`, or `None` if that segment is still empty.
+    pub fn draft(&self, segment: DateTimeSegment) -> Option<u32> {
+        match segment {
+            DateTimeSegment::Date(seg) => self.slots.draft(seg),
+            DateTimeSegment::Time(seg) => self.time.draft(seg),
+        }
+    }
+
+    /// Current draft value stored in date `segment`, or `None` if that segment is still empty.
+    pub fn date_draft(&self, segment: DateSegment) -> Option<u32> {
+        self.slots.draft(segment)
+    }
+
+    /// Current draft year slot, if entered.
+    pub fn year(&self) -> Option<i32> {
+        self.slots.year
+    }
+
+    /// Current draft month slot (`1..=12`), if entered.
+    pub fn month(&self) -> Option<u8> {
+        self.slots.month
+    }
+
+    /// Current draft day slot (`1..=31`), if entered.
+    pub fn day(&self) -> Option<u8> {
+        self.slots.day
+    }
+
+    /// Whether any date or time segment currently holds a draft value or an active in-progress
+    /// digit buffer.
+    pub fn has_draft(&self) -> bool {
+        self.slots.has_any()
+            || self.time.has_draft()
+            || matches!(self.phase, SegmentEditPhase::Typing { .. })
     }
 
     /// The current complete [`DateValue`], if year, month, and day are all filled.

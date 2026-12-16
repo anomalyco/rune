@@ -69,3 +69,7 @@ mod locale_paste_tests;
 #[cfg(test)]
 #[path = "locale_labels_tests.rs"]
 mod locale_labels_tests;
+
+#[cfg(test)]
+#[path = "draft_paste_tests.rs"]
+mod draft_paste_tests;
