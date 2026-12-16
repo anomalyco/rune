@@ -8,7 +8,7 @@
 //! focus, geometry, occlusion, and modifier events always continue to Rune even when the hook
 //! returns `true`, keeping window, surface, and modifier invariants intact.
 
-use zeroize::Zeroize;
+use rune_core::wipe::wipe;
 
 use crate::{GesturePhase, Ime, Mods, PhysicalKeyCode, PointerButton, TouchPhase, Tx, WheelDelta};
 
@@ -97,7 +97,7 @@ pub enum LogicalKey {
 impl Drop for LogicalKey {
     fn drop(&mut self) {
         if let Self::Character(text) = self {
-            text.zeroize();
+            wipe(text);
         }
     }
 }
@@ -136,7 +136,7 @@ pub struct RawKeyEvent {
 impl Drop for RawKeyEvent {
     fn drop(&mut self) {
         if let Some(text) = &mut self.text {
-            text.zeroize();
+            wipe(text);
         }
     }
 }
