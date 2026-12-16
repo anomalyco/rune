@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 use super::native::{SelectionOwnership, WorkerSlot};
 use super::*;

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 use super::{
     SelectedBackend, fallback_is_alive, read_wayland_primary, select_backend, try_handoff_write,

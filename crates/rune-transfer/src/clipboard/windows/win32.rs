@@ -6,6 +6,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use rune_core::zeroize::Zeroizing;
 use rune_win32::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use rune_win32::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
@@ -18,7 +19,6 @@ use rune_win32::Win32::System::Memory::{
 };
 use rune_win32::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use rune_win32::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
-use zeroize::Zeroizing;
 
 use super::{
     CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, WIN_FORMAT_HTML, WIN_FORMAT_PNG, WIN_FORMAT_RTF,

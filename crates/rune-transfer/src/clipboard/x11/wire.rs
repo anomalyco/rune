@@ -8,7 +8,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 use super::protocol::{READ_TIMEOUT, WIRE_READ_TIMEOUT, X11State};
 use super::{x11_display_available, x11_wait_write_reply};

@@ -3,7 +3,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 use super::{ClipboardContent, ClipboardOffer, ClipboardWrite};
 

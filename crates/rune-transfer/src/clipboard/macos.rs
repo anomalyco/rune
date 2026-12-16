@@ -17,6 +17,7 @@ pub use imageio::tiff_to_png;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
+use rune_core::zeroize::Zeroizing;
 use rune_objc::app_kit::{
     NSCharacterEncodingDocumentAttribute, NSDocumentTypeDocumentAttribute, NSHTMLTextDocumentType,
     NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeHTML,
@@ -29,7 +30,6 @@ use rune_objc::foundation::{
 use rune_objc::{
     AnyObject, BOOL, NSRange, NSString, Retained, autoreleasepool, class, from_objc_bool, msg_send,
 };
-use zeroize::Zeroizing;
 
 use self::imageio::{png_to_tiff, read_image};
 use super::html::{MAX_RICH_BYTES, declare_utf8};
