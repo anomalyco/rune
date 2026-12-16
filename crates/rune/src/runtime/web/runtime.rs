@@ -129,6 +129,8 @@ pub(crate) struct Mirror {
     pub input_mode: crate::InputMode,
     pub enter_key_hint: Option<crate::EnterKeyHint>,
     pub autofill: Option<crate::Autofill>,
+    pub autocapitalize: Option<crate::Autocapitalize>,
+    pub autocorrect: Option<bool>,
     pub peer: Option<CredentialPeer>,
     pub test_id: String,
     /// True after the browser mutates the hidden input outside a Rust sync (a DOM edit or a
@@ -193,7 +195,7 @@ impl Mirror {
 
     #[cfg(test)]
     fn update(&mut self, key: &str, edit: Option<&crate::TextEdit>) -> bool {
-        self.update_with(key, edit, false, crate::InputMode::Text, None, None, None, "", false)
+        self.update_with(key, edit, false, crate::InputMode::Text, None, None, None, None, None, "", false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -205,6 +207,8 @@ impl Mirror {
         input_mode: crate::InputMode,
         enter_key_hint: Option<crate::EnterKeyHint>,
         autofill: Option<crate::Autofill>,
+        autocapitalize: Option<crate::Autocapitalize>,
+        autocorrect: Option<bool>,
         peer: Option<CredentialPeer>,
         test_id: &str,
         app_ime: bool,
@@ -223,6 +227,8 @@ impl Mirror {
             && self.input_mode == input_mode
             && self.enter_key_hint == enter_key_hint
             && self.autofill == autofill
+            && self.autocapitalize == autocapitalize
+            && self.autocorrect == autocorrect
             && self.peer == peer
             && self.test_id == test_id
         {
@@ -235,6 +241,7 @@ impl Mirror {
         self.base = base; self.anchor = anchor; self.focus = focus; self.secure = secure;
         self.single_line = single_line; self.input_mode = input_mode;
         self.enter_key_hint = enter_key_hint; self.autofill = autofill;
+        self.autocapitalize = autocapitalize; self.autocorrect = autocorrect;
         self.peer = peer;
         self.test_id.clear(); self.test_id.push_str(test_id);
         true
@@ -304,13 +311,19 @@ impl RuntimeCore {
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
         let input = self.focused_input()?;
         let access = input.access.clone()?;
-        let (single_line, input_mode, enter_key_hint, autofill) =
-            (input.single_line, input.input_mode, input.enter_key_hint, input.autofill);
+        let (single_line, input_mode, enter_key_hint, autofill, autocapitalize, autocorrect) = (
+            input.single_line,
+            input.input_mode,
+            input.enter_key_hint,
+            input.autofill,
+            input.autocapitalize,
+            input.autocorrect,
+        );
         let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
         let test_id = self.focused_input_test_id();
         let key = self.kbd.focus.path()?;
         let edit = access(app.states())?;
-        Some(mirror.update_with(key, Some(edit), single_line, input_mode, enter_key_hint, autofill, peer, test_id, false))
+        Some(mirror.update_with(key, Some(edit), single_line, input_mode, enter_key_hint, autofill, autocapitalize, autocorrect, peer, test_id, false))
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
@@ -436,12 +449,14 @@ impl RuntimeCore {
                     input.input_mode,
                     input.enter_key_hint,
                     input.autofill,
+                    input.autocapitalize,
+                    input.autocorrect,
                     peer,
                     self.focused_input_test_id(),
                     false,
                 )
             }
-            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, None, "", self.web_has_app_ime()),
+            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, None, None, None, "", self.web_has_app_ime()),
         }
     }
 

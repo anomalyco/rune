@@ -6,7 +6,7 @@ use crate::el::layout::el_cold_setters;
 mod types;
 
 pub(crate) use types::InputModelFlags;
-pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine};
+pub use types::{Autocapitalize, Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine};
 
 /// Which macOS Option key acts as Alt while an [`El::ime_cursor`](crate::El::ime_cursor) caret
 /// holds the input method ([`El::ime_option_as_alt_mode`](crate::El::ime_option_as_alt_mode)).
@@ -393,6 +393,30 @@ impl El {
         ///     .autofill(Autofill::NewPassword);
         /// ```
         [input(i)] autofill(hint: Autofill) => i.autofill = Some(hint);
+        /// Override virtual keyboard auto-capitalization for this [`text_input`] (HTML
+        /// `autocapitalize`). Defaults to unset, keeping the platform default for
+        /// [`El::input_mode`]. Ignored on [`El::secure`] fields.
+        ///
+        /// ```
+        /// # use rune::{Autocapitalize, TextEdit, TextStyle, text_input};
+        /// # let edit = TextEdit::default();
+        /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+        ///     .single_line()
+        ///     .autocapitalize(Autocapitalize::None);
+        /// ```
+        [input(i)] autocapitalize(mode: Autocapitalize) => i.autocapitalize = Some(mode);
+        /// Override virtual keyboard autocorrection, suggestions, and smart punctuation for this
+        /// [`text_input`] (HTML `autocorrect`). Defaults to unset, keeping the platform default
+        /// for [`El::input_mode`]. Ignored on [`El::secure`] fields.
+        ///
+        /// ```
+        /// # use rune::{TextEdit, TextStyle, text_input};
+        /// # let edit = TextEdit::default();
+        /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+        ///     .single_line()
+        ///     .autocorrect(false);
+        /// ```
+        [input(i)] autocorrect(on: bool) => i.autocorrect = Some(on);
         /// Configure automatic text substitutions (Smart Quotes, Smart Dashes, and system Text
         /// Replacement) for this [`text_input`]. Off by default ([`TextSubstitutions::NONE`]);
         /// automatically suppressed on [`El::secure`] password fields and non-prose

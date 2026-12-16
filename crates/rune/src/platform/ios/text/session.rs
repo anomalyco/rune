@@ -135,13 +135,17 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
             let return_inserts_newline = rt.focused_editable_return_inserts_newline();
             let enter_key_hint = rt.focused_editable_enter_key_hint();
             let autofill = rt.focused_editable_autofill();
-            let traits = TextTraits::from_field(
+            let autocapitalize = rt.focused_editable_autocapitalize();
+            let autocorrect = rt.focused_editable_autocorrect();
+            let traits = TextTraits::from_field_with_overrides(
                 mode,
                 single_line,
                 secure,
                 return_inserts_newline,
                 enter_key_hint,
                 autofill,
+                autocapitalize,
+                autocorrect,
             );
             let ime_text = if secure { None } else { rt.ime_text() };
             let preedit = if secure {

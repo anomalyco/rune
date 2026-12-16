@@ -128,6 +128,24 @@ impl RuntimeCore {
         self.focused_input()?.autofill
     }
 
+    /// Explicit auto-capitalization override of the currently focused editable text field.
+    /// Returns `None` when no editable field is focused, when it is read-only / disabled / hidden /
+    /// exiting, or when [`El::autocapitalize`](crate::El::autocapitalize) was not set.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn focused_editable_autocapitalize(&self) -> Option<crate::Autocapitalize> {
+        self.focused_editable_input()?;
+        self.focused_input()?.autocapitalize
+    }
+
+    /// Explicit autocorrection override of the currently focused editable text field.
+    /// Returns `None` when no editable field is focused, when it is read-only / disabled / hidden /
+    /// exiting, or when [`El::autocorrect`](crate::El::autocorrect) was not set.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn focused_editable_autocorrect(&self) -> Option<bool> {
+        self.focused_editable_input()?;
+        self.focused_input()?.autocorrect
+    }
+
     /// Whether a plain Return key inserts a newline in the currently focused editable field.
     ///
     /// Matches `rune-edit`'s `Key::Enter` rule: `false` on single-line fields; `true` on

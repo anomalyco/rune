@@ -424,3 +424,98 @@ fn web_key_drives_undo_and_redo_for_ios_and_non_mac_history_chords() {
         }
     }
 }
+
+#[test]
+fn autocapitalize_and_autocorrect_tokens_and_web_mirror_sync() {
+    let cases = [
+        (crate::Autocapitalize::None, "none"),
+        (crate::Autocapitalize::Words, "words"),
+        (crate::Autocapitalize::Sentences, "sentences"),
+        (crate::Autocapitalize::Characters, "characters"),
+    ];
+    let mut seen = HashSet::default();
+    for (mode, html) in cases {
+        assert_eq!(mode.as_html(), html);
+        let copy: crate::Autocapitalize = mode;
+        assert_eq!(copy, mode);
+        assert!(!format!("{mode:?}").is_empty());
+        assert!(seen.insert(mode));
+    }
+    assert_eq!(seen.len(), 4);
+    assert_eq!(crate::app::normalize_test_id_attribute("autocapitalize"), None);
+    assert_eq!(crate::app::normalize_test_id_attribute("autocorrect"), None);
+
+    struct Form {
+        field: crate::TextEdit,
+        cap: Option<crate::Autocapitalize>,
+        corr: Option<bool>,
+    }
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        let mut f = crate::text_input(&s.field, crate::tok::type_::BODY)
+            .key("field")
+            .on_edit(|st: &mut Form| &mut st.field);
+        if let Some(cap) = s.cap {
+            f = f.autocapitalize(cap);
+        }
+        if let Some(corr) = s.corr {
+            f = f.autocorrect(corr);
+        }
+        crate::col().child(f)
+    }
+
+    let mut rt = Runtime::new(
+        Form { field: crate::TextEdit::default(), cap: None, corr: None },
+        view,
+        (320.0, 200.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let path = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("field"))
+        .unwrap()
+        .path
+        .to_string();
+    let mut mirror = Mirror::default();
+
+    rt.set_focus(Some(path.clone()), true);
+    rt.frame(0.0);
+    assert!(rt.web_context(&mut mirror));
+    assert_eq!(mirror.autocapitalize, None);
+    assert_eq!(mirror.autocorrect, None);
+    assert!(!rt.web_context(&mut mirror));
+
+    for (cap, corr) in [
+        (Some(crate::Autocapitalize::None), None),
+        (Some(crate::Autocapitalize::Words), Some(false)),
+        (Some(crate::Autocapitalize::Characters), Some(true)),
+        (Some(crate::Autocapitalize::Sentences), Some(false)),
+    ] {
+        rt.update(|s, _| {
+            s.cap = cap;
+            s.corr = corr;
+        });
+        rt.frame(0.0);
+        assert!(rt.web_context(&mut mirror));
+        assert_eq!(mirror.autocapitalize, cap);
+        assert_eq!(mirror.autocorrect, corr);
+        assert!(!rt.web_context(&mut mirror));
+    }
+
+    let edit_ev = json!({
+        "kind": "edit", "key": path.as_str(), "base": 0, "expected": "",
+        "start": 0, "end": 0, "text": "ok", "anchor": 2, "focus": 2
+    });
+    rt.web_edit(&edit_ev, &mut mirror);
+    assert_eq!(rt.web_edit_context(&mut mirror), Some(true));
+    assert_eq!(mirror.autocapitalize, Some(crate::Autocapitalize::Sentences));
+    assert_eq!(mirror.autocorrect, Some(false));
+
+    rt.set_focus(None, false);
+    rt.frame(0.0);
+    assert!(rt.web_context(&mut mirror));
+    assert_eq!(mirror.autocapitalize, None);
+    assert_eq!(mirror.autocorrect, None);
+}

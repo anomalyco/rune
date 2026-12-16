@@ -349,6 +349,8 @@ impl CodeEditor {
             .reveal_caret_on_focus(self.reveal_caret_on_focus)
             .spellcheck(self.spellcheck)
             .text_substitutions(rune::TextSubstitutions::NONE)
+            .autocapitalize(rune::Autocapitalize::None)
+            .autocorrect(false)
             .trailing_space_on_double_click(self.trailing_space_on_double_click)
             .multi_caret_click(self.multi_caret_click)
             .invalid(self.invalid)
