@@ -49,8 +49,9 @@ pub(crate) struct SessionSnapshot {
 pub(crate) enum SessionEffect {
     /// Retire responder `id` immediately so late callbacks reach nothing. When `resign` is true,
     /// also resign first responder and remove it (returning first responder to `RuneView` for
-    /// hardware keyboard shortcuts). When `resign` is false, a new responder is about to take
-    /// first responder in the same batch without hiding the keyboard.
+    /// hardware keyboard shortcuts). When `resign` is false, either a new responder is about to
+    /// take first responder in the same batch without hiding the keyboard, or UIKit already
+    /// resigned this responder.
     RetireResponder { id: SessionId, resign: bool },
     /// Create and attach a hidden `RuneTextInput` for `id` with `traits` and make it first
     /// responder.
@@ -84,6 +85,13 @@ pub(crate) struct ResponderOutcome {
     pub(crate) reload_traits: Option<(SessionId, TextTraits)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponderState {
+    Active,
+    Dismissing,
+    Dismissed,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveSession {
     pub(crate) id: SessionId,
@@ -93,7 +101,7 @@ pub(crate) struct ActiveSession {
     pub(crate) doc: TextDoc,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
-    dismissed: bool,
+    responder: ResponderState,
 }
 
 /// Owns the currently active iOS text-input session (at most one per `RuneView`).
@@ -239,11 +247,14 @@ impl SessionManager {
         if !same_target {
             let opening_next = next.is_some();
             if let Some(old) = self.active.take() {
+                let was_resigned = old.responder == ResponderState::Dismissed;
                 out.effects.push(SessionEffect::RetireResponder {
                     id: old.id,
-                    resign: !opening_next,
+                    resign: !opening_next && !was_resigned,
                 });
-                out.closed_target = Some(old.target);
+                if !was_resigned {
+                    out.closed_target = Some(old.target);
+                }
             }
             if let Some((target, traits)) = next {
                 let id = SessionId::next();
@@ -268,7 +279,7 @@ impl SessionManager {
                     doc,
                     caret_rect: snapshot.caret_rect,
                     lines: snapshot.lines,
-                    dismissed: false,
+                    responder: ResponderState::Active,
                 });
                 out.effects.push(SessionEffect::OpenResponder { id, traits });
             }
@@ -316,8 +327,8 @@ impl SessionManager {
             cur.pending_traits = None;
         }
 
-        if cur.dismissed && snapshot.field_tap {
-            cur.dismissed = false;
+        if cur.responder != ResponderState::Active && snapshot.field_tap {
+            cur.responder = ResponderState::Active;
             out.effects
                 .push(SessionEffect::ReopenResponder { id: cur.id });
         }
@@ -331,11 +342,14 @@ impl SessionManager {
     pub(crate) fn close_all(&mut self) -> SyncOutput {
         let mut out = SyncOutput::default();
         if let Some(old) = self.active.take() {
+            let was_resigned = old.responder == ResponderState::Dismissed;
             out.effects.push(SessionEffect::RetireResponder {
                 id: old.id,
-                resign: true,
+                resign: !was_resigned,
             });
-            out.closed_target = Some(old.target);
+            if !was_resigned {
+                out.closed_target = Some(old.target);
+            }
         }
         out
     }
@@ -365,13 +379,17 @@ impl SessionManager {
     }
 
     /// Called when UIKit resigns first responder on `id` externally (for example iPad Hide
-    /// Keyboard or focus moving to a sibling native SwiftUI text field).
+    /// Keyboard or focus moving to a sibling native SwiftUI text field) or after
+    /// [`SessionEffect::DismissResponder`].
     ///
-    /// Returns the target to queue `Action::KeyboardClosed` if `id` was still the active session;
-    /// returns `None` if `id` was already retired.
+    /// Returns the target to queue `Action::KeyboardClosed` if `id` was still the active session
+    /// and had not already been resigned; returns `None` if `id` was already retired or dismissed.
     pub(crate) fn on_resigned(&mut self, id: SessionId) -> Option<KeyboardTarget> {
         let cur = self.active.as_mut().filter(|s| s.id == id)?;
-        cur.dismissed = true;
+        if cur.responder == ResponderState::Dismissed {
+            return None;
+        }
+        cur.responder = ResponderState::Dismissed;
         // Clear any local marked range because `Action::KeyboardClosed` will commit/cancel it.
         cur.doc.clear_marked();
         Some(cur.target.clone())
@@ -382,10 +400,10 @@ impl SessionManager {
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) fn dismiss_active(&mut self) -> Option<SessionEffect> {
         let cur = self.active.as_mut()?;
-        if cur.dismissed {
+        if cur.responder != ResponderState::Active {
             return None;
         }
-        cur.dismissed = true;
+        cur.responder = ResponderState::Dismissing;
         cur.doc.clear_marked();
         Some(SessionEffect::DismissResponder { id: cur.id })
     }
