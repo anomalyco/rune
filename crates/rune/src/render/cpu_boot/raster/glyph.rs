@@ -304,7 +304,8 @@ impl Painter<'_, '_> {
             (mean, kc)
         };
         if by_channel {
-            if mean < LCD_MEAN_EPSILON {
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            if !(mean >= LCD_MEAN_EPSILON) {
                 return 1;
             }
             let f = i.fill.map(|v| v * a);
@@ -348,7 +349,8 @@ impl Painter<'_, '_> {
                     let third = dir * 2.0 * hw / shader_consts::OUTLINE_SUBPIXEL_STRIDE;
                     let c3 = [cover([local[0] - third, local[1]]), cover(local), cover([local[0] + third, local[1]])];
                     let mean = ((c3[0] + c3[1] + c3[2]) / shader_consts::OUTLINE_SUBPIXEL_STRIDE).powf(e);
-                    if mean < LCD_MEAN_EPSILON { continue; }
+                    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                    if !(mean >= LCD_MEAN_EPSILON) { continue; }
                     let kc = c3.map(|v| v.powf(e));
                     let f = i.fill.map(|v| v * a);
                     self.surface.blend_lcd(x, y, [f[0] * kc[0], f[1] * kc[1], f[2] * kc[2], f[3] * mean], kc.map(|v| f[3] * v));

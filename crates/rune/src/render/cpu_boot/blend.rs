@@ -13,7 +13,7 @@ mod x86;
 #[cfg(test)]
 mod lanes_tests;
 
-use super::raster::LCD_MEAN_ENTRIES;
+use super::raster::{LCD_MEAN_ENTRIES, unit_opacity};
 
 /// Adding 1.5 × 2²³ to a float in [0, 255] rounds it to an integer, ties to even, in the default
 /// rounding mode, and leaves that integer in the low mantissa bits.
@@ -22,12 +22,14 @@ const MAGIC: f32 = 12_582_912.0;
 /// A float in 0..=255 to the byte the GPU stores.
 #[inline]
 pub(super) fn q(v: f32) -> u8 {
+    if v.is_nan() { return 0; }
     (v.clamp(0.0, 255.0) + MAGIC).to_bits() as u8
 }
 
 /// `v` (0..=1) in the target's 8-bit steps, as a float in 0..=255.
 #[inline]
 pub(super) fn steps(v: f32) -> f32 {
+    if v.is_nan() { return 0.0; }
     ((v * 255.0).clamp(0.0, 255.0) + MAGIC) - MAGIC
 }
 
@@ -156,10 +158,13 @@ pub(super) fn over_lcd_row(
 }
 
 /// Interpolates B, G, R, A pixel `p` toward premultiplied RGBA `col` by coverage `cov`
-/// (`col * cov + dst * (1 - cov)`) in 8-bit steps. Matches `over_rgba` byte-for-byte when
-/// `col[3] == 1.0`, without leaking sharp destination pixels when `col[3] < 1.0`.
+/// (`col * cov + dst * (1 - cov)`) in 8-bit steps, clamping `cov` to `0.0..=1.0` (`NaN` and
+/// `<= 0.0` leave `p` unchanged). Matches `over_rgba` byte-for-byte when `col[3] == 1.0`,
+/// without leaking sharp destination pixels when `col[3] < 1.0`.
 #[inline]
 pub(super) fn lerp_rgba(p: &mut [u8], col: [f32; 4], cov: f32) {
+    let cov = unit_opacity(cov);
+    if cov <= 0.0 { return; }
     let s = [steps(col[2] * cov), steps(col[1] * cov), steps(col[0] * cov), steps(col[3] * cov)];
     let keep = 1.0 - steps(cov) / 255.0;
     for ch in 0..4 { p[ch] = q(s[ch] + p[ch] as f32 * keep); }
@@ -169,7 +174,8 @@ pub(super) fn lerp_rgba(p: &mut [u8], col: [f32; 4], cov: f32) {
 /// via [`opaque`] with zero destination reads.
 ///
 /// Matches [`lerp_rgba`] byte-for-byte for every `col[3]` in `0.0..=1.0` whenever
-/// `steps(cov) == 255.0` (callers pass `col.map(|v| v * cov)` when `cov != 1.0`).
+/// `steps(cov) == 255.0` (callers clamp `cov` to `0.0..=1.0` first and pass
+/// `col.map(|v| v * cov)` when `cov != 1.0`).
 #[inline]
 pub(super) fn write_opaque_row(dst: &mut [u8], sample: impl FnMut(usize) -> [f32; 4]) {
     lanes::write_opaque_row(dst, sample);
@@ -254,7 +260,11 @@ pub(super) fn composite_row_mode(
     opacity: f32,
     mode: crate::render::BlendMode,
 ) {
+    let opacity = unit_opacity(opacity);
     if mode.is_normal() {
+        if opacity <= 0.0 {
+            return;
+        }
         if opacity == 1.0 {
             composite_row(row, src);
         } else {
@@ -263,11 +273,23 @@ pub(super) fn composite_row_mode(
         return;
     }
     let skip_zero = mode.preserves_transparent_source();
+    if opacity <= 0.0 && skip_zero {
+        return;
+    }
     for (p, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
         if skip_zero && *s == [0.0; 4] {
             continue;
         }
-        let c = if opacity == 1.0 { *s } else { s.map(|v| v * opacity) };
+        let c = if opacity <= 0.0 {
+            [0.0; 4]
+        } else if opacity == 1.0 {
+            *s
+        } else {
+            s.map(|v| {
+                let scaled = v * opacity;
+                if scaled.is_nan() { 0.0 } else { scaled }
+            })
+        };
         if skip_zero && c == [0.0; 4] {
             continue;
         }

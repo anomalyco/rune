@@ -27,7 +27,7 @@ use surface::Surface;
 pub(super) use exec::{Exec, Spawn};
 #[cfg(test)]
 pub(super) use fp16::{f16, f32_to_f16_bits_rtz};
-pub(super) use fp16::{f16_bits_to_f32x4, f16x4, f32x4_to_f16_bits};
+pub(super) use fp16::{F16_MAX, f16_bits_to_f32x4, f16x4, f32x4_to_f16_bits};
 pub(super) use glyph::LCD_MEAN_ENTRIES;
 #[cfg(test)]
 pub(super) use glyph::lcd_mean_exact;
@@ -366,9 +366,9 @@ impl Painter<'_, '_> {
         let s = self.slot(x, y);
         let top = &mut self.layers[self.depth - 1];
         let d = &mut top.px[s];
-        let c = f16x4(c);
+        let c = f16x4(sanitize_layer_rgba(c));
         let k = if top.additive { 1.0 } else { 1.0 - c[3] };
-        *d = f16x4(std::array::from_fn(|ch| c[ch] + d[ch] * k));
+        *d = f16x4(sanitize_layer_rgba(std::array::from_fn(|ch| c[ch] + d[ch] * k)));
     }
 
     /// Blends premultiplied `c` into pixel `(x, y)` using composite `mode`.
@@ -383,35 +383,37 @@ impl Painter<'_, '_> {
         let s = self.slot(x, y);
         let top = &mut self.layers[self.depth - 1];
         let d = &mut top.px[s];
-        let c = f16x4(c);
-        *d = f16x4(mode.blend_premul_f32(c, *d));
+        let c = f16x4(sanitize_layer_rgba(c));
+        *d = f16x4(sanitize_layer_rgba(mode.blend_premul_f32(c, *d)));
     }
 
     fn put_lerp(&mut self, x: u32, y: u32, col: [f32; 4], cov: f32) {
+        let cov = unit_opacity(cov);
         if self.depth == 0 {
             if cov * 255.0 <= 0.5 { return; }
             return self.surface.lerp(x, y, col, cov);
         }
+        if cov <= 0.0 { return; }
         let s = self.slot(x, y);
         let top = &mut self.layers[self.depth - 1];
         let d = &mut top.px[s];
-        let src = f16x4(col.map(|v| v * cov));
+        let src = f16x4(sanitize_layer_rgba(col.map(|v| v * cov)));
         let keep = 1.0 - cov;
-        *d = f16x4(std::array::from_fn(|ch| src[ch] + d[ch] * keep));
+        *d = f16x4(sanitize_layer_rgba(std::array::from_fn(|ch| src[ch] + d[ch] * keep)));
     }
 
     fn put_span(&mut self, x0: u32, x1: u32, y: u32, c: [f32; 4]) {
         if x1 <= x0 { return; }
         self.stats.span_px += u64::from(x1 - x0);
         if self.depth == 0 { return self.surface.span(x0, x1, y, c); }
-        let c16 = f16x4(c);
+        let c16 = f16x4(sanitize_layer_rgba(c));
         let top = &mut self.layers[self.depth - 1];
         let (row, x0t) = (((y - self.tile[1]) * TILE_W) as usize, self.tile[0]);
         let px = &mut top.px[row + (x0 - x0t) as usize..row + (x1 - x0t) as usize];
         // Opaque over anything is itself: `c + d × 0`.
         if c16[3] == 1.0 && !top.additive { return px.fill(c16); }
         let k = if top.additive { 1.0 } else { 1.0 - c16[3] };
-        for d in px { *d = f16x4(std::array::from_fn(|ch| c16[ch] + d[ch] * k)); }
+        for d in px { *d = f16x4(sanitize_layer_rgba(std::array::from_fn(|ch| c16[ch] + d[ch] * k))); }
     }
 
     /// Draws instance `n` over pixels `r` (inside its bounds and this tile).
@@ -590,8 +592,8 @@ impl Painter<'_, '_> {
     /// A `KIND_BACKDROP_BLUR`'s composite, from the blur painted before it.
     fn backdrop(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let Some(b) = self.blurred.valid_for(self.n) else { return };
-        let opacity = i.fill[3];
-        if !(opacity > 0.0) || (self.depth == 0 && blend::steps(opacity) <= 0.0) { return; }
+        let opacity = unit_opacity(i.fill[3]);
+        if opacity <= 0.0 || (self.depth == 0 && blend::steps(opacity) <= 0.0) { return; }
         let filter = (i.params[2] == crate::render::BACKDROP_FILTER_PARAM)
             .then(|| self.scene.backdrop_filter_at(self.n))
             .flatten();
@@ -604,8 +606,8 @@ impl Painter<'_, '_> {
             let py = y as f32 + 0.5;
             let row_alpha = seg.row_alpha(clip, py);
             if !(row_alpha > 0.0) { continue; }
-            let cov = opacity * row_alpha;
-            if !(cov > 0.0) { continue; }
+            let cov = unit_opacity(opacity * row_alpha);
+            if cov <= 0.0 { continue; }
             let (steps_cov, keep) = if self.depth == 0 {
                 let sc = blend::steps(cov);
                 if sc <= 0.0 { continue; }
@@ -696,6 +698,19 @@ impl Painter<'_, '_> {
         row.composite_f16_row(dst, x0, cov, keep, filter, srgb_blend);
     }
 
+}
+
+/// Clamps a layer or backdrop opacity to `0.0..=1.0`, mapping `NaN` and `-0.0` to `+0.0`.
+#[inline]
+pub(super) fn unit_opacity(v: f32) -> f32 {
+    if v.is_nan() || v <= 0.0 { 0.0 } else { v.min(1.0) }
+}
+
+/// Maps `NaN` channels to `0.0` and clamps magnitudes (including `±Inf`) to
+/// `-F16_MAX..=F16_MAX` so non-finite values cannot poison `Rgba16Float` scratch layers.
+#[inline]
+pub(super) fn sanitize_layer_rgba(c: [f32; 4]) -> [f32; 4] {
+    c.map(|v| if v.is_nan() { 0.0 } else { v.clamp(-F16_MAX, F16_MAX) })
 }
 
 /// `hole_alpha`: a layer composite's round hole (`El::cutout_circle`).

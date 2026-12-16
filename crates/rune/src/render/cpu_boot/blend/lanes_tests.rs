@@ -465,6 +465,8 @@ fn over_mask_layer_row_matches_scalar_oracle_across_modes_gammas_and_widths() {
 
 #[test]
 fn opaque_matches_lerp_rgba_exhaustively_when_steps_cov_is_255() {
+    use crate::render::cpu_boot::raster::unit_opacity;
+
     // Exhaustive over all 256 source and 256 destination byte levels at cov == 1.0, including
     // transparent col[3] < 1.0 (gated on steps(cov) == 255.0, never col[3] == 1.0).
     assert_eq!(steps(1.0), 255.0);
@@ -491,7 +493,7 @@ fn opaque_matches_lerp_rgba_exhaustively_when_steps_cov_is_255() {
     }
     assert_eq!(steps(f32::from_bits(min_255.to_bits() - 1)), 254.0);
     let below_one = f32::from_bits(1.0f32.to_bits() - 1);
-    let covs = [min_255, 254.6 / 255.0, 254.9 / 255.0, below_one, 1.0, 1.25];
+    let covs = [min_255, 254.6 / 255.0, 254.9 / 255.0, below_one, 1.0, 1.25, f32::INFINITY];
     let arbitrary_cols: &[[f32; 4]] = &[
         [0.0, 0.0, 0.0, 0.0],
         [0.5, 0.5, 0.5, 0.0],
@@ -501,8 +503,9 @@ fn opaque_matches_lerp_rgba_exhaustively_when_steps_cov_is_255() {
     ];
     for &cov in &covs {
         assert_eq!(steps(cov), 255.0, "expected steps({cov}) == 255.0");
+        let clamped = unit_opacity(cov);
         for &col in arbitrary_cols {
-            let scaled = if cov == 1.0 { col } else { col.map(|v| v * cov) };
+            let scaled = if clamped == 1.0 { col } else { col.map(|v| v * clamped) };
             let want = opaque(scaled);
             for d in [0u8, 1, 127, 128, 254, 255] {
                 let mut got = [d, 255 - d, d ^ 0x55, d ^ 0xaa];
@@ -510,14 +513,13 @@ fn opaque_matches_lerp_rgba_exhaustively_when_steps_cov_is_255() {
                 assert_eq!(got, want, "steps(cov)==255 mismatch at cov={cov} col={col:?} d={d}");
             }
         }
-        if cov <= 1.0 {
-            // On exact u8/255 grid channels, opaque(col) itself matches lerp_rgba(dst, col, cov).
-            for s in 0u8..=255 {
-                let col = [s as f32 / 255.0; 4];
-                let mut got = [17, 128, 241, 255];
-                lerp_rgba(&mut got, col, cov);
-                assert_eq!(got, opaque(col), "u8 grid mismatch at cov={cov} s={s}");
-            }
+        // On exact u8/255 grid channels, opaque(col) itself matches lerp_rgba(dst, col, cov)
+        // (including cov > 1.0, which lerp_rgba clamps to 1.0).
+        for s in 0u8..=255 {
+            let col = [s as f32 / 255.0; 4];
+            let mut got = [17, 128, 241, 255];
+            lerp_rgba(&mut got, col, cov);
+            assert_eq!(got, opaque(col), "u8 grid mismatch at cov={cov} s={s}");
         }
     }
 }
@@ -658,5 +660,211 @@ fn write_opaque_and_lerp_row_simd_match_scalar_across_tails_and_edge_alphas() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn nan_and_inf_inputs_preserve_destination_and_match_across_simd_and_scalar_tails() {
+    use super::{composite_row_mode, over_rgba};
+    use crate::render::cpu_boot::raster::{F16_MAX, f16, f16x4, sanitize_layer_rgba, unit_opacity};
+
+    let payload_nan = f32::from_bits(0x7fc0_00ff);
+    let neg_nan = f32::from_bits(0xffc0_00ab);
+    for nan in [f32::NAN, payload_nan, neg_nan] {
+        assert_eq!(q(nan), 0);
+        assert_eq!(steps(nan).to_bits(), 0.0f32.to_bits());
+    }
+    assert_eq!(q(f32::NEG_INFINITY), 0);
+    assert_eq!(q(-0.0), 0);
+    assert_eq!(q(-10.0), 0);
+    assert_eq!(q(f32::INFINITY), 255);
+    assert_eq!(q(300.0), 255);
+    assert_eq!(steps(f32::NEG_INFINITY).to_bits(), 0.0f32.to_bits());
+    assert_eq!(steps(-0.0).to_bits(), 0.0f32.to_bits());
+    assert_eq!(steps(f32::INFINITY), 255.0);
+    assert_eq!(steps(2.0), 255.0);
+
+    // Scalar `f16` saturates finite overflows to `±F16_MAX`, matching F16C RTZ.
+    assert_eq!(f16(65504.0), F16_MAX);
+    assert_eq!(f16(65535.0), F16_MAX);
+    assert_eq!(f16(100_000.0), F16_MAX);
+    assert_eq!(f16(-100_000.0), -F16_MAX);
+    assert_eq!(f16(f32::MAX), F16_MAX);
+    assert_eq!(f16(f32::MIN), -F16_MAX);
+    assert_eq!(f16x4([65536.0, -65536.0, f32::MAX, f32::MIN]), [F16_MAX, -F16_MAX, F16_MAX, -F16_MAX]);
+    assert!(f16(f32::INFINITY).is_infinite() && f16(f32::INFINITY).is_sign_positive());
+    assert!(f16(f32::NEG_INFINITY).is_infinite() && f16(f32::NEG_INFINITY).is_sign_negative());
+    assert!(f16(payload_nan).is_nan());
+
+    assert_eq!(unit_opacity(payload_nan).to_bits(), 0);
+    assert_eq!(unit_opacity(-0.0).to_bits(), 0);
+    assert_eq!(unit_opacity(f32::NEG_INFINITY), 0.0);
+    assert_eq!(unit_opacity(0.25), 0.25);
+    assert_eq!(unit_opacity(f32::INFINITY), 1.0);
+    assert_eq!(
+        sanitize_layer_rgba([payload_nan, f32::INFINITY, f32::NEG_INFINITY, 0.5]),
+        [0.0, F16_MAX, -F16_MAX, 0.5],
+    );
+
+    assert_eq!(opaque([payload_nan, f32::INFINITY, f32::NEG_INFINITY, neg_nan]), [0, 255, 0, 0]);
+    let seed_px = [17u8, 83, 201, 144];
+    let mut px = seed_px;
+    over_rgba(&mut px, [payload_nan; 4]);
+    assert_eq!(px, seed_px);
+    lerp_rgba(&mut px, [payload_nan; 4], payload_nan);
+    assert_eq!(px, seed_px);
+    for cov in [f32::NEG_INFINITY, -1.0, -0.0, 0.0] {
+        lerp_rgba(&mut px, [f32::NEG_INFINITY; 4], cov);
+        assert_eq!(px, seed_px);
+    }
+
+    let good_lut = channel_lut(1.0);
+    let mut bad_lut = good_lut;
+    bad_lut[128] = payload_nan;
+    bad_lut[129] = f32::INFINITY;
+    bad_lut[130] = f32::NEG_INFINITY;
+    let mut bad_mean = lcd_mean_lut(1.0);
+    for (s, slot) in bad_mean.iter_mut().enumerate().skip(1) {
+        if s % 3 == 0 {
+            *slot = payload_nan;
+        } else if s % 5 == 0 {
+            *slot = f32::NEG_INFINITY;
+        } else if s % 7 == 0 {
+            *slot = f32::INFINITY;
+        }
+    }
+    let nan_mean = [payload_nan; LCD_MEAN_ENTRIES];
+    let ones_ch = [1.0f32; 256];
+    let palette: [[f32; 4]; 5] = [
+        [payload_nan; 4],
+        [f32::INFINITY, 0.0, f32::NEG_INFINITY, 1.0],
+        [f32::INFINITY, 0.5, f32::NEG_INFINITY, 0.0],
+        [0.0; 4],
+        [0.5, 0.25, 0.75, 0.5],
+    ];
+    let mask_vals = [0u8, 1, 128, 129, 130, 255];
+
+    for w in [1usize, 3, 4, 5, 7, 8, 9, 17] {
+        let seed = pattern_bytes(w * 4, 0xFACE + w as u32);
+        let src_f32: Vec<[f32; 4]> = (0..w).map(|i| palette[i % palette.len()]).collect();
+        let src_u8 = pattern_bytes(w * 4, 0xBEEF + w as u32);
+
+        let mut got = seed.clone();
+        lanes::over_row(&mut got, &Src::new([payload_nan; 4]));
+        assert_eq!(got, seed, "over_row NaN w={w}");
+
+        for opacity in [payload_nan, f32::NEG_INFINITY, -1.0, -0.0, 0.0, 0.5, 1.5, f32::INFINITY] {
+            let (mut want_c, mut got_c) = (seed.clone(), seed.clone());
+            scalar::composite_row_by(&mut want_c, &src_f32, opacity);
+            lanes::composite_row_by(&mut got_c, &src_f32, opacity);
+            assert_eq!(got_c, want_c, "composite_row_by w={w} opacity={opacity:?}");
+            if opacity.is_nan() || opacity <= 0.0 {
+                assert_eq!(got_c, seed, "composite_row_by must preserve dst w={w} opacity={opacity:?}");
+                let mut got_cm = seed.clone();
+                composite_row_mode(&mut got_cm, &src_f32, opacity, crate::render::BlendMode::PlusLighter);
+                assert_eq!(got_cm, seed, "composite_row_mode must preserve dst w={w} opacity={opacity:?}");
+            } else if opacity > 1.0 {
+                let mut one_c = seed.clone();
+                scalar::composite_row_by(&mut one_c, &src_f32, 1.0);
+                assert_eq!(got_c, one_c, "composite_row_by must clamp opacity>1 w={w} opacity={opacity:?}");
+            }
+
+            let (mut want_b, mut got_b) = (seed.clone(), seed.clone());
+            scalar::over_bgra8_row_by(&mut want_b, &src_u8, opacity);
+            lanes::over_bgra8_row_by(&mut got_b, &src_u8, opacity);
+            assert_eq!(got_b, want_b, "over_bgra8_row_by w={w} opacity={opacity:?}");
+            if opacity.is_nan() || opacity <= 0.0 {
+                assert_eq!(got_b, seed, "over_bgra8_row_by must preserve dst w={w} opacity={opacity:?}");
+            } else if opacity > 1.0 {
+                let mut one_b = seed.clone();
+                scalar::over_bgra8_row_by(&mut one_b, &src_u8, 1.0);
+                assert_eq!(got_b, one_b, "over_bgra8_row_by must clamp opacity>1 w={w} opacity={opacity:?}");
+            }
+        }
+        let (mut want_dk, mut got_dk) = (seed.clone(), seed.clone());
+        composite_row_mode(&mut want_dk, &src_f32, 0.0, crate::render::BlendMode::Darken);
+        composite_row_mode(&mut got_dk, &src_f32, f32::NEG_INFINITY, crate::render::BlendMode::Darken);
+        assert_eq!(got_dk, want_dk, "composite_row_mode Darken -Inf matches 0 w={w}");
+
+        let (mut want_op, mut got_op) = (seed.clone(), seed.clone());
+        scalar::write_opaque_row(&mut want_op, |i| src_f32[i]);
+        write_opaque_row(&mut got_op, |i| src_f32[i]);
+        assert_eq!(got_op, want_op, "write_opaque_row w={w}");
+
+        for cov in [payload_nan, f32::NEG_INFINITY, -1.0, 0.0] {
+            let keep = 1.0 - steps(cov) / 255.0;
+            let (mut want_l, mut got_l) = (seed.clone(), seed.clone());
+            scalar::lerp_row_const_cov(&mut want_l, cov, keep, |i| src_f32[i]);
+            lerp_row_const_cov(&mut got_l, cov, keep, |i| src_f32[i]);
+            assert_eq!(got_l, want_l, "lerp_row_const_cov w={w} cov={cov:?}");
+            assert_eq!(got_l, seed, "lerp_row_const_cov must preserve dst w={w} cov={cov:?}");
+        }
+
+        let mask: Vec<u8> = (0..w).map(|i| mask_vals[i % mask_vals.len()]).collect();
+        let nz_mask = mask.iter().filter(|&&v| v != 0).count() as u64;
+        for fill in [[payload_nan; 4], [f32::INFINITY, 0.5, f32::NEG_INFINITY, 1.0], [0.5, 0.5, 0.5, 1.0]] {
+            let (mut want_m, mut got_m) = (seed.clone(), seed.clone());
+            let wd = scalar::over_mask_row(&mut want_m, &mask, fill, &bad_lut);
+            let gd = lanes::over_mask_row(&mut got_m, &mask, fill, &bad_lut);
+            assert_eq!(gd, wd, "over_mask_row count w={w} fill={fill:?}");
+            assert_eq!(got_m, want_m, "over_mask_row pixels w={w} fill={fill:?}");
+            if fill[0].is_nan() {
+                assert_eq!(want_m, seed, "over_mask_row NaN fill must preserve dst w={w}");
+            }
+        }
+
+        let mut lcd_mask: Vec<u8> = (0..w * 3).map(|i| mask_vals[(i + 1) % mask_vals.len()]).collect();
+        if w >= 2 { lcd_mask[3..6].fill(0); }
+        if w >= 3 { lcd_mask[6..9].copy_from_slice(&[1, 1, 1]); }
+        if w >= 4 { lcd_mask[9..12].copy_from_slice(&[2, 2, 1]); }
+        if w >= 5 { lcd_mask[12..15].copy_from_slice(&[3, 2, 2]); }
+        let nz_lcd = lcd_mask.as_chunks::<3>().0.iter().filter(|c| **c != [0; 3]).count() as u64;
+        let (mut want_nm, mut got_nm) = (seed.clone(), seed.clone());
+        assert_eq!(scalar::over_lcd_row(&mut want_nm, &lcd_mask, [1.0; 4], &ones_ch, &nan_mean), nz_lcd);
+        assert_eq!(lanes::over_lcd_row(&mut got_nm, &lcd_mask, [1.0; 4], &ones_ch, &nan_mean), nz_lcd);
+        assert_eq!(want_nm, seed, "scalar over_lcd_row NaN mean must preserve dst w={w}");
+        assert_eq!(got_nm, seed, "lanes over_lcd_row NaN mean must preserve dst w={w}");
+
+        let (mut want_lcd, mut got_lcd) = (seed.clone(), seed.clone());
+        let wl = scalar::over_lcd_row(&mut want_lcd, &lcd_mask, [0.5, 0.5, 0.5, 1.0], &bad_lut, &bad_mean);
+        let gl = lanes::over_lcd_row(&mut got_lcd, &lcd_mask, [0.5, 0.5, 0.5, 1.0], &bad_lut, &bad_mean);
+        assert_eq!(gl, wl, "over_lcd_row count w={w}");
+        assert_eq!(got_lcd, want_lcd, "over_lcd_row pixels w={w}");
+
+        let layer_seed = vec![[0.25f32, 0.5, 0.75, 1.0]; w];
+        for additive in [false, true] {
+            for fill in [[payload_nan, 0.5, 0.5, 1.0], [f32::INFINITY, 0.5, 0.5, 1.0], [f32::NEG_INFINITY; 4]] {
+                let (mut wd, mut gd) = (layer_seed.clone(), layer_seed.clone());
+                assert_eq!(scalar::over_mask_layer_row(&mut wd, &mask, fill, &good_lut, additive), nz_mask);
+                assert_eq!(lanes::over_mask_layer_row(&mut gd, &mask, fill, &good_lut, additive), nz_mask);
+                assert_eq!(wd, layer_seed, "scalar layer non-finite fill w={w} additive={additive}");
+                assert_eq!(gd, layer_seed, "lanes layer non-finite fill w={w} additive={additive}");
+            }
+            let (mut wd, mut gd) = (layer_seed.clone(), layer_seed.clone());
+            assert_eq!(scalar::over_mask_layer_row(&mut wd, &mask, [0.5, 0.25, 0.75, 0.5], &bad_lut, additive), nz_mask);
+            assert_eq!(lanes::over_mask_layer_row(&mut gd, &mask, [0.5, 0.25, 0.75, 0.5], &bad_lut, additive), nz_mask);
+            let got_bits: Vec<[u32; 4]> = gd.iter().map(|p| p.map(f32::to_bits)).collect();
+            let want_bits: Vec<[u32; 4]> = wd.iter().map(|p| p.map(f32::to_bits)).collect();
+            assert_eq!(got_bits, want_bits, "layer bad_lut mismatch w={w} additive={additive}");
+            for (i, &mv) in mask.iter().enumerate() {
+                if mv == 128 || mv == 129 || mv == 130 {
+                    assert_eq!(gd[i], layer_seed[i], "non-finite lut entry must preserve pixel {i} w={w}");
+                }
+            }
+        }
+        let full_mask = vec![255u8; w];
+        let mut ov_w = vec![[F16_MAX, -F16_MAX, 0.0, 1.0]; w];
+        let mut ov_g = ov_w.clone();
+        assert_eq!(scalar::over_mask_layer_row(&mut ov_w, &full_mask, [F16_MAX, F16_MAX, 0.0, 0.0], &good_lut, true), w as u64);
+        assert_eq!(lanes::over_mask_layer_row(&mut ov_g, &full_mask, [F16_MAX, F16_MAX, 0.0, 0.0], &good_lut, true), w as u64);
+        assert_eq!(ov_g, ov_w, "overflowing f16 layer w={w}");
+        assert!(ov_g.iter().flatten().all(|v| v.is_finite() && v.abs() <= F16_MAX));
+
+        let mut big_w = vec![[0.0f32; 4]; w];
+        let mut big_g = big_w.clone();
+        assert_eq!(scalar::over_mask_layer_row(&mut big_w, &full_mask, [f32::MAX, f32::MIN, 0.0, 0.0], &good_lut, true), w as u64);
+        assert_eq!(lanes::over_mask_layer_row(&mut big_g, &full_mask, [f32::MAX, f32::MIN, 0.0, 0.0], &good_lut, true), w as u64);
+        assert_eq!(big_g, big_w, "huge finite f16 layer w={w}");
+        assert_eq!(big_g, vec![[F16_MAX, -F16_MAX, 0.0, 0.0]; w]);
     }
 }

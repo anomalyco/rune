@@ -15,15 +15,25 @@ macro_rules! div255_neon {
     }};
 }
 
+/// Clamps `$v` to `0.0..=255.0`, mapping `NaN` and `-0.0` to `+0.0` instead of propagating
+/// `NaN` through `vmaxq_f32`, matching scalar `q`/`steps` and `x86_64` `_mm_max_ps(x, 0.0)`.
+macro_rules! clamp255_neon {
+    ($v:expr, $lo:expr, $hi:expr) => {{
+        let x = $v;
+        let non_neg = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(x), vcgtq_f32(x, $lo)));
+        vminq_f32(non_neg, $hi)
+    }};
+}
+
 macro_rules! steps_neon {
     ($v:expr, $lo:expr, $hi:expr, $magic:expr) => {
-        vsubq_f32(vaddq_f32(vminq_f32(vmaxq_f32(vmulq_f32($v, $hi), $lo), $hi), $magic), $magic)
+        vsubq_f32(vaddq_f32(clamp255_neon!(vmulq_f32($v, $hi), $lo, $hi), $magic), $magic)
     };
 }
 
 macro_rules! q_neon {
     ($v:expr, $lo:expr, $hi:expr, $magic:expr, $byte:expr) => {
-        vandq_u32(vreinterpretq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32($v, $lo), $hi), $magic)), $byte)
+        vandq_u32(vreinterpretq_u32_f32(vaddq_f32(clamp255_neon!($v, $lo, $hi), $magic)), $byte)
     };
 }
 
@@ -31,7 +41,7 @@ macro_rules! blend_ch_neon {
     ($s:expr, $d:expr, $keep:expr, $lo:expr, $hi:expr, $magic:expr, $byte:expr) => {
         vandq_u32(
             vreinterpretq_u32_f32(vaddq_f32(
-                vminq_f32(vmaxq_f32(vaddq_f32($s, vmulq_f32($d, $keep)), $lo), $hi),
+                clamp255_neon!(vaddq_f32($s, vmulq_f32($d, $keep)), $lo, $hi),
                 $magic,
             )),
             $byte,
